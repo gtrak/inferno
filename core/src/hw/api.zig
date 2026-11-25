@@ -14,6 +14,7 @@
 
 const raw_context = @import("cuda_context.zig");
 const raw_driver = @import("cuda_driver.zig");
+const raw_load_session = @import("load_session.zig");
 
 /// Typed driver-resource handles. Each owns exactly one driver resource.
 pub const cuda_context = struct {
@@ -49,8 +50,27 @@ pub const cuda_driver = struct {
     pub const display_driver_version = raw_driver.display_driver_version;
 };
 
+/// The device half of the weight-load pipeline (I-038 pass 1b): one arena, one
+/// stream, a 64 MiB staging buffer and the copy itself, because a driver call
+/// may only happen inside `hw/`. Rust owns the mapping and lends it for the
+/// call; nothing here retains a pointer the caller lends.
+pub const load_session = struct {
+    pub const Extent = raw_load_session.Extent;
+    pub const Session = raw_load_session.Session;
+
+    pub const chunk_bytes = raw_load_session.chunk_bytes;
+    pub const witness_prime = raw_load_session.witness_prime;
+
+    pub const code_ok = raw_load_session.code_ok;
+    pub const code_invalid_argument = raw_load_session.code_invalid_argument;
+    pub const code_out_of_range = raw_load_session.code_out_of_range;
+    pub const code_refused = raw_load_session.code_refused;
+    pub const code_no_devices = raw_load_session.code_no_devices;
+};
+
 test {
     _ = @import("cuda_context.zig");
     _ = @import("cuda_driver.zig");
     _ = @import("epochs.zig");
+    _ = @import("load_session.zig");
 }

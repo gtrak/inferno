@@ -31,22 +31,27 @@
 
 const std = @import("std");
 
+const device = @import("../hw/api.zig").load_session;
 const manifest = @import("manifest.zig");
 const placement = @import("../mem/placement.zig");
 const shard = @import("shard.zig");
 
 const assert = std.debug.assert;
 
-/// Return codes. `code_refused` is the capacity refusal: it is reported before
-/// anything is allocated or copied.
-pub const code_ok: i32 = 0;
-pub const code_invalid_argument: i32 = 1;
-pub const code_out_of_range: i32 = 2;
+/// Return codes. The ones the device session also answers
+/// (`hw/load_session.zig`) are taken from it rather than restated: one boundary
+/// answers with one vocabulary, so the Rust client has a single error enum and
+/// `code_no_devices` means "skip this machine" wherever it is seen.
+/// `code_refused` is the capacity refusal: it is reported before anything is
+/// allocated or copied.
+pub const code_ok: i32 = device.code_ok;
+pub const code_invalid_argument: i32 = device.code_invalid_argument;
+pub const code_out_of_range: i32 = device.code_out_of_range;
 pub const code_no_checkpoint: i32 = 3;
-pub const code_refused: i32 = 4;
+pub const code_refused: i32 = device.code_refused;
 /// Fewer devices than ranks: the caller skips rather than fails a machine that
 /// is not this one.
-pub const code_no_devices: i32 = 5;
+pub const code_no_devices: i32 = device.code_no_devices;
 
 /// `Item.layer` for a tensor that belongs to no layer.
 pub const no_layer: i32 = -1;

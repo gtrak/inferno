@@ -1879,6 +1879,102 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     std.debug.print("{s}", .{text});
 }
 
+/// The one hot-slab number the tree carries, and the two questions it answers.
+///
+/// Two counts were reported for this machine and read as a drift: 3,556 hot of
+/// 6,144 from the load session, 4,437 from a standalone probe of
+/// `placement.plan` at the 262,144-token target. Both are right, and neither is
+/// a bug — they answer different questions, and three named terms separate
+/// them. This test derives every count from those terms, so the tree cannot
+/// grow a third number without one of these failing:
+///
+///   1. **context**: KV at 262,144 tokens is 3,170,893,824 B a rank more than
+///      at 4,096, which is room for 1,146 fewer slabs. The load ran at 4,096
+///      because that is what the caller asked for; the probe asked for the
+///      target context.
+///   2. **fixed set**: the shipped dense path is BF16 (6,585,173,760 B a rank of
+///      weights that cannot move) against the requantised design's
+///      1,647,500,000 B. That 4.9 GB difference is ~1,783 slabs of room, and it
+///      is what I-020 (L2) buys.
+///   3. **slab size**: a shipped NVFP4 slab is 2,764,824 B (2,768,896 B stride)
+///      against the design's per-32 MXFP4 2,611,212 B (2,613,248 B stride), so
+///      the same room holds slightly more planned slabs.
+///
+/// The probe's 4,437 is this table's 4,444 at the free VRAM it measured
+/// (16,496,206,848-16,498,820,095 B); the table pins 16,514,613,248 B, I-017a's
+/// baseline, so the arithmetic is reproducible rather than machine-dependent.
+/// **The number of record is the checkpoint's**: what a load reports is 3,556 at
+/// context 4,096, and what the design projects is a projection until I-020
+/// rewrites the artifact.
+fn hotSlabs(
+    fixed_bytes: u64,
+    slab_bytes: u64,
+    context_tokens: u32,
+    vram_bytes: u64,
+) !u32 {
+    assert(fixed_bytes > 0);
+    assert(slab_bytes > 0);
+
+    const record = try placement.placeMeasured(.{
+        .vram_bytes = vram_bytes,
+        .fixed_bytes = fixed_bytes,
+        .slab_bytes = slab_bytes,
+        .slab_count = 6_144,
+        .context_tokens = context_tokens,
+    });
+    assert(record.hot_slab_count + record.cold_slab_count == 6_144);
+    return record.hot_slab_count;
+}
+
+test "one hot-slab number per question: context, fixed set and slab size" {
+    // I-017a's measured free VRAM, so every figure below is reproducible.
+    const vram: u64 = 16_514_613_248;
+    // The shipped artifact, as `plan` reads it from the checkpoint (the test
+    // above pins these two against the real headers).
+    const shipped_fixed: u64 = 6_585_173_760;
+    const shipped_slab: u64 = 2_764_824;
+    // The requantised design, from the placement table.
+    const planned_fixed = placement.fixedWeightBytesPerRank();
+    const planned_slab = placement.expertSlabBytes();
+    try std.testing.expectEqual(@as(u64, 1_647_500_000), planned_fixed);
+    try std.testing.expectEqual(@as(u64, 2_611_212), planned_slab);
+
+    // 1. The load's number: the checkpoint at context 4,096.
+    try std.testing.expectEqual(
+        @as(u32, 3_556),
+        try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram),
+    );
+    // 2. The same checkpoint at the target context: KV costs 1,146 slabs, which
+    //    is why a 4,096-token plan must never be read as a 262k one.
+    try std.testing.expectEqual(
+        @as(u32, 2_410),
+        try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram),
+    );
+    // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
+    //    requant is worth 1,783 slabs on its own.
+    try std.testing.expectEqual(
+        @as(u32, 5_339),
+        try hotSlabs(planned_fixed, shipped_slab, 4_096, vram),
+    );
+    // 4. The probe's number: the requantised design at the target context.
+    try std.testing.expectEqual(
+        @as(u32, 4_444),
+        try hotSlabs(planned_fixed, planned_slab, 262_144, vram),
+    );
+    // 5. And the requantised design at 4,096, for completeness: even fully
+    //    requantised, 487 slabs stay cold, which is the measured case for the
+    //    cold tier rather than a preference.
+    try std.testing.expectEqual(
+        @as(u32, 5_657),
+        try hotSlabs(planned_fixed, planned_slab, 4_096, vram),
+    );
+    // The KV term itself, which is the term the two reports disagreed about.
+    try std.testing.expectEqual(
+        @as(u64, 3_170_893_824),
+        placement.kvBytesPerRank(262_144) - placement.kvBytesPerRank(4_096),
+    );
+}
+
 test "the real shard plan loads into the four cards and reports headroom" {
     // Same arena rationale as the plan test above: the manifest build is a bulk
     // path (I-035).

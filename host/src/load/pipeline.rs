@@ -1,0 +1,574 @@
+//! The load pipeline, driven from Rust (issue I-038, pass 1b).
+//!
+//! What Rust owns here: the mappings (and therefore their lifetime), the order
+//! the bytes are moved in, the pacing of the copy, the per-rank capacity
+//! negotiation against *measured* free VRAM, the read-back verification and the
+//! `pread` cross-check. What stays in Zig: every number — the placement decides
+//! hot against cold, the walk decides which rows go where, and this module
+//! copies what it is told into the slots it is given, because
+//! `mem/placement.zig` is the kernels' own layout contract.
+//!
+//! No size is re-derived here. `arena_bytes`, `slot`, `file_offset` and every
+//! count come off the core's records; the only arithmetic below is index
+//! bookkeeping over arrays Rust was handed.
+//!
+//! # The two witnesses, and why there are two
+//!
+//! **The device witness** proves the bytes landed. For a sampled extent this
+//! module asks the core for the fold over a device-to-host read-back of the
+//! window, computes the same fold over its own mapping at the source offset,
+//! and refuses on any difference. A short copy, a wrong slot and a stale
+//! staging buffer all change one side and not the other. It is a refusal, not a
+//! tolerance: a mismatch stops the load and names the extent.
+//!
+//! **The mapping witness** is the report's identity: the fold over each
+//! extent's first, last and middle byte, in the order the walk emits the
+//! extents — the same definition `weights/shard.zig` used for I-017a, so the
+//! two runs are comparable numbers rather than two descriptions. The order is
+//! explicitly the walk's order and not a sorted one; the order-independent
+//! companion is [`extent_fingerprint`], which survives a re-ordering for PCIe
+//! pacing.
+//!
+//! # Sampling, not 13 GB of read-back
+//!
+//! Every `verify_stride`-th extent's head and tail window is compared, plus the
+//! last extent, which is 87 of 43,738 per rank at the shipped stride of 512 —
+//! the same sampling I-017a used, which is why the count is reproducible.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::load::ffi::{CopyExtent, DeviceSession, Extent, LoadError, Session, witness_fold};
+use crate::load::mmap::{MapError, Shards};
+use crate::load::safetensors::ParsedFile;
+
+/// Default sampling stride, in extents: every 512th one is read back.
+pub const VERIFY_STRIDE: usize = 512;
+
+/// Default window, in bytes: the head and the tail of a sampled extent.
+pub const VERIFY_WINDOW: u64 = 4_096;
+
+/// How one load is driven.
+#[derive(Debug, Clone)]
+pub struct LoadOptions {
+    /// Context the plan sizes KV for. One number for the whole run, exactly as
+    /// the core's placement treats it.
+    pub context_tokens: u32,
+    /// Device index per rank, in rank order. Empty means rank `r` drives device
+    /// `r`.
+    pub devices: Vec<u32>,
+    /// Every `verify_stride`-th extent is read back.
+    pub verify_stride: usize,
+    /// Bytes per compared window.
+    pub verify_window: u64,
+}
+
+impl LoadOptions {
+    /// The shipped defaults: the same sampling I-017a measured.
+    pub fn new(context_tokens: u32) -> LoadOptions {
+        LoadOptions {
+            context_tokens,
+            devices: Vec::new(),
+            verify_stride: VERIFY_STRIDE,
+            verify_window: VERIFY_WINDOW,
+        }
+    }
+}
+
+/// What one rank's load did.
+#[derive(Debug, Clone)]
+pub struct RankLoad {
+    pub rank: u32,
+    pub device_index: u32,
+    /// Bytes copied into the arena.
+    pub bytes: u64,
+    pub extents: u64,
+    pub elapsed_ns: u128,
+    /// Extents whose head and tail were read back and matched bit for bit.
+    pub verified: u64,
+    /// One extent was also read with `pread` and matched, so the check does not
+    /// depend on the mapping's own offset arithmetic.
+    pub cross_checked: bool,
+    /// Free device bytes measured at open, before any arena existed: the figure
+    /// the plan was made against.
+    pub free_at_open: u64,
+    /// Free device bytes measured after the copy, so the arena's real cost is
+    /// visible rather than inferred.
+    pub free_after: u64,
+    pub mapping_witness: u64,
+    pub arena_bytes: u64,
+    pub hot_slabs: u32,
+    pub cold_slabs: u32,
+}
+
+/// The whole load: what each rank holds, and the totals the report prints.
+#[derive(Debug, Clone)]
+pub struct LoadReport {
+    pub ranks: Vec<RankLoad>,
+    pub bytes_total: u64,
+    pub elapsed_ns: u128,
+    pub context_tokens: u32,
+    pub files: usize,
+}
+
+impl LoadReport {
+    /// Bytes per second across every rank, measured end to end.
+    pub fn bytes_per_second(&self) -> f64 {
+        let seconds = self.elapsed_ns as f64 / 1e9;
+        if seconds <= 0.0 {
+            return 0.0;
+        }
+        self.bytes_total as f64 / seconds
+    }
+
+    /// Gigabytes per second, decimal (the figure I-017a reported).
+    pub fn gigabytes_per_second(&self) -> f64 {
+        self.bytes_per_second() / 1e9
+    }
+}
+
+/// Why a load stopped.
+#[derive(Debug)]
+pub enum LoadPipelineError {
+    /// The core refused a call that is not a size problem.
+    Core(LoadError),
+    /// A shard could not be mapped, or is not the artifact the core typed.
+    Map(MapError),
+    /// The mappings disagree with the core's file records: a different file, or
+    /// one whose header landed somewhere else.
+    LayoutMismatch { name: String, what: String },
+    /// The bytes on the device are not the bytes in the mapping. Stop and
+    /// report: this is never a tolerance.
+    WitnessMismatch {
+        rank: u32,
+        extent: usize,
+        dst_offset: u64,
+        len: u64,
+        device: u64,
+        host: u64,
+    },
+    /// The ranks the plan describes and the devices this machine has differ.
+    RankCountMismatch { ranks: u32, devices: usize },
+}
+
+impl std::fmt::Display for LoadPipelineError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadPipelineError::Core(error) => write!(formatter, "{error}"),
+            LoadPipelineError::Map(error) => write!(formatter, "{error}"),
+            LoadPipelineError::LayoutMismatch { name, what } => {
+                write!(formatter, "{name}: {what}")
+            }
+            LoadPipelineError::WitnessMismatch {
+                rank,
+                extent,
+                dst_offset,
+                len,
+                device,
+                host,
+            } => write!(
+                formatter,
+                "rank {rank} extent {extent}: the device holds {device:016x} at \
+                 {dst_offset}+{len}, the mapping says {host:016x}"
+            ),
+            LoadPipelineError::RankCountMismatch { ranks, devices } => write!(
+                formatter,
+                "the plan describes {ranks} ranks and {devices} devices were opened"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LoadPipelineError {}
+
+impl From<LoadError> for LoadPipelineError {
+    fn from(error: LoadError) -> LoadPipelineError {
+        LoadPipelineError::Core(error)
+    }
+}
+
+impl From<MapError> for LoadPipelineError {
+    fn from(error: MapError) -> LoadPipelineError {
+        LoadPipelineError::Map(error)
+    }
+}
+
+/// Maps the checkpoint, plans every rank, copies it in and proves it landed.
+///
+/// `session` must already be open with the same `context_tokens` the options
+/// carry: the plan and the options describe one run, and two spellings of the
+/// context would be two plans.
+pub fn load(
+    session: &mut Session,
+    directory: &Path,
+    options: &LoadOptions,
+) -> Result<LoadReport, LoadPipelineError> {
+    let files = session.files()?;
+    let names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
+    let shards = Shards::open(directory, &names)?;
+    // The mapping must be the artifact the core typed. A wrong file, or one
+    // taken before its download finished, fails here rather than 13 GB later.
+    for (index, file) in files.iter().enumerate() {
+        let shard = shards.shard(index as u32)?;
+        let parsed = shard.parse()?;
+        check_mapped(file, &parsed, shard.name())?;
+    }
+
+    let mut devices = open_devices(session.rank_count(), options)?;
+    let measured: Vec<u64> = devices
+        .iter()
+        .map(DeviceSession::free_vram)
+        .collect::<Result<Vec<u64>, LoadError>>()?;
+    // The plan is the core's answer to the caller's measurement: the hot/cold
+    // split and every byte count below come from it.
+    session.plan(&measured)?;
+
+    let started = Instant::now();
+    let mut ranks = Vec::with_capacity(devices.len());
+    for (rank, device) in devices.iter_mut().enumerate() {
+        ranks.push(load_rank(
+            session,
+            &shards,
+            device,
+            rank as u32,
+            measured[rank],
+            options,
+        )?);
+    }
+    let elapsed_ns = started.elapsed().as_nanos();
+    let bytes_total = ranks.iter().map(|rank| rank.bytes).sum();
+    Ok(LoadReport {
+        ranks,
+        bytes_total,
+        elapsed_ns,
+        context_tokens: options.context_tokens,
+        files: shards.len(),
+    })
+}
+
+/// One session per rank, in rank order. Empty `devices` means rank `r` drives
+/// device `r`, which is the one device per rank the placement assumes.
+fn open_devices(
+    rank_count: u32,
+    options: &LoadOptions,
+) -> Result<Vec<DeviceSession>, LoadPipelineError> {
+    let indices: Vec<u32> = if options.devices.is_empty() {
+        (0..rank_count).collect()
+    } else {
+        options.devices.clone()
+    };
+    if indices.len() != rank_count as usize {
+        return Err(LoadPipelineError::RankCountMismatch {
+            ranks: rank_count,
+            devices: indices.len(),
+        });
+    }
+    let mut sessions = Vec::with_capacity(indices.len());
+    for index in indices {
+        sessions.push(DeviceSession::open(index)?);
+    }
+    Ok(sessions)
+}
+
+/// One rank: size the arena the plan asked for, copy, and verify.
+fn load_rank(
+    session: &Session,
+    shards: &Shards,
+    device: &mut DeviceSession,
+    rank: u32,
+    free_at_open: u64,
+    options: &LoadOptions,
+) -> Result<RankLoad, LoadPipelineError> {
+    let record = session.rank_plan(rank)?;
+    device.arena(record.arena_bytes)?;
+    let extents = session.extents(rank)?;
+    let started = Instant::now();
+    let bytes = copy_rank(shards, device, &extents)?;
+    let elapsed_ns = started.elapsed().as_nanos();
+    let witness = mapping_witness(shards, &extents)?;
+    let verified = verify_rank(shards, device, &extents, options)?;
+    cross_check(shards, device, &extents, options)?;
+    let free_after = device.free_vram()?;
+    Ok(RankLoad {
+        rank,
+        device_index: device.device_index(),
+        bytes,
+        extents: extents.len() as u64,
+        elapsed_ns,
+        verified,
+        cross_checked: true,
+        free_at_open,
+        free_after,
+        mapping_witness: witness,
+        arena_bytes: record.arena_bytes,
+        hot_slabs: record.hot_slabs,
+        cold_slabs: record.cold_slabs,
+    })
+}
+
+/// Copies every extent, grouped by file.
+///
+/// Grouping is the pacing decision Rust owns: the bytes cross as one call per
+/// (rank, file) — 44 calls for 43,738 extents per rank — so the boundary stays
+/// coarse, and each shard is read front to back once, which is what the
+/// mapping's `MADV_SEQUENTIAL` hint asks the kernel to prefetch.
+fn copy_rank(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extents: &[Extent],
+) -> Result<u64, LoadPipelineError> {
+    let mut by_file: Vec<Vec<CopyExtent>> = vec![Vec::new(); shards.len()];
+    let mapped = by_file.len();
+    for extent in extents {
+        let index =
+            usize::try_from(extent.file_index).map_err(|_| LoadPipelineError::LayoutMismatch {
+                name: String::from("extent"),
+                what: String::from("file_index does not fit a usize"),
+            })?;
+        let ranges = by_file
+            .get_mut(index)
+            .ok_or_else(|| LoadPipelineError::LayoutMismatch {
+                name: String::from("extent"),
+                what: format!("file_index {index} past the {mapped} mapped"),
+            })?;
+        ranges.push(CopyExtent {
+            src_offset: extent.file_offset,
+            dst_offset: extent.slot,
+            len: extent.byte_len,
+        });
+    }
+    let mut bytes: u64 = 0;
+    for (index, ranges) in by_file.iter().enumerate() {
+        if ranges.is_empty() {
+            continue;
+        }
+        let shard = shards.shard(index as u32)?;
+        device.copy(ranges, shard.bytes())?;
+        bytes += ranges.iter().map(|range| range.len).sum::<u64>();
+    }
+    Ok(bytes)
+}
+
+/// The report's identity: the fold over each extent's first, last and middle
+/// byte, in the order the walk emits them — `weights/shard.zig`'s definition.
+pub fn mapping_witness(shards: &Shards, extents: &[Extent]) -> Result<u64, LoadPipelineError> {
+    let mut witness: u64 = 0;
+    for extent in extents {
+        let bytes = shards.shard(extent.file_index)?.bytes();
+        let first = usize::try_from(extent.file_offset)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let end = extent
+            .file_offset
+            .checked_add(extent.byte_len)
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        if end > bytes.len() as u64 {
+            return Err(LoadPipelineError::Map(MapError::OutOfRange));
+        }
+        let last =
+            usize::try_from(end - 1).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        for at in [first, last, (first + last) / 2] {
+            witness = witness.wrapping_mul(crate::load::WITNESS_PRIME);
+            witness = witness.wrapping_add(u64::from(bytes[at]));
+        }
+    }
+    Ok(witness)
+}
+
+/// The readable windows of one extent, head first then tail.
+fn windows(extent: &Extent, options: &LoadOptions) -> [(u64, u64); 2] {
+    let window = extent.byte_len.min(options.verify_window);
+    let tail = extent.byte_len - window;
+    [
+        (extent.file_offset, extent.slot),
+        (extent.file_offset + tail, extent.slot + tail),
+    ]
+}
+
+/// Every `verify_stride`-th extent plus the last: read the device back and
+/// compare it with the mapping.
+fn verify_rank(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extents: &[Extent],
+    options: &LoadOptions,
+) -> Result<u64, LoadPipelineError> {
+    let stride = options.verify_stride.max(1);
+    let mut compared: u64 = 0;
+    let mut index: usize = 0;
+    while index < extents.len() {
+        compare_extent(shards, device, &extents[index], index, options)?;
+        compared += 1;
+        index += stride;
+    }
+    let last = extents.len().wrapping_sub(1);
+    if extents.is_empty() || last.is_multiple_of(stride) {
+        // Already compared above, or there is nothing to compare.
+    } else {
+        compare_extent(shards, device, &extents[last], last, options)?;
+        compared += 1;
+    }
+    Ok(compared)
+}
+
+/// One extent's head and tail windows, device against mapping.
+fn compare_extent(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extent: &Extent,
+    index: usize,
+    options: &LoadOptions,
+) -> Result<(), LoadPipelineError> {
+    let bytes = shards.shard(extent.file_index)?.bytes();
+    for (source_offset, slot) in windows(extent, options) {
+        let window = extent.byte_len.min(options.verify_window);
+        let start = usize::try_from(source_offset)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let end = start
+            .checked_add(
+                usize::try_from(window)
+                    .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?,
+            )
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        let mapped = bytes
+            .get(start..end)
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        let host = witness_fold(mapped);
+        let landed = device.witness(slot, window)?;
+        if host != landed {
+            return Err(LoadPipelineError::WitnessMismatch {
+                rank: device.device_index(),
+                extent: index,
+                dst_offset: slot,
+                len: window,
+                device: landed,
+                host,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// One extent read from the file itself with `pread` and compared with the
+/// device.
+///
+/// The mapping and the copy share one offset computation, so a wrong base
+/// offset would agree with itself and pass the read-back above. A file read
+/// does not share it: the file the core named, at the offset the core derived,
+/// is what the device must hold.
+fn cross_check(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extents: &[Extent],
+    options: &LoadOptions,
+) -> Result<(), LoadPipelineError> {
+    if extents.is_empty() {
+        return Ok(());
+    }
+    // The middle of the list, so the check is not the extent the walk emits
+    // first.
+    let index = extents.len() / 2;
+    let extent = &extents[index];
+    let shard = shards.shard(extent.file_index)?;
+    let window = extent.byte_len.min(options.verify_window);
+    let mut buffer = vec![
+        0u8;
+        usize::try_from(window)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?
+    ];
+    pread_exact(&shard.path, extent.file_offset, &mut buffer)?;
+    let host = witness_fold(&buffer);
+    let landed = device.witness(extent.slot, window)?;
+    if host != landed {
+        return Err(LoadPipelineError::WitnessMismatch {
+            rank: device.device_index(),
+            extent: index,
+            dst_offset: extent.slot,
+            len: window,
+            device: landed,
+            host,
+        });
+    }
+    Ok(())
+}
+
+/// Reads exactly `into.len()` bytes at `offset` out of the file, bypassing the
+/// mapping.
+pub fn pread_exact(path: &Path, offset: u64, into: &mut [u8]) -> Result<(), MapError> {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::open(path)?;
+    let descriptor = file.as_raw_fd();
+    let mut filled: usize = 0;
+    while filled < into.len() {
+        let at = offset + filled as u64;
+        let remaining = into.len() - filled;
+        // SAFETY: `descriptor` is open for the call and the buffer is
+        // `remaining` bytes long.
+        let read = unsafe {
+            libc::pread(
+                descriptor,
+                into[filled..].as_mut_ptr().cast(),
+                remaining,
+                libc::off_t::try_from(at).map_err(|_| {
+                    MapError::NotTheCheckpoint(String::from("an offset past off_t"))
+                })?,
+            )
+        };
+        if read < 0 {
+            return Err(MapError::Io(std::io::Error::last_os_error()));
+        }
+        if read == 0 {
+            return Err(MapError::NotTheCheckpoint(format!(
+                "{} ends before {offset}+{}",
+                path.display(),
+                into.len()
+            )));
+        }
+        filled += read as usize;
+    }
+    Ok(())
+}
+
+/// The mapping must be the artifact the core typed: same length, same header
+/// extent. Anything else is a different file than the plan describes.
+fn check_mapped(
+    file: &crate::load::LoadFile,
+    parsed: &ParsedFile,
+    name: &str,
+) -> Result<(), LoadPipelineError> {
+    if parsed.file_len != file.file_bytes {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: name.to_owned(),
+            what: format!(
+                "{} mapped bytes, {} recorded",
+                parsed.file_len, file.file_bytes
+            ),
+        });
+    }
+    if parsed.data_start != file.data_start {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: name.to_owned(),
+            what: format!(
+                "data starts at {}, recorded at {}",
+                parsed.data_start, file.data_start
+            ),
+        });
+    }
+    if !file.data_complete {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: name.to_owned(),
+            what: String::from("the header says the data section is incomplete"),
+        });
+    }
+    Ok(())
+}
+
+/// The checkpoint's directory from `INFERNO_MODEL_DIR`, or `None` when it names
+/// none. There is no default path: a 132 GB artifact is named by whoever asks.
+pub fn checkpoint_directory() -> Option<PathBuf> {
+    let directory = PathBuf::from(std::env::var("INFERNO_MODEL_DIR").ok()?);
+    if directory.join("model.safetensors.index.json").is_file() {
+        Some(directory)
+    } else {
+        None
+    }
+}

@@ -675,6 +675,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "figment",
+ "libc",
  "minijinja",
  "prometheus-client",
  "serde",
