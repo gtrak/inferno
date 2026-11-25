@@ -256,6 +256,36 @@ pub struct PhaseReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `PleReport`: the real PLE block's phases,
+/// each against `ref/ple.zig` over the same widened bytes. Reported, never gated
+/// (plan.md 7e); `ids_mismatched` is an integer comparison, so zero is a fact.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PleReport {
+    pub layer: u32,
+    pub tokens: u32,
+    pub heads: u32,
+    pub embed_dim: u32,
+    pub hyper: u32,
+    pub conv_state_len: u32,
+    /// Bit `i` set when phase `i`'s output is entirely finite.
+    pub finite: u32,
+    /// Head/position pairs where the host's id stream and the reference's
+    /// derivation disagreed. Zero is the claim: the ids are integers.
+    pub ids_mismatched: u32,
+    pub padding: u32,
+    pub gather_rel_rms: f64,
+    pub key_rel_rms: f64,
+    pub value_rel_rms: f64,
+    pub gate_rel_rms: f64,
+    pub gated_value_rel_rms: f64,
+    pub norm_conv_rel_rms: f64,
+    pub conv_rel_rms: f64,
+    pub conv_state_rel_rms: f64,
+    pub block_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
 /// The mirror of `model/loaded.zig`'s `MoeReport`: layer 0's whole routed MoE
 /// block through the all-512 tier, each product against `ref/moe.zig`.
 /// Reported, never gated (plan.md 7e).
@@ -461,6 +491,13 @@ unsafe extern "C" {
         ids: *const u32,
         count: u32,
         report: *mut PhaseReport,
+    ) -> i32;
+    fn inferno_model_ple_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        report: *mut PleReport,
     ) -> i32;
     fn inferno_model_run_moe_loaded(
         model: *mut inferno_loaded_model,
@@ -1053,6 +1090,24 @@ impl LoadedModel {
         // valid out-parameter.
         check(unsafe {
             inferno_model_run_phases_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Runs the real PLE layer's block — the forward's own — and returns each
+    /// phase against `ref/ple.zig`: the ids, the gather, the two projections,
+    /// the gate, the normed conv input, the conv, the ring buffer and the block
+    /// output.
+    pub fn run_ple(&mut self, layer: u32, ids: &[u32]) -> Result<PleReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = PleReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_ple_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
         })?;
         Ok(report)
     }

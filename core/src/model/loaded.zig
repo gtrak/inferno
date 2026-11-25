@@ -40,10 +40,23 @@
 //! walk: embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
 //! and the routed experts through the tier) -> inject. `measureLayerTotal`
 //! reports every phase of that same run against its oracle and the layer total
-//! against `ref/layer.forward`. What is still refused: PLE (layer 1's block,
-//! `error.PleNotOpen`), the final mixer (`error.MixerNotWired: `Loaded` binds no
-//! mixer tensors) and indexed attention inside a loaded layer
-//! (`error.AttentionNotWired`).
+//! against `ref/layer.forward`.
+//!
+//! **Layer 1's PLE block runs on real bytes.** `openPle` proves the
+//! checkpoint's own n-gram index is `ple.deriveHeadTable`'s, maps the 47.7 GiB
+//! e4m3 table (mapped, never read into RAM: the gather is 16 rows per token
+//! through the mapping and the pool's `pread`s) and hands the forward
+//! `exec.Model.openPleLoaded`, so `runPle` is the one PLE with two weight
+//! sources. `measurePle` runs that block and reports every phase against
+//! `ref/ple.zig` over the same widened bytes. The walk itself still runs one
+//! layer (`openForward`'s scope): the layer-total measurement below is
+//! single-layer by construction, so growing the scope needs that measurement to
+//! address a layer first.
+//!
+//! What is still refused: the final mixer (`error.MixerNotWired: `Loaded` binds
+//! no mixer tensors), indexed attention inside a loaded layer
+//! (`error.AttentionNotWired`), and a loaded forward over more than one layer
+//! cache.
 //!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
@@ -61,11 +74,14 @@ const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const multi = @import("multi.zig");
 const placement = @import("../mem/placement.zig");
+const ple = @import("../kernels/ple.zig");
 const quant = @import("../weights/quant.zig");
+const ref_ple = @import("../ref/ple.zig");
 const ref_gdn = @import("../ref/gdn.zig");
 const ref_layer = @import("../ref/layer.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_hc = @import("../ref/hc.zig");
+const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
 const shard = @import("../weights/shard.zig");
 
@@ -252,8 +268,26 @@ pub const LayerTensor = struct {
 /// Largest number of layer views this stage binds: every role of a decoder
 /// block that the real path reads — the two hyper-connection blocks (4
 /// tensors each), the attention block (9), the router, the shared expert and
-/// its gate (5) — for the two layers the issue stages. 22 + 22.
-pub const layer_tensor_max: u32 = 44;
+/// its gate (5) — for the three layers the issue stages. 22 + 22 + 22.
+///
+/// The PLE layer's own six tensors are not in this list: they are bound into
+/// `ple_bindings`, one per kind, because the block reads them by kind and not
+/// by role.
+pub const layer_tensor_max: u32 = 66;
+
+/// The PLE layer's six block tensors, named by the manifest's typed slots.
+///
+/// A role tag cannot tell them apart — three are `ple_norm`, two are
+/// `ple_projection` — so the visit is resolved against the layer's `ple`
+/// payload, the same way `aroundKind` resolves the hyper-connection tensors.
+const PleKind = enum {
+    key_proj,
+    value_proj,
+    norm_key,
+    norm_query,
+    norm_conv,
+    taps,
+};
 
 /// One line of the stage-B report: a tensor this rank bound, the bytes the
 /// kernel read, and how far the kernel's product is from an f32 dot product
@@ -592,6 +626,320 @@ pub const LayerTotalReport = extern struct {
 /// rather than truncated.
 pub const routed_tokens_max: usize = 8;
 
+/// What one run of the real PLE block did, phase by phase.
+///
+/// Every number is a relative RMS against `ref/ple.zig` fed the same widened
+/// bytes — the device's *own* f32 embeddings, so the projections are measured
+/// against the reference arithmetic and not against a second gather. The
+/// gather itself is measured against the dtype: the rows are E4M3 in the file,
+/// so decoding them is a lookup with no arithmetic to disagree about, and the
+/// comparison is the checkpoint's bytes through `weights/quant.zig`.
+///
+/// The ids are integers, so their comparison is a count of disagreements, not
+/// an RMS: `ids_mismatched` must be zero and a non-zero count names the
+/// head/position pair that the derivation and the host's O(1) stream split on.
+pub const PleReport = extern struct {
+    layer: u32,
+    tokens: u32,
+    heads: u32,
+    embed_dim: u32,
+    hyper: u32,
+    conv_state_len: u32,
+    /// Bit i set when phase i's device output is finite: 0 the ids are in
+    /// range, 1 the gathered rows, 2 the key, 3 the value, 4 the gated value,
+    /// 5 the normed conv input, 6 the conv output, 7 the block output, 8 the
+    /// conv ring buffer.
+    finite: u32,
+    /// Head/position pairs where the host's id stream and the reference's
+    /// derivation disagreed. Zero is the claim.
+    ids_mismatched: u32,
+    /// Padding so the f64s are aligned in the ABI struct.
+    padding: u32,
+    gather_rel_rms: f64,
+    key_rel_rms: f64,
+    value_rel_rms: f64,
+    gate_rel_rms: f64,
+    gated_value_rel_rms: f64,
+    norm_conv_rel_rms: f64,
+    conv_rel_rms: f64,
+    conv_state_rel_rms: f64,
+    block_rel_rms: f64,
+    elapsed_ns: u64,
+};
+
+/// The device's own PLE phases, downloaded for the comparison: one arena, so
+/// a bulk path allocates twice (this and the oracle's weights), not ten times.
+const PleArena = struct {
+    flat: []f32,
+    embeddings: []f32,
+    key: []f32,
+    value: []f32,
+    gate: []f32,
+    gated_value: []f32,
+    gated_value_normed: []f32,
+    conv_out: []f32,
+    conv_state: []f32,
+    hyper_before: []f32,
+    hyper_after: []f32,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        tokens: u32,
+        shapes: ple.Shapes,
+    ) !PleArena {
+        assert(tokens > 0);
+        try shapes.validate();
+        const t: usize = tokens;
+        const embed_dim: usize = shapes.ple_embed_dim;
+        const hidden: usize = shapes.hidden_size;
+        const hyper: usize = shapes.hyperSize();
+        const streams: usize = shapes.hc_count;
+        const state_len: usize = shapes.stateLen();
+        const count = t * embed_dim + 6 * t * hyper + t * hidden +
+            t * streams + hyper * state_len;
+        const flat = try allocator.alloc(f32, count);
+        var arena = PleArena{
+            .flat = flat,
+            .embeddings = flat[0 .. t * embed_dim],
+            .key = &.{},
+            .value = &.{},
+            .gate = &.{},
+            .gated_value = &.{},
+            .gated_value_normed = &.{},
+            .conv_out = &.{},
+            .conv_state = &.{},
+            .hyper_before = &.{},
+            .hyper_after = &.{},
+        };
+        var at: usize = t * embed_dim;
+        inline for (.{ "key", "gated_value", "gated_value_normed", "conv_out", "hyper_before", "hyper_after" }) |name| {
+            @field(arena, name) = flat[at..][0 .. t * hyper];
+            at += t * hyper;
+        }
+        arena.value = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.gate = flat[at..][0 .. t * streams];
+        at += t * streams;
+        arena.conv_state = flat[at..][0 .. hyper * state_len];
+        at += hyper * state_len;
+        assert(at == flat.len);
+        assert(arena.hyper_after.len == t * hyper);
+        return arena;
+    }
+
+    fn deinit(self: *PleArena, allocator: std.mem.Allocator) void {
+        assert(self.flat.len > 0);
+        allocator.free(self.flat);
+        self.flat = &.{};
+    }
+};
+
+/// The reference's side of the PLE comparison: `ref/ple.zig`'s weights widened
+/// out of the checkpoint's own bytes, plus its `State` and `Scratch`.
+///
+/// The widened projections are 131 MB at the real geometry (10,240 x 2,560 and
+/// 2,560 x 2,560 f32) and exist only for a measurement; the forward never holds
+/// an f32 copy of them. `shards` stays empty: the table is 47.7 GiB of E4M3 and
+/// cannot be widened, so the phases below are fed the device's own decoded rows
+/// and the gather is compared against the dtype instead.
+const PleOracle = struct {
+    weights: ref_ple.Weights,
+    state: ref_ple.State,
+    scratch: ref_ple.Scratch,
+    /// `[key_proj | value_proj | norms | taps]` f32, one allocation.
+    values: []f32,
+    /// `[offsets | sizes | multipliers]` i64, one allocation.
+    index: []i64,
+    /// The config the reference was opened with: the model's own, with the
+    /// position limit narrowed to this measurement's token count.
+    ref_config: ref_fixtures.RefConfig,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        config: *const ref_fixtures.RefConfig,
+        plan: *const load_api.Session,
+        payload: *const manifest.Ple,
+    ) !PleOracle {
+        assert(config.ple_embed_dim > 0);
+        assert(!payload.key_proj.isEmpty());
+
+        const hyper: usize = config.hyper_size();
+        const hidden: usize = config.hidden_size;
+        const embed_dim: usize = config.ple_embed_dim;
+        const heads: usize = config.ngram_heads();
+        const taps_count = hyper * config.ple_conv_kernel_size;
+        const values_count = hyper * embed_dim + hidden * embed_dim +
+            3 * hyper + taps_count;
+        const values = try allocator.alloc(f32, values_count);
+        errdefer allocator.free(values);
+        const index = try allocator.alloc(i64, 2 * heads + config.ngram_size);
+        errdefer allocator.free(index);
+        var oracle = PleOracle{
+            .weights = std.mem.zeroes(ref_ple.Weights),
+            .state = undefined,
+            .scratch = undefined,
+            .values = values,
+            .index = index,
+            .ref_config = config.*,
+        };
+        // The three index tensors are the checkpoint's own numbers (the bind
+        // proved them equal to the derivation).
+        const offsets = try manifest.readI64(
+            allocator,
+            plan.loaded.tensorBytes(payload.heads_offsets),
+        );
+        defer allocator.free(offsets);
+        const sizes = try manifest.readI64(
+            allocator,
+            plan.loaded.tensorBytes(payload.heads_vocab_sizes),
+        );
+        defer allocator.free(sizes);
+        const multipliers = try manifest.readI64(
+            allocator,
+            plan.loaded.tensorBytes(payload.layer_multipliers),
+        );
+        defer allocator.free(multipliers);
+        if (offsets.len != heads or sizes.len != heads or
+            multipliers.len != config.ngram_size)
+        {
+            std.debug.print("PLE index: {d} {d} {d} vs heads {d}\n", .{ offsets.len, sizes.len, multipliers.len, heads });
+            return BindError.WrongShape;
+        } else {
+            assert(offsets.len == sizes.len);
+        }
+        @memcpy(index[0..heads], offsets);
+        @memcpy(index[heads..][0..heads], sizes);
+        @memcpy(index[2 * heads ..][0..config.ngram_size], multipliers);
+        var at: usize = 0;
+        const key_proj = values[at..][0 .. hyper * embed_dim];
+        at += hyper * embed_dim;
+        const value_proj = values[at..][0 .. hidden * embed_dim];
+        at += hidden * embed_dim;
+        const norm_key = values[at..][0..hyper];
+        at += hyper;
+        const norm_query = values[at..][0..hyper];
+        at += hyper;
+        const norm_conv = values[at..][0..hyper];
+        at += hyper;
+        const taps = values[at..][0..taps_count];
+        at += taps_count;
+        assert(at == values_count);
+        try widenInto(key_proj, plan, payload.key_proj);
+        try widenInto(value_proj, plan, payload.value_proj);
+        try widenInto(norm_key, plan, payload.norm_key);
+        try widenInto(norm_query, plan, payload.norm_query);
+        try widenInto(norm_conv, plan, payload.norm_conv);
+        try widenInto(taps, plan, payload.conv1d);
+        oracle.state = try ref_ple.State.init(allocator, config);
+        errdefer oracle.state.deinit(allocator);
+        oracle.scratch = try ref_ple.Scratch.init(allocator, config);
+        errdefer oracle.scratch.deinit(allocator);
+        var shards: [ple.shards_max][]const f32 = undefined;
+        for (&shards) |*slot| slot.* = &[_]f32{};
+        oracle.weights = .{
+            .shards = shards,
+            .shard_count = 0,
+            .head_dim = config.ngram_head_dim(),
+            .multipliers = index[2 * heads ..][0..config.ngram_size],
+            .head_vocab_sizes = index[heads..][0..heads],
+            .head_offsets = index[0..heads],
+            .key_proj = key_proj,
+            .value_proj = value_proj,
+            .norm_key = norm_key,
+            .norm_query = norm_query,
+            .norm_conv = norm_conv,
+            .conv = taps,
+        };
+        assert(oracle.weights.head_offsets.len == heads);
+        return oracle;
+    }
+
+    fn deinit(self: *PleOracle, allocator: std.mem.Allocator) void {
+        assert(self.values.len > 0);
+        self.scratch.deinit(allocator);
+        self.state.deinit(allocator);
+        allocator.free(self.index);
+        allocator.free(self.values);
+        self.values = &.{};
+        self.index = &.{};
+    }
+};
+
+/// One bit per PLE phase, set when that phase's device buffer is finite: the
+/// embedding rows, the key, the value, the gated value, the normed conv input,
+/// the conv output, the residual after the block, the conv ring, and the
+/// residual before it.
+fn pleFinite(arena: *const PleArena) u32 {
+    assert(arena.flat.len > 0);
+    assert(arena.conv_state.len > 0);
+
+    return @as(u32, @intFromBool(allFinite(arena.embeddings))) |
+        (@as(u32, @intFromBool(allFinite(arena.key))) << 1) |
+        (@as(u32, @intFromBool(allFinite(arena.value))) << 2) |
+        (@as(u32, @intFromBool(allFinite(arena.gated_value))) << 3) |
+        (@as(u32, @intFromBool(allFinite(arena.gated_value_normed))) << 4) |
+        (@as(u32, @intFromBool(allFinite(arena.conv_out))) << 5) |
+        (@as(u32, @intFromBool(allFinite(arena.hyper_after))) << 6) |
+        (@as(u32, @intFromBool(allFinite(arena.conv_state))) << 7) |
+        (@as(u32, @intFromBool(allFinite(arena.hyper_before))) << 8);
+}
+
+/// The block's output against the reference's: the increment the block added
+/// to the residual, measured at `gated_value + conv_out`, which is what
+/// `ref_ple.forward` adds in its last two loops. The reference keeps `conv_out`
+/// channel-major, so each term is indexed by `(channel, token)`.
+fn pleBlockRms(
+    shapes: ple.Shapes,
+    arena: *const PleArena,
+    oracle: *const PleOracle,
+) f64 {
+    assert(shapes.hyperSize() > 0);
+    assert(oracle.scratch.conv_out.len > 0);
+
+    const hyper: usize = shapes.hyperSize();
+    const t: usize = arena.hyper_before.len / hyper;
+    assert(t > 0);
+    assert(arena.hyper_after.len == arena.hyper_before.len);
+    var squared_error: f64 = 0;
+    var reference: f64 = 0;
+    for (0..hyper) |channel| {
+        for (0..t) |token| {
+            const at = token * hyper + channel;
+            const expected = @as(f64, oracle.scratch.gated_value[at]) +
+                @as(f64, oracle.scratch.conv_out[channel * t + token]);
+            const measured = @as(f64, arena.hyper_after[at]) -
+                @as(f64, arena.hyper_before[at]);
+            squared_error += (measured - expected) * (measured - expected);
+            reference += expected * expected;
+        }
+    }
+    if (reference == 0) {
+        return if (squared_error == 0) 0 else std.math.inf(f64);
+    } else {
+        assert(reference > 0);
+    }
+    return @sqrt(squared_error / reference);
+}
+
+/// Widens one bf16 tensor of the checkpoint into `out` (f32), refusing a
+/// length that is not its own: the mapping's bytes decide, never a constant.
+fn widenInto(
+    out: []f32,
+    plan: *const load_api.Session,
+    ref: manifest.TensorRef,
+) !void {
+    assert(out.len > 0);
+    assert(!ref.isEmpty());
+
+    const bytes = plan.loaded.tensorBytes(ref);
+    if (out.len * bf16_bytes != bytes.len) {
+        std.debug.print("PLE widen: {d} f32 vs {d} B\n", .{ out.len, bytes.len });
+        return BindError.WrongShape;
+    }
+    exec.toF32(out, bytes);
+    assert(out.len * bf16_bytes == bytes.len);
+}
+
 /// Host buffers one layer-total measurement needs, in one arena.
 const LayerArena = struct {
     flat: []f32,
@@ -792,6 +1140,43 @@ pub const Stats = extern struct {
     elapsed_ns: u64,
 };
 
+/// The PLE layer's bound tensors: the two bf16 projections read where they lie,
+/// and the four parameter vectors widened to f32 once at bind, because
+/// `ple_gate`/`ple_norm_conv`/`ple_conv_apply` read f32.
+///
+/// Every field is optional so the walk may visit the six tensors in its own
+/// order and a half-bound set is still safe to free.
+const PleBindings = struct {
+    key_proj: ?LayerTensor = null,
+    value_proj: ?LayerTensor = null,
+    /// f32 `[hyper]` each.
+    norm_key: ?cuda_context.DeviceBuffer = null,
+    norm_query: ?cuda_context.DeviceBuffer = null,
+    norm_conv: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[hyper, ple_conv_kernel_size]`.
+    taps: ?cuda_context.DeviceBuffer = null,
+
+    /// Whether the six views the block reads are all bound.
+    fn complete(self: PleBindings) bool {
+        assert(@sizeOf(PleBindings) > 0);
+
+        return self.key_proj != null and self.value_proj != null and
+            self.norm_key != null and self.norm_query != null and
+            self.norm_conv != null and self.taps != null;
+    }
+
+    /// Releases the four widened vectors; the two projections are the arena's.
+    fn deinit(self: *PleBindings) void {
+        assert(@sizeOf(PleBindings) > 0);
+
+        if (self.taps) |buffer| buffer.free();
+        if (self.norm_conv) |buffer| buffer.free();
+        if (self.norm_query) |buffer| buffer.free();
+        if (self.norm_key) |buffer| buffer.free();
+        self.* = .{};
+    }
+};
+
 /// The real checkpoint's weights, bound to one rank's loaded arena.
 pub const Model = struct {
     /// The plan session: the manifest, the walk's extent list and the mapping
@@ -830,7 +1215,7 @@ pub const Model = struct {
     /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
     /// same order `forward_layers` is built in; owned here and freed with the
     /// model, because a weight is the source's, not the sequence's.
-    layer_params: [staged_layers.len]exec.LoadedParams = .{ .{}, .{} },
+    layer_params: [staged_layers.len]exec.LoadedParams = .{ .{}, .{}, .{} },
     /// The forward's per-tensor views and per-layer groups, in `self` so the
     /// slices the forward holds stay valid (a local here would dangle).
     forward_tensors: [layer_tensor_max]exec.LoadedTensor = undefined,
@@ -857,6 +1242,10 @@ pub const Model = struct {
     /// open from `shard.slabRecords`.
     tier_layout: [slab_record_max]shard.SlabRecord = undefined,
     tier_layout_count: u32 = 0,
+    /// The PLE layer's six bound tensors. The block itself lives in
+    /// `exec_model` (`openPleLoaded`), because the forward is the one that
+    /// runs it; this is the provenance the bind collected.
+    ple_bindings: PleBindings = .{},
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -913,8 +1302,178 @@ pub const Model = struct {
             std.debug.print("loaded: openForward: {s}\n", .{@errorName(err)});
             return err;
         };
+        self.openPle() catch |err| {
+            std.debug.print("loaded: openPle: {s}\n", .{@errorName(err)});
+            return err;
+        };
         assert(self.head != null);
         assert(self.forward_ready);
+    }
+
+    /// Opens the real PLE layer: proves the checkpoint's own n-gram index is the
+    /// derivation, maps the 47.7 GiB table, and builds the forward's PLE block
+    /// from the bound views.
+    ///
+    /// **The table is mapped, never read.** `ple.Table.open` maps the file and
+    /// indexes its shards; a forward gathers 16 rows per token through the
+    /// mapping (and the pool's `pread`s), so the resident set is the checkpoint
+    /// mapping's hot pages, not 47.7 GiB of RAM.
+    ///
+    /// The head vocabulary is the checkpoint's (three i64 tensors), and the
+    /// derivation is the *check* on it: the ids address rows, so a stored table
+    /// that disagreed with `ple.deriveHeadTable` would read another row's
+    /// bytes, which is a refusal here rather than a number later.
+    fn openPle(self: *Model) !void {
+        assert(self.forward_ready);
+        assert(self.exec_model.config.ngram_size >= 2);
+
+        const manifest_ = &self.plan.loaded.manifest;
+        const layer_index = manifest_.text.ple_layer_index;
+        if (!self.ple_bindings.complete()) {
+            std.debug.print("loaded: PLE layer {d} bound no block\n", .{
+                layer_index,
+            });
+            return BindError.MissingTensor;
+        } else {
+            assert(self.ple_bindings.complete());
+        }
+        const payload = manifest_.layers[layer_index].ple orelse
+            return BindError.MissingTensor;
+        const config = try config_bridge.toRefConfig(&manifest_.text.config);
+        const spec = ple.specFromConfig(&config, layer_index);
+        try spec.validate();
+        const head_table = try self.checkHeadTable(&spec, &payload);
+        const shapes = ple.shapesFromConfig(&config);
+        try shapes.validate();
+        const scale = try self.pinnedScale(&payload);
+        const key_proj = self.ple_bindings.key_proj.?;
+        const value_proj = self.ple_bindings.value_proj.?;
+        if (key_proj.rows != config.hyper_size() or
+            value_proj.rows != config.hidden_size or
+            key_proj.cols != config.ple_embed_dim)
+        {
+            return BindError.WrongShape;
+        } else {
+            assert(key_proj.cols == value_proj.cols);
+        }
+        const shards = payload.embedding_shards;
+        const path = self.plan.loaded.files[shards[0].file_index].path;
+        try self.exec_model.openPleLoaded(.{
+            .table_path = path,
+            .table_prefix = ple.table_prefix,
+            .split_parts = config.split_ngram_parts,
+            .head_table = head_table,
+            .spec = spec,
+            .weights = .{
+                .key_proj = key_proj.view.pointer,
+                .value_proj = value_proj.view.pointer,
+                .norm_key = self.ple_bindings.norm_key.?.pointer,
+                .norm_query = self.ple_bindings.norm_query.?.pointer,
+                .norm_conv = self.ple_bindings.norm_conv.?.pointer,
+                .taps = self.ple_bindings.taps.?.pointer,
+                .table_format = .e4m3,
+                .table_scale = scale,
+                .proj_dtype = .bf16,
+            },
+            .shapes = shapes,
+            .capacity_tokens = token_bound,
+        });
+        std.debug.print(
+            "loaded: PLE layer {d} open: {d} heads, {d} rows per shard, " ++
+                "{d} shards, table scale {e:.6}, {d} tokens per call\n",
+            .{
+                layer_index,
+                head_table.head_count,
+                self.exec_model.table.rows_per_shard,
+                self.exec_model.table.shard_count,
+                scale,
+                token_bound,
+            },
+        );
+        assert(self.exec_model.ple_open);
+    }
+
+    /// The checkpoint's n-gram index, proven equal to `ple.deriveHeadTable`.
+    ///
+    /// The three i64 tensors are the model's numbers; the derivation is the
+    /// independent one (`kernels/ple.zig`, pinned against the tiny checkpoint by
+    /// its own test). They must agree head by head and order by order, because
+    /// an offset that differed would gather a neighbouring head's rows.
+    fn checkHeadTable(
+        self: *Model,
+        spec: *const ple.HashSpec,
+        payload: *const manifest.Ple,
+    ) !ple.HeadTable {
+        assert(spec.headCount() == payload.heads_offsets.dims.values[0]);
+        assert(spec.ngram_size >= 2);
+
+        const derived = try ple.deriveHeadTable(spec);
+        const allocator = std.heap.page_allocator;
+        const offsets = try manifest.readI64(
+            allocator,
+            self.plan.loaded.tensorBytes(payload.heads_offsets),
+        );
+        defer allocator.free(offsets);
+        const sizes = try manifest.readI64(
+            allocator,
+            self.plan.loaded.tensorBytes(payload.heads_vocab_sizes),
+        );
+        defer allocator.free(sizes);
+        const multipliers = try manifest.readI64(
+            allocator,
+            self.plan.loaded.tensorBytes(payload.layer_multipliers),
+        );
+        defer allocator.free(multipliers);
+        if (offsets.len != derived.head_count or
+            sizes.len != derived.head_count or
+            multipliers.len != derived.ngram_size)
+        {
+            return BindError.WrongShape;
+        } else {
+            assert(offsets.len == sizes.len);
+        }
+        for (0..derived.head_count) |head| {
+            if (offsets[head] != derived.offsets[head] or
+                sizes[head] != derived.sizes[head])
+            {
+                std.debug.print(
+                    "loaded: PLE head {d}: checkpoint [{d}, {d}], " ++
+                        "derivation [{d}, {d}]\n",
+                    .{
+                        head,
+                        offsets[head],
+                        sizes[head],
+                        derived.offsets[head],
+                        derived.sizes[head],
+                    },
+                );
+                return BindError.WrongShape;
+            } else {
+                assert(offsets[head] == derived.offsets[head]);
+            }
+        }
+        for (0..derived.ngram_size) |order| {
+            if (multipliers[order] != derived.multipliers[order]) {
+                return BindError.WrongShape;
+            } else {
+                assert(multipliers[order] == derived.multipliers[order]);
+            }
+        }
+        return derived;
+    }
+
+    /// The table's one per-tensor scale, widened from the checkpoint's bf16.
+    fn pinnedScale(self: *Model, payload: *const manifest.Ple) !f32 {
+        assert(!payload.embedding_scale.isEmpty());
+
+        const bytes = self.plan.loaded.tensorBytes(payload.embedding_scale);
+        if (bytes.len != bf16_bytes) return BindError.WrongShape;
+        var wide: [1]f32 = undefined;
+        exec.toF32(wide[0..], bytes);
+        // A zero scale would make every gathered row zero and every downstream
+        // number finite and meaningless.
+        if (!(wide[0] > 0.0)) return BindError.WrongShape;
+        return wide[0];
     }
 
     /// Builds the forward on the bound views: `exec.Model.initLoaded` with the
@@ -1017,6 +1576,12 @@ pub const Model = struct {
             self.plan.context_tokens,
             token_bound,
             viewOf(self.arena, rank.state_offset, reserved),
+            // One layer cache. The reservation carries two (measured: a
+            // 2-layer carve is 49,655,808 B of the 82,831,648 B reserved at
+            // context 4,096), but the layer-total measurement below is
+            // single-layer by construction — its probe captures are keyed by
+            // phase and not by layer — so the walk runs one layer until that
+            // measurement addresses a layer.
             .{ .first = 0, .count = 1 },
         );
         self.forward_ready = true;
@@ -1103,7 +1668,7 @@ pub const Model = struct {
         head.check();
         if (self.layer_count != layer_tensor_max) {
             std.debug.print(
-                "loaded: bound {d} layer views, layer 0 and layer 3 hold {d}\n",
+                "loaded: bound {d} decoder-layer views of the {d} three layers hold\n",
                 .{ self.layer_count, layer_tensor_max },
             );
             return BindError.MissingTensor;
@@ -1178,6 +1743,37 @@ pub const Model = struct {
         };
         assert(stats.tokens == ids.len);
         assert(stats.rows == head.rows);
+    }
+
+    /// Widens one bound view out of the mapping into a new f32 device buffer —
+    /// once, at bind, never per forward. The bytes are the *view's* rows, which
+    /// for a replicated tensor is the whole thing.
+    fn widenView(self: *Model, tensor: LayerTensor) !cuda_context.DeviceBuffer {
+        assert(tensor.rows > 0);
+        assert(tensor.view.bytes % bf16_bytes == 0);
+
+        const bytes = tensor.view.bytes;
+        const values: usize = @intCast(bytes / bf16_bytes);
+        const f32_bytes: u64 = @intCast(values * @sizeOf(f32));
+        assert(values > 0);
+        const allocator = std.heap.page_allocator;
+        const host = allocator.alloc(f32, values) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(host);
+        exec.toF32(host, try self.mappingRows(tensor));
+        const device_bytes = (f32_bytes + 4095) / 4096 * 4096;
+        const wide = cuda_context.DeviceBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        errdefer wide.free();
+        const pinned = cuda_context.PinnedHostBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        defer pinned.free();
+        @memcpy(pinned.slice()[0..f32_bytes], std.mem.sliceAsBytes(host));
+        self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
+            return BindError.Driver;
+        self.session.stream.synchronize() catch return BindError.Driver;
+        assert(wide.bytes >= f32_bytes);
+        return wide;
     }
 
     /// Widens one parameter view out of the mapping into a new f32 device
@@ -2858,6 +3454,332 @@ pub const Model = struct {
         assert(report.rows == rows);
     }
 
+    /// Runs the real PLE block — the forward's own, via `runPleBlock` — and
+    /// reports each phase against `ref/ple.zig` over the same widened bytes.
+    ///
+    /// The device's f32 embeddings are the reference's *input*, so the
+    /// projections, the gate, the norms and the conv are each measured against
+    /// the reference arithmetic and not against a second gather. The gather is
+    /// measured against the dtype: E4M3 decode is a lookup, and the comparison
+    /// is the checkpoint's own bytes through `weights/quant.zig`.
+    ///
+    /// Reported, never gated (plan.md §7e). What a caller may gate on is that
+    /// every phase is finite, that the ids agree head for head (integers, so no
+    /// tolerance), and that two runs from a reset block agree bit for bit.
+    pub fn measurePle(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        report: *PleReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer == self.plan.loaded.manifest.text.ple_layer_index);
+        try setCurrent(self.session);
+        if (!self.forward_ready or !self.exec_model.ple_open) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.exec_model.ple_open);
+        }
+        const manifest_ = &self.plan.loaded.manifest;
+        const payload = manifest_.layers[layer].ple orelse
+            return BindError.MissingTensor;
+        var config = try config_bridge.toRefConfig(&manifest_.text.config);
+        const tokens: u32 = @intCast(ids.len);
+        assert(tokens <= self.exec_model.state.tokens_max);
+        // The reference's buffers are per-token rows; the model's own position
+        // limit would ask for 262,144 of them.
+        config.max_position_embeddings = tokens;
+        const shapes = ple.shapesFromConfig(&config);
+        const heads: usize = shapes.ngram_heads;
+        const allocator = std.heap.page_allocator;
+        std.debug.print("M2-arena\n", .{});
+        var arena = try PleArena.init(allocator, tokens, shapes);
+        defer arena.deinit(allocator);
+        var oracle = try PleOracle.init(allocator, &config, self.plan, &payload);
+        std.debug.print("M3-oracle\n", .{});
+        defer oracle.deinit(allocator);
+        const ids_i64 = allocator.alloc(i64, ids.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(ids_i64);
+        for (ids, 0..) |id, index| ids_i64[index] = id;
+
+        // A fresh sequence's state: an empty id stream and a zeroed conv ring,
+        // so two runs of the same ids are the same computation.
+        try self.exec_model.resetPle();
+        std.debug.print("M4-reset\n", .{});
+        // The residual the block reads is the embedding gathered into every
+        // stream, and it is read *after* the gather: `runPleBlock` gathers it
+        // again (the same rows to the same bytes) before it runs the block.
+        try self.exec_model.runLoadedEmbed(ids);
+        try self.download(&self.exec_model.state.hyper, arena.hyper_before);
+        self.exec_model.probe = null;
+        var timer = try std.time.Timer.start();
+        self.exec_model.runPleBlock(ids_i64) catch |err| {
+            std.debug.print("loaded: PLE block: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        const elapsed = timer.read();
+        try self.download(&self.exec_model.state.hyper, arena.hyper_after);
+        try self.downloadPlePhases(&arena);
+        try self.measurePlePhases(layer, ids_i64, shapes, &arena, &oracle, report);
+        report.layer = layer;
+        report.tokens = tokens;
+        report.heads = @intCast(heads);
+        report.embed_dim = shapes.ple_embed_dim;
+        report.hyper = shapes.hyperSize();
+        report.conv_state_len = shapes.stateLen();
+        report.elapsed_ns = elapsed;
+        report.finite = pleFinite(&arena);
+        assert(report.tokens == tokens);
+    }
+
+    /// Every buffer the forward's PLE block wrote, downloaded once.
+    fn downloadPlePhases(self: *Model, arena: *const PleArena) !void {
+        assert(arena.flat.len > 0);
+        assert(arena.embeddings.len > 0);
+
+        const block = &self.exec_model.ple_block.buffers;
+        try self.download(&block.embeddings, arena.embeddings);
+        try self.download(&block.key, arena.key);
+        try self.download(&block.value, arena.value);
+        try self.download(&block.gates, arena.gate);
+        try self.download(&block.gated_value, arena.gated_value);
+        try self.download(&block.gated_value_normed, arena.gated_value_normed);
+        try self.download(&block.out, arena.conv_out);
+        try self.download(&block.conv_state, arena.conv_state);
+        assert(arena.conv_state.len > 0);
+    }
+
+    /// The per-phase comparisons of `measurePle`, over buffers the forward's
+    /// own block wrote. `shapes` is the block's own geometry, read from the
+    /// config: no width here is re-derived from a buffer length.
+    fn measurePlePhases(
+        self: *Model,
+        layer: u32,
+        ids: []const i64,
+        shapes: ple.Shapes,
+        arena: *const PleArena,
+        oracle: *PleOracle,
+        report: *PleReport,
+    ) !void {
+        assert(layer == self.plan.loaded.manifest.text.ple_layer_index);
+        assert(ids.len > 0);
+
+        const t: usize = ids.len;
+        const hyper: usize = shapes.hyperSize();
+        const streams: usize = shapes.hc_count;
+        assert(arena.gated_value.len == t * hyper);
+        assert(arena.gate.len == t * streams);
+        // 1. The ids: integers, so the comparison is a count of disagreements
+        // between the host's O(1) stream and the reference's derivation on the
+        // same history.
+        report.ids_mismatched = self.pleIdMismatches(ids, oracle);
+        std.debug.print("M10-ids\n", .{});
+        // 2. The gather: the checkpoint's own bytes decoded, per id.
+        // The rows the block actually gathered: one id per (token, head), in
+        // the order they were staged.
+        report.gather_rel_rms = try self.gatherOracle(
+            self.exec_model.ngram_ids[0 .. t * shapes.ngram_heads],
+            arena.embeddings,
+            self.exec_model.ple_block.weights.table_scale,
+        );
+        // 3. The projections and the gate, then 4. the conv.
+        try self.pleProjectPhases(shapes, arena, oracle, report);
+        std.debug.print("M11-proj\n", .{});
+        try self.pleOracleNormConv(shapes, arena, oracle, report);
+        std.debug.print("M12-conv\n", .{});
+        // 4. The block output: the increment the block added to the residual.
+        std.debug.print("M13-block\n", .{});
+        report.block_rel_rms = pleBlockRms(shapes, arena, oracle);
+    }
+
+    /// The two projections and the gate, fed the device's own f32 embeddings:
+    /// `ref_ple.forward_gates` writes its phases into `Scratch`, which is the
+    /// oracle here, and the raw key is `ref/ops.matmul` over the same rows.
+    fn pleProjectPhases(
+        self: *Model,
+        shapes: ple.Shapes,
+        arena: *const PleArena,
+        oracle: *PleOracle,
+        report: *PleReport,
+    ) !void {
+        assert(shapes.ple_embed_dim > 0);
+        assert(oracle.weights.key_proj.len > 0);
+
+        const t: usize = arena.gated_value.len / shapes.hyperSize();
+        assert(t > 0);
+        const hyper: usize = shapes.hyperSize();
+        const hidden: usize = shapes.hidden_size;
+        const embed_dim: usize = shapes.ple_embed_dim;
+        @memcpy(
+            oracle.scratch.embeddings[0 .. t * embed_dim],
+            arena.embeddings[0 .. t * embed_dim],
+        );
+        ref_ple.forward_gates(
+            arena.hyper_before,
+            @intCast(t),
+            &oracle.weights,
+            &oracle.scratch,
+            &oracle.ref_config,
+        );
+        report.gated_value_rel_rms = relativeRms(
+            arena.gated_value[0 .. t * hyper],
+            oracle.scratch.gated_value[0 .. t * hyper],
+        );
+        report.value_rel_rms = relativeRms(
+            arena.value[0 .. t * hidden],
+            oracle.scratch.value[0 .. t * hidden],
+        );
+        const allocator = std.heap.page_allocator;
+        const key_oracle = try allocator.alloc(f32, t * hyper);
+        defer allocator.free(key_oracle);
+        ops.matmul(
+            arena.embeddings[0 .. t * embed_dim],
+            oracle.weights.key_proj,
+            key_oracle,
+            .{
+                .rows = @intCast(t),
+                .in_features = @intCast(embed_dim),
+                .out_features = @intCast(hyper),
+            },
+        );
+        report.key_rel_rms = relativeRms(arena.key[0 .. t * hyper], key_oracle);
+        assert(self.hidden == hidden);
+    }
+
+    /// How many of the fed n-gram ids the reference's derivation disagrees
+    /// with. `ref_ple.forward_ids` writes the reference's own vector.
+    fn pleIdMismatches(
+        self: *Model,
+        ids: []const i64,
+        oracle: *PleOracle,
+    ) u32 {
+        assert(ids.len > 0);
+        assert(oracle.weights.head_offsets.len > 0);
+
+        ref_ple.forward_ids(
+            ids,
+            @intCast(ids.len),
+            &oracle.weights,
+            &oracle.state,
+            &oracle.scratch,
+            &oracle.ref_config,
+        );
+        const count: usize = ids.len * oracle.weights.head_offsets.len;
+        var mismatched: u32 = 0;
+        for (0..count) |index| {
+            const fed = self.exec_model.ngram_ids[index];
+            if (fed != oracle.scratch.ngram_ids[index]) {
+                mismatched += 1;
+            } else {
+                assert(fed == oracle.scratch.ngram_ids[index]);
+            }
+        }
+        assert(oracle.scratch.ngram_ids.len >= count);
+        return mismatched;
+    }
+
+    /// `forward_conv`'s comparison: the signed-sqrt gate, the normed conv
+    /// input, the conv output and the ring buffer the next step reads.
+    fn pleOracleNormConv(
+        self: *Model,
+        shapes: ple.Shapes,
+        arena: *const PleArena,
+        oracle: *PleOracle,
+        report: *PleReport,
+    ) !void {
+        assert(oracle.weights.conv.len > 0);
+        assert(arena.conv_state.len == shapes.hyperSize() * shapes.stateLen());
+
+        const t: usize = arena.hyper_before.len / shapes.hyperSize();
+        assert(t > 0);
+        const hyper: usize = shapes.hyperSize();
+        ref_ple.forward_conv(
+            @intCast(t),
+            &oracle.weights,
+            &oracle.state,
+            &oracle.scratch,
+            &oracle.ref_config,
+        );
+        report.norm_conv_rel_rms = relativeRms(
+            arena.gated_value_normed[0 .. t * hyper],
+            oracle.scratch.gated_value_normed[0 .. t * hyper],
+        );
+        report.gate_rel_rms = relativeRms(
+            arena.gate[0 .. t * shapes.hc_count],
+            oracle.scratch.gate[0 .. t * shapes.hc_count],
+        );
+        // `ple_conv_apply` writes `gated_value + silu(conv)` into its `out`
+        // buffer (the residual itself is accumulated separately), and the
+        // reference's `conv_out` is `silu(conv)` alone. Subtracting the gated
+        // value is that contract, not an adjustment: the block total below adds
+        // the two terms back and is the check on the sum.
+        const allocator = std.heap.page_allocator;
+        const convolved = try allocator.alloc(f32, t * hyper);
+        defer allocator.free(convolved);
+        // The device writes `[tokens, channels]`; the reference keeps
+        // `conv_out` channel-major (`forward`'s last loop indexes
+        // `conv_out[c * tokens + t]`), so the comparison transposes rather than
+        // pretending one layout is the other.
+        for (0..t) |token| {
+            for (0..hyper) |channel| {
+                const written = arena.conv_out[token * hyper + channel];
+                const gated = arena.gated_value[token * hyper + channel];
+                convolved[channel * t + token] = written - gated;
+            }
+        }
+        report.conv_rel_rms = relativeRms(
+            convolved,
+            oracle.scratch.conv_out[0 .. t * hyper],
+        );
+        report.conv_state_rel_rms = relativeRms(
+            arena.conv_state[0 .. hyper * shapes.stateLen()],
+            oracle.state.conv[0 .. hyper * shapes.stateLen()],
+        );
+        assert(self.hidden > 0);
+    }
+
+    /// The gather's oracle: every id's row, read out of the checkpoint mapping
+    /// and decoded with the same per-tensor scale the kernel applies.
+    ///
+    /// `ngram_ids` is `[tokens * ngram_heads]`, the ids the block was fed, so
+    /// this compares the kernel's decode of those rows and nothing else.
+    fn gatherOracle(
+        self: *Model,
+        ids: []const i64,
+        embeddings: []const f32,
+        scale: f32,
+    ) !f64 {
+        assert(ids.len > 0);
+        assert(scale > 0.0);
+
+        const payload = self.plan.loaded.manifest.layers[
+            self.plan.loaded.manifest.text.ple_layer_index
+        ].ple orelse return BindError.MissingTensor;
+        const width: usize = self.exec_model.config.ngram_head_dim();
+        const rows_per_shard: u64 = self.exec_model.table.rows_per_shard;
+        const row_bytes = self.exec_model.table.rowBytes();
+        if (embeddings.len != ids.len * width) return BindError.WrongShape;
+        const allocator = std.heap.page_allocator;
+        const expected = try allocator.alloc(f32, embeddings.len);
+        defer allocator.free(expected);
+        for (ids, 0..) |id, row| {
+            const index: u64 = @intCast(id);
+            const shard_index: u32 = @intCast(index / rows_per_shard);
+            const offset: u64 = index % rows_per_shard;
+            const bytes = self.plan.loaded.tensorBytes(
+                payload.embedding_shards[shard_index],
+            );
+            const start: usize = @intCast(offset * row_bytes);
+            assert(start + width <= bytes.len);
+            for (bytes[start..][0..width], 0..) |code, column| {
+                const value = quant.f8_e4m3_to_f32(@enumFromInt(code));
+                expected[row * width + column] = value * scale;
+            }
+        }
+        return relativeRms(embeddings, expected);
+    }
+
     /// The per-phase and whole-layer comparisons of `measureLayerTotal`, over
     /// buffers the forward itself wrote.
     fn measureLayerPhases(
@@ -4335,6 +5257,8 @@ pub const Model = struct {
     /// Releases whatever `allocate` may have built, in reverse order. Every
     /// field it touches is an optional, so a half-built model is safe.
     fn release(self: *Model) void {
+        self.ple_bindings.deinit();
+
         assert(@sizeOf(Model) > 0);
         assert(self.vocab > 0);
 
@@ -4376,9 +5300,11 @@ fn checkStateReservation(
     }
 }
 
-/// The two decoder layers this stage binds: layer 0 is a GatedDeltaNet block,
-/// layer 3 an indexed-attention block (`config.layer_types`).
-const staged_layers = [_]u32{ 0, 3 };
+/// The decoder layers this stage binds: layer 0 and layer 1 are
+/// GatedDeltaNet blocks (`config.layer_types`) and layer 1 is also the PLE
+/// layer; layer 3 is an indexed-attention block. Layers 0 and 1 are the
+/// stack the loaded walk runs; layer 3 stays bound for the view probe.
+const staged_layers = [_]u32{ 0, 1, 3 };
 
 /// The walk's sink: one visit per tensor, matched to the extent at the same
 /// position, and a view built for the roles the real path reads.
@@ -4500,6 +5426,76 @@ const Binder = struct {
         model.head_first = @intCast(item.first_row);
     }
 
+    /// Whether this visit is one of the PLE layer's six block tensors.
+    ///
+    /// The PLE layer is not one of the staged decoder layers, so its tensors
+    /// take their own path: same walk, same extents, a different set of views.
+    fn isPleVisit(self: *const Binder, item: shard.Item) bool {
+        assert(item.rows > 0);
+        assert(item.role != .lm_head);
+
+        const layer = item.layer orelse return false;
+        if (layer != self.model.plan.loaded.manifest.text.ple_layer_index) {
+            return false;
+        } else {
+            assert(layer ==
+                self.model.plan.loaded.manifest.text.ple_layer_index);
+        }
+        return switch (item.role) {
+            .ple_projection, .ple_norm, .ple_conv1d => true,
+            else => false,
+        };
+    }
+
+    /// One of the PLE block's six tensors: a view for the two bf16
+    /// projections, a widened f32 copy for the four vectors the kernels read as
+    /// f32.
+    fn bindPle(self: *Binder, item: shard.Item, extent: shard.Extent) !void {
+        assert(item.role != .lm_head);
+        assert(item.layer != null);
+
+        const layer = item.layer.?;
+        const manifest_layer = &self.model.plan.loaded.manifest.layers[layer];
+        const payload = manifest_layer.ple orelse return BindError.MissingTensor;
+        const kind = pleKind(&payload, item.ref) orelse
+            return BindError.MissingTensor;
+        if (item.ref.dtype != .bf16) {
+            std.debug.print(
+                "loaded: PLE {s} is {s}, not bf16\n",
+                .{ @tagName(kind), @tagName(item.ref.dtype) },
+            );
+            return BindError.WrongDtype;
+        } else {
+            assert(item.ref.dtype == .bf16);
+        }
+        const model = self.model;
+        const bytes = item.rows * shard.rowBytes(item.ref);
+        const tensor: LayerTensor = .{
+            .ref = item.ref,
+            .role = item.role,
+            .layer = layer,
+            .first_row = item.first_row,
+            .rows = @intCast(item.rows),
+            .cols = try matrixCols(item.ref),
+            .view = viewOf(model.arena, extent.slot, bytes),
+        };
+        switch (kind) {
+            .key_proj => model.ple_bindings.key_proj = tensor,
+            .value_proj => model.ple_bindings.value_proj = tensor,
+            // The kernels read these four as f32; widening happens here, once,
+            // while the mapping is at hand, never per forward.
+            .norm_key => model.ple_bindings.norm_key =
+                try model.widenView(tensor),
+            .norm_query => model.ple_bindings.norm_query =
+                try model.widenView(tensor),
+            .norm_conv => model.ple_bindings.norm_conv =
+                try model.widenView(tensor),
+            .taps => model.ple_bindings.taps = try model.widenView(tensor),
+        }
+        assert(model.ple_bindings.key_proj == null or
+            model.ple_bindings.key_proj.?.view.bytes > 0);
+    }
+
     /// One weight view of a staged decoder layer. Every tensor with a decoder
     /// role and a staged layer index is bound, so the view list is the walk's
     /// own enumeration rather than a hand-kept table: the roles are the two
@@ -4510,6 +5506,12 @@ const Binder = struct {
         assert(item.rows > 0);
 
         const layer = item.layer orelse return;
+        if (self.isPleVisit(item)) {
+            try self.bindPle(item, extent);
+            return;
+        } else {
+            assert(!self.isPleVisit(item));
+        }
         if (!isStaged(layer) or !isBoundRole(item.role)) {
             return;
         } else {
@@ -4590,7 +5592,7 @@ const Binder = struct {
 /// Whether `layer` is one of the two the issue stages.
 fn isStaged(layer: u32) bool {
     assert(layer < 64);
-    assert(staged_layers.len == 2);
+    assert(staged_layers.len == 3);
 
     return stagedSlot(layer) != null;
 }
@@ -4694,6 +5696,31 @@ fn aroundKind(
         }
     }
     return .other;
+}
+
+/// Which of the PLE block's six tensors `ref` names in the layer's typed
+/// manifest entry. `.other` is every tensor of the layer this block does not
+/// read (its attention block, its MoE tensors, the n-gram index and the table).
+fn pleKind(payload: *const manifest.Ple, ref: manifest.TensorRef) ?PleKind {
+    assert(!ref.isEmpty());
+    assert(!payload.key_proj.isEmpty());
+
+    const slots = [_]struct { ref: manifest.TensorRef, kind: PleKind }{
+        .{ .ref = payload.key_proj, .kind = .key_proj },
+        .{ .ref = payload.value_proj, .kind = .value_proj },
+        .{ .ref = payload.conv1d, .kind = .taps },
+        .{ .ref = payload.norm_key, .kind = .norm_key },
+        .{ .ref = payload.norm_query, .kind = .norm_query },
+        .{ .ref = payload.norm_conv, .kind = .norm_conv },
+    };
+    for (slots) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    return null;
 }
 
 fn gdnKind(
@@ -5521,6 +6548,35 @@ pub export fn inferno_model_run_phases_loaded(
     self.runPhases(layer, source[0..count], summary) catch |err| {
         std.debug.print(
             "inferno_model_run_phases_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs the real PLE layer's block — the forward's own — and reports each phase
+/// against `ref/ple.zig` over the same widened bytes: the ids, the gather, the
+/// two projections, the gate, the normed conv input, the conv, the ring buffer
+/// and the block output.
+pub export fn inferno_model_ple_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*PleReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0 or count > routed_tokens_max) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.measurePle(layer, source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_ple_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);

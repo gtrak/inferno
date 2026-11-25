@@ -818,6 +818,12 @@ pub const Model = struct {
     table: ple.Table,
     pool: *ple.GatherPool,
     ple_block: ple.Block,
+    /// Whether a PLE block is open. Both weight sources open one through
+    /// `openPle`/`openPleLoaded`; the fixture uploads f32 weights, the real
+    /// checkpoint binds bf16 views into the load arena and reads a mapped
+    /// e4m3 table. One flag, because "is there a block to run" is one
+    /// question and `ple_block` is undefined until one is opened.
+    ple_open: bool,
     head_table: ple.HeadTable,
     id_stream: ple.IdStream,
     spec: ple.HashSpec,
@@ -940,6 +946,7 @@ pub const Model = struct {
             .table = undefined,
             .pool = undefined,
             .ple_block = undefined,
+            .ple_open = false,
             .head_table = undefined,
             .id_stream = undefined,
             .spec = undefined,
@@ -990,9 +997,10 @@ pub const Model = struct {
         self.attention = try attention.Attention.init();
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
-        // No PLE block and no n-gram table: those three fields belong to the
-        // fixture path's `openPle`, and a loaded model frees and resets only
-        // what it opened (`release`, `reset`). `runPle` refuses without one.
+        // No PLE block yet: `model/loaded.zig` opens the real layer's through
+        // `openPleLoaded` once it has bound the views, and `runPle` refuses
+        // until then. A loaded model frees and resets only what it opened
+        // (`release`, `reset`), which `ple_open` is the one statement of.
         try self.allocateHostScratch();
         assert(self.state.length == 0);
         assert(self.state.scope.count == scope.count);
@@ -1072,6 +1080,7 @@ pub const Model = struct {
             .table = undefined,
             .pool = undefined,
             .ple_block = undefined,
+            .ple_open = false,
             .head_table = undefined,
             .id_stream = undefined,
             .spec = undefined,
@@ -1203,15 +1212,16 @@ pub const Model = struct {
         if (self.rope_section.pointer != 0) {
             self.rope_section.free();
         }
-        // PLE is the fixture path's; a loaded model never opened it, and
-        // touching these fields there would free bytes that were never mapped.
-        switch (self.weights) {
-            .fixture => {
-                self.ple_block.deinit();
-                self.pool.destroy(self.allocator);
-                self.table.close();
-            },
-            .loaded => |loaded| loaded.check(),
+        // A PLE block is freed only when one was opened: `ple_block`, `pool`
+        // and `table` are undefined until then, whichever weight source this
+        // model was built from.
+        if (self.ple_open) {
+            self.ple_open = false;
+            self.ple_block.deinit();
+            self.pool.destroy(self.allocator);
+            self.table.close();
+        } else {
+            assert(!self.ple_open);
         }
         self.attention.deinit();
         self.moe_kernels.deinit();
@@ -1342,6 +1352,68 @@ pub const Model = struct {
             },
             state_module.tokens_max,
         );
+        self.ple_open = true;
+        assert(self.head_table.head_count == self.config.ngram_heads());
+    }
+
+    /// Everything `openPleLoaded` needs: the mapped table's file and shard
+    /// prefix, the checkpoint's own head vocabulary, and the bound views.
+    ///
+    /// `head_table` is the *checkpoint's* numbers (its `ngram_heads_offsets`,
+    /// `ngram_heads_vocab_sizes` and `layer_multipliers`), which
+    /// `model/loaded.zig` proves equal to `ple.deriveHeadTable` before it
+    /// builds this: the ids address rows, so the stored numbers are the ones
+    /// the table holds and the derivation is the check on them, not a second
+    /// source.
+    pub const PleSetup = struct {
+        /// The safetensors file the n-gram table lives in, and the prefix of
+        /// its `shard_{i}.weight` tensors. Used only while the table opens.
+        table_path: []const u8,
+        table_prefix: []const u8,
+        split_parts: u32,
+        head_table: ple.HeadTable,
+        spec: ple.HashSpec,
+        weights: ple.Weights,
+        shapes: ple.Shapes,
+        capacity_tokens: u32,
+    };
+
+    /// Opens the real checkpoint's PLE block: the 47.7 GiB n-gram table
+    /// mapped (never read into RAM — rows are fetched per token through the
+    /// gather pool), the gather pool, and the block's device buffers.
+    ///
+    /// The kernel is `openPle`'s: one PLE, two weight sources.
+    pub fn openPleLoaded(self: *Model, setup: PleSetup) !void {
+        assert(!self.ple_open);
+        assert(setup.capacity_tokens > 0);
+        assert(setup.head_table.head_count == self.config.ngram_heads());
+
+        const weights = setup.weights;
+        self.table = try ple.Table.open(
+            setup.table_path,
+            setup.table_prefix,
+            setup.split_parts,
+            setup.shapes.head_dim,
+            weights.table_format,
+        );
+        self.pool = try ple.GatherPool.create(
+            self.allocator,
+            &self.table,
+            ple.gather_workers_max,
+        );
+        self.ple_block = try ple.Block.init(
+            &self.ple,
+            &self.table,
+            self.pool,
+            weights,
+            setup.shapes,
+            setup.capacity_tokens,
+        );
+        try self.ple_block.reset();
+        self.head_table = setup.head_table;
+        self.id_stream = ple.IdStream.init(&setup.spec);
+        self.spec = setup.spec;
+        self.ple_open = true;
         assert(self.head_table.head_count == self.config.ngram_heads());
     }
 
@@ -1398,12 +1470,14 @@ pub const Model = struct {
 
         try self.state.reset();
         try self.fillRopeTables();
-        switch (self.weights) {
-            .fixture => {
-                assert(self.ple_block.capacity_tokens > 0);
-                try self.ple_block.reset();
-            },
-            .loaded => assert(self.state.scope.count > 0),
+        if (self.ple_open) {
+            assert(self.ple_block.capacity_tokens > 0);
+            try self.ple_block.reset();
+        } else {
+            switch (self.weights) {
+                .fixture => assert(self.state.scope.count >= 0),
+                .loaded => assert(self.state.scope.count > 0),
+            }
         }
         self.id_stream.reset();
     }
@@ -1536,6 +1610,28 @@ pub const Model = struct {
         try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
         try self.forwardLayerWalk(ids, tokens, 0);
         assert(self.state.scope.count > 0);
+    }
+
+    /// The loaded PLE block alone, over `ids`: the embedding gather the walk
+    /// starts from, then `runPle`. The block's own buffers and
+    /// `state.hyper` are left where the call leaves them, which is what
+    /// `model/loaded.zig` reads to report each phase against `ref/ple.zig`.
+    ///
+    /// This is the forward's PLE, not a second one: `runPle` is the same call
+    /// `forwardLayer` makes.
+    pub fn runPleBlock(self: *Model, ids: []const i64) !void {
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        self.checkConfigAgrees(loaded);
+        const tokens: u32 = @intCast(ids.len);
+        try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
+        try self.runPle(ids, tokens);
+        assert(self.id_stream.count >= tokens);
     }
 
     /// One forward's ids as the loaded gather takes them.
@@ -1683,16 +1779,19 @@ pub const Model = struct {
     }
 
     /// Runs the PLE block: it adds its output into the residual itself.
+    ///
+    /// One body for both weight sources: the fixture's block reads uploaded f32
+    /// shards, the real one reads the mapped e4m3 table and bf16 projections,
+    /// and neither changes a line of this. A model with no block open refuses
+    /// by name.
     fn runPle(self: *Model, ids: []const i64, tokens: u32) !void {
         assert(tokens > 0);
-        assert(self.head_table.head_count == self.config.ngram_heads());
-
-        switch (self.weights) {
-            // The 51 GB n-gram table is opened by the fixture path's `openPle`;
-            // a loaded model has no block to run, so a PLE layer refuses.
-            .loaded => return error.PleNotOpen,
-            .fixture => {},
+        if (!self.ple_open) {
+            return error.PleNotOpen;
+        } else {
+            assert(self.ple_open);
         }
+        assert(self.head_table.head_count == self.config.ngram_heads());
 
         const heads: usize = self.config.ngram_heads();
         assert(self.ngram_ids.len >= tokens * heads);
@@ -2225,6 +2324,22 @@ pub const Model = struct {
 
         try self.state.resetLayer(index);
         assert(self.state.hasLayer(index));
+    }
+
+    /// Forgets the PLE block's conv ring and the id stream: the state a fresh
+    /// sequence starts from. A measurement calls this so two runs of the same
+    /// ids are the same computation, not the second half of a longer one.
+    pub fn resetPle(self: *Model) !void {
+        assert(self.config.ngram_size >= 2);
+
+        if (!self.ple_open) {
+            return error.PleNotOpen;
+        } else {
+            assert(self.ple_open);
+        }
+        try self.ple_block.reset();
+        self.id_stream.reset();
+        assert(self.id_stream.count == 0);
     }
 
     /// Loads `ids`' embedding rows into the f32 residual streams of a loaded
