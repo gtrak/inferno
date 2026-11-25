@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 20 — I-017c Q: final mixer + state-as-formula; **KV is bf16, not FP8** — merged 0befe74
+
+**Mixer: 4.147e-7** vs ref/hc.forward on the same widened bytes, bit-identical, reusing `launchHyperMixBf16` (the same
+kernel a block's mix runs). `forward`'s loaded branch is now ONE forward: embed gather -> layer walk -> mixer -> head.
+Last refusal on that path: `error.LayerNotBound` at layer 2.
+
+**State term is a formula now.** `state_bytes_total = 130_000_000` deleted; `stateBytesPerRank(context_tokens)` = 12 x
+indexer keys + 36 x GDN state + mRoPE + forward buffers. Reservation 82,831,648 -> **277,180,416 B** at ctx 4,096.
+Two assertions: the carve checks the region equals the plan's terms, and that its cursor equals scope layers + mRoPE +
+forward buffers - so a buffer added without a plan term fails at the first load. Baselines recomputed: hot 3,442 ->
+3,371, extents 41,518, resident 16,141,325,064 B, fleet 64,565,300,256 B. At 262k: 2,782 hot / 3,362 cold / 8.786 GB
+host tier per rank (35.1 GB fleet).
+
+**MATERIAL FINDING - the KV cache is bf16, and always has been.** `kv_element_bytes = 2` because the carve and the
+attention kernels write bf16; the campaign recorded "FP8 KV" as a decision that was never implemented, and the plan was
+right. Arithmetic at 262,144 tokens: **6.00 GiB/rank, 24.0 GiB fleet-wide** as bf16 against 3.00/12.0 as FP8 - and it
+doubles the per-token KV read bandwidth that dominates long-context decode. FP8 KV is inside the closed quality
+ceiling, so it remains a legitimate lever, but until it exists I-042's spec numbers must be recomputed on bf16
+(layer-parallel KV = 1.5 GiB/rank, not 0.75).
+
 ## Stage 19 — I-017c P: indexed attention measures; panic named; drift explained — merged b2d3d1f
 
 **The panic:** `state.zig:833` assert in `view`, from `projectQHeads` sizing a head's view as `block_bytes / 2`
