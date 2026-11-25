@@ -9,6 +9,22 @@ const std = @import("std");
 const cuda_driver = @import("hw/api.zig").cuda_driver;
 const generated_cubins = @import("generated_cubins");
 const handles = @import("model/handles.zig");
+const load_api = @import("weights/load_api.zig");
+
+// The load pipeline's exports live in their own file so this surface stays
+// readable; naming them here is what puts them in the archive, because Zig
+// only analyses what the root module reaches.
+comptime {
+    _ = load_api.inferno_plan_open;
+    _ = load_api.inferno_plan_rank_count;
+    _ = load_api.inferno_plan_close;
+    _ = load_api.inferno_plan_file_count;
+    _ = load_api.inferno_plan_file_at;
+    _ = load_api.inferno_plan_build;
+    _ = load_api.inferno_plan_rank;
+    _ = load_api.inferno_plan_totals;
+    _ = load_api.inferno_plan_extents;
+}
 
 const Cubin = generated_cubins.Cubin;
 
@@ -411,6 +427,7 @@ test {
     _ = @import("hw/kernel.zig");
     _ = @import("hw/pcie_link.zig");
     _ = @import("weights/config.zig");
+    _ = @import("weights/load_api.zig");
     _ = @import("weights/manifest.zig");
     _ = @import("weights/quant.zig");
     _ = @import("weights/safetensors.zig");
