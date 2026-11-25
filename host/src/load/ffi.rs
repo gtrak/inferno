@@ -162,6 +162,34 @@ pub struct LogitsStats {
     pub elapsed_ns: u64,
 }
 
+/// One tensor of a staged decoder layer, measured against the fp32 oracle
+/// (I-017c stage B).
+///
+/// The mirror of `model/loaded.zig`'s `TensorReport`. `kind` says what was
+/// compared: 1 is a matrix, whose kernel product is held against an f32 dot
+/// product over the same bytes; 0 is a parameter vector, whose bound bytes are
+/// held against the mapping's. `rel_rms` is reported, never gated — the
+/// tolerances belong to the layer gates that come later (plan.md §7e).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TensorReport {
+    /// `manifest.Role` tag value: 9 is `linear_attn`, 10-13 are q/k/v/o, 14 is
+    /// `attn_norm`, 15 is `indexer`.
+    pub role: u32,
+    pub layer: u32,
+    pub first_row: u32,
+    pub rows: u32,
+    pub cols: u32,
+    /// 1 for a matrix, 0 for a parameter vector.
+    pub kind: u32,
+    /// 1 when every value the record covers is finite.
+    pub finite: u32,
+    pub padding: u32,
+    pub rel_rms: f64,
+    /// Bytes the kernel read.
+    pub bytes: u64,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -257,6 +285,14 @@ unsafe extern "C" {
         out: *mut f32,
         capacity: u64,
         stats: *mut LogitsStats,
+    ) -> i32;
+    fn inferno_model_layer_probe_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        out: *mut TensorReport,
+        capacity: u64,
+        count: *mut u32,
+        elapsed_ns: *mut u64,
     ) -> i32;
 }
 
@@ -701,6 +737,51 @@ impl LoadedModel {
         })?;
         Ok(stats)
     }
+
+    /// Probes one staged decoder layer against the fp32 oracle.
+    ///
+    /// The core binds the layer's weight views from the walk, runs the kernel
+    /// that will read each matrix, and compares its product with an f32 dot
+    /// product over the *same* bytes read out of the checkpoint's mapping — one
+    /// reader, no second derivation of an offset. Parameters have no
+    /// contraction to get wrong, so their check is the bound bytes against the
+    /// mapping's.
+    ///
+    /// `out` is the caller's record buffer: a short one is refused rather than
+    /// truncated. Only layers 0 and 3 are bound (a GatedDeltaNet block and an
+    /// indexed-attention block); any other layer is refused by the core.
+    pub fn layer_probe(
+        &mut self,
+        layer: u32,
+        out: &mut [TensorReport],
+    ) -> Result<(usize, u64), LoadError> {
+        if out.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let capacity = u64::try_from(out.len())
+            .map_err(|_| LoadError::OutOfRange)?
+            .checked_mul(u64::try_from(std::mem::size_of::<TensorReport>()).unwrap_or(u64::MAX))
+            .ok_or(LoadError::OutOfRange)?;
+        let mut count: u32 = 0;
+        let mut elapsed_ns: u64 = 0;
+        // SAFETY: the handle is live, `out` holds `capacity` bytes and both
+        // out-parameters are valid for the call.
+        check(unsafe {
+            inferno_model_layer_probe_loaded(
+                self.handle,
+                layer,
+                out.as_mut_ptr(),
+                capacity,
+                &mut count,
+                &mut elapsed_ns,
+            )
+        })?;
+        let written = usize::try_from(count).map_err(|_| LoadError::OutOfRange)?;
+        if written > out.len() {
+            return Err(LoadError::OutOfRange);
+        }
+        Ok((written, elapsed_ns))
+    }
 }
 
 impl Drop for LoadedModel {
@@ -736,6 +817,13 @@ mod tests {
         assert_eq!(0, std::mem::offset_of!(CopyExtent, src_offset));
         assert_eq!(8, std::mem::offset_of!(CopyExtent, dst_offset));
         assert_eq!(16, std::mem::offset_of!(CopyExtent, len));
+        // And `model/loaded.zig`'s stage-B record.
+        assert_eq!(48, std::mem::size_of::<TensorReport>());
+        assert_eq!(0, std::mem::offset_of!(TensorReport, role));
+        assert_eq!(20, std::mem::offset_of!(TensorReport, kind));
+        assert_eq!(24, std::mem::offset_of!(TensorReport, finite));
+        assert_eq!(32, std::mem::offset_of!(TensorReport, rel_rms));
+        assert_eq!(40, std::mem::offset_of!(TensorReport, bytes));
     }
 
     #[test]
