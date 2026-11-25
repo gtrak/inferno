@@ -27,6 +27,7 @@ const gemv = @import("../kernels/gemv.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
 const load = @import("load.zig");
+const manifest = @import("../weights/manifest.zig");
 const moe = @import("../kernels/moe.zig");
 const plan_module = @import("plan.zig");
 const ple = @import("../kernels/ple.zig");
@@ -123,10 +124,18 @@ pub const Matrix = union(enum) {
 /// roles are named once, in the manifest.
 pub const LoadedTensor = struct {
     role: u32,
+    /// Which typed slot of the manifest this visit is, when the binder names
+    /// it; `.other` for tensors no block reads yet.
+    kind: LoadedKind = .other,
+    /// First row of the tensor this view starts at. A row-split matrix keeps
+    /// its slice's place in the stream it projects onto (the out projection),
+    /// so this is not decoration: it is where the product belongs.
+    first_row: u32 = 0,
     matrix: Bf16Matrix,
 
     pub fn check(self: LoadedTensor) void {
         assert(self.role <= manifest_role_max);
+        self.kind.check();
         self.matrix.check();
     }
 };
@@ -135,12 +144,72 @@ pub const LoadedTensor = struct {
 /// the binder, not a new role.
 const manifest_role_max: u32 = 63;
 
+/// Which weight of a decoder block a bound view is, as the manifest's own
+/// slots name it. The walk tags every GDN tensor with one role
+/// (`linear_attn`), so the role cannot tell the conv taps from the gated-norm
+/// weight: the binder resolves each visit against the manifest's typed slots
+/// and records the answer here, once.
+pub const LoadedKind = enum(u8) {
+    /// A tensor of another block (hyper-connection, attention, MoE), or a GDN
+    /// tensor the forward does not read yet.
+    other = 0,
+    in_proj_qkv,
+    in_proj_z,
+    in_proj_a,
+    in_proj_b,
+    out_proj,
+    conv,
+    a_log,
+    dt_bias,
+    norm,
+
+    pub fn check(self: LoadedKind) void {
+        assert(@intFromEnum(self) <= @intFromEnum(LoadedKind.norm));
+        assert(@sizeOf(LoadedKind) == 1);
+    }
+};
+
+/// The GDN parameter vectors in f32, widened out of the checkpoint's bf16 once
+/// at open. The conv, gated-norm and decay kernels read f32 parameters and the
+/// checkpoint stores bf16, and widening a 10,240 x 4 conv (160 KiB) per forward
+/// — or the 13 GB of dense matrices the same argument would justify — is the
+/// trap. These are weights, not state: they are the loaded source's and are
+/// freed with it, not carved from the sequence reservation.
+pub const LoadedParams = struct {
+    /// f32 `[conv_dim, kernel]`, channel-major, the conv taps.
+    conv: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[value_head_dim]`: the gated RMSNorm weight.
+    norm: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[value_heads]`: the decay's log scale.
+    a_log: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[value_heads]`: the decay's bias.
+    dt_bias: ?cuda_context.DeviceBuffer = null,
+
+    /// Whether every parameter a GatedDeltaNet block reads is present.
+    pub fn isComplete(self: LoadedParams) bool {
+        return self.conv != null and self.norm != null and
+            self.a_log != null and self.dt_bias != null;
+    }
+
+    /// Releases whatever was widened; a half-built set frees only its own.
+    pub fn deinit(self: *LoadedParams) void {
+        if (self.conv) |buffer| buffer.free();
+        if (self.norm) |buffer| buffer.free();
+        if (self.a_log) |buffer| buffer.free();
+        if (self.dt_bias) |buffer| buffer.free();
+        self.* = .{};
+    }
+};
+
 /// One decoder layer whose weights are bound views of the loaded arena.
 pub const LoadedLayer = struct {
     /// The layer's index in the plan.
     index: u32,
     /// Every tensor this layer's forward reads, in the walk's order.
     tensors: []const LoadedTensor,
+    /// The GDN parameter vectors in f32, widened once at open. Empty for a
+    /// layer whose block does not read f32 parameters (indexed attention).
+    params: LoadedParams = .{},
 
     /// The bound view of `role`, or null when this layer does not carry it.
     pub fn find(self: LoadedLayer, role: u32) ?Bf16Matrix {
@@ -151,6 +220,30 @@ pub const LoadedLayer = struct {
                 return tensor.matrix;
             } else {
                 assert(tensor.role != role);
+            }
+        }
+        return null;
+    }
+
+    /// The bound view of `kind`; null when this layer does not carry it. A
+    /// missing GDN weight is a refusal in the block, never a zero view.
+    pub fn findKind(self: LoadedLayer, kind: LoadedKind) ?Bf16Matrix {
+        const tensor = self.findTensor(kind) orelse return null;
+        assert(tensor.kind == kind);
+        return tensor.matrix;
+    }
+
+    /// The bound tensor of `kind`, with the row it starts at; null when this
+    /// layer does not carry it.
+    pub fn findTensor(self: LoadedLayer, kind: LoadedKind) ?LoadedTensor {
+        assert(self.tensors.len > 0);
+        assert(kind != .other);
+
+        for (self.tensors) |tensor| {
+            if (tensor.kind == kind) {
+                return tensor;
+            } else {
+                assert(tensor.kind != kind);
             }
         }
         return null;
@@ -1281,12 +1374,13 @@ pub const Model = struct {
         assert(tokens > 0);
 
         switch (self.weights) {
-            // The decoder blocks read f32 weights: hyper_mix's norm/mix_down/
-            // mix_up/inject, the GDN conv taps and the gated-norm weight are all
-            // f32 in the kernels, and the checkpoint's are BF16. Running them
-            // would need an f32 copy of the weights (the 13 GB trap) or a BF16
-            // kernel variant. Until one exists a loaded model runs the head and
-            // says so, rather than mixing dtypes silently.
+            // The block is wired (`gdnBlockLoaded`), but the phases around it
+            // are not: hyper_mix's norm/mix_down/mix_up/inject, the injection
+            // and the MoE block read f32 weights the checkpoint stores BF16.
+            // Running them would need an f32 copy of the weights (the 13 GB
+            // trap) or a BF16 kernel variant. Until one exists a loaded model
+            // runs the head and the GDN block — `runLoadedBlock` — and says so
+            // here, rather than mixing dtypes silently.
             .loaded => return error.LayersNotWired,
             .fixture => {},
         }
@@ -1617,10 +1711,111 @@ pub const Model = struct {
         );
     }
 
+    /// What one block-only pass did, in the terms the caller reports.
+    pub const BlockStats = struct {
+        /// Tokens the block covered.
+        tokens: u32 = 0,
+        /// `out_proj` rows this rank holds: the output width of `stream_out`.
+        rows: u32 = 0,
+        /// First row of this rank's `out_proj` slice in the hidden stream.
+        first_row: u32 = 0,
+        /// Wall time of the block, information only.
+        elapsed_ns: u64 = 0,
+    };
+
+    /// Runs one decoder layer's attention block over `stream_in`, writing this
+    /// rank's slice of `stream_out` — the loaded path's first real layer
+    /// output, and the unit stage E measures.
+    ///
+    /// **Not a second forward.** It drives `gdnBlock`, the same kernel sequence
+    /// `forwardLayer` calls, over the same carved buffers. What it adds is the
+    /// input and the output the surrounding phases usually supply: the
+    /// embedding row (the block's input before the hyper-connection mix, which
+    /// is still unwired) and a compact copy of this rank's `out_proj` rows.
+    /// `forwardLayers` still refuses the loaded path at `LayersNotWired`
+    /// because the mix, the injection and the MoE block read f32 weights the
+    /// checkpoint stores BF16; this method is how the block is proven until
+    /// they are wired, not a path around them.
+    ///
+    /// `out` is `[ids.len][rows]` f32 row-major, `rows` from `stats`.
+    pub fn runLoadedBlock(
+        self: *Model,
+        index: u32,
+        ids: []const u32,
+        out: []f32,
+        stats: *BlockStats,
+    ) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        self.checkConfigAgrees(loaded);
+        const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        const out_weight = layer.findTensor(.out_proj) orelse
+            return error.LayerNotBound;
+        const rows: usize = out_weight.matrix.rows;
+        assert(out.len >= ids.len * rows);
+
+        try self.loadEmbeddingBf16(loaded, ids);
+        // The block's input in the real forward is the f32 residual stream; the
+        // embedding row widened out of the same BF16 bytes is what this stage
+        // has, and the block's cast back to BF16 is exact. The oracle is fed
+        // the same f32 values from the same bytes, so this is not a second
+        // input.
+        const tokens: u32 = @intCast(ids.len);
+        const hidden: u32 = self.config.hidden_size;
+        const values: usize = ids.len * hidden;
+        assert(self.embed_host.len >= values);
+        assert(self.embed_bf16.len >= values * bf16_bytes_int);
+        toF32(
+            self.embed_host[0..values],
+            self.embed_bf16[0 .. values * bf16_bytes_int],
+        );
+        try self.state.uploadF32(&self.state.stream_in, self.embed_host[0..values]);
+
+        var timer = try std.time.Timer.start();
+        try self.gdnBlock(index, tokens, false);
+        stats.tokens = tokens;
+        stats.rows = out_weight.matrix.rows;
+        stats.first_row = out_weight.first_row;
+        // `stream_out` rows are `hidden` wide and only this rank's slice is
+        // this rank's; the caller gets a compact copy.
+        for (0..tokens) |token| {
+            const row = state_module.view(
+                &self.state.stream_out,
+                @as(u64, token) * hidden * 4 +
+                    @as(u64, out_weight.first_row) * 4,
+                @as(u64, rows) * 4,
+            );
+            const target = out[token * rows ..][0..rows];
+            try self.state.downloadF32(&row, target);
+        }
+        // Read after the downloads: they synchronize, so the block's wall time
+        // includes the device work rather than only the launches.
+        stats.elapsed_ns = timer.read();
+        assert(stats.elapsed_ns > 0);
+        assert(stats.rows == out_weight.matrix.rows);
+    }
+
+    /// Zeroes one decoder layer's caches (the GDN conv history and recurrent
+    /// state) so the same block run starts from the same place twice. The
+    /// determinism harness calls this between two runs; the whole-model reset
+    /// clears forward buffers and the mRoPE tables a block does not read.
+    pub fn resetBlockState(self: *Model, index: u32) !void {
+        assert(index < self.plan.layer_count);
+        assert(self.plan.layer(index).kind == .linear_attention);
+
+        try self.state.resetLayer(index);
+        assert(self.state.hasLayer(index));
+    }
+
     /// The head-only forward the real path can run today: gather, project,
-    /// widen. It is `forward`'s first and last phase and nothing else, because
-    /// the decoder layers are not wired to BF16 weight kernels yet — the layers
-    /// below this line are the tiny fixture's, and a loaded model refuses them.
+    /// widen. It is `forward`'s first and last phase and nothing else: the
+    /// decoder layer's GDN block is wired (`runLoadedBlock`), but the phases
+    /// around it are the tiny fixture's, and a loaded model refuses a full
+    /// `forwardLayers`.
     ///
     /// **Chunked by the state's token bound, not by `ids.len`.** The state's
     /// buffers are carved out of the placement's reserved region, and that
@@ -2302,8 +2497,330 @@ pub const Model = struct {
         assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
     }
 
-    /// The Gated DeltaNet block over `stream_in`, writing `stream_out`.
+    /// The Gated DeltaNet block over `stream_in`, writing `stream_out`: one
+    /// dispatch on the weight source. The fixture's f32 upload goes through the
+    /// f32 matmul the PLE module carries; the checkpoint's BF16 views go
+    /// through `gemv_bf16`, the kernel the real decode path reads them with.
     fn gdnBlock(self: *Model, index: u32, tokens: u32, recurrent_form: bool) !void {
+        assert(index < self.plan.layer_count);
+        assert(tokens > 0);
+
+        switch (self.weights) {
+            .fixture => try self.gdnBlockFixture(index, tokens, recurrent_form),
+            .loaded => |loaded| {
+                const layer = loaded.layer(index) orelse
+                    return error.LayerNotBound;
+                try self.gdnBlockLoaded(layer, tokens, recurrent_form);
+            },
+        }
+    }
+
+    /// The block on the checkpoint's own bytes. The four input projections and
+    /// the output projection are `gemv_bf16` over the bound BF16 views (no
+    /// f32 weight copy); the conv, the decay and the gated norm read the four
+    /// parameter vectors the loaded source widened to f32 once, at open.
+    ///
+    /// The projection products land where their consumer already reads them:
+    /// `in_proj_qkv` straight into the BF16 conv input, `in_proj_z` straight
+    /// into the BF16 gate, and only `in_proj_b`/`in_proj_a` — whose gates are
+    /// f32 — pass through the one `gdn_stage_bf16` row buffer on their way to
+    /// f32. `out_proj` writes this rank's rows of `stream_out`; the other ranks'
+    /// rows are their own views of the same tensor (the peer gather is
+    /// `Cluster.dense_slice`'s, not wired here).
+    fn gdnBlockLoaded(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        recurrent_form: bool,
+    ) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        assert(layer.index < self.plan.layer_count);
+
+        var timer = try std.time.Timer.start();
+        const config = &self.config;
+        const heads: u32 = config.linear_num_value_heads;
+        const k_heads: u32 = config.linear_num_key_heads;
+        const k_head: u32 = config.linear_key_head_dim;
+        const v_head: u32 = config.linear_value_head_dim;
+        const hidden: u32 = config.hidden_size;
+        const conv_dim: u32 = config.conv_dim();
+        const value_dim: u32 = config.value_dim();
+        assert(conv_dim == 2 * k_heads * k_head + heads * v_head);
+        if (self.plan.layer(layer.index).kind != .linear_attention) {
+            return error.LayerKind;
+        } else {
+            assert(self.plan.layer(layer.index).kind == .linear_attention);
+        }
+        const cache = &self.state.layers[layer.index].gdn.?;
+        const params = layer.params;
+        if (!params.isComplete()) {
+            return error.ParameterNotBound;
+        } else {
+            assert(params.isComplete());
+        }
+        const conv_weight = params.conv.?;
+        const norm_weight = params.norm.?;
+        const a_log = params.a_log.?;
+        const dt_bias = params.dt_bias.?;
+        const qkv = layer.findKind(.in_proj_qkv) orelse
+            return error.LayerNotBound;
+        const z = layer.findKind(.in_proj_z) orelse return error.LayerNotBound;
+        const b = layer.findKind(.in_proj_b) orelse return error.LayerNotBound;
+        const a = layer.findKind(.in_proj_a) orelse return error.LayerNotBound;
+        const out = layer.findTensor(.out_proj) orelse
+            return error.LayerNotBound;
+        out.matrix.check();
+        assert(out.matrix.cols == value_dim);
+        assert(out.matrix.rows <= hidden);
+        assert(out.first_row + out.matrix.rows <= hidden);
+        assert(@as(u64, hidden) * bf16_bytes % 16 == 0);
+        qkv.check();
+        z.check();
+        b.check();
+        a.check();
+        assert(qkv.cols == hidden and z.cols == hidden);
+        assert(b.cols == hidden and a.cols == hidden);
+
+        // The stream is f32 (the residual is f32); every projection reads
+        // BF16, so the cast is once for the block.
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.stream_in.pointer,
+            self.state.stream_bf16.pointer,
+            tokens * hidden,
+        );
+        try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
+        try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+        try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
+        try self.widenStage(tokens, heads, &self.state.gdn_b);
+        try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
+        try self.widenStage(tokens, heads, &self.state.gdn_a);
+
+        try gdn.launchConv(
+            &self.gdn_kernels,
+            self.ple.stream.handle,
+            .{
+                .x = self.state.gdn_conv_in.pointer,
+                .weight = conv_weight.pointer,
+                .state = cache.conv.pointer,
+                .out = self.state.gdn_conv_out.pointer,
+            },
+            tokens,
+            conv_dim,
+        );
+        const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(k_head)));
+        try glue.launchGdnPrepare(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.gdn_conv_out.pointer,
+            self.state.gdn_query.pointer,
+            self.state.gdn_key.pointer,
+            self.state.gdn_value.pointer,
+            tokens,
+            k_heads,
+            heads,
+            k_head,
+            v_head,
+            q_scale,
+            config.rms_norm_eps,
+        );
+        try glue.launchGdnDecay(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.gdn_a.pointer,
+            self.state.gdn_b.pointer,
+            a_log.pointer,
+            dt_bias.pointer,
+            self.state.gdn_beta.pointer,
+            self.state.gdn_decay.pointer,
+            tokens,
+            heads,
+        );
+        const shape = gdn.DeltaShape{
+            .tokens = tokens,
+            .num_k_heads = k_heads,
+            .num_v_heads = heads,
+            .k_head = k_head,
+            .v_head = v_head,
+        };
+        if (recurrent_form) {
+            try gdn.launchDecode(
+                &self.gdn_kernels,
+                self.ple.stream.handle,
+                .{
+                    .query = self.state.gdn_query.pointer,
+                    .key = self.state.gdn_key.pointer,
+                    .value = self.state.gdn_value.pointer,
+                    .beta = self.state.gdn_beta.pointer,
+                    .decay = self.state.gdn_decay.pointer,
+                    .state = cache.recurrent.pointer,
+                    .gate = self.state.gdn_gate.pointer,
+                    .norm_weight = norm_weight.pointer,
+                    .out = self.state.gdn_core.pointer,
+                },
+                shape,
+                config.rms_norm_eps,
+                @intFromEnum(config.output_gate_type),
+            );
+        } else {
+            try gdn.launchPrefill(
+                &self.gdn_kernels,
+                self.ple.stream.handle,
+                .{
+                    .query = self.state.gdn_query.pointer,
+                    .key = self.state.gdn_key.pointer,
+                    .value = self.state.gdn_value.pointer,
+                    .beta = self.state.gdn_beta.pointer,
+                    .decay = self.state.gdn_decay.pointer,
+                    .state = cache.recurrent.pointer,
+                    .out = self.state.gdn_core.pointer,
+                },
+                shape,
+            );
+            try gdn.launchGateNorm(
+                &self.gdn_kernels,
+                self.ple.stream.handle,
+                .{
+                    .values = self.state.gdn_core.pointer,
+                    .gate = self.state.gdn_gate.pointer,
+                    .weight = norm_weight.pointer,
+                    .out = self.state.gdn_normed.pointer,
+                },
+                tokens * heads,
+                v_head,
+                config.rms_norm_eps,
+                @intFromEnum(config.output_gate_type),
+            );
+        }
+        // The normed row is BF16 already: the f32 `gdn_normed_f32` widening is
+        // the fixture path's, because its out projection is the f32 matmul.
+        const normed = if (recurrent_form)
+            &self.state.gdn_core
+        else
+            &self.state.gdn_normed;
+        for (0..tokens) |token| {
+            const x = state_module.view(
+                normed,
+                @as(u64, token) * value_dim * bf16_bytes,
+                @as(u64, value_dim) * bf16_bytes,
+            );
+            const y = state_module.view(
+                &self.state.gdn_stage_bf16,
+                @as(u64, token) * hidden * bf16_bytes,
+                @as(u64, out.matrix.rows) * bf16_bytes,
+            );
+            try gemv.launchGemvBf16(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &out.matrix.data,
+                &x,
+                &y,
+                out.matrix.rows,
+                out.matrix.cols,
+            );
+            const target = state_module.view(
+                &self.state.stream_out,
+                @as(u64, token) * hidden * 4 +
+                    @as(u64, out.first_row) * 4,
+                @as(u64, out.matrix.rows) * 4,
+            );
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &y,
+                out.matrix.rows,
+                &target,
+            );
+        }
+        self.timings.attention_ns += timer.lap();
+        assert(self.state.gdn_query.bytes > 0);
+    }
+
+    /// One `gemv_bf16` per token row: `weight` applied to `stream_bf16`, the
+    /// bf16 products written into `destination` with `row_width` elements per
+    /// token; `weight.rows` is the product width. The conv input and the gate
+    /// are their own BF16 buffers; only b/a and the output projection need the
+    /// one stage buffer.
+    fn projectBf16Rows(
+        self: *Model,
+        weight: Bf16Matrix,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_width > 0);
+        assert(weight.cols == self.config.hidden_size);
+        assert(row_width >= weight.rows);
+        assert(@as(u64, self.config.hidden_size) * bf16_bytes % 16 == 0);
+        assert(@as(u64, row_width) * bf16_bytes % 16 == 0);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
+        for (0..tokens) |token| {
+            const x = state_module.view(
+                &self.state.stream_bf16,
+                @as(u64, token) * self.config.hidden_size * bf16_bytes,
+                @as(u64, self.config.hidden_size) * bf16_bytes,
+            );
+            const y = state_module.view(
+                destination,
+                @as(u64, token) * row_width * bf16_bytes,
+                @as(u64, weight.rows) * bf16_bytes,
+            );
+            try gemv.launchGemvBf16(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &weight.data,
+                &x,
+                &y,
+                weight.rows,
+                weight.cols,
+            );
+        }
+    }
+
+    /// Widens the first `tokens * width` bf16 values of `gdn_stage_bf16` into
+    /// `target` (f32, one row per token). Row by row because `convert_f32`
+    /// writes a contiguous run and the target's rows are `hidden` wide.
+    fn widenStage(
+        self: *Model,
+        tokens: u32,
+        width: u32,
+        target: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(tokens > 0);
+        assert(width > 0);
+        assert(width <= self.config.hidden_size);
+        assert(target.bytes >= @as(u64, tokens) * width * 4);
+        for (0..tokens) |token| {
+            const source = state_module.view(
+                &self.state.gdn_stage_bf16,
+                @as(u64, token) * self.config.hidden_size * bf16_bytes,
+                @as(u64, width) * bf16_bytes,
+            );
+            const destination = state_module.view(
+                target,
+                @as(u64, token) * width * 4,
+                @as(u64, width) * 4,
+            );
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &source,
+                width,
+                &destination,
+            );
+        }
+    }
+
+    /// The fixture's block: f32 projections through the f32 matmul.
+    fn gdnBlockFixture(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        recurrent_form: bool,
+    ) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
 

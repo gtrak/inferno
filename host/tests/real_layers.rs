@@ -13,11 +13,19 @@
 //! **What this proves and what it does not.** It proves the views — dtype,
 //! offset, row split, column order — are the checkpoint's own bytes, tensor by
 //! tensor, because a wrong view of a 12,288 × 2,560 matrix cannot agree with the
-//! fp32 oracle. It does **not** produce the layer's output: GDN's conv, chunked
-//! UT-scan and gated norm, attention's softmax over the KV cache and the routed
-//! experts are not wired yet, so what is reported is every weight the block will
-//! read — per tensor, including the hyper-connection blocks, the router and the
-//! shared expert — and whether each one is finite.
+//! fp32 oracle. It also runs **layer 0's GatedDeltaNet block** over real bytes
+//! (`exec.Model.runLoadedBlock`): the four BF16 input projections, the causal
+//! conv, the chunked UT-scan, the gated norm and this rank's BF16 `out_proj`
+//! rows, against `ref/gdn.forward` fed the same nine tensors widened out of the
+//! same mapping bytes. The block's relative RMS is reported, never gated
+//! (plan.md §7e); what is gated is that its output is finite and that two runs
+//! from a zeroed cache are bit-identical.
+//!
+//! It does **not** run the layer: the hyper-connection mix that produces the
+//! block's input, the injection and the MoE block read f32 weights the
+//! checkpoint stores BF16, so `forwardLayers` still refuses the loaded path
+//! (`error.LayersNotWired`). Attention's softmax over the KV cache and the
+//! routed experts remain unproven.
 //!
 //! Relative RMS is reported, never gated (plan.md §7e): a number a reader can
 //! judge. Cosine is not used — it is scale-invariant and reads 0.999+ on a
@@ -231,6 +239,79 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
         model.layer_probe(1, &mut unbound).is_err(),
         "layer 1 is not staged and must be refused"
     );
+
+    check_gdn_block(&mut model);
+}
+
+/// Layer 0's GatedDeltaNet block over the real bytes: run it, report its
+/// relative RMS against the fp32 oracle, and prove it is finite and
+/// deterministic from a zeroed cache.
+///
+/// Five ids is the state's token bound at context 4,096 (the placement's
+/// reservation decides it; see `model/loaded.zig`), so this is a five-token
+/// prefill — the chunked UT-scan's real shape, not a decode step.
+fn check_gdn_block(model: &mut LoadedModel) {
+    // The stage-A prompt's first five ids.
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let (rows, first_row) = model
+        .gdn_block_rows(LINEAR_LAYER)
+        .expect("layer 0's out_proj rows come back");
+    assert!(rows > 0, "layer 0 bound no out_proj rows");
+    assert_eq!(
+        0, first_row,
+        "rank 0 holds the first rows of the hidden stream"
+    );
+
+    let mut out = vec![0f32; ids.len() * rows as usize];
+    let report = model
+        .run_gdn_block(LINEAR_LAYER, &ids, &mut out)
+        .expect("the GDN block runs on real bytes");
+    assert_eq!(LINEAR_LAYER, report.layer);
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(rows, report.rows);
+    assert_eq!(
+        0, report.first_row,
+        "the block writes this rank's rows where they belong"
+    );
+    assert_eq!(1, report.finite, "a value the block wrote is not finite");
+    assert!(
+        report.rel_rms.is_finite(),
+        "the block's relative RMS is not finite"
+    );
+    assert!(report.elapsed_ns > 0, "the block took no time");
+    let widest = out.iter().fold(0f32, |most, value| most.max(value.abs()));
+    assert!(
+        widest.is_finite(),
+        "the output's widest value is not finite"
+    );
+    eprintln!(
+        "layer 0 GDN block: {} tokens, {} rows at {}, rel_rms {:.3e},          max|out| {:.6}, elapsed {} ns",
+        report.tokens, report.rows, report.first_row, report.rel_rms, widest, report.elapsed_ns,
+    );
+
+    // Determinism from the same state: zero the layer's caches, run the same
+    // ids, and require the bits to agree. A drift here is not rounding — the
+    // same kernels on the same bytes must not move.
+    let mut again = vec![0f32; out.len()];
+    model
+        .reset_gdn_block(LINEAR_LAYER)
+        .expect("the block's caches reset");
+    let second = model
+        .run_gdn_block(LINEAR_LAYER, &ids, &mut again)
+        .expect("the block runs a second time");
+    assert_eq!(report.finite, second.finite);
+    assert_eq!(report.rows, second.rows);
+    assert_eq!(
+        report.rel_rms, second.rel_rms,
+        "two runs of the block disagreed with the oracle"
+    );
+    for (index, (first, repeat)) in out.iter().zip(again.iter()).enumerate() {
+        assert_eq!(
+            first.to_bits(),
+            repeat.to_bits(),
+            "two runs of the block disagreed at value {index}"
+        );
+    }
 }
 
 /// The checkpoint's directory, or a skip.
