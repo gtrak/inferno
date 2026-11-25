@@ -1,0 +1,417 @@
+//! The load pipeline's read-only seam, as Rust sees it (issue I-038).
+//!
+//! Zig still answers every size: `mem/placement.zig` is the kernels' layout
+//! contract and `weights/shard.zig` is the walk that turns the typed checkpoint
+//! into per-rank byte ranges. Rust decides *what* to load, *when*, and *where
+//! the bytes come from* — so this module is a client of that seam, not a second
+//! implementation of it. Nothing here computes a byte count.
+//!
+//! The records are `#[repr(C)]` mirrors of `core/src/weights/load_api.zig`,
+//! and a test on each side pins the size and offsets, so a field added on one
+//! side without the other fails rather than silently reinterpreting memory.
+//!
+//! `Session` unlinks the core's mapping and frees its plan in `Drop`: no
+//! lifetime policy is left to the caller, which is the whole reason the
+//! pipeline is moving here.
+
+use std::ffi::{CString, c_char};
+use std::fmt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+/// The core's return codes (`core/src/weights/load_api.zig`).
+const CODE_OK: i32 = 0;
+const CODE_INVALID_ARGUMENT: i32 = 1;
+const CODE_OUT_OF_RANGE: i32 = 2;
+const CODE_NO_CHECKPOINT: i32 = 3;
+const CODE_REFUSED: i32 = 4;
+const CODE_NO_DEVICES: i32 = 5;
+
+/// An open load session. The type is opaque on purpose: Rust never looks
+/// inside, it only passes it back.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct inferno_load_session {
+    _private: [u8; 0],
+}
+
+/// One weights file of the checkpoint, in `file_index` order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CoreLoadFile {
+    pub name: *const u8,
+    pub name_bytes: u64,
+    pub file_bytes: u64,
+    pub header_bytes: u64,
+    pub data_start: u64,
+    pub data_complete: u8,
+    pub padding: [u8; 7],
+}
+
+/// One rank's placement decision, as data.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoreRankPlan {
+    pub rank: u32,
+    pub hot_slabs: u32,
+    pub cold_slabs: u32,
+    pub slab_count: u32,
+    pub context_tokens: u32,
+    pub padding: u32,
+    pub vram_bytes: u64,
+    pub headroom_bytes: u64,
+    pub weights_bytes: u64,
+    pub fixed_bytes: u64,
+    pub mapping_bytes: u64,
+    pub slab_bytes: u64,
+    pub slab_stride_bytes: u64,
+    pub kv_bytes: u64,
+    pub state_bytes: u64,
+    pub tier_bytes: u64,
+    pub arena_bytes: u64,
+    pub resident_bytes: u64,
+    pub extents: u64,
+    pub alignment_bytes: u64,
+    pub page_bytes: u64,
+}
+
+/// The checkpoint totals, once for all ranks.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoreLoadTotal {
+    pub rank_count: u32,
+    pub files: u32,
+    pub context_tokens: u32,
+    pub slab_count: u32,
+    pub tensor_bytes: u64,
+    pub device_bytes_checkpoint: u64,
+    pub mapping_bytes_checkpoint: u64,
+    pub deferred_bytes: u64,
+    pub slab_bytes: u64,
+    pub slab_bytes_planned: u64,
+    pub slab_stride_bytes: u64,
+}
+
+/// One byte range a rank copies into its arena.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extent {
+    /// Offset inside the rank's device arena.
+    pub slot: u64,
+    /// Absolute offset of the first byte inside its file.
+    pub file_offset: u64,
+    /// Bytes this extent covers.
+    pub byte_len: u64,
+    /// First row of the tensor this rank opens.
+    pub first_row: u64,
+    /// Rows of the tensor this extent covers.
+    pub rows: u64,
+    pub file_index: u32,
+    /// Expert slab, or `u32::MAX` for the fixed region.
+    pub slab: u32,
+    /// `manifest.Role` as its tag value.
+    pub role: u32,
+    /// Layer the tensor belongs to, or -1.
+    pub layer: i32,
+}
+
+/// `Extent::slab` when the extent is not part of an expert slab.
+pub const NO_SLAB: u32 = u32::MAX;
+
+unsafe extern "C" {
+    fn inferno_plan_rank_count() -> u32;
+    fn inferno_plan_open(
+        directory: *const c_char,
+        length: u32,
+        context_tokens: u32,
+        out: *mut *mut inferno_load_session,
+    ) -> i32;
+    fn inferno_plan_close(session: *mut inferno_load_session);
+    fn inferno_plan_file_count(session: *const inferno_load_session) -> u32;
+    fn inferno_plan_file_at(
+        session: *const inferno_load_session,
+        index: u32,
+        out: *mut CoreLoadFile,
+    ) -> i32;
+    fn inferno_plan_build(
+        session: *mut inferno_load_session,
+        vram_bytes: *const u64,
+        count: u32,
+    ) -> i32;
+    fn inferno_plan_rank(
+        session: *const inferno_load_session,
+        rank: u32,
+        out: *mut CoreRankPlan,
+    ) -> i32;
+    fn inferno_plan_totals(session: *const inferno_load_session, out: *mut CoreLoadTotal) -> i32;
+    fn inferno_plan_extents(
+        session: *const inferno_load_session,
+        rank: u32,
+        out: *mut Extent,
+        capacity: u64,
+    ) -> u64;
+}
+
+/// Why the core refused a call.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The arguments were unusable (empty path, zero context, null handle).
+    InvalidArgument,
+    /// A rank or file index past the end.
+    OutOfRange,
+    /// The directory does not hold a checkpoint this build can type.
+    NoCheckpoint,
+    /// The plan was refused: the checkpoint does not fit the measured VRAM, or
+    /// a second plan was asked for on one session.
+    Refused,
+    /// Fewer devices than ranks, so free VRAM cannot be measured. A caller on a
+    /// machine that is not this one skips; it is not a failure of the tree.
+    NoDevices,
+    /// A file name was not UTF-8.
+    NameNotUtf8,
+    /// The core answered with a code this build does not know.
+    UnknownCode(i32),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoadError::InvalidArgument => write!(formatter, "the core refused the arguments"),
+            LoadError::OutOfRange => write!(formatter, "an index was past the end"),
+            LoadError::NoCheckpoint => write!(
+                formatter,
+                "the directory does not hold a checkpoint (is INFERNO_MODEL_DIR set?)"
+            ),
+            LoadError::Refused => write!(formatter, "the core refused the plan"),
+            LoadError::NoDevices => write!(
+                formatter,
+                "the core sees fewer GPUs than ranks, so it cannot measure free VRAM"
+            ),
+            LoadError::NameNotUtf8 => write!(formatter, "a file name was not UTF-8"),
+            LoadError::UnknownCode(code) => write!(formatter, "the core answered {code}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Turns a core code into a `Result`.
+fn check(code: i32) -> Result<(), LoadError> {
+    match code {
+        CODE_OK => Ok(()),
+        CODE_INVALID_ARGUMENT => Err(LoadError::InvalidArgument),
+        CODE_OUT_OF_RANGE => Err(LoadError::OutOfRange),
+        CODE_NO_CHECKPOINT => Err(LoadError::NoCheckpoint),
+        CODE_REFUSED => Err(LoadError::Refused),
+        CODE_NO_DEVICES => Err(LoadError::NoDevices),
+        other => Err(LoadError::UnknownCode(other)),
+    }
+}
+
+/// One weights file, as the core typed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadFile {
+    pub name: String,
+    pub file_bytes: u64,
+    pub header_bytes: u64,
+    pub data_start: u64,
+    pub data_complete: bool,
+}
+
+impl LoadFile {
+    /// Bytes of tensor payload the header accounts for.
+    pub fn payload_bytes(&self) -> u64 {
+        self.file_bytes.saturating_sub(self.data_start)
+    }
+}
+
+/// The typed checkpoint and its plan, owned by the core until `Drop`.
+pub struct Session {
+    handle: *mut inferno_load_session,
+    rank_count: u32,
+}
+
+impl Session {
+    /// Types every weights file under `directory` and holds them mapped.
+    ///
+    /// The path comes from the caller and there is no default: a 132 GB
+    /// artifact is named by whoever asks for it.
+    pub fn open(directory: &Path, context_tokens: u32) -> Result<Session, LoadError> {
+        let bytes = directory.as_os_str().as_bytes();
+        let name = CString::new(bytes).map_err(|_| LoadError::InvalidArgument)?;
+        let mut handle: *mut inferno_load_session = std::ptr::null_mut();
+        // SAFETY: `name` is a NUL terminated path that outlives the call, and
+        // `handle` is a valid out-parameter for the duration of it.
+        let code = unsafe {
+            inferno_plan_open(
+                name.as_ptr(),
+                u32::try_from(bytes.len()).map_err(|_| LoadError::InvalidArgument)?,
+                context_tokens,
+                &mut handle,
+            )
+        };
+        check(code)?;
+        if handle.is_null() {
+            return Err(LoadError::Refused);
+        }
+        // SAFETY: the core answers its own rank count; it is not a size this
+        // crate may derive.
+        let rank_count = unsafe { inferno_plan_rank_count() };
+        Ok(Session { handle, rank_count })
+    }
+
+    /// Ranks the engine plans for.
+    pub fn rank_count(&self) -> u32 {
+        self.rank_count
+    }
+
+    /// How many weights files the checkpoint has.
+    pub fn file_count(&self) -> u32 {
+        // SAFETY: the handle is live until `Drop`.
+        unsafe { inferno_plan_file_count(self.handle) }
+    }
+
+    /// One file record. The name is copied out, so nothing borrows the session.
+    pub fn file(&self, index: u32) -> Result<LoadFile, LoadError> {
+        let mut record = CoreLoadFile {
+            name: std::ptr::null(),
+            name_bytes: 0,
+            file_bytes: 0,
+            header_bytes: 0,
+            data_start: 0,
+            data_complete: 0,
+            padding: [0; 7],
+        };
+        // SAFETY: the handle is live and `record` is a valid out-parameter.
+        check(unsafe { inferno_plan_file_at(self.handle, index, &mut record) })?;
+        if record.name.is_null() || record.name_bytes == 0 {
+            return Err(LoadError::Refused);
+        }
+        let length = usize::try_from(record.name_bytes).map_err(|_| LoadError::Refused)?;
+        // SAFETY: the core guarantees a name of `name_bytes` bytes that lives as
+        // long as the session, which this borrow does not outlive.
+        let name = unsafe { std::slice::from_raw_parts(record.name, length) };
+        Ok(LoadFile {
+            name: std::str::from_utf8(name)
+                .map_err(|_| LoadError::NameNotUtf8)?
+                .to_owned(),
+            file_bytes: record.file_bytes,
+            header_bytes: record.header_bytes,
+            data_start: record.data_start,
+            data_complete: record.data_complete != 0,
+        })
+    }
+
+    /// Every file record, in `file_index` order.
+    pub fn files(&self) -> Result<Vec<LoadFile>, LoadError> {
+        let count = self.file_count();
+        let mut files = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            files.push(self.file(index)?);
+        }
+        Ok(files)
+    }
+
+    /// Builds every rank's plan against `vram_bytes`, one entry per rank.
+    ///
+    /// A zero entry asks the core to measure that rank's free VRAM, which is
+    /// the production path; the numbers themselves are the core's answer.
+    pub fn plan(&mut self, vram_bytes: &[u64]) -> Result<(), LoadError> {
+        if vram_bytes.len() != self.rank_count as usize {
+            return Err(LoadError::InvalidArgument);
+        }
+        // SAFETY: the slice is `rank_count` entries and outlives the call.
+        check(unsafe { inferno_plan_build(self.handle, vram_bytes.as_ptr(), self.rank_count) })
+    }
+
+    /// One rank's decision, copied out.
+    pub fn rank_plan(&self, rank: u32) -> Result<CoreRankPlan, LoadError> {
+        let mut record = CoreRankPlan::default();
+        // SAFETY: the handle is live and `record` is a valid out-parameter.
+        check(unsafe { inferno_plan_rank(self.handle, rank, &mut record) })?;
+        Ok(record)
+    }
+
+    /// The checkpoint totals, copied out.
+    pub fn totals(&self) -> Result<CoreLoadTotal, LoadError> {
+        let mut record = CoreLoadTotal::default();
+        // SAFETY: the handle is live and `record` is a valid out-parameter.
+        check(unsafe { inferno_plan_totals(self.handle, &mut record) })?;
+        Ok(record)
+    }
+
+    /// One rank's byte ranges, in the order the walk emits them.
+    ///
+    /// The order is load-bearing: it is the order the bytes are copied, and the
+    /// witness `weights/shard.zig` reports folds one byte group per extent in
+    /// exactly this sequence.
+    pub fn extents(&self, rank: u32) -> Result<Vec<Extent>, LoadError> {
+        // SAFETY: the handle is live; a null buffer with zero capacity asks for
+        // the count the core would write.
+        let required = unsafe { inferno_plan_extents(self.handle, rank, std::ptr::null_mut(), 0) };
+        if required == 0 {
+            return Err(LoadError::OutOfRange);
+        }
+        let mut extents = vec![
+            Extent {
+                slot: 0,
+                file_offset: 0,
+                byte_len: 0,
+                first_row: 0,
+                rows: 0,
+                file_index: 0,
+                slab: 0,
+                role: 0,
+                layer: 0,
+            };
+            usize::try_from(required).map_err(|_| LoadError::Refused)?
+        ];
+        // SAFETY: the buffer holds `required` records, which is what the core
+        // writes.
+        let written =
+            unsafe { inferno_plan_extents(self.handle, rank, extents.as_mut_ptr(), required) };
+        if written != required {
+            return Err(LoadError::Refused);
+        }
+        Ok(extents)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: the handle came from `inferno_plan_open` and is closed
+            // exactly once, here.
+            unsafe { inferno_plan_close(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_core_records_are_the_records_this_module_parses() {
+        // Mirror of `core/src/weights/load_api.zig`'s own pins.
+        assert_eq!(48, std::mem::size_of::<CoreLoadFile>());
+        assert_eq!(0, std::mem::offset_of!(CoreLoadFile, name));
+        assert_eq!(40, std::mem::offset_of!(CoreLoadFile, data_complete));
+        assert_eq!(144, std::mem::size_of::<CoreRankPlan>());
+        assert_eq!(24, std::mem::offset_of!(CoreRankPlan, vram_bytes));
+        assert_eq!(136, std::mem::offset_of!(CoreRankPlan, page_bytes));
+        assert_eq!(72, std::mem::size_of::<CoreLoadTotal>());
+        assert_eq!(56, std::mem::size_of::<Extent>());
+        assert_eq!(40, std::mem::offset_of!(Extent, file_index));
+        assert_eq!(52, std::mem::offset_of!(Extent, layer));
+    }
+
+    #[test]
+    fn a_directory_that_is_not_a_checkpoint_is_an_error_not_a_panic() {
+        let refused = Session::open(Path::new(""), 4096);
+        assert!(matches!(refused, Err(LoadError::InvalidArgument)));
+        let missing = Session::open(Path::new("/nonexistent-inferno-checkpoint"), 4096);
+        assert!(matches!(missing, Err(LoadError::NoCheckpoint)));
+    }
+}

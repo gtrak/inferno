@@ -15,6 +15,7 @@
 pub mod admission;
 pub mod config;
 pub mod engine;
+pub mod load;
 pub mod metrics;
 pub mod stop;
 pub mod telemetry;

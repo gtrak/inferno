@@ -42,6 +42,21 @@ const HANDLE_ABI_SYMBOLS: [&str; 10] = [
     "inferno_seq_state_digest",
 ];
 
+/// Every symbol of the load pipeline's seam (I-038) that `src/load/ffi.rs`
+/// declares. Like the handle ABI, this one has no fallback: the load module is
+/// a client of the core, so the archive must define all of it.
+const LOAD_ABI_SYMBOLS: [&str; 9] = [
+    "inferno_plan_rank_count",
+    "inferno_plan_open",
+    "inferno_plan_close",
+    "inferno_plan_file_count",
+    "inferno_plan_file_at",
+    "inferno_plan_build",
+    "inferno_plan_rank",
+    "inferno_plan_totals",
+    "inferno_plan_extents",
+];
+
 /// Every symbol of the engine C ABI that `src/engine/ffi.rs` declares.
 const ENGINE_ABI_SYMBOLS: [&str; 7] = [
     "inferno_core_init",
@@ -104,6 +119,7 @@ fn main() {
     }
 
     assert_handle_abi(&symbols);
+    assert_load_abi(&symbols);
 
     // The cubins are part of the archive, so kernel sources and the Zig build
     // graph are inputs of this crate as well.
@@ -148,6 +164,19 @@ fn assert_handle_abi(symbols: &SymbolTable) {
             symbols.defines(symbol),
             "libinferno_core.a does not define the handle C ABI symbol `{symbol}`; \
              core/src/c_api.zig must `export` it"
+        );
+    }
+}
+
+/// Fails the build with a sentence when the archive is missing part of the
+/// load ABI that `src/load/ffi.rs` links against.
+fn assert_load_abi(symbols: &SymbolTable) {
+    assert!(!LOAD_ABI_SYMBOLS.is_empty());
+    for symbol in LOAD_ABI_SYMBOLS {
+        assert!(
+            symbols.defines(symbol),
+            "libinferno_core.a does not define the load C ABI symbol `{symbol}`; \
+             core/src/weights/load_api.zig must `pub export` it"
         );
     }
 }
