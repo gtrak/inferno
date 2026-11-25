@@ -16,6 +16,7 @@
 
 use std::ffi::{CString, c_char};
 use std::fmt;
+use std::mem::size_of_val;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -660,6 +661,15 @@ unsafe extern "C" {
         count: u32,
         report: *mut ForwardReport,
     ) -> i32;
+    fn inferno_model_forward_logits_loaded(
+        model: *mut inferno_loaded_model,
+        ids: *const u32,
+        count: u32,
+        out: *mut f32,
+        capacity: u64,
+        report: *mut ForwardReport,
+    ) -> i32;
+    fn inferno_model_reset_loaded(model: *mut inferno_loaded_model) -> i32;
 }
 
 /// Why the core refused a call.
@@ -1400,6 +1410,41 @@ impl LoadedModel {
         // valid out-parameter.
         check(unsafe {
             inferno_model_forward_loaded(self.handle, ids.as_ptr(), count, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Returns the model to its start-of-sequence state: caches, PLE history
+    /// and mRoPE tables. A forward at token zero reads those caches, so a new
+    /// sequence starts here, not by forgetting that the last one happened.
+    pub fn reset(&mut self) -> Result<(), LoadError> {
+        // SAFETY: the handle is live.
+        check(unsafe { inferno_model_reset_loaded(self.handle) })
+    }
+
+    /// Runs **the** forward over the given ids and writes every row's logits:
+    /// `[ids.len()][vocab]`, row-major. The report is the same one
+    /// `forward_ids` returns. `out` must hold `ids.len() * vocab` values; a
+    /// short buffer is refused, never truncated.
+    pub fn forward_logits(
+        &mut self,
+        ids: &[u32],
+        out: &mut [f32],
+    ) -> Result<ForwardReport, LoadError> {
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::InvalidArgument)?;
+        let capacity = u64::try_from(size_of_val(out)).map_err(|_| LoadError::InvalidArgument)?;
+        let mut report = ForwardReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids, `out` holds
+        // `capacity` writable bytes and `report` is a valid out-parameter.
+        check(unsafe {
+            inferno_model_forward_logits_loaded(
+                self.handle,
+                ids.as_ptr(),
+                count,
+                out.as_mut_ptr(),
+                capacity,
+                &mut report,
+            )
         })?;
         Ok(report)
     }

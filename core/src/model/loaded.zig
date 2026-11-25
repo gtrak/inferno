@@ -17,15 +17,15 @@
 //!
 //! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
 //! gather-only), `lm_head` (bf16: this rank's tensor-parallel row slice, or the
-//! whole table in the plan's replica mode) and the weight views of two decoder
-//! layers — layer 0, a GatedDeltaNet block, and
-//! layer 3, an indexed-attention block — are bound, including each layer's two
+//! whole table in the plan's replica mode) and every decoder layer's weight
+//! views — 1,056 of them — are bound, including each layer's two
 //! hyper-connection blocks, router and shared expert. The head *runs* inside
-//! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
-//! it is not the model's answer: the walk is one layer and the whole stack is
-//! not wired, so the logits this module reports are the head applied to a
-//! single layer's residual, not a model answer. They must be finite and
-//! deterministic; they are not a quality statement.
+//! `exec.Model`, and the whole 48-layer stack is wired (I-017c stage R), so one
+//! `forward` is the model's own computation from embedding to logits. Whether
+//! that computation is *the model* rather than a self-consistent one is
+//! measured, not asserted: `host/tests/real_quality.rs` (I-031) runs the same
+//! ids as the published BF16 exllamav3 trace and reports top-1 agreement, KL
+//! and the logit scale row by row.
 //!
 //! **Layer 0's GDN block runs.** `Model.runGdnBlock` drives
 //! `exec.Model.runLoadedBlock`: four BF16 input projections and this rank's
@@ -270,7 +270,10 @@ pub const ForwardReport = extern struct {
     /// Decoder layers the walk covered.
     layers: u32,
     /// The argmax of the last row's logits: the next token this one forward
-    /// predicts. Not validated against anything yet.
+    /// predicts. The path that produces it agrees with the published BF16
+    /// reference at every position compared so far (I-031,
+    /// `host/tests/real_quality.rs`); a token for a prompt the trace does not
+    /// contain is still a measurement, not a golden id.
     next_token: u32,
     /// That logit's value.
     next_value: f32,
@@ -3725,6 +3728,15 @@ pub const Model = struct {
         // model's space, not one layer's 512.
         assert(report.hot_slabs + report.cold_slabs ==
             self.tier.?.geometry.slab_count);
+    }
+
+    /// Returns the model to its start-of-sequence state: every layer cache, the
+    /// PLE conv and n-gram history, and the mRoPE tables. `forward` at
+    /// `state.length == 0` reads those caches, so a forward that runs after a
+    /// probe must reset first or it silently attends to the probe's state.
+    pub fn reset(self: *Model) !void {
+        try setCurrent(self.session);
+        try self.exec_model.reset();
     }
 
     /// Runs **one** forward over `ids` — the model's only forward
@@ -8264,6 +8276,20 @@ pub export fn inferno_model_cold_slab_loaded(
     return code_ok;
 }
 
+/// Returns a loaded model to its start-of-sequence state, so the next forward
+/// at token zero starts where a first forward would.
+pub export fn inferno_model_reset_loaded(model: ?*Model) i32 {
+    const self = model orelse return code_invalid_argument;
+    self.reset() catch |err| {
+        std.debug.print(
+            "inferno_model_reset_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
 /// Runs ONE forward over `count` token ids and reports the next-token argmax,
 /// the per-layer finiteness mask, the wall time and the tier's cold-fetch cost.
 pub export fn inferno_model_forward_loaded(
@@ -8288,6 +8314,50 @@ pub export fn inferno_model_forward_loaded(
         );
         return codeFor(err);
     };
+    return code_ok;
+}
+
+/// Runs ONE forward over `count` ids — the same forward
+/// `inferno_model_forward_loaded` runs, not a second chain — and copies every
+/// row's logits, so a caller can compare a whole short context against a
+/// published reference instead of one argmax. `out` is `[count][vocab]` f32,
+/// row-major; `capacity` is bytes and a short buffer is refused, never
+/// truncated.
+pub export fn inferno_model_forward_logits_loaded(
+    model: ?*Model,
+    ids: ?[*]const u32,
+    count: u32,
+    out: ?[*]f32,
+    capacity: u64,
+    report: ?*ForwardReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const logits_out = out orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    if (count == 0 or count > self.exec_model.state.tokens_max) {
+        return code_out_of_range;
+    } else {
+        assert(count > 0);
+    }
+    const values: u64 = @as(u64, count) * self.vocab;
+    if (capacity < values * @sizeOf(f32)) {
+        return code_out_of_range;
+    } else {
+        assert(capacity >= values * @sizeOf(f32));
+    }
+    setCurrentFor(self) catch return code_device;
+    self.runForwardLoaded(source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_forward_logits_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    self.exec_model.state.downloadF32(
+        &self.exec_model.state.logits,
+        logits_out[0..@intCast(values)],
+    ) catch return code_device;
     return code_ok;
 }
 
