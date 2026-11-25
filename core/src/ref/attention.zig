@@ -569,7 +569,13 @@ fn top_blocks(scores: []const f32, count: usize, order: []u32) void {
 }
 
 /// Query/key/value projections, per-head norms, RoPE and the cache append.
-fn forward_projections(
+///
+/// Public, with `forward_attend` and `forward_output` below, because the loaded
+/// path's per-phase measurement compares the engine against the oracle phase by
+/// phase, and the oracle is this function — not a second one in the harness.
+/// `forward` is these three after `forward_indexer`, in this order, and nothing
+/// else changes.
+pub fn forward_projections(
     input: []const f32,
     tokens: u32,
     positions: []const u32,
@@ -727,7 +733,7 @@ fn forward_key_head(
 }
 
 /// Causal, indexer-masked GQA.
-fn forward_attend(
+pub fn forward_attend(
     tokens: u32,
     positions: []const u32,
     state: *const State,
@@ -780,7 +786,7 @@ fn forward_attend(
 }
 
 /// `attn_out * sigmoid(gate)`, then `o_proj`.
-fn forward_output(
+pub fn forward_output(
     tokens: u32,
     weights: *const Weights,
     scratch: *Scratch,

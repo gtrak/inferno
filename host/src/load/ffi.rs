@@ -286,6 +286,39 @@ pub struct PleReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `AttentionReport`: the real
+/// indexed-attention block's phases, each against `ref/attention.zig` over the
+/// same widened bytes. Reported, never gated (plan.md 7e);
+/// `rows_selected_mismatch` is an integer comparison, so zero is the claim.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct AttentionReport {
+    pub layer: u32,
+    pub tokens: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub index_dim: u32,
+    pub selected_slots: u32,
+    /// Rows whose selected KV token list is the reference's, position for
+    /// position.
+    pub rows_selected_match: u32,
+    /// Rows where the two disagree. Zero is the claim: the tokens are integers.
+    pub rows_selected_mismatch: u32,
+    /// Bit `i` set when phase `i`'s output is entirely finite.
+    pub finite: u32,
+    pub padding: u32,
+    pub padding2: u32,
+    pub index_qk_rel_rms: f64,
+    pub index_query_rel_rms: f64,
+    pub query_rel_rms: f64,
+    pub key_rel_rms: f64,
+    pub value_rel_rms: f64,
+    pub attend_rel_rms: f64,
+    pub block_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
 /// The mirror of `model/loaded.zig`'s `MoeReport`: layer 0's whole routed MoE
 /// block through the all-512 tier, each product against `ref/moe.zig`.
 /// Reported, never gated (plan.md 7e).
@@ -485,6 +518,21 @@ unsafe extern "C" {
         report: *mut BlockReport,
     ) -> i32;
     fn inferno_model_reset_gdn_block_loaded(model: *mut inferno_loaded_model, layer: u32) -> i32;
+    fn inferno_model_run_attention_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        digest: *mut u64,
+    ) -> i32;
+    fn inferno_model_reset_attention_loaded(model: *mut inferno_loaded_model, layer: u32) -> i32;
+    fn inferno_model_measure_attention_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        report: *mut AttentionReport,
+    ) -> i32;
     fn inferno_model_run_phases_loaded(
         model: *mut inferno_loaded_model,
         layer: u32,
@@ -1075,6 +1123,64 @@ impl LoadedModel {
             )
         })?;
         Ok(report)
+    }
+
+    /// Runs one staged indexed-attention layer's block — the forward's own —
+    /// over `ids`, writing this rank's `stream_out` rows to `out` and returning
+    /// a digest of the output and every row's KV selection.
+    ///
+    /// The block reads the checkpoint's interleaved `q_proj` per head, the
+    /// per-head norms, mRoPE, the KV cache carved from the placement's
+    /// reservation, the indexer's block scoring and this rank's `o_proj` rows.
+    /// Two runs from a reset cache must return the same digest; that is a
+    /// determinism claim, not a quality one.
+    ///
+    pub fn run_attention_block(&mut self, layer: u32, ids: &[u32]) -> Result<u64, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut digest: u64 = 0;
+        // SAFETY: the handle is live, `ids` holds `count` ids and `digest` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_run_attention_loaded(self.handle, layer, ids.as_ptr(), count, &mut digest)
+        })?;
+        Ok(digest)
+    }
+
+    /// Runs the real indexed-attention block — the forward's own — and returns
+    /// each phase against `ref/attention.zig` over the same widened bytes, plus
+    /// how many rows' KV selections the two agree on.
+    pub fn measure_attention(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+    ) -> Result<AttentionReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = AttentionReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_measure_attention_loaded(
+                self.handle,
+                layer,
+                ids.as_ptr(),
+                count,
+                &mut report,
+            )
+        })?;
+        Ok(report)
+    }
+
+    /// Zeroes one staged indexed-attention block's caches, so the next
+    /// `run_attention_block` starts where the first one did.
+    pub fn reset_attention_block(&mut self, layer: u32) -> Result<(), LoadError> {
+        // SAFETY: the handle is live.
+        check(unsafe { inferno_model_reset_attention_loaded(self.handle, layer) })
     }
 
     /// Runs the phases around a staged layer's block — `hyperMix`, the

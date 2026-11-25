@@ -173,6 +173,20 @@ pub const LoadedKind = enum(u8) {
     mlp_hc_mix_down,
     mlp_hc_mix_up,
     mlp_hc_inject,
+    /// The attention block's projections. `o_proj` is `.out_proj`, the same
+    /// slot a GDN block's output projection takes; `q_proj` is the checkpoint's
+    /// interleaved `[(query, gate) per head]` matrix, split per head by the
+    /// block, never copied.
+    attn_q_proj,
+    attn_k_proj,
+    attn_v_proj,
+    /// The two per-head norms, bf16 `[head_dim]` in the checkpoint.
+    attn_q_norm,
+    attn_k_norm,
+    /// The indexer's projection and the two vectors its group norms read.
+    index_qk_proj,
+    index_q_norm,
+    index_k_norm,
     /// The MoE block's router `[num_experts, hidden]`, bf16.
     router,
     /// The shared expert's three bf16 projections and its sigmoid gate
@@ -181,6 +195,26 @@ pub const LoadedKind = enum(u8) {
     shared_up,
     shared_down,
     shared_gate_logit,
+
+    /// Whether this kind is one the attention block reads. Used by the binder
+    /// to resolve the nine tensors of an indexed-attention layer.
+    pub fn isAttention(self: LoadedKind) bool {
+        assert(@intFromEnum(self) <= @intFromEnum(LoadedKind.shared_gate_logit));
+
+        return switch (self) {
+            .attn_q_proj,
+            .attn_k_proj,
+            .attn_v_proj,
+            .out_proj,
+            .attn_q_norm,
+            .attn_k_norm,
+            .index_qk_proj,
+            .index_q_norm,
+            .index_k_norm,
+            => true,
+            else => false,
+        };
+    }
 
     pub fn check(self: LoadedKind) void {
         assert(@intFromEnum(self) <= @intFromEnum(LoadedKind.shared_gate_logit));
@@ -259,6 +293,14 @@ pub const LoadedParams = struct {
     /// f32 `[hidden]`: `shared_expert_gate`, the sigmoid gate's weights. Five
     /// KiB, widened once because `model_moe_combine` reads f32.
     shared_gate: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[heads * head_dim]`: `q_norm` repeated once per head, because
+    /// `ew_rmsnorm_grouped` indexes its weight by the group.
+    q_norm: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[kv_heads * head_dim]`: `k_norm` tiled the same way.
+    k_norm: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[index_dim]` each: the indexer's query and key group norms.
+    index_q_norm: ?cuda_context.DeviceBuffer = null,
+    index_k_norm: ?cuda_context.DeviceBuffer = null,
 
     /// Whether every parameter a GatedDeltaNet block reads is present.
     pub fn isComplete(self: LoadedParams) bool {
@@ -266,8 +308,18 @@ pub const LoadedParams = struct {
             self.a_log != null and self.dt_bias != null;
     }
 
+    /// Whether every parameter an indexed-attention block reads is present.
+    pub fn isAttentionComplete(self: LoadedParams) bool {
+        return self.q_norm != null and self.k_norm != null and
+            self.index_q_norm != null and self.index_k_norm != null;
+    }
+
     /// Releases whatever was widened; a half-built set frees only its own.
     pub fn deinit(self: *LoadedParams) void {
+        if (self.index_k_norm) |buffer| buffer.free();
+        if (self.index_q_norm) |buffer| buffer.free();
+        if (self.k_norm) |buffer| buffer.free();
+        if (self.q_norm) |buffer| buffer.free();
         if (self.shared_gate) |buffer| buffer.free();
         if (self.conv) |buffer| buffer.free();
         if (self.norm) |buffer| buffer.free();
@@ -2314,6 +2366,65 @@ pub const Model = struct {
         assert(stats.rows == out_weight.matrix.rows);
     }
 
+    /// Runs the staged indexed-attention block — layer 3 today — over `ids`'s
+    /// embedding rows, leaving every phase's buffer where the forward leaves
+    /// it: `index_projected`, `index_query`, `index_selected`, `attn_query_bf16`,
+    /// the KV cache rows `[0, ids.len)`, `attn_out` and `stream_out`.
+    ///
+    /// It is the forward's own block (`attentionBlock`), not a second one; the
+    /// only thing it does is the embedding gather `forward` would do, because a
+    /// block on its own has no residual stream to read.
+    pub fn runLoadedAttention(self: *Model, index: u32, ids: []const u32) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        self.checkConfigAgrees(loaded);
+        const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        assert(self.plan.layer(layer.index).kind == .indexed_attention);
+
+        const tokens: u32 = @intCast(ids.len);
+        try self.loadEmbeddingBf16(loaded, ids);
+        const hidden: u32 = self.config.hidden_size;
+        const values: usize = ids.len * hidden;
+        assert(self.embed_host.len >= values);
+        assert(self.embed_bf16.len >= values * bf16_bytes_int);
+        toF32(
+            self.embed_host[0..values],
+            self.embed_bf16[0 .. values * bf16_bytes_int],
+        );
+        try self.state.uploadF32(&self.state.stream_in, self.embed_host[0..values]);
+        try self.uploadPositions(tokens, 0);
+        try self.attentionBlock(index, tokens, 0);
+        if (guards.enabled()) {
+            try self.state.verifyGuards();
+        } else {
+            assert(!guards.enabled());
+        }
+    }
+
+    /// The KV tokens one row's selection can name: the width of the gather
+    /// buffers, and so the stride of `index_selected`. Public because a
+    /// measurement downloads that buffer with the size it was launched with.
+    pub fn indexerSlots(self: *const Model) u32 {
+        assert(self.state.index_selected.bytes > 0);
+
+        return self.attentionShapes().slots();
+    }
+
+    /// Zeroes one indexed-attention layer's caches (the KV rows and the
+    /// indexer's keys and pooled blocks), so the same block run starts from the
+    /// same place twice.
+    pub fn resetAttentionState(self: *Model, index: u32) !void {
+        assert(index < self.plan.layer_count);
+        assert(self.plan.layer(index).kind == .indexed_attention);
+
+        try self.state.resetLayer(index);
+        assert(self.state.hasLayer(index));
+    }
+
     /// Zeroes one decoder layer's caches (the GDN conv history and recurrent
     /// state) so the same block run starts from the same place twice. The
     /// determinism harness calls this between two runs; the whole-model reset
@@ -3223,7 +3334,325 @@ pub const Model = struct {
     }
 
     /// The indexed-attention block over `stream_in`, writing `stream_out`.
+    /// The indexed-attention block over `stream_in`, writing `stream_out`: one
+    /// dispatch on the weight source, as `gdnBlock` is. The fixture's f32 upload
+    /// goes through the f32 matmul; the checkpoint's BF16 views through the
+    /// kernels the real decode path reads them with, and the four vectors the
+    /// group norms read in f32 are widened once at bind.
     fn attentionBlock(self: *Model, index: u32, tokens: u32, past: u32) !void {
+        assert(index < self.plan.layer_count);
+        assert(tokens > 0);
+
+        switch (self.weights) {
+            .fixture => try self.attentionBlockFixture(index, tokens, past),
+            .loaded => |loaded| {
+                const layer = loaded.layer(index) orelse
+                    return error.LayerNotBound;
+                try self.attentionBlockLoaded(layer, tokens, past);
+            },
+        }
+    }
+
+    /// The block on the checkpoint's own bytes: `q_proj` split per head (the
+    /// checkpoint interleaves the query and gate blocks of each head, so the
+    /// split is two launches into the buffers their consumers already read, not
+    /// a copy), `k_proj`/`v_proj` whole, `q_norm`/`k_norm` on the widened
+    /// parameters, mRoPE and the KV append, the indexer, the gathered softmax
+    /// and this rank's `o_proj` rows.
+    fn attentionBlockLoaded(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        past: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        assert(layer.index < self.plan.layer_count);
+
+        var timer = try std.time.Timer.start();
+        const config = &self.config;
+        const heads: u32 = config.num_attention_heads;
+        const head_dim: u32 = config.head_dim;
+        const width: u32 = heads * head_dim;
+        const kv_dim: u32 = config.num_key_value_heads * head_dim;
+        if (self.plan.layer(layer.index).kind != .indexed_attention) {
+            return error.LayerKind;
+        } else {
+            assert(self.plan.layer(layer.index).kind == .indexed_attention);
+        }
+        const params = layer.params;
+        if (!params.isAttentionComplete()) {
+            return error.ParameterNotBound;
+        } else {
+            assert(params.isAttentionComplete());
+        }
+        const q_weight = layer.findKind(.attn_q_proj) orelse
+            return error.LayerNotBound;
+        const k_weight = layer.findKind(.attn_k_proj) orelse
+            return error.LayerNotBound;
+        const v_weight = layer.findKind(.attn_v_proj) orelse
+            return error.LayerNotBound;
+        const index_weight = layer.findKind(.index_qk_proj) orelse
+            return error.LayerNotBound;
+        const out_weight = layer.findTensor(.out_proj) orelse
+            return error.LayerNotBound;
+        out_weight.matrix.check();
+        assert(q_weight.rows == 2 * width);
+        assert(q_weight.cols == config.hidden_size);
+        assert(k_weight.rows == kv_dim and v_weight.rows == kv_dim);
+        assert(out_weight.matrix.cols == width);
+        assert(index_weight.cols == config.hidden_size);
+        assert(out_weight.first_row + out_weight.matrix.rows <= config.hidden_size);
+        // The scope is the loaded model's: a layer it reserved no cache for is
+        // a named refusal, not a dereference of an absent optional.
+        const cache = if (self.state.hasLayer(layer.index))
+            &self.state.layers[layer.index].attention.?
+        else
+            return error.LayerNotCached;
+
+        try self.projectQHeads(q_weight, tokens);
+        std.debug.print("attn: q split done\n", .{});
+        try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
+        try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
+        try elementwise.launchRmsnorm(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
+            .{
+                .x = self.state.attn_query.pointer,
+                .weight = params.q_norm.?.pointer,
+                .out = self.state.attn_out_f32.pointer,
+            },
+            .{ .rows = tokens, .columns = width, .group = head_dim },
+            config.rms_norm_eps,
+        );
+        try elementwise.launchRmsnorm(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
+            .{
+                .x = self.state.attn_key.pointer,
+                .weight = params.k_norm.?.pointer,
+                .out = self.state.gdn_normed_f32.pointer,
+            },
+            .{ .rows = tokens, .columns = kv_dim, .group = head_dim },
+            config.rms_norm_eps,
+        );
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.attn_out_f32.pointer,
+            self.state.attn_query_bf16.pointer,
+            tokens * width,
+        );
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.gdn_normed_f32.pointer,
+            self.state.attn_key_bf16.pointer,
+            tokens * kv_dim,
+        );
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.attn_value.pointer,
+            self.state.attn_value_bf16.pointer,
+            tokens * kv_dim,
+        );
+        std.debug.print("attn: norms done\n", .{});
+        try self.ropeAndCache(tokens, past, cache);
+        try self.indexer(
+            tokens,
+            past,
+            index_weight.data,
+            params.index_q_norm.?,
+            params.index_k_norm.?,
+            cache,
+        );
+        std.debug.print("attn: indexed\n", .{});
+        try self.attend(tokens, past, cache);
+        std.debug.print("attn: attended\n", .{});
+        try self.attentionOutputLoaded(tokens, out_weight);
+        self.timings.attention_ns += timer.lap();
+    }
+
+    /// The interleaved `q_proj` of the checkpoint, split per head into the
+    /// buffers the norm and the rotation read: `(((query, gate) per head))`.
+    /// Two launches per head, each a row block of the one weight, so the
+    /// checkpoint's layout costs a launch and no copy.
+    fn projectQHeads(self: *Model, weight: Bf16Matrix, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(weight.rows > 0);
+
+        const config = &self.config;
+        const heads: u32 = config.num_attention_heads;
+        const head_dim: u32 = config.head_dim;
+        const width: u32 = heads * head_dim;
+        const hidden: u32 = config.hidden_size;
+        weight.check();
+        assert(weight.rows == 2 * width);
+        assert(weight.cols == hidden);
+        assert(self.state.attn_query.bytes >= @as(u64, tokens) * width * 4);
+        assert(self.state.attn_gate.bytes >= @as(u64, tokens) * width * 4);
+        const block_bytes: u64 = @as(u64, head_dim) * hidden * bf16_bytes;
+        for (0..tokens) |token| {
+            const x = state_module.view(
+                &self.state.stream_in,
+                @as(u64, token) * hidden * 4,
+                @as(u64, hidden) * 4,
+            );
+            for (0..heads) |head| {
+                const start: u64 = @as(u64, head) * 2 * head_dim * hidden *
+                    bf16_bytes;
+                const offset: u64 = @as(u64, token) * width * 4 +
+                    @as(u64, head) * head_dim * 4;
+                try self.projectBlock(
+                    x.pointer,
+                    state_module.view(&weight.data, start, block_bytes),
+                    state_module.view(&self.state.attn_query, offset, block_bytes / 2),
+                    hidden,
+                    head_dim,
+                );
+                try self.projectBlock(
+                    x.pointer,
+                    state_module.view(&weight.data, start + block_bytes, block_bytes),
+                    state_module.view(&self.state.attn_gate, offset, block_bytes / 2),
+                    hidden,
+                    head_dim,
+                );
+            }
+        }
+    }
+
+    /// One row of a bf16 weight applied to the f32 residual, straight into
+    /// `out`: the shared body of the attention block's projections.
+    fn projectBlock(
+        self: *Model,
+        x: cuda_driver.DevicePtr,
+        weight: cuda_context.DeviceBuffer,
+        out: cuda_context.DeviceBuffer,
+        in_features: u32,
+        out_features: u32,
+    ) !void {
+        assert(in_features > 0);
+        assert(out_features > 0);
+        assert(weight.bytes >= @as(u64, out_features) * in_features *
+            bf16_bytes);
+        assert(out.bytes >= @as(u64, out_features) * 4);
+
+        try self.ple.project(.{
+            .x = x,
+            .weight = weight.pointer,
+            .out = out.pointer,
+            .rows = 1,
+            .in_features = in_features,
+            .out_features = out_features,
+        });
+    }
+
+    /// A whole bf16 weight applied to the f32 residual, token by token, this
+    /// rank's `weight.rows` rows of `destination` starting at `first_row`.
+    fn projectRows(
+        self: *Model,
+        weight: Bf16Matrix,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+        first_row: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_width > 0);
+        assert(weight.rows > 0);
+
+        const config = &self.config;
+        const hidden: u32 = config.hidden_size;
+        weight.check();
+        assert(weight.cols == hidden);
+        assert(first_row + weight.rows <= row_width);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
+        for (0..tokens) |token| {
+            try self.projectBlock(
+                state_module.view(
+                    &self.state.stream_in,
+                    @as(u64, token) * hidden * 4,
+                    @as(u64, hidden) * 4,
+                ).pointer,
+                weight.data,
+                state_module.view(
+                    destination,
+                    @as(u64, token) * row_width * 4 +
+                        @as(u64, first_row) * 4,
+                    @as(u64, weight.rows) * 4,
+                ),
+                hidden,
+                weight.rows,
+            );
+        }
+    }
+
+    /// `attn_out * sigmoid(gate)`, then this rank's `o_proj` rows into
+    /// `stream_out` at the row offset the bound view names.
+    fn attentionOutputLoaded(
+        self: *Model,
+        tokens: u32,
+        out: LoadedTensor,
+    ) !void {
+        assert(tokens > 0);
+        assert(out.kind == .out_proj);
+
+        const config = &self.config;
+        const width: u32 = config.num_attention_heads * config.head_dim;
+        const hidden: u32 = config.hidden_size;
+        const elements: u32 = tokens * width;
+        const rows: u32 = out.matrix.rows;
+        assert(out.matrix.cols == width);
+        assert(out.first_row + rows <= hidden);
+        const source = state_module.view(
+            &self.state.attn_out,
+            0,
+            @as(u64, elements) * bf16_bytes,
+        );
+        const target = state_module.view(
+            &self.state.attn_out_f32,
+            0,
+            @as(u64, elements) * 4,
+        );
+        try moe.launchConvertF32(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &source,
+            elements,
+            &target,
+        );
+        try glue.launchSigmoidMul(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            target.pointer,
+            self.state.attn_gate.pointer,
+            self.state.attn_gated.pointer,
+            elements,
+        );
+        for (0..tokens) |token| {
+            try self.projectBlock(
+                state_module.view(
+                    &self.state.attn_gated,
+                    @as(u64, token) * width * 4,
+                    @as(u64, width) * 4,
+                ).pointer,
+                out.matrix.data,
+                state_module.view(
+                    &self.state.stream_out,
+                    @as(u64, token) * hidden * 4 +
+                        @as(u64, out.first_row) * 4,
+                    @as(u64, rows) * 4,
+                ),
+                width,
+                rows,
+            );
+        }
+        assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
+    }
+
+    /// The fixture's block: f32 projections through the f32 matmul.
+    fn attentionBlockFixture(self: *Model, index: u32, tokens: u32, past: u32) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
 
@@ -3283,7 +3712,14 @@ pub const Model = struct {
             tokens * kv_dim,
         );
         try self.ropeAndCache(tokens, past, cache);
-        try self.indexer(tokens, past, weights, cache);
+        try self.indexer(
+            tokens,
+            past,
+            weights.index_qk_proj,
+            weights.q_layernorm,
+            weights.k_layernorm,
+            cache,
+        );
         try self.attend(tokens, past, cache);
         try self.attentionOutput(tokens, weights);
         self.timings.attention_ns += timer.lap();
@@ -3352,7 +3788,9 @@ pub const Model = struct {
         self: *Model,
         tokens: u32,
         past: u32,
-        weights: *const load.AttentionWeights,
+        qk_proj: cuda_context.DeviceBuffer,
+        q_layernorm: cuda_context.DeviceBuffer,
+        k_layernorm: cuda_context.DeviceBuffer,
         cache: *const state_module.AttentionCache,
     ) !void {
         assert(tokens > 0);
@@ -3369,10 +3807,10 @@ pub const Model = struct {
         try self.ple.stream.synchronize();
         try self.attention.indexerScores(.{
             .hidden = self.state.stream_bf16.pointer,
-            .weight = weights.index_qk_proj.pointer,
+            .weight = qk_proj.pointer,
             .projected = self.state.index_projected.pointer,
-            .q_layernorm = weights.q_layernorm.pointer,
-            .k_layernorm = weights.k_layernorm.pointer,
+            .q_layernorm = q_layernorm.pointer,
+            .k_layernorm = k_layernorm.pointer,
             .queries = self.state.index_query.pointer,
             .index_keys = cache.index_keys.pointer,
             .pooled = cache.index_pooled.pointer,

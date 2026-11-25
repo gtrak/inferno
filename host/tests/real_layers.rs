@@ -291,6 +291,7 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     );
 
     check_gdn_block(&mut model);
+    check_attention_block(&mut model);
     check_ple(&mut model);
     check_phases(&mut model);
     check_cold_slab(&mut model);
@@ -415,6 +416,93 @@ fn check_gdn_block(model: &mut LoadedModel) {
             "two runs of the block disagreed at value {index}"
         );
     }
+}
+
+/// The real indexed-attention block — layer 3, the indexed layer the checkpoint's
+/// `config.layer_types` names — through the forward's own `runLoadedAttention`:
+/// the checkpoint's interleaved `q_proj` split per head, `k_proj`/`v_proj`,
+/// `q_norm`/`k_norm` on the widened parameters, mRoPE, the KV append into the
+/// carve, the indexer's block scoring and selection, the gathered softmax and
+/// this rank's `o_proj` rows.
+///
+/// Reported, never gated (plan.md 7e): what is gated here is that the block
+/// runs at all on real bytes, that every value it wrote is finite, that each row
+/// selected a KV token, and that two runs from a zeroed cache are bit-identical.
+/// The per-phase relative RMS against `ref/attention.zig` is the next lane's
+/// number, not this test's.
+fn check_attention_block(model: &mut LoadedModel) {
+    // The same five-token prefill the GDN block is measured on.
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let report = model
+        .measure_attention(INDEXED_LAYER, &ids)
+        .expect("the indexed-attention block runs on real bytes");
+    assert_eq!(INDEXED_LAYER, report.layer);
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(5, report.tokens, "a five-token prefill is the measurement");
+    assert_eq!(
+        0x7f, report.finite,
+        "a phase the attention block wrote is not finite"
+    );
+    assert_eq!(
+        0, report.rows_selected_mismatch,
+        "the device's KV selection is not the reference's: {} of {} rows agree",
+        report.rows_selected_match, report.tokens
+    );
+    assert!(report.elapsed_ns > 0, "the block took no time");
+    for (named, value) in [
+        ("index qk_proj", report.index_qk_rel_rms),
+        ("index query norm+rope", report.index_query_rel_rms),
+        ("q_norm+rope", report.query_rel_rms),
+        ("k_norm+rope+KV write", report.key_rel_rms),
+        ("v_proj+KV write", report.value_rel_rms),
+        ("attended values", report.attend_rel_rms),
+        ("o_proj (block)", report.block_rel_rms),
+    ] {
+        assert!(value.is_finite(), "phase {named} has no relative RMS");
+    }
+    eprintln!(
+        "layer 3 attention block: {} tokens, {} heads x {}, KV {} x {}, \
+         index dim {} x {} slots, selected rows {}/{} exact, {} ns",
+        report.tokens,
+        report.heads,
+        report.head_dim,
+        report.kv_heads,
+        report.head_dim,
+        report.index_dim,
+        report.selected_slots,
+        report.rows_selected_match,
+        report.tokens,
+        report.elapsed_ns,
+    );
+    eprintln!(
+        "  index qk_proj {:.3e} | index query {:.3e} | q {:.3e} | k {:.3e} | \
+         v {:.3e} | attend {:.3e} | block {:.3e}",
+        report.index_qk_rel_rms,
+        report.index_query_rel_rms,
+        report.query_rel_rms,
+        report.key_rel_rms,
+        report.value_rel_rms,
+        report.attend_rel_rms,
+        report.block_rel_rms,
+    );
+
+    let first = model
+        .run_attention_block(INDEXED_LAYER, &ids)
+        .expect("the indexed-attention block runs on real bytes");
+    assert_ne!(0, first, "the block's digest is the empty fold");
+
+    // Determinism from the same state: zero the KV and indexer caches, run the
+    // same ids, and require the digest to agree. A drift is not rounding.
+    model
+        .reset_attention_block(INDEXED_LAYER)
+        .expect("the attention block's caches reset");
+    let second = model
+        .run_attention_block(INDEXED_LAYER, &ids)
+        .expect("the attention block runs a second time");
+    assert_eq!(
+        first, second,
+        "two runs of the attention block from a zeroed cache disagreed"
+    );
 }
 
 /// The real PLE layer's block — layer 1, the one the checkpoint names in
