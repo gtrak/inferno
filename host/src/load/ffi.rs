@@ -352,8 +352,13 @@ pub struct MoeReport {
     pub cold_selected: u32,
     /// Fetch-pool moves those cold selections actually issued.
     pub cold_fetched: u32,
+    /// Slabs the plan kept in the arena (read in place) and addresses the tier
+    /// assembles from the checkpoint mapping on demand.
     pub hot_slabs: u32,
     pub cold_slabs: u32,
+    /// Wall time this block's cold fetches took, and the bytes they moved.
+    pub cold_fetch_ns: u64,
+    pub cold_fetch_bytes: u64,
     /// Bits 0..=3: gate/up, activation, down, and the block output finite.
     pub finite: u32,
     /// Slabs the fetch pool holds, measured from free VRAM.
@@ -413,6 +418,57 @@ pub struct ColdSlabReport {
     pub image_digest: u64,
     pub rel_rms: f64,
     pub covered_bytes: u64,
+}
+
+/// The mirror of `model/loaded.zig`'s `TierSlabReport`: one slab's resolution
+/// through the whole-model tier against the image the checkpoint holds for the
+/// same (layer, expert). `equal` is the gate: a tier indexed by one layer's
+/// slab ids answers another layer with the wrong bytes while every count and
+/// every byte total still looks healthy.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct TierSlabReport {
+    pub layer: u32,
+    pub expert: u32,
+    /// The tier's own address for this pair: `layer * owners + expert`.
+    pub address: u32,
+    /// 1 when the plan kept this slab in the arena, i.e. it is read in place.
+    pub hot: u32,
+    pub device_slot: u32,
+    pub records: u32,
+    pub slab_bytes: u64,
+    pub fetched_digest: u64,
+    pub assembled_digest: u64,
+    pub equal: u32,
+    /// Wall time the fetch took; zero when the slab was already resident.
+    pub fetch_ns: u64,
+}
+
+/// The mirror of `model/loaded.zig`'s `ForwardReport`: **one** whole forward of
+/// the loaded model — the embedding gather, all 48 decoder layers, the final
+/// mixer and the head — with the argmax of the last row and whether the residual
+/// stayed finite at every layer.
+///
+/// One greedy step, not an answer: there is no golden token id for this
+/// checkpoint at this precision, so the first id is a measurement and not a
+/// claim about the model (quality is I-031's, on the published trace).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ForwardReport {
+    pub rank: u32,
+    pub device_index: u32,
+    pub tokens: u32,
+    pub layers: u32,
+    pub next_token: u32,
+    pub next_value: f32,
+    /// Bit `i` set when layer `i`'s residual was entirely finite.
+    pub layer_finite: u64,
+    /// 1 when every layer's bit is set.
+    pub all_finite: u32,
+    pub cold_fetches: u32,
+    pub cold_fetch_ns: u64,
+    pub elapsed_ns: u64,
+    pub tier_pinned_bytes: u64,
 }
 
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
@@ -591,6 +647,18 @@ unsafe extern "C" {
         layer: u32,
         expert: u32,
         report: *mut ColdSlabReport,
+    ) -> i32;
+    fn inferno_model_tier_slab_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        expert: u32,
+        report: *mut TierSlabReport,
+    ) -> i32;
+    fn inferno_model_forward_loaded(
+        model: *mut inferno_loaded_model,
+        ids: *const u32,
+        count: u32,
+        report: *mut ForwardReport,
     ) -> i32;
 }
 
@@ -1308,6 +1376,31 @@ impl LoadedModel {
         let mut report = ColdSlabReport::default();
         // SAFETY: the handle is live and `report` is a valid out-parameter.
         check(unsafe { inferno_model_cold_slab_loaded(self.handle, layer, expert, &mut report) })?;
+        Ok(report)
+    }
+
+    /// Resolves one `(layer, expert)` through the whole-model tier and reports
+    /// the bytes it served against the image the checkpoint holds for the same
+    /// pair. The layer is named because the tier's address space spans the
+    /// model: an expert id alone cannot say which layer's slab to read.
+    pub fn tier_slab(&mut self, layer: u32, expert: u32) -> Result<TierSlabReport, LoadError> {
+        let mut report = TierSlabReport::default();
+        // SAFETY: the handle is live and `report` is a valid out-parameter.
+        check(unsafe { inferno_model_tier_slab_loaded(self.handle, layer, expert, &mut report) })?;
+        Ok(report)
+    }
+
+    /// Runs **one** forward over the given ids — the model's only forward — and
+    /// reports the next-token argmax, whether the residual stayed finite at
+    /// every layer, the wall time and the tier's cold-fetch cost.
+    pub fn forward_ids(&mut self, ids: &[u32]) -> Result<ForwardReport, LoadError> {
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::InvalidArgument)?;
+        let mut report = ForwardReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_forward_loaded(self.handle, ids.as_ptr(), count, &mut report)
+        })?;
         Ok(report)
     }
 

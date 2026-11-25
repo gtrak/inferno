@@ -1,14 +1,21 @@
 //! The real checkpoint's decoder-layer weights, measured against the fp32
 //! oracle (I-017c stage B).
 //!
-//! Two layers are staged: layer 0, a GatedDeltaNet (linear attention) block, and
-//! layer 3, an indexed-attention block (`config.layer_types`). The core binds
-//! each of their twenty-two tensors to the arena slot the load wrote — the
-//! attention block's nine, both hyper-connection blocks' four each, the router,
-//! the shared expert and its gate — and probes them: for a matrix, the GEMV
-//! kernel that will read it against an f32 dot product over the *same bytes* out
-//! of the checkpoint's mapping; for a parameter vector, the bound bytes against
-//! the mapping's, which have no contraction to get wrong.
+//! **All 48 layers are bound** (I-017c stage R): every layer of the plan, its
+//! twenty-two tensors bound to the arena slot the load wrote — the attention
+//! block's nine, both hyper-connection blocks' four each, the router, the shared
+//! expert and its gate (1,056 views) — and probed layer by layer: for a matrix,
+//! the GEMV kernel that will read it against an f32 dot product over the *same
+//! bytes* out of the checkpoint's mapping; for a parameter vector, the bound
+//! bytes against the mapping's, which have no contraction to get wrong.
+//!
+//! **The expert tier is the whole model's** (stage R): one address space over
+//! every (layer, expert) this deployment owns, so a fetch can never resolve to
+//! another layer's slab. `check_tier_resolution` is the gate: the bytes a fetch
+//! serves for layer 0 and for layer 40 are each compared, byte for byte, with
+//! the image the checkpoint holds for that pair. A tier still indexed by one
+//! layer's slab ids passes every count and every byte total and fails exactly
+//! this comparison.
 //!
 //! **What this proves and what it does not.** It proves the views — dtype,
 //! offset, row split, column order — are the checkpoint's own bytes, tensor by
@@ -78,6 +85,20 @@ const ROLE_INDEXER: u32 = 15;
 /// Layers the issue stages: a GatedDeltaNet block and an indexed-attention one.
 const LINEAR_LAYER: u32 = 0;
 const INDEXED_LAYER: u32 = 3;
+
+/// The model's decoder layers: every one of them binds.
+const LAYERS: u32 = 48;
+
+/// Experts of one layer. The single-device deployment routes over every one, so
+/// its tier address space is `LAYERS * EXPERTS`.
+const EXPERTS: u32 = 512;
+
+/// The most a bound view may differ from the f32 oracle over the same bytes,
+/// relative RMS. Derived from the dtype: a bf16 GEMV's output rounds one
+/// operand to 2^-9 = 1.95e-3, and the measured sweep is 1.5e-3 .. 2.5e-3, so
+/// this bound is ~5x the measurement and ~30x below the O(0.3-1) a wrong
+/// offset, row split or column order produces.
+const VIEW_TOL: f64 = 1e-2;
 
 /// The layer the checkpoint's `ple_layer_ids = [2]` names (1-based), i.e. the
 /// one with a PLE block.
@@ -289,24 +310,112 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     }
     eprintln!("layer {PLE_LAYER}: {written} decoder views, all finite");
 
-    // A layer nothing staged is refused rather than answered with silence.
+    // A layer outside the model is refused rather than answered with silence.
+    // Every layer 0..=47 binds now, so the boundary is what the probe has to
+    // refuse: an index past the plan is not a lookup that quietly returns
+    // nothing.
     let mut unbound = [TensorReport::default(); TENSORS_PER_LAYER];
     assert!(
-        model.layer_probe(2, &mut unbound).is_err(),
-        "layer 2 is not staged and must be refused"
+        model.layer_probe(LAYERS, &mut unbound).is_err(),
+        "layer {LAYERS} is outside the model and must be refused"
     );
 
+    check_all_layers_bound(&mut model);
     check_mixer(&mut model);
     check_gdn_block(&mut model);
     check_attention_block(&mut model);
     check_ple(&mut model);
     check_phases(&mut model);
     check_cold_slab(&mut model);
-    check_routed_moe(&mut model);
+    check_tier_resolution(&mut model, load.hot_slabs);
+    check_routed_moe(&mut model, load.hot_slabs);
     // Deliberately after the routed MoE, so the tier is already warm with that
     // block's residency: the three forwards here are the tier's second, third
     // and fourth uses, and nothing between them reopens it (I-044).
     check_layer_total(&mut model);
+    check_one_forward(&mut model);
+    check_forward_refuses_the_wrong_shape(&mut model);
+}
+
+/// **One forward, 48 layers, argmax** (stage R, M3): the loaded model's single
+/// forward — embed gather, every decoder layer, the final mixer, the head — over
+/// a fixed prompt, reporting the next-token argmax, whether the residual stayed
+/// finite at every layer, the wall time and what the tier's cold fetches cost.
+///
+/// **What this is not.** One greedy step is not an answer. There is no golden
+/// token id for this checkpoint at this precision in this repo (plan.md 7i puts
+/// quality on the published bf16 trace, and I-031 owns the grader), so the id
+/// below is a measurement: it says the path produces a token, not that the token
+/// is the model's. Coherence is I-031's job.
+///
+/// The prompt is short on purpose: the state carve's forward-buffer term is
+/// measured at a five-token bound (`placement.forward_buffer_bytes`), so the
+/// largest single forward this plan can carry is five ids. Twelve needs that
+/// plan term re-measured and its pinned baselines recomputed.
+fn check_one_forward(model: &mut LoadedModel) {
+    const PROMPT: [u32; 2] = [9707, 1879];
+    let report = model
+        .forward_ids(&PROMPT)
+        .expect("the model runs one forward over the prompt");
+    assert_eq!(PROMPT.len() as u32, report.tokens);
+    assert_eq!(LAYERS, report.layers, "the walk did not cover the model");
+    assert_eq!(
+        1, report.all_finite,
+        "the residual is not finite at every layer: mask {:#x} of {} layers",
+        report.layer_finite, report.layers
+    );
+    assert_eq!(
+        u64::MAX >> (64 - LAYERS),
+        report.layer_finite,
+        "the per-layer mask does not cover every layer"
+    );
+    assert!(
+        report.next_token < EXPERTS * 485,
+        "the argmax is not a vocabulary row"
+    );
+    assert!(
+        report.next_value.is_finite(),
+        "the argmax value is not finite"
+    );
+    assert!(report.elapsed_ns > 0, "the forward took no time");
+    assert!(
+        report.tier_pinned_bytes > 0,
+        "the tier pinned nothing, so the cold side is not measurable"
+    );
+    let (rss, peak) = resident_bytes();
+    eprintln!(
+        "ONE FORWARD: {} tokens, {} layers, next token {} (logit {:.6}), \
+         layer finite mask {:#x} ({} of {} layers), {} cold fetches in {} ns, \
+         {} ms wall, {} B pinned, RSS {} B, peak RSS {} B",
+        report.tokens,
+        report.layers,
+        report.next_token,
+        report.next_value,
+        report.layer_finite,
+        report.layer_finite.count_ones(),
+        report.layers,
+        report.cold_fetches,
+        report.cold_fetch_ns,
+        report.elapsed_ns as f64 / 1e6,
+        report.tier_pinned_bytes,
+        rss,
+        peak,
+    );
+    assert!(
+        report.cold_fetches > 0 && report.cold_fetch_ns > 0,
+        "a whole-model forward read no cold expert, so the tier was not exercised"
+    );
+}
+
+/// A forward over more ids than the state's token bound is refused, not
+/// truncated: the carve is sized for a bound and a longer prefill would write
+/// past its buffers.
+fn check_forward_refuses_the_wrong_shape(model: &mut LoadedModel) {
+    let too_long = vec![9707u32; 64];
+    assert!(
+        model.forward_ids(&too_long).is_err(),
+        "a 64-id forward must be refused by the token bound"
+    );
 }
 
 /// The head in replica mode: every vocabulary row in one view, every logit
@@ -792,11 +901,146 @@ fn check_cold_slab(model: &mut LoadedModel) {
     );
 }
 
-/// Layer 0's whole routed MoE block through the all-512 tier: 128 hot slabs
-/// from the load arena, 384 cold slabs pinned and fetched through a 12-slab
-/// pool. Every selected expert is measured against `ref/moe.zig` over the same
-/// checkpoint bytes, and the route's own hot/cold choices are counted.
-fn check_routed_moe(model: &mut LoadedModel) {
+/// Every decoder layer of the model binds its twenty-two views, and each view
+/// is the checkpoint's own bytes (I-017c stage R, M1).
+///
+/// This is the sweep the three-layer stage could not do: layer 2's
+/// `error.LayerNotBound` and the walk's two-layer stack were the refusal this
+/// closes. A view that bound another layer's rows would still be finite and
+/// still be the right shape, so the number that catches it is the per-tensor
+/// relative RMS against the f32 oracle over the same mapping bytes.
+fn check_all_layers_bound(model: &mut LoadedModel) {
+    let mut worst = 0.0f64;
+    let mut matrices = 0usize;
+    let mut parameters = 0usize;
+    for layer in 0..LAYERS {
+        let mut records = [TensorReport::default(); TENSORS_PER_LAYER];
+        let (written, _) = model
+            .layer_probe(layer, &mut records)
+            .unwrap_or_else(|error| panic!("layer {layer} does not bind: {error:?}"));
+        assert_eq!(
+            TENSORS_PER_LAYER, written,
+            "layer {layer} bound {written} views of the {TENSORS_PER_LAYER} it holds"
+        );
+        for record in &records[..written] {
+            assert_eq!(layer, record.layer, "a view names another layer");
+            assert_eq!(1, record.finite, "layer {layer}: a value is not finite");
+            assert!(
+                record.rel_rms.is_finite(),
+                "layer {layer}: role {} reported a non-finite relative RMS",
+                record.role
+            );
+            assert!(
+                record.rel_rms < VIEW_TOL,
+                "layer {layer} role {}: rel_rms {:.3e} is not a dtype rounding",
+                record.role,
+                record.rel_rms
+            );
+            assert_eq!(
+                record.bytes,
+                u64::from(record.rows) * u64::from(record.cols) * 2,
+                "layer {layer}: a view is not its matrix"
+            );
+            if record.kind == 1 {
+                matrices += 1;
+            } else {
+                parameters += 1;
+            }
+            worst = worst.max(record.rel_rms);
+        }
+    }
+    assert_eq!(
+        LAYERS as usize * TENSORS_PER_LAYER,
+        matrices + parameters,
+        "the sweep did not cover every view"
+    );
+    assert!(matrices > 0 && parameters > 0, "a kind of view is missing");
+    eprintln!(
+        "{LAYERS} layers bound: {matrices} matrices and {parameters} parameter vectors,          worst relative RMS {worst:.3e} (bound {VIEW_TOL:.0e})"
+    );
+}
+
+/// The tier resolves a fetch to the **layer that was asked for** (stage R, M2).
+///
+/// The layer-0-only tier served layer 40 with layer 0's slab and every count,
+/// every byte total and every pool statistic still agreed, so the only test that
+/// can see that defect compares bytes: the digest of what the tier served
+/// against the digest of `assembleSlab(layer, expert)` out of the checkpoint.
+///
+/// Two addresses, chosen because they take different paths: layer 0's expert 3
+/// is one of the arena's own slabs (`hot`), read in place with no copy, and
+/// layer 40's expert 3 is entirely cold — its plan slab is 40 x 128 + 3 = 5,123,
+/// past the 3,371 the plan kept — so it is assembled from the mapping. If the
+/// tier answered layer 40 with layer 0's bytes, `equal` would be zero on the
+/// cold pair and the two `fetched_digest`s would be equal.
+fn check_tier_resolution(model: &mut LoadedModel, hot: u32) {
+    assert!(hot > 0, "the plan kept no slab on the device");
+    let in_arena = model
+        .tier_slab(LINEAR_LAYER, 3)
+        .expect("layer 0's arena slab resolves");
+    let cold = model
+        .tier_slab(40, 3)
+        .expect("layer 40's cold slab resolves");
+
+    for report in [&in_arena, &cold] {
+        assert_eq!(12, report.records, "a slab is twelve tensors");
+        assert!(report.slab_bytes > 0, "a slab has no bytes");
+        assert_eq!(
+            1, report.equal,
+            "layer {} expert {}: the tier served bytes that are not that pair's slab              (served {:#x}, checkpoint {:#x})",
+            report.layer, report.expert, report.fetched_digest, report.assembled_digest
+        );
+        assert_eq!(
+            report.address,
+            report.layer * EXPERTS + report.expert,
+            "the tier address is not layer-major over the experts it owns"
+        );
+    }
+    // The hot pair is read in place: its slot is the arena slot the loader
+    // wrote (plan slab 0 x 128 + 3), and no pool slot was involved.
+    assert_eq!(1, in_arena.hot, "layer 0's expert 3 is not arena-hot");
+    assert_eq!(
+        3, in_arena.device_slot,
+        "a hot slab is not read at its arena slot"
+    );
+    assert_eq!(0, cold.hot, "layer 40's slab is not cold");
+    assert!(
+        cold.device_slot >= hot,
+        "a cold slab resolved to a slot inside the hot region"
+    );
+    assert!(
+        cold.fetch_ns > 0,
+        "the first cold fetch of a slab took no time and fetched nothing"
+    );
+    // The two slabs are different experts' bytes. Without this, a tier that
+    // served one slab for both would pass the digest comparison by accident on
+    // a checkpoint whose layers happened to share bytes.
+    assert_ne!(
+        in_arena.fetched_digest, cold.fetched_digest,
+        "two layers resolved to the same slab"
+    );
+    // What a cold fetch costs, per fetch and per token: the number a decode step
+    // pays for the cold side, and the fraction of the measured 5.34 ms/token
+    // budget it would be if every one of a token's 480 selections were cold.
+    let per_fetch_us = cold.fetch_ns as f64 / 1e3;
+    let per_token_us = per_fetch_us * (LAYERS * 10) as f64;
+    eprintln!(
+        "tier resolution: layer 0 expert 3 hot at slot {} (digest {:#x}); layer 40 expert 3          cold at slot {}, address {}, {} B, {per_fetch_us:.1} us to fetch;          480 such fetches/token = {per_token_us:.1} us = {:.0}% of a 5.34 ms step",
+        in_arena.device_slot,
+        in_arena.fetched_digest,
+        cold.device_slot,
+        cold.address,
+        cold.slab_bytes,
+        per_token_us / 5_340.0 * 100.0,
+    );
+}
+
+/// Layer 0's whole routed MoE block through the whole-model tier: the plan's
+/// arena slabs read in place and every other address assembled from the
+/// checkpoint mapping on demand through the fetch pool. Every selected expert is
+/// measured against `ref/moe.zig` over the same checkpoint bytes, and the
+/// route's own hot/cold choices are counted.
+fn check_routed_moe(model: &mut LoadedModel, hot: u32) {
     let ids = [9707u32, 1879, 2168, 13, 220];
     let report = match model.run_moe(LINEAR_LAYER, &ids) {
         Ok(report) => report,
@@ -823,8 +1067,15 @@ fn check_routed_moe(model: &mut LoadedModel) {
         0xf, report.finite,
         "a routed product or the block output is not finite"
     );
-    assert_eq!(128, report.hot_slabs, "layer 0's hot shard is one rank");
-    assert_eq!(384, report.cold_slabs, "the rest of the 512 experts");
+    assert_eq!(
+        hot, report.hot_slabs,
+        "the tier's hot side is not the plan's arena slab count"
+    );
+    assert_eq!(
+        LAYERS * EXPERTS - hot,
+        report.cold_slabs,
+        "the cold side is not the rest of the model's address space"
+    );
     assert_eq!(
         10 * ids.len() as u32,
         report.hot_selected + report.cold_selected,
@@ -833,6 +1084,17 @@ fn check_routed_moe(model: &mut LoadedModel) {
     assert!(
         report.cold_fetched <= report.cold_selected,
         "a cold slab already in the pool is not fetched again"
+    );
+    assert!(
+        report.cold_fetch_ns > 0 && report.cold_fetch_bytes > 0,
+        "cold selections were made and no fetch was measured"
+    );
+    eprintln!(
+        "layer 0 routed MoE cold fetches: {} in {} ns ({:.1} us each, {} B)",
+        report.cold_fetched,
+        report.cold_fetch_ns,
+        report.cold_fetch_ns as f64 / 1e3 / f64::from(report.cold_fetched),
+        report.cold_fetch_bytes,
     );
     for (name, value) in [
         ("router", report.router_rel_rms),

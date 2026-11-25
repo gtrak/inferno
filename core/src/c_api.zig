@@ -48,6 +48,8 @@ comptime {
     _ = loaded.inferno_model_run_phases_loaded;
     _ = loaded.inferno_model_run_moe_loaded;
     _ = loaded.inferno_model_cold_slab_loaded;
+    _ = loaded.inferno_model_tier_slab_loaded;
+    _ = loaded.inferno_model_forward_loaded;
     _ = loaded.inferno_model_reset_gdn_block_loaded;
 }
 
