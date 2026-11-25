@@ -180,6 +180,8 @@ pub fn launchInject(
     hyper: cuda_driver.DevicePtr,
     tokens: u32,
     hidden: u32,
+    first_row: u32,
+    rows: u32,
     streams: u32,
 ) KernelError!void {
     assert(block != 0);
@@ -188,18 +190,23 @@ pub fn launchInject(
     assert(tokens > 0);
     assert(hidden > 0);
     assert(streams > 0);
+    assert(rows > 0);
+    assert(first_row + rows <= hidden);
 
     var source = block;
     var weights = injection;
     var target = hyper;
     var token_count: i32 = @intCast(tokens);
     var width: i32 = @intCast(hidden);
+    var first_column: i32 = @intCast(first_row);
+    var row_count: i32 = @intCast(rows);
     var stream_count: i32 = @intCast(streams);
     const arguments = [_]?*anyopaque{
-        @ptrCast(&source),      @ptrCast(&weights), @ptrCast(&target),
-        @ptrCast(&token_count), @ptrCast(&width),   @ptrCast(&stream_count),
+        @ptrCast(&source),      @ptrCast(&weights),      @ptrCast(&target),
+        @ptrCast(&token_count), @ptrCast(&width),        @ptrCast(&first_column),
+        @ptrCast(&row_count),   @ptrCast(&stream_count),
     };
-    const per_token = @as(u64, hidden) * streams;
+    const per_token = @as(u64, rows) * streams;
     const blocks: u32 = @intCast(@min(
         (per_token + glue_threads - 1) / glue_threads,
         65535,
@@ -604,6 +611,8 @@ test "the glue kernels match their f32 expressions" {
         injection_device.pointer,
         hyper_device.pointer,
         tokens,
+        hidden,
+        0,
         hidden,
         streams,
     );

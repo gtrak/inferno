@@ -68,23 +68,28 @@ model_gather_bf16(const __nv_bfloat16 *__restrict__ source,
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_inject(const float *__restrict__ block,
              const float *__restrict__ injection, float *__restrict__ hyper,
-             int tokens, int hidden, int streams) {
+             int tokens, int hidden, int first_row, int rows, int streams) {
     const int token = static_cast<int>(blockIdx.y);
     if (token >= tokens) {
         return;
     }
-    const int per_token = hidden * streams;
+    // `rows` columns of the hidden stream start at `first_row`: a block whose
+    // output is split across ranks writes only its own columns.
+    const int per_token = rows * streams;
+    const int stream_width = hidden * streams;
     for (int local = static_cast<int>(blockIdx.x) * glue_threads +
                          static_cast<int>(threadIdx.x);
          local < per_token;
          local += static_cast<int>(gridDim.x) * glue_threads) {
-        const int stream = local / hidden;
-        const int column = local % hidden;
-        const long long index = static_cast<long long>(token) * per_token + local;
+        const int stream = local / rows;
+        const int column = local % rows;
+        const long long index = static_cast<long long>(token) * stream_width +
+                                static_cast<long long>(stream) * hidden +
+                                first_row + column;
         const float weight =
             injection[static_cast<long long>(token) * streams + stream];
         hyper[index] +=
-            block[static_cast<long long>(token) * hidden + column] * weight;
+            block[static_cast<long long>(token) * rows + column] * weight;
     }
 }
 

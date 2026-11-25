@@ -49,6 +49,7 @@ const name_rope_build = "ew_rope_build_tables";
 const name_rope_apply_qk = "ew_rope_apply_qk";
 const name_rope_apply_q = "ew_rope_apply_q";
 const name_hyper_mix = "ew_hyper_mix";
+const name_hyper_mix_bf16 = "ew_hyper_mix_bf16";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -243,6 +244,20 @@ pub const HyperShape = struct {
     }
 };
 
+/// The dtype of a hyper-connection block's weights. The activation stream is
+/// f32 either way; the checkpoint stores the four weight tensors bf16 and the
+/// fixture uploads f32, so the launch dispatches on this and the arithmetic has
+/// one kernel body.
+pub const WeightDtype = enum(u8) {
+    f32 = 0,
+    bf16 = 1,
+
+    fn check(self: WeightDtype) void {
+        assert(@intFromEnum(self) <= @intFromEnum(WeightDtype.bf16));
+        assert(@sizeOf(WeightDtype) == 1);
+    }
+};
+
 /// Device pointers of one `ew_hyper_mix` launch. `inject_weight` and
 /// `injection` are zero for the final mixer (`use_combine = false`).
 pub const HyperTensors = struct {
@@ -253,6 +268,8 @@ pub const HyperTensors = struct {
     inject_weight: cuda_driver.DevicePtr,
     mixed: cuda_driver.DevicePtr,
     injection: cuda_driver.DevicePtr,
+    /// `weights` says how the four weight pointers are read.
+    weights: WeightDtype = .f32,
 
     fn check(self: HyperTensors) void {
         assert(self.input != 0);
@@ -261,6 +278,7 @@ pub const HyperTensors = struct {
         assert(self.mix_up != 0);
         assert(self.mixed != 0);
         assert((self.inject_weight == 0) == (self.injection == 0));
+        self.weights.check();
     }
 };
 
@@ -322,6 +340,7 @@ pub const Kernels = struct {
     rope_apply_qk: kernel.Function,
     rope_apply_q: kernel.Function,
     hyper_mix: kernel.Function,
+    hyper_mix_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -348,6 +367,7 @@ pub const Kernels = struct {
             .rope_apply_qk = entry.rope_apply_qk,
             .rope_apply_q = entry.rope_apply_q,
             .hyper_mix = entry.hyper_mix,
+            .hyper_mix_bf16 = entry.hyper_mix_bf16,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -355,6 +375,7 @@ pub const Kernels = struct {
             .sampler = entry.sampler,
         };
         try kernels.hyper_mix.setDynamicSharedBytes(maxHyperSharedBytes());
+        try kernels.hyper_mix_bf16.setDynamicSharedBytes(maxHyperSharedBytes());
         assert(kernels.module.handle != null);
         return kernels;
     }
@@ -378,6 +399,7 @@ const EntryPoints = struct {
     rope_apply_qk: kernel.Function,
     rope_apply_q: kernel.Function,
     hyper_mix: kernel.Function,
+    hyper_mix_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -398,6 +420,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .rope_apply_qk = try module.function(name_rope_apply_qk),
         .rope_apply_q = try module.function(name_rope_apply_q),
         .hyper_mix = try module.function(name_hyper_mix),
+        .hyper_mix_bf16 = try module.function(name_hyper_mix_bf16),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
         .softmax = try module.function(name_softmax),
@@ -741,6 +764,58 @@ pub fn launchHyperMix(
     assert(parameters.len == 12);
 
     try kernels.hyper_mix.launch(
+        .{ shape.tokens, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        hyperSharedBytes(shape),
+        stream,
+        parameters[0..],
+    );
+}
+
+/// Launches `ew_hyper_mix_bf16`: the same block over the checkpoint's bf16
+/// weights, widened where the kernel reads them. One body, one shape check, one
+/// grid — only the weight dtype differs from `launchHyperMix`.
+pub fn launchHyperMixBf16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(tensors.weights == .bf16);
+    assert(epsilon > 0.0);
+
+    var input = tensors.input;
+    var norm_weight = tensors.norm_weight;
+    var mix_down = tensors.mix_down;
+    var mix_up = tensors.mix_up;
+    var inject_weight = tensors.inject_weight;
+    var mixed = tensors.mixed;
+    var injection = tensors.injection;
+    var tokens: i32 = @intCast(shape.tokens);
+    var hidden: i32 = @intCast(shape.hidden);
+    var streams: i32 = @intCast(shape.streams);
+    var lowrank: i32 = @intCast(shape.lowrank);
+    var variance_epsilon = epsilon;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&input),
+        @ptrCast(&norm_weight),
+        @ptrCast(&mix_down),
+        @ptrCast(&mix_up),
+        @ptrCast(&inject_weight),
+        @ptrCast(&mixed),
+        @ptrCast(&injection),
+        @ptrCast(&tokens),
+        @ptrCast(&hidden),
+        @ptrCast(&streams),
+        @ptrCast(&lowrank),
+        @ptrCast(&variance_epsilon),
+    };
+    assert(parameters.len == 12);
+
+    try kernels.hyper_mix_bf16.launch(
         .{ shape.tokens, 1, 1 },
         .{ norm_threads, 1, 1 },
         hyperSharedBytes(shape),

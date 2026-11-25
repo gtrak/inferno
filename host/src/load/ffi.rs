@@ -212,6 +212,28 @@ pub struct BlockReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `PhaseReport`: the phases around a
+/// staged layer's block, each against its fp32 oracle. Reported, never gated.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct PhaseReport {
+    pub layer: u32,
+    pub tokens: u32,
+    pub rows: u32,
+    pub first_row: u32,
+    pub hidden: u32,
+    /// Bit `i` set when phase `i`'s output is entirely finite.
+    pub finite: u32,
+    pub padding: u32,
+    pub mixed_rel_rms: f64,
+    pub injection_rel_rms: f64,
+    pub injected_rel_rms: f64,
+    pub mlp_mixed_rel_rms: f64,
+    pub router_rel_rms: f64,
+    pub shared_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -332,6 +354,13 @@ unsafe extern "C" {
         report: *mut BlockReport,
     ) -> i32;
     fn inferno_model_reset_gdn_block_loaded(model: *mut inferno_loaded_model, layer: u32) -> i32;
+    fn inferno_model_run_phases_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        report: *mut PhaseReport,
+    ) -> i32;
 }
 
 /// Why the core refused a call.
@@ -875,6 +904,23 @@ impl LoadedModel {
                 capacity,
                 &mut report,
             )
+        })?;
+        Ok(report)
+    }
+
+    /// Runs the phases around a staged layer's block — `hyperMix`, the
+    /// injection, the router and the shared expert — and returns each phase's
+    /// relative RMS against its fp32 oracle.
+    pub fn run_phases(&mut self, layer: u32, ids: &[u32]) -> Result<PhaseReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = PhaseReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_run_phases_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
         })?;
         Ok(report)
     }
