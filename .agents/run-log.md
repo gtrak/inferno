@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 23 — I-031 gate + natural text; forward scratch caps prefill — merged 9267368
+
+**Gate (M1):** three bounds, each from measured spread, with a non-vacuity test that feeds the gate the actual pre-fix
+numbers: top-1 5/5 hard; scale in [0.5, 2.0] (measured 0.8483-0.9984, stale head 0.04-0.17x - this bound alone catches
+that class and tolerates route flips); mean KL <= 1.0 nat (measured 0.053212, pre-fix 9.58).
+`the_quality_gate_refuses_the_measured_stale_head` proves each fires independently.
+
+**Natural text (M2), positions 55..64 past the template prefix: top-1 10/10, mean KL 0.18127, worst row 0.48915, dPPL
+1.294454, scale 0.9500-1.0990, all 48 layers finite.** Teacher-forced next-token accuracy is 4/10 for BOTH engines -
+these rows are high entropy, so top-1 is the signal.
+
+**Baselines moved, measured by a real load:** token_bound 5->66, forward_buffer_bytes 41,021,440 -> **488,628,224** B,
+workspace 52 -> 88 MiB; hot 3,371->3,196, extents 41,518->39,418, resident 15,657,480,864, fleet 62,629,923,456,
+windows 78; state 4k 624,123,904; 262k hot 2,611.
+
+**BLOCKER for long context: the forward scratch is `[tokens, ...]` at 7.06 MiB/token** - 2,048 tokens = 14.12 GiB,
+262,144 = 1,807 GiB. So single-pass prefill cannot exceed a few hundred tokens: the 2,048-position grader is impossible
+as one pass, and long-context PREFILL needs a chunked loop with KV growth. Decode is unaffected (one token at a time).
+This caps prefill, not decode, and it is the next lane's job rather than something to work around by shrinking buffers.
+
 ## Stage 22 — I-031 against the real engine: **THE MODEL**, and a real bug — merged 1fa1323
 
 **Verdict: the engine computes the model**, verified against the published exllamav3 BF16 logits at five short-context
