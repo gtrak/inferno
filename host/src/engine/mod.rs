@@ -5,6 +5,7 @@
 //! [`Engine::shutdown`] are defaulted additions that the readiness probe and the
 //! graceful shutdown need; they have no effect on the C ABI.
 
+pub mod decode;
 pub mod ffi;
 pub mod handles;
 mod mock;

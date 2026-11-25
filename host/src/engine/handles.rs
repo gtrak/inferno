@@ -16,6 +16,10 @@
 //!   core's contract: its CUDA context is single-context, one thread's at a
 //!   time. Moving a handle across a thread is a compile error, not a race that
 //!   the core's runtime checks may or may not catch.
+//! * a *speculative* advance needs a restorable snapshot, because GDN updates
+//!   its state in place. [`Sequence::arm`] is the only way to get an
+//!   [`Armed`], and [`Armed`] is the only value that may draft and rewind. The
+//!   state machine is the type, not a comment (issue I-037).
 //!
 //! Every refusal the core reports becomes a [`HandleError`] here; no call is
 //! silent and no error is dropped. The numbers in [`Code`] are the C ABI's, and
@@ -84,6 +88,9 @@ unsafe extern "C" {
         stats_cap: u32,
     ) -> i32;
     fn inferno_handle_counts(out: *mut HandleCounts) -> i32;
+    fn inferno_seq_snapshot(sequence: *const inferno_seq) -> i32;
+    fn inferno_seq_restore(sequence: *const inferno_seq) -> i32;
+    fn inferno_seq_state_digest(sequence: *const inferno_seq, out: *mut u64) -> i32;
 }
 
 /// The codes the core returns, exactly as `handles.Code` declares them.
@@ -112,6 +119,9 @@ pub enum Code {
     ContextFull = -9,
     /// The forward failed for a reason without a code of its own.
     StepFailed = -10,
+    /// A restore was asked for a snapshot this sequence cannot use: none was
+    /// captured, or the sequence has been reset since it was captured.
+    SnapshotUnusable = -11,
 }
 
 impl Code {
@@ -130,6 +140,7 @@ impl Code {
             -8 => Code::PromptTooLong,
             -9 => Code::ContextFull,
             -10 => Code::StepFailed,
+            -11 => Code::SnapshotUnusable,
             _ => return None,
         };
         Some(code)
@@ -383,6 +394,126 @@ impl Drop for Sequence<'_> {
     }
 }
 
+impl<'m> Sequence<'m> {
+    /// Captures a restore point and returns the only value that may advance a
+    /// draft token.
+    ///
+    /// The core allocates the snapshot's shadows on the first call and reuses
+    /// them, so arming a round costs a device copy and no allocation. Rust owns
+    /// the *decision* to arm (issue I-037); the copy stays in Zig, which is the
+    /// one owner of device memory.
+    ///
+    /// A restore point covers the recurrent bytes, the logical position and the
+    /// pending id — `nextId` re-derives the argmax by forwarding that pending id.
+    /// It does **not** cover the argmax of the last forward, so a sequence that
+    /// has produced no id since `open`/`reset` has nothing to rewind to: its
+    /// first step reads the prefill's argmax, which a draft forward overwrites.
+    /// The core refuses that `arm` with [`Code::SnapshotUnusable`] rather than
+    /// returning an unrestorable point, so step once before arming.
+    pub fn arm(&mut self) -> Result<Armed<'_, 'm>, HandleError> {
+        // SAFETY: the handle is live (this method has `&mut self`).
+        let code = unsafe { inferno_seq_snapshot(self.raw) };
+        accepted(code)?;
+        Ok(Armed { sequence: self })
+    }
+
+    /// Copies the captured recurrent state back and rewinds the logical
+    /// position. Private: a rollback is a decision, and the only value allowed
+    /// to make it is [`Armed`].
+    fn restore(&mut self) -> Result<(), HandleError> {
+        // SAFETY: the handle is live (this method has `&mut self`).
+        let code = unsafe { inferno_seq_restore(self.raw) };
+        accepted(code)
+    }
+
+    /// A 64-bit digest of the recurrent bytes and the logical position.
+    ///
+    /// Diagnostic, not a hot path: the core copies the recurrent state to the
+    /// host. It is how a caller sees that a rollback restored every buffer and
+    /// not merely the position — the claim a hypothetical example cannot make.
+    pub fn state_digest(&self) -> Result<u64, HandleError> {
+        let mut digest = 0u64;
+        // SAFETY: the handle is live and `digest` is a valid `u64` out-parameter.
+        let code = unsafe { inferno_seq_state_digest(self.raw, &mut digest) };
+        accepted(code)?;
+        Ok(digest)
+    }
+}
+
+/// A decode position with a captured restore point.
+///
+/// Gated DeltaNet state updates in place, so a drafted token is only reversible
+/// while a snapshot of the recurrent state exists. `Armed` is the value that
+/// carries that proof: only [`Sequence::arm`] produces one, [`Armed::draft`] is
+/// the only method that advances a *speculative* token, and the rollback
+/// decision exists only here. So "advance a draft and then discover there is no
+/// restore point" does not typecheck:
+///
+/// ```compile_fail
+/// use inferno_host::engine::handles::Model;
+/// let mut model: Model = unsafe { std::mem::zeroed() };
+/// let mut sequence = model.sequence(&[1u32]).expect("open");
+/// sequence.reject(); // error[E0599]: no method named `reject` on `Sequence`
+/// ```
+///
+/// Nor can a reset steal the restore point out from under a live round, which
+/// is what makes the core's snapshot epoch check redundant on this path:
+///
+/// ```compile_fail
+/// use inferno_host::engine::handles::Model;
+/// let mut model: Model = unsafe { std::mem::zeroed() };
+/// let mut sequence = model.sequence(&[1u32]).expect("open");
+/// let armed = sequence.arm().expect("a restore point");
+/// sequence.reset(); // error[E0499]: `sequence` is already borrowed by `armed`
+/// let _ = armed;
+/// ```
+///
+/// The round is one of two decisions, both of which consume the proof:
+/// [`Armed::accept`] keeps the drafted ids, [`Armed::reject`] rewinds every one
+/// of them. A *partial* acceptance is deliberately not expressible: the
+/// snapshot addresses the capture point, not every prefix of the round, so a
+/// partial keep is a rewind followed by feeding the accepted ids again — and an
+/// arbitrary id is not something the step ABI can do until a verifier exists
+/// (I-022). Saying so here is the honest version of a limit, not a TODO.
+///
+/// `#[must_use]` because dropping it silently *keeps* the drafts: the restore
+/// point stays live, the round is neither accepted nor rejected, and a later
+/// `arm` would overwrite the point a rollback would have used. Accept or reject
+/// is a decision, and this makes the compiler ask for it.
+#[must_use = "a drafted round must be accepted or rejected; dropping keeps the drafts"]
+pub struct Armed<'s, 'm> {
+    sequence: &'s mut Sequence<'m>,
+}
+
+impl<'s, 'm> Armed<'s, 'm> {
+    /// Advances one drafted token. May be called for as long as the round is:
+    /// the restore point stays valid until the round is settled.
+    pub fn draft(&mut self) -> Result<Step, HandleError> {
+        self.sequence.step()
+    }
+
+    /// A digest of the recurrent state and position, as
+    /// [`Sequence::state_digest`] reports it: the check a rollback test compares
+    /// before it drafts and after it rewinds.
+    pub fn state_digest(&self) -> Result<u64, HandleError> {
+        self.sequence.state_digest()
+    }
+
+    /// Keeps the round: the caches stay where the drafts put them, and the
+    /// restore point is dropped.
+    pub fn accept(self) -> &'s mut Sequence<'m> {
+        self.sequence
+    }
+
+    /// Rejects the round: the recurrent state and the logical position return to
+    /// the capture, and the sequence is ready to be continued.
+    pub fn reject(self) -> Result<&'s mut Sequence<'m>, HandleError> {
+        let sequence = self.sequence;
+        sequence.restore()?;
+        Ok(sequence)
+    }
+}
+
 /// The core's handle-table counters.
 ///
 /// This is the leak check the Rust side can make: after a `Sequence` is dropped
@@ -420,10 +551,11 @@ mod tests {
         assert_eq!(-8, Code::PromptTooLong as i32);
         assert_eq!(-9, Code::ContextFull as i32);
         assert_eq!(-10, Code::StepFailed as i32);
-        for value in [0i32, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10] {
+        assert_eq!(-11, Code::SnapshotUnusable as i32);
+        for value in [0i32, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11] {
             assert!(Code::from_raw(value).is_some(), "{value} is a code");
         }
-        assert_eq!(None, Code::from_raw(-11));
+        assert_eq!(None, Code::from_raw(-12));
         assert_eq!(None, Code::from_raw(1));
     }
 

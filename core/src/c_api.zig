@@ -326,6 +326,47 @@ export fn inferno_seq_step(
     return @intFromEnum(handles.Code.ok);
 }
 
+/// Captures a restore point for the sequence: its recurrent state and logical
+/// position. Rust decides when a draft round needs one; the copy discipline is
+/// the decode loop's (I-037).
+export fn inferno_seq_snapshot(handle: ?*const handles.Cell) i32 {
+    assert(handles.sequences_max > 0);
+    assert(handles.prompt_ids_max > 0);
+
+    handles.captureSnapshot(handle) catch |err| {
+        return handles.codeFor(err);
+    };
+    return @intFromEnum(handles.Code.ok);
+}
+
+/// Rewinds the sequence to its last captured restore point.
+export fn inferno_seq_restore(handle: ?*const handles.Cell) i32 {
+    assert(handles.sequences_max > 0);
+    assert(handles.prompt_ids_max > 0);
+
+    handles.restoreSnapshot(handle) catch |err| {
+        return handles.codeFor(err);
+    };
+    return @intFromEnum(handles.Code.ok);
+}
+
+/// Writes a 64-bit digest of the recurrent state and position into `out`.
+///
+/// A diagnostic for the rollback tests, not a hot path: it copies the
+/// recurrent state to the host.
+export fn inferno_seq_state_digest(
+    handle: ?*const handles.Cell,
+    out: ?*u64,
+) i32 {
+    assert(handles.sequences_max > 0);
+    assert(handles.prompt_ids_max > 0);
+
+    handles.stateDigest(handle, out) catch |err| {
+        return handles.codeFor(err);
+    };
+    return @intFromEnum(handles.Code.ok);
+}
+
 /// Fills `out` with the handle tables' counters; 0 on success, -1 on null.
 ///
 /// The Rust side reads this to prove that a dropped `Sequence` and a closed

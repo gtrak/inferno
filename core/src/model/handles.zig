@@ -37,6 +37,7 @@ const std = @import("std");
 
 const exec = @import("exec.zig");
 const generate = @import("generate.zig");
+const snapshot = @import("snapshot.zig");
 /// The committed tiny fixture, read by the tests below and by nothing else.
 const tiny_check = @import("tiny_check.zig");
 
@@ -96,6 +97,9 @@ pub const Code = enum(i32) {
     context_full = -9,
     /// The forward failed for a reason without a code of its own.
     step_failed = -10,
+    /// A restore was asked for a snapshot this sequence cannot use: none was
+    /// captured, or the sequence has been reset since it was captured.
+    snapshot_unusable = -11,
 };
 
 /// Failures the handle entry points raise. The C ABI converts each to a `Code`;
@@ -111,6 +115,7 @@ pub const HandleError = error{
     PromptTooLong,
     ContextFull,
     StepFailed,
+    SnapshotUnusable,
 };
 
 /// Filled by `readCounts`: what the tables hold, and what they have issued.
@@ -159,6 +164,10 @@ const ModelSlot = struct {
 /// One sequence slot, with the prompt it replays on `reset`.
 const SequenceSlot = struct {
     sequence: generate.Sequence = undefined,
+    /// The restore point a draft round can rewind to, allocated on the first
+    /// capture and reused for the sequence's life. It belongs to the slot so no
+    /// caller can hold it past a close.
+    snapshot: ?snapshot.Snapshot = null,
     prompt: [prompt_ids_max]i64 = [_]i64{0} ** prompt_ids_max,
     prompt_length: u32 = 0,
     model_slot: u32 = 0,
@@ -210,8 +219,30 @@ pub fn codeFor(err: anyerror) i32 {
         error.EmptyPrompt => @intFromEnum(Code.empty_prompt),
         error.PromptTooLong => @intFromEnum(Code.prompt_too_long),
         error.ContextFull => @intFromEnum(Code.context_full),
+        error.SnapshotUnusable => @intFromEnum(Code.snapshot_unusable),
         else => @intFromEnum(Code.step_failed),
     };
+}
+
+/// The handle error for a snapshot that cannot be captured or restored.
+///
+/// Every snapshot failure has the same caller-visible meaning: the restore
+/// point does not describe this sequence, so the round must not be rewindable.
+/// A caller that needs to know why reads the Zig log.
+fn snapshotError(err: anyerror) HandleError {
+    assert(err != error.NoError);
+    assert(@intFromEnum(Code.snapshot_unusable) < 0);
+
+    switch (err) {
+        error.NoSnapshot,
+        error.SnapshotSequenceMismatch,
+        error.SnapshotLayoutMismatch,
+        => {
+            std.log.err("inferno snapshot: {s}", .{@errorName(err)});
+            return error.SnapshotUnusable;
+        },
+        else => return error.StepFailed,
+    }
 }
 
 /// The handle error for a failure inside the model graph. `ContextFull` is the
@@ -429,6 +460,10 @@ fn releaseModel(t: *Table, index: u32) void {
             sequence.model_slot == index and
             sequence.model_generation == slot.generation)
         {
+            // The snapshot's shadows came from the model's allocator, and an
+            // orphaned sequence can never restore them: free them before the
+            // allocator goes, or the model reports a leak that is really this.
+            dropSnapshot(sequence);
             sequence.status = .orphaned;
         } else {
             assert(sequence.status != .live or sequence.model_slot != index or
@@ -458,12 +493,29 @@ fn releaseSequence(t: *Table, index: u32) void {
     assert(t.sequences[index].status != .free);
 
     const slot = &t.sequences[index];
+    dropSnapshot(slot);
     slot.status = .free;
     slot.prompt_length = 0;
     // The cell is left in place: the handle still resolves to this slot and is
     // then refused by the generation it no longer carries.
     slot.generation +%= 1;
     assert(slot.status == .free);
+}
+
+/// Frees a slot's snapshot shadows, if it has any.
+///
+/// Called from the release paths only: a reset keeps the shadows, because the
+/// next `arm` captures into them and the sequence keeps one restore point.
+fn dropSnapshot(slot: *SequenceSlot) void {
+    assert(sequences_max > 0);
+    assert(slot.prompt_length <= prompt_ids_max);
+
+    if (slot.snapshot) |*state| {
+        state.deinit();
+        slot.snapshot = null;
+    } else {
+        assert(slot.snapshot == null);
+    }
 }
 
 /// Frees the allocator of a model slot that never became live.
@@ -724,6 +776,94 @@ fn writeStats(
     } else {
         assert(out_stats == null);
     }
+}
+
+/// Captures a restorable copy of the sequence's recurrent state and position.
+///
+/// Rust decides *when* a restore point is needed (I-037); this is the
+/// mechanism. The shadows are allocated by the first capture and reused, so a
+/// draft round costs a device copy and no allocation. Capturing again before a
+/// restore simply overwrites the shadows: one sequence has one restore point.
+pub fn captureSnapshot(handle: ?*const Cell) HandleError!void {
+    assert(sequences_max > 0);
+    assert(prompt_ids_max > 0);
+
+    const cell = handle orelse return error.InvalidArgument;
+    const t = instance();
+    const index = try requireLiveSequence(t, cell);
+    const slot = &t.sequences[index];
+    const model_slot = &t.models[slot.model_slot];
+    // The restore rewinds the position, the recurrent bytes and the pending
+    // id — but not the device's argmax of the last forward, so a sequence that
+    // has produced no id yet has nothing to rewind *to*: its first step reads
+    // the prefill's argmax, which any draft forward overwrites. Refusing here
+    // is the first run that could get it wrong, not the fourteenth.
+    if (slot.sequence.generated == 0) {
+        std.log.err("inferno snapshot: the sequence has produced no id yet", .{});
+        return error.SnapshotUnusable;
+    } else {
+        assert(slot.sequence.generated > 0);
+    }
+    if (slot.snapshot) |*state| {
+        state.capture(&slot.sequence) catch |err| return snapshotError(err);
+    } else {
+        const allocator = model_slot.allocator.allocator();
+        var state = snapshot.Snapshot.init(allocator, &slot.sequence) catch |err|
+            return snapshotError(err);
+        state.capture(&slot.sequence) catch |err| {
+            state.deinit();
+            return snapshotError(err);
+        };
+        slot.snapshot = state;
+    }
+    assert(slot.snapshot != null);
+}
+
+/// Copies the captured recurrent state back and rewinds the sequence.
+///
+/// The KV and indexer rows a draft wrote past the captured position stay in the
+/// arena; they cannot be read while the length is restored, and the ordinary
+/// append path overwrites them. That is the position-as-meaning contract
+/// `snapshot.zig` documents.
+pub fn restoreSnapshot(handle: ?*const Cell) HandleError!void {
+    assert(sequences_max > 0);
+    assert(prompt_ids_max > 0);
+
+    const cell = handle orelse return error.InvalidArgument;
+    const t = instance();
+    const index = try requireLiveSequence(t, cell);
+    const slot = &t.sequences[index];
+    if (slot.snapshot) |*state| {
+        state.restore(&slot.sequence) catch |err| return snapshotError(err);
+    } else {
+        return error.SnapshotUnusable;
+    }
+    assert(slot.snapshot != null);
+}
+
+/// Writes a digest of the sequence's recurrent bytes and logical position.
+///
+/// A diagnostic, not a hot path: it copies the recurrent state to the host. A
+/// rollback test compares it at capture, after a draft and after the restore,
+/// which is the only way a *missed buffer* becomes visible from the caller's
+/// side of the ABI.
+pub fn stateDigest(
+    handle: ?*const Cell,
+    out: ?*u64,
+) HandleError!void {
+    assert(sequences_max > 0);
+    assert(prompt_ids_max > 0);
+
+    const cell = handle orelse return error.InvalidArgument;
+    const target = out orelse return error.InvalidArgument;
+    const t = instance();
+    const index = try requireLiveSequence(t, cell);
+    const slot = &t.sequences[index];
+    const model_slot = &t.models[slot.model_slot];
+    target.* = snapshot.digest(
+        model_slot.allocator.allocator(),
+        &slot.sequence,
+    ) catch |err| return snapshotError(err);
 }
 
 /// Fills `out` with the tables' counters.
@@ -1053,6 +1193,7 @@ test "the codes are the numbers the Rust side mirrors" {
     try std.testing.expectEqual(@as(i32, -8), @intFromEnum(Code.prompt_too_long));
     try std.testing.expectEqual(@as(i32, -9), @intFromEnum(Code.context_full));
     try std.testing.expectEqual(@as(i32, -10), @intFromEnum(Code.step_failed));
+    try std.testing.expectEqual(@as(i32, -11), @intFromEnum(Code.snapshot_unusable));
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Cell));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Counts));
 }

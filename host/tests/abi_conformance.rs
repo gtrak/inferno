@@ -82,6 +82,9 @@ mod abi {
             stats_cap: u32,
         ) -> i32;
         pub fn inferno_handle_counts(out: *mut Counts) -> i32;
+        pub fn inferno_seq_snapshot(sequence: *const Sequence) -> i32;
+        pub fn inferno_seq_restore(sequence: *const Sequence) -> i32;
+        pub fn inferno_seq_state_digest(sequence: *const Sequence, out: *mut u64) -> i32;
     }
 }
 
@@ -207,6 +210,10 @@ fn every_handle_symbol_is_defined_with_the_declared_signature() {
     let step: unsafe extern "C" fn(*const abi::Sequence, *mut u32, *mut f32, u32) -> i32 =
         abi::inferno_seq_step;
     let handle_counts: unsafe extern "C" fn(*mut abi::Counts) -> i32 = abi::inferno_handle_counts;
+    let snapshot: unsafe extern "C" fn(*const abi::Sequence) -> i32 = abi::inferno_seq_snapshot;
+    let restore: unsafe extern "C" fn(*const abi::Sequence) -> i32 = abi::inferno_seq_restore;
+    let state_digest: unsafe extern "C" fn(*const abi::Sequence, *mut u64) -> i32 =
+        abi::inferno_seq_state_digest;
     std::hint::black_box((
         open_model,
         close_model,
@@ -215,6 +222,9 @@ fn every_handle_symbol_is_defined_with_the_declared_signature() {
         reset,
         step,
         handle_counts,
+        snapshot,
+        restore,
+        state_digest,
     ));
 
     // The C layout is part of the contract: `Counts` is what the Zig table
@@ -231,6 +241,71 @@ fn every_handle_symbol_is_defined_with_the_declared_signature() {
     );
 }
 
+/// A restore point is refused when it does not exist, and a capture does not
+/// change the state it copies.
+///
+/// The type machine makes "restore without a capture" unreachable from safe
+/// Rust, so the refusal is asserted here, where the raw symbol is reachable:
+/// the core must answer with a code and leave the state alone.
+#[test]
+fn a_restore_without_a_capture_is_refused_with_the_snapshot_code() {
+    let _device = device();
+    let model = open_tiny();
+    let sequence = open_sequence(model, &PROMPT);
+
+    let mut digest = 0u64;
+    // SAFETY: the handle is live and `digest` is a valid out-parameter.
+    assert_eq!(Code::Ok as i32, unsafe {
+        abi::inferno_seq_state_digest(sequence, &mut digest)
+    });
+    assert_ne!(0, digest, "the digest describes the prefilled state");
+
+    // No capture yet: there is no restore point, and this is its own code.
+    assert_eq!(Code::SnapshotUnusable as i32, unsafe {
+        abi::inferno_seq_restore(sequence)
+    });
+
+    // A prefill-only sequence has nothing to rewind to: the first step after a
+    // rewind re-derives the argmax from the pending id, and there is none yet.
+    assert_eq!(Code::SnapshotUnusable as i32, unsafe {
+        abi::inferno_seq_snapshot(sequence)
+    });
+    let (first, _stats) = step(sequence).expect("the first golden id");
+    assert_eq!(GOLDEN[0], first);
+
+    // A capture copies the state and leaves it where it found it.
+    assert_eq!(Code::Ok as i32, unsafe {
+        abi::inferno_seq_snapshot(sequence)
+    });
+    let mut captured = 0u64;
+    assert_eq!(Code::Ok as i32, unsafe {
+        abi::inferno_seq_state_digest(sequence, &mut captured)
+    });
+    assert_eq!(digest, captured, "capturing does not disturb the state");
+    assert_eq!(Code::Ok as i32, unsafe {
+        abi::inferno_seq_restore(sequence)
+    });
+    let mut restored = 0u64;
+    assert_eq!(Code::Ok as i32, unsafe {
+        abi::inferno_seq_state_digest(sequence, &mut restored)
+    });
+    assert_eq!(digest, restored, "a restore to the capture is a no-op");
+
+    // The refusals, all of them codes.
+    assert_eq!(Code::InvalidArgument as i32, unsafe {
+        abi::inferno_seq_snapshot(std::ptr::null())
+    });
+    assert_eq!(Code::InvalidArgument as i32, unsafe {
+        abi::inferno_seq_restore(std::ptr::null())
+    });
+    assert_eq!(Code::InvalidArgument as i32, unsafe {
+        abi::inferno_seq_state_digest(sequence, std::ptr::null_mut())
+    });
+
+    close_sequence(sequence);
+    close_model(model);
+}
+
 /// The error-code contract, both ways.
 ///
 /// The numbers are the literals of `handles.Code` in
@@ -240,7 +315,7 @@ fn every_handle_symbol_is_defined_with_the_declared_signature() {
 /// between them, so a change on either side turns one suite red.
 #[test]
 fn the_codes_equal_the_zig_numbers_in_both_directions() {
-    let contract: [(Code, i32); 11] = [
+    let contract: [(Code, i32); 12] = [
         (Code::Ok, 0),
         (Code::InvalidArgument, -1),
         (Code::OutOfHandles, -2),
@@ -252,6 +327,7 @@ fn the_codes_equal_the_zig_numbers_in_both_directions() {
         (Code::PromptTooLong, -8),
         (Code::ContextFull, -9),
         (Code::StepFailed, -10),
+        (Code::SnapshotUnusable, -11),
     ];
 
     for (variant, number) in contract {
