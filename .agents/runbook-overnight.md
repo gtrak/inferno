@@ -180,3 +180,53 @@ Judgment rules that go with it:
   irreversible, any download >2 GB, any >15 min single action outside the critical path waits for the user.
 - A test lives in the layer that owns the behaviour (`.agents/design/target-state.md`). If a test is
   awkward in Rust because it needs a Zig internal, that is evidence the behaviour has not moved.
+
+## Night of 2026-11-26 (user asleep; orchestrator drives)
+
+**State at handover.** Main `1803d29`, clean tree. Slot-1 is mid-lane on **chunked prefill** (dirty:
+`c_api.zig`, `model/loaded.zig`, `tiny_check.zig`, `host/build.rs`, `load/{ffi,mod}.rs`, `real_quality.rs`,
+`quality_rows.py`), running `real_quality` at the 26-minute mark. Slots 2–4 idle and clean. GPUs: GPU0
+15.9 GB in use by that lane, GPUs 1–3 idle; do not start a second GPU job while it holds the lock.
+
+**Sequence for the night** (strictly one GPU lane at a time; each reviewed before merge):
+
+| # | lane | spec | est. | gate before merge |
+|---|---|---|---|---|
+| A | chunked prefill (in flight, slot-1) | run log stage 23 | — | real_quality 10/10; 1-chunk vs 2-chunk ids; core-only + rust-only |
+| B | decode on the loaded path + sequence ABI | `issue-045-loaded-decode.md` | 30 min + load | cached == full recompute; 16 ids; determinism |
+| C | sampler (temp/top-k/top-p, seeded) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
+| D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
+| E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
+
+Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
+gate itself; it does not re-run a gate the worker already pasted.
+
+**Two findings from the skill re-review that shape the night.**
+1. `THEORY.md`'s ~205 tok/s assumed a fast indexer. At I-026's measured 2.619 ms the 262k budget sums to
+   6.73 ms = **~149 tok/s**, so the target sits exactly on the ceiling. Indexer work is critical path, not
+   polish — hence lane E.
+2. CUDA graphs (the survey's first decode lever) **cannot capture the MoE path** while 91 % of selections
+   are cold: per-token routes + LRU + H2D from a rotating bounce + a host-side barrier. Graph capture
+   therefore depends on expert residency (EP=4 + pinned tier), which makes residency a speed decision, not
+   just a capacity one.
+
+## Decisions waiting for the user (do not take these overnight)
+
+**D1 — the 150 tok/s @ 262k target vs the 4-bit-dense rejection.** They are in direct conflict:
+
+| configuration at 262k | ceiling tok/s (design) |
+|---|---:|
+| as shipped (bf16 dense, bf16 KV) — *before* indexer fix | 50 |
+| + FP8 KV | 78 |
+| + FP8 KV and layer-parallel KV (I-042) | 107 |
+| + FP8 dense weights (L2 trade) | 197 |
+| + 4-bit dense (= the rejected M3) | 305 |
+
+With the indexer at its memory bound the practical band is 20–40 % of ceiling. Only the 4-bit-dense row
+clears 150 with margin; the FP8-dense row clears it on paper and needs the measured confirmation. The
+alternative is to restate the target at ~100–150 tok/s at 262k. **Waiting on the user.**
+
+**D2 — expert residency / EP=4 (I-049, not yet written).** Tonight's ~340 ms/token at 262k is 91.7 % cold
+selections at 766 µs/slab in single-device replica mode. EP=4 plus pinned tier changes both the fetch
+economics and the graph-capture story. This is a multi-day design change, so it waits for the user too —
+but it is now on the critical path of *both* D1 and the graph lever.
