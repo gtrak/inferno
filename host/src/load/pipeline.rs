@@ -99,6 +99,14 @@ pub struct RankLoad {
     pub arena_bytes: u64,
     pub hot_slabs: u32,
     pub cold_slabs: u32,
+    /// The copy instructions this rank issued, **in the walk's extent order**:
+    /// `copies[i]` is the instruction for `extents[i]`.
+    ///
+    /// The load groups its calls by file for pacing, so this is not the order
+    /// the bytes crossed in; it is the order the walk enumerated them, which is
+    /// what lets the core check one position at a time that the arena holds the
+    /// tensor the walk named (I-017c's bridge).
+    pub copies: Vec<CopyExtent>,
 }
 
 /// The whole load: what each rank holds, and the totals the report prints.
@@ -203,6 +211,27 @@ pub fn load(
     directory: &Path,
     options: &LoadOptions,
 ) -> Result<LoadReport, LoadPipelineError> {
+    let mut devices = open_devices(session.rank_count(), options)?;
+    load_with(session, directory, options, &mut devices)
+}
+
+/// The same load into device sessions the caller already owns, so the arena
+/// outlives the copy.
+///
+/// `load` closes its sessions when it returns, which is right for a load whose
+/// only product is the report. A caller that wants to *run* on the bytes it just
+/// loaded (the real-weights forward, `host/tests/real_logits.rs`) has to keep
+/// the sessions alive, so it opens them itself and hands them in here.
+///
+/// `session` must already be open with the same `context_tokens` the options
+/// carry: the plan and the options describe one run, and two spellings of the
+/// context would be two plans.
+pub fn load_with(
+    session: &mut Session,
+    directory: &Path,
+    options: &LoadOptions,
+    devices: &mut [DeviceSession],
+) -> Result<LoadReport, LoadPipelineError> {
     let files = session.files()?;
     let names: Vec<String> = files.iter().map(|file| file.name.clone()).collect();
     let shards = Shards::open(directory, &names)?;
@@ -214,7 +243,12 @@ pub fn load(
         check_mapped(file, &parsed, shard.name())?;
     }
 
-    let mut devices = open_devices(session.rank_count(), options)?;
+    if devices.len() != session.rank_count() as usize {
+        return Err(LoadPipelineError::RankCountMismatch {
+            ranks: session.rank_count(),
+            devices: devices.len(),
+        });
+    }
     let measured: Vec<u64> = devices
         .iter()
         .map(DeviceSession::free_vram)
@@ -283,7 +317,7 @@ fn load_rank(
     device.arena(record.arena_bytes)?;
     let extents = session.extents(rank)?;
     let started = Instant::now();
-    let bytes = copy_rank(shards, device, &extents)?;
+    let (bytes, copies) = copy_rank(shards, device, &extents)?;
     let elapsed_ns = started.elapsed().as_nanos();
     let witness = mapping_witness(shards, &extents)?;
     let verified = verify_rank(shards, device, &extents, options)?;
@@ -303,21 +337,26 @@ fn load_rank(
         arena_bytes: record.arena_bytes,
         hot_slabs: record.hot_slabs,
         cold_slabs: record.cold_slabs,
+        copies,
     })
 }
 
-/// Copies every extent, grouped by file.
+/// Copies every extent, grouped by file, and answers the byte total plus the
+/// instruction issued for each extent **in the walk's order**.
 ///
 /// Grouping is the pacing decision Rust owns: the bytes cross as one call per
 /// (rank, file) — 44 calls for 43,738 extents per rank — so the boundary stays
 /// coarse, and each shard is read front to back once, which is what the
-/// mapping's `MADV_SEQUENTIAL` hint asks the kernel to prefetch.
+/// mapping's `MADV_SEQUENTIAL` hint asks the kernel to prefetch. The per-extent
+/// list is in the order the walk emitted the extents, which is the order the
+/// core's binding check reads them in.
 fn copy_rank(
     shards: &Shards,
     device: &mut DeviceSession,
     extents: &[Extent],
-) -> Result<u64, LoadPipelineError> {
+) -> Result<(u64, Vec<CopyExtent>), LoadPipelineError> {
     let mut by_file: Vec<Vec<CopyExtent>> = vec![Vec::new(); shards.len()];
+    let mut in_order: Vec<CopyExtent> = Vec::with_capacity(extents.len());
     let mapped = by_file.len();
     for extent in extents {
         let index =
@@ -325,17 +364,19 @@ fn copy_rank(
                 name: String::from("extent"),
                 what: String::from("file_index does not fit a usize"),
             })?;
+        let copy = CopyExtent {
+            src_offset: extent.file_offset,
+            dst_offset: extent.slot,
+            len: extent.byte_len,
+        };
         let ranges = by_file
             .get_mut(index)
             .ok_or_else(|| LoadPipelineError::LayoutMismatch {
                 name: String::from("extent"),
                 what: format!("file_index {index} past the {mapped} mapped"),
             })?;
-        ranges.push(CopyExtent {
-            src_offset: extent.file_offset,
-            dst_offset: extent.slot,
-            len: extent.byte_len,
-        });
+        ranges.push(copy);
+        in_order.push(copy);
     }
     let mut bytes: u64 = 0;
     for (index, ranges) in by_file.iter().enumerate() {
@@ -346,7 +387,7 @@ fn copy_rank(
         device.copy(ranges, shard.bytes())?;
         bytes += ranges.iter().map(|range| range.len).sum::<u64>();
     }
-    Ok(bytes)
+    Ok((bytes, in_order))
 }
 
 /// The report's identity: the fold over each extent's first, last and middle

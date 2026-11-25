@@ -11,6 +11,7 @@ const generated_cubins = @import("generated_cubins");
 const handles = @import("model/handles.zig");
 const load_api = @import("weights/load_api.zig");
 const load_session = @import("hw/load_session.zig");
+const loaded = @import("model/loaded.zig");
 
 // The load pipeline's exports live in their own file so this surface stays
 // readable; naming them here is what puts them in the archive, because Zig
@@ -33,6 +34,11 @@ comptime {
     _ = load_session.inferno_load_extents;
     _ = load_session.inferno_load_witness;
     _ = load_session.inferno_load_close;
+    // The bridge (I-017c): the real checkpoint's weights opened as a model
+    // from the session the loader filled, and the head run over real bytes.
+    _ = loaded.inferno_model_open_loaded;
+    _ = loaded.inferno_model_close_loaded;
+    _ = loaded.inferno_model_logits_loaded;
 }
 
 const Cubin = generated_cubins.Cubin;
@@ -450,6 +456,7 @@ test {
     _ = @import("kernels/moe.zig");
     _ = @import("kernels/ple.zig");
     _ = @import("model/handles.zig");
+    _ = @import("model/loaded.zig");
     _ = @import("model/mod.zig");
     _ = @import("model/multi.zig");
 }

@@ -26,6 +26,12 @@ const CODE_OUT_OF_RANGE: i32 = 2;
 const CODE_NO_CHECKPOINT: i32 = 3;
 const CODE_REFUSED: i32 = 4;
 const CODE_NO_DEVICES: i32 = 5;
+/// The arena and the walk disagree about where a tensor lives (I-017c).
+const CODE_OFFSET_MISMATCH: i32 = 6;
+/// A tensor is missing, or its dtype or shape is not the declared one.
+const CODE_TENSOR: i32 = 7;
+/// A device call or a kernel refused.
+const CODE_DEVICE: i32 = 8;
 
 /// An open load session. The type is opaque on purpose: Rust never looks
 /// inside, it only passes it back.
@@ -127,6 +133,35 @@ pub struct inferno_load_device {
     _private: [u8; 0],
 }
 
+/// An open real-weights model (`core/src/model/loaded.zig`): this rank's view
+/// of the checkpoint, bound to the arena the load filled.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct inferno_loaded_model {
+    _private: [u8; 0],
+}
+
+/// What one head-only pass over the real weights did.
+///
+/// The mirror of `model/loaded.zig`'s `Stats`. `rows` is this rank's slice of
+/// the vocabulary, `first_row` its first row: `lm_head` is tensor parallel, so
+/// no rank holds the whole logit row and none of them can print it alone.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogitsStats {
+    pub rank: u32,
+    pub device_index: u32,
+    pub tokens: u32,
+    pub rows: u32,
+    pub vocab: u32,
+    pub hidden: u32,
+    pub first_row: u32,
+    pub padding: u32,
+    pub embed_bytes: u64,
+    pub head_bytes: u64,
+    pub elapsed_ns: u64,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -206,6 +241,23 @@ unsafe extern "C" {
         out: *mut u64,
     ) -> i32;
     fn inferno_load_close(session: *mut inferno_load_device);
+    fn inferno_model_open_loaded(
+        plan: *const inferno_load_session,
+        session: *mut inferno_load_device,
+        rank: u32,
+        copies: *const CopyExtent,
+        count: u64,
+        out: *mut *mut inferno_loaded_model,
+    ) -> i32;
+    fn inferno_model_close_loaded(model: *mut inferno_loaded_model);
+    fn inferno_model_logits_loaded(
+        model: *mut inferno_loaded_model,
+        ids: *const u32,
+        count: u32,
+        out: *mut f32,
+        capacity: u64,
+        stats: *mut LogitsStats,
+    ) -> i32;
 }
 
 /// Why the core refused a call.
@@ -223,6 +275,14 @@ pub enum LoadError {
     /// Fewer devices than ranks, so free VRAM cannot be measured. A caller on a
     /// machine that is not this one skips; it is not a failure of the tree.
     NoDevices,
+    /// A device call or a kernel refused.
+    Device,
+    /// The arena and the walk disagree about where a tensor lives, or the copy
+    /// instructions are not the walk's. Stop and report: never a tolerance.
+    OffsetMismatch,
+    /// A tensor the forward needs is missing, or its dtype or shape is not the
+    /// one the checkpoint's own header declares.
+    Tensor,
     /// A file name was not UTF-8.
     NameNotUtf8,
     /// The core answered with a code this build does not know.
@@ -243,6 +303,15 @@ impl fmt::Display for LoadError {
                 formatter,
                 "the core sees fewer GPUs than ranks, so it cannot measure free VRAM"
             ),
+            LoadError::Device => write!(formatter, "a device call or a kernel refused"),
+            LoadError::OffsetMismatch => write!(
+                formatter,
+                "the arena does not hold the tensor the walk named at that offset"
+            ),
+            LoadError::Tensor => write!(
+                formatter,
+                "a tensor is missing, or its dtype or shape is not the declared one"
+            ),
             LoadError::NameNotUtf8 => write!(formatter, "a file name was not UTF-8"),
             LoadError::UnknownCode(code) => write!(formatter, "the core answered {code}"),
         }
@@ -260,6 +329,9 @@ fn check(code: i32) -> Result<(), LoadError> {
         CODE_NO_CHECKPOINT => Err(LoadError::NoCheckpoint),
         CODE_REFUSED => Err(LoadError::Refused),
         CODE_NO_DEVICES => Err(LoadError::NoDevices),
+        CODE_OFFSET_MISMATCH => Err(LoadError::OffsetMismatch),
+        CODE_TENSOR => Err(LoadError::Tensor),
+        CODE_DEVICE => Err(LoadError::Device),
         other => Err(LoadError::UnknownCode(other)),
     }
 }
@@ -525,6 +597,20 @@ impl DeviceSession {
         check(unsafe { inferno_load_witness(self.handle, dst_offset, len, &mut hash) })?;
         Ok(hash)
     }
+
+    /// The core's handle, for the calls that take a device session as one
+    /// argument of several (`inferno_model_open_loaded`).
+    pub(crate) fn raw(&mut self) -> *mut inferno_load_device {
+        self.handle
+    }
+}
+
+impl Session {
+    /// The core's handle, for the calls that take a plan session as one
+    /// argument of several.
+    pub(crate) fn raw(&self) -> *const inferno_load_session {
+        self.handle
+    }
 }
 
 impl Drop for DeviceSession {
@@ -533,6 +619,96 @@ impl Drop for DeviceSession {
             // SAFETY: the handle came from `inferno_load_open` and is closed
             // exactly once, here. The core frees the arena before the context.
             unsafe { inferno_load_close(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// The real checkpoint's weights, open for the forward pass (I-017c's bridge).
+///
+/// This is the client side of `model/loaded.zig`: it lends the core the plan
+/// session (manifest plus the walk's extents), the device session holding the
+/// arena, and the copy instructions the load issued, and the core answers with
+/// a model that binds its views from the walk — or refuses, naming the tensor,
+/// if the arena does not hold what the walk named.
+///
+/// The two sessions must outlive this handle: the arena and the mapping both
+/// belong to them, and the model holds no device memory of its own beyond its
+/// activation and logit rows.
+pub struct LoadedModel {
+    handle: *mut inferno_loaded_model,
+}
+
+impl LoadedModel {
+    /// Binds `rank`'s view of the checkpoint.
+    ///
+    /// `copies` are `RankLoad::copies`: the load's own instructions, in the
+    /// walk's order. They are the evidence the binding check compares against,
+    /// so they must come from the load that filled this arena.
+    pub fn open(
+        plan: &Session,
+        device: &mut DeviceSession,
+        rank: u32,
+        copies: &[CopyExtent],
+    ) -> Result<LoadedModel, LoadError> {
+        let mut handle: *mut inferno_loaded_model = std::ptr::null_mut();
+        let count = u64::try_from(copies.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: both session handles are live for the call, `copies` holds
+        // `count` records, and `handle` is a valid out-parameter.
+        check(unsafe {
+            inferno_model_open_loaded(
+                plan.raw(),
+                device.raw(),
+                rank,
+                copies.as_ptr(),
+                count,
+                &mut handle,
+            )
+        })?;
+        if handle.is_null() {
+            return Err(LoadError::Refused);
+        }
+        Ok(LoadedModel { handle })
+    }
+
+    /// Runs the head over `ids` and writes `[ids.len()][rows]` logits.
+    ///
+    /// `out` is the caller's buffer: its length must be exactly the logit
+    /// count, so a short buffer is refused by the core rather than truncated.
+    /// `rows` comes back in the stats — it is `vocab / ranks`, which no client
+    /// may compute for itself.
+    pub fn logits(&mut self, ids: &[u32], out: &mut [f32]) -> Result<LogitsStats, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let capacity = u64::try_from(out.len())
+            .map_err(|_| LoadError::OutOfRange)?
+            .checked_mul(4)
+            .ok_or(LoadError::OutOfRange)?;
+        let mut stats = LogitsStats::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids, `out` holds
+        // `capacity` bytes and `stats` is a valid out-parameter.
+        check(unsafe {
+            inferno_model_logits_loaded(
+                self.handle,
+                ids.as_ptr(),
+                count,
+                out.as_mut_ptr(),
+                capacity,
+                &mut stats,
+            )
+        })?;
+        Ok(stats)
+    }
+}
+
+impl Drop for LoadedModel {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: the handle came from `inferno_model_open_loaded` and is
+            // closed exactly once, here, before the sessions it borrows.
+            unsafe { inferno_model_close_loaded(self.handle) };
             self.handle = std::ptr::null_mut();
         }
     }
