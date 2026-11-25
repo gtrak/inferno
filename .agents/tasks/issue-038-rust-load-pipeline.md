@@ -48,6 +48,38 @@ Moves to Rust:
    worst version of that bug. Expose the placement **decision as data** over the ABI: Rust decides
    *what* to load and *where it goes*, Zig answers *how big and with what stride*.
 
+## The cross-ABI shape (decided 2026-11-25, so pass 1b matches pass 1a)
+
+Rust owns the mapping, the parse and every decision; **Zig executes the copy**, because CUDA symbols are
+confined to `core/src/{hw,bench}/` by invariant. So the bytes cross as a borrowed pointer plus a descriptor,
+never as an owned buffer:
+
+```c
+inferno_load* inferno_load_open(u32 device_index);          /* context, arena, measured free VRAM */
+int32_t inferno_load_extents(inferno_load*, const Extent*, u32 count, const uint8_t* base);
+int32_t inferno_load_witness(inferno_load*, u64 dst_offset, u64 len, u64* out);
+void    inferno_load_close(inferno_load*);
+/* Extent { u64 src_offset, u64 dst_offset, u64 len } relative to `base`. */
+```
+
+Rules that make this safe rather than merely working:
+
+- **`base` is borrowed for the call only.** Zig must never retain it: the copy is synchronous, so the
+  contract is enforceable on the Rust side by passing `&[u8]` (a borrow that cannot outlive the call) and on
+  the Zig side by asserting non-null, `len > 0`, and a sane upper bound. No pointer is stored in the session.
+- **Coarse, not chatty.** One call covers an array of extents (~43,738 per rank today), and Zig loops
+  internally in 64 MiB chunks (`shard.zig: read_chunk_bytes`). Per-extent calls would be ~20 ns of ABI each,
+  but a descriptor array keeps the boundary honest about who decides what.
+- **Verification stays a decision.** Zig returns a witness (FNV over the D2H read-back); Rust compares it
+  against the hash of its own mapped bytes. The bytes never come back to Rust to be re-checked by hand.
+- **Pageable and synchronous, for now.** Rust's mapping is page-cache backed, so the copy is
+  `cuMemcpyHtoD`-class: the driver bounces through its own staging. That is what the measured 4.39 GB/s
+  reflects. A Zig-owned pinned staging ring with async copies is the optimisation lever (the cold-4-stream
+  measurement is 4.56-6.11 GB/s, so the headroom is real), but load is a **one-time 15 s**, so simple wins
+  first and the ring is a later, measured change — not a guess folded in now.
+- **Exactly one owner of device memory.** The session owns the arena; Rust holds an opaque handle and calls
+  close. No second allocator, no "temporary" shared ownership.
+
 ## Hard constraints
 
 - The checkpoint path comes from `INFERNO_MODEL_DIR` only; no default path.
