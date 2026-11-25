@@ -86,6 +86,34 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 21 — I-017c R: 48 layers, whole-model tier, **first greedy token** — merged 87c31c0
+
+**The milestone:** `2 tokens, 48 layers, next token 1879 (logit 3.781250), layer finite mask 0xffffffffffff (48 of 48),
+880 cold fetches, 9.96 s wall, RSS 10.76 GB, peak 39.89 GB, 5,537,792 B pinned.` One greedy step from a 2-token prompt
+over the real 132 GB checkpoint. **Not a model answer**: whether 1879 is right is I-031's question, and no golden id
+exists. Peak RSS unchanged from the PLE-only run (39.889 vs 39.890 GB) proves the 47.7 GiB table still pages.
+
+**All 48 layers bind:** 1,056 views (768 matrices + 288 params), worst 3.376e-3 vs the f32 oracle. The {0,1,3} staged
+special case is gone; scope is `{0,48}`.
+
+**Whole-model tier with the address space FROM THE PLAN** (`layer_count * owners` = 24,576 in replica mode, 6,144
+under TP - never a literal). Hot slabs read in place (no copy, no host slot, asserted); cold assembled from the
+mapping on demand into a rotating bounce; `host_slot_count == 0` legal. Pinned ~18.1 MB total. The gate compares a hot
+and a cold fetch digest against `assembleSlab(layer, expert)` for layers 0 and 40, so the layer-0-only bug cannot pass.
+
+**Cold fetch cost: 766-786 us per slab**; per token 480 selections at 91.7% cold = **~368 ms/token** against a 5.34 ms
+budget. Named levers: pinned staging (plan's 7.68 GB tier_bytes), EP=4 (~120 selections/rank/token), batching.
+
+**Numbers that would drift if unstated:** hot is 2,720 here not 3,371 (replica mode's 8.62 GB fixed set, exactly 651
+slabs); the fetch pool is **9 slots not 10** (free_bytes says 28,901,376 B, but a 27,688,960 B alloc is refused - the
+count is now what the driver grants).
+
+**Two defects found by measurement:** provider device staging must be allocated BEFORE the pool is sized, and
+`openTier` had two errdefers for one pool so failures reported `cuMemFree_v2: driver_invalid_value` instead of the cause.
+
+**Deferred, named:** the 12-token prompt needs `placement.forward_buffer_bytes` re-measured at that bound (~+11.5 MB)
+plus eight pinned baselines - a lane, not a guess.
+
 ## Stage 20 — I-017c Q: final mixer + state-as-formula; **KV is bf16, not FP8** — merged 0befe74
 
 **Mixer: 4.147e-7** vs ref/hc.forward on the same widened bytes, bit-identical, reusing `launchHyperMixBf16` (the same
