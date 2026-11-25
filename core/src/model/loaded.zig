@@ -43,6 +43,7 @@ const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const device = @import("../hw/api.zig").load_session;
+const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
@@ -209,21 +210,39 @@ pub const Model = struct {
     layer_count: u32 = 0,
     vocab: u32,
     hidden: u32,
-    /// The BF16 head and the one-row scratch both the head and the layer probe
-    /// read their weights through.
+    /// The BF16 head and the one-row scratch the layer probe reads its weights
+    /// through. The *forward*'s head is the one inside `exec_model`; this one is
+    /// the probe's kernel harness and never runs inside a forward.
     head_scratch: ?exec.Head = null,
+    /// **The forward.** `exec.Model` built on this rank's bound views, with its
+    /// state carved out of the placement's reserved bytes. The head-only pass
+    /// this module exposes is `exec_model.runHeadOnly`, so the real path has no
+    /// arithmetic of its own (target state invariant 1).
+    exec_model: exec.Model = undefined,
+    /// Whether `exec_model` was constructed; `open` sets it once the views and
+    /// the reserved region are both known.
+    forward_ready: bool = false,
+    /// The forward's per-tensor views and per-layer groups, in `self` so the
+    /// slices the forward holds stay valid (a local here would dangle).
+    forward_tensors: [layer_tensor_max]exec.LoadedTensor = undefined,
+    forward_layers: [staged_layers.len]exec.LoadedLayer = undefined,
+    used_tensors: u32 = 0,
 
     /// Binds this rank's view of the real checkpoint.
     ///
     /// `copies` are the loader's own copy instructions, in the walk's order:
     /// destination offsets as it wrote them, source range as it read it. They
     /// are the evidence that the arena holds what the walk names.
+    /// `self` is opened in place: a `Model` holds the forward at its own
+    /// address, so returning one by value would leave the forward's interior
+    /// pointers naming a dead frame (I-032).
     pub fn open(
+        self: *Model,
         plan: *const load_api.Session,
         session: *device.Session,
         rank: u32,
         copies: []const device.Extent,
-    ) !Model {
+    ) !void {
         assert(rank < shard.rank_count);
         assert(session.arena != null);
 
@@ -238,7 +257,7 @@ pub const Model = struct {
         const extents = shards.ranks[rank].extents;
         try verifyCopies(extents, copies);
         const config = plan.loaded.manifest.text.config;
-        var model = Model{
+        self.* = .{
             .plan = plan,
             .session = session,
             .rank = rank,
@@ -246,11 +265,105 @@ pub const Model = struct {
             .vocab = config.vocab_size,
             .hidden = config.hidden_size,
         };
-        errdefer model.release();
-        try model.bind(extents);
-        try model.allocate();
-        assert(model.head != null);
-        return model;
+        errdefer self.release();
+        try self.bind(extents);
+        std.debug.print(
+            "loaded: bound, arena {d} B, state offset {d} B, reserved {d} B\n",
+            .{
+                self.arena.bytes,
+                shards.ranks[rank].state_offset,
+                shards.ranks[rank].reserved_bytes,
+            },
+        );
+        self.allocate() catch |err| {
+            std.debug.print("loaded: allocate: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        self.openForward() catch |err| {
+            std.debug.print("loaded: openForward: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        assert(self.head != null);
+        assert(self.forward_ready);
+    }
+
+    /// Builds the forward on the bound views: `exec.Model.initLoaded` with the
+    /// placement's reserved state region and layer 0's caches.
+    ///
+    /// The region is the one `weights/shard.zig` reserved — a view into the same
+    /// arena, past the weights — so no device memory is allocated here and the
+    /// size comes from `mem/placement.zig` alone.
+    fn openForward(self: *Model) !void {
+        assert(self.head != null);
+        assert(self.forward_ready == false);
+
+        const shards = self.plan.shards orelse return BindError.NotPlanned;
+        const rank = &shards.ranks[self.rank];
+        const reserved = rank.arena_bytes - rank.state_offset;
+        if (reserved == 0 or reserved != rank.reserved_bytes) {
+            return BindError.NoArena;
+        } else {
+            assert(reserved <= rank.kv_bytes + rank.state_bytes);
+        }
+        const config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        const tensors = &self.forward_tensors;
+        const layers = &self.forward_layers;
+        var layer_count: u32 = 0;
+        for (staged_layers) |index| {
+            var count: u32 = 0;
+            for (self.layer_tensors[0..self.layer_count]) |tensor| {
+                if (tensor.layer == index) {
+                    tensors[self.used_tensors + count] = .{
+                        .role = @intFromEnum(tensor.role),
+                        .matrix = .{
+                            .data = tensor.view,
+                            .rows = tensor.rows,
+                            .cols = tensor.cols,
+                        },
+                    };
+                    count += 1;
+                } else {
+                    assert(tensor.layer != index);
+                }
+            }
+            if (count > 0) {
+                layers[layer_count] = .{
+                    .index = index,
+                    .tensors = tensors[self.used_tensors..][0..count],
+                };
+                assert(layers[layer_count].tensors.len == count);
+                layer_count += 1;
+                self.used_tensors += count;
+            } else {
+                assert(count == 0);
+            }
+        }
+        const head = self.head orelse return BindError.MissingTensor;
+        const loaded = exec.Loaded{
+            .embed = self.embed,
+            .head = .{
+                .data = head.data,
+                .rows = head.rows,
+                .cols = head.cols,
+            },
+            .head_first = self.head_first,
+            .layers = layers[0..layer_count],
+            .hidden = self.hidden,
+            .vocab = self.vocab,
+        };
+        try self.exec_model.initLoaded(
+            std.heap.page_allocator,
+            config,
+            self.session,
+            loaded,
+            self.plan.context_tokens,
+            viewOf(self.arena, rank.state_offset, reserved),
+            .{ .first = 0, .count = 1 },
+        );
+        self.forward_ready = true;
+        assert(self.exec_model.state.scope.count == 1);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
@@ -259,6 +372,12 @@ pub const Model = struct {
         assert(self.session.arena != null);
         assert(self.head != null);
 
+        if (self.forward_ready) {
+            self.forward_ready = false;
+            self.exec_model.deinit();
+        } else {
+            assert(!self.forward_ready);
+        }
         self.release();
         self.head = null;
     }
@@ -346,20 +465,19 @@ pub const Model = struct {
         stats: *Stats,
     ) !void {
         const head = self.head orelse return BindError.MissingTensor;
-        const scratch = if (self.head_scratch) |*bound|
-            bound
-        else
-            return BindError.MissingTensor;
         assert(ids.len > 0);
         assert(out.len >= ids.len * head.rows);
 
         try setCurrent(self.session);
-        const measured = scratch.runHead(
-            self.embed,
-            ids,
-            .{ .data = head.data, .rows = head.rows, .cols = head.cols },
-            out,
-        ) catch |err| return headError(err);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        var measured = exec.HeadStats{};
+        self.exec_model.runHeadOnly(ids, out, &measured) catch |err| {
+            return headError(err);
+        };
         stats.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
@@ -783,6 +901,23 @@ fn matrixCols(ref: manifest.TensorRef) !u32 {
     } else {
         assert(ref.dims.rank != 2);
     }
+    // A rank-3 tensor is still a matrix of rows with an inner width: the GDN
+    // conv is `[conv_dim, 1, taps]`, so its row is `taps` bf16 values, not one.
+    // The rows are `shard.rowBytes` wide whatever the trailing dims multiply to.
+    if (ref.dims.rank > 2) {
+        var inner: u64 = 1;
+        for (ref.dims.values[1..ref.dims.rank]) |dim| {
+            inner *= dim;
+        }
+        if (inner == 0 or inner > std.math.maxInt(u32)) {
+            return BindError.WrongShape;
+        } else {
+            assert(inner > 0);
+        }
+        return @intCast(inner);
+    } else {
+        assert(ref.dims.rank <= 2);
+    }
     return 1;
 }
 
@@ -955,7 +1090,7 @@ fn dotRow(row: []const u8, x: []const f32) f32 {
 
 /// Maps the head's closed error set onto this module's, so a caller sees one
 /// vocabulary of refusals.
-fn headError(err: exec.HeadError) BindError {
+fn headError(err: anyerror) BindError {
     assert(@sizeOf(@TypeOf(err)) > 0);
     assert(@sizeOf(BindError) > 0);
 
@@ -963,6 +1098,12 @@ fn headError(err: exec.HeadError) BindError {
         error.IdOutOfRange => BindError.OutOfRange,
         error.Shape => BindError.WrongShape,
         error.Device => BindError.Driver,
+        error.NotLoaded => BindError.MissingTensor,
+        error.LayersNotWired => BindError.MissingTensor,
+        error.LayerNotCached => BindError.OutOfRange,
+        error.PleNotOpen => BindError.MissingTensor,
+        error.StateArenaFull => BindError.NoArena,
+        else => BindError.Kernel,
     };
 }
 
@@ -1153,7 +1294,7 @@ pub export fn inferno_model_open_loaded(
     }
     const handle = std.heap.page_allocator.create(Model) catch
         return code_refused;
-    handle.* = Model.open(
+    handle.open(
         plan_session,
         device_session,
         rank,

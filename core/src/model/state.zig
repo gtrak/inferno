@@ -61,6 +61,75 @@ pub const LayerCache = struct {
     gdn: ?GdnCache = null,
 };
 
+/// A byte range of an existing device allocation: the region the placement
+/// reserved for state, inside the load session's one arena.
+///
+/// A `State` built on a `Carve` allocates nothing: every buffer is a view into
+/// these bytes and the cursor only advances. The reservation decided the size
+/// (`mem/placement.zig` via `weights/shard.zig`); this type only spends it.
+pub const Carve = struct {
+    /// The reserved bytes. Borrowed: the arena belongs to the load session.
+    buffer: cuda_context.DeviceBuffer,
+    /// First free byte.
+    cursor: u64 = 0,
+
+    pub fn check(self: Carve) void {
+        assert(self.buffer.pointer != 0);
+        assert(self.buffer.bytes > 0);
+        assert(self.cursor <= self.buffer.bytes);
+    }
+
+    /// The next `bytes` bytes, rounded up to a whole allocation.
+    pub fn take(self: *Carve, bytes: u64) !cuda_context.DeviceBuffer {
+        assert(bytes > 0);
+        assert(self.buffer.pointer != 0);
+
+        const whole = allocationBytes(bytes);
+        const start = std.mem.alignForward(u64, self.cursor, 4096);
+        if (start + whole > self.buffer.bytes) {
+            std.debug.print(
+                "state: {d} B asked at {d} of {d} B reserved\n",
+                .{ whole, start, self.buffer.bytes },
+            );
+            return error.StateArenaFull;
+        } else {
+            assert(start + whole <= self.buffer.bytes);
+        }
+        self.cursor = start + whole;
+        return view(&self.buffer, start, whole);
+    }
+};
+
+/// How many decoder layers a `State` builds caches for, and where they start.
+///
+/// The plan's state reservation is sized for the design's TP=4 split
+/// (`stateBytesPerRank`); one rank holding every GDN layer's recurrent state is
+/// 113 MB and does not fit it. A forward that walks outside the scope is a
+/// `error.LayerNotCached` rather than a read of an unallocated cache.
+pub const Scope = struct {
+    first: u32 = 0,
+    count: u32 = 0,
+
+    pub fn contains(self: Scope, index: u32) bool {
+        assert(self.count > 0);
+        assert(index < 1024);
+
+        return index >= self.first and index < self.first + self.count;
+    }
+
+    pub fn check(self: Scope, layers: u32) void {
+        assert(self.count > 0);
+        assert(self.first + self.count <= layers);
+    }
+
+    /// The scope every layer of `config`.
+    pub fn all(config: fixtures.RefConfig) Scope {
+        assert(config.num_hidden_layers > 0);
+
+        return .{ .first = 0, .count = config.num_hidden_layers };
+    }
+};
+
 /// Everything one sequence's forward needs.
 pub const State = struct {
     allocator: std.mem.Allocator,
@@ -69,6 +138,16 @@ pub const State = struct {
     config: fixtures.RefConfig,
     plan: plan_module.Plan,
     arena_length: u32,
+    /// Tokens one forward may cover. `tokens_max` is the fixture's bound; a
+    /// state sized for one token (the real path's stage) sets this to 1 and
+    /// every buffer below shrinks with it.
+    tokens_max: u32,
+    /// The layers this state holds caches for.
+    scope: Scope,
+    /// Non-null when the buffers are carved out of the placement's reserved
+    /// bytes instead of allocated: then nothing here is freed individually and
+    /// the arena belongs to the load session.
+    carve: ?Carve,
     allocations: std.ArrayList(cuda_context.DeviceBuffer),
     staging: cuda_context.PinnedHostBuffer,
 
@@ -126,7 +205,11 @@ pub const State = struct {
     gdn_gate: cuda_context.DeviceBuffer,
     gdn_normed: cuda_context.DeviceBuffer,
     /// f32 `[tokens, value_dim]`: the normed output upcast for `out_proj`.
+    /// gdn_normed_f32 is the gated norm widened for the f32 out projection.
     gdn_normed_f32: cuda_context.DeviceBuffer,
+    /// bf16 `[tokens, vocab]`: the real checkpoint's head product, one row per
+    /// token, before it is widened into `logits`.
+    head_bf16: cuda_context.DeviceBuffer,
 
     // Indexed-attention scratch.
     /// f32 `[tokens, heads * head_dim]` each: the query projection and gate.
@@ -193,7 +276,45 @@ pub const State = struct {
         assert(config.num_hidden_layers > 0);
         assert(plan.layer_count == config.num_hidden_layers);
 
-        const arena_length = config.max_position_embeddings;
+        const scope = Scope.all(config);
+        return initScoped(
+            allocator,
+            queue,
+            config,
+            plan,
+            config.max_position_embeddings,
+            tokens_max,
+            scope,
+            null,
+        );
+    }
+
+    /// Allocates the same buffers under an explicit context, token bound, layer
+    /// scope and — for the real path — a region of the load session's arena to
+    /// carve them out of. One sizing formula: the shapes come from `config`
+    /// either way, and only the source of the bytes differs.
+    pub fn initScoped(
+        allocator: std.mem.Allocator,
+        queue: *cuda_context.Stream,
+        config: fixtures.RefConfig,
+        plan: plan_module.Plan,
+        context_tokens: u32,
+        token_bound: u32,
+        scope: Scope,
+        carve: ?Carve,
+    ) !State {
+        assert(config.num_hidden_layers > 0);
+        assert(plan.layer_count == config.num_hidden_layers);
+        assert(context_tokens > 0);
+        assert(token_bound > 0);
+
+        scope.check(config.num_hidden_layers);
+        if (carve) |reserved| {
+            reserved.check();
+        } else {
+            assert(carve == null);
+        }
+        const arena_length = context_tokens;
         const staging = try cuda_context.PinnedHostBuffer.allocate(staging_bytes);
         errdefer staging.free();
         var state = State{
@@ -202,6 +323,9 @@ pub const State = struct {
             .config = config,
             .plan = plan,
             .arena_length = arena_length,
+            .tokens_max = token_bound,
+            .scope = scope,
+            .carve = carve,
             .allocations = std.ArrayList(cuda_context.DeviceBuffer).init(allocator),
             .staging = staging,
             .hyper = undefined,
@@ -233,6 +357,7 @@ pub const State = struct {
             .gdn_gate = undefined,
             .gdn_normed = undefined,
             .gdn_normed_f32 = undefined,
+            .head_bf16 = undefined,
             .attn_query = undefined,
             .attn_gate = undefined,
             .attn_key = undefined,
@@ -302,12 +427,18 @@ pub const State = struct {
         assert(self.allocator.vtable != undefined);
 
         for (self.allocations.items) |buffer| {
-            guards.free(&buffer) catch |err| {
-                std.log.err(
-                    "cannot free a state buffer: {s}",
-                    .{@errorName(err)},
-                );
-            };
+            if (self.carve != null) {
+                // Carved out of the load session's arena: the bytes are that
+                // allocation's and only the epoch entry is ours.
+                epochs.forget(buffer.pointer);
+            } else {
+                guards.free(&buffer) catch |err| {
+                    std.log.err(
+                        "cannot free a state buffer: {s}",
+                        .{@errorName(err)},
+                    );
+                };
+            }
         }
         self.allocations.deinit();
         self.staging.free();
@@ -315,10 +446,10 @@ pub const State = struct {
 
     /// Allocates the per-forward activation buffers.
     fn allocateForwardBuffers(self: *State) !void {
-        assert(tokens_max > 0);
+        assert(self.tokens_max > 0);
         assert(self.config.hidden_size > 0);
 
-        const tokens: u64 = tokens_max;
+        const tokens: u64 = self.tokens_max;
         const hidden: u64 = self.config.hidden_size;
         const hyper: u64 = self.config.hyper_size();
         const heads: u64 = self.config.num_attention_heads;
@@ -367,6 +498,12 @@ pub const State = struct {
         self.gdn_gate = try self.push("gdn_gate", tokens * value_dim * 2);
         self.gdn_normed = try self.push("gdn_normed", tokens * value_dim * 2);
         self.gdn_normed_f32 = try self.push("gdn_normed_f32", tokens * value_dim * 4);
+        // The real head is a row slice of the vocabulary; the fixture's is the
+        // whole table. Sized for the vocabulary so one bound covers both.
+        self.head_bf16 = try self.push(
+            "head_bf16",
+            tokens * self.config.vocab_size * 2,
+        );
 
         self.attn_query = try self.push("attn_query", tokens * width * 4);
         self.attn_gate = try self.push("attn_gate", tokens * width * 4);
@@ -412,7 +549,10 @@ pub const State = struct {
         assert(self.config.indexer_compress_ratio > 0);
 
         const blocks = self.arena_length / self.config.indexer_compress_ratio;
-        return attention_kernels.Attention.indexerScoreBytes(tokens_max, blocks);
+        return attention_kernels.Attention.indexerScoreBytes(
+            self.tokens_max,
+            blocks,
+        );
     }
 
     /// Allocates the mRoPE cos/sin tables and their position grid.
@@ -426,16 +566,26 @@ pub const State = struct {
         assert(self.rope_positions.bytes >= @as(u64, self.arena_length) * 4);
     }
 
-    /// Allocates one cache set per hidden layer.
+    /// Allocates one cache set per layer in scope.
     fn allocateLayers(self: *State) !void {
         assert(self.config.num_hidden_layers <= fixtures.layers_max);
         assert(self.arena_length > 0);
 
-        for (0..self.config.num_hidden_layers) |index| {
+        const scope = self.scope;
+        scope.check(self.config.num_hidden_layers);
+        for (scope.first..scope.first + scope.count) |index| {
             self.layers[index] = try self.allocateLayer(@intCast(index));
             self.layer_count += 1;
         }
-        assert(self.layer_count == self.config.num_hidden_layers);
+        assert(self.layer_count == scope.count);
+    }
+
+    /// Whether this state holds a cache for decoder layer `index`; a forward
+    /// outside the scope is a refusal, not a read of unallocated bytes.
+    pub fn hasLayer(self: *const State, index: u32) bool {
+        assert(self.scope.count > 0);
+
+        return self.scope.contains(index);
     }
 
     /// Allocates the cache set of layer `index`.
@@ -508,6 +658,16 @@ pub const State = struct {
         assert(label.len > 0);
         assert(bytes > 0);
 
+        if (self.carve) |*reserved| {
+            const carved = try reserved.take(bytes);
+            const writable = try epochs.open(label, carved, .must_write);
+            const sealed = writable.seal();
+            try self.allocations.append(sealed.device());
+            assert(sealed.device().bytes >= bytes);
+            return sealed;
+        } else {
+            assert(self.carve == null);
+        }
         const writable = try guards.allocate(
             label,
             allocationBytes(bytes),
