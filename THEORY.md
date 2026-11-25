@@ -83,31 +83,41 @@ Speculative decoding (L7) divides the target reads by the accepted length but ad
 the draft cost; with an n-gram/prompt-lookup draft (no weights) the realistic
 multiplier is 1.4–2.0× at ≥0.6 acceptance.
 
-### Correction (2026-11-26): the KV term was written for FP8 and the engine writes bf16
+### Correction of the correction (2026-11-26): resident bytes are not per-token bytes
 
-The budget above is **context-independent except for one line**, "KV working-set gather 0.60-0.90 ms", which assumed a
-resident FP8 cache. Stage 20 measured the truth: `kv_element_bytes = 2`, the carve and the attention kernels write
-**bf16**, and no FP8 KV path exists. At 262,144 tokens that is **6.00 GiB per rank, 24.0 GiB fleet-wide**, and every
-token reads all of it. Recomputed per token, aggregate across 4 ranks, at the measured 1,707 GB/s:
+The previous edit in this file claimed the ledger's KV line was "off by ~20x" because the engine writes bf16 while the
+line assumed FP8. **That claim was wrong, and the way it was wrong is worth recording:** it multiplied the *resident*
+cache size (6.00 GiB at 262k) by "read every token". That is a DENSE-attention model of the cost. This model has a
+sparse indexer (`indexer_budget 2048`, `compress_ratio 4`), so attention reads only the **2,048 selected tokens per
+layer**, and the per-token KV traffic is:
 
-| design at 262k | weights | KV | GB/token | ms/token | ceiling tok/s |
-|---|---:|---:|---:|---:|---:|
-| as shipped now (bf16 dense, **bf16 KV, replicated**) | 9.92 | 24.0 | 33.9 | 19.9 | **50** |
-| + FP8 KV | 9.92 | 12.0 | 21.9 | 12.8 | **78** |
-| + FP8 KV, layer-parallel KV (I-042) | 9.92 | 6.0 | 15.9 | 9.3 | **107** |
-| + FP8 dense weights (L2) too | 5.67 | 3.0 | 8.7 | 5.1 | **197** |
-| + 4-bit dense (the rejected M3) | 2.55 | 3.0 | 5.6 | 3.3 | **305** |
+| KV dtype | per-token working-set read | at 427 GB/s | resident cache |
+|---|---:|---:|---:|
+| bf16 (what we implement) | **48.0 MiB** | 0.118 ms | 6.00 GiB |
+| FP8 (the design's intent) | 24.0 MiB | 0.059 ms | 3.00 GiB |
 
-**Verdict on the 150 tok/s @ 262,144 target, stated with the arithmetic:** it is **above the practical ceiling of the
-as-shipped layout** (35-70 tok/s), and the gap is not tuning - it is bytes. Reaching 150 requires *all three* of FP8
-KV, layer-parallel KV, and **FP8 dense weights**, and the last of those is a labelled quality trade (L2). The 4-bit
-dense row (305 ceiling, ~60-120 practical) is the configuration that clears 150 with margin, and it is exactly the
-option rejected on quality grounds (M3) - so the target and that rejection are in direct conflict and one of them has
-to move. Everything in the table is a **ceiling**; expect 20-40 % of it in practice, which the next measurement round
-must confirm rather than assume.
+So the FP8-vs-bf16 difference at 262k is **0.059 ms/token of bandwidth**, not 14 ms - a 240x error on my part. Its real
+cost is *capacity* (3 GiB/rank freed, which is what lets more expert slabs stay hot), not bandwidth. The ledger's
+`KV working-set gather 0.60-0.90 ms` line was describing a working-set gather and is the right shape; if anything it is
+conservative.
 
-Note also: at 262k the KV term is 2.4x the weight term, so **KV dtype and KV sharding are worth more than any weight
-optimisation** - the opposite of the usual ordering, and a direct consequence of choosing 262k context.
+### What actually binds at 262k, and what tonight's measurements actually say
+
+Two different things, and they must not be blended:
+
+1. **The design's binding term is the indexer scan, not KV.** Selecting 512 blocks of 65,536 means scoring every block:
+   65,536 blocks x 128 B x 12 layers = **96 MiB/token**, i.e. **0.24 ms** at HBM. I-026 measured **2.619 ms** at 262k,
+   so the indexer runs ~11x off its own memory bound. That is a compute/access-pattern problem with a named lever
+   (shard per-block scoring across ranks, then a 512-entry top-k merge), and it is the single largest term in the
+   design's 262k budget - bigger than the weight read.
+2. **Tonight's measured slow path is an implementation state, not the design.** ~340 ms/token at 262k comes from
+   single-device replica mode routing all 512 experts with **91.7 % of selections cold** at 766 us/slab. The design is
+   EP=4 (~120 selections/rank/token, and those experts resident or in a 7.68 GB pinned tier). Quoting tonight's number
+   as the design's ceiling - or the design's ceiling as tonight's - is the bandwidth-tier confusion this campaign has
+   now recorded ten times.
+
+**Net:** the ledger's ~205 tok/s single-stream design estimate stands. 150 tok/s at 262k is **not** ruled out by bytes;
+it is bounded by the indexer's 2.6 ms and by how much of the tier is pinned. My earlier replacement table is withdrawn.
 
 ## 3. Prefill ceiling (compute bound)
 
