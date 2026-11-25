@@ -28,10 +28,36 @@ unset INFERNO_GUARD_BANDS
 # This machine has four RTX 5060 Ti cards; a different count is a failure.
 expected_devices=4
 
+# A cold gate is ~400 s and a lane harness that watches tool calls flags any call
+# over ~240 s, which turned every lane's final verification into an interruption.
+# Two halves let a caller run each side under that threshold and get feedback
+# twice as early (user-facing reason: lane throughput, not tidiness).
+run_core=1
+run_rust=1
+for argument in "$@"; do
+    case "$argument" in
+        --core-only) run_rust=0 ;;
+        --rust-only) run_core=0 ;;
+        -h|--help)
+            echo "usage: tools/gate.sh [--core-only|--rust-only]"
+            exit 0
+            ;;
+        *)
+            echo "gate: unknown argument: $argument" >&2
+            exit 2
+            ;;
+    esac
+done
+if [ "$run_core" -eq 0 ] && [ "$run_rust" -eq 0 ]; then
+    echo "gate: --core-only and --rust-only are mutually exclusive" >&2
+    exit 2
+fi
+
 step() {
     echo "== $1"
 }
 
+if [ "$run_core" -eq 1 ]; then
 step "zig fmt --check core/src core/build.zig"
 zig fmt --check core/src core/build.zig
 
@@ -53,6 +79,11 @@ fi
 step "zig build test (core, INFERNO_GUARD_BANDS=$guard_bands)"
 (cd core && INFERNO_GUARD_BANDS="$guard_bands" zig build test)
 
+else
+    echo "== skipped: core steps (--rust-only)"
+fi
+
+if [ "$run_rust" -eq 1 ]; then
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
@@ -89,6 +120,10 @@ print(
 )
 '
 printf '%s' "$probe_output" | python3 -c "$probe_check" "$expected_devices"
+else
+    echo "== skipped: rust steps (--core-only)"
+    echo "   note: --core-only does not build or probe the server"
+fi
 
 echo "== quant fixtures are regenerable (drift guard)"
 if [ ! -f tools/ref-trace/quant_oracle.py ]; then
