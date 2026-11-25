@@ -148,6 +148,7 @@ THEORY.md PLAN-log.md ledger.jsonl configs/ best-config.json   (inference-optimi
       top-10, ctx 262144, mrope [11,11,10], one PLE layer resolved to index 1 (`model/config_bridge.zig`)
 - [~] **I-017c** real-weight forward: PROVEN head logits, GDN block output 4.035e-3, hyperMix/router ~1e-7; MISSING routed NVFP4 via the tier, PLE, residual chain, sampler (see `.agents/tasks/issue-017c-real-forward.md`)
 - [x] **I-039** split the Rust crate: `host/` (integration + ownership) vs `server/` (transport)
+- [ ] **I-044** a second forward over one tier serves wrong products - BLOCKS DECODE
 - [ ] **I-043** overcommit-refusal test measures free VRAM twice (probabilistic guard on the load path)
 - [ ] **I-042** layer-parallel attention: shard KV + attention weights by layer - frees ~3.65 GiB/rank at
       262k and removes the ~12 ms/token cold-expert penalty (spec in .agents/tasks/issue-042-*)
