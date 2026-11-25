@@ -18,26 +18,28 @@
 //! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
 //! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and the
 //! weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
-//! layer 3, an indexed-attention block — are bound. The head *runs* (that is
-//! real inference on real bytes, real dtype and real offsets) but it is not the
-//! model's answer: there are no decoder layers in the path and no final mixer,
-//! so the logits are the head applied to the raw embedding row without the
-//! final RMSNorm. They must be finite and deterministic; they are not a quality
-//! statement.
+//! layer 3, an indexed-attention block — are bound. The head *runs* inside
+//! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
+//! it is not the model's answer: there are no decoder layers in the path and no
+//! final mixer, so the logits are the head applied to the raw embedding row
+//! without the final RMSNorm. They must be finite and deterministic; they are
+//! not a quality statement.
 //!
-//! **The head is exec's, not this file's.** `exec.Head` is the engine's only
-//! BF16 head, so the real path cannot drift from the executor's arithmetic
-//! (target state invariant 1). This file binds views and reports numbers; it
-//! computes no product of its own.
+//! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
+//! `exec.Model`'s own BF16 head over the state carved from the placement's
+//! reserved region, so this file binds views and reports numbers and computes
+//! no product of its own (target state invariant 1).
 //!
 //! **Where the next lane plugs in.** `Binder.add` is the seam: every role the
 //! forward reads gets its view there. The weights of the two staged layers are
 //! bound and probed per tensor (`probeLayer`), which is the honest localiser;
 //! what is *not* wired is the layer block itself — GDN's conv, chunked UT-scan
-//! and gated norm, and attention's softmax over the KV cache. Those need
-//! `exec.Model` to be constructible from this arena rather than from the tiny
-//! fixture, which is the next lane's first job (see the report in
-//! `.agents/tasks/issue-017c-real-forward.md`).
+//! and gated norm, and attention's softmax over the KV cache. Those blocks read
+//! f32 weights in the kernels (`hyperMix`'s norm/mix matrices, the GDN conv taps
+//! and the gated-norm weight), so wiring them means a BF16 variant of each, not
+//! a copy into f32 (that copy is the 13 GB trap). Until one exists
+//! `Model.forwardLayers` refuses a loaded model with `error.LayersNotWired`
+//! rather than mixing dtypes silently.
 
 const std = @import("std");
 
@@ -47,12 +49,30 @@ const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
+const placement = @import("../mem/placement.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
 
 /// Bytes per BF16 element, the dtype of every tensor this stage binds.
 const bf16_bytes: u64 = 2;
+
+/// Tokens one forward of this model may cover.
+///
+/// The placement's reservation bounds it, and the reservation is not ours to
+/// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` trimmed
+/// to the VRAM left after the weights, and the forward's activation buffers are
+/// carved out of exactly those bytes. Measured on the real checkpoint at context
+/// 4,096 (rank 0, one layer cache): 46,305,280 B carved of 49,688,576 B reserved
+/// for 5 tokens, and 17,010,688 B for one — 7.3 MB per additional token, of
+/// which the MoE combine buffer (`moe_expert_out`, 512 experts x hidden x 4) is
+/// 5.2 MB, a buffer neither the head nor layer 0 reads. Six tokens needs 51.4 MB
+/// and does not fit. The head pass chunks by this number rather than by the
+/// caller's id count, and its logits are bit-identical either way (pinned in
+/// `host/tests/real_logits.rs`). Raising it further is a plan change — a larger
+/// reservation, or a forward buffer set that stops sizing the MoE combine
+/// buffer by the expert count — not a constant here.
+const token_bound: u32 = 5;
 
 /// Return codes, taken from the load boundary rather than restated: one
 /// boundary answers with one vocabulary.
@@ -300,11 +320,53 @@ pub const Model = struct {
         const shards = self.plan.shards orelse return BindError.NotPlanned;
         const rank = &shards.ranks[self.rank];
         const reserved = rank.arena_bytes - rank.state_offset;
+        const full = rank.kv_bytes + rank.state_bytes;
         if (reserved == 0 or reserved != rank.reserved_bytes) {
             return BindError.NoArena;
         } else {
-            assert(reserved <= rank.kv_bytes + rank.state_bytes);
+            assert(reserved <= full);
         }
+        // The plan's context is READ, never inferred: it is the number of KV
+        // rows the carve will spend and the number the reservation was sized
+        // from. The arena can carry *less* than the placement reserved (the
+        // reservation is trimmed to the VRAM left after the weights), so the
+        // shortfall is stated here rather than discovered as a late refusal.
+        const context_tokens = self.plan.context_tokens;
+        assert(context_tokens > 0);
+        const kv_per_layer = placement.kvBytesPerLayerToken() * context_tokens;
+        if (reserved < kv_per_layer) {
+            std.debug.print(
+                "loaded: the state region is {d} B; one full-attention " ++
+                    "layer's KV at context {d} is {d} B\n",
+                .{ reserved, context_tokens, kv_per_layer },
+            );
+            return BindError.NoArena;
+        } else {
+            assert(reserved >= kv_per_layer);
+        }
+        std.debug.print(
+            "loaded: plan context {d}; placement reserved kv {d} + state " ++
+                "{d} = {d} B, the arena carries {d} B, {d} B short (the free " ++
+                "VRAM went to weights and the {d} B workspace); one KV layer " ++
+                "is {d} B, so {d} of {d} full-attention layers fit\n",
+            .{
+                context_tokens,
+                rank.kv_bytes,
+                rank.state_bytes,
+                full,
+                reserved,
+                full - reserved,
+                shard.workspace_bytes,
+                kv_per_layer,
+                reserved / kv_per_layer,
+                placement.full_attention_layers,
+            },
+        );
+        // A KV cache is `context_tokens` rows; the model's own position limit is
+        // much larger, so the plan's context is the bound a loaded forward may
+        // walk, not `max_position_embeddings`.
+        assert(context_tokens <=
+            self.plan.loaded.manifest.text.config.max_position_embeddings);
         const config = try config_bridge.toRefConfig(
             &self.plan.loaded.manifest.text.config,
         );
@@ -359,6 +421,7 @@ pub const Model = struct {
             self.session,
             loaded,
             self.plan.context_tokens,
+            token_bound,
             viewOf(self.arena, rank.state_offset, reserved),
             .{ .first = 0, .count = 1 },
         );

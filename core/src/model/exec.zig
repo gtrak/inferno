@@ -184,6 +184,19 @@ pub const Loaded = struct {
         assert(self.embed.len > 0);
         assert(self.layers.len > 0);
         assert(self.hidden > 0);
+        // The numbers the gather and the head read as bounds and strides rather
+        // than as views. A zero here is not a shape a kernel can reject: it makes
+        // the gather's id bound `id < 0` and the row stride zero, which is why
+        // they are asserted at construction instead of read as facts.
+        assert(self.vocab > 0);
+        assert(self.head_first < self.vocab);
+        assert(self.head.cols == self.hidden);
+        // The table the gather reads must hold the vocabulary it bounds ids by:
+        // a short mapping would make a legal id read past the end, and
+        // `embeddingRow`'s refusal would name the wrong cause.
+        assert(self.embed.len >= @as(u64, self.vocab) * self.hidden *
+            bf16_bytes);
+        assert(self.head_first + self.head.rows <= self.vocab);
         self.head.check();
         for (self.layers) |bound| {
             for (bound.tensors) |tensor| {
@@ -263,15 +276,13 @@ pub const HeadError = error{
 /// gathered on the host and `lm_head`'s BF16 rows applied to each of them,
 /// widened to f32 for the caller.
 ///
-/// **Why this lives here and not beside the bridge that binds the arena.** The
-/// head is part of the one forward (target state invariant 1). The real path
-/// cannot build a whole `Model` yet — the arena the loader fills leaves ~413 KB
-/// of VRAM and the state caches need gigabytes — so the head arithmetic is the
-/// half of the forward that is already reachable from the loaded views, and it
-/// has exactly one spelling: this one. `Model.forwardHead` below is the same
-/// operation over the tiny fixture's f32 weights; choosing between the two by
-/// the weight's dtype is what wiring `Model` to the loaded arena does next, and
-/// until that happens there is no BF16 head anywhere else in the tree.
+/// **Why this lives here.** The head is part of the one forward (target state
+/// invariant 1), and this type is its single-row kernel harness: one activation
+/// row in, `weight.rows` products out, for a caller that holds a *row* rather
+/// than a stream. `Model.forwardHeadBf16` is the forward's spelling of the same
+/// product over a token chunk, and `model/loaded.zig`'s layer probe is this
+/// harness's only caller — it runs one row of a layer matrix against an f32 dot
+/// over the same bytes. Nothing here runs inside a forward.
 pub const Head = struct {
     gemv_kernels: gemv.Kernels,
     stream: *const cuda_context.Stream,
@@ -703,6 +714,12 @@ pub const Model = struct {
     /// every GDN layer's recurrent state is 113 MB, far past the reserve, so the
     /// loaded path names the layers it runs; `forwardLayer` outside the scope is
     /// a refusal, not a read of unallocated bytes.
+    ///
+    /// `token_bound` is how many tokens one forward may cover, and it is the
+    /// caller's number because the reservation is: every forward buffer below is
+    /// `token_bound` rows, and one token of them is 7.3 MB at this model's
+    /// geometry (the MoE combine buffer alone is 5.2 MB of it). The callers that
+    /// raise it raise the plan's reservation with it.
     pub fn initLoaded(
         self: *Model,
         allocator: std.mem.Allocator,
@@ -710,11 +727,13 @@ pub const Model = struct {
         session: *const load_session.Session,
         loaded: Loaded,
         context_tokens: u32,
+        token_bound: u32,
         state_region: cuda_context.DeviceBuffer,
         scope: state_module.Scope,
     ) !void {
         assert(config.num_hidden_layers > 0);
         assert(context_tokens > 0);
+        assert(token_bound > 0);
         assert(allocator.vtable != undefined);
         loaded.check();
 
@@ -764,46 +783,50 @@ pub const Model = struct {
         // its own undo, so a failure frees exactly what exists.
         errdefer std.debug.print("exec: initLoaded failed\n", .{});
 
-        std.debug.print("loaded: step ple\n", .{});
         self.ple = try ple.Ple.init();
         errdefer self.ple.deinit();
         self.owns_context = false;
-        std.debug.print("loaded: step state\n", .{});
         self.state = try state_module.State.initScoped(
             allocator,
             &self.ple.stream,
             config,
             plan,
             context_tokens,
-            1,
+            token_bound,
             scope,
             .{ .buffer = state_region },
         );
         errdefer self.state.deinit();
-        std.debug.print("loaded: step state done, carved\n", .{});
         self.glue_kernels = try glue.Kernels.load();
         errdefer self.glue_kernels.deinit();
         self.elementwise_kernels = try elementwise.Kernels.load();
         errdefer self.elementwise_kernels.deinit();
-        std.debug.print("loaded: step glue/ew\n", .{});
         self.gdn_kernels = try gdn.Kernels.load();
         errdefer self.gdn_kernels.deinit();
         self.moe_kernels = try moe.Kernels.init(try moe.cubinBytes());
         errdefer self.moe_kernels.deinit();
         self.gemv_kernels = try gemv.Kernels.load();
         errdefer gemv.Kernels.unload(&self.gemv_kernels);
-        std.debug.print("loaded: step moe/gemv\n", .{});
         self.attention = try attention.Attention.init();
         errdefer self.attention.deinit();
-        std.debug.print("loaded: step attention, rope\n", .{});
         try self.allocateRopeTables();
-        std.debug.print("loaded: step rope done\n", .{});
         // No PLE block and no n-gram table: those three fields belong to the
         // fixture path's `openPle`, and a loaded model frees and resets only
         // what it opened (`release`, `reset`). `runPle` refuses without one.
         try self.allocateHostScratch();
         assert(self.state.length == 0);
         assert(self.state.scope.count == scope.count);
+        // The carve is the one number that says whether the reservation is being
+        // spent as intended: `cursor` of the region's bytes, for
+        // `token_bound` tokens and `scope.count` layer caches.
+        const carved = self.state.carve orelse @panic("a loaded state allocates");
+        std.debug.print(
+            "loaded: forward open: {d} of {d} B carved, " ++
+                "{d} token bound, {d} layer cache(s)\n",
+            .{ carved.cursor, carved.buffer.bytes, token_bound, scope.count },
+        );
+        assert(carved.cursor > 0);
+        assert(carved.cursor <= carved.buffer.bytes);
     }
 
     /// Opens device 0, loads the checkpoint and builds the caches in `self`.
@@ -1599,6 +1622,16 @@ pub const Model = struct {
     /// the decoder layers are not wired to BF16 weight kernels yet — the layers
     /// below this line are the tiny fixture's, and a loaded model refuses them.
     ///
+    /// **Chunked by the state's token bound, not by `ids.len`.** The state's
+    /// buffers are carved out of the placement's reserved region, and that
+    /// reservation is what decides how many tokens one forward covers (see
+    /// `token_bound` in `model/loaded.zig`: five at context 4,096). The head is
+    /// per-token arithmetic — one gather, one `gemv_bf16`, one widen per row —
+    /// so the chunk size changes the loop, not the numbers, and `stats` sums
+    /// what the chunks did rather than reporting the last chunk. The chunk size
+    /// is the state's (`tokens_max`), so there is one sizing source: raising it
+    /// is a plan change, not an argument here.
+    ///
     /// `out` is `[ids.len][loaded.head.rows]` f32 row-major.
     pub fn runHeadOnly(
         self: *Model,
@@ -1612,30 +1645,66 @@ pub const Model = struct {
         };
         assert(ids.len > 0);
         assert(out.len >= ids.len * loaded.head.rows);
+        assert(self.state.tokens_max > 0);
+        self.checkConfigAgrees(loaded);
 
         var timer = try std.time.Timer.start();
-        const tokens: u32 = @intCast(ids.len);
-        try self.loadEmbeddingBf16(loaded, ids);
-        try self.forwardHeadBf16(loaded, tokens);
         const rows: usize = loaded.head.rows;
         const row_bytes: usize = rows * bf16_bytes_int;
-        assert(self.head_host.len >= tokens * row_bytes);
-        try self.state.downloadRaw(
-            &self.state.head_bf16,
-            self.head_host[0 .. tokens * row_bytes],
-        );
-        for (0..tokens) |token| {
-            toF32(
-                out[token * rows ..][0..rows],
-                self.head_host[token * row_bytes ..][0..row_bytes],
+        stats.* = .{};
+        var done: usize = 0;
+        while (done < ids.len) {
+            const chunk: usize = @min(ids.len - done, self.state.tokens_max);
+            assert(chunk > 0);
+            assert(chunk <= self.state.tokens_max);
+            try self.loadEmbeddingBf16(loaded, ids[done..][0..chunk]);
+            try self.forwardHeadBf16(loaded, @intCast(chunk));
+            assert(self.head_host.len >= chunk * row_bytes);
+            try self.state.downloadRaw(
+                &self.state.head_bf16,
+                self.head_host[0 .. chunk * row_bytes],
             );
+            for (0..chunk) |token| {
+                toF32(
+                    out[(done + token) * rows ..][0..rows],
+                    self.head_host[token * row_bytes ..][0..row_bytes],
+                );
+            }
+            stats.embed_bytes += @as(u64, @intCast(chunk)) *
+                loaded.hidden * bf16_bytes;
+            stats.head_bytes += loaded.head.data.bytes * @as(u64, @intCast(chunk));
+            done += chunk;
         }
-        stats.* = .{
-            .embed_bytes = @as(u64, tokens) * loaded.hidden * bf16_bytes,
-            .head_bytes = loaded.head.data.bytes * tokens,
-            .elapsed_ns = timer.read(),
-        };
-        assert(stats.embed_bytes > 0);
+        assert(done == ids.len);
+        assert(stats.embed_bytes >= ids.len * loaded.hidden * bf16_bytes);
+        stats.elapsed_ns = timer.read();
+        assert(stats.elapsed_ns > 0);
+    }
+
+    /// The gather's row width and the id bound come from `config`; the table and
+    /// the vocabulary come from `loaded`. A disagreement would compute a stride
+    /// over the wrong bytes and no kernel would notice, so it is a named stop.
+    fn checkConfigAgrees(self: *const Model, loaded: Loaded) void {
+        assert(self.config.hidden_size > 0);
+        assert(loaded.hidden > 0);
+
+        if (loaded.hidden != self.config.hidden_size or
+            loaded.vocab != self.config.vocab_size)
+        {
+            std.debug.print(
+                "loaded: the bound views say hidden {d} vocab {d}; the " ++
+                    "forward's config says {d} {d}\n",
+                .{
+                    loaded.hidden,
+                    loaded.vocab,
+                    self.config.hidden_size,
+                    self.config.vocab_size,
+                },
+            );
+            @panic("loaded: the forward's config and the bound views disagree");
+        } else {
+            assert(loaded.vocab == self.config.vocab_size);
+        }
     }
 
     /// `out = x @ weight^T` through the f32 matmul the PLE module carries.

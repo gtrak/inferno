@@ -140,28 +140,34 @@ fn the_real_embedding_and_head_produce_finite_deterministic_logits() {
                 .iter()
                 .map(|value| format!("{value:.6e}"))
                 .collect();
+            let bits: Vec<String> = first_row[0..8]
+                .iter()
+                .map(|value| format!("0x{:08X}", value.to_bits()))
+                .collect();
             eprintln!("rank {rank} first 8 logits: {}", head.join(", "));
+            eprintln!("rank {rank} first 8 logit bits: {}", bits.join(", "));
             // Stage A's numbers, pinned bit for bit. The head now runs inside
-            // `exec.Model.forwardHead`'s BF16 branch rather than beside it, and
-            // the dispatch was allowed on exactly one condition: the arithmetic
-            // did not move. These are the values the run log recorded before
-            // the move; a single differing bit is a stop, not a tolerance.
-            const RECORDED: [f32; 8] = [
-                -1.660156e-2,
-                -4.241943e-3,
-                -4.150391e-3,
-                -9.521484e-3,
-                -1.263428e-2,
-                -1.141357e-2,
-                -1.275635e-2,
-                -2.136230e-2,
+            // `exec.Model`'s BF16 branch rather than beside it, and the dispatch
+            // was allowed on exactly one condition: the arithmetic did not move.
+            //
+            // Pinned as BITS, not as the run log's `{:.6e}` decimals: an f32
+            // needs 9 significant digits to round-trip and that print gives 7,
+            // so `-1.660156e-2` parses to `0xBC87FFFF` — one ULP off the value
+            // it was copied from, and not even a BF16-representable one. Every
+            // value out of this head is a BF16 product widened exactly, so its
+            // low 16 bits are zero; a pin that is not BF16-exact cannot be a
+            // value the head produced, and comparing against it measures the
+            // log's print precision, not the arithmetic.
+            const RECORDED_BITS: [u32; 8] = [
+                0xBC880000, 0xBB8B0000, 0xBB880000, 0xBC1C0000, 0xBC4F0000, 0xBC3B0000, 0xBC510000,
+                0xBCAF0000,
             ];
-            for (index, expected) in RECORDED.iter().enumerate() {
+            for (index, expected) in RECORDED_BITS.iter().enumerate() {
                 assert_eq!(
-                    expected.to_bits(),
+                    *expected,
                     first_row[index].to_bits(),
-                    "rank {rank}: logit {index} moved: recorded {expected:.6e}, now {:.6e}",
-                    first_row[index]
+                    "rank {rank}: logit {index} moved: recorded {expected:#010X}, now {:#010X}",
+                    first_row[index].to_bits()
                 );
             }
         }
