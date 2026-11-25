@@ -346,13 +346,13 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
 /// not pin the id: the published trace (plan.md 7i, I-031) has no row for this
 /// prompt, so there is nothing external to hold it against. The path that
 /// produces it is held against that trace in `host/tests/real_quality.rs` —
-/// five ids, five top-1 agreements — which is what makes the token a
-/// measurement of the model rather than of itself.
+/// five prefix ids, five top-1 agreements, and ten natural-text rows — which is
+/// what makes the token a measurement of the model rather than of itself.
 ///
-/// The prompt is short on purpose: the state carve's forward-buffer term is
-/// measured at a five-token bound (`placement.forward_buffer_bytes`), so the
-/// largest single forward this plan can carry is five ids. Twelve needs that
-/// plan term re-measured and its pinned baselines recomputed.
+/// The prompt is short on purpose: the next-token measurement is one step, not
+/// a quality number. The state carve's forward-buffer term is now measured at a
+/// 66-token bound (`placement.forward_buffer_bytes`) so one forward can score
+/// ten natural-text rows behind the 55-token chat-template prefix.
 fn check_one_forward(model: &mut LoadedModel) {
     const PROMPT: [u32; 2] = [9707, 1879];
     // The probes above ran blocks in place; a forward at token zero reads the
@@ -419,10 +419,12 @@ fn check_one_forward(model: &mut LoadedModel) {
 /// truncated: the carve is sized for a bound and a longer prefill would write
 /// past its buffers.
 fn check_forward_refuses_the_wrong_shape(model: &mut LoadedModel) {
-    let too_long = vec![9707u32; 64];
+    // One id past the state's 66-token bound: the forward must refuse it rather
+    // than write past the carved buffers.
+    let too_long = vec![9707u32; 67];
     assert!(
         model.forward_ids(&too_long).is_err(),
-        "a 64-id forward must be refused by the token bound"
+        "a 67-id forward must be refused by the token bound"
     );
 }
 
@@ -522,9 +524,9 @@ fn check_mixer(model: &mut LoadedModel) {
 /// relative RMS against the fp32 oracle, and prove it is finite and
 /// deterministic from a zeroed cache.
 ///
-/// Five ids is the state's token bound at context 4,096 (the placement's
-/// reservation decides it; see `model/loaded.zig`), so this is a five-token
-/// prefill — the chunked UT-scan's real shape, not a decode step.
+/// Five ids is the probe's shape, not the state's bound: the placement's
+/// reservation now admits 66 (see `model/loaded.zig`), and this five-token
+/// prefill is the chunked UT-scan measured in the same shape as stage R.
 fn check_gdn_block(model: &mut LoadedModel) {
     // The stage-A prompt's first five ids.
     let ids = [9707u32, 1879, 2168, 13, 220];

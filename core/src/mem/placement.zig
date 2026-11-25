@@ -455,11 +455,14 @@ pub fn gdnLayerStateBytes() u64 {
 ///
 /// Measured, not derived: `model/state.zig`'s carve asserts the total of what it
 /// allocated against this number, so a buffer added without a plan term fails at
-/// the carve instead of under-reserving the region. 41,021,440 B at a five-token
+/// the carve instead of under-reserving the region. 488,628,224 B at a 66-token
 /// bound on the real checkpoint (2,560 hidden, 512 experts, a 10,240-wide hyper
-/// stream, the MoE combine's 512-expert copy). It does not depend on the
-/// context; the mRoPE tables beside it do.
-pub const forward_buffer_bytes: u64 = 41_021_440;
+/// stream, the MoE combine's 512-expert copy, the 248,320-row logits and bf16
+/// head buffers). The bound is 66 because ten natural-text rows behind the
+/// 55-token chat-template prefix are rows 55..64 and row 64 needs id 65; it
+/// costs 447,606,784 B more than the old five-token bound (~7.34 MB/token).
+/// It does not depend on the context; the mRoPE tables beside it do.
+pub const forward_buffer_bytes: u64 = 488_628_224;
 
 /// Rotary width of a position's key: `head_dim * partial_rotary_factor`.
 pub const rotary_dim: u32 = 64;
@@ -1081,17 +1084,17 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         .context_tokens = max_context_tokens,
     });
 
-    // Weights per rank 17.69 GB + 6 GiB KV + 1.10 GiB of state does not fit in
-    // 16.66 GB, so the tier holds the difference as whole expert slabs: 3,307
-    // of them, and the device keeps 2,837. Recomputed at stage Q, when the state
-    // term became a function of the layer schedule and the KV term its real
-    // dtype; the old plan said 4,499 hot and 4.30 GB of host RAM because it
-    // reserved FP8 KV and 32.5 MB of state.
+    // Weights per rank 17.69 GB + 6 GiB KV + 1.63 GiB of state does not fit in
+    // 16.66 GB, so the tier holds the difference as whole expert slabs, and the
+    // device keeps 2,611. Recomputed at stage Q, when the state term became a
+    // function of the layer schedule and the KV term its real dtype, and again
+    // at I-031 M2, when the forward bound rose from 5 to 66 tokens for
+    // natural-text quality (+447,606,784 B of state, 171 fewer hot slabs).
     try std.testing.expectEqual(
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 8_917_555_936), rank.weights_bytes);
+    try std.testing.expectEqual(@as(u64, 8_470_690_528), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1100,17 +1103,17 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         rank.weights_bytes + rank.tier_bytes,
     );
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
-    try std.testing.expectEqual(@as(u64, 1_299_542_016), rank.state_bytes);
+    try std.testing.expectEqual(@as(u64, 1_747_148_800), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 2_782),
+        @as(u32, 2_611),
         rank.hot_slab_count,
     );
-    try std.testing.expectEqual(@as(u32, 3_362), rank.cold_slab_count);
-    // 3 362 slabs x 2 613 248 B = 8.7857 GB: the host tier at 256 K.
-    try std.testing.expectEqual(@as(u64, 8_785_739_776), rank.tier_bytes);
+    try std.testing.expectEqual(@as(u32, 3_533), rank.cold_slab_count);
+    // 3 533 slabs x 2 613 248 B = 9.2326 GB: the host tier at 256 K.
+    try std.testing.expectEqual(@as(u64, 9_232_605_184), rank.tier_bytes);
     const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
-    try std.testing.expectApproxEqAbs(@as(f64, 8.79), tier_gigabytes, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 9.23), tier_gigabytes, 0.01);
     // The device total is under the measured card by construction.
     try std.testing.expectEqual(
         rank.weights_bytes + rank.kv_bytes + rank.state_bytes,
@@ -1282,13 +1285,13 @@ test "the report names every rank and states the bytes it was sized from" {
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "2782 slabs on device of 6144") != null,
+        std.mem.indexOf(u8, text, "2611 slabs on device of 6144") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "66638195584 B") != null,
+        std.mem.indexOf(u8, text, "66641161088 B") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "35142959104 B") != null,
+        std.mem.indexOf(u8, text, "36930420736 B") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
 }

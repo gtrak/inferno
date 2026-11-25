@@ -72,9 +72,10 @@ pub const rank_count: u32 = placement.rank_count;
 /// beside the whole KV + state reservation; it is never taken out of the
 /// reservation.
 ///
-/// **It is 52 MiB because 48 MiB did not survive the driver's own allocation
-/// granularity.** Each term below is measured with `cuMemGetInfo` before and
-/// after the allocation that spends it:
+/// **It was 52 MiB because 48 MiB did not survive the driver's own allocation
+/// granularity, and it is 88 MiB because the 66-token bound outgrew it.**
+/// Each term below is measured with `cuMemGetInfo` before and after the
+/// allocation that spends it:
 ///
 /// * the fetch pool, capped by `num_experts_per_tok` at 10 slabs, requests
 ///   27,688,960 B of the shipped stride and costs 29,360,128 B at the
@@ -89,15 +90,24 @@ pub const rank_count: u32 = placement.rank_count;
 ///   vocabulary head bound and 8,275,680 B with the whole head (replica
 ///   mode), because `cuMemAlloc(4096)` already costs a 2 MiB page.
 ///
-/// The replica-mode sum is 52,315,872 B, which 52 MiB covers with 2,210,080 B
-/// to spare. The old 48 MiB figure fit only because the arena's floor division
-/// happened to leave 2.28 MB unclaimed in the tensor-parallel plan; the
-/// replica plan's remainder is 0.1 MB and the last staging buffer failed to
-/// allocate. A remainder is not a reservation, so the term is paid here —
-/// the same missing-term class as state, workspace and modules before it.
+/// The replica-mode sum at five tokens was 52,315,872 B, which 52 MiB covered
+/// with 2,210,080 B to spare. The old 48 MiB figure fit only because the
+/// arena's floor division happened to leave 2.28 MB unclaimed in the
+/// tensor-parallel plan; the replica plan's remainder is 0.1 MB and the last
+/// staging buffer failed to allocate; a remainder is not a reservation.
+///
+/// **I-031 M2 measured the 66-token bound and moved it to 88 MiB.** The PLE
+/// block's per-token device buffers grow from 1.3 MB at five tokens to 17.6 MB
+/// at 66 (+16.3 MB), all of it allocated from this same free VRAM before the
+/// pool is sized. The load then measured **1,638,400 B** free at the pool —
+/// less than one expert's 9,830,400 B staging. Keeping the staging plus a full
+/// ten-slot route (27,688,960 B) needs 35,880,960 B more than that, so the
+/// term rounds up to 88 MiB. A recomputation from a measured shortfall, not a
+/// loosening.
+///
 /// Every term is measured or derived from the checkpoint's own shape; none is
 /// a slab count.
-pub const workspace_bytes: u64 = 52 << 20;
+pub const workspace_bytes: u64 = 88 << 20;
 
 /// A slab id that is not an expert slab.
 pub const no_slab: u32 = std.math.maxInt(u32);
@@ -2347,34 +2357,37 @@ test "one hot-slab number per question: context, fixed set and slab size" {
 
     // 1. The load's number: the checkpoint at context 4,096. Recomputed at
     //    stage Q (3,442 before), when the plan's KV term became the dtype the
-    //    carve spends and the state term became a function of the schedule: 66
-    //    fewer hot slabs is 172 MB of the reservation the plan was not carrying.
+    //    carve spends and the state term became a function of the schedule, and
+    //    again at I-031 M2 when the forward bound rose to 66 tokens: 447,606,784
+    //    B more forward state and 37,748,736 B more workspace cost 175 hot
+    //    slabs (3,371 -> 3,196), 484 MB of the reservation the plan was not
+    //    carrying.
     try std.testing.expectEqual(
-        @as(u32, 3_371),
+        @as(u32, 3_196),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 2. The same checkpoint at the target context: KV costs 2,419 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 676),
+        @as(u32, 500),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
-    //    requant is worth 1,869 slabs on its own.
+    //    requant is worth 2,132 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_240),
+        @as(u32, 5_065),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 2_696),
+        @as(u32, 2_510),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
-    //    requantised, 500 slabs stay cold, which is the measured case for the
+    //    requantised, 600 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_552),
+        @as(u32, 5_366),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.
