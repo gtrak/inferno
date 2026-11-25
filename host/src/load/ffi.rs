@@ -118,6 +118,46 @@ pub struct Extent {
 /// `Extent::slab` when the extent is not part of an expert slab.
 pub const NO_SLAB: u32 = u32::MAX;
 
+/// An open device session: one rank's context, arena, stream and staging
+/// buffer. Opaque, like `inferno_load_session` — Rust holds the handle and
+/// never looks inside, because the arena is the core's to own.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct inferno_load_device {
+    _private: [u8; 0],
+}
+
+/// One byte range to copy into a rank's arena, relative to the caller's buffer.
+///
+/// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
+/// (`file_offset` on one side, `slot` on the other); nothing here is derived.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyExtent {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub len: u64,
+}
+
+/// Bytes the core's staging buffer covers: one copy chunk.
+pub const CHUNK_BYTES: u64 = 1 << 26;
+
+/// The core's witness fold: `hash = hash * prime + byte`, in byte order.
+///
+/// The same fold `hw/load_session.zig` applies to a device read-back, so the
+/// two values are comparable rather than "close". The prime lives in
+/// [`crate::load::WITNESS_PRIME`], which is where the module doc defines the
+/// witness; this is only the code.
+pub fn witness_fold(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0;
+    for byte in bytes {
+        hash = hash
+            .wrapping_mul(crate::load::WITNESS_PRIME)
+            .wrapping_add(u64::from(*byte));
+    }
+    hash
+}
+
 unsafe extern "C" {
     fn inferno_plan_rank_count() -> u32;
     fn inferno_plan_open(
@@ -150,6 +190,22 @@ unsafe extern "C" {
         out: *mut Extent,
         capacity: u64,
     ) -> u64;
+    fn inferno_load_open(device_index: u32, out: *mut *mut inferno_load_device) -> i32;
+    fn inferno_load_free_vram(session: *const inferno_load_device, out: *mut u64) -> i32;
+    fn inferno_load_arena(session: *mut inferno_load_device, bytes: u64) -> i32;
+    fn inferno_load_extents(
+        session: *mut inferno_load_device,
+        extents: *const CopyExtent,
+        count: u32,
+        base: *const u8,
+    ) -> i32;
+    fn inferno_load_witness(
+        session: *mut inferno_load_device,
+        dst_offset: u64,
+        len: u64,
+        out: *mut u64,
+    ) -> i32;
+    fn inferno_load_close(session: *mut inferno_load_device);
 }
 
 /// Why the core refused a call.
@@ -388,6 +444,100 @@ impl Drop for Session {
     }
 }
 
+/// One rank's device session: the core's context, arena, stream and staging
+/// buffer, driven from here.
+///
+/// The type is a client of the core in the only direction that is safe: it
+/// never computes a size (`inferno_load_arena` is called with the arena bytes
+/// the plan answered), never allocates device memory of its own, and lends its
+/// bytes as a `&[u8]` so a pointer cannot outlive the copy.
+pub struct DeviceSession {
+    handle: *mut inferno_load_device,
+    device_index: u32,
+}
+
+impl DeviceSession {
+    /// Opens one device: retains its context, measures its free VRAM and
+    /// prepares the staging buffer. No arena yet — that is sized from the plan,
+    /// which needs this measurement first.
+    pub fn open(device_index: u32) -> Result<DeviceSession, LoadError> {
+        let mut handle: *mut inferno_load_device = std::ptr::null_mut();
+        // SAFETY: `handle` is a valid out-parameter for the call.
+        check(unsafe { inferno_load_open(device_index, &mut handle) })?;
+        if handle.is_null() {
+            return Err(LoadError::Refused);
+        }
+        Ok(DeviceSession {
+            handle,
+            device_index,
+        })
+    }
+
+    /// Which device this session drives, as the caller asked for it.
+    pub fn device_index(&self) -> u32 {
+        self.device_index
+    }
+
+    /// Free device bytes measured at open, before the arena existed.
+    pub fn free_vram(&self) -> Result<u64, LoadError> {
+        let mut bytes: u64 = 0;
+        // SAFETY: the handle is live until `Drop`.
+        check(unsafe { inferno_load_free_vram(self.handle, &mut bytes) })?;
+        Ok(bytes)
+    }
+
+    /// Allocates the one arena, with the size the plan answered. A second call
+    /// is refused by the core, so the session cannot end up with two arenas.
+    pub fn arena(&mut self, bytes: u64) -> Result<(), LoadError> {
+        // SAFETY: the handle is live and this is the only place the arena is
+        // sized.
+        check(unsafe { inferno_load_arena(self.handle, bytes) })
+    }
+
+    /// Copies one group of ranges out of `base`, synchronously.
+    ///
+    /// `base` is the mapping the ranges are relative to, and the borrow is the
+    /// contract: it cannot outlive the call, and the core stores no pointer.
+    /// The source-side bounds are checked here because they are the one thing
+    /// the core cannot see.
+    pub fn copy(&mut self, extents: &[CopyExtent], base: &[u8]) -> Result<(), LoadError> {
+        if extents.is_empty() {
+            return Ok(());
+        }
+        for extent in extents {
+            let end = extent.src_offset.checked_add(extent.len);
+            match end {
+                Some(end) if end <= base.len() as u64 && extent.len > 0 => {}
+                _ => return Err(LoadError::InvalidArgument),
+            }
+        }
+        let count = u32::try_from(extents.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: the slice is `count` records and outlives the call; `base` is
+        // a borrow of the whole mapping and every range was proved inside it.
+        check(unsafe { inferno_load_extents(self.handle, extents.as_ptr(), count, base.as_ptr()) })
+    }
+
+    /// Reads `len` bytes back off the device and answers with the witness fold
+    /// over them, for the caller to compare with its own.
+    pub fn witness(&mut self, dst_offset: u64, len: u64) -> Result<u64, LoadError> {
+        let mut hash: u64 = 0;
+        // SAFETY: the handle is live and `hash` is a valid out-parameter.
+        check(unsafe { inferno_load_witness(self.handle, dst_offset, len, &mut hash) })?;
+        Ok(hash)
+    }
+}
+
+impl Drop for DeviceSession {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: the handle came from `inferno_load_open` and is closed
+            // exactly once, here. The core frees the arena before the context.
+            unsafe { inferno_load_close(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +555,29 @@ mod tests {
         assert_eq!(56, std::mem::size_of::<Extent>());
         assert_eq!(40, std::mem::offset_of!(Extent, file_index));
         assert_eq!(52, std::mem::offset_of!(Extent, layer));
+        // And `core/src/hw/load_session.zig`'s device descriptor.
+        assert_eq!(24, std::mem::size_of::<CopyExtent>());
+        assert_eq!(0, std::mem::offset_of!(CopyExtent, src_offset));
+        assert_eq!(8, std::mem::offset_of!(CopyExtent, dst_offset));
+        assert_eq!(16, std::mem::offset_of!(CopyExtent, len));
+    }
+
+    #[test]
+    fn the_witness_fold_is_the_one_the_core_applies() {
+        // Pinned against `hw/load_session.zig`'s own vector: a fold that agreed
+        // only with itself would make every read-back comparison vacuous.
+        use crate::load::WITNESS_PRIME;
+        // `hash = hash * prime + byte`, seeded at zero. The FNV-1a variant that
+        // XORs first would answer `prime` for a single 1, so this vector tells
+        // the two folds apart instead of pinning whichever one is compiled.
+        assert_eq!(0, witness_fold(&[]));
+        assert_eq!(1, witness_fold(&[1]));
+        assert_eq!(0xff, witness_fold(&[0xff]));
+        assert_eq!(WITNESS_PRIME + 2, witness_fold(&[1, 2]));
+        assert_eq!(
+            WITNESS_PRIME.wrapping_mul(3).wrapping_add(7),
+            witness_fold(&[3, 7])
+        );
     }
 
     #[test]

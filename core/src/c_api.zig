@@ -10,6 +10,7 @@ const cuda_driver = @import("hw/api.zig").cuda_driver;
 const generated_cubins = @import("generated_cubins");
 const handles = @import("model/handles.zig");
 const load_api = @import("weights/load_api.zig");
+const load_session = @import("hw/load_session.zig");
 
 // The load pipeline's exports live in their own file so this surface stays
 // readable; naming them here is what puts them in the archive, because Zig
@@ -24,6 +25,14 @@ comptime {
     _ = load_api.inferno_plan_rank;
     _ = load_api.inferno_plan_totals;
     _ = load_api.inferno_plan_extents;
+    // The device half of the same pipeline (I-038 pass 1b): one arena per rank,
+    // the borrowed-pointer copy and the read-back witness Rust compares.
+    _ = load_session.inferno_load_open;
+    _ = load_session.inferno_load_free_vram;
+    _ = load_session.inferno_load_arena;
+    _ = load_session.inferno_load_extents;
+    _ = load_session.inferno_load_witness;
+    _ = load_session.inferno_load_close;
 }
 
 const Cubin = generated_cubins.Cubin;
@@ -425,6 +434,7 @@ test {
     _ = @import("hw/api.zig").cuda_driver;
     _ = @import("hw/dl.zig");
     _ = @import("hw/kernel.zig");
+    _ = @import("hw/load_session.zig");
     _ = @import("hw/pcie_link.zig");
     _ = @import("weights/config.zig");
     _ = @import("weights/load_api.zig");

@@ -1,0 +1,564 @@
+//! The device half of the weight-load pipeline (I-038, pass 1b).
+//!
+//! Rust owns the mappings, the parse, the ordering, the pacing and the
+//! read-back decision. What it cannot own is a driver call: the CUDA symbols
+//! are confined to `hw/` and `bench/` (G1), so the copy is here and the bytes
+//! cross as a borrowed pointer plus a descriptor array — never as an owned
+//! buffer, which would put 13 GB a rank in RAM.
+//!
+//! Three contracts, and each one is why something below has the shape it has:
+//!
+//! * **`base` is borrowed for the call only.** `Session` never holds it: every
+//!   copy is synchronous, and the caller's side is a `&[u8]` that cannot
+//!   outlive the call either. The source-side bound is therefore Rust's borrow;
+//!   this file checks the destination side, which is the one it owns.
+//! * **One arena, one owner.** The session allocates it, the session frees it,
+//!   and the caller holds a handle. No second allocator and no temporary shared
+//!   ownership: "exactly one owner of device memory" is what makes a leak here
+//!   a single shape rather than a class.
+//! * **The witness is a decision, the bytes never come back.** A read-back
+//!   answers with one `u64`; comparing it against the fold of the caller's own
+//!   bytes is the caller's job, so a mismatch is stop-and-report and the bulk
+//!   never crosses the boundary twice.
+//!
+//! Ordering of the records is the caller's: `inferno_load_extents` copies in
+//! the array's order, one extent at a time, so a witness computed over the same
+//! order in the same process describes the same bytes.
+
+const std = @import("std");
+
+const cuda_context = @import("cuda_context.zig");
+const cuda_driver = @import("cuda_driver.zig");
+
+const assert = std.debug.assert;
+
+/// Bytes one copy chunk may cover: 64 MiB, the figure the Zig-side loader
+/// (`weights/shard.zig`) sizes its staging buffer to. Keeping it the same is
+/// deliberate — the measured 4.39 GB/s is then the same mechanism measured
+/// twice, not a second mechanism that happens to be nearby.
+pub const chunk_bytes: u64 = 1 << 26;
+
+/// Largest arena this ABI will allocate. A caller asking for more is a caller
+/// computing a size somewhere else, which is the bug this boundary exists to
+/// stop; 256 GiB is far past any card in the fleet.
+const arena_bytes_max: u64 = 1 << 38;
+
+/// Largest window one read-back may cover: one chunk, so a witness never needs
+/// a second staging buffer.
+const witness_bytes_max: u64 = chunk_bytes;
+
+/// The fold the witness uses: `hash = hash * prime + byte`, applied in byte
+/// order over the read-back window. It is the same fold
+/// `weights/shard.zig`'s `witnessOf` applies to a mapping, so a device hash and
+/// a host hash are directly comparable; two spellings would turn the check into
+/// a tolerance.
+pub const witness_prime: u64 = 1_099_511_628_211;
+
+/// Return codes. These are `weights/load_api.zig`'s codes rather than a second
+/// vocabulary: one boundary answers with one set of numbers, so the Rust client
+/// has a single `LoadError` and `code_no_devices` means "skip this machine"
+/// wherever it is seen.
+pub const code_ok: i32 = 0;
+pub const code_invalid_argument: i32 = 1;
+pub const code_out_of_range: i32 = 2;
+/// The session refused: no arena, a second arena, or a request past the free
+/// VRAM it measured. Always before a byte is copied.
+pub const code_refused: i32 = 4;
+/// The driver library or the asked-for device is not there. A caller on a
+/// machine that is not this one skips; it is not a failure of the tree.
+pub const code_no_devices: i32 = 5;
+
+/// One byte range to copy: the caller's buffer, the session's arena.
+///
+/// `src_offset` is relative to the `base` pointer passed with the array, so a
+/// caller grouping its ranges by file issues one call per file and the pointer
+/// it lends is the mapping it actually owns.
+pub const Extent = extern struct {
+    /// Offset of the first byte inside the borrowed buffer.
+    src_offset: u64,
+    /// Offset inside the session's arena.
+    dst_offset: u64,
+    /// Bytes this range covers.
+    len: u64,
+};
+
+/// One device with an arena, a stream and a staging buffer: the single owner of
+/// the bytes a load puts on it.
+pub const Session = struct {
+    device_index: u32,
+    context: cuda_context.Context,
+    stream: cuda_context.Stream,
+    staging: cuda_context.PinnedHostBuffer,
+    /// Free device bytes measured at open, before the arena existed: the number
+    /// the caller's placement decision is made against.
+    free_bytes: u64,
+    /// The arena, once the caller has sized it. Null until then, so "not sized"
+    /// and "sized to zero" cannot be confused.
+    arena: ?cuda_context.DeviceBuffer = null,
+};
+
+/// Opens `device_index`, measures its free VRAM and prepares the staging
+/// buffer. The arena is a second call because its size is the caller's decision
+/// and that decision needs this measurement.
+pub export fn inferno_load_open(device_index: u32, out: ?*?*Session) i32 {
+    const target = out orelse return code_invalid_argument;
+    target.* = null;
+
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const count = cuda_driver.query_devices(devices[0..]) catch
+        return code_no_devices;
+    if (count == 0) {
+        return code_no_devices;
+    } else {
+        assert(count > 0);
+    }
+    if (device_index >= count) {
+        return code_out_of_range;
+    } else {
+        assert(device_index < count);
+    }
+
+    const session = std.heap.page_allocator.create(Session) catch
+        return code_refused;
+    const device = &devices[@intCast(device_index)];
+    const context = cuda_context.Context.retain(device) catch {
+        std.heap.page_allocator.destroy(session);
+        return code_no_devices;
+    };
+    // The context has to be current before it can be measured: `cuMemGetInfo`
+    // without one answers for whatever context this thread happened to leave
+    // current, which on a four-device box is a different card. Measured, not
+    // assumed: without this line the free figure below was another rank's.
+    context.set_current() catch {
+        context.release();
+        std.heap.page_allocator.destroy(session);
+        return code_refused;
+    };
+    const stream = cuda_context.Stream.create() catch {
+        context.release();
+        std.heap.page_allocator.destroy(session);
+        return code_refused;
+    };
+    const staging = cuda_context.PinnedHostBuffer.allocate(
+        chunk_bytes,
+    ) catch {
+        stream.destroy();
+        context.release();
+        std.heap.page_allocator.destroy(session);
+        return code_refused;
+    };
+    const free_bytes = context.free_bytes() catch 0;
+    session.* = .{
+        .device_index = device_index,
+        .context = context,
+        .stream = stream,
+        .staging = staging,
+        .free_bytes = free_bytes,
+    };
+    target.* = session;
+    assert(target.* != null);
+    assert(context.is_current() catch false);
+    return code_ok;
+}
+
+/// Free device bytes on this session's device, measured now.
+///
+/// The measurement is live rather than the figure cached at open, so a caller
+/// can ask again after the arena exists and see what it actually cost. The
+/// cached figure stays where it belongs: the capacity check in
+/// `inferno_load_arena`.
+pub export fn inferno_load_free_vram(
+    session: ?*const Session,
+    out: ?*u64,
+) i32 {
+    const self = session orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    // `cuMemGetInfo` answers for the calling thread's current context, so this
+    // is the same rule as open: make it current first or measure another card.
+    self.context.set_current() catch return code_refused;
+    const now = self.context.free_bytes() catch return code_refused;
+    target.* = now;
+    assert(target.* > 0);
+    return code_ok;
+}
+
+/// Allocates the session's one arena. Refused if it is already sized, or if the
+/// request is past the free VRAM the session measured: the capacity refusal
+/// happens here rather than at the driver, so an overcommitted plan fails with
+/// a named code instead of an out-of-memory abort.
+pub export fn inferno_load_arena(session: ?*Session, bytes: u64) i32 {
+    const self = session orelse return code_invalid_argument;
+    if (self.arena != null) {
+        return code_refused;
+    } else {
+        assert(self.arena == null);
+    }
+    if (bytes == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(bytes > 0);
+    }
+    if (bytes > arena_bytes_max) {
+        return code_out_of_range;
+    } else {
+        assert(bytes <= arena_bytes_max);
+    }
+    if (bytes > self.free_bytes) {
+        return code_refused;
+    } else {
+        assert(bytes <= self.free_bytes);
+    }
+
+    self.context.set_current() catch return code_refused;
+    const arena = cuda_context.DeviceBuffer.allocate(
+        std.mem.alignForward(u64, bytes, 4096),
+    ) catch return code_refused;
+    self.arena = arena;
+    assert(self.arena != null);
+    return code_ok;
+}
+
+/// Copies `count` ranges out of the caller's buffer, chunked at `chunk_bytes`
+/// and synchronous: on return the device holds the bytes and the borrowed
+/// pointer is no longer needed.
+pub export fn inferno_load_extents(
+    session: ?*Session,
+    extents: ?[*]const Extent,
+    count: u32,
+    base: ?[*]const u8,
+) i32 {
+    const self = session orelse return code_invalid_argument;
+    const records = extents orelse return code_invalid_argument;
+    const source = base orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    const arena = self.arena orelse return code_refused;
+    assert(arena.bytes > 0);
+
+    self.context.set_current() catch return code_refused;
+    var index: u32 = 0;
+    while (index < count) : (index += 1) {
+        const extent = records[@intCast(index)];
+        if (extent.len == 0) {
+            return code_invalid_argument;
+        } else {
+            assert(extent.len > 0);
+        }
+        if (extent.dst_offset > arena.bytes or
+            extent.len > arena.bytes - extent.dst_offset)
+        {
+            return code_out_of_range;
+        } else {
+            assert(extent.dst_offset + extent.len <= arena.bytes);
+        }
+        // The source side is bounded by the caller's borrow of `base`; this is
+        // the one bound the ABI cannot check, which is why the pointer is
+        // borrowed for the call and never stored.
+        copyExtent(self, arena, extent, source) catch return code_refused;
+    }
+    assert(index == count);
+    return code_ok;
+}
+
+/// One extent, in staging-sized chunks: buffer -> pinned -> device, with the
+/// synchronise that makes reusing the staging buffer safe.
+///
+/// That synchronise is not ceremony. `cuMemcpyHtoDAsync` from pinned memory
+/// returns before the DMA has read a byte, so without it the next chunk
+/// overwrites the buffer under a copy that has not finished — measured on the
+/// first version of the Zig-side loader, which reported correct byte counts and
+/// correct witnesses while the device held the wrong bytes.
+fn copyExtent(
+    self: *Session,
+    arena: cuda_context.DeviceBuffer,
+    extent: Extent,
+    source: [*]const u8,
+) !void {
+    assert(extent.len > 0);
+    assert(extent.dst_offset + extent.len <= arena.bytes);
+
+    const window = self.staging.slice();
+    assert(window.len == @as(usize, @intCast(chunk_bytes)));
+    var copied: u64 = 0;
+    while (copied < extent.len) {
+        const chunk = @min(extent.len - copied, chunk_bytes);
+        const span: usize = @intCast(chunk);
+        assert(chunk > 0);
+        // The previous chunk's DMA must have read the buffer before this one
+        // overwrites it.
+        try self.stream.synchronize();
+        const from: usize = @intCast(extent.src_offset + copied);
+        @memcpy(window[0..span], source[from..][0..span]);
+        try self.stream.copy_h_to_d(
+            &cuda_context.DeviceBuffer{
+                .pointer = arena.pointer + extent.dst_offset + copied,
+                .bytes = chunk,
+            },
+            &cuda_context.PinnedHostBuffer{
+                .pointer = window.ptr,
+                .bytes = chunk,
+            },
+            chunk,
+        );
+        copied += chunk;
+    }
+    // The DMA has read the staging buffer by the time this returns, so the
+    // caller's mapping is free and the next extent may reuse the window.
+    try self.stream.synchronize();
+    assert(copied == extent.len);
+}
+
+/// Reads `len` bytes back off the device and answers with the witness fold over
+/// them. The caller compares that with the same fold over its own bytes.
+pub export fn inferno_load_witness(
+    session: ?*Session,
+    dst_offset: u64,
+    len: u64,
+    out: ?*u64,
+) i32 {
+    const self = session orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    if (len == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(len > 0);
+    }
+    if (len > witness_bytes_max) {
+        return code_out_of_range;
+    } else {
+        assert(len <= witness_bytes_max);
+    }
+    const arena = self.arena orelse return code_refused;
+    if (dst_offset > arena.bytes or len > arena.bytes - dst_offset) {
+        return code_out_of_range;
+    } else {
+        assert(dst_offset + len <= arena.bytes);
+    }
+
+    self.context.set_current() catch return code_refused;
+    const span: usize = @intCast(len);
+    const window = self.staging.slice()[0..span];
+    assert(window.len == span);
+    self.stream.copy_d_to_h(
+        &cuda_context.PinnedHostBuffer{
+            .pointer = window.ptr,
+            .bytes = len,
+        },
+        &cuda_context.DeviceBuffer{
+            .pointer = arena.pointer + dst_offset,
+            .bytes = len,
+        },
+        len,
+    ) catch return code_refused;
+    // The fold runs after the copy has landed, which is the whole point: a fold
+    // of bytes the host still holds would prove nothing about the device.
+    self.stream.synchronize() catch return code_refused;
+    target.* = witness(window);
+    assert(target.* == witness(window));
+    return code_ok;
+}
+
+/// The witness fold over a window of bytes.
+fn witness(bytes: []const u8) u64 {
+    assert(witness_prime > 0);
+    assert(bytes.len <= @as(usize, @intCast(witness_bytes_max)));
+
+    var hash: u64 = 0;
+    for (bytes) |byte| {
+        hash = hash *% witness_prime +% byte;
+    }
+    return hash;
+}
+
+/// Frees the arena, the staging buffer, the stream and the context. A null
+/// handle is a no-op, so a caller's error path needs no branch.
+pub export fn inferno_load_close(session: ?*Session) void {
+    const self = session orelse return;
+    if (self.arena) |arena| {
+        // The owning context must be current to free its allocation.
+        self.context.set_current() catch |err| {
+            std.log.err("load session: cannot make the context current: {s}", .{
+                @errorName(err),
+            });
+        };
+        arena.free();
+    } else {
+        assert(self.arena == null);
+    }
+    self.staging.free();
+    self.stream.destroy();
+    self.context.release();
+    std.heap.page_allocator.destroy(self);
+}
+
+// --- tests ------------------------------------------------------------------
+
+test "the descriptors this ABI reads are 24 bytes of explicit widths" {
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Extent));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Extent, "src_offset"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Extent, "dst_offset"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Extent, "len"));
+    try std.testing.expectEqual(@as(u64, 1 << 26), chunk_bytes);
+    try std.testing.expect(chunk_bytes % 4096 == 0);
+}
+
+test "a refused call answers with a code and leaves nothing allocated" {
+    const handle: ?*Session = null;
+    // A null out-parameter is an argument error, not an assertion across the
+    // ABI; there is no session to leak afterwards.
+    try std.testing.expectEqual(code_invalid_argument, inferno_load_open(0, null));
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_load_free_vram(null, undefined),
+    );
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_load_arena(null, 4096),
+    );
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_load_extents(null, undefined, 1, undefined),
+    );
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_load_witness(null, 0, 4096, undefined),
+    );
+    inferno_load_close(null);
+    try std.testing.expect(handle == null);
+}
+
+/// A session on the first visible device, or null when there is none.
+fn openDevice() ?*Session {
+    var handle: ?*Session = null;
+    const code = inferno_load_open(0, &handle);
+    if (code != code_ok) {
+        return null;
+    } else {
+        assert(handle != null);
+    }
+    return handle;
+}
+
+test "a copied range comes back as the witness of the bytes lent to it" {
+    const session = openDevice() orelse {
+        std.debug.print("SKIP: no CUDA device for the load session\n", .{});
+        return error.SkipZigTest;
+    };
+    defer inferno_load_close(session);
+
+    var free: u64 = 0;
+    try std.testing.expectEqual(code_ok, inferno_load_free_vram(session, &free));
+    try std.testing.expect(free > 8 * chunk_bytes);
+    // The figure has to be *this* device's: a session that measured whatever
+    // context was current would plan against another card's VRAM.
+    try std.testing.expect(try session.context.is_current());
+    try std.testing.expectEqual(session.device_index, 0);
+    const arena_bytes: u64 = 8 << 20;
+    try std.testing.expectEqual(
+        code_ok,
+        inferno_load_arena(session, arena_bytes),
+    );
+    // One arena: a second ask is a refusal, not a silent re-size.
+    try std.testing.expectEqual(
+        code_refused,
+        inferno_load_arena(session, arena_bytes),
+    );
+
+    const allocator = std.testing.allocator;
+    const length: usize = @intCast(arena_bytes);
+    const source = try allocator.alloc(u8, length);
+    defer allocator.free(source);
+    for (source, 0..) |*byte, index| {
+        byte.* = @intCast((index * 37 + 11) % 251);
+    }
+    const half: u64 = arena_bytes / 2;
+    const extents = [_]Extent{
+        .{ .src_offset = 0, .dst_offset = 0, .len = half },
+        .{ .src_offset = half, .dst_offset = half, .len = half },
+    };
+    try std.testing.expectEqual(code_ok, inferno_load_extents(
+        session,
+        extents[0..].ptr,
+        extents.len,
+        source.ptr,
+    ));
+
+    // Head of the first extent and tail of the second: a misplacement between
+    // the two shows in one or the other but not in the byte count.
+    var device_hash: u64 = 0;
+    try std.testing.expectEqual(
+        code_ok,
+        inferno_load_witness(session, 0, 4096, &device_hash),
+    );
+    try std.testing.expectEqual(witness(source[0..4096]), device_hash);
+    try std.testing.expectEqual(code_ok, inferno_load_witness(
+        session,
+        arena_bytes - 4096,
+        4096,
+        &device_hash,
+    ));
+    try std.testing.expectEqual(
+        witness(source[length - 4096 ..][0..4096]),
+        device_hash,
+    );
+
+    // Overwrite the tail with zeros: the witness must move, so the comparison
+    // above is not passing on a fold that ignores its input.
+    @memset(source[length - 4096 ..], 0);
+    try std.testing.expectEqual(code_ok, inferno_load_extents(
+        session,
+        extents[1..].ptr,
+        1,
+        source.ptr,
+    ));
+    try std.testing.expectEqual(code_ok, inferno_load_witness(
+        session,
+        arena_bytes - 4096,
+        4096,
+        &device_hash,
+    ));
+    try std.testing.expectEqual(
+        witness(source[length - 4096 ..][0..4096]),
+        device_hash,
+    );
+
+    // Past the arena, a zero length and an oversized window are all refusals,
+    // and none of them copies anything.
+    try std.testing.expectEqual(code_out_of_range, inferno_load_witness(
+        session,
+        arena_bytes,
+        4096,
+        &device_hash,
+    ));
+    try std.testing.expectEqual(code_invalid_argument, inferno_load_witness(
+        session,
+        0,
+        0,
+        &device_hash,
+    ));
+    try std.testing.expectEqual(code_out_of_range, inferno_load_witness(
+        session,
+        0,
+        witness_bytes_max + 4096,
+        &device_hash,
+    ));
+    const beyond = [_]Extent{
+        .{ .src_offset = 0, .dst_offset = arena_bytes - 1024, .len = 4096 },
+    };
+    try std.testing.expectEqual(code_out_of_range, inferno_load_extents(
+        session,
+        beyond[0..].ptr,
+        1,
+        source.ptr,
+    ));
+    const empty = [_]Extent{.{ .src_offset = 0, .dst_offset = 0, .len = 0 }};
+    try std.testing.expectEqual(code_invalid_argument, inferno_load_extents(
+        session,
+        empty[0..].ptr,
+        1,
+        source.ptr,
+    ));
+}

@@ -16,9 +16,8 @@
 //!
 //! # The two instruments
 //!
-//! **The witness** is the byte-level proof that the bytes landed. It is defined
-//! as `weights/shard.zig` defines it, and the definition is fixed here so the
-//! two implementations cannot be "close enough":
+//! **The extent witness** is the report's identity, defined exactly as
+//! `weights/shard.zig` defines it, so the two runs are comparable numbers:
 //!
 //! ```text
 //! witness = 0
@@ -41,17 +40,49 @@
 //!
 //! # What is verified today
 //!
-//! Pass 1a (this module) is CPU-only: the production parse of all 11 shards,
-//! its refusal suite, and a cross-validation of every planned extent against
-//! that parse on the real checkpoint (`host/tests/load_conformance.rs`). The
-//! mappings, the copy, the pacing and the read-back land in pass 1b behind a
-//! device ABI, because exactly one side owns device memory and that side is
-//! Zig.
+//! Pass 1a (the CPU half) is the production parse of all 11 shards, its refusal
+//! suite, and a cross-validation of every planned extent against that parse on
+//! the real checkpoint (`host/tests/load_conformance.rs`).
+//!
+//! Pass 1b is the swap: [`pipeline`] maps the shards ([`mmap`]), sizes each
+//! rank's arena from the core's own plan, copies through the core's device
+//! session (`hw/load_session.zig`, because a driver call may only happen inside
+//! `hw/`), and proves the bytes landed by comparing a device read-back with its
+//! own mapping (`host/tests/load_real.rs`, behind `INFERNO_SHARD_LOAD=1`).
+//!
+//! # One hot-slab number per question
+//!
+//! This module reports what the core's plan says, and there are two plans in
+//! the tree that a reader can confuse:
+//!
+//! * **the checkpoint's** — `weights/shard.zig` against the shipping NVFP4
+//!   artifact, which at context 4,096 and 16.5 GB free is 3,556 hot slabs of
+//!   6,144. That is the number a load reports, and the number this module's
+//!   [`CoreRankPlan::hot_slabs`] carries.
+//! * **the design's** — `mem/placement.zig` against the requantised table I-020
+//!   has to hit (1.65 GB of fixed weights instead of 6.59 GB, 2.61 MB slabs
+//!   instead of 2.76 MB), which at the 262,144-token target is ~4,440 hot.
+//!
+//! They differ because the *questions* differ: context (KV at 262k costs 3.17 GB
+//! more a rank than at 4k), the fixed set (the dense path is still BF16 on
+//! disk), and the slab size. `core/src/weights/shard.zig`'s test
+//! "one hot-slab number per question" derives all four counts from those three
+//! terms and fails if any of them drifts, so the tree cannot quietly grow a
+//! third number.
 
 pub mod ffi;
+pub mod mmap;
+pub mod pipeline;
 pub mod safetensors;
 
-pub use ffi::{CoreLoadTotal, CoreRankPlan, Extent, LoadError, LoadFile, NO_SLAB, Session};
+pub use ffi::{
+    CHUNK_BYTES, CopyExtent, CoreLoadTotal, CoreRankPlan, DeviceSession, Extent, LoadError,
+    LoadFile, NO_SLAB, Session, witness_fold,
+};
+pub use mmap::{MapError, Shard, Shards};
+pub use pipeline::{
+    LoadOptions, LoadPipelineError, LoadReport, RankLoad, VERIFY_STRIDE, VERIFY_WINDOW, load,
+};
 
 /// The witness's multiplier: FNV-1a's 64-bit prime, as `weights/shard.zig`
 /// spells it.
