@@ -280,7 +280,10 @@ pub fn forward_experts(
 }
 
 /// Adds one (token, expert, weight) contribution into `scratch.expert_out`.
-fn forward_expert(
+/// Public so a test can capture the intermediates of one (expert, token) —
+/// `scratch.gate_up`, `scratch.hidden` and `scratch.down` — without a second
+/// spelling of the expert's arithmetic.
+pub fn forward_expert(
     input: []const f32,
     token: usize,
     weight: f32,

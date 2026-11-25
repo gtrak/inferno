@@ -403,8 +403,8 @@ pub const SwapSet = struct {
     host_slot_of_slab: []u32,
     /// host slot -> slab.
     slab_of_host_slot: []u32,
-    /// LRU chain over device slots: `previous` towards the most recently used
-    /// slot, `next` towards the eviction candidate.
+    /// LRU chain over the evictable device slots: `previous` towards the most
+    /// recently used slot, `next` towards the eviction candidate.
     previous: []u32,
     next: []u32,
     head: u32,
@@ -412,6 +412,10 @@ pub const SwapSet = struct {
     device_resident: u32,
     host_resident: u32,
     planned_moves: u64,
+    /// Leading device slots that are fixed: a slab `admit`ted there is read in
+    /// place and is never evicted. The slots after them are the fetch pool.
+    /// Zero in the owning mode, where every device slot is evictable.
+    hot_slot_count: u32,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -422,8 +426,44 @@ pub const SwapSet = struct {
         assert(geometry.slab_count > 0);
         assert(device_slot_count + host_slot_count == geometry.slab_count);
 
+        return initHot(
+            allocator,
+            geometry,
+            device_slot_count,
+            host_slot_count,
+            0,
+        );
+    }
+
+    /// `init` with `hot_slot_count` fixed device slots. The invariant is
+    /// `hot + host == slab_count`: a slab is either permanently on the device
+    /// (hot), permanently in pinned host memory, or cold and fetched into one
+    /// of the remaining `device_slot_count - hot` pool slots. The pool slots
+    /// are extra capacity, not a tier of their own, so they do not appear in
+    /// that sum while empty.
+    pub fn initHot(
+        allocator: std.mem.Allocator,
+        geometry: SlabGeometry,
+        device_slot_count: u32,
+        host_slot_count: u32,
+        hot_slot_count: u32,
+    ) std.mem.Allocator.Error!SwapSet {
+        assert(geometry.slab_count > 0);
+        assert(hot_slot_count <= device_slot_count);
+        if (hot_slot_count == 0) {
+            // The owning mode: every device slot is a tier slot, so the two
+            // tiers add up to the slab count.
+            assert(device_slot_count + host_slot_count == geometry.slab_count);
+        } else {
+            // The arena mode: hot + host is the whole slab set; the remaining
+            // device slots are the fetch pool.
+            assert(hot_slot_count + host_slot_count == geometry.slab_count);
+            assert(device_slot_count > hot_slot_count);
+        }
+
         var set: SwapSet = undefined;
         set.geometry = geometry;
+        set.hot_slot_count = hot_slot_count;
         set.device_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.host_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.slab_of_device_slot = try allocator.alloc(u32, device_slot_count);
@@ -477,7 +517,13 @@ pub const SwapSet = struct {
         set.device_slot_of_slab[slab] = slot;
         set.slab_of_device_slot[slot] = slab;
         set.host_slot_of_slab[slab] = no_slot;
-        set.pushHead(slot);
+        if (slot >= set.hot_slot_count) {
+            // A fetch-pool slot joins the eviction chain; a hot slot is read
+            // in place and never evicted, so it has no chain position.
+            set.pushHead(slot);
+        } else {
+            assert(slot < set.hot_slot_count);
+        }
         set.device_resident += 1;
         assert(set.slab_of_device_slot[slot] == slab);
     }
@@ -551,14 +597,42 @@ pub const SwapSet = struct {
         } else {
             assert(host_slot < set.slab_of_host_slot.len);
         }
-        if (set.tail == no_slot) {
-            return SwapError.tier_not_populated;
-        } else {
-            assert(set.tail < set.slab_of_device_slot.len);
-        }
 
+        // A free pool slot costs no writeback. Only when the pool is full is
+        // the least recently used fetched slab evicted; hot slots are never in
+        // the chain, so an arena slab cannot be displaced.
+        if (set.hot_slot_count > 0 and set.freePoolSlot() != null) {
+            const free = set.freePoolSlot().?;
+            set.device_slot_of_slab[slab] = free;
+            set.slab_of_device_slot[free] = slab;
+            set.host_slot_of_slab[slab] = no_slot;
+            set.slab_of_host_slot[host_slot] = no_slab;
+            // The cold slab is now on the device; its host slot is free until
+            // the next eviction reuses it. The pools of placed slabs still
+            // add up: one slab left the host tier for a device slot.
+            set.host_resident -= 1;
+            set.device_resident += 1;
+            set.pushHead(free);
+            set.planned_moves += 1;
+            assert(set.slab_of_device_slot[free] == slab);
+            return .{
+                .fetch_slab = slab,
+                .host_slot = host_slot,
+                .device_slot = free,
+                .displaced_slab = no_slab,
+            };
+        } else {
+            // Owning mode with an empty device tier, or an arena tier whose
+            // pool is full and has no victim.
+            if (set.tail == no_slot) {
+                return SwapError.tier_not_populated;
+            } else {
+                assert(set.tail < set.slab_of_device_slot.len);
+            }
+        }
         const device_slot = set.tail;
         const displaced = set.slab_of_device_slot[device_slot];
+        assert(displaced != no_slab);
         set.unlink(device_slot);
         // The victim takes the host slot the fetched slab leaves: the tiers
         // exchange one slab, so neither total ever changes.
@@ -580,14 +654,35 @@ pub const SwapSet = struct {
         };
     }
 
-    /// Moves a device slot to the most recently used end of the chain.
+    /// An unoccupied fetch-pool slot, or null when the pool is full.
+    fn freePoolSlot(set: *const SwapSet) ?u32 {
+        assert(set.hot_slot_count <= set.slab_of_device_slot.len);
+
+        var slot = set.hot_slot_count;
+        while (slot < set.slab_of_device_slot.len) : (slot += 1) {
+            if (set.slab_of_device_slot[slot] == no_slab) {
+                return slot;
+            } else {
+                assert(set.slab_of_device_slot[slot] != no_slab);
+            }
+        }
+        return null;
+    }
+
+    /// Moves a fetch-pool slot to the most recently used end of the chain. A
+    /// hot slot is always resident and has no chain position, so touching it
+    /// is a no-op.
     fn touch(set: *SwapSet, slot: u32) void {
         assert(slot < set.slab_of_device_slot.len);
         assert(set.slab_of_device_slot[slot] != no_slab);
 
-        set.unlink(slot);
-        set.pushHead(slot);
-        assert(set.head == slot);
+        if (slot >= set.hot_slot_count) {
+            set.unlink(slot);
+            set.pushHead(slot);
+            assert(set.head == slot);
+        } else {
+            assert(slot < set.hot_slot_count);
+        }
     }
 
     /// Pushes an unchained device slot onto the most recently used end.
@@ -676,7 +771,8 @@ pub const SwapSet = struct {
         try set.verifyChain();
     }
 
-    /// Walks the LRU chain: it must be a simple list of the resident slots.
+    /// Walks the LRU chain: it must be a simple list of the resident pool
+    /// slots, and the hot slots must not be on it.
     fn verifyChain(set: *const SwapSet) SwapError!void {
         assert(set.previous.len == set.next.len);
         assert(set.previous.len > 0);
@@ -689,6 +785,11 @@ pub const SwapSet = struct {
             } else {
                 assert(walked < set.slab_of_device_slot.len);
             }
+            if (cursor < set.hot_slot_count) {
+                return SwapError.bookkeeping_inconsistent;
+            } else {
+                assert(cursor >= set.hot_slot_count);
+            }
             if (set.slab_of_device_slot[cursor] == no_slab) {
                 return SwapError.bookkeeping_inconsistent;
             } else {
@@ -697,10 +798,10 @@ pub const SwapSet = struct {
             walked += 1;
             cursor = set.previous[cursor];
         }
-        if (walked != set.device_resident) {
+        if (walked != set.device_resident - set.hot_slot_count) {
             return SwapError.bookkeeping_inconsistent;
         } else {
-            assert(walked == set.device_resident);
+            assert(walked == set.device_resident - set.hot_slot_count);
         }
     }
 
@@ -746,8 +847,18 @@ pub const ExpertTier = struct {
     geometry: SlabGeometry,
     device_slot_count: u32,
     host_slot_count: u32,
+    hot_slot_count: u32,
     host: cuda_context.PinnedHostBuffer,
-    device: cuda_context.DeviceBuffer,
+    /// The load arena's hot-slab region: `hot_slot_count` slots the loader
+    /// filled, read in place. Empty in the owning mode.
+    hot: cuda_context.DeviceBuffer,
+    /// The fetch pool for cold slabs: `device_slot_count - hot_slot_count`
+    /// slots, owned when the tier allocated it and borrowed when it is the
+    /// workspace beside a load arena.
+    pool: cuda_context.DeviceBuffer,
+    /// Whether `deinit` frees `pool`. The hot region belongs to the load
+    /// arena either way.
+    owns_device: bool,
     /// Rotating pinned staging: `bounce_free[i]` is recorded at the end of a
     /// batch's prefetch, after the device copy that reads `bounce[i]` and after
     /// every writeback the batch queued, so the next refill of that slot knows
@@ -802,9 +913,14 @@ pub const ExpertTier = struct {
         tier.geometry = geometry;
         tier.device_slot_count = device_slot_count;
         tier.host_slot_count = host_slot_count;
+        tier.hot_slot_count = 0;
         tier.owns_stream = stream == null;
-        tier.device = try cuda_context.DeviceBuffer.allocate(device_bytes);
+        tier.owns_device = true;
+        tier.hot = .{ .pointer = 0, .bytes = 0 };
+        tier.pool = try cuda_context.DeviceBuffer.allocate(device_bytes);
+        errdefer tier.pool.free();
         tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
+        errdefer tier.host.free();
         for (&tier.bounce) |*bounce| {
             bounce.* = try cuda_context.PinnedHostBuffer.allocate(
                 geometry.slab_stride_bytes,
@@ -823,13 +939,85 @@ pub const ExpertTier = struct {
         );
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
-        assert(tier.device.bytes >= device_bytes);
+        assert(tier.pool.bytes >= device_bytes);
+        return tier;
+    }
+
+    /// The borrowed-arena mode: `hot` is the load arena's hot-slab region (the
+    /// loader already wrote slabs `0 .. hot_slot_count` into it) and `pool` is
+    /// the small fetch region beside it. The tier allocates no device memory:
+    /// hot slabs are read where the load put them, and cold slabs are fetched
+    /// into `pool` from the pinned host tier.
+    ///
+    /// The slab ids are dense: `0 .. hot_slot_count` are hot, the rest are
+    /// cold and their host slots are `slab - hot_slot_count`. That is the
+    /// all-512 single-device deployment of one layer, not the rank-sharded
+    /// one; the caller names the geometry.
+    pub fn initOnArena(
+        allocator: std.mem.Allocator,
+        geometry: SlabGeometry,
+        hot: cuda_context.DeviceBuffer,
+        pool: cuda_context.DeviceBuffer,
+        hot_slot_count: u32,
+        host_slot_count: u32,
+        stream: ?*cuda_context.Stream,
+    ) !ExpertTier {
+        assert(geometry.slab_count > 0);
+        assert(hot_slot_count > 0);
+        assert(hot_slot_count + host_slot_count == geometry.slab_count);
+        assert(hot.bytes >= @as(u64, hot_slot_count) *
+            geometry.slab_stride_bytes);
+        assert(pool.bytes >= geometry.slab_stride_bytes);
+
+        const pool_slots: u32 = @intCast(pool.bytes /
+            geometry.slab_stride_bytes);
+        assert(pool_slots > 0);
+        const device_slot_count = hot_slot_count + pool_slots;
+        const host_bytes = @as(u64, host_slot_count) *
+            geometry.slab_stride_bytes;
+        var tier: ExpertTier = undefined;
+        tier.geometry = geometry;
+        tier.device_slot_count = device_slot_count;
+        tier.host_slot_count = host_slot_count;
+        tier.hot_slot_count = hot_slot_count;
+        tier.owns_stream = stream == null;
+        tier.owns_device = false;
+        tier.hot = hot;
+        tier.pool = pool;
+        tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
+        errdefer tier.host.free();
+        for (&tier.bounce) |*bounce| {
+            bounce.* = try cuda_context.PinnedHostBuffer.allocate(
+                geometry.slab_stride_bytes,
+            );
+        }
+        for (&tier.bounce_free) |*free| {
+            free.* = try cuda_context.Event.create();
+        }
+        tier.stream = if (stream) |given| given.* else try cuda_context.Stream.create();
+        tier.ready = try cuda_context.Event.create();
+        tier.swap = try SwapSet.initHot(
+            allocator,
+            geometry,
+            device_slot_count,
+            host_slot_count,
+            hot_slot_count,
+        );
+        // The load arena already holds these: admit without a copy. The slab
+        // id is the slot id because the walk emits slabs in ascending order.
+        var slab: u32 = 0;
+        while (slab < hot_slot_count) : (slab += 1) {
+            try tier.swap.admit(slab, slab);
+        }
+        tier.fetch_bytes = 0;
+        tier.writeback_bytes = 0;
+        assert(tier.swap.deviceSlotsInUse() == hot_slot_count);
         return tier;
     }
 
     pub fn deinit(tier: *ExpertTier, allocator: std.mem.Allocator) void {
-        assert(tier.device.bytes > 0);
         assert(tier.host.bytes > 0);
+        assert(tier.pool.bytes >= tier.geometry.slab_stride_bytes);
 
         tier.swap.deinit(allocator);
         tier.ready.destroy();
@@ -845,7 +1033,13 @@ pub const ExpertTier = struct {
             bounce.free();
         }
         tier.host.free();
-        tier.device.free();
+        if (tier.owns_device) {
+            tier.pool.free();
+        } else {
+            // The pool is the caller's workspace and the hot region is the
+            // load arena: neither is the tier's to free.
+            assert(!tier.owns_device);
+        }
     }
 
     /// The slab resident in a device slot, if any. The forward resolves the
@@ -880,13 +1074,26 @@ pub const ExpertTier = struct {
         slot: u32,
     ) cuda_context.DeviceBuffer {
         assert(slot < tier.device_slot_count);
-        assert(tier.geometry.slab_bytes <= tier.device.bytes);
+        assert(tier.geometry.slab_bytes <= tier.geometry.slab_stride_bytes);
 
-        return .{
-            .pointer = tier.device.pointer +
-                slot * tier.geometry.slab_stride_bytes,
-            .bytes = tier.geometry.slab_bytes,
-        };
+        if (slot < tier.hot_slot_count) {
+            assert(tier.hot.bytes >= @as(u64, tier.hot_slot_count) *
+                tier.geometry.slab_stride_bytes);
+            return .{
+                .pointer = tier.hot.pointer +
+                    slot * tier.geometry.slab_stride_bytes,
+                .bytes = tier.geometry.slab_bytes,
+            };
+        } else {
+            const pool_slot = slot - tier.hot_slot_count;
+            assert(tier.pool.bytes >= @as(u64, pool_slot + 1) *
+                tier.geometry.slab_stride_bytes);
+            return .{
+                .pointer = tier.pool.pointer +
+                    pool_slot * tier.geometry.slab_stride_bytes,
+                .bytes = tier.geometry.slab_bytes,
+            };
+        }
     }
 
     /// Byte offset of one host slot in its arena.
@@ -2705,6 +2912,47 @@ test "the swap set keeps every slab in exactly one tier" {
     // eviction candidate.
     try std.testing.expectEqual(@as(u32, 3), set.head);
     try std.testing.expectEqual(@as(u32, 0), set.tail);
+}
+
+test "an arena tier keeps hot slots in place and fetches cold slabs into a pool" {
+    var set = try SwapSet.initHot(std.testing.allocator, .{
+        .slab_count = 6,
+        .slab_bytes = 4096,
+        .slab_stride_bytes = 4096,
+    }, 4, 4, 2);
+    defer set.deinit(std.testing.allocator);
+
+    // Slabs 0 and 1 are the loader's hot slabs; 2..5 are cold. The pool is
+    // slots 2 and 3, so two fetches need no writeback at all.
+    try set.admit(0, 0);
+    try set.admit(1, 1);
+    try set.stage(2, 0);
+    try set.stage(3, 1);
+    try set.stage(4, 2);
+    try set.stage(5, 3);
+    try set.verify();
+
+    var moves: [8]Move = undefined;
+    const planned = try set.planLayer(&.{ 2, 3 }, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 2), planned);
+    try std.testing.expectEqual(no_slab, moves[0].displaced_slab);
+    try std.testing.expectEqual(no_slab, moves[1].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].device_slot);
+    try std.testing.expectEqual(@as(u32, 3), moves[1].device_slot);
+    try set.verify();
+    // The hot slots were never touched: slab 0 is still read in place.
+    try std.testing.expectEqual(@as(u32, 0), set.device_slot_of_slab[0]);
+    try std.testing.expectEqual(@as(u32, 1), set.device_slot_of_slab[1]);
+    // One more fetch: the pool is full, so slab 2 (the LRU) is evicted into
+    // the host slot slab 4 leaves.
+    const one = try set.planLayer(&.{4}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 1), one);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].host_slot);
+    try set.verify();
+    try std.testing.expectEqual(@as(u32, 2), set.host_slot_of_slab[2]);
+    try std.testing.expectEqual(@as(u32, 2), set.device_slot_of_slab[4]);
+    try std.testing.expectEqual(no_slab, set.host_slot_of_slab[4]);
 }
 
 test "a cold slab evicts the least recently used slot and swaps its host slot" {

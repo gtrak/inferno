@@ -241,6 +241,49 @@ pub struct PhaseReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `MoeReport`: layer 0's whole routed MoE
+/// block through the all-512 tier, each product against `ref/moe.zig`.
+/// Reported, never gated (plan.md 7e).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MoeReport {
+    pub layer: u32,
+    pub tokens: u32,
+    /// Router selections that lived in the load arena's hot shard.
+    pub hot_selected: u32,
+    /// Router selections that lived in pinned host memory.
+    pub cold_selected: u32,
+    /// Fetch-pool moves those cold selections actually issued.
+    pub cold_fetched: u32,
+    pub hot_slabs: u32,
+    pub cold_slabs: u32,
+    /// Bits 0..=3: gate/up, activation, down, and the block output finite.
+    pub finite: u32,
+    /// Slabs the fetch pool holds, measured from free VRAM.
+    pub pool_slots: u32,
+    pub router_rel_rms: f64,
+    pub gate_up_rel_rms: f64,
+    pub act_rel_rms: f64,
+    pub down_rel_rms: f64,
+    pub combined_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
+/// The mirror of `model/loaded.zig`'s `ColdSlabReport`: one cold expert's slab
+/// image, dequantised once from the image and once from the checkpoint
+/// tensors directly. Zero relative RMS is the claim.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ColdSlabReport {
+    pub layer: u32,
+    pub expert: u32,
+    pub records: u32,
+    pub slab_bytes: u64,
+    pub image_digest: u64,
+    pub rel_rms: f64,
+    pub covered_bytes: u64,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -367,6 +410,19 @@ unsafe extern "C" {
         ids: *const u32,
         count: u32,
         report: *mut PhaseReport,
+    ) -> i32;
+    fn inferno_model_run_moe_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        report: *mut MoeReport,
+    ) -> i32;
+    fn inferno_model_cold_slab_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        expert: u32,
+        report: *mut ColdSlabReport,
     ) -> i32;
 }
 
@@ -929,6 +985,35 @@ impl LoadedModel {
         check(unsafe {
             inferno_model_run_phases_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
         })?;
+        Ok(report)
+    }
+
+    /// Runs layer 0's whole routed MoE block through the all-512 expert tier:
+    /// 128 hot slabs read in place from the load arena, 384 cold experts pinned
+    /// in host memory and fetched through a 12-slab pool. Reports the
+    /// per-tensor and combined relative RMS against `ref/moe.zig` and the
+    /// hot/cold selection counts. Reported, never gated (plan.md 7e).
+    pub fn run_moe(&mut self, layer: u32, ids: &[u32]) -> Result<MoeReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = MoeReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_run_moe_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Assembles one cold expert's slab image from the checkpoint mapping and
+    /// proves it is the checkpoint's bytes in the slab layout: the image and
+    /// the tensors are dequantised independently and must agree exactly.
+    pub fn cold_slab(&mut self, layer: u32, expert: u32) -> Result<ColdSlabReport, LoadError> {
+        let mut report = ColdSlabReport::default();
+        // SAFETY: the handle is live and `report` is a valid out-parameter.
+        check(unsafe { inferno_model_cold_slab_loaded(self.handle, layer, expert, &mut report) })?;
         Ok(report)
     }
 
