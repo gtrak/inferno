@@ -86,6 +86,29 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 22 — I-031 against the real engine: **THE MODEL**, and a real bug — merged 1fa1323
+
+**Verdict: the engine computes the model**, verified against the published exllamav3 BF16 logits at five short-context
+positions: **top-1 5/5**, greedy continuation 5/5, mean KL **0.0532 nats**, dPPL **1.0308**, scale **0.85-1.00x**.
+
+**The bug the external oracle found, which nothing internal could:** the real-path head read `stream_bf16`, which the
+final mixer never wrote - it projected STALE PRE-MIXER SCRATCH. Pre-fix: top-1 1/5, KL 9.58 nats, dPPL 1105, logits at
+0.04-0.17x the reference scale. One cast in `forwardMixer` later: 5/5. The pre-fix engine was finite, deterministic and
+self-consistent at 10x the wrong scale - that is the entire argument for an external oracle.
+
+**CORRECTION to stage 21:** token **1879 (logit 3.781250) was an artifact of that stale head input.** The reference's
+argmax at the alignable row is 198 (30.4375); 1879 ranks 9964/248077. The clean prompt `[9707, 1879]` now returns **13
+at logit 14.25** (two independent harnesses). Stage R's harness had also forwarded on caches left by earlier probes -
+no reset contract existed; `Model.reset()` / `inferno_model_reset_loaded` now exist and the harness resets first.
+
+Row-by-row: 846=846 (KL 4.25e-3), 198=198 (**1.08e-8**, below the I-031 noise floor), 2=2 (2.22e-4), 286=286 (3.28e-2),
+row 4 (0.229). Rows 3-4 are ~500x the same-engine spread - what NVFP4-vs-BF16 route flips look like, and the quantity
+I-031 exists to measure. Five positions make it a signal to investigate, not a quality number.
+
+**Fetch: 12,315,502 B (11.74 MiB), range-only**, against a 64 MiB cap; raw little-endian f32, row-addressable, so the
+2.09 GB case was never downloaded. Provenance pinned (revision 5294aa9ab94b, x-repo-commit, linked size/digest,
+per-case `input_token_ids_sha256` reproduced).
+
 ## Stage 21 — I-017c R: 48 layers, whole-model tier, **first greedy token** — merged 87c31c0
 
 **The milestone:** `2 tokens, 48 layers, next token 1879 (logit 3.781250), layer finite mask 0xffffffffffff (48 of 48),
