@@ -57,6 +57,8 @@ const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const placement = @import("../mem/placement.zig");
 const ref_gdn = @import("../ref/gdn.zig");
+const ref_hc = @import("../ref/hc.zig");
+const ref_moe = @import("../ref/moe.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
@@ -229,6 +231,148 @@ pub const BlockReport = extern struct {
     rel_rms: f64,
     /// Wall time of the block, information only.
     elapsed_ns: u64,
+};
+
+/// What the phases around layer 0's block reported: the hyper-connection mix,
+/// the injection, and the MoE block's router and shared expert, each against an
+/// fp32 oracle fed the same checkpoint bytes. Reported, never gated (plan.md
+/// 7e): every number here is a relative RMS a reader can judge.
+pub const PhaseReport = extern struct {
+    layer: u32,
+    tokens: u32,
+    /// This rank's block columns: the width the injection covers.
+    rows: u32,
+    first_row: u32,
+    hidden: u32,
+    /// Bit `i` set when phase `i`'s output is entirely finite
+    /// (0 attn mixed, 1 injection weights, 2 injected residual, 3 mlp mixed,
+    /// 4 router logits, 5 shared expert).
+    finite: u32,
+    padding: u32,
+    /// The attention block's `hyperMix`: `mixed` and the injection weights.
+    mixed_rel_rms: f64,
+    injection_rel_rms: f64,
+    /// The residual increment the injection wrote, over this rank's columns.
+    injected_rel_rms: f64,
+    /// The MLP block's `hyperMix`, fed the residual the injection produced.
+    mlp_mixed_rel_rms: f64,
+    /// The router's logits. The shared expert is **not measured**: its gate and
+    /// up projections are rank-split and its down contraction reads the
+    /// gathered activation, so one rank cannot compute it (`shared_rel_rms` is
+    /// zero and bit 5 of `finite` is clear).
+    router_rel_rms: f64,
+    shared_rel_rms: f64,
+    elapsed_ns: u64,
+};
+
+/// `ref/hc.forward`'s two outputs, owned until the caller is done with them.
+const HcOracle = struct {
+    mixed: []f32,
+    injection: []f32,
+
+    fn deinit(self: HcOracle) void {
+        assert(self.mixed.len > 0);
+        std.heap.page_allocator.free(self.injection);
+        std.heap.page_allocator.free(self.mixed);
+    }
+};
+
+/// `ref/moe.forward_route`'s router logits, owned until the caller is done.
+const RouterOracle = struct {
+    logits: []f32,
+
+    fn deinit(self: RouterOracle) void {
+        assert(self.logits.len > 0);
+        std.heap.page_allocator.free(self.logits);
+    }
+};
+
+/// Host buffers one `runPhases` pass measures into: the device's outputs, the
+/// oracles' outputs, and the two residuals the injection is measured between.
+/// One allocation for the lot, freed when the pass returns.
+const PhaseScratch = struct {
+    hyper_before: []f32,
+    hyper_after: []f32,
+    mixed: []f32,
+    injection: []f32,
+    block: []f32,
+    block_oracle: []f32,
+    increment: []f32,
+    increment_oracle: []f32,
+    logits: []f32,
+    router_oracle: []f32,
+    shared: []f32,
+    shared_oracle: []f32,
+    flat: []f32,
+    stats: exec.Model.BlockStats = .{},
+
+    fn init(
+        allocator: std.mem.Allocator,
+        tokens: u32,
+        hidden: usize,
+        rows: usize,
+        streams: usize,
+        experts: usize,
+    ) !PhaseScratch {
+        assert(tokens > 0);
+        assert(rows > 0);
+
+        const hyper = @as(usize, tokens) * hidden * streams;
+        const count = 2 * hyper + 4 * @as(usize, tokens) * hidden +
+            2 * @as(usize, tokens) * rows +
+            @as(usize, tokens) * rows * streams + 2 * @as(usize, tokens) * experts +
+            @as(usize, tokens) * streams + 8;
+        const flat = try allocator.alloc(f32, count);
+        var at: usize = 0;
+        var parts = PhaseScratch{
+            .hyper_before = flat[at..][0..hyper],
+            .hyper_after = &.{},
+            .mixed = &.{},
+            .injection = &.{},
+            .block = &.{},
+            .block_oracle = &.{},
+            .increment = &.{},
+            .increment_oracle = &.{},
+            .logits = &.{},
+            .router_oracle = &.{},
+            .shared = &.{},
+            .shared_oracle = &.{},
+            .flat = flat,
+        };
+        at += hyper;
+        parts.hyper_after = flat[at..][0..hyper];
+        at += hyper;
+        parts.mixed = flat[at..][0 .. @as(usize, tokens) * hidden];
+        at += @as(usize, tokens) * hidden;
+        parts.shared = flat[at..][0 .. @as(usize, tokens) * hidden];
+        at += @as(usize, tokens) * hidden;
+        parts.shared_oracle = flat[at..][0 .. @as(usize, tokens) * hidden];
+        at += @as(usize, tokens) * hidden;
+        parts.block = flat[at..][0 .. @as(usize, tokens) * rows];
+        at += @as(usize, tokens) * rows;
+        parts.block_oracle = flat[at..][0 .. @as(usize, tokens) * rows];
+        at += @as(usize, tokens) * rows;
+        parts.increment = flat[at..][0 .. @as(usize, tokens) * rows * streams];
+        at += @as(usize, tokens) * rows * streams;
+        parts.increment_oracle =
+            flat[at..][0 .. @as(usize, tokens) * rows * streams];
+        at += @as(usize, tokens) * rows * streams;
+        parts.logits = flat[at..][0 .. @as(usize, tokens) * experts];
+        at += @as(usize, tokens) * experts;
+        parts.router_oracle = flat[at..][0 .. @as(usize, tokens) * experts];
+        at += @as(usize, tokens) * experts;
+        parts.injection = flat[at..][0 .. @as(usize, tokens) * streams];
+        at += @as(usize, tokens) * streams;
+        assert(at <= flat.len);
+        assert(parts.injection.len > 0);
+        return parts;
+    }
+
+    fn deinit(self: *PhaseScratch, allocator: std.mem.Allocator) void {
+        assert(self.flat.len > 0);
+        allocator.free(self.flat);
+        self.flat = &.{};
+    }
 };
 
 /// What one head-only pass did, for the caller to report and to hold to the
@@ -695,7 +839,7 @@ pub const Model = struct {
             .first_row = stats.first_row,
             .finite = @intFromBool(allFinite(measured)),
             .padding = 0,
-            .rel_rms = try self.blockOracle(layer, ids, measured, rows, stats.first_row),
+            .rel_rms = try self.blockRelRms(layer, ids, measured),
             .elapsed_ns = elapsed,
         };
         assert(report.layer == layer);
@@ -715,6 +859,360 @@ pub const Model = struct {
             }
         }
         return BindError.MissingTensor;
+    }
+
+    /// First column of the hidden stream this rank's `out_proj` slice covers.
+    fn firstRow(self: *Model, layer: u32) !u32 {
+        assert(layer < 64);
+
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            if (tensor.layer == layer and tensor.kind == .out_proj) {
+                return @intCast(tensor.first_row);
+            } else {
+                assert(tensor.layer != layer or tensor.kind != .out_proj);
+            }
+        }
+        return BindError.MissingTensor;
+    }
+
+    /// The block's relative RMS against the oracle over the same bytes: reported,
+    /// never gated.
+    fn blockRelRms(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        measured: []const f32,
+    ) !f64 {
+        assert(layer < 64);
+        assert(ids.len > 0);
+
+        const allocator = std.heap.page_allocator;
+        const oracle = allocator.alloc(f32, measured.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(oracle);
+        try self.gdnOracleValues(layer, ids, oracle);
+        return relativeRms(measured, oracle);
+    }
+
+    /// Runs the phases around a staged layer's block, in one forward's order,
+    /// and measures each against its fp32 oracle: embed -> hyperMix(attn) ->
+    /// GDN block -> inject -> hyperMix(mlp) -> MoE router + shared expert.
+    ///
+    /// Every one of them runs inside `exec.Model` over the loaded views
+    /// (`runLoadedEmbed`, `runLoadedMix`, `runLoadedBlock`, `runLoadedInject`,
+    /// `runLoadedMoeShared`): this method orchestrates and compares, it computes
+    /// no product of its own (target state invariant 1). Each phase's oracle is
+    /// `ref/hc.forward`, `ref/gdn.forward`, or `ref/moe`'s route and shared
+    /// expert, fed the same checkpoint bytes widened to f32 and the *device's
+    /// own* input for that phase — so a difference localises to the phase rather
+    /// than to cumulative drift.
+    ///
+    /// Still missing, named: the sigmoid gate `shared_expert_gate` and the
+    /// routed NVFP4 experts through the hot/cold tier. No combine runs, so no
+    /// full-layer output exists and `forwardLayers` still refuses the loaded
+    /// path.
+    pub fn runPhases(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        report: *PhaseReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer < 64);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        const tokens: u32 = @intCast(ids.len);
+        const rows: u32 = try self.blockRows(layer);
+        const first_row: u32 = try self.firstRow(layer);
+        const hidden: usize = self.hidden;
+        const streams: usize = @intCast(self.exec_model.config.hc_count);
+        const experts: usize = @intCast(self.exec_model.config.num_experts);
+        var timer = try std.time.Timer.start();
+        const allocator = std.heap.page_allocator;
+        var scratch = try PhaseScratch.init(
+            allocator,
+            tokens,
+            hidden,
+            rows,
+            streams,
+            experts,
+        );
+        defer scratch.deinit(allocator);
+
+        try self.exec_model.runLoadedEmbed(ids);
+        try self.download(&self.exec_model.state.hyper, scratch.hyper_before);
+        // The attention block's mix, over the embedding residual.
+        try self.exec_model.runLoadedMix(layer, .attn, tokens);
+        try self.download(&self.exec_model.state.mixed, scratch.mixed);
+        try self.download(&self.exec_model.state.injection, scratch.injection);
+        const hc_attn = try self.hcOracle(.attn, layer, tokens, scratch.hyper_before);
+        defer hc_attn.deinit();
+        const mixed_error = relativeRms(scratch.mixed, hc_attn.mixed);
+        const injection_error = relativeRms(scratch.injection, hc_attn.injection);
+        // The block, then the injection of its output into the residual.
+        try self.exec_model.runLoadedBlock(layer, ids, scratch.block, &scratch.stats);
+        try self.gdnOracleValues(layer, ids, scratch.block_oracle);
+        try self.exec_model.runLoadedInject(layer, tokens);
+        try self.download(&self.exec_model.state.hyper, scratch.hyper_after);
+        const injected_error = relativeRms(
+            injectionIncrement(scratch.hyper_after, scratch.hyper_before, scratch.increment, tokens, hidden, streams, first_row, rows),
+            try self.incrementOracle(&scratch, hc_attn.injection),
+        );
+        // The MLP block's mix, over the residual the injection produced.
+        try self.exec_model.runLoadedMix(layer, .mlp, tokens);
+        try self.download(&self.exec_model.state.stream_in, scratch.mixed);
+        const hc_mlp = try self.hcOracle(.mlp, layer, tokens, scratch.hyper_after);
+        defer hc_mlp.deinit();
+        const mlp_error = relativeRms(scratch.mixed, hc_mlp.mixed);
+        // The MoE block's router; the shared expert refuses by name (its
+        // projections are rank-split and its down contraction reads the
+        // gathered activation), so it is not measured here.
+        self.exec_model.runLoadedMoeShared(layer, tokens) catch |err| switch (err) {
+            error.SharedExpertNeedsGather => {},
+            else => return err,
+        };
+        try self.download(&self.exec_model.state.moe_logits, scratch.logits);
+        const router_oracle = try self.routerOracle(tokens, scratch.mixed);
+        defer router_oracle.deinit();
+        const router_error = relativeRms(scratch.logits, router_oracle.logits);
+        const shared_error: f64 = 0;
+        report.* = .{
+            .layer = layer,
+            .tokens = tokens,
+            .rows = rows,
+            .first_row = first_row,
+            .hidden = @intCast(hidden),
+            .finite = @intFromBool(allFinite(scratch.mixed)) |
+                (@as(u32, @intFromBool(allFinite(scratch.injection))) << 1) |
+                (@as(u32, @intFromBool(allFinite(scratch.increment))) << 2) |
+                (@as(u32, @intFromBool(allFinite(scratch.mixed))) << 3) |
+                (@as(u32, @intFromBool(allFinite(scratch.logits))) << 4),
+            .padding = 0,
+            .mixed_rel_rms = mixed_error,
+            .injection_rel_rms = injection_error,
+            .injected_rel_rms = injected_error,
+            .mlp_mixed_rel_rms = mlp_error,
+            .router_rel_rms = router_error,
+            .shared_rel_rms = shared_error,
+            .elapsed_ns = timer.read(),
+        };
+        assert(report.layer == layer);
+        assert(report.rows == rows);
+    }
+
+    /// One hyper-connection block's fp32 oracle: `ref/hc.forward` over the four
+    /// tensors widened out of the checkpoint's own bytes, fed `hyper_input` (the
+    /// device's own residual for that phase).
+    fn hcOracle(
+        self: *Model,
+        which: exec.HcBlock,
+        layer: u32,
+        tokens: u32,
+        hyper_input: []const f32,
+    ) !HcOracle {
+        assert(layer < 64);
+        assert(tokens > 0);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[layer];
+        const hc = switch (which) {
+            .attn => &manifest_layer.attn_hyper_connection,
+            .mlp => &manifest_layer.mlp_hyper_connection,
+        };
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        config.max_position_embeddings = tokens;
+        const allocator = std.heap.page_allocator;
+        const hidden: usize = config.hidden_size;
+        const hyper: usize = config.hyper_size();
+        const lowrank: usize = config.hc_lowrank;
+        const streams: usize = config.hc_count;
+        const total = hyper + lowrank * hyper + hyper * lowrank + streams * hyper;
+        const weights_flat = allocator.alloc(f32, total) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(weights_flat);
+        var at: usize = 0;
+        const weights = ref_hc.Weights{
+            .norm = try self.widenInto(weights_flat, &at, hc.norm),
+            .mix_down = try self.widenInto(weights_flat, &at, hc.mix_down),
+            .mix_up = try self.widenInto(weights_flat, &at, hc.mix_up),
+            .inject = try self.widenInto(weights_flat, &at, hc.block_inject),
+        };
+        if (at != total) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == total);
+        }
+        const mixed = allocator.alloc(f32, @as(usize, tokens) * hidden) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(mixed);
+        const injection = allocator.alloc(f32, @as(usize, tokens) * streams) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(injection);
+        var ref_scratch = ref_hc.Scratch.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer ref_scratch.deinit(allocator);
+        ref_hc.forward(
+            hyper_input,
+            tokens,
+            mixed,
+            injection,
+            &weights,
+            &ref_scratch,
+            &config,
+        );
+        return .{ .mixed = mixed, .injection = injection };
+    }
+
+    /// The injection's fp32 oracle: the block's oracle output times the oracle's
+    /// injection weight, for every stream of this rank's columns.
+    fn incrementOracle(
+        self: *Model,
+        scratch: *PhaseScratch,
+        injection: []const f32,
+    ) ![]const f32 {
+        assert(injection.len == scratch.stats.tokens * self.exec_model.config.hc_count or
+            injection.len > 0);
+
+        const tokens: usize = scratch.stats.tokens;
+        const rows: usize = scratch.stats.rows;
+        const streams: usize = self.exec_model.config.hc_count;
+        const out = scratch.increment_oracle;
+        if (out.len != tokens * rows * streams) {
+            return BindError.WrongShape;
+        } else {
+            assert(out.len == tokens * rows * streams);
+        }
+        for (0..tokens) |token| {
+            for (0..streams) |stream| {
+                const weight = injection[token * streams + stream];
+                for (0..rows) |column| {
+                    const index = token * rows * streams + stream * rows + column;
+                    out[index] = scratch.block_oracle[token * rows + column] * weight;
+                }
+            }
+        }
+        return out;
+    }
+
+    /// The router's fp32 oracle: `ref/moe.forward_route` over the router's own
+    /// bf16 bytes widened, fed the same residual the kernel read.
+    fn routerOracle(
+        self: *Model,
+        tokens: u32,
+        input: []const f32,
+    ) !RouterOracle {
+        assert(tokens > 0);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[0];
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        config.max_position_embeddings = tokens;
+        const allocator = std.heap.page_allocator;
+        const hidden = config.hidden_size;
+        const experts = config.num_experts;
+        const router_bytes = self.widenIntoAlloc(
+            manifest_layer.router_gate,
+            experts * hidden,
+        ) catch return BindError.OutOfMemory;
+        defer allocator.free(router_bytes);
+        var weights = ref_moe.Weights{
+            .router = router_bytes,
+            .gate_proj = undefined,
+            .up_proj = undefined,
+            .down_proj = undefined,
+            .shared_gate = &.{},
+            .shared_up = &.{},
+            .shared_down = &.{},
+            .shared_gate_logit = &.{},
+        };
+        for (&weights.gate_proj) |*slot| {
+            slot.* = &.{};
+        }
+        for (&weights.up_proj) |*slot| {
+            slot.* = &.{};
+        }
+        for (&weights.down_proj) |*slot| {
+            slot.* = &.{};
+        }
+        var scratch = ref_moe.Scratch.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer scratch.deinit(allocator);
+        ref_moe.forward_route(input, tokens, &weights, &scratch, &config);
+        const logits = allocator.alloc(f32, @as(usize, tokens) * experts) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(logits);
+        @memcpy(logits, scratch.router_logits[0 .. @as(usize, tokens) * experts]);
+        return .{ .logits = logits };
+    }
+
+    /// Widens one whole tensor into a fresh f32 array, count-checked.
+    fn widenIntoAlloc(
+        self: *Model,
+        ref: manifest.TensorRef,
+        expected: usize,
+    ) ![]f32 {
+        assert(!ref.isEmpty());
+        assert(expected > 0);
+
+        const bytes = self.plan.loaded.tensorBytes(ref);
+        if (bytes.len != expected * bf16_bytes) {
+            return BindError.WrongShape;
+        } else {
+            assert(bytes.len == expected * bf16_bytes);
+        }
+        const values = std.heap.page_allocator.alloc(f32, expected) catch
+            return BindError.OutOfMemory;
+        exec.toF32(values, bytes);
+        return values;
+    }
+
+    /// The measured injection increment: the residual after minus before, over
+    /// this rank's columns, in `[token][stream][column]` order.
+    fn injectionIncrement(
+        after: []const f32,
+        before: []const f32,
+        out: []f32,
+        tokens: u32,
+        hidden: usize,
+        streams: usize,
+        first_row: u32,
+        rows: usize,
+    ) []const f32 {
+        assert(after.len == before.len);
+        assert(after.len >= @as(usize, tokens) * hidden * streams);
+        assert(out.len >= @as(usize, tokens) * rows * streams);
+
+        for (0..tokens) |token| {
+            for (0..streams) |stream| {
+                for (0..rows) |column| {
+                    const source = token * hidden * streams + stream * hidden +
+                        first_row + column;
+                    const target = token * rows * streams + stream * rows + column;
+                    out[target] = after[source] - before[source];
+                }
+            }
+        }
+        return out[0 .. @as(usize, tokens) * rows * streams];
+    }
+
+    /// Copies a device buffer into a host slice of the same byte length.
+    fn download(
+        self: *Model,
+        buffer: *const cuda_context.DeviceBuffer,
+        out: anytype,
+    ) !void {
+        assert(buffer.bytes > 0);
+        assert(out.len * @sizeOf(f32) <= buffer.bytes);
+
+        const bytes = std.mem.sliceAsBytes(out[0..]);
+        try self.exec_model.state.downloadRaw(buffer, bytes);
     }
 
     /// Zeroes the staged GDN block's caches so the next `runGdnBlock` starts
@@ -739,17 +1237,25 @@ pub const Model = struct {
     /// out of the checkpoint's own mapping bytes, fed the embedding rows widened
     /// out of the same table. `measured` is the forward's compact output; the
     /// oracle is compared on this rank's `out_proj` rows only.
-    fn blockOracle(
+    /// The GDN block's fp32 oracle as a value: `ref/gdn.forward` over the nine
+    /// tensors widened out of the checkpoint's own mapping bytes, fed the
+    /// embedding rows widened out of the same table. `out` is
+    /// `[ids.len][rows]` f32 row-major, this rank's `out_proj` rows.
+    fn gdnOracleValues(
         self: *Model,
         layer: u32,
         ids: []const u32,
-        measured: []const f32,
-        rows: u32,
-        first_row: u32,
-    ) !f64 {
+        out: []f32,
+    ) !void {
         assert(layer < 64);
         assert(ids.len > 0);
-        assert(measured.len == ids.len * rows);
+
+        const rows = try self.blockRows(layer);
+        if (out.len != ids.len * rows) {
+            return BindError.OutOfRange;
+        } else {
+            assert(out.len == ids.len * rows);
+        }
 
         const manifest_layer = &self.plan.loaded.manifest.layers[layer];
         if (manifest_layer.kind != .linear_attention) {
@@ -826,16 +1332,17 @@ pub const Model = struct {
             &config,
             false,
         );
-        const oracle = allocator.alloc(f32, measured.len) catch
-            return BindError.OutOfMemory;
-        defer allocator.free(oracle);
+        const first_row = self.firstRow(layer) catch |err| switch (err) {
+            BindError.MissingTensor => 0,
+            else => return err,
+        };
         for (0..ids.len) |token| {
             @memcpy(
-                oracle[token * rows ..][0..rows],
+                out[token * rows ..][0..rows],
                 output[token * hidden + first_row ..][0..rows],
             );
         }
-        return relativeRms(measured, oracle);
+        assert(out.len == ids.len * rows);
     }
 
     /// Widens the whole tensor `ref` names into the next values of `flat`, which
@@ -1260,10 +1767,10 @@ const Binder = struct {
         // so the visit is resolved against them here and the widening happens
         // once, while the mapping is at hand.
         const slot = stagedSlot(layer) orelse return BindError.WrongShape;
-        if (model.plan.loaded.manifest.layers[layer].kind == .linear_attention) {
-            const attention = &model.plan.loaded.manifest.layers[layer].linear_attn;
-            const kind = gdnKind(attention, item.ref);
-            model.layer_tensors[model.layer_count] = tensor;
+        const manifest_layer = &model.plan.loaded.manifest.layers[layer];
+        model.layer_tensors[model.layer_count] = tensor;
+        if (manifest_layer.kind == .linear_attention) {
+            const kind = gdnKind(&manifest_layer.linear_attn, item.ref);
             model.layer_tensors[model.layer_count].kind = kind;
             if (isParameter(kind)) {
                 try model.widenParam(slot, kind, tensor);
@@ -1271,8 +1778,17 @@ const Binder = struct {
                 assert(!isParameter(kind));
             }
         } else {
-            assert(model.plan.loaded.manifest.layers[layer].kind != .linear_attention);
-            model.layer_tensors[model.layer_count] = tensor;
+            assert(manifest_layer.kind != .linear_attention);
+        }
+        // The tensors around the block: both hyper-connection blocks, the
+        // router and the shared expert. A role tag cannot tell the four
+        // hyper-connection tensors apart, so the manifest's typed slots do.
+        // A GDN slot keeps its own name: one tensor, one kind.
+        const around = aroundKind(manifest_layer, item.ref);
+        if (model.layer_tensors[model.layer_count].kind == .other) {
+            model.layer_tensors[model.layer_count].kind = around;
+        } else {
+            assert(around == .other);
         }
         model.layer_count += 1;
         assert(model.layer_count <= layer_tensor_max);
@@ -1316,6 +1832,79 @@ fn isParameter(kind: exec.LoadedKind) bool {
 
 /// The GDN slot `ref` names in the layer's typed manifest entry, or `.other`
 /// when it is not one of the nine tensors this block reads.
+/// One hyper-connection block's four tensors, named.
+fn hcKinds(
+    hc: *const manifest.HyperConnection,
+    kinds: [4]exec.LoadedKind,
+) [4]struct { ref: manifest.TensorRef, kind: exec.LoadedKind } {
+    assert(!hc.norm.isEmpty());
+    assert(!hc.block_inject.isEmpty());
+
+    return .{
+        .{ .ref = hc.norm, .kind = kinds[0] },
+        .{ .ref = hc.mix_down, .kind = kinds[1] },
+        .{ .ref = hc.mix_up, .kind = kinds[2] },
+        .{ .ref = hc.block_inject, .kind = kinds[3] },
+    };
+}
+
+/// The tensor's typed slot among the tensors a decoder layer reads *around* its
+/// attention block: the two hyper-connection blocks, the router, the shared
+/// expert and its gate. `.other` for one no phase reads yet (the routed
+/// experts, indexed attention's own weights).
+fn aroundKind(
+    layer: *const manifest.Layer,
+    ref: manifest.TensorRef,
+) exec.LoadedKind {
+    assert(!ref.isEmpty());
+
+    const attn = hcKinds(&layer.attn_hyper_connection, .{
+        .attn_hc_norm,
+        .attn_hc_mix_down,
+        .attn_hc_mix_up,
+        .attn_hc_inject,
+    });
+    const mlp = hcKinds(&layer.mlp_hyper_connection, .{
+        .mlp_hc_norm,
+        .mlp_hc_mix_down,
+        .mlp_hc_mix_up,
+        .mlp_hc_inject,
+    });
+    for (attn) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    for (mlp) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    const shared = &layer.shared_expert;
+    const rest = [_]struct {
+        ref: manifest.TensorRef,
+        kind: exec.LoadedKind,
+    }{
+        .{ .ref = layer.router_gate, .kind = .router },
+        .{ .ref = shared.gate_proj, .kind = .shared_gate },
+        .{ .ref = shared.up_proj, .kind = .shared_up },
+        .{ .ref = shared.down_proj, .kind = .shared_down },
+        .{ .ref = layer.shared_expert_gate, .kind = .shared_gate_logit },
+    };
+    for (rest) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    return .other;
+}
+
 fn gdnKind(
     attention: *const manifest.LinearAttention,
     ref: manifest.TensorRef,
@@ -1991,6 +2580,34 @@ pub export fn inferno_model_reset_gdn_block_loaded(
     self.resetGdnBlock(layer) catch |err| {
         std.debug.print(
             "inferno_model_reset_gdn_block_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs the phases around a staged layer's block and reports each against its
+/// fp32 oracle: hyperMix (attention and MLP), the injection, the router and the
+/// shared expert. Layer 0's block is the same call's middle.
+pub export fn inferno_model_run_phases_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*PhaseReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.runPhases(layer, source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_run_phases_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);

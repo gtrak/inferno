@@ -150,8 +150,8 @@ const manifest_role_max: u32 = 63;
 /// weight: the binder resolves each visit against the manifest's typed slots
 /// and records the answer here, once.
 pub const LoadedKind = enum(u8) {
-    /// A tensor of another block (hyper-connection, attention, MoE), or a GDN
-    /// tensor the forward does not read yet.
+    /// A tensor of another block (attention, routed experts), or a tensor the
+    /// forward does not read yet.
     other = 0,
     in_proj_qkv,
     in_proj_z,
@@ -162,10 +162,60 @@ pub const LoadedKind = enum(u8) {
     a_log,
     dt_bias,
     norm,
+    /// The attention block's hyper-connection: `hc_norm.weight`,
+    /// `input_mix_weight_down`, `input_mix_weight_up` and `block_inject_weight`.
+    attn_hc_norm,
+    attn_hc_mix_down,
+    attn_hc_mix_up,
+    attn_hc_inject,
+    /// The MLP block's hyper-connection, the same four tensors.
+    mlp_hc_norm,
+    mlp_hc_mix_down,
+    mlp_hc_mix_up,
+    mlp_hc_inject,
+    /// The MoE block's router `[num_experts, hidden]`, bf16.
+    router,
+    /// The shared expert's three bf16 projections and its sigmoid gate
+    /// `[1, hidden]`.
+    shared_gate,
+    shared_up,
+    shared_down,
+    shared_gate_logit,
 
     pub fn check(self: LoadedKind) void {
-        assert(@intFromEnum(self) <= @intFromEnum(LoadedKind.norm));
+        assert(@intFromEnum(self) <= @intFromEnum(LoadedKind.shared_gate_logit));
         assert(@sizeOf(LoadedKind) == 1);
+    }
+};
+
+/// Which hyper-connection block of a decoder layer: the attention's, before
+/// the block, or the MLP's, before the MoE block.
+pub const HcBlock = enum(u8) {
+    attn = 0,
+    mlp = 1,
+
+    pub fn check(self: HcBlock) void {
+        assert(@intFromEnum(self) <= @intFromEnum(HcBlock.mlp));
+        assert(@sizeOf(HcBlock) == 1);
+    }
+
+    /// The four weight kinds of `block`, in the order `hc.Weights` names them.
+    fn kinds(self: HcBlock) [4]LoadedKind {
+        self.check();
+        return switch (self) {
+            .attn => .{
+                .attn_hc_norm,
+                .attn_hc_mix_down,
+                .attn_hc_mix_up,
+                .attn_hc_inject,
+            },
+            .mlp => .{
+                .mlp_hc_norm,
+                .mlp_hc_mix_down,
+                .mlp_hc_mix_up,
+                .mlp_hc_inject,
+            },
+        };
     }
 };
 
@@ -1374,13 +1424,21 @@ pub const Model = struct {
         assert(tokens > 0);
 
         switch (self.weights) {
-            // The block is wired (`gdnBlockLoaded`), but the phases around it
-            // are not: hyper_mix's norm/mix_down/mix_up/inject, the injection
-            // and the MoE block read f32 weights the checkpoint stores BF16.
-            // Running them would need an f32 copy of the weights (the 13 GB
-            // trap) or a BF16 kernel variant. Until one exists a loaded model
-            // runs the head and the GDN block — `runLoadedBlock` — and says so
-            // here, rather than mixing dtypes silently.
+            // **What runs on the real checkpoint**: hyperMix for both blocks
+            // (`hyperMixLoaded`, the one `ew_hyper_mix` body reading BF16
+            // weights where they lie), the injection (`inject` with this rank's
+            // columns), the block itself (`gdnBlockLoaded`) and the MoE router
+            // (`moeBlockLoaded`).
+            //
+            // **What does not, named**: the routed NVFP4 experts — they read
+            // through the hot/cold tier (`mem/placement.zig` +
+            // `model/multi.zig`), which is not wired — and the shared expert,
+            // whose gate/up projections are row-split across the four ranks and
+            // whose down projection contracts over the gathered activation, so
+            // one rank cannot compute it (`error.SharedExpertNeedsGather`).
+            // With no routed experts there is no combine and no full layer, so
+            // the layer walk refuses rather than returning a partial residual
+            // that looks like an output.
             .loaded => return error.LayersNotWired,
             .fixture => {},
         }
@@ -1442,15 +1500,15 @@ pub const Model = struct {
         } else {
             assert(weights.ple == null);
         }
-        try self.hyperMix(&weights.attn_hyper, tokens, &self.state.stream_in);
+        try self.hyperMix(index, .attn, tokens, &self.state.stream_in);
         switch (layer_plan.kind) {
             .linear_attention => try self.gdnBlock(index, tokens, recurrent_form),
             .indexed_attention => try self.attentionBlock(index, tokens, past),
         }
-        try self.inject(tokens);
-        try self.hyperMix(&weights.mlp_hyper, tokens, &self.state.stream_in);
+        try self.inject(index, tokens);
+        try self.hyperMix(index, .mlp, tokens, &self.state.stream_in);
         try self.moeBlock(index, tokens);
-        try self.inject(tokens);
+        try self.inject(index, tokens);
         assert(layer_plan.kind == self.plan.layer(index).kind);
     }
 
@@ -1482,8 +1540,44 @@ pub const Model = struct {
         assert(self.id_stream.count >= tokens);
     }
 
-    /// The hyper-connection mix of the residual into `mixed`.
+    /// The hyper-connection mix of the residual into `mixed`, on whichever
+    /// weight source the model was opened with.
+    ///
+    /// One call site, two weight dtypes: the fixture uploads f32, the real
+    /// checkpoint stores bf16, and `ew_hyper_mix` is one kernel body for both
+    /// (`elementwise.launchHyperMix` / `launchHyperMixBf16`). The final mixer
+    /// is the same block with no injection weight and is launched by
+    /// `hyperMixFixture` directly, because it is the model's, not a layer's.
     fn hyperMix(
+        self: *Model,
+        index: u32,
+        which: HcBlock,
+        tokens: u32,
+        mixed: *const cuda_context.DeviceBuffer,
+    ) !void {
+        which.check();
+        assert(index < self.plan.layer_count);
+        assert(tokens > 0);
+
+        switch (self.weights) {
+            .fixture => {
+                const layer = &self.fixture().layers[index];
+                const weights = switch (which) {
+                    .attn => &layer.attn_hyper,
+                    .mlp => &layer.mlp_hyper,
+                };
+                try self.hyperMixFixture(weights, tokens, mixed);
+            },
+            .loaded => |loaded| {
+                const layer = loaded.layer(index) orelse
+                    return error.LayerNotBound;
+                try self.hyperMixLoaded(layer, which, tokens, mixed);
+            },
+        }
+    }
+
+    /// The fixture's f32 weights through the f32 kernel.
+    fn hyperMixFixture(
         self: *Model,
         weights: *const load.HcWeights,
         tokens: u32,
@@ -1508,23 +1602,103 @@ pub const Model = struct {
                 .inject_weight = inject_weight,
                 .mixed = mixed.pointer,
                 .injection = injection,
+                .weights = .f32,
             },
+            self.hyperShape(tokens),
+            self.config.rms_norm_eps,
+        );
+    }
+
+    /// The shape one hyper-connection launch covers, from the config alone.
+    fn hyperShape(self: *const Model, tokens: u32) elementwise.HyperShape {
+        assert(tokens > 0);
+        assert(self.config.hc_lowrank > 0);
+
+        return .{
+            .tokens = tokens,
+            .hidden = self.config.hidden_size,
+            .streams = self.config.hc_count,
+            .lowrank = self.config.hc_lowrank,
+        };
+    }
+
+    /// The same block over the checkpoint's bf16 weights, read where they lie.
+    /// No f32 copy of the 1.27 GB of hyper-connection weights exists: the only
+    /// widening is the kernel's own read.
+    fn hyperMixLoaded(
+        self: *Model,
+        layer: LoadedLayer,
+        which: HcBlock,
+        tokens: u32,
+        mixed: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(tokens > 0);
+        assert(layer.index < self.plan.layer_count);
+        which.check();
+
+        const kinds = which.kinds();
+        const norm = layer.findKind(kinds[0]) orelse
+            return error.LayerNotBound;
+        const mix_down = layer.findKind(kinds[1]) orelse
+            return error.LayerNotBound;
+        const mix_up = layer.findKind(kinds[2]) orelse
+            return error.LayerNotBound;
+        const inject_weight = layer.findKind(kinds[3]) orelse
+            return error.LayerNotBound;
+        if (mix_down.rows != self.config.hc_lowrank) {
+            return error.LayerNotBound;
+        } else {
+            assert(mix_down.rows == self.config.hc_lowrank);
+        }
+        assert(mix_up.cols == self.config.hc_lowrank);
+        assert(norm.rows * norm.cols == self.config.hyper_size());
+        assert(inject_weight.rows == self.config.hc_count);
+        try elementwise.launchHyperMixBf16(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
             .{
-                .tokens = tokens,
-                .hidden = self.config.hidden_size,
-                .streams = self.config.hc_count,
-                .lowrank = self.config.hc_lowrank,
+                .input = self.state.hyper.pointer,
+                .norm_weight = norm.data.pointer,
+                .mix_down = mix_down.data.pointer,
+                .mix_up = mix_up.data.pointer,
+                .inject_weight = inject_weight.data.pointer,
+                .mixed = mixed.pointer,
+                .injection = self.state.injection.pointer,
+                .weights = .bf16,
             },
+            self.hyperShape(tokens),
             self.config.rms_norm_eps,
         );
     }
 
     /// Adds the block output back into every residual stream.
-    fn inject(self: *Model, tokens: u32) !void {
+    ///
+    /// A block whose output is split over ranks writes only its own columns of
+    /// `stream_out`, so the injection is told where they start and how many
+    /// there are. The fixture's block writes the whole width.
+    fn inject(self: *Model, index: u32, tokens: u32) !void {
+        assert(index < self.plan.layer_count);
         assert(tokens > 0);
         assert(self.state.injection.bytes >=
             @as(u64, tokens) * self.config.hc_count * 4);
 
+        const block = switch (self.weights) {
+            .fixture => BlockColumns{
+                .first_row = 0,
+                .rows = self.config.hidden_size,
+            },
+            .loaded => |loaded| blk: {
+                const layer = loaded.layer(index) orelse
+                    return error.LayerNotBound;
+                const out_proj = layer.findTensor(.out_proj) orelse
+                    return error.LayerNotBound;
+                break :blk BlockColumns{
+                    .first_row = @intCast(out_proj.first_row),
+                    .rows = out_proj.matrix.rows,
+                };
+            },
+        };
+        assert(block.rows > 0);
         try glue.launchInject(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -1533,16 +1707,24 @@ pub const Model = struct {
             self.state.hyper.pointer,
             tokens,
             self.config.hidden_size,
+            block.first_row,
+            block.rows,
             self.config.hc_count,
         );
     }
+
+    /// The block output's place in the hidden stream.
+    const BlockColumns = struct {
+        first_row: u32,
+        rows: u32,
+    };
 
     /// The final mixer before `lm_head`: no injection weights.
     fn forwardMixer(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
         assert(self.fixture().mixer.inject == null);
 
-        try self.hyperMix(&self.fixture().mixer, tokens, &self.state.mixed);
+        try self.hyperMixFixture(&self.fixture().mixer, tokens, &self.state.mixed);
     }
 
     /// `lm_head` and the device-side argmax of the last row.
@@ -1711,6 +1893,52 @@ pub const Model = struct {
         );
     }
 
+    /// Gathers the embedding rows into the f32 residual streams — the loaded
+    /// path's half of `loadEmbedding`.
+    ///
+    /// The table is bf16 and host-side, so the gather is the fixture's: one row
+    /// out of `loaded.embed`. The residual is f32 (`hyper`), and the widening is
+    /// a kernel (`moe_convert_f32`) per stream rather than a host loop over
+    /// 40 KB per token: the copy that matters is the one the device reads.
+    fn loadEmbeddingLoaded(
+        self: *Model,
+        loaded: Loaded,
+        ids: []const u32,
+        tokens: u32,
+    ) !void {
+        assert(ids.len == tokens);
+        assert(tokens > 0);
+        assert(self.hyper_host.len >= tokens * self.config.hyper_size());
+
+        try self.loadEmbeddingBf16(loaded, ids);
+        const hidden: u32 = self.config.hidden_size;
+        const streams: u32 = self.config.hc_count;
+        for (0..tokens) |token| {
+            const row = state_module.view(
+                &self.state.stream_bf16,
+                @as(u64, token) * hidden * bf16_bytes,
+                @as(u64, hidden) * bf16_bytes,
+            );
+            for (0..streams) |stream| {
+                const target = state_module.view(
+                    &self.state.hyper,
+                    @as(u64, token) * self.config.hyper_size() * 4 +
+                        @as(u64, stream) * hidden * 4,
+                    @as(u64, hidden) * 4,
+                );
+                try moe.launchConvertF32(
+                    &self.moe_kernels,
+                    &self.ple.stream,
+                    &row,
+                    hidden,
+                    &target,
+                );
+            }
+        }
+        assert(self.state.hyper.bytes >=
+            @as(u64, tokens) * self.config.hyper_size() * 4);
+    }
+
     /// What one block-only pass did, in the terms the caller reports.
     pub const BlockStats = struct {
         /// Tokens the block covered.
@@ -1809,6 +2037,137 @@ pub const Model = struct {
 
         try self.state.resetLayer(index);
         assert(self.state.hasLayer(index));
+    }
+
+    /// Loads `ids`' embedding rows into the f32 residual streams of a loaded
+    /// model: `loadEmbedding`, with the table's dtype.
+    pub fn runLoadedEmbed(self: *Model, ids: []const u32) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        self.checkConfigAgrees(loaded);
+        try self.loadEmbeddingLoaded(loaded, ids, @intCast(ids.len));
+    }
+
+    /// Runs one hyper-connection block of a loaded layer: the attention's mix
+    /// into `state.mixed`, the MLP's into `state.stream_in`, and the injection
+    /// weights into `state.injection` — exactly where `forwardLayer` puts them.
+    pub fn runLoadedMix(
+        self: *Model,
+        index: u32,
+        which: HcBlock,
+        tokens: u32,
+    ) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        which.check();
+        assert(index < self.plan.layer_count);
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        const target = switch (which) {
+            .attn => &self.state.mixed,
+            .mlp => &self.state.stream_in,
+        };
+        try self.hyperMixLoaded(layer, which, tokens, target);
+    }
+
+    /// Adds the loaded layer's block output back into the residual streams, over
+    /// the columns this rank's `out_proj` slice covers.
+    pub fn runLoadedInject(self: *Model, index: u32, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        switch (self.weights) {
+            .loaded => {},
+            .fixture => return error.NotLoaded,
+        }
+        try self.inject(index, tokens);
+    }
+
+    /// The MoE block's router and shared expert on the checkpoint's bf16
+    /// weights: the router's logits into `state.moe_logits`, the shared expert's
+    /// output into `state.moe_shared_out`.
+    ///
+    /// Both projections are `moe_dense_f32_gemm` — the exact FFMA path: f32
+    /// activation, bf16 weights widened where they lie, f32 accumulate. No
+    /// activation is rounded to bf16 on its way in and no weight is copied, so
+    /// the only dtype effect is the one the checkpoint already has.
+    ///
+    /// **The routed experts are not here.** They read NVFP4 through the hot/cold
+    /// tier, which is the next lane; `moeBlock` therefore still refuses a loaded
+    /// layer, and no combine runs.
+    fn moeBlockLoaded(self: *Model, layer: LoadedLayer, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(layer.index < self.plan.layer_count);
+
+        const router = layer.findKind(.router) orelse return error.LayerNotBound;
+        const hidden: u32 = self.config.hidden_size;
+        assert(router.cols == hidden);
+        assert(router.rows == self.config.num_experts);
+        try self.denseF32(
+            &self.state.stream_in,
+            router,
+            &self.state.moe_logits,
+            tokens,
+        );
+        assert(self.state.moe_logits.bytes >=
+            @as(u64, tokens) * self.config.num_experts * 4);
+        // The shared expert is **not runnable on one rank**: its gate and up
+        // projections are row-split across the four ranks (160 of the 640
+        // intermediate columns each) and its down projection contracts over the
+        // gathered 640, so `launchDenseF32`/`launchSharedGemm` — which take
+        // whole 64-column tiles — cannot compute either half in isolation, and
+        // the gather is `Cluster.gather_shared`'s (I-014), not wired here.
+        // Named, not approximated: a partial activation would be a wrong answer
+        // measured as if it were the right one.
+        return error.SharedExpertNeedsGather;
+    }
+
+    /// `out = activation x weight^T` through the exact f32 path over bf16
+    /// weights. One row per token, `weight.rows` columns, `weight.cols` deep.
+    fn denseF32(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        weight: Bf16Matrix,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(weight.cols == self.config.hidden_size or
+            weight.cols == self.config.shared_expert_intermediate_size);
+        assert(x.bytes >= @as(u64, tokens) * weight.cols * 4);
+        assert(out.bytes >= @as(u64, tokens) * weight.rows * 4);
+
+        try moe.launchDenseF32(
+            &self.moe_kernels,
+            &self.ple.stream,
+            x,
+            &weight.data,
+            out,
+            1.0,
+            tokens,
+            weight.rows,
+            weight.cols,
+        );
+    }
+
+    /// The MoE block's router over a loaded layer, and the shared expert's
+    /// refusal (`error.SharedExpertNeedsGather`): its projections are rank-split
+    /// and its down contraction reads the gathered activation.
+    pub fn runLoadedMoeShared(self: *Model, index: u32, tokens: u32) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        try self.moeBlockLoaded(layer, tokens);
     }
 
     /// The head-only forward the real path can run today: gather, project,

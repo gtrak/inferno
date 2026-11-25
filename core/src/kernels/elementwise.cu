@@ -428,6 +428,15 @@ ew_rope_apply_q(float *__restrict__ q, const float *__restrict__ cos,
     ew_rope_apply_tensor(q, cos, sin, tokens, heads, head_dim, rotated);
 }
 
+// Weight element of the hyper-connection kernel: the fixture uploads f32, the
+// real checkpoint stores bf16 and the mix reads it where it lies. One body for
+// both dtypes, so the arithmetic has one spelling.
+__device__ __forceinline__ float ew_hc_weight(float value) { return value; }
+
+__device__ __forceinline__ float ew_hc_weight(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
 // One hyper-connection block for every token: the grouped norm of the
 // `streams * hidden` stream, the low-rank sigmoid mix, the weighted mean of the
 // streams, and — when `inject_weight` is given — the per-stream injection
@@ -437,14 +446,13 @@ ew_rope_apply_q(float *__restrict__ q, const float *__restrict__ cos,
 // Shared memory holds the normalised row, the sigmoid mix weights it produces
 // and the low-rank vector between them; at the production shape that is
 // 2 * 10240 + 320 floats = 83 KiB, so the launcher opts in to >48 KiB.
-extern "C" __global__ void __launch_bounds__(ew_threads)
-ew_hyper_mix(const float *__restrict__ hyper_input,
-             const float *__restrict__ norm_weight,
-             const float *__restrict__ mix_down,
-             const float *__restrict__ mix_up,
-             const float *__restrict__ inject_weight, float *__restrict__ mixed,
-             float *__restrict__ injection, int tokens, int hidden, int streams,
-             int lowrank, float eps) {
+template <typename Weight>
+__device__ __forceinline__ void ew_hyper_mix_body(
+    const float *__restrict__ hyper_input, const Weight *__restrict__ norm_weight,
+    const Weight *__restrict__ mix_down, const Weight *__restrict__ mix_up,
+    const Weight *__restrict__ inject_weight, float *__restrict__ mixed,
+    float *__restrict__ injection, int tokens, int hidden, int streams,
+    int lowrank, float eps) {
     extern __shared__ float shared[];
     assert(hidden > 0);
     assert(streams > 0);
@@ -475,7 +483,8 @@ ew_hyper_mix(const float *__restrict__ hyper_input,
         for (int i = static_cast<int>(threadIdx.x); i < hidden;
              i += ew_threads) {
             const long index = start + i;
-            normed[index] = row[index] * scale * (1.0f + norm_weight[index]);
+            normed[index] = row[index] * scale *
+                            (1.0f + ew_hc_weight(norm_weight[index]));
         }
     }
     __syncthreads();
@@ -483,7 +492,8 @@ ew_hyper_mix(const float *__restrict__ hyper_input,
     for (int output = warp; output < lowrank; output += ew_warps) {
         float sum = 0.0f;
         for (int i = lane; i < hyper; i += ew_warp) {
-            sum += normed[i] * mix_down[static_cast<long>(output) * hyper + i];
+            sum += normed[i] *
+                   ew_hc_weight(mix_down[static_cast<long>(output) * hyper + i]);
         }
         sum = ew_warp_sum(sum);
         if (lane == 0) {
@@ -497,7 +507,8 @@ ew_hyper_mix(const float *__restrict__ hyper_input,
         float sum = 0.0f;
         for (int i = lane; i < lowrank; i += ew_warp) {
             sum += lowrank_values[i] *
-                   mix_up[static_cast<long>(output) * lowrank + i];
+                   ew_hc_weight(
+                       mix_up[static_cast<long>(output) * lowrank + i]);
         }
         sum = ew_warp_sum(sum);
         if (lane == 0) {
@@ -521,7 +532,8 @@ ew_hyper_mix(const float *__restrict__ hyper_input,
             float sum = 0.0f;
             for (int i = lane; i < hyper; i += ew_warp) {
                 sum += normed[i] *
-                       inject_weight[static_cast<long>(c) * hyper + i];
+                       ew_hc_weight(
+                           inject_weight[static_cast<long>(c) * hyper + i]);
             }
             sum = ew_warp_sum(sum);
             if (lane == 0) {
@@ -530,6 +542,35 @@ ew_hyper_mix(const float *__restrict__ hyper_input,
             }
         }
     }
+}
+
+// The f32 fixture's weights.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_mix(const float *__restrict__ hyper_input,
+             const float *__restrict__ norm_weight,
+             const float *__restrict__ mix_down,
+             const float *__restrict__ mix_up,
+             const float *__restrict__ inject_weight, float *__restrict__ mixed,
+             float *__restrict__ injection, int tokens, int hidden, int streams,
+             int lowrank, float eps) {
+    ew_hyper_mix_body(hyper_input, norm_weight, mix_down, mix_up, inject_weight,
+                      mixed, injection, tokens, hidden, streams, lowrank, eps);
+}
+
+// The real checkpoint's bf16 weights, read where they lie: no f32 copy of
+// 1.27 GB of hyper-connection weights, and the widening is the kernel's. The
+// activation stream stays f32 — it is the forward's residual, not a weight.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_mix_bf16(const float *__restrict__ hyper_input,
+                  const __nv_bfloat16 *__restrict__ norm_weight,
+                  const __nv_bfloat16 *__restrict__ mix_down,
+                  const __nv_bfloat16 *__restrict__ mix_up,
+                  const __nv_bfloat16 *__restrict__ inject_weight,
+                  float *__restrict__ mixed, float *__restrict__ injection,
+                  int tokens, int hidden, int streams, int lowrank,
+                  float eps) {
+    ew_hyper_mix_body(hyper_input, norm_weight, mix_down, mix_up, inject_weight,
+                      mixed, injection, tokens, hidden, streams, lowrank, eps);
 }
 
 // `out = silu(a) * b`, the MLP's elementwise product.
