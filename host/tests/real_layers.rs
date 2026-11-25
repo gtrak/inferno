@@ -350,14 +350,16 @@ fn check_phases(model: &mut LoadedModel) {
         report.tokens, report.rows, report.first_row, report.elapsed_ns,
     );
 
-    // Determinism: the same phases again, from the state the first run left
-    // only for what cannot accumulate — the mix and the projections are pure
-    // functions of the residual, and two runs must agree bit for bit.
+    // Determinism: the same phases again. `runPhases` zeroes the block's caches
+    // first, so every phase — the residual, the MLP mix and the router included —
+    // is a pure function of the bytes and must agree bit for bit.
     let again = model
         .run_phases(LINEAR_LAYER, &ids)
         .expect("the phases run twice");
     assert_eq!(report.mixed_rel_rms, again.mixed_rel_rms);
     assert_eq!(report.injection_rel_rms, again.injection_rel_rms);
+    assert_eq!(report.injected_rel_rms, again.injected_rel_rms);
+    assert_eq!(report.mlp_mixed_rel_rms, again.mlp_mixed_rel_rms);
     assert_eq!(report.router_rel_rms, again.router_rel_rms);
     assert_eq!(report.shared_rel_rms, again.shared_rel_rms);
 }

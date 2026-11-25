@@ -661,6 +661,95 @@ test "the glue kernels match their f32 expressions" {
     }
 }
 
+// The injection when the block's output is split across ranks: `rows` of the
+// block's columns start at `first_row`, and both the block's own per-token row
+// and the residual it lands in are `hidden` wide. A kernel that reads the block
+// as a compact `[token][rows]` row is indistinguishable from a correct one at
+// the tiny fixture's shape (`first_row = 0`, `rows = hidden`), which is why the
+// real checkpoint's ranks 1..3 need this case.
+//
+// Every one of the token x stream x `hidden` residual values is compared, so a
+// write outside this rank's slice is a failure and not a silent extra. The
+// comparison is **bit-exact**, and that is not a stricter-in-spirit choice: the
+// block and the residual are small integers, the injection weights are dyadic
+// (0.5, -1.5, 2.0, 0.25), so every product and every sum is exactly
+// representable in f32 and the output format's rounding is zero here. A f32
+// kernel that reaches for bf16 anywhere would move a bit.
+test "the injection reads a rank's slice out of the hidden-wide block row" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+
+    const tokens: u32 = 2;
+    const hidden: u32 = 8;
+    const streams: u32 = 2;
+    const first_row: u32 = 4;
+    const rows: u32 = 3;
+    assert(first_row + rows < hidden);
+    assert(rows * streams < hidden);
+
+    // The block's row is `hidden` wide; index i holds i + 1, so a compact read
+    // would move every value and a stale offset cannot cancel out.
+    var block_values: [tokens * hidden]f32 = undefined;
+    for (&block_values, 0..) |*value, index| {
+        value.* = @floatFromInt(index + 1);
+    }
+    const injection_values = [_]f32{ 0.5, -1.5, 2.0, 0.25 };
+    var hyper_values: [tokens * hidden * streams]f32 = undefined;
+    for (&hyper_values, 0..) |*value, index| {
+        value.* = @floatFromInt(@as(i32, @intCast(index)) - 9);
+    }
+
+    // Non-vacuity: every compact read must land on a different number, or the
+    // case would pass against either layout.
+    var differing: u32 = 0;
+    for (0..tokens) |token| {
+        for (0..rows) |column| {
+            const wide = block_values[token * hidden + first_row + column];
+            const compact = block_values[token * rows + column];
+            differing += @intFromBool(wide != compact);
+        }
+    }
+    try std.testing.expectEqual(tokens * rows, differing);
+
+    const block_device = try uploadF32(&gpu, &block_values);
+    const injection_device = try uploadF32(&gpu, &injection_values);
+    const hyper_device = try uploadF32(&gpu, &hyper_values);
+    try launchInject(
+        &gpu.kernels,
+        gpu.stream.handle,
+        block_device.pointer,
+        injection_device.pointer,
+        hyper_device.pointer,
+        tokens,
+        hidden,
+        first_row,
+        rows,
+        streams,
+    );
+    var injected: [tokens * hidden * streams]f32 = undefined;
+    try downloadF32(&gpu, &hyper_device, &injected);
+
+    for (0..tokens) |token| {
+        for (0..streams) |stream| {
+            for (0..hidden) |column| {
+                const index = token * hidden * streams + stream * hidden + column;
+                // Only this rank's columns receive an increment; the other
+                // columns are another rank's and must be untouched.
+                const expected = if (column >= first_row and column < first_row + rows)
+                    hyper_values[index] +
+                        block_values[token * hidden + column] *
+                            injection_values[token * streams + stream]
+                else
+                    hyper_values[index];
+                try std.testing.expectEqual(
+                    @as(u32, @bitCast(expected)),
+                    @as(u32, @bitCast(injected[index])),
+                );
+            }
+        }
+    }
+}
+
 test "the Gated DeltaNet preprocessing kernels match the reference" {
     var gpu = try TestGpu.open();
     defer gpu.close();
