@@ -56,8 +56,8 @@
 //! the tree that a reader can confuse:
 //!
 //! * **the checkpoint's** — `weights/shard.zig` against the shipping NVFP4
-//!   artifact, which at context 4,096 and 16.5 GB free is 3,443 hot slabs of
-//!   6,144 once the forward's 48 MiB workspace (and the fixed region's page
+//!   artifact, which at context 4,096 and 16.5 GB free is 3,442 hot slabs of
+//!   6,144 once the forward's 52 MiB workspace (and the fixed region's page
 //!   rounding) and the model's **measured** kernel-module footprint
 //!   (25,165,824 B, `mem/module_reserve.zig`) are held back. That is the number
 //!   a load reports, and the number this module's
@@ -81,7 +81,7 @@ pub mod pipeline;
 pub mod safetensors;
 
 pub use ffi::{
-    BlockReport, CHUNK_BYTES, ColdSlabReport, CopyExtent, CoreLoadTotal, CoreRankPlan,
+    BlockReport, CHUNK_BYTES, ColdSlabReport, CopyExtent, CoreLoadTotal, CoreRankPlan, DenseMode,
     DeviceSession, Extent, LayerTotalReport, LoadError, LoadFile, LoadedModel, LogitsStats,
     MoeReport, NO_SLAB, PhaseReport, Session, TensorReport, witness_fold,
 };

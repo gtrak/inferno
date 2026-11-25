@@ -16,8 +16,9 @@
 //! spellings of an offset would make the check a tolerance, so there is one.
 //!
 //! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
-//! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and
-//! the weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
+//! gather-only), `lm_head` (bf16: this rank's tensor-parallel row slice, or the
+//! whole table in the plan's replica mode) and the weight views of two decoder
+//! layers — layer 0, a GatedDeltaNet block, and
 //! layer 3, an indexed-attention block — are bound, including each layer's two
 //! hyper-connection blocks, router and shared expert. The head *runs* inside
 //! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
@@ -775,7 +776,8 @@ pub const Stats = extern struct {
     device_index: u32,
     /// Token ids the pass covered.
     tokens: u32,
-    /// Logit rows this rank computed: the vocabulary divided by the ranks.
+    /// Logit rows this rank computed: the vocabulary divided by the ranks
+    /// under TP, the whole vocabulary in replica mode.
     rows: u32,
     /// The whole vocabulary, so a reader can see what the slice is a slice of.
     vocab: u32,
@@ -1074,10 +1076,12 @@ pub const Model = struct {
             .model = self,
             .extents = extents,
             .hot_slabs = shards.ranks[self.rank].placement.hot_slab_count,
+            .mode = shards.mode,
         };
         try shard.walkRank(
             &self.plan.loaded.manifest,
             self.rank,
+            shards.mode,
             binder.sink(),
         );
         if (binder.next != extents.len) {
@@ -1475,13 +1479,14 @@ pub const Model = struct {
     /// block can be measured now without inventing a second production loader.
     ///
     /// The fetch pool is the workspace beside the arena — `workspace_bytes` of
-    /// the placement, which is 48 MiB because it also carries this block's
-    /// staging; the plan's measured modules term is paid before it, so the
-    /// free VRAM found here is the workspace itself. At the shipped
-    /// 2,768,896 B stride that is 18 slabs of room, and the pool is capped at
-    /// one token's route (`num_experts_per_tok` = 10). The tier never
-    /// allocates a second weight arena: `initOnArena` borrows both device
-    /// regions and owns only the pinned host tier.
+    /// the placement, which is 52 MiB because it also carries this block's
+    /// staging and the driver's own allocation granularity; the plan's
+    /// measured modules term is paid before it, so the free VRAM found here is
+    /// the workspace itself. At the shipped 2,768,896 B stride that is 19 slabs
+    /// of room, and the pool is capped at one token's route
+    /// (`num_experts_per_tok` = 10). The tier never allocates a second weight
+    /// arena: `initOnArena` borrows both device regions and owns only the
+    /// pinned host tier.
     fn openTier(self: *Model) !void {
         assert(self.forward_ready);
         assert(!self.tier_ready);
@@ -1520,7 +1525,7 @@ pub const Model = struct {
         }
         const fixed_region = rank.state_offset - @as(u64, hot) * stride;
         const hot_region = viewOf(self.arena, fixed_region, hot_bytes);
-        // The fetch pool is measured, not assumed: the placement's 48 MiB
+        // The fetch pool is measured, not assumed: the placement's 52 MiB
         // workspace is the budget, and the modules term beside it is already
         // paid, so the pool is the largest number of slabs that fits — capped
         // at one token's route.
@@ -1528,10 +1533,10 @@ pub const Model = struct {
             return BindError.Driver;
         std.debug.print("loaded: fetch pool sees {d} B free beside the arena\n", .{free});
         // Measured: after the load arena and the model's own modules this is
-        // 45,678,592 B on this machine — the plan's 48 MiB workspace less the
-        // small allocation chunks the model took and plus the stride remainder.
-        // Before stage L it was 3,735,552 B, because the modules were spending
-        // the workspace the placement had promised them.
+        // 47,775,744 B in replica mode on this machine — the plan's 52 MiB
+        // workspace less the small allocation chunks the model took, plus the
+        // arena's stride remainder. Before stage L it was 3,735,552 B, because
+        // the modules were spending the workspace the placement had promised.
         const fit = free / stride;
         const wanted = @min(fit, self.exec_model.config.num_experts_per_tok);
         if (wanted == 0) {
@@ -1554,7 +1559,7 @@ pub const Model = struct {
                 "loaded: pool {d} slots x {d} B: {s}\n",
                 .{ pool_slots, stride, @errorName(err) },
             );
-            // A finding, not a workaround: the placement reserved 32 MiB of
+            // A finding, not a workaround: the placement reserved 52 MiB of
             // workspace beside the arena, but the driver will not hand it
             // back once the model's modules are resident. The tier refuses by
             // name so the block cannot silently read a cold expert from a
@@ -2732,11 +2737,11 @@ pub const Model = struct {
     /// The per-phase oracles are the existing ones (`hcOracle`, `gdnOracleOn`,
     /// `routerOracle`, `measureShared`) fed the device's *own* input for that
     /// phase, so a difference localises. The total is one call to the layer
-    /// authority. `ref/layer.forward` computes all 2,560 columns; the loaded
-    /// path's block is row-split (`out_proj` this rank's 640 rows) and its
-    /// other columns need the peer gather the loaded path does not wire, so
-    /// the total is reported over this rank's columns and the rest is
-    /// `peer_rel_rms` — a structural term, never folded into the layer's
+    /// authority. `ref/layer.forward` computes all 2,560 columns; the report
+    /// covers the `out_proj` rows this rank holds. In replica mode that is the
+    /// whole stream and `peer_rel_rms` is zero; under TP it is a quarter and
+    /// the other columns are the peer gather the loaded path does not wire, so
+    /// they stay a separate structural term never folded into the layer's
     /// number.
     pub fn measureLayerTotal(
         self: *Model,
@@ -3349,16 +3354,25 @@ pub const Model = struct {
             rows,
             true,
         );
-        report.peer_rel_rms = columnRms(
-            arena.hyper_final,
-            arena.hyper_after_attn,
-            tokens,
-            hidden,
-            streams,
-            first_row,
-            rows,
-            false,
-        );
+        if (rows == hidden) {
+            // Replica mode: this rank's block output is the whole hidden
+            // stream, so there are no peer columns to report apart. The layer
+            // number above already covers every column.
+            assert(first_row == 0);
+            report.peer_rel_rms = 0;
+        } else {
+            assert(rows < hidden);
+            report.peer_rel_rms = columnRms(
+                arena.hyper_final,
+                arena.hyper_after_attn,
+                tokens,
+                hidden,
+                streams,
+                first_row,
+                rows,
+                false,
+            );
+        }
         assert(report.layer_rel_rms >= 0);
         assert(arena.hyper_after_attn.len == @as(usize, tokens) * hyper);
     }
@@ -4374,6 +4388,10 @@ const Binder = struct {
     /// Slabs the placement kept on the device. The walk also visits the cold
     /// ones, which have no arena slot and therefore no extent.
     hot_slabs: u32,
+    /// The dense placement the plan was built for. `bindHead` is the one view
+    /// whose shape it changes: a row slice under TP, the whole table in
+    /// replica mode.
+    mode: placement.DenseMode,
     next: u64 = 0,
 
     fn sink(self: *Binder) shard.Sink {
@@ -4446,8 +4464,8 @@ const Binder = struct {
         assert(self.next <= self.extents.len);
     }
 
-    /// `lm_head`, tensor parallel: this rank's rows, in the arena at the slot
-    /// the walk named.
+    /// `lm_head`: this rank's rows under TP, the whole table in replica mode,
+    /// in the arena at the slot the walk named.
     fn bindHead(self: *Binder, item: shard.Item, extent: shard.Extent) !void {
         assert(item.role == .lm_head);
         assert(item.layer == null);
@@ -4456,12 +4474,23 @@ const Binder = struct {
         const row_bytes = shard.rowBytes(item.ref);
         try checkTensor(item.ref, model.vocab, model.hidden);
         const per_rank = model.vocab / shard.rank_count;
-        if (item.rows != per_rank or
-            item.first_row != @as(u64, per_rank) * model.rank)
-        {
-            return BindError.WrongShape;
-        } else {
-            assert(item.rows == per_rank);
+        switch (self.mode) {
+            .tensor_parallel => {
+                if (item.rows != per_rank or
+                    item.first_row != @as(u64, per_rank) * model.rank)
+                {
+                    return BindError.WrongShape;
+                } else {
+                    assert(item.rows == per_rank);
+                }
+            },
+            .replica => {
+                if (item.rows != model.vocab or item.first_row != 0) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(item.rows == model.vocab);
+                }
+            },
         }
         model.head = .{
             .data = viewOf(model.arena, extent.slot, item.rows * row_bytes),

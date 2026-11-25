@@ -1645,9 +1645,10 @@ pub const Model = struct {
         try self.moeBlock(index, tokens);
         // The MoE block's output is whole on every rank (router, shared expert
         // and routed experts are all computed in full), so this injection is
-        // not column-sliced. The block before it is: its `out_proj` is split
-        // over output rows, and the other ranks' columns arrive with the peer
-        // gather, which the loaded path does not wire (`Cluster`).
+        // not column-sliced. The block before it follows its bound `out_proj`
+        // view: a quarter of the hidden rows under TP, whose other columns
+        // arrive with the peer gather the loaded path does not wire, or the
+        // whole stream in replica mode.
         try self.inject(index, .mlp, tokens);
         assert(layer_plan.kind == self.plan.layer(index).kind);
     }

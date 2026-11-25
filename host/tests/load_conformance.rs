@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use inferno_host::load::safetensors::{ParsedFile, read_file};
-use inferno_host::load::{CoreRankPlan, Extent, LoadError, Session, extent_fingerprint};
+use inferno_host::load::{CoreRankPlan, DenseMode, Extent, LoadError, Session, extent_fingerprint};
 
 /// Which rank opens which rows of one tensor: `(rank, first_row, rows)`.
 type RowRanges = Vec<(u32, u64, u64)>;
@@ -31,7 +31,7 @@ type RowRanges = Vec<(u32, u64, u64)>;
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded load baseline, measured on this machine with nothing else
-/// holding a CUDA context: 65,361,569,568 B in 42,382 extents per rank.
+/// holding a CUDA context: 65,350,510,272 B in 42,370 extents per rank.
 ///
 /// I-017a's resident figure was 16,416,887,904 B per rank (65,667,551,616 B for
 /// the fleet) with 3,556 slabs hot. The plan then held the forward's 32 MiB
@@ -42,8 +42,10 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// rank and gives back 86 hot slabs. I-017c stage L added the **measured**
 /// modules term (25,165,824 B a rank, `mem/module_reserve.zig`) and grew the
 /// workspace to 48 MiB for the routed block's fetch pool and staging: the
-/// three terms move the load to 3,443 hot slabs, 42,382 extents (12 per slab)
-/// and 16,340,392,392 B resident a rank. The totals below are recomputed from
+/// three terms move the load to 3,442 hot slabs, 42,370 extents (12 per slab)
+/// and 16,337,627,568 B resident a rank. Stage N raised the workspace to 52 MiB
+/// for the driver's allocation granularity, which costs one more slab; the
+/// totals below are recomputed from
 /// that plan, not loosened.
 ///
 /// The resident set and the extent count follow **free VRAM** — one more slab
@@ -52,9 +54,9 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// difference, because a difference here is a finding and not a tolerance. The
 /// totals below them are properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 42_382;
-const BASELINE_RESIDENT: u64 = 16_340_392_392;
-const BASELINE_TOTAL: u64 = 65_361_569_568;
+const BASELINE_EXTENTS: u64 = 42_370;
+const BASELINE_RESIDENT: u64 = 16_337_627_568;
+const BASELINE_TOTAL: u64 = 65_350_510_272;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.
@@ -128,7 +130,7 @@ fn the_rust_parse_agrees_with_the_zig_walk_on_every_extent() {
     // Zero asks the core to measure each rank's free VRAM; the decision itself
     // is the core's and comes back as records.
     let vram = vec![0u64; session.rank_count() as usize];
-    match session.plan(&vram) {
+    match session.plan(&vram, DenseMode::TensorParallel) {
         Ok(()) => {}
         Err(LoadError::NoDevices) => {
             eprintln!("SKIP: the core sees fewer GPUs than ranks");
@@ -427,6 +429,116 @@ fn check_cross_rank_coverage(
          {split} split over {ranks} ranks; every other tensor left behind"
     );
 }
+
+/// Replica mode's plan, at the boundary: one rank holds every non-expert tensor
+/// whole, the plan says which mode it is, and the expert slabs are untouched.
+///
+/// The whole-tensor claim is checked over the walk itself in
+/// `weights/shard.zig`'s real-plan test; this one checks that the mode crosses
+/// the ABI and that the two tensors the mode actually changes are whole in the
+/// extent list the loader is handed.
+#[test]
+fn the_replica_plan_holds_the_dense_tensors_whole() {
+    let Some(directory) = checkpoint_directory() else {
+        eprintln!("SKIP: set INFERNO_MODEL_DIR to run the real-checkpoint check");
+        return;
+    };
+    let mut session = Session::open(&directory, CONTEXT_TOKENS).expect("the checkpoint opens");
+    let vram = vec![0u64; session.rank_count() as usize];
+    match session.plan(&vram, DenseMode::Replica) {
+        Ok(()) => {}
+        Err(LoadError::NoDevices) => {
+            eprintln!("SKIP: the core sees fewer GPUs than ranks");
+            return;
+        }
+        Err(error) => panic!("the checkpoint must fit in replica mode: {error}"),
+    }
+    let totals = session.totals().expect("a planned session has totals");
+    // One copy of every text tensor plus three quarters of the two dense
+    // tensors the mode replicates: `lm_head` 1,271,398,400 B and the 36 GDN
+    // `out_proj` 31,457,280 B each.
+    assert_eq!(
+        CHECKPOINT_ON_DEVICE + REPLICA_DENSE_EXTRA,
+        totals.device_bytes_checkpoint
+    );
+    assert_eq!(CHECKPOINT_MAPPING, totals.mapping_bytes_checkpoint);
+    assert_eq!(SLAB_BYTES, totals.slab_bytes);
+    assert_eq!(SLAB_COUNT, totals.slab_count);
+
+    for rank in 0..session.rank_count() {
+        let plan = session.rank_plan(rank).expect("every rank has a plan");
+        assert_eq!(
+            DenseMode::Replica as u32,
+            plan.dense_mode,
+            "rank {rank}: the plan does not name the mode it was sized for"
+        );
+        assert_eq!(
+            RANK_FIXED + REPLICA_DENSE_EXTRA,
+            plan.fixed_bytes,
+            "rank {rank}: the fixed region is not every non-expert tensor whole"
+        );
+        assert_eq!(SLAB_COUNT, plan.slab_count, "rank {rank}: slabs owned");
+        assert_eq!(
+            SLAB_COUNT,
+            plan.hot_slabs + plan.cold_slabs,
+            "rank {rank}: the hot/cold split must cover the placement's slabs"
+        );
+        assert!(plan.cold_slabs > 0, "rank {rank}: no cold tier");
+        assert_eq!(
+            u64::from(plan.cold_slabs) * plan.slab_stride_bytes,
+            plan.tier_bytes,
+            "rank {rank}: tier bytes are not the cold slabs"
+        );
+        let extents = session.extents(rank).expect("every rank has extents");
+        assert_eq!(plan.extents, extents.len() as u64, "rank {rank}: count");
+        let copied: u64 = extents.iter().map(|extent| extent.byte_len).sum();
+        assert_eq!(
+            plan.resident_bytes, copied,
+            "rank {rank}: the plan's byte total is its extents' total"
+        );
+        // `lm_head` (role 1) is one whole extent: every vocabulary row on this
+        // rank. The head's rows are the checkpoint's `vocab_size`.
+        let mut heads = 0usize;
+        let mut out_proj_whole = 0usize;
+        for extent in &extents {
+            if extent.role == ROLE_LM_HEAD {
+                heads += 1;
+                assert_eq!(0, extent.first_row, "rank {rank}: head row offset");
+                assert_eq!(VOCAB, extent.rows, "rank {rank}: head is not whole");
+            }
+            if extent.role == ROLE_LINEAR_ATTN && extent.rows == u64::from(HIDDEN) {
+                out_proj_whole += 1;
+                assert_eq!(0, extent.first_row, "rank {rank}: out_proj row offset");
+            }
+        }
+        assert_eq!(1, heads, "rank {rank}: lm_head is not one extent");
+        // 36 GDN layers carry one `out_proj` each; every one is whole here.
+        assert_eq!(36, out_proj_whole, "rank {rank}: out_proj is not whole");
+        eprintln!(
+            "replica rank {rank}: {} extents, {} B copied, {} hot of {} slabs, \
+             fixed {} B, tier {} B",
+            plan.extents,
+            plan.resident_bytes,
+            plan.hot_slabs,
+            plan.slab_count,
+            plan.fixed_bytes,
+            plan.tier_bytes,
+        );
+    }
+}
+
+/// The additional fixed bytes replica mode pays a rank: three quarters of
+/// `lm_head` (248,320 x 2,560 bf16) and of the 36 GDN `out_proj`
+/// (2,560 x 6,144 bf16 each), which TP splits by output row.
+const REPLICA_DENSE_EXTRA: u64 = 3 * (1_271_398_400 + 36 * 31_457_280) / 4;
+
+/// The checkpoint's vocabulary and hidden width, for the whole-view checks.
+const VOCAB: u64 = 248_320;
+const HIDDEN: u32 = 2_560;
+
+/// `manifest.Role` tags this test names, in declaration order.
+const ROLE_LM_HEAD: u32 = 1;
+const ROLE_LINEAR_ATTN: u32 = 9;
 
 /// The rank count comes from the core, so this crate never hard-codes it.
 #[test]

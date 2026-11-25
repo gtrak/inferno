@@ -8,7 +8,7 @@
 //!   outside the borrowed bytes, and a witness that can actually disagree. They
 //!   run in the default suite and touch no checkpoint: they are the tests that
 //!   have to fail if the pipeline is reverted to "trust the plan".
-//! * **the real load** — 65,361,569,568 B into four cards, behind
+//! * **the real load** — 65,350,510,272 B into four cards, behind
 //!   `INFERNO_SHARD_LOAD=1`, reproducing the recorded load baseline's byte
 //!   totals, extent count and witness count on the same artifact.
 //!
@@ -28,8 +28,8 @@ use inferno_host::load::{
 /// `inferno_host::load`.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// The recorded load baseline: 65,361,569,568 B in 42,382 extents per rank,
-/// 16,340,392,392 B a rank, 84 read-back windows a rank, 3,443 hot slabs.
+/// The recorded load baseline: 65,350,510,272 B in 42,370 extents per rank,
+/// 16,337,627,568 B a rank, 84 read-back windows a rank, 3,442 hot slabs.
 ///
 /// I-017a's own figures were 65,667,551,616 B, 16,416,887,904 B and 3,556 hot.
 /// The plan then kept the forward's 32 MiB workspace (plus the fixed region's
@@ -38,19 +38,21 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// hot set left over. The shared expert is now emitted whole on every rank:
 /// +235,929,600 B of fixed weights a rank costs 86 slabs. Stage L then paid the
 /// model's own kernel modules (25,165,824 B measured) and grew the workspace
-/// to 48 MiB for the routed block, which costs another 15 slabs: 3,458 ->
-/// 3,443, and 42,562 -> 42,382 extents. These are recomputed from that plan,
-/// not loosened.
+/// for the routed block, which costs another 15 slabs: 3,458 -> 3,443 and
+/// 42,562 -> 42,382 extents. Stage N raised the workspace to 52 MiB for the
+/// driver's allocation granularity (the 48 MiB budget did not survive the
+/// 2 MiB-rounded pool, tier mapping and staging), costing one more slab:
+/// 3,442 and 42,370. These are recomputed from that plan, not loosened.
 ///
 /// The resident set follows **free VRAM**, so it is only held to these figures
 /// when the measured free VRAM is the baseline's; anything else is reported as
 /// a difference, because a difference here is a finding and not a tolerance.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 42_382;
-const BASELINE_RESIDENT: u64 = 16_340_392_392;
-const BASELINE_TOTAL: u64 = 65_361_569_568;
+const BASELINE_EXTENTS: u64 = 42_370;
+const BASELINE_RESIDENT: u64 = 16_337_627_568;
+const BASELINE_TOTAL: u64 = 65_350_510_272;
 const BASELINE_VERIFIED: u64 = 84;
-const BASELINE_HOT_SLABS: u32 = 3_443;
+const BASELINE_HOT_SLABS: u32 = 3_442;
 const SLAB_COUNT: u32 = 6_144;
 
 /// Whether the 52 GB load was asked for. Without it this file's real-load test

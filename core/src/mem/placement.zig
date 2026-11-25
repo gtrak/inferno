@@ -124,6 +124,47 @@ pub fn expertsBytesTotal() u64 {
     return slab_bytes * layer_count * experts_total;
 }
 
+/// How the dense (non-expert) linears are spread over the ranks.
+///
+/// The expert tier is the same in both modes: 128 consecutive experts per
+/// rank, hot and cold slabs decided by the same placement rule. The mode only
+/// changes the two dense tensors whose output rows are the hidden stream's
+/// own: `lm_head`'s vocabulary rows and the GDN `out_proj`'s hidden rows.
+///
+/// `tensor_parallel` is the design's TP=4: one rank's residual is a quarter of
+/// the hidden stream and the other columns need a peer gather. `replica` is a
+/// legitimate single-device deployment shape: every rank holds every
+/// non-expert tensor whole, so one rank computes the full hidden state and no
+/// peer exchange is needed. It costs three extra copies of the split dense
+/// tensors per rank.
+pub const DenseMode = enum(u32) {
+    tensor_parallel = 0,
+    replica = 1,
+
+    /// The mode a C ABI code names, or null when the code is not one.
+    pub fn fromCode(code: u32) ?DenseMode {
+        assert(std.meta.fields(DenseMode).len == 2);
+        assert(@intFromEnum(DenseMode.replica) == 1);
+
+        return switch (code) {
+            0 => .tensor_parallel,
+            1 => .replica,
+            else => null,
+        };
+    }
+
+    /// The mode, spelled how the report prints it.
+    pub fn label(self: DenseMode) []const u8 {
+        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.replica));
+        assert(@sizeOf(DenseMode) == @sizeOf(u32));
+
+        return switch (self) {
+            .tensor_parallel => "tp=4",
+            .replica => "replica",
+        };
+    }
+};
+
 /// How a component is spread over the ranks.
 pub const Sharding = enum {
     /// Output dimension split `rank_count` ways with `in_features` whole; one
@@ -220,18 +261,47 @@ pub const placement_table = [_]Component{
 /// across all ranks. Not split: it lives on the rank that owns the v-heads.
 const state_bytes_total: u64 = 130_000_000;
 
+/// Bytes one row of the placement table costs one rank under `mode`.
+///
+/// Only a tensor-parallel row changes: in replica mode its whole checkpoint
+/// copy is resident on every rank. The expert, replicated and host-resident
+/// rows are mode-independent by definition.
+fn componentBytesPerRank(component: Component, mode: DenseMode) u64 {
+    assert(component.bytes_checkpoint > 0);
+    assert(component.bytes_per_rank <= component.bytes_checkpoint);
+
+    return switch (component.sharding) {
+        .tensor_parallel => switch (mode) {
+            .tensor_parallel => component.bytes_per_rank,
+            .replica => component.bytes_checkpoint,
+        },
+        .expert_parallel,
+        .replicated,
+        .host_resident,
+        => component.bytes_per_rank,
+    };
+}
+
 /// Device-resident weight bytes on one rank, before the expert tier moves
-/// anything: 17.69 GB, which is what has to fit in one card's VRAM.
-pub fn weightsBytesPerRank() u64 {
+/// anything: 17.69 GB in the design's TP=4 shape, which is what has to fit in
+/// one card's VRAM.
+pub fn weightsBytesPerRankFor(mode: DenseMode) u64 {
     assert(placement_table.len > 0);
     assert(page_bytes > 0);
 
     var total: u64 = 0;
     for (placement_table) |component| {
-        total += component.bytes_per_rank;
+        total += componentBytesPerRank(component, mode);
     }
     assert(total > 0);
     return total;
+}
+
+/// The TP=4 row of the table: the shape the design and `place` use.
+pub fn weightsBytesPerRank() u64 {
+    assert(rank_count > 0);
+    assert(placement_table.len > 0);
+    return weightsBytesPerRankFor(.tensor_parallel);
 }
 
 /// Device-resident weight bytes with one copy of every component, i.e. the
@@ -256,22 +326,36 @@ pub fn weightsBytesTotal() u64 {
 /// Aggregate VRAM demand of the weights: every rank's share, summed. Larger
 /// than `weightsBytesTotal` by the replicated rows, because the router and the
 /// attention block are paid for four times.
+pub fn weightsBytesAcrossRanksFor(mode: DenseMode) u64 {
+    assert(rank_count > 0);
+    assert(weightsBytesPerRankFor(mode) > 0);
+
+    return weightsBytesPerRankFor(mode) * rank_count;
+}
+
+/// The TP=4 aggregate, the number the design's table is quoted at.
 pub fn weightsBytesAcrossRanks() u64 {
     assert(rank_count > 0);
     assert(weightsBytesPerRank() > 0);
-
-    return weightsBytesPerRank() * rank_count;
+    return weightsBytesAcrossRanksFor(.tensor_parallel);
 }
 
 /// Weight bytes per rank that are not experts. This is the floor of the
 /// placement: the expert tier can move experts, nothing else.
-pub fn fixedWeightBytesPerRank() u64 {
-    const weights = weightsBytesPerRank();
+pub fn fixedWeightBytesPerRankFor(mode: DenseMode) u64 {
+    const weights = weightsBytesPerRankFor(mode);
     const experts_per_rank_bytes = @divExact(expertsBytesTotal(), rank_count);
     assert(experts_per_rank_bytes > 0);
     assert(weights > experts_per_rank_bytes);
 
     return weights - experts_per_rank_bytes;
+}
+
+/// The design's fixed set, in its TP=4 shape.
+pub fn fixedWeightBytesPerRank() u64 {
+    assert(rank_count > 0);
+    assert(expert_slabs_per_rank > 0);
+    return fixedWeightBytesPerRankFor(.tensor_parallel);
 }
 
 /// Bytes one (layer, token) of K and V occupies in FP8.
@@ -768,6 +852,44 @@ test "the placement table lands on the design's 70.37 GB of weights" {
     const gap = designed_weights_bytes - vram_total;
     const gap_gigabytes = @as(f64, @floatFromInt(gap)) / 1e9;
     try std.testing.expectApproxEqAbs(@as(f64, 3.73), gap_gigabytes, 0.05);
+}
+
+test "replica mode moves the dense bytes onto every rank, nothing else" {
+    // The two tensor-parallel rows are `dense_value_path_fp8` (2.96 GB) and
+    // `lm_head_fp8` (640 MB). Replicating them costs three more copies a rank,
+    // and the expert tier — the only thing the mode may not touch — stays at a
+    // quarter of the checkpoint's experts on every rank.
+    const dense_checkpoint: u64 = 2_960_000_000 + 640_000_000;
+    const dense_extra = dense_checkpoint -
+        @divExact(dense_checkpoint, rank_count);
+    try std.testing.expectEqual(
+        weightsBytesPerRank() + dense_extra,
+        weightsBytesPerRankFor(.replica),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 4_347_500_000),
+        fixedWeightBytesPerRankFor(.replica),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 81_563_146_112),
+        weightsBytesAcrossRanksFor(.replica),
+    );
+    // The experts are the same bytes in both modes: the tier's per-rank share
+    // is `weights - fixed` and it must not move when the dense row does.
+    try std.testing.expectEqual(
+        weightsBytesPerRank() - fixedWeightBytesPerRank(),
+        weightsBytesPerRankFor(.replica) -
+            fixedWeightBytesPerRankFor(.replica),
+    );
+    try std.testing.expectEqualStrings(
+        "tp=4",
+        DenseMode.tensor_parallel.label(),
+    );
+    try std.testing.expectEqualStrings(
+        "replica",
+        DenseMode.replica.label(),
+    );
+    try std.testing.expect(DenseMode.fromCode(2) == null);
 }
 
 test "every rank's shard is 128 consecutive experts" {

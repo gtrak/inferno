@@ -24,9 +24,14 @@
 //! It also runs **layer 0 whole**, through the one forward's decoder walk
 //! (`exec.Model.runLoadedLayers`) and not a second chain: `check_layer_total`
 //! reports every phase of that run against its oracle and the layer total
-//! against `ref/layer.forward`. The layer's number is this rank's 640 columns;
-//! the other 1,920 need the TP peer gather, which the loaded path does not wire,
-//! so they are reported apart (`peer_rel_rms`) rather than folded in.
+//! against `ref/layer.forward`.
+//!
+//! **The load is replica mode** (I-017c stage N): every non-expert tensor is
+//! whole on this rank, so the decoder walk computes the full 2,560-wide hidden
+//! stream and the layer total is a dtype number over every column, not a
+//! structural number over one rank's 640. The tensor-parallel plan is still
+//! the default and is covered by the plan-level tests; this file is the one
+//! that has to answer "does the composition produce the model's layer".
 //! Indexed attention's softmax over the KV cache is still unproven, and layer 1
 //! stops the walk at PLE (`error.PleNotOpen`).
 //!
@@ -88,13 +93,23 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     let mut devices: Vec<DeviceSession> = (0..4)
         .map(|index| DeviceSession::open(index).expect("the device opens"))
         .collect();
-    let options = LoadOptions::new(CONTEXT_TOKENS);
+    let options = LoadOptions::replica(CONTEXT_TOKENS);
     let report = load_with(&mut plan, &directory, &options, &mut devices).expect("the load ends");
     assert_eq!(4, report.ranks.len());
+    assert_eq!(
+        inferno_host::load::DenseMode::Replica,
+        report.dense_mode,
+        "the plan must carry the dense mode it was sized for"
+    );
 
     let load = &report.ranks[0];
     let mut model = LoadedModel::open(&plan, &mut devices[0], 0, &load.copies)
         .expect("the walk and the arena agree");
+
+    // The head is whole on this rank too: one extent of 248,320 rows, and the
+    // head pass writes every logit rather than a quarter of them. This is the
+    // binding `bindHead`'s replica branch owns.
+    check_head_whole(&mut model);
 
     // A one-record buffer for a nine-tensor layer is refused, not truncated.
     let mut short = [TensorReport::default(); 1];
@@ -253,6 +268,47 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     check_layer_total(&mut model);
 }
 
+/// The head in replica mode: every vocabulary row in one view, every logit
+/// written, and two passes bit-identical because the head is a pure function of
+/// the bound bytes.
+fn check_head_whole(model: &mut LoadedModel) {
+    const VOCAB: usize = 248_320;
+    let ids = [9707u32, 1879];
+    let mut out = vec![0f32; ids.len() * VOCAB];
+    let stats = model.logits(&ids, &mut out).expect("the whole head runs");
+    assert_eq!(ids.len() as u32, stats.tokens);
+    assert_eq!(
+        VOCAB as u32, stats.rows,
+        "the head is not the whole vocabulary"
+    );
+    assert_eq!(VOCAB as u32, stats.vocab);
+    assert_eq!(
+        0, stats.first_row,
+        "the whole head starts at vocabulary row 0"
+    );
+    assert!(stats.head_bytes > 0, "the head read no bytes");
+    assert!(stats.elapsed_ns > 0, "the head took no time");
+    assert!(
+        out.iter().all(|value| value.is_finite()),
+        "a logit is not finite"
+    );
+    let mut again = vec![0f32; out.len()];
+    let repeat = model.logits(&ids, &mut again).expect("the head runs twice");
+    assert_eq!(stats.rows, repeat.rows);
+    for (index, (first, second)) in out.iter().zip(again.iter()).enumerate() {
+        assert_eq!(
+            first.to_bits(),
+            second.to_bits(),
+            "two head passes disagreed at logit {index}"
+        );
+    }
+    let widest = out.iter().fold(0f32, |most, value| most.max(value.abs()));
+    eprintln!(
+        "replica head: {} rows from vocabulary row {}, max|logit| {:.6}, elapsed {} ns",
+        stats.rows, stats.first_row, widest, stats.elapsed_ns,
+    );
+}
+
 /// Layer 0's GatedDeltaNet block over the real bytes: run it, report its
 /// relative RMS against the fp32 oracle, and prove it is finite and
 /// deterministic from a zeroed cache.
@@ -272,6 +328,10 @@ fn check_gdn_block(model: &mut LoadedModel) {
         "rank 0 holds the first rows of the hidden stream"
     );
 
+    assert_eq!(
+        2560, rows,
+        "replica mode holds the whole out_proj, so the block writes the whole stream"
+    );
     let mut out = vec![0f32; ids.len() * rows as usize];
     let report = model
         .run_gdn_block(LINEAR_LAYER, &ids, &mut out)
@@ -497,13 +557,13 @@ const ROUTED_TOKEN_TOL: f64 = 1e-3;
 /// that same run against its `ref/` oracle, and the layer total against
 /// `ref/layer.forward` fed the same widened bytes.
 ///
-/// Two numbers are reported, not gated (plan.md 7e). `layer_rel_rms` is this
-/// rank's 640 columns of the layer's residual: the one number the composition
-/// is read by. `peer_rel_rms` is the other 1,920 columns, whose block output
-/// another rank owns — the loaded path has no peer gather (`Cluster` is not set
-/// on it), so the MLP half reads a residual three quarters of whose attention
-/// increment is missing. That term is structural and is reported apart rather
-/// than folded into the layer's number.
+/// The layer's relative RMS is reported, not gated (plan.md 7e). In replica
+/// mode this rank's `out_proj` is the whole hidden stream, so the number covers
+/// all 2,560 columns of the residual and `peer_rel_rms` is zero: there are no
+/// peer columns left to report apart. In tensor-parallel mode the same report
+/// would carry a quarter of the stream and a structural `peer_rel_rms` for the
+/// other three quarters; the plan-level tests cover that shape, and this file's
+/// job is the composition number.
 ///
 /// **What is gated** is what a broken composition or a tier that outlives one
 /// forward cannot survive: every intermediate finite, the rank split the views
@@ -591,13 +651,16 @@ fn assert_layer_total(report: &LayerTotalReport, ids: &[u32]) {
         "an intermediate of the layer is not finite: {:#x}",
         report.finite
     );
-    assert!(report.rows > 0, "the layer reported no out_proj rows");
-    assert_eq!(0, report.first_row, "rank 0 holds the first hidden columns");
     assert_eq!(2560, report.hidden);
     assert_eq!(
-        2560 / 4,
-        report.rows,
-        "the rank's out_proj slice is a quarter of the hidden stream"
+        2560, report.rows,
+        "replica mode holds the whole out_proj, so the layer is measured on \
+         the whole hidden stream"
+    );
+    assert_eq!(0, report.first_row, "the whole hidden stream starts at 0");
+    assert_eq!(
+        0.0, report.peer_rel_rms,
+        "a whole-rank block has no peer columns to report apart"
     );
     for (name, value) in [
         ("mixed", report.mixed_rel_rms),
@@ -637,7 +700,7 @@ fn assert_layer_total(report: &LayerTotalReport, ids: &[u32]) {
         report.moe_rel_rms,
     );
     eprintln!(
-        "  layer rel_rms (this rank's {} columns) {:.3e} | peer columns {:.3e}",
+        "  layer rel_rms (all {} columns) {:.3e} | peer columns {:.3e}",
         report.rows, report.layer_rel_rms, report.peer_rel_rms,
     );
     eprintln!(
