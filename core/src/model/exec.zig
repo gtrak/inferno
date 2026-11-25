@@ -2117,12 +2117,20 @@ pub const Model = struct {
         );
         assert(self.state.moe_logits.bytes >=
             @as(u64, tokens) * self.config.num_experts * 4);
-        // The shared expert is **not runnable on one rank**: its gate and up
-        // projections are row-split across the four ranks (160 of the 640
-        // intermediate columns each) and its down projection contracts over the
-        // gathered 640, so `launchDenseF32`/`launchSharedGemm` — which take
-        // whole 64-column tiles — cannot compute either half in isolation, and
-        // the gather is `Cluster.gather_shared`'s (I-014), not wired here.
+        // The shared expert is **not runnable on one rank**, for two reasons
+        // that are not the same reason. `weights/shard.zig`'s `walkMoe` emits
+        // `gate_proj`/`up_proj` sliced — 160 of the 640 intermediate columns per
+        // rank — and 160 is not a multiple of the 64-column tile both
+        // `moe_dense_f32_gemm` (`launchDenseF32`) and `shared_gemm`
+        // (`launchSharedGemm`) contract by, so this rank cannot compute even its
+        // own columns with today's kernels. The remaining 480 columns are the
+        // other three ranks' (`Cluster.gather_shared`, I-014); `down_proj` and
+        // `shared_expert_gate` are `emitFull`, so once the activation is whole,
+        // the down product and the gate run here. The loaded path drives one
+        // device (`LoadedModel::open` takes one `DeviceSession`), and the
+        // peer group `Cluster` speaks to is the tiny fixture harness's, so there
+        // is no gather to call from here. The gate itself is applied inside
+        // `model_moe_combine`, which also needs the routed experts.
         // Named, not approximated: a partial activation would be a wrong answer
         // measured as if it were the right one.
         return error.SharedExpertNeedsGather;

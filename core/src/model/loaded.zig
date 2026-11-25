@@ -256,10 +256,12 @@ pub const PhaseReport = extern struct {
     injected_rel_rms: f64,
     /// The MLP block's `hyperMix`, fed the residual the injection produced.
     mlp_mixed_rel_rms: f64,
-    /// The router's logits. The shared expert is **not measured**: its gate and
-    /// up projections are rank-split and its down contraction reads the
-    /// gathered activation, so one rank cannot compute it (`shared_rel_rms` is
-    /// zero and bit 5 of `finite` is clear).
+    /// The router's logits. The shared expert is **not measured** (bit 5 of
+    /// `finite` is clear and `shared_rel_rms` stays zero): the rank's own
+    /// `gate_proj`/`up_proj` shard is 160 of the 640 intermediate columns, a
+    /// width no exact-FFMA or bf16-MMA kernel tiles (`n_cols % 64`), and the
+    /// full activation needs the other three ranks' shards, whose peer group
+    /// the loaded path does not have (`exec.Model.moeBlockLoaded`).
     router_rel_rms: f64,
     shared_rel_rms: f64,
     elapsed_ns: u64,
@@ -296,7 +298,6 @@ const PhaseScratch = struct {
     mixed: []f32,
     injection: []f32,
     block: []f32,
-    block_oracle: []f32,
     increment: []f32,
     increment_oracle: []f32,
     logits: []f32,
@@ -318,9 +319,10 @@ const PhaseScratch = struct {
         assert(rows > 0);
 
         const hyper = @as(usize, tokens) * hidden * streams;
-        const count = 2 * hyper + 4 * @as(usize, tokens) * hidden +
-            2 * @as(usize, tokens) * rows +
-            @as(usize, tokens) * rows * streams + 2 * @as(usize, tokens) * experts +
+        const count = 2 * hyper + 3 * @as(usize, tokens) * hidden +
+            @as(usize, tokens) * rows +
+            2 * @as(usize, tokens) * rows * streams +
+            2 * @as(usize, tokens) * experts +
             @as(usize, tokens) * streams + 8;
         const flat = try allocator.alloc(f32, count);
         var at: usize = 0;
@@ -330,7 +332,6 @@ const PhaseScratch = struct {
             .mixed = &.{},
             .injection = &.{},
             .block = &.{},
-            .block_oracle = &.{},
             .increment = &.{},
             .increment_oracle = &.{},
             .logits = &.{},
@@ -350,8 +351,6 @@ const PhaseScratch = struct {
         at += @as(usize, tokens) * hidden;
         parts.block = flat[at..][0 .. @as(usize, tokens) * rows];
         at += @as(usize, tokens) * rows;
-        parts.block_oracle = flat[at..][0 .. @as(usize, tokens) * rows];
-        at += @as(usize, tokens) * rows;
         parts.increment = flat[at..][0 .. @as(usize, tokens) * rows * streams];
         at += @as(usize, tokens) * rows * streams;
         parts.increment_oracle =
@@ -363,7 +362,7 @@ const PhaseScratch = struct {
         at += @as(usize, tokens) * experts;
         parts.injection = flat[at..][0 .. @as(usize, tokens) * streams];
         at += @as(usize, tokens) * streams;
-        assert(at <= flat.len);
+        assert(at + 8 == flat.len);
         assert(parts.injection.len > 0);
         return parts;
     }
@@ -902,10 +901,12 @@ pub const Model = struct {
     /// (`runLoadedEmbed`, `runLoadedMix`, `runLoadedBlock`, `runLoadedInject`,
     /// `runLoadedMoeShared`): this method orchestrates and compares, it computes
     /// no product of its own (target state invariant 1). Each phase's oracle is
-    /// `ref/hc.forward`, `ref/gdn.forward`, or `ref/moe`'s route and shared
-    /// expert, fed the same checkpoint bytes widened to f32 and the *device's
-    /// own* input for that phase — so a difference localises to the phase rather
-    /// than to cumulative drift.
+    /// `ref/hc.forward` or `ref/moe`'s route, fed the same checkpoint bytes
+    /// widened to f32 and the *device's own* input for that phase — so a
+    /// difference localises to the phase rather than to cumulative drift. The
+    /// block is not one of them: it is fed its embedding rows here only to have
+    /// something to inject, and `runGdnBlock` measures it against
+    /// `ref/gdn.forward` on its own.
     ///
     /// Still missing, named: the sigmoid gate `shared_expert_gate` and the
     /// routed NVFP4 experts through the hot/cold tier. No combine runs, so no
@@ -930,6 +931,18 @@ pub const Model = struct {
         const rows: u32 = try self.blockRows(layer);
         const first_row: u32 = try self.firstRow(layer);
         const hidden: usize = self.hidden;
+        // The block's caches start where the oracle's state starts: zeroed. A
+        // second pass over the same model would otherwise run the block on the
+        // first pass's conv history and recurrent state, and every phase
+        // downstream of the block — the injected residual, the MLP mix, the
+        // router — is a function of the block's output and would be compared
+        // against an oracle fed a different state.
+        if (self.exec_model.plan.layer(layer).kind != .linear_attention) {
+            return BindError.WrongShape;
+        } else {
+            assert(self.exec_model.plan.layer(layer).kind == .linear_attention);
+        }
+        try self.exec_model.resetBlockState(layer);
         const streams: usize = @intCast(self.exec_model.config.hc_count);
         const experts: usize = @intCast(self.exec_model.config.num_experts);
         var timer = try std.time.Timer.start();
@@ -956,7 +969,6 @@ pub const Model = struct {
         const injection_error = relativeRms(scratch.injection, hc_attn.injection);
         // The block, then the injection of its output into the residual.
         try self.exec_model.runLoadedBlock(layer, ids, scratch.block, &scratch.stats);
-        try self.gdnOracleValues(layer, ids, scratch.block_oracle);
         try self.exec_model.runLoadedInject(layer, tokens);
         try self.download(&self.exec_model.state.hyper, scratch.hyper_after);
         const injected_error = relativeRms(
@@ -1069,19 +1081,26 @@ pub const Model = struct {
         return .{ .mixed = mixed, .injection = injection };
     }
 
-    /// The injection's fp32 oracle: the block's oracle output times the oracle's
-    /// injection weight, for every stream of this rank's columns.
+    /// The injection's fp32 oracle: the *device's own* block output times the
+    /// oracle's injection weight, for every stream of this rank's columns.
+    ///
+    /// The block output is the operand the device's kernel read, so this number
+    /// measures the injection — its multiply, its slice and its placement — and
+    /// not the block's BF16 rounding, which `runGdnBlock` measures by itself
+    /// (4.035e-3 on layer 0). It is the same rule every other phase here
+    /// follows: the oracle is fed the device's own input for the phase.
     fn incrementOracle(
         self: *Model,
         scratch: *PhaseScratch,
         injection: []const f32,
     ) ![]const f32 {
-        assert(injection.len == scratch.stats.tokens * self.exec_model.config.hc_count or
-            injection.len > 0);
+        assert(injection.len > 0);
 
         const tokens: usize = scratch.stats.tokens;
         const rows: usize = scratch.stats.rows;
         const streams: usize = self.exec_model.config.hc_count;
+        assert(injection.len == tokens * streams);
+        assert(rows > 0);
         const out = scratch.increment_oracle;
         if (out.len != tokens * rows * streams) {
             return BindError.WrongShape;
@@ -1093,7 +1112,7 @@ pub const Model = struct {
                 const weight = injection[token * streams + stream];
                 for (0..rows) |column| {
                     const index = token * rows * streams + stream * rows + column;
-                    out[index] = scratch.block_oracle[token * rows + column] * weight;
+                    out[index] = scratch.block[token * rows + column] * weight;
                 }
             }
         }

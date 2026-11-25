@@ -74,7 +74,9 @@ model_inject(const float *__restrict__ block,
         return;
     }
     // `rows` columns of the hidden stream start at `first_row`: a block whose
-    // output is split across ranks writes only its own columns.
+    // output is split across ranks writes only its own columns. Both the
+    // residual it lands in and the block output it comes from are `hidden` wide
+    // per token, and the same slice is the one this rank can read.
     const int per_token = rows * streams;
     const int stream_width = hidden * streams;
     for (int local = static_cast<int>(blockIdx.x) * glue_threads +
@@ -88,8 +90,9 @@ model_inject(const float *__restrict__ block,
                                 first_row + column;
         const float weight =
             injection[static_cast<long long>(token) * streams + stream];
-        hyper[index] +=
-            block[static_cast<long long>(token) * rows + column] * weight;
+        hyper[index] += block[static_cast<long long>(token) * hidden +
+                              first_row + column] *
+                        weight;
     }
 }
 

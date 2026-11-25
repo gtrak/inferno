@@ -2268,6 +2268,256 @@ test "the hyper-connection block matches the oracle with and without injection" 
     );
 }
 
+/// The bf16 weights of one hyper-connection case, in `ref_hc.Weights` order
+/// (`norm`, `mix_down`, `mix_up`, `inject`): the bf16 bits the kernel reads and
+/// the f32 values those bits denote, which is what the oracle is fed.
+///
+/// The checkpoint stores these four tensors bf16 and `ew_hyper_mix_bf16` widens
+/// each element where it reads it. Rounding the fixture once, here, is what
+/// makes the comparison a check on the kernel rather than on the dtype: both
+/// sides see exactly the same numbers, so any difference is arithmetic.
+const Bf16Weights = struct {
+    /// The widened values, one slice per weight tensor.
+    values: [4][]f32,
+    /// The bf16 encoding of each value, which is what the device reads.
+    bits: [4][]u16,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        shape: HyperShape,
+        seed: u64,
+    ) !Bf16Weights {
+        shape.check();
+        assert(seed != 0);
+
+        const hyper = shape.hyper();
+        const counts = [_]u32{
+            hyper,
+            shape.lowrank * hyper,
+            hyper * shape.lowrank,
+            shape.streams * hyper,
+        };
+        const hyper_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hyper)));
+        const lowrank_scale = 1.0 / @sqrt(
+            @as(f32, @floatFromInt(shape.lowrank)),
+        );
+        const scales = [_]f32{ 0.05, hyper_scale, lowrank_scale, hyper_scale };
+        var weights = Bf16Weights{
+            .values = [_][]f32{ &.{}, &.{}, &.{}, &.{} },
+            .bits = [_][]u16{ &.{}, &.{}, &.{}, &.{} },
+        };
+        for (
+            &weights.values,
+            &weights.bits,
+            counts,
+            scales,
+            0..,
+        ) |*values, *bits, count, scale, which| {
+            values.* = try allocator.alloc(f32, count);
+            bits.* = try allocator.alloc(u16, count);
+            fillBf16(values.*, bits.*, seed +% which, scale);
+        }
+        return weights;
+    }
+
+    fn deinit(self: *Bf16Weights, allocator: std.mem.Allocator) void {
+        assert(self.values[0].len > 0);
+        assert(self.bits[0].len == self.values[0].len);
+
+        for (self.values, self.bits) |values, bits| {
+            allocator.free(bits);
+            allocator.free(values);
+        }
+    }
+
+    /// What `ref_hc.forward` is fed: the four widened tensors, with the
+    /// injection weight present only for a block that injects.
+    fn refWeights(self: *const Bf16Weights, inject: bool) ref_hc.Weights {
+        assert(self.values[2].len > 0);
+        assert(self.values[3].len > 0);
+
+        return .{
+            .norm = self.values[0],
+            .mix_down = self.values[1],
+            .mix_up = self.values[2],
+            .inject = if (inject) self.values[3] else null,
+        };
+    }
+};
+
+/// Fills a random sequence, then rounds it to bf16 and back: the f32 values are
+/// exactly the ones the bf16 encoding denotes, so the kernel's widening and the
+/// oracle's f32 read see one set of numbers.
+fn fillBf16(values: []f32, bits: []u16, seed: u64, scale: f32) void {
+    assert(values.len == bits.len);
+    assert(values.len > 0);
+
+    fillRandom(values, seed, scale);
+    var rounded: u32 = 0;
+    for (values, bits) |*value, *bit| {
+        bit.* = bf16Bits(value.*);
+        const widened = bf16Value(bit.*);
+        rounded += @intFromBool(widened != value.*);
+        value.* = widened;
+    }
+    // Non-vacuity: the fixture is bf16 data, not f32 data that happens to fit.
+    assert(rounded > 0);
+}
+
+/// Prints the relative RMS of `actual` against `expected` — the project's
+/// measurement (plan.md 7e) — and the f32 ULP of its worst element.
+fn reportRms(label: []const u8, actual: []const f32, expected: []const f32) void {
+    assert(label.len > 0);
+    assert(actual.len == expected.len);
+
+    var squared: f64 = 0.0;
+    var reference: f64 = 0.0;
+    var worst: f64 = 0.0;
+    var largest: f64 = 0.0;
+    for (actual, expected) |got, want| {
+        const delta = @as(f64, got) - @as(f64, want);
+        squared += delta * delta;
+        reference += @as(f64, want) * @as(f64, want);
+        largest = @max(largest, @abs(@as(f64, want)));
+        worst = @max(worst, @abs(delta));
+    }
+    assert(reference >= 0.0);
+    const ratio = if (reference > 0.0)
+        @sqrt(squared / reference)
+    else
+        std.math.inf(f64);
+    // One f32 step at the tensor's largest magnitude, so `worst` reads in ULP.
+    const epsilon: f64 = std.math.floatEps(f32);
+    const step = @max(largest, 1.0e-30) * epsilon;
+    std.debug.print(
+        "  {s:<18} rel rms {e:.3}  worst {d:.1} f32 ulp\n",
+        .{ label, ratio, worst / step },
+    );
+}
+
+/// One bf16 hyper-connection case: `ref/hc.forward` over the widened bf16
+/// values, `ew_hyper_mix_bf16` over the same bytes as bf16, both outputs
+/// compared. `inject` selects the block's two forms: the four-weight block and
+/// the final mixer, which has neither an inject weight nor an inject buffer.
+fn checkHyperConnectionBf16(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: HyperShape,
+    seed: u64,
+    inject: bool,
+    label: []const u8,
+) !void {
+    shape.check();
+    assert(label.len > 0);
+
+    const mixed_elements: u32 = shape.tokens * shape.hidden;
+    const injection_elements: u32 = shape.tokens * shape.streams;
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    config.max_position_embeddings = shape.tokens;
+    var weights = try Bf16Weights.init(allocator, shape, seed);
+    defer weights.deinit(allocator);
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, seed +% 5, 1.0);
+    const expected_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(expected_mixed);
+    const expected_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(expected_injection);
+    const actual_mixed = try allocator.alloc(f32, mixed_elements);
+    defer allocator.free(actual_mixed);
+    const actual_injection = try allocator.alloc(f32, injection_elements);
+    defer allocator.free(actual_injection);
+    var scratch = try ref_hc.Scratch.init(allocator, &config);
+    defer scratch.deinit(allocator);
+
+    const reference = weights.refWeights(inject);
+    ref_hc.forward(
+        input,
+        shape.tokens,
+        expected_mixed,
+        if (inject) expected_injection else null,
+        &reference,
+        &scratch,
+        &config,
+    );
+
+    const tensors = HyperTensors{
+        .input = try harness.upload(f32, input),
+        .norm_weight = try harness.upload(u16, weights.bits[0]),
+        .mix_down = try harness.upload(u16, weights.bits[1]),
+        .mix_up = try harness.upload(u16, weights.bits[2]),
+        .inject_weight = if (inject)
+            try harness.upload(u16, weights.bits[3])
+        else
+            @as(cuda_driver.DevicePtr, 0),
+        .mixed = try harness.reserve(f32, mixed_elements),
+        .injection = if (inject)
+            try harness.reserve(f32, injection_elements)
+        else
+            @as(cuda_driver.DevicePtr, 0),
+        .weights = .bf16,
+    };
+    try launchHyperMixBf16(
+        &harness.kernels,
+        harness.stream.handle,
+        tensors,
+        shape,
+        config.rms_norm_eps,
+    );
+    try harness.download(f32, tensors.mixed, actual_mixed);
+    try expectWithin(label, compare(expected_mixed, actual_mixed), value_tolerance);
+    reportRms(label, actual_mixed, expected_mixed);
+    if (inject) {
+        try harness.download(f32, tensors.injection, actual_injection);
+        try expectWithin(
+            "hc bf16 inject",
+            compare(expected_injection, actual_injection),
+            value_tolerance,
+        );
+        reportRms("hc bf16 inject", actual_injection, expected_injection);
+    } else {
+        assert(tensors.injection == 0);
+    }
+    try harness.reset();
+}
+
+test "the hyper-connection block matches the oracle on bf16 weights" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The tiny fixture's shape, then the checkpoint's own: four 2560-dim
+    // streams over a 320-wide low rank, both with the injection weight and as
+    // the final mixer, because the checkpoint reads bf16 in all four tensors.
+    try checkHyperConnectionBf16(
+        &harness,
+        allocator,
+        .{ .tokens = 3, .hidden = 128, .streams = 2, .lowrank = 16 },
+        0x4b_1,
+        true,
+        "hc bf16 tiny",
+    );
+    try checkHyperConnectionBf16(
+        &harness,
+        allocator,
+        .{ .tokens = 2, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4b_2,
+        true,
+        "hc bf16 production",
+    );
+    try checkHyperConnectionBf16(
+        &harness,
+        allocator,
+        .{ .tokens = 2, .hidden = 2560, .streams = 4, .lowrank = 320 },
+        0x4b_3,
+        false,
+        "hc bf16 mixer",
+    );
+}
+
 /// Host re-derivation of the sampler's retained-set definition.
 ///
 /// The definition lives in `elementwise.cu`: the three filters are value
