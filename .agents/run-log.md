@@ -86,6 +86,30 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 5 — I-038 pass 1a: Rust parser — DONE, merged 4380984
+
+**Lane outcome:** timed out at its 30-minute first-attempt ceiling one compile error short of green (an unused
+import in the conformance test, which it had already fixed before dying - the error in its log was stale).
+Rather than retry a ~2,400-line pass, I compiled and ran the acceptance test myself: it was green.
+
+**Shipped:** Rust production parser (792 lines) with all seven refusals translated (dtype, shape vs byte
+length, overlapping offsets, partially-downloaded shard, trailing bytes, header past EOF, rank six); the
+borrowed-pointer load ABI (417); the session surface (88); the Zig read-only extent export + load session (721);
+conformance tests (423).
+
+**Review - does the cross-validation actually validate?** Yes, per extent: every Zig extent must lie inside a
+tensor of Rust's own parse with matching dims, cross-rank coverage must assign each tensor to exactly the ranks
+the plan names (933 replicated / 170,688 one-rank / 133 split four ways), and the leftover must reconcile
+exactly - 84,688,991,098 B = 52,471,644,442 gathering + 3,595,888,608 deferred + 28,621,458,048 cold slabs.
+
+**On the real checkpoint:** 132,639,846,394 B accounted for, nothing unexplained; 43,738 extents/rank,
+16,416,887,904 B copied/rank, 3,556 of 6,144 slabs hot, arena 16,431,370,240 B of 16,514,613,248 B VRAM. The
+extent counts and per-rank totals match I-017a exactly.
+
+**Note for 1b:** that run reports 3,556 hot slabs where my standalone probe of the planner gave 4,437 at
+262k, so the session is reserving more than the probe did (or using a different context/fixed set). 1b must
+reconcile that difference explicitly rather than leave two placement numbers in the tree.
+
 ## Stage 4 — I-037 decode loop → Rust — DONE, merged 611eb7c
 
 **Lane outcome:** completed and reported inside its ceiling. Reviewed the diff instead of re-running its
