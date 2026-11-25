@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 19 — I-017c P: indexed attention measures; panic named; drift explained — merged b2d3d1f
+
+**The panic:** `state.zig:833` assert in `view`, from `projectQHeads` sizing a head's view as `block_bytes / 2`
+(327,680 B) for an output of `head_dim x 4` = 512 B. Now sized from the config and refused with
+`error.AttentionBufferTooSmall` printing the three numbers, so it is unreachable from the C ABI.
+
+**Why no file:line (project lesson):** the Zig archive has DWARF; the *Rust* executable was linked `debug = 0` - the
+release-for-tests trade. Escape hatch: `CARGO_PROFILE_RELEASE_DEBUG=2` + `setarch -R` + `addr2line`, which produced
+the full stack. Recorded in `.agents/design/dev-loop-costs.md`.
+
+**GDN drift answered:** at scope {0,1} still 4.127e-3, so the scope is not the cause; over the first **640 columns**
+(the slice TP wrote) it reads **4.035018e-3** - the historical number. The drift arrived at stage N when replica mode
+widened the window from 640 to 2,560 columns and the error is not uniform across columns.
+
+**Layer 3 attention per phase:** index qk 4.757e-7; index query norm+rope 1.640e-3; q_norm+rope 1.736e-3;
+k_norm+rope+KV 1.716e-3; v_proj+KV 1.650e-3; attended 2.356e-3; block 2.498e-3. **Indexer selection 5/5 rows exact**
+(integer equality, position for position). Reset-cache reruns identical.
+
+**Last named refusal on the loaded path: `error.MixerNotWired`.**
+
 ## Stage 18 — I-017c O: PLE on real bytes; table provably paged — merged 9aa4184
 
 `runPle` is one body for both weight sources. `openPleLoaded` proves the checkpoint's n-gram index equals

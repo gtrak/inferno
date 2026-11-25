@@ -25,6 +25,23 @@ measurement behind each item, so a later decision is made on evidence. **Nothing
 | worker timeout | harness default is **30 min**; four lanes briefed "90 minutes" were killed at 30 until `options.timeoutMs` was passed | a ceiling in prose is not a ceiling |
 | gate | `--rust-only` **83 s**, `--core-only` ~3 min with bands on | split landed; full gate remains the final check |
 
+## Release-for-tests costs panic traceability, and the escape hatch is known
+
+Recorded after a lane spent six identical runs on a panic that printed no file:line. The cause was **not** the Zig
+side: `libinferno_core.a` carries DWARF (`.debug_info` present). The **Rust test executable** is linked with
+`debug = 0` - which is exactly the release-for-tests decision - so the panic printer had no line tables to read.
+
+Working escape hatch, measured once and worth reusing verbatim:
+
+```
+CARGO_PROFILE_RELEASE_DEBUG=2  +  setarch -R (fixed PIE base)  +  addr2line per frame
+```
+
+That produced `inferno_model_measure_attention_loaded -> measureAttention -> runLoadedAttention -> attentionBlock ->
+attentionBlockLoaded -> projectQHeads -> state.view -> assert` and the bug was found in minutes. So: release by
+default is right, but a panic without a location should be treated as "turn on debuginfo for ONE run", not as a
+mystery to re-run.
+
 ## Consequence worth recording
 
 The dominant per-lane costs are (1) checkpoint reloads per test process, (2) per-worktree cold dep builds, and
