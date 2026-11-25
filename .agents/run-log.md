@@ -86,6 +86,34 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 6 — I-038 pass 1b: Rust owns the load pipeline — DONE, merged 6576e50
+
+**Shipped:** `core/src/hw/load_session.zig` (564, CUDA-confined): open/free_vram/arena/extents/witness/close with
+a 64 MiB pinned staging buffer, re-exported via `hw/api.zig`. `host/src/load/{mmap,pipeline}.rs` (806): the 11
+mappings and their lifetime, header parse from the mapping, ordering and pacing (44 grouped calls per rank
+instead of 43,738), capacity from `inferno_plan_rank` (no size re-derived in Rust), copy, read-back comparison,
+pread cross-check. `libc` promoted to a direct dep for mmap/munmap/pread/madvise.
+
+**Numbers reproduced exactly, twice:** 43,738 extents/rank, 16,416,887,904 B/rank, 65,667,551,616 B total, 87
+bit-identical read-back windows/rank, 3,556 of 6,144 slabs hot, and the same four per-rank witnesses as I-017a.
+That is the migration's acceptance test passing on the migrated side.
+
+**Open regression: throughput 2.46 GB/s vs 4.39 GB/s.** Rank 0 alone reaches 4.2 GB/s, so ranks 1-3 lose it
+(2.2-2.6 each) and the cause is pacing, not shape. Recorded, not smoothed over; file-major pacing (one file's
+ranges for all four ranks while its pages are hot) is the next experiment and Rust now owns that decision.
+
+**The hot-slab question is settled with named terms:** 3,556 is the SHIPPING artifact at context 4,096, while
+4,437/4,444 is the REQUANTISED design table at 262,144. KV at 262k is 1,146 slabs of the difference, the
+un-requantised dense path ~1,783. A test derives all five counts from those terms and pins the KV delta. Also
+recorded: even fully requantised, 487 slabs stay cold at 4k - the tier is a measurement.
+
+**Real bug found and fixed:** `cuMemGetInfo` answers for the calling thread's *current* context and
+`Context.retain` does not make it current, so the session was measuring another card's free VRAM. `set_current` at
+open plus a Zig assertion that `context.is_current()`, so the failure mode is a test instead of a wrong number.
+
+**Left deliberately:** ~450 lines of Zig loader duplication plus the `INFERNO_SHARD_LOAD` test, because that test
+is still the only in-suite full-load instrument on the Zig side and the throughput comparison is not settled.
+
 ## Stage 5 — I-038 pass 1a: Rust parser — DONE, merged 4380984
 
 **Lane outcome:** timed out at its 30-minute first-attempt ceiling one compile error short of green (an unused
