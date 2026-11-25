@@ -1,0 +1,49 @@
+# I-049 — size the expert pool from the per-token working set, not from the leftovers
+
+## Why — and why this is probably the largest single number in the campaign
+Decode at 262k measures **~340 ms/token**, and the arithmetic accounts for it exactly: the fetch pool is
+carved from **whatever free VRAM is left beside the 16 GiB arena**, which is **27.6 MiB = 10.5 slabs**
+(`loaded.zig` prints "pool N slots x stride", and the driver hands back 9–10). A token selects **480
+experts** across 48 layers, **91.7 %** of them cold, so it streams **1.13 GiB/token** from host at ~3.2 GB/s
+single-stream = **~380 ms/token**, matching the measurement. Nothing here is a bandwidth problem: the
+per-token working set is **1.24 GiB** and the pool is **27.6 MiB** — 45× too small.
+
+| quantity | measured / derived |
+|---|---:|
+| slab image (3 matrices, NVFP4 + group-16 scales) | 2.64 MiB |
+| free VRAM beside the arena | 27.6 MiB = **10.5 slabs** |
+| expert selections per token, single device, 48 layers | **480** |
+| per-token working set, single device | **1.24 GiB** |
+| cold share | **91.7 %** |
+| host traffic per token | 1.13 GiB → ~380 ms at 3.2 GB/s |
+| per-token working set under **EP=4** | **0.31 GiB** (120 slabs = 316 MiB) |
+| VRAM freed by replica → TP dense | **1.80 GiB = 699 slabs** |
+
+## The change (in this order — each is independently gateable)
+1. **Free the VRAM**: switch the dense path from `replica` to TP (fixed weights 8.62 → 6.82 GB/rank). The
+   architecture gate (16 exact ids, `ulp_error ≤ 16`) is the acceptance, so this is safe to *try*: if TP
+   placement breaks the residual, the ids change and the test says so. (Replica was chosen for layer-0
+   residual completeness; that reason is testable, not assumed.)
+2. **Plan the pool instead of accepting the leftovers**: the pool's size becomes an explicit placement term
+   sized from the working set — at least 1× the per-token set, ideally 2–4× for cross-token router reuse.
+   With EP=4 that is **0.31–1.24 GiB**, which step 1's 1.80 GiB pays for. Fail loudly (`PoolDoesNotFit`
+   with the two numbers) rather than silently running with 10 slabs.
+3. **EP=4** if it fits in the same window: per-rank participating experts 120/token instead of 480. If it
+   does not fit, **stop after step 2 and report** — steps 1+2 alone are the lane.
+
+## Acceptance
+1. **Behaviour unchanged**: the 16 exact greedy ids `169 252 39 151 132 239 223 20 198 120 47 121 121 144 96
+   19`, `ulp_error ≤ 16`, and `real_quality` (top-1 5/5, scale ∈ [0.5,2.0], mean KL ≤ 1.0) all still pass.
+   *This is the gate — do not trade it for speed.*
+2. **The pool is planned, and the plan says so**: a test asserts `pool_slots >= per_token_working_set` (the
+   term computed from the plan, not a literal), and a test asserts the refusal path fires when the arena
+   leaves too little (non-vacuity: the same code succeeds when it does not).
+3. **Cold fetches collapse**: report `cold_fetched` / `selections` from the real forward before and after
+   (the tiny path's counters already exist). Expected: from 91.7 % to a small single-digit percentage after
+   the first few tokens. **If it does not move, the fix is wrong — say so rather than reporting the timing.**
+4. Timings are reported as **single runs** unless I-047's harness exists. Do not claim a speedup as evidence;
+   the cold-fetch ratio is the evidence.
+
+## Do not
+Do not change `ref/` semantics or tolerances. Do not enlarge the pool by shrinking state or KV below what the
+plan's context requires. Do not hardcode 480, 120 or 10.5 anywhere.
