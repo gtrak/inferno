@@ -45,6 +45,25 @@ checkpoint is a dtype zoo — this is the gap:
 3. **MoE from the hot tier**, NVFP4 experts dequantised by the existing kernels, cold tier stubbed.
 4. **All 48 layers**, then PLE, then greedy decode of a short prompt.
 
+## The bridge (decided 2026-11-25): Zig opens a model FROM a loaded session
+
+Rust now owns loading (I-038 pass 1b) and the arena lives inside the Zig load session. The executor must read
+that arena without inventing a second derivation of offsets:
+
+- **One source of offsets.** The extents Rust uploaded came from Zig's own walk (`weights/shard.zig`), so the
+  executor re-opens the same walk over the same manifest and asserts, tensor by tensor, that its expected
+  device offset equals the session's arena offset. A mismatch is a stop-and-report, not a search.
+- **New entry point** rather than a change to the tiny path: `inferno_model_open_loaded(session, manifest)`
+  (or equivalent) constructs a `Model` whose weight views point into the session arena. `inferno_model_open`
+  keeps opening the tiny fixture, so the architecture gate is untouched.
+- **Classification stays in Zig for this issue.** Moving it to Rust is I-038 pass 2; doing it here would make
+  the forward depend on two migrations at once. The follow-up pass replaces the *source* of the tensor table,
+  not the executor.
+- **Staging, so a partial result is still real:** (a) bridge + real `embed_tokens` + real `lm_head` = real
+  logits from real bytes; (b) one layer of each kind (a GDN layer and an indexed-attention layer) with real
+  bf16 weights; (c) the MoE block reading through the tier; (d) all 48 layers + PLE + sampler -> first tokens.
+  Each stage reports numbers; stop at a coherent boundary rather than half-finishing two.
+
 ## Hard constraints
 
 - Expert tiering is **required, not an optimisation**: 123.53 GiB of weights against 61.1 GiB of VRAM.
