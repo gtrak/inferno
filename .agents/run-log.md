@@ -86,6 +86,36 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 12 — I-017c H: exact partial column tiles — merged 0112028
+
+The 160-column wall was in the LAUNCHER, not the kernel: `moe_dense_f32_gemm` already zero-filled past `n_cols`,
+but `launchDenseF32` asserted `n_cols % 64 == 0`, integer-divided the grid, and wrote all 64 tile columns. Now
+masked, exact for any width (160, 96, even the 1-column shared gate). Oracle test drives 5x160x2560, 2x96x64 and
+5x1x2560 against `ref/ops.zig` over the same bf16-rounded bytes with a **canary inside the same allocation** that an
+unmasked tail would overwrite: 8.815e-7 / 1.800e-7 / 1.817e-6, each under `10*eps(f32)*sqrt(k)`.
+
+Also verified: **`exec.Model.cluster` must not be set on a loaded model** - Cluster wants five hooks the loaded path
+lacks, and `gdnBlock`'s out_proj branch reads `self.cluster` for both weight sources, so it would re-slice the
+already-sliced out_proj and break stage 9's 4.035e-3.
+
+## Stage 13 — I-017c I: shared expert replicated and whole — merged 985e921
+
+**The real bug behind the "shared expert blocker" was two disagreeing descriptions:** `shardingFor` listed
+`.shared_expert` as REPLICATED while `walkMoe` emitted it SLICED to 160/640 columns. The walk drives the load, so
+the table was wrong. Fixed by emitting full (`emitFull`), making the loaded reality match the role.
+
+**My arithmetic was wrong and the lane corrected it:** I estimated +169 MiB/rank and ~64 slabs from the role
+table's 235.9 MB, but that figure is the gate+up pair and the measured delta is **+225 MiB and -86 slabs**.
+New baseline: fixed/rank 6,821,103,360 B, hot 3,458 of 6,144, resident 16,381,864,752, fleet 65,527,459,008,
+extents 42,562, 85 verified windows. Pinned tests recomputed, not loosened.
+
+**Shared expert measured whole-as-oracle** (`ref/moe.forward_shared`, layer 0, 5 tokens): gate 9.273e-7, up
+9.014e-7, silu product 1.279e-6, ungated down 1.267e-6, **gated combined 1.265e-6**. GDN 4.035e-3 and router
+8.112e-7 unchanged. Uses `model_moe_combine` with `top_k = 0` (routed-absent form), so the gate has one spelling.
+
+Reversal path recorded: the 160-column kernel path stays tested, and sliced+gather returns if 262k VRAM pressure
+needs those 86 slabs back.
+
 ## Stage 11 — I-017c G: bf16 oracle test; inject was TWO bugs — merged f64a9eb
 
 **Task 1:** `ew_hyper_mix_bf16` gets the oracle test it was missing (plan.md 5). Weights rounded to bf16 once, the
