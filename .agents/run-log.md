@@ -60,6 +60,31 @@ process level. Cheapest-first hypothesis is a 100-iteration single-test loop (se
 anything about cross-process device contention. Acceptance: N>=20 consecutive green runs with a measured
 failure rate, not a single lucky pass.
 
+## Capacity finding: KV does not fit the current shard plan (blocks full-context inference)
+
+Computed before sleeping, because it decides whether "real inference" is a code problem or a design
+problem. FP8 KV, 2 kv heads x 256 head_dim x (K and V) x 1 byte x 12 full-attention layers = **1,024 B per
+token per rank** (12,288 B with both K and V per layer summed - see the arithmetic in this entry's numbers).
+
+| context | KV per rank | vs the measured 413,664 B free after the shard load |
+|---|---|---|
+| 16 tokens (I-017c milestone) | 192 KiB | **fits**, with ~200 KiB left for workspace |
+| 2,048 tokens (quality gate, §7i) | 24 MiB | does not fit: needs ~24 MiB + workspace |
+| 262,144 tokens (the target) | **3.00 GiB** | does not fit by ~7,800x |
+
+Consequence, stated plainly: the current plan loads weights until VRAM is 99.99% full, which proves the
+bytes land but leaves nowhere to run. It has to change before any long-context forward:
+
+- **2,048 (quality)**: reserve ~24 MiB + workspace per rank -> move roughly 7-20 experts per rank to the
+  host tier. Cheap; a placement constant, not a redesign.
+- **262,144 (target)**: reserve 3.00 GiB per rank -> roughly 20% of each rank's payload must yield, i.e.
+  ~20% of experts become cold, which then costs cold-tier bandwidth every token. That is a **design
+  decision with a measured cost**, not a constant: it changes the expert split and must be re-measured
+  against the 7.2 GB/s cold tier.
+
+So "real inference soon" splits into three milestones with different risks: short-prompt logits (code-bound),
+2048-token quality (cheap placement constant), 262k decode (placement decision + re-measurement).
+
 ## Stage 2 — I-039 crate split — DONE, merged 812c5c1
 
 **Lane outcome:** completed inside its 90-minute ceiling and reported properly. Verified independently
