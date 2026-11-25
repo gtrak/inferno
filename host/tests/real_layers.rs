@@ -3,19 +3,21 @@
 //!
 //! Two layers are staged: layer 0, a GatedDeltaNet (linear attention) block, and
 //! layer 3, an indexed-attention block (`config.layer_types`). The core binds
-//! each of their eighteen tensors to the arena slot the load wrote and probes
-//! them: for a matrix, the GEMV kernel that will read it against an f32 dot
-//! product over the *same bytes* out of the checkpoint's mapping; for a
-//! parameter vector, the bound bytes against the mapping's, which have no
-//! contraction to get wrong.
+//! each of their twenty-two tensors to the arena slot the load wrote — the
+//! attention block's nine, both hyper-connection blocks' four each, the router,
+//! the shared expert and its gate — and probes them: for a matrix, the GEMV
+//! kernel that will read it against an f32 dot product over the *same bytes* out
+//! of the checkpoint's mapping; for a parameter vector, the bound bytes against
+//! the mapping's, which have no contraction to get wrong.
 //!
 //! **What this proves and what it does not.** It proves the views — dtype,
 //! offset, row split, column order — are the checkpoint's own bytes, tensor by
 //! tensor, because a wrong view of a 12,288 × 2,560 matrix cannot agree with the
 //! fp32 oracle. It does **not** produce the layer's output: GDN's conv, chunked
-//! UT-scan and gated norm, and attention's softmax over the KV cache, are not
-//! wired yet, so what is reported is every projection those blocks will read and
-//! whether each one is finite.
+//! UT-scan and gated norm, attention's softmax over the KV cache and the routed
+//! experts are not wired yet, so what is reported is every weight the block will
+//! read — per tensor, including the hyper-connection blocks, the router and the
+//! shared expert — and whether each one is finite.
 //!
 //! Relative RMS is reported, never gated (plan.md §7e): a number a reader can
 //! judge. Cosine is not used — it is scale-invariant and reads 0.999+ on a
@@ -34,8 +36,15 @@ use inferno_host::load::{DeviceSession, LoadedModel, Session, TensorReport};
 /// hot/cold split is the measured one.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// `manifest.Role` tag values this file names (`weights/manifest.zig`'s
-/// declaration order: `linear_attn` is 9, `indexer` 15, `attn_norm` 14).
+/// `manifest.Role` tag values this file names, in the declaration order of
+/// `weights/manifest.zig`: `attn_hyper_connection` 2, `mlp_hyper_connection` 3,
+/// `router_gate` 5, `shared_expert` 6, `shared_expert_gate` 7, `linear_attn` 9,
+/// `indexer` 15.
+const ROLE_ATTN_HYPER_CONNECTION: u32 = 2;
+const ROLE_MLP_HYPER_CONNECTION: u32 = 3;
+const ROLE_ROUTER_GATE: u32 = 5;
+const ROLE_SHARED_EXPERT: u32 = 6;
+const ROLE_SHARED_EXPERT_GATE: u32 = 7;
 const ROLE_LINEAR_ATTN: u32 = 9;
 const ROLE_INDEXER: u32 = 15;
 
@@ -43,9 +52,11 @@ const ROLE_INDEXER: u32 = 15;
 const LINEAR_LAYER: u32 = 0;
 const INDEXED_LAYER: u32 = 3;
 
-/// Tensors each staged block holds: nine for GDN and nine for indexed
-/// attention, indexer included.
-const TENSORS_PER_LAYER: usize = 9;
+/// Tensors each staged layer holds: its attention block's nine (GDN's or
+/// indexed attention's, indexer included), both hyper-connection blocks' four
+/// each, the router, the shared expert's three and its gate. 22 for either
+/// layer.
+const TENSORS_PER_LAYER: usize = 22;
 
 /// Whether the load was asked for. Without it this file reads no weights at
 /// all, so a default `cargo test` never touches 132 GB.
@@ -120,8 +131,10 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
             assert!(record.bytes > 0, "layer {layer}: a view read no bytes");
             if record.kind == 1 {
                 matrices += 1;
+                // A matrix is a contraction: one or more output rows over more
+                // than one column (the shared expert's gate is [1, hidden]).
                 assert!(
-                    record.cols > 1 && record.rows > 1,
+                    record.cols > 1,
                     "layer {layer}: a matrix record is not a matrix"
                 );
                 assert_eq!(
@@ -131,9 +144,13 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
                 );
             } else {
                 parameters += 1;
+                // Not a 2-D matrix: a parameter vector is one value per row,
+                // and the GDN conv's rank-3 [conv_dim, 1, taps] is `taps`
+                // values per row. Either way the view is exactly rows x cols.
                 assert_eq!(
-                    1, record.cols,
-                    "layer {layer}: a parameter record has columns"
+                    record.bytes,
+                    u64::from(record.rows) * u64::from(record.cols) * 2,
+                    "layer {layer}: a parameter view is not its rows x cols"
                 );
             }
             eprintln!(
@@ -158,18 +175,39 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     }
 
     // The roles are the two blocks' own: GDN's in the first, the QSA indexer's
-    // in the second. A bound layer that answered with the other block's roles
+    // in the second, and both layers' hyper-connection blocks, router and
+    // shared expert. A bound layer that answered with the other block's roles
     // would still be finite, so this is the check that names the tensors.
     let mut first = [TensorReport::default(); TENSORS_PER_LAYER];
     let (written, _) = model
         .layer_probe(LINEAR_LAYER, &mut first)
         .expect("layer 0 probes");
     assert!(
-        first[..written]
-            .iter()
-            .all(|record| record.role == ROLE_LINEAR_ATTN),
-        "layer 0 bound a tensor that is not GDN's"
+        first[..written].iter().all(|record| {
+            matches!(
+                record.role,
+                ROLE_ATTN_HYPER_CONNECTION
+                    | ROLE_MLP_HYPER_CONNECTION
+                    | ROLE_ROUTER_GATE
+                    | ROLE_SHARED_EXPERT
+                    | ROLE_SHARED_EXPERT_GATE
+                    | ROLE_LINEAR_ATTN
+            )
+        }),
+        "layer 0 bound a tensor that is not one of its own roles"
     );
+    for role in [
+        ROLE_ATTN_HYPER_CONNECTION,
+        ROLE_MLP_HYPER_CONNECTION,
+        ROLE_ROUTER_GATE,
+        ROLE_SHARED_EXPERT,
+        ROLE_LINEAR_ATTN,
+    ] {
+        assert!(
+            first[..written].iter().any(|record| record.role == role),
+            "layer 0 bound no tensor of role {role}"
+        );
+    }
     let mut second = [TensorReport::default(); TENSORS_PER_LAYER];
     let (written, _) = model
         .layer_probe(INDEXED_LAYER, &mut second)
@@ -179,6 +217,12 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
             .iter()
             .any(|record| record.role == ROLE_INDEXER),
         "layer 3 bound no indexer tensor"
+    );
+    assert!(
+        second[..written]
+            .iter()
+            .all(|record| record.role != ROLE_LINEAR_ATTN),
+        "layer 3 bound a GDN tensor"
     );
 
     // A layer nothing staged is refused rather than answered with silence.

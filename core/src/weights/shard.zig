@@ -60,9 +60,9 @@ const assert = std.debug.assert;
 pub const rank_count: u32 = placement.rank_count;
 
 /// Free VRAM the arena must leave for the forward's workspace: the real path's
-/// one-row head buffers and whatever the driver holds back. Taken off the state
-/// reservation, not off the weights, whose hot/cold split is the measured
-/// contract.
+/// one-row head buffers and whatever the driver holds back. `planRank` hands it
+/// to the placement, so the hot set shrinks until the workspace fits beside the
+/// whole KV + state reservation; it is never taken out of the reservation.
 pub const workspace_bytes: u64 = 32 << 20;
 
 /// A slab id that is not an expert slab.
@@ -934,9 +934,10 @@ pub const RankShard = struct {
     kv_bytes: u64,
     /// Reserved per-sequence state bytes, `placement.stateBytesPerRank()`.
     state_bytes: u64,
-    /// Bytes of that reservation the arena actually carries:
-    /// `kv_bytes + state_bytes` trimmed by the forward's workspace. The state
-    /// carve takes its size from here, never from a formula of its own.
+    /// Bytes of that reservation the arena actually carries: all of it. The
+    /// placement chose the hot set with the forward's workspace already paid,
+    /// so nothing is trimmed here; the state carve takes its size from this
+    /// number, never from a formula of its own.
     reserved_bytes: u64,
     /// Bytes actually copied into it; the difference from `arena_bytes` is
     /// alignment padding.
@@ -1051,12 +1052,22 @@ fn planRank(
     assert(vram_bytes > 0);
 
     const accounting = try account(subject, rank);
+    // The fixed region starts on a page boundary, and that rounding is VRAM
+    // the placement has to leave free just like the forward's workspace; both
+    // are handed to it so the hot set is sized with them already paid.
+    const fixed_region = std.mem.alignForward(
+        u64,
+        accounting.fixed_bytes,
+        placement.page_bytes,
+    );
+    const page_pad = fixed_region - accounting.fixed_bytes;
     const record = try placement.placeMeasured(.{
         .vram_bytes = vram_bytes,
         .fixed_bytes = accounting.fixed_bytes,
         .slab_bytes = slab_bytes_total,
         .slab_count = accounting.slab_count,
         .context_tokens = context_tokens,
+        .workspace_bytes = workspace_bytes + page_pad,
     });
     const extents = try collectExtents(
         allocator,
@@ -1068,35 +1079,19 @@ fn planRank(
     );
     errdefer allocator.free(extents);
     const stride = placement.slabStrideBytes(slab_bytes_total);
-    const state_offset = std.mem.alignForward(
-        u64,
-        accounting.fixed_bytes,
-        placement.page_bytes,
-    ) + @as(u64, record.hot_slab_count) * stride;
+    const state_offset = fixed_region +
+        @as(u64, record.hot_slab_count) * stride;
     // The one arena carries the reservation, not just the weights: the
-    // placement already decided that `weights + kv + state` fits, and a state
-    // carve out of a second allocation would be a second sizing formula.
-    //
-    // What it cannot carry is the last byte: the forward's own workspace (the
-    // head's one-row buffers, and whatever the driver keeps back) has to come
-    // out of the same free VRAM. So the reservation is trimmed by
-    // `workspace_bytes` — from the *state* side, never from the weights, whose
-    // hot/cold split is the load's measured contract.
+    // placement already decided that `weights + kv + state` fits beside the
+    // workspace, so the state region is the placement's own number, in full.
+    // A carve out of a second allocation, or one trimmed to what the arena
+    // happened to leave, would be a second sizing formula.
     const reserved = record.kv_bytes + record.state_bytes;
-    const room = if (vram_bytes > state_offset + workspace_bytes)
-        vram_bytes - state_offset - workspace_bytes
-    else
-        0;
-    const carried = @min(reserved, room);
-    if (carried == 0) {
-        return placement.PlacementError.rank_exceeds_vram;
-    } else {
-        assert(carried <= reserved);
-    }
-    const arena_bytes = state_offset + carried;
+    assert(reserved > 0);
+    const arena_bytes = state_offset + reserved;
     if (arena_bytes + workspace_bytes > vram_bytes) {
-        // `placeMeasured` guarantees weights + kv + state fits, so this cannot
-        // trip unless the arithmetic drifted.
+        // `placeMeasured` chose the hot set with the workspace already paid,
+        // so this cannot trip unless the arithmetic drifted.
         return placement.PlacementError.rank_exceeds_vram;
     } else {
         assert(arena_bytes + workspace_bytes <= vram_bytes);
@@ -1114,7 +1109,7 @@ fn planRank(
         .state_offset = state_offset,
         .kv_bytes = record.kv_bytes,
         .state_bytes = record.state_bytes,
-        .reserved_bytes = carried,
+        .reserved_bytes = reserved,
         .resident_bytes = resident,
     };
 }
@@ -1888,6 +1883,20 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
             rank.accounting.mapping_bytes,
         );
         try std.testing.expect(rank.arena_bytes <= rank.placement.vram_bytes);
+        // The arena carries the whole state reservation, and the workspace the
+        // placement held back is still free beside it. A plan that spends the
+        // workspace on hot slabs fails right here.
+        try std.testing.expectEqual(
+            rank.kv_bytes + rank.state_bytes,
+            rank.reserved_bytes,
+        );
+        try std.testing.expectEqual(
+            rank.arena_bytes - rank.state_offset,
+            rank.reserved_bytes,
+        );
+        try std.testing.expect(
+            rank.arena_bytes + workspace_bytes <= rank.placement.vram_bytes,
+        );
         try std.testing.expectEqual(
             rank.placement.hot_slab_count + rank.placement.cold_slab_count,
             @as(u32, 6_144),
@@ -1931,10 +1940,10 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 
 /// The one hot-slab number the tree carries, and the two questions it answers.
 ///
-/// Two counts were reported for this machine and read as a drift: 3,556 hot of
-/// 6,144 from the load session, 4,437 from a standalone probe of
-/// `placement.plan` at the 262,144-token target. Both are right, and neither is
-/// a bug — they answer different questions, and three named terms separate
+/// Two counts were reported for this machine and read as a drift: 3,544 hot of
+/// 6,144 from the load session, 4,431 from a standalone probe of
+/// `placement.plan` at the 262,144-token target. Both are right, and neither
+/// is a bug — they answer different questions, and three named terms separate
 /// them. This test derives every count from those terms, so the tree cannot
 /// grow a third number without one of these failing:
 ///
@@ -1942,19 +1951,25 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 ///      at 4,096, which is room for 1,146 fewer slabs. The load ran at 4,096
 ///      because that is what the caller asked for; the probe asked for the
 ///      target context.
-///   2. **fixed set**: the shipped dense path is BF16 (6,585,173,760 B a rank of
-///      weights that cannot move) against the requantised design's
+///   2. **fixed set**: the shipped dense path is BF16 (6,585,173,760 B a rank
+///      of weights that cannot move) against the requantised design's
 ///      1,647,500,000 B. That 4.9 GB difference is ~1,783 slabs of room, and it
 ///      is what I-020 (L2) buys.
 ///   3. **slab size**: a shipped NVFP4 slab is 2,764,824 B (2,768,896 B stride)
 ///      against the design's per-32 MXFP4 2,611,212 B (2,613,248 B stride), so
 ///      the same room holds slightly more planned slabs.
 ///
-/// The probe's 4,437 is this table's 4,444 at the free VRAM it measured
+/// Every count is after the workspace the forward needs (`workspace_bytes`) and
+/// the fixed region's page rounding, which the placement now holds back before
+/// it keeps a slab: that is why the load reports 3,544 and not 3,556, and it is
+/// the difference between an arena that carries the state reservation and one
+/// that is 33 MB short of it.
+///
+/// The probe's 4,431 is this table's 4,431 at the free VRAM it measured
 /// (16,496,206,848-16,498,820,095 B); the table pins 16,514,613,248 B, I-017a's
 /// baseline, so the arithmetic is reproducible rather than machine-dependent.
-/// **The number of record is the checkpoint's**: what a load reports is 3,556 at
-/// context 4,096, and what the design projects is a projection until I-020
+/// **The number of record is the checkpoint's**: what a load reports is 3,544
+/// at context 4,096, and what the design projects is a projection until I-020
 /// rewrites the artifact.
 fn hotSlabs(
     fixed_bytes: u64,
@@ -1965,12 +1980,18 @@ fn hotSlabs(
     assert(fixed_bytes > 0);
     assert(slab_bytes > 0);
 
+    const fixed_region = std.mem.alignForward(
+        u64,
+        fixed_bytes,
+        placement.page_bytes,
+    );
     const record = try placement.placeMeasured(.{
         .vram_bytes = vram_bytes,
         .fixed_bytes = fixed_bytes,
         .slab_bytes = slab_bytes,
         .slab_count = 6_144,
         .context_tokens = context_tokens,
+        .workspace_bytes = workspace_bytes + (fixed_region - fixed_bytes),
     });
     assert(record.hot_slab_count + record.cold_slab_count == 6_144);
     return record.hot_slab_count;
@@ -1991,31 +2012,31 @@ test "one hot-slab number per question: context, fixed set and slab size" {
 
     // 1. The load's number: the checkpoint at context 4,096.
     try std.testing.expectEqual(
-        @as(u32, 3_556),
+        @as(u32, 3_544),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram),
     );
     // 2. The same checkpoint at the target context: KV costs 1,146 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 2_410),
+        @as(u32, 2_398),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
     //    requant is worth 1,783 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_339),
+        @as(u32, 5_327),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 4_444),
+        @as(u32, 4_431),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
-    //    requantised, 487 slabs stay cold, which is the measured case for the
+    //    requantised, 500 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_657),
+        @as(u32, 5_644),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram),
     );
     // The KV term itself, which is the term the two reports disagreed about.
