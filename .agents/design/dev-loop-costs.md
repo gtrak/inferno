@@ -51,3 +51,27 @@ wrong premises are the expensive part, not reading speed.
 
 A candidate that would address 1 and 2 at once (a single-load real-path harness; a shared `CARGO_TARGET_DIR` across
 worktrees) is deliberately **not** implemented here.
+
+## Performance measurement discipline (from the inference-optimisation skill, applied to this repo)
+
+The skill's ground rules are not yet adopted here, and until they are **no performance number in this repo should be
+quoted as evidence**. Concretely, the gaps:
+
+| rule | our current state |
+|---|---|
+| ≥6 samples, median, ±5-10% noise band | every perf figure so far is a **single run** (e.g. "9.96 s for 2 tokens", "766-786 µs/slab") |
+| control → candidate → control A/B | none; no candidate has been A/B'd against a control |
+| one GPU job at a time, serialized by a lock | enforced by convention only; several lanes have overlapped by accident |
+| environment recorded and runs voided if it changed | not recorded (load average, clocks, other tenants) |
+| memory watchdog for the cap | none |
+| stability gates before calling anything "best" (long-context needle, soak, greedy equivalence) | only the short-context quality gate exists |
+| ledger of every run (`ledger.jsonl` + `PLAN.md`) | the run log is prose, not a machine-readable ledger |
+
+The consequence is a rule for the campaign: **treat the existing numbers as orders of magnitude, not as measurements.**
+The first performance lane is the harness (bench + ledger + watchdog + serialized queue), and only then the hill-climb —
+in the skill's lever order: persistent JIT/graph caches, then CUDA graphs (~2x c1 on their own), then speculation, then
+KV/state sizing, prefill chunking, and kernel work last.
+
+One skill note that lands directly on this model: **"for hybrid SSM/GDN models, size the state slots — they, not KV,
+often cap concurrency."** Ours confirms it: GDN state is 624 MB at 4k and 1,747 MB at 262k per rank, so state slots cap
+concurrency before KV does.
