@@ -60,6 +60,32 @@ process level. Cheapest-first hypothesis is a 100-iteration single-test loop (se
 anything about cross-process device contention. Acceptance: N>=20 consecutive green runs with a measured
 failure rate, not a single lucky pass.
 
+## I-038 scope decision (worker surfaced a real gap in my spec)
+
+The lane found two things my spec missed, both correct:
+1. The **extent list** ("which tensors, which rows, which slot") comes from Zig's classification walk in
+   `weights/manifest.zig` (~700 lines of fill*/classify), and the production parser is called from inside
+   `manifest.build`. So "one production parser" cannot hold while Zig still classifies the real checkpoint.
+2. **Rust cannot perform H2D/D2H itself** — CUDA symbols are confined to `core/src/{hw,bench}/` by design, so
+   a load-session ABI in Zig is required, not just placement records.
+
+Full port is ~1,500 Rust + ~250 Zig lines = 3-4x the 90-minute ceiling. Decision: **A, split**:
+
+- **1a (CPU only, no GPU):** Rust parser + the 7 translated refusal tests + cross-validation of every extent
+  on the real checkpoint against Zig's walk. Iterates in seconds; no new ABI beyond a read-only extent export.
+- **1b (the swap):** Zig load-session ABI in `hw/` + `inferno_placement_plan` records, then Rust owns
+  mappings, ordering, pacing, capacity, copy, read-back verify and pread cross-check. Acceptance: reproduce
+  65,667,551,616 B / 43,738 extents/rank / 87 witnesses / 4.39 GB/s.
+- **2 (later):** port the classification; Zig reader drops to fixture-grade.
+
+The useful reframe: the two-parse agreement is **not** transitional debt, it is the acceptance test for the
+new parser — an independent Rust parse validated extent-by-extent against Zig's walk over the real 132 GB
+artifact is stronger than either reader alone. It stays after pass 2 as the oracle proving the ported
+classification still agrees with the old one.
+
+Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
+offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
+
 ## Stage 4 — I-037 decode loop → Rust — DONE, merged 611eb7c
 
 **Lane outcome:** completed and reported inside its ceiling. Reviewed the diff instead of re-running its
