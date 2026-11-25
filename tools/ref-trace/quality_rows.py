@@ -4,12 +4,21 @@ The published logits (`jyohukuchan/qwen38-flash-next-bf16-logits`) are raw
 little-endian f32, one file per case, row-major `[positions, 248_320]`. A row is
 993_280 B, so HTTP range requests address a position exactly — the file is
 row-addressable even though it is not safetensors. This tool fetches the header
-metadata plus `--positions` rows for one case, verifies the provenance the
-publisher provides, and writes them small enough to grade one short forward:
+metadata plus two row ranges, verifies the provenance the publisher provides,
+and writes them small enough to grade short forwards:
 
-    traces/published/logits/quality/wiki2_r0/rows.f32      `positions` rows
-    traces/published/logits/quality/wiki2_r0/crosscheck.f32  the same rows, second case
-    traces/published/logits/quality/wiki2_r0/case.txt      ids and provenance
+    traces/published/logits/quality/wiki2_r0/rows.f32        the `positions` prefix rows
+    traces/published/logits/quality/wiki2_r0/crosscheck.f32  the same prefix rows, second case
+    traces/published/logits/quality/wiki2_r0/natural.f32     `natural_positions` rows from
+                                                             `natural_start`, past the prefix
+    traces/published/logits/quality/wiki2_r0/case.txt        ids and provenance
+
+The prefix rows are the five-position gate of I-031 stage 22 (top-1, logit scale,
+KL). The natural rows are the same comparison on real text: the WikiText-2 cases
+put 2,048 scored tokens behind a 55-token chat-template prefix, so row 55 is the
+first position whose context contains natural text and the first `natural_start`
+rows are template. Ten natural rows are 9,932,800 B, which is what makes the
+quality signal affordable inside the byte cap.
 
 **What is verified here.** The revision is pinned and every response must carry
 `x-repo-commit` equal to it; the case's `input_token_ids_sha256` is recomputed
@@ -20,6 +29,12 @@ cases whose first 55 tokens are identical: rows 0..4 depend only on tokens 0..4,
 so they must be bit-identical, which proves both the row arithmetic and that the
 range served the bytes the case describes. A whole-file sha256 would need the
 2.0 GB file and is deliberately not attempted.
+
+**The natural rows have no cross-case check, and that is a fact about the
+dataset, not an omission.** The ten WikiText-2 cases share only the 55-token
+prefix; from row 55 on their contexts are different documents, so a second
+case's row 55 is not the same context and must not be bit-identical. Their
+provenance is the case's id hash and the file's size/digest, both checked here.
 
 **What is not verified.** The publisher's own note stands: the manifest hashes
 the input ids and the file, not each row, so a single corrupted row would pass
@@ -34,6 +49,7 @@ Examples
 
     PY=./.venv/bin/python  # or system python3, this tool needs no packages
     $PY quality_rows.py
+    $PY quality_rows.py --natural-start 55 --natural-positions 10
     $PY quality_rows.py --case en_prose_129 --positions 5 --out traces/published/logits/quality/en
 """
 
@@ -128,12 +144,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", default="wiki2_r0", help="case id whose rows are fetched")
     parser.add_argument("--crosscheck", default="wiki2_r1", help="second case with the same prefix")
-    parser.add_argument("--positions", type=int, default=5, help="rows to fetch (0..N-1)")
+    parser.add_argument("--positions", type=int, default=5, help="prefix rows to fetch (0..N-1)")
+    parser.add_argument("--natural-start", type=int, default=PREFIX_TOKENS,
+                        help="first row past the 55-token chat-template prefix")
+    parser.add_argument("--natural-positions", type=int, default=10,
+                        help="natural-text rows to fetch")
     parser.add_argument("--out", default=None, help="output directory")
     parser.add_argument("--cap-bytes", type=int, default=64 << 20, help="hard cap on fetched bytes")
     args = parser.parse_args()
     if not 1 <= args.positions <= PREFIX_TOKENS:
         raise AssertionError("the cross-case check requires rows inside the shared 55-token prefix")
+    if args.natural_start < PREFIX_TOKENS:
+        raise AssertionError("natural rows must start at or after the 55-token prefix")
+    if args.natural_positions < 1:
+        raise AssertionError("the natural range must not be empty")
 
     budget = Budget(args.cap_bytes)
     manifest = json.loads(budget.fetch("manifest.json"))
@@ -154,6 +178,7 @@ def main() -> int:
         raise AssertionError("the crosscheck case does not share the prefix, so its rows may legitimately differ")
 
     fetched = {}
+    files = {}
     for case_id in (args.case, args.crosscheck):
         ids = cases[case_id]["token_ids"]
         entry = entries[case_id]
@@ -189,7 +214,25 @@ def main() -> int:
             payload = budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"])
             rows.extend(payload)
         fetched[case_id] = bytes(rows)
+        files[case_id] = (path, file_entry)
         print(f"{case_id}: {args.positions} rows, {len(rows)} B, sha256 {hashlib.sha256(rows).hexdigest()[:16]}")
+
+    # Natural-text rows come from the main case only. The crosscheck case shares
+    # only the first 55 ids, so its rows from 55 on describe a different document:
+    # equality there is not a property of the dataset and must not be demanded.
+    path, file_entry = files[args.case]
+    main_ids = cases[args.case]["token_ids"]
+    if args.natural_start + args.natural_positions > len(main_ids):
+        raise AssertionError(
+            f"natural rows {args.natural_start}..{args.natural_start + args.natural_positions - 1} "
+            f"exceed the case's {len(main_ids)} positions")
+    natural = bytearray()
+    for position in range(args.natural_start, args.natural_start + args.natural_positions):
+        start = position * ROW_BYTES
+        natural.extend(budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"]))
+    natural = bytes(natural)
+    print(f"{args.case}: {args.natural_positions} natural rows from {args.natural_start}, "
+          f"{len(natural)} B, sha256 {hashlib.sha256(natural).hexdigest()[:16]}")
 
     # The two cases share their first 55 ids, so rows 0..4 describe the same context. They are not
     # bit-identical: exllamav3's run-to-run spread is small at row 0 and grows with position, which
@@ -211,6 +254,11 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     (out / "rows.f32").write_bytes(fetched[args.case])
     (out / "crosscheck.f32").write_bytes(fetched[args.crosscheck])
+    (out / "natural.f32").write_bytes(natural)
+    # One id past the last scored row: row `p` predicts `token_ids[p + 1]`, and
+    # dPPL needs that token. The prefix forward takes the first `positions` ids;
+    # the natural forward takes `natural_start + natural_positions + 1`.
+    ids_needed = max(args.positions, args.natural_start + args.natural_positions + 1)
     lines = [
         f"dataset={REPO}",
         f"revision={REVISION}",
@@ -222,14 +270,18 @@ def main() -> int:
         f"vocab={VOCAB}",
         f"valid_ids={len(vocab)}",
         f"positions={args.positions}",
-        f"ids={','.join(str(value) for value in cases[args.case]['token_ids'][: args.positions])}",
+        f"natural_start={args.natural_start}",
+        f"natural_positions={args.natural_positions}",
+        f"ids={','.join(str(value) for value in cases[args.case]['token_ids'][:ids_needed])}",
         f"row_bytes={ROW_BYTES}",
         f"rows_sha256={hashlib.sha256(fetched[args.case]).hexdigest()}",
+        f"natural_sha256={hashlib.sha256(natural).hexdigest()}",
         f"bytes_fetched={budget.spent}",
         "crosscheck_rows=" + ",".join(f"{m:.6g}/{r:.6g}" for m, r in spreads),
         "input_ids_sha256=reproduced",
         "file_size=manifest",
         "file_sha256=x-linked-etag",
+        "natural_crosscheck=none: the wiki2 cases share only the 55-token prefix",
     ]
     (out / "case.txt").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))

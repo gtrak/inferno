@@ -112,15 +112,17 @@ const bf16_bytes: u64 = 2;
 /// The placement's reservation bounds it, and the reservation is not ours to
 /// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` at the
 /// plan's context, and the forward's activation buffers are carved out of
-/// exactly those bytes. Measured on the real checkpoint at context 4,096 (rank
-/// 0, one layer cache): 46,305,280 B carved for 5 tokens and 17,010,688 B for
-/// one — 7.3 MB per additional token, of which the MoE combine buffer
-/// (`moe_expert_out`, 512 experts x hidden x 4) is 5.2 MB, a buffer neither the
-/// head nor layer 0 reads. The head pass chunks by this number rather than by
-/// the caller's id count, and its logits are bit-identical either way (pinned
-/// in `host/tests/real_logits.rs`). Raising it is a plan decision — it spends
-/// the reservation the placement now carries in full — not a constant here.
-const token_bound: u32 = 5;
+/// exactly those bytes. It is 66 because ten natural-text rows behind the
+/// 55-token WikiText-2 chat-template prefix are rows 55..64, and row 64 must
+/// read `token_ids[65]`: one forward over 66 ids covers them (I-031 M2). The
+/// forward buffers cost 488,628,224 B at this bound against 41,021,440 B at
+/// five — ~7.34 MB per token, of which the MoE combine buffer
+/// (`moe_expert_out`, 512 experts x hidden x 4) is 5.24 MB, a buffer neither
+/// the head nor layer 0 reads. The head pass chunks by this number rather than
+/// by the caller's id count, and its logits are bit-identical either way
+/// (pinned in `host/tests/real_logits.rs`). Raising it is a plan decision — it
+/// spends the reservation the placement carries in full — not a constant here.
+const token_bound: u32 = 66;
 
 /// Return codes, taken from the load boundary rather than restated: one
 /// boundary answers with one vocabulary.
@@ -3136,8 +3138,14 @@ pub const Model = struct {
         ) !void {
             assert(!provider.measure);
             assert(layer < placement.layer_count);
-            assert(input.len ==
-                @as(usize, provider.tokens) * provider.model.hidden);
+            // The measurement may cover fewer tokens than one forward is
+            // allowed to: `provider.tokens` is the state's 66-token bound and
+            // the probes measure five. The oracle buffers are sized for the
+            // bound, so the shorter input is a prefix of them, not a second
+            // shape.
+            assert(input.len % provider.model.hidden == 0);
+            const measure_tokens = input.len / provider.model.hidden;
+            assert(measure_tokens > 0 and measure_tokens <= provider.tokens);
 
             const allocator = std.heap.page_allocator;
             const layers = provider.model.plan.loaded.manifest.layers;
@@ -8480,9 +8488,10 @@ test "a reservation short on state is refused, not carved" {
     // bf16 K and V over 12 layers at 4,096 tokens, and the whole schedule's
     // state beside them: the indexer, 36 GatedDeltaNet layers and the forward
     // activation buffers. Recomputed from the plan's own functions when the
-    // state term stopped being a 130 MB literal (I-017c stage Q).
+    // state term stopped being a 130 MB literal (I-017c stage Q) and again when
+    // the forward bound became 66 tokens for natural-text quality (I-031 M2).
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
-    try std.testing.expectEqual(@as(u64, 176_517_120), state);
+    try std.testing.expectEqual(@as(u64, 624_123_904), state);
     // What the plan promises at context 4,096 is what the arena must carry.
     try checkStateReservation(kv, state, kv + state);
     // One byte short is a plan defect, not a smaller cache.
@@ -8491,8 +8500,8 @@ test "a reservation short on state is refused, not carved" {
         checkStateReservation(kv, state, kv + state - 1),
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 277,180,416 B, 227,491,840 B short.
-    try std.testing.expectEqual(@as(u64, 277_180_416), kv + state);
+    // against the plan's 724,787,200 B, 675,098,624 B short.
+    try std.testing.expectEqual(@as(u64, 724_787_200), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

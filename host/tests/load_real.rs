@@ -28,8 +28,16 @@ use inferno_host::load::{
 /// `inferno_host::load`.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// The recorded load baseline: 64,565,300,256 B in 41,518 extents per rank,
-/// 16,141,325,064 B a rank, 83 read-back windows a rank, 3,371 hot slabs.
+/// The recorded load baseline: 62,629,923,456 B in 39,418 extents per rank,
+/// 15,657,480,864 B a rank, 78 read-back windows a rank, 3,196 hot slabs.
+///
+/// **I-031 M2 raised the forward bound from 5 to 66 tokens** so one prefill can
+/// score ten natural-text rows behind the 55-token chat-template prefix. The
+/// forward buffers grow 41,021,440 -> 488,628,224 B (+447,606,784 B of state a
+/// rank) and the workspace 52 -> 88 MiB (the PLE block's per-token buffers outgrew
+/// the pool's room), which costs 175 hot slabs (3,371 -> 3,196), 2,100 extents
+/// (41,518 -> 39,418), 483,844,200 B resident a rank and 1,935,376,800 B across
+/// the fleet. Recomputed from the plan, never loosened.
 ///
 /// **Stage Q made the state term honest and moved every one of these numbers.**
 /// The plan reserved 32,500,000 B of state (a 130 MB literal over four ranks)
@@ -56,11 +64,11 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// when the measured free VRAM is the baseline's; anything else is reported as
 /// a difference, because a difference here is a finding and not a tolerance.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 41_518;
-const BASELINE_RESIDENT: u64 = 16_141_325_064;
-const BASELINE_TOTAL: u64 = 64_565_300_256;
-const BASELINE_VERIFIED: u64 = 83;
-const BASELINE_HOT_SLABS: u32 = 3_371;
+const BASELINE_EXTENTS: u64 = 39_418;
+const BASELINE_RESIDENT: u64 = 15_657_480_864;
+const BASELINE_TOTAL: u64 = 62_629_923_456;
+const BASELINE_VERIFIED: u64 = 78;
+const BASELINE_HOT_SLABS: u32 = 3_196;
 const SLAB_COUNT: u32 = 6_144;
 
 /// Whether the 52 GB load was asked for. Without it this file's real-load test

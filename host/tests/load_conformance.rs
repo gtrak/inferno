@@ -31,7 +31,15 @@ type RowRanges = Vec<(u32, u64, u64)>;
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded load baseline, measured on this machine with nothing else
-/// holding a CUDA context: 64,565,300,256 B in 41,518 extents per rank.
+/// holding a CUDA context: 62,629,923,456 B in 39,418 extents per rank.
+///
+/// **I-031 M2 raised the forward bound from 5 to 66 tokens** so one prefill can
+/// score ten natural-text rows behind the 55-token chat-template prefix. The
+/// forward buffers grow 41,021,440 -> 488,628,224 B (+447,606,784 B of state a
+/// rank) and the workspace 52 -> 88 MiB (the PLE block's per-token buffers outgrew
+/// the pool's room), which costs 175 hot slabs (3,371 -> 3,196), 2,100 extents
+/// (41,518 -> 39,418), 483,844,200 B resident a rank and 1,935,376,800 B across
+/// the fleet. Recomputed from the plan, never loosened.
 ///
 /// I-017a's resident figure was 16,416,887,904 B per rank (65,667,551,616 B for
 /// the fleet) with 3,556 slabs hot. The plan then held the forward's 32 MiB
@@ -46,10 +54,11 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// and 16,337,627,568 B resident a rank. Stage N raised the workspace to 52 MiB
 /// for the driver's allocation granularity, which costs one more slab. **Stage
 /// Q** replaced the 130 MB state literal and the FP8 KV term with the state the
-/// carve actually spends (bf16 KV + every layer's state on one rank, 264,212,480
-/// B instead of 82,831,648 B), which costs 71 more slabs: 3,371 hot, 41,518
-/// extents, 16,141,325,064 B resident a rank. The totals below are recomputed
-/// from that plan, not loosened.
+/// carve actually spends (bf16 KV + every layer's state on one rank), which cost
+/// 71 more slabs at the time. I-031 M2 then raised the forward bound to 66
+/// tokens and the workspace to 88 MiB: 3,196 hot, 39,418 extents,
+/// 15,657,480,864 B resident a rank. The totals below are recomputed from that
+/// plan, not loosened.
 ///
 /// The resident set and the extent count follow **free VRAM** — one more slab
 /// fitting moves both — so they are only held to these figures when the
@@ -57,10 +66,10 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// difference, because a difference here is a finding and not a tolerance. The
 /// totals below them are properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 41_518;
-const BASELINE_RESIDENT: u64 = 16_141_325_064;
-const BASELINE_TOTAL: u64 = 64_565_300_256;
-const BASELINE_HOT_SLABS: u32 = 3_371;
+const BASELINE_EXTENTS: u64 = 39_418;
+const BASELINE_RESIDENT: u64 = 15_657_480_864;
+const BASELINE_TOTAL: u64 = 62_629_923_456;
+const BASELINE_HOT_SLABS: u32 = 3_196;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.
