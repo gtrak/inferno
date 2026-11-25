@@ -2,15 +2,3 @@
 members = ["host", "server"]
 resolver = "2"
 
-# Test binaries were 108 MB and took ~54 s each to produce, which made
-# `cargo test --workspace` a 4-8 minute wall-clock cost and made every lane's
-# verification look like a stall. Cargo's `test` profile inherits `dev`, and dev
-# defaults to `debug = 2` (full debuginfo): the linker then lays out hundreds of
-# MB of debug sections per binary, largely serially.
-#
-# `debug = 0` keeps what the tests actually need -- `debug_assertions` and
-# overflow checks are properties of the profile's OPT level, not of debuginfo --
-# while cutting the binary to release-like size. Measured: the release test
-# binary was 15 MB and linked in 11 s wall against 108 MB / 54 s in debug.
-[profile.test]
-debug = 0

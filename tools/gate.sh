@@ -93,8 +93,14 @@ cargo build --workspace --release
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 
-step "cargo test --workspace"
-cargo test --workspace
+# Tests run in RELEASE for this project (user, 2026-11-25). Heavy tests are
+# heavy; debuginfo was the dominant cost (108 MB binaries, ~54 s per target,
+# ~4-8 min per workspace run) and bought nothing these tests need. The Zig core
+# is built ReleaseSafe by build.rs in either case, so the engine keeps its
+# guards and bounds in this profile; only the Rust host/server side is
+# optimised. Use the debug profile when a specific investigation wants it.
+step "cargo test --workspace --release"
+cargo test --workspace --release
 
 step "./target/release/inferno-server --probe (expect $expected_devices devices)"
 probe_output="$("./target/release/inferno-server" --probe)"
