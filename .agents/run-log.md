@@ -86,6 +86,30 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## I-044 — the tier corrupted its second forward: host-slot aliasing in one batch — FIXED 78b1881
+
+**Symptom** (stage M): two forwards through one tier agreed for tokens 0-2 (1.8e-6, 1.8e-6, 1.6e-6) then broke
+(2.8e-1, 6.1e-1). O(0.3-0.6) is another expert's bytes, not dtype.
+
+**Root cause, by measurement:** a per-fetch digest against `assembleSlab(expert)` showed expert 265 **torn** -
+2,687,158 of 2,764,884 B differing from byte 28,672 in one run, 2,667,538 / 45,056 in the next - so a race, with a
+different split each run. The move log showed the alias in a single batch: `fetch 314 from host 186 -> slot 131,
+displaced 265` then `fetch 265 from host 186 -> slot 132`. Both moves read host slot 186, so move 1 read while move
+0's writeback was still filling it: old 314 + new 265 mixed, and the H2D pushed 314's weights into a slot booked as
+265.
+
+**Fix: a completion barrier, not a wider pool.** Before the CPU reads a host slot, if an earlier move of the same
+batch writes back into that same slot, synchronise the tier stream. Fires only for that self-victim case; cross-batch
+copies were already ordered by the staging events. Invariant stated in code: *a host slot is read into a bounce slab
+only after every copy the tier queued into that slot has completed.* After it, three forwards through one tier are
+bit-identical: 1.847e-6, 1.812e-6, 1.615e-6, 1.268e-6, 1.190e-6.
+
+**CORRECTION to stage L's headline number.** `runMoeRouted`'s oracle was dequantised from the SAME image the products
+read, so a bad fetch was invisible to it - stage L's 1.372e-6 was partly self-referential and passing because the
+oracle shared the defect. The trustworthy routed number is now the per-token agreement against `ref/` over widened
+bytes, which is what gates (tolerance 1e-3, derived from bf16's 2^-9, ~700x above the measurement and ~300x below the
+corruption).
+
 ## Stage 15 — I-017c L: modules term + routed experts THROUGH THE TIER — merged f9f97b0
 
 **M1: the modules term, measured.** `mem/module_reserve.zig::measure` loads every embedded cubin, reads
