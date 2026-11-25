@@ -35,11 +35,14 @@
 //! never on the device. The block's output is reported against `ref/gdn.forward`
 //! fed the same nine tensors widened; that is a measured number, not a gate.
 //!
-//! **What is still refused.** The phases around the block — `hyperMix`, the
-//! injection and the MoE block — read f32 weights the checkpoint stores BF16,
-//! so `forwardLayers` still refuses the loaded path at `error.LayersNotWired`.
-//! Indexed attention's softmax over the KV cache, the routed NVFP4 experts and
-//! the decode form of the delta rule are likewise unproven.
+//! **Layer 0 runs whole.** `Model.runLoadedLayers` is the one forward's decoder
+//! walk: embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
+//! and the routed experts through the tier) -> inject. `measureLayerTotal`
+//! reports every phase of that same run against its oracle and the layer total
+//! against `ref/layer.forward`. What is still refused: PLE (layer 1's block,
+//! `error.PleNotOpen`), the final mixer (`error.MixerNotWired: `Loaded` binds no
+//! mixer tensors) and indexed attention inside a loaded layer
+//! (`error.AttentionNotWired`).
 //!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
@@ -59,6 +62,7 @@ const multi = @import("multi.zig");
 const placement = @import("../mem/placement.zig");
 const quant = @import("../weights/quant.zig");
 const ref_gdn = @import("../ref/gdn.zig");
+const ref_layer = @import("../ref/layer.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_hc = @import("../ref/hc.zig");
 const ref_moe = @import("../ref/moe.zig");
@@ -544,6 +548,215 @@ const PhaseScratch = struct {
     }
 };
 
+/// What one composed decoder layer did, in the terms I-017c stage M reports.
+///
+/// Every number is a relative RMS against `ref/` fed the same widened
+/// checkpoint bytes; none is gated (plan.md §7e). `layer_rel_rms` is this
+/// rank's columns of the layer's residual, `peer_rel_rms` is the rest — the
+/// columns whose block output another rank owns and the loaded path has no
+/// peer gather for, so it is a structural term and is reported apart rather
+/// than folded into the layer's number.
+pub const LayerTotalReport = extern struct {
+    layer: u32,
+    tokens: u32,
+    /// `out_proj` rows this rank holds.
+    rows: u32,
+    first_row: u32,
+    hidden: u32,
+    /// Bit i set: intermediate i was finite (mixed, injection, block, the
+    /// increment,    /// mlp mixed, router, shared, moe, layer).
+    finite: u32,
+    mixed_rel_rms: f64,
+    injection_rel_rms: f64,
+    block_rel_rms: f64,
+    injected_rel_rms: f64,
+    mlp_mixed_rel_rms: f64,
+    router_rel_rms: f64,
+    shared_rel_rms: f64,
+    routed_rel_rms: f64,
+    moe_rel_rms: f64,
+    layer_rel_rms: f64,
+    peer_rel_rms: f64,
+    elapsed_ns: u64,
+};
+
+/// Host buffers one layer-total measurement needs, in one arena.
+const LayerArena = struct {
+    flat: []f32,
+    /// The embedding residual every stream starts from.
+    hyper_before: []f32,
+    /// The forward's probe: the block's `stream_out`, the attention block's
+    /// injection weights, the residual after its injection, and the MoE block's
+    /// input.
+    block_device: []f32,
+    attn_injection: []f32,
+    hyper_after_attn: []f32,
+    moe_input: []f32,
+    /// Where the forward left each buffer it is read from.
+    hyper_final: []f32,
+    mixed_device: []f32,
+    logits_device: []f32,
+    shared_device: []f32,
+    moe_out_device: []f32,
+    /// Compacted device intermediates and their oracle.
+    block_compact: []f32,
+    block_oracle: []f32,
+    increment_device: []f32,
+    increment_oracle: []f32,
+    routed_device: []f32,
+    moe_oracle: []f32,
+    /// The reference's own pre-pass: its residual after the attention half and
+    /// its MoE input, used only to learn which experts its route selects.
+    oracle_hyper_after_attn: []f32,
+    oracle_moe_input: []f32,
+    oracle_mixed: []f32,
+    oracle_injection: []f32,
+    oracle_block: []f32,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        tokens: u32,
+        hidden: usize,
+        hyper: usize,
+        streams: usize,
+        rows: usize,
+        experts: usize,
+    ) !LayerArena {
+        assert(tokens > 0);
+        assert(hidden > 0);
+        const t: usize = tokens;
+        const count = 4 * t * hyper + 10 * t * hidden + 2 * t * rows +
+            2 * t * streams + 2 * t * rows * streams + t * experts + 8;
+        const flat = try allocator.alloc(f32, count);
+        var at: usize = 0;
+        var arena = LayerArena{
+            .flat = flat,
+            .hyper_before = &.{},
+            .block_device = &.{},
+            .attn_injection = &.{},
+            .hyper_after_attn = &.{},
+            .moe_input = &.{},
+            .hyper_final = &.{},
+            .mixed_device = &.{},
+            .logits_device = &.{},
+            .shared_device = &.{},
+            .moe_out_device = &.{},
+            .block_compact = &.{},
+            .block_oracle = &.{},
+            .increment_device = &.{},
+            .increment_oracle = &.{},
+            .routed_device = &.{},
+            .moe_oracle = &.{},
+            .oracle_hyper_after_attn = &.{},
+            .oracle_moe_input = &.{},
+            .oracle_mixed = &.{},
+            .oracle_injection = &.{},
+            .oracle_block = &.{},
+        };
+        arena.hyper_before = flat[at..][0 .. t * hyper];
+        at += t * hyper;
+        arena.oracle_hyper_after_attn = flat[at..][0 .. t * hyper];
+        at += t * hyper;
+        arena.oracle_mixed = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.block_device = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.attn_injection = flat[at..][0 .. t * streams];
+        at += t * streams;
+        arena.hyper_after_attn = flat[at..][0 .. t * hyper];
+        at += t * hyper;
+        arena.hyper_final = flat[at..][0 .. t * hyper];
+        at += t * hyper;
+        arena.moe_input = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.oracle_moe_input = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.mixed_device = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.logits_device = flat[at..][0 .. t * experts];
+        at += t * experts;
+        arena.shared_device = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.moe_out_device = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.block_compact = flat[at..][0 .. t * rows];
+        at += t * rows;
+        arena.block_oracle = flat[at..][0 .. t * rows];
+        at += t * rows;
+        arena.oracle_block = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.oracle_injection = flat[at..][0 .. t * streams];
+        at += t * streams;
+        arena.increment_device = flat[at..][0 .. t * rows * streams];
+        at += t * rows * streams;
+        arena.increment_oracle = flat[at..][0 .. t * rows * streams];
+        at += t * rows * streams;
+        arena.routed_device = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        arena.moe_oracle = flat[at..][0 .. t * hidden];
+        at += t * hidden;
+        assert(at + 8 == flat.len);
+        assert(arena.block_device.len == t * hidden);
+        return arena;
+    }
+
+    fn deinit(self: *LayerArena, allocator: std.mem.Allocator) void {
+        assert(self.flat.len > 0);
+        allocator.free(self.flat);
+        self.flat = &.{};
+    }
+};
+
+/// The layer's weights widened out of the checkpoint's own bytes, in the
+/// reference shape `ref/layer.forward` reads.
+const WidenedLayer = struct {
+    flat: []f32,
+    weights: ref_layer.Weights,
+
+    fn deinit(self: *WidenedLayer) void {
+        assert(self.flat.len > 0);
+        std.heap.page_allocator.free(self.flat);
+        self.flat = &.{};
+    }
+};
+
+/// The per-expert f32 arrays `ref_moe.forward` and `ref/layer.forward` read,
+/// one/// slot per distinct selected expert.
+const ExpertArena = struct {
+    flat: []f32,
+    count: usize,
+    values: usize,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        capacity: usize,
+        values: usize,
+    ) !ExpertArena {
+        assert(capacity > 0);
+        assert(values > 0);
+        const flat = try allocator.alloc(f32, capacity * values);
+        return .{ .flat = flat, .count = 0, .values = values };
+    }
+
+    fn deinit(self: *ExpertArena, allocator: std.mem.Allocator) void {
+        assert(self.flat.len > 0);
+        allocator.free(self.flat);
+        self.flat = &.{};
+    }
+
+    fn gateUp(self: *const ExpertArena, slot: usize) []f32 {
+        assert(slot < self.count);
+        const half = self.values - self.values / 3;
+        return self.flat[slot * self.values ..][0..half];
+    }
+
+    fn down(self: *const ExpertArena, slot: usize) []f32 {
+        assert(slot < self.count);
+        const half = self.values - self.values / 3;
+        return self.flat[slot * self.values + half ..][0 .. self.values / 3];
+    }
+};
+
 /// What one head-only pass did, for the caller to report and to hold to the
 /// "finite, deterministic, sane magnitude" acceptance without gating on it.
 pub const Stats = extern struct {
@@ -617,6 +830,16 @@ pub const Model = struct {
     /// should not pin 1.1 GB to prove it.
     tier: ?multi.ExpertTier = null,
     tier_ready: bool = false,
+    /// The fetch pool `openTier` allocated beside the arena. The tier borrows
+    /// it (`initOnArena` owns only the pinned host tier), so its lifetime is
+    /// this model's: without this, closing a tier leaks the pool and opening a
+    /// second one no longer finds room for ten slabs.
+    tier_pool: ?cuda_context.DeviceBuffer = null,
+    /// The forward's provider over `tier`: fetch-only, installed into
+    /// `exec_model.expert_provider` when the tier opens so the one forward can
+    /// read a cold expert. It lives here, not on the stack, because the
+    /// interface holds its address for the forward's lifetime.
+    forward_provider: ?TierProvider = null,
     /// The twelve in-slab offsets of the shipped layout, bound once at tier
     /// open from `shard.slabRecords`.
     tier_layout: [slab_record_max]shard.SlabRecord = undefined,
@@ -795,14 +1018,29 @@ pub const Model = struct {
 
         if (self.tier_ready) {
             self.tier_ready = false;
+            if (self.forward_provider) |*provider| {
+                provider.deinit();
+                self.forward_provider = null;
+                self.exec_model.expert_provider = null;
+            } else {
+                assert(self.forward_provider == null);
+            }
             if (self.tier) |*tier| {
                 tier.deinit(std.heap.page_allocator);
             } else {
                 assert(self.tier == null);
             }
             self.tier = null;
+            if (self.tier_pool) |*pool| {
+                pool.free();
+                self.tier_pool = null;
+            } else {
+                assert(self.tier_pool == null);
+            }
         } else {
             assert(self.tier == null);
+            assert(self.forward_provider == null);
+            assert(self.tier_pool == null);
         }
         if (self.forward_ready) {
             self.forward_ready = false;
@@ -1162,7 +1400,7 @@ pub const Model = struct {
         const injection_error = relativeRms(scratch.injection, hc_attn.injection);
         // The block, then the injection of its output into the residual.
         try self.exec_model.runLoadedBlock(layer, ids, scratch.block, &scratch.stats);
-        try self.exec_model.runLoadedInject(layer, tokens);
+        try self.exec_model.runLoadedInject(layer, .attn, tokens);
         try self.download(&self.exec_model.state.hyper, scratch.hyper_after);
         const injected_error = relativeRms(
             injectionIncrement(scratch.hyper_after, scratch.hyper_before, scratch.increment, tokens, hidden, streams, first_row, rows),
@@ -1313,6 +1551,11 @@ pub const Model = struct {
             return BindError.PoolDoesNotFit;
         };
         errdefer pool.free();
+        self.tier_pool = pool;
+        errdefer {
+            if (self.tier_pool) |*held| held.free();
+            self.tier_pool = null;
+        }
         self.tier = multi.ExpertTier.initOnArena(
             std.heap.page_allocator,
             geometry,
@@ -1365,6 +1608,19 @@ pub const Model = struct {
         };
         assert(tier.swap.hostSlotsInUse() == 384);
         self.tier_ready = true;
+        // The forward's provider: fetch-only, over the same tier and the same
+        // twelve-record layout. Installed on the execution model's one
+        // `ExpertProvider` seam, so `forwardLayers` reads a routed expert
+        // through the tier and nowhere else.
+        const provider = try TierProvider.init(
+            self,
+            &self.tier.?,
+            0,
+            self.exec_model.state.tokens_max,
+        );
+        self.forward_provider = provider;
+        self.exec_model.expert_provider = self.forward_provider.?.interface();
+        assert(self.exec_model.expert_provider != null);
         std.debug.print(
             "loaded: tier hot {d} + cold {d}, pool {d} slots, pinned {d} B\n",
             .{
@@ -1374,6 +1630,41 @@ pub const Model = struct {
                 @as(u64, layer_expert_count - hot_experts_per_layer) * stride,
             },
         );
+    }
+
+    /// Closes the tier if it is open and opens it again from scratch: a
+    /// measurement starts with every pool slot empty and every cold slab the
+    /// checkpoint's bytes, not with a previous run's residency.
+    fn reopenTier(self: *Model) !void {
+        assert(self.forward_ready);
+        if (self.tier_ready) {
+            if (self.forward_provider) |*provider| {
+                provider.deinit();
+                self.forward_provider = null;
+                self.exec_model.expert_provider = null;
+            } else {
+                assert(self.forward_provider == null);
+            }
+            if (self.tier) |*tier| {
+                tier.deinit(std.heap.page_allocator);
+            } else {
+                assert(self.tier == null);
+            }
+            self.tier = null;
+            self.tier_ready = false;
+            if (self.tier_pool) |*pool| {
+                pool.free();
+                self.tier_pool = null;
+            } else {
+                assert(self.tier_pool == null);
+            }
+        } else {
+            assert(self.tier == null);
+            assert(self.forward_provider == null);
+            assert(self.tier_pool == null);
+        }
+        try self.openTier();
+        assert(self.tier_ready);
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -1396,9 +1687,32 @@ pub const Model = struct {
             expert,
             records,
         );
+        return self.assembleSlabBytes(
+            layer_index,
+            expert,
+            records[0..count],
+            image,
+        );
+    }
+
+    /// The same assembly over an explicit record list: the measurement paths
+    /// name the layer they are dequantising, and the twelve records are a pure
+    /// function of (manifest, layer, expert), so no second layout is computed.
+    fn assembleSlabBytes(
+        self: *Model,
+        layer_index: u32,
+        expert: u32,
+        records: []const shard.SlabRecord,
+        image: []u8,
+    ) !u32 {
+        assert(layer_index < 48);
+        assert(expert < layer_expert_count);
+        assert(records.len > 0);
+        assert(image.len > 0);
+
         @memset(image, 0);
         var covered: u64 = 0;
-        for (records[0..count]) |record| {
+        for (records) |record| {
             const bytes = self.plan.loaded.tensorBytes(record.ref);
             const at: usize = @intCast(record.offset);
             if (at + bytes.len > image.len) {
@@ -1414,7 +1728,7 @@ pub const Model = struct {
         } else {
             assert(covered <= image.len);
         }
-        return count;
+        return @intCast(records.len);
     }
 
     /// One f32 read out of the little-endian image (the checkpoint's dtype
@@ -1491,6 +1805,25 @@ pub const Model = struct {
         }
     }
 
+    /// A `ref_moe.Weights` with every slot empty: what a provider that does not
+    /// measure holds, so `deinit` and `observe` have one shape in both modes.
+    fn emptyMoeWeights() ref_moe.Weights {
+        var weights = ref_moe.Weights{
+            .router = &.{},
+            .gate_proj = undefined,
+            .up_proj = undefined,
+            .down_proj = undefined,
+            .shared_gate = &.{},
+            .shared_up = &.{},
+            .shared_down = &.{},
+            .shared_gate_logit = &.{},
+        };
+        for (&weights.gate_proj) |*slot| slot.* = &.{};
+        for (&weights.up_proj) |*slot| slot.* = &.{};
+        for (&weights.down_proj) |*slot| slot.* = &.{};
+        return weights;
+    }
+
     /// The routed block's weight provider: it owns the tier, the slab image a
     /// fetch reads, the dequantised device matrices one expert at a time, and
     /// the fp32 oracle accumulators. `exec.Model` owns the arithmetic — this
@@ -1536,19 +1869,22 @@ pub const Model = struct {
         cold_fetched: u32 = 0,
         finite: u32 = 0xf,
         pool_slots: u32,
+        /// Whether this provider also computes the fp32 oracle while it serves
+        /// the tier. The forward's provider does not: it fetches, and
+        /// `exec.Model` does the arithmetic. The stage-L measurement run sets
+        /// it, and every oracle field below is empty otherwise.
+        measure: bool,
 
         fn init(
             model: *Model,
             tier: *multi.ExpertTier,
             layer: u32,
             tokens: u32,
-            input: []const f32,
         ) !TierProvider {
             assert(tokens > 0);
-            assert(input.len == @as(usize, tokens) * model.hidden);
+            assert(model.hidden > 0);
 
             const allocator = std.heap.page_allocator;
-            const manifest_layer = &model.plan.loaded.manifest.layers[layer];
             const config = try config_bridge.toRefConfig(
                 &model.plan.loaded.manifest.text.config,
             );
@@ -1557,7 +1893,6 @@ pub const Model = struct {
             const hidden: usize = config.hidden_size;
             const intermediate: usize = config.moe_intermediate_size;
             const gate_values = 2 * intermediate * hidden;
-            const down_values = hidden * intermediate;
             var provider = TierProvider{
                 .model = model,
                 .tier = tier,
@@ -1590,10 +1925,12 @@ pub const Model = struct {
                 .device_down = undefined,
                 .pool_slots = @intCast(tier.device_slot_count -
                     tier.hot_slot_count),
+                .measure = false,
             };
             errdefer provider.image.free();
             provider.gate_up_host = try allocator.alloc(u16, gate_values);
             errdefer allocator.free(provider.gate_up_host);
+            const down_values = hidden * intermediate;
             provider.down_host = try allocator.alloc(u16, down_values);
             errdefer allocator.free(provider.down_host);
             const gate_bytes = @as(u64, gate_values) * @sizeOf(u16);
@@ -1616,6 +1953,56 @@ pub const Model = struct {
             errdefer provider.down_device.free();
             provider.scratch = try allocator.alloc(f32, gate_values);
             errdefer allocator.free(provider.scratch);
+            provider.input = &.{};
+            provider.oracle_weights = emptyMoeWeights();
+            provider.shared = SharedWeights{
+                .gate = &.{},
+                .up = &.{},
+                .down = &.{},
+                .logit = &.{},
+                .flat = &.{},
+            };
+            provider.oracle_gate_up = &.{};
+            provider.oracle_down = &.{};
+            provider.oracle_routed = &.{};
+            provider.router = &.{};
+            provider.device_gate_up = &.{};
+            provider.device_act = &.{};
+            provider.device_down = &.{};
+            provider.oracle_scratch = undefined;
+            provider.record_count = try shard.slabRecords(
+                &model.plan.loaded.manifest,
+                layer,
+                tier.hot_slot_count,
+                provider.records[0..],
+            );
+            if (provider.record_count != slab_record_max) {
+                return BindError.WrongShape;
+            } else {
+                assert(provider.record_count == slab_record_max);
+            }
+            assert(provider.pool_slots > 0);
+            return provider;
+        }
+
+        /// Allocates the oracle accounting beside the same fetch path: the
+        /// stage-L measurement's input, the widened router and shared expert,
+        /// the per-expert f32 buffers and the device copies of the products.
+        /// A provider that never calls this fetches only, which is what the
+        /// forward needs and all it pays for.
+        fn beginMeasure(provider: *TierProvider, input: []const f32) !void {
+            assert(!provider.measure);
+            assert(input.len ==
+                @as(usize, provider.tokens) * provider.model.hidden);
+
+            const allocator = std.heap.page_allocator;
+            const layers = provider.model.plan.loaded.manifest.layers;
+            const manifest_layer = &layers[provider.layer];
+            const config = provider.oracle_config;
+            const hidden: usize = config.hidden_size;
+            const intermediate: usize = config.moe_intermediate_size;
+            const gate_values = 2 * intermediate * hidden;
+            const down_values = hidden * intermediate;
             provider.input = try allocator.alloc(f32, input.len);
             errdefer allocator.free(provider.input);
             @memcpy(provider.input, input);
@@ -1625,16 +2012,16 @@ pub const Model = struct {
             errdefer allocator.free(provider.oracle_down);
             provider.oracle_routed = try allocator.alloc(
                 f32,
-                @as(usize, tokens) * hidden,
+                @as(usize, provider.tokens) * hidden,
             );
             errdefer allocator.free(provider.oracle_routed);
             @memset(provider.oracle_routed, 0);
-            provider.router = try model.widenIntoAlloc(
+            provider.router = try provider.model.widenIntoAlloc(
                 manifest_layer.router_gate,
                 config.num_experts * hidden,
             );
             errdefer allocator.free(provider.router);
-            provider.shared = try model.sharedWeights();
+            provider.shared = try provider.model.sharedWeights();
             errdefer provider.shared.deinit();
             provider.device_gate_up = try allocator.alloc(f32, gate_values);
             errdefer allocator.free(provider.device_gate_up);
@@ -1644,7 +2031,7 @@ pub const Model = struct {
             errdefer allocator.free(provider.device_down);
             provider.oracle_scratch = try ref_moe.Scratch.init(
                 allocator,
-                &oracle_config,
+                &provider.oracle_config,
             );
             errdefer provider.oracle_scratch.deinit(allocator);
             var weights = ref_moe.Weights{
@@ -1661,23 +2048,22 @@ pub const Model = struct {
             for (&weights.up_proj) |*slot| slot.* = &.{};
             for (&weights.down_proj) |*slot| slot.* = &.{};
             provider.oracle_weights = weights;
-            provider.record_count = try shard.slabRecords(
-                &model.plan.loaded.manifest,
-                layer,
-                tier.hot_slot_count,
-                provider.records[0..],
-            );
-            if (provider.record_count != slab_record_max) {
-                return BindError.WrongShape;
-            } else {
-                assert(provider.record_count == slab_record_max);
-            }
-            assert(provider.pool_slots > 0);
-            return provider;
+            provider.hot_selected = 0;
+            provider.cold_selected = 0;
+            provider.cold_fetched = 0;
+            provider.finite = 0xf;
+            provider.accum_gate_up = .{};
+            provider.accum_act = .{};
+            provider.accum_down = .{};
+            provider.measure = true;
+            assert(provider.oracle_gate_up.len > 0);
         }
 
-        fn deinit(provider: *TierProvider) void {
-            assert(provider.tokens > 0);
+        /// Frees the oracle accounting, returning the provider to fetch-only:
+        /// the forward and the stage-L harness share one provider and one set
+        /// of device staging buffers, so the measurement cannot double them.
+        fn endMeasure(provider: *TierProvider) void {
+            assert(provider.measure);
             const allocator = std.heap.page_allocator;
             provider.oracle_scratch.deinit(allocator);
             allocator.free(provider.device_down);
@@ -1689,6 +2075,34 @@ pub const Model = struct {
             allocator.free(provider.oracle_down);
             allocator.free(provider.oracle_gate_up);
             allocator.free(provider.input);
+            provider.device_gate_up = &.{};
+            provider.device_act = &.{};
+            provider.device_down = &.{};
+            provider.input = &.{};
+            provider.oracle_gate_up = &.{};
+            provider.oracle_down = &.{};
+            provider.oracle_routed = &.{};
+            provider.router = &.{};
+            provider.shared = SharedWeights{
+                .gate = &.{},
+                .up = &.{},
+                .down = &.{},
+                .logit = &.{},
+                .flat = &.{},
+            };
+            provider.oracle_weights = emptyMoeWeights();
+            provider.measure = false;
+            assert(!provider.measure);
+        }
+
+        fn deinit(provider: *TierProvider) void {
+            assert(provider.tokens > 0);
+            const allocator = std.heap.page_allocator;
+            if (provider.measure) {
+                provider.endMeasure();
+            } else {
+                assert(provider.measure == false);
+            }
             allocator.free(provider.scratch);
             provider.down_device.free();
             provider.gate_up_device.free();
@@ -1787,39 +2201,43 @@ pub const Model = struct {
                 self.scratch,
                 self.down_host,
             );
-            // The oracle: the same bytes, dequantised with the per-tensor
-            // scale folded in, exactly like `ref/moe.zig` expects.
-            dequantRows(
-                image,
-                records[0].offset,
-                records[1].offset,
-                gate_scale,
-                inter_size,
-                hidden,
-                self.oracle_gate_up[0 .. @as(usize, inter_size) * hidden_usize],
-            );
-            dequantRows(
-                image,
-                records[4].offset,
-                records[5].offset,
-                up_scale,
-                inter_size,
-                hidden,
-                self.oracle_gate_up[@as(usize, inter_size) * hidden_usize ..][0 .. @as(usize, inter_size) * hidden_usize],
-            );
-            dequantRows(
-                image,
-                records[8].offset,
-                records[9].offset,
-                down_scale,
-                hidden,
-                inter_size,
-                self.oracle_down,
-            );
-            self.oracle_weights.gate_proj[expert] =
-                self.oracle_gate_up[0 .. @as(usize, inter_size) * hidden_usize];
-            self.oracle_weights.up_proj[expert] = self.oracle_gate_up[@as(usize, inter_size) * hidden_usize ..][0 .. @as(usize, inter_size) * hidden_usize];
-            self.oracle_weights.down_proj[expert] = self.oracle_down;
+            if (self.measure) {
+                // The oracle: the same bytes, dequantised with the per-tensor
+                // scale folded in, exactly like `ref/moe.zig` expects.
+                dequantRows(
+                    image,
+                    records[0].offset,
+                    records[1].offset,
+                    gate_scale,
+                    inter_size,
+                    hidden,
+                    self.oracle_gate_up[0 .. @as(usize, inter_size) * hidden_usize],
+                );
+                dequantRows(
+                    image,
+                    records[4].offset,
+                    records[5].offset,
+                    up_scale,
+                    inter_size,
+                    hidden,
+                    self.oracle_gate_up[@as(usize, inter_size) * hidden_usize ..][0 .. @as(usize, inter_size) * hidden_usize],
+                );
+                dequantRows(
+                    image,
+                    records[8].offset,
+                    records[9].offset,
+                    down_scale,
+                    hidden,
+                    inter_size,
+                    self.oracle_down,
+                );
+                self.oracle_weights.gate_proj[expert] =
+                    self.oracle_gate_up[0 .. @as(usize, inter_size) * hidden_usize];
+                self.oracle_weights.up_proj[expert] = self.oracle_gate_up[@as(usize, inter_size) * hidden_usize ..][0 .. @as(usize, inter_size) * hidden_usize];
+                self.oracle_weights.down_proj[expert] = self.oracle_down;
+            } else {
+                assert(self.measure == false);
+            }
             try uploadPinned(
                 stream,
                 &self.gate_up_device,
@@ -1877,6 +2295,11 @@ pub const Model = struct {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(token < self.tokens);
             assert(expert < layer_expert_count);
+            if (!self.measure) {
+                return;
+            } else {
+                assert(self.measure);
+            }
 
             const inter: u32 = @intCast(
                 self.oracle_config.moe_intermediate_size,
@@ -1983,7 +2406,11 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.plan.layer(layer).kind == .linear_attention);
         }
-        try self.openTier();
+        if (!self.tier_ready) {
+            try self.openTier();
+        } else {
+            assert(self.tier_ready);
+        }
         var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
         const hidden: usize = self.hidden;
@@ -2005,11 +2432,15 @@ pub const Model = struct {
             std.debug.print("loaded: moe prefix block: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
-        try self.exec_model.runLoadedInject(layer, tokens);
+        try self.exec_model.runLoadedInject(layer, .attn, tokens);
         try self.exec_model.runLoadedMix(layer, .mlp, tokens);
         try self.download(&self.exec_model.state.stream_in, input_host);
-        var provider = try TierProvider.init(self, &self.tier.?, layer, tokens, input_host);
-        defer provider.deinit();
+        const provider = if (self.forward_provider) |*stored|
+            stored
+        else
+            return BindError.MissingTensor;
+        try provider.beginMeasure(input_host);
+        defer provider.endMeasure();
         // The reference route comes FIRST: the provider's weighted routed sum
         // is accumulated while the tier serves each expert, and it needs the
         // reference's own top-k weights to scale by. The device route is
@@ -2021,10 +2452,11 @@ pub const Model = struct {
             &provider.oracle_scratch,
             &provider.oracle_config,
         );
-        self.exec_model.runLoadedMoe(layer, tokens, provider.interface()) catch |err| {
-            std.debug.print("loaded: routed moe: {s}\n", .{@errorName(err)});
-            return BindError.Kernel;
-        };
+        self.exec_model.runLoadedMoe(layer, tokens, provider.interface()) catch |err|
+            {
+                std.debug.print("loaded: routed moe: {s}\n", .{@errorName(err)});
+                return BindError.Kernel;
+            };
         try self.download(&self.exec_model.state.stream_out, output_host);
         const logit_count: usize = @as(usize, tokens) *
             self.exec_model.config.num_experts;
@@ -2088,6 +2520,789 @@ pub const Model = struct {
         };
         assert(report.tokens == tokens);
         assert(report.hot_slabs + report.cold_slabs == layer_expert_count);
+    }
+
+    /// Widens layer `layer`'s whole weight set out of the checkpoint into the
+    /// reference shape `ref/layer.forward` reads. One arena, one pass; a GDN
+    /// layer's attention slot stays `undefined` exactly as `ref/layer.load`
+    /// leaves it.
+    fn widenLayerWeights(
+        self: *Model,
+        layer: u32,
+    ) !WidenedLayer {
+        assert(layer < 64);
+        assert(self.plan.loaded.manifest.layers.len == 48);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[layer];
+        if (manifest_layer.kind != .linear_attention) {
+            return BindError.WrongShape;
+        } else {
+            assert(manifest_layer.kind == .linear_attention);
+        }
+        const config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        const hidden: usize = config.hidden_size;
+        const hyper: usize = config.hyper_size();
+        const lowrank: usize = config.hc_lowrank;
+        const streams: usize = config.hc_count;
+        const shared: usize = config.shared_expert_intermediate_size;
+        const linear = &manifest_layer.linear_attn;
+        const gdn_values = @as(usize, config.conv_dim()) * hidden +
+            @as(usize, config.value_dim()) * hidden +
+            2 * @as(usize, config.linear_num_value_heads) * hidden +
+            @as(usize, config.conv_dim()) * config.linear_conv_kernel_dim +
+            hidden * @as(usize, config.value_dim()) +
+            2 * @as(usize, config.linear_num_value_heads) +
+            @as(usize, config.linear_value_head_dim);
+        const hc_values = hyper + lowrank * hyper + hyper * lowrank +
+            streams * hyper;
+        const moe_values = @as(usize, config.num_experts) * hidden +
+            2 * shared * hidden + hidden * shared + hidden;
+        const count = gdn_values + 2 * hc_values + moe_values;
+        const allocator = std.heap.page_allocator;
+        const flat = allocator.alloc(f32, count) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(flat);
+        var at: usize = 0;
+        const gdn = ref_gdn.Weights{
+            .in_proj_qkv = try self.widenInto(flat, &at, linear.in_proj_qkv),
+            .in_proj_z = try self.widenInto(flat, &at, linear.in_proj_z),
+            .in_proj_b = try self.widenInto(flat, &at, linear.in_proj_b),
+            .in_proj_a = try self.widenInto(flat, &at, linear.in_proj_a),
+            .conv = try self.widenInto(flat, &at, linear.conv1d),
+            .norm = try self.widenInto(flat, &at, linear.norm),
+            .out_proj = try self.widenInto(flat, &at, linear.out_proj),
+            .a_log = try self.widenInto(flat, &at, linear.a_log),
+            .dt_bias = try self.widenInto(flat, &at, linear.dt_bias),
+        };
+        const attn_hyper = try self.widenHyper(flat, &at, &manifest_layer.attn_hyper_connection);
+        const mlp_hyper = try self.widenHyper(flat, &at, &manifest_layer.mlp_hyper_connection);
+        const shared_expert = &manifest_layer.shared_expert;
+        const moe = ref_moe.Weights{
+            .router = try self.widenInto(flat, &at, manifest_layer.router_gate),
+            .gate_proj = undefined,
+            .up_proj = undefined,
+            .down_proj = undefined,
+            .shared_gate = try self.widenInto(flat, &at, shared_expert.gate_proj),
+            .shared_up = try self.widenInto(flat, &at, shared_expert.up_proj),
+            .shared_down = try self.widenInto(flat, &at, shared_expert.down_proj),
+            .shared_gate_logit = try self.widenInto(
+                flat,
+                &at,
+                manifest_layer.shared_expert_gate,
+            ),
+        };
+        if (at != count) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == count);
+        }
+        var weights = ref_layer.Weights{
+            .kind = .linear_attention,
+            .gdn = gdn,
+            .attention = undefined,
+            .moe = moe,
+            .ple = null,
+            .attn_hyper = attn_hyper,
+            .mlp_hyper = mlp_hyper,
+        };
+        for (&weights.moe.gate_proj) |*slot| slot.* = &.{};
+        for (&weights.moe.up_proj) |*slot| slot.* = &.{};
+        for (&weights.moe.down_proj) |*slot| slot.* = &.{};
+        assert(weights.moe.router.len == @as(usize, config.num_experts) * hidden);
+        return .{ .flat = flat, .weights = weights };
+    }
+
+    /// One hyper-connection block widened into the next values of `flat`.
+    fn widenHyper(
+        self: *Model,
+        flat: []f32,
+        at: *usize,
+        block: *const manifest.HyperConnection,
+    ) !ref_hc.Weights {
+        assert(flat.len > 0);
+        assert(at.* < flat.len);
+
+        return .{
+            .norm = try self.widenInto(flat, at, block.norm),
+            .mix_down = try self.widenInto(flat, at, block.mix_down),
+            .mix_up = try self.widenInto(flat, at, block.mix_up),
+            .inject = try self.widenInto(flat, at, block.block_inject),
+        };
+    }
+
+    /// The embedding residual a loaded layer starts from: every stream is the
+    /// same BF16 row widened, which is what `loadEmbeddingLoaded` uploads.
+    fn fillHyperBefore(
+        self: *Model,
+        ids: []const u32,
+        out: []f32,
+    ) void {
+        assert(ids.len > 0);
+        assert(out.len == ids.len * self.exec_model.config.hyper_size());
+
+        const hidden: usize = self.hidden;
+        const streams: usize = self.exec_model.config.hc_count;
+        for (ids, 0..) |id, token| {
+            const row = exec.embeddingRow(self.embed, id, self.hidden) orelse
+                @panic("layer ids are inside the vocabulary");
+            const values = out[token * streams * hidden ..][0 .. streams * hidden];
+            for (0..streams) |stream| {
+                exec.toF32(values[stream * hidden ..][0..hidden], row);
+            }
+        }
+    }
+
+    /// Dequantises the selected experts into `arena`, one slot each, with the
+    /// per-tensor scale folded in — the form `ref/moe.zig` reads. Returns the
+    /// number of slots written. The layout comes from `shard.slabRecords` (the
+    /// same twelve records the tier fetches), never a second formula.
+    fn dequantSelected(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        arena: *ExpertArena,
+        weights: *ref_moe.Weights,
+    ) !void {
+        assert(ids.len > 0);
+        assert(arena.count == 0);
+
+        const config = self.exec_model.config;
+        const hidden: usize = config.hidden_size;
+        const intermediate: usize = config.moe_intermediate_size;
+        const records_flat = std.heap.page_allocator.alloc(
+            shard.SlabRecord,
+            slab_record_max,
+        ) catch return BindError.OutOfMemory;
+        defer std.heap.page_allocator.free(records_flat);
+        const image = std.heap.page_allocator.alloc(u8, 4 << 20) catch
+            return BindError.OutOfMemory;
+        defer std.heap.page_allocator.free(image);
+        for (ids) |expert| {
+            assert(expert < @as(u32, @intCast(config.num_experts)));
+            if (weights.gate_proj[expert].len > 0) {
+                continue;
+            } else {
+                assert(weights.gate_proj[expert].len == 0);
+            }
+            const count = try shard.slabRecords(
+                &self.plan.loaded.manifest,
+                layer,
+                expert,
+                records_flat,
+            );
+            if (count != slab_record_max) {
+                return BindError.WrongShape;
+            } else {
+                assert(count == slab_record_max);
+            }
+            const written = try self.assembleSlabBytes(layer, expert, records_flat, image);
+            if (written != count) {
+                return BindError.WrongShape;
+            } else {
+                assert(written == count);
+            }
+            arena.count += 1;
+            const slot = arena.count - 1;
+            const gate_up = arena.gateUp(slot);
+            const down = arena.down(slot);
+            const gate_scale = readF32(image, records_flat[2].offset);
+            const up_scale = readF32(image, records_flat[6].offset);
+            const down_scale = readF32(image, records_flat[10].offset);
+            if (gate_scale <= 0 or up_scale <= 0 or down_scale <= 0) {
+                return BindError.WrongShape;
+            } else {
+                assert(gate_scale > 0);
+            }
+            dequantRows(
+                image,
+                records_flat[0].offset,
+                records_flat[1].offset,
+                gate_scale,
+                @intCast(intermediate),
+                @intCast(hidden),
+                gate_up[0 .. intermediate * hidden],
+            );
+            dequantRows(
+                image,
+                records_flat[4].offset,
+                records_flat[5].offset,
+                up_scale,
+                @intCast(intermediate),
+                @intCast(hidden),
+                gate_up[intermediate * hidden ..][0 .. intermediate * hidden],
+            );
+            dequantRows(
+                image,
+                records_flat[8].offset,
+                records_flat[9].offset,
+                down_scale,
+                @intCast(hidden),
+                @intCast(intermediate),
+                down,
+            );
+            weights.gate_proj[expert] = gate_up[0 .. intermediate * hidden];
+            weights.up_proj[expert] = gate_up[intermediate * hidden ..][0 .. intermediate * hidden];
+            weights.down_proj[expert] = down;
+        }
+        assert(arena.count > 0);
+    }
+
+    /// Runs the **one forward's** decoder-layer walk over a loaded layer and
+    /// measures every phase of that same run, then the layer total against
+    /// `ref/layer.forward` fed the same widened checkpoint bytes.
+    ///
+    /// The per-phase oracles are the existing ones (`hcOracle`, `gdnOracleOn`,
+    /// `routerOracle`, `measureShared`) fed the device's *own* input for that
+    /// phase, so a difference localises. The total is one call to the layer
+    /// authority. `ref/layer.forward` computes all 2,560 columns; the loaded
+    /// path's block is row-split (`out_proj` this rank's 640 rows) and its
+    /// other columns need the peer gather the loaded path does not wire, so
+    /// the total is reported over this rank's columns and the rest is
+    /// `peer_rel_rms` — a structural term, never folded into the layer's
+    /// number.
+    pub fn measureLayerTotal(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        report: *LayerTotalReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer == 0);
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        if (self.exec_model.plan.layer(layer).kind != .linear_attention) {
+            return BindError.WrongShape;
+        } else {
+            assert(self.exec_model.plan.layer(layer).kind == .linear_attention);
+        }
+        // A fresh tier: `openTier` stages layer 0's cold shard and starts the
+        // fetch pool from zero. The measurement must not inherit a previous
+        // lane's residency, and re-staging is 1.06 GB the page cache already
+        // holds. (A second forward over a live tier is a separate question;
+        // see the run log.)
+        try self.reopenTier();
+        const config = self.exec_model.config;
+        const tokens: u32 = @intCast(ids.len);
+        assert(tokens <= self.exec_model.state.tokens_max);
+        const hidden: usize = self.hidden;
+        const hyper: usize = config.hyper_size();
+        const streams: usize = config.hc_count;
+        const rows: usize = try self.blockRows(layer);
+        const first_row: u32 = try self.firstRow(layer);
+        const allocator = std.heap.page_allocator;
+        var arena = try LayerArena.init(
+            allocator,
+            tokens,
+            hidden,
+            hyper,
+            streams,
+            rows,
+            config.num_experts,
+        );
+        defer arena.deinit(allocator);
+        self.fillHyperBefore(ids, arena.hyper_before);
+        const ids_i64 = allocator.alloc(i64, ids.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(ids_i64);
+        for (ids, 0..) |id, index| ids_i64[index] = id;
+
+        try self.exec_model.resetBlockState(layer);
+        var probe = exec.LayerProbe{
+            .block_out = arena.block_device,
+            .attn_injection = arena.attn_injection,
+            .hyper_after_attn = arena.hyper_after_attn,
+            .moe_input = arena.moe_input,
+        };
+        self.exec_model.probe = &probe;
+        defer self.exec_model.probe = null;
+        var timer = try std.time.Timer.start();
+        self.exec_model.runLoadedLayers(ids_i64) catch |err| {
+            std.debug.print("loaded: layer walk: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        try self.download(&self.exec_model.state.hyper, arena.hyper_final);
+        try self.download(&self.exec_model.state.mixed, arena.mixed_device);
+        try self.download(&self.exec_model.state.moe_logits, arena.logits_device);
+        try self.download(&self.exec_model.state.moe_shared_gated, arena.shared_device);
+        try self.download(&self.exec_model.state.stream_out, arena.moe_out_device);
+        const elapsed = timer.read();
+        report.* = .{
+            .layer = layer,
+            .tokens = tokens,
+            .rows = @intCast(rows),
+            .first_row = first_row,
+            .hidden = @intCast(hidden),
+            .finite = 0xf,
+            .mixed_rel_rms = 0,
+            .injection_rel_rms = 0,
+            .block_rel_rms = 0,
+            .injected_rel_rms = 0,
+            .mlp_mixed_rel_rms = 0,
+            .router_rel_rms = 0,
+            .shared_rel_rms = 0,
+            .routed_rel_rms = 0,
+            .moe_rel_rms = 0,
+            .layer_rel_rms = 0,
+            .peer_rel_rms = 0,
+            .elapsed_ns = elapsed,
+        };
+        try self.measureLayerPhases(layer, ids, ids_i64, &arena, report);
+        // One bit per intermediate the measurement covers, read from the same
+        // buffers the numbers came from. A phase that produced a NaN cannot
+        // pass by having a finite neighbour.
+        const t: usize = tokens;
+        report.finite = @intFromBool(allFinite(arena.mixed_device[0 .. t * hidden])) |
+            (@as(u32, @intFromBool(allFinite(arena.attn_injection))) << 1) |
+            (@as(u32, @intFromBool(allFinite(arena.block_device[0 .. t * hidden]))) << 2) |
+            (@as(u32, @intFromBool(allFinite(arena.hyper_after_attn))) << 3) |
+            (@as(u32, @intFromBool(allFinite(arena.moe_input[0 .. t * hidden]))) << 4) |
+            (@as(u32, @intFromBool(allFinite(arena.logits_device))) << 5) |
+            (@as(u32, @intFromBool(allFinite(arena.shared_device[0 .. t * hidden]))) << 6) |
+            (@as(u32, @intFromBool(allFinite(arena.moe_out_device[0 .. t * hidden]))) << 7) |
+            (@as(u32, @intFromBool(allFinite(arena.hyper_final))) << 8);
+        report.elapsed_ns = elapsed;
+        assert(report.layer == layer);
+        assert(report.rows == rows);
+    }
+
+    /// The per-phase and whole-layer comparisons of `measureLayerTotal`, over
+    /// buffers the forward itself wrote.
+    fn measureLayerPhases(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        ids_i64: []const i64,
+        arena: *LayerArena,
+        report: *LayerTotalReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer == 0);
+
+        const tokens: u32 = @intCast(ids.len);
+        const config = self.exec_model.config;
+        const hidden: usize = self.hidden;
+        const streams: usize = config.hc_count;
+        const rows: usize = try self.blockRows(layer);
+        const first_row: u32 = try self.firstRow(layer);
+        const allocator = std.heap.page_allocator;
+        // 1. The attention block's hyper mix and its injection weights.
+        const hc_attn = try self.hcOracle(.attn, layer, tokens, arena.hyper_before);
+        defer hc_attn.deinit();
+        report.mixed_rel_rms = relativeRms(
+            arena.mixed_device[0 .. @as(usize, tokens) * hidden],
+            hc_attn.mixed,
+        );
+        report.injection_rel_rms = relativeRms(arena.attn_injection, hc_attn.injection);
+        // 2. The block itself, over the *mixed* stream the forward fed it.
+        try self.gdnOracleOn(
+            layer,
+            arena.mixed_device[0 .. @as(usize, tokens) * hidden],
+            arena.block_oracle,
+        );
+        try compactBlockColumns(
+            arena.block_device,
+            arena.block_compact,
+            tokens,
+            hidden,
+            first_row,
+            rows,
+        );
+        report.block_rel_rms = relativeRms(arena.block_compact, arena.block_oracle);
+        // 3. The injection's measured increment against the oracle's.
+        try copyRankColumns(
+            arena.hyper_after_attn,
+            arena.increment_device,
+            tokens,
+            hidden,
+            streams,
+            first_row,
+            rows,
+        );
+        subtractRankColumns(
+            arena.increment_device,
+            arena.hyper_before,
+            tokens,
+            hidden,
+            streams,
+            first_row,
+            rows,
+        );
+        for (0..@as(usize, tokens) * rows * streams) |index| {
+            const token = index / (rows * streams);
+            const stream = index / rows % streams;
+            const column = index % rows;
+            arena.increment_oracle[index] =
+                arena.block_oracle[token * rows + column] *
+                hc_attn.injection[token * streams + stream];
+        }
+        report.injected_rel_rms = relativeRms(
+            arena.increment_device,
+            arena.increment_oracle,
+        );
+        // 4. The MLP block's hyper mix, over the residual the forward left.
+        const hc_mlp = try self.hcOracle(.mlp, layer, tokens, arena.hyper_after_attn);
+        defer hc_mlp.deinit();
+        report.mlp_mixed_rel_rms = relativeRms(
+            arena.moe_input[0 .. @as(usize, tokens) * hidden],
+            hc_mlp.mixed,
+        );
+        // 5. Router logits.
+        const router_oracle = try self.routerOracle(tokens, arena.moe_input);
+        defer router_oracle.deinit();
+        report.router_rel_rms = relativeRms(
+            arena.logits_device[0 .. @as(usize, tokens) * config.num_experts],
+            router_oracle.logits,
+        );
+        // 6. The MoE block and the layer total, over the widened reference.
+        var widened = try self.widenLayerWeights(layer);
+        defer widened.deinit();
+        // The dequantised experts must outlive both the MoE oracle and the
+        // layer oracle: `ref/layer.forward` reads the same per-expert arrays.
+        const intermediate: usize = config.moe_intermediate_size;
+        const expert_values =
+            2 * intermediate * hidden + hidden * intermediate;
+        const capacity = ids.len * config.num_experts_per_tok +
+            2 * config.num_experts_per_tok;
+        var experts = try ExpertArena.init(allocator, capacity, expert_values);
+        defer experts.deinit(allocator);
+        try self.measureMoEDetails(ids, arena, &widened, &experts, report);
+        try self.measureLayerTotalRms(ids_i64, arena, &widened, report);
+        assert(report.layer == layer);
+    }
+
+    /// The shared/routed/MoE comparisons over the device's own MoE input, and
+    /// the dequantised expert set both the MoE oracle and the layer oracle read.
+    fn measureMoEDetails(
+        self: *Model,
+        ids: []const u32,
+        arena: *LayerArena,
+        widened: *WidenedLayer,
+        experts: *ExpertArena,
+        report: *LayerTotalReport,
+    ) !void {
+        assert(ids.len > 0);
+
+        const tokens: u32 = @intCast(ids.len);
+        var config = self.exec_model.config;
+        config.max_position_embeddings = tokens;
+        const hidden: usize = self.hidden;
+        const allocator = std.heap.page_allocator;
+        var moe_scratch = try ref_moe.Scratch.init(allocator, &config);
+        defer moe_scratch.deinit(allocator);
+        // The reference route on the device's input: the same route the
+        // combine's weights name, and the set the per-phase MoE oracle reads.
+        ref_moe.forward_route(
+            arena.moe_input,
+            tokens,
+            &widened.weights.moe,
+            &moe_scratch,
+            &config,
+        );
+        var selected = try self.selectedUnion(ids, arena, widened);
+        defer selected.deinit(allocator);
+        try self.dequantSelected(
+            report.layer,
+            selected.ids,
+            experts,
+            &widened.weights.moe,
+        );
+        ref_moe.forward(
+            arena.moe_input,
+            tokens,
+            arena.moe_oracle,
+            &widened.weights.moe,
+            &moe_scratch,
+            &config,
+        );
+        // The device's route and the reference's must agree on this input; a
+        // disagreement would make the per-phase compare read a different
+        // expert set, which is a finding, not a tolerance (stage L's rule).
+        for (0..@as(usize, tokens) * config.num_experts_per_tok) |slot| {
+            if (self.exec_model.moe_selected[slot] != moe_scratch.topk_indices[slot]) {
+                return BindError.OffsetMismatch;
+            } else {
+                assert(self.exec_model.moe_selected[slot] ==
+                    moe_scratch.topk_indices[slot]);
+            }
+        }
+        // The device's routed sum, from the forward's own
+        // `[expert][token][hidden]` products and the router weights the
+        // combine read. The combine is one multiply-add per product; this is
+        // the same decomposition `injectionIncrement` does, over device data,
+        // so the routed half can be named apart from the shared half.
+        const expert_values_total =
+            @as(usize, config.num_experts) * @as(usize, tokens) * hidden;
+        const product_host = allocator.alloc(f32, expert_values_total) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(product_host);
+        const top_k: usize = config.num_experts_per_tok;
+        const weight_host = allocator.alloc(f32, @as(usize, tokens) * top_k) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(weight_host);
+        try self.download(&self.exec_model.state.moe_expert_out, product_host);
+        try self.download(&self.exec_model.state.moe_weights, weight_host);
+        @memset(arena.routed_device, 0);
+        for (0..tokens) |token| {
+            for (0..top_k) |slot| {
+                const at = token * top_k + slot;
+                const expert = self.exec_model.moe_selected[at];
+                const weight = weight_host[at];
+                const base = @as(usize, expert) * tokens * hidden + token * hidden;
+                for (0..hidden) |column| {
+                    arena.routed_device[token * hidden + column] +=
+                        product_host[base + column] * weight;
+                }
+            }
+        }
+        for (0..@as(usize, tokens) * hidden) |index| {
+            // The device's gated shared half: the combine's output less the
+            // routed sum it added.
+            arena.shared_device[index] =
+                arena.moe_out_device[index] - arena.routed_device[index];
+        }
+        report.shared_rel_rms = relativeRms(
+            arena.shared_device[0 .. @as(usize, tokens) * hidden],
+            moe_scratch.shared_out[0 .. @as(usize, tokens) * hidden],
+        );
+        report.routed_rel_rms = relativeRms(
+            arena.routed_device,
+            moe_scratch.expert_out[0 .. @as(usize, tokens) * hidden],
+        );
+        report.moe_rel_rms = relativeRms(
+            arena.moe_out_device[0 .. @as(usize, tokens) * hidden],
+            arena.moe_oracle,
+        );
+        assert(experts.count > 0);
+    }
+
+    /// Every expert the two references and the device route select, deduplicated:
+    /// the device's top-k, the reference's route on the device's own MoE input,
+    /// and the reference's route on the input its own layer will compute. The
+    /// third is what makes `ref/layer.forward` safe to call: it can only read a
+    /// slot this set filled.
+    const SelectionUnion = struct {
+        flat: []u32,
+        ids: []u32,
+
+        fn deinit(self: *SelectionUnion, allocator: std.mem.Allocator) void {
+            assert(self.flat.len > 0);
+            allocator.free(self.flat);
+            self.flat = &.{};
+            self.ids = &.{};
+        }
+    };
+
+    fn selectedUnion(
+        self: *Model,
+        ids: []const u32,
+        arena: *LayerArena,
+        widened: *const WidenedLayer,
+    ) !SelectionUnion {
+        assert(ids.len > 0);
+        assert(arena.moe_input.len > 0);
+
+        const tokens: u32 = @intCast(ids.len);
+        var config = self.exec_model.config;
+        config.max_position_embeddings = tokens;
+        const top_k: usize = config.num_experts_per_tok;
+        const allocator = std.heap.page_allocator;
+        const capacity = ids.len * top_k + 2 * top_k;
+        const flat = allocator.alloc(u32, capacity) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(flat);
+        var selected = SelectionUnion{ .flat = flat, .ids = &.{} };
+        var count: usize = 0;
+        // The device's route: what the tier actually served.
+        for (self.exec_model.moe_selected[0 .. ids.len * top_k]) |expert| {
+            count = addDistinct(flat, count, expert);
+        }
+        // The reference's route on the device's input, and on the input the
+        // reference layer will compute for itself.
+        var scratch = try ref_moe.Scratch.init(allocator, &config);
+        defer scratch.deinit(allocator);
+        ref_moe.forward_route(
+            arena.moe_input,
+            tokens,
+            &widened.weights.moe,
+            &scratch,
+            &config,
+        );
+        for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
+            count = addDistinct(flat, count, expert);
+        }
+        try self.oracleMoeInput(&widened.weights, arena, tokens);
+        ref_moe.forward_route(
+            arena.oracle_moe_input,
+            tokens,
+            &widened.weights.moe,
+            &scratch,
+            &config,
+        );
+        for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
+            count = addDistinct(flat, count, expert);
+        }
+        assert(count > 0);
+        selected.ids = flat[0..count];
+        return selected;
+    }
+
+    /// The reference layer's MoE input, computed with the reference's own
+    /// public functions in `ref/layer.zig`'s order. It exists only so the
+    /// expert set can cover the route `ref/layer.forward` will take; the layer
+    /// number itself comes from that one call.
+    fn oracleMoeInput(
+        self: *Model,
+        weights: *const ref_layer.Weights,
+        arena: *LayerArena,
+        tokens: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(arena.oracle_moe_input.len > 0);
+
+        const allocator = std.heap.page_allocator;
+        var config = self.exec_model.config;
+        config.max_position_embeddings = tokens;
+        const hidden: usize = self.hidden;
+        const streams: usize = config.hc_count;
+        const hyper: usize = config.hyper_size();
+        var hc_scratch = try ref_hc.Scratch.init(allocator, &config);
+        defer hc_scratch.deinit(allocator);
+        ref_hc.forward(
+            arena.hyper_before,
+            tokens,
+            arena.oracle_mixed,
+            arena.oracle_injection,
+            &weights.attn_hyper,
+            &hc_scratch,
+            &config,
+        );
+        var gdn_state = try ref_gdn.State.init(allocator, &config);
+        defer gdn_state.deinit(allocator);
+        var gdn_scratch = try ref_gdn.Scratch.init(allocator, &config);
+        defer gdn_scratch.deinit(allocator);
+        ref_gdn.forward(
+            arena.oracle_mixed,
+            tokens,
+            arena.oracle_block,
+            &weights.gdn,
+            &gdn_state,
+            &gdn_scratch,
+            &config,
+            false,
+        );
+        @memcpy(arena.oracle_hyper_after_attn, arena.hyper_before);
+        for (0..tokens) |token| {
+            for (0..streams) |stream| {
+                const weight = arena.oracle_injection[token * streams + stream];
+                for (0..hidden) |column| {
+                    arena.oracle_hyper_after_attn[
+                        token * streams * hidden + stream * hidden + column
+                    ] += arena.oracle_block[token * hidden + column] * weight;
+                }
+            }
+        }
+        ref_hc.forward(
+            arena.oracle_hyper_after_attn,
+            tokens,
+            arena.oracle_moe_input,
+            null,
+            &weights.mlp_hyper,
+            &hc_scratch,
+            &config,
+        );
+        assert(arena.oracle_hyper_after_attn.len == @as(usize, tokens) * hyper);
+    }
+
+    /// The layer total: `ref/layer.forward` from the same embedding residual,
+    /// compared with the forward's final residual. The rank's columns are the
+    /// layer's number; the other columns need the peer gather and are reported
+    /// apart.
+    fn measureLayerTotalRms(
+        self: *Model,
+        ids: []const i64,
+        arena: *LayerArena,
+        widened: *WidenedLayer,
+        report: *LayerTotalReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(arena.hyper_final.len > 0);
+
+        const tokens: u32 = @intCast(ids.len);
+        const allocator = std.heap.page_allocator;
+        var config = self.exec_model.config;
+        config.max_position_embeddings = tokens;
+        const hidden: usize = self.hidden;
+        const streams: usize = config.hc_count;
+        const hyper: usize = config.hyper_size();
+        const rows: usize = try self.blockRows(report.layer);
+        const first_row: u32 = report.first_row;
+        const positions = allocator.alloc(u32, tokens) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(positions);
+        @memset(positions, 0);
+        var state = try ref_layer.State.init(allocator, &config, report.layer);
+        defer state.deinit(allocator);
+        var scratch = try ref_layer.Scratch.init(allocator, &config);
+        defer scratch.deinit(allocator);
+        @memcpy(arena.hyper_after_attn, arena.hyper_before);
+        ref_layer.forward(
+            arena.hyper_after_attn,
+            tokens,
+            positions,
+            ids,
+            &widened.weights,
+            &state,
+            &scratch,
+            .{ .cos = &.{}, .sin = &.{} },
+            &config,
+            false,
+            null,
+        );
+        report.layer_rel_rms = columnRms(
+            arena.hyper_final,
+            arena.hyper_after_attn,
+            tokens,
+            hidden,
+            streams,
+            first_row,
+            rows,
+            true,
+        );
+        report.peer_rel_rms = columnRms(
+            arena.hyper_final,
+            arena.hyper_after_attn,
+            tokens,
+            hidden,
+            streams,
+            first_row,
+            rows,
+            false,
+        );
+        assert(report.layer_rel_rms >= 0);
+        assert(arena.hyper_after_attn.len == @as(usize, tokens) * hyper);
+    }
+
+    /// Appends `expert` to `flat[0..count]` unless it is already there.
+    fn addDistinct(flat: []u32, count: usize, expert: u32) usize {
+        assert(count <= flat.len);
+        assert(expert < layer_expert_count);
+
+        for (flat[0..count]) |existing| {
+            if (existing == expert) {
+                return count;
+            } else {
+                assert(existing != expert);
+            }
+        }
+        flat[count] = expert;
+        assert(count < flat.len);
+        return count + 1;
     }
 
     /// The cold-slab assembly proof: one cold expert's image is built from the
@@ -2687,11 +3902,47 @@ pub const Model = struct {
         assert(layer < 64);
         assert(ids.len > 0);
 
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        config.max_position_embeddings = @intCast(ids.len);
+        const hidden: usize = config.hidden_size;
+        const input = std.heap.page_allocator.alloc(f32, ids.len * hidden) catch
+            return BindError.OutOfMemory;
+        defer std.heap.page_allocator.free(input);
+        for (ids, 0..) |id, token| {
+            const row = exec.embeddingRow(self.embed, id, config.hidden_size) orelse
+                return BindError.OutOfRange;
+            exec.toF32(input[token * hidden ..][0..hidden], row);
+        }
+        try self.gdnOracleOn(layer, input, out);
+    }
+
+    /// The same oracle over an explicit block input: the residual's mixed
+    /// stream, which is what a block inside a layer reads. `ref/gdn.forward`
+    /// computes all 2,560 output columns and this keeps this rank's slice.
+    fn gdnOracleOn(
+        self: *Model,
+        layer: u32,
+        input: []const f32,
+        out: []f32,
+    ) !void {
+        assert(layer < 64);
+        assert(out.len > 0);
+
         const rows = try self.blockRows(layer);
-        if (out.len != ids.len * rows) {
+        if (out.len % rows != 0) {
             return BindError.OutOfRange;
         } else {
-            assert(out.len == ids.len * rows);
+            assert(out.len % rows == 0);
+        }
+        const tokens: u32 = @intCast(out.len / rows);
+        const hidden_expected: usize = @as(usize, tokens) *
+            self.exec_model.config.hidden_size;
+        if (input.len != hidden_expected) {
+            return BindError.WrongShape;
+        } else {
+            assert(input.len == hidden_expected);
         }
 
         const manifest_layer = &self.plan.loaded.manifest.layers[layer];
@@ -2704,7 +3955,6 @@ pub const Model = struct {
         var config = try config_bridge.toRefConfig(
             &self.plan.loaded.manifest.text.config,
         );
-        const tokens: u32 = @intCast(ids.len);
         // The reference sizes its scratch by `max_position_embeddings` — 262,144
         // rows of conv/z buffers at this model's geometry. The prompt is what
         // this run covers, so that is the sequence bound the oracle is built
@@ -2742,15 +3992,7 @@ pub const Model = struct {
         } else {
             assert(at == total);
         }
-        const input = allocator.alloc(f32, ids.len * hidden) catch
-            return BindError.OutOfMemory;
-        defer allocator.free(input);
-        for (ids, 0..) |id, token| {
-            const row = exec.embeddingRow(self.embed, id, config.hidden_size) orelse
-                return BindError.OutOfRange;
-            exec.toF32(input[token * hidden ..][0..hidden], row);
-        }
-        const output = allocator.alloc(f32, ids.len * hidden) catch
+        const output = allocator.alloc(f32, tokens * hidden) catch
             return BindError.OutOfMemory;
         defer allocator.free(output);
         var state = ref_gdn.State.init(allocator, &config) catch
@@ -2773,13 +4015,13 @@ pub const Model = struct {
             BindError.MissingTensor => 0,
             else => return err,
         };
-        for (0..ids.len) |token| {
+        for (0..tokens) |token| {
             @memcpy(
                 out[token * rows ..][0..rows],
                 output[token * hidden + first_row ..][0..rows],
             );
         }
-        assert(out.len == ids.len * rows);
+        assert(out.len == @as(usize, tokens) * rows);
     }
 
     /// Widens the whole tensor `ref` names into the next values of `flat`, which
@@ -3593,6 +4835,128 @@ fn relativeRms(measured: []const f32, oracle: []const f32) f64 {
     return @sqrt(squared_error / reference);
 }
 
+/// Copies this rank's columns of a `[tokens][hidden]` block output into a
+/// compact `[tokens][rows]` buffer.
+fn compactBlockColumns(
+    source: []const f32,
+    out: []f32,
+    tokens: u32,
+    hidden: usize,
+    first_row: u32,
+    rows: usize,
+) !void {
+    assert(tokens > 0);
+    assert(first_row + rows <= hidden);
+    assert(source.len >= @as(usize, tokens) * hidden);
+    assert(out.len >= @as(usize, tokens) * rows);
+
+    for (0..tokens) |token| {
+        @memcpy(
+            out[token * rows ..][0..rows],
+            source[token * hidden + first_row ..][0..rows],
+        );
+    }
+}
+
+/// Copies this rank's columns of a multi-stream residual into a compact
+/// `[tokens][streams][rows]` buffer.
+fn copyRankColumns(
+    source: []const f32,
+    out: []f32,
+    tokens: u32,
+    hidden: usize,
+    streams: usize,
+    first_row: u32,
+    rows: usize,
+) !void {
+    assert(tokens > 0);
+    assert(first_row + rows <= hidden);
+    assert(source.len >= @as(usize, tokens) * streams * hidden);
+    assert(out.len >= @as(usize, tokens) * streams * rows);
+
+    for (0..tokens) |token| {
+        for (0..streams) |stream| {
+            @memcpy(
+                out[(token * streams + stream) * rows ..][0..rows],
+                source[(token * streams + stream) * hidden + first_row ..][0..rows],
+            );
+        }
+    }
+}
+
+/// Turns the compact rank-column copy into the measured increment: the residual
+/// after the injection minus the residual before it.
+fn subtractRankColumns(
+    compact: []f32,
+    before: []const f32,
+    tokens: u32,
+    hidden: usize,
+    streams: usize,
+    first_row: u32,
+    rows: usize,
+) void {
+    assert(tokens > 0);
+    assert(before.len >= @as(usize, tokens) * streams * hidden);
+    assert(compact.len >= @as(usize, tokens) * streams * rows);
+
+    for (0..tokens) |token| {
+        for (0..streams) |stream| {
+            for (0..rows) |column| {
+                const at = (token * streams + stream) * rows + column;
+                compact[at] -= before[
+                    (token * streams + stream) * hidden +
+                        first_row + column
+                ];
+            }
+        }
+    }
+}
+
+/// Relative RMS over this rank's columns (`rank == true`) or over the ones it
+/// does not own (`rank == false`) of a multi-stream residual.
+fn columnRms(
+    measured: []const f32,
+    oracle: []const f32,
+    tokens: u32,
+    hidden: usize,
+    streams: usize,
+    first_row: u32,
+    rows: usize,
+    rank: bool,
+) f64 {
+    assert(tokens > 0);
+    assert(measured.len == oracle.len);
+    assert(measured.len >= @as(usize, tokens) * streams * hidden);
+    assert(first_row + rows <= hidden);
+
+    var squared_error: f64 = 0;
+    var reference: f64 = 0;
+    for (0..tokens) |token| {
+        for (0..streams) |stream| {
+            const base = (token * streams + stream) * hidden;
+            var column: usize = 0;
+            while (column < hidden) : (column += 1) {
+                const mine = column >= first_row and column < first_row + rows;
+                if (mine == rank) {
+                    const delta = @as(f64, measured[base + column]) -
+                        @as(f64, oracle[base + column]);
+                    squared_error += delta * delta;
+                    reference += @as(f64, oracle[base + column]) *
+                        @as(f64, oracle[base + column]);
+                } else {
+                    assert(mine != rank);
+                }
+            }
+        }
+    }
+    if (reference == 0) {
+        return if (squared_error == 0) 0 else std.math.inf(f64);
+    } else {
+        assert(reference > 0);
+    }
+    return @sqrt(squared_error / reference);
+}
+
 /// Whether every value is finite — the one acceptance the issue can gate on at
 /// this stage, because there is no golden token id for this checkpoint.
 fn allFinite(values: []const f32) bool {
@@ -4053,6 +5417,35 @@ pub export fn inferno_model_run_phases_loaded(
     self.runPhases(layer, source[0..count], summary) catch |err| {
         std.debug.print(
             "inferno_model_run_phases_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs the **one forward's** decoder-layer walk over layer 0 and measures each
+/// phase of that run, then the layer total against `ref/layer.forward` over the
+/// same widened bytes. The layer's number is this rank's columns; the columns
+/// the peer gather would supply are reported apart (`peer_rel_rms`).
+pub export fn inferno_model_layer_total_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*LayerTotalReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.measureLayerTotal(layer, source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_layer_total_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);
