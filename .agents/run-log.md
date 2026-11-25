@@ -86,6 +86,28 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 10 — I-017c F: hyperMix/router on real weights — merged 5989be6
+
+Measured on real bf16 bytes vs fp32 oracles over the same widened bytes:
+hyperMix attn `mixed` **3.865e-7**, injection weights **1.018e-6**, mlp `mixed` **3.105e-7**, router logits
+**8.682e-7**; GDN block re-measured **4.035e-3** (unchanged); head bits unchanged. These are f32 arithmetic reading
+bf16 weights where they lie, so a wrong offset/row-split/column order would be O(0.3-1).
+
+Required a kernel change: `ew_hyper_mix` became one templated body with a `Weight` dtype so fixture-f32 and
+checkpoint-bf16 share one spelling of the arithmetic.
+
+**Three gaps, all named:**
+1. `inject` 1.337e0 - the lane's composed oracle comes out near zero, so this is a measurement defect
+   (`incrementOracle`/`injectionIncrement` aliasing), not a kernel number. Unproven either way until isolated.
+2. shared expert not measured - refused by name (`SharedExpertNeedsGather`) because its projections are rank-split.
+3. **Found in my review:** the new `ew_hyper_mix_bf16` variant has **no oracle test against `ref/hc.forward`** -
+   only end-to-end ids and the loaded measurement whose inject half is broken. That is exactly the case plan.md
+   section 5 forbids (kernels validated against another path).
+
+Also landed separately: `tools/gate.sh --core-only/--rust-only`. Every lane tonight tripped the 240 s attention
+signal during its final gate because a cold gate is ~400 s; `--rust-only` measures **83 s** end to end including
+the 4-device probe. That was my gate design making verification look like a stall.
+
 ## Stage 9 — I-017c E: the first real layer OUTPUT — merged ab9b3bc
 
 **Layer 0's GDN block runs on the checkpoint's own BF16 bytes.** Output vs `ref/gdn.forward` (the authority) fed
