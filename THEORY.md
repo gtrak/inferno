@@ -83,6 +83,32 @@ Speculative decoding (L7) divides the target reads by the accepted length but ad
 the draft cost; with an n-gram/prompt-lookup draft (no weights) the realistic
 multiplier is 1.4–2.0× at ≥0.6 acceptance.
 
+### Correction (2026-11-26): the KV term was written for FP8 and the engine writes bf16
+
+The budget above is **context-independent except for one line**, "KV working-set gather 0.60-0.90 ms", which assumed a
+resident FP8 cache. Stage 20 measured the truth: `kv_element_bytes = 2`, the carve and the attention kernels write
+**bf16**, and no FP8 KV path exists. At 262,144 tokens that is **6.00 GiB per rank, 24.0 GiB fleet-wide**, and every
+token reads all of it. Recomputed per token, aggregate across 4 ranks, at the measured 1,707 GB/s:
+
+| design at 262k | weights | KV | GB/token | ms/token | ceiling tok/s |
+|---|---:|---:|---:|---:|---:|
+| as shipped now (bf16 dense, **bf16 KV, replicated**) | 9.92 | 24.0 | 33.9 | 19.9 | **50** |
+| + FP8 KV | 9.92 | 12.0 | 21.9 | 12.8 | **78** |
+| + FP8 KV, layer-parallel KV (I-042) | 9.92 | 6.0 | 15.9 | 9.3 | **107** |
+| + FP8 dense weights (L2) too | 5.67 | 3.0 | 8.7 | 5.1 | **197** |
+| + 4-bit dense (the rejected M3) | 2.55 | 3.0 | 5.6 | 3.3 | **305** |
+
+**Verdict on the 150 tok/s @ 262,144 target, stated with the arithmetic:** it is **above the practical ceiling of the
+as-shipped layout** (35-70 tok/s), and the gap is not tuning - it is bytes. Reaching 150 requires *all three* of FP8
+KV, layer-parallel KV, and **FP8 dense weights**, and the last of those is a labelled quality trade (L2). The 4-bit
+dense row (305 ceiling, ~60-120 practical) is the configuration that clears 150 with margin, and it is exactly the
+option rejected on quality grounds (M3) - so the target and that rejection are in direct conflict and one of them has
+to move. Everything in the table is a **ceiling**; expect 20-40 % of it in practice, which the next measurement round
+must confirm rather than assume.
+
+Note also: at 262k the KV term is 2.4x the weight term, so **KV dtype and KV sharding are worth more than any weight
+optimisation** - the opposite of the usual ordering, and a direct consequence of choosing 262k context.
+
 ## 3. Prefill ceiling (compute bound)
 
 Active parameters per token: experts 10/512 × 40.3 B = 0.79 B, dense 3.63 B,
