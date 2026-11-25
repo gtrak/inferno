@@ -21,11 +21,14 @@
 //! (plan.md §7e); what is gated is that its output is finite and that two runs
 //! from a zeroed cache are bit-identical.
 //!
-//! It does **not** run the layer: the hyper-connection mix that produces the
-//! block's input, the injection and the MoE block read f32 weights the
-//! checkpoint stores BF16, so `forwardLayers` still refuses the loaded path
-//! (`error.LayersNotWired`). Attention's softmax over the KV cache and the
-//! routed experts remain unproven.
+//! It also runs **layer 0 whole**, through the one forward's decoder walk
+//! (`exec.Model.runLoadedLayers`) and not a second chain: `check_layer_total`
+//! reports every phase of that run against its oracle and the layer total
+//! against `ref/layer.forward`. The layer's number is this rank's 640 columns;
+//! the other 1,920 need the TP peer gather, which the loaded path does not wire,
+//! so they are reported apart (`peer_rel_rms`) rather than folded in.
+//! Indexed attention's softmax over the KV cache is still unproven, and layer 1
+//! stops the walk at PLE (`error.PleNotOpen`).
 //!
 //! Relative RMS is reported, never gated (plan.md §7e): a number a reader can
 //! judge. Cosine is not used — it is scale-invariant and reads 0.999+ on a
@@ -244,6 +247,9 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     check_phases(&mut model);
     check_cold_slab(&mut model);
     check_routed_moe(&mut model);
+    // After stage L, so its numbers are the tier's first use. The layer
+    // measurement reopens the tier, so it starts fresh too.
+    check_layer_total(&mut model);
 }
 
 /// Layer 0's GatedDeltaNet block over the real bytes: run it, report its
@@ -322,9 +328,8 @@ fn check_gdn_block(model: &mut LoadedModel) {
 /// the block's output, the MoE router and the whole shared expert (gate, up,
 /// silu product, down product, sigmoid gate).
 ///
-/// Reported, never gated (plan.md 7e). What the report cannot contain is a
-/// full-layer number: the routed NVFP4 experts through the hot/cold tier are
-/// the next lane, so no routed sum is added and `forwardLayers` still refuses.
+/// Reported, never gated (plan.md 7e). The full-layer number is
+/// `check_layer_total`'s, measured on the forward's own run.
 fn check_phases(model: &mut LoadedModel) {
     let ids = [9707u32, 1879, 2168, 13, 220];
     let report = model
@@ -474,4 +479,120 @@ fn checkpoint(name: &str) -> Option<PathBuf> {
         eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint ({name})");
     }
     directory
+}
+
+/// Layer 0's **whole output** on the checkpoint's own bytes: the one forward's
+/// decoder-layer walk (embed -> hyperMix(attn) -> GDN -> inject -> hyperMix(mlp)
+/// -> MoE router + shared + routed through the tier -> inject), every phase of
+/// that same run against its `ref/` oracle, and the layer total against
+/// `ref/layer.forward` fed the same widened bytes.
+///
+/// Two numbers are reported, not gated (plan.md 7e). `layer_rel_rms` is this
+/// rank's 640 columns of the layer's residual: the one number the composition
+/// is read by. `peer_rel_rms` is the other 1,920 columns, whose block output
+/// another rank owns — the loaded path has no peer gather (`Cluster` is not set
+/// on it), so the MLP half reads a residual three quarters of whose attention
+/// increment is missing. That term is structural and is reported apart rather
+/// than folded into the layer's number.
+///
+/// What is gated is what a broken composition cannot survive: every
+/// intermediate finite, the rank split the views declare, and two runs from a
+/// zeroed cache bit-identical in every reported number except the timing.
+fn check_layer_total(model: &mut LoadedModel) {
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let report = model
+        .run_layer_total(LINEAR_LAYER, &ids)
+        .expect("layer 0's phases compose into one forward walk");
+    assert_eq!(LINEAR_LAYER, report.layer);
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(
+        0x1ff, report.finite,
+        "an intermediate of the layer is not finite: {:#x}",
+        report.finite
+    );
+    assert!(report.rows > 0, "the layer reported no out_proj rows");
+    assert_eq!(0, report.first_row, "rank 0 holds the first hidden columns");
+    assert_eq!(2560, report.hidden);
+    assert_eq!(
+        2560 / 4,
+        report.rows,
+        "the rank's out_proj slice is a quarter of the hidden stream"
+    );
+    for (name, value) in [
+        ("mixed", report.mixed_rel_rms),
+        ("injection", report.injection_rel_rms),
+        ("block", report.block_rel_rms),
+        ("injected", report.injected_rel_rms),
+        ("mlp_mixed", report.mlp_mixed_rel_rms),
+        ("router", report.router_rel_rms),
+        ("shared", report.shared_rel_rms),
+        ("routed", report.routed_rel_rms),
+        ("moe", report.moe_rel_rms),
+        ("layer", report.layer_rel_rms),
+        ("peer", report.peer_rel_rms),
+    ] {
+        assert!(value.is_finite(), "the layer's {name} RMS is not finite");
+    }
+    assert!(report.elapsed_ns > 0, "the layer took no time");
+    eprintln!(
+        "layer 0 total: {} tokens, rank rows {} at {}, finite {:#x}, elapsed {} ns",
+        report.tokens, report.rows, report.first_row, report.finite, report.elapsed_ns,
+    );
+    eprintln!(
+        "  per phase rel_rms: mixed {:.3e}  injection {:.3e}  block {:.3e}  \
+         injected {:.3e}",
+        report.mixed_rel_rms,
+        report.injection_rel_rms,
+        report.block_rel_rms,
+        report.injected_rel_rms,
+    );
+    eprintln!(
+        "  per phase rel_rms: mlp_mixed {:.3e}  router {:.3e}  shared {:.3e}  \
+         routed {:.3e}  moe {:.3e}",
+        report.mlp_mixed_rel_rms,
+        report.router_rel_rms,
+        report.shared_rel_rms,
+        report.routed_rel_rms,
+        report.moe_rel_rms,
+    );
+    eprintln!(
+        "  layer rel_rms (this rank's {} columns) {:.3e} | peer columns {:.3e}",
+        report.rows, report.layer_rel_rms, report.peer_rel_rms,
+    );
+
+    // Determinism: the measurement zeroes layer 0's caches before the walk, so
+    // the same ids must reproduce every number bit for bit.
+    let again = model
+        .run_layer_total(LINEAR_LAYER, &ids)
+        .expect("the layer composes a second time");
+    assert_eq!(report.finite, again.finite);
+    assert_eq!(report.rows, again.rows);
+    assert_eq!(report.first_row, again.first_row);
+    for (name, first, second) in [
+        ("mixed", report.mixed_rel_rms, again.mixed_rel_rms),
+        (
+            "injection",
+            report.injection_rel_rms,
+            again.injection_rel_rms,
+        ),
+        ("block", report.block_rel_rms, again.block_rel_rms),
+        ("injected", report.injected_rel_rms, again.injected_rel_rms),
+        (
+            "mlp_mixed",
+            report.mlp_mixed_rel_rms,
+            again.mlp_mixed_rel_rms,
+        ),
+        ("router", report.router_rel_rms, again.router_rel_rms),
+        ("shared", report.shared_rel_rms, again.shared_rel_rms),
+        ("routed", report.routed_rel_rms, again.routed_rel_rms),
+        ("moe", report.moe_rel_rms, again.moe_rel_rms),
+        ("layer", report.layer_rel_rms, again.layer_rel_rms),
+        ("peer", report.peer_rel_rms, again.peer_rel_rms),
+    ] {
+        assert_eq!(
+            first.to_bits(),
+            second.to_bits(),
+            "two runs of the layer disagreed on {name}"
+        );
+    }
 }

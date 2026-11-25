@@ -219,6 +219,26 @@ pub const HcBlock = enum(u8) {
     }
 };
 
+/// The intermediates a decoder layer overwrites before its residual is final.
+///
+/// A probe is a measurement, not a second forward: the copies happen after the
+/// phase that wrote each buffer, and nothing reads the copies back. It exists
+/// because the layer total is one number while the phase that causes it is
+/// not - `ref/layer.zig` has the same struct for the same reason.
+pub const LayerProbe = struct {
+    /// `[tokens][hidden]`: the attention block's `stream_out`, before the
+    /// injection.
+    block_out: ?[]f32 = null,
+    /// `[tokens][hc_count]`: the attention block's injection weights, before
+    /// the MLP block's mix overwrites them.
+    attn_injection: ?[]f32 = null,
+    /// `[tokens][hyper]`: the residual after the block's injection.
+    hyper_after_attn: ?[]f32 = null,
+    /// `[tokens][hidden]`: `stream_in` entering the MoE block, after the MLP
+    /// block's mix.
+    moe_input: ?[]f32 = null,
+};
+
 /// The parameter vectors the loaded forward reads in f32, widened out of the
 /// checkpoint's bf16 once at open. The GDN conv, gated-norm and decay kernels
 /// read f32 parameters, and the MoE combine kernel reads the shared expert's
@@ -820,11 +840,21 @@ pub const Model = struct {
     positions_host: []i32,
     /// Host scratch: the sequence a recompute-form step forwards.
     sequence: []i64,
+    /// Host scratch: one forward's ids as the loaded gather takes them.
+    embed_ids: []u32,
     /// Host scratch: the router's selected expert ids of one forward, read
     /// back so the expert tier can prefetch them.
     moe_selected: []u32,
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
+    /// Non-null when the loaded forward has a tier to read the routed experts
+    /// through; `forwardLayers` refuses a loaded layer without one rather than
+    /// computing a MoE block whose routed half is silently absent.
+    expert_provider: ?ExpertProvider = null,
+    /// Non-null only for a measurement run: the forward copies the two
+    /// intermediates a layer overwrites to the caller's host slices, so the
+    /// phases of the *same* run can each be compared against their oracle.
+    probe: ?*LayerProbe = null,
     timings: Timings,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
@@ -922,6 +952,7 @@ pub const Model = struct {
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
             .sequence = &[_]i64{},
+            .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
             .cluster = null,
             .timings = .{},
@@ -1053,6 +1084,7 @@ pub const Model = struct {
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
             .sequence = &[_]i64{},
+            .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
             .cluster = null,
             .timings = .{},
@@ -1140,6 +1172,10 @@ pub const Model = struct {
         if (self.moe_selected.len > 0) {
             self.allocator.free(self.moe_selected);
             self.moe_selected = &[_]u32{};
+        }
+        if (self.embed_ids.len > 0) {
+            self.allocator.free(self.embed_ids);
+            self.embed_ids = &[_]u32{};
         }
         if (self.sequence.len > 0) {
             self.allocator.free(self.sequence);
@@ -1336,6 +1372,8 @@ pub const Model = struct {
             i64,
             self.config.max_position_embeddings,
         );
+        self.embed_ids = try self.allocator.alloc(u32, tokens);
+        errdefer self.allocator.free(self.embed_ids);
         self.moe_selected = try self.allocator.alloc(
             u32,
             tokens * self.config.num_experts_per_tok,
@@ -1371,6 +1409,12 @@ pub const Model = struct {
     }
 
     /// One forward over `ids`, writing the logits of every row.
+    ///
+    /// The whole-model path refuses a loaded source by name: the final mixer is
+    /// the one mixer tensor group `Loaded` does not bind, so `forwardMixer` has
+    /// nothing to read and the head would be applied to a stale `mixed`. The
+    /// decoder layers themselves are the same walk and run through
+    /// `runLoadedLayers`.
     pub fn forward(self: *Model, ids: []const i64) !void {
         var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
@@ -1380,7 +1424,10 @@ pub const Model = struct {
         assert(past + tokens <= self.config.max_position_embeddings);
         assert(self.state.length == past);
 
-        try self.loadEmbedding(ids, tokens);
+        switch (self.weights) {
+            .fixture => try self.loadEmbedding(ids, tokens),
+            .loaded => return error.MixerNotWired,
+        }
         self.timings.embed_ns += timer.lap();
         try self.forwardLayers(ids, tokens, past);
         try self.forwardHead(tokens);
@@ -1429,25 +1476,33 @@ pub const Model = struct {
         assert(ids.len == tokens);
         assert(tokens > 0);
 
-        switch (self.weights) {
-            // **What runs on the real checkpoint**: hyperMix for both blocks
-            // (`hyperMixLoaded`, the one `ew_hyper_mix` body reading BF16
-            // weights where they lie), the injection (`inject` with this rank's
-            // columns), the block itself (`gdnBlockLoaded`) and the MoE block's
-            // router plus whole shared expert (`moeBlockLoaded`).
-            //
-            // **What does not, named**: the routed NVFP4 experts — they read
-            // through the hot/cold tier (`mem/placement.zig` +
-            // `model/multi.zig`), which is not wired — so no routed sum is added
-            // and no full layer exists. The layer walk refuses rather than
-            // returning a partial residual that looks like an output.
-            .loaded => return error.LayersNotWired,
-            .fixture => {},
-        }
+        try self.forwardLayerWalk(ids, tokens, past);
+        try self.forwardMixer(tokens);
+        assert(self.state.hyper.bytes > 0);
+    }
+
+    /// The decoder-layer walk every forward shares: each layer in plan order,
+    /// then the guard check.
+    ///
+    /// The walk's bound is the state's scope, which is every layer on the tiny
+    /// path (`Scope.all`) and the layers a loaded model reserved caches for.
+    /// A loaded layer outside the scope is `error.LayerNotCached` from
+    /// `forwardLayer`, not a read of unallocated state.
+    fn forwardLayerWalk(
+        self: *Model,
+        ids: []const i64,
+        tokens: u32,
+        past: u32,
+    ) !void {
+        assert(ids.len == tokens);
+        assert(tokens > 0);
+        assert(self.state.scope.count > 0);
 
         try self.uploadPositions(tokens, past);
         const recurrent_form = tokens == 1 and past > 0;
-        for (0..self.plan.layer_count) |index| {
+        const first = self.state.scope.first;
+        const count = self.state.scope.count;
+        for (first..first + count) |index| {
             try self.forwardLayer(@intCast(index), ids, tokens, past, recurrent_form);
             // Debug only (`INFERNO_GUARD_BANDS`): a kernel that wrote past an
             // allocation tears that allocation's canary, and the first layer
@@ -1458,8 +1513,44 @@ pub const Model = struct {
                 assert(!guards.enabled());
             }
         }
-        try self.forwardMixer(tokens);
-        assert(self.state.hyper.bytes > 0);
+    }
+
+    /// Runs the one forward's decoder layers over a loaded model's bound
+    /// layers, leaving each phase's buffers where `forward` leaves them.
+    ///
+    /// It is `forward`'s own walk, not a second forward: the embedding is the
+    /// loaded gather `forward` would use, the layer walk is `forwardLayerWalk`,
+    /// and the only phases it does not reach are the whole-model ones — PLE
+    /// (`runPle`), the final mixer (`forwardMixer`) and the head — which each
+    /// refuse a loaded source by name.
+    pub fn runLoadedLayers(self: *Model, ids: []const i64) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        self.checkConfigAgrees(loaded);
+
+        const tokens: u32 = @intCast(ids.len);
+        try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
+        try self.forwardLayerWalk(ids, tokens, 0);
+        assert(self.state.scope.count > 0);
+    }
+
+    /// One forward's ids as the loaded gather takes them.
+    fn embedIds(self: *Model, ids: []const i64) ![]const u32 {
+        assert(ids.len > 0);
+        assert(self.embed_ids.len >= ids.len);
+
+        for (ids, 0..) |id, index| {
+            if (id < 0 or id >= self.config.vocab_size) {
+                return error.IdOutOfRange;
+            } else {
+                self.embed_ids[index] = @intCast(id);
+            }
+        }
+        return self.embed_ids[0..ids.len];
     }
 
     /// Uploads the absolute positions of this forward.
@@ -1496,22 +1587,98 @@ pub const Model = struct {
             assert(self.state.hasLayer(index));
         }
         const layer_plan = self.plan.layer(index);
-        const weights = &self.fixture().layers[index];
         if (layer_plan.has_ple) {
             try self.runPle(ids, tokens);
         } else {
-            assert(weights.ple == null);
+            switch (self.weights) {
+                .fixture => assert(self.fixture().layers[index].ple == null),
+                .loaded => assert(self.plan.layer(index).has_ple == false),
+            }
         }
         try self.hyperMix(index, .attn, tokens, &self.state.stream_in);
+        if (self.probe) |probe| {
+            try self.capture(
+                &self.state.injection,
+                probe.attn_injection,
+                tokens,
+                self.config.hc_count,
+            );
+        } else {
+            assert(self.probe == null);
+        }
         switch (layer_plan.kind) {
             .linear_attention => try self.gdnBlock(index, tokens, recurrent_form),
             .indexed_attention => try self.attentionBlock(index, tokens, past),
         }
-        try self.inject(index, tokens);
+        if (self.probe) |probe| {
+            try self.capture(
+                &self.state.stream_out,
+                probe.block_out,
+                tokens,
+                self.config.hidden_size,
+            );
+        } else {
+            assert(self.probe == null);
+        }
+        try self.inject(index, .attn, tokens);
+        if (self.probe) |probe| {
+            try self.capture(
+                &self.state.hyper,
+                probe.hyper_after_attn,
+                tokens,
+                self.config.hyper_size(),
+            );
+        } else {
+            assert(self.probe == null);
+        }
         try self.hyperMix(index, .mlp, tokens, &self.state.stream_in);
+        if (self.probe) |probe| {
+            try self.capture(
+                &self.state.stream_in,
+                probe.moe_input,
+                tokens,
+                self.config.hidden_size,
+            );
+        } else {
+            assert(self.probe == null);
+        }
         try self.moeBlock(index, tokens);
-        try self.inject(index, tokens);
+        // The MoE block's output is whole on every rank (router, shared expert
+        // and routed experts are all computed in full), so this injection is
+        // not column-sliced. The block before it is: its `out_proj` is split
+        // over output rows, and the other ranks' columns arrive with the peer
+        // gather, which the loaded path does not wire (`Cluster`).
+        try self.inject(index, .mlp, tokens);
         assert(layer_plan.kind == self.plan.layer(index).kind);
+    }
+
+    /// Copies one phase buffer of `tokens` rows out of the device, when the
+    /// measurement probe asked for it. `width` is the row width the phase
+    /// wrote, read from the model's own geometry by the caller.
+    fn capture(
+        self: *Model,
+        buffer: *const cuda_context.DeviceBuffer,
+        target: ?[]f32,
+        tokens: u32,
+        width: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(width > 0);
+        assert(width == self.config.hidden_size or
+            width == self.config.hyper_size() or width == self.config.hc_count);
+        assert(buffer.bytes >= @as(u64, tokens) * width * 4);
+
+        if (target) |out| {
+            const values: usize = @as(usize, tokens) * width;
+            if (out.len < values) {
+                return error.ProbeTooSmall;
+            } else {
+                assert(out.len >= values);
+            }
+            try self.state.downloadF32(buffer, out[0..values]);
+        } else {
+            // Not requested.
+        }
     }
 
     /// Runs the PLE block: it adds its output into the residual itself.
@@ -1678,9 +1845,10 @@ pub const Model = struct {
     /// A block whose output is split over ranks writes only its own columns of
     /// `stream_out`, so the injection is told where they start and how many
     /// there are. The fixture's block writes the whole width.
-    fn inject(self: *Model, index: u32, tokens: u32) !void {
+    fn inject(self: *Model, index: u32, which: HcBlock, tokens: u32) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
+        which.check();
         assert(self.state.injection.bytes >=
             @as(u64, tokens) * self.config.hc_count * 4);
 
@@ -1689,7 +1857,19 @@ pub const Model = struct {
                 .first_row = 0,
                 .rows = self.config.hidden_size,
             },
+            // The MoE block's output is whole: the router, the shared expert
+            // and the routed experts are computed in full on every rank, so
+            // there is no column slice to keep. Only the block before it is
+            // row-parallel (`out_proj` split over output rows).
             .loaded => |loaded| blk: {
+                if (which == .mlp) {
+                    break :blk BlockColumns{
+                        .first_row = 0,
+                        .rows = self.config.hidden_size,
+                    };
+                } else {
+                    assert(which == .attn);
+                }
                 const layer = loaded.layer(index) orelse
                     return error.LayerNotBound;
                 const out_proj = layer.findTensor(.out_proj) orelse
@@ -1721,9 +1901,16 @@ pub const Model = struct {
         rows: u32,
     };
 
-    /// The final mixer before `lm_head`: no injection weights.
+    /// The final mixer before `lm_head`: no injection weights. It is the
+    /// model's, not a layer's, and `Loaded` binds no mixer tensor group, so the
+    /// loaded path refuses here rather than applying the f32 fixture mixer.
     fn forwardMixer(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
+
+        switch (self.weights) {
+            .loaded => return error.MixerNotWired,
+            .fixture => {},
+        }
         assert(self.fixture().mixer.inject == null);
 
         try self.hyperMixFixture(&self.fixture().mixer, tokens, &self.state.mixed);
@@ -1962,10 +2149,8 @@ pub const Model = struct {
     /// input and the output the surrounding phases usually supply: the
     /// embedding row (the block's input before the hyper-connection mix, which
     /// is still unwired) and a compact copy of this rank's `out_proj` rows.
-    /// `forwardLayers` still refuses the loaded path at `LayersNotWired`
-    /// because the mix, the injection and the MoE block read f32 weights the
-    /// checkpoint stores BF16; this method is how the block is proven until
-    /// they are wired, not a path around them.
+    /// `forwardLayers` runs the whole layer now (`runLoadedLayers`); this
+    /// method is the block measured on its own, not a path around it.
     ///
     /// `out` is `[ids.len][rows]` f32 row-major, `rows` from `stats`.
     pub fn runLoadedBlock(
@@ -2081,14 +2266,20 @@ pub const Model = struct {
 
     /// Adds the loaded layer's block output back into the residual streams, over
     /// the columns this rank's `out_proj` slice covers.
-    pub fn runLoadedInject(self: *Model, index: u32, tokens: u32) !void {
+    pub fn runLoadedInject(
+        self: *Model,
+        index: u32,
+        which: HcBlock,
+        tokens: u32,
+    ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
+        which.check();
         switch (self.weights) {
             .loaded => {},
             .fixture => return error.NotLoaded,
         }
-        try self.inject(index, tokens);
+        try self.inject(index, which, tokens);
     }
 
     /// The MoE block's router and **whole** shared expert on the checkpoint's
@@ -2108,8 +2299,8 @@ pub const Model = struct {
     /// half is the whole answer.
     ///
     /// **The routed experts are not here.** They read NVFP4 through the hot/cold
-    /// tier, which is the next lane; `moeBlock` therefore still refuses a loaded
-    /// layer, and `stream_out` is not written.
+    /// tier in `moeBlockRouted`, which is what `forwardLayer` reaches; this is
+    /// the shared-expert half on its own, and `stream_out` is not written.
     ///
     /// **The reversal path is kept, not deleted.** The 160-column kernel path is
     /// exact and tested (stage H's partial-tile oracle), and switching
@@ -2288,6 +2479,23 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
         const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        try self.moeBlockRouted(layer, tokens, provider);
+    }
+
+    /// The routed MoE block's one implementation: router, shared expert,
+    /// top-k, every selected expert through the provider, one combine into
+    /// `stream_out`. `forwardLayer` reaches it from `moeBlock`, with the
+    /// provider the loaded model installed; the stage-L harness reaches it
+    /// through `runLoadedMoe`, with a provider that also accumulates its
+    /// oracle. One body, one spelling of the arithmetic.
+    fn moeBlockRouted(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+    ) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
         const hidden: u32 = self.config.hidden_size;
         const intermediate: u32 = self.config.moe_intermediate_size;
         const top_k: u32 = self.config.num_experts_per_tok;
@@ -2641,6 +2849,18 @@ pub const Model = struct {
         assert(tokens > 0);
 
         var timer = try std.time.Timer.start();
+        switch (self.weights) {
+            .fixture => {},
+            .loaded => |loaded| {
+                const layer = loaded.layer(index) orelse
+                    return error.LayerNotBound;
+                const provider = self.expert_provider orelse
+                    return error.ExpertTierNotWired;
+                try self.moeBlockRouted(layer, tokens, provider);
+                self.timings.moe_ns += timer.lap();
+                return;
+            },
+        }
         const weights = &self.fixture().layers[index].moe;
         try self.project(
             &self.state.stream_in,

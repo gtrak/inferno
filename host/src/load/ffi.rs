@@ -269,6 +269,36 @@ pub struct MoeReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `LayerTotalReport`: the composed layer's
+/// every phase plus its total against `ref/layer.forward`, all measured on the
+/// forward's own run. Reported, never gated (plan.md 7e); `layer_rel_rms` is
+/// this rank's columns and `peer_rel_rms` is the columns the TP peer gather
+/// would supply, which the loaded path does not wire.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct LayerTotalReport {
+    pub layer: u32,
+    pub tokens: u32,
+    /// `out_proj` rows this rank holds.
+    pub rows: u32,
+    pub first_row: u32,
+    pub hidden: u32,
+    /// Bit `i` set when intermediate `i` is entirely finite.
+    pub finite: u32,
+    pub mixed_rel_rms: f64,
+    pub injection_rel_rms: f64,
+    pub block_rel_rms: f64,
+    pub injected_rel_rms: f64,
+    pub mlp_mixed_rel_rms: f64,
+    pub router_rel_rms: f64,
+    pub shared_rel_rms: f64,
+    pub routed_rel_rms: f64,
+    pub moe_rel_rms: f64,
+    pub layer_rel_rms: f64,
+    pub peer_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
 /// The mirror of `model/loaded.zig`'s `ColdSlabReport`: one cold expert's slab
 /// image, dequantised once from the image and once from the checkpoint
 /// tensors directly. Zero relative RMS is the claim.
@@ -418,6 +448,13 @@ unsafe extern "C" {
         ids: *const u32,
         count: u32,
         report: *mut MoeReport,
+    ) -> i32;
+    fn inferno_model_layer_total_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        report: *mut LayerTotalReport,
     ) -> i32;
     fn inferno_model_cold_slab_loaded(
         model: *mut inferno_loaded_model,
@@ -1014,6 +1051,27 @@ impl LoadedModel {
         // valid out-parameter.
         check(unsafe {
             inferno_model_run_moe_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Runs the **one forward's** decoder-layer walk over a loaded layer and
+    /// returns every phase of that run plus the layer total against
+    /// `ref/layer.forward` over the same widened checkpoint bytes.
+    pub fn run_layer_total(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+    ) -> Result<LayerTotalReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = LayerTotalReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_layer_total_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
         })?;
         Ok(report)
     }
