@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 14 — I-017c K: borrowed tier + cold-slab proof; the fetch pool is blocked — merged 4d16ff5
+
+**M1 green.** `ExpertTier.initOnArena(...)` borrows the load arena and the workspace pool, allocating only the pinned
+host tier; `SwapSet.initHot` separates fixed hot slots (never evicted) from an LRU fetch pool; slab ids are dense -
+0..127 hot at `load_arena + fixed_region + slab*stride`, 128..511 cold at host slot `id-128`.
+
+**Cold-slab assembly proven** on the real checkpoint (expert 128): 12 records, image 2,764,884 B, FNV
+0xbb02fe57311c7e87, **rel_rms 0.000e0** between dequantising via the assembled offsets and via each projection's own
+tensors. That proof found a real sizing bug: `slabBytes` truncates the last 60 B of the aligned image; the tier must
+use `slabImageBytes`.
+
+**M2 blocked, by a missing plan term rather than a pool-size preference.** With the real load open: plan promises
+35,833,568 B of workspace, `cuMemGetInfo` reports 3,735,552 B free, and one 2,768,896 B slab fails to allocate. The
+model's own **kernel modules consume the workspace the plan promised them.** That is the **third missing VRAM term
+found by measured shortfall** - state, workspace, now modules - and none was discoverable by inspection. The pattern
+is now explicit: every term the plan omits shows up as a `cuMemAlloc` failure at the far end.
+
+**Review fix:** the real-layer test printed "BLOCKED: ..." and returned, i.e. it was green while the tier was
+untested. It now panics with the measured numbers and names the fix. Default (no-checkpoint) gate stays green.
+
 ## Stage 12 — I-017c H: exact partial column tiles — merged 0112028
 
 The 160-column wall was in the LAUNCHER, not the kernel: `moe_dense_f32_gemm` already zero-filled past `n_cols`,
