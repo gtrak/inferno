@@ -195,6 +195,15 @@ pub struct Step {
 /// let model: Model = unsafe { std::mem::zeroed() };
 /// require_send(model); // error[E0277]: `*mut inferno_model` cannot be sent
 /// ```
+///
+/// `!Sync` follows from the same raw pointer, so even a shared reference is
+/// unusable from a second thread:
+///
+/// ```compile_fail
+/// use inferno_host::engine::handles::Model;
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<Model>(); // error[E0277]: `*mut inferno_model` cannot be shared
+/// ```
 pub struct Model {
     raw: *mut inferno_model,
 }
@@ -284,6 +293,22 @@ impl Drop for Model {
 /// let mut sequence = model.sequence(&[1u32]).expect("open");
 /// model.close(); // error[E0505]: cannot move out of `model` because it is borrowed
 /// let _ = sequence.step().is_ok();
+/// ```
+///
+/// A sequence is `!Send` and `!Sync` for the same reason the model is: the
+/// core's context is one thread's at a time, and a handle sent to another
+/// thread must be a compile error, not a runtime refusal the core might miss:
+///
+/// ```compile_fail
+/// use inferno_host::engine::handles::Sequence;
+/// fn require_send<T: Send>() {}
+/// require_send::<Sequence<'static>>(); // error[E0277]: `*mut inferno_seq` cannot be sent
+/// ```
+///
+/// ```compile_fail
+/// use inferno_host::engine::handles::Sequence;
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<Sequence<'static>>(); // error[E0277]: `*mut inferno_seq` cannot be shared
 /// ```
 pub struct Sequence<'m> {
     raw: *mut inferno_seq,
