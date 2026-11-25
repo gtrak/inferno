@@ -197,6 +197,7 @@ Judgment rules that go with it:
 | C | sampler (temp/top-k/top-p, seeded) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
 | D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
+| F | expert pool sized from the working set | `issue-049-expert-pool-working-set.md` | 45 min | 16 ids + real_quality unchanged; cold-fetch ratio collapses |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
 gate itself; it does not re-run a gate the worker already pasted.
@@ -226,7 +227,10 @@ With the indexer at its memory bound the practical band is 20–40 % of ceiling.
 clears 150 with margin; the FP8-dense row clears it on paper and needs the measured confirmation. The
 alternative is to restate the target at ~100–150 tok/s at 262k. **Waiting on the user.**
 
-**D2 — expert residency / EP=4 (I-049, not yet written).** Tonight's ~340 ms/token at 262k is 91.7 % cold
-selections at 766 µs/slab in single-device replica mode. EP=4 plus pinned tier changes both the fetch
-economics and the graph-capture story. This is a multi-day design change, so it waits for the user too —
-but it is now on the critical path of *both* D1 and the graph lever.
+**D2 — resolved by measurement into a lane (I-049), no decision needed yet.** The ~340 ms/token at 262k is
+not a fetch-bandwidth problem: the pool is carved from the leftovers beside the 16 GiB arena and the driver
+hands back **27.6 MiB = 10.5 slabs**, against a **1.24 GiB per-token working set** (480 selections, 91.7 %
+cold). So it is a capacity bug, and the arithmetic fix is already written into the lane: replica → TP dense
+frees **1.80 GiB = 699 slabs**, and EP=4 cuts the working set to **0.31 GiB**. The 16 exact ids are the
+acceptance, which makes the TP move safe to *try* rather than assume. It stays the user's call only if it
+turns out TP placement changes the ids and the architecture has to move.
