@@ -16,9 +16,10 @@
 //! spellings of an offset would make the check a tolerance, so there is one.
 //!
 //! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
-//! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and the
-//! weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
-//! layer 3, an indexed-attention block — are bound. The head *runs* inside
+//! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and
+//! the weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
+//! layer 3, an indexed-attention block — are bound, including each layer's two
+//! hyper-connection blocks, router and shared expert. The head *runs* inside
 //! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
 //! it is not the model's answer: there are no decoder layers in the path and no
 //! final mixer, so the logits are the head applied to the raw embedding row
@@ -31,15 +32,15 @@
 //! no product of its own (target state invariant 1).
 //!
 //! **Where the next lane plugs in.** `Binder.add` is the seam: every role the
-//! forward reads gets its view there. The weights of the two staged layers are
-//! bound and probed per tensor (`probeLayer`), which is the honest localiser;
-//! what is *not* wired is the layer block itself — GDN's conv, chunked UT-scan
-//! and gated norm, and attention's softmax over the KV cache. Those blocks read
-//! f32 weights in the kernels (`hyperMix`'s norm/mix matrices, the GDN conv taps
-//! and the gated-norm weight), so wiring them means a BF16 variant of each, not
-//! a copy into f32 (that copy is the 13 GB trap). Until one exists
-//! `Model.forwardLayers` refuses a loaded model with `error.LayersNotWired`
-//! rather than mixing dtypes silently.
+//! forward reads gets its view there, and `probeLayer` measures each one
+//! against the fp32 oracle. What is *not* wired is the layer block itself:
+//! GDN's conv, chunked UT-scan and gated norm, and attention's softmax over the
+//! KV cache. Those blocks read f32 weights in the kernels (`hyperMix`'s
+//! norm/mix matrices, the GDN conv taps and the gated-norm weight), so wiring
+//! them means a BF16 variant of each or a projected-and-converted activation
+//! path, not a copy of the weights into f32 (that copy is the 13 GB trap).
+//! Until one exists `Model.forwardLayers` refuses a loaded model with
+//! `error.LayersNotWired` rather than mixing dtypes silently.
 
 const std = @import("std");
 
@@ -60,18 +61,16 @@ const bf16_bytes: u64 = 2;
 /// Tokens one forward of this model may cover.
 ///
 /// The placement's reservation bounds it, and the reservation is not ours to
-/// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` trimmed
-/// to the VRAM left after the weights, and the forward's activation buffers are
-/// carved out of exactly those bytes. Measured on the real checkpoint at context
-/// 4,096 (rank 0, one layer cache): 46,305,280 B carved of 49,688,576 B reserved
-/// for 5 tokens, and 17,010,688 B for one — 7.3 MB per additional token, of
-/// which the MoE combine buffer (`moe_expert_out`, 512 experts x hidden x 4) is
-/// 5.2 MB, a buffer neither the head nor layer 0 reads. Six tokens needs 51.4 MB
-/// and does not fit. The head pass chunks by this number rather than by the
-/// caller's id count, and its logits are bit-identical either way (pinned in
-/// `host/tests/real_logits.rs`). Raising it further is a plan change — a larger
-/// reservation, or a forward buffer set that stops sizing the MoE combine
-/// buffer by the expert count — not a constant here.
+/// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` at the
+/// plan's context, and the forward's activation buffers are carved out of
+/// exactly those bytes. Measured on the real checkpoint at context 4,096 (rank
+/// 0, one layer cache): 46,305,280 B carved for 5 tokens and 17,010,688 B for
+/// one — 7.3 MB per additional token, of which the MoE combine buffer
+/// (`moe_expert_out`, 512 experts x hidden x 4) is 5.2 MB, a buffer neither the
+/// head nor layer 0 reads. The head pass chunks by this number rather than by
+/// the caller's id count, and its logits are bit-identical either way (pinned
+/// in `host/tests/real_logits.rs`). Raising it is a plan decision — it spends
+/// the reservation the placement now carries in full — not a constant here.
 const token_bound: u32 = 5;
 
 /// Return codes, taken from the load boundary rather than restated: one
@@ -88,6 +87,9 @@ pub const code_offset_mismatch: i32 = 6;
 pub const code_tensor: i32 = 7;
 /// A device call or a kernel refused.
 pub const code_device: i32 = 8;
+/// The arena's tail is not the state region the placement reserved: opening
+/// would carve KV and recurrent state out of bytes sized for something else.
+pub const code_state_not_reserved: i32 = 9;
 
 /// Everything this module can refuse, as a closed set.
 pub const BindError = error{
@@ -104,6 +106,10 @@ pub const BindError = error{
     Driver,
     /// A host buffer for one layer's probe could not be allocated.
     OutOfMemory,
+    /// The arena does not carry the state region the placement promised. The
+    /// loaded forward sizes its carve from the placement, so a short arena is
+    /// a plan defect and a refusal, never a smaller cache.
+    StateNotReserved,
 };
 
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
@@ -133,6 +139,13 @@ fn bytesFor(rows: u32, cols: u32) u64 {
 /// One weight view of a decoder layer, bound for the stage-B probe: the same
 /// bytes the layer's kernels will read, plus the header's own `ref` so the
 /// probe can read the *mapping* for its f32 oracle without a second reader.
+///
+/// Every role the layer reads is bound, not just the attention block's nine:
+/// the hyper-connection blocks, the router and the shared expert are the same
+/// bytes the block kernels take, and binding them here is what makes the probe
+/// a per-tensor statement about the layer. What is still *not* wired is the
+/// block arithmetic itself (GDN's conv, UT-scan and gated norm, attention's
+/// softmax, the routed experts) — see `Model.forwardLayers`.
 pub const LayerTensor = struct {
     ref: manifest.TensorRef,
     role: manifest.Role,
@@ -157,10 +170,11 @@ pub const LayerTensor = struct {
     }
 };
 
-/// Largest number of layer views this stage binds: the nine tensors of a
-/// GatedDeltaNet block and the nine of an indexed-attention block, for the two
-/// layers the issue stages.
-pub const layer_tensor_max: u32 = 18;
+/// Largest number of layer views this stage binds: every role of a decoder
+/// block that the real path reads — the two hyper-connection blocks (4
+/// tensors each), the attention block (9), the router, the shared expert and
+/// its gate (5) — for the two layers the issue stages. 22 + 22.
+pub const layer_tensor_max: u32 = 44;
 
 /// One line of the stage-B report: a tensor this rank bound, the bytes the
 /// kernel read, and how far the kernel's product is from an f32 dot product
@@ -320,46 +334,26 @@ pub const Model = struct {
         const shards = self.plan.shards orelse return BindError.NotPlanned;
         const rank = &shards.ranks[self.rank];
         const reserved = rank.arena_bytes - rank.state_offset;
-        const full = rank.kv_bytes + rank.state_bytes;
         if (reserved == 0 or reserved != rank.reserved_bytes) {
-            return BindError.NoArena;
+            return BindError.StateNotReserved;
         } else {
-            assert(reserved <= full);
+            assert(reserved == rank.reserved_bytes);
         }
         // The plan's context is READ, never inferred: it is the number of KV
         // rows the carve will spend and the number the reservation was sized
-        // from. The arena can carry *less* than the placement reserved (the
-        // reservation is trimmed to the VRAM left after the weights), so the
-        // shortfall is stated here rather than discovered as a late refusal.
+        // from. A short arena is refused by name, not ground through.
         const context_tokens = self.plan.context_tokens;
         assert(context_tokens > 0);
-        const kv_per_layer = placement.kvBytesPerLayerToken() * context_tokens;
-        if (reserved < kv_per_layer) {
-            std.debug.print(
-                "loaded: the state region is {d} B; one full-attention " ++
-                    "layer's KV at context {d} is {d} B\n",
-                .{ reserved, context_tokens, kv_per_layer },
-            );
-            return BindError.NoArena;
-        } else {
-            assert(reserved >= kv_per_layer);
-        }
+        try checkStateReservation(rank.kv_bytes, rank.state_bytes, reserved);
         std.debug.print(
-            "loaded: plan context {d}; placement reserved kv {d} + state " ++
-                "{d} = {d} B, the arena carries {d} B, {d} B short (the free " ++
-                "VRAM went to weights and the {d} B workspace); one KV layer " ++
-                "is {d} B, so {d} of {d} full-attention layers fit\n",
+            "loaded: plan context {d}; arena carries kv {d} + state {d} = " ++
+                "{d} B, {d} B of workspace free beside it\n",
             .{
                 context_tokens,
                 rank.kv_bytes,
                 rank.state_bytes,
-                full,
                 reserved,
-                full - reserved,
-                shard.workspace_bytes,
-                kv_per_layer,
-                reserved / kv_per_layer,
-                placement.full_attention_layers,
+                rank.placement.vram_bytes - rank.arena_bytes,
             },
         );
         // A KV cache is `context_tokens` rows; the model's own position limit is
@@ -763,6 +757,32 @@ pub const Model = struct {
     }
 };
 
+/// The reservation a loaded forward opens on: the arena's tail past the
+/// weights must carry every KV byte and every state byte the placement
+/// promised. The carve is sized from the placement, so a short arena is a
+/// plan defect; opening on it would let the carve spend bytes that belong to
+/// the workspace instead.
+fn checkStateReservation(
+    kv_bytes: u64,
+    state_bytes: u64,
+    reserved_bytes: u64,
+) !void {
+    assert(kv_bytes > 0);
+    assert(state_bytes > 0);
+
+    const full = kv_bytes + state_bytes;
+    if (reserved_bytes < full) {
+        std.debug.print(
+            "loaded: the arena carries {d} B of state; the placement " ++
+                "reserved kv {d} + state {d} = {d} B\n",
+            .{ reserved_bytes, kv_bytes, state_bytes, full },
+        );
+        return BindError.StateNotReserved;
+    } else {
+        assert(reserved_bytes >= full);
+    }
+}
+
 /// The two decoder layers this stage binds: layer 0 is a GatedDeltaNet block,
 /// layer 3 an indexed-attention block (`config.layer_types`).
 const staged_layers = [_]u32{ 0, 3 };
@@ -882,10 +902,22 @@ const Binder = struct {
         assert(item.rows > 0);
 
         const layer = item.layer orelse return;
-        if (!isStaged(layer) or !isAttentionRole(item.role)) {
+        if (!isStaged(layer) or !isBoundRole(item.role)) {
             return;
         } else {
             assert(isStaged(layer));
+        }
+        if (item.ref.dtype != .bf16) {
+            // Every view the probe reads is widened as bf16: one tensor of
+            // another dtype would be read as the wrong bytes, so it is named
+            // before a view exists.
+            std.debug.print(
+                "loaded: layer {d} role {s} is {s}, not bf16\n",
+                .{ layer, @tagName(item.role), @tagName(item.ref.dtype) },
+            );
+            return BindError.WrongDtype;
+        } else {
+            assert(item.ref.dtype == .bf16);
         }
         const model = self.model;
         if (model.layer_count >= layer_tensor_max) {
@@ -927,13 +959,21 @@ fn isStaged(layer: u32) bool {
     return false;
 }
 
-/// The roles of the two attention blocks: GatedDeltaNet's nine tensors and
-/// indexed attention's nine, including the QSA indexer.
-fn isAttentionRole(role: manifest.Role) bool {
+/// The roles of a staged decoder block: the two hyper-connection blocks, the
+/// attention block (GDN's nine tensors or indexed attention's nine, the QSA
+/// indexer included), the router, the shared expert and its gate. Everything
+/// the layer's kernels read is here; nothing the walk emits for another layer
+/// kind is.
+fn isBoundRole(role: manifest.Role) bool {
     assert(manifest.all_roles.len == std.meta.fields(manifest.Role).len);
     assert(@intFromEnum(role) < manifest.all_roles.len);
 
     return switch (role) {
+        .attn_hyper_connection,
+        .mlp_hyper_connection,
+        .router_gate,
+        .shared_expert,
+        .shared_expert_gate,
         .linear_attn,
         .q_proj,
         .k_proj,
@@ -1475,6 +1515,7 @@ fn codeFor(err: anyerror) i32 {
         BindError.NoArena,
         BindError.OutOfMemory,
         => code_refused,
+        BindError.StateNotReserved => code_state_not_reserved,
         BindError.OffsetMismatch,
         BindError.CopyMismatch,
         => code_offset_mismatch,
@@ -1533,6 +1574,27 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
     try std.testing.expectError(
         BindError.CopyMismatch,
         verifyCopies(extents[0..], copies[0..1]),
+    );
+}
+
+test "a reservation short on state is refused, not carved" {
+    const kv = placement.kvBytesPerRank(4_096);
+    const state = placement.stateBytesPerRank();
+    try std.testing.expectEqual(@as(u64, 50_331_648), kv);
+    try std.testing.expectEqual(@as(u64, 32_500_000), state);
+    // What the plan promises at context 4,096 is what the arena must carry.
+    try checkStateReservation(kv, state, kv + state);
+    // One byte short is a plan defect, not a smaller cache.
+    try std.testing.expectError(
+        BindError.StateNotReserved,
+        checkStateReservation(kv, state, kv + state - 1),
+    );
+    // The stage C defect in its own numbers: the arena carried 49,688,576 B
+    // against the plan's 82,831,648 B, 33,143,072 B short.
+    try std.testing.expectEqual(@as(u64, 82_831_648), kv + state);
+    try std.testing.expectError(
+        BindError.StateNotReserved,
+        checkStateReservation(kv, state, 49_688_576),
     );
 }
 

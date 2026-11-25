@@ -8,7 +8,7 @@
 //!   outside the borrowed bytes, and a witness that can actually disagree. They
 //!   run in the default suite and touch no checkpoint: they are the tests that
 //!   have to fail if the pipeline is reverted to "trust the plan".
-//! * **the real load** — 65,667,551,616 B into four cards, behind
+//! * **the real load** — 65,534,840,064 B into four cards, behind
 //!   `INFERNO_SHARD_LOAD=1`, reproducing I-017a's byte totals, extent count and
 //!   witness count on the same artifact.
 //!
@@ -29,18 +29,24 @@ use inferno_host::load::{
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded I-017a baseline, measured with nothing else holding a CUDA
-/// context: 65,667,551,616 B in 43,738 extents per rank, 16,416,887,904 B a
-/// rank, 87 read-back windows a rank.
+/// context: 65,534,840,064 B in 43,594 extents per rank, 16,383,710,016 B a
+/// rank, 87 read-back windows a rank, 3,544 hot slabs.
+///
+/// I-017a's own figures were 65,667,551,616 B, 16,416,887,904 B and 3,556 hot.
+/// The difference is exactly 12 slabs: the plan now keeps the forward's 32 MiB
+/// workspace (plus the fixed region's 2,304 B of page rounding) free before it
+/// keeps a slab, so the arena can carry the whole KV + state reservation
+/// instead of being trimmed to what the hot set left over.
 ///
 /// The resident set follows **free VRAM**, so it is only held to these figures
 /// when the measured free VRAM is the baseline's; anything else is reported as
 /// a difference, because a difference here is a finding and not a tolerance.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 43_738;
-const BASELINE_RESIDENT: u64 = 16_416_887_904;
-const BASELINE_TOTAL: u64 = 65_667_551_616;
+const BASELINE_EXTENTS: u64 = 43_594;
+const BASELINE_RESIDENT: u64 = 16_383_710_016;
+const BASELINE_TOTAL: u64 = 65_534_840_064;
 const BASELINE_VERIFIED: u64 = 87;
-const BASELINE_HOT_SLABS: u32 = 3_556;
+const BASELINE_HOT_SLABS: u32 = 3_544;
 const SLAB_COUNT: u32 = 6_144;
 
 /// Whether the 52 GB load was asked for. Without it this file's real-load test

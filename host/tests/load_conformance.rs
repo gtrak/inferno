@@ -31,7 +31,13 @@ type RowRanges = Vec<(u32, u64, u64)>;
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded I-017a baseline, measured on this machine with nothing else
-/// holding a CUDA context: 65,667,551,616 B in 43,738 extents per rank.
+/// holding a CUDA context: 65,534,840,064 B in 43,594 extents per rank.
+///
+/// I-017a's resident figure was 16,416,887,904 B per rank (65,667,551,616 B for
+/// the fleet) with 3,556 slabs hot. The plan now holds the forward's 32 MiB
+/// workspace, plus the fixed region's page rounding, free before it keeps a
+/// slab, which costs exactly 12 slabs and lets the arena carry the whole KV +
+/// state reservation.
 ///
 /// The resident set and the extent count follow **free VRAM** — one more slab
 /// fitting moves both — so they are only held to these figures when the
@@ -39,9 +45,9 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// difference, because a difference here is a finding and not a tolerance. The
 /// totals below them are properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 43_738;
-const BASELINE_RESIDENT: u64 = 16_416_887_904;
-const BASELINE_TOTAL: u64 = 65_667_551_616;
+const BASELINE_EXTENTS: u64 = 43_594;
+const BASELINE_RESIDENT: u64 = 16_383_710_016;
+const BASELINE_TOTAL: u64 = 65_534_840_064;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.

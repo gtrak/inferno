@@ -56,12 +56,13 @@
 //! the tree that a reader can confuse:
 //!
 //! * **the checkpoint's** — `weights/shard.zig` against the shipping NVFP4
-//!   artifact, which at context 4,096 and 16.5 GB free is 3,556 hot slabs of
-//!   6,144. That is the number a load reports, and the number this module's
-//!   [`CoreRankPlan::hot_slabs`] carries.
+//!   artifact, which at context 4,096 and 16.5 GB free is 3,544 hot slabs of
+//!   6,144 once the forward's workspace (and the fixed region's page rounding)
+//!   is held back. That is the number a load reports, and the number this
+//!   module's [`CoreRankPlan::hot_slabs`] carries.
 //! * **the design's** — `mem/placement.zig` against the requantised table I-020
 //!   has to hit (1.65 GB of fixed weights instead of 6.59 GB, 2.61 MB slabs
-//!   instead of 2.76 MB), which at the 262,144-token target is ~4,440 hot.
+//!   instead of 2.76 MB), which at the 262,144-token target is 4,431 hot.
 //!
 //! They differ because the *questions* differ: context (KV at 262k costs 3.17 GB
 //! more a rank than at 4k), the fixed set (the dense path is still BF16 on
