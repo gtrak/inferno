@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 18 — I-017c O: PLE on real bytes; table provably paged — merged 9aa4184
+
+`runPle` is one body for both weight sources. `openPleLoaded` proves the checkpoint's n-gram index equals
+`ple.deriveHeadTable`'s (16 heads, offsets/sizes/multipliers from i64 tensors), maps the e4m3 table (128 shards x
+2,500,012 rows, scale 1.993179e-4).
+
+Per-phase vs ref/ple.zig over the same widened bytes: **ids 0 of 80 mismatched** (integers, no tolerance), **gather
+0.000e0** (dtype-exact decode of the checkpoint's own bytes), key_proj 1.247e-7, value_proj 2.791e-7, gate 4.389e-7,
+norm_conv 5.266e-7, dilated conv 4.302e-7, conv ring 5.266e-7, **block 4.227e-7**, two runs bit-identical. The id
+agreement is the important one: with a 47.7 GiB table the likely failure is reading the wrong rows, not arithmetic.
+
+**Residency measured:** resident 1.60 -> 1.67 GB across the block; process peak **40.67 GB, below the 47.7 GiB table
+alone** - the table is demand-paged through the mapping, never resident.
+
+**M2 blocked by the measurement harness, not the engine:** `measureLayerTotal` keys probe captures by PHASE (a second
+layer overwrites attn_injection/hyper_after_attn/moe_input/block_out) and holds one ExpertArena for one route (a
+two-layer walk died `index out of bounds: 70 of 70` - 100 selections, room for 70). The two-layer carve itself fits
+(49,655,808 B of 82,831,648 reserved) and layer 1 binds with 22 views finite. Also: ref/layer.forward cannot evaluate
+layer 1's PLE because ref_ple's shards are dense f32 (191 GB), so the reference must take the device's PLE increment.
+
 ## Stage 17 — I-017c N: replica mode - layer 0's total is a DTYPE number — merged 9d2d655
 
 **2.376e-3 over all 2,560 columns, peer 0.000e0** (bf16's 2^-9 = 1.95e-3). The structural 4.790e-1 is gone: replica
