@@ -80,6 +80,33 @@ pub const Bf16Matrix = struct {
     }
 };
 
+/// One hyper-connection block's three mix tensors, bf16 as the checkpoint
+/// stores them: the per-stream norm weight, the low-rank down and up
+/// projections. A decoder layer's block adds a fourth (its injection weights);
+/// the final mixer has none (`use_combine = false`).
+const HcBf16 = struct {
+    norm: Bf16Matrix,
+    mix_down: Bf16Matrix,
+    mix_up: Bf16Matrix,
+
+    /// Checks the three views against the config's hyper-connection shape. A
+    /// wrong view is a refusal, not a product.
+    fn check(self: HcBf16, config: fixtures.RefConfig) void {
+        assert(config.hc_lowrank > 0);
+        assert(config.hc_count > 0);
+
+        self.norm.check();
+        self.mix_down.check();
+        self.mix_up.check();
+        const hyper: u64 = config.hyper_size();
+        assert(self.norm.rows * self.norm.cols == hyper);
+        assert(self.mix_down.rows == config.hc_lowrank);
+        assert(self.mix_down.cols == hyper);
+        assert(self.mix_up.rows == hyper);
+        assert(self.mix_up.cols == config.hc_lowrank);
+    }
+};
+
 /// One weight matrix of *either* kind the forward reads: the tiny fixture's f32
 /// upload or the real checkpoint's BF16 view into the loaded arena. The head
 /// already had both spellings; naming the union is what lets one `Model` carry
@@ -386,6 +413,45 @@ pub const LoadedLayer = struct {
     }
 };
 
+/// The final hyper-connection mixer's tensors: the mix before `lm_head`.
+///
+/// It is the model's, not a layer's — `manifest.final_mixer` — and it carries
+/// three views where a decoder layer's block carries four, because
+/// `use_combine` is false and there are no injection weights.
+pub const LoadedMixer = struct {
+    /// bf16 `[1, hyper]`: the per-stream norm weight, read as `1 + weight`.
+    norm: Bf16Matrix,
+    /// bf16 `[hc_lowrank, hyper]`.
+    mix_down: Bf16Matrix,
+    /// bf16 `[hyper, hc_lowrank]`.
+    mix_up: Bf16Matrix,
+
+    /// The `HcBf16` view the launch takes.
+    pub fn block(self: LoadedMixer) HcBf16 {
+        assert(self.norm.rows > 0);
+        assert(self.mix_down.rows > 0);
+
+        return .{
+            .norm = self.norm,
+            .mix_down = self.mix_down,
+            .mix_up = self.mix_up,
+        };
+    }
+
+    /// Checks the three views are the checkpoint's own bytes, in the shapes the
+    /// mix reads them in.
+    pub fn check(self: LoadedMixer) void {
+        assert(self.norm.rows > 0);
+        assert(self.mix_down.rows > 0);
+
+        self.norm.check();
+        self.mix_down.check();
+        self.mix_up.check();
+        assert(self.mix_up.rows == self.mix_down.cols);
+        assert(self.mix_up.cols == self.mix_down.rows);
+    }
+};
+
 /// The real checkpoint's weights as the forward reads them: views into the
 /// loaded arena, bound by `model/loaded.zig` from the same walk the loader
 /// copied to. No byte offset is computed here.
@@ -398,6 +464,8 @@ pub const Loaded = struct {
     head_first: u32,
     /// The decoder layers this source has bound.
     layers: []const LoadedLayer,
+    /// The final mixer before `lm_head`.
+    mixer: LoadedMixer,
     hidden: u32,
     vocab: u32,
 
@@ -419,6 +487,7 @@ pub const Loaded = struct {
             bf16_bytes);
         assert(self.head_first + self.head.rows <= self.vocab);
         self.head.check();
+        self.mixer.check();
         for (self.layers) |bound| {
             for (bound.tensors) |tensor| {
                 if (tensor.role > manifest_role_max or
@@ -1536,11 +1605,10 @@ pub const Model = struct {
 
     /// One forward over `ids`, writing the logits of every row.
     ///
-    /// The whole-model path refuses a loaded source by name: the final mixer is
-    /// the one mixer tensor group `Loaded` does not bind, so `forwardMixer` has
-    /// nothing to read and the head would be applied to a stale `mixed`. The
-    /// decoder layers themselves are the same walk and run through
-    /// `runLoadedLayers`.
+    /// The one forward for either weight source: the embedding gather, the
+    /// decoder-layer walk, the final mixer and `lm_head`. A loaded source walks
+    /// the layers `Loaded` bound, so a layer that was never bound refuses by
+    /// name (`error.LayerNotBound`) instead of being skipped.
     pub fn forward(self: *Model, ids: []const i64) !void {
         var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
@@ -1552,7 +1620,11 @@ pub const Model = struct {
 
         switch (self.weights) {
             .fixture => try self.loadEmbedding(ids, tokens),
-            .loaded => return error.MixerNotWired,
+            .loaded => |loaded| try self.loadEmbeddingLoaded(
+                loaded,
+                try self.embedIds(ids),
+                tokens,
+            ),
         }
         self.timings.embed_ns += timer.lap();
         try self.forwardLayers(ids, tokens, past);
@@ -1641,17 +1713,17 @@ pub const Model = struct {
         }
     }
 
-    /// Runs every layer in the scope over a loaded model's bound layers,
-    /// leaving each phase's buffers where `forward` leaves them. The whole-stack
-    /// caller: with three staged layers (0, 1, 3) the first unbound one, layer 2,
-    /// refuses by name, so today the measurement calls `runLoadedLayer` for the
-    /// layer it reports.
+    /// Runs every layer in the scope over a loaded model's bound layers, then
+    /// the final mixer, leaving each phase's buffers where `forward` leaves
+    /// them. A layer this source did not bind refuses by name
+    /// (`error.LayerNotBound`), so a partial bind cannot be mistaken for a
+    /// whole stack.
     ///
     /// It is `forward`'s own walk, not a second forward: the embedding is the
-    /// loaded gather `forward` would use, the layer walk is `forwardLayerWalk`,
-    /// and the only phases it does not reach are the whole-model ones — PLE
-    /// (`runPle`), the final mixer (`forwardMixer`) and the head — which each
-    /// refuse a loaded source by name.
+    /// loaded gather `forward` would use, the layer walk is
+    /// `forwardLayerWalk`, the last mix is `forwardMixer`, and the only phases
+    /// it does not reach are the two whole-model ones — PLE (`runPle`) and the
+    /// head — which each refuse a loaded source by name.
     pub fn runLoadedLayers(self: *Model, ids: []const i64) !void {
         const loaded = switch (self.weights) {
             .loaded => |source| source,
@@ -1663,8 +1735,27 @@ pub const Model = struct {
 
         const tokens: u32 = @intCast(ids.len);
         try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
-        try self.forwardLayerWalk(ids, tokens, 0);
+        try self.forwardLayers(ids, tokens, 0);
         assert(self.state.scope.count > 0);
+    }
+
+    /// The final mixer alone, over the hyper streams of `ids`'s embedding row:
+    /// the gather the walk starts from, then `forwardMixer`, leaving
+    /// `state.mixed` for the caller. It is the forward's own last mix, and it is
+    /// the entry point `model/loaded.zig` measures against `ref/hc.zig`.
+    pub fn runMixerBlock(self: *Model, ids: []const i64) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        self.checkConfigAgrees(loaded);
+
+        const tokens: u32 = @intCast(ids.len);
+        try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
+        try self.forwardMixer(tokens);
+        assert(self.state.mixed.bytes > 0);
     }
 
     /// The loaded PLE block alone, over `ids`: the embedding gather the walk
@@ -1969,25 +2060,55 @@ pub const Model = struct {
             return error.LayerNotBound;
         const inject_weight = layer.findKind(kinds[3]) orelse
             return error.LayerNotBound;
-        if (mix_down.rows != self.config.hc_lowrank) {
-            return error.LayerNotBound;
-        } else {
-            assert(mix_down.rows == self.config.hc_lowrank);
-        }
-        assert(mix_up.cols == self.config.hc_lowrank);
-        assert(norm.rows * norm.cols == self.config.hyper_size());
-        assert(inject_weight.rows == self.config.hc_count);
+        try self.launchHyperMixBf16(
+            .{ .norm = norm, .mix_down = mix_down, .mix_up = mix_up },
+            inject_weight,
+            tokens,
+            mixed,
+        );
+    }
+
+    /// One bf16 hyper-connection launch over `x` into `mixed`.
+    ///
+    /// `inject` is the block's injection weights, or null for the final mixer,
+    /// whose `use_combine` is false: the kernel reads a null pointer as "no
+    /// injection" and writes no `state.injection`, so the model's last mix is
+    /// this kernel and not a second one.
+    fn launchHyperMixBf16(
+        self: *Model,
+        weights: HcBf16,
+        inject_weights: ?Bf16Matrix,
+        tokens: u32,
+        mixed: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        weights.check(self.config);
+
+        const inject_pointer = if (inject_weights) |matrix| blk: {
+            matrix.check();
+            if (matrix.rows != self.config.hc_count) {
+                return error.LayerNotBound;
+            } else {
+                assert(matrix.rows == self.config.hc_count);
+            }
+            break :blk matrix.data.pointer;
+        } else 0;
+        const injection_pointer = if (inject_weights != null)
+            self.state.injection.pointer
+        else
+            0;
         try elementwise.launchHyperMixBf16(
             &self.elementwise_kernels,
             self.ple.stream.handle,
             .{
                 .input = self.state.hyper.pointer,
-                .norm_weight = norm.data.pointer,
-                .mix_down = mix_down.data.pointer,
-                .mix_up = mix_up.data.pointer,
-                .inject_weight = inject_weight.data.pointer,
+                .norm_weight = weights.norm.data.pointer,
+                .mix_down = weights.mix_down.data.pointer,
+                .mix_up = weights.mix_up.data.pointer,
+                .inject_weight = inject_pointer,
                 .mixed = mixed.pointer,
-                .injection = self.state.injection.pointer,
+                .injection = injection_pointer,
                 .weights = .bf16,
             },
             self.hyperShape(tokens),
@@ -2057,18 +2178,31 @@ pub const Model = struct {
     };
 
     /// The final mixer before `lm_head`: no injection weights. It is the
-    /// model's, not a layer's, and `Loaded` binds no mixer tensor group, so the
-    /// loaded path refuses here rather than applying the f32 fixture mixer.
+    /// model's, not a layer's, so it has its own three bound views rather than
+    /// a `LoadedLayer` entry — and it is the same kernel a decoder block's mix
+    /// runs, with a null injection pointer.
     fn forwardMixer(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
 
         switch (self.weights) {
-            .loaded => return error.MixerNotWired,
-            .fixture => {},
+            .loaded => |loaded| try self.launchHyperMixBf16(
+                loaded.mixer.block(),
+                null,
+                tokens,
+                &self.state.mixed,
+            ),
+            .fixture => {
+                assert(self.fixture().mixer.inject == null);
+                try self.hyperMixFixture(
+                    &self.fixture().mixer,
+                    tokens,
+                    &self.state.mixed,
+                );
+            },
         }
-        assert(self.fixture().mixer.inject == null);
-
-        try self.hyperMixFixture(&self.fixture().mixer, tokens, &self.state.mixed);
+        assert(self.state.mixed.bytes >= @as(u64, tokens) *
+            self.config.hidden_size * 4);
     }
 
     /// `lm_head` and the device-side argmax of the last row.

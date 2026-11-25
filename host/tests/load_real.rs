@@ -28,8 +28,16 @@ use inferno_host::load::{
 /// `inferno_host::load`.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// The recorded load baseline: 65,350,510,272 B in 42,370 extents per rank,
-/// 16,337,627,568 B a rank, 84 read-back windows a rank, 3,442 hot slabs.
+/// The recorded load baseline: 64,565,300,256 B in 41,518 extents per rank,
+/// 16,141,325,064 B a rank, 83 read-back windows a rank, 3,371 hot slabs.
+///
+/// **Stage Q made the state term honest and moved every one of these numbers.**
+/// The plan reserved 32,500,000 B of state (a 130 MB literal over four ranks)
+/// and FP8 KV, while the carve spends bf16 KV and every layer's state on one
+/// rank: 264,212,480 B beside the weights instead of 82,831,648 B. +181,380,832
+/// B of reservation is 71 fewer hot slabs (3,442 -> 3,371), 852 fewer extents
+/// (42,370 -> 41,518) and 196,302,504 B less resident per rank. The numbers
+/// below are recomputed from that plan, not loosened.
 ///
 /// I-017a's own figures were 65,667,551,616 B, 16,416,887,904 B and 3,556 hot.
 /// The plan then kept the forward's 32 MiB workspace (plus the fixed region's
@@ -48,11 +56,11 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// when the measured free VRAM is the baseline's; anything else is reported as
 /// a difference, because a difference here is a finding and not a tolerance.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 42_370;
-const BASELINE_RESIDENT: u64 = 16_337_627_568;
-const BASELINE_TOTAL: u64 = 65_350_510_272;
-const BASELINE_VERIFIED: u64 = 84;
-const BASELINE_HOT_SLABS: u32 = 3_442;
+const BASELINE_EXTENTS: u64 = 41_518;
+const BASELINE_RESIDENT: u64 = 16_141_325_064;
+const BASELINE_TOTAL: u64 = 64_565_300_256;
+const BASELINE_VERIFIED: u64 = 83;
+const BASELINE_HOT_SLABS: u32 = 3_371;
 const SLAB_COUNT: u32 = 6_144;
 
 /// Whether the 52 GB load was asked for. Without it this file's real-load test

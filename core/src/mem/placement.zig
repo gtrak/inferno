@@ -69,8 +69,29 @@ pub const head_dim: u32 = 256;
 /// GQA key/value heads: two, so their projection is replicated, not split.
 pub const kv_heads: u32 = 2;
 
-/// FP8 KV: one byte per element.
-pub const kv_element_bytes: u32 = 1;
+/// Bytes per KV element *as the engine stores it*: bf16, two.
+///
+/// The design's FP8 KV is I-020's lever and did not ship, so a 1-byte term here
+/// reserves half the cache the forward writes — the same class of shortfall as
+/// the workspace and the kernel modules, both of which were guesses that
+/// survived until an allocation failed. The term is the dtype that exists.
+pub const kv_element_bytes: u32 = 2;
+
+/// Indexed attention's indexer: one 128-wide key per token and one pooled key
+/// per `indexer_compress_ratio` tokens, both bf16.
+pub const indexer_head_dim: u32 = 128;
+pub const indexer_compress_ratio: u32 = 4;
+
+/// GatedDeltaNet's per-layer state: the causal conv's ring of
+/// `(linear_conv_kernel_dim - 1)` taps over `conv_dim` channels, and the
+/// recurrent state, `value_heads` x `key_dim` x `value_dim`, in f32.
+pub const gdn_conv_dim: u32 = 10_240;
+pub const gdn_conv_kernel_dim: u32 = 4;
+pub const gdn_value_heads: u32 = 48;
+pub const gdn_head_dim: u32 = 128;
+
+/// GatedDeltaNet layers: every layer that is not indexed attention.
+pub const gdn_layers: u32 = layer_count - full_attention_layers;
 
 /// QSA selection budget: how many keys one query attends to, at any context.
 pub const qsa_budget_keys: u32 = 2_048;
@@ -257,10 +278,6 @@ pub const placement_table = [_]Component{
     },
 };
 
-/// GDN recurrent state, GDN convolution state and PLE state for one sequence,
-/// across all ranks. Not split: it lives on the rank that owns the v-heads.
-const state_bytes_total: u64 = 130_000_000;
-
 /// Bytes one row of the placement table costs one rank under `mode`.
 ///
 /// Only a tensor-parallel row changes: in replica mode its whole checkpoint
@@ -367,8 +384,9 @@ pub fn kvBytesPerLayerToken() u64 {
     return 2 * kv_heads * per_head;
 }
 
-/// KV bytes one rank holds at `context_tokens`: FP8, one copy per rank, because
-/// replicated attention reads the whole cache from its own HBM.
+/// KV bytes one rank holds at `context_tokens`, at the dtype the carve spends
+/// (bf16): one copy per rank, because replicated attention reads the whole cache
+/// from its own HBM.
 pub fn kvBytesPerRank(context_tokens: u32) u64 {
     assert(full_attention_layers > 0);
     assert(context_tokens > 0);
@@ -398,12 +416,84 @@ pub fn kvTailBytesPerToken() u64 {
         kvBytesPerLayerToken();
 }
 
-/// State bytes one rank holds for one sequence.
-pub fn stateBytesPerRank() u64 {
-    assert(state_bytes_total > 0);
-    assert(rank_count > 0);
+/// Bytes one indexed-attention layer's K and V occupy at `context_tokens`.
+pub fn attentionLayerKvBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    assert(kvBytesPerLayerToken() > 0);
 
-    return @divExact(state_bytes_total, rank_count);
+    return kvBytesPerLayerToken() * context_tokens;
+}
+
+/// Bytes one indexed-attention layer's indexer holds at `context_tokens`: a
+/// key per token and a pooled key per compression ratio, both bf16.
+pub fn attentionLayerIndexerBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    assert(indexer_compress_ratio > 0);
+
+    const per_key = @as(u64, indexer_head_dim) * kv_element_bytes;
+    const keys = per_key * context_tokens;
+    const pooled = per_key * (context_tokens / indexer_compress_ratio);
+    assert(keys > 0);
+    return keys + pooled;
+}
+
+/// Bytes one GatedDeltaNet layer's recurrent state and conv ring occupy. It does
+/// not depend on the context: the state is per sequence, not per token.
+pub fn gdnLayerStateBytes() u64 {
+    assert(gdn_conv_kernel_dim > 1);
+    assert(gdn_value_heads > 0);
+
+    const conv = @as(u64, gdn_conv_dim) * (gdn_conv_kernel_dim - 1) *
+        @sizeOf(f32);
+    const recurrent = @as(u64, gdn_value_heads) * gdn_head_dim * gdn_head_dim *
+        @sizeOf(f32);
+    assert(recurrent > conv);
+    return conv + recurrent;
+}
+
+/// Bytes one rank's forward activation buffers occupy beside the layer caches.
+///
+/// Measured, not derived: `model/state.zig`'s carve asserts the total of what it
+/// allocated against this number, so a buffer added without a plan term fails at
+/// the carve instead of under-reserving the region. 41,021,440 B at a five-token
+/// bound on the real checkpoint (2,560 hidden, 512 experts, a 10,240-wide hyper
+/// stream, the MoE combine's 512-expert copy). It does not depend on the
+/// context; the mRoPE tables beside it do.
+pub const forward_buffer_bytes: u64 = 41_021_440;
+
+/// Rotary width of a position's key: `head_dim * partial_rotary_factor`.
+pub const rotary_dim: u32 = 64;
+
+/// Bytes the mRoPE tables occupy on one rank: cos and sin, f32, one row per
+/// position of the context.
+pub fn ropeBytesPerRank(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    assert(rotary_dim > 0);
+
+    return 2 * @as(u64, context_tokens) * rotary_dim * @sizeOf(f32);
+}
+
+/// State bytes one rank holds for one sequence, for the layer schedule and the
+/// context the plan was made for: the indexer's keys, every GatedDeltaNet
+/// layer's recurrent state and conv ring, and the forward activation buffers.
+///
+/// A function, not the 130 MB literal it was: one rank holding every layer's
+/// state needs 163,549,184 B at context 4,096, and a constant that said
+/// 32,500,000 B made the 48-layer carve die `StateArenaFull`. KV is the other
+/// term (`kvBytesPerRank`), and the two together are exactly what the carve
+/// spends.
+pub fn stateBytesPerRank(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+    assert(gdn_layers + full_attention_layers == layer_count);
+
+    const indexer = @as(u64, full_attention_layers) *
+        attentionLayerIndexerBytes(context_tokens);
+    const recurrent = @as(u64, gdn_layers) * gdnLayerStateBytes();
+    assert(indexer > 0);
+    // The forward buffers and the mRoPE tables are the scope-independent part:
+    // `state.zig` asserts its carve spends exactly these terms.
+    return indexer + recurrent + ropeBytesPerRank(context_tokens) +
+        forward_buffer_bytes;
 }
 
 /// What the planner is told about one rank.
@@ -527,7 +617,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         assert(query.context_tokens > 0);
     }
     const kv_bytes = kvBytesPerRank(query.context_tokens);
-    const state_bytes = stateBytesPerRank();
+    const state_bytes = stateBytesPerRank(query.context_tokens);
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
     // KV + state reservation beside them.
@@ -614,7 +704,8 @@ pub fn plan(queries: [rank_count]RankQuery) PlacementError!Placement {
     result.weights_bytes_across_ranks = weightsBytesAcrossRanks();
     result.kv_bytes_per_rank = kvBytesPerRank(queries[0].context_tokens);
     result.kv_bytes_total = kvBytesTotal(queries[0].context_tokens);
-    result.state_bytes_per_rank = stateBytesPerRank();
+    result.state_bytes_per_rank =
+        stateBytesPerRank(queries[0].context_tokens);
     result.device_bytes_total = 0;
     result.tier_bytes_total = 0;
     for (queries, 0..) |query, index| {
@@ -710,7 +801,7 @@ fn renderRank(
         },
     );
     try writer.print(
-        "    weights {d} B | kv fp8 {d} B | state {d} B\n",
+        "    weights {d} B | kv bf16 {d} B | state {d} B\n",
         .{ rank.weights_bytes, rank.kv_bytes, rank.state_bytes },
     );
     try writer.print(
@@ -752,7 +843,7 @@ pub fn render(
     assert(options.device_names.len == rank_count);
 
     try writer.print(
-        "placement: {d} ranks, context {d} tokens, kv fp8 replicated, " ++
+        "placement: {d} ranks, context {d} tokens, kv bf16 replicated, " ++
             "attention replicated, dense tp={d}, experts ep={d}, " ++
             "dram tier {s}\n",
         .{
@@ -960,24 +1051,26 @@ test "replicated rows cost every rank a full copy, TP and EP rows a quarter" {
     );
 }
 
-test "kv is 3 GiB per rank at 256 K, 12 GiB replicated across four" {
-    try std.testing.expectEqual(@as(u64, 1_024), kvBytesPerLayerToken());
+test "kv is 6 GiB per rank at 256 K, 24 GiB replicated across four" {
+    // bf16, not the design's FP8: two bytes per element, so the term doubled
+    // when the plan was made to match the dtype the carve spends (stage Q).
+    try std.testing.expectEqual(@as(u64, 2_048), kvBytesPerLayerToken());
     const per_rank = kvBytesPerRank(max_context_tokens);
-    try std.testing.expectEqual(@as(u64, 3_221_225_472), per_rank);
-    try std.testing.expectEqual(@as(u64, 3 * 1024 * 1024 * 1024), per_rank);
+    try std.testing.expectEqual(@as(u64, 6_442_450_944), per_rank);
+    try std.testing.expectEqual(@as(u64, 6 * 1024 * 1024 * 1024), per_rank);
     const total = kvBytesTotal(max_context_tokens);
-    try std.testing.expectEqual(@as(u64, 12 * 1024 * 1024 * 1024), total);
+    try std.testing.expectEqual(@as(u64, 24 * 1024 * 1024 * 1024), total);
 }
 
-test "qsa caps the kv a decode step reads at 25 MB whatever the context" {
-    // 12 layers x 2048 keys x 1 KiB, independent of the context length.
-    try std.testing.expectEqual(@as(u64, 25_165_824), kvTailBytesPerToken());
+test "qsa caps the kv a decode step reads at 50 MB whatever the context" {
+    // 12 layers x 2048 keys x 2 KiB (bf16), independent of the context length.
+    try std.testing.expectEqual(@as(u64, 50_331_648), kvTailBytesPerToken());
     const arena = kvBytesPerRank(max_context_tokens);
     // The tail is 128x smaller than the arena, which is what makes it legal.
     try std.testing.expect(arena / kvTailBytesPerToken() > 100);
 }
 
-test "the measured plan puts 4.30 GB of experts in host RAM per rank" {
+test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     // 16 660 430 848 B is this machine's card total, not its free VRAM: with
     // the display attached the driver reports 16 368 730 112 B free on rank 0.
     // So this plan is the fully-free **upper bound** on the hot set (4 499
@@ -988,14 +1081,17 @@ test "the measured plan puts 4.30 GB of experts in host RAM per rank" {
         .context_tokens = max_context_tokens,
     });
 
-    // Weights per rank 17.69 GB + 3 GiB KV + state does not fit in 16.66 GB,
-    // so the tier holds the difference as whole expert slabs: 1645 of them, and
-    // the device keeps 4499.
+    // Weights per rank 17.69 GB + 6 GiB KV + 1.10 GiB of state does not fit in
+    // 16.66 GB, so the tier holds the difference as whole expert slabs: 3,307
+    // of them, and the device keeps 2,837. Recomputed at stage Q, when the state
+    // term became a function of the layer schedule and the KV term its real
+    // dtype; the old plan said 4,499 hot and 4.30 GB of host RAM because it
+    // reserved FP8 KV and 32.5 MB of state.
     try std.testing.expectEqual(
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 13_404_502_752), rank.weights_bytes);
+    try std.testing.expectEqual(@as(u64, 8_917_555_936), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1003,18 +1099,18 @@ test "the measured plan puts 4.30 GB of experts in host RAM per rank" {
             expertSlabStrideBytes(),
         rank.weights_bytes + rank.tier_bytes,
     );
-    try std.testing.expectEqual(@as(u64, 3_221_225_472), rank.kv_bytes);
-    try std.testing.expectEqual(@as(u64, 32_500_000), rank.state_bytes);
+    try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
+    try std.testing.expectEqual(@as(u64, 1_299_542_016), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 4_499),
+        @as(u32, 2_782),
         rank.hot_slab_count,
     );
-    try std.testing.expectEqual(@as(u32, 1_645), rank.cold_slab_count);
-    // 1 645 slabs x 2 613 248 B = 4.2988 GB: the 4.30 GB host tier.
-    try std.testing.expectEqual(@as(u64, 4_298_792_960), rank.tier_bytes);
+    try std.testing.expectEqual(@as(u32, 3_362), rank.cold_slab_count);
+    // 3 362 slabs x 2 613 248 B = 8.7857 GB: the host tier at 256 K.
+    try std.testing.expectEqual(@as(u64, 8_785_739_776), rank.tier_bytes);
     const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
-    try std.testing.expectApproxEqAbs(@as(f64, 4.30), tier_gigabytes, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 8.79), tier_gigabytes, 0.01);
     // The device total is under the measured card by construction.
     try std.testing.expectEqual(
         rank.weights_bytes + rank.kv_bytes + rank.state_bytes,
@@ -1036,10 +1132,10 @@ test "a larger context moves more experts to host, never past VRAM" {
     try std.testing.expect(short.tier_bytes < long.tier_bytes);
     try std.testing.expect(short.device_bytes <= card_bytes);
     try std.testing.expect(long.device_bytes <= card_bytes);
-    // At 8 K the KV arena costs 96 MiB per rank, so the tier shrinks to the
-    // weight overflow alone.
+    // At 8 K the KV arena costs 192 MiB per rank (bf16), so the tier shrinks to
+    // the weight overflow alone.
     try std.testing.expectEqual(
-        @as(u64, 100_663_296),
+        @as(u64, 201_326_592),
         short.kv_bytes,
     );
 }
@@ -1065,7 +1161,8 @@ test "a rank another tenant loaded gets a smaller hot set" {
 test "a rank with no room for one slab is refused, not degraded" {
     const card_bytes: u64 = 16_660_430_848;
     const fixed = fixedWeightBytesPerRank() +
-        kvBytesPerRank(max_context_tokens) + stateBytesPerRank();
+        kvBytesPerRank(max_context_tokens) +
+        stateBytesPerRank(max_context_tokens);
     try std.testing.expectError(
         PlacementError.vram_below_resident_set,
         place(.{ .vram_bytes = fixed, .context_tokens = max_context_tokens }),
@@ -1102,10 +1199,10 @@ test "asking for more hot slabs than the measured VRAM allows is refused" {
     const smaller = try place(.{
         .vram_bytes = card_bytes,
         .context_tokens = max_context_tokens,
-        .hot_slab_count = 4_000,
+        .hot_slab_count = 2_000,
     });
-    try std.testing.expectEqual(@as(u32, 4_000), smaller.hot_slab_count);
-    try std.testing.expectEqual(@as(u32, 2_144), smaller.cold_slab_count);
+    try std.testing.expectEqual(@as(u32, 2_000), smaller.hot_slab_count);
+    try std.testing.expectEqual(@as(u32, 4_144), smaller.cold_slab_count);
     try std.testing.expect(smaller.device_bytes <= card_bytes);
 }
 
@@ -1133,7 +1230,7 @@ test "the four-rank plan sums the totals and refuses a disabled tier" {
         full.ranks[0].device_bytes * rank_count,
     );
     try std.testing.expectEqual(
-        @as(u64, 12 * 1024 * 1024 * 1024 / 32),
+        @as(u64, 24 * 1024 * 1024 * 1024 / 32),
         full.kv_bytes_total,
     );
     // The tier is needed at every context on this machine, so disabling it is a
@@ -1185,15 +1282,15 @@ test "the report names every rank and states the bytes it was sized from" {
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "4499 slabs on device of 6144") != null,
+        std.mem.indexOf(u8, text, "2782 slabs on device of 6144") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "68520646112 B") != null,
+        std.mem.indexOf(u8, text, "66638195584 B") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "70763146112 B") != null,
+        std.mem.indexOf(u8, text, "35142959104 B") != null,
     );
-    try std.testing.expect(std.mem.indexOf(u8, text, "25165824 B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
 }
 
 test "a rank sized from measured bytes obeys the rule the plan is sized by" {
