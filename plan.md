@@ -131,14 +131,14 @@ THEORY.md PLAN-log.md ledger.jsonl configs/ best-config.json   (inference-optimi
 - [s] **I-006b** prefill GEMM: native `OMMA.SF` NVFP4 + exact BF16-dequant reference path
 - [s] **I-008** indexed (QSA) attention: indexer selection, prefill sparse attention, decode
 - [s] **I-009** Gated DeltaNet: causal conv, chunked UT-scan prefill, recurrent decode
-- [ ] **I-010** MoE: router top-k, permute/group, grouped NVFP4 GEMM, combine, shared expert
-- [ ] **I-011** PLE: n-gram id derivation, 16-row gather, key/value proj, dilated depthwise conv
-- [ ] **I-012** elementwise/structural: RMSNorm (grouped, gated), partial+mRoPE, SiLU-mul, sigmoid gates, sampler
+- [x] **I-010** MoE: router top-k, permute/group, grouped NVFP4 GEMM, combine, shared expert
+- [x] **I-011** PLE: n-gram id derivation, 16-row gather, key/value proj, dilated depthwise conv
+- [x] **I-012** elementwise/structural: RMSNorm (grouped, gated), partial+mRoPE, SiLU-mul, sigmoid gates, sampler
 
 ### Wave 4 — engine
-- [ ] **I-013** single-GPU end-to-end tiny model: greedy ids bit-identical to HF  ← integration milestone
-- [ ] **I-014** multi-GPU TP=4 dense + EP=4 experts over P2P; must match I-013 token-for-token
-- [ ] **I-015** KV + GDN-state pool, scheduler, continuous batching, prefix cache
+- [x] **I-013** single-GPU end-to-end tiny model: greedy ids bit-identical to HF  ← integration milestone
+- [x] **I-014** multi-GPU TP=4 dense + EP=4 experts over P2P; must match I-013 token-for-token
+- [~] **I-015** PARTIAL: Sequence/Stop + snapshot + runtime_check landed; KV/GDN pool policy partially in `state.zig`; scheduler, continuous batching and prefix cache NOT done (the loop now lives in Rust, I-037)
 - [ ] **I-016** sampling, C ABI, token streaming → wires I-007 to the real engine end to end
 
 ### Wave 5 — real model + hill-climb
@@ -146,16 +146,16 @@ THEORY.md PLAN-log.md ledger.jsonl configs/ best-config.json   (inference-optimi
       47.7 GiB PLE n-gram table host-resident, 4.39 GB/s, 413 KB headroom (opt-in: `INFERNO_SHARD_LOAD=1`)
 - [x] **I-017b** real config drives the reference plan: 48 layers (36 linear + 12 indexed), 512 experts
       top-10, ctx 262144, mrope [11,11,10], one PLE layer resolved to index 1 (`model/config_bridge.zig`)
-- [ ] **I-017c** real-weight forward: stage A DONE (real logits); stage B = exec's forward on real views (see `.agents/tasks/issue-017c-real-forward.md`)
+- [~] **I-017c** real-weight forward: PROVEN head logits, GDN block output 4.035e-3, hyperMix/router ~1e-7; MISSING routed NVFP4 via the tier, PLE, residual chain, sampler (see `.agents/tasks/issue-017c-real-forward.md`)
 - [x] **I-039** split the Rust crate: `host/` (integration + ownership) vs `server/` (transport)
 - [ ] **I-043** overcommit-refusal test measures free VRAM twice (probabilistic guard on the load path)
 - [ ] **I-042** layer-parallel attention: shard KV + attention weights by layer - frees ~3.65 GiB/rank at
       262k and removes the ~12 ms/token cold-expert penalty (spec in .agents/tasks/issue-042-*)
 - [ ] **I-041** Zig test shards abort intermittently (signal 6 at a free) - blocks trusting the suite as a gate
 - [x] **I-040** Rust ABI conformance suite: make the boundary a tested client surface (runs alongside I-036+)
-- [ ] **I-036** Rust owns lifetime policy: opaque handle ABI (prereq for I-037/I-038)
-- [ ] **I-037** decode loop + stop surface move to Rust; delete the runtime epoch checks they replace
-- [ ] **I-038** weight-loading pipeline moves to Rust (placement algebra + byte reader stay in Zig)
+- [x] **I-036** Rust owns lifetime policy: opaque handle ABI
+- [x] **I-037** decode loop + stop surface in Rust (epoch deletion still pending as its last step)
+- [x] **I-038** load pipeline in Rust (1a parser + cross-validation, 1b the swap); classification port = pass 2, open
 - [ ] **I-018** acceptance gates: needle at 50 %/100 % context, chat + tools round-trip, soak
 - [ ] **I-019** CUDA graphs + kernel tuning round 1 (L1, L6)
 - [ ] **I-020** requantiser: dense→FP8 (L2), experts→per-32 MXFP4 (L3), with quality gate
