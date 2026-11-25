@@ -802,6 +802,13 @@ pub fn launchCombine(
 }
 
 /// Launches the exact path's f32 FFMA GEMM over bf16-dequantised weights.
+///
+/// `n_cols` is the output width and its stride, and it does not have to be a
+/// whole 64-column tile: the last tile's columns past `n_cols` are computed and
+/// dropped by the kernel, which is what lets a rank compute its 160-column
+/// shared-expert shard (`shared_intermediate / ranks`) and the shared gate's
+/// single-column dot. A padded width would be a second output shape to keep in
+/// step with the arithmetic; a dropped tail is not an output at all.
 pub fn launchDenseF32(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -814,8 +821,10 @@ pub fn launchDenseF32(
     k_cols: u32,
 ) KernelError!void {
     assert(rows > 0);
-    assert(n_cols % dense_columns == 0);
+    assert(n_cols > 0);
     assert(k_cols % mma_rows == 0);
+    assert(a.bytes >= @as(u64, rows) * k_cols * 4);
+    assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
     assert(c.bytes >= @as(u64, rows) * n_cols * 4);
 
     var a_pointer = a.pointer;
@@ -835,7 +844,7 @@ pub fn launchDenseF32(
         &contraction,
     };
     const grid = [3]u32{
-        n_cols / dense_columns,
+        (n_cols + dense_columns - 1) / dense_columns,
         (rows + dense_rows - 1) / dense_rows,
         1,
     };
@@ -3976,4 +3985,160 @@ test "the MoE block matches the fp32 oracle at the real shape" {
 /// contaminated. Set INFERNO_BENCH=1 to run the full sweeps.
 fn benchMode() bool {
     return std.posix.getenv("INFERNO_BENCH") != null;
+}
+
+// ---------------------------------------------------------------------------
+// The shared-expert shard's width.
+//
+// `walkMoe` emits the shared expert's `gate_proj`/`up_proj` sliced: each rank
+// holds `shared_intermediate / ranks` intermediate columns, which on this
+// checkpoint is 160 - not a whole 64-column tile. The kernel computes the last
+// tile's dead columns and drops them, so the shard's width is the caller's
+// arithmetic and not a second output shape. The oracle here is
+// `ref/ops.zig`'s matmul over the same bf16-rounded bytes, never another GPU
+// path.
+// ---------------------------------------------------------------------------
+
+/// Relative RMS of `measured` against `oracle`, both f32.
+fn relativeRms(measured: []const f32, oracle: []const f32) f64 {
+    assert(measured.len == oracle.len);
+    assert(measured.len > 0);
+
+    var error_sum: f64 = 0;
+    var reference_sum: f64 = 0;
+    for (measured, oracle) |value, reference| {
+        const difference = @as(f64, value) - @as(f64, reference);
+        error_sum += difference * difference;
+        reference_sum += @as(f64, reference) * @as(f64, reference);
+    }
+    assert(reference_sum > 0);
+    return @sqrt(error_sum / reference_sum);
+}
+
+/// Tolerance of the exact f32 GEMM against `ref/ops.zig`'s matmul, justified by
+/// dtype rather than picked: both sides accumulate in f32 and differ only in
+/// summation order, so the relative error is bounded by
+/// `eps(f32) * sqrt(k_cols)` times the product's dynamic range. The factor 10 is
+/// the range term, not slack: a 2,560-deep dot of mixed signs cancels, and the
+/// oracle's own two orders of summation move by that much. A wrong row, column
+/// or offset is O(0.3-1).
+fn denseF32Tolerance(k_cols: u32) f64 {
+    assert(k_cols > 0);
+    assert(k_cols % mma_rows == 0);
+
+    const depth: f64 = @floatFromInt(k_cols);
+    return 10.0 * @as(f64, std.math.floatEps(f32)) * @sqrt(depth);
+}
+
+/// Bytes of canary past a GEMM's output that the kernel must not touch.
+const canary_bytes: u64 = 256;
+
+/// The four dead-byte patterns one unmasked tail would write: every column of
+/// a padded tile is a plausible f32, so the canary is filled with a bit pattern
+/// that cannot occur by chance and checked byte for byte.
+const canary_fill: u8 = 0xa5;
+
+/// Runs `moe_dense_f32_gemm` at one `n_cols` that is not a whole 64-column tile
+/// and checks its output against `ref/ops.zig`'s matmul, then checks that the
+/// columns past `n_cols` were not written.
+fn checkDenseF32Width(harness: *Harness, rows: u32, n_cols: u32, k_cols: u32) !void {
+    assert(rows > 0);
+    assert(n_cols > 0 and n_cols % dense_columns != 0);
+    assert(k_cols % mma_rows == 0);
+
+    const allocator = std.testing.allocator;
+    const x = try allocator.alloc(f32, @as(usize, rows) * k_cols);
+    defer allocator.free(x);
+    const weight = try allocator.alloc(f32, @as(usize, n_cols) * k_cols);
+    defer allocator.free(weight);
+    var gen = Generator.init(shared_seed);
+    fillMatrix(&gen, x, k_cols, 1.0);
+    fillMatrix(&gen, weight, k_cols, 0.02);
+    // The kernel reads bf16, so the oracle multiplies the same rounded bytes.
+    roundToBf16(weight);
+    const bits_of = try allocator.alloc(u16, weight.len);
+    defer allocator.free(bits_of);
+    for (weight, bits_of) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    const output_bytes = @as(u64, rows) * n_cols * 4;
+    const device_x = try allocate(@as(u64, rows) * k_cols * 4);
+    defer device_x.free();
+    const device_b = try allocate(@as(u64, n_cols) * k_cols * 2);
+    defer device_b.free();
+    const device_c = try allocate(output_bytes + canary_bytes);
+    defer device_c.free();
+    try uploadF32(&harness.stream, &device_x, x);
+    try uploadAt(&harness.stream, &device_b, 0, std.mem.sliceAsBytes(bits_of));
+    // The canary is part of the same allocation, so an unmasked tail writes
+    // into bytes this test can see. `view` gives the kernel exactly
+    // `output_bytes`, which is the contract being tested.
+    const canary = try allocator.alloc(u8, canary_bytes);
+    defer allocator.free(canary);
+    @memset(canary, canary_fill);
+    const canary_target = view(&device_c, output_bytes, canary_bytes);
+    try uploadAt(&harness.stream, &canary_target, 0, canary);
+    const product = view(&device_c, 0, output_bytes);
+
+    try launchDenseF32(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &product,
+        1.0,
+        rows,
+        n_cols,
+        k_cols,
+    );
+    try harness.stream.synchronize();
+
+    const measured = try allocator.alloc(f32, @as(usize, rows) * n_cols);
+    defer allocator.free(measured);
+    const expected = try allocator.alloc(f32, measured.len);
+    defer allocator.free(expected);
+    try downloadSlice(&harness.stream, measured, &product);
+    ref_ops.matmul(x, weight, expected, .{
+        .rows = rows,
+        .in_features = k_cols,
+        .out_features = n_cols,
+    });
+    const difference = relativeRms(measured, expected);
+    const tolerance = denseF32Tolerance(k_cols);
+    if (!(difference < tolerance)) {
+        std.debug.print(
+            "  FAIL dense_f32 {d}x{d} by {d}: relative RMS {e:.3}\n",
+            .{ rows, n_cols, k_cols, difference },
+        );
+        return error.DenseF32Mismatch;
+    } else {
+        assert(difference < tolerance);
+    }
+    std.debug.print(
+        "  dense_f32 {d} rows, {d} columns, {d} deep: relative RMS {e:.3}, " ++
+            "bound {e:.3}\n",
+        .{ rows, n_cols, k_cols, difference, tolerance },
+    );
+
+    try downloadSlice(&harness.stream, canary, &canary_target);
+    for (canary) |byte| {
+        if (byte != canary_fill) {
+            return error.DenseF32WrotePastWidth;
+        } else {
+            assert(byte == canary_fill);
+        }
+    }
+}
+
+test "the exact f32 GEMM returns a partial column tile unwritten" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // 160 is the shared expert's per-rank shard width at 4 ranks (640 / 4);
+    // 96 and 1 are the tail cases — half a tile, and the shared-expert gate's
+    // single-column dot, which reads the same kernel.
+    try checkDenseF32Width(&harness, 5, 160, hidden_size);
+    try checkDenseF32Width(&harness, 2, 96, 64);
+    try checkDenseF32Width(&harness, 5, 1, hidden_size);
 }

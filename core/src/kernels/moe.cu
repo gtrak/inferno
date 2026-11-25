@@ -941,6 +941,13 @@ moe_combine(const uint32_t *__restrict__ indices,
 // epilogue where it costs no precision. The f32 FFMA product below is then the
 // same arithmetic as the CPU oracle. The kernel is not timed as a throughput
 // path: it is the numerical reference.
+//
+// `n_cols` need not be a whole 64-column tile. A partial tile's B slab already
+// zero-fills past `n_cols` (the load below masks on `global_column < n_cols`),
+// and the epilogue drops the columns the tile computes past `n_cols` instead
+// of writing them, so a 160-column shard (or the shared expert's 1-column
+// sigmoid gate) is exact rather than rounded up to a padded width: the padded
+// columns are computed and discarded, never returned.
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void __launch_bounds__(dense_threads)
@@ -993,9 +1000,11 @@ moe_dense_f32_gemm(const float *__restrict__ a, const __nv_bfloat16 *__restrict_
 
     for (int i = 0; i < 4; ++i) {
         const int row = m0 + warp * 4 + i;
-        if (row < rows) {
-            for (int j = 0; j < 4; ++j) {
-                c[static_cast<int64_t>(row) * n_cols + n0 + lane * 4 + j] =
+        for (int j = 0; j < 4; ++j) {
+            const int column = n0 + lane * 4 + j;
+            // A partial last tile's dead columns are computed and dropped.
+            if (row < rows && column < n_cols) {
+                c[static_cast<int64_t>(row) * n_cols + column] =
                     acc[i][j] * scale;
             }
         }
