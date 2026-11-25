@@ -207,6 +207,11 @@ pub const State = struct {
     /// f32 `[tokens, value_dim]`: the normed output upcast for `out_proj`.
     /// gdn_normed_f32 is the gated norm widened for the f32 out projection.
     gdn_normed_f32: cuda_context.DeviceBuffer,
+    /// bf16 `[tokens, hidden]`: the loaded block's bf16 products before they
+    /// are widened — `in_proj_b`/`in_proj_a` (a row per token, then f32) and
+    /// `out_proj` (this rank's rows, then f32). A `gemv_bf16` writes bf16, and
+    /// the loaded path has no f32 weight copy to project with instead.
+    gdn_stage_bf16: cuda_context.DeviceBuffer,
     /// bf16 `[tokens, vocab]`: the real checkpoint's head product, one row per
     /// token, before it is widened into `logits`.
     head_bf16: cuda_context.DeviceBuffer,
@@ -357,6 +362,7 @@ pub const State = struct {
             .gdn_gate = undefined,
             .gdn_normed = undefined,
             .gdn_normed_f32 = undefined,
+            .gdn_stage_bf16 = undefined,
             .head_bf16 = undefined,
             .attn_query = undefined,
             .attn_gate = undefined,
@@ -420,6 +426,29 @@ pub const State = struct {
         self.length = 0;
         self.pooled_blocks = 0;
         assert(self.length == 0);
+    }
+
+    /// Zeroes one layer's caches — the causal conv's history ring and the
+    /// recurrent state — and nothing else. The block harness's reset: the
+    /// whole-state reset also voids the mRoPE tables and every forward buffer,
+    /// none of which one block run reads, and a loaded model has no PLE id
+    /// stream for `Model.reset` to clear.
+    pub fn resetLayer(self: *State, index: u32) !void {
+        assert(index < self.layer_count);
+        assert(self.scope.count > 0);
+
+        if (!self.hasLayer(index)) {
+            return error.LayerNotCached;
+        } else {
+            assert(self.hasLayer(index));
+        }
+        const layer = &self.layers[index];
+        if (layer.gdn) |cache| {
+            try epochs.fillVoid(cache.conv, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.recurrent, self.stream(), &self.staging);
+        } else {
+            assert(layer.gdn == null);
+        }
     }
 
     /// Frees the buffers; safe on a partially constructed state.
@@ -498,6 +527,7 @@ pub const State = struct {
         self.gdn_gate = try self.push("gdn_gate", tokens * value_dim * 2);
         self.gdn_normed = try self.push("gdn_normed", tokens * value_dim * 2);
         self.gdn_normed_f32 = try self.push("gdn_normed_f32", tokens * value_dim * 4);
+        self.gdn_stage_bf16 = try self.push("gdn_stage_bf16", tokens * hidden * 2);
         // The real head is a row slice of the vocabulary; the fixture's is the
         // whole table. Sized for the vocabulary so one bound covers both.
         self.head_bf16 = try self.push(

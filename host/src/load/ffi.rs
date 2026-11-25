@@ -190,6 +190,28 @@ pub struct TensorReport {
     pub bytes: u64,
 }
 
+/// What one loaded GatedDeltaNet block reported: the forward's own output
+/// against the fp32 oracle over the same checkpoint bytes widened.
+///
+/// The mirror of `model/loaded.zig`'s `BlockReport`. `rows` is this rank's
+/// `out_proj` width and `first_row` its place in the hidden stream; a client
+/// reads both here rather than deriving `hidden / ranks`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct BlockReport {
+    pub layer: u32,
+    pub tokens: u32,
+    pub rows: u32,
+    pub first_row: u32,
+    /// 1 when every value the block wrote is finite.
+    pub finite: u32,
+    pub padding: u32,
+    /// Relative RMS against the fp32 oracle: reported, never gated (plan.md 7e).
+    pub rel_rms: f64,
+    /// Wall time of the block, information only.
+    pub elapsed_ns: u64,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -294,6 +316,22 @@ unsafe extern "C" {
         count: *mut u32,
         elapsed_ns: *mut u64,
     ) -> i32;
+    fn inferno_model_block_rows_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        rows: *mut u32,
+        first_row: *mut u32,
+    ) -> i32;
+    fn inferno_model_run_gdn_block_loaded(
+        model: *mut inferno_loaded_model,
+        layer: u32,
+        ids: *const u32,
+        count: u32,
+        out: *mut f32,
+        capacity: u64,
+        report: *mut BlockReport,
+    ) -> i32;
+    fn inferno_model_reset_gdn_block_loaded(model: *mut inferno_loaded_model, layer: u32) -> i32;
 }
 
 /// Why the core refused a call.
@@ -781,6 +819,71 @@ impl LoadedModel {
             return Err(LoadError::OutOfRange);
         }
         Ok((written, elapsed_ns))
+    }
+
+    /// The width of one staged GDN block's output on this rank, as
+    /// `(rows, first_row)`: the `out_proj` rows this rank holds and where they
+    /// start in the hidden stream. A client sizes its buffer from this instead
+    /// of deriving the split itself.
+    pub fn gdn_block_rows(&mut self, layer: u32) -> Result<(u32, u32), LoadError> {
+        let mut rows: u32 = 0;
+        let mut first_row: u32 = 0;
+        // SAFETY: the handle is live and both out-parameters are valid.
+        check(unsafe {
+            inferno_model_block_rows_loaded(self.handle, layer, &mut rows, &mut first_row)
+        })?;
+        if rows == 0 {
+            return Err(LoadError::Tensor);
+        }
+        Ok((rows, first_row))
+    }
+
+    /// Runs the staged GatedDeltaNet block over `ids` and reports its output.
+    ///
+    /// The block is the forward's own (`exec.Model.runLoadedBlock`): four
+    /// `gemv_bf16` input projections, the causal conv, the chunked UT-scan, the
+    /// gated norm and `gemv_bf16` on this rank's `out_proj` rows. The report
+    /// carries the relative RMS against `ref/gdn.forward` fed the same
+    /// checkpoint bytes widened.
+    ///
+    /// `out` must hold `ids.len() * rows` values; `rows` is
+    /// `gdn_block_rows`'s first number, never derived here.
+    pub fn run_gdn_block(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        out: &mut [f32],
+    ) -> Result<BlockReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let capacity = u64::try_from(out.len())
+            .map_err(|_| LoadError::OutOfRange)?
+            .checked_mul(4)
+            .ok_or(LoadError::OutOfRange)?;
+        let mut report = BlockReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids, `out` holds
+        // `capacity` bytes and `report` is a valid out-parameter.
+        check(unsafe {
+            inferno_model_run_gdn_block_loaded(
+                self.handle,
+                layer,
+                ids.as_ptr(),
+                count,
+                out.as_mut_ptr(),
+                capacity,
+                &mut report,
+            )
+        })?;
+        Ok(report)
+    }
+
+    /// Zeroes one staged GDN block's caches, so a second run of the same ids
+    /// starts where the first did — the block's determinism check.
+    pub fn reset_gdn_block(&mut self, layer: u32) -> Result<(), LoadError> {
+        // SAFETY: the handle is live.
+        check(unsafe { inferno_model_reset_gdn_block_loaded(self.handle, layer) })
     }
 }
 

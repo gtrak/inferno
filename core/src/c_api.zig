@@ -40,6 +40,9 @@ comptime {
     _ = loaded.inferno_model_close_loaded;
     _ = loaded.inferno_model_logits_loaded;
     _ = loaded.inferno_model_layer_probe_loaded;
+    _ = loaded.inferno_model_block_rows_loaded;
+    _ = loaded.inferno_model_run_gdn_block_loaded;
+    _ = loaded.inferno_model_reset_gdn_block_loaded;
 }
 
 const Cubin = generated_cubins.Cubin;

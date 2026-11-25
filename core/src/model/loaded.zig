@@ -26,21 +26,26 @@
 //! without the final RMSNorm. They must be finite and deterministic; they are
 //! not a quality statement.
 //!
+//! **Layer 0's GDN block runs.** `Model.runGdnBlock` drives
+//! `exec.Model.runLoadedBlock`: four BF16 input projections and this rank's
+//! `out_proj` slice through `gemv_bf16`, then the causal conv, the chunked
+//! UT-scan and the gated norm. The four parameter vectors those kernels read in
+//! f32 (conv taps, `A_log`, `dt_bias`, gated-norm weight) are widened once at
+//! bind from the same mapping bytes — `widenParam` — never per forward and
+//! never on the device. The block's output is reported against `ref/gdn.forward`
+//! fed the same nine tensors widened; that is a measured number, not a gate.
+//!
+//! **What is still refused.** The phases around the block — `hyperMix`, the
+//! injection and the MoE block — read f32 weights the checkpoint stores BF16,
+//! so `forwardLayers` still refuses the loaded path at `error.LayersNotWired`.
+//! Indexed attention's softmax over the KV cache, the routed NVFP4 experts and
+//! the decode form of the delta rule are likewise unproven.
+//!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
-//! reserved region, so this file binds views and reports numbers and computes
-//! no product of its own (target state invariant 1).
-//!
-//! **Where the next lane plugs in.** `Binder.add` is the seam: every role the
-//! forward reads gets its view there, and `probeLayer` measures each one
-//! against the fp32 oracle. What is *not* wired is the layer block itself:
-//! GDN's conv, chunked UT-scan and gated norm, and attention's softmax over the
-//! KV cache. Those blocks read f32 weights in the kernels (`hyperMix`'s
-//! norm/mix matrices, the GDN conv taps and the gated-norm weight), so wiring
-//! them means a BF16 variant of each or a projected-and-converted activation
-//! path, not a copy of the weights into f32 (that copy is the 13 GB trap).
-//! Until one exists `Model.forwardLayers` refuses a loaded model with
-//! `error.LayersNotWired` rather than mixing dtypes silently.
+//! reserved region, and `runGdnBlock` drives the forward's own block. This file
+//! binds views, widens parameters once, and compares — it computes no product
+//! of its own (target state invariant 1).
 
 const std = @import("std");
 
@@ -51,6 +56,7 @@ const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const placement = @import("../mem/placement.zig");
+const ref_gdn = @import("../ref/gdn.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
@@ -144,11 +150,15 @@ fn bytesFor(rows: u32, cols: u32) u64 {
 /// the hyper-connection blocks, the router and the shared expert are the same
 /// bytes the block kernels take, and binding them here is what makes the probe
 /// a per-tensor statement about the layer. What is still *not* wired is the
-/// block arithmetic itself (GDN's conv, UT-scan and gated norm, attention's
-/// softmax, the routed experts) — see `Model.forwardLayers`.
+/// layer around the block (hyperMix, injection, MoE) and indexed attention's
+/// softmax — see `Model.forwardLayers`; the GDN block itself runs.
 pub const LayerTensor = struct {
     ref: manifest.TensorRef,
     role: manifest.Role,
+    /// The typed slot the manifest names for this visit, when a block reads it
+    /// by kind; `.other` for the hyper-connection, router, shared-expert and
+    /// indexed-attention tensors no block is wired to yet.
+    kind: exec.LoadedKind = .other,
     layer: u32,
     /// First row of `ref` this rank's view starts at.
     first_row: u64,
@@ -199,6 +209,26 @@ pub const TensorReport = extern struct {
     rel_rms: f64,
     /// Bytes the kernel read.
     bytes: u64,
+};
+
+/// What one loaded GDN block reported: the forward's own output against the
+/// fp32 oracle fed the same checkpoint bytes widened.
+pub const BlockReport = extern struct {
+    layer: u32,
+    tokens: u32,
+    /// This rank's `out_proj` rows: the width of `stream_out` the block wrote.
+    rows: u32,
+    /// First row of the hidden stream this rank's `out_proj` slice starts at.
+    first_row: u32,
+    /// 1 when every value the block wrote is finite.
+    finite: u32,
+    padding: u32,
+    /// Relative RMS of the block's output against `ref/gdn.forward` over the
+    /// same weights, widened out of the same bytes. Reported, never gated
+    /// (plan.md 7e).
+    rel_rms: f64,
+    /// Wall time of the block, information only.
+    elapsed_ns: u64,
 };
 
 /// What one head-only pass did, for the caller to report and to hold to the
@@ -256,6 +286,12 @@ pub const Model = struct {
     /// Whether `exec_model` was constructed; `open` sets it once the views and
     /// the reserved region are both known.
     forward_ready: bool = false,
+    /// The f32 widening of the four GDN parameter vectors of each staged
+    /// layer, done once at bind: the conv kernel, the decay and the gated norm
+    /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
+    /// same order `forward_layers` is built in; owned here and freed with the
+    /// model, because a weight is the source's, not the sequence's.
+    layer_params: [staged_layers.len]exec.LoadedParams = .{ .{}, .{} },
     /// The forward's per-tensor views and per-layer groups, in `self` so the
     /// slices the forward holds stay valid (a local here would dangle).
     forward_tensors: [layer_tensor_max]exec.LoadedTensor = undefined,
@@ -368,11 +404,14 @@ pub const Model = struct {
         const layers = &self.forward_layers;
         var layer_count: u32 = 0;
         for (staged_layers) |index| {
+            const slot = stagedSlot(index) orelse return BindError.WrongShape;
             var count: u32 = 0;
             for (self.layer_tensors[0..self.layer_count]) |tensor| {
                 if (tensor.layer == index) {
                     tensors[self.used_tensors + count] = .{
                         .role = @intFromEnum(tensor.role),
+                        .kind = tensor.kind,
+                        .first_row = @intCast(tensor.first_row),
                         .matrix = .{
                             .data = tensor.view,
                             .rows = tensor.rows,
@@ -388,6 +427,7 @@ pub const Model = struct {
                 layers[layer_count] = .{
                     .index = index,
                     .tensors = tensors[self.used_tensors..][0..count],
+                    .params = self.layer_params[slot],
                 };
                 assert(layers[layer_count].tensors.len == count);
                 layer_count += 1;
@@ -550,6 +590,281 @@ pub const Model = struct {
         };
         assert(stats.tokens == ids.len);
         assert(stats.rows == head.rows);
+    }
+
+    /// Widens one parameter view out of the mapping into a new f32 device
+    /// buffer — once, at bind, never per forward. `tensor` is the view the
+    /// loader's extents placed (its rows out of the mapping bytes); `kind`
+    /// names which of the block's parameters it is.
+    fn widenParam(
+        self: *Model,
+        slot: usize,
+        kind: exec.LoadedKind,
+        tensor: LayerTensor,
+    ) !void {
+        assert(slot < staged_layers.len);
+        assert(kind != .other);
+        assert(tensor.view.bytes % bf16_bytes == 0);
+
+        const bytes = tensor.view.bytes;
+        const values: usize = @intCast(bytes / bf16_bytes);
+        const f32_bytes: u64 = @intCast(values * @sizeOf(f32));
+        assert(values > 0);
+        const allocator = std.heap.page_allocator;
+        const host = allocator.alloc(f32, values) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(host);
+        exec.toF32(host, try self.mappingRows(tensor));
+        // The device allocation (and the pinned window) round up to whole
+        // pages; the upload is the widened values, not the rounding.
+        const device_bytes = (f32_bytes + 4095) / 4096 * 4096;
+        const wide = cuda_context.DeviceBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        errdefer wide.free();
+        const pinned = cuda_context.PinnedHostBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        defer pinned.free();
+        @memcpy(pinned.slice()[0..f32_bytes], std.mem.sliceAsBytes(host));
+        self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
+            return BindError.Driver;
+        self.session.stream.synchronize() catch return BindError.Driver;
+        const params = &self.layer_params[slot];
+        switch (kind) {
+            .conv => params.conv = wide,
+            .norm => params.norm = wide,
+            .a_log => params.a_log = wide,
+            .dt_bias => params.dt_bias = wide,
+            else => return BindError.WrongShape,
+        }
+    }
+
+    /// Runs the staged GatedDeltaNet block — layer 0 today — over `ids`'s
+    /// embedding rows and reports the block's output against the fp32 oracle.
+    ///
+    /// The block runs inside `exec.Model` (`runLoadedBlock`): the four input
+    /// projections and the output projection are `gemv_bf16` over the bound
+    /// views, and the conv, chunked UT-scan and gated norm are the same kernels
+    /// `forwardLayer` calls. The oracle is `ref/gdn.forward` with the nine
+    /// tensors widened out of the *same* checkpoint bytes, and the input is the
+    /// embedding rows widened out of the same table bytes the block gathered.
+    ///
+    /// `out` is `[ids.len][rows]` f32 row-major, this rank's `out_proj` rows;
+    /// `rows` is in the report and may not be computed by the caller.
+    pub fn runGdnBlock(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        out: []f32,
+        report: *BlockReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(out.len >= ids.len);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        const rows = try self.blockRows(layer);
+        const tokens: u32 = @intCast(ids.len);
+        if (out.len < ids.len * rows) {
+            return BindError.OutOfRange;
+        } else {
+            assert(out.len >= ids.len * rows);
+        }
+        var stats = exec.Model.BlockStats{};
+        self.exec_model.runLoadedBlock(layer, ids, out, &stats) catch |err| {
+            std.debug.print(
+                "loaded: gdn block: {s}\n",
+                .{@errorName(err)},
+            );
+            return BindError.Kernel;
+        };
+        if (stats.rows != rows or stats.tokens != tokens) {
+            return BindError.WrongShape;
+        } else {
+            assert(stats.rows == rows);
+        }
+        const measured = out[0 .. ids.len * rows];
+        const elapsed = stats.elapsed_ns;
+        report.* = .{
+            .layer = layer,
+            .tokens = stats.tokens,
+            .rows = rows,
+            .first_row = stats.first_row,
+            .finite = @intFromBool(allFinite(measured)),
+            .padding = 0,
+            .rel_rms = try self.blockOracle(layer, ids, measured, rows, stats.first_row),
+            .elapsed_ns = elapsed,
+        };
+        assert(report.layer == layer);
+    }
+
+    /// The `out_proj` rows this rank holds for `layer`: the width of the block's
+    /// output, read from the bound view rather than computed by a caller.
+    pub fn blockRows(self: *Model, layer: u32) !u32 {
+        assert(layer < 64);
+
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            if (tensor.layer == layer and tensor.kind == .out_proj) {
+                assert(tensor.rows > 0);
+                return tensor.rows;
+            } else {
+                assert(tensor.layer != layer or tensor.kind != .out_proj);
+            }
+        }
+        return BindError.MissingTensor;
+    }
+
+    /// Zeroes the staged GDN block's caches so the next `runGdnBlock` starts
+    /// where the first one did. The determinism check: two runs of the same ids
+    /// from the same start must agree bit for bit.
+    pub fn resetGdnBlock(self: *Model, layer: u32) !void {
+        assert(layer < 64);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        self.exec_model.resetBlockState(layer) catch |err| {
+            std.debug.print("loaded: reset block: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+    }
+
+    /// The block's fp32 oracle: `ref/gdn.forward` over the nine tensors widened
+    /// out of the checkpoint's own mapping bytes, fed the embedding rows widened
+    /// out of the same table. `measured` is the forward's compact output; the
+    /// oracle is compared on this rank's `out_proj` rows only.
+    fn blockOracle(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        measured: []const f32,
+        rows: u32,
+        first_row: u32,
+    ) !f64 {
+        assert(layer < 64);
+        assert(ids.len > 0);
+        assert(measured.len == ids.len * rows);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[layer];
+        if (manifest_layer.kind != .linear_attention) {
+            return BindError.WrongShape;
+        } else {
+            assert(manifest_layer.kind == .linear_attention);
+        }
+        const attention = &manifest_layer.linear_attn;
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        const tokens: u32 = @intCast(ids.len);
+        // The reference sizes its scratch by `max_position_embeddings` — 262,144
+        // rows of conv/z buffers at this model's geometry. The prompt is what
+        // this run covers, so that is the sequence bound the oracle is built
+        // for; nothing else in it reads the field.
+        config.max_position_embeddings = tokens;
+        const allocator = std.heap.page_allocator;
+        const hidden: usize = config.hidden_size;
+        const conv_dim: usize = config.conv_dim();
+        const value_dim: usize = config.value_dim();
+        const heads: usize = config.linear_num_value_heads;
+        const kernel: usize = config.linear_conv_kernel_dim;
+        const value_head: usize = config.linear_value_head_dim;
+        const total: usize = conv_dim * hidden + value_dim * hidden +
+            2 * heads * hidden + conv_dim * kernel + value_head +
+            hidden * value_dim + 2 * heads;
+        // One allocation for the nine widened tensors: a bulk path takes an
+        // arena (G3), and all of it is freed when the comparison returns.
+        const flat = allocator.alloc(f32, total) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(flat);
+        var at: usize = 0;
+        const weights = ref_gdn.Weights{
+            .in_proj_qkv = try self.widenInto(flat, &at, attention.in_proj_qkv),
+            .in_proj_z = try self.widenInto(flat, &at, attention.in_proj_z),
+            .in_proj_b = try self.widenInto(flat, &at, attention.in_proj_b),
+            .in_proj_a = try self.widenInto(flat, &at, attention.in_proj_a),
+            .conv = try self.widenInto(flat, &at, attention.conv1d),
+            .norm = try self.widenInto(flat, &at, attention.norm),
+            .out_proj = try self.widenInto(flat, &at, attention.out_proj),
+            .a_log = try self.widenInto(flat, &at, attention.a_log),
+            .dt_bias = try self.widenInto(flat, &at, attention.dt_bias),
+        };
+        if (at != total) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == total);
+        }
+        const input = allocator.alloc(f32, ids.len * hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(input);
+        for (ids, 0..) |id, token| {
+            const row = exec.embeddingRow(self.embed, id, config.hidden_size) orelse
+                return BindError.OutOfRange;
+            exec.toF32(input[token * hidden ..][0..hidden], row);
+        }
+        const output = allocator.alloc(f32, ids.len * hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(output);
+        var state = ref_gdn.State.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer state.deinit(allocator);
+        var scratch = ref_gdn.Scratch.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer scratch.deinit(allocator);
+        ref_gdn.forward(
+            input,
+            tokens,
+            output,
+            &weights,
+            &state,
+            &scratch,
+            &config,
+            false,
+        );
+        const oracle = allocator.alloc(f32, measured.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(oracle);
+        for (0..ids.len) |token| {
+            @memcpy(
+                oracle[token * rows ..][0..rows],
+                output[token * hidden + first_row ..][0..rows],
+            );
+        }
+        return relativeRms(measured, oracle);
+    }
+
+    /// Widens the whole tensor `ref` names into the next values of `flat`, which
+    /// is the one arena the oracle's nine weight arrays live in.
+    fn widenInto(
+        self: *Model,
+        flat: []f32,
+        at: *usize,
+        ref: manifest.TensorRef,
+    ) ![]const f32 {
+        assert(!ref.isEmpty());
+        assert(at.* < flat.len);
+
+        const bytes = self.plan.loaded.tensorBytes(ref);
+        if (bytes.len % bf16_bytes != 0) {
+            return BindError.WrongShape;
+        } else {
+            assert(bytes.len % bf16_bytes == 0);
+        }
+        const count = bytes.len / bf16_bytes;
+        if (at.* + count > flat.len) {
+            return BindError.OutOfRange;
+        } else {
+            assert(at.* + count <= flat.len);
+        }
+        const values = flat[at.*..][0..count];
+        exec.toF32(values, bytes);
+        at.* += count;
+        return values;
     }
 
     /// Runs the stage-B metric over one bound layer: for every matrix, the
@@ -748,6 +1063,9 @@ pub const Model = struct {
         assert(@sizeOf(Model) > 0);
         assert(self.vocab > 0);
 
+        for (&self.layer_params) |*params| {
+            params.deinit();
+        }
         if (self.head_scratch) |*scratch| {
             scratch.deinit();
             self.head_scratch = null;
@@ -928,7 +1246,7 @@ const Binder = struct {
         const cols = try matrixCols(item.ref);
         const bytes = item.rows * shard.rowBytes(item.ref);
         const view = viewOf(model.arena, extent.slot, bytes);
-        model.layer_tensors[model.layer_count] = .{
+        const tensor: LayerTensor = .{
             .ref = item.ref,
             .role = item.role,
             .layer = layer,
@@ -937,6 +1255,25 @@ const Binder = struct {
             .cols = cols,
             .view = view,
         };
+        // The GDN block reads four parameter vectors that are not matrices, and
+        // one role tag cannot tell them apart: the manifest's typed slots can,
+        // so the visit is resolved against them here and the widening happens
+        // once, while the mapping is at hand.
+        const slot = stagedSlot(layer) orelse return BindError.WrongShape;
+        if (model.plan.loaded.manifest.layers[layer].kind == .linear_attention) {
+            const attention = &model.plan.loaded.manifest.layers[layer].linear_attn;
+            const kind = gdnKind(attention, item.ref);
+            model.layer_tensors[model.layer_count] = tensor;
+            model.layer_tensors[model.layer_count].kind = kind;
+            if (isParameter(kind)) {
+                try model.widenParam(slot, kind, tensor);
+            } else {
+                assert(!isParameter(kind));
+            }
+        } else {
+            assert(model.plan.loaded.manifest.layers[layer].kind != .linear_attention);
+            model.layer_tensors[model.layer_count] = tensor;
+        }
         model.layer_count += 1;
         assert(model.layer_count <= layer_tensor_max);
         assert(model.layer_tensors[model.layer_count - 1].view.bytes == bytes);
@@ -948,15 +1285,78 @@ fn isStaged(layer: u32) bool {
     assert(layer < 64);
     assert(staged_layers.len == 2);
 
-    for (staged_layers) |staged| {
+    return stagedSlot(layer) != null;
+}
+
+/// The staged slot of a layer: the index its parameter set and forward layers
+/// are stored under. `isStaged` is this by existence.
+fn stagedSlot(layer: u32) ?usize {
+    assert(layer < 64);
+
+    for (staged_layers, 0..) |staged, slot| {
         if (staged == layer) {
-            return true;
+            return slot;
         } else {
             assert(staged != layer);
         }
     }
-    assert(staged_layers.len == 2);
-    return false;
+    return null;
+}
+
+/// Whether a kind is one of the four GDN parameter vectors the kernels read in
+/// f32. The five matrices stay BF16 views: widening them is the 13 GB trap.
+fn isParameter(kind: exec.LoadedKind) bool {
+    assert(@sizeOf(exec.LoadedKind) == 1);
+
+    return switch (kind) {
+        .conv, .norm, .a_log, .dt_bias => true,
+        else => false,
+    };
+}
+
+/// The GDN slot `ref` names in the layer's typed manifest entry, or `.other`
+/// when it is not one of the nine tensors this block reads.
+fn gdnKind(
+    attention: *const manifest.LinearAttention,
+    ref: manifest.TensorRef,
+) exec.LoadedKind {
+    assert(!ref.isEmpty());
+
+    const slots = [_]struct {
+        ref: manifest.TensorRef,
+        kind: exec.LoadedKind,
+    }{
+        .{ .ref = attention.in_proj_qkv, .kind = .in_proj_qkv },
+        .{ .ref = attention.in_proj_z, .kind = .in_proj_z },
+        .{ .ref = attention.in_proj_b, .kind = .in_proj_b },
+        .{ .ref = attention.in_proj_a, .kind = .in_proj_a },
+        .{ .ref = attention.out_proj, .kind = .out_proj },
+        .{ .ref = attention.conv1d, .kind = .conv },
+        .{ .ref = attention.a_log, .kind = .a_log },
+        .{ .ref = attention.dt_bias, .kind = .dt_bias },
+        .{ .ref = attention.norm, .kind = .norm },
+    };
+    for (slots) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    return .other;
+}
+
+/// Whether two refs name the same tensor of the same file. The manifest holds
+/// one ref per slot, so identity is where it starts and how long it is.
+fn sameTensor(a: manifest.TensorRef, b: manifest.TensorRef) bool {
+    if (a.isEmpty() or b.isEmpty()) {
+        return false;
+    } else {
+        assert(!a.isEmpty() and !b.isEmpty());
+    }
+    assert(a.byte_len > 0 and b.byte_len > 0);
+    return a.file_index == b.file_index and
+        a.file_offset == b.file_offset and a.byte_len == b.byte_len;
 }
 
 /// The roles of a staged decoder block: the two hyper-connection blocks, the
@@ -1501,6 +1901,100 @@ pub export fn inferno_model_layer_probe_loaded(
     elapsed.* = timer.read();
     written.* = records;
     assert(written.* > 0);
+    return code_ok;
+}
+
+/// The width of one staged GDN block's output on this rank: the rows of
+/// `out_proj` the rank holds. The caller sizes its buffer from this instead of
+/// deriving `hidden / ranks` itself.
+pub export fn inferno_model_block_rows_loaded(
+    model: ?*Model,
+    layer: u32,
+    rows: ?*u32,
+    first_row: ?*u32,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const width = rows orelse return code_invalid_argument;
+    const start = first_row orelse return code_invalid_argument;
+    width.* = 0;
+    start.* = 0;
+    const bound = self.blockRows(layer) catch |err| {
+        return codeFor(err);
+    };
+    var first: u32 = 0;
+    for (self.layer_tensors[0..self.layer_count]) |tensor| {
+        if (tensor.layer == layer and tensor.kind == .out_proj) {
+            first = @intCast(tensor.first_row);
+        } else {
+            assert(tensor.layer != layer or tensor.kind != .out_proj);
+        }
+    }
+    width.* = bound;
+    start.* = first;
+    assert(width.* > 0);
+    return code_ok;
+}
+
+/// Runs one staged GatedDeltaNet block over `count` token ids and writes
+/// `[count][rows]` f32, this rank's `out_proj` rows, plus the block's report:
+/// finite, and its relative RMS against the fp32 oracle over the same bytes.
+/// `capacity` is bytes; a short buffer is refused, never truncated.
+pub export fn inferno_model_run_gdn_block_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    out: ?[*]f32,
+    capacity: u64,
+    report: ?*BlockReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    const rows = self.blockRows(layer) catch |err| {
+        return codeFor(err);
+    };
+    const values: u64 = @as(u64, count) * rows;
+    if (capacity < values * @sizeOf(f32)) {
+        return code_out_of_range;
+    } else {
+        assert(capacity >= values * @sizeOf(f32));
+    }
+    self.runGdnBlock(
+        layer,
+        source[0..count],
+        target[0..@intCast(values)],
+        summary,
+    ) catch |err| {
+        std.debug.print(
+            "inferno_model_run_gdn_block_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Zeroes one staged GDN block's caches: two runs of the same ids from the
+/// same start are the determinism check.
+pub export fn inferno_model_reset_gdn_block_loaded(
+    model: ?*Model,
+    layer: u32,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    self.resetGdnBlock(layer) catch |err| {
+        std.debug.print(
+            "inferno_model_reset_gdn_block_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
     return code_ok;
 }
 
