@@ -77,7 +77,7 @@ pub mod safetensors;
 
 pub use ffi::{
     CHUNK_BYTES, CopyExtent, CoreLoadTotal, CoreRankPlan, DeviceSession, Extent, LoadError,
-    LoadFile, LoadedModel, LogitsStats, NO_SLAB, Session, witness_fold,
+    LoadFile, LoadedModel, LogitsStats, NO_SLAB, Session, TensorReport, witness_fold,
 };
 pub use mmap::{MapError, Shard, Shards};
 pub use pipeline::{

@@ -22,6 +22,7 @@ const guards = @import("../hw/buffer.zig");
 const elementwise = @import("../kernels/elementwise.zig");
 const fixtures = @import("../ref/fixtures.zig");
 const gdn = @import("../kernels/gdn.zig");
+const gemv = @import("../kernels/gemv.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
 const load = @import("load.zig");
@@ -54,6 +55,291 @@ pub const Timings = struct {
 /// Tokens one forward may cover; the executor's own bound, re-exported so a
 /// multi-rank driver can size its exchange buffers from one spelling.
 pub const tokens_max: u32 = state_module.tokens_max;
+
+/// Bytes per BF16 element, the dtype of the real checkpoint's dense weights.
+const bf16_bytes: u64 = 2;
+
+/// One BF16 weight matrix as a view into the loaded arena: `[rows, cols]`,
+/// row-major, `rows * cols * 2` bytes and not one byte more.
+pub const Bf16Matrix = struct {
+    data: cuda_context.DeviceBuffer,
+    rows: u32,
+    cols: u32,
+
+    /// Whether the view is exactly its matrix.
+    pub fn check(self: Bf16Matrix) void {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+        assert(self.data.bytes == @as(u64, self.rows) * self.cols *
+            bf16_bytes);
+    }
+};
+
+/// What one head-only pass did, in the terms the caller reports.
+pub const HeadStats = struct {
+    /// Bytes gathered out of the embedding table.
+    embed_bytes: u64 = 0,
+    /// Bytes of the head matrix the kernels read.
+    head_bytes: u64 = 0,
+    elapsed_ns: u64 = 0,
+};
+
+/// Everything this half of the head refuses, as a closed set, so the caller
+/// maps it once instead of catching arbitrary errors.
+pub const HeadError = error{
+    /// An id was past the end of the embedding table.
+    IdOutOfRange,
+    /// The weight view is larger than the buffers this head allocated.
+    Shape,
+    /// A device call or a kernel refused.
+    Device,
+};
+
+/// The real checkpoint's head, as *the forward* owns it: the embedding rows
+/// gathered on the host and `lm_head`'s BF16 rows applied to each of them,
+/// widened to f32 for the caller.
+///
+/// **Why this lives here and not beside the bridge that binds the arena.** The
+/// head is part of the one forward (target state invariant 1). The real path
+/// cannot build a whole `Model` yet — the arena the loader fills leaves ~413 KB
+/// of VRAM and the state caches need gigabytes — so the head arithmetic is the
+/// half of the forward that is already reachable from the loaded views, and it
+/// has exactly one spelling: this one. `Model.forwardHead` below is the same
+/// operation over the tiny fixture's f32 weights; choosing between the two by
+/// the weight's dtype is what wiring `Model` to the loaded arena does next, and
+/// until that happens there is no BF16 head anywhere else in the tree.
+pub const Head = struct {
+    gemv_kernels: gemv.Kernels,
+    stream: *const cuda_context.Stream,
+    /// BF16 `[cols_max]`: one activation row.
+    x: cuda_context.DeviceBuffer,
+    /// BF16 `[rows_max]`: one product row.
+    y: cuda_context.DeviceBuffer,
+    x_host: cuda_context.PinnedHostBuffer,
+    y_host: cuda_context.PinnedHostBuffer,
+    cols_max: u32,
+    rows_max: u32,
+
+    /// Allocates one row of activation and one row of product, and loads the
+    /// GEMV module. `cols_max` and `rows_max` bound every view `runRow` takes.
+    pub fn init(
+        stream: *const cuda_context.Stream,
+        cols_max: u32,
+        rows_max: u32,
+    ) HeadError!Head {
+        assert(cols_max > 0);
+        assert(rows_max > 0);
+
+        const kernels = gemv.Kernels.load() catch return HeadError.Device;
+        errdefer gemv.Kernels.unload(&kernels);
+        const x_bytes = alignTo4096(@as(u64, cols_max) * bf16_bytes);
+        const y_bytes = alignTo4096(@as(u64, rows_max) * bf16_bytes);
+        const x = cuda_context.DeviceBuffer.allocate(x_bytes) catch
+            return HeadError.Device;
+        errdefer x.free();
+        const y = cuda_context.DeviceBuffer.allocate(y_bytes) catch
+            return HeadError.Device;
+        errdefer y.free();
+        const x_host = cuda_context.PinnedHostBuffer.allocate(x_bytes) catch
+            return HeadError.Device;
+        errdefer x_host.free();
+        const y_host = cuda_context.PinnedHostBuffer.allocate(y_bytes) catch
+            return HeadError.Device;
+        errdefer y_host.free();
+        const head = Head{
+            .gemv_kernels = kernels,
+            .stream = stream,
+            .x = x,
+            .y = y,
+            .x_host = x_host,
+            .y_host = y_host,
+            .cols_max = cols_max,
+            .rows_max = rows_max,
+        };
+        assert(head.cols_max == cols_max);
+        assert(head.rows_max == rows_max);
+        return head;
+    }
+
+    /// Frees the buffers and the module. The arena the weights live in belongs
+    /// to the load session and is never touched here.
+    pub fn deinit(self: *Head) void {
+        assert(self.cols_max > 0);
+        assert(self.rows_max > 0);
+
+        gemv.Kernels.unload(&self.gemv_kernels);
+        self.y_host.free();
+        self.x_host.free();
+        self.y.free();
+        self.x.free();
+    }
+
+    /// `rows` products of one activation row against `weight`: the caller gets
+    /// `weight.rows` f32 values, widened — BF16 is the high half of an f32, so
+    /// the widen is exact and the only rounding is the product's own BF16.
+    pub fn runRow(
+        self: *Head,
+        weight: Bf16Matrix,
+        row: []const u8,
+        out: []f32,
+    ) HeadError!void {
+        assert(weight.rows > 0);
+        assert(weight.cols > 0);
+        assert(row.len == @as(u64, weight.cols) * bf16_bytes);
+        assert(out.len == weight.rows);
+
+        if (weight.cols > self.cols_max or weight.rows > self.rows_max) {
+            return HeadError.Shape;
+        } else {
+            assert(weight.cols <= self.cols_max);
+        }
+        const width: u64 = @intCast(row.len);
+        const window = self.x_host.slice();
+        @memcpy(window[0..row.len], row);
+        self.stream.copy_h_to_d(&self.x, &self.x_host, width) catch
+            return HeadError.Device;
+        gemv.launchGemvBf16(
+            &self.gemv_kernels,
+            self.stream,
+            &weight.data,
+            &self.x,
+            &self.y,
+            weight.rows,
+            weight.cols,
+        ) catch return HeadError.Device;
+        const bytes = @as(u64, weight.rows) * bf16_bytes;
+        self.stream.copy_d_to_h(&self.y_host, &self.y, bytes) catch
+            return HeadError.Device;
+        self.stream.synchronize() catch return HeadError.Device;
+        toF32(out, self.y_host.slice()[0..@intCast(bytes)]);
+        assert(out.len == weight.rows);
+    }
+
+    /// The head over `ids`: gather each id's embedding row out of `table` and
+    /// project it through `weight`, writing `[ids.len][weight.rows]` f32.
+    pub fn runHead(
+        self: *Head,
+        table: []const u8,
+        ids: []const u32,
+        weight: Bf16Matrix,
+        out: []f32,
+    ) HeadError!HeadStats {
+        assert(ids.len > 0);
+        assert(weight.rows > 0);
+        assert(out.len >= ids.len * weight.rows);
+
+        var timer = std.time.Timer.start() catch return HeadError.Device;
+        const rows: usize = @intCast(weight.rows);
+        var gathered: u64 = 0;
+        for (ids, 0..) |id, token| {
+            const row = embeddingRow(table, id, weight.cols) orelse
+                return HeadError.IdOutOfRange;
+            gathered += row.len;
+            try self.runRow(weight, row, out[token * rows ..][0..rows]);
+        }
+        const stats = HeadStats{
+            .embed_bytes = gathered,
+            .head_bytes = weight.data.bytes * ids.len,
+            .elapsed_ns = timer.read(),
+        };
+        assert(stats.embed_bytes > 0);
+        assert(stats.head_bytes > 0);
+        return stats;
+    }
+};
+
+/// Rounds a byte count up to the allocation granularity the driver demands.
+fn alignTo4096(bytes: u64) u64 {
+    assert(bytes > 0);
+    assert(@sizeOf(u64) == 8);
+
+    const granularity: u64 = 4096;
+    const aligned = std.mem.alignForward(u64, bytes, granularity);
+    assert(aligned % granularity == 0);
+    return aligned;
+}
+
+/// The row-slice arithmetic every embedding gather applies: null when the id is
+/// past the table or the table is shorter than its shape claims.
+pub fn embeddingRow(table: []const u8, id: u32, width: u32) ?[]const u8 {
+    assert(width > 0);
+    assert(width <= std.math.maxInt(u32) / 4);
+
+    const row_bytes = @as(u64, width) * bf16_bytes;
+    const start = @as(u64, id) * row_bytes;
+    if (start + row_bytes > table.len) {
+        return null;
+    } else {
+        assert(start + row_bytes <= table.len);
+    }
+    const at: usize = @intCast(start);
+    const span: usize = @intCast(row_bytes);
+    return table[at..][0..span];
+}
+
+/// BF16 bytes to f32 values. Exact: BF16 is the high half of an f32, so this
+/// widens and never rounds — the only rounding in the path is the kernel's own
+/// BF16 output, which is what the checkpoint's dtype asks for.
+pub fn toF32(out: []f32, bytes: []const u8) void {
+    assert(out.len * bf16_bytes == bytes.len);
+    assert(bytes.len % bf16_bytes == 0);
+
+    for (out, 0..) |*value, index| {
+        const at = index * bf16_bytes;
+        const word = std.mem.readInt(u16, bytes[at..][0..2], .little);
+        value.* = bf16ToF32(word);
+    }
+    assert(out.len * bf16_bytes == bytes.len);
+}
+
+/// One BF16 bit pattern as f32.
+pub fn bf16ToF32(word: u16) f32 {
+    assert(@sizeOf(u16) == 2);
+    assert(@sizeOf(u32) == 4);
+
+    const bits: u32 = @as(u32, word) << 16;
+    const value: f32 = @bitCast(bits);
+    assert(@sizeOf(f32) == 4);
+    return value;
+}
+
+test "a bf16 bit pattern widens to f32 exactly" {
+    try std.testing.expectEqual(@as(f32, 1.0), bf16ToF32(0x3F80));
+    try std.testing.expectEqual(@as(f32, -2.0), bf16ToF32(0xC000));
+    try std.testing.expectEqual(@as(f32, 0.0), bf16ToF32(0x0000));
+    // A whole row through the same path the head uses: 1.0 and then 2.5.
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u16, bytes[0..2], 0x3F80, .little);
+    std.mem.writeInt(u16, bytes[2..4], 0x4020, .little);
+    var values: [2]f32 = undefined;
+    toF32(values[0..], bytes[0..]);
+    try std.testing.expectEqual(@as(f32, 1.0), values[0]);
+    try std.testing.expectEqual(@as(f32, 2.5), values[1]);
+}
+
+test "an embedding row is the id-th bf16 row and nothing else" {
+    // Three rows of four bf16 values, each row a distinguishable pattern.
+    var table: [3 * 4 * 2]u8 = undefined;
+    for (0..3) |row| {
+        for (0..4) |column| {
+            const at = (row * 4 + column) * 2;
+            const word: u16 = @intCast(0x3F80 + row);
+            std.mem.writeInt(u16, table[at..][0..2], word, .little);
+        }
+    }
+    const row_bytes: usize = @intCast(4 * bf16_bytes);
+    const row = embeddingRow(table[0..], 1, 4) orelse return error.NoRow;
+    try std.testing.expectEqual(row_bytes, row.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        table[row_bytes..][0..row_bytes],
+        row,
+    );
+    // Past the last row, and a table one row short of its declared shape.
+    try std.testing.expect(embeddingRow(table[0..], 3, 4) == null);
+    const short = table[0 .. table.len - 8];
+    try std.testing.expect(embeddingRow(short, 2, 4) == null);
+}
 
 /// The device bytes of one expert the tier has placed: `gate_up` then `down`,
 /// in the layout the loading path already uses, so a shard is a byte range and
@@ -760,6 +1046,14 @@ pub const Model = struct {
     }
 
     /// `lm_head` and the device-side argmax of the last row.
+    ///
+    /// This is the tiny fixture's head: f32 weights, f32 activation, one batched
+    /// projection. The real checkpoint's head is `Head` above — the same
+    /// operation over BF16 rows, kept in this file so the tree has one head per
+    /// dtype and never a second implementation outside the forward. Dispatching
+    /// here on the weight's dtype is the next step, and it is blocked on
+    /// `Model` being constructible from the loaded arena rather than from the
+    /// fixture (the arena leaves ~413 KB of VRAM; the state caches need GB).
     fn forwardHead(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
         assert(self.weights.lm_head.rows == self.config.vocab_size);

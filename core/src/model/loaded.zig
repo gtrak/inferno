@@ -1,4 +1,4 @@
-//! The real checkpoint's weights bound for the forward pass (I-017c, stage A).
+//! The real checkpoint's weights bound for the forward pass (I-017c).
 //!
 //! Loading belongs to Rust now (`host/src/load/`), and the arena it fills lives
 //! inside the Zig device session (`hw/load_session.zig`). This module is the
@@ -15,31 +15,42 @@
 //! position must name the same destination and the same source range. Two
 //! spellings of an offset would make the check a tolerance, so there is one.
 //!
-//! **What this is today, plainly.** Stage A of the issue: `embed_tokens`
-//! (bf16, host-mapped, gather-only) and `lm_head` (bf16, this rank's
-//! tensor-parallel row slice) bound and run. That is real inference on real
-//! bytes — real dtype, real offsets, real kernel — but it is *not* the model's
-//! answer: there are no decoder layers and no final mixer, so the logits below
-//! are the head applied to the raw embedding row, without the final RMSNorm.
-//! They must be finite and deterministic; they are not a quality statement.
+//! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
+//! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and the
+//! weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
+//! layer 3, an indexed-attention block — are bound. The head *runs* (that is
+//! real inference on real bytes, real dtype and real offsets) but it is not the
+//! model's answer: there are no decoder layers in the path and no final mixer,
+//! so the logits are the head applied to the raw embedding row without the
+//! final RMSNorm. They must be finite and deterministic; they are not a quality
+//! statement.
+//!
+//! **The head is exec's, not this file's.** `exec.Head` is the engine's only
+//! BF16 head, so the real path cannot drift from the executor's arithmetic
+//! (target state invariant 1). This file binds views and reports numbers; it
+//! computes no product of its own.
 //!
 //! **Where the next lane plugs in.** `Binder.add` is the seam: every role the
-//! forward reads gets its view there, and `exec.zig`'s forward becomes the only
-//! layer loop reading those views (target state invariant 1). Stage B adds the
-//! GDN and indexed-attention roles to `add`; nothing else in this file changes.
+//! forward reads gets its view there. The weights of the two staged layers are
+//! bound and probed per tensor (`probeLayer`), which is the honest localiser;
+//! what is *not* wired is the layer block itself — GDN's conv, chunked UT-scan
+//! and gated norm, and attention's softmax over the KV cache. Those need
+//! `exec.Model` to be constructible from this arena rather than from the tiny
+//! fixture, which is the next lane's first job (see the report in
+//! `.agents/tasks/issue-017c-real-forward.md`).
 
 const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const device = @import("../hw/api.zig").load_session;
-const gemv = @import("../kernels/gemv.zig");
+const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
 
-/// Bytes per BF16 element, the dtype of both tensors this stage binds.
+/// Bytes per BF16 element, the dtype of every tensor this stage binds.
 const bf16_bytes: u64 = 2;
 
 /// Return codes, taken from the load boundary rather than restated: one
@@ -70,6 +81,8 @@ pub const BindError = error{
     OutOfRange,
     Kernel,
     Driver,
+    /// A host buffer for one layer's probe could not be allocated.
+    OutOfMemory,
 };
 
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
@@ -95,6 +108,63 @@ fn bytesFor(rows: u32, cols: u32) u64 {
 
     return @as(u64, rows) * cols * bf16_bytes;
 }
+
+/// One weight view of a decoder layer, bound for the stage-B probe: the same
+/// bytes the layer's kernels will read, plus the header's own `ref` so the
+/// probe can read the *mapping* for its f32 oracle without a second reader.
+pub const LayerTensor = struct {
+    ref: manifest.TensorRef,
+    role: manifest.Role,
+    layer: u32,
+    /// First row of `ref` this rank's view starts at.
+    first_row: u64,
+    /// Rows of this rank's view. A parameter vector is `rows` rows of one
+    /// element (`conv1d` is `rows` taps of `kernel`), because a safetensors
+    /// slice is always a row range.
+    rows: u32,
+    /// Columns of a matrix view; one for a parameter vector.
+    cols: u32,
+    /// The bound bytes: `rows * shard.rowBytes(ref)` exactly.
+    view: cuda_context.DeviceBuffer,
+
+    /// Whether `gemv_bf16` can read it as a matrix.
+    fn isMatrix(self: LayerTensor) bool {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+
+        return self.ref.dims.rank == 2 and self.cols > 1;
+    }
+};
+
+/// Largest number of layer views this stage binds: the nine tensors of a
+/// GatedDeltaNet block and the nine of an indexed-attention block, for the two
+/// layers the issue stages.
+pub const layer_tensor_max: u32 = 18;
+
+/// One line of the stage-B report: a tensor this rank bound, the bytes the
+/// kernel read, and how far the kernel's product is from an f32 dot product
+/// over the *same* bytes.
+pub const TensorReport = extern struct {
+    /// `manifest.Role` tag value, so the caller names the tensor without a
+    /// second spelling of the role list.
+    role: u32,
+    layer: u32,
+    first_row: u32,
+    rows: u32,
+    cols: u32,
+    /// 1 when the record is a matrix: the kernel's product against the f32
+    /// oracle's dot product. 0 when it is a parameter vector: the bound view's
+    /// values against the mapping's, which has no contraction to get wrong.
+    kind: u32,
+    /// 1 when every value the record covers is finite.
+    finite: u32,
+    padding: u32,
+    /// Relative RMS of the kernel's product against the oracle. Reported, never
+    /// gated: the tolerances live with the layer gates that come later (7e).
+    rel_rms: f64,
+    /// Bytes the kernel read.
+    bytes: u64,
+};
 
 /// What one head-only pass did, for the caller to report and to hold to the
 /// "finite, deterministic, sane magnitude" acceptance without gating on it.
@@ -134,16 +204,14 @@ pub const Model = struct {
     head: ?Matrix = null,
     /// First vocabulary row of `head`.
     head_first: u32 = 0,
+    /// The weight views of the staged decoder layers, in the walk's order.
+    layer_tensors: [layer_tensor_max]LayerTensor = undefined,
+    layer_count: u32 = 0,
     vocab: u32,
     hidden: u32,
-    /// bf16 `[hidden]`: one activation row.
-    x: ?cuda_context.DeviceBuffer = null,
-    /// bf16 `[head.rows]`: one logit row.
-    y: ?cuda_context.DeviceBuffer = null,
-    /// Host side of `x` and of `y`; page-locked so the copies are real DMA.
-    x_host: ?cuda_context.PinnedHostBuffer = null,
-    y_host: ?cuda_context.PinnedHostBuffer = null,
-    kernels: ?gemv.Kernels = null,
+    /// The BF16 head and the one-row scratch both the head and the layer probe
+    /// read their weights through.
+    head_scratch: ?exec.Head = null,
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -195,8 +263,8 @@ pub const Model = struct {
         self.head = null;
     }
 
-    /// Walks the manifest and binds every tensor stage A reads, asserting that
-    /// each visit is the extent at the same position.
+    /// Walks the manifest and binds every tensor the real path reads, asserting
+    /// that each visit is the extent at the same position.
     fn bind(self: *Model, extents: []const shard.Extent) !void {
         assert(extents.len > 0);
         assert(self.vocab > 0);
@@ -229,34 +297,45 @@ pub const Model = struct {
         }
         const head = self.head orelse return BindError.MissingTensor;
         head.check();
+        if (self.layer_count != layer_tensor_max) {
+            std.debug.print(
+                "loaded: bound {d} layer views, layer 0 and layer 3 hold {d}\n",
+                .{ self.layer_count, layer_tensor_max },
+            );
+            return BindError.MissingTensor;
+        } else {
+            assert(self.layer_count == layer_tensor_max);
+        }
         assert(self.head_first + head.rows <= self.vocab);
     }
 
-    /// The device buffers one head-only pass needs, and the kernel module.
+    /// The one-row buffers the head and the layer probe share, sized for the
+    /// widest view either of them reads, and the BF16 head that owns them.
     fn allocate(self: *Model) !void {
         assert(self.hidden > 0);
         assert(self.head != null);
 
         const head = self.head.?;
-        self.kernels = gemv.Kernels.load() catch return BindError.Kernel;
-        errdefer self.release();
-        const x_bytes = alignTo4096(@as(u64, self.hidden) * bf16_bytes);
-        // One logit row, not the matrix: `gemv_bf16` writes `n` bf16 values.
-        const y_bytes = alignTo4096(@as(u64, head.rows) * bf16_bytes);
-        self.x = cuda_context.DeviceBuffer.allocate(x_bytes) catch
-            return BindError.Driver;
-        self.y = cuda_context.DeviceBuffer.allocate(y_bytes) catch
-            return BindError.Driver;
-        self.x_host = cuda_context.PinnedHostBuffer.allocate(x_bytes) catch
-            return BindError.Driver;
-        self.y_host = cuda_context.PinnedHostBuffer.allocate(y_bytes) catch
-            return BindError.Driver;
-        assert(self.y.?.bytes >= @as(u64, head.rows) * bf16_bytes);
-        assert(self.x.?.bytes >= @as(u64, self.hidden) * bf16_bytes);
+        var rows_max = head.rows;
+        var cols_max = self.hidden;
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            rows_max = @max(rows_max, tensor.rows);
+            cols_max = @max(cols_max, tensor.cols);
+        }
+        self.head_scratch = exec.Head.init(
+            &self.session.stream,
+            cols_max,
+            rows_max,
+        ) catch |err| return headError(err);
+        assert(self.head_scratch.?.rows_max >= head.rows);
+        assert(self.head_scratch.?.cols_max >= self.hidden);
     }
 
     /// One head-only pass: gather every id's embedding row, project it through
     /// this rank's `lm_head` slice, and write the logits as f32.
+    ///
+    /// The arithmetic is `exec.Head`'s, not this file's: the executor owns the
+    /// head, and this module only binds the view it reads.
     ///
     /// `out` is `[ids.len][head.rows]` row-major: token `t`'s logits for
     /// vocabulary rows `head_first .. head_first + head.rows`.
@@ -267,19 +346,20 @@ pub const Model = struct {
         stats: *Stats,
     ) !void {
         const head = self.head orelse return BindError.MissingTensor;
+        const scratch = if (self.head_scratch) |*bound|
+            bound
+        else
+            return BindError.MissingTensor;
         assert(ids.len > 0);
         assert(out.len >= ids.len * head.rows);
 
         try setCurrent(self.session);
-        const rows: usize = @intCast(head.rows);
-        var timer = std.time.Timer.start() catch return BindError.Driver;
-        var gathered: u64 = 0;
-        for (ids, 0..) |id, token| {
-            const row = embeddingRow(self.embed, id, self.hidden) orelse
-                return BindError.OutOfRange;
-            gathered += row.len;
-            try self.projectRow(row, out[token * rows ..][0..rows]);
-        }
+        const measured = scratch.runHead(
+            self.embed,
+            ids,
+            .{ .data = head.data, .rows = head.rows, .cols = head.cols },
+            out,
+        ) catch |err| return headError(err);
         stats.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
@@ -289,46 +369,202 @@ pub const Model = struct {
             .hidden = self.hidden,
             .first_row = self.head_first,
             .padding = 0,
-            .embed_bytes = gathered,
-            .head_bytes = head.data.bytes * ids.len,
-            .elapsed_ns = timer.read(),
+            .embed_bytes = measured.embed_bytes,
+            .head_bytes = measured.head_bytes,
+            .elapsed_ns = measured.elapsed_ns,
         };
         assert(stats.tokens == ids.len);
         assert(stats.rows == head.rows);
     }
 
-    /// One activation row through the head: upload, `gemv_bf16`, read back, and
-    /// widen the kernel's bf16 outputs to f32 (exact: bf16 is the high half of
-    /// f32, so no value changes here).
-    fn projectRow(self: *Model, row: []const u8, out: []f32) !void {
-        const head = self.head orelse return BindError.MissingTensor;
-        const x = self.x orelse return BindError.MissingTensor;
-        const y = self.y orelse return BindError.MissingTensor;
-        const x_host = self.x_host orelse return BindError.MissingTensor;
-        const y_host = self.y_host orelse return BindError.MissingTensor;
-        const kernels = &(self.kernels orelse return BindError.MissingTensor);
-        assert(row.len == @as(u64, self.hidden) * bf16_bytes);
-        assert(out.len == head.rows);
+    /// Runs the stage-B metric over one bound layer: for every matrix, the
+    /// kernel that will read it against an f32 dot product over the *same*
+    /// bytes; for every parameter vector, the bound view against the mapping's
+    /// values. One record per tensor, so a bad offset, dtype, row split or
+    /// column order names itself instead of hiding in a layer total.
+    ///
+    /// The metric is relative RMS. Cosine is a localiser only: it is
+    /// scale-invariant, saturates near 1 and reads 0.999+ on a degraded model,
+    /// so it cannot carry this number.
+    pub fn probeLayer(self: *Model, layer: u32, out: []TensorReport) !u32 {
+        assert(layer < 64);
+        assert(out.len > 0);
 
-        const width: u64 = @intCast(row.len);
-        const window = x_host.slice();
-        @memcpy(window[0..row.len], row);
+        var values_max: u32 = 1;
+        var cols_max: u32 = 1;
+        var bytes_max: u64 = bf16_bytes;
+        var bound: u32 = 0;
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            if (tensor.layer == layer) {
+                bound += 1;
+                values_max = @max(values_max, valueCount(tensor));
+                bytes_max = @max(bytes_max, tensor.view.bytes);
+                if (tensor.isMatrix()) {
+                    cols_max = @max(cols_max, tensor.cols);
+                } else {
+                    assert(!tensor.isMatrix());
+                }
+            } else {
+                assert(tensor.layer != layer);
+            }
+        }
+        if (bound == 0 or bound > out.len) {
+            return BindError.OutOfRange;
+        } else {
+            assert(bound <= out.len);
+        }
+        var scratch = try ProbeScratch.init(values_max, cols_max, bytes_max);
+        defer scratch.deinit();
+        var written: u32 = 0;
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            if (tensor.layer == layer) {
+                out[written] = try self.probeTensor(tensor, &scratch);
+                written += 1;
+            } else {
+                assert(tensor.layer != layer);
+            }
+        }
+        assert(written == bound);
+        return written;
+    }
+
+    /// One tensor's record: a kernel product for a matrix, a byte-faithful view
+    /// for a parameter.
+    fn probeTensor(
+        self: *Model,
+        tensor: LayerTensor,
+        scratch: *ProbeScratch,
+    ) !TensorReport {
+        assert(tensor.rows > 0);
+        assert(tensor.view.bytes > 0);
+
+        if (tensor.isMatrix()) {
+            return self.probeMatrix(tensor, scratch);
+        } else {
+            assert(!tensor.isMatrix());
+        }
+        return self.probeParameter(tensor, scratch);
+    }
+
+    /// A matrix: `gemv_bf16` — the kernel the decode path reads every one of
+    /// these through — against the f32 dot product of the same rows.
+    fn probeMatrix(
+        self: *Model,
+        tensor: LayerTensor,
+        scratch: *ProbeScratch,
+    ) !TensorReport {
+        assert(tensor.isMatrix());
+        assert(tensor.cols % 8 == 0);
+
+        const head = if (self.head_scratch) |*bound|
+            bound
+        else
+            return BindError.MissingTensor;
+        const rows: usize = @intCast(tensor.rows);
+        const cols: usize = @intCast(tensor.cols);
+        const weight = exec.Bf16Matrix{
+            .data = tensor.view,
+            .rows = tensor.rows,
+            .cols = tensor.cols,
+        };
+        weight.check();
+        const product = scratch.device[0..rows];
+        head.runRow(
+            weight,
+            scratch.probe[0 .. cols * bf16_bytes],
+            product,
+        ) catch |err| return headError(err);
+        try self.dotRows(tensor, scratch.probe_values[0..cols], scratch.oracle[0..rows]);
+        return .{
+            .role = @intFromEnum(tensor.role),
+            .layer = tensor.layer,
+            .first_row = @intCast(tensor.first_row),
+            .rows = tensor.rows,
+            .cols = tensor.cols,
+            .kind = 1,
+            .finite = @intFromBool(allFinite(product)),
+            .padding = 0,
+            .rel_rms = relativeRms(product, scratch.oracle[0..rows]),
+            .bytes = weight.data.bytes,
+        };
+    }
+
+    /// A parameter vector: no contraction to get wrong, so the check is the
+    /// bound bytes against the mapping's, exactly, in the dtype they are stored
+    /// in.
+    fn probeParameter(
+        self: *Model,
+        tensor: LayerTensor,
+        scratch: *ProbeScratch,
+    ) !TensorReport {
+        assert(!tensor.isMatrix());
+        assert(tensor.view.bytes % bf16_bytes == 0);
+
+        const bytes = tensor.view.bytes;
+        const values: usize = @intCast(bytes / bf16_bytes);
         const stream = &self.session.stream;
-        stream.copy_h_to_d(&x, &x_host, width) catch return BindError.Driver;
-        gemv.launchGemvBf16(
-            kernels,
-            stream,
-            &head.data,
-            &x,
-            &y,
-            head.rows,
-            self.hidden,
-        ) catch return BindError.Kernel;
-        const bytes = @as(u64, head.rows) * bf16_bytes;
-        stream.copy_d_to_h(&y_host, &y, bytes) catch return BindError.Driver;
+        const window = scratch.host.slice();
+        stream.copy_d_to_h(&scratch.host, &tensor.view, bytes) catch
+            return BindError.Driver;
         stream.synchronize() catch return BindError.Driver;
-        toF32(out, y_host.slice()[0..@intCast(bytes)]);
-        assert(out.len == head.rows);
+        const measured = scratch.device[0..values];
+        exec.toF32(measured, window[0..@intCast(bytes)]);
+        const expected = scratch.oracle[0..values];
+        exec.toF32(expected, try self.mappingRows(tensor));
+        return .{
+            .role = @intFromEnum(tensor.role),
+            .layer = tensor.layer,
+            .first_row = @intCast(tensor.first_row),
+            .rows = tensor.rows,
+            .cols = tensor.cols,
+            .kind = 0,
+            .finite = @intFromBool(allFinite(measured)),
+            .padding = 0,
+            .rel_rms = relativeRms(measured, expected),
+            .bytes = bytes,
+        };
+    }
+
+    /// The f32 oracle for every row of a matrix view: the checkpoint's own
+    /// bytes, widened, dotted with the probe row in ascending column order.
+    fn dotRows(
+        self: *Model,
+        tensor: LayerTensor,
+        x: []const f32,
+        out: []f32,
+    ) !void {
+        assert(tensor.isMatrix());
+        assert(out.len == tensor.rows);
+
+        const rows_bytes = try self.mappingRows(tensor);
+        const cols: usize = @intCast(tensor.cols);
+        for (out, 0..) |*slot, row| {
+            const at = row * cols * bf16_bytes;
+            slot.* = dotRow(rows_bytes[at..][0 .. cols * bf16_bytes], x);
+        }
+        assert(x.len == tensor.cols);
+    }
+
+    /// The mapping window of one bound view: the same rows out of the same file
+    /// the loader copied them from. One source of bytes — `tensorBytes` — so
+    /// the oracle cannot read a different tensor or a second derivation of the
+    /// offsets.
+    fn mappingRows(self: *Model, tensor: LayerTensor) ![]const u8 {
+        assert(tensor.rows > 0);
+        assert(!tensor.ref.isEmpty());
+
+        const row_bytes = shard.rowBytes(tensor.ref);
+        const start = tensor.first_row * row_bytes;
+        const length = @as(u64, tensor.rows) * row_bytes;
+        const all = self.plan.loaded.tensorBytes(tensor.ref);
+        if (start + length > all.len) {
+            return BindError.OutOfRange;
+        } else {
+            assert(start + length <= all.len);
+        }
+        const from: usize = @intCast(start);
+        const count: usize = @intCast(length);
+        return all[from..][0..count];
     }
 
     /// Releases whatever `allocate` may have built, in reverse order. Every
@@ -337,41 +573,21 @@ pub const Model = struct {
         assert(@sizeOf(Model) > 0);
         assert(self.vocab > 0);
 
-        if (self.kernels) |*kernels| {
-            gemv.Kernels.unload(kernels);
-            self.kernels = null;
+        if (self.head_scratch) |*scratch| {
+            scratch.deinit();
+            self.head_scratch = null;
         } else {
-            assert(self.kernels == null);
-        }
-        if (self.y_host) |buffer| {
-            buffer.free();
-            self.y_host = null;
-        } else {
-            assert(self.y_host == null);
-        }
-        if (self.x_host) |buffer| {
-            buffer.free();
-            self.x_host = null;
-        } else {
-            assert(self.x_host == null);
-        }
-        if (self.y) |buffer| {
-            buffer.free();
-            self.y = null;
-        } else {
-            assert(self.y == null);
-        }
-        if (self.x) |buffer| {
-            buffer.free();
-            self.x = null;
-        } else {
-            assert(self.x == null);
+            assert(self.head_scratch == null);
         }
     }
 };
 
+/// The two decoder layers this stage binds: layer 0 is a GatedDeltaNet block,
+/// layer 3 an indexed-attention block (`config.layer_types`).
+const staged_layers = [_]u32{ 0, 3 };
+
 /// The walk's sink: one visit per tensor, matched to the extent at the same
-/// position, and a view built for the roles stage A reads.
+/// position, and a view built for the roles the real path reads.
 const Binder = struct {
     model: *Model,
     extents: []const shard.Extent,
@@ -444,7 +660,7 @@ const Binder = struct {
         if (item.role == .lm_head) {
             try self.bindHead(item, extent);
         } else {
-            assert(item.role != .lm_head or extent.role != .lm_head);
+            try self.bindLayer(item, extent);
         }
         self.next += 1;
         assert(self.next <= self.extents.len);
@@ -474,7 +690,281 @@ const Binder = struct {
         };
         model.head_first = @intCast(item.first_row);
     }
+
+    /// One weight view of a staged decoder layer. Every tensor with a decoder
+    /// role and a staged layer index is bound, so the view list is the walk's
+    /// own enumeration rather than a hand-kept table: the roles are the two
+    /// attention blocks' (`manifest.Role`), and the dtype and shape come from
+    /// the checkpoint's header before a view exists.
+    fn bindLayer(self: *Binder, item: shard.Item, extent: shard.Extent) !void {
+        assert(item.role != .lm_head);
+        assert(item.rows > 0);
+
+        const layer = item.layer orelse return;
+        if (!isStaged(layer) or !isAttentionRole(item.role)) {
+            return;
+        } else {
+            assert(isStaged(layer));
+        }
+        const model = self.model;
+        if (model.layer_count >= layer_tensor_max) {
+            return BindError.WrongShape;
+        } else {
+            assert(model.layer_count < layer_tensor_max);
+        }
+        const cols = try matrixCols(item.ref);
+        const bytes = item.rows * shard.rowBytes(item.ref);
+        const view = viewOf(model.arena, extent.slot, bytes);
+        model.layer_tensors[model.layer_count] = .{
+            .ref = item.ref,
+            .role = item.role,
+            .layer = layer,
+            .first_row = item.first_row,
+            .rows = @intCast(item.rows),
+            .cols = cols,
+            .view = view,
+        };
+        model.layer_count += 1;
+        assert(model.layer_count <= layer_tensor_max);
+        assert(model.layer_tensors[model.layer_count - 1].view.bytes == bytes);
+    }
 };
+
+/// Whether `layer` is one of the two the issue stages.
+fn isStaged(layer: u32) bool {
+    assert(layer < 64);
+    assert(staged_layers.len == 2);
+
+    for (staged_layers) |staged| {
+        if (staged == layer) {
+            return true;
+        } else {
+            assert(staged != layer);
+        }
+    }
+    assert(staged_layers.len == 2);
+    return false;
+}
+
+/// The roles of the two attention blocks: GatedDeltaNet's nine tensors and
+/// indexed attention's nine, including the QSA indexer.
+fn isAttentionRole(role: manifest.Role) bool {
+    assert(manifest.all_roles.len == std.meta.fields(manifest.Role).len);
+    assert(@intFromEnum(role) < manifest.all_roles.len);
+
+    return switch (role) {
+        .linear_attn,
+        .q_proj,
+        .k_proj,
+        .v_proj,
+        .o_proj,
+        .attn_norm,
+        .indexer,
+        => true,
+        else => false,
+    };
+}
+
+/// Columns of one tensor's matrix view: the header's second dimension, or one
+/// for a parameter vector, whose rows are its elements.
+fn matrixCols(ref: manifest.TensorRef) !u32 {
+    assert(!ref.isEmpty());
+    assert(ref.dims.values[1] <= std.math.maxInt(u32));
+
+    if (ref.dims.rank == 2) {
+        if (ref.dims.values[1] == 0 or
+            ref.dims.values[1] > std.math.maxInt(u32))
+        {
+            return BindError.WrongShape;
+        } else {
+            assert(ref.dims.values[1] > 0);
+        }
+        return @intCast(ref.dims.values[1]);
+    } else {
+        assert(ref.dims.rank != 2);
+    }
+    return 1;
+}
+
+/// Values one bound view produces: the rows of a matrix, or the elements of a
+/// parameter vector.
+fn valueCount(tensor: LayerTensor) u32 {
+    assert(tensor.rows > 0);
+    assert(tensor.view.bytes % bf16_bytes == 0);
+
+    if (tensor.isMatrix()) {
+        return tensor.rows;
+    } else {
+        assert(!tensor.isMatrix());
+    }
+    const values = tensor.view.bytes / bf16_bytes;
+    if (values > std.math.maxInt(u32)) {
+        @panic("loaded: a parameter view is wider than a u32");
+    } else {
+        assert(values <= std.math.maxInt(u32));
+    }
+    return @intCast(values);
+}
+
+/// The host and device scratch one probe of one layer needs, allocated once for
+/// the layer: the widest product, the oracle's twin of it, the probe row and a
+/// pinned window for a parameter vector's read-back.
+const ProbeScratch = struct {
+    /// The values the kernel produced, or the view's own values.
+    device: []f32,
+    /// The f32 oracle's values for the same bytes.
+    oracle: []f32,
+    /// The probe row as the kernel reads it: BF16 bytes.
+    probe: []u8,
+    /// The same probe row widened, for the oracle.
+    probe_values: []f32,
+    /// Page-locked: a read-back is real DMA.
+    host: cuda_context.PinnedHostBuffer,
+
+    fn init(values_max: u32, cols_max: u32, bytes_max: u64) !ProbeScratch {
+        assert(values_max > 0);
+        assert(cols_max > 0);
+
+        const allocator = std.heap.page_allocator;
+        const measured = allocator.alloc(f32, values_max) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(measured);
+        const expected = allocator.alloc(f32, values_max) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(expected);
+        const probe_values = allocator.alloc(f32, cols_max) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(probe_values);
+        const probe = allocator.alloc(u8, @as(usize, cols_max) * bf16_bytes) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(probe);
+        const host = cuda_context.PinnedHostBuffer.allocate(bytes_max) catch
+            return BindError.Driver;
+        errdefer host.free();
+        fillProbe(probe, probe_values);
+        const scratch = ProbeScratch{
+            .device = measured,
+            .oracle = expected,
+            .probe = probe,
+            .probe_values = probe_values,
+            .host = host,
+        };
+        assert(scratch.device.len == values_max);
+        assert(scratch.probe.len == @as(usize, cols_max) * bf16_bytes);
+        return scratch;
+    }
+
+    fn deinit(self: *ProbeScratch) void {
+        assert(self.device.len > 0);
+        assert(self.probe.len > 0);
+
+        const allocator = std.heap.page_allocator;
+        self.host.free();
+        allocator.free(self.probe);
+        allocator.free(self.probe_values);
+        allocator.free(self.oracle);
+        allocator.free(self.device);
+    }
+};
+
+/// The probe row every matrix reads: a deterministic BF16 pattern built from the
+/// column index alone, so the same column is the same value for every width and
+/// two runs of the probe compare the same numbers. `values` is the same row
+/// widened, which is what the oracle contracts against — the probe's only
+/// rounding happens once, here, where the dtype asks for it.
+fn fillProbe(bytes: []u8, values: []f32) void {
+    assert(bytes.len % bf16_bytes == 0);
+    assert(values.len * bf16_bytes == bytes.len);
+
+    for (values, 0..) |*value, index| {
+        const step: u32 = @intCast(index % 89);
+        const magnitude = (@as(f32, @floatFromInt(step)) - 44.0) / 89.0;
+        const word = roundBf16(magnitude);
+        const at = index * bf16_bytes;
+        std.mem.writeInt(u16, bytes[at..][0..2], word, .little);
+        value.* = exec.bf16ToF32(word);
+    }
+    assert(values.len * bf16_bytes == bytes.len);
+}
+
+/// One f32 as a BF16 bit pattern, truncated toward zero: the probe's rounding,
+/// applied once and widened back, so no value the kernel reads is
+/// unrepresentable in the dtype the checkpoint stores.
+fn roundBf16(value: f32) u16 {
+    assert(@sizeOf(f32) == 4);
+    assert(@sizeOf(u16) == 2);
+
+    const bits: u32 = @bitCast(value);
+    const word: u16 = @intCast(bits >> 16);
+    assert(@sizeOf(u16) == 2);
+    return word;
+}
+
+/// Relative RMS of `measured` against `oracle`: the honest metric, because it
+/// keeps the scale a cosine throws away.
+fn relativeRms(measured: []const f32, oracle: []const f32) f64 {
+    assert(measured.len == oracle.len);
+    assert(measured.len > 0);
+
+    var squared_error: f64 = 0;
+    var reference: f64 = 0;
+    for (measured, oracle) |value, expected| {
+        const delta = @as(f64, value) - @as(f64, expected);
+        squared_error += delta * delta;
+        reference += @as(f64, expected) * @as(f64, expected);
+    }
+    if (reference == 0) {
+        return if (squared_error == 0) 0 else std.math.inf(f64);
+    } else {
+        assert(reference > 0);
+    }
+    return @sqrt(squared_error / reference);
+}
+
+/// Whether every value is finite — the one acceptance the issue can gate on at
+/// this stage, because there is no golden token id for this checkpoint.
+fn allFinite(values: []const f32) bool {
+    assert(values.len > 0);
+    assert(@sizeOf(f32) == 4);
+
+    for (values) |value| {
+        if (!std.math.isFinite(value)) {
+            return false;
+        } else {
+            assert(std.math.isFinite(value));
+        }
+    }
+    return true;
+}
+
+/// The f32 oracle for one matrix row: the checkpoint's own BF16 bytes, widened,
+/// dotted with the probe row in ascending column order.
+fn dotRow(row: []const u8, x: []const f32) f32 {
+    assert(x.len * bf16_bytes == row.len);
+    assert(row.len > 0);
+
+    var sum: f32 = 0;
+    for (x, 0..) |value, index| {
+        const at = index * bf16_bytes;
+        const word = std.mem.readInt(u16, row[at..][0..2], .little);
+        sum += exec.bf16ToF32(word) * value;
+    }
+    assert(x.len * bf16_bytes == row.len);
+    return sum;
+}
+
+/// Maps the head's closed error set onto this module's, so a caller sees one
+/// vocabulary of refusals.
+fn headError(err: exec.HeadError) BindError {
+    assert(@sizeOf(@TypeOf(err)) > 0);
+    assert(@sizeOf(BindError) > 0);
+
+    return switch (err) {
+        error.IdOutOfRange => BindError.OutOfRange,
+        error.Shape => BindError.WrongShape,
+        error.Device => BindError.Driver,
+    };
+}
 
 /// True when one walk visit and one extent describe the same bytes.
 fn sameVisit(item: shard.Item, extent: shard.Extent) bool {
@@ -631,61 +1121,6 @@ fn setCurrent(session: *device.Session) !void {
     }
 }
 
-/// Rounds a byte count up to the allocation granularity the driver demands.
-fn alignTo4096(bytes: u64) u64 {
-    assert(bytes > 0);
-    assert(@sizeOf(u64) == 8);
-
-    const granularity: u64 = 4096;
-    const aligned = std.mem.alignForward(u64, bytes, granularity);
-    assert(aligned % granularity == 0);
-    return aligned;
-}
-
-/// The row-slice arithmetic every embedding gather applies: null when the id is
-/// past the table or the table is shorter than its shape claims.
-fn embeddingRow(table: []const u8, id: u32, width: u32) ?[]const u8 {
-    assert(width > 0);
-    assert(width <= std.math.maxInt(u32) / 4);
-
-    const row_bytes = @as(u64, width) * bf16_bytes;
-    const start = @as(u64, id) * row_bytes;
-    if (start + row_bytes > table.len) {
-        return null;
-    } else {
-        assert(start + row_bytes <= table.len);
-    }
-    const at: usize = @intCast(start);
-    const span: usize = @intCast(row_bytes);
-    return table[at..][0..span];
-}
-
-/// BF16 bytes to f32 values. Exact: bf16 is the high half of an f32, so this
-/// widens and never rounds — the only rounding in the path is the kernel's own
-/// bf16 output, which is what the checkpoint's dtype asks for.
-fn toF32(out: []f32, bytes: []const u8) void {
-    assert(out.len * bf16_bytes == bytes.len);
-    assert(bytes.len % bf16_bytes == 0);
-
-    for (out, 0..) |*value, index| {
-        const at = index * bf16_bytes;
-        const word = std.mem.readInt(u16, bytes[at..][0..2], .little);
-        value.* = bf16ToF32(word);
-    }
-    assert(out.len * bf16_bytes == bytes.len);
-}
-
-/// One bf16 bit pattern as f32.
-fn bf16ToF32(word: u16) f32 {
-    assert(@sizeOf(u16) == 2);
-    assert(@sizeOf(u32) == 4);
-
-    const bits: u32 = @as(u32, word) << 16;
-    const value: f32 = @bitCast(bits);
-    assert(@sizeOf(f32) == 4);
-    return value;
-}
-
 // --- the C ABI --------------------------------------------------------------
 
 /// Opens the real checkpoint's model on one rank: `plan` is the session
@@ -780,6 +1215,51 @@ pub export fn inferno_model_logits_loaded(
     return code_ok;
 }
 
+/// Probes one staged decoder layer against the fp32 oracle and writes one
+/// `TensorReport` per tensor it bound, in the walk's order. `capacity` is bytes;
+/// a short buffer is refused, never truncated.
+pub export fn inferno_model_layer_probe_loaded(
+    model: ?*Model,
+    layer: u32,
+    out: ?[*]TensorReport,
+    capacity: u64,
+    count: ?*u32,
+    elapsed_ns: ?*u64,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    const written = count orelse return code_invalid_argument;
+    const elapsed = elapsed_ns orelse return code_invalid_argument;
+    written.* = 0;
+    elapsed.* = 0;
+    if (self.layer_count == 0) {
+        return code_refused;
+    } else {
+        assert(self.layer_count > 0);
+    }
+    const room: u64 = capacity / @sizeOf(TensorReport);
+    if (room == 0 or room > std.math.maxInt(u32)) {
+        return code_out_of_range;
+    } else {
+        assert(room > 0);
+    }
+    var timer = std.time.Timer.start() catch return code_device;
+    const records = self.probeLayer(
+        layer,
+        target[0..@intCast(room)],
+    ) catch |err| {
+        std.debug.print(
+            "inferno_model_layer_probe_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    elapsed.* = timer.read();
+    written.* = records;
+    assert(written.* > 0);
+    return code_ok;
+}
+
 /// The ABI's answer for one refusal: a code, never a panic.
 fn codeFor(err: anyerror) i32 {
     assert(err != error.NoError);
@@ -787,7 +1267,10 @@ fn codeFor(err: anyerror) i32 {
 
     return switch (err) {
         BindError.OutOfRange => code_out_of_range,
-        BindError.NotPlanned, BindError.NoArena => code_refused,
+        BindError.NotPlanned,
+        BindError.NoArena,
+        BindError.OutOfMemory,
+        => code_refused,
         BindError.OffsetMismatch,
         BindError.CopyMismatch,
         => code_offset_mismatch,
@@ -802,20 +1285,6 @@ fn codeFor(err: anyerror) i32 {
 }
 
 // --- tests ------------------------------------------------------------------
-
-test "a bf16 bit pattern widens to f32 exactly" {
-    try std.testing.expectEqual(@as(f32, 1.0), bf16ToF32(0x3F80));
-    try std.testing.expectEqual(@as(f32, -2.0), bf16ToF32(0xC000));
-    try std.testing.expectEqual(@as(f32, 0.0), bf16ToF32(0x0000));
-    // A whole row through the same path the head uses: 1.0 and then 2.5.
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u16, bytes[0..2], 0x3F80, .little);
-    std.mem.writeInt(u16, bytes[2..4], 0x4020, .little);
-    var values: [2]f32 = undefined;
-    toF32(values[0..], bytes[0..]);
-    try std.testing.expectEqual(@as(f32, 1.0), values[0]);
-    try std.testing.expectEqual(@as(f32, 2.5), values[1]);
-}
 
 test "the copy check agrees on a matching list and refuses a shifted slot" {
     const extents = [_]shard.Extent{
@@ -891,30 +1360,4 @@ fn fakeExtent(
     };
     assert(extent.role == role);
     return extent;
-}
-
-test "an embedding row is the id-th bf16 row and nothing else" {
-    // Three rows of four bf16 values, each row a distinguishable pattern.
-    var table: [3 * 4 * 2]u8 = undefined;
-    for (0..3) |row| {
-        for (0..4) |column| {
-            const at = (row * 4 + column) * 2;
-            const word: u16 = @intCast(0x3F80 + row);
-            std.mem.writeInt(u16, table[at..][0..2], word, .little);
-        }
-    }
-    const row_bytes: usize = @intCast(4 * bf16_bytes);
-    const row = embeddingRow(table[0..], 1, 4) orelse {
-        return error.NoRow;
-    };
-    try std.testing.expectEqual(row_bytes, row.len);
-    try std.testing.expectEqualSlices(
-        u8,
-        table[row_bytes..][0..row_bytes],
-        row,
-    );
-    // Past the last row, and a table one row short of its declared shape.
-    try std.testing.expect(embeddingRow(table[0..], 3, 4) == null);
-    const short = table[0 .. table.len - 8];
-    try std.testing.expect(embeddingRow(short, 2, 4) == null);
 }

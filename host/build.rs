@@ -45,7 +45,7 @@ const HANDLE_ABI_SYMBOLS: [&str; 10] = [
 /// Every symbol of the load pipeline's seam (I-038) that `src/load/ffi.rs`
 /// declares. Like the handle ABI, this one has no fallback: the load module is
 /// a client of the core, so the archive must define all of it.
-const LOAD_ABI_SYMBOLS: [&str; 18] = [
+const LOAD_ABI_SYMBOLS: [&str; 19] = [
     "inferno_plan_rank_count",
     "inferno_plan_open",
     "inferno_plan_close",
@@ -67,6 +67,7 @@ const LOAD_ABI_SYMBOLS: [&str; 18] = [
     "inferno_model_open_loaded",
     "inferno_model_close_loaded",
     "inferno_model_logits_loaded",
+    "inferno_model_layer_probe_loaded",
 ];
 
 /// Every symbol of the engine C ABI that `src/engine/ffi.rs` declares.
