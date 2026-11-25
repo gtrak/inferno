@@ -4,6 +4,40 @@ Read this first. Newest entries at the top of each stage. Numbers here are measu
 
 ---
 
+## Stage 3 — I-040 ABI conformance — DONE, merged 3cb360f
+
+**Shipped:** `host/tests/abi_conformance.rs`, 9 client-surface tests driving the core through a raw
+`extern "C"` declaration (deliberately not through our own `engine::handles` wrapper, so the suite cannot
+inherit a bug from it). Covers: typed function pointers per export (missing export = link failure, not a
+skip), error codes asserted both directions with no gaps, null/forged handle refusal, open/close loop with
+zero leaked handles, closed + double-closed + ABA-reissued sequence refusal, model-closed-orphans-sequence,
+open refusals, and **the 16 golden ids asserted through `model_open -> seq_step`** — the boundary proving it
+carries real numerics, which nothing did before. Determinism replay included.
+
+**The I-036 finding fixed:** `build.rs` now uses `nm -g --defined-only` and exact `T` symbols instead of a
+byte-substring scan. The lane proved the difference: renaming `inferno_handle_counts` to
+`inferno_handle_counts_disabled` — which the old substring check would still have matched — now fails the
+build with a named message. Fallback for machines without nm is documented and warns.
+
+**Thread rules now compiler-enforced:** 6 `compile_fail` doctests (Model `!Send`/`!Sync`, Sequence
+`!Send`/`!Sync`, close-consumes-self), with non-vacuity checked by compiling the same assertions without
+`compile_fail` and confirming the errors are E0277 on the raw pointers.
+
+**Verified by me:** 9/9 conformance, 34 unit + 6 doc in host, gate passed 141 s (budget 160 s), probe 4
+devices, invariants ok, zig 264/270 (6 skipped).
+
+## Stage 3b — I-041 filed: the sharded Zig suite aborts 1 run in 3
+
+I-040 reported it rather than hiding it: `model.runtime_check` aborted with signal 6 at a `c.free`
+(`std/heap.zig` unreachable) once in three standalone runs, not reproducible in the next run or in the gate.
+Guards bands were on; Zig is byte-identical to main, so it predates I-040.
+
+Filed as I-041 because it blocks what the whole migration leans on: a green suite. SIGABRT in `c.free` is a
+pointer the allocator did not own — the seam-bug family — and "passed on retry" is silence-as-pass at the
+process level. Cheapest-first hypothesis is a 100-iteration single-test loop (seconds, decisive) before
+anything about cross-process device contention. Acceptance: N>=20 consecutive green runs with a measured
+failure rate, not a single lucky pass.
+
 ## Stage 2 — I-039 crate split — DONE, merged 812c5c1
 
 **Lane outcome:** completed inside its 90-minute ceiling and reported properly. Verified independently
