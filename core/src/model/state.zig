@@ -258,10 +258,12 @@ pub const State = struct {
     moe_act: cuda_context.DeviceBuffer,
     /// f32 `[experts, tokens, hidden]`.
     moe_expert_out: cuda_context.DeviceBuffer,
-    /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`.
+    /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`, and
+    /// the gated shared output `[tokens, hidden]`.
     moe_shared_gate_up: cuda_context.DeviceBuffer,
     moe_shared_act: cuda_context.DeviceBuffer,
     moe_shared_out: cuda_context.DeviceBuffer,
+    moe_shared_gated: cuda_context.DeviceBuffer,
 
     /// Per-layer caches, one entry per hidden layer.
     layers: [fixtures.layers_max]LayerCache = undefined,
@@ -391,6 +393,7 @@ pub const State = struct {
             .moe_shared_gate_up = undefined,
             .moe_shared_act = undefined,
             .moe_shared_out = undefined,
+            .moe_shared_gated = undefined,
         };
         errdefer state.release();
         try state.allocateForwardBuffers();
@@ -563,6 +566,7 @@ pub const State = struct {
         self.moe_shared_gate_up = try self.push("moe_shared_gate_up", tokens * 2 * shared * 4);
         self.moe_shared_act = try self.push("moe_shared_act", tokens * shared * 4);
         self.moe_shared_out = try self.push("moe_shared_out", tokens * hidden * 4);
+        self.moe_shared_gated = try self.push("moe_shared_gated", tokens * hidden * 4);
         assert(self.staging.bytes >= staging_bytes);
     }
 

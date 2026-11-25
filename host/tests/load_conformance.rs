@@ -30,14 +30,18 @@ type RowRanges = Vec<(u32, u64, u64)>;
 /// Context length the plan is made for, as `weights/shard.zig`'s test does.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// The recorded I-017a baseline, measured on this machine with nothing else
-/// holding a CUDA context: 65,534,840,064 B in 43,594 extents per rank.
+/// The recorded load baseline, measured on this machine with nothing else
+/// holding a CUDA context: 65,527,459,008 B in 42,562 extents per rank.
 ///
 /// I-017a's resident figure was 16,416,887,904 B per rank (65,667,551,616 B for
-/// the fleet) with 3,556 slabs hot. The plan now holds the forward's 32 MiB
-/// workspace, plus the fixed region's page rounding, free before it keeps a
-/// slab, which costs exactly 12 slabs and lets the arena carry the whole KV +
-/// state reservation.
+/// the fleet) with 3,556 slabs hot. The plan then held the forward's 32 MiB
+/// workspace, plus the fixed region's page rounding, free before it kept a
+/// slab, which cost exactly 12 slabs and let the arena carry the whole KV +
+/// state reservation. The shared expert is now emitted whole on every rank
+/// (`weights/shard.zig::walkMoe`), which adds 235,929,600 B of fixed weights a
+/// rank and gives back 86 hot slabs: 3,544 -> 3,458, and 43,594 -> 42,562
+/// extents (12 per slab). The totals below are recomputed from that plan, not
+/// loosened.
 ///
 /// The resident set and the extent count follow **free VRAM** — one more slab
 /// fitting moves both — so they are only held to these figures when the
@@ -45,9 +49,9 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// difference, because a difference here is a finding and not a tolerance. The
 /// totals below them are properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 43_594;
-const BASELINE_RESIDENT: u64 = 16_383_710_016;
-const BASELINE_TOTAL: u64 = 65_534_840_064;
+const BASELINE_EXTENTS: u64 = 42_562;
+const BASELINE_RESIDENT: u64 = 16_381_864_752;
+const BASELINE_TOTAL: u64 = 65_527_459_008;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.
@@ -55,8 +59,8 @@ const CHECKPOINT_PAYLOAD: u64 = 132_639_846_394;
 const CHECKPOINT_FILES: usize = 11;
 const CHECKPOINT_MAPPING: u64 = 52_471_644_442;
 const CHECKPOINT_DEFERRED: u64 = 3_595_888_608;
-const CHECKPOINT_ON_DEVICE: u64 = 23_572_252_416;
-const RANK_FIXED: u64 = 6_585_173_760;
+const CHECKPOINT_ON_DEVICE: u64 = 23_808_182_016;
+const RANK_FIXED: u64 = 6_821_103_360;
 const SLAB_BYTES: u64 = 2_764_824;
 const SLAB_COUNT: u32 = 6_144;
 

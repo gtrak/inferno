@@ -374,7 +374,10 @@ pub fn launchMoeCombine(
     assert(out != 0);
     assert(tokens > 0);
     assert(hidden > 0);
-    assert(top_k > 0);
+    // `top_k = 0` is the routed-absent form: the shared expert is the whole
+    // answer and the expert arguments are never dereferenced. The routed lane
+    // passes its own top-k through the same body.
+    assert(top_k <= 512);
 
     var experts = expert_out;
     var slots = indices;
@@ -983,6 +986,41 @@ test "the MoE combine matches the reference expression" {
             }
             try std.testing.expectApproxEqAbs(
                 total + gate * shared[t * hidden + column],
+                combined[t * hidden + column],
+                1e-6,
+            );
+        }
+    }
+
+    // The routed-absent form the loaded MoE path uses until the NVFP4 tier is
+    // wired: `top_k = 0` makes the expert sum empty and leaves exactly the
+    // gated shared expert. Reusing the same kernel is what keeps one spelling
+    // of the sigmoid gate, so this case has to be exact against the same
+    // oracle rather than a second implementation's output.
+    try launchMoeCombine(
+        &gpu.kernels,
+        gpu.stream.handle,
+        expert_device.pointer,
+        index_device.pointer,
+        weight_device.pointer,
+        shared_device.pointer,
+        logit_device.pointer,
+        x_device.pointer,
+        out_device.pointer,
+        tokens,
+        hidden,
+        0,
+    );
+    try downloadF32(&gpu, &out_device, &combined);
+    for (0..tokens) |t| {
+        var dot: f32 = 0;
+        for (0..hidden) |column| {
+            dot += x[t * hidden + column] * gate_logit[column];
+        }
+        const gate = ref_ops.sigmoid(dot);
+        for (0..hidden) |column| {
+            try std.testing.expectApproxEqAbs(
+                gate * shared[t * hidden + column],
                 combined[t * hidden + column],
                 1e-6,
             );

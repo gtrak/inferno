@@ -317,11 +317,12 @@ fn check_gdn_block(model: &mut LoadedModel) {
 
 /// The phases around layer 0's block, each against its fp32 oracle: the
 /// hyper-connection mix (norm / mix_down / mix_up / inject), the injection of
-/// the block's output, the MoE router and the shared expert.
+/// the block's output, the MoE router and the whole shared expert (gate, up,
+/// silu product, down product, sigmoid gate).
 ///
 /// Reported, never gated (plan.md 7e). What the report cannot contain is a
 /// full-layer number: the routed NVFP4 experts through the hot/cold tier are
-/// the next lane, so no combine runs and `forwardLayers` still refuses.
+/// the next lane, so no routed sum is added and `forwardLayers` still refuses.
 fn check_phases(model: &mut LoadedModel) {
     let ids = [9707u32, 1879, 2168, 13, 220];
     let report = model
@@ -330,17 +331,20 @@ fn check_phases(model: &mut LoadedModel) {
     assert_eq!(LINEAR_LAYER, report.layer);
     assert_eq!(ids.len() as u32, report.tokens);
     assert!(report.rows > 0, "the block reported no columns");
-    // Bits 0..=4: the mix, the injection weights, the injected residual, the
-    // MLP mix and the router. Bit 5 (the shared expert) stays clear because the
-    // shared expert is not runnable on one rank.
-    assert_eq!(0x1f, report.finite, "a phase wrote a non-finite value");
+    // Bits 0..=5: the mix, the injection weights, the injected residual, the
+    // MLP mix, the router and the gated shared expert.
+    assert_eq!(0x3f, report.finite, "a phase wrote a non-finite value");
     for (name, value) in [
         ("hyperMix", report.mixed_rel_rms),
         ("injection", report.injection_rel_rms),
         ("injected", report.injected_rel_rms),
         ("mlp hyperMix", report.mlp_mixed_rel_rms),
         ("router", report.router_rel_rms),
-        ("shared expert", report.shared_rel_rms),
+        ("shared gate", report.shared_gate_rel_rms),
+        ("shared up", report.shared_up_rel_rms),
+        ("shared silu", report.shared_act_rel_rms),
+        ("shared down", report.shared_down_rel_rms),
+        ("shared gated", report.shared_rel_rms),
     ] {
         assert!(value.is_finite(), "{name}: relative RMS is not finite");
         eprintln!("layer 0 phase {name}: rel_rms {value:.3e}");
@@ -351,8 +355,9 @@ fn check_phases(model: &mut LoadedModel) {
     );
 
     // Determinism: the same phases again. `runPhases` zeroes the block's caches
-    // first, so every phase — the residual, the MLP mix and the router included —
-    // is a pure function of the bytes and must agree bit for bit.
+    // first, so every phase — the residual, the MLP mix, the router and the
+    // shared expert included — is a pure function of the bytes and must agree
+    // bit for bit.
     let again = model
         .run_phases(LINEAR_LAYER, &ids)
         .expect("the phases run twice");
@@ -361,6 +366,10 @@ fn check_phases(model: &mut LoadedModel) {
     assert_eq!(report.injected_rel_rms, again.injected_rel_rms);
     assert_eq!(report.mlp_mixed_rel_rms, again.mlp_mixed_rel_rms);
     assert_eq!(report.router_rel_rms, again.router_rel_rms);
+    assert_eq!(report.shared_gate_rel_rms, again.shared_gate_rel_rms);
+    assert_eq!(report.shared_up_rel_rms, again.shared_up_rel_rms);
+    assert_eq!(report.shared_act_rel_rms, again.shared_act_rel_rms);
+    assert_eq!(report.shared_down_rel_rms, again.shared_down_rel_rms);
     assert_eq!(report.shared_rel_rms, again.shared_rel_rms);
 }
 

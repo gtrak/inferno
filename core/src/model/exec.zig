@@ -219,12 +219,14 @@ pub const HcBlock = enum(u8) {
     }
 };
 
-/// The GDN parameter vectors in f32, widened out of the checkpoint's bf16 once
-/// at open. The conv, gated-norm and decay kernels read f32 parameters and the
-/// checkpoint stores bf16, and widening a 10,240 x 4 conv (160 KiB) per forward
-/// — or the 13 GB of dense matrices the same argument would justify — is the
-/// trap. These are weights, not state: they are the loaded source's and are
-/// freed with it, not carved from the sequence reservation.
+/// The parameter vectors the loaded forward reads in f32, widened out of the
+/// checkpoint's bf16 once at open. The GDN conv, gated-norm and decay kernels
+/// read f32 parameters, and the MoE combine kernel reads the shared expert's
+/// gate logit as f32; the checkpoint stores all of them bf16. Widening a
+/// 10,240 x 4 conv (160 KiB) per forward — or the 13 GB of dense matrices the
+/// same argument would justify — is the trap. These are weights, not state:
+/// they are the loaded source's and are freed with it, not carved from the
+/// sequence reservation.
 pub const LoadedParams = struct {
     /// f32 `[conv_dim, kernel]`, channel-major, the conv taps.
     conv: ?cuda_context.DeviceBuffer = null,
@@ -234,6 +236,9 @@ pub const LoadedParams = struct {
     a_log: ?cuda_context.DeviceBuffer = null,
     /// f32 `[value_heads]`: the decay's bias.
     dt_bias: ?cuda_context.DeviceBuffer = null,
+    /// f32 `[hidden]`: `shared_expert_gate`, the sigmoid gate's weights. Five
+    /// KiB, widened once because `model_moe_combine` reads f32.
+    shared_gate: ?cuda_context.DeviceBuffer = null,
 
     /// Whether every parameter a GatedDeltaNet block reads is present.
     pub fn isComplete(self: LoadedParams) bool {
@@ -243,6 +248,7 @@ pub const LoadedParams = struct {
 
     /// Releases whatever was widened; a half-built set frees only its own.
     pub fn deinit(self: *LoadedParams) void {
+        if (self.shared_gate) |buffer| buffer.free();
         if (self.conv) |buffer| buffer.free();
         if (self.norm) |buffer| buffer.free();
         if (self.a_log) |buffer| buffer.free();
@@ -1427,18 +1433,14 @@ pub const Model = struct {
             // **What runs on the real checkpoint**: hyperMix for both blocks
             // (`hyperMixLoaded`, the one `ew_hyper_mix` body reading BF16
             // weights where they lie), the injection (`inject` with this rank's
-            // columns), the block itself (`gdnBlockLoaded`) and the MoE router
-            // (`moeBlockLoaded`).
+            // columns), the block itself (`gdnBlockLoaded`) and the MoE block's
+            // router plus whole shared expert (`moeBlockLoaded`).
             //
             // **What does not, named**: the routed NVFP4 experts — they read
             // through the hot/cold tier (`mem/placement.zig` +
-            // `model/multi.zig`), which is not wired — and the shared expert,
-            // whose gate/up projections are row-split across the four ranks and
-            // whose down projection contracts over the gathered activation, so
-            // one rank cannot compute it (`error.SharedExpertNeedsGather`).
-            // With no routed experts there is no combine and no full layer, so
-            // the layer walk refuses rather than returning a partial residual
-            // that looks like an output.
+            // `model/multi.zig`), which is not wired — so no routed sum is added
+            // and no full layer exists. The layer walk refuses rather than
+            // returning a partial residual that looks like an output.
             .loaded => return error.LayersNotWired,
             .fixture => {},
         }
@@ -2089,51 +2091,140 @@ pub const Model = struct {
         try self.inject(index, tokens);
     }
 
-    /// The MoE block's router and shared expert on the checkpoint's bf16
-    /// weights: the router's logits into `state.moe_logits`, the shared expert's
-    /// output into `state.moe_shared_out`.
+    /// The MoE block's router and **whole** shared expert on the checkpoint's
+    /// bf16 weights: the router's logits into `state.moe_logits`, the shared
+    /// expert's gated output into `state.moe_shared_gated` (its ungated down
+    /// product is left in `state.moe_shared_out`, which is what the combine
+    /// contract names).
     ///
-    /// Both projections are `moe_dense_f32_gemm` — the exact FFMA path: f32
-    /// activation, bf16 weights widened where they lie, f32 accumulate. No
-    /// activation is rounded to bf16 on its way in and no weight is copied, so
-    /// the only dtype effect is the one the checkpoint already has.
+    /// Every projection is `moe_dense_f32_gemm` — the exact FFMA path: f32
+    /// activation, bf16 weights widened where they lie, f32 accumulate. The
+    /// gate/up pair covers all 640 intermediate columns on this rank because
+    /// `weights/shard.zig::walkMoe` now emits the shared expert whole; a sliced
+    /// bind is refused by name (`SharedExpertNeedsGather`), not answered from a
+    /// quarter activation. The sigmoid gate is applied by the same
+    /// `model_moe_combine` that will later add the routed experts: `top_k = 0`
+    /// is the routed-absent form, where the expert sum is empty and the shared
+    /// half is the whole answer.
     ///
     /// **The routed experts are not here.** They read NVFP4 through the hot/cold
     /// tier, which is the next lane; `moeBlock` therefore still refuses a loaded
-    /// layer, and no combine runs.
+    /// layer, and `stream_out` is not written.
+    ///
+    /// **The reversal path is kept, not deleted.** The 160-column kernel path is
+    /// exact and tested (stage H's partial-tile oracle), and switching
+    /// `walkMoe` back to `emitSliced` plus a peer gather in `model/multi.zig` is
+    /// the change if VRAM pressure at 262k demands the 225 MiB/rank back. This
+    /// function refuses a sliced bind by name rather than answering from a
+    /// quarter activation.
     fn moeBlockLoaded(self: *Model, layer: LoadedLayer, tokens: u32) !void {
         assert(tokens > 0);
         assert(layer.index < self.plan.layer_count);
 
-        const router = layer.findKind(.router) orelse return error.LayerNotBound;
         const hidden: u32 = self.config.hidden_size;
-        assert(router.cols == hidden);
-        assert(router.rows == self.config.num_experts);
+        const shared: u32 = self.config.shared_expert_intermediate_size;
+        const router = layer.findKind(.router) orelse return error.LayerNotBound;
+        if (router.cols != hidden or router.rows != self.config.num_experts) {
+            return error.LayerNotBound;
+        } else {
+            assert(router.cols == hidden);
+        }
         try self.denseF32(
             &self.state.stream_in,
             router,
             &self.state.moe_logits,
             tokens,
         );
-        assert(self.state.moe_logits.bytes >=
-            @as(u64, tokens) * self.config.num_experts * 4);
-        // The shared expert is **not runnable on one rank**, for two reasons
-        // that are not the same reason. `weights/shard.zig`'s `walkMoe` emits
-        // `gate_proj`/`up_proj` sliced — 160 of the 640 intermediate columns per
-        // rank — and 160 is not a multiple of the 64-column tile both
-        // `moe_dense_f32_gemm` (`launchDenseF32`) and `shared_gemm`
-        // (`launchSharedGemm`) contract by, so this rank cannot compute even its
-        // own columns with today's kernels. The remaining 480 columns are the
-        // other three ranks' (`Cluster.gather_shared`, I-014); `down_proj` and
-        // `shared_expert_gate` are `emitFull`, so once the activation is whole,
-        // the down product and the gate run here. The loaded path drives one
-        // device (`LoadedModel::open` takes one `DeviceSession`), and the
-        // peer group `Cluster` speaks to is the tiny fixture harness's, so there
-        // is no gather to call from here. The gate itself is applied inside
-        // `model_moe_combine`, which also needs the routed experts.
-        // Named, not approximated: a partial activation would be a wrong answer
-        // measured as if it were the right one.
-        return error.SharedExpertNeedsGather;
+        const gate = layer.findKind(.shared_gate) orelse
+            return error.LayerNotBound;
+        const up = layer.findKind(.shared_up) orelse return error.LayerNotBound;
+        const down = layer.findKind(.shared_down) orelse
+            return error.LayerNotBound;
+        const logit = layer.params.shared_gate orelse
+            return error.LayerNotBound;
+        if (gate.rows != shared or up.rows != shared or
+            gate.cols != hidden or up.cols != hidden or
+            down.rows != hidden or down.cols != shared)
+        {
+            // A rank-sliced bind is the reversal path and needs a peer gather
+            // before the down projection contracts; it is never answered from
+            // a partial activation.
+            return error.SharedExpertNeedsGather;
+        } else {
+            assert(down.cols == shared);
+        }
+        try self.sharedGateUp(gate, up, tokens);
+        try moe.launchSiluMul(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.moe_shared_gate_up,
+            tokens,
+            shared,
+            &self.state.moe_shared_act,
+        );
+        try self.denseF32(
+            &self.state.moe_shared_act,
+            down,
+            &self.state.moe_shared_out,
+            tokens,
+        );
+        try glue.launchMoeCombine(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.moe_expert_out.pointer,
+            self.state.moe_indices.pointer,
+            self.state.moe_weights.pointer,
+            self.state.moe_shared_out.pointer,
+            logit.pointer,
+            self.state.stream_in.pointer,
+            self.state.moe_shared_gated.pointer,
+            tokens,
+            hidden,
+            0,
+        );
+    }
+
+    /// The shared expert's gate and up projections into the interleaved
+    /// `[token][gate | up]` layout `moe_silu_mul` reads. One launch per token
+    /// and projection because the layout interleaves at token granularity and
+    /// `moe_dense_f32_gemm` writes a contiguous row block; there is no repack
+    /// kernel and no host arithmetic in the path.
+    fn sharedGateUp(
+        self: *Model,
+        gate: Bf16Matrix,
+        up: Bf16Matrix,
+        tokens: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(gate.rows == up.rows);
+        assert(gate.rows > 0 and gate.cols > 0);
+        assert(up.cols == gate.cols);
+
+        const row_bytes = @as(u64, gate.cols) * 4;
+        const half_bytes = @as(u64, gate.rows) * 4;
+        const slot_bytes = 2 * half_bytes;
+        for (0..tokens) |index| {
+            const token: u64 = @intCast(index);
+            assert((token + 1) * slot_bytes <=
+                self.state.moe_shared_gate_up.bytes);
+            const row = state_module.view(
+                &self.state.stream_in,
+                token * row_bytes,
+                row_bytes,
+            );
+            const gate_row = state_module.view(
+                &self.state.moe_shared_gate_up,
+                token * slot_bytes,
+                half_bytes,
+            );
+            const up_row = state_module.view(
+                &self.state.moe_shared_gate_up,
+                token * slot_bytes + half_bytes,
+                half_bytes,
+            );
+            try self.denseF32(&row, gate, &gate_row, 1);
+            try self.denseF32(&row, up, &up_row, 1);
+        }
     }
 
     /// `out = activation x weight^T` through the exact f32 path over bf16
@@ -2164,9 +2255,10 @@ pub const Model = struct {
         );
     }
 
-    /// The MoE block's router over a loaded layer, and the shared expert's
-    /// refusal (`error.SharedExpertNeedsGather`): its projections are rank-split
-    /// and its down contraction reads the gathered activation.
+    /// The MoE block's router and whole shared expert over a loaded layer:
+    /// `gate`/`up` over the full 640 intermediate columns, `silu(gate) * up`,
+    /// the down projection, and the sigmoid `shared_expert_gate` applied by
+    /// `model_moe_combine`'s routed-absent form.
     pub fn runLoadedMoeShared(self: *Model, index: u32, tokens: u32) !void {
         const loaded = switch (self.weights) {
             .loaded => |source| source,
