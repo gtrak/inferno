@@ -452,6 +452,17 @@ pub const State = struct {
         } else {
             assert(layer.gdn == null);
         }
+        if (layer.attention) |cache| {
+            // The KV rows and the indexer's keys are as much this layer's state
+            // as the conv ring is a GDN layer's: a prefill that starts again at
+            // position 0 must not read the previous sequence's rows.
+            try epochs.fillVoid(cache.key, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.value, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.index_keys, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.index_pooled, self.stream(), &self.staging);
+        } else {
+            assert(layer.attention == null);
+        }
     }
 
     /// Frees the buffers; safe on a partially constructed state.

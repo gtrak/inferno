@@ -41,6 +41,9 @@ comptime {
     _ = loaded.inferno_model_logits_loaded;
     _ = loaded.inferno_model_layer_probe_loaded;
     _ = loaded.inferno_model_block_rows_loaded;
+    _ = loaded.inferno_model_measure_attention_loaded;
+    _ = loaded.inferno_model_run_attention_loaded;
+    _ = loaded.inferno_model_reset_attention_loaded;
     _ = loaded.inferno_model_run_gdn_block_loaded;
     _ = loaded.inferno_model_run_phases_loaded;
     _ = loaded.inferno_model_run_moe_loaded;

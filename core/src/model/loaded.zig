@@ -36,11 +36,12 @@
 //! never on the device. The block's output is reported against `ref/gdn.forward`
 //! fed the same nine tensors widened; that is a measured number, not a gate.
 //!
-//! **Layer 0 runs whole.** `Model.runLoadedLayers` is the one forward's decoder
-//! walk: embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
-//! and the routed experts through the tier) -> inject. `measureLayerTotal`
-//! reports every phase of that same run against its oracle and the layer total
-//! against `ref/layer.forward`.
+//! **Layer 0 runs whole.** `Model.runLoadedLayer` is the one forward's decoder
+//! body - embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
+//! and the routed experts through the tier) -> inject - addressed to one layer,
+//! because the scope carries four caches and the measurement reports one layer.
+//! `measureLayerTotal` reports every phase of that same run against its oracle
+//! and the layer total against `ref/layer.forward`.
 //!
 //! **Layer 1's PLE block runs on real bytes.** `openPle` proves the
 //! checkpoint's own n-gram index is `ple.deriveHeadTable`'s, maps the 47.7 GiB
@@ -48,15 +49,22 @@
 //! through the mapping and the pool's `pread`s) and hands the forward
 //! `exec.Model.openPleLoaded`, so `runPle` is the one PLE with two weight
 //! sources. `measurePle` runs that block and reports every phase against
-//! `ref/ple.zig` over the same widened bytes. The walk itself still runs one
-//! layer (`openForward`'s scope): the layer-total measurement below is
-//! single-layer by construction, so growing the scope needs that measurement to
-//! address a layer first.
+//! `ref/ple.zig` over the same widened bytes.
 //!
-//! What is still refused: the final mixer (`error.MixerNotWired: `Loaded` binds
-//! no mixer tensors), indexed attention inside a loaded layer
-//! (`error.AttentionNotWired`), and a loaded forward over more than one layer
-//! cache.
+//! **Layer 3's indexed attention runs on real bytes.** `exec.Model`'s
+//! `attentionBlockLoaded` is the forward's block - the checkpoint's interleaved
+//! `q_proj` split per head, the per-head norms, mRoPE, the KV append from the
+//! carve, the indexer's block scoring and selection, the gathered softmax and
+//! this rank's `o_proj` rows - and `measureAttention` reports every phase of
+//! that same run against `ref/attention.zig`, plus whether the device selected
+//! the reference's KV lists exactly. The scope is the prefix 0..3, so layers 0
+//! (GDN) and 3 (indexed attention) are measured in one instance and one carve;
+//! `measureLayerTotal`/`runLoadedLayer` address the layer they report rather
+//! than the whole scope.
+//!
+//! What is still refused: the final mixer (`error.MixerNotWired`: `Loaded` binds
+//! no mixer tensors), and a loaded walk over a layer whose tensors are not
+//! bound (`error.LayerNotBound` - layer 2 is the first such).
 //!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
@@ -76,11 +84,13 @@ const multi = @import("multi.zig");
 const placement = @import("../mem/placement.zig");
 const ple = @import("../kernels/ple.zig");
 const quant = @import("../weights/quant.zig");
+const ref_attention = @import("../ref/attention.zig");
 const ref_ple = @import("../ref/ple.zig");
 const ref_gdn = @import("../ref/gdn.zig");
 const ref_layer = @import("../ref/layer.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_hc = @import("../ref/hc.zig");
+const ref_rope = @import("../ref/rope.zig");
 const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
 const shard = @import("../weights/shard.zig");
@@ -667,7 +677,189 @@ pub const PleReport = extern struct {
     elapsed_ns: u64,
 };
 
-/// The device's own PLE phases, downloaded for the comparison: one arena, so
+/// The real checkpoint's indexed-attention block, each phase against
+/// `ref/attention.zig` over the same widened bytes. Reported, never gated
+/// (plan.md 7e); `rows_selected_mismatch` is an integer comparison, so zero is
+/// the claim. The bf16 phases carry bf16's 2^-9 = 1.95e-3 and are named as
+/// such: `query`, `key`, `value`, `attend` and `index_query` are the buffers the
+/// kernels store in bf16, `index_qk` and `block` are the f32 ones.
+pub const AttentionReport = extern struct {
+    layer: u32,
+    tokens: u32,
+    heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    index_dim: u32,
+    selected_slots: u32,
+    /// Rows whose selected KV token list is the reference's, position for
+    /// position.
+    rows_selected_match: u32,
+    /// Rows where the two disagree. Zero is the claim.
+    rows_selected_mismatch: u32,
+    /// Bit i set when phase i's device output is finite: 0 the indexer's
+    /// projection, 1 its queries, 2 the roped queries, 3 the KV keys, 4 the KV
+    /// values, 5 the attended values, 6 the block output.
+    finite: u32,
+    padding: u32,
+    padding2: u32,
+    index_qk_rel_rms: f64,
+    index_query_rel_rms: f64,
+    query_rel_rms: f64,
+    key_rel_rms: f64,
+    value_rel_rms: f64,
+    attend_rel_rms: f64,
+    block_rel_rms: f64,
+    elapsed_ns: u64,
+};
+
+/// Host buffers one indexed-attention measurement needs: the device's phases in
+/// f32 (every bf16 buffer widened from the bytes the kernel wrote) and the
+/// reference's own rope tables. One flat arena for the values and one for the
+/// selection.
+const AttentionHost = struct {
+    flat: []f32,
+    index_hidden: []f32,
+    stream_in: []f32,
+    index_projected: []f32,
+    index_query: []f32,
+    query: []f32,
+    key: []f32,
+    value: []f32,
+    attend: []f32,
+    block: []f32,
+    selected: []i32,
+    oracle: struct {
+        positions: []u32,
+        cos: []f32,
+        sin: []f32,
+    },
+
+    fn init(
+        allocator: std.mem.Allocator,
+        tokens: u32,
+        config: *const ref_fixtures.RefConfig,
+    ) !AttentionHost {
+        assert(tokens > 0);
+        assert(config.hidden_size > 0);
+
+        const t: usize = tokens;
+        const hidden: usize = config.hidden_size;
+        const head_dim: usize = config.head_dim;
+        const heads: usize = @as(usize, config.num_attention_heads) * head_dim;
+        const kv: usize = @as(usize, config.num_key_value_heads) * head_dim;
+        const index_heads: usize = @as(usize, config.indexer_n_heads) +
+            config.indexer_kv_heads;
+        const index_dim: usize = config.indexer_head_dim;
+        const rotary: usize = config.rotary_dim();
+        const slots: usize = config.indexer_selected_slots();
+        const values = 3 * t * hidden +
+            t * index_heads * index_dim +
+            t * config.indexer_n_heads * index_dim +
+            t * heads * 2 + t * kv * 2 + t * rotary * 2;
+        const flat = try allocator.alloc(f32, values);
+        errdefer allocator.free(flat);
+        const positions = try allocator.alloc(u32, t);
+        errdefer allocator.free(positions);
+        const selected = try allocator.alloc(i32, t * slots);
+        errdefer allocator.free(selected);
+        var at: usize = 0;
+        const index_hidden = flat[at..][0 .. t * hidden];
+        at += index_hidden.len;
+        const stream_in = flat[at..][0 .. t * hidden];
+        at += stream_in.len;
+        const index_projected = flat[at..][0 .. t * index_heads * index_dim];
+        at += index_projected.len;
+        const index_query = flat[at..][0 .. t * config.indexer_n_heads * index_dim];
+        at += index_query.len;
+        const query = flat[at..][0 .. t * heads];
+        at += query.len;
+        const attend = flat[at..][0 .. t * heads];
+        at += attend.len;
+        const block = flat[at..][0 .. t * hidden];
+        at += block.len;
+        const key = flat[at..][0 .. t * kv];
+        at += key.len;
+        const value = flat[at..][0 .. t * kv];
+        at += value.len;
+        const cos = flat[at..][0 .. t * rotary];
+        at += cos.len;
+        const sin = flat[at..][0 .. t * rotary];
+        at += sin.len;
+        if (at != values) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == values);
+        }
+        for (positions, 0..) |*slot, index| {
+            slot.* = @intCast(index);
+        }
+        @memset(selected, -1);
+        return .{
+            .flat = flat,
+            .index_hidden = index_hidden,
+            .stream_in = stream_in,
+            .index_projected = index_projected,
+            .index_query = index_query,
+            .query = query,
+            .key = key,
+            .value = value,
+            .attend = attend,
+            .block = block,
+            .selected = selected,
+            .oracle = .{ .positions = positions, .cos = cos, .sin = sin },
+        };
+    }
+
+    fn deinit(self: *AttentionHost, allocator: std.mem.Allocator) void {
+        assert(self.flat.len > 0);
+        assert(self.selected.len > 0);
+
+        allocator.free(self.selected);
+        allocator.free(self.oracle.positions);
+        allocator.free(self.flat);
+    }
+
+    /// Downloads the phases the block left on the device: the indexer's input,
+    /// projection and queries, the roped queries, the two KV rows this prefill
+    /// appended, the attended values and the block's output. Every bf16 buffer
+    /// is widened from the bytes the kernel wrote, never recomputed here.
+    fn download(
+        self: *AttentionHost,
+        model: *Model,
+        layer: u32,
+    ) !void {
+        assert(self.query.len > 0);
+        assert(layer < 64);
+
+        const state = &model.exec_model.state;
+        if (!state.hasLayer(layer)) {
+            return BindError.MissingTensor;
+        } else {
+            assert(state.hasLayer(layer));
+        }
+        const cache = if (state.layers[layer].attention) |entry|
+            entry
+        else
+            return BindError.MissingTensor;
+        try model.download(&state.stream_in, self.stream_in);
+        try model.download(&state.index_projected, self.index_projected);
+        try model.download(&state.index_selected, self.selected);
+        try model.download(&state.stream_out, self.block);
+        try model.downloadWidened(&state.stream_bf16, self.index_hidden);
+        try model.downloadWidened(&state.attn_query_bf16, self.query);
+        try model.downloadWidened(&state.attn_out, self.attend);
+        // The device's indexer query buffer is `[rows][index_heads][index_dim]`
+        // with `index_heads = config.indexer_n_heads`: the kv head's rotated key
+        // is appended to the index-key cache, not parked here, so this is the
+        // same compact layout the reference's `scratch.index_query` uses.
+        try model.downloadWidened(&state.index_query, self.index_query);
+        try model.downloadWidened(&cache.key, self.key);
+        try model.downloadWidened(&cache.value, self.value);
+        assert(self.key.len > 0);
+    }
+};
+
+/// The device's own PLE phases, downloaded for the comparison: one arena, so/// The device's own PLE phases, downloaded for the comparison: one arena, so
 /// a bulk path allocates twice (this and the oracle's weights), not ten times.
 const PleArena = struct {
     flat: []f32,
@@ -1576,16 +1768,18 @@ pub const Model = struct {
             self.plan.context_tokens,
             token_bound,
             viewOf(self.arena, rank.state_offset, reserved),
-            // One layer cache. The reservation carries two (measured: a
-            // 2-layer carve is 49,655,808 B of the 82,831,648 B reserved at
-            // context 4,096), but the layer-total measurement below is
-            // single-layer by construction — its probe captures are keyed by
-            // phase and not by layer — so the walk runs one layer until that
-            // measurement addresses a layer.
-            .{ .first = 0, .count = 1 },
+            // The staged layers are 0 (a GDN block) and 3 (an
+            // indexed-attention block), so the scope is the prefix 0..3: four
+            // layer caches, of which the two blocks read the first and the
+            // last. **Why a prefix and not a layer list:** the placement
+            // reserves KV and state as a contiguous tail of the arena, and the
+            // carve spends it in plan order, so a scope must be the prefix the
+            // reservation was sized for. A list would be an architecture change
+            // to serve a test artifact.
+            .{ .first = 0, .count = 4 },
         );
         self.forward_ready = true;
-        assert(self.exec_model.state.scope.count == 1);
+        assert(self.exec_model.state.scope.count == 4);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
@@ -1819,8 +2013,61 @@ pub const Model = struct {
             .a_log => params.a_log = wide,
             .dt_bias => params.dt_bias = wide,
             .shared_gate_logit => params.shared_gate = wide,
+            .index_q_norm => params.index_q_norm = wide,
+            .index_k_norm => params.index_k_norm = wide,
             else => return BindError.WrongShape,
         }
+    }
+
+    /// Widens a `[values]`-long bf16 vector and repeats it `groups` times: the
+    /// weight layout `ew_rmsnorm_grouped` reads (`weight[within * group + i]`).
+    /// The checkpoint stores one copy per norm, the kernel needs one per head,
+    /// and this is where the two spellings meet, once, off the hot path.
+    fn widenTiled(
+        self: *Model,
+        slot: usize,
+        kind: exec.LoadedKind,
+        tensor: LayerTensor,
+        groups: u32,
+    ) !void {
+        assert(slot < staged_layers.len);
+        assert(kind != .other);
+        assert(groups > 0);
+
+        const rows = try self.mappingRows(tensor);
+        const values: usize = @intCast(rows.len / bf16_bytes);
+        if (values == 0 or values * groups > std.math.maxInt(u32)) {
+            return BindError.WrongShape;
+        } else {
+            assert(values > 0);
+        }
+        const allocator = std.heap.page_allocator;
+        const host = allocator.alloc(f32, values * groups) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(host);
+        exec.toF32(host[0..values], rows);
+        for (1..groups) |group| {
+            @memcpy(host[group * values ..][0..values], host[0..values]);
+        }
+        const f32_bytes: u64 = @intCast(host.len * @sizeOf(f32));
+        const device_bytes = (f32_bytes + 4095) / 4096 * 4096;
+        const wide = cuda_context.DeviceBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        errdefer wide.free();
+        const pinned = cuda_context.PinnedHostBuffer.allocate(device_bytes) catch
+            return BindError.Driver;
+        defer pinned.free();
+        @memcpy(pinned.slice()[0..f32_bytes], std.mem.sliceAsBytes(host));
+        self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
+            return BindError.Driver;
+        self.session.stream.synchronize() catch return BindError.Driver;
+        const params = &self.layer_params[slot];
+        switch (kind) {
+            .attn_q_norm => params.q_norm = wide,
+            .attn_k_norm => params.k_norm = wide,
+            else => return BindError.WrongShape,
+        }
+        assert(params.q_norm != null or params.k_norm != null);
     }
 
     /// Runs the staged GatedDeltaNet block — layer 0 today — over `ids`'s
@@ -3404,7 +3651,7 @@ pub const Model = struct {
         self.exec_model.probe = &probe;
         defer self.exec_model.probe = null;
         var timer = try std.time.Timer.start();
-        self.exec_model.runLoadedLayers(ids_i64) catch |err| {
+        self.exec_model.runLoadedLayer(layer, ids_i64) catch |err| {
             std.debug.print("loaded: layer walk: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
@@ -4866,6 +5113,28 @@ pub const Model = struct {
     }
 
     /// Copies a device buffer into a host slice of the same byte length.
+    /// One bf16 device buffer decoded into f32: the kernel's own bytes, widened
+    /// by the one decoder `exec.toF32`, with a staging slice for the read.
+    fn downloadWidened(
+        self: *Model,
+        buffer: *const cuda_context.DeviceBuffer,
+        out: []f32,
+    ) !void {
+        assert(out.len > 0);
+        assert(buffer.bytes >= @as(u64, out.len) * bf16_bytes);
+
+        const allocator = std.heap.page_allocator;
+        const staging = allocator.alloc(u16, out.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(staging);
+        try self.exec_model.state.downloadRaw(
+            buffer,
+            std.mem.sliceAsBytes(staging),
+        );
+        exec.toF32(out, std.mem.sliceAsBytes(staging));
+        assert(out.len == staging.len);
+    }
+
     fn download(
         self: *Model,
         buffer: *const cuda_context.DeviceBuffer,
@@ -4876,6 +5145,298 @@ pub const Model = struct {
 
         const bytes = std.mem.sliceAsBytes(out[0..]);
         try self.exec_model.state.downloadRaw(buffer, bytes);
+    }
+
+    /// Runs the real indexed-attention block — the forward's own, via
+    /// `runLoadedAttention` — and reports each phase against `ref/attention.zig`
+    /// over the same widened bytes.
+    ///
+    /// The chain is the oracle's own phases in `forward`'s order
+    /// (`forward_indexer`, `forward_projections`, `forward_attend`,
+    /// `forward_output`), each fed the device's input *for that phase*: the
+    /// indexer reads the bf16 residual the kernel is handed, the projections
+    /// the f32 one. The selection comparison is integer equality of the per-row
+    /// KV token lists, so one swapped block is visible where a tolerance would
+    /// hide it.
+    ///
+    /// Reported, never gated (plan.md 7e). What a caller gates on is that every
+    /// phase is finite, that the selection count is exact, and that a second run
+    /// from a reset cache returns the same digest.
+    pub fn measureAttention(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        report: *AttentionReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer < 64);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        const tokens: u32 = @intCast(ids.len);
+        // The reference sizes every per-forward buffer from
+        // `max_position_embeddings`, and this measurement compares those
+        // buffers against `AttentionHost`'s, which are exactly `tokens` wide.
+        // Measuring `tokens` says so: the same assignment
+        // `measureLayerTotalRms` makes for the layer total.
+        config.max_position_embeddings = tokens;
+        const allocator = std.heap.page_allocator;
+        var host = try AttentionHost.init(allocator, tokens, &config);
+        defer host.deinit(allocator);
+        var timer = try std.time.Timer.start();
+        self.exec_model.runLoadedAttention(layer, ids) catch |err| {
+            std.debug.print("loaded: attention: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        try host.download(self, layer);
+        const elapsed = timer.read();
+        var widened = try self.widenAttentionWeights(layer);
+        defer allocator.free(widened.flat);
+        var state = try ref_attention.State.init(allocator, &config, tokens);
+        defer state.deinit(allocator);
+        // `Scratch.init`'s third argument is the KV length, and `Scratch.row`
+        // doubles as the norm row: `forward_indexer` slices `index_dim` values
+        // out of it and `forward_projections` slices `head_dim`. A five-token
+        // measurement with a five-row cache would slice 128 values from a
+        // five-value row, so the length handed over covers the widest row too.
+        // A longer cache length only over-allocates: every use indexes by the
+        // actual `state.length`, never by the capacity.
+        const row_width = @max(config.head_dim, config.indexer_head_dim);
+        const scratch_rows = @max(tokens, row_width);
+        var scratch = try ref_attention.Scratch.init(
+            allocator,
+            &config,
+            scratch_rows,
+        );
+        defer scratch.deinit(allocator);
+        fillRope(
+            &config,
+            host.oracle.positions,
+            host.oracle.cos,
+            host.oracle.sin,
+        );
+        const table = ref_attention.Rope{
+            .cos = host.oracle.cos,
+            .sin = host.oracle.sin,
+        };
+        assert(table.cos.len > 0);
+        const positions = host.oracle.positions;
+        ref_attention.forward_indexer(
+            host.index_hidden,
+            tokens,
+            positions,
+            &widened.weights,
+            &state,
+            &scratch,
+            table,
+            &config,
+        );
+        const selection = selectionAgreement(&host, &scratch, &config);
+        ref_attention.forward_projections(
+            host.stream_in,
+            tokens,
+            positions,
+            &widened.weights,
+            &state,
+            &scratch,
+            table,
+            &config,
+        );
+        const query_error = relativeRms(host.query, scratch.query);
+        const kv_values: usize = @as(usize, config.num_key_value_heads) *
+            config.head_dim * tokens;
+        const key_error = relativeRms(host.key, state.key[0..kv_values]);
+        const value_error = relativeRms(host.value, state.value[0..kv_values]);
+        ref_attention.forward_attend(tokens, positions, &state, &scratch, &config);
+        const attend_error = relativeRms(host.attend, scratch.attn_out);
+        ref_attention.forward_output(tokens, &widened.weights, &scratch, &config);
+        report.* = .{
+            .layer = layer,
+            .tokens = tokens,
+            .heads = config.num_attention_heads,
+            .kv_heads = config.num_key_value_heads,
+            .head_dim = config.head_dim,
+            .index_dim = config.indexer_head_dim,
+            .selected_slots = config.indexer_selected_slots(),
+            .rows_selected_match = selection.matched,
+            .rows_selected_mismatch = selection.mismatched,
+            .finite = 0,
+            .padding = 0,
+            .padding2 = 0,
+            .index_qk_rel_rms = relativeRms(
+                host.index_projected,
+                scratch.index_qk,
+            ),
+            .index_query_rel_rms = relativeRms(
+                host.index_query,
+                scratch.index_query,
+            ),
+            .query_rel_rms = query_error,
+            .key_rel_rms = key_error,
+            .value_rel_rms = value_error,
+            .attend_rel_rms = attend_error,
+            .block_rel_rms = relativeRms(host.block, scratch.output),
+            .elapsed_ns = elapsed,
+        };
+        // "Every phase finite" is the caller's gate, not an assert: a panic
+        // here would cross the C ABI as a crash instead of a number.
+        report.finite = @intFromBool(allFinite(host.index_projected)) |
+            (@as(u32, @intFromBool(allFinite(host.index_query))) << 1) |
+            (@as(u32, @intFromBool(allFinite(host.query))) << 2) |
+            (@as(u32, @intFromBool(allFinite(host.key))) << 3) |
+            (@as(u32, @intFromBool(allFinite(host.value))) << 4) |
+            (@as(u32, @intFromBool(allFinite(host.attend))) << 5) |
+            (@as(u32, @intFromBool(allFinite(host.block))) << 6);
+    }
+
+    /// The staged attention layer's nine tensors widened into one arena in the
+    /// shape `ref/attention.zig` reads: the reference's weights, out of the same
+    /// checkpoint bytes the kernels read.
+    fn widenAttentionWeights(self: *Model, layer: u32) !WidenedAttention {
+        assert(layer < 64);
+        assert(self.plan.loaded.manifest.layers.len == 48);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[layer];
+        if (manifest_layer.kind != .full_attention) {
+            return BindError.WrongShape;
+        } else {
+            assert(manifest_layer.kind == .full_attention);
+        }
+        const attn = &manifest_layer.self_attn;
+        const refs = [_]manifest.TensorRef{
+            attn.q_proj,
+            attn.k_proj,
+            attn.v_proj,
+            attn.o_proj,
+            attn.q_norm,
+            attn.k_norm,
+            attn.indexer_qk_proj,
+            attn.indexer_q_norm,
+            attn.indexer_k_norm,
+        };
+        var count: usize = 0;
+        for (refs) |ref| {
+            if (ref.isEmpty()) {
+                return BindError.MissingTensor;
+            } else {
+                assert(!ref.isEmpty());
+            }
+            const bytes = self.plan.loaded.tensorBytes(ref);
+            if (bytes.len % bf16_bytes != 0) {
+                return BindError.WrongShape;
+            } else {
+                assert(bytes.len % bf16_bytes == 0);
+            }
+            count += bytes.len / bf16_bytes;
+        }
+        const allocator = std.heap.page_allocator;
+        const flat = allocator.alloc(f32, count) catch
+            return BindError.OutOfMemory;
+        errdefer allocator.free(flat);
+        var at: usize = 0;
+        const weights = ref_attention.Weights{
+            .q_proj = try self.widenInto(flat, &at, attn.q_proj),
+            .k_proj = try self.widenInto(flat, &at, attn.k_proj),
+            .v_proj = try self.widenInto(flat, &at, attn.v_proj),
+            .o_proj = try self.widenInto(flat, &at, attn.o_proj),
+            .q_norm = try self.widenInto(flat, &at, attn.q_norm),
+            .k_norm = try self.widenInto(flat, &at, attn.k_norm),
+            .index_qk_proj = try self.widenInto(flat, &at, attn.indexer_qk_proj),
+            .q_layernorm = try self.widenInto(flat, &at, attn.indexer_q_norm),
+            .k_layernorm = try self.widenInto(flat, &at, attn.indexer_k_norm),
+        };
+        if (at != count) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == count);
+        }
+        assert(weights.q_proj.len > 0);
+        return .{ .flat = flat, .weights = weights };
+    }
+
+    /// Runs the staged indexed-attention block — layer 3 today — over `ids`,
+    /// writing this rank's `stream_out` rows and a digest of the two buffers a
+    /// second run from a reset cache must reproduce: the block's output and
+    /// every row's KV selection.
+    ///
+    /// The block is the forward's own (`exec.Model.runLoadedAttention`): the
+    /// checkpoint's interleaved `q_proj` split per head, the per-head norms on
+    /// the widened parameters, mRoPE, the KV append from the carve, the
+    /// indexer with its block scoring, the gathered softmax and this rank's
+    /// `o_proj` rows. This method downloads and folds; it computes no product
+    /// (target state invariant 1), and its digest is a determinism claim, not a
+    /// correctness one.
+    pub fn runAttentionBlock(
+        self: *Model,
+        layer: u32,
+        ids: []const u32,
+        digest: *u64,
+    ) !void {
+        assert(ids.len > 0);
+        assert(layer < 64);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        const hidden: usize = self.hidden;
+        const allocator = std.heap.page_allocator;
+        const out = allocator.alloc(f32, ids.len * hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(out);
+        self.exec_model.runLoadedAttention(layer, ids) catch |err| {
+            std.debug.print("loaded: attention block: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        try self.download(&self.exec_model.state.stream_out, out);
+        if (!allFinite(out)) {
+            return BindError.Kernel;
+        } else {
+            assert(allFinite(out));
+        }
+        const slots: usize = self.exec_model.indexerSlots();
+        const selected = allocator.alloc(i32, ids.len * slots) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(selected);
+        try self.download(&self.exec_model.state.index_selected, selected);
+        if (selected[0] < 0) {
+            return BindError.WrongShape;
+        } else {
+            assert(selected[0] >= 0);
+        }
+        var fold: u64 = fnv_basis;
+        fold = fnvFold(std.mem.sliceAsBytes(out), fold);
+        fold = fnvFold(std.mem.sliceAsBytes(selected), fold);
+        digest.* = fold;
+        if (digest.* == 0) {
+            return BindError.Kernel;
+        } else {
+            assert(digest.* != 0);
+        }
+    }
+
+    /// Zeroes the staged indexed-attention block's caches so the next
+    /// `runAttentionBlock` starts where the first one did.
+    pub fn resetAttentionBlock(self: *Model, layer: u32) !void {
+        assert(layer < 64);
+
+        try setCurrent(self.session);
+        self.exec_model.resetAttentionState(layer) catch |err| {
+            std.debug.print(
+                "loaded: reset attention: {s}\n",
+                .{@errorName(err)},
+            );
+            return BindError.Kernel;
+        };
     }
 
     /// Zeroes the staged GDN block's caches so the next `runGdnBlock` starts
@@ -5496,6 +6057,50 @@ const Binder = struct {
             model.ple_bindings.key_proj.?.view.bytes > 0);
     }
 
+    /// Resolves and widens one tensor of an indexed-attention layer. A visit
+    /// the block does not read stays `.other`, which is the hyper-connection,
+    /// router and shared-expert path `aroundKind` names next.
+    fn bindAttention(
+        self: *Binder,
+        model: *Model,
+        slot: usize,
+        layer: *const manifest.Layer,
+        ref: manifest.TensorRef,
+        tensor: LayerTensor,
+    ) !void {
+        assert(tensor.rows > 0);
+        assert(!ref.isEmpty());
+
+        const config = &self.model.plan.loaded.manifest.text.config;
+        const kind = selfAttnKind(&layer.self_attn, ref);
+        model.layer_tensors[model.layer_count].kind = kind;
+        switch (kind) {
+            .attn_q_norm => try model.widenTiled(
+                slot,
+                kind,
+                tensor,
+                config.num_attention_heads,
+            ),
+            .attn_k_norm => try model.widenTiled(
+                slot,
+                kind,
+                tensor,
+                config.num_key_value_heads,
+            ),
+            .index_q_norm, .index_k_norm => try model.widenParam(
+                slot,
+                kind,
+                tensor,
+            ),
+            else => {
+                assert(!kind.isAttention() or
+                    kind == .attn_q_proj or kind == .attn_k_proj or
+                    kind == .attn_v_proj or kind == .out_proj or
+                    kind == .index_qk_proj or kind == .other);
+            },
+        }
+    }
+
     /// One weight view of a staged decoder layer. Every tensor with a decoder
     /// role and a staged layer index is bound, so the view list is the walk's
     /// own enumeration rather than a hand-kept table: the roles are the two
@@ -5564,6 +6169,7 @@ const Binder = struct {
             }
         } else {
             assert(manifest_layer.kind != .linear_attention);
+            try self.bindAttention(model, slot, manifest_layer, item.ref, tensor);
         }
         // The tensors around the block: both hyper-connection blocks, the
         // router and the shared expert. A role tag cannot tell the four
@@ -5588,6 +6194,140 @@ const Binder = struct {
         assert(model.layer_tensors[model.layer_count - 1].view.bytes == bytes);
     }
 };
+
+/// One attention layer's weights widened, with the arena they were cut from.
+const WidenedAttention = struct {
+    flat: []f32,
+    weights: ref_attention.Weights,
+};
+
+/// The mRoPE tables for `positions`, out of `fixtures.RefConfig`'s own
+/// parameters: the reference's table, not the device's, so a rotation
+/// difference is the kernel's.
+fn fillRope(
+    config: *const ref_fixtures.RefConfig,
+    positions: []const u32,
+    cos: []f32,
+    sin: []f32,
+) void {
+    assert(positions.len > 0);
+    assert(cos.len == positions.len * config.rotary_dim());
+
+    var frequencies: [64]f32 = undefined;
+    assert(config.rotary_freqs() <= frequencies.len);
+    const freqs = frequencies[0..config.rotary_freqs()];
+    ref_rope.inv_freq_init(config.rope_theta, freqs);
+    ref_rope.cos_sin(
+        .{ positions, positions, positions },
+        freqs,
+        config.mrope_section,
+        cos,
+        sin,
+    );
+    assert(sin.len == cos.len);
+}
+
+/// Per-row agreement of the device's KV selection with the reference's. The
+/// counts come from the same rule (`selectionCount`), and the lists are
+/// integers: an equal set in the same order is the claim, a difference is
+/// counted, never tolerated.
+fn selectionAgreement(
+    host: *const AttentionHost,
+    scratch: *const ref_attention.Scratch,
+    config: *const ref_fixtures.RefConfig,
+) SelectionAgreement {
+    assert(host.selected.len > 0);
+    assert(config.indexer_compress_ratio > 0);
+
+    const slots: usize = config.indexer_selected_slots();
+    const ratio: u32 = config.indexer_compress_ratio;
+    const top: u32 = config.indexer_block_topk();
+    var result = SelectionAgreement{ .matched = 0, .mismatched = 0 };
+    for (0..host.selected.len / slots) |row| {
+        const visible: u32 = @intCast(row + 1);
+        const count: usize = exec.selectionCount(visible, ratio, top) * ratio +
+            visible % ratio;
+        const measured = host.selected[row * slots ..][0..slots];
+        const oracle = scratch.selected[row * slots ..][0..slots];
+        if (count > slots) {
+            result.mismatched += 1;
+            continue;
+        }
+        var same = true;
+        for (0..count) |slot| {
+            if (measured[slot] != oracle[slot]) {
+                same = false;
+            } else {
+                assert(measured[slot] == oracle[slot]);
+            }
+        }
+        if (same) {
+            result.matched += 1;
+        } else {
+            result.mismatched += 1;
+        }
+    }
+    assert(result.matched + result.mismatched > 0);
+    return result;
+}
+
+/// How many rows' selections the device and the reference agree on.
+const SelectionAgreement = struct {
+    matched: u32,
+    mismatched: u32,
+};
+
+/// The FNV-1a offset basis, the seed of every digest this file folds.
+const fnv_basis: u64 = 0xcbf29ce484222325;
+
+/// FNV-1a over a byte range: the one digest a second run must reproduce. No
+/// tolerance and no second implementation — a torn or reordered write changes
+/// the fold.
+fn fnvFold(bytes: []const u8, seed: u64) u64 {
+    assert(bytes.len > 0);
+    assert(seed != 0);
+
+    var hash = seed;
+    for (bytes) |byte| {
+        hash ^= byte;
+        hash *%= 0x100000001b3;
+    }
+    return hash;
+}
+
+/// Names and widens one of an indexed-attention layer's nine tensors: the
+/// projections stay BF16 views, the two per-head norms are widened and tiled
+/// per head, the indexer's two vectors are widened as they are.
+fn selfAttnKind(
+    attn: *const manifest.SelfAttention,
+    ref: manifest.TensorRef,
+) exec.LoadedKind {
+    assert(!ref.isEmpty());
+    assert(!attn.q_proj.isEmpty());
+
+    const slots = [_]struct {
+        ref: manifest.TensorRef,
+        kind: exec.LoadedKind,
+    }{
+        .{ .ref = attn.q_proj, .kind = .attn_q_proj },
+        .{ .ref = attn.k_proj, .kind = .attn_k_proj },
+        .{ .ref = attn.v_proj, .kind = .attn_v_proj },
+        .{ .ref = attn.o_proj, .kind = .out_proj },
+        .{ .ref = attn.q_norm, .kind = .attn_q_norm },
+        .{ .ref = attn.k_norm, .kind = .attn_k_norm },
+        .{ .ref = attn.indexer_qk_proj, .kind = .index_qk_proj },
+        .{ .ref = attn.indexer_q_norm, .kind = .index_q_norm },
+        .{ .ref = attn.indexer_k_norm, .kind = .index_k_norm },
+    };
+    for (slots) |slot| {
+        if (sameTensor(slot.ref, ref)) {
+            return slot.kind;
+        } else {
+            assert(!sameTensor(slot.ref, ref));
+        }
+    }
+    return .other;
+}
 
 /// Whether `layer` is one of the two the issue stages.
 fn isStaged(layer: u32) bool {
@@ -6520,6 +7260,80 @@ pub export fn inferno_model_reset_gdn_block_loaded(
     self.resetGdnBlock(layer) catch |err| {
         std.debug.print(
             "inferno_model_reset_gdn_block_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs one staged indexed-attention layer's block over `count` token ids and
+/// returns a digest of its output and the per-row KV selection: two runs from a
+/// reset cache must agree bit for bit. A value the block wrote that is not
+/// finite is a refusal, so a caller gates on the digest and on getting one.
+pub export fn inferno_model_run_attention_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    digest: ?*u64,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const fold = digest orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.runAttentionBlock(layer, source[0..count], fold) catch |err| {
+        std.debug.print(
+            "inferno_model_run_attention_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs one staged indexed-attention layer's block over `count` token ids and
+/// reports every phase against `ref/attention.zig` over the same widened bytes,
+/// plus the per-row KV selection agreement. Reported, never gated (plan.md 7e).
+pub export fn inferno_model_measure_attention_loaded(
+    model: ?*Model,
+    layer: u32,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*AttentionReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.measureAttention(layer, source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_measure_attention_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Zeroes one staged indexed-attention block's caches: two runs of the same ids
+/// from the same start are the determinism check.
+pub export fn inferno_model_reset_attention_loaded(
+    model: ?*Model,
+    layer: u32,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    self.resetAttentionBlock(layer) catch |err| {
+        std.debug.print(
+            "inferno_model_reset_attention_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);
