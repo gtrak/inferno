@@ -86,6 +86,34 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 8 — I-017c C/D: head inside Model::forward; state reservation fixed — merged 7b72354
+
+**M1 (stage C):** the head runs INSIDE `Model::forward`; `Loaded` fields audited at construction (the missing
+`vocab` was the abort); first eight logits pinned as f32 BITS `0xBC880000 .. 0xBCAF0000`, all BF16-exact, and
+reproducing stage A's decimals at every printed digit. Honest limit: stage A printed 6 digits, so its exact bits
+were never recorded and these were captured after the move - evidence, not proof. Lesson: record bits at the first
+observation.
+
+**The arena bug (stage D):** the plan asked for 82,831,648 B of KV+state at ctx 4096 and the arena carried
+49,688,576 B - 33.1 MB short, almost exactly the VRAM the planner left unused. Fixed via the plan:
+`MeasuredSet.workspace_bytes`, hot slab count chosen from `vram - fixed - KV - state - workspace`, and
+`assert(device_bytes + workspace <= vram)`. Now `reserved_bytes == kv + state == arena - state_offset`; hot slabs
+3,544 of 6,144; workspace 33,638,112 B beside it; 83,680 B plan headroom. The old warning is a **refusal**
+(`BindError.StateNotReserved` -> code 9) checked before any carve, with tests that refuse one byte short.
+
+**Baseline change recorded rather than glossed:** the load now carries state, so twelve fewer hot slabs load.
+Full real load on the new plan: **65,534,840,064 B in 15.5 s = 4.23 GB/s** (was 65,667,551,616 B / 4.39 GB/s), 87
+verified windows/rank, 33,095,680 B free after. I-038's "reproduce the baseline exactly" now refers to the previous
+plan; the new plan reproduces its own totals and throughput is unchanged within noise.
+
+**All of layer 0 and layer 3 are bound** (22 tensors each: 16 matrices + 6 parameter vectors), probed against an
+f32 oracle over the same bytes: rel RMS **1.481e-3 .. 2.253e-3**, uniform (BF16 output rounding); parameters
+byte-exact.
+
+**The gap is in code, not implied:** `Model.forwardLayers` returns `error.LayersNotWired` for the loaded path, so
+no layer output is measured and nothing was faked. Unproven on real weights: GDN conv / chunked UT-scan / gated
+norm, hyperMix, router + shared expert + routed NVFP4, indexed-attention softmax/indexer.
+
 ## Stage 7 — I-017c A/B: real inference on real bytes — merged 4b6e214
 
 **Stage A (real logits).** `core/src/model/loaded.zig`: `inferno_model_open_loaded` binds real weights by
