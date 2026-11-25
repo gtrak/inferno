@@ -23,8 +23,30 @@ build with a named message. Fallback for machines without nm is documented and w
 `!Send`/`!Sync`, close-consumes-self), with non-vacuity checked by compiling the same assertions without
 `compile_fail` and confirming the errors are E0277 on the raw pointers.
 
+**Code review of the conformance suite (the part a gate cannot do).** Read the 605-line file rather than
+re-running anything; the worker's gate result stands on its own.
+
+No blocking findings. Specifically checked for the vacuities this codebase produces:
+- *Can the golden-ids test pass weakly?* No: it asserts `GOLDEN.to_vec() == produced` (exact 16 ids in
+  order), plus per-step `generated after step N == N+1`, `cached == prompt_len + N`, non-negative timing,
+  and `sequences_live == 0` after close.
+- *Can a missing export pass?* No: seven typed function pointers force signature agreement, so a missing
+  definition is a link error, not a skip. `Counts` is pinned at 24 bytes on both sides.
+- *Can the codes test drift one way?* No: 11 variants asserted enum→number AND `from_raw(number)`→enum.
+- *Skips or swallowed failures?* None: no `#[ignore]`, no `unwrap_or`, no `assert!(true)`, no TODO/FIXME.
+- *Field order of `Counts`* is not pinned by `offset_of`; it is covered behaviourally instead, because the
+  loop test asserts all six counters by name with deltas. Acceptable; if a future ABI reorders these, the
+  deltas fail. Recorded, not blocked on.
+
 **Verified by me:** 9/9 conformance, 34 unit + 6 doc in host, gate passed 141 s (budget 160 s), probe 4
 devices, invariants ok, zig 264/270 (6 skipped).
+
+## Stage 3b — I-041 filed and QUEUED (deliberately not dispatched yet)
+
+**Why queued rather than run in parallel:** I-041's deliverable is a *measured failure rate* over N>=20
+runs. Measuring a concurrency flake while I-037 exercises all four GPUs would contaminate exactly the thing
+being measured — the same class of mistake as timing on a busy box. It runs after I-037 lands, on an idle
+machine.
 
 ## Stage 3b — I-041 filed: the sharded Zig suite aborts 1 run in 3
 
