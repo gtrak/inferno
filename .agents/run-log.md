@@ -60,6 +60,31 @@ process level. Cheapest-first hypothesis is a 100-iteration single-test loop (se
 anything about cross-process device contention. Acceptance: N>=20 consecutive green runs with a measured
 failure rate, not a single lucky pass.
 
+## KV placement: replication is the wrong default; priced against streaming (user question)
+
+User: "replicated KV is likely not going to fly. What about streaming KV?" Priced with the indexer's real
+budget (`indexer_budget 2048`, `indexer_compress_ratio 4` -> 512 blocks x 4 tokens = **2,048 selected tokens
+per query per layer**, independent of context):
+
+| option | KV per rank at 262k | per-token cost | latency |
+|---|---|---|---|
+| replicated x4 (current) | 3.00 GiB | 0 (resident) | forces 1,707 of 6,144 expert slabs cold -> up to ~12 ms/token worst case |
+| **streamed from host** | 0 | 2.0 MiB/layer/token = **24 MiB/token/rank** | **3.5-3.8 ms/token** at 6.7-7.2 GB/s = over half the 6.7 ms budget |
+| **layer-parallel resident** | **0.75 GiB** (3 of 12 full-attention layers) | one 5 KB/token/layer broadcast | **0 ms added** |
+
+Conclusions:
+1. **Layer-parallel KV is the cheap move**: each rank owns 3 of the 12 full-attention layers (and 9 of 36
+   GDN), so KV drops 4x with no bandwidth cost. It does **not** reduce latency - the 12 layers are a
+   sequential chain, so wall time stays 12 x 50 us whether one rank does all twelve or four ranks take turns
+   (three each). The win is capacity: 2.25 GiB/rank freed un-colds ~1,300 expert slabs, which is where the
+   ~12 ms/token was coming from.
+2. **Streaming is a scaling tool, not a 262k tool.** Its cost is **O(indexer budget), not O(context)** - at
+   1M or 4M context the streamed volume per token is the same 24 MiB, whereas resident KV grows linearly.
+   So streaming is right above ~500k, wrong at 262k where residency is affordable.
+3. **The real serial cost at long context is the indexer, not KV**: measured 2,619 us/token at 262k. Block
+   scoring is independent per block, so it can be sharded across ranks (each scores 1/4, then a 512-entry
+   top-k merge at 2 KB/layer). That is a genuine ~4x latency lever, unlike layer-parallel KV. Worth an issue.
+
 ## Capacity finding: KV does not fit the current shard plan (blocks full-context inference)
 
 Computed before sleeping, because it decides whether "real inference" is a code problem or a design
