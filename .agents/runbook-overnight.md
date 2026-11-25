@@ -28,6 +28,10 @@ Target end state: `.agents/design/target-state.md`. Alignment instrument: the ex
 - If a lane returns "could not finish X", the parent splits X and says so — it does not silently retry
   the same larger task.
 - Partial value is banked immediately: green + measured work gets committed before the next attempt.
+- **Verification runs in RELEASE** (user, 2026-11-25): `cargo test --workspace --release`, and `gate.sh` does
+  this now. Heavy tests are heavy; the debug profile's 108 MB binaries and ~54 s links bought nothing the suite
+  needs. Use debug only for a specific investigation that wants it. The Zig core is ReleaseSafe in every profile,
+  so the engine's guards are unaffected.
 - **Do not re-run a gate the worker already ran** (user, 2026-11-25, twice). It is a duplicate cost and it
   verifies the wrong thing: a gate says "still green", which the worker already told me. The value after a
   lane lands is in **reviewing the code**, which a gate cannot do.
