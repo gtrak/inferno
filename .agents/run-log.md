@@ -86,6 +86,30 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 7 — I-017c A/B: real inference on real bytes — merged 4b6e214
+
+**Stage A (real logits).** `core/src/model/loaded.zig`: `inferno_model_open_loaded` binds real weights by
+re-walking `walkRank` and matching each visit POSITIONALLY against the plan session's extent list; offsets are
+single-source three ways (no offset computed in loaded.zig; `verifyCopies` checks dst/src/len per extent; dtype
+and shape come from the header's TensorRef). On real bytes, rank 0, ids `[9707,1879,2168,13,220,16]`:
+**finite, max|logit| 3.3447e-2, bit-identical across runs and processes**, first 8 logits
+`-1.660156e-2, -4.241943e-3, -4.150391e-3, -9.521484e-3, -1.263428e-2, -1.141357e-2, -1.275635e-2, -2.136230e-2`.
+Rank 3 binds `[186240,248320)` with different logits, so TP row sharding is real. **This is not the model's
+answer** - no decoder layers, hence no mixer/RMSNorm - and the lane said so unprompted.
+
+**Stage B (head ownership + layer projections).** Duplication deleted: `exec.zig` now owns `Head` +
+`Bf16Matrix` + the moved helpers, `loaded.zig::runHead` is a call into it. Behaviour-neutral proved by the
+numbers: stage A's results came back **bit-identical** after the move.
+
+Layer 0 (GDN) and layer 3 (indexed attention) bound and probed: 10 matrices, 8 parameter vectors. Every matrix
+run through `gemv_bf16` against an f32 dot over the SAME bytes: **per-tensor relative RMS 1.6-1.7e-3, uniform**,
+which is BF16 output rounding (half-ulp 2^-9 = 1.95e-3), not a tolerance; parameters byte-exact (0.000e0). A
+wrong offset/dtype/row-split would be O(0.3-1), so the per-tensor metric localises.
+
+**What is NOT proven, stated loudly by the lane:** the layer OUTPUT - GDN's conv/UT-scan/gated norm and
+attention's softmax are not wired. And `exec.Model` still cannot be constructed on the real path: `init` loads
+the tiny config, all-f32 weights and the KV/recurrent/PLE state (GBs) against 413,664 B of arena headroom.
+
 ## Stage 6 — I-038 pass 1b: Rust owns the load pipeline — DONE, merged 6576e50
 
 **Shipped:** `core/src/hw/load_session.zig` (564, CUDA-confined): open/free_vram/arena/extents/witness/close with
