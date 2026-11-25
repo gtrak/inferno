@@ -120,7 +120,11 @@ pub const RowSlice = struct {
 };
 
 /// A sink for one walk over the checkpoint's tensors.
-const Sink = struct {
+///
+/// Public because the walk is the only place a rank's tensors are enumerated:
+/// a consumer that needs views of its own (`model/loaded.zig`) walks again
+/// rather than keeping a second table of names and offsets.
+pub const Sink = struct {
     user: *anyopaque,
     add: *const fn (user: *anyopaque, item: Item) anyerror!void,
 

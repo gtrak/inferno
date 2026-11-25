@@ -77,11 +77,12 @@ pub mod safetensors;
 
 pub use ffi::{
     CHUNK_BYTES, CopyExtent, CoreLoadTotal, CoreRankPlan, DeviceSession, Extent, LoadError,
-    LoadFile, NO_SLAB, Session, witness_fold,
+    LoadFile, LoadedModel, LogitsStats, NO_SLAB, Session, witness_fold,
 };
 pub use mmap::{MapError, Shard, Shards};
 pub use pipeline::{
     LoadOptions, LoadPipelineError, LoadReport, RankLoad, VERIFY_STRIDE, VERIFY_WINDOW, load,
+    load_with,
 };
 
 /// The witness's multiplier: FNV-1a's 64-bit prime, as `weights/shard.zig`
