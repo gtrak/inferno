@@ -22,12 +22,14 @@ use std::process::Command;
 /// `--release`; the core keeps its safety checks in both profiles.
 const ZIG_OPTIMIZE: &str = "ReleaseSafe";
 
-/// Every symbol of the model/sequence handle ABI (I-036) that
+/// Every symbol of the model/sequence handle ABI (I-036, I-037) that
 /// `src/engine/handles.rs` declares.
 ///
 /// Unlike the engine ABI below, this one is not optional: the Rust handle module
-/// has no fallback, so the archive must define all of it.
-const HANDLE_ABI_SYMBOLS: [&str; 7] = [
+/// has no fallback, so the archive must define all of it. The last three are the
+/// restore point a speculative round drafts against and the diagnostic digest a
+/// rollback test compares.
+const HANDLE_ABI_SYMBOLS: [&str; 10] = [
     "inferno_model_open",
     "inferno_model_close",
     "inferno_seq_open",
@@ -35,6 +37,9 @@ const HANDLE_ABI_SYMBOLS: [&str; 7] = [
     "inferno_seq_reset",
     "inferno_seq_step",
     "inferno_handle_counts",
+    "inferno_seq_snapshot",
+    "inferno_seq_restore",
+    "inferno_seq_state_digest",
 ];
 
 /// Every symbol of the engine C ABI that `src/engine/ffi.rs` declares.

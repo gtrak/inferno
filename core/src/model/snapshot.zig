@@ -222,6 +222,70 @@ pub const Snapshot = struct {
     }
 };
 
+/// A 64-bit digest of a sequence's recurrent state and logical position.
+///
+/// This is the checksum a rollback test compares through the ABI: if a restore
+/// misses one buffer, or rewinds the position without the bytes, the digest
+/// after the restore differs from the digest at capture. It copies to the host,
+/// so it is a diagnostic and never a hot path. The buffer list is the
+/// snapshot's own, so a buffer added to the snapshot is hashed without an edit
+/// here.
+pub fn digest(
+    allocator: std.mem.Allocator,
+    sequence: *const generate.Sequence,
+) !u64 {
+    assert(allocator.vtable != undefined);
+    assert(sequence.model.plan.layer_count > 0);
+
+    const buffers = try liveBuffers(allocator, sequence);
+    defer allocator.free(buffers);
+    var max_bytes: u64 = 1;
+    for (buffers) |buffer| {
+        max_bytes = @max(max_bytes, buffer.bytes);
+    }
+    const scratch = try allocator.alloc(u8, @intCast(max_bytes));
+    defer allocator.free(scratch);
+
+    var hasher = std.hash.Fnv1a_64.init();
+    hasher.update(std.mem.asBytes(&sequence.model.id_stream));
+    hasher.update(std.mem.asBytes(&sequence.model.state.length));
+    hasher.update(std.mem.asBytes(&sequence.model.state.pooled_blocks));
+    for (buffers) |*buffer| {
+        const width: u64 = buffer.bytes;
+        hasher.update(std.mem.asBytes(&width));
+        const bytes = scratch[0..@intCast(buffer.bytes)];
+        try sequence.model.state.downloadRaw(buffer, bytes);
+        hasher.update(bytes);
+    }
+    return hasher.final();
+}
+
+/// The live buffers a snapshot covers, in snapshot order.
+fn liveBuffers(
+    allocator: std.mem.Allocator,
+    sequence: *const generate.Sequence,
+) ![]cuda_context.DeviceBuffer {
+    assert(allocator.vtable != undefined);
+    assert(sequence.model.plan.layer_count > 0);
+
+    const buffers = try allocator.alloc(cuda_context.DeviceBuffer, entryCount(sequence));
+    var filled: usize = 0;
+    buffers[filled] = sequence.model.ple_block.buffers.conv_state;
+    filled += 1;
+    for (0..sequence.model.plan.layer_count) |layer| {
+        if (sequence.model.state.layers[layer].gdn) |cache| {
+            buffers[filled] = cache.conv;
+            filled += 1;
+            buffers[filled] = cache.recurrent;
+            filled += 1;
+        } else {
+            assert(sequence.model.state.layers[layer].attention != null);
+        }
+    }
+    assert(filled == buffers.len);
+    return buffers;
+}
+
 /// Buffers one snapshot shadows: the PLE conv ring plus each GDN pair.
 fn entryCount(sequence: *const generate.Sequence) usize {
     assert(sequence.model.plan.layer_count > 0);
