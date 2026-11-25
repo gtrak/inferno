@@ -86,6 +86,33 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 17 — I-017c N: replica mode - layer 0's total is a DTYPE number — merged 9d2d655
+
+**2.376e-3 over all 2,560 columns, peer 0.000e0** (bf16's 2^-9 = 1.95e-3). The structural 4.790e-1 is gone: replica
+mode leaves nothing for a peer to supply, so the residual is complete and the layer total finally means what a layer
+total should mean.
+
+How: only two non-expert rows were tensor-parallel (`lm_head` 1.27 GB and 36 GDN `out_proj` 31.5 MB each), so replica
+mode is a plan/walk mode over exactly those, crossing the ABI as `placement.DenseMode`. No peer gather, no kernel
+change, `cluster` still unset, one forward.
+
+Cost, measured: fixed/rank 8,623,998,720 B (TP 6,821,103,360); hot slabs 2,791 of 6,144 (TP 3,442); pinned tier
+9,284,108,288 B (TP 7,481,556,992); **the fetch pool survives** - 47,775,744 B beside the arena, 10 slots = one full
+top-10 route.
+
+**Fifth VRAM surprise, found by allocation failure:** workspace 48 -> 52 MiB, because 2MiB-rounded pool 29,360,128 +
+tier mapping 2,097,152 + staging 12,582,912 + model chunks 8,275,680 = 52,315,872, and the last staging buffer failed
+`cuMemAlloc`; TP had passed only because its arena remainder happened to leave 2.28 MB unclaimed. TP was recomputed and
+validated by a real load: 3,442 hot, 42,370 extents, 65,350,510,272 B at 4.40 GB/s.
+
+Per phase: GDN 3.494e-3, attn hyperMix 3.865e-7, injection 1.018e-6, injected increment 3.448e-3, mlp hyperMix
+3.073e-7, router 7.340e-7, shared 6.687e-7, routed 1.671e-6, MoE on the device's own input 9.361e-7; routed per
+token 1.544e-6/1.600e-6/2.470e-6/1.127e-6/1.070e-6. **Three forwards over one tier bit-identical** (I-044 holding).
+Head whole: 248,320 rows, max|logit| 0.034180, two passes identical.
+
+**M3 blocked by PLE, by name:** layer 1 IS the PLE layer (ple_layer_ids [2], 1-based) and `runPle`'s loaded branch
+returns `PleNotOpen`.
+
 ## I-044 — the tier corrupted its second forward: host-slot aliasing in one batch — FIXED 78b1881
 
 **Symptom** (stage M): two forwards through one tier agreed for tokens 0-2 (1.8e-6, 1.8e-6, 1.6e-6) then broke
