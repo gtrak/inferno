@@ -20,6 +20,7 @@ const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
 const elementwise = @import("../kernels/elementwise.zig");
+const load_session = @import("../hw/api.zig").load_session;
 const fixtures = @import("../ref/fixtures.zig");
 const gdn = @import("../kernels/gdn.zig");
 const gemv = @import("../kernels/gemv.zig");
@@ -59,6 +60,9 @@ pub const tokens_max: u32 = state_module.tokens_max;
 /// Bytes per BF16 element, the dtype of the real checkpoint's dense weights.
 const bf16_bytes: u64 = 2;
 
+/// The same width as a `usize`, for slicing host scratch.
+const bf16_bytes_int: usize = @intCast(bf16_bytes);
+
 /// One BF16 weight matrix as a view into the loaded arena: `[rows, cols]`,
 /// row-major, `rows * cols * 2` bytes and not one byte more.
 pub const Bf16Matrix = struct {
@@ -73,6 +77,179 @@ pub const Bf16Matrix = struct {
         assert(self.data.bytes == @as(u64, self.rows) * self.cols *
             bf16_bytes);
     }
+};
+
+/// One weight matrix of *either* kind the forward reads: the tiny fixture's f32
+/// upload or the real checkpoint's BF16 view into the loaded arena. The head
+/// already had both spellings; naming the union is what lets one `Model` carry
+/// either source without a second forward.
+pub const Matrix = union(enum) {
+    f32: load.Matrix,
+    bf16: Bf16Matrix,
+
+    /// Output rows of the product.
+    pub fn rows(self: Matrix) u32 {
+        return switch (self) {
+            .f32 => |matrix| matrix.rows,
+            .bf16 => |matrix| matrix.rows,
+        };
+    }
+
+    /// Contraction width.
+    pub fn cols(self: Matrix) u32 {
+        return switch (self) {
+            .f32 => |matrix| matrix.cols,
+            .bf16 => |matrix| matrix.cols,
+        };
+    }
+
+    pub fn check(self: Matrix) void {
+        assert(self.rows() > 0);
+        assert(self.cols() > 0);
+
+        switch (self) {
+            .f32 => |matrix| assert(matrix.data.bytes >=
+                @as(u64, matrix.rows) * matrix.cols * 4),
+            .bf16 => |matrix| matrix.check(),
+        }
+    }
+};
+
+/// One bound weight of a decoder layer, by the manifest's role tag.
+///
+/// A parameter vector is a matrix here too: `conv1d` is `rows` taps of `cols`
+/// kernel positions, because a safetensors slice is always a row range and one
+/// type keeps the binding honest. `role` is `manifest.Role`'s tag value, so the
+/// roles are named once, in the manifest.
+pub const LoadedTensor = struct {
+    role: u32,
+    matrix: Bf16Matrix,
+
+    pub fn check(self: LoadedTensor) void {
+        assert(self.role <= manifest_role_max);
+        self.matrix.check();
+    }
+};
+
+/// The highest role tag the manifest defines; a bound tensor past it is a bug in
+/// the binder, not a new role.
+const manifest_role_max: u32 = 63;
+
+/// One decoder layer whose weights are bound views of the loaded arena.
+pub const LoadedLayer = struct {
+    /// The layer's index in the plan.
+    index: u32,
+    /// Every tensor this layer's forward reads, in the walk's order.
+    tensors: []const LoadedTensor,
+
+    /// The bound view of `role`, or null when this layer does not carry it.
+    pub fn find(self: LoadedLayer, role: u32) ?Bf16Matrix {
+        assert(self.tensors.len > 0);
+
+        for (self.tensors) |tensor| {
+            if (tensor.role == role) {
+                return tensor.matrix;
+            } else {
+                assert(tensor.role != role);
+            }
+        }
+        return null;
+    }
+
+    pub fn check(self: LoadedLayer) void {
+        assert(self.tensors.len > 0);
+
+        for (self.tensors) |tensor| {
+            tensor.check();
+        }
+    }
+};
+
+/// The real checkpoint's weights as the forward reads them: views into the
+/// loaded arena, bound by `model/loaded.zig` from the same walk the loader
+/// copied to. No byte offset is computed here.
+pub const Loaded = struct {
+    /// bf16 `[vocab, hidden]` out of the read-only mapping: gather only.
+    embed: []const u8,
+    /// This rank's BF16 `lm_head` row slice.
+    head: Bf16Matrix,
+    /// First vocabulary row of `head`.
+    head_first: u32,
+    /// The decoder layers this source has bound.
+    layers: []const LoadedLayer,
+    hidden: u32,
+    vocab: u32,
+
+    pub fn check(self: Loaded) void {
+        assert(self.embed.len > 0);
+        assert(self.layers.len > 0);
+        assert(self.hidden > 0);
+        // The numbers the gather and the head read as bounds and strides rather
+        // than as views. A zero here is not a shape a kernel can reject: it makes
+        // the gather's id bound `id < 0` and the row stride zero, which is why
+        // they are asserted at construction instead of read as facts.
+        assert(self.vocab > 0);
+        assert(self.head_first < self.vocab);
+        assert(self.head.cols == self.hidden);
+        // The table the gather reads must hold the vocabulary it bounds ids by:
+        // a short mapping would make a legal id read past the end, and
+        // `embeddingRow`'s refusal would name the wrong cause.
+        assert(self.embed.len >= @as(u64, self.vocab) * self.hidden *
+            bf16_bytes);
+        assert(self.head_first + self.head.rows <= self.vocab);
+        self.head.check();
+        for (self.layers) |bound| {
+            for (bound.tensors) |tensor| {
+                if (tensor.role > manifest_role_max or
+                    tensor.matrix.data.bytes !=
+                        @as(u64, tensor.matrix.rows) * tensor.matrix.cols *
+                            bf16_bytes)
+                {
+                    std.debug.print(
+                        "loaded: layer {d} role {d}: {d} x {d} in {d} B\n",
+                        .{
+                            bound.index,
+                            tensor.role,
+                            tensor.matrix.rows,
+                            tensor.matrix.cols,
+                            tensor.matrix.data.bytes,
+                        },
+                    );
+                    @panic("a bound view is not its matrix");
+                } else {
+                    assert(tensor.matrix.rows > 0);
+                }
+            }
+        }
+    }
+
+    pub fn layer(self: Loaded, index: u32) ?LoadedLayer {
+        assert(index < 64);
+
+        for (self.layers) |bound| {
+            if (bound.index == index) {
+                return bound;
+            } else {
+                assert(bound.index != index);
+            }
+        }
+        return null;
+    }
+
+    /// Whether this rank's head slice is the whole vocabulary, which is the only
+    /// case where its argmax is the model's next token.
+    pub fn headIsWhole(self: Loaded) bool {
+        assert(self.head.rows > 0);
+
+        return self.head_first == 0 and self.head.rows == self.vocab;
+    }
+};
+
+/// Where a `Model`'s weights come from. Exactly one variant is live: the tiny
+/// fixture's f32 upload, or the real checkpoint's bound BF16 views.
+pub const Weights = union(enum) {
+    fixture: load.Weights,
+    loaded: Loaded,
 };
 
 /// What one head-only pass did, in the terms the caller reports.
@@ -99,15 +276,13 @@ pub const HeadError = error{
 /// gathered on the host and `lm_head`'s BF16 rows applied to each of them,
 /// widened to f32 for the caller.
 ///
-/// **Why this lives here and not beside the bridge that binds the arena.** The
-/// head is part of the one forward (target state invariant 1). The real path
-/// cannot build a whole `Model` yet — the arena the loader fills leaves ~413 KB
-/// of VRAM and the state caches need gigabytes — so the head arithmetic is the
-/// half of the forward that is already reachable from the loaded views, and it
-/// has exactly one spelling: this one. `Model.forwardHead` below is the same
-/// operation over the tiny fixture's f32 weights; choosing between the two by
-/// the weight's dtype is what wiring `Model` to the loaded arena does next, and
-/// until that happens there is no BF16 head anywhere else in the tree.
+/// **Why this lives here.** The head is part of the one forward (target state
+/// invariant 1), and this type is its single-row kernel harness: one activation
+/// row in, `weight.rows` products out, for a caller that holds a *row* rather
+/// than a stream. `Model.forwardHeadBf16` is the forward's spelling of the same
+/// product over a token chunk, and `model/loaded.zig`'s layer probe is this
+/// harness's only caller — it runs one row of a layer matrix against an f32 dot
+/// over the same bytes. Nothing here runs inside a forward.
 pub const Head = struct {
     gemv_kernels: gemv.Kernels,
     stream: *const cuda_context.Stream,
@@ -457,8 +632,14 @@ pub const Model = struct {
     config: fixtures.RefConfig,
     plan: plan_module.Plan,
     context: cuda_context.Context,
-    weights: load.Weights,
+    /// Whether `release` may drop the context. The tiny path retains its own;
+    /// the loaded path borrows the load session's, which outlives the model.
+    owns_context: bool,
+    weights: Weights,
     state: state_module.State,
+    /// The BF16 GEMV module: the real checkpoint's projections. The tiny path's
+    /// projections go through `ple.project`'s f32 matmul instead.
+    gemv_kernels: gemv.Kernels,
     glue_kernels: glue.Kernels,
     elementwise_kernels: elementwise.Kernels,
     gdn_kernels: gdn.Kernels,
@@ -477,6 +658,12 @@ pub const Model = struct {
     rope_grid: cuda_context.DeviceBuffer,
     /// Host scratch: the embedding gather and the multi-stream residual.
     embed_host: []f32,
+    /// Host scratch: the real path's gathered BF16 embedding rows, uploaded as
+    /// one block.
+    embed_bf16: []u8,
+    /// Host scratch: the real path's BF16 head product, downloaded before it is
+    /// widened to f32.
+    head_host: []u8,
     hyper_host: []f32,
     /// Host scratch: the n-gram ids of one forward.
     ngram_ids: []i64,
@@ -490,6 +677,157 @@ pub const Model = struct {
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
     timings: Timings,
+
+    /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
+    /// weight code from it is a bug in the forward, and it says so instead of
+    /// reading a tag that was never set.
+    fn fixture(self: *Model) *const load.Weights {
+        assert(self.config.num_hidden_layers > 0);
+
+        return switch (self.weights) {
+            .fixture => |*weights| weights,
+            .loaded => @panic("f32 fixture weights on a loaded model"),
+        };
+    }
+
+    /// The live weight source as the union the head reads: the fixture's f32
+    /// `lm_head`, or this rank's BF16 slice.
+    pub fn headMatrix(self: *const Model) Matrix {
+        return switch (self.weights) {
+            .fixture => |weights| .{ .f32 = weights.lm_head },
+            .loaded => |loaded| .{ .bf16 = loaded.head },
+        };
+    }
+
+    /// Opens a `Model` on the **real** checkpoint: the weights are views into
+    /// the load session's arena, bound by `model/loaded.zig`, and the state is
+    /// carved out of the same arena's reserved region rather than allocated.
+    ///
+    /// `state_region` is the placement's reservation
+    /// (`weights/shard.zig`'s `state_offset .. arena_bytes`): KV plus recurrent
+    /// state for `context_tokens`, sized by `mem/placement.zig`. There is no
+    /// second sizing formula and no second allocator — if the buffers do not
+    /// fit, `State.initScoped` refuses (`error.StateArenaFull`) and says by how
+    /// much.
+    ///
+    /// `scope` is the layers whose caches this model holds. One rank holding
+    /// every GDN layer's recurrent state is 113 MB, far past the reserve, so the
+    /// loaded path names the layers it runs; `forwardLayer` outside the scope is
+    /// a refusal, not a read of unallocated bytes.
+    ///
+    /// `token_bound` is how many tokens one forward may cover, and it is the
+    /// caller's number because the reservation is: every forward buffer below is
+    /// `token_bound` rows, and one token of them is 7.3 MB at this model's
+    /// geometry (the MoE combine buffer alone is 5.2 MB of it). The callers that
+    /// raise it raise the plan's reservation with it.
+    pub fn initLoaded(
+        self: *Model,
+        allocator: std.mem.Allocator,
+        config: fixtures.RefConfig,
+        session: *const load_session.Session,
+        loaded: Loaded,
+        context_tokens: u32,
+        token_bound: u32,
+        state_region: cuda_context.DeviceBuffer,
+        scope: state_module.Scope,
+    ) !void {
+        assert(config.num_hidden_layers > 0);
+        assert(context_tokens > 0);
+        assert(token_bound > 0);
+        assert(allocator.vtable != undefined);
+        loaded.check();
+
+        const plan = try plan_module.Plan.init(config);
+        scope.check(config.num_hidden_layers);
+        try session.context.set_current();
+        epochs.nameScope(session.device_index);
+
+        self.* = Model{
+            .allocator = allocator,
+            .config = config,
+            .plan = plan,
+            // Borrowed: the session owns the context and outlives the model.
+            .context = session.context,
+            .owns_context = false,
+            .weights = .{ .loaded = loaded },
+            .state = undefined,
+            .gemv_kernels = undefined,
+            .glue_kernels = undefined,
+            .elementwise_kernels = undefined,
+            .gdn_kernels = undefined,
+            .moe_kernels = undefined,
+            .attention = undefined,
+            .ple = undefined,
+            .table = undefined,
+            .pool = undefined,
+            .ple_block = undefined,
+            .head_table = undefined,
+            .id_stream = undefined,
+            .spec = undefined,
+            .rope_section = undefined,
+            .rope_grid = undefined,
+            .embed_host = &[_]f32{},
+            .embed_bf16 = &[_]u8{},
+            .head_host = &[_]u8{},
+            .hyper_host = &[_]f32{},
+            .ngram_ids = &[_]i64{},
+            .positions_host = &[_]i32{},
+            .sequence = &[_]i64{},
+            .moe_selected = &[_]u32{},
+            .cluster = null,
+            .timings = .{},
+        };
+        // No blanket `release` here: on a partial model it would free fields
+        // that were never built (the fixture path's `initOnDevice` has the same
+        // pattern and the same latent double free). Each step below registers
+        // its own undo, so a failure frees exactly what exists.
+        errdefer std.debug.print("exec: initLoaded failed\n", .{});
+
+        self.ple = try ple.Ple.init();
+        errdefer self.ple.deinit();
+        self.owns_context = false;
+        self.state = try state_module.State.initScoped(
+            allocator,
+            &self.ple.stream,
+            config,
+            plan,
+            context_tokens,
+            token_bound,
+            scope,
+            .{ .buffer = state_region },
+        );
+        errdefer self.state.deinit();
+        self.glue_kernels = try glue.Kernels.load();
+        errdefer self.glue_kernels.deinit();
+        self.elementwise_kernels = try elementwise.Kernels.load();
+        errdefer self.elementwise_kernels.deinit();
+        self.gdn_kernels = try gdn.Kernels.load();
+        errdefer self.gdn_kernels.deinit();
+        self.moe_kernels = try moe.Kernels.init(try moe.cubinBytes());
+        errdefer self.moe_kernels.deinit();
+        self.gemv_kernels = try gemv.Kernels.load();
+        errdefer gemv.Kernels.unload(&self.gemv_kernels);
+        self.attention = try attention.Attention.init();
+        errdefer self.attention.deinit();
+        try self.allocateRopeTables();
+        // No PLE block and no n-gram table: those three fields belong to the
+        // fixture path's `openPle`, and a loaded model frees and resets only
+        // what it opened (`release`, `reset`). `runPle` refuses without one.
+        try self.allocateHostScratch();
+        assert(self.state.length == 0);
+        assert(self.state.scope.count == scope.count);
+        // The carve is the one number that says whether the reservation is being
+        // spent as intended: `cursor` of the region's bytes, for
+        // `token_bound` tokens and `scope.count` layer caches.
+        const carved = self.state.carve orelse @panic("a loaded state allocates");
+        std.debug.print(
+            "loaded: forward open: {d} of {d} B carved, " ++
+                "{d} token bound, {d} layer cache(s)\n",
+            .{ carved.cursor, carved.buffer.bytes, token_bound, scope.count },
+        );
+        assert(carved.cursor > 0);
+        assert(carved.cursor <= carved.buffer.bytes);
+    }
 
     /// Opens device 0, loads the checkpoint and builds the caches in `self`.
     ///
@@ -541,8 +879,10 @@ pub const Model = struct {
             .config = config,
             .plan = plan,
             .context = context,
+            .owns_context = true,
             .weights = undefined,
             .state = undefined,
+            .gemv_kernels = undefined,
             .glue_kernels = undefined,
             .elementwise_kernels = undefined,
             .gdn_kernels = undefined,
@@ -558,6 +898,8 @@ pub const Model = struct {
             .rope_section = undefined,
             .rope_grid = undefined,
             .embed_host = &[_]f32{},
+            .embed_bf16 = &[_]u8{},
+            .head_host = &[_]u8{},
             .hyper_host = &[_]f32{},
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
@@ -570,12 +912,12 @@ pub const Model = struct {
 
         self.ple = try ple.Ple.init();
         errdefer self.ple.deinit();
-        self.weights = try load.Weights.load(
+        self.weights = .{ .fixture = try load.Weights.load(
             allocator,
             &self.ple.stream,
             &self.config,
-        );
-        errdefer self.weights.deinit();
+        ) };
+        errdefer self.weights.fixture.deinit();
         self.state = try state_module.State.init(
             allocator,
             &self.ple.stream,
@@ -591,6 +933,8 @@ pub const Model = struct {
         errdefer self.gdn_kernels.deinit();
         self.moe_kernels = try moe.Kernels.init(try moe.cubinBytes());
         errdefer self.moe_kernels.deinit();
+        self.gemv_kernels = try gemv.Kernels.load();
+        errdefer gemv.Kernels.unload(&self.gemv_kernels);
         self.attention = try attention.Attention.init();
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
@@ -625,13 +969,25 @@ pub const Model = struct {
         assert(self.embed_host.len > 0);
 
         self.release();
-        self.context.release();
+        if (self.owns_context) {
+            self.context.release();
+        } else {
+            assert(!self.owns_context);
+        }
     }
 
     /// Releases in reverse construction order; safe on a partial model.
     fn release(self: *Model) void {
         assert(self.allocator.vtable != undefined);
 
+        if (self.head_host.len > 0) {
+            self.allocator.free(self.head_host);
+            self.head_host = &[_]u8{};
+        }
+        if (self.embed_bf16.len > 0) {
+            self.allocator.free(self.embed_bf16);
+            self.embed_bf16 = &[_]u8{};
+        }
         if (self.moe_selected.len > 0) {
             self.allocator.free(self.moe_selected);
             self.moe_selected = &[_]u32{};
@@ -662,16 +1018,29 @@ pub const Model = struct {
         if (self.rope_section.pointer != 0) {
             self.rope_section.free();
         }
-        self.ple_block.deinit();
-        self.pool.destroy(self.allocator);
-        self.table.close();
+        // PLE is the fixture path's; a loaded model never opened it, and
+        // touching these fields there would free bytes that were never mapped.
+        switch (self.weights) {
+            .fixture => {
+                self.ple_block.deinit();
+                self.pool.destroy(self.allocator);
+                self.table.close();
+            },
+            .loaded => |loaded| loaded.check(),
+        }
         self.attention.deinit();
         self.moe_kernels.deinit();
+        gemv.Kernels.unload(&self.gemv_kernels);
         self.gdn_kernels.deinit();
         self.elementwise_kernels.deinit();
         self.glue_kernels.deinit();
         self.state.deinit();
-        self.weights.deinit();
+        switch (self.weights) {
+            .fixture => |*weights| weights.deinit(),
+            // The loaded source's storage is the load session's arena and the
+            // plan session's mappings; neither is this model's to free.
+            .loaded => |loaded| loaded.check(),
+        }
         self.ple.deinit();
     }
 
@@ -761,7 +1130,7 @@ pub const Model = struct {
             .f32,
         );
         self.pool = try ple.GatherPool.create(self.allocator, &self.table, 4);
-        const weights = self.weights.layers[self.plan.ple_layer].ple.?;
+        const weights = self.fixture().layers[self.plan.ple_layer].ple.?;
         self.ple_block = try ple.Block.init(
             &self.ple,
             &self.table,
@@ -793,10 +1162,10 @@ pub const Model = struct {
 
     /// Allocates the host scratch a forward writes into.
     fn allocateHostScratch(self: *Model) !void {
-        assert(state_module.tokens_max > 0);
+        assert(self.state.tokens_max > 0);
         assert(self.config.hidden_size > 0);
 
-        const tokens: usize = state_module.tokens_max;
+        const tokens: usize = self.state.tokens_max;
         self.embed_host = try self.allocator.alloc(
             f32,
             tokens * self.config.hidden_size,
@@ -822,6 +1191,15 @@ pub const Model = struct {
             u32,
             tokens * self.config.num_experts_per_tok,
         );
+        self.embed_bf16 = try self.allocator.alloc(
+            u8,
+            tokens * self.config.hidden_size * bf16_bytes_int,
+        );
+        errdefer self.allocator.free(self.embed_bf16);
+        self.head_host = try self.allocator.alloc(
+            u8,
+            tokens * self.config.vocab_size * bf16_bytes_int,
+        );
         assert(self.sequence.len >= tokens);
     }
 
@@ -830,11 +1208,16 @@ pub const Model = struct {
     /// tables — which `State.reset` clears with everything else — are rebuilt.
     pub fn reset(self: *Model) !void {
         assert(self.state.length >= 0);
-        assert(self.ple_block.capacity_tokens > 0);
 
         try self.state.reset();
         try self.fillRopeTables();
-        try self.ple_block.reset();
+        switch (self.weights) {
+            .fixture => {
+                assert(self.ple_block.capacity_tokens > 0);
+                try self.ple_block.reset();
+            },
+            .loaded => assert(self.state.scope.count > 0),
+        }
         self.id_stream.reset();
     }
 
@@ -843,7 +1226,7 @@ pub const Model = struct {
         var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
         assert(tokens > 0);
-        assert(tokens <= state_module.tokens_max);
+        assert(tokens <= self.state.tokens_max);
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
         assert(self.state.length == past);
@@ -873,7 +1256,7 @@ pub const Model = struct {
         for (ids, 0..) |id, token| {
             assert(id >= 0);
             assert(id < self.config.vocab_size);
-            const row = self.weights.embed_tokens[@as(usize, @intCast(id)) * hidden ..][0..hidden];
+            const row = self.fixture().embed_tokens[@as(usize, @intCast(id)) * hidden ..][0..hidden];
             @memcpy(self.embed_host[token * hidden ..][0..hidden], row);
         }
         for (0..tokens) |token| {
@@ -896,6 +1279,17 @@ pub const Model = struct {
     fn forwardLayers(self: *Model, ids: []const i64, tokens: u32, past: u32) !void {
         assert(ids.len == tokens);
         assert(tokens > 0);
+
+        switch (self.weights) {
+            // The decoder blocks read f32 weights: hyper_mix's norm/mix_down/
+            // mix_up/inject, the GDN conv taps and the gated-norm weight are all
+            // f32 in the kernels, and the checkpoint's are BF16. Running them
+            // would need an f32 copy of the weights (the 13 GB trap) or a BF16
+            // kernel variant. Until one exists a loaded model runs the head and
+            // says so, rather than mixing dtypes silently.
+            .loaded => return error.LayersNotWired,
+            .fixture => {},
+        }
 
         try self.uploadPositions(tokens, past);
         const recurrent_form = tokens == 1 and past > 0;
@@ -942,8 +1336,13 @@ pub const Model = struct {
         assert(index < self.plan.layer_count);
         assert(ids.len == tokens);
 
+        if (!self.state.hasLayer(index)) {
+            return error.LayerNotCached;
+        } else {
+            assert(self.state.hasLayer(index));
+        }
         const layer_plan = self.plan.layer(index);
-        const weights = &self.weights.layers[index];
+        const weights = &self.fixture().layers[index];
         if (layer_plan.has_ple) {
             try self.runPle(ids, tokens);
         } else {
@@ -965,6 +1364,13 @@ pub const Model = struct {
     fn runPle(self: *Model, ids: []const i64, tokens: u32) !void {
         assert(tokens > 0);
         assert(self.head_table.head_count == self.config.ngram_heads());
+
+        switch (self.weights) {
+            // The 51 GB n-gram table is opened by the fixture path's `openPle`;
+            // a loaded model has no block to run, so a PLE layer refuses.
+            .loaded => return error.PleNotOpen,
+            .fixture => {},
+        }
 
         const heads: usize = self.config.ngram_heads();
         assert(self.ngram_ids.len >= tokens * heads);
@@ -1040,25 +1446,30 @@ pub const Model = struct {
     /// The final mixer before `lm_head`: no injection weights.
     fn forwardMixer(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
-        assert(self.weights.mixer.inject == null);
+        assert(self.fixture().mixer.inject == null);
 
-        try self.hyperMix(&self.weights.mixer, tokens, &self.state.mixed);
+        try self.hyperMix(&self.fixture().mixer, tokens, &self.state.mixed);
     }
 
     /// `lm_head` and the device-side argmax of the last row.
     ///
-    /// This is the tiny fixture's head: f32 weights, f32 activation, one batched
-    /// projection. The real checkpoint's head is `Head` above — the same
-    /// operation over BF16 rows, kept in this file so the tree has one head per
-    /// dtype and never a second implementation outside the forward. Dispatching
-    /// here on the weight's dtype is the next step, and it is blocked on
-    /// `Model` being constructible from the loaded arena rather than from the
-    /// fixture (the arena leaves ~413 KB of VRAM; the state caches need GB).
+    /// The head, dispatching on the weight source's dtype: the tiny fixture's
+    /// f32 `lm_head` through the f32 matmul, or the real checkpoint's BF16 row
+    /// slice through `gemv_bf16`. One head, one dispatch — the real path's
+    /// arithmetic is not beside the forward any more.
     fn forwardHead(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
-        assert(self.weights.lm_head.rows == self.config.vocab_size);
 
         var timer = try std.time.Timer.start();
+        switch (self.weights) {
+            .loaded => |loaded| {
+                try self.forwardHeadBf16(loaded, tokens);
+                self.timings.head_ns += timer.lap();
+                return;
+            },
+            .fixture => |weights| assert(weights.lm_head.rows ==
+                self.config.vocab_size),
+        }
         if (self.cluster) |cluster| {
             // Row split by vocabulary. The fixture's 256-wide head is gathered
             // whole because it is 1 KiB; at the production vocabulary that
@@ -1071,7 +1482,7 @@ pub const Model = struct {
             const hidden: u64 = self.config.hidden_size;
             const sliced = load.Matrix{
                 .data = state_module.view(
-                    &self.weights.lm_head.data,
+                    &self.fixture().lm_head.data,
                     @as(u64, cluster.head_first) * hidden * 4,
                     @as(u64, cluster.head_rows) * hidden * 4,
                 ),
@@ -1093,7 +1504,7 @@ pub const Model = struct {
         } else {
             try self.project(
                 &self.state.mixed,
-                self.weights.lm_head,
+                self.fixture().lm_head,
                 &self.state.logits,
                 tokens,
             );
@@ -1114,6 +1525,186 @@ pub const Model = struct {
         );
         self.timings.head_ns += timer.lap();
         assert(last.bytes == vocab * 4);
+    }
+
+    /// The BF16 head over `[tokens, hidden]` of `stream_bf16`: one
+    /// `gemv_bf16` per row against this rank's `lm_head` slice, widened into
+    /// `logits` at the slice's vocabulary offset.
+    ///
+    /// A row-sliced head's argmax is *not* the model's next token: the other
+    /// ranks' rows are missing and the reduction across them is I-030's
+    /// on-device top-k. So the argmax runs only when this rank holds the whole
+    /// vocabulary, and otherwise the caller reads the slice it asked for.
+    fn forwardHeadBf16(self: *Model, loaded: Loaded, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(loaded.head.cols == self.config.hidden_size);
+        assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
+
+        const rows: u32 = loaded.head.rows;
+        const hidden: u64 = self.config.hidden_size;
+        for (0..tokens) |token| {
+            const x = state_module.view(
+                &self.state.stream_bf16,
+                @as(u64, @intCast(token)) * hidden * bf16_bytes,
+                hidden * bf16_bytes,
+            );
+            const y = state_module.view(
+                &self.state.head_bf16,
+                @as(u64, @intCast(token)) * rows * bf16_bytes,
+                @as(u64, rows) * bf16_bytes,
+            );
+            try gemv.launchGemvBf16(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &loaded.head.data,
+                &x,
+                &y,
+                rows,
+                @intCast(hidden),
+            );
+            const target = state_module.view(
+                &self.state.logits,
+                @as(u64, @intCast(token)) * self.config.vocab_size * 4 +
+                    @as(u64, loaded.head_first) * 4,
+                @as(u64, rows) * 4,
+            );
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &y,
+                rows,
+                &target,
+            );
+        }
+        if (loaded.headIsWhole()) {
+            const vocab: u64 = self.config.vocab_size;
+            const last = state_module.view(
+                &self.state.logits,
+                @as(u64, tokens - 1) * vocab * 4,
+                vocab * 4,
+            );
+            try elementwise.launchArgmax(
+                &self.elementwise_kernels,
+                self.ple.stream.handle,
+                last.pointer,
+                self.state.argmax_index.pointer,
+                self.state.argmax_value.pointer,
+                self.config.vocab_size,
+            );
+        } else {
+            assert(!loaded.headIsWhole());
+        }
+    }
+
+    /// Gathers every id's BF16 embedding row out of the host-mapped table into
+    /// `stream_bf16`: the real path's half of `loadEmbedding`.
+    fn loadEmbeddingBf16(self: *Model, loaded: Loaded, ids: []const u32) !void {
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+
+        const hidden: u32 = self.config.hidden_size;
+        const row_bytes: usize = @intCast(@as(u64, hidden) * bf16_bytes);
+        assert(self.embed_bf16.len >= ids.len * row_bytes);
+        for (ids, 0..) |id, token| {
+            assert(id < loaded.vocab);
+            const row = embeddingRow(loaded.embed, id, hidden) orelse
+                return HeadError.IdOutOfRange;
+            @memcpy(self.embed_bf16[token * row_bytes ..][0..row_bytes], row);
+        }
+        try self.state.uploadRaw(
+            &self.state.stream_bf16,
+            self.embed_bf16[0 .. ids.len * row_bytes],
+        );
+    }
+
+    /// The head-only forward the real path can run today: gather, project,
+    /// widen. It is `forward`'s first and last phase and nothing else, because
+    /// the decoder layers are not wired to BF16 weight kernels yet — the layers
+    /// below this line are the tiny fixture's, and a loaded model refuses them.
+    ///
+    /// **Chunked by the state's token bound, not by `ids.len`.** The state's
+    /// buffers are carved out of the placement's reserved region, and that
+    /// reservation is what decides how many tokens one forward covers (see
+    /// `token_bound` in `model/loaded.zig`: five at context 4,096). The head is
+    /// per-token arithmetic — one gather, one `gemv_bf16`, one widen per row —
+    /// so the chunk size changes the loop, not the numbers, and `stats` sums
+    /// what the chunks did rather than reporting the last chunk. The chunk size
+    /// is the state's (`tokens_max`), so there is one sizing source: raising it
+    /// is a plan change, not an argument here.
+    ///
+    /// `out` is `[ids.len][loaded.head.rows]` f32 row-major.
+    pub fn runHeadOnly(
+        self: *Model,
+        ids: []const u32,
+        out: []f32,
+        stats: *HeadStats,
+    ) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(out.len >= ids.len * loaded.head.rows);
+        assert(self.state.tokens_max > 0);
+        self.checkConfigAgrees(loaded);
+
+        var timer = try std.time.Timer.start();
+        const rows: usize = loaded.head.rows;
+        const row_bytes: usize = rows * bf16_bytes_int;
+        stats.* = .{};
+        var done: usize = 0;
+        while (done < ids.len) {
+            const chunk: usize = @min(ids.len - done, self.state.tokens_max);
+            assert(chunk > 0);
+            assert(chunk <= self.state.tokens_max);
+            try self.loadEmbeddingBf16(loaded, ids[done..][0..chunk]);
+            try self.forwardHeadBf16(loaded, @intCast(chunk));
+            assert(self.head_host.len >= chunk * row_bytes);
+            try self.state.downloadRaw(
+                &self.state.head_bf16,
+                self.head_host[0 .. chunk * row_bytes],
+            );
+            for (0..chunk) |token| {
+                toF32(
+                    out[(done + token) * rows ..][0..rows],
+                    self.head_host[token * row_bytes ..][0..row_bytes],
+                );
+            }
+            stats.embed_bytes += @as(u64, @intCast(chunk)) *
+                loaded.hidden * bf16_bytes;
+            stats.head_bytes += loaded.head.data.bytes * @as(u64, @intCast(chunk));
+            done += chunk;
+        }
+        assert(done == ids.len);
+        assert(stats.embed_bytes >= ids.len * loaded.hidden * bf16_bytes);
+        stats.elapsed_ns = timer.read();
+        assert(stats.elapsed_ns > 0);
+    }
+
+    /// The gather's row width and the id bound come from `config`; the table and
+    /// the vocabulary come from `loaded`. A disagreement would compute a stride
+    /// over the wrong bytes and no kernel would notice, so it is a named stop.
+    fn checkConfigAgrees(self: *const Model, loaded: Loaded) void {
+        assert(self.config.hidden_size > 0);
+        assert(loaded.hidden > 0);
+
+        if (loaded.hidden != self.config.hidden_size or
+            loaded.vocab != self.config.vocab_size)
+        {
+            std.debug.print(
+                "loaded: the bound views say hidden {d} vocab {d}; the " ++
+                    "forward's config says {d} {d}\n",
+                .{
+                    loaded.hidden,
+                    loaded.vocab,
+                    self.config.hidden_size,
+                    self.config.vocab_size,
+                },
+            );
+            @panic("loaded: the forward's config and the bound views disagree");
+        } else {
+            assert(loaded.vocab == self.config.vocab_size);
+        }
     }
 
     /// `out = x @ weight^T` through the f32 matmul the PLE module carries.
@@ -1146,7 +1737,7 @@ pub const Model = struct {
         assert(tokens > 0);
 
         var timer = try std.time.Timer.start();
-        const weights = &self.weights.layers[index].moe;
+        const weights = &self.fixture().layers[index].moe;
         try self.project(
             &self.state.stream_in,
             weights.router,
@@ -1397,7 +1988,7 @@ pub const Model = struct {
         assert(tokens > 0);
 
         var timer = try std.time.Timer.start();
-        const weights = &self.weights.layers[index].attention.?;
+        const weights = &self.fixture().layers[index].attention.?;
         const cache = &self.state.layers[index].attention.?;
         const heads: u32 = self.config.num_attention_heads;
         const head_dim: u32 = self.config.head_dim;
@@ -1717,7 +2308,7 @@ pub const Model = struct {
         assert(tokens > 0);
 
         var timer = try std.time.Timer.start();
-        const weights = &self.weights.layers[index].gdn.?;
+        const weights = &self.fixture().layers[index].gdn.?;
         const cache = &self.state.layers[index].gdn.?;
         const config = &self.config;
         const heads: u32 = config.linear_num_value_heads;

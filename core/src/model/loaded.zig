@@ -18,40 +18,61 @@
 //! **What this is today, plainly.** `embed_tokens` (bf16, host-mapped,
 //! gather-only), `lm_head` (bf16, this rank's tensor-parallel row slice) and the
 //! weight views of two decoder layers — layer 0, a GatedDeltaNet block, and
-//! layer 3, an indexed-attention block — are bound. The head *runs* (that is
-//! real inference on real bytes, real dtype and real offsets) but it is not the
-//! model's answer: there are no decoder layers in the path and no final mixer,
-//! so the logits are the head applied to the raw embedding row without the
-//! final RMSNorm. They must be finite and deterministic; they are not a quality
-//! statement.
+//! layer 3, an indexed-attention block — are bound. The head *runs* inside
+//! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
+//! it is not the model's answer: there are no decoder layers in the path and no
+//! final mixer, so the logits are the head applied to the raw embedding row
+//! without the final RMSNorm. They must be finite and deterministic; they are
+//! not a quality statement.
 //!
-//! **The head is exec's, not this file's.** `exec.Head` is the engine's only
-//! BF16 head, so the real path cannot drift from the executor's arithmetic
-//! (target state invariant 1). This file binds views and reports numbers; it
-//! computes no product of its own.
+//! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
+//! `exec.Model`'s own BF16 head over the state carved from the placement's
+//! reserved region, so this file binds views and reports numbers and computes
+//! no product of its own (target state invariant 1).
 //!
 //! **Where the next lane plugs in.** `Binder.add` is the seam: every role the
 //! forward reads gets its view there. The weights of the two staged layers are
 //! bound and probed per tensor (`probeLayer`), which is the honest localiser;
 //! what is *not* wired is the layer block itself — GDN's conv, chunked UT-scan
-//! and gated norm, and attention's softmax over the KV cache. Those need
-//! `exec.Model` to be constructible from this arena rather than from the tiny
-//! fixture, which is the next lane's first job (see the report in
-//! `.agents/tasks/issue-017c-real-forward.md`).
+//! and gated norm, and attention's softmax over the KV cache. Those blocks read
+//! f32 weights in the kernels (`hyperMix`'s norm/mix matrices, the GDN conv taps
+//! and the gated-norm weight), so wiring them means a BF16 variant of each, not
+//! a copy into f32 (that copy is the 13 GB trap). Until one exists
+//! `Model.forwardLayers` refuses a loaded model with `error.LayersNotWired`
+//! rather than mixing dtypes silently.
 
 const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const device = @import("../hw/api.zig").load_session;
+const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
+const placement = @import("../mem/placement.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
 
 /// Bytes per BF16 element, the dtype of every tensor this stage binds.
 const bf16_bytes: u64 = 2;
+
+/// Tokens one forward of this model may cover.
+///
+/// The placement's reservation bounds it, and the reservation is not ours to
+/// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` trimmed
+/// to the VRAM left after the weights, and the forward's activation buffers are
+/// carved out of exactly those bytes. Measured on the real checkpoint at context
+/// 4,096 (rank 0, one layer cache): 46,305,280 B carved of 49,688,576 B reserved
+/// for 5 tokens, and 17,010,688 B for one — 7.3 MB per additional token, of
+/// which the MoE combine buffer (`moe_expert_out`, 512 experts x hidden x 4) is
+/// 5.2 MB, a buffer neither the head nor layer 0 reads. Six tokens needs 51.4 MB
+/// and does not fit. The head pass chunks by this number rather than by the
+/// caller's id count, and its logits are bit-identical either way (pinned in
+/// `host/tests/real_logits.rs`). Raising it further is a plan change — a larger
+/// reservation, or a forward buffer set that stops sizing the MoE combine
+/// buffer by the expert count — not a constant here.
+const token_bound: u32 = 5;
 
 /// Return codes, taken from the load boundary rather than restated: one
 /// boundary answers with one vocabulary.
@@ -209,21 +230,39 @@ pub const Model = struct {
     layer_count: u32 = 0,
     vocab: u32,
     hidden: u32,
-    /// The BF16 head and the one-row scratch both the head and the layer probe
-    /// read their weights through.
+    /// The BF16 head and the one-row scratch the layer probe reads its weights
+    /// through. The *forward*'s head is the one inside `exec_model`; this one is
+    /// the probe's kernel harness and never runs inside a forward.
     head_scratch: ?exec.Head = null,
+    /// **The forward.** `exec.Model` built on this rank's bound views, with its
+    /// state carved out of the placement's reserved bytes. The head-only pass
+    /// this module exposes is `exec_model.runHeadOnly`, so the real path has no
+    /// arithmetic of its own (target state invariant 1).
+    exec_model: exec.Model = undefined,
+    /// Whether `exec_model` was constructed; `open` sets it once the views and
+    /// the reserved region are both known.
+    forward_ready: bool = false,
+    /// The forward's per-tensor views and per-layer groups, in `self` so the
+    /// slices the forward holds stay valid (a local here would dangle).
+    forward_tensors: [layer_tensor_max]exec.LoadedTensor = undefined,
+    forward_layers: [staged_layers.len]exec.LoadedLayer = undefined,
+    used_tensors: u32 = 0,
 
     /// Binds this rank's view of the real checkpoint.
     ///
     /// `copies` are the loader's own copy instructions, in the walk's order:
     /// destination offsets as it wrote them, source range as it read it. They
     /// are the evidence that the arena holds what the walk names.
+    /// `self` is opened in place: a `Model` holds the forward at its own
+    /// address, so returning one by value would leave the forward's interior
+    /// pointers naming a dead frame (I-032).
     pub fn open(
+        self: *Model,
         plan: *const load_api.Session,
         session: *device.Session,
         rank: u32,
         copies: []const device.Extent,
-    ) !Model {
+    ) !void {
         assert(rank < shard.rank_count);
         assert(session.arena != null);
 
@@ -238,7 +277,7 @@ pub const Model = struct {
         const extents = shards.ranks[rank].extents;
         try verifyCopies(extents, copies);
         const config = plan.loaded.manifest.text.config;
-        var model = Model{
+        self.* = .{
             .plan = plan,
             .session = session,
             .rank = rank,
@@ -246,11 +285,148 @@ pub const Model = struct {
             .vocab = config.vocab_size,
             .hidden = config.hidden_size,
         };
-        errdefer model.release();
-        try model.bind(extents);
-        try model.allocate();
-        assert(model.head != null);
-        return model;
+        errdefer self.release();
+        try self.bind(extents);
+        std.debug.print(
+            "loaded: bound, arena {d} B, state offset {d} B, reserved {d} B\n",
+            .{
+                self.arena.bytes,
+                shards.ranks[rank].state_offset,
+                shards.ranks[rank].reserved_bytes,
+            },
+        );
+        self.allocate() catch |err| {
+            std.debug.print("loaded: allocate: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        self.openForward() catch |err| {
+            std.debug.print("loaded: openForward: {s}\n", .{@errorName(err)});
+            return err;
+        };
+        assert(self.head != null);
+        assert(self.forward_ready);
+    }
+
+    /// Builds the forward on the bound views: `exec.Model.initLoaded` with the
+    /// placement's reserved state region and layer 0's caches.
+    ///
+    /// The region is the one `weights/shard.zig` reserved — a view into the same
+    /// arena, past the weights — so no device memory is allocated here and the
+    /// size comes from `mem/placement.zig` alone.
+    fn openForward(self: *Model) !void {
+        assert(self.head != null);
+        assert(self.forward_ready == false);
+
+        const shards = self.plan.shards orelse return BindError.NotPlanned;
+        const rank = &shards.ranks[self.rank];
+        const reserved = rank.arena_bytes - rank.state_offset;
+        const full = rank.kv_bytes + rank.state_bytes;
+        if (reserved == 0 or reserved != rank.reserved_bytes) {
+            return BindError.NoArena;
+        } else {
+            assert(reserved <= full);
+        }
+        // The plan's context is READ, never inferred: it is the number of KV
+        // rows the carve will spend and the number the reservation was sized
+        // from. The arena can carry *less* than the placement reserved (the
+        // reservation is trimmed to the VRAM left after the weights), so the
+        // shortfall is stated here rather than discovered as a late refusal.
+        const context_tokens = self.plan.context_tokens;
+        assert(context_tokens > 0);
+        const kv_per_layer = placement.kvBytesPerLayerToken() * context_tokens;
+        if (reserved < kv_per_layer) {
+            std.debug.print(
+                "loaded: the state region is {d} B; one full-attention " ++
+                    "layer's KV at context {d} is {d} B\n",
+                .{ reserved, context_tokens, kv_per_layer },
+            );
+            return BindError.NoArena;
+        } else {
+            assert(reserved >= kv_per_layer);
+        }
+        std.debug.print(
+            "loaded: plan context {d}; placement reserved kv {d} + state " ++
+                "{d} = {d} B, the arena carries {d} B, {d} B short (the free " ++
+                "VRAM went to weights and the {d} B workspace); one KV layer " ++
+                "is {d} B, so {d} of {d} full-attention layers fit\n",
+            .{
+                context_tokens,
+                rank.kv_bytes,
+                rank.state_bytes,
+                full,
+                reserved,
+                full - reserved,
+                shard.workspace_bytes,
+                kv_per_layer,
+                reserved / kv_per_layer,
+                placement.full_attention_layers,
+            },
+        );
+        // A KV cache is `context_tokens` rows; the model's own position limit is
+        // much larger, so the plan's context is the bound a loaded forward may
+        // walk, not `max_position_embeddings`.
+        assert(context_tokens <=
+            self.plan.loaded.manifest.text.config.max_position_embeddings);
+        const config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        const tensors = &self.forward_tensors;
+        const layers = &self.forward_layers;
+        var layer_count: u32 = 0;
+        for (staged_layers) |index| {
+            var count: u32 = 0;
+            for (self.layer_tensors[0..self.layer_count]) |tensor| {
+                if (tensor.layer == index) {
+                    tensors[self.used_tensors + count] = .{
+                        .role = @intFromEnum(tensor.role),
+                        .matrix = .{
+                            .data = tensor.view,
+                            .rows = tensor.rows,
+                            .cols = tensor.cols,
+                        },
+                    };
+                    count += 1;
+                } else {
+                    assert(tensor.layer != index);
+                }
+            }
+            if (count > 0) {
+                layers[layer_count] = .{
+                    .index = index,
+                    .tensors = tensors[self.used_tensors..][0..count],
+                };
+                assert(layers[layer_count].tensors.len == count);
+                layer_count += 1;
+                self.used_tensors += count;
+            } else {
+                assert(count == 0);
+            }
+        }
+        const head = self.head orelse return BindError.MissingTensor;
+        const loaded = exec.Loaded{
+            .embed = self.embed,
+            .head = .{
+                .data = head.data,
+                .rows = head.rows,
+                .cols = head.cols,
+            },
+            .head_first = self.head_first,
+            .layers = layers[0..layer_count],
+            .hidden = self.hidden,
+            .vocab = self.vocab,
+        };
+        try self.exec_model.initLoaded(
+            std.heap.page_allocator,
+            config,
+            self.session,
+            loaded,
+            self.plan.context_tokens,
+            token_bound,
+            viewOf(self.arena, rank.state_offset, reserved),
+            .{ .first = 0, .count = 1 },
+        );
+        self.forward_ready = true;
+        assert(self.exec_model.state.scope.count == 1);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
@@ -259,6 +435,12 @@ pub const Model = struct {
         assert(self.session.arena != null);
         assert(self.head != null);
 
+        if (self.forward_ready) {
+            self.forward_ready = false;
+            self.exec_model.deinit();
+        } else {
+            assert(!self.forward_ready);
+        }
         self.release();
         self.head = null;
     }
@@ -346,20 +528,19 @@ pub const Model = struct {
         stats: *Stats,
     ) !void {
         const head = self.head orelse return BindError.MissingTensor;
-        const scratch = if (self.head_scratch) |*bound|
-            bound
-        else
-            return BindError.MissingTensor;
         assert(ids.len > 0);
         assert(out.len >= ids.len * head.rows);
 
         try setCurrent(self.session);
-        const measured = scratch.runHead(
-            self.embed,
-            ids,
-            .{ .data = head.data, .rows = head.rows, .cols = head.cols },
-            out,
-        ) catch |err| return headError(err);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        var measured = exec.HeadStats{};
+        self.exec_model.runHeadOnly(ids, out, &measured) catch |err| {
+            return headError(err);
+        };
         stats.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
@@ -783,6 +964,23 @@ fn matrixCols(ref: manifest.TensorRef) !u32 {
     } else {
         assert(ref.dims.rank != 2);
     }
+    // A rank-3 tensor is still a matrix of rows with an inner width: the GDN
+    // conv is `[conv_dim, 1, taps]`, so its row is `taps` bf16 values, not one.
+    // The rows are `shard.rowBytes` wide whatever the trailing dims multiply to.
+    if (ref.dims.rank > 2) {
+        var inner: u64 = 1;
+        for (ref.dims.values[1..ref.dims.rank]) |dim| {
+            inner *= dim;
+        }
+        if (inner == 0 or inner > std.math.maxInt(u32)) {
+            return BindError.WrongShape;
+        } else {
+            assert(inner > 0);
+        }
+        return @intCast(inner);
+    } else {
+        assert(ref.dims.rank <= 2);
+    }
     return 1;
 }
 
@@ -955,7 +1153,7 @@ fn dotRow(row: []const u8, x: []const f32) f32 {
 
 /// Maps the head's closed error set onto this module's, so a caller sees one
 /// vocabulary of refusals.
-fn headError(err: exec.HeadError) BindError {
+fn headError(err: anyerror) BindError {
     assert(@sizeOf(@TypeOf(err)) > 0);
     assert(@sizeOf(BindError) > 0);
 
@@ -963,6 +1161,12 @@ fn headError(err: exec.HeadError) BindError {
         error.IdOutOfRange => BindError.OutOfRange,
         error.Shape => BindError.WrongShape,
         error.Device => BindError.Driver,
+        error.NotLoaded => BindError.MissingTensor,
+        error.LayersNotWired => BindError.MissingTensor,
+        error.LayerNotCached => BindError.OutOfRange,
+        error.PleNotOpen => BindError.MissingTensor,
+        error.StateArenaFull => BindError.NoArena,
+        else => BindError.Kernel,
     };
 }
 
@@ -1153,7 +1357,7 @@ pub export fn inferno_model_open_loaded(
     }
     const handle = std.heap.page_allocator.create(Model) catch
         return code_refused;
-    handle.* = Model.open(
+    handle.open(
         plan_session,
         device_session,
         rank,

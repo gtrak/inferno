@@ -1574,7 +1574,7 @@ pub const Forward = struct {
         const row_bytes: u64 = @as(u64, rows) * hidden * 4;
         for (0..self.shard.layer_count) |layer_index| {
             const layer: u32 = @intCast(layer_index);
-            const source = model.weights.layers[layer].moe.shared_gate_up;
+            const source = model.weights.fixture.layers[layer].moe.shared_gate_up;
             const data = try allocateDevice(2 * row_bytes);
             slices.shared_weight[layer_index] = .{
                 .data = data,
@@ -1632,7 +1632,7 @@ pub const Forward = struct {
         var host_slot: u32 = 0;
         for (0..self.shard.layer_count) |layer_index| {
             const layer: u32 = @intCast(layer_index);
-            const weights = &model.weights.layers[layer].moe;
+            const weights = &model.weights.fixture.layers[layer].moe;
             var local: u32 = 0;
             while (local < self.shard.experts_per_rank) : (local += 1) {
                 const expert = self.shard.expertFirst(rank) + local;

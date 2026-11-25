@@ -59,6 +59,12 @@ const assert = std.debug.assert;
 /// Ranks the engine runs on: one per GPU, straight from the placement.
 pub const rank_count: u32 = placement.rank_count;
 
+/// Free VRAM the arena must leave for the forward's workspace: the real path's
+/// one-row head buffers and whatever the driver holds back. Taken off the state
+/// reservation, not off the weights, whose hot/cold split is the measured
+/// contract.
+pub const workspace_bytes: u64 = 32 << 20;
+
 /// A slab id that is not an expert slab.
 pub const no_slab: u32 = std.math.maxInt(u32);
 
@@ -915,8 +921,23 @@ pub const RankShard = struct {
     /// The measured-VRAM decision, from the same rule the planned table uses.
     placement: placement.RankPlacement,
     extents: []Extent,
-    /// Bytes of the device arena: the fixed region plus the hot slabs.
+    /// Bytes of the device arena: the fixed region plus the hot slabs, then
+    /// the state region the placement reserved.
     arena_bytes: u64,
+    /// First byte of the arena the weights do not occupy: where the KV and
+    /// recurrent state buffers are carved from. The placement's own record is
+    /// what sized it (`RankPlacement.kv_bytes + state_bytes`), so the arena and
+    /// the reservation cannot drift: `arena_bytes - state_offset` is exactly
+    /// those two fields.
+    state_offset: u64,
+    /// Reserved KV bytes, FP8, `placement.kvBytesPerRank(context)`.
+    kv_bytes: u64,
+    /// Reserved per-sequence state bytes, `placement.stateBytesPerRank()`.
+    state_bytes: u64,
+    /// Bytes of that reservation the arena actually carries:
+    /// `kv_bytes + state_bytes` trimmed by the forward's workspace. The state
+    /// carve takes its size from here, never from a formula of its own.
+    reserved_bytes: u64,
     /// Bytes actually copied into it; the difference from `arena_bytes` is
     /// alignment padding.
     resident_bytes: u64,
@@ -1047,17 +1068,38 @@ fn planRank(
     );
     errdefer allocator.free(extents);
     const stride = placement.slabStrideBytes(slab_bytes_total);
-    const arena_bytes = std.mem.alignForward(
+    const state_offset = std.mem.alignForward(
         u64,
         accounting.fixed_bytes,
         placement.page_bytes,
     ) + @as(u64, record.hot_slab_count) * stride;
-    if (arena_bytes > vram_bytes) {
-        // `placeMeasured` guarantees weights + kv + state fits; the arena is
-        // the weights alone, so this cannot trip unless the arithmetic drifted.
+    // The one arena carries the reservation, not just the weights: the
+    // placement already decided that `weights + kv + state` fits, and a state
+    // carve out of a second allocation would be a second sizing formula.
+    //
+    // What it cannot carry is the last byte: the forward's own workspace (the
+    // head's one-row buffers, and whatever the driver keeps back) has to come
+    // out of the same free VRAM. So the reservation is trimmed by
+    // `workspace_bytes` — from the *state* side, never from the weights, whose
+    // hot/cold split is the load's measured contract.
+    const reserved = record.kv_bytes + record.state_bytes;
+    const room = if (vram_bytes > state_offset + workspace_bytes)
+        vram_bytes - state_offset - workspace_bytes
+    else
+        0;
+    const carried = @min(reserved, room);
+    if (carried == 0) {
         return placement.PlacementError.rank_exceeds_vram;
     } else {
-        assert(arena_bytes <= vram_bytes);
+        assert(carried <= reserved);
+    }
+    const arena_bytes = state_offset + carried;
+    if (arena_bytes + workspace_bytes > vram_bytes) {
+        // `placeMeasured` guarantees weights + kv + state fits, so this cannot
+        // trip unless the arithmetic drifted.
+        return placement.PlacementError.rank_exceeds_vram;
+    } else {
+        assert(arena_bytes + workspace_bytes <= vram_bytes);
     }
     var resident: u64 = 0;
     for (extents) |extent| {
@@ -1069,6 +1111,10 @@ fn planRank(
         .placement = record,
         .extents = extents,
         .arena_bytes = arena_bytes,
+        .state_offset = state_offset,
+        .kv_bytes = record.kv_bytes,
+        .state_bytes = record.state_bytes,
+        .reserved_bytes = carried,
         .resident_bytes = resident,
     };
 }
