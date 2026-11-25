@@ -36,9 +36,15 @@
 //! checkpoint's own index, the e4m3 gather out of the mapped 47.7 GiB table, the
 //! bf16 projections, the signed-sqrt gate and the dilated conv, each against
 //! `ref/ple.zig` over the same widened bytes. The walk still runs one layer cache
-//! (the layer-total measurement is single-layer by construction), so the stack
-//! 0..1 is not measured here; indexed attention's softmax over the KV cache is
-//! still unproven.
+//! (the layer-total measurement addresses the layer it reports), so the stack
+//! 0..1 is not measured here.
+//!
+//! **Layer 3's indexed attention runs** (`check_attention_block`): the
+//! checkpoint's interleaved `q_proj` split per head, the per-head norms, mRoPE,
+//! the KV append into the carve, the indexer's block scoring and selection, the
+//! gathered softmax and this rank's `o_proj` rows - each phase against
+//! `ref/attention.zig` over the same widened bytes, and the device's per-row KV
+//! selection against the reference's list, position for position.
 //!
 //! Relative RMS is reported, never gated (plan.md §7e): a number a reader can
 //! judge. Cosine is not used — it is scale-invariant and reads 0.999+ on a
@@ -427,9 +433,9 @@ fn check_gdn_block(model: &mut LoadedModel) {
 ///
 /// Reported, never gated (plan.md 7e): what is gated here is that the block
 /// runs at all on real bytes, that every value it wrote is finite, that each row
-/// selected a KV token, and that two runs from a zeroed cache are bit-identical.
-/// The per-phase relative RMS against `ref/attention.zig` is the next lane's
-/// number, not this test's.
+/// selected the reference's KV list, and that two runs from a zeroed cache are
+/// bit-identical. The per-phase relative RMS against `ref/attention.zig` is the
+/// measured number, reported in full.
 fn check_attention_block(model: &mut LoadedModel) {
     // The same five-token prefill the GDN block is measured on.
     let ids = [9707u32, 1879, 2168, 13, 220];

@@ -36,11 +36,12 @@
 //! never on the device. The block's output is reported against `ref/gdn.forward`
 //! fed the same nine tensors widened; that is a measured number, not a gate.
 //!
-//! **Layer 0 runs whole.** `Model.runLoadedLayers` is the one forward's decoder
-//! walk: embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
-//! and the routed experts through the tier) -> inject. `measureLayerTotal`
-//! reports every phase of that same run against its oracle and the layer total
-//! against `ref/layer.forward`.
+//! **Layer 0 runs whole.** `Model.runLoadedLayer` is the one forward's decoder
+//! body - embed -> hyperMix -> GDN -> inject -> hyperMix -> MoE (router, shared,
+//! and the routed experts through the tier) -> inject - addressed to one layer,
+//! because the scope carries four caches and the measurement reports one layer.
+//! `measureLayerTotal` reports every phase of that same run against its oracle
+//! and the layer total against `ref/layer.forward`.
 //!
 //! **Layer 1's PLE block runs on real bytes.** `openPle` proves the
 //! checkpoint's own n-gram index is `ple.deriveHeadTable`'s, maps the 47.7 GiB
@@ -48,15 +49,22 @@
 //! through the mapping and the pool's `pread`s) and hands the forward
 //! `exec.Model.openPleLoaded`, so `runPle` is the one PLE with two weight
 //! sources. `measurePle` runs that block and reports every phase against
-//! `ref/ple.zig` over the same widened bytes. The walk itself still runs one
-//! layer (`openForward`'s scope): the layer-total measurement below is
-//! single-layer by construction, so growing the scope needs that measurement to
-//! address a layer first.
+//! `ref/ple.zig` over the same widened bytes.
 //!
-//! What is still refused: the final mixer (`error.MixerNotWired: `Loaded` binds
-//! no mixer tensors), indexed attention inside a loaded layer
-//! (`error.AttentionNotWired`), and a loaded forward over more than one layer
-//! cache.
+//! **Layer 3's indexed attention runs on real bytes.** `exec.Model`'s
+//! `attentionBlockLoaded` is the forward's block - the checkpoint's interleaved
+//! `q_proj` split per head, the per-head norms, mRoPE, the KV append from the
+//! carve, the indexer's block scoring and selection, the gathered softmax and
+//! this rank's `o_proj` rows - and `measureAttention` reports every phase of
+//! that same run against `ref/attention.zig`, plus whether the device selected
+//! the reference's KV lists exactly. The scope is the prefix 0..3, so layers 0
+//! (GDN) and 3 (indexed attention) are measured in one instance and one carve;
+//! `measureLayerTotal`/`runLoadedLayer` address the layer they report rather
+//! than the whole scope.
+//!
+//! What is still refused: the final mixer (`error.MixerNotWired`: `Loaded` binds
+//! no mixer tensors), and a loaded walk over a layer whose tensors are not
+//! bound (`error.LayerNotBound` - layer 2 is the first such).
 //!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
@@ -840,6 +848,10 @@ const AttentionHost = struct {
         try model.downloadWidened(&state.stream_bf16, self.index_hidden);
         try model.downloadWidened(&state.attn_query_bf16, self.query);
         try model.downloadWidened(&state.attn_out, self.attend);
+        // The device's indexer query buffer is `[rows][index_heads][index_dim]`
+        // with `index_heads = config.indexer_n_heads`: the kv head's rotated key
+        // is appended to the index-key cache, not parked here, so this is the
+        // same compact layout the reference's `scratch.index_query` uses.
         try model.downloadWidened(&state.index_query, self.index_query);
         try model.downloadWidened(&cache.key, self.key);
         try model.downloadWidened(&cache.value, self.value);
@@ -3639,7 +3651,7 @@ pub const Model = struct {
         self.exec_model.probe = &probe;
         defer self.exec_model.probe = null;
         var timer = try std.time.Timer.start();
-        self.exec_model.runLoadedLayers(ids_i64) catch |err| {
+        self.exec_model.runLoadedLayer(layer, ids_i64) catch |err| {
             std.debug.print("loaded: layer walk: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
@@ -5165,10 +5177,16 @@ pub const Model = struct {
         } else {
             assert(self.forward_ready);
         }
-        const config = try config_bridge.toRefConfig(
+        var config = try config_bridge.toRefConfig(
             &self.plan.loaded.manifest.text.config,
         );
         const tokens: u32 = @intCast(ids.len);
+        // The reference sizes every per-forward buffer from
+        // `max_position_embeddings`, and this measurement compares those
+        // buffers against `AttentionHost`'s, which are exactly `tokens` wide.
+        // Measuring `tokens` says so: the same assignment
+        // `measureLayerTotalRms` makes for the layer total.
+        config.max_position_embeddings = tokens;
         const allocator = std.heap.page_allocator;
         var host = try AttentionHost.init(allocator, tokens, &config);
         defer host.deinit(allocator);
@@ -5177,16 +5195,26 @@ pub const Model = struct {
             std.debug.print("loaded: attention: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
-        std.debug.print("attention: block ran\n", .{});
         try host.download(self, layer);
-        std.debug.print("attention: downloaded\n", .{});
         const elapsed = timer.read();
         var widened = try self.widenAttentionWeights(layer);
-        std.debug.print("attention: weights widened\n", .{});
         defer allocator.free(widened.flat);
         var state = try ref_attention.State.init(allocator, &config, tokens);
         defer state.deinit(allocator);
-        var scratch = try ref_attention.Scratch.init(allocator, &config, tokens);
+        // `Scratch.init`'s third argument is the KV length, and `Scratch.row`
+        // doubles as the norm row: `forward_indexer` slices `index_dim` values
+        // out of it and `forward_projections` slices `head_dim`. A five-token
+        // measurement with a five-row cache would slice 128 values from a
+        // five-value row, so the length handed over covers the widest row too.
+        // A longer cache length only over-allocates: every use indexes by the
+        // actual `state.length`, never by the capacity.
+        const row_width = @max(config.head_dim, config.indexer_head_dim);
+        const scratch_rows = @max(tokens, row_width);
+        var scratch = try ref_attention.Scratch.init(
+            allocator,
+            &config,
+            scratch_rows,
+        );
         defer scratch.deinit(allocator);
         fillRope(
             &config,
@@ -5200,10 +5228,6 @@ pub const Model = struct {
         };
         assert(table.cos.len > 0);
         const positions = host.oracle.positions;
-        std.debug.print(
-            "attention: tokens {d} slots {d} selected.len {d}\n",
-            .{ tokens, config.indexer_selected_slots(), host.selected.len },
-        );
         ref_attention.forward_indexer(
             host.index_hidden,
             tokens,
@@ -5214,9 +5238,7 @@ pub const Model = struct {
             table,
             &config,
         );
-        std.debug.print("attention: indexer ran\n", .{});
         const selection = selectionAgreement(&host, &scratch, &config);
-        std.debug.print("attention: selection compared\n", .{});
         ref_attention.forward_projections(
             host.stream_in,
             tokens,
@@ -5232,9 +5254,7 @@ pub const Model = struct {
             config.head_dim * tokens;
         const key_error = relativeRms(host.key, state.key[0..kv_values]);
         const value_error = relativeRms(host.value, state.value[0..kv_values]);
-        std.debug.print("attention: projections compared\n", .{});
         ref_attention.forward_attend(tokens, positions, &state, &scratch, &config);
-        std.debug.print("attention: attend compared\n", .{});
         const attend_error = relativeRms(host.attend, scratch.attn_out);
         ref_attention.forward_output(tokens, &widened.weights, &scratch, &config);
         report.* = .{

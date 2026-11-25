@@ -1641,8 +1641,11 @@ pub const Model = struct {
         }
     }
 
-    /// Runs the one forward's decoder layers over a loaded model's bound
-    /// layers, leaving each phase's buffers where `forward` leaves them.
+    /// Runs every layer in the scope over a loaded model's bound layers,
+    /// leaving each phase's buffers where `forward` leaves them. The whole-stack
+    /// caller: with three staged layers (0, 1, 3) the first unbound one, layer 2,
+    /// refuses by name, so today the measurement calls `runLoadedLayer` for the
+    /// layer it reports.
     ///
     /// It is `forward`'s own walk, not a second forward: the embedding is the
     /// loaded gather `forward` would use, the layer walk is `forwardLayerWalk`,
@@ -2451,6 +2454,28 @@ pub const Model = struct {
         try self.ple_block.reset();
         self.id_stream.reset();
         assert(self.id_stream.count == 0);
+    }
+
+    /// The loaded walk addressed to one layer: the embedding gather the walk
+    /// starts from, then `forwardLayer` for `index`. `runLoadedLayers` is this
+    /// over every layer in the scope; a measurement whose scope holds several
+    /// caches calls this for the layer it reports, so the number it prints is
+    /// that layer's and not the stack's.
+    pub fn runLoadedLayer(self: *Model, index: u32, ids: []const i64) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(ids.len > 0);
+        assert(ids.len <= self.state.tokens_max);
+        assert(index < self.plan.layer_count);
+        self.checkConfigAgrees(loaded);
+
+        const tokens: u32 = @intCast(ids.len);
+        try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
+        try self.uploadPositions(tokens, 0);
+        try self.forwardLayer(index, ids, tokens, 0, false);
+        assert(self.state.scope.contains(index));
     }
 
     /// Loads `ids`' embedding rows into the f32 residual streams of a loaded
@@ -3411,7 +3436,6 @@ pub const Model = struct {
             return error.LayerNotCached;
 
         try self.projectQHeads(q_weight, tokens);
-        std.debug.print("attn: q split done\n", .{});
         try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
         try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
         try elementwise.launchRmsnorm(
@@ -3457,7 +3481,6 @@ pub const Model = struct {
             self.state.attn_value_bf16.pointer,
             tokens * kv_dim,
         );
-        std.debug.print("attn: norms done\n", .{});
         try self.ropeAndCache(tokens, past, cache);
         try self.indexer(
             tokens,
@@ -3467,9 +3490,7 @@ pub const Model = struct {
             params.index_k_norm.?,
             cache,
         );
-        std.debug.print("attn: indexed\n", .{});
         try self.attend(tokens, past, cache);
-        std.debug.print("attn: attended\n", .{});
         try self.attentionOutputLoaded(tokens, out_weight);
         self.timings.attention_ns += timer.lap();
     }
@@ -3490,9 +3511,13 @@ pub const Model = struct {
         weight.check();
         assert(weight.rows == 2 * width);
         assert(weight.cols == hidden);
-        assert(self.state.attn_query.bytes >= @as(u64, tokens) * width * 4);
-        assert(self.state.attn_gate.bytes >= @as(u64, tokens) * width * 4);
+        try self.checkQHeadBuffers(tokens);
+        const query = &self.state.attn_query;
+        const gate = &self.state.attn_gate;
         const block_bytes: u64 = @as(u64, head_dim) * hidden * bf16_bytes;
+        // One head's output is `head_dim` f32 values, not a fraction of the
+        // weight block it came from: both accumulators are `[tokens][width]`.
+        const row_bytes: u64 = @as(u64, head_dim) * 4;
         for (0..tokens) |token| {
             const x = state_module.view(
                 &self.state.stream_in,
@@ -3507,14 +3532,18 @@ pub const Model = struct {
                 try self.projectBlock(
                     x.pointer,
                     state_module.view(&weight.data, start, block_bytes),
-                    state_module.view(&self.state.attn_query, offset, block_bytes / 2),
+                    state_module.view(query, offset, row_bytes),
                     hidden,
                     head_dim,
                 );
                 try self.projectBlock(
                     x.pointer,
-                    state_module.view(&weight.data, start + block_bytes, block_bytes),
-                    state_module.view(&self.state.attn_gate, offset, block_bytes / 2),
+                    state_module.view(
+                        &weight.data,
+                        start + block_bytes,
+                        block_bytes,
+                    ),
+                    state_module.view(gate, offset, row_bytes),
                     hidden,
                     head_dim,
                 );
@@ -3522,8 +3551,39 @@ pub const Model = struct {
         }
     }
 
+    /// The refusal a weights/state disagreement over the interleaved `q_proj`
+    /// split earns: it names the buffer and the value that is short. The
+    /// accumulators are `[tokens][width]` f32 from the config both sides were
+    /// built with, so a short one is a state/carve defect, never a smaller
+    /// attention block.
+    fn checkQHeadBuffers(self: *Model, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(self.config.num_attention_heads > 0);
+
+        const config = &self.config;
+        const width: u32 = config.num_attention_heads * config.head_dim;
+        const needed: u64 = @as(u64, tokens) * width * 4;
+        const query = self.state.attn_query.bytes;
+        const gate = self.state.attn_gate.bytes;
+        if (query < needed or gate < needed) {
+            std.debug.print(
+                "attention: q heads: {d} tokens x {d} cols x 4 B = {d} B; " ++
+                    "attn_query has {d} B, attn_gate {d} B\n",
+                .{ tokens, width, needed, query, gate },
+            );
+            return error.AttentionBufferTooSmall;
+        } else {
+            assert(query >= needed);
+            assert(gate >= needed);
+        }
+    }
+
     /// One row of a bf16 weight applied to the f32 residual, straight into
     /// `out`: the shared body of the attention block's projections.
+    ///
+    /// The weight block's byte count is checked in bf16 element units, so the
+    /// launch must say so: `ProjectArgs.weights` defaults to f32, and a bf16
+    /// buffer read as f32 is a plausible-looking product from the wrong bytes.
     fn projectBlock(
         self: *Model,
         x: cuda_driver.DevicePtr,
@@ -3545,6 +3605,7 @@ pub const Model = struct {
             .rows = 1,
             .in_features = in_features,
             .out_features = out_features,
+            .weights = .bf16,
         });
     }
 
