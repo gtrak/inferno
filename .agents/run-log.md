@@ -86,6 +86,31 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 11 — I-017c G: bf16 oracle test; inject was TWO bugs — merged f64a9eb
+
+**Task 1:** `ew_hyper_mix_bf16` gets the oracle test it was missing (plan.md 5). Weights rounded to bf16 once, the
+widened bf16 fed to both sides: tiny 5.956e-8, tiny injection 9.188e-8, **production mixed 9.869e-8 (worst 1.3
+f32 ULP)**, production injection 6.597e-8, production mixer 1.061e-7.
+
+**Task 2: the 1.337e0 was two independent defects, not one.**
+1. **A real kernel bug.** `model_inject` read `block[token*rows + column]` while `stream_out` is `[token][hidden]`.
+   Invisible to the old test because the fixture's only shape has `first_row = 0, rows = hidden`, where both
+   spellings coincide - the same "test that cannot see the bug" family as the vacuous doctest. Regression test
+   compares a rank slice bit-exactly AND asserts all `tokens*rows` compact reads differ, so it cannot pass against
+   the old kernel (reports -4.5 vs -2.5 when reverted).
+2. **A harness bug.** `runPhases` never reset block caches, and the increment oracle multiplied the oracle's block
+   output while the device multiplied its own - comparing different inputs.
+
+  old kernel + old harness 1.337e0 -> old kernel clean 8.838e-1 -> **fixed 1.213e-6**.
+
+**Task 3: shared expert blockers, correctly named this time:** the rank's gate/up shard is 160 columns and both
+`launchDenseF32` and `launchSharedGemm` contract `n_cols % 64 == 0`, so no kernel in the tree can produce it; and
+the gather needs a loaded-path peer group that does not exist (the cluster belongs to the tiny harness).
+
+**Also:** `[profile.test] debug = 0` - test binaries 108 MB -> 33 MB and a relink 54 s -> 8 s, with
+`host/tests/profile_guards.rs` proving `debug_assertions` and overflow checks survive (and failing if
+`overflow-checks = false`). Disk freed: idle slot targets cleaned, 59 -> 71 GB.
+
 ## Stage 10 — I-017c F: hyperMix/router on real weights — merged 5989be6
 
 Measured on real bf16 bytes vs fp32 oracles over the same widened bytes:
