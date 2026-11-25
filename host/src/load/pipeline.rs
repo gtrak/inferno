@@ -38,7 +38,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::load::ffi::{CopyExtent, DeviceSession, Extent, LoadError, Session, witness_fold};
+use crate::load::ffi::{
+    CopyExtent, DenseMode, DeviceSession, Extent, LoadError, Session, witness_fold,
+};
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
 
@@ -54,6 +56,10 @@ pub struct LoadOptions {
     /// Context the plan sizes KV for. One number for the whole run, exactly as
     /// the core's placement treats it.
     pub context_tokens: u32,
+    /// How the dense linears are spread. The default is the design's TP=4;
+    /// `Replica` makes every non-expert tensor whole on every rank so one
+    /// rank's hidden state is complete.
+    pub dense_mode: DenseMode,
     /// Device index per rank, in rank order. Empty means rank `r` drives device
     /// `r`.
     pub devices: Vec<u32>,
@@ -68,10 +74,20 @@ impl LoadOptions {
     pub fn new(context_tokens: u32) -> LoadOptions {
         LoadOptions {
             context_tokens,
+            dense_mode: DenseMode::TensorParallel,
             devices: Vec::new(),
             verify_stride: VERIFY_STRIDE,
             verify_window: VERIFY_WINDOW,
         }
+    }
+
+    /// The same defaults in replica mode: one rank holds every non-expert
+    /// tensor whole, so its hidden state needs no peer gather. The expert tier
+    /// is unchanged.
+    pub fn replica(context_tokens: u32) -> LoadOptions {
+        let mut options = LoadOptions::new(context_tokens);
+        options.dense_mode = DenseMode::Replica;
+        options
     }
 }
 
@@ -116,6 +132,8 @@ pub struct LoadReport {
     pub bytes_total: u64,
     pub elapsed_ns: u128,
     pub context_tokens: u32,
+    /// The dense placement the plan was built for, echoed from the options.
+    pub dense_mode: DenseMode,
     pub files: usize,
 }
 
@@ -255,7 +273,7 @@ pub fn load_with(
         .collect::<Result<Vec<u64>, LoadError>>()?;
     // The plan is the core's answer to the caller's measurement: the hot/cold
     // split and every byte count below come from it.
-    session.plan(&measured)?;
+    session.plan(&measured, options.dense_mode)?;
 
     let started = Instant::now();
     let mut ranks = Vec::with_capacity(devices.len());
@@ -276,6 +294,7 @@ pub fn load_with(
         bytes_total,
         elapsed_ns,
         context_tokens: options.context_tokens,
+        dense_mode: options.dense_mode,
         files: shards.len(),
     })
 }

@@ -54,6 +54,21 @@ pub struct CoreLoadFile {
     pub padding: [u8; 7],
 }
 
+/// How the dense (non-expert) linears are spread, as the core's
+/// `placement.DenseMode` code.
+///
+/// `TensorParallel` is the design's TP=4: `lm_head` and the GDN `out_proj`
+/// are output-row slices. `Replica` holds every non-expert tensor whole on
+/// every rank, so one rank's residual is the full hidden stream. The expert
+/// tier is identical in both modes.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DenseMode {
+    #[default]
+    TensorParallel = 0,
+    Replica = 1,
+}
+
 /// One rank's placement decision, as data.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -63,7 +78,7 @@ pub struct CoreRankPlan {
     pub cold_slabs: u32,
     pub slab_count: u32,
     pub context_tokens: u32,
-    pub padding: u32,
+    pub dense_mode: u32,
     pub vram_bytes: u64,
     pub headroom_bytes: u64,
     pub weights_bytes: u64,
@@ -369,6 +384,7 @@ unsafe extern "C" {
         vram_bytes: *const u64,
         modules_bytes: *const u64,
         count: u32,
+        dense_mode: u32,
     ) -> i32;
     fn inferno_plan_rank(
         session: *const inferno_load_session,
@@ -652,7 +668,7 @@ impl Session {
     ///
     /// A zero entry asks the core to measure that rank's free VRAM, which is
     /// the production path; the numbers themselves are the core's answer.
-    pub fn plan(&mut self, vram_bytes: &[u64]) -> Result<(), LoadError> {
+    pub fn plan(&mut self, vram_bytes: &[u64], dense_mode: DenseMode) -> Result<(), LoadError> {
         if vram_bytes.len() != self.rank_count as usize {
             return Err(LoadError::InvalidArgument);
         }
@@ -666,6 +682,7 @@ impl Session {
                 vram_bytes.as_ptr(),
                 std::ptr::null(),
                 self.rank_count,
+                dense_mode as u32,
             )
         })
     }

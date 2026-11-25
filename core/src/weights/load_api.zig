@@ -106,7 +106,9 @@ pub const inferno_rank_plan = extern struct {
     /// Slabs this rank owns, hot and cold.
     slab_count: u32,
     context_tokens: u32,
-    padding: u32,
+    /// `placement.DenseMode`'s code: 0 TP=4, 1 replica. One number for the
+    /// whole run, reported per rank so a caller cannot read a plan without it.
+    dense_mode: u32,
     /// Free VRAM the decision was made against (measured or supplied).
     vram_bytes: u64,
     /// Free VRAM left once the decision is applied: `vram - device_bytes`.
@@ -146,7 +148,8 @@ pub const inferno_load_total = extern struct {
     slab_count: u32,
     /// Tensor payload of the whole checkpoint.
     tensor_bytes: u64,
-    /// One copy of every text tensor that lives on a device.
+    /// One rank's device set: one copy of every text tensor in TP mode, plus
+    /// the replicated dense copies in replica mode.
     device_bytes_checkpoint: u64,
     /// One copy of every gather-only tensor, shared by the mappings.
     mapping_bytes_checkpoint: u64,
@@ -195,6 +198,9 @@ pub const Session = struct {
     mapped: bool = false,
     shards: ?*shard.Shards = null,
     context_tokens: u32 = 0,
+    /// The dense placement every rank's plan was sized for; `plan_build` takes
+    /// it from the caller and the plan reports it back.
+    dense_mode: placement.DenseMode = .tensor_parallel,
     directory_bytes: u32 = 0,
 };
 
@@ -333,11 +339,16 @@ pub export fn inferno_plan_file_at(
 /// measure it here by loading every embedded cubin into each rank's context.
 /// The production caller passes null: Rust cannot name a CUDA call, and a
 /// modules figure it made up would be the constant this term must never be.
+///
+/// `dense_mode` is `placement.DenseMode`'s code: 0 is the design's TP=4, 1
+/// makes every non-expert tensor whole on every rank (replica mode). The
+/// expert tier is the same in both; only the walk's two dense rows change.
 pub export fn inferno_plan_build(
     session: ?*Session,
     vram_bytes: ?[*]const u64,
     modules_bytes: ?[*]const u64,
     count: u32,
+    dense_mode: u32,
 ) i32 {
     const self = session orelse return code_invalid_argument;
     if (count != shard.rank_count) {
@@ -345,6 +356,8 @@ pub export fn inferno_plan_build(
     } else {
         assert(count == shard.rank_count);
     }
+    const mode = placement.DenseMode.fromCode(dense_mode) orelse
+        return code_invalid_argument;
     const supplied = vram_bytes orelse return code_invalid_argument;
     if (self.shards != null) {
         return code_refused;
@@ -396,12 +409,14 @@ pub export fn inferno_plan_build(
     } else {
         modules = devices.?.module_bytes;
     }
+    self.dense_mode = mode;
     const plan = shard.plan(
         self.arena.allocator(),
         &self.loaded,
         vrams,
         modules,
         self.context_tokens,
+        mode,
     ) catch |err| {
         std.debug.print("load: the checkpoint does not fit: {s}\n", .{
             @errorName(err),
@@ -482,7 +497,7 @@ pub export fn inferno_plan_rank(
         .cold_slabs = record.cold_slab_count,
         .slab_count = shard_plan.accounting.slab_count,
         .context_tokens = plan.context_tokens,
-        .padding = 0,
+        .dense_mode = @intFromEnum(plan.mode),
         .vram_bytes = record.vram_bytes,
         .headroom_bytes = record.vram_bytes - record.device_bytes,
         .weights_bytes = record.weights_bytes,
@@ -716,6 +731,7 @@ fn sessionView(
             vram[0..].ptr,
             modules[0..].ptr,
             shard.rank_count,
+            0,
         ),
     );
     var totals: inferno_load_total = undefined;

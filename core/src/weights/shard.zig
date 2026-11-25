@@ -29,9 +29,12 @@
 //! which the host tier has to absorb. `plan` reports both, so the difference is
 //! visible rather than assumed.
 //!
-//! `lm_head` and the GDN `out_proj` are split over **output rows**, so each
-//! rank's slice is a contiguous run of rows in its file: the shard a rank opens
-//! is a byte range, not a repack. The shared expert is **replicated whole**: its
+//! `lm_head` and the GDN `out_proj` are split over **output rows** in the
+//! design's TP=4, so each rank's slice is a contiguous run of rows in its file:
+//! the shard a rank opens is a byte range, not a repack. In **replica mode**
+//! (`placement.DenseMode.replica`) those two rows are emitted whole on every
+//! rank instead, so one rank's hidden state is complete; the expert tier is
+//! identical in both modes. The shared expert is **replicated whole**: its
 //! three projections and its gate are copied to every rank and computed whole
 //! there, which is the thing that makes one rank's activation enough and avoids
 //! a peer gather. The whole shared expert is 471,859,200 B a rank over 48
@@ -69,19 +72,32 @@ pub const rank_count: u32 = placement.rank_count;
 /// beside the whole KV + state reservation; it is never taken out of the
 /// reservation.
 ///
-/// **It is 48 MiB because the routed block is now wired and measured.** The
-/// earlier 32 MiB covered the head path alone: one row of head scratch and the
-/// driver's small allocation chunks, each of which costs a 2 MiB page
-/// (measured: `cuMemAlloc(4096)` moves `cuMemGetInfo` by 2,097,152 B, and the
-/// loaded model's head scratch, widened GDN parameters and shared gate logit
-/// take 6,932,192 B of them). The all-512 expert tier adds the fetch pool,
-/// capped by `num_experts_per_tok` at 10 slabs = 27,688,960 B of the shipped
-/// stride, and the routed block's device staging, 9,830,400 B of bf16
-/// (`2 * 640 * 2560` gate/up and `2560 * 640` down). The sum is 44,451,552 B,
-/// so 48 MiB leaves 5,879,552 B for the module text that materialises on launch.
+/// **It is 52 MiB because 48 MiB did not survive the driver's own allocation
+/// granularity.** Each term below is measured with `cuMemGetInfo` before and
+/// after the allocation that spends it:
+///
+/// * the fetch pool, capped by `num_experts_per_tok` at 10 slabs, requests
+///   27,688,960 B of the shipped stride and costs 29,360,128 B at the
+///   driver's 2 MiB granularity (measured: free drops by 14 pages);
+/// * mapping the tier's pinned host slab (384 cold experts, 1.06 GB) costs
+///   2,097,152 B of device free VRAM;
+/// * the routed block's device staging is bf16 `2 * 640 * 2560` gate/up,
+///   6,553,600 B -> 8,388,608 B, and `2560 * 640` down, 3,276,800 B ->
+///   4,194,304 B: 12,582,912 B;
+/// * the loaded model's own small chunks (probe head scratch, widened GDN
+///   parameters, the shared gate logit) cost 6,932,192 B with a quarter
+///   vocabulary head bound and 8,275,680 B with the whole head (replica
+///   mode), because `cuMemAlloc(4096)` already costs a 2 MiB page.
+///
+/// The replica-mode sum is 52,315,872 B, which 52 MiB covers with 2,210,080 B
+/// to spare. The old 48 MiB figure fit only because the arena's floor division
+/// happened to leave 2.28 MB unclaimed in the tensor-parallel plan; the
+/// replica plan's remainder is 0.1 MB and the last staging buffer failed to
+/// allocate. A remainder is not a reservation, so the term is paid here —
+/// the same missing-term class as state, workspace and modules before it.
 /// Every term is measured or derived from the checkpoint's own shape; none is
 /// a slab count.
-pub const workspace_bytes: u64 = 48 << 20;
+pub const workspace_bytes: u64 = 52 << 20;
 
 /// A slab id that is not an expert slab.
 pub const no_slab: u32 = std.math.maxInt(u32);
@@ -218,9 +234,10 @@ pub fn shardingFor(role: manifest.Role) placement.Sharding {
         .ple_norm,
         .ple_conv1d,
         => .replicated,
-        // The GDN block: `out_proj` is split over output rows, the qkv/z/b/a
-        // projections are replicated because their output is per-head state.
-        // `walkAttention` tells the two apart; the row is the block's.
+        // The GDN block: `out_proj` is split over output rows under TP (whole
+        // in replica mode), the qkv/z/b/a projections are replicated because
+        // their output is per-head state. `walkAttention` tells the two apart;
+        // the row is the block's.
         .linear_attn => .tensor_parallel,
         // The MTP head and the vision tower are not this engine's to load.
         .deferred => .host_resident,
@@ -274,20 +291,44 @@ fn shardRows(
 
 // --- the walk ---------------------------------------------------------------
 
+/// The placement row a role's tensors actually follow under `mode`.
+///
+/// `shardingFor` names the design's TP=4 decision. Replica mode is the one
+/// legitimate departure: it makes every tensor-parallel tensor whole on every
+/// rank, which is exactly the two dense linears whose output rows are the
+/// hidden stream (`lm_head`, the GDN `out_proj`). The expert row is never
+/// touched: the tier is expert-parallel in both modes.
+fn effectiveSharding(
+    role: manifest.Role,
+    mode: placement.DenseMode,
+) placement.Sharding {
+    assert(manifest.all_roles.len == std.meta.fields(manifest.Role).len);
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.replica));
+
+    const base = shardingFor(role);
+    return switch (mode) {
+        .tensor_parallel => base,
+        .replica => if (base == .tensor_parallel) .replicated else base,
+    };
+}
+
 /// Every text tensor of the checkpoint, as `rank` has to handle it.
 ///
 /// One walk, two sinks: the accounting pass sizes the run and the extent pass
 /// builds the load list, so the bytes the report prints and the bytes the
-/// loader copies are the same numbers by construction.
+/// loader copies are the same numbers by construction. `mode` is the placement
+/// decision the walk applies; in replica mode every non-expert tensor is
+/// emitted whole on every rank.
 pub fn walkRank(
     subject: *const manifest.Manifest,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(rank < rank_count);
     assert(subject.layers.len == subject.text.config.num_hidden_layers);
 
-    try walkGlobal(subject, rank, sink);
+    try walkGlobal(subject, rank, mode, sink);
     for (subject.layers) |*layer| {
         assert(layer.index < subject.layers.len);
         try walkHyper(
@@ -302,7 +343,7 @@ pub fn walkRank(
             layer.index,
             sink,
         );
-        try walkAttention(subject, layer, rank, sink);
+        try walkAttention(subject, layer, rank, mode, sink);
         try walkMoe(subject, layer, rank, sink);
         if (layer.ple) |*ple| {
             try walkPle(subject, ple, layer.index, sink);
@@ -312,17 +353,19 @@ pub fn walkRank(
     }
 }
 
-/// `embed_tokens` (mapped), `lm_head` (row split) and the final mixer (replica).
+/// `embed_tokens` (mapped), `lm_head` (row split under TP, whole in replica)
+/// and the final mixer (replica).
 fn walkGlobal(
     subject: *const manifest.Manifest,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(subject.layers.len > 0);
     assert(rank < rank_count);
 
-    try emit(subject.embed_tokens, .embed_tokens, null, rank, sink);
-    try emit(subject.lm_head, .lm_head, null, rank, sink);
+    try emit(subject.embed_tokens, .embed_tokens, null, rank, mode, sink);
+    try emit(subject.lm_head, .lm_head, null, rank, mode, sink);
     const mixer = &subject.final_mixer;
     try emitFull(mixer.norm, .hyper_connection_mixer, null, sink);
     try emitFull(mixer.mix_down, .hyper_connection_mixer, null, sink);
@@ -352,6 +395,7 @@ fn walkAttention(
     subject: *const manifest.Manifest,
     layer: *const manifest.Layer,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(subject.layers.len > 0);
@@ -361,12 +405,14 @@ fn walkAttention(
         .linear_attention => {
             const attention = &layer.linear_attn;
             // The one projection whose output rows are the hidden stream, so
-            // its slice is the rank's own dense slice.
-            try emitSliced(
+            // its slice is the rank's own dense slice under TP and the whole
+            // projection in replica mode.
+            try emit(
                 attention.out_proj,
                 .linear_attn,
                 layer.index,
                 rank,
+                mode,
                 sink,
             );
             try emitFull(attention.in_proj_qkv, .linear_attn, layer.index, sink);
@@ -484,18 +530,22 @@ fn walkPle(
     }
 }
 
-/// Emits one tensor with the policy its role's placement row names.
+/// Emits one tensor with the policy its role's placement row names under
+/// `mode`. The two dense rows (`lm_head`, the GDN `out_proj`) are row slices
+/// under TP and whole tensors in replica mode; the same call is the walk's one
+/// spelling for both.
 fn emit(
     ref: manifest.TensorRef,
     role: manifest.Role,
     layer: ?u32,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(!ref.isEmpty());
     assert(rank < rank_count);
 
-    const sharding = shardingFor(role);
+    const sharding = effectiveSharding(role, mode);
     const slice = try shardRows(ref, sharding, rank);
     if (slice) |rows| {
         assert(rows.rows > 0);
@@ -510,30 +560,6 @@ fn emit(
     } else {
         assert(slice == null);
     }
-}
-
-/// Emits one tensor's rows split over the ranks.
-fn emitSliced(
-    ref: manifest.TensorRef,
-    role: manifest.Role,
-    layer: u32,
-    rank: u32,
-    sink: Sink,
-) !void {
-    assert(!ref.isEmpty());
-    assert(rank < rank_count);
-
-    const slice = (try shardRows(ref, .tensor_parallel, rank)) orelse {
-        return ShardError.shard_not_divisible;
-    };
-    try sink.push(.{
-        .ref = ref,
-        .role = role,
-        .layer = layer,
-        .first_row = slice.first,
-        .rows = slice.rows,
-        .storage = storageFor(role),
-    });
 }
 
 /// Emits one tensor whole, on every rank.
@@ -663,12 +689,13 @@ const CountSink = struct {
 pub fn account(
     subject: *const manifest.Manifest,
     rank: u32,
+    mode: placement.DenseMode,
 ) !Accounting {
     assert(rank < rank_count);
     assert(subject.layers.len > 0);
 
     var counter = CountSink{};
-    try walkRank(subject, rank, counter.sink());
+    try walkRank(subject, rank, mode, counter.sink());
     const slab = try slabBytes(subject);
     if (counter.accounting.slab_count == 0) {
         return ShardError.slab_layout_mismatch;
@@ -695,7 +722,7 @@ pub fn account(
         assert(counter.accounting.device_bytes_all ==
             counter.accounting.fixed_bytes + slab_total);
     }
-    try checkCompleteness(&counter.accounting, subject);
+    try checkCompleteness(&counter.accounting, subject, mode);
     return counter.accounting;
 }
 
@@ -832,7 +859,13 @@ pub fn slabImageBytes(subject: *const manifest.Manifest) !u64 {
 ///
 /// Derived from the manifest's own role totals and typed refs, never from the
 /// walk, so a tensor the walk drops or double-counts fails here.
-fn expectedRankBytes(subject: *const manifest.Manifest) !u64 {
+///
+/// The split set follows the mode: experts are always a quarter; `lm_head` and
+/// the GDN `out_proj` are a quarter under TP and whole in replica mode.
+fn expectedRankBytes(
+    subject: *const manifest.Manifest,
+    mode: placement.DenseMode,
+) !u64 {
     assert(subject.layers.len > 0);
     assert(subject.total(.deferred).count > 0);
 
@@ -845,12 +878,20 @@ fn expectedRankBytes(subject: *const manifest.Manifest) !u64 {
         }
         text_bytes += subject.total(role).bytes;
     }
-    var split_bytes: u64 = subject.total(.expert).bytes +
-        subject.total(.lm_head).bytes;
+    var split_bytes: u64 = subject.total(.expert).bytes;
+    if (mode == .tensor_parallel) {
+        split_bytes += subject.total(.lm_head).bytes;
+    } else {
+        assert(mode == .replica);
+    }
     for (subject.layers) |*layer| {
         switch (layer.kind) {
             .linear_attention => {
-                split_bytes += layer.linear_attn.out_proj.byte_len;
+                if (mode == .tensor_parallel) {
+                    split_bytes += layer.linear_attn.out_proj.byte_len;
+                } else {
+                    assert(mode == .replica);
+                }
             },
             .full_attention => {
                 // Indexed attention is replicated whole.
@@ -872,11 +913,12 @@ fn expectedRankBytes(subject: *const manifest.Manifest) !u64 {
 fn checkCompleteness(
     accounting: *const Accounting,
     subject: *const manifest.Manifest,
+    mode: placement.DenseMode,
 ) !void {
     assert(accounting.tensors > 0);
     assert(accounting.device_bytes_all > 0);
 
-    const expected = try expectedRankBytes(subject);
+    const expected = try expectedRankBytes(subject, mode);
     const actual = accounting.device_bytes_all + accounting.mapping_bytes;
     if (actual != expected) {
         std.debug.print(
@@ -1008,6 +1050,7 @@ fn collectExtents(
     accounting: *const Accounting,
     slab_bytes_total: u64,
     hot_slabs: u32,
+    mode: placement.DenseMode,
 ) ![]Extent {
     assert(rank < rank_count);
     assert(hot_slabs <= accounting.slab_count);
@@ -1023,7 +1066,7 @@ fn collectExtents(
         .hot_slabs = hot_slabs,
     };
     errdefer collector.extents.deinit();
-    try walkRank(subject, rank, collector.sink());
+    try walkRank(subject, rank, mode, collector.sink());
     // The fixed region holds exactly the bytes the accounting pass summed, plus
     // the padding between tensors.
     assert(collector.fixed_cursor <= collector.fixed_region_bytes);
@@ -1076,7 +1119,9 @@ pub const RankShard = struct {
 /// Every rank's shard, plus the checkpoint totals the report prints.
 pub const Shards = struct {
     ranks: [rank_count]RankShard,
-    /// One copy of every text tensor the engine holds on a device, hot or cold.
+    /// One rank's device set: one copy of every text tensor the engine holds on
+    /// a device in TP mode, plus the three extra dense copies replica mode
+    /// puts on every rank. Hot or cold, the slabs are counted whole.
     device_bytes_checkpoint: u64,
     /// One copy of every gather-only tensor, shared by every rank's mapping.
     mapping_bytes_checkpoint: u64,
@@ -1091,6 +1136,9 @@ pub const Shards = struct {
     slab_stride_bytes: u64,
     slab_count: u32,
     context_tokens: u32,
+    /// The dense placement this plan was sized for. Every rank's shard, the
+    /// extents and the loaded model's views follow it.
+    mode: placement.DenseMode,
 
     pub fn free(self: *Shards, allocator: std.mem.Allocator) void {
         assert(self.ranks.len == rank_count);
@@ -1108,9 +1156,11 @@ pub fn plan(
     vrams: [rank_count]u64,
     modules: [rank_count]u64,
     context_tokens: u32,
+    mode: placement.DenseMode,
 ) !*Shards {
     assert(loaded.files.len > 0);
     assert(context_tokens > 0);
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.replica));
 
     const subject = &loaded.manifest;
     const self = try allocator.create(Shards);
@@ -1126,6 +1176,7 @@ pub fn plan(
         .slab_stride_bytes = 0,
         .slab_count = 0,
         .context_tokens = context_tokens,
+        .mode = mode,
     };
     var ready: u32 = 0;
     errdefer for (self.ranks[0..ready]) |*rank| rank.free(allocator);
@@ -1144,6 +1195,7 @@ pub fn plan(
             modules[index],
             context_tokens,
             self.slab_bytes,
+            mode,
         );
         ready += 1;
     }
@@ -1179,12 +1231,13 @@ fn planRank(
     modules_bytes: u64,
     context_tokens: u32,
     slab_bytes_total: u64,
+    mode: placement.DenseMode,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
     assert(modules_bytes > 0);
 
-    const accounting = try account(subject, rank);
+    const accounting = try account(subject, rank, mode);
     // The fixed region starts on a page boundary, and that rounding is VRAM
     // the placement has to leave free just like the forward's workspace; both
     // are handed to it so the hot set is sized with them already paid.
@@ -1210,6 +1263,7 @@ fn planRank(
         &accounting,
         slab_bytes_total,
         record.hot_slab_count,
+        mode,
     );
     errdefer allocator.free(extents);
     const stride = placement.slabStrideBytes(slab_bytes_total);
@@ -1281,10 +1335,11 @@ pub fn render(subject: *const Shards, writer: anytype) !void {
 
     const bits = slabBitsPerWeight(subject);
     try writer.print(
-        "shard plan: {d} ranks, context {d} tokens, shipped experts " ++
-            "{d}.{d:0>2} b/p, planned {d}.{d:0>2} b/p\n",
+        "shard plan: {d} ranks, dense {s}, context {d} tokens, " ++
+            "shipped experts {d}.{d:0>2} b/p, planned {d}.{d:0>2} b/p\n",
         .{
             rank_count,
+            subject.mode.label(),
             subject.context_tokens,
             bits.whole,
             bits.fraction,
@@ -1375,7 +1430,7 @@ fn renderRank(
                 @tagName(role),
                 total.count,
                 total.bytes,
-                @tagName(shardingFor(role)),
+                @tagName(effectiveSharding(role, subject.mode)),
             },
         );
     }
@@ -1946,6 +2001,37 @@ fn checkpointDirectory(allocator: std.mem.Allocator) !?[]u8 {
     return try allocator.dupe(u8, directory);
 }
 
+/// Replica mode's claim, stated over the walk itself: every tensor the walk
+/// does not put in an expert slab is the whole tensor on this rank. Expert
+/// slabs are skipped because the tier is sharded in both modes; a mapping
+/// tensor is whole by definition and is checked too.
+const WholeSink = struct {
+    count: u64 = 0,
+
+    fn sink(self: *WholeSink) Sink {
+        assert(@intFromPtr(self) != 0);
+        assert(@sizeOf(WholeSink) > 0);
+        return .{ .user = @ptrCast(self), .add = add };
+    }
+
+    fn add(user: *anyopaque, item: Item) anyerror!void {
+        const self: *WholeSink = @ptrCast(@alignCast(user));
+        assert(item.rows > 0);
+        if (item.storage == .device_slab) {
+            return;
+        } else {
+            assert(item.storage != .device_slab);
+        }
+        const rows: u64 = if (item.ref.dims.rank == 0)
+            1
+        else
+            item.ref.dims.values[0];
+        try std.testing.expectEqual(@as(u64, 0), item.first_row);
+        try std.testing.expectEqual(rows, item.rows);
+        self.count += 1;
+    }
+};
+
 test "the real checkpoint's shard plan is sized against measured VRAM" {
     // An arena, not the tracked allocator: the manifest's tensor loop allocates
     // once per tensor over 299,545 tensors, which `std.testing.allocator` maps
@@ -1984,6 +2070,7 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         devices.free_bytes,
         devices.module_bytes,
         4_096,
+        .tensor_parallel,
     );
     defer {
         plan_shards.free(allocator);
@@ -2076,6 +2163,88 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         plan_shards.deferred_bytes,
     );
 
+    // --- replica mode: every non-expert tensor whole on every rank ----------
+    //
+    // The dense set the mode makes whole is `lm_head` (248,320 x 2,560 bf16)
+    // and the 36 GDN `out_proj` (2,560 x 6,144 bf16 each). TP opens a quarter
+    // of each; replica opens all of it, so the fixed region grows by three
+    // quarters of 2,403,860,480 B = 1,802,895,360 B and the expert rows are
+    // untouched.
+    const replica = try plan(
+        allocator,
+        &loaded,
+        devices.free_bytes,
+        devices.module_bytes,
+        4_096,
+        .replica,
+    );
+    defer {
+        replica.free(allocator);
+        allocator.destroy(replica);
+    }
+    try verify(replica, true);
+    try std.testing.expectEqual(placement.DenseMode.replica, replica.mode);
+    try std.testing.expectEqual(
+        plan_shards.slab_bytes,
+        replica.slab_bytes,
+    );
+    try std.testing.expectEqual(
+        plan_shards.slab_count,
+        replica.slab_count,
+    );
+    const dense_whole: u64 = 1_271_398_400 + 36 * 31_457_280;
+    const replica_fixed = @as(u64, 6_821_103_360) +
+        @divExact(dense_whole, 4) * 3;
+    try std.testing.expectEqual(
+        @as(u64, 8_623_998_720),
+        replica_fixed,
+    );
+    for (&replica.ranks, 0..) |*rank, index| {
+        try std.testing.expectEqual(replica_fixed, rank.accounting.fixed_bytes);
+        // The expert slabs are exactly what they were: the mode moves dense
+        // bytes only.
+        try std.testing.expectEqual(
+            @as(u64, 16_987_078_656),
+            rank.accounting.device_bytes_all - rank.accounting.fixed_bytes,
+        );
+        try std.testing.expectEqual(
+            @as(u64, 52_471_644_442),
+            rank.accounting.mapping_bytes,
+        );
+        // The hot/cold split is recomputed from the replica fixed set, the
+        // measured free VRAM and the measured modules term: the plan may not
+        // report a different decision.
+        const expected_hot = try hotSlabs(
+            replica_fixed,
+            replica.slab_bytes,
+            4_096,
+            devices.free_bytes[index],
+            devices.module_bytes[index],
+        );
+        try std.testing.expectEqual(
+            expected_hot,
+            rank.placement.hot_slab_count,
+        );
+        try std.testing.expectEqual(
+            @as(u32, 6_144) - expected_hot,
+            rank.placement.cold_slab_count,
+        );
+        try std.testing.expectEqual(
+            @as(u64, rank.placement.cold_slab_count) *
+                replica.slab_stride_bytes,
+            rank.placement.tier_bytes,
+        );
+        // Every item the walk does not put in an expert slab is whole on this
+        // rank. This is replica mode's claim, stated over the walk itself:
+        // first row zero, row count the tensor's own.
+        var whole = WholeSink{};
+        try walkRank(&loaded.manifest, @intCast(index), .replica, whole.sink());
+        try std.testing.expect(whole.count > 0);
+        try std.testing.expect(
+            whole.count > 1_000,
+        );
+    }
+
     const buffer = try allocator.alloc(u8, 64 * 1024);
     defer allocator.free(buffer);
     var stream = std.io.fixedBufferStream(buffer);
@@ -2096,9 +2265,11 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 /// Two counts were reported for this machine and read as a drift: 3,544 hot of
 /// 6,144 from the load session, 4,431 from a standalone probe of
 /// `placement.plan` at the 262,144-token target. Both were right for the plan
-/// they measured (`weights/shard.zig` now emits the shared expert whole and
-/// stage L pays the measured kernel modules, which moved the load count to
-/// 3,443 — the numbers below are recomputed, not loosened). They answer different questions, and three named terms separate
+/// they measured (`weights/shard.zig` now emits the shared expert whole,
+/// stage L pays the measured kernel modules and stage N raised the workspace
+/// to 52 MiB for the driver's allocation granularity, which moved the load
+/// count to 3,442 — the numbers below are recomputed, not loosened). They
+/// answer different questions, and three named terms separate
 /// them. This test derives every count from those terms, so the tree cannot
 /// grow a third number without one of these failing:
 ///
@@ -2117,17 +2288,17 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 /// Every count is after the workspace the forward needs (`workspace_bytes`) and
 /// the fixed region's page rounding, and the measured kernel-module term
 /// (`modules_bytes`, 25,165,824 B), which the placement holds back before it
-/// keeps a slab: that is why the load reports 3,443 and not 3,556, and it is
+/// keeps a slab: that is why the load reports 3,442 and not 3,556, and it is
 /// the difference between an arena that carries the state reservation and one
 /// that is 33 MB short of it. The shared expert's replicated gate/up pair moved
-/// 3,544 to 3,458 (235,929,600 B = 86 slabs); the workspace's routed-block
-/// share and the modules term moved 3,458 to 3,443, and the whole fixed set is
-/// measured by the test above, not assumed here.
+/// 3,544 to 3,458 (235,929,600 B = 86 slabs); the modules term and the
+/// workspace's routed-block/staging terms moved 3,458 to 3,442, and the whole
+/// fixed set is measured by the test above, not assumed here.
 ///
 /// The probe's 4,431 is this table's 4,431 at the free VRAM it measured
 /// (16,496,206,848-16,498,820,095 B); the table pins 16,514,613,248 B, I-017a's
 /// baseline, so the arithmetic is reproducible rather than machine-dependent.
-/// **The number of record is the checkpoint's**: what a load reports is 3,443
+/// **The number of record is the checkpoint's**: what a load reports is 3,442
 /// at context 4,096, and what the design projects is a projection until I-020
 /// rewrites the artifact.
 fn hotSlabs(
@@ -2176,31 +2347,31 @@ test "one hot-slab number per question: context, fixed set and slab size" {
 
     // 1. The load's number: the checkpoint at context 4,096.
     try std.testing.expectEqual(
-        @as(u32, 3_443),
+        @as(u32, 3_442),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 2. The same checkpoint at the target context: KV costs 1,145 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 2_298),
+        @as(u32, 2_296),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
     //    requant is worth 1,869 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_312),
+        @as(u32, 5_310),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 4_415),
+        @as(u32, 4_413),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
     //    requantised, 500 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_628),
+        @as(u32, 5_626),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.
@@ -2249,6 +2420,7 @@ test "the real shard plan loads into the four cards and reports headroom" {
         devices.free_bytes,
         devices.module_bytes,
         4_096,
+        .tensor_parallel,
     );
     defer {
         plan_shards.free(allocator);
