@@ -232,7 +232,11 @@ pub fn forward(
 }
 
 /// Derives the n-gram ids from the (EOS-aware) token history.
-fn forward_ids(
+///
+/// Public so the real path's per-phase measurement compares the host's O(1) id
+/// stream against this derivation on the same history: the ids are integers, so
+/// the comparison carries no tolerance.
+pub fn forward_ids(
     input_ids: []const i64,
     tokens: u32,
     weights: *const Weights,
@@ -389,8 +393,12 @@ fn forward_gather(
 }
 
 /// `key_proj`/`value_proj`, the per-stream signed-sqrt gate and the gated
-// value.
-fn forward_gates(
+/// value.
+///
+/// Public for the real path's per-phase measurement: it is fed the device's own
+/// f32 embeddings (the decoded table rows), so the projection kernels are
+/// measured against this arithmetic over the same widened bytes.
+pub fn forward_gates(
     hidden: []const f32,
     tokens: u32,
     weights: *const Weights,
@@ -481,7 +489,10 @@ fn forward_gate(
 }
 
 /// `norm_conv` over the flattened gated value, then the dilated depthwise conv.
-fn forward_conv(
+///
+/// Public for the real path's per-phase measurement, which feeds it the device's
+/// own gated value and compares the conv and the ring state.
+pub fn forward_conv(
     tokens: u32,
     weights: *const Weights,
     state: *State,

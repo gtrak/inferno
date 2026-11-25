@@ -32,8 +32,13 @@
 //! structural number over one rank's 640. The tensor-parallel plan is still
 //! the default and is covered by the plan-level tests; this file is the one
 //! that has to answer "does the composition produce the model's layer".
-//! Indexed attention's softmax over the KV cache is still unproven, and layer 1
-//! stops the walk at PLE (`error.PleNotOpen`).
+//! **Layer 1's PLE block runs** too (`check_ple`): the n-gram ids from the
+//! checkpoint's own index, the e4m3 gather out of the mapped 47.7 GiB table, the
+//! bf16 projections, the signed-sqrt gate and the dilated conv, each against
+//! `ref/ple.zig` over the same widened bytes. The walk still runs one layer cache
+//! (the layer-total measurement is single-layer by construction), so the stack
+//! 0..1 is not measured here; indexed attention's softmax over the KV cache is
+//! still unproven.
 //!
 //! Relative RMS is reported, never gated (plan.md §7e): a number a reader can
 //! judge. Cosine is not used — it is scale-invariant and reads 0.999+ on a
@@ -67,6 +72,10 @@ const ROLE_INDEXER: u32 = 15;
 /// Layers the issue stages: a GatedDeltaNet block and an indexed-attention one.
 const LINEAR_LAYER: u32 = 0;
 const INDEXED_LAYER: u32 = 3;
+
+/// The layer the checkpoint's `ple_layer_ids = [2]` names (1-based), i.e. the
+/// one with a PLE block.
+const PLE_LAYER: u32 = 1;
 
 /// Tensors each staged layer holds: its attention block's nine (GDN's or
 /// indexed attention's, indexer included), both hyper-connection blocks' four
@@ -251,14 +260,38 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
         "layer 3 bound a GDN tensor"
     );
 
+    // Layer 1 is the PLE layer and is bound for the walk that will run it: its
+    // 22 decoder-block views are the checkpoint's bytes, tensor by tensor, the
+    // same probe. Its PLE tensors are not in this list — the block reads them by
+    // kind and they are proven by the block's own phases below.
+    let mut ple_layer = [TensorReport::default(); TENSORS_PER_LAYER];
+    let (written, _) = model
+        .layer_probe(PLE_LAYER, &mut ple_layer)
+        .expect("the PLE layer's decoder views probe");
+    assert_eq!(
+        TENSORS_PER_LAYER, written,
+        "layer {PLE_LAYER} bound {written} decoder tensors"
+    );
+    for record in &ple_layer[..written] {
+        assert_eq!(PLE_LAYER, record.layer);
+        assert_eq!(1, record.finite, "a value of layer 1 is not finite");
+        assert!(record.bytes > 0, "layer 1: a view read no bytes");
+        assert!(
+            !matches!(record.role, ROLE_LINEAR_ATTN) || record.rel_rms.is_finite(),
+            "layer 1: the GDN view's relative RMS is not finite"
+        );
+    }
+    eprintln!("layer {PLE_LAYER}: {written} decoder views, all finite");
+
     // A layer nothing staged is refused rather than answered with silence.
     let mut unbound = [TensorReport::default(); TENSORS_PER_LAYER];
     assert!(
-        model.layer_probe(1, &mut unbound).is_err(),
-        "layer 1 is not staged and must be refused"
+        model.layer_probe(2, &mut unbound).is_err(),
+        "layer 2 is not staged and must be refused"
     );
 
     check_gdn_block(&mut model);
+    check_ple(&mut model);
     check_phases(&mut model);
     check_cold_slab(&mut model);
     check_routed_moe(&mut model);
@@ -380,6 +413,150 @@ fn check_gdn_block(model: &mut LoadedModel) {
             first.to_bits(),
             repeat.to_bits(),
             "two runs of the block disagreed at value {index}"
+        );
+    }
+}
+
+/// The real PLE layer's block — layer 1, the one the checkpoint names in
+/// `ple_layer_ids` — run through the forward's own `runPleBlock` and measured
+/// phase by phase against `ref/ple.zig`.
+///
+/// The gather is measured against the dtype (the rows are F4M3 in the file, and
+/// decoding them is a lookup), and every phase after it against the reference
+/// fed the device's own f32 embeddings, so the comparison localises a kernel
+/// rather than a gather. The ids are integers: the comparison is a count of
+/// disagreements and it must be zero.
+///
+/// Reported, never gated (plan.md 7e). What is gated: every phase finite, the
+/// ids exact, and two runs from a reset block bit-identical.
+/// The process's peak resident set and current resident set, in bytes, from
+/// `/proc/self/status`. The n-gram table is 47.7 GiB; a peak that stays near the
+/// arena's working set is the evidence that the rows are paged through the
+/// mapping rather than read into RAM.
+fn resident_bytes() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut peak = 0u64;
+    let mut current = 0u64;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            peak = kibibytes(rest);
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            current = kibibytes(rest);
+        }
+    }
+    (current, peak)
+}
+
+/// The leading number of a `/proc/self/status` value, in bytes.
+fn kibibytes(text: &str) -> u64 {
+    let field = text.split_whitespace().next().unwrap_or("0");
+    field.parse::<u64>().unwrap_or(0) * 1024
+}
+
+fn check_ple(model: &mut LoadedModel) {
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let (rss_before, peak_before) = resident_bytes();
+    eprintln!(
+        "PLE: resident {rss_before} B, peak {peak_before} B before the block; \
+         the 47.7 GiB table is mapped, not resident"
+    );
+    let report = model
+        .run_ple(PLE_LAYER, &ids)
+        .expect("the real PLE block runs on the checkpoint's bytes");
+    assert_eq!(PLE_LAYER, report.layer);
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(16, report.heads, "the real layer has 16 n-gram heads");
+    assert_eq!(2560, report.embed_dim);
+    assert_eq!(10_240, report.hyper);
+    assert_eq!(9, report.conv_state_len, "(conv_kernel - 1) * dilation");
+    assert_eq!(
+        0, report.ids_mismatched,
+        "{} head/position pairs of the host's id stream disagree with ref/ple's \
+         derivation: the ids are integers, so this is a disagreement and not \
+         rounding",
+        report.ids_mismatched
+    );
+    assert_eq!(
+        0x1ff, report.finite,
+        "a PLE phase wrote a non-finite value: {:#x}",
+        report.finite
+    );
+    assert!(
+        report.gather_rel_rms == 0.0,
+        "the gathered rows are not the checkpoint's bytes decoded: rel_rms {:.3e}",
+        report.gather_rel_rms
+    );
+    for (name, value) in [
+        ("key_proj", report.key_rel_rms),
+        ("value_proj", report.value_rel_rms),
+        ("gate", report.gate_rel_rms),
+        ("gated value", report.gated_value_rel_rms),
+        ("norm_conv", report.norm_conv_rel_rms),
+        ("conv", report.conv_rel_rms),
+        ("conv state", report.conv_state_rel_rms),
+        ("block", report.block_rel_rms),
+    ] {
+        assert!(value.is_finite(), "PLE {name}: relative RMS is not finite");
+        eprintln!("PLE phase {name}: rel_rms {value:.3e}");
+    }
+    let (rss_after, peak_after) = resident_bytes();
+    eprintln!(
+        "PLE: resident {rss_after} B, peak {peak_after} B after {} tokens \
+         (gather {:.3e})",
+        report.tokens, report.gather_rel_rms
+    );
+    // The table is 47.7 GiB; a peak anywhere near that would mean it was read
+    // into this process's memory. The bound is the checkpoint's dense bytes,
+    // which the load does map and copy, plus a working set.
+    assert!(
+        peak_after < 47_700_000_000u64,
+        "the peak resident set ({peak_after} B) is the whole n-gram table"
+    );
+    assert!(report.elapsed_ns > 0, "the PLE block took no time");
+    eprintln!(
+        "PLE layer {PLE_LAYER}: {} tokens, {} heads x {} = {} in, {} out, elapsed {} ns",
+        report.tokens,
+        report.heads,
+        report.conv_state_len,
+        report.hyper,
+        report.gather_rel_rms,
+        report.elapsed_ns,
+    );
+
+    // The same ids again from a reset block: the ids, the gather, the
+    // projections, the conv and the ring must not move.
+    let again = model
+        .run_ple(PLE_LAYER, &ids)
+        .expect("the PLE block runs twice");
+    assert_eq!(report.ids_mismatched, again.ids_mismatched);
+    for (name, first, repeat) in [
+        ("finite", f64::from(report.finite), f64::from(again.finite)),
+        ("gather", report.gather_rel_rms, again.gather_rel_rms),
+        ("key", report.key_rel_rms, again.key_rel_rms),
+        ("value", report.value_rel_rms, again.value_rel_rms),
+        ("gate", report.gate_rel_rms, again.gate_rel_rms),
+        (
+            "gated",
+            report.gated_value_rel_rms,
+            again.gated_value_rel_rms,
+        ),
+        (
+            "norm_conv",
+            report.norm_conv_rel_rms,
+            again.norm_conv_rel_rms,
+        ),
+        ("conv", report.conv_rel_rms, again.conv_rel_rms),
+        (
+            "conv_state",
+            report.conv_state_rel_rms,
+            again.conv_state_rel_rms,
+        ),
+        ("block", report.block_rel_rms, again.block_rel_rms),
+    ] {
+        assert_eq!(
+            first.to_bits(),
+            repeat.to_bits(),
+            "two runs of the PLE block disagreed on {name}"
         );
     }
 }

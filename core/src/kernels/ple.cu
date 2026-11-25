@@ -25,6 +25,7 @@
 
 #include <cstdint>
 
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
 // Threads per block for every kernel in this file.
@@ -97,16 +98,25 @@ ple_cast_rows(const unsigned char *__restrict__ rows, float *__restrict__ out,
     }
 }
 
+// Weight element of `ple_project`: the golden fixture uploads f32, the real
+// checkpoint stores bf16 and the projection reads it where it lies. One body
+// for both dtypes, so the arithmetic has one spelling.
+__device__ __forceinline__ float ple_proj_weight(float value) { return value; }
+
+__device__ __forceinline__ float ple_proj_weight(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
 // `out[row][col] = sum_i x[row][i] * weight[col][i]`, the `nn.Linear` layout
 // (weight is `[out_features, in_features]`).
 //
 // One warp per output column: the weight row is read 32 lanes at a time, so it
 // is fully coalesced, and the activation row is re-read by every warp of the
 // block but stays in L1 for the whole block (2560 f32 = 10 KB).
-extern "C" __global__ void __launch_bounds__(ple_threads)
-ple_project(const float *__restrict__ x, const float *__restrict__ weight,
-            float *__restrict__ out, int rows, int in_features,
-            int out_features) {
+template <typename Weight>
+__device__ __forceinline__ void ple_project_body(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features) {
     const int lane = static_cast<int>(threadIdx.x) % ple_warp;
     const int warp = static_cast<int>(threadIdx.x) / ple_warp;
     const int row = static_cast<int>(blockIdx.y);
@@ -115,10 +125,10 @@ ple_project(const float *__restrict__ x, const float *__restrict__ weight,
         return;
     }
     const float *x_row = x + static_cast<size_t>(row) * in_features;
-    const float *w_row = weight + static_cast<size_t>(column) * in_features;
+    const Weight *w_row = weight + static_cast<size_t>(column) * in_features;
     float sum = 0.0f;
     for (int i = lane; i < in_features; i += ple_warp) {
-        sum = fmaf(x_row[i], w_row[i], sum);
+        sum = fmaf(x_row[i], ple_proj_weight(w_row[i]), sum);
     }
     for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
         sum += __shfl_down_sync(0xffffffffu, sum, offset);
@@ -126,6 +136,24 @@ ple_project(const float *__restrict__ x, const float *__restrict__ weight,
     if (lane == 0) {
         out[static_cast<size_t>(row) * out_features + column] = sum;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project(const float *__restrict__ x, const float *__restrict__ weight,
+            float *__restrict__ out, int rows, int in_features,
+            int out_features) {
+    ple_project_body(x, weight, out, rows, in_features, out_features);
+}
+
+// The real checkpoint's bf16 projection weights, read where they lie: no f32
+// copy of 2 x 13 MB per PLE layer, and the widening is the kernel's. The
+// activation and the output stay f32.
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_bf16(const float *__restrict__ x,
+                 const __nv_bfloat16 *__restrict__ weight,
+                 float *__restrict__ out, int rows, int in_features,
+                 int out_features) {
+    ple_project_body(x, weight, out, rows, in_features, out_features);
 }
 
 // Per-stream RMSNorm of the projected key and of the hidden state, the

@@ -1413,7 +1413,10 @@ fn placeNgramShard(
 }
 
 /// Little endian decoding of an I64 buffer, used for the n-gram index.
-fn readI64(allocator: std.mem.Allocator, bytes: []const u8) ![]i64 {
+///
+/// Public so the real path's PLE bind reads the checkpoint's own index with
+/// this decoder rather than a second one.
+pub fn readI64(allocator: std.mem.Allocator, bytes: []const u8) ![]i64 {
     assert(bytes.len > 0);
     assert(bytes.len % 8 == 0);
 

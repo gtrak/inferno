@@ -856,6 +856,7 @@ pub const Kernels = struct {
     module: kernel.Module,
     cast_rows: kernel.Function,
     project: kernel.Function,
+    project_bf16: kernel.Function,
     gate: kernel.Function,
     norm_conv: kernel.Function,
     conv_apply: kernel.Function,
@@ -874,6 +875,7 @@ pub const Kernels = struct {
             .module = module,
             .cast_rows = try module.function("ple_cast_rows"),
             .project = try module.function("ple_project"),
+            .project_bf16 = try module.function("ple_project_bf16"),
             .gate = try module.function("ple_gate"),
             .norm_conv = try module.function("ple_norm_conv"),
             .conv_apply = try module.function("ple_conv_apply"),
@@ -920,17 +922,33 @@ pub const CastArgs = struct {
     scale: f32,
 };
 
+/// Element format of a projection's weight matrix.
+///
+/// The activation and the product are f32 in both cases: the fixture uploads
+/// f32 weights, the real checkpoint stores bf16 and the kernel widens on read.
+pub const WeightDtype = enum(u8) {
+    f32 = 0,
+    bf16 = 1,
+
+    fn check(self: WeightDtype) void {
+        assert(@intFromEnum(self) <= @intFromEnum(WeightDtype.bf16));
+        assert(@sizeOf(WeightDtype) == 1);
+    }
+};
+
 /// Arguments of `ple_project`.
 pub const ProjectArgs = struct {
     /// f32 `[rows, in_features]`.
     x: cuda_driver.DevicePtr,
-    /// f32 `[out_features, in_features]`, the `nn.Linear` layout.
+    /// `[out_features, in_features]`, the `nn.Linear` layout; `weights` says
+    /// which element format the bytes are.
     weight: cuda_driver.DevicePtr,
     /// f32 `[rows, out_features]` out.
     out: cuda_driver.DevicePtr,
     rows: u32,
     in_features: u32,
     out_features: u32,
+    weights: WeightDtype = .f32,
 };
 
 /// Arguments of `ple_gate`.
@@ -1052,9 +1070,14 @@ pub const Ple = struct {
     }
 
     /// `out = x @ weight^T` in f32, one warp per output column.
+    ///
+    /// `args.weights` names the weight matrix's element format; the activation
+    /// and the product are f32 either way, so the two dtypes are one kernel
+    /// body (`ple.cu`) and one launch.
     pub fn project(self: *const Ple, args: ProjectArgs) !void {
         assert(args.rows > 0);
         assert(args.out_features > 0);
+        args.weights.check();
 
         var x = args.x;
         var weight = args.weight;
@@ -1072,7 +1095,11 @@ pub const Ple = struct {
             @ptrCast(&x),    @ptrCast(&weight),      @ptrCast(&out),
             @ptrCast(&rows), @ptrCast(&in_features), @ptrCast(&out_features),
         };
-        try self.kernels.project.launch(
+        const function = switch (args.weights) {
+            .f32 => &self.kernels.project,
+            .bf16 => &self.kernels.project_bf16,
+        };
+        try function.launch(
             .{ columns, args.rows, 1 },
             .{ conv_threads, 1, 1 },
             0,
@@ -1210,9 +1237,9 @@ pub const Ple = struct {
 
 /// One PLE layer's device weights.
 pub const Weights = struct {
-    /// f32 `[hyper, ple_embed_dim]`, `key_proj.weight`.
+    /// `[hyper, ple_embed_dim]`, `key_proj.weight`.
     key_proj: cuda_driver.DevicePtr,
-    /// f32 `[hidden_size, ple_embed_dim]`, `value_proj.weight`.
+    /// `[hidden_size, ple_embed_dim]`, `value_proj.weight`.
     value_proj: cuda_driver.DevicePtr,
     /// f32 `[hyper]` each: `norm_key`, `norm_query`, `norm_conv`.
     norm_key: cuda_driver.DevicePtr,
@@ -1223,6 +1250,9 @@ pub const Weights = struct {
     /// The table's element format and per-tensor scale.
     table_format: RowFormat,
     table_scale: f32,
+    /// The two projections' weight element format; the norms and the taps are
+    /// always f32 (widened once at bind when the checkpoint stores bf16).
+    proj_dtype: WeightDtype = .f32,
 };
 
 /// The device buffers one `Block` runs on.
@@ -1453,6 +1483,7 @@ pub const Block = struct {
             .rows = tokens,
             .in_features = self.shapes.ple_embed_dim,
             .out_features = self.shapes.hyperSize(),
+            .weights = self.weights.proj_dtype,
         });
         try self.ple.project(.{
             .x = self.buffers.embeddings.pointer,
@@ -1461,6 +1492,7 @@ pub const Block = struct {
             .rows = tokens,
             .in_features = self.shapes.ple_embed_dim,
             .out_features = self.shapes.hidden_size,
+            .weights = self.weights.proj_dtype,
         });
         try self.ple.gate(.{
             .key = self.buffers.key.pointer,
@@ -1548,7 +1580,10 @@ const real_table_file = "model-fp8-mtp-ple.safetensors";
 
 /// Tensor names of the table shards, without the index and `.weight`; the tiny
 /// checkpoint uses the same names.
-const table_prefix =
+///
+/// Public because the loaded path names the same tensors in the real
+/// checkpoint's file: one spelling of the table's tensor names.
+pub const table_prefix =
     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
 
 /// Largest scaled error a stage may show (issue I-011). The block output is f32
@@ -1680,7 +1715,7 @@ const Harness = struct {
 // ---------------------------------------------------------------------------
 
 /// The shapes one `RefConfig` runs at.
-fn shapesFromConfig(config: *const reference_fixtures.RefConfig) Shapes {
+pub fn shapesFromConfig(config: *const reference_fixtures.RefConfig) Shapes {
     assert(config.ple_embed_dim > 0);
     assert(config.hc_count > 0);
 
@@ -1697,7 +1732,7 @@ fn shapesFromConfig(config: *const reference_fixtures.RefConfig) Shapes {
 }
 
 /// The n-gram parameters one `RefConfig` runs at, for layer `layer_index`.
-fn specFromConfig(
+pub fn specFromConfig(
     config: *const reference_fixtures.RefConfig,
     layer_index: u32,
 ) HashSpec {
@@ -2606,6 +2641,104 @@ fn checkResidual(
         try std.testing.expectEqual(before + out, got);
     }
     assert(values.len == input.len);
+}
+
+test "a bf16 projection is the same product as its widened f32 copy" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+
+    // A 4 x 6 weight matrix and 3 activation rows. The weights are chosen with
+    // exactly 8 mantissa bits, so widening the bf16 form back to f32 returns
+    // the same value: the two launches then differ only in the dtype the kernel
+    // reads, which is the one thing this test is about.
+    const rows: u32 = 3;
+    const in_features: u32 = 6;
+    const out_features: u32 = 4;
+    const f32_weights = [_]f32{
+        1.5,   -0.5,  0.0625, 2.0,     -1.25,  0.25,
+        -3.0,  0.125, -0.75,  1.0,     0.5,    -0.375,
+        0.875, -2.5,  1.75,   -0.0625, 3.0,    -1.125,
+        -0.25, 4.0,   -1.5,   0.375,   -0.875, 0.625,
+    };
+    const f32_x = [_]f32{
+        0.5,  -1.0, 2.0,   0.25, -0.125, 1.0,
+        -1.5, 0.75, -0.5,  3.0,  0.0625, -2.0,
+        2.5,  0.0,  -0.25, 1.25, -3.0,   0.375,
+    };
+    try std.testing.expectEqual(
+        @as(usize, out_features * in_features),
+        f32_weights.len,
+    );
+    try std.testing.expectEqual(@as(usize, rows * in_features), f32_x.len);
+
+    // The same values as bf16 bytes: the high half of each f32 word, which is
+    // the format the real checkpoint stores and the only change the kernel sees.
+    var bf16_bytes: [out_features * in_features * 2]u8 = undefined;
+    var widened: [out_features * in_features]f32 = undefined;
+    for (f32_weights, 0..) |value, index| {
+        const word: u32 = @bitCast(value);
+        const high: u16 = @truncate(word >> 16);
+        std.mem.writeInt(u16, bf16_bytes[index * 2 ..][0..2], high, .little);
+        widened[index] = @bitCast(@as(u32, high) << 16);
+        try std.testing.expectEqual(value, widened[index]);
+    }
+
+    const x_device = try harness.uploadF32(f32_x[0..]);
+    const wide_device = try harness.uploadF32(widened[0..]);
+    const narrow_device = try harness.upload(bf16_bytes[0..]);
+    try std.testing.expect(wide_device != narrow_device);
+    const wide_out = try harness.allocate(rows * out_features * 4);
+    const narrow_out = try harness.allocate(rows * out_features * 4);
+    try harness.ple.project(.{
+        .x = x_device,
+        .weight = wide_device,
+        .out = wide_out,
+        .rows = rows,
+        .in_features = in_features,
+        .out_features = out_features,
+        .weights = .f32,
+    });
+    try harness.ple.project(.{
+        .x = x_device,
+        .weight = narrow_device,
+        .out = narrow_out,
+        .rows = rows,
+        .in_features = in_features,
+        .out_features = out_features,
+        .weights = .bf16,
+    });
+    try harness.ple.stream.synchronize();
+    var wide: [rows * out_features]f32 = undefined;
+    var narrow: [rows * out_features]f32 = undefined;
+    try harness.downloadF32(wide_out, wide[0..]);
+    try harness.downloadF32(narrow_out, narrow[0..]);
+
+    // Bit for bit: the bf16 kernel must widen each weight and run the same fma
+    // order. Reading the bf16 bytes as f32 (the failure this guards) puts two
+    // weights in one slot and cannot agree on any element.
+    var moved: u32 = 0;
+    for (wide, narrow, 0..) |expected, actual, index| {
+        const bits = @as(u32, @bitCast(expected));
+        const read = @as(u32, @bitCast(actual));
+        if (bits != read) {
+            moved += 1;
+            std.debug.print(
+                "bf16 project: element {d}: f32 {e:.6} bf16 {e:.6}\n",
+                .{ index, expected, actual },
+            );
+        } else {
+            assert(bits == read);
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), moved);
+    // Non-vacuity: every output element is a product of the weights, so a
+    // kernel that wrote nothing (all zeros) would satisfy no assertion above.
+    var non_zero: u32 = 0;
+    for (wide) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > 0);
 }
 
 test "the PLE block matches the HF golden layer1/ple/out" {
