@@ -41,7 +41,7 @@
 use std::path::PathBuf;
 
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
-use inferno_host::load::{DeviceSession, LoadedModel, Session, TensorReport};
+use inferno_host::load::{DeviceSession, LayerTotalReport, LoadedModel, Session, TensorReport};
 
 /// Context the plan is made for: the same 4,096 the load tests use, so the
 /// hot/cold split is the measured one.
@@ -247,8 +247,9 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     check_phases(&mut model);
     check_cold_slab(&mut model);
     check_routed_moe(&mut model);
-    // After stage L, so its numbers are the tier's first use. The layer
-    // measurement reopens the tier, so it starts fresh too.
+    // Deliberately after the routed MoE, so the tier is already warm with that
+    // block's residency: the three forwards here are the tier's second, third
+    // and fourth uses, and nothing between them reopens it (I-044).
     check_layer_total(&mut model);
 }
 
@@ -481,6 +482,15 @@ fn checkpoint(name: &str) -> Option<PathBuf> {
     directory
 }
 
+/// The most a routed product may differ from the reference's routed sum for
+/// the same token, relative RMS. Derived from the dtype, not from the
+/// measurement: the routed path's weights are BF16, whose 8 mantissa bits round
+/// one operand to 2^-9 = 1.95e-3, and a sum of 2,560 of them with mixed signs
+/// lands below that. The measured agreement is 1.4e-6, so this bound sits ~700x
+/// above the measurement and ~300x below the 2.8e-1/6.1e-1 that reading another
+/// expert's bytes produces.
+const ROUTED_TOKEN_TOL: f64 = 1e-3;
+
 /// Layer 0's **whole output** on the checkpoint's own bytes: the one forward's
 /// decoder-layer walk (embed -> hyperMix(attn) -> GDN -> inject -> hyperMix(mlp)
 /// -> MoE router + shared + routed through the tier -> inject), every phase of
@@ -495,14 +505,85 @@ fn checkpoint(name: &str) -> Option<PathBuf> {
 /// increment is missing. That term is structural and is reported apart rather
 /// than folded into the layer's number.
 ///
-/// What is gated is what a broken composition cannot survive: every
-/// intermediate finite, the rank split the views declare, and two runs from a
-/// zeroed cache bit-identical in every reported number except the timing.
+/// **What is gated** is what a broken composition or a tier that outlives one
+/// forward cannot survive: every intermediate finite, the rank split the views
+/// declare, and every token's routed product within `ROUTED_TOKEN_TOL`.
+///
+/// The walk runs **three times through one open tier** — the engine's decode
+/// shape, one tier and one forward per token. Nothing here reopens or resets
+/// the tier between forwards: a tier that serves its second or third forward
+/// from the wrong slab is I-044, and the per-token number is what makes it
+/// loud, because the block average barely moves when one route in ten is wrong.
 fn check_layer_total(model: &mut LoadedModel) {
     let ids = [9707u32, 1879, 2168, 13, 220];
-    let report = model
+    let first = model
         .run_layer_total(LINEAR_LAYER, &ids)
         .expect("layer 0's phases compose into one forward walk");
+    assert_layer_total(&first, &ids);
+    // Forwards two and three: the same tier, no reopen between them. The
+    // first of these is the tier's second forward in this process, because
+    // `check_routed_moe` already served one over it.
+    let second = model
+        .run_layer_total(LINEAR_LAYER, &ids)
+        .expect("the layer composes a second time");
+    assert_layer_total(&second, &ids);
+    let third = model
+        .run_layer_total(LINEAR_LAYER, &ids)
+        .expect("the layer composes a third time");
+    assert_layer_total(&third, &ids);
+    for (name, first, repeat) in [
+        ("finite", f64::from(first.finite), f64::from(second.finite)),
+        ("rows", f64::from(first.rows), f64::from(second.rows)),
+        (
+            "first_row",
+            f64::from(first.first_row),
+            f64::from(second.first_row),
+        ),
+        ("mixed", first.mixed_rel_rms, second.mixed_rel_rms),
+        (
+            "injection",
+            first.injection_rel_rms,
+            second.injection_rel_rms,
+        ),
+        ("block", first.block_rel_rms, second.block_rel_rms),
+        ("injected", first.injected_rel_rms, second.injected_rel_rms),
+        (
+            "mlp_mixed",
+            first.mlp_mixed_rel_rms,
+            second.mlp_mixed_rel_rms,
+        ),
+        ("router", first.router_rel_rms, second.router_rel_rms),
+        ("shared", first.shared_rel_rms, second.shared_rel_rms),
+        ("routed", first.routed_rel_rms, second.routed_rel_rms),
+        ("moe", first.moe_rel_rms, second.moe_rel_rms),
+        ("layer", first.layer_rel_rms, second.layer_rel_rms),
+        ("peer", first.peer_rel_rms, second.peer_rel_rms),
+    ] {
+        assert_eq!(
+            first.to_bits(),
+            repeat.to_bits(),
+            "two runs of the layer disagreed on {name}"
+        );
+    }
+    // A tier reused across forwards must also be *reproducible*: the same ids
+    // on the same bytes may not move, token by token, between forwards.
+    for token in 0..ids.len() {
+        for run in [&second, &third] {
+            assert_eq!(
+                first.routed_token_rel_rms[token].to_bits(),
+                run.routed_token_rel_rms[token].to_bits(),
+                "token {token}: a later forward over the same tier disagreed \
+                 with the first ({:.3e} vs {:.3e})",
+                first.routed_token_rel_rms[token],
+                run.routed_token_rel_rms[token],
+            );
+        }
+    }
+}
+
+/// What one layer-total run must satisfy: finite, the rank split the views
+/// declare, and **every token's routed product agreeing with the reference's**.
+fn assert_layer_total(report: &LayerTotalReport, ids: &[u32]) {
     assert_eq!(LINEAR_LAYER, report.layer);
     assert_eq!(ids.len() as u32, report.tokens);
     assert_eq!(
@@ -559,40 +640,30 @@ fn check_layer_total(model: &mut LoadedModel) {
         "  layer rel_rms (this rank's {} columns) {:.3e} | peer columns {:.3e}",
         report.rows, report.layer_rel_rms, report.peer_rel_rms,
     );
-
-    // Determinism: the measurement zeroes layer 0's caches before the walk, so
-    // the same ids must reproduce every number bit for bit.
-    let again = model
-        .run_layer_total(LINEAR_LAYER, &ids)
-        .expect("the layer composes a second time");
-    assert_eq!(report.finite, again.finite);
-    assert_eq!(report.rows, again.rows);
-    assert_eq!(report.first_row, again.first_row);
-    for (name, first, second) in [
-        ("mixed", report.mixed_rel_rms, again.mixed_rel_rms),
-        (
-            "injection",
-            report.injection_rel_rms,
-            again.injection_rel_rms,
-        ),
-        ("block", report.block_rel_rms, again.block_rel_rms),
-        ("injected", report.injected_rel_rms, again.injected_rel_rms),
-        (
-            "mlp_mixed",
-            report.mlp_mixed_rel_rms,
-            again.mlp_mixed_rel_rms,
-        ),
-        ("router", report.router_rel_rms, again.router_rel_rms),
-        ("shared", report.shared_rel_rms, again.shared_rel_rms),
-        ("routed", report.routed_rel_rms, again.routed_rel_rms),
-        ("moe", report.moe_rel_rms, again.moe_rel_rms),
-        ("layer", report.layer_rel_rms, again.layer_rel_rms),
-        ("peer", report.peer_rel_rms, again.peer_rel_rms),
-    ] {
-        assert_eq!(
-            first.to_bits(),
-            second.to_bits(),
-            "two runs of the layer disagreed on {name}"
+    eprintln!(
+        "  routed rel_rms per token: {:.3e} {:.3e} {:.3e} {:.3e} {:.3e}",
+        report.routed_token_rel_rms[0],
+        report.routed_token_rel_rms[1],
+        report.routed_token_rel_rms[2],
+        report.routed_token_rel_rms[3],
+        report.routed_token_rel_rms[4],
+    );
+    for (token, value) in report
+        .routed_token_rel_rms
+        .iter()
+        .enumerate()
+        .take(ids.len())
+    {
+        let value = *value;
+        assert!(
+            value.is_finite(),
+            "token {token}: the routed product is not finite"
+        );
+        assert!(
+            value <= ROUTED_TOKEN_TOL,
+            "token {token}: the routed product read the wrong expert's bytes \
+             (rel_rms {value:.3e} > {ROUTED_TOKEN_TOL:.1e}). The tier served \
+             this token's route from a slab that does not hold those weights."
         );
     }
 }

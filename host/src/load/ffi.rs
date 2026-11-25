@@ -296,6 +296,10 @@ pub struct LayerTotalReport {
     pub moe_rel_rms: f64,
     pub layer_rel_rms: f64,
     pub peer_rel_rms: f64,
+    /// The routed half of the MoE block, token by token, against the
+    /// reference's routed sum for the same token (`routed_rel_rms` is the
+    /// whole block's). One entry per token; `tokens <= len`.
+    pub routed_token_rel_rms: [f64; 8],
     pub elapsed_ns: u64,
 }
 
@@ -1134,6 +1138,15 @@ mod tests {
         assert_eq!(24, std::mem::offset_of!(TensorReport, finite));
         assert_eq!(32, std::mem::offset_of!(TensorReport, rel_rms));
         assert_eq!(40, std::mem::offset_of!(TensorReport, bytes));
+        // And `model/loaded.zig`'s layer-total record: eight per-token routed
+        // numbers sit before the timing, so the offsets either side pin them.
+        assert_eq!(104, std::mem::offset_of!(LayerTotalReport, peer_rel_rms));
+        assert_eq!(
+            112,
+            std::mem::offset_of!(LayerTotalReport, routed_token_rel_rms)
+        );
+        assert_eq!(176, std::mem::offset_of!(LayerTotalReport, elapsed_ns));
+        assert_eq!(184, std::mem::size_of::<LayerTotalReport>());
     }
 
     #[test]
