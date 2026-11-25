@@ -188,8 +188,14 @@ pub const MoeReport = extern struct {
     hot_selected: u32,
     cold_selected: u32,
     cold_fetched: u32,
+    /// Slabs the plan kept in the arena (read in place) and addresses that are
+    /// assembled from the checkpoint mapping on demand. `hot + cold` is the
+    /// whole model's tier space, not one layer's 512.
     hot_slabs: u32,
     cold_slabs: u32,
+    /// Wall time this block's cold fetches took, and the bytes they moved.
+    cold_fetch_ns: u64,
+    cold_fetch_bytes: u64,
     /// Bit 0: every selected expert's gate/up product is finite,
     /// bit 1: every activation, bit 2: every down product,
     /// bit 3: the block's output.
@@ -218,6 +224,68 @@ pub const ColdSlabReport = extern struct {
     rel_rms: f64,
     /// Bytes of the image covered by a record (the rest is alignment padding).
     covered_bytes: u64,
+};
+
+/// One slab's resolution through the whole-model tier, and the image the
+/// checkpoint holds for the same (layer, expert).
+///
+/// The gate is `equal`: a tier indexed by one layer's slab ids answers layer 40
+/// with layer 0's bytes and every aggregate number still looks healthy - the
+/// fetch count, the bytes moved and the pool all agree - so the only test that
+/// can see it is the bytes.
+pub const TierSlabReport = extern struct {
+    layer: u32,
+    expert: u32,
+    /// The tier's own address for this pair: `layer * owners + expert`.
+    address: u32,
+    /// 1 when the plan kept this slab in the arena, i.e. read in place.
+    hot: u32,
+    /// The tier slot the fetch resolved to (an arena slot when `hot`).
+    device_slot: u32,
+    records: u32,
+    slab_bytes: u64,
+    /// FNV-1a 64 of the bytes the tier resolved for this address.
+    fetched_digest: u64,
+    /// FNV-1a 64 of `assembleSlab(layer, expert)` out of the checkpoint.
+    assembled_digest: u64,
+    /// 1 when the two images are byte-identical.
+    equal: u32,
+    /// Wall time the fetch took; zero when the slab was already resident.
+    fetch_ns: u64,
+};
+
+/// One **whole forward** of the loaded model: the embedding gather, all 48
+/// decoder layers, the final mixer and the head, with the argmax of the last
+/// row and whether the residual stayed finite at every layer.
+///
+/// This is ONE greedy step, not an answer: there is no golden token id for this
+/// checkpoint at this precision (plan.md 7i puts quality on the published bf16
+/// trace, I-031), so the numbers here are a structural report - it ran, it
+/// stayed finite, it produced a token - and the first id is a measurement, not
+/// a claim about the model.
+pub const ForwardReport = extern struct {
+    rank: u32,
+    device_index: u32,
+    tokens: u32,
+    /// Decoder layers the walk covered.
+    layers: u32,
+    /// The argmax of the last row's logits: the next token this one forward
+    /// predicts. Not validated against anything yet.
+    next_token: u32,
+    /// That logit's value.
+    next_value: f32,
+    /// Bit `i` set when layer `i`'s residual was entirely finite.
+    layer_finite: u64,
+    /// 1 when every one of `layers` bits is set.
+    all_finite: u32,
+    /// Cold slabs the tier fetched and the wall time they took.
+    cold_fetches: u32,
+    cold_fetch_ns: u64,
+    /// Wall time of the whole forward.
+    elapsed_ns: u64,
+    /// Pinned host bytes the tier holds after the forward: its bounces, plus
+    /// the provider's staging. The cold side itself is not pinned.
+    tier_pinned_bytes: u64,
 };
 
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
@@ -282,15 +350,20 @@ pub const LayerTensor = struct {
     }
 };
 
-/// Largest number of layer views this stage binds: every role of a decoder
-/// block that the real path reads — the two hyper-connection blocks (4
-/// tensors each), the attention block (9), the router, the shared expert and
-/// its gate (5) — for the three layers the issue stages. 22 + 22 + 22.
+/// Decoder views one layer binds: every role of a decoder block that the real
+/// path reads — the two hyper-connection blocks (4 tensors each), the
+/// attention block (9), the router, the shared expert and its gate (5). 22
+/// either way, for a GatedDeltaNet layer and for an indexed-attention one.
+const tensors_per_layer_max: u32 = 22;
+
+/// Layer views the whole model binds: every layer of the plan times its 22.
+/// 1,056 for the 48-layer checkpoint, where the three staged layers were 66.
 ///
 /// The PLE layer's own six tensors are not in this list: they are bound into
 /// `ple_bindings`, one per kind, because the block reads them by kind and not
 /// by role.
-pub const layer_tensor_max: u32 = 66;
+pub const layer_tensor_max: u32 = placement.layer_count *
+    tensors_per_layer_max;
 
 /// The PLE layer's six block tensors, named by the manifest's typed slots.
 ///
@@ -1454,17 +1527,20 @@ pub const Model = struct {
     /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
     /// same order `forward_layers` is built in; owned here and freed with the
     /// model, because a weight is the source's, not the sequence's.
-    layer_params: [staged_layers.len]exec.LoadedParams = .{ .{}, .{}, .{} },
+    layer_params: [placement.layer_count]exec.LoadedParams =
+        [_]exec.LoadedParams{.{}} ** placement.layer_count,
     /// The forward's per-tensor views and per-layer groups, in `self` so the
     /// slices the forward holds stay valid (a local here would dangle).
     forward_tensors: [layer_tensor_max]exec.LoadedTensor = undefined,
-    forward_layers: [staged_layers.len]exec.LoadedLayer = undefined,
+    forward_layers: [placement.layer_count]exec.LoadedLayer = undefined,
     used_tensors: u32 = 0,
-    /// Layer 0's all-512 expert tier: 128 slabs read in place from the load
-    /// arena's hot shard, 384 cold slabs in pinned host memory, and a fetch
-    /// pool carved from the workspace beside the arena. Opened lazily by
-    /// `openTier`, because the existing probes never read a routed expert and
-    /// should not pin 1.1 GB to prove it.
+    /// The **whole model's** expert tier, one address space over every
+    /// (layer, expert) the deployment owns: the plan's hot slabs are read in
+    /// place out of the load arena (no copy, no host slot), every other
+    /// address is assembled from the checkpoint mapping on demand into the
+    /// tier's rotating pinned bounce, and a fetch pool carved from the
+    /// workspace beside the arena holds the fetched slabs. Opened lazily by
+    /// `openTier`, because the existing probes never read a routed expert.
     tier: ?multi.ExpertTier = null,
     tier_ready: bool = false,
     /// The fetch pool `openTier` allocated beside the arena. The tier borrows
@@ -1477,6 +1553,10 @@ pub const Model = struct {
     /// read a cold expert. It lives here, not on the stack, because the
     /// interface holds its address for the forward's lifetime.
     forward_provider: ?TierProvider = null,
+    /// Experts of one layer this deployment owns: the tier's address space is
+    /// `placement.layer_count * tier_owners`, layer-major, and the same number
+    /// decodes an address back into (layer, expert) for the assembler.
+    tier_owners: u32 = 0,
     /// The twelve in-slab offsets of the shipped layout, bound once at tier
     /// open from `shard.slabRecords`.
     tier_layout: [slab_record_max]shard.SlabRecord = undefined,
@@ -1765,8 +1845,9 @@ pub const Model = struct {
         const tensors = &self.forward_tensors;
         const layers = &self.forward_layers;
         var layer_count: u32 = 0;
-        for (staged_layers) |index| {
-            const slot = stagedSlot(index) orelse return BindError.WrongShape;
+        for (0..placement.layer_count) |index| {
+            const slot = stagedSlot(@intCast(index)) orelse
+                return BindError.WrongShape;
             var count: u32 = 0;
             for (self.layer_tensors[0..self.layer_count]) |tensor| {
                 if (tensor.layer == index) {
@@ -1785,18 +1866,36 @@ pub const Model = struct {
                     assert(tensor.layer != index);
                 }
             }
-            if (count > 0) {
-                layers[layer_count] = .{
-                    .index = index,
-                    .tensors = tensors[self.used_tensors..][0..count],
-                    .params = self.layer_params[slot],
-                };
-                assert(layers[layer_count].tensors.len == count);
-                layer_count += 1;
-                self.used_tensors += count;
+            // Every layer of the plan binds 22 views, so an empty group is a
+            // binding defect and is refused rather than skipped: a walk over
+            // 47 layers that silently ran 46 is the failure this whole stage
+            // exists to prevent.
+            if (count == 0) {
+                std.debug.print(
+                    "loaded: layer {d} bound no decoder views\n",
+                    .{index},
+                );
+                return BindError.MissingTensor;
             } else {
-                assert(count == 0);
+                assert(count > 0);
             }
+            layers[layer_count] = .{
+                .index = @intCast(index),
+                .tensors = tensors[self.used_tensors..][0..count],
+                .params = self.layer_params[slot],
+            };
+            assert(layers[layer_count].tensors.len == count);
+            layer_count += 1;
+            self.used_tensors += count;
+        }
+        if (layer_count != placement.layer_count) {
+            std.debug.print(
+                "loaded: the forward groups {d} layers of the plan's {d}\n",
+                .{ layer_count, placement.layer_count },
+            );
+            return BindError.WrongShape;
+        } else {
+            assert(layer_count == placement.layer_count);
         }
         const head = self.head orelse return BindError.MissingTensor;
         const loaded = exec.Loaded{
@@ -1827,18 +1926,17 @@ pub const Model = struct {
             self.plan.context_tokens,
             token_bound,
             viewOf(self.arena, rank.state_offset, reserved),
-            // The staged layers are 0 (a GDN block) and 3 (an
-            // indexed-attention block), so the scope is the prefix 0..3: four
-            // layer caches, of which the two blocks read the first and the
-            // last. **Why a prefix and not a layer list:** the placement
-            // reserves KV and state as a contiguous tail of the arena, and the
-            // carve spends it in plan order, so a scope must be the prefix the
-            // reservation was sized for. A list would be an architecture change
-            // to serve a test artifact.
-            .{ .first = 0, .count = 4 },
+            // The whole decoder stack: every layer of the plan holds its
+            // caches, which is what the reservation was sized for
+            // (`placement.stateBytesPerRank`: 12 indexers + 36 GDN states over
+            // the whole schedule). **Why a prefix and not a layer list:** the
+            // placement reserves KV and state as a contiguous tail of the
+            // arena, and the carve spends it in plan order, so a scope must be
+            // the prefix the reservation was sized for.
+            .{ .first = 0, .count = placement.layer_count },
         );
         self.forward_ready = true;
-        assert(self.exec_model.state.scope.count == 4);
+        assert(self.exec_model.state.scope.count == placement.layer_count);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
@@ -2050,7 +2148,7 @@ pub const Model = struct {
         kind: exec.LoadedKind,
         tensor: LayerTensor,
     ) !void {
-        assert(slot < staged_layers.len);
+        assert(slot < placement.layer_count);
         assert(kind != .other);
         assert(tensor.view.bytes % bf16_bytes == 0);
 
@@ -2100,7 +2198,7 @@ pub const Model = struct {
         tensor: LayerTensor,
         groups: u32,
     ) !void {
-        assert(slot < staged_layers.len);
+        assert(slot < placement.layer_count);
         assert(kind != .other);
         assert(groups > 0);
 
@@ -2380,16 +2478,27 @@ pub const Model = struct {
         assert(report.rows == rows);
     }
 
-    /// The all-512 tier of layer 0, opened on first use.
+    /// The **whole model's** expert tier, opened on first use: one address
+    /// space over every (layer, expert) this deployment owns, so a fetch can
+    /// never resolve to another layer's slab.
     ///
-    /// **What this is, and is not.** The hot 128 slabs are the load arena's own
-    /// layer-0 shard (slab ids 0..127), read in place; the cold 384 are
-    /// assembled from the checkpoint mapping and pinned, because the plan has
-    /// no device slots for another rank's experts on a single device. The
-    /// assembly is **test-only scaffolding**: production cold staging belongs
-    /// to Rust's load pipeline (target state), which will hand the tier an
-    /// image instead of this function building one. It exists so the routed
-    /// block can be measured now without inventing a second production loader.
+    /// **What this is, and is not.** The hot slabs are the load arena's own —
+    /// the plan kept `hot_slab_count` of this rank's 128-experts-per-layer
+    /// shard, layer-major — and they are read in place, with no copy and no
+    /// host slot. Every other address is **cold** and is assembled from the
+    /// checkpoint mapping on demand into the tier's rotating pinned bounce
+    /// (`fillTierSlab`): one 2.6 MB memcpy of twelve tensors per fetched slab,
+    /// then the device copy. Nothing cold is pinned, so the resident set of the
+    /// cold side is the page cache's — the same property the 47.7 GiB PLE table
+    /// relies on — and `tier_bytes` of pinned host memory is not allocated by
+    /// this path at all.
+    ///
+    /// **Why the address space is a parameter and not 6,144.** The plan's slab
+    /// space is `layer_count * experts_per_rank` = 48 x 128: the EP=4 shard.
+    /// The single-device replica shape routes top-10 over *every* expert of a
+    /// layer, so it owns 512 per layer and its space is 48 x 512 = 24,576.
+    /// Both come from `mem/placement.zig`; hardcoding either would make one
+    /// deployment work and the other read the wrong layer's bytes.
     ///
     /// The fetch pool is the workspace beside the arena — `workspace_bytes` of
     /// the placement, which is 52 MiB because it also carries this block's
@@ -2398,8 +2507,7 @@ pub const Model = struct {
     /// the workspace itself. At the shipped 2,768,896 B stride that is 19 slabs
     /// of room, and the pool is capped at one token's route
     /// (`num_experts_per_tok` = 10). The tier never allocates a second weight
-    /// arena: `initOnArena` borrows both device regions and owns only the
-    /// pinned host tier.
+    /// arena: `initOnArena` borrows both device regions and owns no host tier.
     fn openTier(self: *Model) !void {
         assert(self.forward_ready);
         assert(!self.tier_ready);
@@ -2407,14 +2515,11 @@ pub const Model = struct {
         const shards = self.plan.shards orelse return BindError.NotPlanned;
         const rank = &shards.ranks[self.rank];
         const hot = rank.placement.hot_slab_count;
-        if (hot < hot_experts_per_layer) {
-            std.debug.print(
-                "loaded: layer 0 has {d} hot slabs, needs {d}\n",
-                .{ hot, hot_experts_per_layer },
-            );
+        if (hot == 0) {
+            std.debug.print("loaded: the plan kept no slab on the device\n", .{});
             return BindError.OutOfRange;
         } else {
-            assert(hot >= hot_experts_per_layer);
+            assert(hot > 0);
         }
         const stride = shards.slab_stride_bytes;
         const image_bytes = try shard.slabImageBytes(&self.plan.loaded.manifest);
@@ -2423,33 +2528,63 @@ pub const Model = struct {
         } else {
             assert(image_bytes <= stride);
         }
+        // Experts of one layer this deployment owns, from the plan's own
+        // table: the replica shape holds every non-expert tensor whole and
+        // computes the whole route itself, so it owns every expert; the
+        // tensor-parallel shape owns its `experts_per_rank` shard and would
+        // gather the rest from its peers, which the loaded path does not wire.
+        const owners: u32 = switch (shards.mode) {
+            .replica => placement.experts_total,
+            .tensor_parallel => placement.experts_per_rank,
+        };
+        if (owners < placement.experts_per_rank) {
+            return BindError.WrongShape;
+        } else {
+            assert(owners >= placement.experts_per_rank);
+        }
+        const addresses = placement.layer_count * owners;
+        if (addresses < placement.expert_slabs_per_rank) {
+            return BindError.WrongShape;
+        } else {
+            assert(addresses >= placement.expert_slabs_per_rank);
+        }
         const geometry = multi.SlabGeometry{
-            .slab_count = layer_expert_count,
+            .slab_count = addresses,
             .slab_bytes = image_bytes,
             .slab_stride_bytes = stride,
         };
         // The hot region starts where the fixed region ends: the loader's own
         // `state_offset` is fixed_region + hot_slab_count * stride.
-        const hot_bytes = @as(u64, hot_experts_per_layer) * stride;
-        if (rank.state_offset < @as(u64, hot) * stride) {
+        const hot_bytes = @as(u64, hot) * stride;
+        if (rank.state_offset < hot_bytes) {
             return BindError.StateNotReserved;
         } else {
-            assert(rank.state_offset >= @as(u64, hot) * stride);
+            assert(rank.state_offset >= hot_bytes);
         }
-        const fixed_region = rank.state_offset - @as(u64, hot) * stride;
+        const fixed_region = rank.state_offset - hot_bytes;
         const hot_region = viewOf(self.arena, fixed_region, hot_bytes);
         // The fetch pool is measured, not assumed: the placement's 52 MiB
         // workspace is the budget, and the modules term beside it is already
         // paid, so the pool is the largest number of slabs that fits — capped
         // at one token's route.
+        // One expert's dequantised staging is VRAM the pool cannot spend, so it
+        // is allocated first and the pool is measured from what is left. A pool
+        // sized without it takes the room the block needs and the forward dies
+        // inside the first MoE block (measured, stage R: 41.4 MB free, 27.7 MB
+        // of pool at ten slots, 23.6 MB of staging).
+        var staging = DeviceStaging.allocate(self.exec_model.config) catch |err| {
+            std.debug.print("loaded: expert staging: {s}\n", .{@errorName(err)});
+            return BindError.Driver;
+        };
+        errdefer staging.gate_up.free();
+        errdefer staging.down.free();
         const free = self.session.context.free_bytes() catch
             return BindError.Driver;
-        std.debug.print("loaded: fetch pool sees {d} B free beside the arena\n", .{free});
-        // Measured: after the load arena and the model's own modules this is
-        // 47,775,744 B in replica mode on this machine — the plan's 52 MiB
-        // workspace less the small allocation chunks the model took, plus the
-        // arena's stride remainder. Before stage L it was 3,735,552 B, because
-        // the modules were spending the workspace the placement had promised.
+        std.debug.print(
+            "loaded: fetch pool sees {d} B free beside the arena, {d} B of it " ++
+                "one expert's staging\n",
+            .{ free, DeviceStaging.bytes(self.exec_model.config) },
+        );
         const fit = free / stride;
         const wanted = @min(fit, self.exec_model.config.num_experts_per_tok);
         if (wanted == 0) {
@@ -2466,99 +2601,152 @@ pub const Model = struct {
         } else {
             assert(@as(u64, wanted) * stride <= shard.workspace_bytes);
         }
-        const pool_slots: u32 = @intCast(wanted);
-        const pool = cuda_context.DeviceBuffer.allocate(pool_slots * stride) catch |err| {
+        // The pool is the largest number of slabs the driver **actually hands
+        // back**, not the largest the arithmetic allows: cuMemGetInfo's free
+        // bytes are not all allocatable beside a 16 GiB arena (measured, stage
+        // R: 28,901,376 B free, a 27,688,960 B pool refused). So the size is
+        // measured by trying, one slot at a time, and the count that fits is
+        // reported. A pool of zero is the refusal.
+        var pool_slots: u32 = @intCast(wanted);
+        var pool: cuda_context.DeviceBuffer = undefined;
+        while (pool_slots > 0) {
+            pool = cuda_context.DeviceBuffer.allocate(pool_slots * stride) catch |err| {
+                std.debug.print(
+                    "loaded: pool {d} slots x {d} B: {s}\n",
+                    .{ pool_slots, stride, @errorName(err) },
+                );
+                pool_slots -= 1;
+                continue;
+            };
+            break;
+        }
+        if (pool_slots == 0) {
             std.debug.print(
-                "loaded: pool {d} slots x {d} B: {s}\n",
-                .{ pool_slots, stride, @errorName(err) },
+                "loaded: not one {d} B slab fits beside the arena\n",
+                .{stride},
             );
-            // A finding, not a workaround: the placement reserved 52 MiB of
-            // workspace beside the arena, but the driver will not hand it
-            // back once the model's modules are resident. The tier refuses by
-            // name so the block cannot silently read a cold expert from a
-            // smaller pool than it asked for.
             return BindError.PoolDoesNotFit;
-        };
-        errdefer pool.free();
+        } else {
+            assert(pool_slots > 0);
+        }
         self.tier_pool = pool;
+        // Exactly one undo for the pool: two errdefers freed the same
+        // allocation and made the *first* error of a failed tier open report
+        // `cuMemFree_v2: driver_invalid_value` instead of its own cause.
         errdefer {
             if (self.tier_pool) |*held| held.free();
             self.tier_pool = null;
         }
+        self.tier_owners = owners;
         self.tier = multi.ExpertTier.initOnArena(
             std.heap.page_allocator,
             geometry,
             hot_region,
             pool,
-            hot_experts_per_layer,
-            layer_expert_count - hot_experts_per_layer,
+            hot,
+            0,
             &self.session.stream,
+            .{ .user = @ptrCast(self), .fill = fillTierSlab },
         ) catch |err| {
             std.debug.print("loaded: tier init: {s}\n", .{@errorName(err)});
             return BindError.Driver;
         };
         errdefer if (self.tier) |*tier| tier.deinit(std.heap.page_allocator);
         const tier = &self.tier.?;
-        // The layout is read before staging: `assembleSlab` uses it, and it is
-        // the same twelve records for every expert of the layer.
-        const count = try shard.slabRecords(
-            &self.plan.loaded.manifest,
-            0,
-            hot_experts_per_layer,
-            self.tier_layout[0..],
-        );
-        if (count != slab_record_max) {
-            return BindError.WrongShape;
-        } else {
-            assert(count == slab_record_max);
-        }
-        self.tier_layout_count = count;
-        // Stage the 384 cold experts once. Their bytes are the checkpoint's,
-        // assembled in the slab layout `shard.slabRecords` names.
-        const image = std.heap.page_allocator.alloc(u8, @intCast(stride)) catch
-            return BindError.OutOfMemory;
-        defer std.heap.page_allocator.free(image);
-        var expert: u32 = hot_experts_per_layer;
-        while (expert < layer_expert_count) : (expert += 1) {
-            const written = try self.assembleSlab(0, expert, image);
-            assert(written == slab_record_max);
-            tier.stageColdSlab(
-                expert,
-                expert - hot_experts_per_layer,
-                image[0..@intCast(geometry.slab_bytes)],
-            ) catch |err| {
-                std.debug.print("loaded: stage {d}: {s}\n", .{ expert, @errorName(err) });
-                return BindError.Driver;
-            };
+        // Admit the arena's slabs: the loader wrote plan slab `s` into arena
+        // slot `s`, and plan slab `s` is (layer = s / per_rank, local expert =
+        // s % per_rank) of this rank's shard. The tier's address is layer-major
+        // over the experts this deployment owns, so the translation is here and
+        // nowhere else. No copy: the slab is read where it lies.
+        var arena_slot: u32 = 0;
+        while (arena_slot < hot) : (arena_slot += 1) {
+            const layer = arena_slot / placement.experts_per_rank;
+            const local = arena_slot % placement.experts_per_rank;
+            const expert = placement.experts_per_rank * self.rank + local;
+            try tier.admitArena(tierAddress(layer, expert, owners), arena_slot);
         }
         tier.swap.verify() catch |err| {
             std.debug.print("loaded: tier bookkeeping: {s}\n", .{@errorName(err)});
             return BindError.Driver;
         };
-        assert(tier.swap.hostSlotsInUse() == 384);
+        assert(tier.swap.deviceSlotsInUse() == hot);
+        assert(tier.swap.hostSlotsInUse() == 0);
         self.tier_ready = true;
-        // The forward's provider: fetch-only, over the same tier and the same
-        // twelve-record layout. Installed on the execution model's one
-        // `ExpertProvider` seam, so `forwardLayers` reads a routed expert
-        // through the tier and nowhere else.
+        // The forward's provider: fetch-only, over the same tier. Installed on
+        // the execution model's one `ExpertProvider` seam, so `forwardLayers`
+        // reads a routed expert through the tier and nowhere else.
         const provider = try TierProvider.init(
             self,
             &self.tier.?,
-            0,
+            owners,
             self.exec_model.state.tokens_max,
+            staging,
         );
         self.forward_provider = provider;
         self.exec_model.expert_provider = self.forward_provider.?.interface();
         assert(self.exec_model.expert_provider != null);
         std.debug.print(
-            "loaded: tier hot {d} + cold {d}, pool {d} slots, pinned {d} B\n",
+            "loaded: tier addresses {d} = {d} layers x {d} experts, hot {d} " ++
+                "in the arena, cold {d} from the mapping, pool {d} slots, " ++
+                "pinned {d} B\n",
             .{
-                hot_experts_per_layer,
-                layer_expert_count - hot_experts_per_layer,
+                addresses,
+                placement.layer_count,
+                owners,
+                hot,
+                addresses - hot,
                 pool_slots,
-                @as(u64, layer_expert_count - hot_experts_per_layer) * stride,
+                multi.ExpertTier.hostAllocatedBytes(tier),
             },
         );
+    }
+
+    /// The tier's address of one (layer, expert), in the layer-major space of
+    /// `owners` experts per layer. One spelling: the admission loop, the
+    /// provider and the assembler all go through it.
+    fn tierAddress(layer: u32, expert: u32, owners: u32) u32 {
+        assert(layer < placement.layer_count);
+        assert(expert < owners);
+        assert(owners > 0);
+
+        const address = layer * owners + expert;
+        assert(address < placement.layer_count * owners);
+        return address;
+    }
+
+    /// Fills one cold slab's image out of the checkpoint mapping: the tier's
+    /// `SlabSource`, called once per fetched slab with the address the fetch
+    /// named. The layout is `shard.slabRecords`'s, the same twelve records the
+    /// loader's extents use, so an assembled slab and a copied one are the same
+    /// bytes in the same order.
+    fn fillTierSlab(
+        user: *anyopaque,
+        address: u32,
+        image: []u8,
+    ) anyerror!void {
+        assert(@intFromPtr(user) != 0);
+        assert(image.len > 0);
+
+        const self: *Model = @ptrCast(@alignCast(user));
+        const owners = self.tier_owners;
+        if (owners == 0) {
+            return BindError.MissingTensor;
+        } else {
+            assert(owners > 0);
+        }
+        const layer = address / owners;
+        const expert = address % owners;
+        if (expert >= layer_expert_count) {
+            return BindError.OutOfRange;
+        } else {
+            assert(expert < layer_expert_count);
+        }
+        const written = try self.assembleSlab(layer, expert, image);
+        if (written != slab_record_max) {
+            return BindError.WrongShape;
+        } else {
+            assert(written == slab_record_max);
+        }
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -2722,10 +2910,59 @@ pub const Model = struct {
     /// fetch reads, the dequantised device matrices one expert at a time, and
     /// the fp32 oracle accumulators. `exec.Model` owns the arithmetic — this
     /// struct only says which bytes it multiplies.
+    /// The two device buffers one dequantised expert occupies: gate/up as
+    /// `[2 * intermediate, hidden]` bf16 and down as `[hidden, intermediate]`
+    /// bf16. They are allocated **before** the fetch pool is measured, because
+    /// they are VRAM the pool cannot have: with 48 layers bound the free VRAM
+    /// beside the arena is 41 MB, one expert's staging is 23 MB and a slab is
+    /// 2.7 MB, so a pool sized without them takes the room they need and the
+    /// forward dies at the first block (measured, stage R).
+    const DeviceStaging = struct {
+        gate_up: cuda_context.DeviceBuffer,
+        down: cuda_context.DeviceBuffer,
+
+        fn bytes(config: ref_fixtures.RefConfig) u64 {
+            assert(config.hidden_size > 0);
+            assert(config.moe_intermediate_size > 0);
+
+            const hidden: u64 = config.hidden_size;
+            const inter: u64 = config.moe_intermediate_size;
+            return std.mem.alignForward(u64, 2 * inter * hidden * 2, placement.page_bytes) +
+                std.mem.alignForward(u64, hidden * inter * 2, placement.page_bytes);
+        }
+
+        fn allocate(config: ref_fixtures.RefConfig) !DeviceStaging {
+            assert(DeviceStaging.bytes(config) > 0);
+
+            const hidden: u64 = config.hidden_size;
+            const inter: u64 = config.moe_intermediate_size;
+            const gate_up = try cuda_context.DeviceBuffer.allocate(
+                std.mem.alignForward(u64, 2 * inter * hidden * 2, placement.page_bytes),
+            );
+            errdefer gate_up.free();
+            const down = try cuda_context.DeviceBuffer.allocate(
+                std.mem.alignForward(u64, hidden * inter * 2, placement.page_bytes),
+            );
+            errdefer down.free();
+            return .{ .gate_up = gate_up, .down = down };
+        }
+
+        fn check(self: DeviceStaging) void {
+            assert(self.gate_up.bytes > 0);
+            assert(self.down.bytes > 0);
+        }
+    };
+
     const TierProvider = struct {
         model: *Model,
         tier: *multi.ExpertTier,
-        layer: u32,
+        /// Experts of one layer the tier addresses: the same number the tier
+        /// was opened with, so the provider cannot invent a second space.
+        owners: u32,
+        /// The layer whose twelve in-slab offsets `records` holds, and the
+        /// layer the oracle accounting was begun for.
+        layout_layer: u32,
+        measured_layer: u32,
         tokens: u32,
         top_k: u32,
         records: [slab_record_max]shard.SlabRecord,
@@ -2761,6 +2998,9 @@ pub const Model = struct {
         hot_selected: u32 = 0,
         cold_selected: u32 = 0,
         cold_fetched: u32 = 0,
+        /// Wall time the cold fetches of this provider took: assembly plus the
+        /// device copies plus the wait. Reported per fetch, never gated.
+        fetch_ns: u64 = 0,
         finite: u32 = 0xf,
         pool_slots: u32,
         /// Whether this provider also computes the fp32 oracle while it serves
@@ -2772,11 +3012,14 @@ pub const Model = struct {
         fn init(
             model: *Model,
             tier: *multi.ExpertTier,
-            layer: u32,
+            owners: u32,
             tokens: u32,
+            staging: DeviceStaging,
         ) !TierProvider {
             assert(tokens > 0);
             assert(model.hidden > 0);
+            assert(owners >= placement.experts_per_rank);
+            staging.check();
 
             const allocator = std.heap.page_allocator;
             const config = try config_bridge.toRefConfig(
@@ -2790,7 +3033,9 @@ pub const Model = struct {
             var provider = TierProvider{
                 .model = model,
                 .tier = tier,
-                .layer = layer,
+                .owners = owners,
+                .layout_layer = 0,
+                .measured_layer = 0,
                 .tokens = tokens,
                 .top_k = config.num_experts_per_tok,
                 .records = undefined,
@@ -2837,14 +3082,11 @@ pub const Model = struct {
                 std.mem.alignForward(u64, down_bytes, placement.page_bytes),
             );
             errdefer provider.down_pinned.free();
-            provider.gate_up_device = try cuda_context.DeviceBuffer.allocate(
-                std.mem.alignForward(u64, gate_bytes, placement.page_bytes),
-            );
-            errdefer provider.gate_up_device.free();
-            provider.down_device = try cuda_context.DeviceBuffer.allocate(
-                std.mem.alignForward(u64, down_bytes, placement.page_bytes),
-            );
-            errdefer provider.down_device.free();
+            // The two device buffers arrive allocated: they are VRAM the fetch
+            // pool must not spend, so `openTier` takes them before it measures
+            // how much room the pool has (`DeviceStaging`).
+            provider.gate_up_device = staging.gate_up;
+            provider.down_device = staging.down;
             provider.scratch = try allocator.alloc(f32, gate_values);
             errdefer allocator.free(provider.scratch);
             provider.input = &.{};
@@ -2866,8 +3108,8 @@ pub const Model = struct {
             provider.oracle_scratch = undefined;
             provider.record_count = try shard.slabRecords(
                 &model.plan.loaded.manifest,
-                layer,
-                tier.hot_slot_count,
+                provider.layout_layer,
+                0,
                 provider.records[0..],
             );
             if (provider.record_count != slab_record_max) {
@@ -2884,14 +3126,20 @@ pub const Model = struct {
         /// the per-expert f32 buffers and the device copies of the products.
         /// A provider that never calls this fetches only, which is what the
         /// forward needs and all it pays for.
-        fn beginMeasure(provider: *TierProvider, input: []const f32) !void {
+        fn beginMeasure(
+            provider: *TierProvider,
+            layer: u32,
+            input: []const f32,
+        ) !void {
             assert(!provider.measure);
+            assert(layer < placement.layer_count);
             assert(input.len ==
                 @as(usize, provider.tokens) * provider.model.hidden);
 
             const allocator = std.heap.page_allocator;
             const layers = provider.model.plan.loaded.manifest.layers;
-            const manifest_layer = &layers[provider.layer];
+            const manifest_layer = &layers[layer];
+            provider.measured_layer = layer;
             const config = provider.oracle_config;
             const hidden: usize = config.hidden_size;
             const intermediate: usize = config.moe_intermediate_size;
@@ -3018,20 +3266,41 @@ pub const Model = struct {
             };
         }
 
-        fn prepare(user: *anyopaque, selected: []const u32) anyerror!void {
+        fn prepare(
+            user: *anyopaque,
+            layer: u32,
+            selected: []const u32,
+        ) anyerror!void {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(selected.len > 0);
             assert(selected.len <= self.pool_slots);
-            for (selected) |expert| {
-                if (expert < self.tier.hot_slot_count) {
-                    self.hot_selected += 1;
-                } else {
+            assert(layer < placement.layer_count);
+            try self.refreshLayout(layer);
+            var addresses: [32]u32 = undefined;
+            assert(selected.len <= addresses.len);
+            for (selected, 0..) |expert, index| {
+                addresses[index] = tierAddress(layer, expert, self.owners);
+                // Hot is "the plan kept it in the arena", not "it happens to
+                // be resident": a slab fetched into the pool is still cold, and
+                // counting it as hot would hide the fetch cost.
+                const host_side = if (self.tier.residentSlot(addresses[index])) |slot|
+                    slot >= self.tier.hot_slot_count
+                else
+                    true;
+                if (host_side) {
                     self.cold_selected += 1;
+                } else {
+                    self.hot_selected += 1;
                 }
             }
             var moves: [32]multi.Move = undefined;
             assert(selected.len <= moves.len);
-            const planned = try self.tier.planLayer(selected, moves[0..]);
+            var started = std.time.Timer.start() catch
+                return error.TimerUnavailable;
+            const planned = try self.tier.planLayer(
+                addresses[0..selected.len],
+                moves[0..],
+            );
             if (planned > 0) {
                 try self.tier.prefetch(moves[0..planned]);
                 try self.tier.waitReady();
@@ -3039,12 +3308,48 @@ pub const Model = struct {
             } else {
                 assert(planned == 0);
             }
+            // The cold fetch's own wall time: assembly, both copies and the
+            // wait. This is the number a decode step pays per cold slab.
+            self.fetch_ns += started.read();
         }
 
-        fn fetch(user: *anyopaque, expert: u32) anyerror!exec.Model.RoutedExpert {
+        /// Points `records` at `layer`'s twelve in-slab offsets. The offsets
+        /// are the slab's layout for that layer's own tensors - the refs in
+        /// them are the ones that layer's expert carries - so a fetch of
+        /// another layer's expert cannot read this one's offsets by accident.
+        fn refreshLayout(provider: *TierProvider, layer: u32) !void {
+            assert(layer < placement.layer_count);
+            assert(provider.record_count == slab_record_max);
+
+            if (provider.layout_layer == layer) {
+                return;
+            } else {
+                assert(provider.layout_layer != layer);
+            }
+            const count = try shard.slabRecords(
+                &provider.model.plan.loaded.manifest,
+                layer,
+                0,
+                provider.records[0..],
+            );
+            if (count != slab_record_max) {
+                return BindError.WrongShape;
+            } else {
+                assert(count == slab_record_max);
+            }
+            provider.layout_layer = layer;
+        }
+
+        fn fetch(
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!exec.Model.RoutedExpert {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(expert < layer_expert_count);
-            const slot = self.tier.residentSlot(expert) orelse
+            assert(layer == self.layout_layer);
+            const address = tierAddress(layer, expert, self.owners);
+            const slot = self.tier.residentSlot(address) orelse
                 return error.ExpertNotResident;
             const source = self.tier.slotBuffer(slot);
             const slab_bytes = self.tier.geometry.slab_bytes;
@@ -3287,7 +3592,7 @@ pub const Model = struct {
         report: *MoeReport,
     ) !void {
         assert(ids.len > 0);
-        assert(layer == 0);
+        assert(layer < placement.layer_count);
 
         try setCurrent(self.session);
         if (!self.forward_ready) {
@@ -3333,7 +3638,7 @@ pub const Model = struct {
             stored
         else
             return BindError.MissingTensor;
-        try provider.beginMeasure(input_host);
+        try provider.beginMeasure(layer, input_host);
         defer provider.endMeasure();
         // The reference route comes FIRST: the provider's weighted routed sum
         // is accumulated while the tier serves each expert, and it needs the
@@ -3397,7 +3702,10 @@ pub const Model = struct {
             .cold_selected = provider.cold_selected,
             .cold_fetched = provider.cold_fetched,
             .hot_slabs = self.tier.?.hot_slot_count,
-            .cold_slabs = @intCast(self.tier.?.host_slot_count),
+            .cold_slabs = self.tier.?.geometry.slab_count -
+                self.tier.?.hot_slot_count,
+            .cold_fetch_ns = provider.fetch_ns,
+            .cold_fetch_bytes = self.tier.?.fetch_bytes,
             // Bits 0..2 are the provider's per-product answers; bit 3 is the
             // block's own output. A mask here would erase the provider's bits
             // and report a healthy routed block as 0x8 (the stage-L defect:
@@ -3413,7 +3721,225 @@ pub const Model = struct {
             .elapsed_ns = timer.read(),
         };
         assert(report.tokens == tokens);
-        assert(report.hot_slabs + report.cold_slabs == layer_expert_count);
+        // Every address of the model is either arena-hot or cold: the whole
+        // model's space, not one layer's 512.
+        assert(report.hot_slabs + report.cold_slabs ==
+            self.tier.?.geometry.slab_count);
+    }
+
+    /// Runs **one** forward over `ids` — the model's only forward
+    /// (`exec.Model.forward`), not a second chain — and reports what it did:
+    /// the argmax of the last row, whether the residual stayed finite at every
+    /// layer, the wall time and the tier's cold-fetch cost.
+    ///
+    /// The tier is opened first: every routed expert of every layer is read
+    /// through it, and the forward refuses (`error.ExpertTierNotWired`) rather
+    /// than reading a weight some other way.
+    pub fn runForwardLoaded(
+        self: *Model,
+        ids: []const u32,
+        report: *ForwardReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(ids.len <= self.exec_model.state.tokens_max);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        if (!self.tier_ready) {
+            try self.openTier();
+        } else {
+            assert(self.tier_ready);
+        }
+        const tokens: u32 = @intCast(ids.len);
+        const allocator = std.heap.page_allocator;
+        const sequence = allocator.alloc(i64, ids.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(sequence);
+        for (ids, 0..) |id, index| {
+            if (id >= self.vocab) {
+                return BindError.OutOfRange;
+            } else {
+                assert(id < self.vocab);
+            }
+            sequence[index] = @intCast(id);
+        }
+        self.exec_model.check_layers = true;
+        defer self.exec_model.check_layers = false;
+        self.exec_model.layer_finite = 0;
+        var timer = std.time.Timer.start() catch return BindError.Driver;
+        self.exec_model.forward(sequence) catch |err| {
+            std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        const elapsed = timer.read();
+        const bits = self.exec_model.layer_finite;
+        // The head's own device-side argmax of the last row, read back: the
+        // forward computed it (`forwardHeadBf16` runs the argmax when this rank
+        // holds the whole vocabulary), so nothing here reduces logits again.
+        const bound = self.exec_model.loadedSource() orelse
+            return BindError.MissingTensor;
+        if (!bound.headIsWhole()) {
+            // A row-sliced head's argmax is a quarter of the vocabulary and the
+            // reduction across ranks is not wired (I-030): refuse, never report
+            // a slice's argmax as the model's token.
+            return BindError.WrongShape;
+        } else {
+            assert(bound.headIsWhole());
+        }
+        var next_token: u32 = 0;
+        try self.exec_model.state.downloadRaw(
+            &self.exec_model.state.argmax_index,
+            std.mem.asBytes(&next_token),
+        );
+        var next_value: f32 = 0;
+        try self.exec_model.state.downloadRaw(
+            &self.exec_model.state.argmax_value,
+            std.mem.asBytes(&next_value),
+        );
+        if (next_token >= self.vocab) {
+            return BindError.OutOfRange;
+        } else {
+            assert(next_token < self.vocab);
+        }
+        report.* = .{
+            .rank = self.rank,
+            .device_index = self.session.device_index,
+            .tokens = tokens,
+            .layers = placement.layer_count,
+            .next_token = next_token,
+            .next_value = next_value,
+            .layer_finite = bits,
+            .all_finite = @intFromBool(
+                bits == (@as(u64, 1) << @intCast(placement.layer_count)) - 1,
+            ),
+            .cold_fetches = if (self.forward_provider) |provider|
+                provider.cold_fetched
+            else
+                0,
+            .cold_fetch_ns = if (self.forward_provider) |provider|
+                provider.fetch_ns
+            else
+                0,
+            .elapsed_ns = elapsed,
+            .tier_pinned_bytes = if (self.tier) |tier|
+                multi.ExpertTier.hostAllocatedBytes(&tier)
+            else
+                0,
+        };
+        assert(report.layers == placement.layer_count);
+        assert(report.tokens == tokens);
+    }
+
+    /// The tier's resolution proof for one (layer, expert): fetch the slab
+    /// through the tier's address space, digest the bytes it resolved to, and
+    /// digest the image `assembleSlab(layer, expert)` builds from the
+    /// checkpoint for the same pair.
+    ///
+    /// **Why a digest and not a count.** A tier still indexed by one layer's
+    /// slab ids fetches, stages and counts exactly the right number of slabs
+    /// and serves the wrong layer's bytes: the failure is in the address
+    /// arithmetic, so only the bytes can see it. Layer 40 is entirely cold at
+    /// the shipped context (its plan slabs start at 5,120 of 3,371 hot), so it
+    /// exercises the assembled path; layer 0's expert 3 is arena-hot and
+    /// exercises the in-place read.
+    pub fn tierSlabProbe(
+        self: *Model,
+        layer: u32,
+        expert: u32,
+        report: *TierSlabReport,
+    ) !void {
+        assert(layer < placement.layer_count);
+        assert(expert < layer_expert_count);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        if (!self.tier_ready) {
+            try self.openTier();
+        } else {
+            assert(self.tier_ready);
+        }
+        const tier = &(self.tier orelse return BindError.MissingTensor);
+        const address = tierAddress(layer, expert, self.tier_owners);
+        var fetch_ns: u64 = 0;
+        var slot = tier.residentSlot(address);
+        if (slot == null) {
+            var moves: [1]multi.Move = undefined;
+            const planned = try tier.planLayer(&.{address}, moves[0..]);
+            if (planned != 1) {
+                return BindError.WrongShape;
+            } else {
+                assert(planned == 1);
+            }
+            var timer = std.time.Timer.start() catch
+                return BindError.Driver;
+            try tier.prefetch(moves[0..planned]);
+            try tier.waitReady();
+            fetch_ns = timer.read();
+            slot = tier.residentSlot(address);
+        } else {
+            assert(slot != null);
+        }
+        const resolved = slot orelse return BindError.MissingTensor;
+        const slab_bytes = tier.geometry.slab_bytes;
+        assert(slab_bytes > 0);
+        const pinned = cuda_context.PinnedHostBuffer.allocate(
+            std.mem.alignForward(u64, slab_bytes, placement.page_bytes),
+        ) catch return BindError.Driver;
+        defer pinned.free();
+        const source = tier.slotBuffer(resolved);
+        const target = cuda_context.DeviceBuffer{
+            .pointer = source.pointer,
+            .bytes = slab_bytes,
+        };
+        self.session.stream.copy_d_to_h(&pinned, &target, slab_bytes) catch
+            return BindError.Driver;
+        self.session.stream.synchronize() catch return BindError.Driver;
+        const fetched = pinned.slice()[0..@intCast(slab_bytes)];
+        const allocator = std.heap.page_allocator;
+        const image = allocator.alloc(u8, @intCast(slab_bytes)) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(image);
+        const written = try self.assembleSlab(layer, expert, image);
+        if (written != slab_record_max) {
+            return BindError.WrongShape;
+        } else {
+            assert(written == slab_record_max);
+        }
+        report.* = .{
+            .layer = layer,
+            .expert = expert,
+            .address = address,
+            .hot = @intFromBool(resolved < tier.hot_slot_count),
+            .device_slot = resolved,
+            .records = written,
+            .slab_bytes = slab_bytes,
+            .fetched_digest = digestBytes(fetched),
+            .assembled_digest = digestBytes(image),
+            .equal = @intFromBool(std.mem.eql(u8, fetched, image)),
+            .fetch_ns = fetch_ns,
+        };
+        assert(report.layer == layer);
+        assert(report.address == address);
+    }
+
+    /// FNV-1a over one slab image: the digest both sides of
+    /// `tierSlabProbe` are compared by.
+    fn digestBytes(bytes: []const u8) u64 {
+        assert(bytes.len > 0);
+
+        var hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (bytes) |byte| {
+            hash = (hash ^ byte) *% 0x0000_0100_0000_01b3;
+        }
+        return hash;
     }
 
     /// Widens layer `layer`'s whole weight set out of the checkpoint into the
@@ -3786,7 +4312,7 @@ pub const Model = struct {
         report: *LayerTotalReport,
     ) !void {
         assert(ids.len > 0);
-        assert(layer == 0);
+        assert(layer < placement.layer_count);
         try setCurrent(self.session);
         if (!self.forward_ready) {
             return BindError.MissingTensor;
@@ -4231,7 +4757,7 @@ pub const Model = struct {
         report: *LayerTotalReport,
     ) !void {
         assert(ids.len > 0);
-        assert(layer == 0);
+        assert(layer < placement.layer_count);
 
         const tokens: u32 = @intCast(ids.len);
         const config = self.exec_model.config;
@@ -4767,8 +5293,7 @@ pub const Model = struct {
         expert: u32,
         report: *ColdSlabReport,
     ) !void {
-        assert(layer == 0);
-        assert(expert >= hot_experts_per_layer);
+        assert(layer < placement.layer_count);
         assert(expert < layer_expert_count);
 
         const shards = self.plan.shards orelse return BindError.NotPlanned;
@@ -6054,12 +6579,6 @@ fn checkStateReservation(
     }
 }
 
-/// The decoder layers this stage binds: layer 0 and layer 1 are
-/// GatedDeltaNet blocks (`config.layer_types`) and layer 1 is also the PLE
-/// layer; layer 3 is an indexed-attention block. Layers 0 and 1 are the
-/// stack the loaded walk runs; layer 3 stays bound for the view probe.
-const staged_layers = [_]u32{ 0, 1, 3 };
-
 /// The walk's sink: one visit per tensor, matched to the extent at the same
 /// position, and a view built for the roles the real path reads.
 const Binder = struct {
@@ -6571,27 +7090,26 @@ fn selfAttnKind(
     return .other;
 }
 
-/// Whether `layer` is one of the two the issue stages.
+/// Whether `layer` is one the real path binds: every layer of the plan, so a
+/// walk outside it is `error.LayerNotBound` rather than a lookup with no view.
 fn isStaged(layer: u32) bool {
-    assert(layer < 64);
-    assert(staged_layers.len == 3);
+    assert(layer < 1024);
+    assert(placement.layer_count == 48);
 
-    return stagedSlot(layer) != null;
+    return layer < placement.layer_count;
 }
 
-/// The staged slot of a layer: the index its parameter set and forward layers
-/// are stored under. `isStaged` is this by existence.
+/// The slot a layer's parameter set and forward group are stored under: its
+/// own index, because every layer is bound. `isStaged` is this by existence.
 fn stagedSlot(layer: u32) ?usize {
-    assert(layer < 64);
+    assert(layer < 1024);
 
-    for (staged_layers, 0..) |staged, slot| {
-        if (staged == layer) {
-            return slot;
-        } else {
-            assert(staged != layer);
-        }
+    if (layer < placement.layer_count) {
+        return layer;
+    } else {
+        assert(layer >= placement.layer_count);
+        return null;
     }
-    return null;
 }
 
 /// Whether a kind is one of the four GDN parameter vectors the kernels read in
@@ -7739,6 +8257,64 @@ pub export fn inferno_model_cold_slab_loaded(
     self.coldSlabProbe(layer, expert, summary) catch |err| {
         std.debug.print(
             "inferno_model_cold_slab_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Runs ONE forward over `count` token ids and reports the next-token argmax,
+/// the per-layer finiteness mask, the wall time and the tier's cold-fetch cost.
+pub export fn inferno_model_forward_loaded(
+    model: ?*Model,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*ForwardReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    if (count == 0 or count > self.exec_model.state.tokens_max) {
+        return code_out_of_range;
+    } else {
+        assert(count > 0);
+    }
+    setCurrentFor(self) catch return code_device;
+    self.runForwardLoaded(source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_forward_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Resolves one (layer, expert) through the whole-model tier and reports the
+/// bytes it served against the image the checkpoint holds for that pair.
+pub export fn inferno_model_tier_slab_loaded(
+    model: ?*Model,
+    layer: u32,
+    expert: u32,
+    report: ?*TierSlabReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (layer >= placement.layer_count) {
+        return code_out_of_range;
+    } else {
+        assert(layer < placement.layer_count);
+    }
+    if (expert >= layer_expert_count) {
+        return code_out_of_range;
+    } else {
+        assert(expert < layer_expert_count);
+    }
+    setCurrentFor(self) catch return code_device;
+    self.tierSlabProbe(layer, expert, summary) catch |err| {
+        std.debug.print(
+            "inferno_model_tier_slab_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);

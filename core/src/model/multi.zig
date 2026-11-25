@@ -378,6 +378,25 @@ pub const Move = struct {
     displaced_slab: u32,
 };
 
+/// Where a cold slab's bytes come from when the tier keeps no pinned copy:
+/// the checkpoint mapping, assembled into the tier's rotating bounce by the
+/// caller. The tier must not know what a slab image is - `weights/shard.zig`
+/// owns that layout - so the assembly is one callback, called once per fetched
+/// slab, with the tier's own slab buffer as the destination.
+///
+/// A tier whose `source` is set has `host_slot_count == 0`: nothing is kept in
+/// this process's pinned memory, so the cold side's resident set is the page
+/// cache's and a 48-layer walk costs RAM only for the slabs it is reading.
+pub const SlabSource = struct {
+    user: *anyopaque,
+    /// Fills `image[0..slab_bytes]` with `address`'s checkpoint bytes.
+    fill: *const fn (
+        user: *anyopaque,
+        address: u32,
+        image: []u8,
+    ) anyerror!void,
+};
+
 pub const SwapError = error{
     slab_out_of_range,
     slot_out_of_range,
@@ -416,6 +435,10 @@ pub const SwapSet = struct {
     /// place and is never evicted. The slots after them are the fetch pool.
     /// Zero in the owning mode, where every device slot is evictable.
     hot_slot_count: u32,
+    /// Pinned host slots that hold the cold slabs. Zero in the whole-model
+    /// shape, where a cold slab is assembled from the checkpoint mapping and
+    /// nothing is kept in this process's pinned memory.
+    host_slot_count: u32,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -450,20 +473,24 @@ pub const SwapSet = struct {
     ) std.mem.Allocator.Error!SwapSet {
         assert(geometry.slab_count > 0);
         assert(hot_slot_count <= device_slot_count);
+        // Every slab is in at most one place, and the pool has at least one
+        // slot. `host_slot_count == 0` is the whole-model shape: the hot
+        // prefix is the arena's and every other address is assembled from the
+        // checkpoint mapping on demand, so those addresses are in no tier here
+        // and the sum is short of the slab count by design.
+        assert(hot_slot_count + host_slot_count <= geometry.slab_count);
         if (hot_slot_count == 0) {
-            // The owning mode: every device slot is a tier slot, so the two
-            // tiers add up to the slab count.
-            assert(device_slot_count + host_slot_count == geometry.slab_count);
+            // The owning mode: every device slot is a tier slot.
+            assert(device_slot_count + host_slot_count <= geometry.slab_count);
+            assert(device_slot_count > 0);
         } else {
-            // The arena mode: hot + host is the whole slab set; the remaining
-            // device slots are the fetch pool.
-            assert(hot_slot_count + host_slot_count == geometry.slab_count);
             assert(device_slot_count > hot_slot_count);
         }
 
         var set: SwapSet = undefined;
         set.geometry = geometry;
         set.hot_slot_count = hot_slot_count;
+        set.host_slot_count = host_slot_count;
         set.device_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.host_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.slab_of_device_slot = try allocator.alloc(u32, device_slot_count);
@@ -593,7 +620,15 @@ pub const SwapSet = struct {
 
         const host_slot = set.host_slot_of_slab[slab];
         if (host_slot == no_slot) {
-            return SwapError.slab_not_loaded;
+            // A pinned tier holds every cold slab, so no host slot there is a
+            // lost slab. A tier with no host slots holds none of them: the
+            // slab's bytes are the checkpoint mapping's and the fetch
+            // assembles them without a host slot to leave behind.
+            if (set.host_slot_count > 0) {
+                return SwapError.slab_not_loaded;
+            } else {
+                assert(set.host_slot_count == 0);
+            }
         } else {
             assert(host_slot < set.slab_of_host_slot.len);
         }
@@ -606,11 +641,17 @@ pub const SwapSet = struct {
             set.device_slot_of_slab[slab] = free;
             set.slab_of_device_slot[free] = slab;
             set.host_slot_of_slab[slab] = no_slot;
-            set.slab_of_host_slot[host_slot] = no_slab;
-            // The cold slab is now on the device; its host slot is free until
-            // the next eviction reuses it. The pools of placed slabs still
-            // add up: one slab left the host tier for a device slot.
-            set.host_resident -= 1;
+            if (host_slot == no_slot) {
+                // Mapping-backed: the slab was in no host slot, so no host
+                // slot empties and the host count does not move.
+                assert(set.host_slot_count == 0);
+            } else {
+                set.slab_of_host_slot[host_slot] = no_slab;
+                // The cold slab is now on the device; its host slot is free
+                // until the next eviction reuses it. The pools of placed slabs
+                // still add up: one slab left the host tier for a device slot.
+                set.host_resident -= 1;
+            }
             set.device_resident += 1;
             set.pushHead(free);
             set.planned_moves += 1;
@@ -637,15 +678,24 @@ pub const SwapSet = struct {
         // The victim takes the host slot the fetched slab leaves: the tiers
         // exchange one slab, so neither total ever changes.
         set.device_slot_of_slab[displaced] = no_slot;
-        set.host_slot_of_slab[displaced] = host_slot;
-        set.slab_of_host_slot[host_slot] = displaced;
+        if (host_slot == no_slot) {
+            // Mapping-backed: the victim is written nowhere. Its bytes are the
+            // checkpoint's, so it is assembled again if it is next selected -
+            // which is what keeps the cold side out of this process's RAM.
+            assert(set.host_slot_count == 0);
+            set.host_slot_of_slab[displaced] = no_slot;
+        } else {
+            set.host_slot_of_slab[displaced] = host_slot;
+            set.slab_of_host_slot[host_slot] = displaced;
+        }
         set.device_slot_of_slab[slab] = device_slot;
         set.slab_of_device_slot[device_slot] = slab;
         set.host_slot_of_slab[slab] = no_slot;
         set.pushHead(device_slot);
         set.planned_moves += 1;
         assert(set.slab_of_device_slot[device_slot] == slab);
-        assert(set.slab_of_host_slot[host_slot] == displaced);
+        assert(host_slot == no_slot or
+            set.slab_of_host_slot[host_slot] == displaced);
         return .{
             .fetch_slab = slab,
             .host_slot = host_slot,
@@ -729,7 +779,7 @@ pub const SwapSet = struct {
     /// reverse maps agree, and the LRU chain holds exactly the resident slots.
     pub fn verify(set: *const SwapSet) SwapError!void {
         assert(set.geometry.slab_count > 0);
-        assert(set.slab_of_host_slot.len > 0);
+        assert(set.slab_of_host_slot.len == set.host_slot_count);
 
         var device_count: u32 = 0;
         var host_count: u32 = 0;
@@ -756,9 +806,13 @@ pub const SwapSet = struct {
                     assert(set.slab_of_host_slot[host_slot] == slab);
                 }
                 host_count += 1;
-            } else {
-                // A slab nobody holds has lost its bytes.
+            } else if (set.host_slot_count > 0) {
+                // In a pinned tier a slab nobody holds has lost its bytes. A
+                // mapping-backed tier holds none of the cold side: those
+                // addresses are the checkpoint's.
                 return SwapError.bookkeeping_inconsistent;
+            } else {
+                assert(set.host_slot_count == 0);
             }
         }
         if (device_count != set.device_resident) {
@@ -875,6 +929,15 @@ pub const ExpertTier = struct {
     fetch_bytes: u64,
     /// Bytes written back to host memory since init.
     writeback_bytes: u64,
+    /// Non-null when a cold slab's bytes are assembled from the checkpoint
+    /// mapping instead of copied out of the pinned host tier. Then
+    /// `host_slot_count` is zero and `host` is empty.
+    source: ?SlabSource,
+    /// Cold slabs assembled from the mapping since init, and the CPU wall time
+    /// those assemblies took. Reported, never gated: it is the decode-critical
+    /// cost of the shape (one 12-record memcpy per cold slab).
+    assembled_fetches: u64,
+    assemble_ns: u64,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -939,6 +1002,9 @@ pub const ExpertTier = struct {
         );
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
+        tier.source = null;
+        tier.assembled_fetches = 0;
+        tier.assemble_ns = 0;
         assert(tier.pool.bytes >= device_bytes);
         return tier;
     }
@@ -961,13 +1027,22 @@ pub const ExpertTier = struct {
         hot_slot_count: u32,
         host_slot_count: u32,
         stream: ?*cuda_context.Stream,
+        source: ?SlabSource,
     ) !ExpertTier {
         assert(geometry.slab_count > 0);
         assert(hot_slot_count > 0);
-        assert(hot_slot_count + host_slot_count == geometry.slab_count);
+        assert(hot_slot_count + host_slot_count <= geometry.slab_count);
         assert(hot.bytes >= @as(u64, hot_slot_count) *
             geometry.slab_stride_bytes);
         assert(pool.bytes >= geometry.slab_stride_bytes);
+        if (source != null) {
+            // A mapping-backed tier keeps no cold slab: the two would be two
+            // sources for the same bytes, and the pinned one would be invisible
+            // in every number this file reports.
+            assert(host_slot_count == 0);
+        } else {
+            assert(host_slot_count > 0);
+        }
 
         const pool_slots: u32 = @intCast(pool.bytes /
             geometry.slab_stride_bytes);
@@ -984,8 +1059,17 @@ pub const ExpertTier = struct {
         tier.owns_device = false;
         tier.hot = hot;
         tier.pool = pool;
-        tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
-        errdefer tier.host.free();
+        // A mapping-backed tier allocates no pinned arena: `host` stays empty
+        // and the two `hostSlot*` accessors assert on a zero-slot tier, so a
+        // host read is a loud error rather than a read of nothing.
+        tier.host = if (host_bytes == 0)
+            cuda_context.PinnedHostBuffer{
+                .pointer = @ptrFromInt(@alignOf(u64)),
+                .bytes = 0,
+            }
+        else
+            try cuda_context.PinnedHostBuffer.allocate(host_bytes);
+        errdefer if (host_bytes > 0) tier.host.free();
         for (&tier.bounce) |*bounce| {
             bounce.* = try cuda_context.PinnedHostBuffer.allocate(
                 geometry.slab_stride_bytes,
@@ -1003,20 +1087,37 @@ pub const ExpertTier = struct {
             host_slot_count,
             hot_slot_count,
         );
-        // The load arena already holds these: admit without a copy. The slab
-        // id is the slot id because the walk emits slabs in ascending order.
-        var slab: u32 = 0;
-        while (slab < hot_slot_count) : (slab += 1) {
-            try tier.swap.admit(slab, slab);
-        }
+        // The arena's slabs are admitted by the caller, which is the only
+        // place that knows how a slab address maps onto the loader's slot
+        // order (`admitArena`): a whole-model address space is layer-major over
+        // every expert, the arena is layer-major over this rank's shard, and
+        // the two are not the same order for a deployment that owns all 512.
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
-        assert(tier.swap.deviceSlotsInUse() == hot_slot_count);
+        tier.source = source;
+        tier.assembled_fetches = 0;
+        tier.assemble_ns = 0;
+        assert(tier.swap.deviceSlotsInUse() == 0);
         return tier;
     }
 
+    /// Admits one slab the loader already wrote into the arena: `address` is
+    /// the tier's own address, `arena_slot` the index the walk gave it. No copy
+    /// is made - the bytes are read in place - which is the property that makes
+    /// the hot side free.
+    pub fn admitArena(
+        tier: *ExpertTier,
+        address: u32,
+        arena_slot: u32,
+    ) SwapError!void {
+        assert(address < tier.geometry.slab_count);
+        assert(arena_slot < tier.hot_slot_count);
+
+        try tier.swap.admit(address, arena_slot);
+        assert(tier.swap.device_slot_of_slab[address] == arena_slot);
+    }
+
     pub fn deinit(tier: *ExpertTier, allocator: std.mem.Allocator) void {
-        assert(tier.host.bytes > 0);
         assert(tier.pool.bytes >= tier.geometry.slab_stride_bytes);
 
         tier.swap.deinit(allocator);
@@ -1032,7 +1133,11 @@ pub const ExpertTier = struct {
         for (&tier.bounce) |*bounce| {
             bounce.free();
         }
-        tier.host.free();
+        if (tier.host.bytes > 0) {
+            tier.host.free();
+        } else {
+            assert(tier.host_slot_count == 0);
+        }
         if (tier.owns_device) {
             tier.pool.free();
         } else {
@@ -1248,12 +1353,28 @@ pub const ExpertTier = struct {
                     assert(moves[earlier].host_slot != move.host_slot);
                 }
             }
-            @memcpy(
-                bounce.slice()[0..tier.geometry.slab_bytes],
-                tier.hostSlotBytes(move.host_slot),
-            );
+            const image = bounce.slice()[0..tier.geometry.slab_bytes];
+            if (tier.source) |source| {
+                // Mapping-backed: the cold slab is assembled out of the
+                // checkpoint's pages. This is the one CPU memcpy of the fetch
+                // and its cost is reported (`assemble_ns`), because it, not the
+                // PCIe copy, is what a cold-heavy decode step pays.
+                var timer = std.time.Timer.start() catch
+                    return SwapError.bookkeeping_inconsistent;
+                source.fill(source.user, move.fetch_slab, image) catch
+                    return SwapError.slab_not_loaded;
+                tier.assemble_ns += timer.read();
+                tier.assembled_fetches += 1;
+                assert(tier.assembled_fetches > 0);
+            } else {
+                @memcpy(image, tier.hostSlotBytes(move.host_slot));
+            }
             if (move.displaced_slab == no_slab) {
                 // A slot that was never used holds nothing to write back.
+            } else if (move.host_slot == no_slot) {
+                // Mapping-backed and evicting: the victim's bytes are the
+                // checkpoint's, so it is dropped rather than written anywhere.
+                assert(tier.source != null);
             } else {
                 const origin = tier.deviceSlot(move.device_slot);
                 const destination = tier.hostSlot(move.host_slot);
@@ -1284,6 +1405,17 @@ pub const ExpertTier = struct {
             try free.record(&tier.stream);
         }
         assert(tier.fetch_bytes > 0);
+    }
+
+    /// Pinned host bytes this tier holds: its host arena plus the rotating
+    /// bounces. Zero host slots means the cold side is the checkpoint mapping's,
+    /// and this is the whole of what the tier itself pins.
+    pub fn hostAllocatedBytes(tier: *const ExpertTier) u64 {
+        assert(tier.geometry.slab_stride_bytes > 0);
+        assert(tier.bounce.len == bounce_slots);
+
+        return tier.host.bytes +
+            @as(u64, bounce_slots) * tier.geometry.slab_stride_bytes;
     }
 
     /// Blocks until the prefetched slabs are on the device. The compute stream

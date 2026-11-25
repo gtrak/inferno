@@ -982,6 +982,15 @@ pub const Model = struct {
     /// intermediates a layer overwrites to the caller's host slices, so the
     /// phases of the *same* run can each be compared against their oracle.
     probe: ?*LayerProbe = null,
+    /// Whether the walk reads the residual back after every layer and records
+    /// whether it stayed finite. Off by default (it is one device-to-host copy
+    /// per layer); `runForwardLoaded` turns it on for the one-forward report,
+    /// because "finite at every layer" is a claim about the walk, not about the
+    /// final logits.
+    check_layers: bool = false,
+    /// Bit `i` set when layer `i`'s residual was entirely finite. Read only
+    /// when `check_layers` is on.
+    layer_finite: u64 = 0,
     timings: Timings,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
@@ -993,6 +1002,17 @@ pub const Model = struct {
         return switch (self.weights) {
             .fixture => |*weights| weights,
             .loaded => @panic("f32 fixture weights on a loaded model"),
+        };
+    }
+
+    /// The loaded weight source, or null on the tiny fixture: the report path
+    /// asks it whether this rank's head is the whole vocabulary.
+    pub fn loadedSource(self: *const Model) ?Loaded {
+        assert(self.config.num_hidden_layers > 0);
+
+        return switch (self.weights) {
+            .fixture => null,
+            .loaded => |source| source,
         };
     }
 
@@ -1702,6 +1722,11 @@ pub const Model = struct {
         const count = self.state.scope.count;
         for (first..first + count) |index| {
             try self.forwardLayer(@intCast(index), ids, tokens, past, recurrent_form);
+            if (self.check_layers) {
+                try self.recordLayerFiniteness(@intCast(index), tokens);
+            } else {
+                assert(!self.check_layers);
+            }
             // Debug only (`INFERNO_GUARD_BANDS`): a kernel that wrote past an
             // allocation tears that allocation's canary, and the first layer
             // to do it names the buffer instead of corrupting a later one.
@@ -1710,6 +1735,39 @@ pub const Model = struct {
             } else {
                 assert(!guards.enabled());
             }
+        }
+    }
+
+    /// Reads one layer's residual back and records whether it is finite.
+    ///
+    /// The residual is the multi-stream state `inject` writes, so a layer that
+    /// produced a NaN, an infinity or a denormal-collapsed zero shows up here
+    /// rather than 40 layers later in the logits. One device-to-host copy per
+    /// layer, only in the measurement run.
+    fn recordLayerFiniteness(self: *Model, index: u32, tokens: u32) !void {
+        assert(self.check_layers);
+        assert(index < 64);
+        assert(tokens > 0);
+
+        const values: usize = @as(usize, tokens) * self.config.hyper_size();
+        if (self.hyper_host.len < values) {
+            return error.ProbeTooSmall;
+        } else {
+            assert(self.hyper_host.len >= values);
+        }
+        try self.state.downloadF32(&self.state.hyper, self.hyper_host[0..values]);
+        var finite = true;
+        for (self.hyper_host[0..values]) |value| {
+            if (!std.math.isFinite(value)) {
+                finite = false;
+            } else {
+                assert(std.math.isFinite(value));
+            }
+        }
+        if (finite) {
+            self.layer_finite |= @as(u64, 1) << @intCast(index);
+        } else {
+            assert(self.layer_finite & (@as(u64, 1) << @intCast(index)) == 0);
         }
     }
 
@@ -2715,11 +2773,22 @@ pub const Model = struct {
         user: *anyopaque,
         /// Experts that can be resident at once: the caller's fetch-pool size.
         capacity: u32,
-        /// Makes a batch of one token's selected experts resident before the
-        /// products. Never called with more than `capacity` ids.
-        prepare: *const fn (user: *anyopaque, selected: []const u32) anyerror!void,
-        /// The dequantised, device-resident weights of one selected expert.
-        fetch: *const fn (user: *anyopaque, expert: u32) anyerror!RoutedExpert,
+        /// Makes a batch of one token's selected experts of `layer` resident
+        /// before the products. Never called with more than `capacity` ids.
+        /// The layer is named because the tier's address space spans the whole
+        /// model: an expert id alone cannot say which layer's slab to read.
+        prepare: *const fn (
+            user: *anyopaque,
+            layer: u32,
+            selected: []const u32,
+        ) anyerror!void,
+        /// The dequantised, device-resident weights of one selected expert of
+        /// `layer`.
+        fetch: *const fn (
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!RoutedExpert,
         /// Called after one (expert, token)'s products, before the next expert
         /// overwrites the per-expert scratch: `[2 * intermediate]`,
         /// `[intermediate]` and `[hidden]` f32 views.
@@ -2927,9 +2996,13 @@ pub const Model = struct {
                 const end = @min(first + provider.capacity, selected.len);
                 const batch = selected[first..end];
                 assert(batch.len <= provider.capacity);
-                try provider.prepare(provider.user, batch);
+                try provider.prepare(provider.user, layer.index, batch);
                 for (batch) |expert| {
-                    const weights = try provider.fetch(provider.user, expert);
+                    const weights = try provider.fetch(
+                        provider.user,
+                        layer.index,
+                        expert,
+                    );
                     try self.routedExpertRow(
                         weights,
                         expert,
