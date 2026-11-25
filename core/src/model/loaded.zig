@@ -246,7 +246,7 @@ pub const PhaseReport = extern struct {
     hidden: u32,
     /// Bit `i` set when phase `i`'s output is entirely finite
     /// (0 attn mixed, 1 injection weights, 2 injected residual, 3 mlp mixed,
-    /// 4 router logits, 5 shared expert).
+    /// 4 router logits, 5 gated shared expert).
     finite: u32,
     padding: u32,
     /// The attention block's `hyperMix`: `mixed` and the injection weights.
@@ -256,13 +256,17 @@ pub const PhaseReport = extern struct {
     injected_rel_rms: f64,
     /// The MLP block's `hyperMix`, fed the residual the injection produced.
     mlp_mixed_rel_rms: f64,
-    /// The router's logits. The shared expert is **not measured** (bit 5 of
-    /// `finite` is clear and `shared_rel_rms` stays zero): the rank's own
-    /// `gate_proj`/`up_proj` shard is 160 of the 640 intermediate columns, a
-    /// width no exact-FFMA or bf16-MMA kernel tiles (`n_cols % 64`), and the
-    /// full activation needs the other three ranks' shards, whose peer group
-    /// the loaded path does not have (`exec.Model.moeBlockLoaded`).
+    /// The router's logits.
     router_rel_rms: f64,
+    /// The shared expert, projection by projection, all over the full 640
+    /// intermediate columns this rank now holds: the `gate_proj` and
+    /// `up_proj` products, the `silu(gate) * up` activation, the ungated
+    /// `down_proj` product, and the sigmoid-gated output. Reported, never
+    /// gated (plan.md 7e); the numbers are the localisation.
+    shared_gate_rel_rms: f64,
+    shared_up_rel_rms: f64,
+    shared_act_rel_rms: f64,
+    shared_down_rel_rms: f64,
     shared_rel_rms: f64,
     elapsed_ns: u64,
 };
@@ -289,6 +293,118 @@ const RouterOracle = struct {
     }
 };
 
+/// The shared expert's fp32 oracle, per token: `ref/moe.forward_shared`, the
+/// same function `ref/layer.forward` calls inside `ref/model.zig`'s decoder
+/// layer. Every buffer is laid out exactly like its device counterpart, so no
+/// index arithmetic is repeated in the comparison.
+const SharedOracle = struct {
+    /// `[tokens][2 * shared]`, gate first then up, the `moe_silu_mul` layout.
+    gate_up: []f32,
+    /// `[tokens][shared]`: `silu(gate) * up`.
+    act: []f32,
+    /// `[tokens][hidden]`: the down product before the sigmoid gate.
+    down: []f32,
+    /// `[tokens][hidden]`: `sigmoid(dot(x, gate_logit)) * down`.
+    gated: []f32,
+    flat: []f32,
+
+    fn deinit(self: SharedOracle) void {
+        assert(self.flat.len > 0);
+        std.heap.page_allocator.free(self.flat);
+    }
+};
+
+/// The four shared-expert tensors widened into one f32 arena: one allocation
+/// for the oracle pass, freed when it returns (a bulk path takes an arena, G3).
+const SharedWeights = struct {
+    gate: []const f32,
+    up: []const f32,
+    down: []const f32,
+    logit: []const f32,
+    flat: []f32,
+
+    fn deinit(self: SharedWeights) void {
+        assert(self.flat.len > 0);
+        std.heap.page_allocator.free(self.flat);
+    }
+};
+
+/// One `ref_moe.Weights` whose shared half is `widened` and whose routed half
+/// is empty: `forward_shared` reads none of the expert slots.
+fn sharedReference(widened: SharedWeights) ref_moe.Weights {
+    assert(widened.flat.len > 0);
+
+    var weights = ref_moe.Weights{
+        .router = &.{},
+        .gate_proj = undefined,
+        .up_proj = undefined,
+        .down_proj = undefined,
+        .shared_gate = widened.gate,
+        .shared_up = widened.up,
+        .shared_down = widened.down,
+        .shared_gate_logit = widened.logit,
+    };
+    for (&weights.gate_proj) |*slot| {
+        slot.* = &.{};
+    }
+    for (&weights.up_proj) |*slot| {
+        slot.* = &.{};
+    }
+    for (&weights.down_proj) |*slot| {
+        slot.* = &.{};
+    }
+    return weights;
+}
+
+/// The five shared-expert numbers one phase pass reports.
+const SharedErrors = struct {
+    gate: f64 = 0,
+    up: f64 = 0,
+    act: f64 = 0,
+    down: f64 = 0,
+    gated: f64 = 0,
+    finite: bool = false,
+    flat: []f32 = &.{},
+
+    fn deinit(self: *SharedErrors) void {
+        if (self.flat.len > 0) {
+            std.heap.page_allocator.free(self.flat);
+        } else {
+            assert(self.flat.len == 0);
+        }
+        self.flat = &.{};
+    }
+};
+
+/// A running relative-RMS accumulator for a projection whose rows are strided
+/// (the gate/up pair interleaves token by token).
+const RmsAccum = struct {
+    squared_error: f64 = 0,
+    reference: f64 = 0,
+
+    fn add(self: *RmsAccum, measured: []const f32, oracle: []const f32) void {
+        assert(measured.len == oracle.len);
+        assert(measured.len > 0);
+
+        for (measured, oracle) |actual, expected| {
+            const delta = @as(f64, actual) - @as(f64, expected);
+            self.squared_error += delta * delta;
+            self.reference += @as(f64, expected) * @as(f64, expected);
+        }
+    }
+
+    fn value(self: RmsAccum) f64 {
+        assert(self.squared_error >= 0);
+
+        if (self.reference == 0) {
+            return if (self.squared_error == 0) 0 else std.math.inf(f64);
+        } else {
+            assert(self.reference > 0);
+        }
+        return @sqrt(self.squared_error / self.reference);
+    }
+};
+
 /// Host buffers one `runPhases` pass measures into: the device's outputs, the
 /// oracles' outputs, and the two residuals the injection is measured between.
 /// One allocation for the lot, freed when the pass returns.
@@ -302,8 +418,6 @@ const PhaseScratch = struct {
     increment_oracle: []f32,
     logits: []f32,
     router_oracle: []f32,
-    shared: []f32,
-    shared_oracle: []f32,
     flat: []f32,
     stats: exec.Model.BlockStats = .{},
 
@@ -319,7 +433,7 @@ const PhaseScratch = struct {
         assert(rows > 0);
 
         const hyper = @as(usize, tokens) * hidden * streams;
-        const count = 2 * hyper + 3 * @as(usize, tokens) * hidden +
+        const count = 2 * hyper + @as(usize, tokens) * hidden +
             @as(usize, tokens) * rows +
             2 * @as(usize, tokens) * rows * streams +
             2 * @as(usize, tokens) * experts +
@@ -336,18 +450,12 @@ const PhaseScratch = struct {
             .increment_oracle = &.{},
             .logits = &.{},
             .router_oracle = &.{},
-            .shared = &.{},
-            .shared_oracle = &.{},
             .flat = flat,
         };
         at += hyper;
         parts.hyper_after = flat[at..][0..hyper];
         at += hyper;
         parts.mixed = flat[at..][0 .. @as(usize, tokens) * hidden];
-        at += @as(usize, tokens) * hidden;
-        parts.shared = flat[at..][0 .. @as(usize, tokens) * hidden];
-        at += @as(usize, tokens) * hidden;
-        parts.shared_oracle = flat[at..][0 .. @as(usize, tokens) * hidden];
         at += @as(usize, tokens) * hidden;
         parts.block = flat[at..][0 .. @as(usize, tokens) * rows];
         at += @as(usize, tokens) * rows;
@@ -777,6 +885,7 @@ pub const Model = struct {
             .norm => params.norm = wide,
             .a_log => params.a_log = wide,
             .dt_bias => params.dt_bias = wide,
+            .shared_gate_logit => params.shared_gate = wide,
             else => return BindError.WrongShape,
         }
     }
@@ -908,10 +1017,10 @@ pub const Model = struct {
     /// something to inject, and `runGdnBlock` measures it against
     /// `ref/gdn.forward` on its own.
     ///
-    /// Still missing, named: the sigmoid gate `shared_expert_gate` and the
-    /// routed NVFP4 experts through the hot/cold tier. No combine runs, so no
-    /// full-layer output exists and `forwardLayers` still refuses the loaded
-    /// path.
+    /// Still missing, named: the routed NVFP4 experts through the hot/cold
+    /// tier. The shared expert is whole (gate/up, silu, down, gate), but no
+    /// routed sum exists and the block's output is not written to `stream_out`,
+    /// so `forwardLayers` still refuses the loaded path.
     pub fn runPhases(
         self: *Model,
         layer: u32,
@@ -981,18 +1090,17 @@ pub const Model = struct {
         const hc_mlp = try self.hcOracle(.mlp, layer, tokens, scratch.hyper_after);
         defer hc_mlp.deinit();
         const mlp_error = relativeRms(scratch.mixed, hc_mlp.mixed);
-        // The MoE block's router; the shared expert refuses by name (its
-        // projections are rank-split and its down contraction reads the
-        // gathered activation), so it is not measured here.
-        self.exec_model.runLoadedMoeShared(layer, tokens) catch |err| switch (err) {
-            error.SharedExpertNeedsGather => {},
-            else => return err,
-        };
+        // The MoE block's router and its **whole** shared expert: gate/up over
+        // all 640 intermediate columns, silu, down, and the sigmoid gate. Each
+        // projection is measured against `ref/moe.forward_shared` over the same
+        // widened bytes; the routed experts are the next lane and are absent.
+        try self.exec_model.runLoadedMoeShared(layer, tokens);
         try self.download(&self.exec_model.state.moe_logits, scratch.logits);
         const router_oracle = try self.routerOracle(tokens, scratch.mixed);
         defer router_oracle.deinit();
         const router_error = relativeRms(scratch.logits, router_oracle.logits);
-        const shared_error: f64 = 0;
+        var shared_errors = try self.measureShared(tokens, scratch.mixed);
+        defer shared_errors.deinit();
         report.* = .{
             .layer = layer,
             .tokens = tokens,
@@ -1003,14 +1111,19 @@ pub const Model = struct {
                 (@as(u32, @intFromBool(allFinite(scratch.injection))) << 1) |
                 (@as(u32, @intFromBool(allFinite(scratch.increment))) << 2) |
                 (@as(u32, @intFromBool(allFinite(scratch.mixed))) << 3) |
-                (@as(u32, @intFromBool(allFinite(scratch.logits))) << 4),
+                (@as(u32, @intFromBool(allFinite(scratch.logits))) << 4) |
+                (@as(u32, @intFromBool(shared_errors.finite)) << 5),
             .padding = 0,
             .mixed_rel_rms = mixed_error,
             .injection_rel_rms = injection_error,
             .injected_rel_rms = injected_error,
             .mlp_mixed_rel_rms = mlp_error,
             .router_rel_rms = router_error,
-            .shared_rel_rms = shared_error,
+            .shared_gate_rel_rms = shared_errors.gate,
+            .shared_up_rel_rms = shared_errors.up,
+            .shared_act_rel_rms = shared_errors.act,
+            .shared_down_rel_rms = shared_errors.down,
+            .shared_rel_rms = shared_errors.gated,
             .elapsed_ns = timer.read(),
         };
         assert(report.layer == layer);
@@ -1169,6 +1282,188 @@ pub const Model = struct {
         errdefer allocator.free(logits);
         @memcpy(logits, scratch.router_logits[0 .. @as(usize, tokens) * experts]);
         return .{ .logits = logits };
+    }
+
+    /// The four shared-expert tensors widened into one f32 arena: the oracle
+    /// reads the checkpoint's own bytes, rounded once to bf16 where they lie.
+    fn sharedWeights(self: *Model) !SharedWeights {
+        assert(self.hidden > 0);
+        assert(self.plan.loaded.manifest.layers.len > 0);
+
+        const manifest_layer = &self.plan.loaded.manifest.layers[0];
+        const source = &manifest_layer.shared_expert;
+        const hidden: usize = self.hidden;
+        const shared: usize =
+            self.plan.loaded.manifest.text.config.shared_expert_intermediate_size;
+        const count = 2 * shared * hidden + hidden * shared + hidden;
+        assert(count > 0);
+        const flat = std.heap.page_allocator.alloc(f32, count) catch
+            return BindError.OutOfMemory;
+        errdefer std.heap.page_allocator.free(flat);
+        var at: usize = 0;
+        const gate = try self.widenInto(flat, &at, source.gate_proj);
+        const up = try self.widenInto(flat, &at, source.up_proj);
+        const down = try self.widenInto(flat, &at, source.down_proj);
+        const logit = try self.widenInto(
+            flat,
+            &at,
+            manifest_layer.shared_expert_gate,
+        );
+        if (at != count) {
+            return BindError.WrongShape;
+        } else {
+            assert(at == count);
+        }
+        return .{
+            .gate = gate,
+            .up = up,
+            .down = down,
+            .logit = logit,
+            .flat = flat,
+        };
+    }
+
+    /// The shared expert's fp32 oracle, per token: `ref/moe.forward_shared`
+    /// (the function `ref/model.zig`'s decoder layer calls) fed the device's
+    /// own `stream_in` row. The reference's per-token scratch is not
+    /// token-indexed, so the oracle is built one token at a time and every
+    /// intermediate is copied out before the next one overwrites it.
+    fn sharedOracle(
+        self: *Model,
+        tokens: u32,
+        input: []const f32,
+    ) !SharedOracle {
+        assert(tokens > 0);
+
+        const widened = try self.sharedWeights();
+        defer widened.deinit();
+        return self.sharedOracleValues(tokens, input, widened);
+    }
+
+    /// The per-token reference loop behind `sharedOracle`, over weights already
+    /// widened into one arena.
+    fn sharedOracleValues(
+        self: *Model,
+        tokens: u32,
+        input: []const f32,
+        widened: SharedWeights,
+    ) !SharedOracle {
+        assert(tokens > 0);
+        assert(widened.flat.len > 0);
+
+        var config = try config_bridge.toRefConfig(
+            &self.plan.loaded.manifest.text.config,
+        );
+        config.max_position_embeddings = tokens;
+        const allocator = std.heap.page_allocator;
+        const hidden: usize = config.hidden_size;
+        const shared: usize = config.shared_expert_intermediate_size;
+        assert(input.len >= @as(usize, tokens) * hidden);
+        const weights = sharedReference(widened);
+        var scratch = ref_moe.Scratch.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer scratch.deinit(allocator);
+        const gate_up_count = @as(usize, tokens) * 2 * shared;
+        const act_count = @as(usize, tokens) * shared;
+        const hidden_count = @as(usize, tokens) * hidden;
+        const flat = allocator.alloc(
+            f32,
+            gate_up_count + act_count + 2 * hidden_count,
+        ) catch return BindError.OutOfMemory;
+        errdefer allocator.free(flat);
+        const gate_up = flat[0..][0..gate_up_count];
+        const act = flat[gate_up_count..][0..act_count];
+        const down = flat[gate_up_count + act_count ..][0..hidden_count];
+        const gated = flat[gate_up_count + act_count + hidden_count ..][0..hidden_count];
+        for (0..tokens) |index| {
+            const token: usize = @intCast(index);
+            ref_moe.forward_shared(
+                input[token * hidden ..][0..hidden],
+                1,
+                &weights,
+                &scratch,
+                &config,
+            );
+            @memcpy(
+                gate_up[token * 2 * shared ..][0 .. 2 * shared],
+                scratch.shared_gate_up[0 .. 2 * shared],
+            );
+            @memcpy(
+                act[token * shared ..][0..shared],
+                scratch.shared_hidden[0..shared],
+            );
+            @memcpy(
+                down[token * hidden ..][0..hidden],
+                scratch.down[0..hidden],
+            );
+            @memcpy(
+                gated[token * hidden ..][0..hidden],
+                scratch.shared_out[0..hidden],
+            );
+        }
+        return .{
+            .gate_up = gate_up,
+            .act = act,
+            .down = down,
+            .gated = gated,
+            .flat = flat,
+        };
+    }
+
+    /// Downloads what `moeBlockLoaded` computed and measures it against the
+    /// shared expert's fp32 oracle. Reported, never gated (plan.md 7e).
+    fn measureShared(
+        self: *Model,
+        tokens: u32,
+        input: []const f32,
+    ) !SharedErrors {
+        assert(tokens > 0);
+
+        const state = &self.exec_model.state;
+        const config = self.exec_model.config;
+        const hidden: usize = config.hidden_size;
+        const shared: usize = config.shared_expert_intermediate_size;
+        const gate_up_count = @as(usize, tokens) * 2 * shared;
+        const act_count = @as(usize, tokens) * shared;
+        const hidden_count = @as(usize, tokens) * hidden;
+        const allocator = std.heap.page_allocator;
+        const flat = allocator.alloc(
+            f32,
+            gate_up_count + act_count + 2 * hidden_count,
+        ) catch return BindError.OutOfMemory;
+        errdefer allocator.free(flat);
+        const gate_up = flat[0..][0..gate_up_count];
+        const act = flat[gate_up_count..][0..act_count];
+        const down = flat[gate_up_count + act_count ..][0..hidden_count];
+        const gated = flat[gate_up_count + act_count + hidden_count ..][0..hidden_count];
+        try self.download(&state.moe_shared_gate_up, gate_up);
+        try self.download(&state.moe_shared_act, act);
+        try self.download(&state.moe_shared_out, down);
+        try self.download(&state.moe_shared_gated, gated);
+        const oracle = try self.sharedOracle(tokens, input);
+        defer oracle.deinit();
+        var gate_rms = RmsAccum{};
+        var up_rms = RmsAccum{};
+        for (0..tokens) |index| {
+            const token: usize = @intCast(index);
+            const base = token * 2 * shared;
+            gate_rms.add(
+                gate_up[base..][0..shared],
+                oracle.gate_up[base..][0..shared],
+            );
+            up_rms.add(
+                gate_up[base + shared ..][0..shared],
+                oracle.gate_up[base + shared ..][0..shared],
+            );
+        }
+        var errors = SharedErrors{ .flat = flat };
+        errors.gate = gate_rms.value();
+        errors.up = up_rms.value();
+        errors.act = relativeRms(act, oracle.act);
+        errors.down = relativeRms(down, oracle.down);
+        errors.gated = relativeRms(gated, oracle.gated);
+        errors.finite = allFinite(gated);
+        return errors;
     }
 
     /// Widens one whole tensor into a fresh f32 array, count-checked.
@@ -1808,6 +2103,14 @@ const Binder = struct {
             model.layer_tensors[model.layer_count].kind = around;
         } else {
             assert(around == .other);
+        }
+        // The MoE combine kernel reads the shared expert's gate logit as f32.
+        // It is 5 KiB and is widened once here, beside the GDN parameters, so
+        // the loaded path never widens a weight on the device or per forward.
+        if (around == .shared_gate_logit) {
+            try model.widenParam(slot, around, tensor);
+        } else {
+            assert(around != .shared_gate_logit);
         }
         model.layer_count += 1;
         assert(model.layer_count <= layer_tensor_max);

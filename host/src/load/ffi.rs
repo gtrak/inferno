@@ -230,6 +230,13 @@ pub struct PhaseReport {
     pub injected_rel_rms: f64,
     pub mlp_mixed_rel_rms: f64,
     pub router_rel_rms: f64,
+    /// The shared expert, projection by projection: gate, up, silu product,
+    /// ungated down product, and the sigmoid-gated output. Reported, never
+    /// gated (plan.md 7e).
+    pub shared_gate_rel_rms: f64,
+    pub shared_up_rel_rms: f64,
+    pub shared_act_rel_rms: f64,
+    pub shared_down_rel_rms: f64,
     pub shared_rel_rms: f64,
     pub elapsed_ns: u64,
 }

@@ -29,12 +29,16 @@
 //! which the host tier has to absorb. `plan` reports both, so the difference is
 //! visible rather than assumed.
 //!
-//! `lm_head`, the GDN `out_proj` and the shared expert's gate/up are split over
-//! **output rows**, so each rank's slice is a contiguous run of rows in its
-//! file: the shard a rank opens is a byte range, not a repack. The shared
-//! expert's down projection is column-split by shape and so is replicated: the
-//! gathered activation is reduced by running it whole on every rank, which is
-//! the design's choice (`model/multi.zig` records the bandwidth argument).
+//! `lm_head` and the GDN `out_proj` are split over **output rows**, so each
+//! rank's slice is a contiguous run of rows in its file: the shard a rank opens
+//! is a byte range, not a repack. The shared expert is **replicated whole**: its
+//! three projections and its gate are copied to every rank and computed whole
+//! there, which is the thing that makes one rank's activation enough and avoids
+//! a peer gather. The whole shared expert is 471,859,200 B a rank over 48
+//! layers; making the walk load it whole instead of 160-column slices costs
+//! 235,929,600 B, which is 85 expert slabs of VRAM. `model/exec.zig` already
+//! accepts the redundant compute for the same reason, and the alternative
+//! reversal (sliced plus a peer gather) is recorded there.
 //!
 //! `embed_tokens` and the 51.2 GB n-gram table are **host-resident**: both are
 //! gather-only, one row per token, so they stay in the read-only mapping and
@@ -375,7 +379,16 @@ fn walkAttention(
     }
 }
 
-/// The MoE block: router, shared expert and this rank's expert shard.
+/// The MoE block: router, the **whole** shared expert and this rank's expert
+/// shard.
+///
+/// The shared expert is emitted full on every rank, not sliced: its row is
+/// `placement.Sharding.replicated` in `shardingFor` and this walk is the place
+/// that has to agree with it. Slicing `gate_proj`/`up_proj` to 160 columns made
+/// the loaded reality disagree with the placement table and left the activation
+/// short of the 640 the down projection contracts over. Full copies cost
+/// 235,929,600 B a rank more than the slices did (85 expert slabs of VRAM) and
+/// buy a shared expert that one rank can compute without a peer gather.
 fn walkMoe(
     subject: *const manifest.Manifest,
     layer: *const manifest.Layer,
@@ -386,22 +399,18 @@ fn walkMoe(
     assert(rank < rank_count);
 
     try emitFull(layer.router_gate, .router_gate, layer.index, sink);
-    try emitSliced(
+    try emitFull(
         layer.shared_expert.gate_proj,
         .shared_expert,
         layer.index,
-        rank,
         sink,
     );
-    try emitSliced(
+    try emitFull(
         layer.shared_expert.up_proj,
         .shared_expert,
         layer.index,
-        rank,
         sink,
     );
-    // Column split by shape: the gathered activation is reduced by running the
-    // down projection whole on every rank (see this file's header).
     try emitFull(layer.shared_expert.down_proj, .shared_expert, layer.index, sink);
     try emitFull(layer.shared_expert_gate, .shared_expert_gate, layer.index, sink);
     try walkExperts(subject, layer, rank, sink);
@@ -732,8 +741,7 @@ fn expectedRankBytes(subject: *const manifest.Manifest) !u64 {
                 // Indexed attention is replicated whole.
             },
         }
-        split_bytes += layer.shared_expert.gate_proj.byte_len;
-        split_bytes += layer.shared_expert.up_proj.byte_len;
+        // The shared expert is replicated whole; nothing there is split.
     }
     if (split_bytes == 0 or split_bytes > text_bytes) {
         return ShardError.tensor_bytes_disagree;
@@ -1861,17 +1869,22 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     );
     try std.testing.expectEqual(@as(u32, 6_144), plan_shards.slab_count);
 
-    // Every rank: one copy of what is replicated, a quarter of what is not,
-    // and its own expert shard. Pinned to the checkpoint's own bytes.
+    // Every rank: one whole copy of what is replicated, a quarter of what is
+    // not, and its own expert shard. Pinned to the checkpoint's own bytes.
     //
-    //   fixed     6,585,173,760 = replicated 5,905,565,440 + a quarter of the
-    //                            sliced set 679,608,320
+    //   fixed     6,821,103,360 = replicated 6,220,138,240 + a quarter of the
+    //                            sliced set 600,965,120
     //   slabs    16,987,078,656 = 6,144 slabs of 2,764,824 shipped NVFP4
     //   mapping  52,471,644,442 = embed 1,271,398,400 + table 51,200,245,760
     //                            + 282 B of index and scale
+    //
+    // The replicated set grew by the shared expert's full gate/up pair
+    // (314,572,800 B), which the walk now emits whole on every rank; the sliced
+    // set lost the same pair's quarter (78,643,200 B). The fixed total moved by
+    // the difference, 235,929,600 B, exactly as the plan change says.
     for (&plan_shards.ranks) |*rank| {
         try std.testing.expectEqual(
-            @as(u64, 6_585_173_760),
+            @as(u64, 6_821_103_360),
             rank.accounting.fixed_bytes,
         );
         try std.testing.expectEqual(
@@ -1909,9 +1922,9 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         try std.testing.expect(rank.placement.tier_bytes > 1_000_000_000);
     }
     // One rank's device bytes: the checkpoint's text weights are 129.04 GB,
-    // of which a rank holds 23.57 GB and gathers 52.47 GB from the mapping.
+    // of which a rank holds 23.81 GB and gathers 52.47 GB from the mapping.
     try std.testing.expectEqual(
-        @as(u64, 23_572_252_416),
+        @as(u64, 23_808_182_016),
         plan_shards.device_bytes_checkpoint,
     );
     try std.testing.expectEqual(
@@ -1942,18 +1955,20 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 ///
 /// Two counts were reported for this machine and read as a drift: 3,544 hot of
 /// 6,144 from the load session, 4,431 from a standalone probe of
-/// `placement.plan` at the 262,144-token target. Both are right, and neither
-/// is a bug — they answer different questions, and three named terms separate
+/// `placement.plan` at the 262,144-token target. Both were right for the plan
+/// they measured (`weights/shard.zig` now emits the shared expert whole, which
+/// moved the load count to 3,458 — the numbers below are recomputed, not
+/// loosened). They answer different questions, and three named terms separate
 /// them. This test derives every count from those terms, so the tree cannot
 /// grow a third number without one of these failing:
 ///
 ///   1. **context**: KV at 262,144 tokens is 3,170,893,824 B a rank more than
-///      at 4,096, which is room for 1,146 fewer slabs. The load ran at 4,096
+///      at 4,096, which is room for 1,145 fewer slabs. The load ran at 4,096
 ///      because that is what the caller asked for; the probe asked for the
 ///      target context.
-///   2. **fixed set**: the shipped dense path is BF16 (6,585,173,760 B a rank
+///   2. **fixed set**: the shipped dense path is BF16 (6,821,103,360 B a rank
 ///      of weights that cannot move) against the requantised design's
-///      1,647,500,000 B. That 4.9 GB difference is ~1,783 slabs of room, and it
+///      1,647,500,000 B. That 5.2 GB difference is ~1,869 slabs of room, and it
 ///      is what I-020 (L2) buys.
 ///   3. **slab size**: a shipped NVFP4 slab is 2,764,824 B (2,768,896 B stride)
 ///      against the design's per-32 MXFP4 2,611,212 B (2,613,248 B stride), so
@@ -1961,14 +1976,16 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 ///
 /// Every count is after the workspace the forward needs (`workspace_bytes`) and
 /// the fixed region's page rounding, which the placement now holds back before
-/// it keeps a slab: that is why the load reports 3,544 and not 3,556, and it is
+/// it keeps a slab: that is why the load reports 3,458 and not 3,556, and it is
 /// the difference between an arena that carries the state reservation and one
-/// that is 33 MB short of it.
+/// that is 33 MB short of it. The shared expert's replicated gate/up pair is
+/// what moved the load count from 3,544 to 3,458 (235,929,600 B = 85 slabs),
+/// and that whole fixed set is measured by the test above, not assumed here.
 ///
 /// The probe's 4,431 is this table's 4,431 at the free VRAM it measured
 /// (16,496,206,848-16,498,820,095 B); the table pins 16,514,613,248 B, I-017a's
 /// baseline, so the arithmetic is reproducible rather than machine-dependent.
-/// **The number of record is the checkpoint's**: what a load reports is 3,544
+/// **The number of record is the checkpoint's**: what a load reports is 3,458
 /// at context 4,096, and what the design projects is a projection until I-020
 /// rewrites the artifact.
 fn hotSlabs(
@@ -2002,7 +2019,7 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     const vram: u64 = 16_514_613_248;
     // The shipped artifact, as `plan` reads it from the checkpoint (the test
     // above pins these two against the real headers).
-    const shipped_fixed: u64 = 6_585_173_760;
+    const shipped_fixed: u64 = 6_821_103_360;
     const shipped_slab: u64 = 2_764_824;
     // The requantised design, from the placement table.
     const planned_fixed = placement.fixedWeightBytesPerRank();
@@ -2012,17 +2029,17 @@ test "one hot-slab number per question: context, fixed set and slab size" {
 
     // 1. The load's number: the checkpoint at context 4,096.
     try std.testing.expectEqual(
-        @as(u32, 3_544),
+        @as(u32, 3_458),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram),
     );
-    // 2. The same checkpoint at the target context: KV costs 1,146 slabs, which
+    // 2. The same checkpoint at the target context: KV costs 1,145 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 2_398),
+        @as(u32, 2_313),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
-    //    requant is worth 1,783 slabs on its own.
+    //    requant is worth 1,869 slabs on its own.
     try std.testing.expectEqual(
         @as(u32, 5_327),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram),
