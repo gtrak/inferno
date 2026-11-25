@@ -148,6 +148,8 @@ THEORY.md PLAN-log.md ledger.jsonl configs/ best-config.json   (inference-optimi
       top-10, ctx 262144, mrope [11,11,10], one PLE layer resolved to index 1 (`model/config_bridge.zig`)
 - [ ] **I-017c** real-weight forward: first coherent tokens (see `.agents/tasks/issue-017c-real-forward.md`)
 - [x] **I-039** split the Rust crate: `host/` (integration + ownership) vs `server/` (transport)
+- [ ] **I-042** layer-parallel attention: shard KV + attention weights by layer - frees ~3.65 GiB/rank at
+      262k and removes the ~12 ms/token cold-expert penalty (spec in .agents/tasks/issue-042-*)
 - [ ] **I-041** Zig test shards abort intermittently (signal 6 at a free) - blocks trusting the suite as a gate
 - [x] **I-040** Rust ABI conformance suite: make the boundary a tested client surface (runs alongside I-036+)
 - [ ] **I-036** Rust owns lifetime policy: opaque handle ABI (prereq for I-037/I-038)
