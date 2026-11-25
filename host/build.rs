@@ -13,8 +13,9 @@
 //! is derived from the archive itself, never from a hand-maintained flag: the
 //! day I-15 exports the ABI the fallbacks disappear without an edit here.
 
+use std::collections::BTreeSet;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Optimization mode of the Zig library. The gate builds the Rust side with
@@ -82,10 +83,14 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=static=inferno_core");
 
-    let archive = std::fs::read(&library).expect("the Zig static library is readable");
+    // The checks below read definitions, not the archive's bytes: a name that
+    // survives only as a string (or as a prefix of a longer symbol) must not
+    // satisfy a linker contract. `nm` is the portable-enough source of truth;
+    // see `SymbolTable` for the documented fallback.
+    let symbols = SymbolTable::load(&library);
 
     println!("cargo::rustc-check-cfg=cfg(inferno_core_abi_absent)");
-    if !defines_engine_abi(&archive) {
+    if !defines_engine_abi(&symbols) {
         println!("cargo:rustc-cfg=inferno_core_abi_absent");
         println!(
             "cargo:warning=libinferno_core.a does not export the engine C ABI yet (issue I-15); \
@@ -93,7 +98,7 @@ fn main() {
         );
     }
 
-    assert_handle_abi(&archive);
+    assert_handle_abi(&symbols);
 
     // The cubins are part of the archive, so kernel sources and the Zig build
     // graph are inputs of this crate as well.
@@ -112,33 +117,135 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 }
 
-/// True when the archive's symbol table carries every engine ABI name.
+/// True when the archive defines every engine ABI name.
 ///
-/// A byte scan is enough: the archive's string table holds the mangled names of
-/// the symbols it defines, and the core never *references* its own exported C
-/// ABI, so a hit means the symbol is defined rather than merely wanted.
-fn defines_engine_abi(archive: &[u8]) -> bool {
+/// The engine ABI is still optional (issue I-15), so this chooses between the
+/// real declarations and the not-implemented fallbacks; it must not mistake a
+/// string in `.rodata` for a definition, or the crate would stop using the
+/// fallback and then fail to link.
+fn defines_engine_abi(symbols: &SymbolTable) -> bool {
+    assert!(!ENGINE_ABI_SYMBOLS.is_empty());
     ENGINE_ABI_SYMBOLS
         .iter()
-        .all(|symbol| contains(archive, symbol.as_bytes()))
+        .all(|symbol| symbols.defines(symbol))
 }
 
 /// Fails the build with a sentence, not a linker error, when the archive is
 /// missing part of the handle ABI that `src/engine/handles.rs` links against.
-fn assert_handle_abi(archive: &[u8]) {
-    let missing: Vec<&str> = HANDLE_ABI_SYMBOLS
-        .iter()
-        .copied()
-        .filter(|symbol| !contains(archive, symbol.as_bytes()))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "libinferno_core.a does not export the handle C ABI ({missing:?}); \
-         core/src/c_api.zig must `export` those symbols"
-    );
+///
+/// One assertion per symbol: a partial export has to name the symbol that is
+/// missing, because "some of the ABI is absent" is the state that can go
+/// unnoticed.
+fn assert_handle_abi(symbols: &SymbolTable) {
+    assert!(!HANDLE_ABI_SYMBOLS.is_empty());
+    for symbol in HANDLE_ABI_SYMBOLS {
+        assert!(
+            symbols.defines(symbol),
+            "libinferno_core.a does not define the handle C ABI symbol `{symbol}`; \
+             core/src/c_api.zig must `export` it"
+        );
+    }
+}
+
+/// The archive's defined symbol names, with a documented weaker fallback.
+///
+/// The primary path runs `nm -g --defined-only` and keeps the *text* symbols
+/// only. That answers the question the linker will ask: is this name defined
+/// as a function? A byte scan of the archive cannot tell a definition from a
+/// string literal or from a longer symbol with the name as its prefix, so it
+/// can only false-pass.
+///
+/// The fallback is for a machine without GNU `nm` (or with an `nm` that does
+/// not understand Zig's archive format): it scans the archive bytes, which is
+/// what this script used to do unconditionally. It cannot false-fail, but a
+/// machine on that path gets the old false-pass risk back, so it prints a
+/// warning naming the limitation.
+struct SymbolTable {
+    /// `Some` when `nm` answered: exactly the global text symbols it defined.
+    defined: Option<BTreeSet<String>>,
+    /// The archive bytes; read only when the fallback is in use.
+    archive: Vec<u8>,
+}
+
+impl SymbolTable {
+    /// Reads the definitions in `archive`.
+    fn load(archive: &Path) -> SymbolTable {
+        assert!(!archive.as_os_str().is_empty());
+        if let Some(defined) = defined_symbols(archive) {
+            SymbolTable {
+                defined: Some(defined),
+                archive: Vec::new(),
+            }
+        } else {
+            println!(
+                "cargo:warning=`nm -g --defined-only` is unavailable; checking ABI symbols by \
+                 scanning the archive bytes. That cannot false-fail but can false-pass when a \
+                 name appears without a definition, so install binutils for a strict check"
+            );
+            SymbolTable {
+                defined: None,
+                archive: std::fs::read(archive).expect("the Zig static library is readable"),
+            }
+        }
+    }
+
+    /// True when `symbol` is defined in the archive.
+    fn defines(&self, symbol: &str) -> bool {
+        assert!(!symbol.is_empty());
+        match &self.defined {
+            Some(defined) => defined.contains(symbol),
+            None => contains(&self.archive, symbol.as_bytes()),
+        }
+    }
+}
+
+/// Every defined global text symbol `nm` reports for `archive`, or `None` when
+/// `nm` cannot be run or does not understand the archive.
+///
+/// `nm -g --defined-only` prints one `<address> <type> <name>` line per
+/// definition and omits undefined references. The `T` filter keeps the check to
+/// functions: a data object with a function's name would satisfy the linker but
+/// not a call. Symbol names are compared exactly (`BTreeSet` lookup), never by
+/// substring.
+fn defined_symbols(archive: &Path) -> Option<BTreeSet<String>> {
+    assert!(!archive.as_os_str().is_empty());
+    let output = Command::new("nm")
+        .arg("-g")
+        .arg("--defined-only")
+        .arg(archive)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut defined = BTreeSet::new();
+    for line in text.lines() {
+        // Archive member headers (`/path/member.o:`) and blank lines have no
+        // symbol fields; skipping them without an assertion also tolerates any
+        // future `nm` decoration that does not look like a symbol line.
+        let mut fields = line.split_whitespace();
+        let (Some(address), Some(kind), Some(name)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !address
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if kind == "T" {
+            defined.insert(name.to_owned());
+        }
+    }
+    Some(defined)
 }
 
 /// Reports whether `haystack` contains `needle`.
+///
+/// Only the fallback path uses this; the primary `nm` path compares exact
+/// symbol names and never scans bytes.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     assert!(!needle.is_empty());
     if needle.len() > haystack.len() {
