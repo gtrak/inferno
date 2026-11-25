@@ -86,6 +86,26 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 9 — I-017c E: the first real layer OUTPUT — merged ab9b3bc
+
+**Layer 0's GDN block runs on the checkpoint's own BF16 bytes.** Output vs `ref/gdn.forward` (the authority) fed
+the same nine tensors widened: **relative RMS 4.035e-3**, max|out| 0.015442, finite, two runs from a zeroed cache
+bit-identical. Per-tensor context: out_proj 1.576e-3, qkv 1.637e-3, z 1.631e-3, b 1.657e-3, a 1.576e-3,
+parameters 0.
+
+How to read 4.035e-3: it is ~2.5x one projection's BF16 rounding, which is the signature of dtype propagation
+through a real computation. A mis-indexed block - wrong offset, stride, row split or column order - would be
+O(0.3-1), two orders of magnitude away. This is the first end-to-end number that says a whole block computes the
+right answer, not just that its inputs bind.
+
+Invariant 1 verified, not asserted: `gdnBlock` dispatches on the weight source and drives the SAME kernels the
+fixture path uses (gdn_conv -> prepare -> decay -> prefill/chunked UT-scan -> gate_norm). Parameters widened once
+at bind (197 KB), never per forward and never on the device.
+
+Head bits re-verified unchanged; tiny-fixture path untouched. `forwardLayers` still refuses, but now names the
+phases genuinely missing: hyperMix (norm/mix_down/mix_up/inject), inject, and moeBlock (router, shared expert,
+routed NVFP4).
+
 ## Stage 8 — I-017c C/D: head inside Model::forward; state reservation fixed — merged 7b72354
 
 **M1 (stage C):** the head runs INSIDE `Model::forward`; `Loaded` fields audited at construction (the missing
