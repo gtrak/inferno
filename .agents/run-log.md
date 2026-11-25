@@ -86,6 +86,33 @@ classification still agrees with the old one.
 Also required the witness ordering to be defined explicitly (FNV over offset/length/bytes in ascending
 offset per rank), and a mismatch to be stop-and-report rather than a tolerance.
 
+## Stage 15 — I-017c L: modules term + routed experts THROUGH THE TIER — merged f9f97b0
+
+**M1: the modules term, measured.** `mem/module_reserve.zig::measure` loads every embedded cubin, reads
+cuMemGetInfo before/after, unloads: **25,165,824 B per rank** (2,097,152 B if the pool already exists). It is a
+driver pool, not a sum - ten cubin images total 3.2 MB but the per-context pool costs 24 MiB from clean, and the
+forward's 8 loads cost the same, so reserving the whole table is the worst case and cannot drift when the kernel list
+changes. Placement now asserts `device_bytes + workspace + modules <= vram`. The model also takes 6,932,192 B of
+small chunks (2 MiB pages, measured), so workspace grew 32 -> 48 MiB, itemised in code.
+
+New pinned numbers: hot **3,443** of 6,144, cold 2,701, extents 42,382, windows 84, resident 16,340,392,392 B/rank,
+fleet 65,361,569,568 B. **The pool that now fits is 10 slabs = one token's full top-10 route** (45,678,592 B free
+beside the arena, where stage K had 3,735,552 B - not one slab).
+
+**M2: routed experts through the tier, green.** 5 tokens, 17 hot + 33 cold selected, **23 cold slabs fetched**:
+router 8.112e-7, gate/up 9.067e-7, activation 1.274e-6, down 1.306e-6, **combined 1.372e-6**. First real read of
+non-resident weights.
+
+**Three defects only the tier could surface:** the cold-staging assert used the PLANNED slab size (2,611,212) instead
+of the shipped 2,764,884 and panicked on the first fetch; `MoeReport.finite` used `provider.finite &
+(output_finite << 3)`, erasing bits 0..2 and reporting a healthy block as 0x8; and the combined oracle used
+`ref_moe.forward_experts`, which re-reads each expert's weights - impossible with one shared dequant buffer, so every
+expert was recomputed from the last fetched.
+
+**Assertion change, reviewed:** load_real no longer demands rank symmetry of free VRAM (a concurrent 2 MiB page moves
+a slab - how I-043 surfaced). The replacement is narrower than tolerance: each rank's shortfall must be a WHOLE number
+of the core's `slab_bytes`, and the fleet total must equal baseline minus the slabs given up.
+
 ## Stage 14 — I-017c K: borrowed tier + cold-slab proof; the fetch pool is blocked — merged 4d16ff5
 
 **M1 green.** `ExpertTier.initOnArena(...)` borrows the load arena and the workspace pool, allocating only the pinned
