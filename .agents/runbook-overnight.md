@@ -25,8 +25,21 @@ Target end state: `.agents/design/target-state.md`. Alignment instrument: the ex
 - If a lane returns "could not finish X", the parent splits X and says so — it does not silently retry
   the same larger task.
 - Partial value is banked immediately: green + measured work gets committed before the next attempt.
-- **Never trust a worker's green.** After each lane I re-run: `zig build test --summary all`,
-  `cargo test`, `bash tools/gate.sh`, and record the numbers in the run log.
+- **Do not re-run a gate the worker already ran** (user, 2026-11-25, twice). It is a duplicate cost and it
+  verifies the wrong thing: a gate says "still green", which the worker already told me. The value after a
+  lane lands is in **reviewing the code**, which a gate cannot do.
+- **What review means** (the thing that actually catches problems):
+  1. Read the diff, not just the summary. Look for: assertions weakened or removed, tests skipped or
+     deleted, test counts dropping without a name, behaviour changed inside a "no behaviour change" issue,
+     silent fallbacks, swallowed errors, new `TODO`s, magic numbers, hard-coded paths, unguarded casts.
+  2. Check that new tests can FAIL. A test that cannot fail is the silence-as-pass class. For a `compile_fail`
+     doctest, prove the failure is the intended error (E0277) and not an unresolved import — that exact bug
+     already happened once in I-039.
+  3. Verify claims by **inspection**, not by re-running: grep counts, `nm` on the archive the worker already
+     built, reading the test bodies, comparing against the invariant list.
+  4. Spot-run something only when the worker's claim is both load-bearing and unverified by any pasted
+     output — and say which claim you are spot-checking and why.
+- Record what the review found in the run log, including "no findings" when that is true.
 - Merge discipline: commit on the lane branch, `git merge --no-ff` into main, reset all slots to main.
 - Every dispatch must carry: the spec path, the acceptance gates, the two measurement traps, G3 (bulk
   paths take an arena), and "state plainly what you could not do".
