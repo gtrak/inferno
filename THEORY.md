@@ -119,6 +119,42 @@ Two different things, and they must not be blended:
 **Net:** the ledger's ~205 tok/s single-stream design estimate stands. 150 tok/s at 262k is **not** ruled out by bytes;
 it is bounded by the indexer's 2.6 ms and by how much of the tier is pinned. My earlier replacement table is withdrawn.
 
+### The 205 tok/s estimate and the measured indexer are inconsistent (2026-11-26)
+
+Summing the design's own 262k budget with the *measured* terms:
+
+| term | ms/token | source |
+|---|---:|---|
+| weight read, rung-2 requantised (5.00 GB at 1,792 GB/s) | 2.79 | ledger |
+| GDN state stream, per rank | 0.20 | I-009 |
+| KV working-set read, bf16 48 MiB at 427 GB/s | 0.118 | measured working set |
+| 4-GPU comms | ~1.0 | ledger |
+| **indexer scan** | **2.619** | I-026, measured at 262k |
+| **total** | **6.73** | **~149 tok/s** |
+
+So the ledger's ~205 tok/s is the number you get with a *fast* indexer: at its memory bound (96 MiB/token = 0.24 ms)
+the total is ~4.3 ms = 232 tok/s, and with block scoring sharded 4x across ranks (0.65 ms) it is ~4.8 ms = 210 tok/s.
+**With the indexer as measured, the 262k ceiling is ~149 tok/s - i.e. the 150 tok/s target sits exactly on the ceiling,
+with no margin.** That restates the target question: it is not "can we reach 150", it is "the indexer has to come down
+or 150 is a coin flip".
+
+**Design consequence, so the lever order is not decorative:** indexer block scoring is now on the critical path to the
+target, not a nice-to-have. 4x off its own memory bound means the work exists to be found - per-block scoring is
+independent across blocks, so sharding it across ranks and merging a 512-entry top-k is the named shape.
+
+### CUDA graphs and the expert tier collide (design constraint, 2026-11-26)
+
+The lever survey puts CUDA graphs first for decode (1.5-2x c1) and the plan schedules them at I-019. But a graph cannot
+capture **data-dependent work with host-side barriers**, and tonight's MoE path is exactly that: the router picks
+different experts per token, the LRU evicts different slabs, and `prefetch` queues H2D from a rotating bounce then
+synchronises (I-044's barrier is host-side by construction).
+
+Consequence: **graphs can only cover the static prefix** (norms, projections, attention over a fixed working set) while
+experts are fetched eagerly - unless the routed set is resident, which is a *capacity* decision (EP=4 plus enough pinned
+tier) feeding a *speed* decision. So "make experts resident" is not only about avoiding cold fetches; it is the
+precondition for the largest single decode lever. Any design that keeps 91 % of selections cold should not expect the
+graph multiplier, and should not claim it.
+
 ## 3. Prefill ceiling (compute bound)
 
 Active parameters per token: experts 10/512 × 40.3 B = 0.79 B, dense 3.63 B,
