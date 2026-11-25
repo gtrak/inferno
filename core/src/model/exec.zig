@@ -2117,12 +2117,52 @@ pub const Model = struct {
     /// the change if VRAM pressure at 262k demands the 225 MiB/rank back. This
     /// function refuses a sliced bind by name rather than answering from a
     /// quarter activation.
-    fn moeBlockLoaded(self: *Model, layer: LoadedLayer, tokens: u32) !void {
+    /// One routed expert's dequantised weights, staged by the caller. Both
+    /// matrices are BF16 without the per-tensor scale: an e2m1 value times a
+    /// ue4m3 block scale is exact in BF16, and the f32 `weight_scale_2` rides
+    /// in the GEMM epilogue, exactly as `moe_dense_f32_gemm`'s exact path
+    /// documents. The caller owns the buffers; this file only reads them.
+    pub const RoutedExpert = struct {
+        gate_up: Bf16Matrix,
+        down: Bf16Matrix,
+        gate_up_scale: f32,
+        down_scale: f32,
+    };
+
+    /// The routed block's weight source. It owns *where* an expert's bytes
+    /// live — the hot/cold tier in `model/multi.zig`, driven by `model/loaded.zig`
+    /// — and this file owns the arithmetic. There is no second expert path:
+    /// the router's ids are what `prepare` receives, and every selected expert
+    /// arrives through `fetch`.
+    pub const ExpertProvider = struct {
+        user: *anyopaque,
+        /// Experts that can be resident at once: the caller's fetch-pool size.
+        capacity: u32,
+        /// Makes a batch of one token's selected experts resident before the
+        /// products. Never called with more than `capacity` ids.
+        prepare: *const fn (user: *anyopaque, selected: []const u32) anyerror!void,
+        /// The dequantised, device-resident weights of one selected expert.
+        fetch: *const fn (user: *anyopaque, expert: u32) anyerror!RoutedExpert,
+        /// Called after one (expert, token)'s products, before the next expert
+        /// overwrites the per-expert scratch: `[2 * intermediate]`,
+        /// `[intermediate]` and `[hidden]` f32 views.
+        observe: *const fn (
+            user: *anyopaque,
+            expert: u32,
+            token: u32,
+            gate_up: cuda_context.DeviceBuffer,
+            act: cuda_context.DeviceBuffer,
+            down: cuda_context.DeviceBuffer,
+        ) anyerror!void,
+    };
+
+    /// The MoE block's router logits on a loaded layer (the shared-expert and
+    /// routed halves both read them).
+    fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
         assert(tokens > 0);
         assert(layer.index < self.plan.layer_count);
 
         const hidden: u32 = self.config.hidden_size;
-        const shared: u32 = self.config.shared_expert_intermediate_size;
         const router = layer.findKind(.router) orelse return error.LayerNotBound;
         if (router.cols != hidden or router.rows != self.config.num_experts) {
             return error.LayerNotBound;
@@ -2134,14 +2174,29 @@ pub const Model = struct {
             router,
             &self.state.moe_logits,
             tokens,
+            1.0,
         );
+    }
+
+    /// The shared expert's gate, up, `silu`, down and sigmoid gate weight, with
+    /// no combine: the routed half adds its sum through the same
+    /// `model_moe_combine` launch.
+    fn loadedSharedExpert(self: *Model, layer: LoadedLayer, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(layer.index < self.plan.layer_count);
+
+        const hidden: u32 = self.config.hidden_size;
+        const shared: u32 = self.config.shared_expert_intermediate_size;
         const gate = layer.findKind(.shared_gate) orelse
             return error.LayerNotBound;
         const up = layer.findKind(.shared_up) orelse return error.LayerNotBound;
         const down = layer.findKind(.shared_down) orelse
             return error.LayerNotBound;
-        const logit = layer.params.shared_gate orelse
+        if (layer.params.shared_gate == null) {
             return error.LayerNotBound;
+        } else {
+            assert(layer.params.shared_gate != null);
+        }
         if (gate.rows != shared or up.rows != shared or
             gate.cols != hidden or up.cols != hidden or
             down.rows != hidden or down.cols != shared)
@@ -2167,7 +2222,25 @@ pub const Model = struct {
             down,
             &self.state.moe_shared_out,
             tokens,
+            1.0,
         );
+    }
+
+    /// One combine launch: the routed sum in router slot order plus the
+    /// sigmoid-gated shared expert. `top_k = 0` is the routed-absent form.
+    fn combineLoaded(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        top_k: u32,
+        out: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(tokens > 0);
+        assert(layer.index < self.plan.layer_count);
+
+        const logit = layer.params.shared_gate orelse
+            return error.LayerNotBound;
+        assert(out.bytes >= @as(u64, tokens) * self.config.hidden_size * 4);
         try glue.launchMoeCombine(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -2177,10 +2250,182 @@ pub const Model = struct {
             self.state.moe_shared_out.pointer,
             logit.pointer,
             self.state.stream_in.pointer,
-            self.state.moe_shared_gated.pointer,
+            out.pointer,
             tokens,
-            hidden,
+            self.config.hidden_size,
+            top_k,
+        );
+    }
+
+    fn moeBlockLoaded(self: *Model, layer: LoadedLayer, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(layer.index < self.plan.layer_count);
+
+        try self.loadedRouter(layer, tokens);
+        try self.loadedSharedExpert(layer, tokens);
+        try self.combineLoaded(layer, tokens, 0, &self.state.moe_shared_gated);
+    }
+
+    /// The **whole** routed MoE block over a loaded layer: router logits and
+    /// top-k, the shared expert, every selected expert fetched through the
+    /// tier's provider, and the one combine that adds them. Writes
+    /// `stream_out`; this is the loaded path's MoE, not a second one.
+    ///
+    /// The provider is called once per token (`prepare`) so a token's selected
+    /// experts are resident together, then once per selected expert
+    /// (`fetch`), and once after each expert's products (`observe`). That
+    /// ordering is what lets a 12-slab fetch pool serve a 10-expert route.
+    pub fn runLoadedMoe(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        provider: ExpertProvider,
+    ) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        const layer = loaded.layer(index) orelse return error.LayerNotBound;
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const top_k: u32 = self.config.num_experts_per_tok;
+        assert(top_k > 0);
+
+        try self.loadedRouter(layer, tokens);
+        try self.loadedSharedExpert(layer, tokens);
+        try moe.launchRouterTopk(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.moe_logits,
+            &self.state.moe_indices,
+            &self.state.moe_weights,
+            tokens,
+            self.config.num_experts,
+            self.config.num_experts,
+            top_k,
+        );
+        const count: usize = @as(usize, tokens) * top_k;
+        assert(self.moe_selected.len >= count);
+        try self.state.downloadRaw(
+            &self.state.moe_indices,
+            std.mem.sliceAsBytes(self.moe_selected[0..count]),
+        );
+        assert(provider.capacity > 0);
+        if (provider.capacity > top_k) {
+            return error.ProviderCapacityTooLarge;
+        } else {
+            assert(provider.capacity <= top_k);
+        }
+        for (0..tokens) |token_index| {
+            const token: u32 = @intCast(token_index);
+            const selected = self.moe_selected[token_index * top_k ..][0..top_k];
+            for (selected) |expert| {
+                assert(expert < self.config.num_experts);
+            }
+            // The fetch pool is smaller than one token's route in the worst
+            // case, so the route is prepared and computed in pool-sized
+            // batches. An expert computed in an earlier batch is already in
+            // `moe_expert_out`, so nothing is recomputed.
+            var first: usize = 0;
+            while (first < selected.len) {
+                const end = @min(first + provider.capacity, selected.len);
+                const batch = selected[first..end];
+                assert(batch.len <= provider.capacity);
+                try provider.prepare(provider.user, batch);
+                for (batch) |expert| {
+                    const weights = try provider.fetch(provider.user, expert);
+                    try self.routedExpertRow(
+                        weights,
+                        expert,
+                        token,
+                        tokens,
+                        provider,
+                    );
+                }
+                first = end;
+            }
+        }
+        try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
+        assert(self.state.stream_out.bytes >=
+            @as(u64, tokens) * hidden * 4);
+        assert(self.state.moe_expert_out.bytes >=
+            @as(u64, self.config.num_experts) * tokens * hidden * 4);
+        assert(intermediate <= self.config.moe_intermediate_size);
+    }
+
+    /// One selected expert's products for one token, into the
+    /// `[expert][token][hidden]` combine layout. The per-expert scratch is
+    /// reused, so `observe` runs before the next expert overwrites it.
+    fn routedExpertRow(
+        self: *Model,
+        weights: RoutedExpert,
+        expert: u32,
+        token: u32,
+        tokens: u32,
+        provider: ExpertProvider,
+    ) !void {
+        assert(token < tokens);
+        assert(expert < self.config.num_experts);
+
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        assert(weights.gate_up.rows == 2 * intermediate);
+        assert(weights.gate_up.cols == hidden);
+        assert(weights.down.rows == hidden);
+        assert(weights.down.cols == intermediate);
+        assert(weights.gate_up_scale > 0);
+        assert(weights.down_scale > 0);
+        const row = state_module.view(
+            &self.state.stream_in,
+            @as(u64, token) * hidden * 4,
+            @as(u64, hidden) * 4,
+        );
+        const gate_up = state_module.view(
+            &self.state.moe_gate_up,
             0,
+            @as(u64, 2 * intermediate) * 4,
+        );
+        const act = state_module.view(
+            &self.state.moe_act,
+            0,
+            @as(u64, intermediate) * 4,
+        );
+        try self.denseF32(
+            &row,
+            weights.gate_up,
+            &gate_up,
+            1,
+            weights.gate_up_scale,
+        );
+        try moe.launchSiluMul(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &gate_up,
+            1,
+            intermediate,
+            &act,
+        );
+        const down = state_module.view(
+            &self.state.moe_expert_out,
+            (@as(u64, expert) * tokens + token) * hidden * 4,
+            @as(u64, hidden) * 4,
+        );
+        try self.denseF32(
+            &act,
+            weights.down,
+            &down,
+            1,
+            weights.down_scale,
+        );
+        try provider.observe(
+            provider.user,
+            expert,
+            token,
+            gate_up,
+            act,
+            down,
         );
     }
 
@@ -2222,25 +2467,30 @@ pub const Model = struct {
                 token * slot_bytes + half_bytes,
                 half_bytes,
             );
-            try self.denseF32(&row, gate, &gate_row, 1);
-            try self.denseF32(&row, up, &up_row, 1);
+            try self.denseF32(&row, gate, &gate_row, 1, 1.0);
+            try self.denseF32(&row, up, &up_row, 1, 1.0);
         }
     }
 
-    /// `out = activation x weight^T` through the exact f32 path over bf16
-    /// weights. One row per token, `weight.rows` columns, `weight.cols` deep.
+    /// `out = scale * activation x weight^T` through the exact f32 path over
+    /// bf16 weights. One row per token, `weight.rows` columns, `weight.cols`
+    /// deep. `scale` is the checkpoint's per-tensor `weight_scale_2` for a
+    /// routed expert and 1 for every BF16 dense/shared weight.
     fn denseF32(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
         weight: Bf16Matrix,
         out: *const cuda_context.DeviceBuffer,
         tokens: u32,
+        scale: f32,
     ) !void {
         assert(tokens > 0);
         assert(weight.cols == self.config.hidden_size or
-            weight.cols == self.config.shared_expert_intermediate_size);
+            weight.cols == self.config.shared_expert_intermediate_size or
+            weight.cols == self.config.moe_intermediate_size);
         assert(x.bytes >= @as(u64, tokens) * weight.cols * 4);
         assert(out.bytes >= @as(u64, tokens) * weight.rows * 4);
+        assert(scale > 0);
 
         try moe.launchDenseF32(
             &self.moe_kernels,
@@ -2248,7 +2498,7 @@ pub const Model = struct {
             x,
             &weight.data,
             out,
-            1.0,
+            scale,
             tokens,
             weight.rows,
             weight.cols,

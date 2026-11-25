@@ -242,6 +242,8 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
 
     check_gdn_block(&mut model);
     check_phases(&mut model);
+    check_cold_slab(&mut model);
+    check_routed_moe(&mut model);
 }
 
 /// Layer 0's GatedDeltaNet block over the real bytes: run it, report its
@@ -371,6 +373,98 @@ fn check_phases(model: &mut LoadedModel) {
     assert_eq!(report.shared_act_rel_rms, again.shared_act_rel_rms);
     assert_eq!(report.shared_down_rel_rms, again.shared_down_rel_rms);
     assert_eq!(report.shared_rel_rms, again.shared_rel_rms);
+}
+
+/// One cold expert's slab image, assembled from the mapping and dequantised
+/// twice: through the slab's layout offsets and straight from the checkpoint's
+/// own tensors. Zero relative RMS is the claim: the image is the checkpoint's
+/// bytes in the slab's order.
+fn check_cold_slab(model: &mut LoadedModel) {
+    // Expert 128 is the first cold one: the rank's own hot shard is 0..127.
+    let report = model
+        .cold_slab(0, 128)
+        .expect("the cold slab assembles and dequantises");
+    assert_eq!(0, report.layer);
+    assert_eq!(128, report.expert);
+    assert_eq!(12, report.records, "a slab is twelve tensors");
+    assert_eq!(0.0, report.rel_rms, "the image is not the checkpoint bytes");
+    assert!(
+        report.covered_bytes > 0 && report.covered_bytes < report.slab_bytes,
+        "the covered bytes must be the payload, short of the page-rounded slab"
+    );
+    eprintln!(
+        "cold slab expert {}: {} records, {} of {} B covered, digest {:#x}, rel_rms {:.3e}",
+        report.expert,
+        report.records,
+        report.covered_bytes,
+        report.slab_bytes,
+        report.image_digest,
+        report.rel_rms,
+    );
+}
+
+/// Layer 0's whole routed MoE block through the all-512 tier: 128 hot slabs
+/// from the load arena, 384 cold slabs pinned and fetched through a 12-slab
+/// pool. Every selected expert is measured against `ref/moe.zig` over the same
+/// checkpoint bytes, and the route's own hot/cold choices are counted.
+fn check_routed_moe(model: &mut LoadedModel) {
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let report = match model.run_moe(LINEAR_LAYER, &ids) {
+        Ok(report) => report,
+        // NOT a skip. This test exists to prove the hot/cold tier serves real
+        // routed experts, so "no pool to measure" must fail: a test that prints
+        // BLOCKED and returns is green while the campaign's critical path is
+        // broken, which is the silence-as-pass class this repo keeps paying for.
+        //
+        // The cause is a missing term, not a small pool: after the load arena and
+        // the model's own kernel modules, free VRAM is 3,735,552 B against a
+        // 2,768,896 B slab. `workspace_bytes` promises 32 MiB that the modules
+        // consume, so the plan must reserve BOTH.
+        Err(inferno_host::load::LoadError::Refused) => panic!(
+            "layer 0 routed MoE is BLOCKED: the placement's workspace is consumed by the \
+             model's own kernel modules, so no fetch pool exists to measure. Reserve the \
+             modules' measured footprint in the plan (see the run log, the third missing \
+             VRAM term after state and workspace) - do not shrink the pool here."
+        ),
+        Err(error) => panic!("layer 0's routed block ran and failed: {error:?}"),
+    };
+    assert_eq!(LINEAR_LAYER, report.layer);
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(
+        0xf, report.finite,
+        "a routed product or the block output is not finite"
+    );
+    assert_eq!(128, report.hot_slabs, "layer 0's hot shard is one rank");
+    assert_eq!(384, report.cold_slabs, "the rest of the 512 experts");
+    assert_eq!(
+        10 * ids.len() as u32,
+        report.hot_selected + report.cold_selected,
+        "every token routes ten experts"
+    );
+    assert!(
+        report.cold_fetched <= report.cold_selected,
+        "a cold slab already in the pool is not fetched again"
+    );
+    for (name, value) in [
+        ("router", report.router_rel_rms),
+        ("gate/up", report.gate_up_rel_rms),
+        ("activation", report.act_rel_rms),
+        ("down", report.down_rel_rms),
+        ("combined MoE", report.combined_rel_rms),
+    ] {
+        assert!(value.is_finite(), "{name}: relative RMS is not finite");
+        eprintln!("layer 0 routed MoE {name}: rel_rms {value:.3e}");
+    }
+    eprintln!(
+        "layer 0 routed MoE: {} tokens, pool {}, hot {} cold {} selected, {} cold fetched, \
+         elapsed {} ns",
+        report.tokens,
+        report.pool_slots,
+        report.hot_selected,
+        report.cold_selected,
+        report.cold_fetched,
+        report.elapsed_ns,
+    );
 }
 
 /// The checkpoint's directory, or a skip.

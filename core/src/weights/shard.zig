@@ -712,6 +712,107 @@ pub fn slabBytes(subject: *const manifest.Manifest) !u64 {
     return total;
 }
 
+/// One of the four tensors a quantized projection contributes to a slab.
+/// Declaration order is the walk's order: the walk emits these four in this
+/// order for gate, then up, then down.
+pub const SlabPart = enum { weight, weight_scale, weight_scale_2, input_scale };
+
+/// One tensor inside an expert slab, with its in-slab byte offset.
+///
+/// This is the layout the loader's `ExtentSink` computes while it copies: the
+/// offset is `alignForward(cursor, alignment_bytes)` and the cursor advances by
+/// the tensor's byte length. The accessor exists so a consumer that has to
+/// build a cold slab image (the loaded path's all-512 tier, test-only until
+/// Rust's staging pipeline owns it) uses that same rule instead of a second
+/// one.
+pub const SlabRecord = struct {
+    ref: manifest.TensorRef,
+    part: SlabPart,
+    /// 0 gate, 1 up, 2 down.
+    projection: u8,
+    /// Byte offset inside the slab.
+    offset: u64,
+    bytes: u64,
+};
+
+/// The twelve tensors of one (layer, expert) slab, in the walk's order, with
+/// their in-slab offsets. Returns the number written; a short buffer is
+/// `slab_layout_mismatch` rather than a truncated layout.
+pub fn slabRecords(
+    subject: *const manifest.Manifest,
+    layer_index: u32,
+    expert_in_layer: u32,
+    out: []SlabRecord,
+) !u32 {
+    assert(layer_index < subject.layers.len);
+    assert(expert_in_layer < subject.layers[layer_index].experts.len);
+
+    const layer = &subject.layers[layer_index];
+    const expert = &layer.experts[expert_in_layer];
+    const projections = [_]manifest.QuantizedProjection{
+        expert.gate_proj,
+        expert.up_proj,
+        expert.down_proj,
+    };
+    var cursor: u64 = 0;
+    var count: u32 = 0;
+    for (projections, 0..) |projection, projection_index| {
+        const refs = [_]manifest.TensorRef{
+            projection.weight,
+            projection.weight_scale,
+            projection.weight_scale_2,
+            projection.input_scale,
+        };
+        for (refs, 0..) |ref, part_index| {
+            if (ref.isEmpty()) {
+                return ShardError.slab_layout_mismatch;
+            } else {
+                assert(!ref.isEmpty());
+            }
+            if (count >= out.len) {
+                return ShardError.slab_layout_mismatch;
+            } else {
+                assert(count < out.len);
+            }
+            const offset = std.mem.alignForward(u64, cursor, alignment_bytes);
+            out[count] = .{
+                .ref = ref,
+                .part = @enumFromInt(part_index),
+                .projection = @intCast(projection_index),
+                .offset = offset,
+                .bytes = ref.byte_len,
+            };
+            cursor = offset + ref.byte_len;
+            count += 1;
+        }
+    }
+    // The accessor and the sizing formula are one arithmetic: the twelve
+    // tensors plus their alignment padding are at least the raw payload and
+    // fit the page-rounded stride the arena allocates for them.
+    const raw = try slabBytes(subject);
+    if (cursor < raw or cursor > placement.slabStrideBytes(raw)) {
+        return ShardError.slab_layout_mismatch;
+    } else {
+        assert(cursor >= raw);
+    }
+    return count;
+}
+
+/// Bytes one shipped slab image occupies, alignment included: the last
+/// record's end. `slabBytes` is the raw tensor payload; the walk aligns every
+/// tensor to `alignment_bytes`, so an image is a little larger and it is this
+/// number, not the raw sum, that has to fit a tier slot.
+pub fn slabImageBytes(subject: *const manifest.Manifest) !u64 {
+    assert(subject.layers.len > 0);
+    assert(subject.layers[0].experts.len > 0);
+
+    var records: [12]SlabRecord = undefined;
+    const count = try slabRecords(subject, 0, 0, records[0..]);
+    assert(count == records.len);
+    const last = records[count - 1];
+    return last.offset + last.bytes;
+}
+
 /// Bytes every rank's share of the text path should total: the whole checkpoint
 /// text bytes, less what the splits take away three quarters of.
 ///
