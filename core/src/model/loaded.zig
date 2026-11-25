@@ -1226,9 +1226,13 @@ pub const Model = struct {
     /// block can be measured now without inventing a second production loader.
     ///
     /// The fetch pool is the workspace beside the arena — `workspace_bytes` of
-    /// the placement, which at the shipped 2,768,896 B stride is 12 slabs. The
-    /// tier never allocates a second weight arena: `initOnArena` borrows both
-    /// device regions and owns only the pinned host tier.
+    /// the placement, which is 48 MiB because it also carries this block's
+    /// staging; the plan's measured modules term is paid before it, so the
+    /// free VRAM found here is the workspace itself. At the shipped
+    /// 2,768,896 B stride that is 18 slabs of room, and the pool is capped at
+    /// one token's route (`num_experts_per_tok` = 10). The tier never
+    /// allocates a second weight arena: `initOnArena` borrows both device
+    /// regions and owns only the pinned host tier.
     fn openTier(self: *Model) !void {
         assert(self.forward_ready);
         assert(!self.tier_ready);
@@ -1267,17 +1271,18 @@ pub const Model = struct {
         }
         const fixed_region = rank.state_offset - @as(u64, hot) * stride;
         const hot_region = viewOf(self.arena, fixed_region, hot_bytes);
-        // The fetch pool is measured, not assumed: the placement's 32 MiB
-        // workspace is the budget, but the driver's own allocations after the
-        // load leave less than that free, so the pool is the largest number of
-        // slabs that fits with a small reserve — at most one token's route.
+        // The fetch pool is measured, not assumed: the placement's 48 MiB
+        // workspace is the budget, and the modules term beside it is already
+        // paid, so the pool is the largest number of slabs that fits — capped
+        // at one token's route.
         const free = self.session.context.free_bytes() catch
             return BindError.Driver;
-        // Measured, and it is a finding worth naming: after the load arena and
-        // the model's own modules, this machine has ~3.7 MB free beside the
-        // arena, not the 32 MiB the placement's workspace reserved. One slab
-        // fits, so the routed block can still be served — one cold expert at a
-        // time, with the pool recycling every fetch.
+        std.debug.print("loaded: fetch pool sees {d} B free beside the arena\n", .{free});
+        // Measured: after the load arena and the model's own modules this is
+        // 45,678,592 B on this machine — the plan's 48 MiB workspace less the
+        // small allocation chunks the model took and plus the stride remainder.
+        // Before stage L it was 3,735,552 B, because the modules were spending
+        // the workspace the placement had promised them.
         const fit = free / stride;
         const wanted = @min(fit, self.exec_model.config.num_experts_per_tok);
         if (wanted == 0) {
@@ -1512,6 +1517,12 @@ pub const Model = struct {
         oracle_scratch: ref_moe.Scratch,
         oracle_gate_up: []f32,
         oracle_down: []f32,
+        /// The routed sum the oracle expects, accumulated one expert at a
+        /// time as the tier serves them. `ref_moe.forward_experts` cannot be
+        /// used here: it re-reads every selected expert's weights, and this
+        /// provider holds one dequantised buffer per projection, so all
+        /// experts would be recomputed from the last one fetched (stage L).
+        oracle_routed: []f32,
         router: []f32,
         shared: SharedWeights,
         device_gate_up: []f32,
@@ -1571,6 +1582,7 @@ pub const Model = struct {
                 .oracle_scratch = undefined,
                 .oracle_gate_up = undefined,
                 .oracle_down = undefined,
+                .oracle_routed = undefined,
                 .router = undefined,
                 .shared = undefined,
                 .device_gate_up = undefined,
@@ -1611,6 +1623,12 @@ pub const Model = struct {
             errdefer allocator.free(provider.oracle_gate_up);
             provider.oracle_down = try allocator.alloc(f32, down_values);
             errdefer allocator.free(provider.oracle_down);
+            provider.oracle_routed = try allocator.alloc(
+                f32,
+                @as(usize, tokens) * hidden,
+            );
+            errdefer allocator.free(provider.oracle_routed);
+            @memset(provider.oracle_routed, 0);
             provider.router = try model.widenIntoAlloc(
                 manifest_layer.router_gate,
                 config.num_experts * hidden,
@@ -1667,6 +1685,7 @@ pub const Model = struct {
             allocator.free(provider.device_gate_up);
             provider.shared.deinit();
             allocator.free(provider.router);
+            allocator.free(provider.oracle_routed);
             allocator.free(provider.oracle_down);
             allocator.free(provider.oracle_gate_up);
             allocator.free(provider.input);
@@ -1829,6 +1848,24 @@ pub const Model = struct {
             };
         }
 
+        /// The router weight this token gave this expert, from the oracle's
+        /// own top-k; null means the provider was asked about an expert the
+        /// reference did not route there, which is a disagreement.
+        fn routerWeight(self: *const TierProvider, token: u32, expert: u32) ?f32 {
+            assert(token < self.tokens);
+            assert(expert < layer_expert_count);
+
+            for (0..self.top_k) |slot| {
+                const at = @as(usize, token) * self.top_k + slot;
+                if (self.oracle_scratch.topk_indices[at] == expert) {
+                    return self.oracle_scratch.topk_values[at];
+                } else {
+                    assert(self.oracle_scratch.topk_indices[at] != expert);
+                }
+            }
+            return null;
+        }
+
         fn observe(
             user: *anyopaque,
             expert: u32,
@@ -1869,6 +1906,15 @@ pub const Model = struct {
                 self.device_down[0..hidden],
                 self.oracle_scratch.down[0..hidden],
             );
+            // The combine multiplies each expert's down product by its router
+            // weight, so the oracle's routed sum is accumulated here, while
+            // this expert's bytes are the ones in the shared oracle buffers.
+            const weight = self.routerWeight(token, expert) orelse
+                return error.RouteDisagreement;
+            for (0..hidden) |column| {
+                self.oracle_routed[token * hidden + column] +=
+                    self.oracle_scratch.down[column] * weight;
+            }
             if (!allFinite(self.device_gate_up[0..@as(usize, 2 * inter)])) {
                 self.finite &= ~@as(u32, 1);
             } else {
@@ -1964,6 +2010,17 @@ pub const Model = struct {
         try self.download(&self.exec_model.state.stream_in, input_host);
         var provider = try TierProvider.init(self, &self.tier.?, layer, tokens, input_host);
         defer provider.deinit();
+        // The reference route comes FIRST: the provider's weighted routed sum
+        // is accumulated while the tier serves each expert, and it needs the
+        // reference's own top-k weights to scale by. The device route is
+        // compared against it after the run.
+        ref_moe.forward_route(
+            provider.input,
+            tokens,
+            &provider.oracle_weights,
+            &provider.oracle_scratch,
+            &provider.oracle_config,
+        );
         self.exec_model.runLoadedMoe(layer, tokens, provider.interface()) catch |err| {
             std.debug.print("loaded: routed moe: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
@@ -1974,13 +2031,6 @@ pub const Model = struct {
         const logits_host = try allocator.alloc(f32, logit_count);
         defer allocator.free(logits_host);
         try self.download(&self.exec_model.state.moe_logits, logits_host);
-        ref_moe.forward_route(
-            provider.input,
-            tokens,
-            &provider.oracle_weights,
-            &provider.oracle_scratch,
-            &provider.oracle_config,
-        );
         const router_rms = relativeRms(
             logits_host,
             provider.oracle_scratch.router_logits[0..logit_count],
@@ -1998,13 +2048,6 @@ pub const Model = struct {
                 }
             }
         }
-        ref_moe.forward_experts(
-            provider.input,
-            tokens,
-            &provider.oracle_weights,
-            &provider.oracle_scratch,
-            &provider.oracle_config,
-        );
         ref_moe.forward_shared(
             provider.input,
             tokens,
@@ -2012,8 +2055,13 @@ pub const Model = struct {
             &provider.oracle_scratch,
             &provider.oracle_config,
         );
+        // The combine multiplies each expert's product by its router weight;
+        // the provider accumulated that weighted sum in `oracle_routed` as it
+        // served each expert, because the shared dequantised buffers cannot
+        // hold every selected expert at once. The shared expert is the
+        // reference's own gated output, the same call `measureShared` uses.
         for (0..@as(usize, tokens) * hidden) |index| {
-            input_host[index] = provider.oracle_scratch.expert_out[index] +
+            input_host[index] = provider.oracle_routed[index] +
                 provider.oracle_scratch.shared_out[index];
         }
         report.* = .{
@@ -2024,7 +2072,11 @@ pub const Model = struct {
             .cold_fetched = provider.cold_fetched,
             .hot_slabs = self.tier.?.hot_slot_count,
             .cold_slabs = @intCast(self.tier.?.host_slot_count),
-            .finite = provider.finite &
+            // Bits 0..2 are the provider's per-product answers; bit 3 is the
+            // block's own output. A mask here would erase the provider's bits
+            // and report a healthy routed block as 0x8 (the stage-L defect:
+            // `& 0x8` keeps only bit 3).
+            .finite = (provider.finite & 0x7) |
                 (@as(u32, @intFromBool(allFinite(output_host))) << 3),
             .pool_slots = provider.pool_slots,
             .router_rel_rms = router_rms,

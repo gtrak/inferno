@@ -31,8 +31,11 @@
 
 const std = @import("std");
 
+const cuda_context = @import("../hw/api.zig").cuda_context;
+const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const device = @import("../hw/api.zig").load_session;
 const manifest = @import("manifest.zig");
+const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
 const shard = @import("shard.zig");
 
@@ -67,7 +70,6 @@ pub export fn inferno_plan_rank_count() u32 {
 /// `cuda_driver.device_count_max`, without putting a CUDA name in this file's
 /// own right: `hw/` is the only place that names the driver.
 fn cuda_device_count_max() u32 {
-    const cuda_driver = @import("../hw/api.zig").cuda_driver;
     assert(cuda_driver.device_count_max > 0);
     return cuda_driver.device_count_max;
 }
@@ -326,9 +328,15 @@ pub export fn inferno_plan_file_at(
 
 /// Builds every rank's plan against `vram_bytes`, which is the caller's
 /// measurement in rank order. A zero entry is measured here instead.
+///
+/// `modules_bytes` is the measured modules term in rank order, or null to
+/// measure it here by loading every embedded cubin into each rank's context.
+/// The production caller passes null: Rust cannot name a CUDA call, and a
+/// modules figure it made up would be the constant this term must never be.
 pub export fn inferno_plan_build(
     session: ?*Session,
     vram_bytes: ?[*]const u64,
+    modules_bytes: ?[*]const u64,
     count: u32,
 ) i32 {
     const self = session orelse return code_invalid_argument;
@@ -344,16 +352,55 @@ pub export fn inferno_plan_build(
         assert(self.shards == null);
     }
 
-    const vrams = measuredVram(supplied[0..shard.rank_count]) catch |err| {
-        std.debug.print("plan: cannot measure free VRAM: {s}\n", .{
-            @errorName(err),
-        });
-        return code_no_devices;
-    };
+    // A caller that measured the modules itself (`modules_bytes`) keeps the
+    // plan runnable on a machine that cannot see four cards; a null pointer
+    // asks the core to measure, which needs every rank's context. The
+    // production path passes null: Rust cannot name a CUDA call.
+    var devices: ?shard.Devices = null;
+    defer if (devices) |*open| open.close();
+    const needs_devices = modules_bytes == null or
+        entriesContainZero(supplied[0..shard.rank_count]);
+    if (needs_devices) {
+        devices = (shard.Devices.open() catch |err| {
+            std.debug.print("plan: cannot open the devices: {s}\n", .{
+                @errorName(err),
+            });
+            return code_no_devices;
+        }) orelse return code_no_devices;
+    } else {
+        assert(devices == null);
+    }
+    const vrams = if (devices) |*open|
+        measuredVram(supplied[0..shard.rank_count], open) catch |err| {
+            std.debug.print("plan: cannot measure free VRAM: {s}\n", .{
+                @errorName(err),
+            });
+            return code_no_devices;
+        }
+    else
+        supplied[0..shard.rank_count].*;
+    // The modules term is measured before the arena exists: every embedded
+    // cubin is loaded into the rank's context and the free-VRAM delta is
+    // handed to the placement beside the workspace (I-017c stage L). It was
+    // never free: the load failed at the first slab without it.
+    var modules: [shard.rank_count]u64 = undefined;
+    if (modules_bytes) |supplied_modules| {
+        for (0..shard.rank_count) |index| {
+            if (supplied_modules[index] == 0) {
+                return code_invalid_argument;
+            } else {
+                assert(supplied_modules[index] > 0);
+            }
+            modules[index] = supplied_modules[index];
+        }
+    } else {
+        modules = devices.?.module_bytes;
+    }
     const plan = shard.plan(
         self.arena.allocator(),
         &self.loaded,
         vrams,
+        modules,
         self.context_tokens,
     ) catch |err| {
         std.debug.print("load: the checkpoint does not fit: {s}\n", .{
@@ -374,25 +421,36 @@ pub export fn inferno_plan_build(
     return code_ok;
 }
 
+/// Whether any supplied figure is zero, which asks for a measurement.
+fn entriesContainZero(entries: []const u64) bool {
+    assert(entries.len == shard.rank_count);
+    assert(entries.len > 0);
+
+    for (entries) |entry| {
+        if (entry == 0) {
+            return true;
+        } else {
+            assert(entry > 0);
+        }
+    }
+    return false;
+}
+
 /// The per-rank free VRAM to decide against: the caller's figure, or the one
-/// measured now for an entry that is zero.
-fn measuredVram(supplied: []const u64) ![shard.rank_count]u64 {
+/// measured now for an entry that is zero. The figures are read before the
+/// module probe, so they are the same pre-module free VRAM the caller saw.
+fn measuredVram(
+    supplied: []const u64,
+    devices: *const shard.Devices,
+) ![shard.rank_count]u64 {
     assert(supplied.len == shard.rank_count);
     assert(supplied.len > 0);
+    assert(devices.ready == shard.rank_count);
 
     var out: [shard.rank_count]u64 = undefined;
-    var measured: ?[shard.rank_count]u64 = null;
     for (0..shard.rank_count) |index| {
         if (supplied[index] == 0) {
-            if (measured == null) {
-                var devices = (try shard.Devices.open()) orelse
-                    return error.no_devices;
-                defer devices.close();
-                measured = devices.free_bytes;
-            } else {
-                assert(measured != null);
-            }
-            out[index] = measured.?[index];
+            out[index] = devices.free_bytes[index];
         } else {
             out[index] = supplied[index];
         }
@@ -613,29 +671,36 @@ test "the session view of the real checkpoint is the walk's own view" {
         );
         return error.SkipZigTest;
     };
-    // The production input is the measured free VRAM, and zero asks for it.
-    // This shard runs with `CUDA_VISIBLE_DEVICES` pinned to one card, where the
-    // measurement cannot be made for all four ranks, so the test falls back to
-    // a fixed figure instead of skipping: what it checks is that the records
-    // agree with each other, and that holds at any VRAM.
-    const zeros = [_]u64{0} ** shard.rank_count;
-    var vram = zeros;
-    if (try shard.Devices.open()) |open| {
-        var devices = open;
-        devices.close();
+    // This shard runs with `CUDA_VISIBLE_DEVICES` pinned to one card, so the
+    // core cannot measure four ranks' free VRAM. The test plans against a
+    // fixed free figure for all four and measures the modules term on the card
+    // it can see: every rank loads the same cubins, so one measurement is the
+    // fleet's, and a guessed modules figure is exactly the defect stage L
+    // removed.
+    var queried: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const count = cuda_driver.query_devices(queried[0..]) catch 0;
+    if (count == 0) {
+        std.debug.print("SKIP: no CUDA device to measure modules on\n", .{});
+        return error.SkipZigTest;
     } else {
-        std.debug.print(
-            "note: fewer than {d} GPUs visible, 16 GiB per rank assumed\n",
-            .{shard.rank_count},
-        );
-        vram = [_]u64{16 * 1024 * 1024 * 1024} ** shard.rank_count;
+        assert(count > 0);
     }
-    return try sessionView(directory, vram);
+    const context = try cuda_context.Context.retain(&queried[0]);
+    defer context.release();
+    const measured = try module_reserve.measure(&context);
+    assert(measured > 0);
+    const vram = [_]u64{16 * 1024 * 1024 * 1024} ** shard.rank_count;
+    const modules = [_]u64{measured} ** shard.rank_count;
+    return try sessionView(directory, vram, modules);
 }
 
 /// The body of the test above, so both the measured and the fixed-VRAM path run
 /// exactly the same assertions.
-fn sessionView(directory: []const u8, vram: [shard.rank_count]u64) !void {
+fn sessionView(
+    directory: []const u8,
+    vram: [shard.rank_count]u64,
+    modules: [shard.rank_count]u64,
+) !void {
     var handle: ?*Session = null;
     try std.testing.expectEqual(
         code_ok,
@@ -646,7 +711,12 @@ fn sessionView(directory: []const u8, vram: [shard.rank_count]u64) !void {
     try std.testing.expect(inferno_plan_file_count(handle) > 0);
     try std.testing.expectEqual(
         code_ok,
-        inferno_plan_build(handle, vram[0..].ptr, shard.rank_count),
+        inferno_plan_build(
+            handle,
+            vram[0..].ptr,
+            modules[0..].ptr,
+            shard.rank_count,
+        ),
     );
     var totals: inferno_load_total = undefined;
     try std.testing.expectEqual(code_ok, inferno_plan_totals(handle, &totals));

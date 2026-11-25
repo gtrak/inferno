@@ -443,6 +443,7 @@ test {
     _ = @import("hw/bench.zig");
     _ = @import("model/config_bridge.zig");
     _ = @import("testing_alloc.zig");
+    _ = @import("mem/module_reserve.zig");
     _ = @import("hw/api.zig").cuda_context;
     _ = @import("hw/api.zig").cuda_driver;
     _ = @import("hw/dl.zig");

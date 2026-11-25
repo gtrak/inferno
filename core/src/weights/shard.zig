@@ -54,6 +54,7 @@ const std = @import("std");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const manifest = @import("manifest.zig");
+const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
 const safetensors = @import("safetensors.zig");
 const testing_alloc = @import("../testing_alloc.zig");
@@ -63,11 +64,24 @@ const assert = std.debug.assert;
 /// Ranks the engine runs on: one per GPU, straight from the placement.
 pub const rank_count: u32 = placement.rank_count;
 
-/// Free VRAM the arena must leave for the forward's workspace: the real path's
-/// one-row head buffers and whatever the driver holds back. `planRank` hands it
-/// to the placement, so the hot set shrinks until the workspace fits beside the
-/// whole KV + state reservation; it is never taken out of the reservation.
-pub const workspace_bytes: u64 = 32 << 20;
+/// Free VRAM the arena must leave for the forward's workspace. `planRank`
+/// hands it to the placement, so the hot set shrinks until the workspace fits
+/// beside the whole KV + state reservation; it is never taken out of the
+/// reservation.
+///
+/// **It is 48 MiB because the routed block is now wired and measured.** The
+/// earlier 32 MiB covered the head path alone: one row of head scratch and the
+/// driver's small allocation chunks, each of which costs a 2 MiB page
+/// (measured: `cuMemAlloc(4096)` moves `cuMemGetInfo` by 2,097,152 B, and the
+/// loaded model's head scratch, widened GDN parameters and shared gate logit
+/// take 6,932,192 B of them). The all-512 expert tier adds the fetch pool,
+/// capped by `num_experts_per_tok` at 10 slabs = 27,688,960 B of the shipped
+/// stride, and the routed block's device staging, 9,830,400 B of bf16
+/// (`2 * 640 * 2560` gate/up and `2560 * 640` down). The sum is 44,451,552 B,
+/// so 48 MiB leaves 5,879,552 B for the module text that materialises on launch.
+/// Every term is measured or derived from the checkpoint's own shape; none is
+/// a slab count.
+pub const workspace_bytes: u64 = 48 << 20;
 
 /// A slab id that is not an expert slab.
 pub const no_slab: u32 = std.math.maxInt(u32);
@@ -1092,6 +1106,7 @@ pub fn plan(
     allocator: std.mem.Allocator,
     loaded: *const manifest.Loaded,
     vrams: [rank_count]u64,
+    modules: [rank_count]u64,
     context_tokens: u32,
 ) !*Shards {
     assert(loaded.files.len > 0);
@@ -1114,12 +1129,19 @@ pub fn plan(
     };
     var ready: u32 = 0;
     errdefer for (self.ranks[0..ready]) |*rank| rank.free(allocator);
+    for (modules, 0..) |module_bytes, index| {
+        std.debug.print(
+            "shard plan: rank {d} vram {d} B, modules {d} B\n",
+            .{ index, vrams[index], module_bytes },
+        );
+    }
     for (0..rank_count) |index| {
         self.ranks[index] = try planRank(
             allocator,
             subject,
             @intCast(index),
             vrams[index],
+            modules[index],
             context_tokens,
             self.slab_bytes,
         );
@@ -1154,11 +1176,13 @@ fn planRank(
     subject: *const manifest.Manifest,
     rank: u32,
     vram_bytes: u64,
+    modules_bytes: u64,
     context_tokens: u32,
     slab_bytes_total: u64,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
+    assert(modules_bytes > 0);
 
     const accounting = try account(subject, rank);
     // The fixed region starts on a page boundary, and that rounding is VRAM
@@ -1177,6 +1201,7 @@ fn planRank(
         .slab_count = accounting.slab_count,
         .context_tokens = context_tokens,
         .workspace_bytes = workspace_bytes + page_pad,
+        .modules_bytes = modules_bytes,
     });
     const extents = try collectExtents(
         allocator,
@@ -1364,6 +1389,11 @@ pub const Devices = struct {
     contexts: [rank_count]cuda_context.Context = undefined,
     names: [rank_count][]const u8 = .{ "", "", "", "" },
     free_bytes: [rank_count]u64 = undefined,
+    /// Bytes this rank's kernel modules cost once loaded, measured by loading
+    /// every embedded cubin and reading the free-VRAM delta (I-017c stage L).
+    /// The measurement happens after every `free_bytes` is read, so the free
+    /// figures the plan is made against are the pre-module ones.
+    module_bytes: [rank_count]u64 = undefined,
     ready: u32 = 0,
 
     /// Opens one primary context per rank and measures what is free. Null when
@@ -1395,6 +1425,9 @@ pub const Devices = struct {
             self.ready += 1;
             try self.contexts[rank].set_current();
             self.free_bytes[rank] = try self.contexts[rank].free_bytes();
+        }
+        for (self.contexts[0..self.ready], 0..) |*context, index| {
+            self.module_bytes[index] = try module_reserve.measure(context);
         }
         assert(self.ready == rank_count);
         return self;
@@ -1945,7 +1978,13 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
     };
     defer devices.close();
 
-    const plan_shards = try plan(allocator, &loaded, devices.free_bytes, 4_096);
+    const plan_shards = try plan(
+        allocator,
+        &loaded,
+        devices.free_bytes,
+        devices.module_bytes,
+        4_096,
+    );
     defer {
         plan_shards.free(allocator);
         allocator.destroy(plan_shards);
@@ -2057,9 +2096,9 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 /// Two counts were reported for this machine and read as a drift: 3,544 hot of
 /// 6,144 from the load session, 4,431 from a standalone probe of
 /// `placement.plan` at the 262,144-token target. Both were right for the plan
-/// they measured (`weights/shard.zig` now emits the shared expert whole, which
-/// moved the load count to 3,458 — the numbers below are recomputed, not
-/// loosened). They answer different questions, and three named terms separate
+/// they measured (`weights/shard.zig` now emits the shared expert whole and
+/// stage L pays the measured kernel modules, which moved the load count to
+/// 3,443 — the numbers below are recomputed, not loosened). They answer different questions, and three named terms separate
 /// them. This test derives every count from those terms, so the tree cannot
 /// grow a third number without one of these failing:
 ///
@@ -2076,17 +2115,19 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 ///      the same room holds slightly more planned slabs.
 ///
 /// Every count is after the workspace the forward needs (`workspace_bytes`) and
-/// the fixed region's page rounding, which the placement now holds back before
-/// it keeps a slab: that is why the load reports 3,458 and not 3,556, and it is
+/// the fixed region's page rounding, and the measured kernel-module term
+/// (`modules_bytes`, 25,165,824 B), which the placement holds back before it
+/// keeps a slab: that is why the load reports 3,443 and not 3,556, and it is
 /// the difference between an arena that carries the state reservation and one
-/// that is 33 MB short of it. The shared expert's replicated gate/up pair is
-/// what moved the load count from 3,544 to 3,458 (235,929,600 B = 85 slabs),
-/// and that whole fixed set is measured by the test above, not assumed here.
+/// that is 33 MB short of it. The shared expert's replicated gate/up pair moved
+/// 3,544 to 3,458 (235,929,600 B = 86 slabs); the workspace's routed-block
+/// share and the modules term moved 3,458 to 3,443, and the whole fixed set is
+/// measured by the test above, not assumed here.
 ///
 /// The probe's 4,431 is this table's 4,431 at the free VRAM it measured
 /// (16,496,206,848-16,498,820,095 B); the table pins 16,514,613,248 B, I-017a's
 /// baseline, so the arithmetic is reproducible rather than machine-dependent.
-/// **The number of record is the checkpoint's**: what a load reports is 3,458
+/// **The number of record is the checkpoint's**: what a load reports is 3,443
 /// at context 4,096, and what the design projects is a projection until I-020
 /// rewrites the artifact.
 fn hotSlabs(
@@ -2094,6 +2135,7 @@ fn hotSlabs(
     slab_bytes: u64,
     context_tokens: u32,
     vram_bytes: u64,
+    modules_bytes: u64,
 ) !u32 {
     assert(fixed_bytes > 0);
     assert(slab_bytes > 0);
@@ -2110,6 +2152,7 @@ fn hotSlabs(
         .slab_count = 6_144,
         .context_tokens = context_tokens,
         .workspace_bytes = workspace_bytes + (fixed_region - fixed_bytes),
+        .modules_bytes = modules_bytes,
     });
     assert(record.hot_slab_count + record.cold_slab_count == 6_144);
     return record.hot_slab_count;
@@ -2127,35 +2170,38 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     const planned_slab = placement.expertSlabBytes();
     try std.testing.expectEqual(@as(u64, 1_647_500_000), planned_fixed);
     try std.testing.expectEqual(@as(u64, 2_611_212), planned_slab);
+    // The modules term, measured on a clean context by `mem/module_reserve`
+    // and recorded here so the five counts stay arithmetic on named terms.
+    const modules: u64 = 25_165_824;
 
     // 1. The load's number: the checkpoint at context 4,096.
     try std.testing.expectEqual(
-        @as(u32, 3_458),
-        try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram),
+        @as(u32, 3_443),
+        try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 2. The same checkpoint at the target context: KV costs 1,145 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 2_313),
-        try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram),
+        @as(u32, 2_298),
+        try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
     //    requant is worth 1,869 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_327),
-        try hotSlabs(planned_fixed, shipped_slab, 4_096, vram),
+        @as(u32, 5_312),
+        try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 4_431),
-        try hotSlabs(planned_fixed, planned_slab, 262_144, vram),
+        @as(u32, 4_415),
+        try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
     //    requantised, 500 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_644),
-        try hotSlabs(planned_fixed, planned_slab, 4_096, vram),
+        @as(u32, 5_628),
+        try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.
     try std.testing.expectEqual(
@@ -2197,7 +2243,13 @@ test "the real shard plan loads into the four cards and reports headroom" {
     };
     defer devices.close();
 
-    const plan_shards = try plan(allocator, &loaded, devices.free_bytes, 4_096);
+    const plan_shards = try plan(
+        allocator,
+        &loaded,
+        devices.free_bytes,
+        devices.module_bytes,
+        4_096,
+    );
     defer {
         plan_shards.free(allocator);
         allocator.destroy(plan_shards);

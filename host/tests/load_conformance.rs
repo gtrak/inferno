@@ -31,7 +31,7 @@ type RowRanges = Vec<(u32, u64, u64)>;
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded load baseline, measured on this machine with nothing else
-/// holding a CUDA context: 65,527,459,008 B in 42,562 extents per rank.
+/// holding a CUDA context: 65,361,569,568 B in 42,382 extents per rank.
 ///
 /// I-017a's resident figure was 16,416,887,904 B per rank (65,667,551,616 B for
 /// the fleet) with 3,556 slabs hot. The plan then held the forward's 32 MiB
@@ -39,9 +39,12 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// slab, which cost exactly 12 slabs and let the arena carry the whole KV +
 /// state reservation. The shared expert is now emitted whole on every rank
 /// (`weights/shard.zig::walkMoe`), which adds 235,929,600 B of fixed weights a
-/// rank and gives back 86 hot slabs: 3,544 -> 3,458, and 43,594 -> 42,562
-/// extents (12 per slab). The totals below are recomputed from that plan, not
-/// loosened.
+/// rank and gives back 86 hot slabs. I-017c stage L added the **measured**
+/// modules term (25,165,824 B a rank, `mem/module_reserve.zig`) and grew the
+/// workspace to 48 MiB for the routed block's fetch pool and staging: the
+/// three terms move the load to 3,443 hot slabs, 42,382 extents (12 per slab)
+/// and 16,340,392,392 B resident a rank. The totals below are recomputed from
+/// that plan, not loosened.
 ///
 /// The resident set and the extent count follow **free VRAM** — one more slab
 /// fitting moves both — so they are only held to these figures when the
@@ -49,9 +52,9 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// difference, because a difference here is a finding and not a tolerance. The
 /// totals below them are properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 42_562;
-const BASELINE_RESIDENT: u64 = 16_381_864_752;
-const BASELINE_TOTAL: u64 = 65_527_459_008;
+const BASELINE_EXTENTS: u64 = 42_382;
+const BASELINE_RESIDENT: u64 = 16_340_392_392;
+const BASELINE_TOTAL: u64 = 65_361_569_568;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.
