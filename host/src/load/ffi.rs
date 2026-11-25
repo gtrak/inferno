@@ -333,6 +333,7 @@ unsafe extern "C" {
     fn inferno_plan_build(
         session: *mut inferno_load_session,
         vram_bytes: *const u64,
+        modules_bytes: *const u64,
         count: u32,
     ) -> i32;
     fn inferno_plan_rank(
@@ -614,8 +615,18 @@ impl Session {
         if vram_bytes.len() != self.rank_count as usize {
             return Err(LoadError::InvalidArgument);
         }
-        // SAFETY: the slice is `rank_count` entries and outlives the call.
-        check(unsafe { inferno_plan_build(self.handle, vram_bytes.as_ptr(), self.rank_count) })
+        // SAFETY: the slice is `rank_count` entries and outlives the call. A
+        // null modules pointer asks the core to measure that term on every
+        // rank, which is the only honest source for it: Rust cannot name a
+        // CUDA call, and a figure from here would be a constant.
+        check(unsafe {
+            inferno_plan_build(
+                self.handle,
+                vram_bytes.as_ptr(),
+                std::ptr::null(),
+                self.rank_count,
+            )
+        })
     }
 
     /// One rank's decision, copied out.

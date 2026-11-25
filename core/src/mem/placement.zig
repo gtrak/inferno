@@ -340,8 +340,11 @@ pub const RankPlacement = struct {
     weights_bytes: u64,
     kv_bytes: u64,
     state_bytes: u64,
+    /// Measured kernel-module bytes held beside the arena (see
+    /// `MeasuredSet.modules_bytes`).
+    modules_bytes: u64,
     /// weights + kv + state: what the report has to see under `vram_bytes`.
-    /// The workspace the query asked to keep free sits above this, unsized.
+    /// The workspace and modules the query asked to keep free sit above this.
     device_bytes: u64,
     /// Expert slabs this rank keeps on the device.
     hot_slab_count: u32,
@@ -421,6 +424,11 @@ pub const MeasuredSet = struct {
     /// paid, so a placement never promises a state region the arena cannot
     /// carry beside the workspace.
     workspace_bytes: u64 = 0,
+    /// Device bytes the kernel modules occupy once the forward's cubins are
+    /// loaded: measured by `module_reserve.measure`, never a constant, and
+    /// paid beside the workspace because the modules spend the same free
+    /// VRAM the workspace promises (I-017c stage L).
+    modules_bytes: u64 = 0,
 };
 
 /// Sizes one rank: everything that cannot move, then as many expert slabs as
@@ -436,8 +444,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     }
     const kv_bytes = kvBytesPerRank(query.context_tokens);
     const state_bytes = stateBytesPerRank();
+    // Workspace and modules are both VRAM the rank must leave free: the hot
+    // set is chosen with them already paid, so the arena can carry the whole
+    // KV + state reservation beside them.
     const resident_bytes = query.fixed_bytes + kv_bytes + state_bytes +
-        query.workspace_bytes;
+        query.workspace_bytes + query.modules_bytes;
     if (query.vram_bytes <= resident_bytes) {
         // No expert slab fits at all, so the tier cannot close the gap.
         return PlacementError.vram_below_resident_set;
@@ -457,14 +468,17 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
 
     const weights_bytes = query.fixed_bytes + @as(u64, hot) * stride;
     const device_bytes = weights_bytes + kv_bytes + state_bytes;
-    // The hot set shrank until the workspace fits beside the whole resident
-    // set, which is what lets the caller hand out the full reservation.
-    assert(device_bytes + query.workspace_bytes <= query.vram_bytes);
+    // The hot set shrank until the workspace and the modules fit beside the
+    // whole resident set, which is what lets the caller hand out the full
+    // reservation and still load its kernels.
+    assert(device_bytes + query.workspace_bytes + query.modules_bytes <=
+        query.vram_bytes);
     return .{
         .vram_bytes = query.vram_bytes,
         .weights_bytes = weights_bytes,
         .kv_bytes = kv_bytes,
         .state_bytes = state_bytes,
+        .modules_bytes = query.modules_bytes,
         .device_bytes = device_bytes,
         .hot_slab_count = hot,
         .cold_slab_count = cold,
@@ -614,6 +628,10 @@ fn renderRank(
     try writer.print(
         "    weights {d} B | kv fp8 {d} B | state {d} B\n",
         .{ rank.weights_bytes, rank.kv_bytes, rank.state_bytes },
+    );
+    try writer.print(
+        "    kernel modules {d} B (measured, held beside the arena)\n",
+        .{rank.modules_bytes},
     );
     try writer.print(
         "    experts {d} consecutive of {d} (ids {d}..{d}) | " ++
@@ -1157,5 +1175,49 @@ test "the report says which rank is over its VRAM instead of hiding it" {
     try std.testing.expectError(
         PlacementError.rank_exceeds_vram,
         verify(&broken, true),
+    );
+}
+
+test "the modules term is paid beside the workspace, not out of the hot set's budget" {
+    // I-017c stage L: the forward's cubins spend free VRAM exactly like its
+    // workspace does. A placement that ignored them promised a pool the load
+    // could not carry, and the real checkpoint failed at the first slab.
+    const card_bytes: u64 = 16_660_430_848;
+    const context: u32 = 4_096;
+    const workspace: u64 = 48 << 20;
+    // Measured on this machine by `mem/module_reserve.zig`: 24 MiB from a
+    // context that has never loaded a cubin.
+    const modules: u64 = 24 << 20;
+    const without = try placeMeasured(.{
+        .vram_bytes = card_bytes,
+        .fixed_bytes = fixedWeightBytesPerRank(),
+        .slab_bytes = expertSlabBytes(),
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = context,
+        .workspace_bytes = workspace,
+    });
+    const with = try placeMeasured(.{
+        .vram_bytes = card_bytes,
+        .fixed_bytes = fixedWeightBytesPerRank(),
+        .slab_bytes = expertSlabBytes(),
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = context,
+        .workspace_bytes = workspace,
+        .modules_bytes = modules,
+    });
+    // The modules come out of the hot set's room: 24 MiB is not free.
+    try std.testing.expect(with.hot_slab_count < without.hot_slab_count);
+    try std.testing.expectEqual(without.kv_bytes, with.kv_bytes);
+    try std.testing.expectEqual(without.state_bytes, with.state_bytes);
+    try std.testing.expectEqual(modules, with.modules_bytes);
+    try std.testing.expectEqual(@as(u64, 0), without.modules_bytes);
+    try std.testing.expect(
+        with.device_bytes + workspace + modules <= card_bytes,
+    );
+    // No slab fits beyond what the rule allowed: one more would break the
+    // workspace + modules promise.
+    try std.testing.expect(
+        with.device_bytes + workspace + modules >
+            card_bytes - expertSlabStrideBytes(),
     );
 }

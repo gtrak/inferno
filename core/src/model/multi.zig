@@ -1138,7 +1138,10 @@ pub const ExpertTier = struct {
         bytes: []const u8,
     ) TierError!void {
         assert(bytes.len > 0);
-        assert(bytes.len <= slab_bytes);
+        // The tier's own slab, not the planned table's: the checkpoint ships
+        // 2,764,884 B against the design's 2,611,212 B, and the planned
+        // constant silently rejected every real slab at the first staging.
+        assert(bytes.len <= tier.geometry.slab_bytes);
 
         const staged = try cuda_context.PinnedHostBuffer.allocate(
             std.mem.alignForward(u64, bytes.len, placement.page_bytes),
@@ -1161,7 +1164,7 @@ pub const ExpertTier = struct {
         bytes: []const u8,
     ) TierError!void {
         assert(bytes.len > 0);
-        assert(bytes.len <= slab_bytes);
+        assert(bytes.len <= tier.geometry.slab_bytes);
 
         const offset = tier.hostOffset(host_slot);
         const arena = tier.host.slice();

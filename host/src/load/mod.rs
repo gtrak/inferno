@@ -56,12 +56,14 @@
 //! the tree that a reader can confuse:
 //!
 //! * **the checkpoint's** — `weights/shard.zig` against the shipping NVFP4
-//!   artifact, which at context 4,096 and 16.5 GB free is 3,458 hot slabs of
-//!   6,144 once the forward's workspace (and the fixed region's page rounding)
-//!   is held back. That is the number a load reports, and the number this
-//!   module's [`CoreRankPlan::hot_slabs`] carries. The shared expert is now
-//!   replicated whole, which moved this from 3,544: 235,929,600 B more fixed
-//!   weights cost 86 slabs.
+//!   artifact, which at context 4,096 and 16.5 GB free is 3,443 hot slabs of
+//!   6,144 once the forward's 48 MiB workspace (and the fixed region's page
+//!   rounding) and the model's **measured** kernel-module footprint
+//!   (25,165,824 B, `mem/module_reserve.zig`) are held back. That is the number
+//!   a load reports, and the number this module's
+//!   [`CoreRankPlan::hot_slabs`] carries. The shared expert is replicated whole
+//!   (235,929,600 B more fixed weights, 86 slabs) and the stage-L terms cost
+//!   15 more.
 //! * **the design's** — `mem/placement.zig` against the requantised table I-020
 //!   has to hit (1.65 GB of fixed weights instead of 6.82 GB, 2.61 MB slabs
 //!   instead of 2.76 MB), which at the 262,144-token target is 4,431 hot.
