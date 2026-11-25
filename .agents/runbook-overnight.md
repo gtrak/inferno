@@ -9,6 +9,9 @@ Target end state: `.agents/design/target-state.md`. Alignment instrument: the ex
 
 - Worker model `opencode-go/deepseek-v4.1-flash`; one worktree slot per lane
   (`.agents/worktrees/slot-1..4`). Workers **never commit**, never touch main or another slot.
+- **A ceiling written in the brief is not a ceiling.** The subagent harness enforces 30 minutes by default, so
+  four lanes were briefed "90-minute ceiling" and all four were killed at 30. Raising it means PASSING THE
+  OPTION (`options.timeoutMs`), not writing a sentence. Fixed 2026-11-25 after the second stage-C timeout.
 - **Worker timeout: 30 min on the first attempt, 90 min for every attempt after the first failure**
   (user, 2026-11-25). Only raise the ceiling after a lane has actually failed once — the first pass is
   where a badly-scoped brief shows up cheaply. 90 min is a ceiling, not a target: a lane that runs 90
