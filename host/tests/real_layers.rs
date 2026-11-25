@@ -342,11 +342,12 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
 /// a fixed prompt, reporting the next-token argmax, whether the residual stayed
 /// finite at every layer, the wall time and what the tier's cold fetches cost.
 ///
-/// **What this is not.** One greedy step is not an answer. There is no golden
-/// token id for this checkpoint at this precision in this repo (plan.md 7i puts
-/// quality on the published bf16 trace, and I-031 owns the grader), so the id
-/// below is a measurement: it says the path produces a token, not that the token
-/// is the model's. Coherence is I-031's job.
+/// **What this is not.** One greedy step is not an answer, and this test does
+/// not pin the id: the published trace (plan.md 7i, I-031) has no row for this
+/// prompt, so there is nothing external to hold it against. The path that
+/// produces it is held against that trace in `host/tests/real_quality.rs` —
+/// five ids, five top-1 agreements — which is what makes the token a
+/// measurement of the model rather than of itself.
 ///
 /// The prompt is short on purpose: the state carve's forward-buffer term is
 /// measured at a five-token bound (`placement.forward_buffer_bytes`), so the
@@ -354,6 +355,13 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
 /// plan term re-measured and its pinned baselines recomputed.
 fn check_one_forward(model: &mut LoadedModel) {
     const PROMPT: [u32; 2] = [9707, 1879];
+    // The probes above ran blocks in place; a forward at token zero reads the
+    // caches they left, and a dirty layer-0 GDN state changes the token (I-031
+    // measured a different id from this sequence than from a clean one). Start
+    // from the state a first forward would see.
+    model
+        .reset()
+        .expect("the model returns to its start-of-sequence state");
     let report = model
         .forward_ids(&PROMPT)
         .expect("the model runs one forward over the prompt");

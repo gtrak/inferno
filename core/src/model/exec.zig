@@ -2261,6 +2261,19 @@ pub const Model = struct {
         }
         assert(self.state.mixed.bytes >= @as(u64, tokens) *
             self.config.hidden_size * 4);
+        // The head reads BF16 `stream_bf16`, and the mixer writes f32 `mixed`:
+        // this cast is the head's input, once per forward. Without it the head
+        // runs on whatever scratch the last decoder layer left in
+        // `stream_bf16` — a pre-mixer intermediate. That path is finite,
+        // deterministic and has the wrong logit scale by up to ~25x, which is
+        // how I-031 found it.
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.mixed.pointer,
+            self.state.stream_bf16.pointer,
+            tokens * self.config.hidden_size,
+        );
     }
 
     /// `lm_head` and the device-side argmax of the last row.

@@ -404,6 +404,25 @@ Two measured facts pin the ingestion down:
   argmax agreement 0.852713, ΔPPL 321.68 — and the publisher's `results/kl-xestrata-vs-bf16.json`
   has en_prose_129 at exactly 0.074203 / 0.852713.
 
+**Row addressing without the download (I-031).** The case files are not safetensors: each is raw
+little-endian f32, `[positions, 248_320]`, so a row is **993,280 B** and is addressed directly with
+`Range: bytes=row*993280-(row+1)*993280-1`. HF answers 206 with a `Content-Range` naming the file's
+full size. `quality_rows.py` fetches the metadata and five rows of `wiki2_r0` plus the same five rows
+of `wiki2_r1`, **12,315,502 B** in total against a 64 MiB cap, and checks what can be checked
+without the 2.09 GB file: the pinned revision is echoed in `x-repo-commit`, the un-followed 302's
+`x-linked-size`/`x-linked-etag` equal the manifest's byte size and sha256, and each case's
+`input_token_ids_sha256` is recomputed from `corpus/all-cases.json` (it is sha256 of the compact
+JSON id list, not of an int64 array). The page file's own sha256 is not verified; a per-row digest
+does not exist.
+
+**The same ids are not the same bytes across cases.** The ten WikiText-2 cases share their first 55
+ids. Rows 0..4 therefore describe the same context, and they are *not* bit-identical between
+`wiki2_r0` and `wiki2_r1`: max|Δ| 0.0098, 0.0254, 0.0254, 0.0508, 0.827 and RMS 0.0019, 0.0025,
+0.0046, 0.0089, 0.149. That is the publisher's exllamav3 disagreeing with itself on identical input,
+and it grows with depth — the top-10 router turning a small accumulation difference into a different
+expert set. The per-row KL implied is at most 4.5e-4 nats (mean 1.06e-4), which is the scale below
+which a cross-engine KL is not a signal. `host/tests/real_quality.rs` reports it beside ours.
+
 **The caveat that matters more than any of that:** the publisher rejected `transformers` 5.20.2
 `qwen4_exp` as a reference engine — KL 3.2 (reference vs transformers) / 4.1 (reverse), top-1
 agreement 0.3101, next-token accuracy 0.234 against exllamav3's 0.516 on the same inputs

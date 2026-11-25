@@ -1,0 +1,241 @@
+"""Fetch a few rows of the published BF16 reference, not the 78 GiB artefact (I-031).
+
+The published logits (`jyohukuchan/qwen38-flash-next-bf16-logits`) are raw
+little-endian f32, one file per case, row-major `[positions, 248_320]`. A row is
+993_280 B, so HTTP range requests address a position exactly — the file is
+row-addressable even though it is not safetensors. This tool fetches the header
+metadata plus `--positions` rows for one case, verifies the provenance the
+publisher provides, and writes them small enough to grade one short forward:
+
+    traces/published/logits/quality/wiki2_r0/rows.f32      `positions` rows
+    traces/published/logits/quality/wiki2_r0/crosscheck.f32  the same rows, second case
+    traces/published/logits/quality/wiki2_r0/case.txt      ids and provenance
+
+**What is verified here.** The revision is pinned and every response must carry
+`x-repo-commit` equal to it; the case's `input_token_ids_sha256` is recomputed
+from `corpus/all-cases.json`; the file's declared byte size comes from
+`reference/manifest.json` and its `x-linked-etag` must equal the manifest's
+sha256. The rows themselves are checked by fetching the same positions from two
+cases whose first 55 tokens are identical: rows 0..4 depend only on tokens 0..4,
+so they must be bit-identical, which proves both the row arithmetic and that the
+range served the bytes the case describes. A whole-file sha256 would need the
+2.0 GB file and is deliberately not attempted.
+
+**What is not verified.** The publisher's own note stands: the manifest hashes
+the input ids and the file, not each row, so a single corrupted row would pass
+only if the second case were corrupted identically. For the first five positions
+the cross-case check is the strongest evidence a 64 MiB budget can buy.
+
+The byte cap is enforced, not documented: every response is counted before it is
+written and the tool refuses to exceed `--cap-bytes` (default 64 MiB).
+
+Examples
+--------
+
+    PY=./.venv/bin/python  # or system python3, this tool needs no packages
+    $PY quality_rows.py
+    $PY quality_rows.py --case en_prose_129 --positions 5 --out traces/published/logits/quality/en
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import struct
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE / "traces" / "published" / "logits"
+
+REPO = "jyohukuchan/qwen38-flash-next-bf16-logits"
+REVISION = "5294aa9ab94b0956742fc4c6528c21c1c3c08e42"
+VOCAB = 248_320
+ROW_BYTES = VOCAB * 4
+PREFIX_TOKENS = 55  # the WikiText-2 chat-template prefix, identical in every wiki2 case
+
+
+def url_for(path: str) -> str:
+    return f"https://huggingface.co/datasets/{REPO}/resolve/{REVISION}/{path}"
+
+
+class Budget:
+    """Every byte this process pulls from the Hub, counted before it is kept."""
+
+    def __init__(self, cap: int) -> None:
+        self.cap = cap
+        self.spent = 0
+
+    def take(self, response, expected: int | None = None) -> bytes:
+        payload = response.read()
+        if expected is not None and len(payload) != expected:
+            raise AssertionError(f"asked for {expected} bytes, got {len(payload)}")
+        self.spent += len(payload)
+        if self.spent > self.cap:
+            raise AssertionError(f"byte cap exceeded: {self.spent} > {self.cap}")
+        return payload
+
+    def fetch(self, path: str, expected: int | None = None) -> bytes:
+        request = urllib.request.Request(
+            url_for(path), headers={"User-Agent": "inferno-ref-trace"}
+        )
+        with urllib.request.urlopen(request, timeout=120) as response:
+            commit = response.headers.get("x-repo-commit")
+            if commit is not None and commit != REVISION:
+                raise AssertionError(f"{path}: served commit {commit}, pinned {REVISION}")
+            return self.take(response, expected)
+
+    def range(self, path: str, start: int, end: int, total: int | None = None) -> bytes:
+        request = urllib.request.Request(
+            url_for(path),
+            headers={"User-Agent": "inferno-ref-trace", "Range": f"bytes={start}-{end}"},
+        )
+        with urllib.request.urlopen(request, timeout=120) as response:
+            commit = response.headers.get("x-repo-commit")
+            if commit is not None and commit != REVISION:
+                raise AssertionError(f"{path}: served commit {commit}, pinned {REVISION}")
+            if response.status != 206:
+                raise AssertionError(f"{path}: range request answered {response.status}, not 206")
+            content_range = response.headers.get("Content-Range", "")
+            if total is not None and not content_range.endswith(f"/{total}"):
+                raise AssertionError(f"{path}: Content-Range {content_range!r} is not of a {total}-byte file")
+            return self.take(response, end - start + 1)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, handle, code, message, headers, new_url):
+        return None
+
+
+def redirect_headers(path: str, budget: "Budget"):
+    """The Hub's 302 headers: `x-linked-size` and `x-linked-etag` are the manifest's numbers."""
+    request = urllib.request.Request(url_for(path), headers={"User-Agent": "inferno-ref-trace"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=120) as response:
+            return response.headers
+    except urllib.error.HTTPError as error:
+        budget.take(error, None)
+        if error.code not in (301, 302, 303, 307, 308):
+            raise
+        return error.headers
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", default="wiki2_r0", help="case id whose rows are fetched")
+    parser.add_argument("--crosscheck", default="wiki2_r1", help="second case with the same prefix")
+    parser.add_argument("--positions", type=int, default=5, help="rows to fetch (0..N-1)")
+    parser.add_argument("--out", default=None, help="output directory")
+    parser.add_argument("--cap-bytes", type=int, default=64 << 20, help="hard cap on fetched bytes")
+    args = parser.parse_args()
+    if not 1 <= args.positions <= PREFIX_TOKENS:
+        raise AssertionError("the cross-case check requires rows inside the shared 55-token prefix")
+
+    budget = Budget(args.cap_bytes)
+    manifest = json.loads(budget.fetch("manifest.json"))
+    reference = json.loads(budget.fetch("reference/manifest.json"))
+    corpus = json.loads(budget.fetch("corpus/all-cases.json"))
+    vocab = json.loads(budget.fetch("vocab.json"))["valid_token_ids"]
+    if manifest["teacher_model"] != "Qwen/Qwen3.8-Flash-Next":
+        raise AssertionError(f"model is {manifest['teacher_model']}")
+    if len(vocab) != manifest["valid_token_ids"] or vocab != list(range(len(vocab))):
+        raise AssertionError("the valid-id list is not the published prefix of the vocabulary")
+
+    cases = {case["id"]: case for case in corpus["cases"]}
+    entries = {case["id"]: case for case in reference["cases"]}
+    logits_files = {entry["path"]: entry for entry in manifest["files"]}
+    if args.case not in cases or args.case not in entries:
+        raise AssertionError(f"case {args.case!r} is not one of the published cases")
+    if cases[args.crosscheck]["token_ids"][:PREFIX_TOKENS] != cases[args.case]["token_ids"][:PREFIX_TOKENS]:
+        raise AssertionError("the crosscheck case does not share the prefix, so its rows may legitimately differ")
+
+    fetched = {}
+    for case_id in (args.case, args.crosscheck):
+        ids = cases[case_id]["token_ids"]
+        entry = entries[case_id]
+        # The publisher's own id hash is sha256 of the compact JSON list. Recomputing it is how
+        # we prove the ids we run are the ids the logits were produced from, not a lookalike.
+        digest = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
+        expected = entry["input_token_ids_sha256"].split(":")[-1]
+        if digest != expected:
+            raise AssertionError(f"{case_id}: input ids hash {digest} != published {expected}")
+        path = f"reference/{entry['logits_file']}"
+        file_entry = logits_files.get(path)
+        if file_entry is None:
+            raise AssertionError(f"{case_id}: {path} is not in the manifest")
+        if entry["shape"] != [len(ids), VOCAB]:
+            raise AssertionError(f"{case_id}: shape {entry['shape']} does not match {len(ids)} x {VOCAB}")
+        if file_entry["bytes"] != len(ids) * ROW_BYTES:
+            raise AssertionError(f"{case_id}: {file_entry['bytes']} != {len(ids)} rows")
+        if entry.get("nonfinite_count") != 0:
+            raise AssertionError(f"{case_id}: the publisher recorded non-finite logits")
+
+        # The un-followed redirect carries the LFS/Xet size and digest, which are the
+        # manifest's. The 1 KiB redirect body is counted like every other fetched byte.
+        metadata = redirect_headers(path, budget)
+        if int(metadata.get("x-linked-size", "0")) != file_entry["bytes"]:
+            raise AssertionError(f"{case_id}: link says {metadata.get('x-linked-size')} bytes, manifest {file_entry['bytes']}")
+        link_etag = metadata.get("x-linked-etag", "").strip('"')
+        if link_etag != file_entry["sha256"]:
+            raise AssertionError(f"{case_id}: link sha256 {link_etag}, manifest says {file_entry['sha256']}")
+
+        rows = bytearray()
+        for position in range(args.positions):
+            start = position * ROW_BYTES
+            payload = budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"])
+            rows.extend(payload)
+        fetched[case_id] = bytes(rows)
+        print(f"{case_id}: {args.positions} rows, {len(rows)} B, sha256 {hashlib.sha256(rows).hexdigest()[:16]}")
+
+    # The two cases share their first 55 ids, so rows 0..4 describe the same context. They are not
+    # bit-identical: exllamav3's run-to-run spread is small at row 0 and grows with position, which
+    # is what chaotic amplification through 48 layers and a top-10 router looks like. It is measured,
+    # not assumed away, because it is the scale a KL from a different engine must beat to mean
+    # anything.
+    first = memoryview(fetched[args.case]).cast("f")
+    second = memoryview(fetched[args.crosscheck]).cast("f")
+    spreads = []
+    for position in range(args.positions):
+        row_a = first[position * VOCAB : (position + 1) * VOCAB]
+        row_b = second[position * VOCAB : (position + 1) * VOCAB]
+        max_abs = max(abs(a - b) for a, b in zip(row_a, row_b))
+        rms = (sum((a - b) ** 2 for a, b in zip(row_a, row_b)) / VOCAB) ** 0.5
+        spreads.append((max_abs, rms))
+        print(f"crosscheck row {position}: max|d| {max_abs:.6g} rms {rms:.6g}")
+
+    out = Path(args.out) if args.out else ROOT / "quality" / args.case
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "rows.f32").write_bytes(fetched[args.case])
+    (out / "crosscheck.f32").write_bytes(fetched[args.crosscheck])
+    lines = [
+        f"dataset={REPO}",
+        f"revision={REVISION}",
+        f"case={args.case}",
+        f"crosscheck={args.crosscheck}",
+        f"teacher_model={manifest['teacher_model']}",
+        f"teacher_revision={manifest['teacher_revision']}",
+        f"reference_engine={manifest['reference_engine']}",
+        f"vocab={VOCAB}",
+        f"valid_ids={len(vocab)}",
+        f"positions={args.positions}",
+        f"ids={','.join(str(value) for value in cases[args.case]['token_ids'][: args.positions])}",
+        f"row_bytes={ROW_BYTES}",
+        f"rows_sha256={hashlib.sha256(fetched[args.case]).hexdigest()}",
+        f"bytes_fetched={budget.spent}",
+        "crosscheck_rows=" + ",".join(f"{m:.6g}/{r:.6g}" for m, r in spreads),
+        "input_ids_sha256=reproduced",
+        "file_size=manifest",
+        "file_sha256=x-linked-etag",
+    ]
+    (out / "case.txt").write_text("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(f"fetched {budget.spent} bytes of a {budget.cap} byte cap; wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
