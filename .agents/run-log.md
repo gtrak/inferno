@@ -60,6 +60,35 @@ process level. Cheapest-first hypothesis is a 100-iteration single-test loop (se
 anything about cross-process device contention. Acceptance: N>=20 consecutive green runs with a measured
 failure rate, not a single lucky pass.
 
+## Stage 4 — I-037 decode loop → Rust — DONE, merged 611eb7c
+
+**Lane outcome:** completed and reported inside its ceiling. Reviewed the diff instead of re-running its
+gate (that was the whole point of the policy change).
+
+**Shipped:** `host/src/engine/decode.rs` (345 lines): `StopReason`, `StopSurface` with *types* rather than
+flags (EOS `Option<u32>`, ceiling `u32`, caller predicate), the `Stepper` trait, `decode()` with the Zig
+precedence (EOS → ceiling → predicate). `host/tests/decode_loop.rs` (248 lines): 7 GPU tests through the ABI
+(16 gate ids, EOS exactly at the third golden id, predicate, output-full, every-prefix replay from reset,
+accepted draft, rejected draft). Three ABI symbols added and mandatory: `inferno_seq_snapshot/restore/
+state_digest`, plus `Code::SnapshotUnusable = -11` pinned in the conformance suite with refusal tests.
+
+**The GDN landmine is a type-state machine, not a comment:** `Sequence::arm()` returns `Armed` borrowing
+the sequence exclusively; `restore()` is private, so only an `Armed` can rewind. Verified by reading, not by
+trusting.
+
+**Review finding, fixed (mine):** `Armed` was not `#[must_use]`. Dropping it silently *keeps* the drafts and
+leaves the restore point live — the round is neither accepted nor rejected, and a later `arm` would overwrite
+the point a rollback would have used. Added `#[must_use]` with that reasoning; verified with `cargo test
+--lib` (41 passed) and `cargo clippy --all-targets -- -D warnings` on the crate I changed. This is the one
+place I ran a command myself: it validates my own edit, not the worker's claims.
+
+**Checked by inspection:** 7 + 7 tests as claimed; `runtime_check.zig`, `hw/**`, `generate.zig`,
+`build.zig`, `tools/` genuinely untouched; the rejected-draft test asserts the digest CHANGES while drafting
+and returns to the captured value after the rewind (so it can fail); symbol list 7 → 10.
+
+**Not done, deliberately (last step of I-037):** deleting the Zig-side duplicates and the epoch checks that
+Rust now proves statically. That needs its own pass so each deletion is justified.
+
 ## KV placement: replication is the wrong default; priced against streaming (user question)
 
 User: "replicated KV is likely not going to fly. What about streaming KV?" Priced with the indexer's real
