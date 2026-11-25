@@ -1096,9 +1096,9 @@ pub const RankShard = struct {
     /// the reservation cannot drift: `arena_bytes - state_offset` is exactly
     /// those two fields.
     state_offset: u64,
-    /// Reserved KV bytes, FP8, `placement.kvBytesPerRank(context)`.
+    /// Reserved KV bytes at the carved dtype: `placement.kvBytesPerRank`.
     kv_bytes: u64,
-    /// Reserved per-sequence state bytes, `placement.stateBytesPerRank()`.
+    /// Reserved per-sequence state bytes, `placement.stateBytesPerRank(context)`.
     state_bytes: u64,
     /// Bytes of that reservation the arena actually carries: all of it. The
     /// placement chose the hot set with the forward's workspace already paid,
@@ -1401,7 +1401,7 @@ fn renderRank(
     );
     try writer.print(
         "    fixed {d} B | hot {d} of {d} slabs ({d} B) | cold {d} slabs " ++
-            "-> tier {d} B | kv fp8 {d} B | state {d} B\n",
+            "-> tier {d} B | kv bf16 {d} B | state {d} B\n",
         .{
             accounting.fixed_bytes,
             record.hot_slab_count,
@@ -2345,38 +2345,41 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     // and recorded here so the five counts stay arithmetic on named terms.
     const modules: u64 = 25_165_824;
 
-    // 1. The load's number: the checkpoint at context 4,096.
+    // 1. The load's number: the checkpoint at context 4,096. Recomputed at
+    //    stage Q (3,442 before), when the plan's KV term became the dtype the
+    //    carve spends and the state term became a function of the schedule: 66
+    //    fewer hot slabs is 172 MB of the reservation the plan was not carrying.
     try std.testing.expectEqual(
-        @as(u32, 3_442),
+        @as(u32, 3_371),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
-    // 2. The same checkpoint at the target context: KV costs 1,145 slabs, which
+    // 2. The same checkpoint at the target context: KV costs 2,419 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 2_296),
+        @as(u32, 676),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
     //    requant is worth 1,869 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_310),
+        @as(u32, 5_240),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 4_413),
+        @as(u32, 2_696),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
     //    requantised, 500 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_626),
+        @as(u32, 5_552),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.
     try std.testing.expectEqual(
-        @as(u64, 3_170_893_824),
+        @as(u64, 6_341_787_648),
         placement.kvBytesPerRank(262_144) - placement.kvBytesPerRank(4_096),
     );
 }

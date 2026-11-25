@@ -15,6 +15,7 @@ const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
 const fixtures = @import("../ref/fixtures.zig");
+const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
 
 const assert = std.debug.assert;
@@ -129,6 +130,72 @@ pub const Scope = struct {
         return .{ .first = 0, .count = config.num_hidden_layers };
     }
 };
+
+/// Bytes one indexed-attention layer's keys hold: `arena` rows of
+/// `num_key_value_heads * head_dim` bf16 values.
+fn attentionKeyBytes(config: fixtures.RefConfig, arena: u64) u64 {
+    assert(arena > 0);
+    assert(config.head_dim > 0);
+
+    const width: u64 = config.num_key_value_heads * config.head_dim;
+    assert(width > 0);
+    return arena * width * 2;
+}
+
+/// Bytes one layer's indexer keys hold, one per token.
+fn indexerKeyBytes(config: fixtures.RefConfig, arena: u64) u64 {
+    assert(arena > 0);
+    assert(config.indexer_head_dim > 0);
+
+    return arena * @as(u64, config.indexer_head_dim) * 2;
+}
+
+/// Bytes one layer's pooled indexer keys hold, one per compression ratio.
+fn indexerPooledBytes(config: fixtures.RefConfig, arena: u64) u64 {
+    assert(arena > 0);
+    assert(config.indexer_compress_ratio > 0);
+
+    const pooled = arena / config.indexer_compress_ratio;
+    assert(pooled > 0);
+    return pooled * @as(u64, config.indexer_head_dim) * 2;
+}
+
+/// Bytes one GatedDeltaNet layer's causal-conv ring holds in f32.
+fn gdnConvBytes(config: fixtures.RefConfig) u64 {
+    assert(config.linear_conv_kernel_dim > 1);
+    assert(config.conv_dim() > 0);
+
+    return @as(u64, config.conv_dim()) *
+        (config.linear_conv_kernel_dim - 1) * @sizeOf(f32);
+}
+
+/// Bytes one GatedDeltaNet layer's recurrent state holds in f32.
+fn gdnRecurrentBytes(config: fixtures.RefConfig) u64 {
+    assert(config.linear_num_value_heads > 0);
+    assert(config.linear_key_head_dim > 0);
+
+    return @as(u64, config.linear_num_value_heads) *
+        config.linear_key_head_dim * config.linear_value_head_dim *
+        @sizeOf(f32);
+}
+
+/// One layer's cache bytes, from the config alone: what `allocateLayer` carves,
+/// in one expression, so `initScoped` can assert the plan's own per-layer terms
+/// are this arithmetic and not a second guess.
+pub fn cacheBytes(
+    config: fixtures.RefConfig,
+    kind: plan_module.BlockKind,
+    arena: u64,
+) u64 {
+    assert(arena > 0);
+    assert(config.hidden_size > 0);
+
+    return switch (kind) {
+        .indexed_attention => 2 * attentionKeyBytes(config, arena) +
+            indexerKeyBytes(config, arena) + indexerPooledBytes(config, arena),
+        .linear_attention => gdnConvBytes(config) + gdnRecurrentBytes(config),
+    };
+}
 
 /// Everything one sequence's forward needs.
 pub const State = struct {
@@ -318,6 +385,22 @@ pub const State = struct {
         scope.check(config.num_hidden_layers);
         if (carve) |reserved| {
             reserved.check();
+            // The plan's reservation is what this carve spends, term for term:
+            // KV at the dtype the caches are written in, and state as the layer
+            // schedule's own cache bytes plus the forward buffers. Checked here,
+            // on the region itself, because a reservation that lies about its
+            // size has now failed three times as an allocation error at the far
+            // end (state, workspace, kernel modules).
+            assert(reserved.buffer.bytes ==
+                placement.kvBytesPerRank(context_tokens) +
+                    placement.stateBytesPerRank(context_tokens));
+            // One spelling of the per-layer sizes: the config's shapes and the
+            // plan's constants must be the same arithmetic for both kinds.
+            assert(cacheBytes(config, .linear_attention, context_tokens) ==
+                placement.gdnLayerStateBytes());
+            assert(cacheBytes(config, .indexed_attention, context_tokens) ==
+                placement.attentionLayerKvBytes(context_tokens) +
+                    placement.attentionLayerIndexerBytes(context_tokens));
         } else {
             assert(carve == null);
         }
@@ -399,6 +482,23 @@ pub const State = struct {
         try state.allocateForwardBuffers();
         try state.allocateRope();
         try state.allocateLayers();
+        // With a carve, the region's cursor is the plan's formula, term for
+        // term: this scope's layer caches, the mRoPE tables and the forward
+        // buffers. A buffer added here without a plan term fails on the first
+        // load instead of under-reserving a reservation nobody re-measures.
+        if (state.carve) |carved| {
+            var layers: u64 = 0;
+            for (scope.first..scope.first + scope.count) |index| {
+                const kind: plan_module.BlockKind =
+                    state.plan.layer(@intCast(index)).kind;
+                layers += cacheBytes(config, kind, arena_length);
+            }
+            assert(carved.cursor == layers +
+                placement.ropeBytesPerRank(context_tokens) +
+                placement.forward_buffer_bytes);
+        } else {
+            assert(carve == null);
+        }
         assert(state.length == 0);
         assert(state.pooled_blocks == 0);
         return state;
@@ -642,38 +742,39 @@ pub const State = struct {
         };
         assert(self.plan.layer(index).kind == kind);
 
-        const kv_dim: u64 = self.config.num_key_value_heads * self.config.head_dim;
-        const index_dim: u64 = self.config.indexer_head_dim;
-        const ratio: u64 = self.config.indexer_compress_ratio;
         const arena: u64 = self.arena_length;
         var cache = LayerCache{};
         switch (self.plan.layer(index).kind) {
             .indexed_attention => cache.attention = .{
-                .key = try self.push("attention.key", arena * kv_dim * 2),
-                .value = try self.push("attention.value", arena * kv_dim * 2),
+                .key = try self.push(
+                    "attention.key",
+                    attentionKeyBytes(self.config, arena),
+                ),
+                .value = try self.push(
+                    "attention.value",
+                    attentionKeyBytes(self.config, arena),
+                ),
                 .index_keys = try self.push(
                     "attention.index_keys",
-                    arena * index_dim * 2,
+                    indexerKeyBytes(self.config, arena),
                 ),
                 .index_pooled = try self.push(
                     "attention.index_pooled",
-                    (arena / ratio) * index_dim * 2,
+                    indexerPooledBytes(self.config, arena),
                 ),
             },
             .linear_attention => cache.gdn = .{
                 .conv = try self.push(
                     "gdn.conv",
-                    self.config.conv_dim() *
-                        (self.config.linear_conv_kernel_dim - 1) * 4,
+                    gdnConvBytes(self.config),
                 ),
                 .recurrent = try self.push(
                     "gdn.recurrent",
-                    self.config.linear_num_value_heads *
-                        self.config.linear_key_head_dim *
-                        self.config.linear_value_head_dim * 4,
+                    gdnRecurrentBytes(self.config),
                 ),
             },
         }
+        assert(cacheBytes(self.config, self.plan.layer(index).kind, arena) > 0);
         return cache;
     }
 

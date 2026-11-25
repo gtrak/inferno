@@ -22,10 +22,10 @@
 //! layer 3, an indexed-attention block — are bound, including each layer's two
 //! hyper-connection blocks, router and shared expert. The head *runs* inside
 //! `exec.Model` (real inference on real bytes, real dtype and real offsets) but
-//! it is not the model's answer: there are no decoder layers in the path and no
-//! final mixer, so the logits are the head applied to the raw embedding row
-//! without the final RMSNorm. They must be finite and deterministic; they are
-//! not a quality statement.
+//! it is not the model's answer: the walk is one layer and the whole stack is
+//! not wired, so the logits this module reports are the head applied to a
+//! single layer's residual, not a model answer. They must be finite and
+//! deterministic; they are not a quality statement.
 //!
 //! **Layer 0's GDN block runs.** `Model.runGdnBlock` drives
 //! `exec.Model.runLoadedBlock`: four BF16 input projections and this rank's
@@ -62,9 +62,16 @@
 //! `measureLayerTotal`/`runLoadedLayer` address the layer they report rather
 //! than the whole scope.
 //!
-//! What is still refused: the final mixer (`error.MixerNotWired`: `Loaded` binds
-//! no mixer tensors), and a loaded walk over a layer whose tensors are not
-//! bound (`error.LayerNotBound` - layer 2 is the first such).
+//! **The final mixer runs** (`measureMixer`): the model's last hyper-connection
+//! block, which has no injection weights, through the forward's own
+//! `forwardMixer` — the same kernel call a decoder layer's mix makes, with a
+//! null injection pointer. Measured on `4.147e-7` against `ref/hc.zig` over the
+//! same widened bytes, in line with the layer hyperMix's ~1e-6, because the
+//! block is f32 arithmetic over bf16 weights.
+//!
+//! What is still refused: a walk over a layer whose tensors are not bound
+//! (`error.LayerNotBound` — three layers are staged, so layer 2 is the first),
+//! and a walk that needs a cache outside the carve's scope.
 //!
 //! **The head is exec's, not this file's.** `Model.runHeadOnly` drives
 //! `exec.Model`'s own BF16 head over the state carved from the placement's
@@ -635,6 +642,28 @@ pub const LayerTotalReport = extern struct {
 /// forward of a five-id prompt is the measurement; a longer prompt is refused
 /// rather than truncated.
 pub const routed_tokens_max: usize = 8;
+
+/// What one run of the final mixer did: the model's last hyper-connection
+/// block, with no injection weights (`use_combine = false`), measured against
+/// `ref/hc.zig` fed the same widened bytes and the same hyper input the device
+/// read.
+///
+/// Reported, never gated (plan.md 7e). The block is a norm, a low-rank mix and
+/// a sigmoid-weighted sum, all f32 over bf16 weights, so the number to expect
+/// is the layer hyperMix's ~1e-6 and not bf16's 2^-9: nothing stores bf16.
+pub const MixerReport = extern struct {
+    tokens: u32,
+    /// `hc_count * hidden`, the norm's width.
+    hyper: u32,
+    streams: u32,
+    lowrank: u32,
+    /// Bit 0 the hyper input the mixer read, bit 1 the mixed stream it wrote.
+    finite: u32,
+    /// Padding so the f64 is aligned in the ABI struct.
+    padding: u32,
+    mixed_rel_rms: f64,
+    elapsed_ns: u64,
+};
 
 /// What one run of the real PLE block did, phase by phase.
 ///
@@ -1369,6 +1398,24 @@ const PleBindings = struct {
     }
 };
 
+/// The final mixer's three bound views, named by the manifest's slots: the
+/// per-stream norm weight, the low-rank down projection and the up projection.
+/// It has no injection weights (`use_combine = false`), which is why there are
+/// three and not four.
+const FinalMixerViews = struct {
+    norm: ?exec.Bf16Matrix = null,
+    mix_down: ?exec.Bf16Matrix = null,
+    mix_up: ?exec.Bf16Matrix = null,
+
+    /// Whether the three views the mixer reads are all bound.
+    fn complete(self: FinalMixerViews) bool {
+        assert(@sizeOf(FinalMixerViews) > 0);
+
+        return self.norm != null and self.mix_down != null and
+            self.mix_up != null;
+    }
+};
+
 /// The real checkpoint's weights, bound to one rank's loaded arena.
 pub const Model = struct {
     /// The plan session: the manifest, the walk's extent list and the mapping
@@ -1438,6 +1485,10 @@ pub const Model = struct {
     /// `exec_model` (`openPleLoaded`), because the forward is the one that
     /// runs it; this is the provenance the bind collected.
     ple_bindings: PleBindings = .{},
+    /// The final mixer's three bound views. It is not a decoder layer, so it
+    /// has no row in `layer_tensors`; the fields are named by the manifest's
+    /// slots and the forward reads them as `exec.LoadedMixer`.
+    mixer_views: FinalMixerViews = .{},
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -1757,6 +1808,14 @@ pub const Model = struct {
             },
             .head_first = self.head_first,
             .layers = layers[0..layer_count],
+            .mixer = .{
+                .norm = self.mixer_views.norm orelse
+                    return BindError.MissingTensor,
+                .mix_down = self.mixer_views.mix_down orelse
+                    return BindError.MissingTensor,
+                .mix_up = self.mixer_views.mix_up orelse
+                    return BindError.MissingTensor,
+            },
             .hidden = self.hidden,
             .vocab = self.vocab,
         };
@@ -1860,6 +1919,17 @@ pub const Model = struct {
         }
         const head = self.head orelse return BindError.MissingTensor;
         head.check();
+        if (!self.mixer_views.complete()) {
+            std.debug.print(
+                "loaded: the final mixer bound {d} of its three tensors\n",
+                .{@intFromBool(self.mixer_views.norm != null) +
+                    @intFromBool(self.mixer_views.mix_down != null) +
+                    @intFromBool(self.mixer_views.mix_up != null)},
+            );
+            return BindError.MissingTensor;
+        } else {
+            assert(self.mixer_views.complete());
+        }
         if (self.layer_count != layer_tensor_max) {
             std.debug.print(
                 "loaded: bound {d} decoder-layer views of the {d} three layers hold\n",
@@ -3586,6 +3656,129 @@ pub const Model = struct {
     /// the other columns are the peer gather the loaded path does not wire, so
     /// they stay a separate structural term never folded into the layer's
     /// number.
+    /// Runs the forward's final mixer over `ids`'s embedding row and reports it
+    /// against `ref/hc.zig` fed the same widened bytes and the device's own
+    /// hyper input.
+    ///
+    /// The device side is `exec.Model.runMixerBlock`, which is `forwardMixer`
+    /// behind the embedding gather — the same call `forward` makes at the end
+    /// of a whole walk, not a second mix. The oracle reads the checkpoint's
+    /// bf16 tensors out of the mapping once and keeps no f32 copy of the
+    /// 1.27 GB a full model's hyper-connection blocks would cost.
+    pub fn measureMixer(
+        self: *Model,
+        ids: []const u32,
+        report: *MixerReport,
+    ) !void {
+        assert(ids.len > 0);
+        assert(ids.len <= token_bound);
+
+        try setCurrent(self.session);
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        const manifest_ = &self.plan.loaded.manifest;
+        var config = try config_bridge.toRefConfig(&manifest_.text.config);
+        const tokens: u32 = @intCast(ids.len);
+        config.max_position_embeddings = tokens;
+        const hyper: usize = config.hyper_size();
+        const hidden: usize = config.hidden_size;
+        const allocator = std.heap.page_allocator;
+        const ids_i64 = allocator.alloc(i64, ids.len) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(ids_i64);
+        for (ids, 0..) |id, index| ids_i64[index] = id;
+
+        // A fresh sequence's hyper streams: the gather the mixer reads, twice
+        // the same bytes so two runs of one id list are one computation.
+        try self.exec_model.state.reset();
+        var timer = try std.time.Timer.start();
+        self.exec_model.runMixerBlock(ids_i64) catch |err| {
+            std.debug.print("loaded: final mixer: {s}\n", .{@errorName(err)});
+            return BindError.Kernel;
+        };
+        const elapsed = timer.read();
+        const input = allocator.alloc(f32, tokens * hyper) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(input);
+        const output = allocator.alloc(f32, tokens * hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(output);
+        try self.download(&self.exec_model.state.hyper, input);
+        try self.download(&self.exec_model.state.mixed, output);
+
+        const mixer = manifest_.final_mixer;
+        const norm = allocator.alloc(f32, hyper) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(norm);
+        const lowrank: usize = config.hc_lowrank;
+        const mix_down = allocator.alloc(f32, lowrank * hyper) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(mix_down);
+        const mix_up = allocator.alloc(f32, hyper * lowrank) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(mix_up);
+        try self.widenWhole(mixer.norm, norm);
+        try self.widenWhole(mixer.mix_down, mix_down);
+        try self.widenWhole(mixer.mix_up, mix_up);
+        var scratch = ref_hc.Scratch.init(allocator, &config) catch
+            return BindError.OutOfMemory;
+        defer scratch.deinit(allocator);
+        const expected = allocator.alloc(f32, tokens * hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(expected);
+        const weights = ref_hc.Weights{
+            .norm = norm,
+            .mix_down = mix_down,
+            .mix_up = mix_up,
+            .inject = null,
+        };
+        ref_hc.forward(
+            input,
+            tokens,
+            expected,
+            null,
+            &weights,
+            &scratch,
+            &config,
+        );
+
+        report.* = .{
+            .tokens = tokens,
+            .hyper = @intCast(hyper),
+            .streams = @intCast(config.hc_count),
+            .lowrank = @intCast(lowrank),
+            .finite = @intFromBool(allFinite(input)) |
+                (@as(u32, @intFromBool(allFinite(output))) << 1),
+            .padding = 0,
+            .mixed_rel_rms = relativeRms(output, expected),
+            .elapsed_ns = elapsed,
+        };
+        assert(report.mixed_rel_rms >= 0);
+    }
+
+    /// Widens one whole bf16 tensor out of the checkpoint's mapping: the final
+    /// mixer's three views are replicated, so the mapping's bytes for the ref
+    /// are exactly the bytes the forward reads.
+    fn widenWhole(
+        self: *Model,
+        ref: manifest.TensorRef,
+        out: []f32,
+    ) !void {
+        assert(!ref.isEmpty());
+        assert(out.len > 0);
+
+        const bytes = self.plan.loaded.tensorBytes(ref);
+        if (bytes.len != out.len * bf16_bytes) {
+            return BindError.WrongShape;
+        } else {
+            assert(bytes.len == out.len * bf16_bytes);
+        }
+        exec.toF32(out, bytes);
+    }
+
     pub fn measureLayerTotal(
         self: *Model,
         layer: u32,
@@ -5944,6 +6137,8 @@ const Binder = struct {
         }
         if (item.role == .lm_head) {
             try self.bindHead(item, extent);
+        } else if (item.role == .hyper_connection_mixer) {
+            try self.bindMixer(item, extent);
         } else {
             try self.bindLayer(item, extent);
         }
@@ -5985,6 +6180,53 @@ const Binder = struct {
             .cols = model.hidden,
         };
         model.head_first = @intCast(item.first_row);
+    }
+
+    /// One of the final mixer's three tensors.
+    ///
+    /// The mixer is the model's, not a layer's — the walk visits it with
+    /// `item.layer == null`, between `lm_head` and the first layer — so it
+    /// takes its own path through the same walk and the same extents. A visit
+    /// the manifest does not name is refused: three tensors, three slots, no
+    /// fourth.
+    fn bindMixer(self: *Binder, item: shard.Item, extent: shard.Extent) !void {
+        assert(item.role == .hyper_connection_mixer);
+        assert(item.layer == null);
+
+        if (item.ref.dtype != .bf16) {
+            std.debug.print(
+                "loaded: mixer tensor at {d} is {s}, not bf16\n",
+                .{ item.ref.file_offset, @tagName(item.ref.dtype) },
+            );
+            return BindError.WrongDtype;
+        } else {
+            assert(item.ref.dtype == .bf16);
+        }
+        const model = self.model;
+        const mixer = model.plan.loaded.manifest.final_mixer;
+        const bytes = item.rows * shard.rowBytes(item.ref);
+        const view = exec.Bf16Matrix{
+            .data = viewOf(model.arena, extent.slot, bytes),
+            .rows = @intCast(item.rows),
+            .cols = try matrixCols(item.ref),
+        };
+        view.check();
+        if (sameTensor(mixer.norm, item.ref)) {
+            model.mixer_views.norm = view;
+        } else if (sameTensor(mixer.mix_down, item.ref)) {
+            model.mixer_views.mix_down = view;
+        } else if (sameTensor(mixer.mix_up, item.ref)) {
+            model.mixer_views.mix_up = view;
+        } else {
+            std.debug.print(
+                "loaded: mixer tensor at {d} is not one of the three\n",
+                .{item.ref.file_offset},
+            );
+            return BindError.MissingTensor;
+        }
+        assert(model.mixer_views.norm != null or
+            model.mixer_views.mix_down != null or
+            model.mixer_views.mix_up != null);
     }
 
     /// Whether this visit is one of the PLE layer's six block tensors.
@@ -7398,6 +7640,33 @@ pub export fn inferno_model_ple_loaded(
     return code_ok;
 }
 
+/// Runs the forward's final mixer over `ids`'s embedding row and reports it
+/// against `ref/hc.zig`: the model's last hyper-connection block, with no
+/// injection weights, on the checkpoint's own bf16 bytes.
+pub export fn inferno_model_mixer_loaded(
+    model: ?*Model,
+    ids: ?[*]const u32,
+    count: u32,
+    report: ?*MixerReport,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    if (count == 0 or count > token_bound) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    self.measureMixer(source[0..count], summary) catch |err| {
+        std.debug.print(
+            "inferno_model_mixer_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
 /// Runs the **one forward's** decoder-layer walk over layer 0 and measures each
 /// phase of that run, then the layer total against `ref/layer.forward` over the
 /// same widened bytes. The layer's number is this rank's columns; the columns
@@ -7561,9 +7830,13 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
 
 test "a reservation short on state is refused, not carved" {
     const kv = placement.kvBytesPerRank(4_096);
-    const state = placement.stateBytesPerRank();
-    try std.testing.expectEqual(@as(u64, 50_331_648), kv);
-    try std.testing.expectEqual(@as(u64, 32_500_000), state);
+    const state = placement.stateBytesPerRank(4_096);
+    // bf16 K and V over 12 layers at 4,096 tokens, and the whole schedule's
+    // state beside them: the indexer, 36 GatedDeltaNet layers and the forward
+    // activation buffers. Recomputed from the plan's own functions when the
+    // state term stopped being a 130 MB literal (I-017c stage Q).
+    try std.testing.expectEqual(@as(u64, 100_663_296), kv);
+    try std.testing.expectEqual(@as(u64, 176_517_120), state);
     // What the plan promises at context 4,096 is what the arena must carry.
     try checkStateReservation(kv, state, kv + state);
     // One byte short is a plan defect, not a smaller cache.
@@ -7572,8 +7845,8 @@ test "a reservation short on state is refused, not carved" {
         checkStateReservation(kv, state, kv + state - 1),
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 82,831,648 B, 33,143,072 B short.
-    try std.testing.expectEqual(@as(u64, 82_831_648), kv + state);
+    // against the plan's 277,180,416 B, 227,491,840 B short.
+    try std.testing.expectEqual(@as(u64, 277_180_416), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

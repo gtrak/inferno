@@ -286,6 +286,25 @@ pub struct PleReport {
     pub elapsed_ns: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `MixerReport`: the forward's final
+/// hyper-connection mixer — no injection weights — against `ref/hc.zig` fed the
+/// same widened bytes and the device's own hyper input. The block is f32
+/// arithmetic over bf16 weights, so the number to expect is the layer hyperMix's
+/// ~1e-6, not bf16's 2^-9. Reported, never gated (plan.md 7e).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MixerReport {
+    pub tokens: u32,
+    pub hyper: u32,
+    pub streams: u32,
+    pub lowrank: u32,
+    /// Bit 0 the hyper input the mixer read, bit 1 the mixed stream it wrote.
+    pub finite: u32,
+    pub padding: u32,
+    pub mixed_rel_rms: f64,
+    pub elapsed_ns: u64,
+}
+
 /// The mirror of `model/loaded.zig`'s `AttentionReport`: the real
 /// indexed-attention block's phases, each against `ref/attention.zig` over the
 /// same widened bytes. Reported, never gated (plan.md 7e);
@@ -546,6 +565,12 @@ unsafe extern "C" {
         ids: *const u32,
         count: u32,
         report: *mut PleReport,
+    ) -> i32;
+    fn inferno_model_mixer_loaded(
+        model: *mut inferno_loaded_model,
+        ids: *const u32,
+        count: u32,
+        report: *mut MixerReport,
     ) -> i32;
     fn inferno_model_run_moe_loaded(
         model: *mut inferno_loaded_model,
@@ -1214,6 +1239,24 @@ impl LoadedModel {
         // valid out-parameter.
         check(unsafe {
             inferno_model_ple_loaded(self.handle, layer, ids.as_ptr(), count, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Runs the forward's final mixer over `ids`'s embedding row and reports it
+    /// against `ref/hc.zig`: the model's last hyper-connection block, with no
+    /// injection weights, on the checkpoint's own bf16 bytes. Reported, never
+    /// gated (plan.md 7e).
+    pub fn run_mixer(&mut self, ids: &[u32]) -> Result<MixerReport, LoadError> {
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut report = MixerReport::default();
+        // SAFETY: the handle is live, `ids` holds `count` ids and `report` is a
+        // valid out-parameter.
+        check(unsafe {
+            inferno_model_mixer_loaded(self.handle, ids.as_ptr(), count, &mut report)
         })?;
         Ok(report)
     }

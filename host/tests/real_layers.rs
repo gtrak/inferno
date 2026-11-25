@@ -296,6 +296,7 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
         "layer 2 is not staged and must be refused"
     );
 
+    check_mixer(&mut model);
     check_gdn_block(&mut model);
     check_attention_block(&mut model);
     check_ple(&mut model);
@@ -346,6 +347,57 @@ fn check_head_whole(model: &mut LoadedModel) {
     eprintln!(
         "replica head: {} rows from vocabulary row {}, max|logit| {:.6}, elapsed {} ns",
         stats.rows, stats.first_row, widest, stats.elapsed_ns,
+    );
+}
+
+/// The final mixer before `lm_head`: the model's last hyper-connection block,
+/// with no injection weights (`use_combine = false`), on the checkpoint's own
+/// bf16 bytes.
+///
+/// It is the forward's own mix — `forwardMixer` behind the embedding gather —
+/// measured against `ref/hc.zig` fed the same widened bytes and the device's own
+/// hyper input. The number is reported, never gated (plan.md 7e): what is gated
+/// is that both streams are finite and that two runs of the same ids agree bit
+/// for bit.
+fn check_mixer(model: &mut LoadedModel) {
+    /// The checkpoint's `hc_hidden_size`: `hc_count` (4) copies of the 2,560
+    /// hidden stream.
+    const HYPER: u32 = 10_240;
+    const STREAMS: u32 = 4;
+    let ids = [9707u32, 1879, 2168, 13, 220];
+    let report = model.run_mixer(&ids).expect("the final mixer runs");
+    assert_eq!(ids.len() as u32, report.tokens);
+    assert_eq!(HYPER, report.hyper, "the norm is not the hyper stream");
+    assert_eq!(STREAMS, report.streams);
+    assert!(report.lowrank > 0, "the low-rank width is zero");
+    assert_eq!(
+        0x3, report.finite,
+        "the mixer's input or output is not finite: {:#x}",
+        report.finite
+    );
+    assert!(
+        report.mixed_rel_rms.is_finite(),
+        "the mixer's relative RMS is not finite"
+    );
+    assert!(report.elapsed_ns > 0, "the mixer took no time");
+    eprintln!(
+        "final mixer: {} tokens, hyper {}, {} streams, lowrank {}, \
+         rel_rms {:.3e}, elapsed {} ns",
+        report.tokens,
+        report.hyper,
+        report.streams,
+        report.lowrank,
+        report.mixed_rel_rms,
+        report.elapsed_ns,
+    );
+    let repeat = model.run_mixer(&ids).expect("the mixer runs twice");
+    assert_eq!(report.finite, repeat.finite);
+    assert_eq!(
+        report.mixed_rel_rms.to_bits(),
+        repeat.mixed_rel_rms.to_bits(),
+        "two runs of the mixer disagreed ({:.3e} vs {:.3e})",
+        report.mixed_rel_rms,
+        repeat.mixed_rel_rms,
     );
 }
 
