@@ -577,8 +577,19 @@ pub const LayerTotalReport = extern struct {
     moe_rel_rms: f64,
     layer_rel_rms: f64,
     peer_rel_rms: f64,
+    /// The routed half, token by token, against the reference's own routed
+    /// sum for the same token. The whole-block `routed_rel_rms` cannot localise
+    /// a product that read the wrong expert's bytes for one route in ten; this
+    /// can, and it is what a tier reused across forwards has to answer for.
+    /// `tokens <= routed_tokens_max`.
+    routed_token_rel_rms: [routed_tokens_max]f64,
     elapsed_ns: u64,
 };
+
+/// Tokens `LayerTotalReport.routed_token_rel_rms` holds one number per. One
+/// forward of a five-id prompt is the measurement; a longer prompt is refused
+/// rather than truncated.
+pub const routed_tokens_max: usize = 8;
 
 /// Host buffers one layer-total measurement needs, in one arena.
 const LayerArena = struct {
@@ -1630,41 +1641,6 @@ pub const Model = struct {
                 @as(u64, layer_expert_count - hot_experts_per_layer) * stride,
             },
         );
-    }
-
-    /// Closes the tier if it is open and opens it again from scratch: a
-    /// measurement starts with every pool slot empty and every cold slab the
-    /// checkpoint's bytes, not with a previous run's residency.
-    fn reopenTier(self: *Model) !void {
-        assert(self.forward_ready);
-        if (self.tier_ready) {
-            if (self.forward_provider) |*provider| {
-                provider.deinit();
-                self.forward_provider = null;
-                self.exec_model.expert_provider = null;
-            } else {
-                assert(self.forward_provider == null);
-            }
-            if (self.tier) |*tier| {
-                tier.deinit(std.heap.page_allocator);
-            } else {
-                assert(self.tier == null);
-            }
-            self.tier = null;
-            self.tier_ready = false;
-            if (self.tier_pool) |*pool| {
-                pool.free();
-                self.tier_pool = null;
-            } else {
-                assert(self.tier_pool == null);
-            }
-        } else {
-            assert(self.tier == null);
-            assert(self.forward_provider == null);
-            assert(self.tier_pool == null);
-        }
-        try self.openTier();
-        assert(self.tier_ready);
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -2781,15 +2757,20 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.plan.layer(layer).kind == .linear_attention);
         }
-        // A fresh tier: `openTier` stages layer 0's cold shard and starts the
-        // fetch pool from zero. The measurement must not inherit a previous
-        // lane's residency, and re-staging is 1.06 GB the page cache already
-        // holds. (A second forward over a live tier is a separate question;
-        // see the run log.)
-        try self.reopenTier();
+        // The tier is opened once and **reused** by every later forward: that
+        // is the engine's decode shape (one tier, one forward per token), so a
+        // measurement that reopened it between forwards would be measuring a
+        // path no token ever takes. I-044 was exactly that bug, and the
+        // per-token routed numbers in the report are what make it visible.
+        if (!self.tier_ready) {
+            try self.openTier();
+        } else {
+            assert(self.tier_ready);
+        }
         const config = self.exec_model.config;
         const tokens: u32 = @intCast(ids.len);
         assert(tokens <= self.exec_model.state.tokens_max);
+        assert(tokens <= routed_tokens_max);
         const hidden: usize = self.hidden;
         const hyper: usize = config.hyper_size();
         const streams: usize = config.hc_count;
@@ -2850,6 +2831,7 @@ pub const Model = struct {
             .moe_rel_rms = 0,
             .layer_rel_rms = 0,
             .peer_rel_rms = 0,
+            .routed_token_rel_rms = .{0} ** routed_tokens_max,
             .elapsed_ns = elapsed,
         };
         try self.measureLayerPhases(layer, ids, ids_i64, &arena, report);
@@ -3074,11 +3056,104 @@ pub const Model = struct {
             arena.routed_device,
             moe_scratch.expert_out[0 .. @as(usize, tokens) * hidden],
         );
+        // The same comparison, one token at a time. A tier that serves one
+        // route in ten from the wrong slab moves one or two of these numbers
+        // by five orders of magnitude and barely moves the block average.
+        for (0..tokens) |token| {
+            const at = token * hidden;
+            report.routed_token_rel_rms[token] = relativeRms(
+                arena.routed_device[at..][0..hidden],
+                moe_scratch.expert_out[at..][0..hidden],
+            );
+        }
         report.moe_rel_rms = relativeRms(
             arena.moe_out_device[0 .. @as(usize, tokens) * hidden],
             arena.moe_oracle,
         );
+        for (0..tokens) |token| {
+            try self.localiseRoutedToken(
+                token,
+                tokens,
+                hidden,
+                top_k,
+                product_host,
+                weight_host,
+                moe_scratch.expert_out[0 .. @as(usize, tokens) * hidden],
+                report.routed_token_rel_rms[token],
+            );
+        }
         assert(experts.count > 0);
+    }
+
+    /// Names the product responsible for one token's routed disagreement: each
+    /// of the token's experts is left out in turn, and the omission that
+    /// collapses the error is the one the tier served from the wrong slab. It
+    /// fires only on a failed gate, so a green run pays nothing for it.
+    fn localiseRoutedToken(
+        self: *const Model,
+        token: usize,
+        tokens: usize,
+        hidden: usize,
+        top_k: usize,
+        products: []const f32,
+        weights: []const f32,
+        reference: []const f32,
+        got: f64,
+    ) !void {
+        assert(token < tokens);
+        assert(top_k > 0);
+
+        if (got <= 1e-3) {
+            return;
+        } else {
+            assert(got > 1e-3);
+        }
+        const allocator = std.heap.page_allocator;
+        const omitted = allocator.alloc(f32, hidden) catch
+            return BindError.OutOfMemory;
+        defer allocator.free(omitted);
+        var best_slot: usize = 0;
+        var best: f64 = std.math.floatMax(f64);
+        for (0..top_k) |skip| {
+            @memset(omitted, 0);
+            for (0..top_k) |slot| {
+                if (slot == skip) {
+                    continue;
+                } else {
+                    assert(slot != skip);
+                }
+                const at = token * top_k + slot;
+                const expert = self.exec_model.moe_selected[at];
+                const weight = weights[at];
+                const base = @as(usize, expert) * tokens * hidden +
+                    token * hidden;
+                for (0..hidden) |column| {
+                    omitted[column] += products[base + column] * weight;
+                }
+            }
+            const value = relativeRms(
+                omitted,
+                reference[token * hidden ..][0..hidden],
+            );
+            if (value < best) {
+                best = value;
+                best_slot = skip;
+            } else {
+                assert(value >= best);
+            }
+        }
+        std.debug.print(
+            "routed: token {d} rel_rms {d:.3} -> omitting slot {d} " ++
+                "(expert {d}) gives {d:.3}\n",
+            .{
+                token,
+                got,
+                best_slot,
+                self.exec_model.moe_selected[token * top_k + best_slot],
+                best,
+            },
+        );
+        assert(best_slot < top_k);
     }
 
     /// Every expert the two references and the device route select, deduplicated:

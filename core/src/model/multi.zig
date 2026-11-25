@@ -1212,6 +1212,18 @@ pub const ExpertTier = struct {
     /// N+1 waits on the event move 1 of batch N recorded, while move 2 of batch
     /// N queued its writeback after that record, so a host slot written back at
     /// the tail of one batch could be read by the CPU at the top of the next.
+    ///
+    /// **Invariant (I-044): a host slot is read into a bounce slab only after
+    /// every copy the tier queued into that slot has completed.** The LRU can
+    /// hand a batch its own victim — move 0 evicts slab Y to make room for slab
+    /// X, and move 1 fetches Y back from the host slot move 0 is still writing
+    /// it into. The host slot then holds a *torn* mixture of Y's and X's bytes
+    /// for as long as that writeback is in flight, so the CPU read at move 1
+    /// hands the device the wrong expert's weights — measured as expert 265
+    /// reading expert 314's slab, and the reason a second forward over one tier
+    /// disagreed with the oracle at O(0.3) while every individually checked
+    /// product agreed. The barrier is the writeback's completion, not a wider
+    /// pool: the same batch can always select its own victim.
     pub fn prefetch(tier: *ExpertTier, moves: []const Move) TierError!void {
         assert(moves.len > 0);
         assert(tier.geometry.slab_bytes > 0);
@@ -1220,8 +1232,22 @@ pub const ExpertTier = struct {
             const bounce = &tier.bounce[index % bounce_slots];
             const free = &tier.bounce_free[index % bounce_slots];
             // Waits for the copy that last read this staging slab; the first
-            // move waits on an event no copy has recorded, which is free.
+            // move waits on an event no copy has recorded, which is free. This
+            // also covers every copy an earlier *batch* queued, because each
+            // batch records both staging events after its last copy.
             try free.synchronize();
+            // An earlier move of this batch writing back into this very host
+            // slot is the one case the staging events do not order: its
+            // writeback may still be filling the bytes about to be read.
+            var earlier: usize = 0;
+            while (earlier < index) : (earlier += 1) {
+                if (moves[earlier].host_slot == move.host_slot) {
+                    try tier.stream.synchronize();
+                    break;
+                } else {
+                    assert(moves[earlier].host_slot != move.host_slot);
+                }
+            }
             @memcpy(
                 bounce.slice()[0..tier.geometry.slab_bytes],
                 tier.hostSlotBytes(move.host_slot),
