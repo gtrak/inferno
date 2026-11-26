@@ -199,7 +199,7 @@ Judgment rules that go with it:
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
 | D | TP=4 head wiring in the loaded forward — **COMMITTED AS WIRING ONLY** `757b4f1` (not merged to main) | `issue-049-…` | — | caveats: (a)(b)(c) unverified, no number claimed |
 | E | verify the TP=4 wiring — **LANDED** `eece431`: byte-identical `[16][248320]` blocks on all four ranks, top-1 279/660 | continue of D | — | done; two barrier defects fixed on the way |
-| F | **fix I-043 so the gate stops lying** — **IN FLIGHT** slot-3, run `e1037583` | gate blocker | 30 min | 10 consecutive gate runs pasted, mutation still fails |
+| F | fix I-043 — **LANDED** `a32f19e`: device mutex; 1-in-10 → 10/10 green; root cause documented | gate blocker | — | done; my hypothesis refuted, real cause is open-time vs live free VRAM |
 | E | expert pool sized from the working set | `issue-049-…` step 2 | later | cold-fetch ratio collapses |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
@@ -267,4 +267,11 @@ rather than produce a quarter residual that reads as a real number.
 **Gate blocker, recorded because it decides every merge.** `tools/gate.sh --rust-only` fails ~1 run in 3 on
 `an_overcommitted_arena_is_refused_before_anything_is_allocated` (`host/tests/load_real.rs:167`), which measures free
 VRAM in the same binary where `the_real_checkpoint_loads_into_four_ranks…` holds 4 x 15.9 GiB. Passes 3/3 standalone.
-Lane F is fixing it; until it lands, a red `--rust-only` needs this test checked first before it is believed.
+Lane F fixed it (`a32f19e`) — and refuted my hypothesis while doing so: `INFERNO_SHARD_LOAD` is unset under the gate,
+so the 4-rank load test allocates nothing. The flake was `inferno_load_open` caching free VRAM once while the arena
+guard compares against that cache and `free_vram()` re-measures live, so another test's 2 MiB can slip `free + 1`
+inside the ceiling. **Gate is trustworthy again** (1-in-10 → 10/10, 4/20 → 0/20 at binary level).
+
+Two findings from that lane are now **I-052**: a mutation proved the overcommit test *cannot* distinguish the capacity
+guard from a driver OOM (both map to `Refused`), and the same open-time-vs-live mismatch means `load_with` can refuse
+a legitimate plan whose sizing used a live figure. One measurement per session plus a distinct capacity code.
