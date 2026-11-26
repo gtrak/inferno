@@ -14,6 +14,25 @@ The fast path already exists and is measured (`moe_grouped_gemm`, NVFP4 `OMMA.SF
 The loaded forward simply uses `TierProvider`, which was built to validate numbers: it dequantises every expert's
 slab **on the host** and ships it to the device per (token, expert) pair.
 
+## Verified before writing this brief (do not re-derive, but do check)
+- `moe_grouped_gemm` is `OMMA.SF m16n8k64`, and `launchGroupedGemm` takes **`a_scale` and `b_scale` as device buffers**
+  with `k_cols % nvfp4_k == 0`, `nvfp4_block = 16` — i.e. it consumes **packed NVFP4 weights with their scales on the
+  device**. So the tier's on-device slab image is already in the format the kernel wants; no repacking.
+- It also needs **A (activations) in NVFP4 with a scale**, so this path needs a per-forward device-side activation
+  quantisation before the grouped GEMM. That is part of the work, not an afterthought.
+- The old `kernels/moe.zig` header describes a *bf16* oracle path that dequantises one expert at a time and folds a
+  per-tensor scale into the FFMA epilogue. **That is the path the loaded forward is effectively doing on the host.**
+  Keep it as the reference; do not delete it.
+
+## What changes numerically, stated up front
+The reference path rounds an expert to bf16 (lossless for e2m1 x ue4m3) and keeps activations in bf16/f32. The
+NVFP4 path quantises **activations** to FP4 as well. So the two are not bit-identical and must not be asserted as
+such: near-ties can flip. The architecture gate already measured `ulp_error = 0.07` with NVFP4 in the loop, held
+**16/16 exact greedy ids** on the tiny path, and the quality gate compares against published bf16 logits with a
+stated band. Accept that shape: the **16 exact ids on the tiny path** and the **quality gate** are the gates; for the
+real-path answers (279/660) require *either* the same top-1 or a stated dtype-derived band with the reason, decided by
+measurement, not by widening something until it passes.
+
 ## Scope
 1. **Move the expert slab's dequant onto the device**: the tier already places NVFP4 slab bytes in a device slot;
    the MoE kernel consumes them there. Delete the host `dequantRows` from the hot path (keep the function for the
