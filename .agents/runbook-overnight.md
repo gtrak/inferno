@@ -197,7 +197,8 @@ Judgment rules that go with it:
 | C | sampler (temp/top-k/top-p, seeded) — **IN FLIGHT** slot-3, run `142ca3c9`, CPU-only (no GPU, no checkpoint) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
 | D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
-| D | **TP=4 in the loaded forward, `lm_head` row** — **IN FLIGHT** slot-2, run `b4669046` (holds the GPU) | `issue-049-expert-pool-working-set.md` | 30 min, may only fit wiring | prompt A top-1 279 / prompt B 660 reproduced under TP=4, rel RMS ≤ 0.25 |
+| D | TP=4 head wiring in the loaded forward — **COMMITTED AS WIRING ONLY** `757b4f1` (not merged to main) | `issue-049-…` | — | caveats: (a)(b)(c) unverified, no number claimed |
+| E | **verify the TP=4 wiring**: 4 replica models on devices 0–3, connect, one prompt-A forward, **byte-identical gathered row** — **IN FLIGHT** slot-2, run `4175fb00` | continue of D | 30 min | f32 bytes exactly (concat ⇒ no fp summation), not the 0.25 band |
 | E | expert pool sized from the working set | `issue-049-…` step 2 | later | cold-fetch ratio collapses |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
@@ -252,3 +253,12 @@ size does not transfer to another.
   table; code is in place at `INFERNO_LONG_CONTEXT=2103` and has never executed);
 - the **full natural-text set at a non-default chunk size** (the 8/10 at chunk 22 is a finding, not a regression
   to chase — but if the user wants chunk-22 quality published, it needs its own run).
+
+**Stage 27a's correction to the orchestrator's brief, recorded so it is not repeated.** I wrote "all-reduce the
+`lm_head` partials". That is wrong for a **row split**: rank `r` computes rows `[r·vocab/4, (r+1)·vocab/4)`, so the
+correct exchange is a **concat of disjoint bands** (peer-copy into the local logits row), not a sum — which is also
+why the gathered row can be asserted **bit-identical** to the single-device row instead of inside a tolerance band.
+Two consequences the campaign must not lose: with a **replica arena** the head split frees **no VRAM** and the
+fetch pool stays at 10 slabs, so this is infrastructure and not the fix; and the real payload (TP arena + pool sized
+from the working set) needs the dense gather, including the 36 GDN `out_proj` that `connect` currently **refuses**
+rather than produce a quarter residual that reads as a real number.
