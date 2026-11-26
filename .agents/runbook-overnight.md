@@ -304,7 +304,14 @@ so there is no half-finished code to recover. I-051 is unstarted, not partial. S
 | the forward is 17.5x faster | 4,920 → 280 ms/token, MoE on the device slab (kernel 3.587e-7 vs `ref/`) |
 | the gate is trustworthy | I-043 fixed: 1-in-10 → 10/10 |
 
-### The one open evidence gap (lane N is closing it right now)
+### The evidence gap is CLOSED (lane N + lane O)
+`real_quality` re-run at the device-slab path, same chunk (66): prefix 5/5 (KL 6.7696e-2, was 5.3212e-2), natural
+top-1 **8/10** with mean KL **−25 %**, worst row **−41 %**, ΔPPL 1.294 → **1.182**. Two near-ties flipped (rows 59, 60:
+7.8e-3 and 4.7e-2 apart) and a repeat run is **bit-identical on all 15 rows** (same sha, same 20,484 cold fetches), so
+the movement is deterministic, not noise. **Lane N's rows are now the same-chunk reference**; the next comparison goes
+against them, not against the stage 23/24 rows.
+
+### ~~The one open evidence gap~~ (superseded)
 `real_quality` has **not** been re-run since the MoE moved to the device slab, so the published-reference KL/ΔPPL/scale
 rows are host-dequant vintage. Lane N runs it (a forward is 18.5 s now, so it is minutes not hours) and compares
 against: prefix 5/5, scale 0.8483–0.9984x, KL 5.3212e-2, crosscheck 5/5; natural text 10/10, KL 1.8127e-1, worst row

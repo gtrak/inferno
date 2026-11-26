@@ -879,3 +879,37 @@ Incidental fast-path confirmation from the same run: the 66-token natural forwar
 20,484 cold fetches)** = **14.8×** faster than stage 24's 314–315 s for the same 66 tokens; the whole suite ran in
 103.24 s, 2/2 tests. This supersedes the stage 23/24 rows as the same-chunk reference, and the next comparison should
 be against these.
+
+### Stage 31 addendum — the moved rows are DETERMINISTIC (lane O, one repeat)
+
+The repeat reproduced lane N to the last printed digit. Every per-row field — ref top-1 id+logit, our top-1 id+logit,
+agree, actual-next, KL, scale, relRMS, max|ref|, max|ours|, rms, KL(ref||cross) — is **byte-identical across all 15
+rows** (prefix 0–4, natural 55–64):
+
+```
+rows compared: 15
+ALL 15 ROWS: ids, logits, agree, KL, scale, relRMS, max|ref|, max|ours|, rms IDENTICAL
+9022bd6b8fa8566949b376de3052a2b9  quality_after_fastpath.log.rows
+9022bd6b8fa8566949b376de3052a2b9  quality_repeat.log.rows
+```
+
+The two flipped rows reproduce exactly, near-tie margin included:
+
+```
+ 59 |    220 ( 11.6172) |   8137 ( 11.6250) | false | 14305 | 2.3610e-1 | 1.001
+ 60 |  77264 ( 12.1406) |   1421 ( 12.1875) | false |  8137 | 2.8746e-1 | 1.066
+```
+
+And so does the routing: **20,484 cold fetches** in both natural runs, **16,171** in both prefix runs, `finite mask
+0xffffffffffff` in both, chunk-equivalence KL 4.1370e-2 and greedy chains `[369, 264, 7607]` unchanged. The whole raw
+log differs in 5 lines, four of them wall-clock and one a recompile.
+
+**So: the quality movement is a deterministic consequence of computing the MoE on the device slab, not run-to-run
+noise.** The architecture gate's determinism claim holds on the real path at this chunk. Lane N's rows are the new
+same-chunk reference for the device-slab path, and the next comparison goes against them.
+
+Remaining open question, recorded rather than answered: the **prefix** KL rose 27 % (5.3212e-2 → 6.7696e-2, worst row 4)
+while every natural-text aggregate improved. Since it is deterministic and 150× the crosscheck noise, it is a property
+of the new path on those five template rows — plausibly the f32-accumulate-over-fp4 arithmetic landing differently from
+bf16-rounded weights. Worth one targeted look (row 4's per-expert products against `ref/`), not a blocker: the gate
+passes with 15× room.
