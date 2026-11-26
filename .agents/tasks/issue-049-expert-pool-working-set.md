@@ -14,6 +14,18 @@ peer** — TP=4 has never been wired into the real path. Consequences:
   ~340 ms/token) is a **single-device** number, not comparable to the 4-rank design budget;
 - "flip the mode flag" is **not** the work: the collective has to be wired and proven in this path first.
 
+## PREMISE CORRECTION (2026-11-26, orchestrator): the pool is real but it is NOT the dominant cost
+I wrote that a token's 1.13 GiB of cold expert traffic at 3.2 GB/s is "~380 ms/token" and that this is why a
+66-token forward takes 314 s. Recomputing: 22,031 cold slabs x 766 us = **16.9 s for the whole forward**, i.e.
+**256 ms/token — about 5-7 % of the measured 4,758 ms/token.** The remaining ~93 % is UNATTRIBUTED and is the
+subject of I-053. Two smaller corrections:
+- `placement.tier_bytes` is `cold_slab_count * slab_stride` = **56.8 GiB**, the size of the cold population (a
+  file-backed mapping), NOT a pinned reservation. The "plan reserves 7.7-9.3 GB of pinned tier" line I wrote was
+  wrong; this path pins **5,537,792 B** of bounce and reads cold slabs from the mapping on demand.
+- the pool is still 10 slots against a 480-slab per-token working set, so the *reuse* argument stands, but fixing it
+  buys single-digit percent until I-053 says where the time actually goes.
+**Do not dispatch this issue before I-053 lands.** Kept for the record and for the reuse argument.
+
 ## Why — and why this is probably the largest single number in the campaign
 Decode at 262k measures **~340 ms/token**, and the arithmetic accounts for it exactly: the fetch pool is
 carved from **whatever free VRAM is left beside the 16 GiB arena**, which is **27.6 MiB = 10.5 slabs**
