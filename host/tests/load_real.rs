@@ -14,8 +14,14 @@
 //!
 //! The checkpoint is never a build input and never a default path: `cargo test`
 //! with no environment reads no weights at all.
+//!
+//! Device rule: four of the tests below touch a device — three on device 0, the
+//! opt-in load on all four — and one of them measures device 0's free VRAM and
+//! asks for one byte more, so every test that opens a device session holds
+//! [`device`] for its whole body (I-043).
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load, mapping_witness};
 use inferno_host::load::{
@@ -77,6 +83,31 @@ fn shard_load_enabled() -> bool {
     std::env::var("INFERNO_SHARD_LOAD").is_ok_and(|value| value == "1")
 }
 
+/// The device session every VRAM-touching test in this file shares, held for the
+/// whole body of each.
+///
+/// The overcommit test's premise is a *quiet* card: it asks for one byte past
+/// the free VRAM it just measured, and the core's capacity guard compares that
+/// request against the figure it measured at `open`. Cargo runs this binary's
+/// tests in parallel (24 threads here), and two of them allocate a 1 MiB arena
+/// on device 0 — 2 MiB in the driver's granularity — so without this lock that
+/// arena lands between the overcommit test's `open` and its measurement, the
+/// request stops being past the guard's ceiling, and `cuMemAlloc` grants it
+/// instead of refusing it. Measured on this machine before the lock existed: 4
+/// failures in 20 runs at the default thread count, 0 in 20 with
+/// `--test-threads=1`, every one of them a request the guard had to refuse and
+/// the driver granted (I-043).
+///
+/// A poisoned lock is recovered because one failed test must not turn every
+/// later test into a poisoned-lock panic — the same rule as
+/// `host/tests/decode_loop.rs`.
+fn device() -> MutexGuard<'static, ()> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    DEVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A directory this test owns, removed when the guard drops.
 struct Scratch {
     path: PathBuf,
@@ -118,6 +149,7 @@ fn a_shard_that_still_declares_more_header_than_it_holds_is_refused() {
 
 #[test]
 fn a_range_past_the_borrowed_bytes_is_refused_before_the_call() {
+    let _device = device();
     let Ok(mut device) = DeviceSession::open(0) else {
         eprintln!("SKIP: no CUDA device");
         return;
@@ -154,16 +186,33 @@ fn a_range_past_the_borrowed_bytes_is_refused_before_the_call() {
     ));
 }
 
+/// The capacity guard refuses a request past the free VRAM the session measured
+/// at `open`, and the refused call allocated nothing.
+///
+/// **What it depends on, stated instead of implied.** The guard's ceiling is the
+/// figure `DeviceSession::open` measured, and `free_vram()` is a *live* second
+/// measurement — so this test is exact only while device 0's free VRAM does not
+/// move between the open, the measurement and the refusal. Holding [`device`] is
+/// what buys that inside this binary, and inside this binary is where the flake
+/// lived: 4 failures in 20 runs before the lock (I-043). A second *process* on
+/// this box taking or releasing VRAM in that window could still move it, and no
+/// lock here can serialise against that; the signing-off rule is that a lane
+/// owns the cards it tests.
 #[test]
 fn an_overcommitted_arena_is_refused_before_anything_is_allocated() {
+    let _device = device();
     let Ok(mut device) = DeviceSession::open(0) else {
         eprintln!("SKIP: no CUDA device");
         return;
     };
     let free = device.free_vram().expect("the session measured free VRAM");
     assert!(free > 0);
-    // One byte past what the session measured: the refusal has to be the
-    // capacity check, not an out-of-memory abort at cuMemAlloc.
+    // One byte past what the session measured: a request the capacity guard must
+    // refuse. The ABI answers a driver `cuMemAlloc` failure with the same
+    // `Refused`, so this cannot *see* which of the two refused it — what it pins
+    // is that an overcommit is refused with a named code, that nothing on the
+    // card was consumed, and that a guard which clamps instead of refusing fails
+    // it.
     assert!(matches!(device.arena(free + 1), Err(LoadError::Refused)));
     // Nothing was allocated by the refused call, so a sensible arena still fits
     // and a second arena is refused: exactly one owner of device memory.
@@ -173,6 +222,7 @@ fn an_overcommitted_arena_is_refused_before_anything_is_allocated() {
 
 #[test]
 fn the_device_read_back_witness_can_disagree_with_the_mapping() {
+    let _device = device();
     let Ok(mut device) = DeviceSession::open(0) else {
         eprintln!("SKIP: no CUDA device");
         return;
@@ -212,6 +262,9 @@ fn the_real_checkpoint_loads_into_four_ranks_and_reproduces_the_baseline() {
         eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to read the ~52 GB the 4 ranks copy");
         return;
     }
+    // This test holds 15.6 GB a rank on all four cards — the very free VRAM the
+    // other tests in this file measure — so it serialises with them.
+    let _device = device();
     let Some(directory) = checkpoint_directory() else {
         eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint");
         return;
