@@ -752,3 +752,36 @@ bands, not a sum, so a gathered row has no floating-point error to absorb — it
 measures free VRAM while `the_real_checkpoint_loads_into_four_ranks…` holds 4 × 15.9 GiB in the same binary). It
 passes 3/3 standalone, so it is unrelated to this change — but it is now **I-043 promoted to a gate blocker**: every
 merge tonight is decided by that gate, and a gate that fails 1 run in 3 for an unrelated reason is worse than no gate.
+
+## Stage 28 — the forward is a host dequant, not a model: 93 % of it is reference machinery — profiled, nothing merged
+
+Attribution of a 66-token loaded forward (**324,683 ms**, one rank, GPU at 19–20 %):
+
+| term | ms | % |
+|---|---:|---:|
+| **host dequant of expert weights** (NVFP4→f32→bf16, 4.92 M elem, once per (token, expert) pair, 31,680 pairs) | **219,574** | **67.6** |
+| **slab D2H + pinned memcpy + H2D** (9.83 MB/pair, 311 GB) | **83,754** | **25.8** |
+| tier cold-fetch wait | 20,964 | 6.5 |
+| attention (36 GDN + 12 QSA) | 295 | 0.09 |
+| finiteness checks / embedding gather | 78 | 0.02 |
+| PLE (1,056 preads = 169 KB) | 15 | 0.005 |
+| lm_head + tail | 3 | 0.001 |
+
+Process is **98.8 % CPU-busy on ONE core**, cards 1–3 idle. Rows 1+2 are **2.37 TB of host traffic in 303 s = 7.3 GB/s**.
+
+**So my PLE hypothesis was wrong too** (the PLE is 15 ms, 0.005 %), and warm-vs-cold buys **1.2 %** — paging is not the
+problem either. The problem is that `TierProvider` **re-materialises every expert's weights on the host, once per token
+that routes to it**, then ships 9.83 MB to the device per pair. 31,680 times per forward.
+
+**Why this is actually good news.** The fast path already exists and is measured: `moe_grouped_gemm` (NVFP4,
+native `OMMA.SF`, **192.5 TFLOPS**) from I-001..I-012. It is simply not wired into the loaded forward — the loaded
+path reuses the reference/measurement provider because it was built to validate numbers, not to run fast. So
+"the engine is 700x off its budget" is not an exotic defect: **we are running the oracle in the hot loop.**
+
+Expected effect of wiring it: terms 1+2 (93 %) go away, leaving the cold fetch (~21 s) and attention (~0.3 s) —
+**324 s → ~25 s, i.e. 4.9 s/token → ~0.35 s/token**, a 14x step. And *then* the tier/pool work (I-049) becomes the
+dominant lever, which is the order it should always have been in.
+
+Method note: the profile is a **measured** per-pair cost (6.931 ms/pair in isolation, real shapes, ReleaseSafe, 40
+reps) times **counted** pairs, cross-checked against the residual of the measured laps; row 2 is predicted
+independently by the copy's byte count at the same 7.4 GB/s. No product code changed; instrumentation reverted.
