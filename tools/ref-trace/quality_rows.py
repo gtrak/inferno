@@ -13,6 +13,13 @@ and writes them small enough to grade short forwards:
                                                              `natural_start`, past the prefix
     traces/published/logits/quality/wiki2_r0/case.txt        ids and provenance
 
+and, for the long-context case, a strided sample of rows instead of a
+contiguous run (`--sample-only --sample-count 60 --sample-first 55
+--sample-last 2102`):
+
+    traces/published/logits/quality/wiki2_r0/sampled.f32     the sampled rows
+    traces/published/logits/quality/wiki2_r0/sample.txt      which rows, and provenance
+
 The prefix rows are the five-position gate of I-031 stage 22 (top-1, logit scale,
 KL). The natural rows are the same comparison on real text: the WikiText-2 cases
 put 2,048 scored tokens behind a 55-token chat-template prefix, so row 55 is the
@@ -72,6 +79,19 @@ REVISION = "5294aa9ab94b0956742fc4c6528c21c1c3c08e42"
 VOCAB = 248_320
 ROW_BYTES = VOCAB * 4
 PREFIX_TOKENS = 55  # the WikiText-2 chat-template prefix, identical in every wiki2 case
+
+
+def sample_positions(first: int, last: int, count: int) -> list[int]:
+    """`count` positions spread evenly over `[first, last]`, both ends included."""
+    if count <= 0:
+        return []
+    if count == 1:
+        return [first]
+    if last <= first:
+        raise AssertionError(f"sampled range {first}..{last} is empty")
+    step = (last - first) / (count - 1)
+    positions = sorted({round(first + index * step) for index in range(count)})
+    return positions
 
 
 def url_for(path: str) -> str:
@@ -150,6 +170,14 @@ def main() -> int:
     parser.add_argument("--natural-positions", type=int, default=10,
                         help="natural-text rows to fetch")
     parser.add_argument("--out", default=None, help="output directory")
+    parser.add_argument("--sample-count", type=int, default=0,
+                        help="fetch this many strided rows instead of a contiguous prefix run")
+    parser.add_argument("--sample-first", type=int, default=PREFIX_TOKENS,
+                        help="first row of the sampled range")
+    parser.add_argument("--sample-last", type=int, default=2102,
+                        help="last row of the sampled range")
+    parser.add_argument("--sample-only", action="store_true",
+                        help="fetch only the sampled rows: the 64 MiB cap does not also hold a prefix run")
     parser.add_argument("--cap-bytes", type=int, default=64 << 20, help="hard cap on fetched bytes")
     args = parser.parse_args()
     if not 1 <= args.positions <= PREFIX_TOKENS:
@@ -158,6 +186,13 @@ def main() -> int:
         raise AssertionError("natural rows must start at or after the 55-token prefix")
     if args.natural_positions < 1:
         raise AssertionError("the natural range must not be empty")
+    sampled = sample_positions(args.sample_first, args.sample_last, args.sample_count)
+    if args.sample_count > 0 and len(sampled) != args.sample_count:
+        raise AssertionError(
+            f"{args.sample_count} sampled rows {args.sample_first}..{args.sample_last} "
+            f"collapse to {len(sampled)} distinct positions")
+    if args.sample_only and not sampled:
+        raise AssertionError("--sample-only needs --sample-count")
 
     budget = Budget(args.cap_bytes)
     manifest = json.loads(budget.fetch("manifest.json"))
@@ -179,7 +214,8 @@ def main() -> int:
 
     fetched = {}
     files = {}
-    for case_id in (args.case, args.crosscheck):
+    checked = (args.case,) if args.sample_only else (args.case, args.crosscheck)
+    for case_id in checked:
         ids = cases[case_id]["token_ids"]
         entry = entries[case_id]
         # The publisher's own id hash is sha256 of the compact JSON list. Recomputing it is how
@@ -208,14 +244,21 @@ def main() -> int:
         if link_etag != file_entry["sha256"]:
             raise AssertionError(f"{case_id}: link sha256 {link_etag}, manifest says {file_entry['sha256']}")
 
-        rows = bytearray()
-        for position in range(args.positions):
-            start = position * ROW_BYTES
-            payload = budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"])
-            rows.extend(payload)
-        fetched[case_id] = bytes(rows)
+        if args.sample_only:
+            # The cap holds the sampled rows, not a prefix run beside them.
+            fetched[case_id] = b""
+        else:
+            rows = bytearray()
+            for position in range(args.positions):
+                start = position * ROW_BYTES
+                payload = budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"])
+                rows.extend(payload)
+            fetched[case_id] = bytes(rows)
         files[case_id] = (path, file_entry)
-        print(f"{case_id}: {args.positions} rows, {len(rows)} B, sha256 {hashlib.sha256(rows).hexdigest()[:16]}")
+        if not args.sample_only:
+            fetched_rows = fetched[case_id]
+            print(f"{case_id}: {args.positions} rows, {len(fetched_rows)} B, "
+                  f"sha256 {hashlib.sha256(fetched_rows).hexdigest()[:16]}")
 
     # Natural-text rows come from the main case only. The crosscheck case shares
     # only the first 55 ids, so its rows from 55 on describe a different document:
@@ -227,22 +270,35 @@ def main() -> int:
             f"natural rows {args.natural_start}..{args.natural_start + args.natural_positions - 1} "
             f"exceed the case's {len(main_ids)} positions")
     natural = bytearray()
-    for position in range(args.natural_start, args.natural_start + args.natural_positions):
-        start = position * ROW_BYTES
-        natural.extend(budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"]))
+    if not args.sample_only:
+        for position in range(args.natural_start, args.natural_start + args.natural_positions):
+            start = position * ROW_BYTES
+            natural.extend(budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"]))
+        print(f"{args.case}: {args.natural_positions} natural rows from {args.natural_start}, "
+              f"{len(natural)} B, sha256 {hashlib.sha256(bytes(natural)).hexdigest()[:16]}")
     natural = bytes(natural)
-    print(f"{args.case}: {args.natural_positions} natural rows from {args.natural_start}, "
-          f"{len(natural)} B, sha256 {hashlib.sha256(natural).hexdigest()[:16]}")
+
+    # The long-context sample: a strided set of rows across the scored range,
+    # because a whole 2,048-position reference is 2.0 GB and a row is 993,280 B.
+    # `sample.txt` carries the positions, the ids they were produced from and
+    # the same provenance fields `case.txt` carries.
+    sampled_bytes = b""
+    if sampled:
+        for position in sampled:
+            start = position * ROW_BYTES
+            sampled_bytes += budget.range(path, start, start + ROW_BYTES - 1, total=file_entry["bytes"])
+        print(f"{args.case}: {len(sampled)} sampled rows {sampled[0]}..{sampled[-1]}, "
+              f"{len(sampled_bytes)} B, sha256 {hashlib.sha256(sampled_bytes).hexdigest()[:16]}")
 
     # The two cases share their first 55 ids, so rows 0..4 describe the same context. They are not
     # bit-identical: exllamav3's run-to-run spread is small at row 0 and grows with position, which
     # is what chaotic amplification through 48 layers and a top-10 router looks like. It is measured,
     # not assumed away, because it is the scale a KL from a different engine must beat to mean
     # anything.
-    first = memoryview(fetched[args.case]).cast("f")
-    second = memoryview(fetched[args.crosscheck]).cast("f")
+    first = memoryview(fetched[args.case]).cast("f") if fetched[args.case] else memoryview(b"")
+    second = memoryview(fetched[args.crosscheck]).cast("f") if fetched.get(args.crosscheck) else memoryview(b"")
     spreads = []
-    for position in range(args.positions):
+    for position in ([] if not first else range(args.positions)):
         row_a = first[position * VOCAB : (position + 1) * VOCAB]
         row_b = second[position * VOCAB : (position + 1) * VOCAB]
         max_abs = max(abs(a - b) for a, b in zip(row_a, row_b))
@@ -252,9 +308,10 @@ def main() -> int:
 
     out = Path(args.out) if args.out else ROOT / "quality" / args.case
     out.mkdir(parents=True, exist_ok=True)
-    (out / "rows.f32").write_bytes(fetched[args.case])
-    (out / "crosscheck.f32").write_bytes(fetched[args.crosscheck])
-    (out / "natural.f32").write_bytes(natural)
+    if fetched[args.case]:
+        (out / "rows.f32").write_bytes(fetched[args.case])
+        (out / "crosscheck.f32").write_bytes(fetched[args.crosscheck])
+        (out / "natural.f32").write_bytes(natural)
     # One id past the last scored row: row `p` predicts `token_ids[p + 1]`, and
     # dPPL needs that token. The prefix forward takes the first `positions` ids;
     # the natural forward takes `natural_start + natural_positions + 1`.
@@ -283,8 +340,34 @@ def main() -> int:
         "file_sha256=x-linked-etag",
         "natural_crosscheck=none: the wiki2 cases share only the 55-token prefix",
     ]
-    (out / "case.txt").write_text("\n".join(lines) + "\n")
-    print("\n".join(lines))
+    if not args.sample_only:
+        (out / "case.txt").write_text("\n".join(lines) + "\n")
+        print("\n".join(lines))
+    if sampled:
+        (out / "sampled.f32").write_bytes(sampled_bytes)
+        sample_ids = cases[args.case]["token_ids"][: sampled[-1] + 1]
+        sample_lines = [
+            f"dataset={REPO}",
+            f"revision={REVISION}",
+            f"case={args.case}",
+            f"teacher_model={manifest['teacher_model']}",
+            f"reference_engine={manifest['reference_engine']}",
+            f"vocab={VOCAB}",
+            f"valid_ids={len(vocab)}",
+            f"context={len(sample_ids)}",
+            f"count={len(sampled)}",
+            "positions=" + ",".join(str(position) for position in sampled),
+            f"ids={','.join(str(value) for value in sample_ids)}",
+            f"row_bytes={ROW_BYTES}",
+            f"sampled_sha256={hashlib.sha256(sampled_bytes).hexdigest()}",
+            f"bytes_fetched={budget.spent}",
+            "input_ids_sha256=reproduced",
+            "file_size=manifest",
+            "file_sha256=x-linked-etag",
+            "note=strided sample: a whole 2,048-position reference is 2.0 GB, a row is 993,280 B",
+        ]
+        (out / "sample.txt").write_text("\n".join(sample_lines) + "\n")
+        print("\n".join(sample_lines))
     print(f"fetched {budget.spent} bytes of a {budget.cap} byte cap; wrote {out}")
     return 0
 

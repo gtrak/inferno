@@ -52,6 +52,7 @@ comptime {
     _ = loaded.inferno_model_forward_loaded;
     _ = loaded.inferno_model_reset_loaded;
     _ = loaded.inferno_model_forward_logits_loaded;
+    _ = loaded.inferno_model_prefill_limits_loaded;
     _ = loaded.inferno_model_reset_gdn_block_loaded;
 }
 

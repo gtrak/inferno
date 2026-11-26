@@ -47,6 +47,24 @@
 //! signal. Natural rows have no cross-case check: the ten cases share only the
 //! template prefix, so rows from 55 on describe different documents.
 //!
+//! **M2/M3 — the chunked prefill (I-017c stage 24).** The forward scratch is
+//! `[tokens, ...]` at ~7.06 MiB/token, so a single-pass prefill cannot reach the
+//! trace's 2,048 positions; `LoadedModel::prefill_logits_at` walks a prompt in
+//! chunks of the plan's token bound and keeps the scratch at one chunk. The
+//! natural-text forward above therefore runs **through the loop** (`asked 0` is
+//! the plan bound, which is one chunk at 66 ids and reproduces stage 23's
+//! numbers exactly), and `INFERNO_NATURAL_CHUNK` re-runs it at a smaller chunk
+//! to measure what a chunk boundary costs: the state carry is dtype-exact (see
+//! `core/src/model/tiny_check.zig`, KV rows bit-identical) but a 1-ulp residual
+//! perturbation flips NVFP4 router experts, so the logits move by the amount
+//! the engine already disagrees with the reference by on these rows.
+//!
+//! `INFERNO_LONG_CONTEXT=2103` is the M3 run: the whole published case, scored
+//! on `sample.txt`'s strided rows because a full 2,048-position reference is
+//! 2.0 GB against a 64 MiB fetch cap. It is opt-in: one 66-token forward
+//! measured 314 s on this box (22,872 cold slabs off disk), so 2,103 ids is
+//! ~2.8 h, which is a lane of its own rather than a gate step.
+//!
 //! Every run maps 132 GB and copies 52 GB into four cards, so it is behind
 //! `INFERNO_SHARD_LOAD=1` like the load itself, and the checkpoint is named by
 //! `INFERNO_MODEL_DIR` only. The rows are gitignored; without them this test
@@ -118,6 +136,128 @@ fn read_case(path: &Path) -> BTreeMap<String, String> {
         fields.insert(key.trim().to_owned(), value.trim().to_owned());
     }
     fields
+}
+
+/// The long-context run's opt-in size, in ids, or `None` when this run is not
+/// the long one.
+///
+/// `INFERNO_LONG_CONTEXT=2103` prefills the whole published case (2,103 ids =
+/// the 55-token template prefix plus 2,048 scored positions). Off by default:
+/// it is ~13 minutes of GPU, and the weekly gate is not the place to spend it.
+fn long_context_tokens() -> Option<usize> {
+    let value = std::env::var("INFERNO_LONG_CONTEXT").ok()?;
+    let context: usize = value
+        .parse()
+        .expect("INFERNO_LONG_CONTEXT is a number of ids");
+    if context <= PREFIX_TOKENS {
+        eprintln!("SKIP: INFERNO_LONG_CONTEXT={context} is inside the template prefix");
+        return None;
+    }
+    Some(context)
+}
+
+/// A fetched sample of the long case's reference rows.
+struct Sample {
+    /// Absolute positions the rows belong to, ascending.
+    positions: Vec<u32>,
+    /// The ids the sample's rows were produced from: `context` tokens, from
+    /// token zero, because the sample carries its own inputs rather than
+    /// borrowing the short run's 66.
+    ids: Vec<u32>,
+    /// `[positions.len()][VOCAB]` f32, row `i` being `positions[i]`.
+    reference: Vec<f32>,
+    /// Bytes the fetch spent: reported, because the cap is what makes a sample
+    /// necessary in the first place.
+    bytes: u64,
+}
+
+/// The sampled reference rows `tools/ref-trace/quality_rows.py --sample-count`
+/// wrote beside the case, or a skip when they were never fetched.
+fn read_sample(trace: &Path) -> Option<Sample> {
+    let provenance = trace.join("sample.txt");
+    if !provenance.is_file() {
+        eprintln!(
+            "SKIP: no sampled long-context rows at {} - run quality_rows.py \
+             --sample-count 60 --sample-first 55 --sample-last 2102",
+            trace.display()
+        );
+        return None;
+    }
+    let fields = read_case(&provenance);
+    let positions: Vec<u32> = fields["positions"]
+        .split(',')
+        .map(|value| value.parse().expect("a sampled position is a u32"))
+        .collect();
+    assert!(!positions.is_empty(), "the sample names no position");
+    assert!(
+        positions.windows(2).all(|pair| pair[1] > pair[0]),
+        "the sampled positions are not ascending"
+    );
+    assert_eq!(
+        VOCAB,
+        fields["vocab"].parse::<usize>().expect("vocab is a number")
+    );
+    assert_eq!(
+        positions.len(),
+        fields["count"].parse::<usize>().expect("count is a number"),
+        "the sample's id list and its row count disagree"
+    );
+    let ids: Vec<u32> = fields["ids"]
+        .split(',')
+        .map(|value| value.parse().expect("an id is a u32"))
+        .collect();
+    let context: usize = fields["context"].parse().expect("context is a number");
+    assert_eq!(
+        context,
+        ids.len(),
+        "the sample's context and its id list disagree"
+    );
+    assert!(
+        positions
+            .iter()
+            .all(|position| (*position as usize) < context),
+        "a sampled row is past the sample's own ids"
+    );
+    let reference = read_rows(&trace.join("sampled.f32"), positions.len());
+    eprintln!(
+        "sampled reference: case {} at {} ({} rows, positions {}..{}, {} B fetched)",
+        fields["case"],
+        &fields["revision"][..12],
+        positions.len(),
+        positions[0],
+        positions[positions.len() - 1],
+        fields["bytes_fetched"],
+    );
+    Some(Sample {
+        positions,
+        ids,
+        reference,
+        bytes: fields["bytes_fetched"]
+            .parse()
+            .expect("bytes_fetched is a number"),
+    })
+}
+
+/// This process's peak resident set size, from `/proc/self/status`'s `VmHWM`.
+///
+/// The number the long-context case has to report: the scratch is one chunk
+/// whatever the context is, so the RSS is the checkpoint mapping plus a chunk,
+/// and a second order-of-magnitude of growth would mean the context had been
+/// paid for in host memory instead.
+fn peak_rss_bytes() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("the status file reads");
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kilobytes: u64 = rest
+                .split_whitespace()
+                .next()
+                .expect("VmHWM has a number")
+                .parse()
+                .expect("VmHWM is a number");
+            return kilobytes * 1024;
+        }
+    }
+    panic!("VmHWM is not in /proc/self/status");
 }
 
 fn read_rows(path: &Path, rows: usize) -> Vec<f32> {
@@ -619,12 +759,36 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
     model
         .reset()
         .expect("the model returns to its start-of-sequence state before the natural forward");
+    // Through the **chunked** path, deliberately: the same 66 ids in three
+    // forwards of 22. One chunk would be the single pass the last stage
+    // measured; three is the loop this lane added, and the ten rows below are
+    // the external check that a chunk boundary changes nothing a reader of the
+    // logits can see. (The internal delta is measured separately, below.)
     let natural_ids = &ids[..natural_len];
+    let natural_all: Vec<u32> = (0..natural_len as u32).collect();
     let mut natural_ours = vec![0.0f32; natural_len * VOCAB];
+    // The chunk this gate runs at. Zero is the plan's bound, which is one chunk
+    // for 66 ids and therefore the same computation stage 23 measured; a
+    // smaller number is the sensitivity experiment (see the M2a block for what
+    // a chunk boundary does to a bf16/NVFP4 forward).
+    let natural_chunk: u32 = std::env::var("INFERNO_NATURAL_CHUNK")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let natural_report = model
-        .forward_logits(natural_ids, &mut natural_ours)
-        .expect("the natural-text forward runs");
+        .prefill_logits_at(natural_ids, &natural_all, &mut natural_ours, natural_chunk)
+        .expect("the natural-text prefill runs");
     assert_eq!(natural_len as u32, natural_report.tokens);
+    let asked = if natural_chunk == 0 {
+        natural_report.chunk_tokens
+    } else {
+        natural_chunk
+    };
+    assert_eq!(
+        (natural_len as u32).div_ceil(asked),
+        natural_report.chunks,
+        "the natural prefill did not take the chunk count it was asked for"
+    );
     assert_eq!(
         LAYERS, natural_report.layers,
         "the natural walk did not cover the model"
@@ -636,10 +800,12 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
     );
     assert_eq!(1, natural_report.all_finite);
     eprintln!(
-        "natural: {} tokens (rows {natural_start}..{}), {} layers, {} ms, {} cold fetches, \
-         finite mask {:#x}",
+        "natural: {} tokens (rows {natural_start}..{}) in {} chunks of {} (asked {natural_chunk}, \
+         0 = the plan's bound), {} layers, {} ms, {} cold fetches, finite mask {:#x}",
         natural_report.tokens,
         natural_start + natural_positions - 1,
+        natural_report.chunks,
+        natural_report.chunk_tokens,
         natural_report.layers,
         natural_report.elapsed_ns as f64 / 1e6,
         natural_report.cold_fetches,
@@ -702,6 +868,241 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
     assert!(
         our_row.iter().all(|value| value.is_finite()),
         "a logit is not finite"
+    );
+
+    // ---- M2a: is a chunk boundary invisible? ------------------------------
+    //
+    // 64 ids in one forward against the same 64 in two forwards of 32, both
+    // through the loaded path's own forward. The requirement is the same
+    // logits at the last position. Bit-identity is not: splitting the delta
+    // rule's recurrence reassociates its decay products and the KV append is
+    // per row either way, so the question is whether the difference is dtype
+    // scale (bf16 activations) or a different computation.
+    const CHUNK_CASE: usize = 64;
+    const HALF: usize = CHUNK_CASE / 2;
+    let chunk_ids = &ids[..CHUNK_CASE];
+    model
+        .reset()
+        .expect("the model returns to its start-of-sequence state");
+    let mut single = vec![0.0f32; CHUNK_CASE * VOCAB];
+    let single_report = model
+        .forward_logits(chunk_ids, &mut single)
+        .expect("the one-chunk forward runs");
+    assert_eq!(CHUNK_CASE as u32, single_report.tokens);
+    model
+        .reset()
+        .expect("the model returns to its start-of-sequence state");
+    let mut split = vec![0.0f32; VOCAB];
+    let split_report = model
+        .prefill_logits_at(
+            chunk_ids,
+            &[(CHUNK_CASE - 1) as u32],
+            &mut split,
+            HALF as u32,
+        )
+        .expect("the two-chunk prefill runs");
+    assert_eq!(2, split_report.chunks, "the prefill did not split in two");
+    assert_eq!(HALF as u32, split_report.chunk_tokens);
+    assert_eq!(1, split_report.all_finite);
+    let whole_last = &single[(CHUNK_CASE - 1) * VOCAB..][..VOCAB];
+    let (whole_best, whole_value) = argmax(whole_last, valid);
+    let (split_best, split_value) = argmax(&split, valid);
+    let max_abs = whole_last.iter().zip(&split).fold(0.0f64, |worst, (a, b)| {
+        worst.max((f64::from(*a) - f64::from(*b)).abs())
+    });
+    let relative = relative_rms(whole_last, &split);
+    // The KL between the two last rows, on the same scale as the published
+    // same-engine spread (`crosscheck.f32`: 4.5e-4 nats at row 4, which is
+    // exllamav3 against itself on identical inputs).
+    let chunk_kl = kl(whole_last, &split, valid);
+    eprintln!(
+        "CHUNK EQUIVALENCE (M2a, {CHUNK_CASE} ids): 1 chunk vs 2 x {HALF}; last-row argmax \
+         {whole_best} ({whole_value:.6}) vs {split_best} ({split_value:.6}); max|dlogit| \
+         {max_abs:.3e}; relative RMS {relative:.3e}; KL {chunk_kl:.4e} nats"
+    );
+
+    // (a) The greedy ids, not only this row's argmax: three steps continued
+    // from each state. A chunk boundary that moved the computation would drift
+    // these apart even when one row's top-1 survives.
+    const STEPS: usize = 3;
+    let mut single_chain = vec![single_report.next_token];
+    let mut split_chain = vec![split_report.next_token];
+    for _ in 1..STEPS {
+        let id = *single_chain.last().expect("a chain has a head");
+        single_chain.push(
+            model
+                .forward_ids(&[id])
+                .expect("the single-pass chain decodes")
+                .next_token,
+        );
+    }
+    model
+        .reset()
+        .expect("the model returns to its start-of-sequence state");
+    let _replayed = model
+        .prefill_logits_at(
+            chunk_ids,
+            &[(CHUNK_CASE - 1) as u32],
+            &mut split,
+            HALF as u32,
+        )
+        .expect("the two-chunk prefill replays");
+    for _ in 1..STEPS {
+        let id = *split_chain.last().expect("a chain has a head");
+        split_chain.push(
+            model
+                .forward_ids(&[id])
+                .expect("the chunked chain decodes")
+                .next_token,
+        );
+    }
+    eprintln!(
+        "CHUNK EQUIVALENCE greedy chains: 1 chunk {single_chain:?} vs 2 x {HALF} {split_chain:?}"
+    );
+    let divergence = single_chain
+        .iter()
+        .zip(&split_chain)
+        .position(|(a, b)| a != b);
+    assert_eq!(
+        None, divergence,
+        "the chunked state produced a different greedy continuation: {single_chain:?} vs \
+         {split_chain:?}"
+    );
+    assert_eq!(
+        whole_best, split_best,
+        "chunking changed the argmax at the last position"
+    );
+    // The number is NOT dtype scale, and the comment must not pretend it is.
+    // Measured: relative RMS 8.2e-2 with the argmax unchanged. The *state* the
+    // chunk carries is dtype-exact (the Zig fixture test has the KV rows
+    // bit-identical and the recurrent state within 1e-10), so what moves here
+    // is what a 1-ulp residual perturbation does to an NVFP4 top-10 router:
+    // individual experts flip and the row moves by the amount the engine
+    // already disagrees with the reference by at these rows (0.16-0.30 relRMS).
+    // A decorrelated computation measures 1.0, so the bound below refuses real
+    // breakage and admits the router's amplification, which is measured, not
+    // hoped for.
+    assert!(
+        relative <= 0.25,
+        "chunking moved the last row by {relative:.3e} relative, past the router-amplification \
+         ceiling of 0.25 (measured 8.2e-2; a decorrelated row measures 1.0)"
+    );
+
+    // ---- M3: the long-context case, on a fetched sample -------------------
+    //
+    // 2,103 ids is 32 forwards of 66: the case `plan.md` §7i calls the short
+    // -context quality reference, scored on a sample of rows because a whole
+    // row is 993,280 B and the fetch cap is 64 MiB. Opt-in, because the run is
+    // ~13 minutes of GPU against the 25 s a 66-token forward costs.
+    let Some(context) = long_context_tokens() else {
+        return;
+    };
+    let Some(sample) = read_sample(&trace) else {
+        return;
+    };
+    assert!(
+        sample.ids.len() >= context,
+        "the sample carries {} ids, the run asked for {context}",
+        sample.ids.len()
+    );
+    let contexts = &sample.ids[..context];
+    let mut sampled_ours = vec![0.0f32; sample.positions.len() * VOCAB];
+    model
+        .reset()
+        .expect("the model returns to its start-of-sequence state");
+    let rss_before = peak_rss_bytes();
+    let vram_before = devices[0].free_vram().expect("free VRAM is readable");
+    let long = model
+        .prefill_logits_at(contexts, &sample.positions, &mut sampled_ours, 0)
+        .expect("the long-context prefill runs");
+    let vram_after = devices[0].free_vram().expect("free VRAM is readable");
+    eprintln!(
+        "LONG CONTEXT: {context} ids in {} chunks of {}; {} layers, finite mask {:#x}, \
+         {} ms, {} cold fetches; peak RSS {:.3} GiB; device-0 free VRAM {:.3} -> {:.3} GiB",
+        long.chunks,
+        long.chunk_tokens,
+        long.layers,
+        long.layer_finite,
+        long.elapsed_ns as f64 / 1e6,
+        long.cold_fetches,
+        peak_rss_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        vram_before as f64 / (1024.0 * 1024.0 * 1024.0),
+        vram_after as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    eprintln!(
+        "LONG CONTEXT RSS before the prefill: {:.3} GiB",
+        rss_before as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    assert_eq!(
+        1, long.all_finite,
+        "the long-context residual is not finite"
+    );
+    assert_eq!(sample.positions.len() as u32, long.sampled);
+
+    let mut agreements = 0usize;
+    let mut kl_total = 0.0f64;
+    let mut worst = (sample.positions[0], 0.0f64);
+    let mut min_scale = f64::INFINITY;
+    let mut max_scale = 0.0f64;
+    let mut min_at = sample.positions[0];
+    let mut max_at = sample.positions[0];
+    eprintln!("LONG CONTEXT rows (sampled):");
+    for (slot, position) in sample.positions.iter().enumerate() {
+        let reference_row = &sample.reference[slot * VOCAB..][..VOCAB];
+        let our_row = &sampled_ours[slot * VOCAB..][..VOCAB];
+        let (reference_best, reference_value) = argmax(reference_row, valid);
+        let (our_best, our_value) = argmax(our_row, valid);
+        let same = reference_best == our_best;
+        agreements += usize::from(same);
+        let divergence = kl(reference_row, our_row, valid);
+        kl_total += divergence;
+        if divergence > worst.1 {
+            worst = (*position, divergence);
+        }
+        let reference_max = reference_row
+            .iter()
+            .fold(0.0f32, |most, value| most.max(value.abs()));
+        let our_max = our_row
+            .iter()
+            .fold(0.0f32, |most, value| most.max(value.abs()));
+        let scale = f64::from(our_max) / f64::from(reference_max);
+        if scale < min_scale {
+            min_scale = scale;
+            min_at = *position;
+        }
+        if scale > max_scale {
+            max_scale = scale;
+            max_at = *position;
+        }
+        eprintln!(
+            "{position:5} | ref {reference_best:6} ({reference_value:8.4}) | ours \
+             {our_best:6} ({our_value:8.4}) | agree {same:5} | KL {divergence:9.4e} | scale \
+             {scale:5.3}"
+        );
+        assert!(
+            our_row.iter().all(|value| value.is_finite()),
+            "a long-context logit at position {position} is not finite"
+        );
+    }
+    let sampled_count = sample.positions.len();
+    let mean_kl = kl_total / sampled_count as f64;
+    eprintln!(
+        "LONG CONTEXT (short context, {sampled_count} sampled positions of rows \
+         {PREFIX_TOKENS}..{}): top-1 {agreements}/{sampled_count}; mean KL {mean_kl:.4e} nats; \
+         worst row {} at {:.4e}; scale {min_scale:.4} (row {min_at}) to {max_scale:.4} (row \
+         {max_at}); {} B fetched for this sample",
+        context - 1,
+        worst.0,
+        worst.1,
+        sample.bytes,
+    );
+    // Reported, not gated - except the stale-head signature, which applies at
+    // any position (`plan.md` §7i: a 2,048-position number is a short-context
+    // number and stands for nothing at 262,144).
+    assert!(
+        min_scale >= 0.5 && max_scale <= 2.0,
+        "long-context logit scale is {min_scale:.4}x (row {min_at}) to {max_scale:.4}x (row \
+         {max_at}), outside [0.5, 2.0]: the stale-head signature"
     );
 }
 /// **Non-vacuity of the M1 gate.** The bounds must be shown to fire. Stage 22

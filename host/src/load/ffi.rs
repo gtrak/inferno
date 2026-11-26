@@ -472,6 +472,52 @@ pub struct ForwardReport {
     pub tier_pinned_bytes: u64,
 }
 
+/// The mirror of `model/loaded.zig`'s `PrefillLimits`: the three numbers a
+/// chunked prefill sizes itself from.
+///
+/// A prompt longer than one forward accepts is prefilled by calling the same
+/// forward once per chunk; `State.length` is the absolute position, so the KV
+/// append, the mRoPE row and the GDN recurrence continue across the calls.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillLimits {
+    /// Tokens one forward accepts: the plan's `tokens_max`.
+    pub chunk_tokens: u32,
+    /// Tokens the caches were reserved for: the KV arena's context length.
+    pub context_tokens: u32,
+    /// Logits values in one row.
+    pub vocab: u32,
+    /// Explicit padding, so the record is the core's size exactly.
+    pub padding: u32,
+}
+
+/// What one chunked prefill did, assembled from the per-chunk `ForwardReport`s
+/// and the sampler.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct PrefillReport {
+    /// Tokens prefilled.
+    pub tokens: u32,
+    /// Tokens per forward, which is what bounds the scratch.
+    pub chunk_tokens: u32,
+    /// Forwards the prompt took.
+    pub chunks: u32,
+    /// Decoder layers every forward walked.
+    pub layers: u32,
+    /// Bit `i` set when layer `i`'s residual was finite in **every** chunk.
+    pub layer_finite: u64,
+    /// 1 when every layer's bit is set.
+    pub all_finite: u32,
+    /// The argmax of the last row of the last chunk, and its logit.
+    pub next_token: u32,
+    pub next_value: f32,
+    /// Wall time of the whole prefill, summed over the chunks.
+    pub elapsed_ns: u64,
+    /// Cold slabs the tier fetched during it.
+    pub cold_fetches: u32,
+    /// Positions whose logits were copied to the caller.
+    pub sampled: u32,
+}
+
 /// One byte range to copy into a rank's arena, relative to the caller's buffer.
 ///
 /// The mirror of `hw/load_session.zig`'s `Extent`. The offsets are the core's
@@ -670,6 +716,10 @@ unsafe extern "C" {
         report: *mut ForwardReport,
     ) -> i32;
     fn inferno_model_reset_loaded(model: *mut inferno_loaded_model) -> i32;
+    fn inferno_model_prefill_limits_loaded(
+        model: *mut inferno_loaded_model,
+        out: *mut PrefillLimits,
+    ) -> i32;
 }
 
 /// Why the core refused a call.
@@ -1449,6 +1499,112 @@ impl LoadedModel {
         Ok(report)
     }
 
+    /// The three numbers a chunked prefill sizes itself from.
+    pub fn prefill_limits(&mut self) -> Result<PrefillLimits, LoadError> {
+        let mut limits = PrefillLimits::default();
+        // SAFETY: the handle is live and `limits` is a valid out-parameter.
+        check(unsafe { inferno_model_prefill_limits_loaded(self.handle, &mut limits) })?;
+        if limits.chunk_tokens == 0 || limits.context_tokens == 0 || limits.vocab == 0 {
+            return Err(LoadError::Refused);
+        }
+        Ok(limits)
+    }
+
+    /// Prefills `ids` through the **one forward**, `chunk_tokens` tokens at a
+    /// time, and copies the logits of the `positions` named — the whole point
+    /// being that the forward scratch stays sized for one chunk while the
+    /// context grows to `context_tokens`.
+    ///
+    /// `positions` are absolute token indices, strictly ascending, each less
+    /// than `ids.len()`; `out` holds `positions.len() * vocab` f32, row `i`
+    /// being `positions[i]`. The caches carry the position across the calls:
+    /// chunk `k` appends at `[k*chunk, (k+1)*chunk)`, the mRoPE row is read at
+    /// the absolute position, and the GDN recurrence continues. **The caller
+    /// resets first**: this continues whatever the model already holds, so a
+    /// second call extends the first instead of starting over.
+    ///
+    /// `chunk_tokens` of 0 means the plan's bound; anything above it is
+    /// refused by the core rather than silently clamped.
+    pub fn prefill_logits_at(
+        &mut self,
+        ids: &[u32],
+        positions: &[u32],
+        out: &mut [f32],
+        chunk_tokens: u32,
+    ) -> Result<PrefillReport, LoadError> {
+        let limits = self.prefill_limits()?;
+        if ids.is_empty() {
+            return Err(LoadError::InvalidArgument);
+        }
+        if ids.len() > usize::try_from(limits.context_tokens).map_err(|_| LoadError::OutOfRange)? {
+            return Err(LoadError::OutOfRange);
+        }
+        let vocab = usize::try_from(limits.vocab).map_err(|_| LoadError::OutOfRange)?;
+        if out.len() != positions.len() * vocab {
+            return Err(LoadError::InvalidArgument);
+        }
+        if positions.windows(2).any(|pair| pair[1] <= pair[0]) {
+            return Err(LoadError::InvalidArgument);
+        }
+        if positions
+            .last()
+            .is_some_and(|position| *position as usize >= ids.len())
+        {
+            return Err(LoadError::OutOfRange);
+        }
+        // A chunk is the plan's bound unless the caller asks for less: one
+        // forward cannot take more, and the core would refuse it anyway.
+        let chunk = if chunk_tokens == 0 {
+            limits.chunk_tokens
+        } else {
+            chunk_tokens
+        };
+        if chunk == 0 || chunk > limits.chunk_tokens {
+            return Err(LoadError::InvalidArgument);
+        }
+        let chunk = usize::try_from(chunk).map_err(|_| LoadError::OutOfRange)?;
+
+        // The one forward's logits buffer for the chunk being run. `positions`
+        // are absolute, so a sampled row is at `position - done` inside it.
+        let mut scratch = vec![0.0f32; chunk * vocab];
+        let mut report = PrefillReport {
+            tokens: u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?,
+            chunk_tokens: u32::try_from(chunk).map_err(|_| LoadError::OutOfRange)?,
+            layer_finite: u64::MAX,
+            ..PrefillReport::default()
+        };
+        let mut done = 0usize;
+        let mut sampled = 0usize;
+        while done < ids.len() {
+            let take = chunk.min(ids.len() - done);
+            let step =
+                self.forward_logits(&ids[done..done + take], &mut scratch[..take * vocab])?;
+            while sampled < positions.len()
+                && usize::try_from(positions[sampled]).map_err(|_| LoadError::OutOfRange)?
+                    < done + take
+            {
+                let row =
+                    usize::try_from(positions[sampled]).map_err(|_| LoadError::OutOfRange)? - done;
+                out[sampled * vocab..][..vocab].copy_from_slice(&scratch[row * vocab..][..vocab]);
+                sampled += 1;
+            }
+            report.chunks += 1;
+            report.layers = step.layers;
+            report.layer_finite &= step.layer_finite;
+            report.elapsed_ns += step.elapsed_ns;
+            report.cold_fetches += step.cold_fetches;
+            report.next_token = step.next_token;
+            report.next_value = step.next_value;
+            done += take;
+        }
+        report.all_finite = u32::from(report.layer_finite == u64::MAX >> (64 - report.layers));
+        report.sampled = u32::try_from(sampled).map_err(|_| LoadError::OutOfRange)?;
+        if sampled != positions.len() || done != ids.len() {
+            return Err(LoadError::InvalidArgument);
+        }
+        Ok(report)
+    }
+
     /// Zeroes one staged GDN block's caches, so a second run of the same ids
     /// starts where the first did — the block's determinism check.
     pub fn reset_gdn_block(&mut self, layer: u32) -> Result<(), LoadError> {
@@ -1506,6 +1662,14 @@ mod tests {
         );
         assert_eq!(176, std::mem::offset_of!(LayerTotalReport, elapsed_ns));
         assert_eq!(184, std::mem::size_of::<LayerTotalReport>());
+        // And `model/loaded.zig`'s `PrefillLimits`: three numbers and the pad
+        // that makes the record the core's size, so a field added on one side
+        // fails here rather than reading a neighbour's bytes.
+        assert_eq!(16, std::mem::size_of::<PrefillLimits>());
+        assert_eq!(0, std::mem::offset_of!(PrefillLimits, chunk_tokens));
+        assert_eq!(4, std::mem::offset_of!(PrefillLimits, context_tokens));
+        assert_eq!(8, std::mem::offset_of!(PrefillLimits, vocab));
+        assert_eq!(12, std::mem::offset_of!(PrefillLimits, padding));
     }
 
     #[test]

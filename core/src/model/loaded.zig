@@ -293,6 +293,30 @@ pub const ForwardReport = extern struct {
     tier_pinned_bytes: u64,
 };
 
+/// The three numbers a chunked prefill sizes itself from, and the only ones it
+/// may not invent: one forward's token bound (a chunk), the KV arena's context
+/// length (the sequence ceiling) and the vocabulary (a logits row's width).
+///
+/// The loop that spends them is the host's, because `plan.md` gives the host
+/// *when* work runs and the core *how big*: a chunk larger than
+/// `chunk_tokens` is refused by the forward, and more than `context_tokens` is
+/// beyond the caches the plan reserved.
+///
+/// The prefill is the same forward called once per chunk with `State.length`
+/// carrying the absolute position: the KV append, the mRoPE row and the GDN
+/// recurrence all read it (target state invariant 1 - this is not a second
+/// forward).
+pub const PrefillLimits = extern struct {
+    /// Tokens one forward accepts: `State.tokens_max`, the plan's bound.
+    chunk_tokens: u32,
+    /// Tokens the caches were reserved for: `State.arena_length`.
+    context_tokens: u32,
+    /// Logits values per row.
+    vocab: u32,
+    /// Explicit padding: the record is handed across the C ABI.
+    padding: u32 = 0,
+};
+
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
 /// view into the session's arena. `data.bytes` is `rows * cols * 2` exactly,
 /// because a view longer than its matrix would let a kernel read the next
@@ -3762,6 +3786,18 @@ pub const Model = struct {
     ) !void {
         assert(ids.len > 0);
         assert(ids.len <= self.exec_model.state.tokens_max);
+        // Past the KV arena there is no row to append, and the forward's own
+        // bound is an assertion: a chunked prefill that walked off the end of
+        // the context must be refused here, as a code, before it can abort the
+        // process across the C ABI.
+        if (@as(u64, self.exec_model.state.length) + ids.len >
+            self.exec_model.state.arena_length)
+        {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, self.exec_model.state.length) + ids.len <=
+                self.exec_model.state.arena_length);
+        }
 
         try setCurrent(self.session);
         if (!self.forward_ready) {
@@ -8366,6 +8402,33 @@ pub export fn inferno_model_forward_logits_loaded(
         &self.exec_model.state.logits,
         logits_out[0..@intCast(values)],
     ) catch return code_device;
+    return code_ok;
+}
+
+/// Answers the three numbers a chunked prefill sizes itself from
+/// (`PrefillLimits`). A caller that has them can walk a prompt longer than one
+/// forward accepts by calling `inferno_model_forward_logits_loaded` once per
+/// chunk: `State.length` is the absolute position, so the caches, the mRoPE
+/// rows and the GDN recurrence continue across the calls.
+pub export fn inferno_model_prefill_limits_loaded(
+    model: ?*Model,
+    out: ?*PrefillLimits,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const limits = out orelse return code_invalid_argument;
+    limits.* = .{
+        .chunk_tokens = self.exec_model.state.tokens_max,
+        .context_tokens = self.exec_model.state.arena_length,
+        .vocab = self.vocab,
+    };
+    if (limits.chunk_tokens == 0 or limits.context_tokens == 0 or
+        limits.vocab == 0)
+    {
+        return code_refused;
+    } else {
+        assert(limits.chunk_tokens > 0);
+        assert(limits.vocab > 0);
+    }
     return code_ok;
 }
 
