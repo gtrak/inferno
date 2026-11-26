@@ -494,7 +494,10 @@ rather than finishing the expensive version out of momentum.
 ## 7i. Quality is validated at short context (user decision 2026-11-24)
 
 The published bf16 logits trace tops out at **2,048 scored positions** and no external reference exists
-at 262,144. Decision: **short context is fine.** Use it as the quality reference and stop looking for a
+at 262,144. Decision: **short context is fine.** Every quality number also carries its **chunk size**
+(stage 24): chunked prefill is bit-exact in the state carry but *not* in the logits, because the NVFP4 router is
+discontinuous — 1 chunk vs 2×32 at 64 ids moves logits by 1.109 and 3 chunks drop the natural-text top-1 to
+8/10. A quality claim measured at one chunk size does not transfer to another. Use it as the quality reference and stop looking for a
 long-context oracle.
 
 | property | reference used |
