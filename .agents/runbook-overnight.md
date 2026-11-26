@@ -193,11 +193,12 @@ Judgment rules that go with it:
 | # | lane | spec | est. | gate before merge |
 |---|---|---|---|---|
 | A | chunked prefill — **LANDED** `75d86aa`, gates re-run by me (1m58 cold / 22 s warm) | run log stage 24 | — | done: 10/10 exactly stage 23's; state carry bit-exact; chunk size recorded as a correctness parameter |
-| B | decode on the loaded path + sequence ABI — **IN FLIGHT** slot-2, run `77c1f918` | `issue-045-loaded-decode.md` | 30 min + load | prefill-16 vs prefill-8+8 steps (argmax equal, rel RMS ≤ 0.25); determinism; both gates |
-| C | sampler (temp/top-k/top-p, seeded) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
+| B | decode on the loaded path + sequence ABI — **LANDED** `a4d2419` (gates re-run: 2m20 / 23 s) | `issue-045-loaded-decode.md` | — | done: prompt A 279/279 rel RMS 4.2e-2, prompt B 660/660 1.06e-1, determinism bit-identical |
+| C | sampler (temp/top-k/top-p, seeded) — **IN FLIGHT** slot-3, run `142ca3c9`, CPU-only (no GPU, no checkpoint) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
 | D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
-| F | expert pool sized from the working set | `issue-049-expert-pool-working-set.md` | 45 min | 16 ids + real_quality unchanged; cold-fetch ratio collapses |
+| D | **TP=4 in the loaded forward, `lm_head` row** — **IN FLIGHT** slot-2, run `b4669046` (holds the GPU) | `issue-049-expert-pool-working-set.md` | 30 min, may only fit wiring | prompt A top-1 279 / prompt B 660 reproduced under TP=4, rel RMS ≤ 0.25 |
+| E | expert pool sized from the working set | `issue-049-…` step 2 | later | cold-fetch ratio collapses |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
 gate itself; it does not re-run a gate the worker already pasted.

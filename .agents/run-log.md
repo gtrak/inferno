@@ -691,3 +691,32 @@ stale-head case must fail) and router amplification measures 8.2e-2.
 (`INFERNO_LONG_CONTEXT=2103`, 60 strided sample rows, 59.1 MiB under the 64 MiB cap) but has never executed — a
 66-token prefill measures **314–315 s** here (22,872 cold slabs off the 47.7 GiB demand-paged PLE table), so
 2,103 ids is **~2.8 h**. Largest context actually run through the loop: **66 tokens**.
+
+## Stage 25 — decode on the loaded path: a sequence that grows — merged a4d2419
+
+The real checkpoint could do one forward over a prompt and nothing else. There is now a **sequence**: KV `[0,p)`,
+GDN recurrence, mRoPE position and `p` owned across steps, prefilled through the stage-24 chunk loop, one token
+appended per step at the absolute position. Five named refusal codes across the ABI (10 `sequence_open`, 11
+`stale_sequence`, 12 `model_closed`, 13 `empty_prompt`, 14 `sequence_state`), never a panic. Handles are
+**generation-counted cells**, so a forged, closed or orphaned handle is a refusal — with a test for exactly that,
+plus a second test that a model-level reset or forward is refused while a sequence owns the state. Rust side:
+`!Send`/`!Sync` by three `compile_fail` doctests, `Drop`-closed, borrows the model.
+
+**The acceptance is the invariant the design needs — a step must land where chunking lands:**
+
+| case | one chunk of 16 | 8 prefill + 8 steps | max\|dlogit\| | relative RMS |
+|---|---|---|---:|---:|
+| prompt A | top-1 **279** | top-1 **279** | 6.997e-1 | **4.166e-2** |
+| prompt B | top-1 **660** | top-1 **660** | 1.350e0 | **1.063e-1** |
+
+Determinism: both paths bit-identical over two runs (496,640 f32 values each). Band: relative RMS ≤ **0.25**,
+~3× stage 24's 8.2e-2 — deliberately *not* a dtype band, because the router amplification is the mechanism and a
+decorrelated row measures 1.0. Measured poles 4.2e-2 and 1.1e-1, both an order below a broken path.
+
+Gates re-run by the orchestrator: `--core-only` 2m20 cold (bands ON, quant fixtures byte-for-byte), `--rust-only`
+23 s warm. `real_decode` skips without `INFERNO_SHARD_LOAD=1`, so the gate stays fast; with the checkpoint it is
+503.83 s.
+
+**What this does NOT do, stated so it is not mistaken for progress on the target:** a step is still one forward
+per token at single-device cost, **TP=4 is still not wired in this path (zero collectives)**, the fetch pool is
+still 10 slabs, and the sampler is still argmax. The loaded path now *works*; it does not yet run the design.
