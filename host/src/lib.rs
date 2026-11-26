@@ -3,7 +3,7 @@
 //! Everything the engine needs from Rust that is not transport: request
 //! admission, the engine boundary (the C ABI, the handle types, `ZigEngine`,
 //! `MockEngine`, the device probe), the tokenizer and chat template, stop
-//! strings, configuration, logging and Prometheus metrics.
+//! strings, the sampler, configuration, logging and Prometheus metrics.
 //!
 //! The hot path is Zig (`core/`); this crate is the layer that decides what to
 //! run and owns the lifetimes, and it is where the load pipeline, sequence
@@ -17,6 +17,7 @@ pub mod config;
 pub mod engine;
 pub mod load;
 pub mod metrics;
+pub mod sampling;
 pub mod stop;
 pub mod telemetry;
 pub mod template;
