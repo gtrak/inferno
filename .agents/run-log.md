@@ -658,3 +658,36 @@ fallbacks. Baseline suite: 255/261 tests, 6 skipped, `zig fmt` clean.
 missing or partial ABI to be a hard failure with each symbol asserted individually.
 
 ---
+
+## Stage 24 — chunked prefill lands, and chunk size becomes a correctness parameter — merged 75d86aa
+
+**Prefill no longer caps at a few hundred tokens.** The prompt walks in chunks of the plan's token bound, with
+`State.length` carrying the absolute position, so the KV append, the mRoPE row and the GDN recurrence continue
+across calls — the *same* forward called again, not a second one. The host gets the three numbers it may not
+invent (`PrefillLimits`), and walking off the end of the KV arena is now a refusal **code** before the forward's
+assertion could reach the C ABI.
+
+**The state carry is bit-exact.** 12 ids in one pass vs 6+6 through the same forward: last-row logits relative
+delta **0.000e0**, argmax 169 both, KV rows [0,12) differing at **0 of 384 words**, recurrent state max|d|
+**1.164e-10** against max|state| 2.400e-3. The non-vacuity is the one-row shift: **3.719e0**, so the positional
+claim can actually fail.
+
+**And that is exactly why the next number matters: the end-to-end logits are NOT dtype-scale.** At 64 ids, 1
+chunk vs 2×32 gives the same argmax (369) but `max|dlogit|` **1.109**, relative RMS **8.221e-2**, KL **5.9420e-3**
+— 13× the published same-engine spread. Mechanism: the state moves ≤1 bf16 ulp, and the NVFP4 top-10 router is
+**discontinuous**, so a 1-ulp residual move flips expert routes. At `INFERNO_NATURAL_CHUNK=22` (3 chunks) the same
+66 ids give top-1 **8/10** (rows 58 and 59 flip, both near-ties), mean KL 1.8611e-1, ΔPPL 1.219975.
+
+**Rule adopted from this stage: every published quality number carries its chunk size**, and stage 23's numbers
+are the plan-bound chunk. Chunk size is a correctness-relevant parameter, not a performance knob — a smaller
+chunk is *not* free, and a quality claim measured at one chunk size does not transfer to another.
+
+The natural-text line is stage 23's **reproduced exactly** (10/10, mean KL 1.8127e-1, worst 4.8915e-1, ΔPPL
+1.294454) with the default path now running *through* the loop, so the pre-chunk gate was not re-baselined. The
+new M2a bound (relative RMS ≤ 0.25) is banded from two measured poles: a decorrelated row measures 1.0 (the
+stale-head case must fail) and router amplification measures 8.2e-2.
+
+**Not done, and it needs its own window:** the 2,048-position case. Code is in place and compiles
+(`INFERNO_LONG_CONTEXT=2103`, 60 strided sample rows, 59.1 MiB under the 64 MiB cap) but has never executed — a
+66-token prefill measures **314–315 s** here (22,872 cold slabs off the 47.7 GiB demand-paged PLE table), so
+2,103 ids is **~2.8 h**. Largest context actually run through the loop: **66 tokens**.
