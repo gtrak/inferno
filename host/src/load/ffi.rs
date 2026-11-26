@@ -33,6 +33,17 @@ const CODE_OFFSET_MISMATCH: i32 = 6;
 const CODE_TENSOR: i32 = 7;
 /// A device call or a kernel refused.
 const CODE_DEVICE: i32 = 8;
+/// A second sequence, or a model-level forward/reset, while one owns the state
+/// (`core/src/model/loaded.zig`).
+const CODE_SEQUENCE_OPEN: i32 = 10;
+/// The sequence handle names no live issuance: closed, forged, or reused.
+const CODE_STALE_SEQUENCE: i32 = 11;
+/// The sequence's model was closed.
+const CODE_MODEL_CLOSED: i32 = 12;
+/// A sequence was opened with no prompt ids.
+const CODE_EMPTY_PROMPT: i32 = 13;
+/// The sequence's position and the caches disagree: the KV is not its.
+const CODE_SEQUENCE_STATE: i32 = 14;
 
 /// An open load session. The type is opaque on purpose: Rust never looks
 /// inside, it only passes it back.
@@ -747,6 +758,16 @@ pub enum LoadError {
     Tensor,
     /// A file name was not UTF-8.
     NameNotUtf8,
+    /// A second sequence, or a model-level forward/reset, while one is open.
+    SequenceOpen,
+    /// The handle names no live sequence: closed, or its cell was reused.
+    StaleSequence,
+    /// The sequence's model was closed, so its state is gone.
+    ModelClosed,
+    /// The sequence was opened with no prompt ids.
+    EmptyPrompt,
+    /// The sequence's position and the caches disagree: the KV is not its.
+    SequenceState,
     /// The core answered with a code this build does not know.
     UnknownCode(i32),
 }
@@ -775,6 +796,22 @@ impl fmt::Display for LoadError {
                 "a tensor is missing, or its dtype or shape is not the declared one"
             ),
             LoadError::NameNotUtf8 => write!(formatter, "a file name was not UTF-8"),
+            LoadError::SequenceOpen => write!(
+                formatter,
+                "a sequence already owns the model's KV and recurrence"
+            ),
+            LoadError::StaleSequence => write!(
+                formatter,
+                "the sequence handle is not a live issuance (closed or reused)"
+            ),
+            LoadError::ModelClosed => write!(
+                formatter,
+                "the sequence's model was closed, so its state is gone"
+            ),
+            LoadError::EmptyPrompt => write!(formatter, "a sequence needs at least one prompt id"),
+            LoadError::SequenceState => {
+                write!(formatter, "the sequence's position and the caches disagree")
+            }
             LoadError::UnknownCode(code) => write!(formatter, "the core answered {code}"),
         }
     }
@@ -783,7 +820,7 @@ impl fmt::Display for LoadError {
 impl std::error::Error for LoadError {}
 
 /// Turns a core code into a `Result`.
-fn check(code: i32) -> Result<(), LoadError> {
+pub(crate) fn check(code: i32) -> Result<(), LoadError> {
     match code {
         CODE_OK => Ok(()),
         CODE_INVALID_ARGUMENT => Err(LoadError::InvalidArgument),
@@ -794,6 +831,11 @@ fn check(code: i32) -> Result<(), LoadError> {
         CODE_OFFSET_MISMATCH => Err(LoadError::OffsetMismatch),
         CODE_TENSOR => Err(LoadError::Tensor),
         CODE_DEVICE => Err(LoadError::Device),
+        CODE_SEQUENCE_OPEN => Err(LoadError::SequenceOpen),
+        CODE_STALE_SEQUENCE => Err(LoadError::StaleSequence),
+        CODE_MODEL_CLOSED => Err(LoadError::ModelClosed),
+        CODE_EMPTY_PROMPT => Err(LoadError::EmptyPrompt),
+        CODE_SEQUENCE_STATE => Err(LoadError::SequenceState),
         other => Err(LoadError::UnknownCode(other)),
     }
 }
@@ -1142,6 +1184,13 @@ impl LoadedModel {
             return Err(LoadError::Refused);
         }
         Ok(LoadedModel { handle })
+    }
+
+    /// The model's opaque C handle, borrowed by `engine::loaded::Sequence` for
+    /// the sequence ABI. `pub(crate)` because the pointer is the boundary's,
+    /// not a client's: nothing outside this crate may step a handle directly.
+    pub(crate) fn raw(&self) -> *mut inferno_loaded_model {
+        self.handle
     }
 
     /// Runs the head over `ids` and writes `[ids.len()][rows]` logits.

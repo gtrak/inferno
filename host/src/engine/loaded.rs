@@ -1,0 +1,276 @@
+//! The loaded path's sequence: one token per step over the real checkpoint
+//! (issue I-045).
+//!
+//! `engine::handles::Sequence` drives the committed tiny fixture through a
+//! handle table the core owns. This type is the same contract over the real
+//! weights: [`LoadedModel::sequence`] resets the model's caches, prefills the
+//! prompt through the one forward, and returns a [`Sequence`] that owns the KV
+//! rows `[0, p)`, the Gated DeltaNet recurrence, the mRoPE position and `p`.
+//! [`Sequence::step`] appends one token at `p`, attends over `[0, p]`, and
+//! returns the logits of that row — a chunk of one, not a second chain.
+//!
+//! **Ownership is the type.** A sequence borrows the model for `'m`, so a
+//! model-level forward, reset or `Drop` cannot run while it is live (those
+//! methods take `&mut self`). The core refuses the same shapes by code
+//! (`sequence_open`, `model_closed`, `stale_sequence`) because the C ABI cannot
+//! rely on Rust's borrow checker; here they are unreachable.
+//!
+//! **`!Send` and `!Sync`.** The core's CUDA context is one thread's at a time
+//! and the sequence drives it. The raw handle makes both auto-traits absent, so
+//! moving a sequence across a thread is a compile error rather than a race the
+//! core may or may not catch:
+//!
+//! ```compile_fail
+//! use inferno_host::engine::loaded::Sequence;
+//! fn require_send<T: Send>() {}
+//! require_send::<Sequence<'static>>(); // error[E0277]: `*mut inferno_loaded_sequence` cannot be sent
+//! ```
+//!
+//! ```compile_fail
+//! use inferno_host::engine::loaded::Sequence;
+//! fn require_sync<T: Sync>() {}
+//! require_sync::<Sequence<'static>>(); // error[E0277]: `*mut inferno_loaded_sequence` cannot be shared
+//! ```
+//!
+//! **`Drop` closes.** Every open handle is closed on the way out, and `close`
+//! consumes `self`, so a closed sequence is not in scope to step:
+//!
+//! ```compile_fail
+//! use inferno_host::engine::loaded::Sequence;
+//! use inferno_host::load::LoadedModel;
+//! fn close_then_step(model: &mut LoadedModel) {
+//!     let mut sequence: Sequence<'_> = model.sequence(&[1]).expect("open");
+//!     sequence.close();
+//!     let _ = sequence.step(1); // error[E0382]: use of moved value
+//! }
+//! ```
+
+use std::marker::PhantomData;
+use std::mem::size_of_val;
+
+use crate::load::ffi::{check, inferno_loaded_model};
+use crate::load::{LoadError, LoadedModel};
+
+/// An open loaded sequence, owned by the core. Opaque: Rust only holds the
+/// pointer and passes it back.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct inferno_loaded_sequence {
+    _private: [u8; 0],
+}
+
+/// What opening a sequence did. The mirror of `SequenceOpenReport` in
+/// `core/src/model/loaded.zig`.
+///
+/// `position` is the number of KV rows the sequence owns (`[0, position)`), and
+/// `next_token` is the device's argmax of the prompt's last row — the first
+/// token a greedy loop would append.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OpenReport {
+    /// Wall time the prompt's prefill took, over every chunk.
+    pub elapsed_ns: u64,
+    /// Bit `i` set when layer `i`'s residual was entirely finite.
+    pub layer_finite: u64,
+    /// Prompt ids prefilled.
+    pub tokens: u32,
+    /// Forwards the prompt needed: `ceil(tokens / chunk_tokens)`.
+    pub chunks: u32,
+    /// The prompt's length: the sequence's first free KV row.
+    pub position: u32,
+    /// The argmax of the prompt's last logits row.
+    pub next_token: u32,
+    /// 1 when every layer of every chunk stayed finite.
+    pub all_finite: u32,
+    /// That argmax's logit value.
+    pub next_value: f32,
+}
+
+/// What one step did. The mirror of `SequenceStepReport` in
+/// `core/src/model/loaded.zig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StepReport {
+    /// Wall time of the one-token forward.
+    pub elapsed_ns: u64,
+    /// Bit `i` set when layer `i`'s residual was entirely finite.
+    pub layer_finite: u64,
+    /// The absolute position the token was appended at; the logits are its row.
+    pub position: u32,
+    /// `position + 1`: the next token's row.
+    pub next_position: u32,
+    /// The device's argmax of the row, not a host re-reduction.
+    pub next_token: u32,
+    /// 1 when every layer stayed finite.
+    pub all_finite: u32,
+    /// That argmax's logit value.
+    pub next_value: f32,
+}
+
+unsafe extern "C" {
+    fn inferno_model_sequence_open_loaded(
+        model: *mut inferno_loaded_model,
+        ids: *const u32,
+        count: u32,
+        out_logits: *mut f32,
+        capacity: u64,
+        report: *mut OpenReport,
+        out: *mut *mut inferno_loaded_sequence,
+    ) -> i32;
+    fn inferno_model_sequence_step_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        token: u32,
+        out_logits: *mut f32,
+        capacity: u64,
+        report: *mut StepReport,
+    ) -> i32;
+    fn inferno_model_sequence_close_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
+}
+
+impl LoadedModel {
+    /// Opens a sequence over this model: resets the caches, prefills `ids`
+    /// through the one forward (one chunk per the plan's token bound), and
+    /// returns the sequence with the logits of the prompt's last position.
+    ///
+    /// The prompt's logits are copied into the sequence (`vocab` f32), because
+    /// they are the first sampling row and a step overwrites the scratch they
+    /// live in. `id` rows are refused by the core with [`LoadError::OutOfRange`]
+    /// and an empty prompt with [`LoadError::EmptyPrompt`].
+    pub fn sequence(&mut self, ids: &[u32]) -> Result<Sequence<'_>, LoadError> {
+        let vocab =
+            usize::try_from(self.prefill_limits()?.vocab).map_err(|_| LoadError::OutOfRange)?;
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let mut prompt_logits = vec![0.0f32; vocab];
+        let mut report = OpenReport::default();
+        let mut handle: *mut inferno_loaded_sequence = std::ptr::null_mut();
+        // SAFETY: the model handle is live (`self` is borrowed mutably and no
+        // sequence can exist yet: the borrow checker is the policy, the core
+        // refuses a second one by code), `ids` holds `count` ids,
+        // `prompt_logits` holds `vocab` writable floats, and both out-parameters
+        // are valid for the call.
+        check(unsafe {
+            inferno_model_sequence_open_loaded(
+                self.raw(),
+                ids.as_ptr(),
+                count,
+                prompt_logits.as_mut_ptr(),
+                u64::try_from(size_of_val(prompt_logits.as_slice()))
+                    .map_err(|_| LoadError::OutOfRange)?,
+                &mut report,
+                &mut handle,
+            )
+        })?;
+        if handle.is_null() {
+            return Err(LoadError::Refused);
+        }
+        Ok(Sequence {
+            raw: handle,
+            open: report,
+            position: report.position,
+            prompt_logits,
+            model: PhantomData,
+        })
+    }
+}
+
+/// A loaded sequence: the model's KV rows `[0, p)`, its GDN recurrence, its
+/// mRoPE position and `p`, all owned until `close` or `Drop`.
+///
+/// The methods take `&mut self` and `close` consumes `self`, so a closed
+/// sequence is not in scope to step; a step that fails inside the graph
+/// invalidates the core's handle, and the next call reports
+/// [`LoadError::StaleSequence`] (the core's own rule: a retry could replay a
+/// token the caches already hold).
+pub struct Sequence<'m> {
+    raw: *mut inferno_loaded_sequence,
+    /// What the open did: the prompt's length, chunk count, argmax and
+    /// finiteness mask. `position` shadows one field because it moves with
+    /// every step.
+    open: OpenReport,
+    /// The next free KV row, mirrored from the core's `p` so `position()` reads
+    /// it without a call.
+    position: u32,
+    /// The prompt's last logits row: the first sampling row.
+    prompt_logits: Vec<f32>,
+    model: PhantomData<&'m mut LoadedModel>,
+}
+
+impl Sequence<'_> {
+    /// What the open did: prompt tokens, chunks, the prompt's argmax and the
+    /// per-layer finiteness mask.
+    pub fn open_report(&self) -> OpenReport {
+        self.open
+    }
+
+    /// The next free KV row: every row below it belongs to this sequence.
+    pub fn position(&self) -> u32 {
+        self.position
+    }
+
+    /// The logits of the prompt's last position, copied when the sequence
+    /// opened. A step overwrites the device scratch they came from, not this.
+    pub fn prompt_logits(&self) -> &[f32] {
+        &self.prompt_logits
+    }
+
+    /// Appends `token` at `position`, attends over `[0, position]`, and returns
+    /// the row's argmax and metadata. The logits stay on the device; use
+    /// [`Self::step_logits`] when the caller needs the whole row.
+    pub fn step(&mut self, token: u32) -> Result<StepReport, LoadError> {
+        self.forward(token, std::ptr::null_mut(), 0)
+    }
+
+    /// Appends `token` at `position` and copies the logits of that row into
+    /// `out` (`vocab` floats). A short buffer is refused by the core with
+    /// [`LoadError::OutOfRange`], never truncated.
+    pub fn step_logits(&mut self, token: u32, out: &mut [f32]) -> Result<StepReport, LoadError> {
+        let capacity = u64::try_from(size_of_val(out)).map_err(|_| LoadError::OutOfRange)?;
+        self.forward(token, out.as_mut_ptr(), capacity)
+    }
+
+    /// One step, with the two shapes the ABI has: a null logits buffer or a
+    /// sized one. One implementation, so the argmax cannot come from a
+    /// different pass than the logits.
+    fn forward(
+        &mut self,
+        token: u32,
+        out_logits: *mut f32,
+        capacity: u64,
+    ) -> Result<StepReport, LoadError> {
+        let mut report = StepReport::default();
+        // SAFETY: the handle is live (only `close`/`Drop` clear it, and both
+        // take `self`), and when `out_logits` is non-null `capacity` is the
+        // byte length of the buffer the caller passed to `step_logits`.
+        check(unsafe {
+            inferno_model_sequence_step_loaded(self.raw, token, out_logits, capacity, &mut report)
+        })?;
+        self.position = report.next_position;
+        Ok(report)
+    }
+
+    /// Closes the sequence and returns the model to its start-of-sequence
+    /// state. Consumes `self`, so it cannot be stepped afterwards.
+    pub fn close(mut self) {
+        self.release();
+    }
+
+    /// Calls the core's close once; `Drop` and `close` both land here.
+    fn release(&mut self) {
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        if raw.is_null() {
+            // Already closed: nothing to do.
+        } else {
+            // SAFETY: `raw` came from `inferno_model_sequence_open_loaded` and
+            // is closed exactly once. A close that fails inside the graph still
+            // invalidated the handle in the core, so dropping the code here
+            // loses no retry.
+            unsafe { inferno_model_sequence_close_loaded(raw) };
+        }
+    }
+}
+
+impl Drop for Sequence<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
