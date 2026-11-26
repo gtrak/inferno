@@ -195,6 +195,11 @@ pub const BindError = error{
     /// The driver cannot connect this rank to a peer over P2P, so the head
     /// gather has no path to the peer's band.
     NoPeer,
+    /// `connect` was asked to form a second loaded head cluster in a process
+    /// that already has one. The four-thread rendezvous is process-wide, so a
+    /// different rank set must be refused rather than wait on a barrier it
+    /// does not own.
+    ClusterInUse,
 };
 
 /// Twelve tensors make one shipped expert slab: gate, up and down, each as
@@ -1629,8 +1634,25 @@ const HeadBarrier = struct {
 const HeadCluster = struct {
     /// Indexed by rank; `peers[rank]` is the model this cluster is installed on.
     peers: [placement.rank_count]*Model,
-    barrier: HeadBarrier,
+    /// The process-wide rendezvous; see `head_barrier`. A pointer because all
+    /// four ranks' clusters must name the same barrier for the gather to meet.
+    barrier: *HeadBarrier,
 };
+
+/// The loaded head cluster's rendezvous, process-wide.
+///
+/// The four rank threads are in one process, so the barrier they meet at is one
+/// object. `connect` refuses a second, different rank set with
+/// `BindError.ClusterInUse` rather than joining a rendezvous it does not own,
+/// and re-initialises the barrier when the first rank of a fresh cluster
+/// connects, so a timed-out predecessor's `arrived` count cannot leak into it.
+/// `head_cluster_joined` is the live membership: it reaches `rank_count` only
+/// after every rank's `connect`, and each model's `deinit` decrements it so a
+/// cluster can be formed again in the same process. `connect` and model close
+/// are host-serialised by the caller (the C ABI's cluster call is one loop).
+var head_barrier: HeadBarrier = .{ .parties = placement.rank_count };
+var head_cluster_peers: ?[placement.rank_count]*Model = null;
+var head_cluster_joined: u32 = 0;
 
 /// The real checkpoint's weights, bound to one rank's loaded arena.
 pub const Model = struct {
@@ -1800,6 +1822,14 @@ pub const Model = struct {
     /// refuse by name rather than run a half-wired block.
     pub fn connect(self: *Model, peers: []const *Model) !void {
         assert(self.forward_ready);
+        // The rendezvous is process-wide, so a full cluster is the one this
+        // process has; a second join is refused before the per-model check so
+        // a repeated cluster call is named for what it is. A re-join of a
+        // cluster still forming (`head_cluster_joined < rank_count`) falls
+        // through to the identity check below.
+        if (head_cluster_joined == placement.rank_count) {
+            return BindError.ClusterInUse;
+        }
         if (self.head_cluster != null) return BindError.AlreadyConnected;
         if (peers.len != placement.rank_count) return BindError.WrongShape;
         const per_rank = self.vocab / placement.rank_count;
@@ -1829,6 +1859,15 @@ pub const Model = struct {
             }
         }
         const head = self.head orelse return BindError.MissingTensor;
+        const incoming = peers[0..placement.rank_count].*;
+        // A different rank set cannot share this process's barrier: its waits
+        // would be satisfied by threads it does not know. The first rank of a
+        // cluster installs the membership; its peers must name the same set.
+        if (head_cluster_peers) |joined_peers| {
+            for (joined_peers, incoming) |joined_peer, peer| {
+                if (joined_peer != peer) return BindError.ClusterInUse;
+            }
+        }
         const row_bytes: u64 = @as(u64, self.hidden) * bf16_bytes;
         const first: u32 = self.rank * per_rank;
         if (head.rows == self.vocab) {
@@ -1864,9 +1903,23 @@ pub const Model = struct {
             }
         }
         self.head_cluster = .{
-            .peers = peers[0..placement.rank_count].*,
-            .barrier = HeadBarrier.init(placement.rank_count),
+            .peers = incoming,
+            .barrier = &head_barrier,
         };
+        if (head_cluster_peers == null) {
+            assert(head_cluster_joined == 0);
+            // A fresh cluster starts from a barrier with no arrivals, so a
+            // predecessor that timed out cannot leak into this rendezvous.
+            head_barrier = HeadBarrier.init(placement.rank_count);
+            head_cluster_peers = incoming;
+        } else {
+            assert(head_cluster_joined > 0);
+            for (head_cluster_peers.?, incoming) |joined_peer, peer| {
+                assert(joined_peer == peer);
+            }
+        }
+        head_cluster_joined += 1;
+        assert(head_cluster_joined <= placement.rank_count);
         const cluster = &self.head_cluster.?;
         const not_wired = struct {
             fn refuse(
@@ -2008,7 +2061,14 @@ pub const Model = struct {
         // Write before read: every rank's band is complete in its own buffer
         // before any rank reads it, and the second rendezvous keeps a peer from
         // starting the next forward into the bands being copied.
-        try self.session.stream.synchronize();
+        //
+        // The band writes are on the compute stream (`forwardHeadBf16` queues
+        // the GEMV and the widen-to-f32 on `exec_model.ple.stream`), not on the
+        // load session's stream. Syncing the load stream here would let the
+        // rendezvous pass before a peer's band is materialised, and the copies
+        // below would read the previous forward's bytes. The copies themselves
+        // are on the load stream and are awaited after the loop.
+        try self.exec_model.ple.stream.synchronize();
         try cluster.barrier.wait();
         for (cluster.peers, 0..) |peer, peer_index| {
             if (peer == self) continue;
@@ -2347,6 +2407,22 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         assert(self.session.arena != null);
         assert(self.head != null);
+
+        // Leave the process-wide rendezvous before freeing anything: a model
+        // that was connected is one of the cluster's four members, and the
+        // last one out clears the membership so a later cluster can form.
+        if (self.head_cluster != null) {
+            assert(head_cluster_joined > 0);
+            head_cluster_joined -= 1;
+            if (head_cluster_joined == 0) {
+                head_cluster_peers = null;
+            } else {
+                assert(head_cluster_peers != null);
+            }
+            self.head_cluster = null;
+        } else {
+            assert(self.head_cluster == null);
+        }
 
         // A sequence's cell must not resolve to a model whose arena is gone.
         // Its handles answer `model_closed` from here on.
@@ -9401,6 +9477,7 @@ fn codeFor(err: anyerror) i32 {
         BindError.OutOfSequences,
         BindError.AlreadyConnected,
         BindError.NoPeer,
+        BindError.ClusterInUse,
         => code_refused,
         BindError.StateNotReserved => code_state_not_reserved,
         BindError.PoolDoesNotFit => code_refused,

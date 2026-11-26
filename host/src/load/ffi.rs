@@ -1204,9 +1204,7 @@ impl LoadedModel {
         for model in models.iter_mut() {
             // SAFETY: every handle is a live `LoadedModel` in this slice, the
             // array holds `count` entries, and the core checks the rank set.
-            check(unsafe {
-                inferno_model_connect_loaded(model.handle, handles.as_ptr(), count)
-            })?;
+            check(unsafe { inferno_model_connect_loaded(model.handle, handles.as_ptr(), count) })?;
         }
         Ok(())
     }
