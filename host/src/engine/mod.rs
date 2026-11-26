@@ -8,6 +8,7 @@
 pub mod decode;
 pub mod ffi;
 pub mod handles;
+pub mod loaded;
 mod mock;
 pub mod probe;
 mod zig;

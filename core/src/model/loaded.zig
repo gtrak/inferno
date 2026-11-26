@@ -141,6 +141,18 @@ pub const code_device: i32 = 8;
 /// The arena's tail is not the state region the placement reserved: opening
 /// would carve KV and recurrent state out of bytes sized for something else.
 pub const code_state_not_reserved: i32 = 9;
+/// A second sequence, or a model-level forward/reset, while one already owns
+/// the state: the loaded path has one KV arena and one GDN recurrence.
+pub const code_sequence_open: i32 = 10;
+/// The handle names no live issuance: closed, forged, or its cell was reused.
+pub const code_stale_sequence: i32 = 11;
+/// The sequence's model was closed, so the state it owned is gone.
+pub const code_model_closed: i32 = 12;
+/// `open` was given no prompt ids. A loaded sequence starts from a prompt, not
+/// from an invented beginning-of-sequence token.
+pub const code_empty_prompt: i32 = 13;
+/// The sequence's position and the caches disagree: the KV rows are not its.
+pub const code_sequence_state: i32 = 14;
 
 /// Everything this module can refuse, as a closed set.
 pub const BindError = error{
@@ -164,6 +176,20 @@ pub const BindError = error{
     /// Free VRAM beside the arena cannot hold even one fetch-pool slab, so the
     /// routed block cannot read a cold expert. A finding, not a workaround.
     PoolDoesNotFit,
+    /// A sequence already owns this model's state (or a model-level forward or
+    /// reset was asked for while it does).
+    SequenceOpen,
+    /// A handle the sequence pool never issued, has closed, or has moved past.
+    StaleSequence,
+    /// The sequence's model was closed; the slot is an orphan.
+    ModelClosed,
+    /// `open` was asked for an empty prompt.
+    EmptyPrompt,
+    /// The sequence's position and the KV the model holds disagree. The state
+    /// is not this sequence's, so continuing would read another run's rows.
+    SequenceState,
+    /// Every sequence slot is taken.
+    OutOfSequences,
 };
 
 /// Twelve tensors make one shipped expert slab: gate, up and down, each as
@@ -314,6 +340,40 @@ pub const PrefillLimits = extern struct {
     /// Logits values per row.
     vocab: u32,
     /// Explicit padding: the record is handed across the C ABI.
+    padding: u32 = 0,
+};
+
+/// What opening a loaded sequence did: the prompt it prefilled (one chunk per
+/// `chunk_tokens`), the position the sequence starts at, and the argmax of the
+/// prompt's last row — the first token a greedy decode loop would append.
+///
+/// `position` is the number of KV rows the sequence owns: `[0, position)`.
+/// `next_token` and `next_value` are the device's argmax of the logits at
+/// `position - 1`, not a re-reduction on the host.
+pub const SequenceOpenReport = extern struct {
+    elapsed_ns: u64,
+    /// Bit `i` set when layer `i`'s residual was entirely finite, over every
+    /// chunk the prompt needed.
+    layer_finite: u64,
+    tokens: u32,
+    chunks: u32,
+    position: u32,
+    next_token: u32,
+    all_finite: u32,
+    next_value: f32,
+};
+
+/// What one `step` did: the token was appended at `position`, the forward
+/// attended over `[0, position]`, and the logits of that row are the step's
+/// output. `next_position` is `position + 1`, the next token's row.
+pub const SequenceStepReport = extern struct {
+    elapsed_ns: u64,
+    layer_finite: u64,
+    position: u32,
+    next_position: u32,
+    next_token: u32,
+    all_finite: u32,
+    next_value: f32,
     padding: u32 = 0,
 };
 
@@ -1551,6 +1611,11 @@ pub const Model = struct {
     /// Whether `exec_model` was constructed; `open` sets it once the views and
     /// the reserved region are both known.
     forward_ready: bool = false,
+    /// True while a sequence owns this model's KV, GDN recurrence and mRoPE
+    /// position. The loaded path has one state region, so a model-level
+    /// forward, reset or second sequence would write another run's rows; each
+    /// of those refuses by name while this is set.
+    sequence_open: bool = false,
     /// The f32 widening of the four GDN parameter vectors of each staged
     /// layer, done once at bind: the conv kernel, the decay and the gated norm
     /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
@@ -1974,6 +2039,9 @@ pub const Model = struct {
         assert(self.session.arena != null);
         assert(self.head != null);
 
+        // A sequence's cell must not resolve to a model whose arena is gone.
+        // Its handles answer `model_closed` from here on.
+        orphanSequences(self);
         if (self.tier_ready) {
             self.tier_ready = false;
             if (self.forward_provider) |*provider| {
@@ -3766,7 +3834,26 @@ pub const Model = struct {
     /// PLE conv and n-gram history, and the mRoPE tables. `forward` at
     /// `state.length == 0` reads those caches, so a forward that runs after a
     /// probe must reset first or it silently attends to the probe's state.
+    ///
+    /// While a sequence owns the state, a model-level reset would wipe the KV
+    /// and recurrence that sequence's `p` counts: it is refused, and the
+    /// sequence's own `close` is the reset.
     pub fn reset(self: *Model) !void {
+        if (self.sequence_open) {
+            return BindError.SequenceOpen;
+        } else {
+            assert(!self.sequence_open);
+        }
+        try self.resetState();
+    }
+
+    /// The reset itself, with no lease check: `openSequence` calls it while it
+    /// holds the model's only sequence, and `reset` calls it after refusing a
+    /// reset while a sequence is live.
+    fn resetState(self: *Model) !void {
+        assert(self.session.arena != null);
+        assert(self.exec_model.state.arena_length > 0);
+
         try setCurrent(self.session);
         try self.exec_model.reset();
     }
@@ -3779,7 +3866,26 @@ pub const Model = struct {
     /// The tier is opened first: every routed expert of every layer is read
     /// through it, and the forward refuses (`error.ExpertTierNotWired`) rather
     /// than reading a weight some other way.
+    ///
+    /// A live sequence has already appended its prompt at `[0, p)`, so a
+    /// second forward at `p` would be appended to that KV without the
+    /// sequence's bookkeeping: refused by name, never merged.
     pub fn runForwardLoaded(
+        self: *Model,
+        ids: []const u32,
+        report: *ForwardReport,
+    ) !void {
+        if (self.sequence_open) {
+            return BindError.SequenceOpen;
+        } else {
+            assert(!self.sequence_open);
+        }
+        try self.runForwardIds(ids, report);
+    }
+
+    /// The forward body, with no sequence check: a sequence's own prefill and
+    /// step are the calls that own the state and must reach it.
+    fn runForwardIds(
         self: *Model,
         ids: []const u32,
         report: *ForwardReport,
@@ -3811,10 +3917,11 @@ pub const Model = struct {
             assert(self.tier_ready);
         }
         const tokens: u32 = @intCast(ids.len);
-        const allocator = std.heap.page_allocator;
-        const sequence = allocator.alloc(i64, ids.len) catch
-            return BindError.OutOfMemory;
-        defer allocator.free(sequence);
+        // The step path runs here too, so the conversion buffer is on the
+        // stack: `token_bound` is the plan's one-forward bound and `ids.len`
+        // was asserted inside it above. No allocation after init.
+        assert(ids.len <= token_bound);
+        var sequence: [token_bound]i64 = undefined;
         for (ids, 0..) |id, index| {
             if (id >= self.vocab) {
                 return BindError.OutOfRange;
@@ -3827,7 +3934,7 @@ pub const Model = struct {
         defer self.exec_model.check_layers = false;
         self.exec_model.layer_finite = 0;
         var timer = std.time.Timer.start() catch return BindError.Driver;
-        self.exec_model.forward(sequence) catch |err| {
+        self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
@@ -3888,6 +3995,190 @@ pub const Model = struct {
         };
         assert(report.layers == placement.layer_count);
         assert(report.tokens == tokens);
+    }
+
+    /// Opens the model's one sequence: voids the caches, prefills `ids` through
+    /// the same forward (`runForwardIds`, one chunk per `tokens_max`), and
+    /// hands back the handle plus the argmax of the prompt's last row.
+    ///
+    /// The sequence owns the KV rows `[0, p)`, the GDN recurrence, the mRoPE
+    /// position and `p` from here until `closeSequence`: every other path that
+    /// would write them is refused while `sequence_open` is set.
+    pub fn openSequence(
+        self: *Model,
+        ids: []const u32,
+        logits_out: ?[]f32,
+        report: *SequenceOpenReport,
+    ) !*Sequence {
+        if (ids.len == 0) {
+            return BindError.EmptyPrompt;
+        } else {
+            assert(ids.len > 0);
+        }
+        if (!self.forward_ready) {
+            return BindError.MissingTensor;
+        } else {
+            assert(self.forward_ready);
+        }
+        if (ids.len > self.exec_model.state.arena_length) {
+            return BindError.OutOfRange;
+        } else {
+            assert(ids.len <= self.exec_model.state.arena_length);
+        }
+        if (self.sequence_open) {
+            return BindError.SequenceOpen;
+        } else {
+            assert(!self.sequence_open);
+        }
+        if (logits_out) |logits| {
+            if (logits.len < self.vocab) {
+                return BindError.OutOfRange;
+            } else {
+                assert(logits.len >= self.vocab);
+            }
+        } else {
+            assert(logits_out == null);
+        }
+        const slot_index = freeSequenceSlot() orelse
+            return BindError.OutOfSequences;
+        const slot = &sequence_slots[slot_index];
+        self.sequence_open = true;
+        slot.model = self;
+        slot.position = 0;
+        errdefer {
+            self.sequence_open = false;
+            slot.model = null;
+        }
+        try self.resetState();
+        var timer = std.time.Timer.start() catch return BindError.Driver;
+        const chunk_max: usize = self.exec_model.state.tokens_max;
+        var done: usize = 0;
+        var chunks: u32 = 0;
+        var last_take: usize = 0;
+        var layer_finite: u64 = std.math.maxInt(u64);
+        var last: ForwardReport = undefined;
+        while (done < ids.len) {
+            const take = @min(chunk_max, ids.len - done);
+            try self.runForwardIds(ids[done .. done + take], &last);
+            layer_finite &= last.layer_finite;
+            chunks += 1;
+            last_take = take;
+            done += take;
+        }
+        const elapsed = timer.read();
+        if (logits_out) |logits| {
+            const row = rowView(
+                self.exec_model.state.logits,
+                @intCast(last_take - 1),
+                self.vocab,
+            );
+            self.exec_model.state.downloadF32(
+                &row,
+                logits[0..self.vocab],
+            ) catch |err| {
+                std.debug.print("loaded: step row: {s}\n", .{@errorName(err)});
+                return BindError.Driver;
+            };
+        } else {
+            assert(logits_out == null);
+        }
+        slot.position = @intCast(ids.len);
+        report.* = .{
+            .elapsed_ns = elapsed,
+            .layer_finite = layer_finite,
+            .tokens = @intCast(ids.len),
+            .chunks = chunks,
+            .position = slot.position,
+            .next_token = last.next_token,
+            .all_finite = @intFromBool(
+                layer_finite == (@as(u64, 1) << @intCast(placement.layer_count)) - 1,
+            ),
+            .next_value = last.next_value,
+        };
+        const cell = issueSequenceCell(slot_index);
+        assert(cell.slot == slot_index);
+        return cell;
+    }
+
+    /// Appends `token` at `slot.position`, attends over `[0, position]`, and
+    /// returns the logits of that position. The KV row, the GDN recurrence and
+    /// the mRoPE row all advance through the one forward; this is a chunk of
+    /// one, not a second chain.
+    ///
+    /// A failed step invalidates the sequence: the caches may already hold half
+    /// a token, so the next call must be `openSequence`, never a retry.
+    pub fn stepSequence(
+        self: *Model,
+        slot: *SequenceSlot,
+        token: u32,
+        logits_out: ?[]f32,
+    ) !SequenceStepReport {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (token >= self.vocab) {
+            return BindError.OutOfRange;
+        } else {
+            assert(token < self.vocab);
+        }
+        if (logits_out) |logits| {
+            if (logits.len < self.vocab) {
+                return BindError.OutOfRange;
+            } else {
+                assert(logits.len >= self.vocab);
+            }
+        } else {
+            assert(logits_out == null);
+        }
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        const position = slot.position;
+        var ids = [_]u32{token};
+        var forward: ForwardReport = undefined;
+        self.runForwardIds(ids[0..], &forward) catch |err| {
+            self.invalidateSequence(slot);
+            return err;
+        };
+        slot.position = position + 1;
+        if (logits_out) |logits| {
+            const row = rowView(self.exec_model.state.logits, 0, self.vocab);
+            self.exec_model.state.downloadF32(
+                &row,
+                logits[0..self.vocab],
+            ) catch |err| {
+                std.debug.print("loaded: step row: {s}\n", .{@errorName(err)});
+                self.invalidateSequence(slot);
+                return BindError.Driver;
+            };
+        } else {
+            assert(logits_out == null);
+        }
+        return .{
+            .elapsed_ns = forward.elapsed_ns,
+            .layer_finite = forward.layer_finite,
+            .position = position,
+            .next_position = slot.position,
+            .next_token = forward.next_token,
+            .all_finite = forward.all_finite,
+            .next_value = forward.next_value,
+        };
+    }
+
+    /// Drops a sequence whose bookkeeping cannot be trusted: its cell stops
+    /// resolving and the model's state is free for a fresh open (which voids
+    /// it). The KV is not zeroed here; `openSequence` resets before reading.
+    fn invalidateSequence(self: *Model, slot: *SequenceSlot) void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        self.sequence_open = false;
+        slot.model = null;
+        slot.cell = no_sequence_cell;
+        slot.position = 0;
     }
 
     /// The tier's resolution proof for one (layer, expert): fetch the slab
@@ -7850,6 +8141,168 @@ fn setCurrent(session: *device.Session) !void {
     }
 }
 
+// --- the loaded sequence ----------------------------------------------------
+
+/// Sequences open at once, summed over every loaded model. A loaded model's
+/// KV arena and GDN recurrence are one sequence's: the loaded forward is
+/// single-device and has no collectives (TP=4 is not wired here), so a second
+/// open on the same model is refused by name rather than sharing `[0, p)`.
+const sequences_max: u32 = 2;
+
+/// Issuances before a cell is reused. A pointer handle cannot remove the ABA
+/// hazard past this many reopenings while a caller holds the old pointer; the
+/// count is stated rather than pretended away, as in `handles.zig`.
+const sequence_cells_max: u32 = 64;
+
+/// A cell that is not any slot's newest issuance.
+const no_sequence_cell: u32 = std.math.maxInt(u32);
+
+/// What one issuance owns: the model whose state it holds and the position
+/// `p` whose KV rows `[0, p)` are this sequence's.
+const SequenceSlot = struct {
+    model: ?*Model = null,
+    generation: u32 = 0,
+    cell: u32 = no_sequence_cell,
+    /// The next token's absolute position: rows `[0, position)` are written.
+    position: u32 = 0,
+};
+
+/// The caller-visible handle: one cell of a static pool. Only these two numbers
+/// cross the C ABI; `sequenceCell` range-checks the address, and the numbers
+/// must be the slot's newest issuance, so a closed, forged or reused handle is
+/// refused before any model is dereferenced.
+pub const Sequence = extern struct {
+    slot: u32,
+    generation: u32,
+};
+
+var sequence_slots: [sequences_max]SequenceSlot =
+    [_]SequenceSlot{.{}} ** sequences_max;
+var sequence_cells: [sequence_cells_max]Sequence =
+    [_]Sequence{.{ .slot = no_sequence_cell, .generation = 0 }} **
+    sequence_cells_max;
+var sequence_next_cell: u32 = 0;
+
+/// The cell index `handle` names, or null when the address is outside the pool,
+/// misaligned, or no longer the slot's newest issuance. Reads two fields of a
+/// cell inside the static pool and nothing else, so a forged pointer is a
+/// refusal rather than a load.
+fn sequenceCell(handle: *const Sequence) ?u32 {
+    const base = @intFromPtr(&sequence_cells[0]);
+    const bytes = @sizeOf([sequence_cells_max]Sequence);
+    const address = @intFromPtr(handle);
+    if (address < base or address >= base + bytes) {
+        return null;
+    } else {
+        assert(address >= base and address < base + bytes);
+    }
+    const offset = address - base;
+    if (offset % @sizeOf(Sequence) != 0) {
+        return null;
+    } else {
+        assert(offset % @sizeOf(Sequence) == 0);
+    }
+    const index: u32 = @intCast(offset / @sizeOf(Sequence));
+    const cell = sequence_cells[index];
+    if (cell.slot >= sequences_max) {
+        return null;
+    } else {
+        assert(cell.slot < sequences_max);
+    }
+    const slot = sequence_slots[cell.slot];
+    if (slot.cell != index or slot.generation != cell.generation) {
+        return null;
+    } else {
+        assert(slot.cell == index);
+    }
+    return index;
+}
+
+/// The slot a live handle names. A cell the pool issued but whose model has
+/// since closed answers `ModelClosed`; one the pool has moved past answers
+/// `StaleSequence`.
+fn liveSequence(handle: *const Sequence) !*SequenceSlot {
+    const index = sequenceCell(handle) orelse return BindError.StaleSequence;
+    const cell = sequence_cells[index];
+    const slot = &sequence_slots[cell.slot];
+    if (slot.model == null) {
+        return BindError.ModelClosed;
+    } else {
+        assert(slot.model != null);
+    }
+    return slot;
+}
+
+/// The first slot no model owns, or null when every slot is in use.
+fn freeSequenceSlot() ?u32 {
+    for (&sequence_slots, 0..) |slot, index| {
+        if (slot.model == null) {
+            return @intCast(index);
+        }
+    }
+    return null;
+}
+
+/// Issues the next cell for `slot_index`, bumping both generations so every
+/// older cell for that slot stops resolving.
+fn issueSequenceCell(slot_index: u32) *Sequence {
+    assert(slot_index < sequences_max);
+    assert(sequence_cells_max > 0);
+
+    const index: u32 = sequence_next_cell % sequence_cells_max;
+    sequence_next_cell +%= 1;
+    const slot = &sequence_slots[slot_index];
+    slot.generation +%= 1;
+    const cell = &sequence_cells[index];
+    cell.slot = slot_index;
+    cell.generation = slot.generation;
+    slot.cell = index;
+    assert(cell.slot == slot_index);
+    return cell;
+}
+
+/// Orphans every sequence this model owns: its cells keep their numbers so a
+/// late `step` answers `ModelClosed` rather than `StaleSequence`, but no cell
+/// resolves to a live model after `deinit` returns.
+fn orphanSequences(self: *Model) void {
+    assert(self.session.arena != null);
+
+    for (&sequence_slots) |*slot| {
+        if (slot.model == self) {
+            slot.model = null;
+            slot.position = 0;
+        }
+    }
+    self.sequence_open = false;
+}
+
+/// `row`'s f32 row of `width` values inside a `[tokens, width]` buffer. The
+/// offset is `width * 4` and need not be 16-byte aligned (a vocabulary need not
+/// be a multiple of four), so this is deliberately not `viewOf`.
+fn rowView(
+    buffer: cuda_context.DeviceBuffer,
+    row: u32,
+    width: u32,
+) cuda_context.DeviceBuffer {
+    assert(width > 0);
+    assert(buffer.bytes > 0);
+
+    const row_bytes = @as(u64, width) * @sizeOf(f32);
+    assert(buffer.bytes % row_bytes == 0);
+    if (row >= buffer.bytes / row_bytes) {
+        @panic("loaded: a logits row lies outside its buffer");
+    } else {
+        assert(row < buffer.bytes / row_bytes);
+    }
+    const offset = @as(u64, row) * row_bytes;
+    const view: cuda_context.DeviceBuffer = .{
+        .pointer = buffer.pointer + offset,
+        .bytes = row_bytes,
+    };
+    assert(view.bytes == row_bytes);
+    return view;
+}
+
 // --- the C ABI --------------------------------------------------------------
 
 /// Opens the real checkpoint's model on one rank: `plan` is the session
@@ -7905,6 +8358,132 @@ pub export fn inferno_model_close_loaded(model: ?*Model) void {
     const self = model orelse return;
     self.deinit();
     std.heap.page_allocator.destroy(self);
+}
+
+/// Opens the loaded model's **one** sequence: voids the caches, prefills `ids`
+/// in chunks of the plan's token bound, and writes the prompt's last logits row
+/// into `out_logits` (`capacity` bytes, refused when short). The handle owns
+/// the KV rows `[0, position)`, the GDN recurrence and the mRoPE position until
+/// `inferno_model_sequence_close_loaded`.
+///
+pub export fn inferno_model_sequence_open_loaded(
+    model: ?*Model,
+    ids: ?[*]const u32,
+    count: u32,
+    out_logits: ?[*]f32,
+    capacity: u64,
+    report: ?*SequenceOpenReport,
+    out: ?*?*Sequence,
+) i32 {
+    const target = out orelse return code_invalid_argument;
+    target.* = null;
+    const self = model orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    if (count == 0) {
+        return code_empty_prompt;
+    } else {
+        assert(count > 0);
+    }
+    const vocab_bytes = @as(u64, self.vocab) * @sizeOf(f32);
+    if (out_logits) |logits| {
+        if (capacity < vocab_bytes) {
+            return code_out_of_range;
+        } else {
+            assert(capacity >= vocab_bytes);
+        }
+        const values: []f32 = logits[0..@intCast(self.vocab)];
+        target.* = self.openSequence(
+            source[0..@intCast(count)],
+            values,
+            summary,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_open_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    } else {
+        target.* = self.openSequence(
+            source[0..@intCast(count)],
+            null,
+            summary,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_open_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    }
+    return code_ok;
+}
+
+/// Appends `token` at the sequence's position `p`, attends over `[0, p]`, and
+/// writes the logits of that row into `out_logits` (`capacity` bytes, refused
+/// when short; a null buffer leaves them on the device and the report still
+/// carries the argmax).
+pub export fn inferno_model_sequence_step_loaded(
+    sequence: ?*Sequence,
+    token: u32,
+    out_logits: ?[*]f32,
+    capacity: u64,
+    report: ?*SequenceStepReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    const vocab_bytes = @as(u64, self.vocab) * @sizeOf(f32);
+    if (out_logits) |logits| {
+        if (capacity < vocab_bytes) {
+            return code_out_of_range;
+        } else {
+            assert(capacity >= vocab_bytes);
+        }
+        const values: []f32 = logits[0..@intCast(self.vocab)];
+        summary.* = self.stepSequence(slot, token, values) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_step_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    } else {
+        summary.* = self.stepSequence(slot, token, null) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_step_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    }
+    return code_ok;
+}
+
+/// Closes a sequence and returns the model to its start-of-sequence state. The
+/// handle stops resolving; a second close is `code_stale_sequence`.
+pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const index = sequenceCell(handle) orelse return code_stale_sequence;
+    const cell = sequence_cells[index];
+    const slot = &sequence_slots[cell.slot];
+    const self = slot.model orelse return code_model_closed;
+    // Invalidate first: a reset that fails afterwards must not leave a live
+    // sequence whose caches were half voided.
+    slot.cell = no_sequence_cell;
+    slot.position = 0;
+    slot.model = null;
+    self.sequence_open = false;
+    self.resetState() catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_close_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
 }
 
 /// Runs the head over `count` token ids and writes `[count][rows]` f32 logits.
@@ -8481,6 +9060,7 @@ fn codeFor(err: anyerror) i32 {
         BindError.NotPlanned,
         BindError.NoArena,
         BindError.OutOfMemory,
+        BindError.OutOfSequences,
         => code_refused,
         BindError.StateNotReserved => code_state_not_reserved,
         BindError.PoolDoesNotFit => code_refused,
@@ -8493,6 +9073,11 @@ fn codeFor(err: anyerror) i32 {
         BindError.NotCurrent => code_device,
         BindError.Kernel => code_device,
         BindError.Driver => code_device,
+        BindError.SequenceOpen => code_sequence_open,
+        BindError.StaleSequence => code_stale_sequence,
+        BindError.ModelClosed => code_model_closed,
+        BindError.EmptyPrompt => code_empty_prompt,
+        BindError.SequenceState => code_sequence_state,
         else => code_device,
     };
 }
@@ -8599,4 +9184,76 @@ fn fakeExtent(
     };
     assert(extent.role == role);
     return extent;
+}
+
+test "a forged, closed or orphaned sequence handle is a refusal, never a panic" {
+    var report: SequenceStepReport = undefined;
+    // A null handle is an argument error, not a dereference.
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_model_sequence_step_loaded(null, 0, null, 0, &report),
+    );
+    // An address outside the static pool is refused by the range check before
+    // any cell is loaded: the one hazard a pointer handle must never have.
+    var forged = Sequence{ .slot = 0, .generation = 1 };
+    try std.testing.expectEqual(
+        code_stale_sequence,
+        inferno_model_sequence_step_loaded(&forged, 0, null, 0, &report),
+    );
+    // A cell issued to a slot no model owns names the closed model, not a
+    // sequence at position zero.
+    sequence_slots[0] = .{};
+    const cell = issueSequenceCell(0);
+    try std.testing.expectEqual(
+        code_model_closed,
+        inferno_model_sequence_step_loaded(cell, 0, null, 0, &report),
+    );
+    // Closing the sequence moves the slot past that cell: the same pointer is
+    // stale, and a token id is never reached.
+    sequence_slots[0].cell = no_sequence_cell;
+    try std.testing.expectEqual(
+        code_stale_sequence,
+        inferno_model_sequence_step_loaded(
+            cell,
+            std.math.maxInt(u32),
+            null,
+            0,
+            &report,
+        ),
+    );
+    // Close and open refuse the same null arguments without panicking.
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_model_sequence_close_loaded(null),
+    );
+    var handle: ?*Sequence = @ptrFromInt(8);
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_model_sequence_open_loaded(
+            null,
+            null,
+            1,
+            null,
+            0,
+            null,
+            &handle,
+        ),
+    );
+    try std.testing.expect(handle == null);
+}
+
+test "a model-level reset or forward is refused while a sequence owns the state" {
+    // The lease is checked before any other field is read, so this needs no
+    // device: the point is that the refusal comes first, not after a reset has
+    // wiped the KV the sequence's `p` counts.
+    var model: Model = undefined;
+    model.sequence_open = true;
+    try std.testing.expectError(BindError.SequenceOpen, model.reset());
+
+    var report: ForwardReport = undefined;
+    const ids = [_]u32{1};
+    try std.testing.expectError(
+        BindError.SequenceOpen,
+        model.runForwardLoaded(ids[0..], &report),
+    );
 }

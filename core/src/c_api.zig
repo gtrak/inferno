@@ -54,6 +54,12 @@ comptime {
     _ = loaded.inferno_model_forward_logits_loaded;
     _ = loaded.inferno_model_prefill_limits_loaded;
     _ = loaded.inferno_model_reset_gdn_block_loaded;
+    // The loaded sequence (I-045): one token per step over the real model's
+    // own KV, GDN recurrence and mRoPE position. Named here for the same
+    // reason as the exports above: Zig only analyses what the root reaches.
+    _ = loaded.inferno_model_sequence_open_loaded;
+    _ = loaded.inferno_model_sequence_step_loaded;
+    _ = loaded.inferno_model_sequence_close_loaded;
 }
 
 const Cubin = generated_cubins.Cubin;

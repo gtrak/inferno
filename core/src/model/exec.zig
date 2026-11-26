@@ -2432,8 +2432,13 @@ pub const Model = struct {
         assert(self.embed_bf16.len >= ids.len * row_bytes);
         for (ids, 0..) |id, token| {
             assert(id < loaded.vocab);
-            const row = embeddingRow(loaded.embed, id, hidden) orelse
+            const row = embeddingRow(loaded.embed, id, hidden) orelse {
+                std.debug.print(
+                    "exec: embed id {d} past the {d}-row table ({d} B)\n",
+                    .{ id, loaded.vocab, loaded.embed.len },
+                );
                 return HeadError.IdOutOfRange;
+            };
             @memcpy(self.embed_bf16[token * row_bytes ..][0..row_bytes], row);
         }
         try self.state.uploadRaw(
