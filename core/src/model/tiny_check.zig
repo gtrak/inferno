@@ -26,6 +26,8 @@ const std = @import("std");
 const exec = @import("exec.zig");
 const fixtures = @import("../ref/fixtures.zig");
 const generate = @import("generate.zig");
+const plan_module = @import("plan.zig");
+const state_module = @import("state.zig");
 
 const assert = std.debug.assert;
 
@@ -453,4 +455,270 @@ test "a reset that forgets the mRoPE table is a read before write, not a silent 
         .rotary_dim = rotary,
     });
     try model.attention.stream.synchronize();
+}
+
+/// One bf16 cache region's agreement between two runs: the largest difference
+/// at the same index, the largest at a one-row shift, and how many words moved
+/// at all.
+///
+/// The shifted number is the non-vacuity of the positional claim. A chunk that
+/// re-appended at token zero (or at `past + tokens`) lands the second chunk's
+/// keys on the first chunk's rows, which the aligned comparison refuses by
+/// orders of magnitude — but only if a one-row shift is clearly worse than
+/// agreement, which is what this measures rather than assumes.
+const CacheDelta = struct {
+    aligned_max: f32,
+    shifted_max: f32,
+    differing: usize,
+    words: usize,
+
+    fn check(self: CacheDelta) void {
+        assert(self.words > 0);
+        assert(self.differing <= self.words);
+        assert(self.aligned_max >= 0.0);
+    }
+};
+
+/// The bf16 value at `index` of a little-endian bf16 byte run.
+fn bf16Word(bytes: []const u8, index: usize) f32 {
+    assert(index * 2 + 2 <= bytes.len);
+    assert(index < bytes.len / 2);
+
+    return exec.bf16ToF32(std.mem.readInt(u16, bytes[index * 2 ..][0..2], .little));
+}
+
+/// Compares `rows` rows of `width` bf16 words, aligned and shifted by one row.
+fn compareCache(
+    actual: []const u8,
+    expected: []const u8,
+    width: usize,
+    rows: usize,
+) CacheDelta {
+    assert(width > 0);
+    assert(rows > 1);
+    assert(actual.len >= rows * width * 2);
+    assert(expected.len >= rows * width * 2);
+
+    var delta = CacheDelta{
+        .aligned_max = 0.0,
+        .shifted_max = 0.0,
+        .differing = 0,
+        .words = rows * width,
+    };
+    for (0..rows) |row| {
+        for (0..width) |column| {
+            const index = row * width + column;
+            const value = bf16Word(actual, index);
+            const aligned = @abs(value - bf16Word(expected, index));
+            if (aligned > 0.0) {
+                delta.differing += 1;
+            } else {
+                assert(aligned == 0.0);
+            }
+            delta.aligned_max = @max(delta.aligned_max, aligned);
+            if (row + 1 < rows) {
+                const shifted = @abs(value - bf16Word(expected, index + width));
+                delta.shifted_max = @max(delta.shifted_max, shifted);
+            } else {
+                assert(row + 1 == rows);
+            }
+        }
+    }
+    delta.check();
+    return delta;
+}
+
+/// The first layer of `kind` in the plan.
+fn layerOfKind(model: *const exec.Model, kind: plan_module.BlockKind) u32 {
+    assert(model.plan.layer_count > 0);
+    assert(kind == .linear_attention or kind == .indexed_attention);
+
+    for (0..model.plan.layer_count) |index| {
+        if (model.plan.layer(@intCast(index)).kind == kind) {
+            return @intCast(index);
+        } else {
+            assert(model.plan.layer(@intCast(index)).kind != kind);
+        }
+    }
+    unreachable;
+}
+
+/// The prompt's logits and the two caches a chunk boundary could break.
+///
+/// `logits_row` is the row **inside the logits buffer**, not an absolute
+/// position: the head writes each forward's rows from zero, so the row holding
+/// the sequence's position `p` is `p - chunk_start` of the chunk that produced
+/// it.
+const PrefillEvidence = struct {
+    logits: []f32,
+    keys: []u8,
+    recurrent: []f32,
+    arena: std.heap.ArenaAllocator,
+
+    fn capture(
+        allocator: std.mem.Allocator,
+        model: *exec.Model,
+        rows: usize,
+        logits_row: usize,
+    ) !PrefillEvidence {
+        const vocab: usize = model.config.vocab_size;
+        const kv_dim: usize = model.config.num_key_value_heads * model.config.head_dim;
+        const attention = layerOfKind(model, .indexed_attention);
+        const recurrent_layer = layerOfKind(model, .linear_attention);
+        const recurrent_width: usize = model.config.linear_num_value_heads *
+            model.config.linear_key_head_dim * model.config.linear_value_head_dim;
+        assert(model.state.length == rows);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const owned = arena.allocator();
+        assert(logits_row < model.state.tokens_max);
+        const logits = try owned.alloc(f32, vocab);
+        const keys = try owned.alloc(u8, rows * kv_dim * bf16_bytes_int);
+        const recurrent = try owned.alloc(f32, recurrent_width);
+        const row = state_module.view(
+            &model.state.logits,
+            logits_row * vocab * 4,
+            vocab * 4,
+        );
+        try model.state.downloadF32(&row, logits);
+        try model.state.downloadRaw(
+            &model.state.layers[attention].attention.?.key,
+            keys,
+        );
+        try model.state.downloadF32(
+            &model.state.layers[recurrent_layer].gdn.?.recurrent,
+            recurrent,
+        );
+        return .{
+            .logits = logits,
+            .keys = keys,
+            .recurrent = recurrent,
+            .arena = arena,
+        };
+    }
+
+    fn deinit(self: *PrefillEvidence) void {
+        assert(self.arena.allocator().vtable != undefined);
+        self.arena.deinit();
+    }
+};
+
+const bf16_bytes_int: usize = 2;
+
+/// The largest relative disagreement between two logit rows.
+fn relativeDelta(actual: []const f32, expected: []const f32) f64 {
+    assert(actual.len == expected.len);
+    assert(actual.len > 0);
+
+    var squared_error: f64 = 0.0;
+    var signal: f64 = 0.0;
+    for (actual, expected) |a, e| {
+        squared_error += (@as(f64, a) - @as(f64, e)) * (@as(f64, a) - @as(f64, e));
+        signal += @as(f64, e) * @as(f64, e);
+    }
+    assert(signal > 0.0);
+    return @sqrt(squared_error / signal);
+}
+
+/// Position of the largest value in `row`.
+fn argmaxOf(row: []const f32) usize {
+    assert(row.len > 0);
+
+    var best: usize = 0;
+    for (row, 0..) |value, index| {
+        if (value > row[best]) {
+            best = index;
+        }
+    }
+    assert(row[best] >= row[0]);
+    return best;
+}
+
+// **The chunked prefill.** One pass over `prompt` and two passes over its
+// halves must agree, and the agreement is the proof that a chunk boundary is
+// invisible to the model:
+//
+// * the KV rows of chunk 0 are still chunk 0's after chunk 1 runs - that is the
+//   positional append (`[k*chunk, (k+1)*chunk)`), and the one-row-shift
+//   comparison shows the check is not vacuous;
+// * the GDN recurrent state after the two halves is the state after the whole
+//   prompt: the recurrence carried, it was not restarted;
+// * the last row's logits and argmax are the same ones. Not bit-identical:
+//   splitting a delta-rule sequence into two chunks reassociates the decay
+//   products, so the bound is dtype scale and the measured delta is printed.
+test "a chunked prefill lands at absolute positions and carries the recurrence" {
+    const allocator = std.testing.allocator;
+    var golden = try Golden.open(allocator);
+    defer golden.close();
+    var model: exec.Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+
+    const prompt = golden.prompt;
+    const rows = prompt.len;
+    const split: usize = rows / 2;
+    const kv_dim: usize = model.config.num_key_value_heads * model.config.head_dim;
+    assert(split > 1 and split < rows - 1);
+    assert(rows + rows / 2 <= model.state.arena_length);
+
+    try model.reset();
+    try model.forward(prompt);
+    assert(model.state.length == rows);
+    var whole = try PrefillEvidence.capture(allocator, &model, rows, rows - 1);
+    defer whole.deinit();
+
+    try model.reset();
+    try model.forward(prompt[0..split]);
+    assert(model.state.length == split);
+    try model.forward(prompt[split..]);
+    assert(model.state.length == rows);
+    var chunked = try PrefillEvidence.capture(
+        allocator,
+        &model,
+        rows,
+        rows - split - 1,
+    );
+    defer chunked.deinit();
+
+    const logits_delta = relativeDelta(chunked.logits, whole.logits);
+    std.debug.print(
+        "chunked prefill ({d} = {d} + {d}): last-row logits relative delta " ++
+            "{e:.3}, argmax {d} vs {d}\n",
+        .{ rows, split, rows - split, logits_delta, argmaxOf(chunked.logits), argmaxOf(whole.logits) },
+    );
+    try std.testing.expect(logits_delta <= 1.0e-3);
+    try std.testing.expectEqual(argmaxOf(whole.logits), argmaxOf(chunked.logits));
+
+    const keys = compareCache(chunked.keys, whole.keys, kv_dim, rows);
+    std.debug.print(
+        "chunked prefill: KV rows [0,{d}) differ at {d} of {d} words, max {e:.3} " ++
+            "aligned vs {e:.3} shifted one row\n",
+        .{ rows, keys.differing, keys.words, keys.aligned_max, keys.shifted_max },
+    );
+    // One bf16 ulp at the largest key: the keys are bf16, so a chunk boundary
+    // may move a word by one rounding step and no more.
+    const key_scale = blk: {
+        var largest: f32 = 0.0;
+        for (0..rows * kv_dim) |index| {
+            largest = @max(largest, @abs(bf16Word(whole.keys, index)));
+        }
+        break :blk largest;
+    };
+    assert(key_scale > 0.0);
+    try std.testing.expect(keys.aligned_max <= 2.0 * @as(f32, @floatCast(bf16Ulp(key_scale))));
+    try std.testing.expect(keys.shifted_max > 8.0 * keys.aligned_max);
+
+    var recurrent_error: f32 = 0.0;
+    var recurrent_signal: f32 = 0.0;
+    for (chunked.recurrent, whole.recurrent) |a, e| {
+        recurrent_error = @max(recurrent_error, @abs(a - e));
+        recurrent_signal = @max(recurrent_signal, @abs(e));
+    }
+    std.debug.print(
+        "chunked prefill: recurrent state max|d| {e:.3} against max|state| {e:.3}\n",
+        .{ recurrent_error, recurrent_signal },
+    );
+    assert(recurrent_signal > 0.0);
+    try std.testing.expect(recurrent_error <= 1.0e-4 * recurrent_signal);
 }
