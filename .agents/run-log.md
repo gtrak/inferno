@@ -720,3 +720,35 @@ Gates re-run by the orchestrator: `--core-only` 2m20 cold (bands ON, quant fixtu
 **What this does NOT do, stated so it is not mistaken for progress on the target:** a step is still one forward
 per token at single-device cost, **TP=4 is still not wired in this path (zero collectives)**, the fetch pool is
 still 10 slabs, and the sampler is still argmax. The loaded path now *works*; it does not yet run the design.
+
+## Stage 27b — the TP=4 head gather is BYTE-IDENTICAL, and the barrier bug that hid it — merged eece431
+
+Stage 27a wired the head gather and honestly reported it unexercised. Exercising it found **two real defects**, both
+in the committed wiring:
+
+1. **The barrier was a value field, initialised per model.** All four in-process ranks waited on four *private*
+   barriers, each reached "1 of 4", and all four errored `barrier_timeout`. The tiny multi-rank test's shared barrier
+   was never carried into the loaded path. Now one process-wide barrier with a membership refcount: a different rank
+   set is refused (`ClusterInUse`), and the first rank of a fresh cluster re-initialises it — because stale arrivals
+   could let a rendezvous pass **early**, which is worse than deadlocking.
+2. **Write-before-read synchronised the wrong stream.** `gatherHead` synced `session.stream` while the head band is
+   written on `exec_model.ple.stream`, so the rendezvous ordered nothing about the band. Fixed; the post-copy sync
+   stays on the session stream, where the copies run.
+
+**The result is the strongest form this invariant can take.** The head exchange is a *concat* of disjoint vocabulary
+bands, not a sum, so a gathered row has no floating-point error to absorb — it must be bit-identical:
+
+- prompt A: each rank's full `[16][248320]` block (**3,973,120 f32 = 15.9 MB**) is **byte-identical** to that rank's
+  single-device rows, and the four ranks agree with each other; top-1 **279** on all four
+- prompt B: same, top-1 **660** on all four
+- single-device references reproduced at 76.734 s / 76.621 s; four-rank forward 88.149 s / 87.942 s
+- VmHWM 35.34 GiB (load), RSS 15.51–16.05 GiB after the forwards, no swap, 15,880 MiB VRAM/rank
+
+**And it restates the real bottleneck in one line**: `pool 10 slots, pinned 5537792 B`, with **22,031 cold slabs read
+"from the mapping"**. The plan reserves ~7.7–9.3 GB of pinned tier and this path uses **5.3 MB** of it. 16 tokens in
+88 s is that, not the gather.
+
+**Gate honesty item:** `--rust-only` failed on the **known I-043 flake** (`an_overcommitted_arena_is_refused…`
+measures free VRAM while `the_real_checkpoint_loads_into_four_ranks…` holds 4 × 15.9 GiB in the same binary). It
+passes 3/3 standalone, so it is unrelated to this change — but it is now **I-043 promoted to a gate blocker**: every
+merge tonight is decided by that gate, and a gate that fails 1 run in 3 for an unrelated reason is worse than no gate.

@@ -198,7 +198,8 @@ Judgment rules that go with it:
 | D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
 | D | TP=4 head wiring in the loaded forward — **COMMITTED AS WIRING ONLY** `757b4f1` (not merged to main) | `issue-049-…` | — | caveats: (a)(b)(c) unverified, no number claimed |
-| E | **verify the TP=4 wiring**: 4 replica models on devices 0–3, connect, one prompt-A forward, **byte-identical gathered row** — **IN FLIGHT** slot-2, run `4175fb00` | continue of D | 30 min | f32 bytes exactly (concat ⇒ no fp summation), not the 0.25 band |
+| E | verify the TP=4 wiring — **LANDED** `eece431`: byte-identical `[16][248320]` blocks on all four ranks, top-1 279/660 | continue of D | — | done; two barrier defects fixed on the way |
+| F | **fix I-043 so the gate stops lying** — **IN FLIGHT** slot-3, run `e1037583` | gate blocker | 30 min | 10 consecutive gate runs pasted, mutation still fails |
 | E | expert pool sized from the working set | `issue-049-…` step 2 | later | cold-fetch ratio collapses |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
@@ -262,3 +263,8 @@ Two consequences the campaign must not lose: with a **replica arena** the head s
 fetch pool stays at 10 slabs, so this is infrastructure and not the fix; and the real payload (TP arena + pool sized
 from the working set) needs the dense gather, including the 36 GDN `out_proj` that `connect` currently **refuses**
 rather than produce a quarter residual that reads as a real number.
+
+**Gate blocker, recorded because it decides every merge.** `tools/gate.sh --rust-only` fails ~1 run in 3 on
+`an_overcommitted_arena_is_refused_before_anything_is_allocated` (`host/tests/load_real.rs:167`), which measures free
+VRAM in the same binary where `the_real_checkpoint_loads_into_four_ranks…` holds 4 x 15.9 GiB. Passes 3/3 standalone.
+Lane F is fixing it; until it lands, a red `--rust-only` needs this test checked first before it is believed.
