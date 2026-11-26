@@ -813,3 +813,35 @@ requires ≥ 8 ids, still pins the first id to 279, still asserts every id but t
 
 **Cost, so it is not mistaken for speed**: ~11 s/step (135–145 s for 12–13 ids). That is stage 28's 93 % host dequant,
 not the engine. I-054 is the lane that removes it.
+
+## Stage 30 — the MoE runs on the device slab: 4,920 → 280 ms/token (17.5×) — merged 92f6093
+
+Stage 28 found 93.4 % of the forward was the host dequantising expert weights. A selected expert is now four device
+launches against the checkpoint-layout slab **read in place** (gate GEMV → up GEMV → `moe_silu_mul` → down GEMV →
+combine): no weight byte crosses PCIe, nothing is dequantised on the host.
+
+| term, 66-token forward | before ms | % | after ms | % |
+|---|---:|---:|---:|---:|
+| host dequant + per-pair upload | 303,328 | 93.4 | **0** | 0.0 |
+| expert products on device | — | — | 2,417 | 13.1 |
+| tier cold fetch | 20,964 | 6.5 | **15,697** | **84.8** |
+| attention, PLE, gather, head, checks | 391 | 0.1 | 388 | 2.1 |
+| **total** | **324,683** | 100 | **18,501** | 100 |
+
+Validated against `ref/ops.zig` (**3.587e-7** against a 1e-6 bound) at both slab shapes — not against another GPU
+path. 279/660 held and the chunk-vs-step agreement **improved** (A 4.166e-2 → 2.338e-2, band untouched).
+
+**Two silent-wrong-answer defects found while wiring — the real value of the lane:**
+1. `weight_scale_2` was read through the layer's cached records, which name **expert 0**: every expert was scaled by
+   expert 0's tensor. Symptom: **top-1 13938 instead of 279**. Records are now per (layer, expert), offsets asserted.
+2. The fetch pool holds one token's route, so **every token boundary rewrote the slot the previous token's products
+   were still reading**, on a different stream — two identical prefills differed in their last bits. Now ordered by a
+   compute-stream wait at the top of `prepare`, with the CUDA-graph-friendly event form named (open risk).
+
+**Where the time is now, honestly.** Cold fetch is 84.8 % — the pool holds **10 slabs against a 480-slab working set**.
+Expert products are 36.6 ms/token against the **3.1 ms/token bandwidth floor**, 12× above, because each pair costs 4
+launches (76 µs/pair vs a 6.4 µs/pair floor). So the order is: give the pool VRAM (I-051 frees it), then I-049; the
+launch batching is a third lane.
+
+And the honest gap in this stage: `real_quality` was **not** run (deliberately — it is many forwards). 279/660, the
+tiny-16 gate and stage-L's per-expert agreement are the evidence; the published KL/ΔPPL rows need their own run.
