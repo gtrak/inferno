@@ -2816,15 +2816,78 @@ pub const Model = struct {
         down_scale: f32,
     };
 
+    /// One projection of a routed expert in the checkpoint's own NVFP4 layout,
+    /// as a view of the device bytes that hold it: `[rows, cols]` packed as
+    /// `[rows][cols / 2]` nibbles (low nibble first along the contracted
+    /// dimension) plus one F8_E4M3 block scale per 16 weights, and the tensor's
+    /// per-tensor f32 second-level scale. `gemv_nvfp4_f32` reads exactly this,
+    /// so nothing here is repacked or dequantised before the product.
+    pub const PackedMatrix = struct {
+        packed_weights: cuda_context.DeviceBuffer,
+        scales: cuda_context.DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        /// The checkpoint's `weight_scale_2`, folded into the f32 accumulation.
+        scale_2: f32,
+
+        pub fn check(self: PackedMatrix) void {
+            assert(self.rows > 0);
+            assert(self.cols > 0);
+            assert(self.cols % 32 == 0);
+            assert(self.scale_2 > 0);
+            assert(self.packed_weights.bytes >= self.bytes());
+            assert(self.scales.bytes >= self.scaleBytes());
+        }
+
+        /// Bytes the packed nibbles occupy: `rows * cols / 2`.
+        pub fn bytes(self: PackedMatrix) u64 {
+            assert(self.rows > 0);
+            assert(self.cols > 0);
+            return @as(u64, self.rows) * (self.cols / 2);
+        }
+
+        /// Bytes the per-16 block scales occupy: `rows * cols / 16`.
+        pub fn scaleBytes(self: PackedMatrix) u64 {
+            assert(self.rows > 0);
+            assert(self.cols > 0);
+            return @as(u64, self.rows) * (self.cols / 16);
+        }
+    };
+
+    /// One routed expert's three projections, packed, where the tier holds them.
+    pub const RoutedSlab = struct {
+        gate: PackedMatrix,
+        up: PackedMatrix,
+        down: PackedMatrix,
+    };
+
+    /// What a provider serves, and therefore which arithmetic the routed block
+    /// runs over it. The two are not interchangeable: a `.slab` provider hands
+    /// packed NVFP4 views the device multiplies in place, a `.staged` provider
+    /// dequantises on the host into bf16 matrices. A provider asked for the
+    /// other one refuses by name (`error.ProviderPurposeMismatch`) rather than
+    /// answering from a path the caller did not ask for.
+    pub const Purpose = enum {
+        /// The loaded forward's hot path: packed NVFP4 read where it lies.
+        slab,
+        /// The reference and measurement path: host-dequantised bf16.
+        staged,
+    };
+
     /// The routed block's weight source. It owns *where* an expert's bytes
     /// live — the hot/cold tier in `model/multi.zig`, driven by `model/loaded.zig`
-    /// — and this file owns the arithmetic. There is no second expert path:
-    /// the router's ids are what `prepare` receives, and every selected expert
-    /// arrives through `fetch`.
+    /// — and this file owns the arithmetic. There is one expert path per
+    /// `purpose`: the router's ids are what `prepare` receives for either, and
+    /// a selected expert then arrives either as packed views (`slab`) or as
+    /// bf16 matrices (`fetch`). The field that the provider's own purpose does
+    /// not serve refuses with `error.ProviderPurposeMismatch`, so a mismatch is
+    /// a named refusal instead of an empty buffer.
     pub const ExpertProvider = struct {
         user: *anyopaque,
         /// Experts that can be resident at once: the caller's fetch-pool size.
         capacity: u32,
+        /// Which arithmetic this provider serves; see `Purpose`.
+        purpose: Purpose,
         /// Makes a batch of one token's selected experts of `layer` resident
         /// before the products. Never called with more than `capacity` ids.
         /// The layer is named because the tier's address space spans the whole
@@ -2834,16 +2897,24 @@ pub const Model = struct {
             layer: u32,
             selected: []const u32,
         ) anyerror!void,
-        /// The dequantised, device-resident weights of one selected expert of
-        /// `layer`.
+        /// The dequantised, device-resident bf16 weights of one selected expert
+        /// of `layer`. Only a `.staged` provider serves it.
         fetch: *const fn (
             user: *anyopaque,
             layer: u32,
             expert: u32,
         ) anyerror!RoutedExpert,
+        /// The packed NVFP4 views of one selected expert of `layer`, live while
+        /// the expert is resident. Only a `.slab` provider serves it.
+        slab: *const fn (
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!RoutedSlab,
         /// Called after one (expert, token)'s products, before the next expert
         /// overwrites the per-expert scratch: `[2 * intermediate]`,
-        /// `[intermediate]` and `[hidden]` f32 views.
+        /// `[intermediate]` and `[hidden]` f32 views. Only a `.staged` provider
+        /// serves it: it is the measurement path's oracle hook.
         observe: *const fn (
             user: *anyopaque,
             expert: u32,
@@ -2995,6 +3066,12 @@ pub const Model = struct {
     /// provider the loaded model installed; the stage-L harness reaches it
     /// through `runLoadedMoe`, with a provider that also accumulates its
     /// oracle. One body, one spelling of the arithmetic.
+    ///
+    /// The provider's `purpose` decides how a selected expert's weights are
+    /// multiplied: `.slab` reads the tier's packed NVFP4 where it lies, and
+    /// `.staged` runs the bf16 reference product over host-dequantised weights.
+    /// The routing, the shared expert and the combine are the same code either
+    /// way, which is what makes the two comparable at all.
     fn moeBlockRouted(
         self: *Model,
         layer: LoadedLayer,
@@ -3050,18 +3127,29 @@ pub const Model = struct {
                 assert(batch.len <= provider.capacity);
                 try provider.prepare(provider.user, layer.index, batch);
                 for (batch) |expert| {
-                    const weights = try provider.fetch(
-                        provider.user,
-                        layer.index,
-                        expert,
-                    );
-                    try self.routedExpertRow(
-                        weights,
-                        expert,
-                        token,
-                        tokens,
-                        provider,
-                    );
+                    switch (provider.purpose) {
+                        .slab => try self.routedExpertSlab(
+                            provider,
+                            layer.index,
+                            expert,
+                            token,
+                            tokens,
+                        ),
+                        .staged => {
+                            const weights = try provider.fetch(
+                                provider.user,
+                                layer.index,
+                                expert,
+                            );
+                            try self.routedExpertRow(
+                                weights,
+                                expert,
+                                token,
+                                tokens,
+                                provider,
+                            );
+                        },
+                    }
                 }
                 first = end;
             }
@@ -3072,6 +3160,121 @@ pub const Model = struct {
         assert(self.state.moe_expert_out.bytes >=
             @as(u64, self.config.num_experts) * tokens * hidden * 4);
         assert(intermediate <= self.config.moe_intermediate_size);
+    }
+
+    /// One selected expert's products for one token from the **packed NVFP4
+    /// slab the provider holds on the device**: gate, up, `silu * up`, down,
+    /// with each matrix read where the checkpoint's bytes lie.
+    ///
+    /// Not one weight byte crosses PCIe here and nothing is dequantised on the
+    /// host. The GEMV decodes the E2M1 nibbles and E4M3 block scales in the
+    /// kernel and multiplies them by the f32 activation, so the residual
+    /// against `routedExpertRow` (which rounds the same values to bf16 first) is
+    /// the weights' bf16 rounding and f32 accumulation order — the slab path is
+    /// the closer of the two to `ref/moe.zig`.
+    ///
+    /// A `.staged` provider is refused by name: it has no packed views, and
+    /// reading its dequantised buffers here would be the reference path with
+    /// the fast path's name on it.
+    fn routedExpertSlab(
+        self: *Model,
+        provider: ExpertProvider,
+        layer: u32,
+        expert: u32,
+        token: u32,
+        tokens: u32,
+    ) !void {
+        assert(token < tokens);
+        assert(layer < self.plan.layer_count);
+
+        if (provider.purpose != .slab) {
+            return error.ProviderPurposeMismatch;
+        } else {
+            assert(provider.purpose == .slab);
+        }
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const slab = try provider.slab(provider.user, layer, expert);
+        slab.gate.check();
+        slab.up.check();
+        slab.down.check();
+        if (slab.gate.rows != intermediate or slab.gate.cols != hidden or
+            slab.up.rows != intermediate or slab.up.cols != hidden or
+            slab.down.rows != hidden or slab.down.cols != intermediate)
+        {
+            return error.LayerNotBound;
+        } else {
+            assert(slab.down.rows == hidden);
+        }
+        const row = state_module.view(
+            &self.state.stream_in,
+            @as(u64, token) * hidden * 4,
+            @as(u64, hidden) * 4,
+        );
+        // gate and up land in the interleaved `[gate | up]` slot
+        // `moe_silu_mul` reads, so the shared expert and the routed expert
+        // spell the activation once.
+        const gate = state_module.view(
+            &self.state.moe_gate_up,
+            0,
+            @as(u64, intermediate) * 4,
+        );
+        const up = state_module.view(
+            &self.state.moe_gate_up,
+            @as(u64, intermediate) * 4,
+            @as(u64, intermediate) * 4,
+        );
+        const act = state_module.view(
+            &self.state.moe_act,
+            0,
+            @as(u64, intermediate) * 4,
+        );
+        const down = state_module.view(
+            &self.state.moe_expert_out,
+            (@as(u64, expert) * tokens + token) * hidden * 4,
+            @as(u64, hidden) * 4,
+        );
+        try gemv.launchGemvNvfp4F32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &slab.gate.packed_weights,
+            &slab.gate.scales,
+            slab.gate.scale_2,
+            &row,
+            &gate,
+            intermediate,
+            hidden,
+        );
+        try gemv.launchGemvNvfp4F32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &slab.up.packed_weights,
+            &slab.up.scales,
+            slab.up.scale_2,
+            &row,
+            &up,
+            intermediate,
+            hidden,
+        );
+        try moe.launchSiluMul(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.moe_gate_up,
+            1,
+            intermediate,
+            &act,
+        );
+        try gemv.launchGemvNvfp4F32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &slab.down.packed_weights,
+            &slab.down.scales,
+            slab.down.scale_2,
+            &act,
+            &down,
+            hidden,
+            intermediate,
+        );
     }
 
     /// One selected expert's products for one token, into the
@@ -3087,6 +3290,11 @@ pub const Model = struct {
     ) !void {
         assert(token < tokens);
         assert(expert < self.config.num_experts);
+        if (provider.purpose != .staged) {
+            return error.ProviderPurposeMismatch;
+        } else {
+            assert(provider.purpose == .staged);
+        }
 
         const hidden: u32 = self.config.hidden_size;
         const intermediate: u32 = self.config.moe_intermediate_size;

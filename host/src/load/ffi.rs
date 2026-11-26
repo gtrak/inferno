@@ -481,6 +481,11 @@ pub struct ForwardReport {
     pub cold_fetch_ns: u64,
     pub elapsed_ns: u64,
     pub tier_pinned_bytes: u64,
+    /// The MoE blocks' own lap time over the walk. `cold_fetch_ns` is inside
+    /// it, so `moe_ns - cold_fetch_ns` is the expert products and
+    /// `elapsed_ns - moe_ns` is attention, PLE, the gather, the head and the
+    /// checks: I-053's attribution, measurable per forward.
+    pub moe_ns: u64,
 }
 
 /// The mirror of `model/loaded.zig`'s `PrefillLimits`: the three numbers a
