@@ -7,6 +7,7 @@
 
 pub mod decode;
 pub mod ffi;
+pub mod generate;
 pub mod handles;
 pub mod loaded;
 mod mock;

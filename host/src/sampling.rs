@@ -23,12 +23,12 @@
 //! The readback is free; a sampling draw is not — 18 ms is 2.7x the whole
 //! 6.7 ms/token budget, and the descending sort is nearly all of it. Every mode
 //! that samples pays that, because the ordered row *is* the reduction order
-//! (see below). Before this becomes the decode path the row has to arrive
+//! (see below). Once decode reaches that budget the row has to arrive
 //! pre-truncated (a device-side top-k, or `select_nth_unstable` then sort the
-//! kept prefix). Recorded, deliberately not built: the requirement is a
-//! correct, replayable sampler with tests that can fail, and the engineering
-//! that matters here is the *order*, not its speed. Greedy — the quality gate's
-//! path — never sorts and never reads the RNG.
+//! kept prefix); at today's ~5.5 s forward, 18 ms is 0.3 % of the step, so I-050
+//! wires the full-width draw and records the truncation as a later decode-speed
+//! lever, deliberately not built here. Greedy — the quality gate's path — never
+//! sorts and never reads the RNG.
 //!
 //! **Replay.** A sample is a pure function of `(row, mode, seed)`. The RNG is
 //! [`SplitMix64`] held by the [`Sampler`] as ordinary state: no global, no
@@ -57,12 +57,15 @@
 //! case, in every mode, which is the acceptance criterion the quality gate's
 //! bit-identical argmax relies on.
 //!
-//! **Where it plugs in.** Nothing calls it yet. The seam is
-//! `engine::handles::Sequence::step_logits` (one row is already copied to the
-//! host) feeding [`Sampler::sample`] with the `temperature`/`top_p`/`top_k`/
-//! `seed` that `engine::GenerateRequest` already carries over the ABI; wiring
-//! it to the decode loop is I-016, and the Zig core's own sampler is not
-//! touched by this lane.
+//! **Where it plugs in.** [`crate::engine::generate::Generator`] owns one
+//! [`Sampler`] per request and feeds it the row `Sequence::step_logits` copied
+//! to the host; the id it returns is the id appended for the next step. That
+//! wiring (I-050) deliberately keeps the full-width host draw: at today's
+//! measured ~5.5 s forward the 18 ms sort is 0.3 % of the step, so a device-side
+//! top-k is a decode-speed lever for later, not a correctness change here. Do
+//! not move the sort to the device in this lane: [`Sampler::sample`] takes a
+//! full row and returns an index into it, so a truncated path also needs a row
+//! type that carries its token ids, and it must be measured first.
 
 use std::cmp::Ordering;
 

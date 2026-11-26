@@ -17,7 +17,6 @@ use crate::api::errors::ApiError;
 use crate::engine::{EngineToken, GenerateRequest, TOKEN_CHANNEL_DEPTH};
 use crate::server::AppState;
 use crate::stop::StopMatcher;
-use crate::tokenizer::Tokenizer;
 
 /// Sampling knobs for one request.
 #[derive(Debug, Clone, Copy)]
@@ -233,7 +232,7 @@ fn generation_stream(
             ids.push(token.id);
             tokens_generated += 1;
 
-            let delta = take_decoded_delta(&state.tokenizer, &ids, &mut emitted_bytes);
+            let delta = state.tokenizer.decode_delta(&ids, &mut emitted_bytes);
             if !delta.is_empty() {
                 let (emit, stopped) = matcher.feed(&delta);
                 if !emit.is_empty() {
@@ -329,26 +328,6 @@ fn millis(duration: Duration) -> f64 {
 
 /// The newly decoded text of `ids`, never ending in a partial UTF-8 character.
 ///
-/// A token can end in the middle of a multi-byte character; the decoder then ends
-/// the text with a replacement character. Holding it back until the character is
-/// complete is what keeps multi-byte output intact on the wire.
-fn take_decoded_delta(tokenizer: &Tokenizer, ids: &[u32], emitted_bytes: &mut usize) -> String {
-    let text = tokenizer.decode(ids);
-    if text.len() <= *emitted_bytes {
-        return String::new();
-    }
-    let mut end = text.len();
-    while end > *emitted_bytes && text[..end].ends_with('\u{FFFD}') {
-        end -= '\u{FFFD}'.len_utf8();
-    }
-    if end <= *emitted_bytes {
-        return String::new();
-    }
-    let delta = text[*emitted_bytes..end].to_owned();
-    *emitted_bytes = end;
-    delta
-}
-
 /// Cancels the request in the engine unless the generation finished on its own,
 /// and releases the queue-depth gauge if the request never reached its first token.
 struct Cancellation {
@@ -451,7 +430,7 @@ pub async fn collect(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::tokenizer::Tokenizer;
 
     fn fixture_tokenizer() -> Tokenizer {
         Tokenizer::from_file(concat!(
@@ -467,9 +446,9 @@ mod tests {
         // "é" is two bytes and one byte is one token, so the first decode ends in a
         // replacement character and must emit nothing.
         let mut emitted = 0;
-        let first = take_decoded_delta(&tokenizer, &[0xC3], &mut emitted);
+        let first = tokenizer.decode_delta(&[0xC3], &mut emitted);
         assert_eq!(first, "");
-        let second = take_decoded_delta(&tokenizer, &[0xC3, 0xA9], &mut emitted);
+        let second = tokenizer.decode_delta(&[0xC3, 0xA9], &mut emitted);
         assert_eq!(second, "é");
     }
 
@@ -480,11 +459,7 @@ mod tests {
         let mut emitted = 0;
         let mut text = String::new();
         for (index, _) in ids.iter().enumerate() {
-            text.push_str(&take_decoded_delta(
-                &tokenizer,
-                &ids[..=index],
-                &mut emitted,
-            ));
+            text.push_str(&tokenizer.decode_delta(&ids[..=index], &mut emitted));
         }
         assert_eq!(text, "Hi!");
     }
