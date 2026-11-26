@@ -17,10 +17,19 @@ per-token working set is **1.24 GiB** and the pool is **27.6 MiB** — 45× too 
 | cold share | **91.7 %** |
 | host traffic per token | 1.13 GiB → ~380 ms at 3.2 GB/s |
 | per-token working set under **EP=4** | **0.31 GiB** (120 slabs = 316 MiB) |
-| VRAM freed by replica → TP dense | **1.80 GiB = 699 slabs** |
+| VRAM freed by replica → TP dense | **1,802,895,360 B = 1.68 GiB** (plan-measured) |
+| hot slabs, replica → TP | **2,791 → 3,442 (+651)** (plan-measured) |
+| fetch pool, replica → TP | 47.8 MB (10 slots) → **~1.68 GiB (~661 slots)** |
+| slabs needed to hold one token's whole route | **480** → a 661-slot pool **exceeds it** |
 
 ## The change (in this order — each is independently gateable)
-1. **Free the VRAM**: switch the dense path from `replica` to TP (fixed weights 8.62 → 6.82 GB/rank). The
+1. **Free the VRAM**: switch the dense path from `replica` to `tensor_parallel` (fixed weights 8,623,998,720 →
+   6,821,103,360 B/rank). This is a `DenseMode` flip, not new machinery — `fromCode(0)` already names it and the
+   plan/walk recomputes 3,442 hot slabs. Every rank then computes **part** of `lm_head` + 36 GDN `out_proj`
+   instead of all of it, so one all-reduce per token returns (~6.8 µs P2P, measured) and the price is the
+   bug class replica was adopted to hide: an **incomplete residual that reads as a real number** (layer 0 was
+   4.790e-1 "structural" under TP before replica made it 2.376e-3, a dtype number). That is what the ids gate
+   is for. The
    architecture gate (16 exact ids, `ulp_error ≤ 16`) is the acceptance, so this is safe to *try*: if TP
    placement breaks the residual, the ids change and the test says so. (Replica was chosen for layer-0
    residual completeness; that reason is testable, not assumed.)
@@ -28,8 +37,10 @@ per-token working set is **1.24 GiB** and the pool is **27.6 MiB** — 45× too 
    sized from the working set — at least 1× the per-token set, ideally 2–4× for cross-token router reuse.
    With EP=4 that is **0.31–1.24 GiB**, which step 1's 1.80 GiB pays for. Fail loudly (`PoolDoesNotFit`
    with the two numbers) rather than silently running with 10 slabs.
-3. **EP=4** if it fits in the same window: per-rank participating experts 120/token instead of 480. If it
-   does not fit, **stop after step 2 and report** — steps 1+2 alone are the lane.
+3. **EP=4 — optional, and probably unnecessary.** A 661-slot pool already exceeds the 480-slab per-token route,
+   so step 1 may finish the job without touching expert placement (and without a multi-day cutover). Only do
+   EP=4 if the measured cold ratio after steps 1+2 is still material; if it is not, **stop and report** — that
+   is a *success*, not a shortfall.
 
 ## Acceptance
 1. **Behaviour unchanged**: the 16 exact greedy ids `169 252 39 151 132 239 223 20 198 120 47 121 121 144 96
