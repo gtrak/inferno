@@ -845,3 +845,37 @@ launch batching is a third lane.
 
 And the honest gap in this stage: `real_quality` was **not** run (deliberately — it is many forwards). 279/660, the
 tiny-16 gate and stage-L's per-expert agreement are the evidence; the published KL/ΔPPL rows need their own run.
+
+## Stage 31 — quality re-measured at the device-slab path (evidence only, nothing merged)
+
+`real_quality` re-run at 1 chunk of 66 — the same chunk stage 23/24 recorded at, so this is a **same-chunk**
+comparison and no difference here is a chunking artifact (stage 24's rule).
+
+| number | recorded (host-dequant) | now (device slab) | delta |
+|---|---|---|---|
+| prefix top-1 | 5/5 | **5/5** | — |
+| prefix scale | 0.8483–0.9984x | 0.8352–0.9984x | −1.5 % at the min |
+| prefix mean KL | 5.3212e-2 | **6.7696e-2** | +27.2 % |
+| prefix worst row | row 4 at 0.229 | row 4 at 2.9955e-1 | +30.8 % |
+| prefix crosscheck | 5/5 | 5/5 | — |
+| natural top-1 | 10/10 | **8/10** | **rows 59, 60 flip** |
+| natural mean KL | 1.8127e-1 | **1.3631e-1** | **−24.8 %** |
+| natural worst row | 56 at 4.8915e-1 | 60 at 2.8746e-1 | **−41.2 %** |
+| natural ΔPPL | 1.294454 | **1.181641** | −0.1128 (closer to 1) |
+| natural scale | 0.9500–1.0990x | 0.9500–1.0656x | spread tightened |
+
+Every gated bound passes with room (prefix KL is 15× inside the 1.0-nat gate; scale inside [0.5, 2.0]).
+
+**Read honestly: the aggregate moved TOWARD the published reference while two near-ties flipped.** Natural mean KL
+−25 %, worst row −41 %, ΔPPL 1.294 → 1.182, scale spread tighter. The two argmax flips are near-ties — row 59
+(ref 11.6172 vs ours 11.6250) and row 60 (ref 12.1406 vs ours 12.1875) — 7.8e-3 and 4.7e-2 apart. The prefix shift
+the other way is **real signal, not noise**: 6.77e-2 is ~150× the largest same-engine crosscheck row KL (4.52e-4).
+
+**Because the chunk size did not change, the flips cannot be chunking.** Either the compute path moved the rows
+deterministically, or the run is not reproducible. Lane O is a single repeat to separate those two, because the
+architecture gate claims determinism and that claim now has a specific row to answer for.
+
+Incidental fast-path confirmation from the same run: the 66-token natural forward took **21.21 s (321 ms/token,
+20,484 cold fetches)** = **14.8×** faster than stage 24's 314–315 s for the same 66 tokens; the whole suite ran in
+103.24 s, 2/2 tests. This supersedes the stage 23/24 rows as the same-chunk reference, and the next comparison should
+be against these.
