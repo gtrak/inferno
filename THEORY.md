@@ -155,6 +155,49 @@ tier) feeding a *speed* decision. So "make experts resident" is not only about a
 precondition for the largest single decode lever. Any design that keeps 91 % of selections cold should not expect the
 graph multiplier, and should not claim it.
 
+### The bar to beat (user, 2026-11-26): 100-150 decode, 5,000 prefill, fp16 KV, this box, this checkpoint
+
+Another engine on this machine already does **100-150 tok/s decode and ~5,000 tok/s prefill** on the same
+checkpoint with an **fp16** KV cache. That is not a ceiling estimate, it is a **measured competitor**, and it
+replaces my arithmetic as the definition of success: this project exists to beat it.
+
+Summed at 262k from the design's own terms (5.00 GB rung-2 weights at 1,792 GB/s aggregate, 0.20 ms state, 192 MiB
+replicated KV working set, ~1.0 ms comms):
+
+| configuration | ms/token | ceiling tok/s | 30-50 % practical |
+|---|---:|---:|---:|
+| today's design, indexer as measured (2.619 ms) | 6.72 | 149 | **45-74** |
+| indexer at its memory bound (0.24 ms) | 4.34 | 231 | **69-115** |
+| + FP8 dense weights (L2) | 2.97 | 337 | **101-168** |
+| + FP8 KV working set | 2.92 | 343 | 103-171 |
+
+**Read that table as the campaign's answer, not as a plan.** With the indexer as we measured it, today's design is
+*below* the bar in practice — parity would be generous. Two terms decide it:
+
+1. **The indexer, by 10x.** 2.619 ms measured against a 0.24 ms memory bound is the largest single term in the 262k
+   budget and the only one that is provably 10x off its own floor. Bringing it down takes the practical band from
+   45-74 to 69-115.
+2. **FP8 dense weights, by 2x on the weight read** (5.00 -> 2.55 GB). This is what takes the practical band past 115
+   and into 101-168, i.e. the only configuration that actually **beats 150** rather than approaching it.
+
+**And the important consequence: both levers are inside the quality ceiling the user already closed** — FP8 weights,
+FP8 KV and native 4-bit experts were all accepted. **Defeating the bar does not require reopening the rejected
+4-bit dense (M3).** So D1 dissolves: the target is "beat 100-150 with FP8", which needs no new quality trade.
+
+**Where our structural edge actually is.** NVFP4 experts are stored at 0.5 B/weight and computed natively
+(OMMA.SF, 192.5 TFLOPS measured). Any engine that dequantises to fp16 before matmul reads **4x** the expert bytes
+we do — and the per-token expert working set (480 slabs, 1.24 GiB single-device) is the traffic that matters. That
+asymmetry, not the kernel micro-tuning, is the reason this project can win; it is also why the fetch pool (10 slabs
+today) is the most embarrassing number in the repo.
+
+**Prefill:** measured 4.82 us/token/layer (I-025) = 48 layers x 4.82 us = 231 us/token = **~4.3k tok/s** against
+their ~5,000. That is 85 % of the bar with no tuning since I-025, and prefill is compute-bound, so the lever is
+grouped-MoE GEMM efficiency and CTA shape rather than bytes. Not profiled yet — do not assume the gap is 15 %.
+
+**One question that changes the priorities (non-blocking):** at what context were the 100-150 decode and the 5,000
+prefill measured? At 262k the indexer dominates the budget; at 4k it is ~0.04 ms and the expert path dominates. If
+the bar is a short-context number, the fight is the tier; if it is a 262k number, it is the indexer first.
+
 ## 3. Prefill ceiling (compute bound)
 
 Active parameters per token: experts 10/512 × 40.3 B = 0.79 B, dense 3.63 B,
