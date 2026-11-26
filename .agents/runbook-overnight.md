@@ -200,7 +200,8 @@ Judgment rules that go with it:
 | D | TP=4 head wiring in the loaded forward — **COMMITTED AS WIRING ONLY** `757b4f1` (not merged to main) | `issue-049-…` | — | caveats: (a)(b)(c) unverified, no number claimed |
 | E | verify the TP=4 wiring — **LANDED** `eece431`: byte-identical `[16][248320]` blocks on all four ranks, top-1 279/660 | continue of D | — | done; two barrier defects fixed on the way |
 | F | fix I-043 — **LANDED** `a32f19e`: device mutex; 1-in-10 → 10/10 green; root cause documented | gate blocker | — | done; my hypothesis refuted, real cause is open-time vs live free VRAM |
-| E | expert pool sized from the working set | `issue-049-…` step 2 | later | cold-fetch ratio collapses |
+| G | **attribute the forward** (93 % unaccounted; 700x off budget) — **IN FLIGHT** slot-3, run `fb4302c5` | `issue-053-attribute-the-forward.md` | 30 min (2 forwards) | attribution table sums to wall within 10 %; cold vs warm run |
+| — | expert pool sized from the working set | `issue-049-…` | **BLOCKED by G** | premise corrected: cold fetches are 5-7 %, not 90 % |
 
 Every lane gets a same-model read-only reviewer with a VERDICT before merge. The orchestrator re-runs the
 gate itself; it does not re-run a gate the worker already pasted.
@@ -275,3 +276,11 @@ inside the ceiling. **Gate is trustworthy again** (1-in-10 → 10/10, 4/20 → 0
 Two findings from that lane are now **I-052**: a mutation proved the overcommit test *cannot* distinguish the capacity
 guard from a driver OOM (both map to `Refused`), and the same open-time-vs-live mismatch means `load_with` can refuse
 a legitimate plan whose sizing used a live figure. One measurement per session plus a distinct capacity code.
+
+**Priority inversion recorded (2026-11-26, late).** I wrote I-049 as "the pool is the largest number in the
+campaign". Recomputing it: 22,031 cold slabs x 766 us = 16.9 s over a whole 66-token forward = **5-7 %** of the
+measured 4,758 ms/token. Two of my premises were wrong in the same way as the KV one: I read a field name
+(`tier_bytes`) and assumed a mechanism (a pinned reservation — it is `cold_count x stride` = 56.8 GiB, the size of a
+file-backed mapping). So **I-053 (attribution) now BLOCKS I-049**, and no optimisation lane runs until the forward's
+time is attributed. Leading hypothesis (to be killed or confirmed): the 47.7 GiB demand-paged PLE table costs ~240 s
+at 200 MB/s = 76 % of the 314 s.
