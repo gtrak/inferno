@@ -785,3 +785,31 @@ dominant lever, which is the order it should always have been in.
 Method note: the profile is a **measured** per-pair cost (6.931 ms/pair in isolation, real shapes, ReleaseSafe, 40
 reps) times **counted** pairs, cross-checked against the residual of the measured laps; row 2 is predicted
 independently by the copy's byte count at the same 7.4 GB/s. No product code changed; instrumentation reverted.
+
+## Stage 29 — THE ENGINE GENERATES TEXT — merged 34628d4
+
+Nobody had ever fed this checkpoint's own output back into it. `real_decode` *looked* like decoding but fed the
+**prompt's** ids back (`for token in &ids[9..]`): it proved a step is a chunk of one, never that the model generates.
+
+Greedy from prompt A — which is the template's own system text — now reads:
+
+```
+prompt A  "system\nReasoning effort is set to xhigh. Please think carefully through"
+ids       [279, 2614, 10895, 11, 321, 3019, 25522, 1518, 4237, 866, 1970, 25, 248046]  stop eos
+text      " the following instructions, and plan thoroughly before writing any code:"
+```
+
+A coherent continuation, whose **first id is 279** — the top-1 the engine already matched against the published bf16
+reference (row 1 to 1.08e-8 nats). Through the chat template as a real turn: `"We need to answer user's simple
+question: \"The capital of France is\"."` (16 ids, stop budget).
+
+Replay and divergence measured, not assumed: greedy twice → same 13 ids (144.687 s / 137.788 s); seed 7 twice → same
+12 ids (136.244 / 134.535 s); seed 8 → different ids. Stop reasons all fire and are named: `eos`, `stop_string`
+(" the" stops after 1 id), `max_tokens`, and a context limit is a reason rather than a panic.
+
+**The test changed, not the model.** The first run failed asserting 17 ids; the model emitted EOS after 12. A budget is
+a ceiling, not a quota — demanding 17 made correct behaviour fail. The test now accepts `Eos | MaxTokens`, still
+requires ≥ 8 ids, still pins the first id to 279, still asserts every id but the last was fed back.
+
+**Cost, so it is not mistaken for speed**: ~11 s/step (135–145 s for 12–13 ids). That is stage 28's 93 % host dequant,
+not the engine. I-054 is the lane that removes it.
