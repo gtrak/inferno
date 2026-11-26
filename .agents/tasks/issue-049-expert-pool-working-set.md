@@ -1,4 +1,18 @@
-# I-049 — size the expert pool from the per-token working set, not from the leftovers
+# I-049 — bring the loaded forward to the standing target: TP=4, wired collectives, pool sized from the working set
+
+## Standing target (settled, not a proposal)
+`plan.md` line 71/74: **TP=4 for dense, EP=4 for experts**. `replica` is a **diagnostic mode**, kept because it
+did a real job — it proved layer totals were dtype numbers (stage 17: 4.790e-1 structural → 2.376e-3 dtype) —
+but it is **not** a shipping target. Any number measured in replica or on one device is a *mode* number and
+must not be quoted as the design's.
+
+## The premise correction this lane opens with
+`grep -c 'cluster|all_reduce' core/src/model/loaded.zig` = **0**. `cluster` is set only in `multi.zig` (the tiny
+path, I-014). So the loaded forward is not "in replica mode"; it is **single device, complete residual, no
+peer** — TP=4 has never been wired into the real path. Consequences:
+- every loaded-path number to date (fixed 8.62 GB, hot 2,791, pool 10 slots, 480 selections, 91.7 % cold,
+  ~340 ms/token) is a **single-device** number, not comparable to the 4-rank design budget;
+- "flip the mode flag" is **not** the work: the collective has to be wired and proven in this path first.
 
 ## Why — and why this is probably the largest single number in the campaign
 Decode at 262k measures **~340 ms/token**, and the arithmetic accounts for it exactly: the fetch pool is
@@ -23,13 +37,14 @@ per-token working set is **1.24 GiB** and the pool is **27.6 MiB** — 45× too 
 | slabs needed to hold one token's whole route | **480** → a 661-slot pool **exceeds it** |
 
 ## The change (in this order — each is independently gateable)
-1. **Free the VRAM**: switch the dense path from `replica` to `tensor_parallel` (fixed weights 8,623,998,720 →
-   6,821,103,360 B/rank). This is a `DenseMode` flip, not new machinery — `fromCode(0)` already names it and the
-   plan/walk recomputes 3,442 hot slabs. Every rank then computes **part** of `lm_head` + 36 GDN `out_proj`
-   instead of all of it, so one all-reduce per token returns (~6.8 µs P2P, measured) and the price is the
-   bug class replica was adopted to hide: an **incomplete residual that reads as a real number** (layer 0 was
-   4.790e-1 "structural" under TP before replica made it 2.376e-3, a dtype number). That is what the ids gate
-   is for. The
+1. **Wire TP=4 into the loaded forward** — the actual work, and the prerequisite for everything else here.
+   Split `lm_head` rows and the 36 GDN `out_proj` across ranks, set `cluster`, and all-reduce the partials
+   (~6.8 µs P2P per token, measured). This is the machinery `multi.zig` already has for the tiny path; it has
+   never been carried into `loaded.zig`. The failure mode it must not repeat is the one replica was adopted to
+   hide: an **incomplete residual that reads as a real number** (layer 0 was 4.790e-1 under TP before replica
+   made it 2.376e-3). **The test that makes that failure impossible to miss:** the TP=4 loaded forward must
+   produce the *same greedy ids as the replica loaded forward*, token for token — the reduction is correct iff
+   both modes agree — on top of the 16 exact ids and `real_quality`. The
    architecture gate (16 exact ids, `ulp_error ≤ 16`) is the acceptance, so this is safe to *try*: if TP
    placement breaks the residual, the ids change and the test says so. (Replica was chosen for layer-0
    residual completeness; that reason is testable, not assumed.)
@@ -43,6 +58,9 @@ per-token working set is **1.24 GiB** and the pool is **27.6 MiB** — 45× too 
    is a *success*, not a shortfall.
 
 ## Acceptance
+0. **TP=4 agrees with replica**: same greedy ids token-for-token over ≥32 decoded tokens, in both modes,
+   selectable through `DenseMode` (both modes stay supported). Then the 4-rank pool/placement numbers are
+   *design* numbers for the first time.
 1. **Behaviour unchanged**: the 16 exact greedy ids `169 252 39 151 132 239 223 20 198 120 47 121 121 144 96
    19`, `ulp_error ≤ 16`, and `real_quality` (top-1 5/5, scale ∈ [0.5,2.0], mean KL ≤ 1.0) all still pass.
    *This is the gate — do not trade it for speed.*
