@@ -1,4 +1,5 @@
-// Decode GEMV family: NVFP4 / FP8-blockwise / BF16 weights, BF16 activations,
+// Decode GEMV family: NVFP4 / FP8-blockwise / BF16 weights, BF16 activations
+// (and one f32-activation NVFP4 sibling for the loaded forward's MoE slab),
 // f32 accumulation.
 //
 // Decode is bandwidth bound (THEORY.md §2): a token reads every weight byte
@@ -93,21 +94,28 @@ __device__ __forceinline__ float bf16_high(uint32_t packed) {
     return __uint_as_float(packed & 0xffff0000u);
 }
 
-// Eight packed E2M1 weights (one u32, low nibble first) against eight BF16
-// activations (four u32).
+// Eight packed E2M1 weights (one u32, low nibble first) against eight f32
+// activations. This is the only spelling of the nibble-to-value product: the
+// curves below differ in how they hand it their eight activations, never in
+// how a weight is decoded or accumulated.
+__device__ __forceinline__ float dot_e2m1_8_values(
+    uint32_t packed, const float *x, const float *e2m1) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sum = fmaf(e2m1[(packed >> (4 * j)) & 0x0fu], x[j], sum);
+    }
+    return sum;
+}
+
+// The same product with BF16 activations packed two to a word.
 __device__ __forceinline__ float dot_e2m1_8(
     uint32_t packed, uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3,
     const float *e2m1) {
-    float sum = 0.0f;
-    sum = fmaf(e2m1[packed & 0x0fu], bf16_low(x0), sum);
-    sum = fmaf(e2m1[(packed >> 4) & 0x0fu], bf16_high(x0), sum);
-    sum = fmaf(e2m1[(packed >> 8) & 0x0fu], bf16_low(x1), sum);
-    sum = fmaf(e2m1[(packed >> 12) & 0x0fu], bf16_high(x1), sum);
-    sum = fmaf(e2m1[(packed >> 16) & 0x0fu], bf16_low(x2), sum);
-    sum = fmaf(e2m1[(packed >> 20) & 0x0fu], bf16_high(x2), sum);
-    sum = fmaf(e2m1[(packed >> 24) & 0x0fu], bf16_low(x3), sum);
-    sum = fmaf(e2m1[packed >> 28], bf16_high(x3), sum);
-    return sum;
+    const float x[8] = {
+        bf16_low(x0), bf16_high(x0), bf16_low(x1), bf16_high(x1),
+        bf16_low(x2), bf16_high(x2), bf16_low(x3), bf16_high(x3)};
+    return dot_e2m1_8_values(packed, x, e2m1);
 }
 
 // Four E4M3 weights (one u32) against four BF16 activations.
@@ -300,6 +308,61 @@ gemv_nvfp4_bf16_batch(const uint8_t *__restrict__ w_packed,
     } else {
         gemv_nvfp4_rows<gemv_max_decode_batch>(
             w_packed, w_scales, w_scale_2, x, y, n, k, m, tables);
+    }
+}
+
+// Decode GEMV in f32: `y[n] = sum_k x[k] * dequant(w[n, k])`, f32 activations
+// and f32 output, weights in the checkpoint's own row-major layout.
+//
+// This is the sibling the NVFP4 slab MoE needs (`model/exec.zig`): the tier
+// holds each expert's weights as the checkpoint packed them, and the loaded
+// forward's activations and products are f32, so neither a repack nor a BF16
+// round trip belongs between them. The arithmetic is `gemv_nvfp4_rows`'s: the
+// same E2M1 nibbles, the same E4M3 block scales, the same per-tensor
+// `w_scale_2`, the same eight lanes per row and the same reduction.
+//
+// Contract: `k % 32 == 0` (asserted host-side), which is true for every matrix
+// of this model (2560 and 640).
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32(const uint8_t *__restrict__ w_packed,
+               const uint8_t *__restrict__ w_scales,
+               float w_scale_2,
+               const float *__restrict__ x,
+               float *__restrict__ y,
+               int n, int k) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+
+    const RowSlot slot = row_slot();
+    if (slot.row >= n) {
+        return;
+    }
+
+    const uint8_t *w_row = w_packed + static_cast<size_t>(slot.row) *
+                                        static_cast<size_t>(k / 2);
+    const uint8_t *s_row = w_scales + static_cast<size_t>(slot.row) *
+                                        static_cast<size_t>(k / nvfp4_scale_elems);
+    const int units = k / 32;
+    float acc = 0.0f;
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        const uint16_t scale_pair =
+            *reinterpret_cast<const uint16_t *>(s_row + unit * 2);
+        const float scale_lo = tables.e4m3[scale_pair & 0xffu] * w_scale_2;
+        const float scale_hi = tables.e4m3[scale_pair >> 8] * w_scale_2;
+        const float *column = x + unit * 32;
+        const float lo = dot_e2m1_8_values(packed.x, column, tables.e2m1) +
+                         dot_e2m1_8_values(packed.y, column + 8, tables.e2m1);
+        const float hi = dot_e2m1_8_values(packed.z, column + 16, tables.e2m1) +
+                         dot_e2m1_8_values(packed.w, column + 24, tables.e2m1);
+        acc = fmaf(lo, scale_lo, acc);
+        acc = fmaf(hi, scale_hi, acc);
+    }
+
+    const float total = reduce_row_group(acc, slot.group_mask);
+    if (slot.chunk_lane == 0) {
+        y[slot.row] = total;
     }
 }
 

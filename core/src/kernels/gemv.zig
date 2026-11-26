@@ -57,6 +57,10 @@ const allocation_granularity: u64 = 4096;
 /// Bytes per BF16 element in device memory.
 const bf16_bytes: u64 = 2;
 
+/// Bytes per f32 element in device memory: the NVFP4 slab MoE's activation
+/// and product dtype.
+const f32_bytes: u64 = 4;
+
 /// Timed samples per case; the median is reported.
 const timing_samples: usize = 7;
 
@@ -197,11 +201,12 @@ pub const Kernels = struct {
     module: kernel.Module,
     nvfp4: kernel.Function,
     nvfp4_batch: kernel.Function,
+    nvfp4_f32: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
     stream_read: kernel.Function,
 
-    /// Loads the module and resolves all five kernels.
+    /// Loads the module and resolves all six kernels.
     pub fn load() kernel.KernelError!Kernels {
         const image = embeddedCubin("gemv") orelse
             return kernel.KernelError.module_load_failed;
@@ -213,6 +218,7 @@ pub const Kernels = struct {
             .module = module,
             .nvfp4 = try module.function("gemv_nvfp4_bf16"),
             .nvfp4_batch = try module.function("gemv_nvfp4_bf16_batch"),
+            .nvfp4_f32 = try module.function("gemv_nvfp4_f32"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
             .stream_read = try module.function("gemv_stream_read"),
@@ -370,6 +376,69 @@ pub fn launchGemvNvfp4Batch(
     assert(parameters.len == 8);
 
     try kernels.nvfp4_batch.launch(
+        .{ gridRows(n), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32`: one NVFP4 weight matrix against one **f32**
+/// activation row, into one f32 output row, weights in the checkpoint's own
+/// row-major layout (no repack). This is the NVFP4 slab MoE's product: the
+/// loaded forward's activations and products are f32, and its weights are the
+/// tier's packed slab, so the BF16 entry points above would each add a rounding
+/// the reference path does not make.
+///
+/// `k % 32 == 0` is this kernel's contract (the aligned `uint4` weight load);
+/// every matrix of this model satisfies it (2560 and 640).
+pub fn launchGemvNvfp4F32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight_packed: *const cuda_context.DeviceBuffer,
+    weight_scales: *const cuda_context.DeviceBuffer,
+    weight_scale_2: f32,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(weight_scale_2 > 0);
+    assert(weight_packed.pointer % vector_alignment == 0);
+    assert(weight_scales.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+    assert(weight_packed.bytes >= @as(u64, n) * (k / 2));
+    assert(weight_scales.bytes >= @as(u64, n) * (k / nvfp4_block_elems));
+    assert(x.bytes >= @as(u64, k) * f32_bytes);
+    assert(y.bytes >= @as(u64, n) * f32_bytes);
+
+    var packed_arg = weight_packed.pointer;
+    var scales_arg = weight_scales.pointer;
+    var scale_2_arg = weight_scale_2;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&packed_arg),
+        @ptrCast(&scales_arg),
+        @ptrCast(&scale_2_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 7);
+
+    try kernels.nvfp4_f32.launch(
         .{ gridRows(n), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -1782,4 +1851,113 @@ test "two different activation rows give different output" {
     _ = try runCase(&harness, &first, hbm);
     _ = try runCase(&harness, &second, hbm);
     try std.testing.expect(!std.mem.eql(u16, first.measured, second.measured));
+}
+
+/// Accepted error of `gemv_nvfp4_f32` against the f32 oracle at the slab MoE's
+/// shapes: the output is f32, so the only residual is accumulation order. The
+/// kernel sums eight products per nibble word into lane accumulators and
+/// reduces them with an xor tree; `ops.dot` reassociates independently, so the
+/// two differ by a few f32 ulps of the row's own magnitude, not by a byte.
+const slab_gemv_ratio_max: f64 = 1e-6;
+
+test "the f32 nvfp4 gemv reproduces the oracle on the slab's own layout" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const allocator = std.testing.allocator;
+    // The two matrices one routed expert multiplies: gate and up are
+    // `[640, 2560]`, down is `[2560, 640]`. Between them they cover both
+    // orientations the slab MoE launches.
+    const shapes = [_]Shape{
+        .{ .n = 640, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+    };
+    const weight_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    var worst_ratio: f64 = 0.0;
+    for (shapes) |shape| {
+        var weights_random = std.Random.DefaultPrng.init(0x006a_0100 + shape.n);
+        const random = weights_random.random();
+        const original = try allocator.alloc(f32, shape.k);
+        defer allocator.free(original);
+        const dequantised = try allocator.alloc(f32, shape.k);
+        defer allocator.free(dequantised);
+        const activation = try allocator.alloc(f32, shape.k);
+        defer allocator.free(activation);
+        fillNormal(random, activation, activation_scale);
+
+        const packed_bytes = @as(usize, shape.n) * (shape.k / 2);
+        const scale_bytes = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+        const packed_weights = try allocator.alloc(u8, packed_bytes);
+        defer allocator.free(packed_weights);
+        const scales = try allocator.alloc(u8, scale_bytes);
+        defer allocator.free(scales);
+        const reference = try allocator.alloc(f32, shape.n);
+        defer allocator.free(reference);
+        const measured = try allocator.alloc(f32, shape.n);
+        defer allocator.free(measured);
+
+        // The checkpoint layout, quantised by the harness's own recipe: packed
+        // nibbles row-major, one E4M3 scale per 16 weights, and the per-tensor
+        // scale folded into the dequantisation exactly as `ref/ops.zig` expects.
+        for (0..shape.n) |row| {
+            fillNormal(random, original, weight_scale);
+            quantiseNvfp4Row(
+                original,
+                packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+                scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+                weight_scale_2,
+            );
+            quant.dequant_nvfp4_row(
+                packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+                @ptrCast(scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems]),
+                weight_scale_2,
+                dequantised,
+            );
+            reference[row] = ops.dot(dequantised, activation);
+        }
+
+        const weights_device = try upload(&harness.stream, packed_weights);
+        defer weights_device.free();
+        const scales_device = try upload(&harness.stream, scales);
+        defer scales_device.free();
+        const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation));
+        defer x.free();
+        const y_bytes = @as(u64, shape.n) * f32_bytes;
+        const y = try cuda_context.DeviceBuffer.allocate(allocBytes(y_bytes));
+        defer y.free();
+
+        try launchGemvNvfp4F32(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            weight_scale_2,
+            &x,
+            &y,
+            shape.n,
+            shape.k,
+        );
+        try harness.stream.synchronize();
+        try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+        var absolute: f32 = 0.0;
+        var magnitude: f32 = 0.0;
+        for (measured, reference) |value, expected| {
+            try std.testing.expect(std.math.isFinite(value));
+            absolute = @max(absolute, @abs(value - expected));
+            magnitude = @max(magnitude, @abs(expected));
+        }
+        try std.testing.expect(magnitude > 0.0);
+        const ratio = @as(f64, absolute) / @as(f64, magnitude);
+        worst_ratio = @max(worst_ratio, ratio);
+        std.debug.print(
+            "f32 nvfp4 gemv {d}x{d}: |y|max={d:.4} abs={e:.3} rel={e:.3}\n",
+            .{ shape.n, shape.k, magnitude, absolute, ratio },
+        );
+        try std.testing.expect(ratio <= slab_gemv_ratio_max);
+    }
+    std.debug.print(
+        "f32 nvfp4 gemv vs the f32 oracle: worst relative error {e:.3} (bound {e:.1})\n",
+        .{ worst_ratio, slab_gemv_ratio_max },
+    );
 }

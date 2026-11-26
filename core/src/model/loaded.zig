@@ -327,6 +327,14 @@ pub const ForwardReport = extern struct {
     /// Pinned host bytes the tier holds after the forward: its bounces, plus
     /// the provider's staging. The cold side itself is not pinned.
     tier_pinned_bytes: u64,
+    /// The MoE blocks' own lap time: router, shared expert, every routed
+    /// expert and the combine, over the whole walk. `cold_fetch_ns` is inside
+    /// it (the tier's fetch is what `prepare` waits for), so
+    /// `moe_ns - cold_fetch_ns` is the expert products themselves, and
+    /// `elapsed_ns - moe_ns` is attention, PLE, the embedding gather, the head
+    /// and the per-layer checks. It is how I-053's attribution is re-measured:
+    /// the host dequant used to live in this lap.
+    moe_ns: u64,
 };
 
 /// The three numbers a chunked prefill sizes itself from, and the only ones it
@@ -3165,7 +3173,7 @@ pub const Model = struct {
             staging,
         );
         self.forward_provider = provider;
-        self.exec_model.expert_provider = self.forward_provider.?.interface();
+        self.exec_model.expert_provider = self.forward_provider.?.interfaceSlab();
         assert(self.exec_model.expert_provider != null);
         std.debug.print(
             "loaded: tier addresses {d} = {d} layers x {d} experts, hot {d} " ++
@@ -3304,6 +3312,62 @@ pub const Model = struct {
         const at: usize = @intCast(offset);
         const bits = std.mem.readInt(u32, bytes[at..][0..4], .little);
         return @bitCast(bits);
+    }
+
+    /// One quantised projection of a resident slab as the device reads it: the
+    /// `weight` and `weight_scale` records where they lie inside the slot, plus
+    /// the projection's per-tensor scale. The sizes are the checkpoint's own
+    /// (`[rows][cols / 2]` nibbles, `[rows][cols / 16]` E4M3 scales), so a
+    /// record whose byte count disagrees is a layout mismatch, not a view.
+    fn packedMatrix(
+        base: cuda_context.DeviceBuffer,
+        weight: shard.SlabRecord,
+        scales: shard.SlabRecord,
+        rows: u32,
+        cols: u32,
+        scale_2: f32,
+    ) !exec.Model.PackedMatrix {
+        assert(base.bytes > 0);
+        assert(rows > 0 and cols > 0);
+        assert(cols % 32 == 0);
+        assert(scale_2 > 0);
+
+        if (weight.part != .weight or scales.part != .weight_scale) {
+            return BindError.WrongShape;
+        } else {
+            assert(weight.part == .weight and scales.part == .weight_scale);
+        }
+        assert(weight.offset % shard.alignment_bytes == 0);
+        assert(scales.offset % shard.alignment_bytes == 0);
+        const view = exec.Model.PackedMatrix{
+            .packed_weights = .{
+                .pointer = base.pointer + weight.offset,
+                .bytes = weight.bytes,
+            },
+            .scales = .{
+                .pointer = base.pointer + scales.offset,
+                .bytes = scales.bytes,
+            },
+            .rows = rows,
+            .cols = cols,
+            .scale_2 = scale_2,
+        };
+        // The two records must be the matrix they claim to be: a wrong shape
+        // here would read one projection's bytes as another's.
+        if (weight.bytes != view.bytes()) {
+            return BindError.WrongShape;
+        } else {
+            assert(view.bytes() > 0);
+        }
+        if (scales.bytes != view.scaleBytes()) {
+            return BindError.WrongShape;
+        } else {
+            assert(view.scaleBytes() > 0);
+        }
+        assert(weight.offset + weight.bytes <= base.bytes);
+        assert(scales.offset + scales.bytes <= base.bytes);
+        view.check();
+        return view;
     }
 
     /// One quantised matrix dequantised to BF16 (device weights, no per-tensor
@@ -3743,15 +3807,162 @@ pub const Model = struct {
             provider.image.free();
         }
 
-        fn interface(provider: *TierProvider) exec.Model.ExpertProvider {
+        /// The forward's provider: the hot path, which multiplies the tier's
+        /// packed NVFP4 slab where the tier holds it. `fetch`/`observe` are the
+        /// staged path's entry points and refuse under this purpose.
+        fn interfaceSlab(provider: *TierProvider) exec.Model.ExpertProvider {
             assert(provider.pool_slots > 0);
             return .{
                 .user = @ptrCast(provider),
                 .capacity = provider.pool_slots,
+                .purpose = .slab,
+                .prepare = prepare,
+                .fetch = refuseStagedFetch,
+                .slab = slab,
+                .observe = refuseStagedObserve,
+            };
+        }
+
+        /// The measurement path's provider: the same tier, dequantised on the
+        /// host into bf16 matrices so stage L's per-expert oracle has the same
+        /// bytes to compare against. `slab` refuses under this purpose.
+        fn interfaceStaged(provider: *TierProvider) exec.Model.ExpertProvider {
+            assert(provider.pool_slots > 0);
+            return .{
+                .user = @ptrCast(provider),
+                .capacity = provider.pool_slots,
+                .purpose = .staged,
                 .prepare = prepare,
                 .fetch = fetch,
+                .slab = refuseSlab,
                 .observe = observe,
             };
+        }
+
+        /// A `.slab` provider holds no dequantised matrices: asking it for one
+        /// is a caller that wanted the reference path and named the fast one.
+        fn refuseStagedFetch(
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!exec.Model.RoutedExpert {
+            assert(@intFromPtr(user) != 0);
+            assert(expert < layer_expert_count);
+            assert(layer < placement.layer_count);
+            return error.ProviderPurposeMismatch;
+        }
+
+        fn refuseStagedObserve(
+            user: *anyopaque,
+            expert: u32,
+            token: u32,
+            gate_up: cuda_context.DeviceBuffer,
+            act: cuda_context.DeviceBuffer,
+            down: cuda_context.DeviceBuffer,
+        ) anyerror!void {
+            assert(@intFromPtr(user) != 0);
+            assert(expert < layer_expert_count);
+            assert(token < exec.tokens_max);
+            assert(gate_up.bytes > 0 and act.bytes > 0 and down.bytes > 0);
+            return error.ProviderPurposeMismatch;
+        }
+
+        /// A `.staged` provider has no packed views: its slab bytes were
+        /// dequantised on the host, so the fast path cannot run over them.
+        fn refuseSlab(
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!exec.Model.RoutedSlab {
+            assert(@intFromPtr(user) != 0);
+            assert(expert < layer_expert_count);
+            assert(layer < placement.layer_count);
+            return error.ProviderPurposeMismatch;
+        }
+
+        /// One selected expert's three projections as the tier holds them: the
+        /// slab's own `weight` and `weight_scale` records inside the resident
+        /// slot, plus the per-tensor `weight_scale_2` the epilogue folds in.
+        ///
+        /// Nothing is copied. The slab is the checkpoint's byte order - the
+        /// loader copied it from that mapping and a cold fetch assembles it
+        /// from the same one - so a packed view here is the same bytes
+        /// `dequantRows` reads in the staged path, read in place instead.
+        fn slab(
+            user: *anyopaque,
+            layer: u32,
+            expert: u32,
+        ) anyerror!exec.Model.RoutedSlab {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(expert < layer_expert_count);
+            assert(layer < placement.layer_count);
+
+            try self.refreshLayout(layer);
+            const address = tierAddress(layer, expert, self.owners);
+            const slot = self.tier.residentSlot(address) orelse
+                return error.ExpertNotResident;
+            const base = self.tier.slotBuffer(slot);
+            // The offsets are the layer's (they are a function of the shapes,
+            // so every expert of a layer shares them), but the **refs** must be
+            // this expert's: `self.records` was built for expert 0, and reading
+            // a `weight_scale_2` through it would scale every expert by expert
+            // 0's tensor. That is a wrong answer, not a rounding difference -
+            // measured, stage I-054: top-1 13938 instead of 279.
+            const layout = self.records[0..self.record_count];
+            var records: [slab_record_max]shard.SlabRecord = undefined;
+            const count = try shard.slabRecords(
+                &self.model.plan.loaded.manifest,
+                layer,
+                expert,
+                records[0..],
+            );
+            if (count != self.record_count) {
+                return BindError.WrongShape;
+            } else {
+                assert(count == slab_record_max);
+            }
+            for (records[0..count], layout) |record, cached| {
+                if (record.offset != cached.offset or record.part != cached.part) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(record.offset == cached.offset);
+                }
+            }
+            const hidden: u32 = self.model.hidden;
+            const inter: u32 = @intCast(self.oracle_config.moe_intermediate_size);
+            // The checkpoint's gate and up share a `weight_scale_2` in every
+            // one of this model's 24,581 (layer, expert) groups, which is what
+            // lets `RoutedExpert` carry one scale for the pair; each matrix is
+            // still named separately so a checkpoint that stops sharing fails
+            // here instead of silently scaling the up product by gate's.
+            const gate_scale = self.scaleOf(records[2]);
+            const up_scale = self.scaleOf(records[6]);
+            const down_scale = self.scaleOf(records[10]);
+            if (gate_scale <= 0 or up_scale <= 0 or down_scale <= 0) {
+                return error.BadWeightScale;
+            } else {
+                assert(gate_scale > 0);
+            }
+            if (gate_scale != up_scale) {
+                return error.BadWeightScale;
+            } else {
+                assert(gate_scale == up_scale);
+            }
+            return .{
+                .gate = try packedMatrix(base, records[0], records[1], inter, hidden, gate_scale),
+                .up = try packedMatrix(base, records[4], records[5], inter, hidden, up_scale),
+                .down = try packedMatrix(base, records[8], records[9], hidden, inter, down_scale),
+            };
+        }
+
+        /// One `weight_scale_2` out of the checkpoint mapping: a 4-byte f32 the
+        /// loader already copied into every slab image this tier can serve, so
+        /// reading the mapping is reading the same number without a copy.
+        fn scaleOf(provider: *const TierProvider, record: shard.SlabRecord) f32 {
+            assert(record.part == .weight_scale_2);
+            assert(record.bytes == 4);
+
+            return readF32(provider.model.plan.loaded.tensorBytes(record.ref), 0);
         }
 
         fn prepare(
@@ -3783,6 +3994,18 @@ pub const Model = struct {
             }
             var moves: [32]multi.Move = undefined;
             assert(selected.len <= moves.len);
+            // **The pool's read-after-write hazard.** The products of the
+            // token before this one were launched on the executor's stream and
+            // may still be reading the slots this batch is about to rewrite;
+            // the tier's copies run on its own stream. Nothing else orders the
+            // two, and the pool holds exactly one token's route, so every
+            // token boundary rewrites every slot that was just read. Measured,
+            // stage I-054: two identical prefills differed in the last bits
+            // until this wait was added. The graph-friendly form is an event
+            // the tier's stream waits on (`multi.ExpertTier.ready` is the
+            // same shape in the other direction); this is the synchronous one.
+            self.model.exec_model.ple.stream.synchronize() catch
+                return error.TimerUnavailable;
             var started = std.time.Timer.start() catch
                 return error.TimerUnavailable;
             const planned = try self.tier.planLayer(
@@ -4139,7 +4362,7 @@ pub const Model = struct {
             &provider.oracle_scratch,
             &provider.oracle_config,
         );
-        self.exec_model.runLoadedMoe(layer, tokens, provider.interface()) catch |err|
+        self.exec_model.runLoadedMoe(layer, tokens, provider.interfaceStaged()) catch |err|
             {
                 std.debug.print("loaded: routed moe: {s}\n", .{@errorName(err)});
                 return BindError.Kernel;
@@ -4318,12 +4541,26 @@ pub const Model = struct {
         self.exec_model.check_layers = true;
         defer self.exec_model.check_layers = false;
         self.exec_model.layer_finite = 0;
+        // Per-forward counters: the provider's are cumulative over its
+        // lifetime, and a report is one forward (a chunked prefill sums the
+        // per-chunk reports, so cumulative figures would double-count).
+        const fetches_before = if (self.forward_provider) |provider|
+            provider.cold_fetched
+        else
+            0;
+        const fetch_ns_before = if (self.forward_provider) |provider|
+            provider.fetch_ns
+        else
+            0;
         var timer = std.time.Timer.start() catch return BindError.Driver;
+        const moe_before = self.exec_model.timings.moe_ns;
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
         const elapsed = timer.read();
+        assert(self.exec_model.timings.moe_ns >= moe_before);
+        const moe_ns = self.exec_model.timings.moe_ns - moe_before;
         const bits = self.exec_model.layer_finite;
         // The head's own device-side argmax of the last row, read back: the
         // forward computed it (`forwardHeadBf16` runs the argmax when this rank
@@ -4365,11 +4602,11 @@ pub const Model = struct {
                 bits == (@as(u64, 1) << @intCast(placement.layer_count)) - 1,
             ),
             .cold_fetches = if (self.forward_provider) |provider|
-                provider.cold_fetched
+                provider.cold_fetched - fetches_before
             else
                 0,
             .cold_fetch_ns = if (self.forward_provider) |provider|
-                provider.fetch_ns
+                provider.fetch_ns - fetch_ns_before
             else
                 0,
             .elapsed_ns = elapsed,
@@ -4377,6 +4614,7 @@ pub const Model = struct {
                 multi.ExpertTier.hostAllocatedBytes(&tier)
             else
                 0,
+            .moe_ns = moe_ns,
         };
         assert(report.layers == placement.layer_count);
         assert(report.tokens == tokens);

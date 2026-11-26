@@ -105,6 +105,28 @@ fn relative_rms(reference: &[f32], ours: &[f32]) -> f64 {
     (error / signal).sqrt()
 }
 
+/// Nanoseconds as seconds, for the attribution line.
+fn secs(nanoseconds: u64) -> f64 {
+    nanoseconds as f64 / 1e9
+}
+
+/// Prints one forward's own terms (I-053's attribution, re-measured): the MoE
+/// lap, the tier's cold fetch inside it, the expert products that remain, and
+/// everything outside the MoE blocks. The hi/lo split is the one that moved.
+fn report_attribution(label: &str, report: &inferno_host::load::ForwardReport) {
+    eprintln!(
+        "  {label}: {} tokens, wall {:.3} s = MoE lap {:.3} s [tier cold fetch {:.3} s over {} slabs, \
+         expert products {:.3} s] + rest {:.3} s",
+        report.tokens,
+        secs(report.elapsed_ns),
+        secs(report.moe_ns),
+        secs(report.cold_fetch_ns),
+        report.cold_fetches,
+        secs(report.moe_ns.saturating_sub(report.cold_fetch_ns)),
+        secs(report.elapsed_ns.saturating_sub(report.moe_ns)),
+    );
+}
+
 /// The largest absolute logit difference, for the report.
 fn max_abs_difference(reference: &[f32], ours: &[f32]) -> f64 {
     reference.iter().zip(ours).fold(0.0f64, |worst, (r, o)| {
@@ -143,6 +165,7 @@ fn measure(model: &mut LoadedModel, ids: &[u32], vocab: usize) -> Measured {
     let report = model
         .forward_logits(ids, &mut chunk)
         .expect("the one-chunk prefill runs");
+    report_attribution("one-chunk prefill", &report);
     assert_eq!(PROMPT_IDS as u32, report.tokens);
     assert_eq!(
         1, report.all_finite,
