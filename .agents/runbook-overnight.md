@@ -284,3 +284,47 @@ measured 4,758 ms/token. Two of my premises were wrong in the same way as the KV
 file-backed mapping). So **I-053 (attribution) now BLOCKS I-049**, and no optimisation lane runs until the forward's
 time is attributed. Leading hypothesis (to be killed or confirmed): the 47.7 GiB demand-paged PLE table costs ~240 s
 at 200 MB/s = 76 % of the 314 s.
+
+## STOPPING POINT after the power outage (2026-11-26 ~13:40, storm pending)
+
+**Machine rebooted; main tree clean and green.** `main` at the run-log commit after stage 30; `tools/gate.sh
+--core-only` **passed** on the rebooted box (3m21 cold — page cache was empty). GPUs idle, 45 GB disk free,
+checkpoint intact at `/home/gary/models/qwen38-flash-next-nvfp4` (124 GB).
+
+**Lane M (I-051, right-size the scratch) died in the outage with NOTHING WRITTEN** — slot-2 was clean on inspection,
+so there is no half-finished code to recover. I-051 is unstarted, not partial. Slot-1/3 are clean at or behind main.
+
+### What is verified as of this stopping point
+| claim | evidence |
+|---|---|
+| the engine computes this checkpoint | 279/660 top-1, tiny-16 exact ids, stage-L per-expert agreement 1.677e-6 |
+| the engine **generates text** | greedy " the following instructions, and plan thoroughly before writing any code:"; seeded replay/divergence; EOS/stop-string/budget |
+| decode on the loaded path | 8 prefill + 8 steps vs one chunk: same argmax, RMS 2.338e-2 / 6.322e-2 |
+| TP=4 head gather | **byte-identical** 15.9 MB blocks on four ranks |
+| the forward is 17.5x faster | 4,920 → 280 ms/token, MoE on the device slab (kernel 3.587e-7 vs `ref/`) |
+| the gate is trustworthy | I-043 fixed: 1-in-10 → 10/10 |
+
+### The one open evidence gap (lane N is closing it right now)
+`real_quality` has **not** been re-run since the MoE moved to the device slab, so the published-reference KL/ΔPPL/scale
+rows are host-dequant vintage. Lane N runs it (a forward is 18.5 s now, so it is minutes not hours) and compares
+against: prefix 5/5, scale 0.8483–0.9984x, KL 5.3212e-2, crosscheck 5/5; natural text 10/10, KL 1.8127e-1, worst row
+56 at 4.8915e-1, ΔPPL 1.294454.
+
+### Next steps, in the order the measurements justify
+1. **I-051** (unstarted): right-size the oracle-shaped scratch — 5.00 MiB/token dense combine, 0.95 f32 logits row,
+   0.47 bf16 head row — so `chunk_tokens` rises from 66 toward ~630. Two jobs: it frees the VRAM the pool needs, and
+   it lifts the grouped-MoE M per expert from ~1.9 toward the 8–16 band (prefill).
+2. **I-049** (blocked only by VRAM): pool 10 slabs → sized from the 480-slab per-token working set. Cold fetch is
+   **84.8 %** of the forward; this is the dominant lever.
+3. **Launch batching**: expert products are 36.6 ms/token against a **3.1 ms** bandwidth floor (76 µs/pair vs 6.4 µs) —
+   fuse gate+up or batch the routed rows per (layer, expert).
+4. **I-055** (filed): tensor-core MoE for prefill — the shape I-054 correctly did not use (fragment order needs a
+   repack once per (layer, expert), amortised over a chunk).
+5. Then the target work: indexer 2.619 ms → its 0.24 ms bound (I-048), FP8 dense weights, and the 2,048-position case.
+
+### Standing rules the next session inherits
+- Verify in RELEASE; gates in the foreground, never backgrounded-and-slept-on (that cost two lanes minutes each).
+- A quality number carries its **chunk size** (stage 24); a difference across chunk sizes is not a regression.
+- Never validate a GPU path against another GPU path — `ref/` or published goldens only.
+- Brief with measured numbers and invite the worker to **refute the brief**: five of my briefed assumptions were
+  wrong tonight and every one was caught by the lane reading the code first.
