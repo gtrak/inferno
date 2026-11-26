@@ -198,6 +198,28 @@ grouped-MoE GEMM efficiency and CTA shape rather than bytes. Not profiled yet �
 prefill measured? At 262k the indexer dominates the budget; at 4k it is ~0.04 ms and the expert path dominates. If
 the bar is a short-context number, the fight is the tier; if it is a 262k number, it is the indexer first.
 
+### What the competitor's 5,000 tok/s actually requires (user clarification, 2026-11-26)
+
+The bar is reached at the **tail of a large prefill with a warm expert cache** — i.e. a large-M grouped MoE, not a
+warm-kernel microbenchmark. That is the number our chunking cannot reach: `forward_buffer_bytes` is
+**7.06 MiB/token**, so the bound is 66 tokens, and at 66 tokens the MoE is a grouped GEMM with **~1.9 tokens per
+expert** — far below the 8-16 the tiles need, so most of the compute is padding.
+
+And 6.42 of those 7.06 MiB/token are **oracle-shaped, not production-shaped**: 5.00 MiB is the
+`[512 experts][token][hidden]` combine the reference needs for slot-order summation (production combines top-10 =
+0.10 MiB), and 1.42 MiB is a full-vocabulary f32 logits row plus its bf16 head row per token, where a prefill only
+needs the rows it was asked for. Right-sizing those three terms gives **~0.74 MiB/token**, a **~630-token** chunk at
+the same budget, and **~12 tokens per expert** — inside the efficient band. That is I-051, and it is an allocation
+change, not a kernel change.
+
+**So the prefill gap is not 15 % of kernel efficiency; it is a chunk-size ceiling holding the grouped GEMM at a
+sixth of its useful M.** The 4.82 us/token/layer figure (I-025) was measured per layer, not through a 31-chunk
+prefill, and must not be quoted as a whole-prefill number.
+
+Also implied by "100-150 decode at any context": the competitor's decode does not degrade with context, which means
+a fast indexer **and** a warm expert cache. Our two decode gaps are exactly those two (2.619 ms indexer vs a 0.24 ms
+bound; a 10-slab pool with 91.7 % cold selections), not the weights.
+
 ## 3. Prefill ceiling (compute bound)
 
 Active parameters per token: experts 10/512 × 40.3 B = 0.79 B, dense 3.63 B,
