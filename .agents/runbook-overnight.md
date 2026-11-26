@@ -192,8 +192,8 @@ Judgment rules that go with it:
 
 | # | lane | spec | est. | gate before merge |
 |---|---|---|---|---|
-| A | chunked prefill (in flight, slot-1) | run log stage 23 | — | real_quality 10/10; 1-chunk vs 2-chunk ids; core-only + rust-only |
-| B | decode on the loaded path + sequence ABI | `issue-045-loaded-decode.md` | 30 min + load | cached == full recompute; 16 ids; determinism |
+| A | chunked prefill — **LANDED** `75d86aa`, gates re-run by me (1m58 cold / 22 s warm) | run log stage 24 | — | done: 10/10 exactly stage 23's; state carry bit-exact; chunk size recorded as a correctness parameter |
+| B | decode on the loaded path + sequence ABI — **IN FLIGHT** slot-2, run `77c1f918` | `issue-045-loaded-decode.md` | 30 min + load | prefill-16 vs prefill-8+8 steps (argmax equal, rel RMS ≤ 0.25); determinism; both gates |
 | C | sampler (temp/top-k/top-p, seeded) | `issue-046-sampler.md` | 30 min | the four non-vacuous tests |
 | D | perf harness (bench/ledger/watchdog/lock) | `issue-047-perf-harness.md` | 45 min | median refused <6; void on fingerprint change; lock refuses |
 | E | indexer profile at 262k (stage 1) | `issue-048-indexer-scan.md` | 30 min | slice table sums to measured; profile is a valid deliverable |
@@ -234,3 +234,20 @@ cold). So it is a capacity bug, and the arithmetic fix is already written into t
 frees **1.80 GiB = 699 slabs**, and EP=4 cuts the working set to **0.31 GiB**. The 16 exact ids are the
 acceptance, which makes the TP move safe to *try* rather than assume. It stays the user's call only if it
 turns out TP placement changes the ids and the architecture has to move.
+
+**State at the end of stage 24 (updated overnight).** Main `dfb56d8`. Slot-1 clean, merged. Slot-2 running
+lane B. Slots 3–4 idle and clean at main. GPU: single-device lanes only until I-049 lands TP=4 — the loaded
+forward still has **zero collectives**, so every loaded-path number is a single-device number.
+
+**The stage 24 finding, which changes how we report quality.** The state carry is bit-exact (KV 0 of 384 words,
+recurrence 1.164e-10) but the end-to-end logits are not: the NVFP4 top-10 router is discontinuous, so a 1-ulp
+residual move flips expert routes — 1 chunk vs 2×32 at 64 ids keeps the argmax and moves `max|dlogit|` to 1.109,
+and 3 chunks drop natural-text top-1 to 8/10. Hence the rule now in `plan.md` §7i: **every published quality
+number carries its chunk size**, and stage 23's numbers are the plan-bound chunk. A quality claim at one chunk
+size does not transfer to another.
+
+**Two things still need a dedicated window, and neither fits a 30-minute lane:**
+- the **2,048-position case** (~2.8 h: a 66-token prefill costs 314–315 s against the 47.7 GiB demand-paged PLE
+  table; code is in place at `INFERNO_LONG_CONTEXT=2103` and has never executed);
+- the **full natural-text set at a non-default chunk size** (the 8/10 at chunk 22 is a finding, not a regression
+  to chase — but if the user wants chunk-22 quality published, it needs its own run).
