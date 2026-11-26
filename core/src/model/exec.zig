@@ -1016,6 +1016,18 @@ pub const Model = struct {
         };
     }
 
+    /// The live loaded source, writable: the loaded cluster narrows `head` to
+    /// this rank's vocabulary band once the peers are connected, so the head
+    /// computes one slice and the gather completes the row.
+    pub fn loadedSourceMut(self: *Model) ?*Loaded {
+        assert(self.config.num_hidden_layers > 0);
+
+        return switch (self.weights) {
+            .fixture => null,
+            .loaded => |*source| source,
+        };
+    }
+
     /// The live weight source as the union the head reads: the fixture's f32
     /// `lm_head`, or this rank's BF16 slice.
     pub fn headMatrix(self: *const Model) Matrix {
@@ -2288,7 +2300,7 @@ pub const Model = struct {
         var timer = try std.time.Timer.start();
         switch (self.weights) {
             .loaded => |loaded| {
-                try self.forwardHeadBf16(loaded, tokens);
+                try self.forwardHeadBf16(loaded, tokens, self.cluster != null);
                 self.timings.head_ns += timer.lap();
                 return;
             },
@@ -2360,7 +2372,12 @@ pub const Model = struct {
     /// ranks' rows are missing and the reduction across them is I-030's
     /// on-device top-k. So the argmax runs only when this rank holds the whole
     /// vocabulary, and otherwise the caller reads the slice it asked for.
-    fn forwardHeadBf16(self: *Model, loaded: Loaded, tokens: u32) !void {
+    fn forwardHeadBf16(
+        self: *Model,
+        loaded: Loaded,
+        tokens: u32,
+        gather: bool,
+    ) !void {
         assert(tokens > 0);
         assert(loaded.head.cols == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
@@ -2401,7 +2418,24 @@ pub const Model = struct {
                 &target,
             );
         }
-        if (loaded.headIsWhole()) {
+        if (gather) {
+            const cluster = self.cluster orelse return error.ClusterAbsent;
+            // Every rank wrote its own vocabulary band above; the gather
+            // copies the peers' bands into this rank's full row. This is the
+            // loaded path's one collective: a row split is completed by a
+            // concat, not a sum, so the reduction is a gather.
+            assert(cluster.head_rows == loaded.head.rows);
+            assert(cluster.head_first == loaded.head_first);
+            try cluster.gather_head(
+                cluster.user,
+                &self.state.logits,
+                tokens,
+                self.config.vocab_size,
+            );
+        } else {
+            assert(loaded.headIsWhole() or self.cluster != null);
+        }
+        if (loaded.headIsWhole() or gather) {
             const vocab: u64 = self.config.vocab_size;
             const last = state_module.view(
                 &self.state.logits,
@@ -3247,7 +3281,7 @@ pub const Model = struct {
             assert(chunk > 0);
             assert(chunk <= self.state.tokens_max);
             try self.loadEmbeddingBf16(loaded, ids[done..][0..chunk]);
-            try self.forwardHeadBf16(loaded, @intCast(chunk));
+            try self.forwardHeadBf16(loaded, @intCast(chunk), false);
             assert(self.head_host.len >= chunk * row_bytes);
             try self.state.downloadRaw(
                 &self.state.head_bf16,

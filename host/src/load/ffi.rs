@@ -619,6 +619,11 @@ unsafe extern "C" {
         out: *mut *mut inferno_loaded_model,
     ) -> i32;
     fn inferno_model_close_loaded(model: *mut inferno_loaded_model);
+    fn inferno_model_connect_loaded(
+        model: *mut inferno_loaded_model,
+        peers: *const *mut inferno_loaded_model,
+        count: u32,
+    ) -> i32;
     fn inferno_model_logits_loaded(
         model: *mut inferno_loaded_model,
         ids: *const u32,
@@ -1184,6 +1189,24 @@ impl LoadedModel {
             return Err(LoadError::Refused);
         }
         Ok(LoadedModel { handle })
+    }
+
+    /// Joins every rank's model into one loaded cluster: `models` is indexed by
+    /// rank and every model must already be open over the same checkpoint.
+    ///
+    /// This is the loaded forward's TP=4 head wiring: each rank keeps its
+    /// vocabulary band of `lm_head`, and the forward gathers every rank's band
+    /// into a full logits row before the argmax. The models must be stepped
+    /// concurrently afterwards — the gather rendezvous waits for all four.
+    pub fn connect_cluster(models: &mut [LoadedModel]) -> Result<(), LoadError> {
+        let count = u32::try_from(models.len()).map_err(|_| LoadError::OutOfRange)?;
+        let handles: Vec<*mut inferno_loaded_model> = models.iter().map(|m| m.handle).collect();
+        for model in models.iter_mut() {
+            // SAFETY: every handle is a live `LoadedModel` in this slice, the
+            // array holds `count` entries, and the core checks the rank set.
+            check(unsafe { inferno_model_connect_loaded(model.handle, handles.as_ptr(), count) })?;
+        }
+        Ok(())
     }
 
     /// The model's opaque C handle, borrowed by `engine::loaded::Sequence` for

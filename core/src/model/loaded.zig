@@ -190,6 +190,16 @@ pub const BindError = error{
     SequenceState,
     /// Every sequence slot is taken.
     OutOfSequences,
+    /// `connect` was asked for a model that is already joined to peers.
+    AlreadyConnected,
+    /// The driver cannot connect this rank to a peer over P2P, so the head
+    /// gather has no path to the peer's band.
+    NoPeer,
+    /// `connect` was asked to form a second loaded head cluster in a process
+    /// that already has one. The four-thread rendezvous is process-wide, so a
+    /// different rank set must be refused rather than wait on a barrier it
+    /// does not own.
+    ClusterInUse,
 };
 
 /// Twelve tensors make one shipped expert slab: gate, up and down, each as
@@ -1578,6 +1588,72 @@ const FinalMixerViews = struct {
     }
 };
 
+/// The rendezvous the loaded head gather needs: every rank must have finished
+/// writing its own vocabulary band before any rank reads a peer's, and no rank
+/// may start writing the next row while a peer is still copying.
+const HeadBarrier = struct {
+    mutex: std.Thread.Mutex = .{},
+    condition: std.Thread.Condition = .{},
+    parties: u32,
+    arrived: u32 = 0,
+    generation: u32 = 0,
+    timeout_ns: u64 = 30 * std.time.ns_per_s,
+
+    fn init(parties: u32) HeadBarrier {
+        assert(parties > 0);
+        assert(parties <= placement.rank_count);
+        return .{ .parties = parties };
+    }
+
+    fn wait(self: *HeadBarrier) !void {
+        assert(self.parties > 0);
+        assert(self.arrived < self.parties);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const generation = self.generation;
+        self.arrived += 1;
+        if (self.arrived == self.parties) {
+            self.arrived = 0;
+            self.generation +%= 1;
+            self.condition.broadcast();
+        } else {
+            while (self.generation == generation) {
+                self.condition.timedWait(&self.mutex, self.timeout_ns) catch |err| switch (err) {
+                    error.Timeout => return error.barrier_timeout,
+                };
+            }
+        }
+        assert(self.arrived < self.parties);
+    }
+};
+
+/// The loaded forward's rank set, as the head needs it: every peer's model so
+/// the gather can read each peer's logits band, and the barrier that orders
+/// the write against the read.
+const HeadCluster = struct {
+    /// Indexed by rank; `peers[rank]` is the model this cluster is installed on.
+    peers: [placement.rank_count]*Model,
+    /// The process-wide rendezvous; see `head_barrier`. A pointer because all
+    /// four ranks' clusters must name the same barrier for the gather to meet.
+    barrier: *HeadBarrier,
+};
+
+/// The loaded head cluster's rendezvous, process-wide.
+///
+/// The four rank threads are in one process, so the barrier they meet at is one
+/// object. `connect` refuses a second, different rank set with
+/// `BindError.ClusterInUse` rather than joining a rendezvous it does not own,
+/// and re-initialises the barrier when the first rank of a fresh cluster
+/// connects, so a timed-out predecessor's `arrived` count cannot leak into it.
+/// `head_cluster_joined` is the live membership: it reaches `rank_count` only
+/// after every rank's `connect`, and each model's `deinit` decrements it so a
+/// cluster can be formed again in the same process. `connect` and model close
+/// are host-serialised by the caller (the C ABI's cluster call is one loop).
+var head_barrier: HeadBarrier = .{ .parties = placement.rank_count };
+var head_cluster_peers: ?[placement.rank_count]*Model = null;
+var head_cluster_joined: u32 = 0;
+
 /// The real checkpoint's weights, bound to one rank's loaded arena.
 pub const Model = struct {
     /// The plan session: the manifest, the walk's extent list and the mapping
@@ -1663,6 +1739,11 @@ pub const Model = struct {
     /// has no row in `layer_tensors`; the fields are named by the manifest's
     /// slots and the forward reads them as `exec.LoadedMixer`.
     mixer_views: FinalMixerViews = .{},
+    /// Non-null once `connect` has joined this rank to its peers: the loaded
+    /// forward computes only this rank's vocabulary band of `lm_head` and
+    /// gathers every rank's band into `state.logits` before the argmax. Null
+    /// is the single-device forward the existing tests open, unchanged.
+    head_cluster: ?HeadCluster = null,
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -1725,6 +1806,294 @@ pub const Model = struct {
         };
         assert(self.head != null);
         assert(self.forward_ready);
+    }
+
+    /// Joins this model to its peers: the loaded forward's TP=4 head.
+    ///
+    /// `peers` is indexed by rank and every peer must be an open model over the
+    /// same vocabulary and hidden width. The head binds this rank's vocabulary
+    /// band — from the whole tensor a replica arena holds, or the slice a
+    /// tensor-parallel arena already holds — and the gather in `gatherHead`
+    /// completes the logits row from every peer's band.
+    ///
+    /// **Only the head is connected in this window.** The GDN `out_proj`
+    /// stays replicated: a replica arena holds it whole, so this rank's
+    /// residual is complete without a dense gather. The dense and expert hooks
+    /// refuse by name rather than run a half-wired block.
+    pub fn connect(self: *Model, peers: []const *Model) !void {
+        assert(self.forward_ready);
+        // The rendezvous is process-wide, so a full cluster is the one this
+        // process has; a second join is refused before the per-model check so
+        // a repeated cluster call is named for what it is. A re-join of a
+        // cluster still forming (`head_cluster_joined < rank_count`) falls
+        // through to the identity check below.
+        if (head_cluster_joined == placement.rank_count) {
+            return BindError.ClusterInUse;
+        }
+        if (self.head_cluster != null) return BindError.AlreadyConnected;
+        if (peers.len != placement.rank_count) return BindError.WrongShape;
+        const per_rank = self.vocab / placement.rank_count;
+        if (per_rank == 0 or self.vocab % placement.rank_count != 0) {
+            return BindError.WrongShape;
+        }
+        for (peers, 0..) |peer, index| {
+            if (peer.rank != index) return BindError.WrongShape;
+            if (peer.vocab != self.vocab or peer.hidden != self.hidden) {
+                return BindError.WrongShape;
+            }
+            if (peer == self and index != self.rank) return BindError.WrongShape;
+        }
+        if (peers[self.rank] != self) return BindError.WrongShape;
+        // This window defers the dense gather: every rank must hold the whole
+        // GDN `out_proj`, or its residual stream is a quarter of the hidden
+        // state and the layer walk would read as a real number. A TP arena is
+        // refused by name until that gather is wired.
+        for (self.layer_tensors[0..self.layer_count]) |tensor| {
+            if (tensor.kind == .out_proj and tensor.rows != self.hidden) {
+                std.debug.print(
+                    "loaded: rank {d} holds {d} of the {d}-row out_proj; " ++
+                        "the dense gather is not wired\n",
+                    .{ self.rank, tensor.rows, self.hidden },
+                );
+                return BindError.WrongShape;
+            }
+        }
+        const head = self.head orelse return BindError.MissingTensor;
+        const incoming = peers[0..placement.rank_count].*;
+        // A different rank set cannot share this process's barrier: its waits
+        // would be satisfied by threads it does not know. The first rank of a
+        // cluster installs the membership; its peers must name the same set.
+        if (head_cluster_peers) |joined_peers| {
+            for (joined_peers, incoming) |joined_peer, peer| {
+                if (joined_peer != peer) return BindError.ClusterInUse;
+            }
+        }
+        const row_bytes: u64 = @as(u64, self.hidden) * bf16_bytes;
+        const first: u32 = self.rank * per_rank;
+        if (head.rows == self.vocab) {
+            const sliced = viewOf(
+                head.data,
+                @as(u64, first) * row_bytes,
+                @as(u64, per_rank) * row_bytes,
+            );
+            self.head = .{
+                .data = sliced,
+                .rows = per_rank,
+                .cols = self.hidden,
+            };
+        } else if (head.rows != per_rank or self.head_first != first) {
+            return BindError.WrongShape;
+        }
+        self.head_first = first;
+        const source = self.exec_model.loadedSourceMut() orelse
+            return BindError.MissingTensor;
+        source.head = .{
+            .data = self.head.?.data,
+            .rows = per_rank,
+            .cols = self.hidden,
+        };
+        source.head_first = first;
+
+        // Peer access is per ordered pair and per context: the gather reads a
+        // peer's buffer from this rank's stream, so this rank's context must
+        // reach every peer's memory. The peer's own `connect` does the reverse.
+        for (peers) |peer| {
+            if (peer != self) {
+                try self.enablePeer(peer);
+            }
+        }
+        self.head_cluster = .{
+            .peers = incoming,
+            .barrier = &head_barrier,
+        };
+        if (head_cluster_peers == null) {
+            assert(head_cluster_joined == 0);
+            // A fresh cluster starts from a barrier with no arrivals, so a
+            // predecessor that timed out cannot leak into this rendezvous.
+            head_barrier = HeadBarrier.init(placement.rank_count);
+            head_cluster_peers = incoming;
+        } else {
+            assert(head_cluster_joined > 0);
+            for (head_cluster_peers.?, incoming) |joined_peer, peer| {
+                assert(joined_peer == peer);
+            }
+        }
+        head_cluster_joined += 1;
+        assert(head_cluster_joined <= placement.rank_count);
+        const cluster = &self.head_cluster.?;
+        const not_wired = struct {
+            fn refuse(
+                _: *anyopaque,
+                _: u32,
+                _: []const u32,
+            ) anyerror!void {
+                return error.ClusterHalfWired;
+            }
+
+            fn weights(
+                _: *anyopaque,
+                _: u32,
+                _: u32,
+            ) anyerror!exec.ExpertSlice {
+                return error.ClusterHalfWired;
+            }
+        };
+        self.exec_model.cluster = .{
+            .user = @ptrCast(self),
+            .dense_first = 0,
+            .dense_rows = 1,
+            .shared_first = 0,
+            .shared_rows = 1,
+            .shared_gate_up = &.{},
+            .head_first = first,
+            .head_rows = per_rank,
+            .expert_first = 0,
+            .expert_count = 1,
+            .dense_slice = self.exec_model.state.stream_bf16,
+            .shared_gate_up_slice = self.exec_model.state.stream_bf16,
+            .shared_act_slice = self.exec_model.state.stream_bf16,
+            .head_slice = self.head.?.data,
+            .gather_dense = struct {
+                fn refuse(
+                    _: *anyopaque,
+                    _: *const cuda_context.DeviceBuffer,
+                    _: u32,
+                    _: u32,
+                ) anyerror!void {
+                    return error.ClusterHalfWired;
+                }
+            }.refuse,
+            .gather_shared = struct {
+                fn refuse(
+                    _: *anyopaque,
+                    _: *const cuda_context.DeviceBuffer,
+                    _: u32,
+                    _: u32,
+                ) anyerror!void {
+                    return error.ClusterHalfWired;
+                }
+            }.refuse,
+            .gather_head = gatherHead,
+            .prepare_experts = not_wired.refuse,
+            .expert_weights = not_wired.weights,
+            .gather_experts = struct {
+                fn refuse(
+                    _: *anyopaque,
+                    _: *const cuda_context.DeviceBuffer,
+                    _: u32,
+                    _: u32,
+                ) anyerror!void {
+                    return error.ClusterHalfWired;
+                }
+            }.refuse,
+        };
+        assert(cluster.peers[self.rank] == self);
+        assert(self.exec_model.cluster.?.head_rows == per_rank);
+    }
+
+    /// Enables this rank's context to read `peer`'s memory, after checking the
+    /// driver says the pair can reach at all. A pair that cannot is a refusal
+    /// here, not a wrong logit later.
+    fn enablePeer(self: *Model, peer: *Model) !void {
+        assert(peer != self);
+
+        // A pair the driver cannot connect refuses here, by name. The query
+        // needs the device handles the load session did not keep, so the
+        // enable call is the check: it fails with the same condition.
+        self.session.context.enable_peer_access(
+            &peer.session.context,
+        ) catch |err| {
+            std.debug.print(
+                "loaded: rank {d} cannot reach rank {d} over P2P: {s}\n",
+                .{ self.rank, peer.rank, @errorName(err) },
+            );
+            return BindError.NoPeer;
+        };
+    }
+
+    /// A view inside a device buffer, bounds-checked here because the band
+    /// arithmetic is the one place a vocabulary stride could point past the row.
+    fn bufferView(
+        buffer: *const cuda_context.DeviceBuffer,
+        offset: u64,
+        bytes: u64,
+    ) cuda_context.DeviceBuffer {
+        assert(bytes > 0);
+        if (offset + bytes > buffer.bytes) {
+            @panic("loaded: a logits band lies outside its buffer");
+        } else {
+            assert(offset + bytes <= buffer.bytes);
+        }
+        const view: cuda_context.DeviceBuffer = .{
+            .pointer = buffer.pointer + offset,
+            .bytes = bytes,
+        };
+        assert(view.bytes == bytes);
+        return view;
+    }
+
+    /// Completes one rank's full logits row from every rank's vocabulary band.
+    ///
+    /// Each rank wrote `[head_first, head_first + head_rows)` of every token's row
+    /// in its own `state.logits`; this copies the peers' bands into the same
+    /// offsets here. The row split makes the exchange a concat, not a sum, so the
+    /// result is the single-device row's own bytes.
+    fn gatherHead(
+        user: *anyopaque,
+        target: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        columns: u32,
+    ) anyerror!void {
+        const self: *Model = @ptrCast(@alignCast(user));
+        const cluster = if (self.head_cluster) |*joined| joined else return BindError.MissingTensor;
+        assert(tokens > 0);
+        assert(columns == self.vocab);
+        assert(cluster.peers[self.rank] == self);
+        const per_rank = self.vocab / placement.rank_count;
+        const row_bytes: u64 = @as(u64, self.vocab) * @sizeOf(f32);
+        const band_bytes: u64 = @as(u64, per_rank) * @sizeOf(f32);
+        if (target.bytes < @as(u64, tokens) * row_bytes) {
+            return BindError.OutOfRange;
+        } else {
+            assert(target.bytes >= @as(u64, tokens) * row_bytes);
+        }
+
+        // Write before read: every rank's band is complete in its own buffer
+        // before any rank reads it, and the second rendezvous keeps a peer from
+        // starting the next forward into the bands being copied.
+        //
+        // The band writes are on the compute stream (`forwardHeadBf16` queues
+        // the GEMV and the widen-to-f32 on `exec_model.ple.stream`), not on the
+        // load session's stream. Syncing the load stream here would let the
+        // rendezvous pass before a peer's band is materialised, and the copies
+        // below would read the previous forward's bytes. The copies themselves
+        // are on the load stream and are awaited after the loop.
+        try self.exec_model.ple.stream.synchronize();
+        try cluster.barrier.wait();
+        for (cluster.peers, 0..) |peer, peer_index| {
+            if (peer == self) continue;
+            assert(peer.rank == peer_index);
+            assert(peer.head_first == peer_index * per_rank);
+            for (0..tokens) |token| {
+                const offset = @as(u64, @intCast(token)) * row_bytes +
+                    @as(u64, peer.head_first) * @sizeOf(f32);
+                const source = bufferView(
+                    &peer.exec_model.state.logits,
+                    offset,
+                    band_bytes,
+                );
+                const destination = bufferView(target, offset, band_bytes);
+                try self.session.stream.copy_peer(
+                    &destination,
+                    &self.session.context,
+                    &source,
+                    &peer.session.context,
+                    band_bytes,
+                );
+            }
+        }
+        try self.session.stream.synchronize();
+        try cluster.barrier.wait();
     }
 
     /// Opens the real PLE layer: proves the checkpoint's own n-gram index is the
@@ -2038,6 +2407,22 @@ pub const Model = struct {
     pub fn deinit(self: *Model) void {
         assert(self.session.arena != null);
         assert(self.head != null);
+
+        // Leave the process-wide rendezvous before freeing anything: a model
+        // that was connected is one of the cluster's four members, and the
+        // last one out clears the membership so a later cluster can form.
+        if (self.head_cluster != null) {
+            assert(head_cluster_joined > 0);
+            head_cluster_joined -= 1;
+            if (head_cluster_joined == 0) {
+                head_cluster_peers = null;
+            } else {
+                assert(head_cluster_peers != null);
+            }
+            self.head_cluster = null;
+        } else {
+            assert(self.head_cluster == null);
+        }
 
         // A sequence's cell must not resolve to a model whose arena is gone.
         // Its handles answer `model_closed` from here on.
@@ -3945,13 +4330,13 @@ pub const Model = struct {
         // holds the whole vocabulary), so nothing here reduces logits again.
         const bound = self.exec_model.loadedSource() orelse
             return BindError.MissingTensor;
-        if (!bound.headIsWhole()) {
-            // A row-sliced head's argmax is a quarter of the vocabulary and the
-            // reduction across ranks is not wired (I-030): refuse, never report
-            // a slice's argmax as the model's token.
+        if (!bound.headIsWhole() and self.head_cluster == null) {
+            // A row-sliced head's argmax is a quarter of the vocabulary unless
+            // the peers are connected: refuse, never report a slice's argmax
+            // as the model's token.
             return BindError.WrongShape;
         } else {
-            assert(bound.headIsWhole());
+            assert(bound.headIsWhole() or self.head_cluster != null);
         }
         var next_token: u32 = 0;
         try self.exec_model.state.downloadRaw(
@@ -8360,6 +8745,35 @@ pub export fn inferno_model_close_loaded(model: ?*Model) void {
     std.heap.page_allocator.destroy(self);
 }
 
+/// Joins a rank's loaded model to its peers: `peers[r]` is rank `r`'s model.
+///
+/// Every model must already be open over the same checkpoint, and the call is
+/// made once per rank after all opens. It sets the loaded forward's cluster,
+/// narrows `lm_head` to this rank's vocabulary band and enables the peer
+/// access the head gather needs. Returns the same codes as the other loaded
+/// entry points.
+pub export fn inferno_model_connect_loaded(
+    model: ?*Model,
+    peers: ?[*]const *Model,
+    count: u32,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const list = peers orelse return code_invalid_argument;
+    if (count != placement.rank_count) return code_invalid_argument;
+    var handles: [placement.rank_count]*Model = undefined;
+    for (0..count) |index| {
+        handles[index] = list[index];
+    }
+    self.connect(handles[0..]) catch |err| {
+        std.debug.print(
+            "inferno_model_connect_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
 /// Opens the loaded model's **one** sequence: voids the caches, prefills `ids`
 /// in chunks of the plan's token bound, and writes the prompt's last logits row
 /// into `out_logits` (`capacity` bytes, refused when short). The handle owns
@@ -9061,6 +9475,9 @@ fn codeFor(err: anyerror) i32 {
         BindError.NoArena,
         BindError.OutOfMemory,
         BindError.OutOfSequences,
+        BindError.AlreadyConnected,
+        BindError.NoPeer,
+        BindError.ClusterInUse,
         => code_refused,
         BindError.StateNotReserved => code_state_not_reserved,
         BindError.PoolDoesNotFit => code_refused,
