@@ -14,8 +14,33 @@
 So FP8 dense is a **precision reduction we introduce**, and therefore a labelled quality trade — the mild sibling of
 the rejected 4-bit dense (M3). The ceiling that made it attractive is a *decode* argument (see §"when it pays").
 
+## DECISION (user question, 2026-11-26): quantise AT RUNTIME, in the load pipeline — no offline artifact
+"Do we need an offline step?" **No, and runtime is better in every dimension that matters here.** Pricing the FP8 set
+(dense value path + `lm_head` = 8.42 GB bf16 → 4.21 GB fp8, 4.21 G elements):
+
+| | cost | note |
+|---|---|---|
+| **offline artifact** | **+4.21 GB on disk** (45 GB free, 96 % used → 40.8 GB) | plus a second artifact to pin/version, and a regeneration whenever the scale rule changes |
+| runtime, **on the GPU in place** | 18.5 GB of kernel traffic ≈ **46 ms** | but **+4.21 GB transient VRAM per rank** while both copies exist — and VRAM is exactly what I-049 needs |
+| **runtime, on the HOST in the load pipeline** | 12.6 GB of host traffic = **0.6–2.5 s** (20 GB/s … 5 GB/s) | **zero extra VRAM, zero extra disk, no second artifact** |
+
+The load already moves 52 GB at 4.2–4.4 GB/s, so 0.6–2.5 s of host quantisation is noise beside it — and because we
+then copy **4.21 GB instead of 8.42 GB** over PCIe, the load gets *faster*, not slower. Host-side runtime
+quantisation is therefore the choice: it is the only variant that costs nothing we are short of.
+
+**Determinism is free here, which is why runtime does not weaken provenance.** The per-output-row scale is a **max**
+reduction — associative and commutative, so any parallel order gives bit-identical results (unlike a sum) — and the
+E4M3 conversion is round-to-nearest-even. So the fp8 bytes are a pure function of the pinned checkpoint: hash them at
+load and record the hash, the same way the mapping fingerprint is recorded. That gives offline-grade provenance with
+none of the artifact.
+
+Keep the scale rule (per-output-row, `scale = row_max / 448`) in exactly **one** function, so changing it re-runs the
+load rather than regenerating a 4.21 GB file.
+
 ## The work, in order
-1. **An offline quantiser with provenance.** E4M3, one f32 scale per output row (`.agents/design/requant.md` §2),
+1. **A quantiser run at load, on the host, in the existing pipeline** (see the decision above), with a content hash
+   recorded for provenance and an explicit **whitelist** of the tensors it may touch — the exact-decision list below
+   is excluded by name, and a test asserts the selected set never grows into it. E4M3, one f32 scale per output row (`.agents/design/requant.md` §2),
    quantised **from the checkpoint's own values** and pinned by revision — the same discipline as the 78.82 GiB
    reference. Per-output-row scaling is free: the scale folds into the epilogue, nothing inside the k-loop.
    Ship the reconstructed max/RMS error per tensor so a wrong scale is visible before any model runs.
