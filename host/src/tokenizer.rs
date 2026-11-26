@@ -103,6 +103,32 @@ impl Tokenizer {
         }
     }
 
+    /// Decodes the text after `emitted_bytes`, holding back a trailing
+    /// replacement character.
+    ///
+    /// A byte-level token may end in the middle of a multi-byte character: the
+    /// tokenizer then decodes the incomplete tail as `U+FFFD`. Emitting that
+    /// would be wrong as soon as the next token completes the character, so the
+    /// trailing replacement characters stay unemitted until they resolve. The
+    /// same rule is the server's stream delta; there is one implementation so
+    /// the decode loop and the HTTP stream cannot drift.
+    pub fn decode_delta(&self, ids: &[u32], emitted_bytes: &mut usize) -> String {
+        let text = self.decode(ids);
+        if text.len() <= *emitted_bytes {
+            return String::new();
+        }
+        let mut end = text.len();
+        while end > *emitted_bytes && text[..end].ends_with('\u{FFFD}') {
+            end -= '\u{FFFD}'.len_utf8();
+        }
+        if end <= *emitted_bytes {
+            return String::new();
+        }
+        let delta = text[*emitted_bytes..end].to_owned();
+        *emitted_bytes = end;
+        delta
+    }
+
     /// The id `text` encodes to when it is exactly one token.
     pub fn token_id(&self, text: &str) -> Option<u32> {
         let ids = self.encode(text).ok()?;
@@ -153,6 +179,40 @@ mod tests {
         let ids = tokenizer.encode("Hi").expect("encodes");
         assert_eq!(ids.len(), 2);
         assert_eq!(tokenizer.decode(&ids), "Hi");
+    }
+
+    #[test]
+    fn a_split_byte_is_held_back_until_the_character_completes() {
+        let tokenizer = fixture();
+        let ids = tokenizer.encode("é").expect("encodes");
+        assert_eq!(2, ids.len(), "the byte-level fixture is one token per byte");
+        let mut emitted_bytes = 0usize;
+        assert_eq!(
+            "",
+            tokenizer.decode_delta(&ids[..1], &mut emitted_bytes),
+            "an incomplete character must not be emitted as a replacement"
+        );
+        assert_eq!(0, emitted_bytes);
+        assert_eq!("é", tokenizer.decode_delta(&ids, &mut emitted_bytes));
+        assert_eq!(
+            "é".len(),
+            emitted_bytes,
+            "the emitted offset is the decoded byte length"
+        );
+        assert_eq!("", tokenizer.decode_delta(&ids, &mut emitted_bytes));
+    }
+
+    #[test]
+    fn decode_delta_emits_only_the_new_text() {
+        let tokenizer = fixture();
+        let ids = tokenizer.encode("hello world").expect("encodes");
+        let mut emitted_bytes = 0usize;
+        assert_eq!(
+            "hello ",
+            tokenizer.decode_delta(&ids[..6], &mut emitted_bytes)
+        );
+        assert_eq!("world", tokenizer.decode_delta(&ids, &mut emitted_bytes));
+        assert_eq!("", tokenizer.decode_delta(&ids, &mut emitted_bytes));
     }
 
     #[test]
