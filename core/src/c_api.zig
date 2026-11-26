@@ -38,6 +38,7 @@ comptime {
     // from the session the loader filled, and the head run over real bytes.
     _ = loaded.inferno_model_open_loaded;
     _ = loaded.inferno_model_close_loaded;
+    _ = loaded.inferno_model_connect_loaded;
     _ = loaded.inferno_model_logits_loaded;
     _ = loaded.inferno_model_layer_probe_loaded;
     _ = loaded.inferno_model_block_rows_loaded;
