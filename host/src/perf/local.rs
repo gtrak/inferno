@@ -217,7 +217,7 @@ fn run_nvidia_smi(arguments: &[&str]) -> Result<String, String> {
 /// Reads every GPU and every foreign compute app.
 fn read_devices(self_pid: u32) -> Result<Vec<DeviceFingerprint>, String> {
     let output = run_nvidia_smi(&[
-        "--query-gpu=index,uuid,name,clocks.current.graphics,clocks.current.memory,memory.used,memory.total",
+        "--query-gpu=index,uuid,name,clocks.current.graphics,clocks.current.memory,clocks_throttle_reasons.active,memory.used,memory.total",
         "--format=csv,noheader,nounits",
     ])?;
     let mut devices = Vec::new();
@@ -254,23 +254,25 @@ fn read_devices(self_pid: u32) -> Result<Vec<DeviceFingerprint>, String> {
 /// fingerprint.
 fn parse_gpu_line(line: &str) -> Result<DeviceFingerprint, String> {
     let fields: Vec<&str> = line.split(',').map(str::trim).collect();
-    if fields.len() != 7 {
+    if fields.len() != 8 {
         return Err(format!(
-            "GPU line has {} fields, expected 7: {line}",
+            "GPU line has {} fields, expected 8: {line}",
             fields.len()
         ));
     }
     let index = parse_u32(fields[0], "GPU index")?;
     let clock_khz = mhz_to_khz(fields[3])?;
     let memory_clock_khz = mhz_to_khz(fields[4])?;
-    let memory_used_bytes = mib_to_bytes(fields[5], "memory.used")?;
-    let memory_total_bytes = mib_to_bytes(fields[6], "memory.total")?;
+    let throttle_reasons = parse_hex_u64(fields[5], "clocks_throttle_reasons.active")?;
+    let memory_used_bytes = mib_to_bytes(fields[6], "memory.used")?;
+    let memory_total_bytes = mib_to_bytes(fields[7], "memory.total")?;
     Ok(DeviceFingerprint {
         index,
         uuid: fields[1].to_owned(),
         name: fields[2].to_owned(),
         clock_khz,
         memory_clock_khz,
+        throttle_reasons,
         memory_used_bytes,
         memory_total_bytes,
         tenants: Vec::new(),
@@ -327,6 +329,15 @@ fn parse_u32(text: &str, field: &str) -> Result<u32, String> {
         .map_err(|error| format!("{field} is not an integer ({text}): {error}"))
 }
 
+/// A `0x`-prefixed driver bitmask.
+fn parse_hex_u64(text: &str, field: &str) -> Result<u64, String> {
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    u64::from_str_radix(digits, 16).map_err(|error| format!("{field} is not hex ({text}): {error}"))
+}
+
 /// A clock in MHz (possibly fractional) to kHz.
 fn mhz_to_khz(text: &str) -> Result<u64, String> {
     let mhz: f64 = text
@@ -366,13 +377,15 @@ mod tests {
 
     #[test]
     fn a_gpu_line_becomes_khz_and_bytes() {
-        let device =
-            parse_gpu_line("2, GPU-abc, NVIDIA GeForce RTX 5060 Ti, 2602, 15501, 13, 15878")
-                .expect("the line parses");
+        let device = parse_gpu_line(
+            "2, GPU-abc, NVIDIA GeForce RTX 5060 Ti, 2602, 15501, 0x0000000000000004, 13, 15878",
+        )
+        .expect("the line parses");
         assert_eq!(2, device.index);
         assert_eq!("GPU-abc", device.uuid);
         assert_eq!(2_602_000, device.clock_khz);
         assert_eq!(15_501_000, device.memory_clock_khz);
+        assert_eq!(4, device.throttle_reasons);
         assert_eq!(13 * 1024 * 1024, device.memory_used_bytes);
         assert_eq!(15878 * 1024 * 1024, device.memory_total_bytes);
         assert!(device.tenants.is_empty());

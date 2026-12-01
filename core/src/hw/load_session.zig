@@ -313,6 +313,120 @@ fn copyExtent(
 
 /// Reads `len` bytes back off the device and answers with the witness fold over
 /// them. The caller compares that with the same fold over its own bytes.
+/// The pure device<-host copy baseline the expert fetch is judged against
+/// (I-060's exit criterion): `bytes` moved by one stream and by four, each a
+/// median of `samples` passes, on the session's own device. No assembly, no
+/// compute, no fence — this is the link measured where the tier's lanes copy,
+/// so `bytes/token ÷ this rate` is arithmetic and not a model.
+pub const CopyBaseline = extern struct {
+    one_stream_ns: u64,
+    four_stream_ns: u64,
+    bytes: u64,
+    /// Streams the fast pass used (`4`), so the record says what it measured.
+    streams: u32,
+    padding: u32 = 0,
+};
+
+/// Ceiling on one baseline transfer: 256 MiB is 90x a slab and still a
+/// fraction of a second on this link.
+const baseline_bytes_max: u64 = 1 << 28;
+
+/// The four-stream pass: one stream per lane is the whole design, so the
+/// baseline uses the same number `multi.ExpertTier` opens.
+const baseline_streams: u32 = 4;
+
+pub export fn inferno_copy_baseline(
+    session: ?*Session,
+    bytes: u64,
+    samples: u32,
+    out: ?*CopyBaseline,
+) i32 {
+    const self = session orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    if (bytes == 0 or samples == 0 or samples > 32) {
+        return code_invalid_argument;
+    } else {
+        assert(bytes > 0 and samples > 0 and samples <= 32);
+    }
+    if (bytes > baseline_bytes_max) {
+        return code_out_of_range;
+    } else {
+        assert(bytes <= baseline_bytes_max);
+    }
+    self.context.set_current() catch return code_refused;
+    // The allocators want page multiples and a slab image is not one (2,768,384
+    // B against a 2,768,896 B stride), so the transfer is rounded up and the
+    // report names the size it actually moved.
+    const moved = std.mem.alignForward(u64, bytes, 4096);
+    assert(moved >= bytes);
+
+    const host = cuda_context.PinnedHostBuffer.allocate(moved) catch
+        return code_refused;
+    defer host.free();
+    @memset(host.slice(), 0x5a);
+    var devices: [baseline_streams]cuda_context.DeviceBuffer = undefined;
+    var device_ready: usize = 0;
+    defer {
+        var index = device_ready;
+        while (index > 0) {
+            index -= 1;
+            devices[index].free();
+        }
+    }
+    while (device_ready < baseline_streams) : (device_ready += 1) {
+        devices[device_ready] = cuda_context.DeviceBuffer.allocate(moved) catch
+            return code_refused;
+    }
+    var streams: [baseline_streams]cuda_context.Stream = undefined;
+    var stream_ready: usize = 0;
+    defer {
+        var index = stream_ready;
+        while (index > 0) {
+            index -= 1;
+            streams[index].destroy();
+        }
+    }
+    while (stream_ready < baseline_streams) : (stream_ready += 1) {
+        streams[stream_ready] = cuda_context.Stream.create() catch
+            return code_refused;
+    }
+    var one: [32]u64 = undefined;
+    var four: [32]u64 = undefined;
+    var pass: u32 = 0;
+    while (pass < samples) : (pass += 1) {
+        // One stream, one transfer: the serial form the pipeline replaced.
+        var timer = std.time.Timer.start() catch return code_refused;
+        self.stream.copy_h_to_d(&devices[0], &host, moved) catch
+            return code_refused;
+        self.stream.synchronize() catch return code_refused;
+        one[pass] = timer.read();
+        // Four streams, every copy launched before any is awaited: the form
+        // the lanes use.
+        timer = std.time.Timer.start() catch return code_refused;
+        var index: u32 = 0;
+        while (index < baseline_streams) : (index += 1) {
+            streams[index].copy_h_to_d(&devices[index], &host, moved) catch
+                return code_refused;
+        }
+        index = 0;
+        while (index < baseline_streams) : (index += 1) {
+            streams[index].synchronize() catch return code_refused;
+        }
+        four[pass] = timer.read();
+    }
+    const count: usize = @intCast(samples);
+    std.mem.sort(u64, one[0..count], {}, std.sort.asc(u64));
+    std.mem.sort(u64, four[0..count], {}, std.sort.asc(u64));
+    target.* = .{
+        .one_stream_ns = one[count / 2],
+        .four_stream_ns = four[count / 2],
+        .bytes = moved,
+        .streams = baseline_streams,
+    };
+    assert(target.*.bytes == moved);
+    return 0;
+}
+
 pub export fn inferno_load_witness(
     session: ?*Session,
     dst_offset: u64,

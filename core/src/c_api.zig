@@ -33,6 +33,9 @@ comptime {
     _ = load_session.inferno_load_arena;
     _ = load_session.inferno_load_extents;
     _ = load_session.inferno_load_witness;
+    // The fetch rate's control (I-060): a pure one-stream vs four-stream H2D
+    // baseline on the same device the tier copies on.
+    _ = load_session.inferno_copy_baseline;
     _ = load_session.inferno_load_close;
     // The bridge (I-017c): the real checkpoint's weights opened as a model
     // from the session the loader filled, and the head run over real bytes.

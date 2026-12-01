@@ -254,6 +254,30 @@ pub const Stream = struct {
         };
     }
 
+    /// Makes everything queued on `stream` after this call wait for `event`'s
+    /// most recent record. This is the cross-stream ordering primitive: a copy
+    /// on the fetch lane can be held until the compute stream's products stop
+    /// reading the slot it is about to overwrite, with no host round trip.
+    ///
+    /// The wait captures the event's state **at this call**: re-recording the
+    /// event afterwards does not change an already enqueued wait, which is what
+    /// lets one event per lane be re-recorded per copy.
+    pub fn wait_event(
+        stream: *const Stream,
+        event: *const Event,
+    ) DriverError!void {
+        assert(@intFromPtr(stream.handle) != 0);
+        assert(@intFromPtr(event.handle) != 0);
+
+        const table = try cuda_driver.functions();
+        try cuda_driver.check_result(table.stream.wait_event(
+            stream.handle,
+            event.handle,
+            0,
+        ));
+        assert(@intFromPtr(stream.handle) != 0);
+    }
+
     /// Blocks until every queued operation finished.
     pub fn synchronize(stream: *const Stream) DriverError!void {
         assert(@intFromPtr(stream.handle) != 0);
@@ -419,6 +443,24 @@ pub const Event = struct {
             table.event.synchronize(event.handle),
         );
         assert(@intFromPtr(event.handle) != 0);
+    }
+
+    /// Whether the event's most recent record has completed, without blocking.
+    /// `driver_not_ready` is the "not yet" answer and is the only failure this
+    /// method does not propagate: every other driver code is still an error.
+    pub fn completed(event: *const Event) DriverError!bool {
+        assert(@intFromPtr(event.handle) != 0);
+        assert(@sizeOf(cuda_driver.CuEvent) > 0);
+
+        const table = try cuda_driver.functions();
+        cuda_driver.check_result(table.event.query(event.handle)) catch |err| {
+            if (err == DriverError.driver_not_ready) {
+                return false;
+            } else {
+                return err;
+            }
+        };
+        return true;
     }
 
     /// Nanoseconds between two recorded events on the same device.

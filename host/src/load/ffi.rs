@@ -456,6 +456,20 @@ pub struct TierSlabReport {
     pub fetch_ns: u64,
 }
 
+/// The mirror of `hw/load_session.zig`'s `CopyBaseline`: a pure device<-host
+/// copy timed on one stream and on four, over the same bytes. It is the
+/// denominator of the fetch-rate proof, measured with no assembly and no
+/// compute in the way.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopyBaseline {
+    pub one_stream_ns: u64,
+    pub four_stream_ns: u64,
+    pub bytes: u64,
+    pub streams: u32,
+    pub padding: u32,
+}
+
 /// The mirror of `model/loaded.zig`'s `ForwardReport`: **one** whole forward of
 /// the loaded model — the embedding gather, all 48 decoder layers, the final
 /// mixer and the head — with the argmax of the last row and whether the residual
@@ -479,6 +493,13 @@ pub struct ForwardReport {
     pub all_finite: u32,
     pub cold_fetches: u32,
     pub cold_fetch_ns: u64,
+    /// Bytes the cold fetches moved: `cold_fetches` slabs at the tier's own
+    /// `slab_bytes`. The numerator of the PCIe proof.
+    pub cold_fetch_bytes: u64,
+    /// CPU wall time inside `cold_fetch_ns` spent assembling slab images from
+    /// the checkpoint mapping: the part of a mapping-backed fetch that is not
+    /// the link.
+    pub assemble_ns: u64,
     pub elapsed_ns: u64,
     pub tier_pinned_bytes: u64,
     /// The MoE blocks' own lap time over the walk. `cold_fetch_ns` is inside
@@ -490,6 +511,11 @@ pub struct ForwardReport {
     /// at a different token count to see whether the head streams its
     /// `lm_head` slice once per token or once per chunk.
     pub head_ns: u64,
+    /// Device time the tier's fetch pipeline was in flight over this forward,
+    /// the part the compute stream waited for, and the difference (hidden).
+    pub fetch_span_ns: u64,
+    pub fetch_exposed_ns: u64,
+    pub fetch_overlapped_ns: u64,
 }
 
 /// The mirror of `model/loaded.zig`'s `PrefillLimits`: the three numbers a
@@ -617,6 +643,12 @@ unsafe extern "C" {
         dst_offset: u64,
         len: u64,
         out: *mut u64,
+    ) -> i32;
+    fn inferno_copy_baseline(
+        session: *mut inferno_load_device,
+        bytes: u64,
+        samples: u32,
+        out: *mut CopyBaseline,
     ) -> i32;
     fn inferno_load_close(session: *mut inferno_load_device);
     fn inferno_model_open_loaded(
@@ -1120,6 +1152,16 @@ impl DeviceSession {
 
     /// Reads `len` bytes back off the device and answers with the witness fold
     /// over them, for the caller to compare with its own.
+    /// Times `bytes` of host-to-device copy on one stream and on four, a median
+    /// of `samples` passes each. No arena is needed: the buffers are the call's
+    /// own, so this works on a fresh session.
+    pub fn copy_baseline(&mut self, bytes: u64, samples: u32) -> Result<CopyBaseline, LoadError> {
+        let mut report = CopyBaseline::default();
+        // SAFETY: the handle is live and `report` is a valid out-parameter.
+        check(unsafe { inferno_copy_baseline(self.handle, bytes, samples, &mut report) })?;
+        Ok(report)
+    }
+
     pub fn witness(&mut self, dst_offset: u64, len: u64) -> Result<u64, LoadError> {
         let mut hash: u64 = 0;
         // SAFETY: the handle is live and `hash` is a valid out-parameter.

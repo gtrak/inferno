@@ -82,6 +82,13 @@ pub struct LedgerRecord {
     pub peak_vram_bytes: Option<u64>,
     /// Watchdog polls whose memory probe failed.
     pub probe_errors: Option<u64>,
+    /// The scenario's own counters for this run, rendered by the source: the
+    /// fetch attribution a timing alone cannot carry (bytes moved, host
+    /// assembly, fetch span/exposed/overlapped). Additive: a line written
+    /// before this field existed still parses, and the field never changes the
+    /// meaning of a timing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 impl LedgerRecord {
@@ -216,6 +223,7 @@ mod tests {
             peak_rss_bytes: Some(40_000_000_000),
             peak_vram_bytes: Some(16_000_000_000),
             probe_errors: Some(0),
+            notes: None,
         }
     }
 

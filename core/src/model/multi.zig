@@ -376,6 +376,12 @@ pub const Move = struct {
     host_slot: u32,
     device_slot: u32,
     displaced_slab: u32,
+    /// The fetch lane `prefetch` carried this move on: which stream issued the
+    /// copies and whose `landed` event says they are done. Set by `prefetch`,
+    /// not by `planLayer` — planning says *what* moves, the pipeline says
+    /// *who* carries it — and the caller that wants to wait for this slab
+    /// reads it here. `no_lane` means "not issued yet".
+    lane: u8 = no_lane,
 };
 
 /// Where a cold slab's bytes come from when the tier keeps no pinned copy:
@@ -881,11 +887,61 @@ pub const TierError = SwapError || cuda_context.DriverError;
 /// The comms bench has to leave a readable report behind.
 pub const ReportError = error{report_not_written};
 
-/// Pinned staging slabs the tier rotates through. A swap writes the displaced
-/// slab into the host slot the fetched slab is leaving, so the fetched bytes
-/// have to be read out somewhere first; two slots is the smallest rotation that
-/// lets the CPU refill one while the device copy still reads the other.
-const bounce_slots: usize = 2;
+/// Fetch lanes: independent pinned bounces, each with its own copy stream and
+/// its own completion event. A swap writes the displaced slab into the host
+/// slot the fetched slab is leaving, so the fetched bytes have to be read out
+/// somewhere first; one bounce per lane lets the CPU refill one while three
+/// device copies are still reading theirs.
+///
+/// **Four is measured, not chosen.** One stream reaches 2.74 GB/s on this box
+/// and four reach 6.56 GB/s (I-002's cold-copy probe); the Gen4 x4 link itself
+/// is 7.9 GB/s, so a fifth lane has nothing left to win and costs another
+/// 2.6 MB of pinned memory.
+pub const lane_count: usize = 4;
+
+/// The lane a move that `prefetch` has not carried yet reports.
+pub const no_lane: u8 = 0xff;
+
+/// One lane's pinned bounce, copy stream and completion event.
+///
+/// The event has two readers and one meaning: `landed` is recorded on `stream`
+/// immediately after every H2D that read `bounce`, so (a) the **host** may
+/// refill `bounce` once it completed, and (b) the **compute stream** may read
+/// the device slot that copy wrote once it completed. One event serves both
+/// because the copy is the only reader of the bounce and the only writer of the
+/// slot. It is re-recorded per copy; a wait captures the record in effect when
+/// the wait was enqueued (`cuStreamWaitEvent`), which is why the compute stream
+/// waits for *its* slab and not for a later copy on the same lane.
+const FetchLane = struct {
+    bounce: cuda_context.PinnedHostBuffer,
+    stream: cuda_context.Stream,
+    /// Whether `deinit` destroys `stream`: lane 0 may be the caller's queue
+    /// (`initOn`/`initOnArena` take one), the rest are the tier's.
+    owns_stream: bool,
+    landed: cuda_context.Event,
+};
+
+/// Batches whose device-side timing is in flight. The host runs at most a few
+/// batches ahead of the copy engines (it assembles each slab before queueing
+/// it), so eight is far more than the lookahead and an entry drains within a
+/// batch or two.
+const fetch_timing_slots: usize = 8;
+
+/// One batch's fetch timing, read from event timestamps rather than a host
+/// clock: `begin` on lane 0 before the batch's first copy, `lane_end` on each
+/// used lane after its last copy, and `need` on the compute stream when it
+/// reaches the batch's first product. The three published numbers are
+/// `span = max(lane_end) - begin`, `exposed = max(lane_end) - need` (saturating)
+/// and `overlapped = span - exposed`.
+const FetchTiming = struct {
+    live: bool,
+    begin: cuda_context.Event,
+    lane_end: [lane_count]cuda_context.Event,
+    need: cuda_context.Event,
+    need_set: bool,
+    /// Lanes this batch issued a copy on; `lane_end` is only recorded for them.
+    lanes_used: u8,
+};
 
 /// One rank's host-DRAM expert tier: cold slabs in pinned host memory, hot
 /// slabs in one contiguous device arena, and the swap protocol that moves a
@@ -913,17 +969,25 @@ pub const ExpertTier = struct {
     /// Whether `deinit` frees `pool`. The hot region belongs to the load
     /// arena either way.
     owns_device: bool,
-    /// Rotating pinned staging: `bounce_free[i]` is recorded at the end of a
-    /// batch's prefetch, after the device copy that reads `bounce[i]` and after
-    /// every writeback the batch queued, so the next refill of that slot knows
-    /// when both the copy and the host slot it is about to read are settled.
-    bounce: [bounce_slots]cuda_context.PinnedHostBuffer,
-    bounce_free: [bounce_slots]cuda_context.Event,
-    stream: cuda_context.Stream,
-    /// Whether `deinit` destroys `stream` (the tier created it) or leaves it to
-    /// its owner (the engine passed the rank's prefetch queue).
-    owns_stream: bool,
-    ready: cuda_context.Event,
+    /// The fetch pipeline: one pinned bounce, one copy stream and one
+    /// completion event per lane (`FetchLane`). Lane 0 is the stream the caller
+    /// handed in; the rest are the tier's.
+    lanes: [lane_count]FetchLane,
+    /// Recorded on the compute stream by every `prefetch`, before any of that
+    /// batch's copies are queued, and waited by each lane before its first
+    /// copy. It is stage 30's rule in event form: **no slot is rewritten until
+    /// every product that read it has completed**, because everything queued on
+    /// the compute stream before this record is exactly that readership.
+    compute_fence: cuda_context.Event,
+    /// Per host slot, only when the tier is pinned-host-slot backed rather than
+    /// mapping backed: the event recording the last writeback queued into it,
+    /// and whether the host has since waited for that event. I-044's rule — *a
+    /// host slot is read into a bounce only after every copy the tier queued
+    /// into it has completed* — is these two arrays plus the wait in
+    /// `prefetch`, and it holds per slot, not per stream, because the next move
+    /// may read a slot another lane wrote.
+    host_written: []cuda_context.Event,
+    host_clean: []bool,
     swap: SwapSet,
     /// Bytes fetched from host memory since init.
     fetch_bytes: u64,
@@ -938,6 +1002,21 @@ pub const ExpertTier = struct {
     /// cost of the shape (one 12-record memcpy per cold slab).
     assembled_fetches: u64,
     assemble_ns: u64,
+    /// Device time the fetch pipeline was in flight, the part of it the compute
+    /// stream waited for, and the difference (fetch hidden behind compute).
+    /// Each batch contributes `[first copy start, last copy landed]` from event
+    /// timestamps on the fetch lanes, and its exposed tail from the moment the
+    /// compute stream reached its first product. Batches whose timing could not
+    /// be read are counted, not guessed at (`fetch_timings_dropped`).
+    fetch_span_ns: u64,
+    fetch_exposed_ns: u64,
+    fetch_overlapped_ns: u64,
+    fetch_batches_timed: u64,
+    fetch_timings_dropped: u64,
+    /// The timing ring (`FetchTiming`) and the batch whose `need` has not been
+    /// recorded yet.
+    fetch_timings: [fetch_timing_slots]FetchTiming,
+    open_timing: u8,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -977,34 +1056,21 @@ pub const ExpertTier = struct {
         tier.device_slot_count = device_slot_count;
         tier.host_slot_count = host_slot_count;
         tier.hot_slot_count = 0;
-        tier.owns_stream = stream == null;
         tier.owns_device = true;
         tier.hot = .{ .pointer = 0, .bytes = 0 };
         tier.pool = try cuda_context.DeviceBuffer.allocate(device_bytes);
         errdefer tier.pool.free();
         tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer tier.host.free();
-        for (&tier.bounce) |*bounce| {
-            bounce.* = try cuda_context.PinnedHostBuffer.allocate(
-                geometry.slab_stride_bytes,
-            );
-        }
-        for (&tier.bounce_free) |*free| {
-            free.* = try cuda_context.Event.create();
-        }
-        tier.stream = if (stream) |given| given.* else try cuda_context.Stream.create();
-        tier.ready = try cuda_context.Event.create();
+        try tier.initPipeline(stream, host_slot_count);
+        errdefer tier.deinitPipeline();
+        tier.source = null;
         tier.swap = try SwapSet.init(
             allocator,
             geometry,
             device_slot_count,
             host_slot_count,
         );
-        tier.fetch_bytes = 0;
-        tier.writeback_bytes = 0;
-        tier.source = null;
-        tier.assembled_fetches = 0;
-        tier.assemble_ns = 0;
         assert(tier.pool.bytes >= device_bytes);
         return tier;
     }
@@ -1055,7 +1121,6 @@ pub const ExpertTier = struct {
         tier.device_slot_count = device_slot_count;
         tier.host_slot_count = host_slot_count;
         tier.hot_slot_count = hot_slot_count;
-        tier.owns_stream = stream == null;
         tier.owns_device = false;
         tier.hot = hot;
         tier.pool = pool;
@@ -1070,16 +1135,9 @@ pub const ExpertTier = struct {
         else
             try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer if (host_bytes > 0) tier.host.free();
-        for (&tier.bounce) |*bounce| {
-            bounce.* = try cuda_context.PinnedHostBuffer.allocate(
-                geometry.slab_stride_bytes,
-            );
-        }
-        for (&tier.bounce_free) |*free| {
-            free.* = try cuda_context.Event.create();
-        }
-        tier.stream = if (stream) |given| given.* else try cuda_context.Stream.create();
-        tier.ready = try cuda_context.Event.create();
+        try tier.initPipeline(stream, host_slot_count);
+        errdefer tier.deinitPipeline();
+        tier.source = source;
         tier.swap = try SwapSet.initHot(
             allocator,
             geometry,
@@ -1092,11 +1150,6 @@ pub const ExpertTier = struct {
         // order (`admitArena`): a whole-model address space is layer-major over
         // every expert, the arena is layer-major over this rank's shard, and
         // the two are not the same order for a deployment that owns all 512.
-        tier.fetch_bytes = 0;
-        tier.writeback_bytes = 0;
-        tier.source = source;
-        tier.assembled_fetches = 0;
-        tier.assemble_ns = 0;
         assert(tier.swap.deviceSlotsInUse() == 0);
         return tier;
     }
@@ -1117,22 +1170,160 @@ pub const ExpertTier = struct {
         assert(tier.swap.device_slot_of_slab[address] == arena_slot);
     }
 
+    /// Brings up the fetch pipeline: one bounce, one copy stream and one
+    /// completion event per lane, the compute fence every batch waits on, the
+    /// per-host-slot writeback events, and the timing ring. `given` becomes
+    /// lane 0's stream (the caller's queue) and is not destroyed by
+    /// `deinitPipeline`; lanes 1.. are the tier's.
+    ///
+    /// The counters are zeroed here rather than in each constructor: they are
+    /// the pipeline's, and a second spelling of "start at zero" is how one of
+    /// them ends up uninitialized.
+    fn initPipeline(
+        tier: *ExpertTier,
+        given: ?*cuda_context.Stream,
+        host_slot_count: u32,
+    ) !void {
+        assert(tier.geometry.slab_stride_bytes > 0);
+        assert(tier.geometry.slab_bytes > 0);
+        assert(lane_count > 1);
+
+        tier.fetch_bytes = 0;
+        tier.writeback_bytes = 0;
+        tier.assembled_fetches = 0;
+        tier.assemble_ns = 0;
+        tier.fetch_span_ns = 0;
+        tier.fetch_exposed_ns = 0;
+        tier.fetch_overlapped_ns = 0;
+        tier.fetch_batches_timed = 0;
+        tier.fetch_timings_dropped = 0;
+        tier.open_timing = fetch_timing_slots;
+        tier.compute_fence = try cuda_context.Event.create();
+        errdefer tier.compute_fence.destroy();
+        var lane_ready: usize = 0;
+        errdefer tier.deinitLanes(lane_ready);
+        while (lane_ready < lane_count) : (lane_ready += 1) {
+            const lane = &tier.lanes[lane_ready];
+            lane.owns_stream = !(lane_ready == 0 and given != null);
+            lane.stream = if (lane_ready == 0 and given != null)
+                given.?.*
+            else
+                try cuda_context.Stream.create();
+            errdefer if (lane.owns_stream) lane.stream.destroy();
+            lane.landed = try cuda_context.Event.create();
+            errdefer lane.landed.destroy();
+            lane.bounce = try cuda_context.PinnedHostBuffer.allocate(
+                tier.geometry.slab_stride_bytes,
+            );
+        }
+        var timing_ready: usize = 0;
+        errdefer tier.deinitTimings(timing_ready);
+        while (timing_ready < fetch_timing_slots) : (timing_ready += 1) {
+            const timing = &tier.fetch_timings[timing_ready];
+            timing.live = false;
+            timing.need_set = false;
+            timing.lanes_used = 0;
+            timing.begin = try cuda_context.Event.create();
+            errdefer timing.begin.destroy();
+            timing.need = try cuda_context.Event.create();
+            errdefer timing.need.destroy();
+            var ends_ready: usize = 0;
+            errdefer {
+                var ends = ends_ready;
+                while (ends > 0) {
+                    ends -= 1;
+                    timing.lane_end[ends].destroy();
+                }
+            }
+            while (ends_ready < lane_count) : (ends_ready += 1) {
+                timing.lane_end[ends_ready] = try cuda_context.Event.create();
+            }
+        }
+        // Only a pinned-host-slot tier orders host slots: a mapping-backed one
+        // has none, so both arrays are zero-length and the branches that use
+        // them are dead by construction. They are allocated either way, so
+        // `deinitPipeline` frees one shape.
+        tier.host_written = try std.heap.page_allocator.alloc(
+            cuda_context.Event,
+            host_slot_count,
+        );
+        errdefer std.heap.page_allocator.free(tier.host_written);
+        var written_ready: usize = 0;
+        errdefer tier.deinitHostWatch(written_ready);
+        while (written_ready < host_slot_count) : (written_ready += 1) {
+            tier.host_written[written_ready] = try cuda_context.Event.create();
+        }
+        tier.host_clean = try std.heap.page_allocator.alloc(
+            bool,
+            host_slot_count,
+        );
+        errdefer std.heap.page_allocator.free(tier.host_clean);
+        @memset(tier.host_clean, true);
+        assert(tier.lanes.len == lane_count);
+    }
+
+    fn deinitPipeline(tier: *ExpertTier) void {
+        assert(tier.lanes.len == lane_count);
+
+        tier.deinitHostWatch(tier.host_written.len);
+        std.heap.page_allocator.free(tier.host_clean);
+        std.heap.page_allocator.free(tier.host_written);
+        tier.deinitTimings(fetch_timing_slots);
+        tier.deinitLanes(lane_count);
+        tier.compute_fence.destroy();
+    }
+
+    /// Frees the first `count` lanes: events, bounces, and the streams the tier
+    /// created (lane 0's may be the caller's).
+    fn deinitLanes(tier: *ExpertTier, count: usize) void {
+        assert(count <= lane_count);
+
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            const lane = &tier.lanes[index];
+            lane.bounce.free();
+            lane.landed.destroy();
+            if (lane.owns_stream) {
+                lane.stream.destroy();
+            } else {
+                assert(!lane.owns_stream);
+            }
+        }
+    }
+
+    /// Frees the first `count` host-slot writeback events.
+    fn deinitHostWatch(tier: *ExpertTier, count: usize) void {
+        assert(count <= tier.host_written.len);
+
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            tier.host_written[index].destroy();
+        }
+    }
+
+    /// Frees the first `count` timing-ring entries.
+    fn deinitTimings(tier: *ExpertTier, count: usize) void {
+        assert(count <= fetch_timing_slots);
+
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            const timing = &tier.fetch_timings[index];
+            for (&timing.lane_end) |*event| {
+                event.destroy();
+            }
+            timing.need.destroy();
+            timing.begin.destroy();
+        }
+    }
+
     pub fn deinit(tier: *ExpertTier, allocator: std.mem.Allocator) void {
         assert(tier.pool.bytes >= tier.geometry.slab_stride_bytes);
 
         tier.swap.deinit(allocator);
-        tier.ready.destroy();
-        if (tier.owns_stream) {
-            tier.stream.destroy();
-        } else {
-            assert(!tier.owns_stream);
-        }
-        for (&tier.bounce_free) |*free| {
-            free.destroy();
-        }
-        for (&tier.bounce) |*bounce| {
-            bounce.free();
-        }
+        tier.deinitPipeline();
         if (tier.host.bytes > 0) {
             tier.host.free();
         } else {
@@ -1254,9 +1445,9 @@ pub const ExpertTier = struct {
         defer staged.free();
         @memcpy(staged.slice()[0..bytes.len], bytes);
         const target = tier.deviceSlot(device_slot);
-        try tier.stream.copy_h_to_d(&target, &staged, bytes.len);
+        try tier.lanes[0].stream.copy_h_to_d(&target, &staged, bytes.len);
         // The staging buffer must outlive the copy.
-        try tier.stream.synchronize();
+        try tier.lanes[0].stream.synchronize();
         try tier.swap.admit(slab, device_slot);
         assert(tier.swap.deviceSlotsInUse() > 0);
     }
@@ -1294,66 +1485,96 @@ pub const ExpertTier = struct {
 
         const count = try tier.swap.planLayer(selected, moves);
         assert(count <= moves.len);
+        // The caller reuses one move buffer per layer, so the lane a previous
+        // batch wrote must be cleared here: `prefetch` refuses a pre-set lane,
+        // because the pipeline owns that field.
+        for (moves[0..count]) |*move| {
+            move.lane = no_lane;
+        }
         return count;
     }
 
-    /// Issues one layer's planned moves on the prefetch stream: the fetched
-    /// slab is read out of its host slot into a staging slab, the displaced
-    /// slab is written into that host slot, and the staging slab is copied into
-    /// the freed device slot. Order matters: writing the victim first would
-    /// overwrite the very bytes being fetched.
+    /// Issues one batch's planned moves on the fetch lanes: the fetched slab is
+    /// read into its lane's pinned bounce, the displaced slab is written into
+    /// the host slot the fetch leaves, and the bounce is copied into the freed
+    /// device slot. Order within a move matters: the victim is written back
+    /// only after the bounce holds the fetched bytes.
     ///
-    /// The staging slabs rotate, because `copy_h_to_d` is asynchronous: reusing
-    /// one staging slab would let the CPU refill it for the next move while the
-    /// copy for this one is still reading it, which hands the device the wrong
-    /// expert's weights for every move but the last in the batch.
+    /// **Ownership ledger.** Each move belongs to lane `index % lane_count`:
+    /// that lane's stream issues the writeback and the H2D, and that lane's
+    /// `landed` event records their completion. `Move.lane` is written here so
+    /// the caller can wait for exactly the slab it is about to multiply.
     ///
-    /// The event lets the compute stream wait only on these copies.
+    /// **Ordering, stated as the three rules this function enforces.**
     ///
-    /// Every staging slab's event is recorded again at the end of the batch.
-    /// Recording it beside the copy that read the slab is not enough: the
-    /// writeback of a *later* move in the same batch can still be filling a
-    /// host slot, and the next batch's refill reads host slots. Move 1 of batch
-    /// N+1 waits on the event move 1 of batch N recorded, while move 2 of batch
-    /// N queued its writeback after that record, so a host slot written back at
-    /// the tail of one batch could be read by the CPU at the top of the next.
+    /// 1. *A bounce is refilled only after its own previous copy completed*
+    ///    (I-044, per lane). The host blocks on `lane.landed` before the CPU
+    ///    writes `lane.bounce`; no other lane can touch this bounce, so one
+    ///    event per lane is the whole of it.
+    /// 2. *A host slot is read into a bounce only after every copy the tier
+    ///    queued into it has completed* (I-044, per slot). With several lanes
+    ///    the previous writer of a host slot may be a different stream, so the
+    ///    wait is on `host_written[slot]` — recorded on whichever lane queued
+    ///    the writeback — and it is a *host* wait, because the read it protects
+    ///    is the CPU's. The LRU can hand a batch its own victim (move 0 evicts
+    ///    Y to make room for X, move 1 fetches Y back), which is why the event
+    ///    is per slot and not per stream: measured as expert 265 reading expert
+    ///    314's slab before this rule existed.
+    /// 3. *No slot is rewritten until the products that read it have
+    ///    completed* (stage 30). That is `compute_fence`: recorded on the
+    ///    compute stream by this function before any copy is queued, and waited
+    ///    by each lane before its first copy. It replaces the host-blocking
+    ///    `cuStreamSynchronize` the serial pipeline needed, with the same
+    ///    ordering, and it lets the host run ahead of the device instead of
+    ///    stalling at every token boundary.
     ///
-    /// **Invariant (I-044): a host slot is read into a bounce slab only after
-    /// every copy the tier queued into that slot has completed.** The LRU can
-    /// hand a batch its own victim — move 0 evicts slab Y to make room for slab
-    /// X, and move 1 fetches Y back from the host slot move 0 is still writing
-    /// it into. The host slot then holds a *torn* mixture of Y's and X's bytes
-    /// for as long as that writeback is in flight, so the CPU read at move 1
-    /// hands the device the wrong expert's weights — measured as expert 265
-    /// reading expert 314's slab, and the reason a second forward over one tier
-    /// disagreed with the oracle at O(0.3) while every individually checked
-    /// product agreed. The barrier is the writeback's completion, not a wider
-    /// pool: the same batch can always select its own victim.
-    pub fn prefetch(tier: *ExpertTier, moves: []const Move) TierError!void {
+    /// A move whose `lane` is already set is refused: the lane is the
+    /// pipeline's to assign, and a caller that pre-set it would make the
+    /// ledger lie.
+    pub fn prefetch(
+        tier: *ExpertTier,
+        moves: []Move,
+        compute: *const cuda_context.Stream,
+    ) TierError!void {
         assert(moves.len > 0);
         assert(tier.geometry.slab_bytes > 0);
+        assert(@intFromPtr(compute.handle) != 0);
 
-        for (moves, 0..) |move, index| {
-            const bounce = &tier.bounce[index % bounce_slots];
-            const free = &tier.bounce_free[index % bounce_slots];
-            // Waits for the copy that last read this staging slab; the first
-            // move waits on an event no copy has recorded, which is free. This
-            // also covers every copy an earlier *batch* queued, because each
-            // batch records both staging events after its last copy.
-            try free.synchronize();
-            // An earlier move of this batch writing back into this very host
-            // slot is the one case the staging events do not order: its
-            // writeback may still be filling the bytes about to be read.
-            var earlier: usize = 0;
-            while (earlier < index) : (earlier += 1) {
-                if (moves[earlier].host_slot == move.host_slot) {
-                    try tier.stream.synchronize();
-                    break;
-                } else {
-                    assert(moves[earlier].host_slot != move.host_slot);
-                }
+        // The fence first: everything the compute stream has queued so far is
+        // the readership of the slots this batch is about to overwrite.
+        try tier.compute_fence.record(compute);
+        const timing = tier.beginTiming();
+        if (timing) |entry| {
+            // Before the first copy on lane 0, which is always the batch's
+            // first move: `index % lane_count` starts at lane 0.
+            try entry.begin.record(&tier.lanes[0].stream);
+        }
+        for (moves, 0..) |*move, index| {
+            const lane_index: usize = index % lane_count;
+            const lane = &tier.lanes[lane_index];
+            if (move.lane != no_lane) {
+                return SwapError.bookkeeping_inconsistent;
+            } else {
+                assert(move.lane == no_lane);
             }
-            const image = bounce.slice()[0..tier.geometry.slab_bytes];
+            move.lane = @intCast(lane_index);
+            // Rule 1: this lane's bounce is free only once its own last copy
+            // completed. It is also the host's forward progress: with four
+            // lanes the CPU refills lane 3 while lanes 0-2 copy.
+            try lane.landed.synchronize();
+            // Rule 3, once per lane per batch: the first `lane_count` moves hit
+            // distinct lanes, so each lane's queue gets exactly one fence wait
+            // before its first copy.
+            if (index < lane_count) {
+                try lane.stream.wait_event(&tier.compute_fence);
+            } else {
+                assert(index >= lane_count);
+            }
+            const bounce = cuda_context.PinnedHostBuffer{
+                .pointer = lane.bounce.pointer,
+                .bytes = tier.geometry.slab_bytes,
+            };
+            const image = lane.bounce.slice()[0..tier.geometry.slab_bytes];
             if (tier.source) |source| {
                 // Mapping-backed: the cold slab is assembled out of the
                 // checkpoint's pages. This is the one CPU memcpy of the fetch
@@ -1367,6 +1588,9 @@ pub const ExpertTier = struct {
                 tier.assembled_fetches += 1;
                 assert(tier.assembled_fetches > 0);
             } else {
+                // Rule 2: the pinned host slot is readable by the CPU only
+                // after the last writeback queued into it completed.
+                try tier.awaitHostSlot(move.host_slot);
                 @memcpy(image, tier.hostSlotBytes(move.host_slot));
             }
             if (move.displaced_slab == no_slab) {
@@ -1378,54 +1602,264 @@ pub const ExpertTier = struct {
             } else {
                 const origin = tier.deviceSlot(move.device_slot);
                 const destination = tier.hostSlot(move.host_slot);
-                try tier.stream.copy_d_to_h(
+                try lane.stream.copy_d_to_h(
                     &destination,
                     &origin,
                     tier.geometry.slab_bytes,
                 );
+                try tier.noteHostWrite(move.host_slot, lane);
                 tier.writeback_bytes += tier.geometry.slab_bytes;
             }
-            const origin: cuda_context.PinnedHostBuffer = .{
-                .pointer = bounce.pointer,
-                .bytes = tier.geometry.slab_bytes,
-            };
             const destination = tier.deviceSlot(move.device_slot);
-            try tier.stream.copy_h_to_d(
+            try lane.stream.copy_h_to_d(
                 &destination,
-                &origin,
+                &bounce,
                 tier.geometry.slab_bytes,
             );
-            try free.record(&tier.stream);
+            // Recorded on the lane's own stream, after the copy that read the
+            // bounce: the host may refill it and the compute stream may read
+            // the slot once this completes.
+            try lane.landed.record(&lane.stream);
             tier.fetch_bytes += tier.geometry.slab_bytes;
         }
-        try tier.ready.record(&tier.stream);
-        // After the last writeback the batch queued, so waiting on any staging
-        // slab's event also waits for every host slot this batch filled.
-        for (&tier.bounce_free) |*free| {
-            try free.record(&tier.stream);
+        if (timing) |entry| {
+            // One end event per used lane, after that lane's last copy of this
+            // batch. `lanes_used` is what the drain reads them for.
+            const used: usize = @min(moves.len, lane_count);
+            entry.lanes_used = @intCast(used);
+            var lane_index: usize = 0;
+            while (lane_index < used) : (lane_index += 1) {
+                try entry.lane_end[lane_index].record(&tier.lanes[lane_index].stream);
+            }
         }
         assert(tier.fetch_bytes > 0);
     }
 
-    /// Pinned host bytes this tier holds: its host arena plus the rotating
-    /// bounces. Zero host slots means the cold side is the checkpoint mapping's,
+    /// Blocks the CPU until the last writeback queued into `host_slot`
+    /// completed. A mapping-backed tier has no host slots and never reaches
+    /// this; a tier whose `host_clean[slot]` is already true has nothing to
+    /// wait for, which is the common case (one writeback per eviction).
+    fn awaitHostSlot(tier: *ExpertTier, host_slot: u32) TierError!void {
+        assert(host_slot != no_slot or tier.host_slot_count == 0);
+        assert(tier.host_clean.len == tier.host_slot_count);
+
+        if (tier.host_slot_count == 0) {
+            // Mapping-backed: the bytes come from the checkpoint mapping, not
+            // from a host slot, and the move's `host_slot` is `no_slot`.
+            assert(host_slot == no_slot);
+            return;
+        } else {
+            assert(host_slot < tier.host_slot_count);
+        }
+        if (tier.host_clean[host_slot]) {
+            return;
+        } else {
+            assert(!tier.host_clean[host_slot]);
+        }
+        try tier.host_written[host_slot].synchronize();
+        tier.host_clean[host_slot] = true;
+        assert(tier.host_clean[host_slot]);
+    }
+
+    /// Records, on the lane that queued it, that a writeback into `host_slot`
+    /// is now in flight. `awaitHostSlot` is the other half.
+    fn noteHostWrite(tier: *ExpertTier, host_slot: u32, lane: *const FetchLane) TierError!void {
+        assert(tier.host_clean.len == tier.host_slot_count);
+        assert(@intFromPtr(lane.stream.handle) != 0);
+
+        if (tier.host_slot_count == 0) {
+            assert(host_slot == no_slot);
+            return;
+        } else {
+            assert(host_slot < tier.host_slot_count);
+        }
+        try tier.host_written[host_slot].record(&lane.stream);
+        tier.host_clean[host_slot] = false;
+        assert(!tier.host_clean[host_slot]);
+    }
+
+    /// Pinned host bytes this tier holds: its host arena plus one bounce per
+    /// lane. Zero host slots means the cold side is the checkpoint mapping's,
     /// and this is the whole of what the tier itself pins.
     pub fn hostAllocatedBytes(tier: *const ExpertTier) u64 {
         assert(tier.geometry.slab_stride_bytes > 0);
-        assert(tier.bounce.len == bounce_slots);
+        assert(tier.lanes.len == lane_count);
 
         return tier.host.bytes +
-            @as(u64, bounce_slots) * tier.geometry.slab_stride_bytes;
+            @as(u64, lane_count) * tier.geometry.slab_stride_bytes;
     }
 
-    /// Blocks until the prefetched slabs are on the device. The compute stream
-    /// waits on `ready` in the graph; this is the plumbing's synchronous form.
+    /// The synchronous form: fence on lane 0's own stream, fetch, then block
+    /// until every copy landed. A test or a probe that wants the bytes rather
+    /// than a pipeline uses this; the forward never does.
+    pub fn fetchAndWait(tier: *ExpertTier, moves: []Move) TierError!void {
+        assert(moves.len > 0);
+        assert(tier.geometry.slab_bytes > 0);
+
+        try tier.prefetch(moves, &tier.lanes[0].stream);
+        try tier.waitReady();
+    }
+
+    /// Blocks until every copy `prefetch` issued is on the device. The
+    /// pipelined forward never calls this — it waits per slab, on the compute
+    /// stream, through `Move.lane` — so this is the synchronous form for the
+    /// probe and for tests.
     pub fn waitReady(tier: *const ExpertTier) TierError!void {
         assert(tier.geometry.slab_bytes > 0);
         assert(tier.fetch_bytes > 0);
 
-        try tier.ready.synchronize();
+        for (&tier.lanes) |*lane| {
+            try lane.landed.synchronize();
+        }
         assert(tier.fetch_bytes > 0);
+    }
+
+    /// The compute stream's position when it reaches the batch's first product:
+    /// record it here, exactly once per batch, **before** the wait for that
+    /// slab. `exposed` is measured from this event, so it must sit on the
+    /// compute stream ahead of the first wait and behind the shared expert —
+    /// everything the fetch can legitimately hide behind.
+    pub fn recordNeed(tier: *ExpertTier, compute: *const cuda_context.Stream) TierError!void {
+        assert(@intFromPtr(compute.handle) != 0);
+        assert(tier.open_timing <= fetch_timing_slots);
+
+        if (tier.open_timing == fetch_timing_slots) {
+            // The batch's timing was dropped (no ring entry); nothing to mark.
+            return;
+        } else {
+            assert(tier.open_timing < fetch_timing_slots);
+        }
+        const timing = &tier.fetch_timings[tier.open_timing];
+        if (timing.live and !timing.need_set) {
+            try timing.need.record(compute);
+            timing.need_set = true;
+            assert(timing.need_set);
+        } else {
+            assert(!timing.live or timing.need_set);
+        }
+    }
+
+    /// Starts a timing entry for the batch about to be issued, draining the
+    /// ring first. Returns null when every entry is still in flight: the batch
+    /// is fetched anyway and counted as unmeasured, because a dropped
+    /// measurement must not become a dropped fetch.
+    fn beginTiming(tier: *ExpertTier) ?*FetchTiming {
+        assert(tier.fetch_timings.len == fetch_timing_slots);
+
+        tier.drainTimings() catch |err| {
+            std.log.warn("tier: fetch timing drain: {s}", .{@errorName(err)});
+        };
+        for (&tier.fetch_timings, 0..) |*timing, index| {
+            if (!timing.live) {
+                timing.live = true;
+                timing.need_set = false;
+                timing.lanes_used = 0;
+                tier.open_timing = @intCast(index);
+                return timing;
+            } else {
+                assert(timing.live);
+            }
+        }
+        tier.fetch_timings_dropped += 1;
+        tier.open_timing = fetch_timing_slots;
+        return null;
+    }
+
+    /// Adds every completed timing entry to the published counters and frees
+    /// it. An entry is complete when its lane ends and its `need` (or, for a
+    /// batch that never reached a product, its lane ends alone) are done.
+    fn drainTimings(tier: *ExpertTier) TierError!void {
+        assert(tier.fetch_timings.len == fetch_timing_slots);
+
+        for (&tier.fetch_timings) |*timing| {
+            if (timing.live) {
+                try tier.drainTiming(timing);
+            } else {
+                assert(!timing.live);
+            }
+        }
+    }
+
+    fn drainTiming(tier: *ExpertTier, timing: *FetchTiming) TierError!void {
+        assert(timing.live);
+        assert(timing.lanes_used <= lane_count);
+
+        if (timing.lanes_used == 0) {
+            // Nothing was issued under this entry: it cannot be measured, and
+            // it must not hold a ring slot.
+            timing.live = false;
+            return;
+        } else {
+            assert(timing.lanes_used > 0);
+        }
+        var lanes: usize = 0;
+        while (lanes < timing.lanes_used) : (lanes += 1) {
+            if (!try timing.lane_end[lanes].completed()) {
+                return;
+            } else {
+                assert(try timing.lane_end[lanes].completed());
+            }
+        }
+        if (timing.need_set and !try timing.need.completed()) {
+            return;
+        } else {
+            assert(!timing.need_set or try timing.need.completed());
+        }
+        var end_ns: u64 = 0;
+        lanes = 0;
+        while (lanes < timing.lanes_used) : (lanes += 1) {
+            const elapsed = try cuda_context.Event.elapsed_nanoseconds(
+                &timing.begin,
+                &timing.lane_end[lanes],
+            );
+            end_ns = @max(end_ns, elapsed);
+        }
+        var exposed_ns: u64 = end_ns;
+        if (timing.need_set) {
+            const need_ns = try cuda_context.Event.elapsed_nanoseconds(
+                &timing.begin,
+                &timing.need,
+            );
+            exposed_ns = if (end_ns > need_ns) end_ns - need_ns else 0;
+        } else {
+            // No product was ever marked (the synchronous `waitReady` path):
+            // the whole span was exposed.
+            assert(!timing.need_set);
+        }
+        tier.fetch_span_ns += end_ns;
+        tier.fetch_exposed_ns += exposed_ns;
+        tier.fetch_overlapped_ns += end_ns - exposed_ns;
+        tier.fetch_batches_timed += 1;
+        timing.live = false;
+        if (tier.open_timing < fetch_timing_slots and
+            &tier.fetch_timings[tier.open_timing] == timing)
+        {
+            tier.open_timing = fetch_timing_slots;
+        } else {
+            assert(tier.open_timing == fetch_timing_slots or
+                &tier.fetch_timings[tier.open_timing] != timing);
+        }
+        assert(tier.fetch_exposed_ns <= tier.fetch_span_ns);
+    }
+
+    /// Drains the timing ring after a forward, so the report's counters include
+    /// every batch the walk issued. Called when the compute stream has already
+    /// synchronised (the forward's last host copy), so everything is complete.
+    pub fn settleFetchTimings(tier: *ExpertTier) TierError!void {
+        assert(tier.fetch_timings.len == fetch_timing_slots);
+
+        try tier.drainTimings();
+        for (&tier.fetch_timings) |*timing| {
+            if (timing.live) {
+                // Not complete yet: count it as unmeasured rather than let it
+                // leak into the next forward's counters.
+                timing.live = false;
+                tier.fetch_timings_dropped += 1;
+            } else {
+                assert(!timing.live);
+            }
+        }
+        assert(tier.fetch_exposed_ns <= tier.fetch_span_ns);
     }
 };
 
@@ -2451,8 +2885,7 @@ fn prepareExperts(
     } else {
         assert(planned > 0);
     }
-    try f.tiers[rank].prefetch(moves[0..planned]);
-    try f.tiers[rank].waitReady();
+    try f.tiers[rank].fetchAndWait(moves[0..planned]);
 }
 
 /// The weights of one selected expert this rank owns, from the tier's slot.
@@ -3354,8 +3787,7 @@ test "the tier moves a cold slab to the device and writes the victim back" {
     const planned = try tier.planLayer(&.{2}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), planned);
     try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
-    try tier.prefetch(moves[0..planned]);
-    try tier.waitReady();
+    try tier.fetchAndWait(moves[0..planned]);
     try std.testing.expectEqual(slab_bytes, tier.fetch_bytes);
     try std.testing.expectEqual(slab_bytes, tier.writeback_bytes);
 
@@ -3409,8 +3841,7 @@ test "a two-move batch fetches both slabs, not the last one twice" {
     try std.testing.expectEqual(@as(u32, 2), planned);
     try std.testing.expectEqual(@as(u32, 2), moves[0].fetch_slab);
     try std.testing.expectEqual(@as(u32, 3), moves[1].fetch_slab);
-    try tier.prefetch(moves[0..planned]);
-    try tier.waitReady();
+    try tier.fetchAndWait(moves[0..planned]);
     try std.testing.expectEqual(2 * slab_bytes, tier.fetch_bytes);
     try std.testing.expectEqual(2 * slab_bytes, tier.writeback_bytes);
 
@@ -3435,45 +3866,7 @@ test "a two-move batch fetches both slabs, not the last one twice" {
     try std.testing.expectEqual(@as(u32, 2), tier.swap.hostSlotsInUse());
 }
 
-/// The time one move's two copies take on the tier's prefetch stream with
-/// nothing else queued. Three samples, the smallest: a control is a floor, not
-/// a median, and the gap it is compared against is a whole move of work.
-fn measureMoveCopiesNanos(tier: *const ExpertTier) !u64 {
-    assert(tier.geometry.slab_bytes > 0);
-    assert(tier.geometry.slab_stride_bytes >= tier.geometry.slab_bytes);
-
-    const start = try cuda_context.Event.create();
-    defer start.destroy();
-    const end = try cuda_context.Event.create();
-    defer end.destroy();
-    const host = try cuda_context.PinnedHostBuffer.allocate(
-        tier.geometry.slab_stride_bytes,
-    );
-    defer host.free();
-    const device = try cuda_context.DeviceBuffer.allocate(
-        tier.geometry.slab_stride_bytes,
-    );
-    defer device.free();
-    const source = tier.deviceSlot(0);
-    var control_ns: u64 = std.math.maxInt(u64);
-    for (0..3) |_| {
-        try start.record(&tier.stream);
-        try tier.stream.copy_d_to_h(&host, &source, tier.geometry.slab_bytes);
-        try tier.stream.copy_h_to_d(&device, &host, tier.geometry.slab_bytes);
-        try end.record(&tier.stream);
-        try end.synchronize();
-        const sample = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
-        if (sample < control_ns) {
-            control_ns = sample;
-        } else {
-            assert(sample >= control_ns);
-        }
-    }
-    assert(control_ns > 0);
-    return control_ns;
-}
-
-test "a staging slab's reuse waits for the batch's last writeback" {
+test "a batch that plans its own victim reads the writeback it queued" {
     var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
     const queried = cuda_driver.query_devices(devices[0..]);
     const device_count = queried catch |err| switch (err) {
@@ -3490,9 +3883,11 @@ test "a staging slab's reuse waits for the batch's last writeback" {
     defer context.release();
     try context.set_current();
 
-    // Three of each, so one batch plans three moves and the rotation is used at
-    // indices 0, 1, 0: the batch ends on a move whose writeback is queued
-    // *after* the event staging slab 1 recorded beside its own copy.
+    // I-044's own case, now across lanes: `{3, 0}` makes move 0 fetch slab 3
+    // (host slot 0) and write its victim, slab 0, into that same host slot;
+    // move 1 then fetches slab 0 **from the slot move 0 is still writing**, on
+    // a different lane. The refill must see the finished writeback (slab 0's
+    // pattern), never slab 3's bytes or a mixture of the two.
     const geometry = SlabGeometry{
         .slab_count = 6,
         .slab_bytes = slab_bytes,
@@ -3510,38 +3905,33 @@ test "a staging slab's reuse waits for the batch's last writeback" {
     try tier.swap.verify();
 
     var moves: [4]Move = undefined;
-    const planned = try tier.planLayer(&.{ 3, 4, 5 }, moves[0..]);
-    try std.testing.expectEqual(@as(u32, 3), planned);
-    try tier.prefetch(moves[0..planned]);
+    const planned = try tier.planLayer(&.{ 3, 0 }, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 2), planned);
+    // Move 0 evicts slab 0 into host slot 0; move 1 fetches slab 0 from it.
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 0), moves[1].fetch_slab);
+    try std.testing.expectEqual(moves[0].host_slot, moves[1].host_slot);
+    // `planLayer` clears the lane (the pipeline owns that field); `prefetch`
+    // assigns it, and these two moves must land on different lanes for the
+    // cross-lane part of the invariant to be exercised at all.
+    try std.testing.expectEqual(no_lane, moves[0].lane);
 
-    // `probe` is queued once the whole batch has been issued, so the stream
-    // time between a staging slab's event and the probe is the work still
-    // pending when the next batch refills that slab. A refill reads host
-    // memory, and the last move's writeback is queued after slab 1's event.
-    const probe = try cuda_context.Event.create();
-    defer probe.destroy();
-    try probe.record(&tier.stream);
-    try probe.synchronize();
-    const gap_ns = try cuda_context.Event.elapsed_nanoseconds(
-        &tier.bounce_free[1],
-        &probe,
-    );
+    try tier.fetchAndWait(moves[0..planned]);
 
-    // The batch still did its job, so the ordering is the only subject here.
-    try tier.waitReady();
-    const fetched = try readDeviceSlot(&tier, moves[0].device_slot);
-    defer std.testing.allocator.free(fetched);
-    try std.testing.expect(equalPattern(fetched, 0xd3));
+    try std.testing.expect(moves[0].lane != moves[1].lane);
+    try std.testing.expectEqual(@as(u8, 0), moves[0].lane);
+    try std.testing.expectEqual(@as(u8, 1), moves[1].lane);
 
-    const control_ns = try measureMoveCopiesNanos(&tier);
-    std.debug.print(
-        "prefetch ordering: staging event {d} ns before the batch ended, " ++
-            "one move of copies {d} ns\n",
-        .{ gap_ns, control_ns },
-    );
-    // A quarter of one move: recording the event beside its own copy instead of
-    // at the end of the batch leaves the last move's copies in the gap.
-    try std.testing.expect(gap_ns * 4 <= control_ns);
+    // Move 1's slot must hold slab 0's original bytes, not slab 3's.
+    const refetched = try readDeviceSlot(&tier, moves[1].device_slot);
+    defer std.testing.allocator.free(refetched);
+    // Move 0's slot holds slab 3, the slab it fetched.
+    const first = try readDeviceSlot(&tier, moves[0].device_slot);
+    defer std.testing.allocator.free(first);
+    try std.testing.expect(equalPattern(refetched, 0xa0));
+    try std.testing.expect(equalPattern(first, 0xd3));
+    try std.testing.expectEqual(2 * slab_bytes, tier.fetch_bytes);
+    try std.testing.expectEqual(2 * slab_bytes, tier.writeback_bytes);
 }
 
 test "four ranks copy to each other and the matrix lands in bench/comm.json" {
@@ -3749,8 +4139,7 @@ test "four ranks run the tiny forward and reproduce the single-device greedy ids
     const planned = try forward.tiers[0].planLayer(&.{wanted}, moves[0..]);
     try std.testing.expect(planned >= 1);
     const before = forward.tiers[0].fetch_bytes;
-    try forward.tiers[0].prefetch(moves[0..planned]);
-    try forward.tiers[0].waitReady();
+    try forward.tiers[0].fetchAndWait(moves[0..planned]);
     try std.testing.expect(forward.tiers[0].residentSlot(wanted) != null);
     try std.testing.expect(forward.tiers[0].fetch_bytes > before);
 
@@ -3831,8 +4220,8 @@ fn readDeviceSlot(tier: *const ExpertTier, device_slot: u32) ![]u8 {
     );
     defer staged.free();
     const source = tier.deviceSlot(device_slot);
-    try tier.stream.copy_d_to_h(&staged, &source, tier.geometry.slab_bytes);
-    try tier.stream.synchronize();
+    try tier.lanes[0].stream.copy_d_to_h(&staged, &source, tier.geometry.slab_bytes);
+    try tier.lanes[0].stream.synchronize();
     const bytes = try std.testing.allocator.alloc(u8, tier.geometry.slab_bytes);
     @memcpy(bytes, staged.slice()[0..tier.geometry.slab_bytes]);
     assert(bytes.len == tier.geometry.slab_bytes);

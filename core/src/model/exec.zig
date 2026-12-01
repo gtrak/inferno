@@ -3152,7 +3152,18 @@ pub const Model = struct {
         assert(top_k > 0);
 
         try self.loadedRouter(layer, tokens);
-        try self.loadedSharedExpert(layer, tokens);
+        // The route is downloaded **before** the shared expert is launched, and
+        // that order is load-bearing for the fetch pipeline (I-060). The ids
+        // are what the tier plans its fetch from, so every kernel queued before
+        // the download is a kernel the fetch cannot overlap; downloading first
+        // makes the router's own wait the only one. The shared expert's launch
+        // then goes *inside* the first batch's loop, after that batch's
+        // `prepare` and before its products: `prepare` records the tier's
+        // compute fence on this stream, so the fetch lanes wait for the previous
+        // layer's products and not for the shared expert, which runs on the
+        // compute stream while the copies run on the lanes. Nothing about the
+        // arithmetic changes - the shared expert writes its own buffers and the
+        // combine reads both halves after every product is queued.
         try moe.launchRouterTopk(
             &self.moe_kernels,
             &self.ple.stream,
@@ -3192,6 +3203,14 @@ pub const Model = struct {
                 const batch = selected[first..end];
                 assert(batch.len <= provider.capacity);
                 try provider.prepare(provider.user, layer.index, batch);
+                // Once per layer, between the first batch's `prepare` (which
+                // records the compute fence) and its products. See the note at
+                // the top of this function.
+                if (token == 0 and first == 0) {
+                    try self.loadedSharedExpert(layer, tokens);
+                } else {
+                    assert(token != 0 or first != 0);
+                }
                 for (batch) |expert| {
                     switch (provider.purpose) {
                         .slab => try self.routedExpertSlab(
