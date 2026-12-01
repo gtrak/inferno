@@ -109,6 +109,33 @@ pub const rank_count: u32 = placement.rank_count;
 /// a slab count.
 pub const workspace_bytes: u64 = 88 << 20;
 
+/// The token bound the 88 MiB above was measured at: the PLE block's own
+/// per-token buffers were 19.7 MB of it.
+const workspace_measured_tokens: u32 = 66;
+
+/// Free VRAM the forward needs beside the arena at `layout`'s chunk.
+///
+/// `workspace_bytes` is measured at a 66-token forward and already carries the
+/// PLE block's per-token buffers (`ple.Block.init` allocates them outside the
+/// arena). A larger chunk grows them by `pleBlockBytes`'s per-token term, and a
+/// workspace that ignored the growth died as `openPle: driver_out_of_memory` on
+/// the first 286-token load — the far-end allocation failure this file's own
+/// docstring warns about three times.
+pub fn workspaceBytes(layout: placement.CombineLayout) u64 {
+    assert(workspace_bytes > 0);
+    assert(placement.prefillChunkTokens(layout) > 0);
+
+    const chunk = placement.prefillChunkTokens(layout);
+    const grown = placement.pleBlockBytes(chunk);
+    const measured = placement.pleBlockBytes(workspace_measured_tokens);
+    if (grown <= measured) {
+        return workspace_bytes;
+    } else {
+        assert(grown > measured);
+    }
+    return workspace_bytes + (grown - measured);
+}
+
 /// A slab id that is not an expert slab.
 pub const no_slab: u32 = std.math.maxInt(u32);
 
@@ -1263,8 +1290,9 @@ fn planRank(
         .slab_bytes = slab_bytes_total,
         .slab_count = accounting.slab_count,
         .context_tokens = context_tokens,
-        .workspace_bytes = workspace_bytes + page_pad,
+        .workspace_bytes = workspaceBytes(placement.CombineLayout.forMode(mode)) + page_pad,
         .modules_bytes = modules_bytes,
+        .layout = placement.CombineLayout.forMode(mode),
     });
     const extents = try collectExtents(
         allocator,
@@ -1287,12 +1315,12 @@ fn planRank(
     const reserved = record.kv_bytes + record.state_bytes;
     assert(reserved > 0);
     const arena_bytes = state_offset + reserved;
-    if (arena_bytes + workspace_bytes > vram_bytes) {
+    if (arena_bytes + workspaceBytes(.expert) > vram_bytes) {
         // `placeMeasured` chose the hot set with the workspace already paid,
         // so this cannot trip unless the arithmetic drifted.
         return placement.PlacementError.rank_exceeds_vram;
     } else {
-        assert(arena_bytes + workspace_bytes <= vram_bytes);
+        assert(arena_bytes + workspaceBytes(.expert) <= vram_bytes);
     }
     var resident: u64 = 0;
     for (extents) |extent| {
@@ -2361,33 +2389,37 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     //    again at I-031 M2 when the forward bound rose to 66 tokens: 447,606,784
     //    B more forward state and 37,748,736 B more workspace cost 175 hot
     //    slabs (3,371 -> 3,196), 484 MB of the reservation the plan was not
-    //    carrying.
+    //    carrying. I-051 moved it 3,196 -> 3,198: the expert-parallel layout
+    //    keeps the `[num_experts]` combine buffer, but the rank's own per-token
+    //    term still lost the bf16 head staging row, so its forward scratch is
+    //    4,919,296 B smaller and two slabs fit. The single-rank layout, whose
+    //    chunk is 448, is the one that spends 253 MB more.
     try std.testing.expectEqual(
-        @as(u32, 3_196),
+        @as(u32, 3_198),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 2. The same checkpoint at the target context: KV costs 2,419 slabs, which
     //    is why a 4,096-token plan must never be read as a 262k one.
     try std.testing.expectEqual(
-        @as(u32, 500),
+        @as(u32, 502),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
     //    requant is worth 2,132 slabs on its own.
     try std.testing.expectEqual(
-        @as(u32, 5_065),
+        @as(u32, 5_066),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
     try std.testing.expectEqual(
-        @as(u32, 2_510),
+        @as(u32, 2_512),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
     //    requantised, 600 slabs stay cold, which is the measured case for the
     //    cold tier rather than a preference.
     try std.testing.expectEqual(
-        @as(u32, 5_366),
+        @as(u32, 5_368),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.

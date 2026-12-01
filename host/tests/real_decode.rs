@@ -116,7 +116,8 @@ fn secs(nanoseconds: u64) -> f64 {
 fn report_attribution(label: &str, report: &inferno_host::load::ForwardReport) {
     eprintln!(
         "  {label}: {} tokens, wall {:.3} s = MoE lap {:.3} s [tier cold fetch {:.3} s over {} slabs, \
-         expert products {:.3} s] + rest {:.3} s",
+         expert products {:.3} s] + rest {:.3} s, of which the head {:.3} s \
+         ({} us/row)",
         report.tokens,
         secs(report.elapsed_ns),
         secs(report.moe_ns),
@@ -124,6 +125,8 @@ fn report_attribution(label: &str, report: &inferno_host::load::ForwardReport) {
         report.cold_fetches,
         secs(report.moe_ns.saturating_sub(report.cold_fetch_ns)),
         secs(report.elapsed_ns.saturating_sub(report.moe_ns)),
+        secs(report.head_ns),
+        report.head_ns / u64::from(report.tokens.max(1)) / 1_000,
     );
 }
 
