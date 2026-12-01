@@ -335,3 +335,24 @@ against: prefix 5/5, scale 0.8483–0.9984x, KL 5.3212e-2, crosscheck 5/5; natur
 - Never validate a GPU path against another GPU path — `ref/` or published goldens only.
 - Brief with measured numbers and invite the worker to **refute the brief**: five of my briefed assumptions were
   wrong tonight and every one was caught by the lane reading the code first.
+
+## RESUMED 2026-12-01 (after a pause of ~5 days and a second reboot)
+
+**Box state:** up 2d18h; the competitor engine ("basalt", `/home/gary/opt/basalt`, the engine whose 100-150 tok/s
+decode and ~5,000 tok/s prefill are the bar) **auto-started 3 minutes after boot and held ~15.7 GB on every card**.
+Stopped cleanly with SIGTERM on its three processes (serve.server + basalt-vision + basalt --serve); all four GPUs now
+read **2 MiB**, 53 GB RAM free, **93 GB disk free** (was 45 GB). The box is clean for the first time.
+
+**Tree:** `main` clean at `f1c884c` (I-057 doc). All four slots moved to main and clean. Gates re-run on the resumed
+box: **`--core-only` 2m17, `--rust-only` 25 s, both passed.**
+
+**Lane P in flight (slot-2, `e066599e`):** step 0 measures a **decode step at M=1**, which we have never had — every
+number so far is a 66-token prefill where dense weights are amortised 66x. That number decides whether FP8 dense
+(I-057: 20.2 -> 8.0 ms/token at M=1) or the tier is the next lever. Step 1 is **I-051**: right-size the oracle-shaped
+scratch (5.00 of the 7.06 MiB/token is the reference's `[512][token][hidden]` combine) so the chunk goes 66 -> ~630,
+which both frees the VRAM I-049 needs and lifts the grouped-MoE M per expert from 1.9 toward 12.
+
+**Note on a premise I checked while taking basalt down:** the tiny fetch pool is **not** basalt's fault. Our own plan
+allocates a 15.27 GiB arena (92 % of the card) for hot slabs + state + KV, which is why only ~39 MB is left beside it
+for the pool. Basalt being down removes tenant noise and PCIe contention, not the pool constraint — I-051 then I-049
+remain the fix.
