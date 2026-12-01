@@ -24,6 +24,16 @@ const ENV_PREFIX: &str = "INFERNO_";
 /// and `INFERNO_LOG__FORMAT` are unaffected - only the exact bare name is dropped.
 const LOG_FILTER_VARIABLE: &str = "log";
 
+/// The bare `INFERNO_HOT_SLABS` name, also not a configuration key.
+///
+/// The engine reads it (`weights/shard.zig::hotSlabRequest`) as the hot/pool
+/// split's tuning input, the same way the core reads `INFERNO_GUARD_BANDS` and
+/// `INFERNO_MODEL_DIR`. `deny_unknown_fields` would otherwise abort startup on
+/// a variable no config field names, so the env layer drops this exact name
+/// instead of folding it onto a `hot_slabs` key. Nested keys (`INFERNO_HOT_SLABS__X`)
+/// are not documented and still refuse.
+const HOT_SLABS_VARIABLE: &str = "hot_slabs";
+
 /// Where a configuration value came from, for the startup log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueSource {
@@ -140,12 +150,13 @@ fn default_model_path() -> PathBuf {
 
 /// The `INFERNO_*` environment layer: `INFERNO_A__B` maps onto the `a.b` key.
 ///
-/// `ignore` runs after `split`, so it drops exactly the bare `log` name and
-/// every nested `log__*` key still reaches the `[log]` section.
+/// `ignore` runs after `split`, so it drops exactly the bare `log` and
+/// `hot_slabs` names; every nested `log__*` key still reaches the `[log]`
+/// section, and nested `hot_slabs__*` keys still refuse as unknown fields.
 fn env_layer() -> Env {
     Env::prefixed(ENV_PREFIX)
         .split("__")
-        .ignore(&[LOG_FILTER_VARIABLE])
+        .ignore(&[LOG_FILTER_VARIABLE, HOT_SLABS_VARIABLE])
 }
 
 impl Default for Config {

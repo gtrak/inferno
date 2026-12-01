@@ -31,7 +31,19 @@ type RowRanges = Vec<(u32, u64, u64)>;
 const CONTEXT_TOKENS: u32 = 4_096;
 
 /// The recorded load baseline, measured on this machine with nothing else
-/// holding a CUDA context: 62,629,923,456 B in 39,418 extents per rank.
+/// holding a CUDA context: 32,592,875,520 B in 6,826 extents per rank.
+///
+/// **Lane Q (I-049's first move, 2026-12-01) moved every number here.** The
+/// hot prefix the walk produces is a *layer* prefix (`walkExperts` numbers
+/// slabs `layer * 128 + local`), so the old rule (keep every slab that fits)
+/// spent 3,196 slabs on layers 0-24 while layers 25-47 were entirely cold and
+/// the fetch pool held 10 slabs. The plan now keeps one token's route hot
+/// (`placement.hot_slab_preferred` = 480) and the pool takes the returned
+/// 2,716 slabs; the sweep measured cold fetches 5,011 -> 3,492 over a 16-token
+/// prefill and 3,041 -> 1,511 over seven decode steps, ids unchanged. A rank
+/// therefore copies 8,148,218,880 B in 6,826 extents. **The hot count is a
+/// policy count now, not the capacity**, so the resident set no longer moves
+/// with the measured modules' page rounding.
 ///
 /// **I-031 M2 raised the forward bound from 5 to 66 tokens** so one prefill can
 /// score ten natural-text rows behind the 55-token chat-template prefix. The
@@ -60,16 +72,17 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// 15,657,480,864 B resident a rank. The totals below are recomputed from that
 /// plan, not loosened.
 ///
-/// The resident set and the extent count follow **free VRAM** — one more slab
-/// fitting moves both — so they are only held to these figures when the
-/// measured free VRAM is the baseline's. Anything else is reported as a
-/// difference, because a difference here is a finding and not a tolerance. The
-/// totals below them are properties of the checkpoint and are always held.
+/// The resident set and the extent count follow **free VRAM** only below one
+/// route's worth (a rank too small for the policy's 480 slabs clamps to what
+/// fits), so they are only held to these figures when the measured free VRAM
+/// is the baseline's. Anything else is reported as a difference, because a
+/// difference here is a finding and not a tolerance. The totals below them are
+/// properties of the checkpoint and are always held.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 39_418;
-const BASELINE_RESIDENT: u64 = 15_657_480_864;
-const BASELINE_TOTAL: u64 = 62_629_923_456;
-const BASELINE_HOT_SLABS: u32 = 3_196;
+const BASELINE_EXTENTS: u64 = 6_826;
+const BASELINE_RESIDENT: u64 = 8_148_218_880;
+const BASELINE_TOTAL: u64 = 32_592_875_520;
+const BASELINE_HOT_SLABS: u32 = 480;
 
 /// Properties of the checkpoint itself: 132.6 GB of payload, 11 shards, and the
 /// two accounting figures that do not depend on how much VRAM is free.
@@ -178,24 +191,21 @@ fn the_rust_parse_agrees_with_the_zig_walk_on_every_extent() {
         assert_eq!(RANK_FIXED, plan.fixed_bytes, "rank {rank}: fixed region");
         assert_eq!(SLAB_COUNT, plan.slab_count, "rank {rank}: slabs owned");
         if plan.vram_bytes == BASELINE_FREE_VRAM {
-            // A rank's measured modules term moves by a page between plans, so
-            // its hot set is the baseline's or the baseline plus a whole slab —
-            // never a partial one, and the extent count must follow it exactly.
-            // This is the rule stage L recorded for `load_real`, stated per rank.
-            assert!(
-                plan.resident_bytes >= BASELINE_RESIDENT,
-                "rank {rank}: the resident set is below the baseline"
-            );
-            let extra = plan.resident_bytes - BASELINE_RESIDENT;
+            // The hot count is the plan's policy count, not the capacity, so
+            // the resident set and the extent count are exact here: a page of
+            // module drift can no longer buy or cost a slab. This is the rule
+            // `load_real` applies to a rank, stated per rank.
             assert_eq!(
-                0,
-                extra % SLAB_BYTES,
-                "rank {rank}: {extra} B is not a whole number of slabs"
+                BASELINE_RESIDENT, plan.resident_bytes,
+                "rank {rank}: the resident set is not the baseline's"
             );
             assert_eq!(
-                BASELINE_EXTENTS + extra / SLAB_BYTES * 12,
-                plan.extents,
+                BASELINE_EXTENTS, plan.extents,
                 "rank {rank}: the extent count does not follow the hot set"
+            );
+            assert_eq!(
+                BASELINE_HOT_SLABS, plan.hot_slabs,
+                "rank {rank}: the hot set is not one token's route"
             );
         } else {
             eprintln!(
@@ -230,27 +240,18 @@ fn the_rust_parse_agrees_with_the_zig_walk_on_every_extent() {
         .iter()
         .all(|(_, plan, _)| plan.vram_bytes == BASELINE_FREE_VRAM)
     {
-        // The fleet total follows the hot sets, and a rank's *measured* modules
-        // term moves by a page between plans, which fits one more slab (I-043's
-        // class). So the total is held to the baseline **plus whole slabs**, and
-        // the difference has to land exactly there: the same rule `load_real`
-        // applies to a rank, stated over the fleet.
+        // The fleet total is the per-rank figure four times: the hot set is a
+        // policy count, so there is no per-rank module-page drift to absorb.
         let hot_total: u64 = all_ranks
             .iter()
             .map(|(_, plan, _)| u64::from(plan.hot_slabs))
             .sum();
-        let baseline_hot = u64::from(BASELINE_HOT_SLABS) * 4;
-        assert!(
-            hot_total >= baseline_hot,
-            "the fleet lost slabs: {hot_total}"
-        );
-        let extra = hot_total - baseline_hot;
+        assert_eq!(u64::from(BASELINE_HOT_SLABS) * 4, hot_total);
         assert_eq!(
-            BASELINE_TOTAL + extra * SLAB_BYTES,
-            resident_total,
-            "the fleet's resident set is the baseline plus {extra} whole slabs"
+            BASELINE_TOTAL, resident_total,
+            "the fleet's resident set is not the baseline"
         );
-        assert_eq!(BASELINE_EXTENTS * 4 + extra * 12, extents_total);
+        assert_eq!(BASELINE_EXTENTS * 4, extents_total);
     }
     eprintln!(
         "checkpoint: {} B payload, {} B on device (one copy), {} B mapped, {} B deferred; \
