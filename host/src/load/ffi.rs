@@ -486,6 +486,10 @@ pub struct ForwardReport {
     /// `elapsed_ns - moe_ns` is attention, PLE, the gather, the head and the
     /// checks: I-053's attribution, measurable per forward.
     pub moe_ns: u64,
+    /// The head's own lap, over `tokens` rows. Divide by `tokens` against a run
+    /// at a different token count to see whether the head streams its
+    /// `lm_head` slice once per token or once per chunk.
+    pub head_ns: u64,
 }
 
 /// The mirror of `model/loaded.zig`'s `PrefillLimits`: the three numbers a

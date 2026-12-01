@@ -131,6 +131,12 @@ pub const Scope = struct {
     }
 };
 
+/// Which rows the `moe_expert_out` combine buffer carries, and therefore what
+/// a routed expert's product is addressed by. The one statement of the choice
+/// is `mem/placement.zig`'s, because the plan's reservation is what spends it;
+/// this is the forward's spelling of the same name.
+pub const CombineLayout = placement.CombineLayout;
+
 /// Bytes one indexed-attention layer's keys hold: `arena` rows of
 /// `num_key_value_heads * head_dim` bf16 values.
 fn attentionKeyBytes(config: fixtures.RefConfig, arena: u64) u64 {
@@ -209,6 +215,8 @@ pub const State = struct {
     /// state sized for one token (the real path's stage) sets this to 1 and
     /// every buffer below shrinks with it.
     tokens_max: u32,
+    /// Which combine layout `moe_expert_out` carries; see `CombineLayout`.
+    combine_layout: CombineLayout,
     /// The layers this state holds caches for.
     scope: Scope,
     /// Non-null when the buffers are carved out of the placement's reserved
@@ -323,8 +331,14 @@ pub const State = struct {
     /// f32 `[tokens, 2 * intermediate]` and `[tokens, intermediate]`.
     moe_gate_up: cuda_context.DeviceBuffer,
     moe_act: cuda_context.DeviceBuffer,
-    /// f32 `[experts, tokens, hidden]`.
+    /// f32 `[combine_layout.rows()][tokens, hidden]`: see `CombineLayout` for
+    /// which rows and what addresses them.
     moe_expert_out: cuda_context.DeviceBuffer,
+    /// u32 `[tokens, top_k]`: router **slots**, `0..top_k` in order, the same
+    /// pattern for every token. The combine reads it as its index array when
+    /// the layout is `.slot`, which is what makes a `[top_k]` buffer read the
+    /// row the slot names rather than the row the expert id names.
+    moe_slots: cuda_context.DeviceBuffer,
     /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`, and
     /// the gated shared output `[tokens, hidden]`.
     moe_shared_gate_up: cuda_context.DeviceBuffer,
@@ -358,6 +372,10 @@ pub const State = struct {
             plan,
             config.max_position_embeddings,
             tokens_max,
+            // The fixture forward computes every expert and the expert-parallel
+            // gather addresses a peer's product by expert id, so its combine
+            // buffer is the one shape that serves both.
+            .expert,
             scope,
             null,
         );
@@ -374,6 +392,7 @@ pub const State = struct {
         plan: plan_module.Plan,
         context_tokens: u32,
         token_bound: u32,
+        combine_layout: CombineLayout,
         scope: Scope,
         carve: ?Carve,
     ) !State {
@@ -381,6 +400,10 @@ pub const State = struct {
         assert(plan.layer_count == config.num_hidden_layers);
         assert(context_tokens > 0);
         assert(token_bound > 0);
+        assert(combine_layout.rows(
+            config.num_experts,
+            config.num_experts_per_tok,
+        ) > 0);
 
         scope.check(config.num_hidden_layers);
         if (carve) |reserved| {
@@ -393,7 +416,10 @@ pub const State = struct {
             // end (state, workspace, kernel modules).
             assert(reserved.buffer.bytes ==
                 placement.kvBytesPerRank(context_tokens) +
-                    placement.stateBytesPerRank(context_tokens));
+                    placement.stateBytesPerRank(
+                        context_tokens,
+                        combine_layout,
+                    ));
             // One spelling of the per-layer sizes: the config's shapes and the
             // plan's constants must be the same arithmetic for both kinds.
             assert(cacheBytes(config, .linear_attention, context_tokens) ==
@@ -414,6 +440,7 @@ pub const State = struct {
             .plan = plan,
             .arena_length = arena_length,
             .tokens_max = token_bound,
+            .combine_layout = combine_layout,
             .scope = scope,
             .carve = carve,
             .allocations = std.ArrayList(cuda_context.DeviceBuffer).init(allocator),
@@ -473,6 +500,7 @@ pub const State = struct {
             .moe_gate_up = undefined,
             .moe_act = undefined,
             .moe_expert_out = undefined,
+            .moe_slots = undefined,
             .moe_shared_gate_up = undefined,
             .moe_shared_act = undefined,
             .moe_shared_out = undefined,
@@ -493,9 +521,32 @@ pub const State = struct {
                     state.plan.layer(@intCast(index)).kind;
                 layers += cacheBytes(config, kind, arena_length);
             }
+            // The derivation, printed once and from one table: what one token of
+            // forward scratch costs, the part that does not scale with the token
+            // bound, the bound itself, and the budget the bound was divided out
+            // of. `placement.forwardBufferBytes` is that arithmetic, and this
+            // print is the only place a reader has to look to check it.
+            const spent = placement.forwardBufferBytes(combine_layout);
+            const measured = carved.cursor -
+                placement.ropeBytesPerRank(context_tokens) - layers;
+            std.debug.print(
+                "loaded: forward scratch: {d} B/token x {d} tokens + {d} B " ++
+                    "once + {d} B alignment = {d} B (carve spent {d} B), against " ++
+                    "the {d} B the 66-token bound spent, which fits {d} tokens\n",
+                .{
+                    placement.forwardScratchPerToken(combine_layout),
+                    token_bound,
+                    placement.forward_scratch_fixed,
+                    placement.forwardScratchAlignment(combine_layout),
+                    spent,
+                    measured,
+                    placement.forward_scratch_budget,
+                    placement.fitsBudget(combine_layout),
+                },
+            );
             assert(carved.cursor == layers +
                 placement.ropeBytesPerRank(context_tokens) +
-                placement.forward_buffer_bytes);
+                spent);
         } else {
             assert(carve == null);
         }
@@ -642,11 +693,13 @@ pub const State = struct {
         self.gdn_normed = try self.push("gdn_normed", tokens * value_dim * 2);
         self.gdn_normed_f32 = try self.push("gdn_normed_f32", tokens * value_dim * 4);
         self.gdn_stage_bf16 = try self.push("gdn_stage_bf16", tokens * hidden * 2);
-        // The real head is a row slice of the vocabulary; the fixture's is the
-        // whole table. Sized for the vocabulary so one bound covers both.
+        // One row, not `tokens`: the head writes this buffer per token and
+        // reads it back immediately (`forwardHeadBf16`'s widen, `runHeadOnly`'s
+        // download), so a row per token is `tokens - 1` rows of scratch nothing
+        // ever reads. It is staging, not a result.
         self.head_bf16 = try self.push(
             "head_bf16",
-            tokens * self.config.vocab_size * 2,
+            self.config.vocab_size * 2,
         );
 
         self.attn_query = try self.push("attn_query", tokens * width * 4);
@@ -673,7 +726,14 @@ pub const State = struct {
         self.moe_weights = try self.push("moe_weights", tokens * top_k * 4);
         self.moe_gate_up = try self.push("moe_gate_up", tokens * 2 * intermediate * 4);
         self.moe_act = try self.push("moe_act", tokens * intermediate * 4);
-        self.moe_expert_out = try self.push("moe_expert_out", experts * tokens * hidden * 4);
+        self.moe_expert_out = try self.push(
+            "moe_expert_out",
+            self.combine_layout.rows(
+                self.config.num_experts,
+                self.config.num_experts_per_tok,
+            ) * tokens * hidden * 4,
+        );
+        self.moe_slots = try self.push("moe_slots", tokens * top_k * 4);
         self.moe_shared_gate_up = try self.push("moe_shared_gate_up", tokens * 2 * shared * 4);
         self.moe_shared_act = try self.push("moe_shared_act", tokens * shared * 4);
         self.moe_shared_out = try self.push("moe_shared_out", tokens * hidden * 4);

@@ -1055,9 +1055,10 @@ pub const Model = struct {
     ///
     /// `token_bound` is how many tokens one forward may cover, and it is the
     /// caller's number because the reservation is: every forward buffer below is
-    /// `token_bound` rows, and one token of them is 7.3 MB at this model's
-    /// geometry (the MoE combine buffer alone is 5.2 MB of it). The callers that
-    /// raise it raise the plan's reservation with it.
+    /// `token_bound` rows. `combine_layout` is which rows the routed MoE's
+    /// combine buffer carries — see `mem/placement.zig`'s `CombineLayout`, which
+    /// is also the plan term the reservation spends, so the bound, the layout
+    /// and the bytes are one decision and not three.
     pub fn initLoaded(
         self: *Model,
         allocator: std.mem.Allocator,
@@ -1066,6 +1067,7 @@ pub const Model = struct {
         loaded: Loaded,
         context_tokens: u32,
         token_bound: u32,
+        combine_layout: state_module.CombineLayout,
         state_region: cuda_context.DeviceBuffer,
         scope: state_module.Scope,
     ) !void {
@@ -1073,6 +1075,10 @@ pub const Model = struct {
         assert(context_tokens > 0);
         assert(token_bound > 0);
         assert(allocator.vtable != undefined);
+        assert(combine_layout.rows(
+            config.num_experts,
+            config.num_experts_per_tok,
+        ) > 0);
         loaded.check();
 
         const plan = try plan_module.Plan.init(config);
@@ -1133,6 +1139,7 @@ pub const Model = struct {
             plan,
             context_tokens,
             token_bound,
+            combine_layout,
             scope,
             .{ .buffer = state_region },
         );
@@ -1155,6 +1162,7 @@ pub const Model = struct {
         // until then. A loaded model frees and resets only what it opened
         // (`release`, `reset`), which `ple_open` is the one statement of.
         try self.allocateHostScratch();
+        try self.fillMoeSlots();
         assert(self.state.length == 0);
         assert(self.state.scope.count == scope.count);
         // The carve is the one number that says whether the reservation is being
@@ -1571,6 +1579,31 @@ pub const Model = struct {
     }
 
     /// Allocates the host scratch a forward writes into.
+    /// Writes the router-slot index array the combine reads when the state's
+    /// layout is `.slot`.
+    ///
+    /// `model_moe_combine` computes `expert_out[indices[token * top_k + slot] *
+    /// tokens + token]`, so a `[top_k]` buffer needs the *slot* there rather than
+    /// the expert id `moe_indices` holds. The pattern is the same for every
+    /// token (`0..top_k` in order) and never changes, so it is written once at
+    /// open: fifteen values per token at this model's route, one upload.
+    pub fn fillMoeSlots(self: *Model) !void {
+        assert(self.state.tokens_max > 0);
+        assert(self.config.num_experts_per_tok > 0);
+
+        const top_k: usize = self.config.num_experts_per_tok;
+        const count: usize = @as(usize, self.state.tokens_max) * top_k;
+        const slots = try self.allocator.alloc(u32, count);
+        defer self.allocator.free(slots);
+        for (slots, 0..) |*entry, index| {
+            assert(index < count);
+            entry.* = @intCast(index % top_k);
+        }
+        const bytes = std.mem.sliceAsBytes(slots[0..count]);
+        assert(bytes.len == count * @sizeOf(u32));
+        try self.state.uploadRaw(&self.state.moe_slots, bytes);
+    }
+
     fn allocateHostScratch(self: *Model) !void {
         assert(self.state.tokens_max > 0);
         assert(self.config.hidden_size > 0);
@@ -1623,6 +1656,12 @@ pub const Model = struct {
 
         try self.state.reset();
         try self.fillRopeTables();
+        // `State.reset` zeroes every forward buffer, `moe_slots` among them, so
+        // the slot pattern the combine reads is rewritten here. Without this the
+        // combine reads ten zeroes — every token sums slot 0's product ten times
+        // — which is finite, plausible and wrong: it took the quality gate's
+        // top-1 agreement from 5/5 to 3/5 with a mean KL of 4.03.
+        try self.fillMoeSlots();
         if (self.ple_open) {
             assert(self.ple_block.capacity_tokens > 0);
             try self.ple_block.reset();
@@ -2364,6 +2403,57 @@ pub const Model = struct {
         assert(last.bytes == vocab * 4);
     }
 
+    /// One token's head product: `stream_bf16[token]` through this rank's
+    /// `lm_head` slice, widened into `logits[token]` at the slice's vocabulary
+    /// offset.
+    ///
+    /// **The bf16 product is one row of staging, not `[tokens, rows].** It is
+    /// written and widened immediately, so a row per token would be scratch
+    /// nothing reads: at a 297-token bound that was 294 MB of the reservation.
+    /// Splitting it out is also what lets `runHeadOnly` download a row per token
+    /// instead of holding every row at once.
+    fn forwardHeadRow(self: *Model, loaded: Loaded, token: u32, tokens: u32) !void {
+        assert(token < tokens);
+        assert(loaded.head.cols == self.config.hidden_size);
+        assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
+
+        const rows: u32 = loaded.head.rows;
+        const hidden: u64 = self.config.hidden_size;
+        const x = state_module.view(
+            &self.state.stream_bf16,
+            @as(u64, token) * hidden * bf16_bytes,
+            hidden * bf16_bytes,
+        );
+        const y = state_module.view(
+            &self.state.head_bf16,
+            0,
+            @as(u64, rows) * bf16_bytes,
+        );
+        assert(self.state.head_bf16.bytes >= @as(u64, rows) * bf16_bytes);
+        try gemv.launchGemvBf16(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &loaded.head.data,
+            &x,
+            &y,
+            rows,
+            @intCast(hidden),
+        );
+        const target = state_module.view(
+            &self.state.logits,
+            @as(u64, token) * self.config.vocab_size * 4 +
+                @as(u64, loaded.head_first) * 4,
+            @as(u64, rows) * 4,
+        );
+        try moe.launchConvertF32(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &y,
+            rows,
+            &target,
+        );
+    }
+
     /// The BF16 head over `[tokens, hidden]` of `stream_bf16`: one
     /// `gemv_bf16` per row against this rank's `lm_head` slice, widened into
     /// `logits` at the slice's vocabulary offset.
@@ -2382,41 +2472,8 @@ pub const Model = struct {
         assert(loaded.head.cols == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
 
-        const rows: u32 = loaded.head.rows;
-        const hidden: u64 = self.config.hidden_size;
         for (0..tokens) |token| {
-            const x = state_module.view(
-                &self.state.stream_bf16,
-                @as(u64, @intCast(token)) * hidden * bf16_bytes,
-                hidden * bf16_bytes,
-            );
-            const y = state_module.view(
-                &self.state.head_bf16,
-                @as(u64, @intCast(token)) * rows * bf16_bytes,
-                @as(u64, rows) * bf16_bytes,
-            );
-            try gemv.launchGemvBf16(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &loaded.head.data,
-                &x,
-                &y,
-                rows,
-                @intCast(hidden),
-            );
-            const target = state_module.view(
-                &self.state.logits,
-                @as(u64, @intCast(token)) * self.config.vocab_size * 4 +
-                    @as(u64, loaded.head_first) * 4,
-                @as(u64, rows) * 4,
-            );
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &y,
-                rows,
-                &target,
-            );
+            try self.forwardHeadRow(loaded, @intCast(token), tokens);
         }
         if (gather) {
             const cluster = self.cluster orelse return error.ClusterAbsent;
@@ -3010,11 +3067,20 @@ pub const Model = struct {
         const logit = layer.params.shared_gate orelse
             return error.LayerNotBound;
         assert(out.bytes >= @as(u64, tokens) * self.config.hidden_size * 4);
+        // The combine's index array and the buffer's layout are one choice:
+        // `.slot` reads the slot out of `moe_slots`, `.expert` the expert id out
+        // of `moe_indices`. Passing the other one reads another expert's
+        // product, so the two are selected together and nowhere else.
+        const index = switch (self.state.combine_layout) {
+            .slot => self.state.moe_slots.pointer,
+            .expert => self.state.moe_indices.pointer,
+        };
+        assert(index != 0);
         try glue.launchMoeCombine(
             &self.glue_kernels,
             self.ple.stream.handle,
             self.state.moe_expert_out.pointer,
-            self.state.moe_indices.pointer,
+            index,
             self.state.moe_weights.pointer,
             self.state.moe_shared_out.pointer,
             logit.pointer,
@@ -3132,6 +3198,7 @@ pub const Model = struct {
                             provider,
                             layer.index,
                             expert,
+                            self.state.combine_layout.combineRow(first, batch, expert),
                             token,
                             tokens,
                         ),
@@ -3144,6 +3211,7 @@ pub const Model = struct {
                             try self.routedExpertRow(
                                 weights,
                                 expert,
+                                self.state.combine_layout.combineRow(first, batch, expert),
                                 token,
                                 tokens,
                                 provider,
@@ -3158,7 +3226,10 @@ pub const Model = struct {
         assert(self.state.stream_out.bytes >=
             @as(u64, tokens) * hidden * 4);
         assert(self.state.moe_expert_out.bytes >=
-            @as(u64, self.config.num_experts) * tokens * hidden * 4);
+            @as(u64, self.state.combine_layout.rows(
+                self.config.num_experts,
+                self.config.num_experts_per_tok,
+            )) * tokens * hidden * 4);
         assert(intermediate <= self.config.moe_intermediate_size);
     }
 
@@ -3181,11 +3252,16 @@ pub const Model = struct {
         provider: ExpertProvider,
         layer: u32,
         expert: u32,
+        combine_row: u32,
         token: u32,
         tokens: u32,
     ) !void {
         assert(token < tokens);
         assert(layer < self.plan.layer_count);
+        assert(combine_row < self.state.combine_layout.rows(
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+        ));
 
         if (provider.purpose != .slab) {
             return error.ProviderPurposeMismatch;
@@ -3231,7 +3307,7 @@ pub const Model = struct {
         );
         const down = state_module.view(
             &self.state.moe_expert_out,
-            (@as(u64, expert) * tokens + token) * hidden * 4,
+            (@as(u64, combine_row) * tokens + token) * hidden * 4,
             @as(u64, hidden) * 4,
         );
         try gemv.launchGemvNvfp4F32(
@@ -3284,12 +3360,17 @@ pub const Model = struct {
         self: *Model,
         weights: RoutedExpert,
         expert: u32,
+        combine_row: u32,
         token: u32,
         tokens: u32,
         provider: ExpertProvider,
     ) !void {
         assert(token < tokens);
         assert(expert < self.config.num_experts);
+        assert(combine_row < self.state.combine_layout.rows(
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+        ));
         if (provider.purpose != .staged) {
             return error.ProviderPurposeMismatch;
         } else {
@@ -3336,7 +3417,7 @@ pub const Model = struct {
         );
         const down = state_module.view(
             &self.state.moe_expert_out,
-            (@as(u64, expert) * tokens + token) * hidden * 4,
+            (@as(u64, combine_row) * tokens + token) * hidden * 4,
             @as(u64, hidden) * 4,
         );
         try self.denseF32(
@@ -3489,16 +3570,20 @@ pub const Model = struct {
             assert(chunk > 0);
             assert(chunk <= self.state.tokens_max);
             try self.loadEmbeddingBf16(loaded, ids[done..][0..chunk]);
-            try self.forwardHeadBf16(loaded, @intCast(chunk), false);
-            assert(self.head_host.len >= chunk * row_bytes);
-            try self.state.downloadRaw(
-                &self.state.head_bf16,
-                self.head_host[0 .. chunk * row_bytes],
-            );
+            assert(self.head_host.len >= row_bytes);
             for (0..chunk) |token| {
+                // One row of staging whatever the chunk is: the head writes a
+                // token's bf16 product and this reads it back before the next
+                // token overwrites it.
+                try self.forwardHeadRow(loaded, @intCast(token), @intCast(chunk));
+                assert(self.state.head_bf16.bytes >= row_bytes);
+                try self.state.downloadRaw(
+                    &self.state.head_bf16,
+                    self.head_host[0..row_bytes],
+                );
                 toF32(
                     out[(done + token) * rows ..][0..rows],
-                    self.head_host[token * row_bytes ..][0..row_bytes],
+                    self.head_host[0..row_bytes],
                 );
             }
             stats.embed_bytes += @as(u64, @intCast(chunk)) *

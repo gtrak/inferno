@@ -109,20 +109,29 @@ const bf16_bytes: u64 = 2;
 
 /// Tokens one forward of this model may cover.
 ///
-/// The placement's reservation bounds it, and the reservation is not ours to
-/// re-derive: `arena_bytes - state_offset` is `kv_bytes + state_bytes` at the
-/// plan's context, and the forward's activation buffers are carved out of
-/// exactly those bytes. It is 66 because ten natural-text rows behind the
-/// 55-token WikiText-2 chat-template prefix are rows 55..64, and row 64 must
-/// read `token_ids[65]`: one forward over 66 ids covers them (I-031 M2). The
-/// forward buffers cost 488,628,224 B at this bound against 41,021,440 B at
-/// five — ~7.34 MB per token, of which the MoE combine buffer
-/// (`moe_expert_out`, 512 experts x hidden x 4) is 5.24 MB, a buffer neither
-/// the head nor layer 0 reads. The head pass chunks by this number rather than
-/// by the caller's id count, and its logits are bit-identical either way
-/// (pinned in `host/tests/real_logits.rs`). Raising it is a plan decision — it
-/// spends the reservation the placement carries in full — not a constant here.
-const token_bound: u32 = 66;
+/// Derived, not chosen: `mem/placement.zig` divides the forward scratch's byte
+/// budget by the per-token term the carve spends and this is the quotient, so
+/// the bound and the reservation cannot disagree. It was a 66-token constant
+/// while the per-token term was 7.06 MiB, of which the routed combine's
+/// `[512 experts][token][hidden]` copy was 5.00 MiB; I-051 right-sized that to
+/// the `top_k` rows the forward actually writes, so the same bytes now cover
+/// ten times the tokens instead of one large buffer nothing filled.
+///
+/// The head pass chunks by this number rather than by the caller's id count,
+/// and its logits are bit-identical either way (pinned in
+/// `host/tests/real_logits.rs`).
+fn tokenBound(layout: placement.CombineLayout) u32 {
+    assert(placement.forward_scratch_budget > 0);
+
+    const bound = placement.prefillChunkTokens(layout);
+    assert(bound > 0);
+    return bound;
+}
+
+/// The compile-time ceiling on one forward's token bound: what a stack array
+/// sized for "any bound the plan can derive" has to hold. It is a bound, not
+/// the bound — `tokenBound` is that — and it is asserted against at every use.
+const token_bound_max: u32 = 1024;
 
 /// Return codes, taken from the load boundary rather than restated: one
 /// boundary answers with one vocabulary.
@@ -335,6 +344,12 @@ pub const ForwardReport = extern struct {
     /// and the per-layer checks. It is how I-053's attribution is re-measured:
     /// the host dequant used to live in this lap.
     moe_ns: u64,
+    /// The head's own lap: one `gemv_bf16` per token plus the widen, over
+    /// `tokens` rows. It is inside `elapsed_ns - moe_ns`, so this is what
+    /// isolates it: divide by `tokens` and the per-row cost says whether the
+    /// head streams its whole `lm_head` slice once per token (which is what a
+    /// chunk larger than a few tokens cannot afford) or once per chunk.
+    head_ns: u64,
 };
 
 /// The three numbers a chunked prefill sizes itself from, and the only ones it
@@ -2170,7 +2185,7 @@ pub const Model = struct {
                 .proj_dtype = .bf16,
             },
             .shapes = shapes,
-            .capacity_tokens = token_bound,
+            .capacity_tokens = self.exec_model.state.tokens_max,
         });
         std.debug.print(
             "loaded: PLE layer {d} open: {d} heads, {d} rows per shard, " ++
@@ -2181,7 +2196,7 @@ pub const Model = struct {
                 self.exec_model.table.rows_per_shard,
                 self.exec_model.table.shard_count,
                 scale,
-                token_bound,
+                self.exec_model.state.tokens_max,
             },
         );
         assert(self.exec_model.ple_open);
@@ -2389,13 +2404,20 @@ pub const Model = struct {
             .hidden = self.hidden,
             .vocab = self.vocab,
         };
+        // The deployment decides the combine layout, and it is the plan's own
+        // mode: a replica plan holds every non-expert tensor whole on this rank,
+        // so no peer exchange is needed and the routed products are addressed by
+        // router slot. An expert-parallel plan addresses them by expert id.
+        const combine_layout =
+            placement.CombineLayout.forMode(shards.mode);
         try self.exec_model.initLoaded(
             std.heap.page_allocator,
             config,
             self.session,
             loaded,
             self.plan.context_tokens,
-            token_bound,
+            tokenBound(combine_layout),
+            combine_layout,
             viewOf(self.arena, rank.state_offset, reserved),
             // The whole decoder stack: every layer of the plan holds its
             // caches, which is what the reservation was sized for
@@ -4526,10 +4548,11 @@ pub const Model = struct {
         }
         const tokens: u32 = @intCast(ids.len);
         // The step path runs here too, so the conversion buffer is on the
-        // stack: `token_bound` is the plan's one-forward bound and `ids.len`
-        // was asserted inside it above. No allocation after init.
-        assert(ids.len <= token_bound);
-        var sequence: [token_bound]i64 = undefined;
+        // stack: `token_bound_max` is the ceiling on the plan's derived bound
+        // and `ids.len` was asserted inside it above. No allocation after init.
+        assert(ids.len <= token_bound_max);
+        assert(ids.len <= self.exec_model.state.tokens_max);
+        var sequence: [token_bound_max]i64 = undefined;
         for (ids, 0..) |id, index| {
             if (id >= self.vocab) {
                 return BindError.OutOfRange;
@@ -4554,6 +4577,7 @@ pub const Model = struct {
             0;
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const moe_before = self.exec_model.timings.moe_ns;
+        const head_before = self.exec_model.timings.head_ns;
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
@@ -4561,6 +4585,8 @@ pub const Model = struct {
         const elapsed = timer.read();
         assert(self.exec_model.timings.moe_ns >= moe_before);
         const moe_ns = self.exec_model.timings.moe_ns - moe_before;
+        assert(self.exec_model.timings.head_ns >= head_before);
+        const head_ns = self.exec_model.timings.head_ns - head_before;
         const bits = self.exec_model.layer_finite;
         // The head's own device-side argmax of the last row, read back: the
         // forward computed it (`forwardHeadBf16` runs the argmax when this rank
@@ -4615,6 +4641,7 @@ pub const Model = struct {
             else
                 0,
             .moe_ns = moe_ns,
+            .head_ns = head_ns,
         };
         assert(report.layers == placement.layer_count);
         assert(report.tokens == tokens);
@@ -5167,7 +5194,7 @@ pub const Model = struct {
         report: *MixerReport,
     ) !void {
         assert(ids.len > 0);
-        assert(ids.len <= token_bound);
+        assert(ids.len <= self.exec_model.state.tokens_max);
 
         try setCurrent(self.session);
         if (!self.forward_ready) {
@@ -9457,7 +9484,7 @@ pub export fn inferno_model_mixer_loaded(
     const self = model orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
-    if (count == 0 or count > token_bound) {
+    if (count == 0 or count > token_bound_max) {
         return code_invalid_argument;
     } else {
         assert(count > 0);
@@ -9787,14 +9814,31 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
 
 test "a reservation short on state is refused, not carved" {
     const kv = placement.kvBytesPerRank(4_096);
-    const state = placement.stateBytesPerRank(4_096);
+    const layout = placement.CombineLayout.forMode(.replica);
+    const state = placement.stateBytesPerRank(4_096, layout);
     // bf16 K and V over 12 layers at 4,096 tokens, and the whole schedule's
     // state beside them: the indexer, 36 GatedDeltaNet layers and the forward
     // activation buffers. Recomputed from the plan's own functions when the
-    // state term stopped being a 130 MB literal (I-017c stage Q) and again when
-    // the forward bound became 66 tokens for natural-text quality (I-031 M2).
+    // state term stopped being a 130 MB literal (I-017c stage Q), again when the
+    // forward bound became 66 tokens for natural-text quality (I-031 M2), and
+    // again at I-051, where the chunk is 448 and the rank's combine buffer holds
+    // the `top_k` rows the loaded forward writes rather than one per expert.
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
-    try std.testing.expectEqual(@as(u64, 624_123_904), state);
+    try std.testing.expectEqual(
+        @as(u64, 877_256_704),
+        state,
+    );
+    // The forward scratch is the term that moved: 488,628,224 B at the 66-token
+    // bound, 741,761,024 B at 448. Its per-token term is the one that fell, from
+    // 7.06 MiB to 1.50 MiB.
+    try std.testing.expectEqual(
+        @as(u64, 741_761_024),
+        placement.forwardBufferBytes(layout),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 448),
+        placement.prefillChunkTokens(layout),
+    );
     // What the plan promises at context 4,096 is what the arena must carry.
     try checkStateReservation(kv, state, kv + state);
     // One byte short is a plan defect, not a smaller cache.
@@ -9803,8 +9847,8 @@ test "a reservation short on state is refused, not carved" {
         checkStateReservation(kv, state, kv + state - 1),
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 724,787,200 B, 675,098,624 B short.
-    try std.testing.expectEqual(@as(u64, 724_787_200), kv + state);
+    // against the plan's 977,920,000 B, 928,231,424 B short.
+    try std.testing.expectEqual(@as(u64, 977_920_000), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

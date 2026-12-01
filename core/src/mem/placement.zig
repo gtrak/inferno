@@ -451,18 +451,274 @@ pub fn gdnLayerStateBytes() u64 {
     return conv + recurrent;
 }
 
-/// Bytes one rank's forward activation buffers occupy beside the layer caches.
+/// Which rows the `moe_expert_out` combine buffer carries, and therefore what
+/// a routed expert's product is addressed by.
 ///
-/// Measured, not derived: `model/state.zig`'s carve asserts the total of what it
-/// allocated against this number, so a buffer added without a plan term fails at
-/// the carve instead of under-reserving the region. 488,628,224 B at a 66-token
-/// bound on the real checkpoint (2,560 hidden, 512 experts, a 10,240-wide hyper
-/// stream, the MoE combine's 512-expert copy, the 248,320-row logits and bf16
-/// head buffers). The bound is 66 because ten natural-text rows behind the
-/// 55-token chat-template prefix are rows 55..64 and row 64 needs id 65; it
-/// costs 447,606,784 B more than the old five-token bound (~7.34 MB/token).
-/// It does not depend on the context; the mRoPE tables beside it do.
-pub const forward_buffer_bytes: u64 = 488_628_224;
+/// The layout and the index array the combine kernel reads are **one choice**:
+/// `model_moe_combine` computes `expert_out[indices[token * top_k + slot] *
+/// tokens + token]`, so a `[top_k]` buffer indexed by expert id reads past its
+/// end and a `[num_experts]` buffer indexed by slot reads another expert's
+/// product. A layout that does not match its caller is a wrong answer, not a
+/// tolerance, so it is a named field of the state and a term of this budget.
+pub const CombineLayout = enum(u32) {
+    /// `[top_k][tokens][hidden]`, addressed by router **slot**. The loaded
+    /// forward writes only the experts the router selected for each token
+    /// (`exec.moeBlockRouted`), so a slot is the only row it can need: ten rows
+    /// per token instead of one per expert. This is the shape the right-sizing
+    /// buys — the 512-expert copy was 5.00 MiB of the 7.06 MiB/token.
+    slot,
+    /// `[num_experts][tokens][hidden]`, addressed by **expert id**. The fixture
+    /// forward computes every expert (`exec.moeBlock`), and an expert-parallel
+    /// gather addresses a peer's product by expert id, so both need a row per
+    /// expert.
+    expert,
+
+    /// Rows `moe_expert_out` carries.
+    pub fn rows(self: CombineLayout, num_experts: u32, top_k: u32) u32 {
+        assert(top_k > 0);
+        assert(num_experts >= top_k);
+
+        return switch (self) {
+            .slot => top_k,
+            .expert => num_experts,
+        };
+    }
+
+    /// The combine row a selected expert's product is written at: its router
+    /// **slot** in `.slot`, its **expert id** in `.expert`.
+    ///
+    /// `first` is `batch[0]`'s index inside the token's `top_k` selection, so
+    /// `first + offset` is the slot. The router's top-k is distinct, so an
+    /// expert appears once per token and the offset is unique — a batch that
+    /// does not contain the expert is a caller bug and stops here.
+    pub fn combineRow(
+        self: CombineLayout,
+        first: usize,
+        batch: []const u32,
+        expert: u32,
+    ) u32 {
+        assert(batch.len > 0);
+        assert(first < std.math.maxInt(u32));
+
+        const offset = std.mem.indexOfScalar(u32, batch, expert) orelse
+            @panic("a selected expert is not in the batch that served it");
+        return switch (self) {
+            .slot => @intCast(first + offset),
+            .expert => expert,
+        };
+    }
+
+    /// The layout `mode`'s deployment can serve.
+    ///
+    /// `replica` puts every non-expert tensor whole on every rank, so one rank
+    /// computes the full hidden state and no peer exchange is needed: the
+    /// loaded forward addresses a selected expert by slot. `tensor_parallel`
+    /// is the expert-parallel deployment, where the routed products are
+    /// exchanged by expert id. An expert-parallel gather over a `.slot` state
+    /// is refused by name (`error.ClusterHalfWired`), never served wrong.
+    pub fn forMode(mode: DenseMode) CombineLayout {
+        assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.replica));
+
+        return switch (mode) {
+            .tensor_parallel => .expert,
+            .replica => .slot,
+        };
+    }
+};
+
+/// Experts the router selects per token, as the checkpoint ships it.
+pub const num_experts_per_tok: u32 = 10;
+
+/// The reservation the 66-token bound already spent: 488,628,224 B at
+/// 7.06 MiB/token. It is the reference `fitsBudget` divides, so the open-time
+/// print can show how many tokens of the new per-token term those bytes would
+/// have carried, beside what the plan's chunk actually costs.
+pub const forward_scratch_budget: u64 = 488_628_224;
+
+/// Bytes one token of forward scratch costs after the right-sizing, **without**
+/// the combine buffer (which `forwardScratchPerToken` adds from the layout).
+///
+/// **Measured, not derived**: `model/state.zig`'s carve asserts the total of
+/// what it allocated equals `forwardBufferBytes(layout)`, so a buffer added
+/// without a term here fails at the first load instead of under-reserving the
+/// region. What one token is: every per-token activation (hyper, the GDN and
+/// attention activations, the routed gate/up/act scratch, the 2,048-wide router
+/// logits), plus one **full-vocabulary f32 logits row**, 248,320 x 4 = 993,280 B,
+/// which is 58 % of the term on its own.
+///
+/// The two shapes that were right-sized: the combine buffer was
+/// `num_experts x hidden x 4` = 5,242,880 B/token against `top_k`'s 102,400, and
+/// the bf16 head row was a row per token when one row is staging, not a result.
+pub const forward_scratch_base_per_token: u64 = 1_467_800;
+
+/// Bytes one token of forward scratch costs at `layout`'s combine shape.
+pub fn forwardScratchPerToken(layout: CombineLayout) u64 {
+    assert(forward_scratch_base_per_token > 0);
+    assert(expert_hidden > 0);
+
+    const rows = layout.rows(experts_total, num_experts_per_tok);
+    return forward_scratch_base_per_token +
+        @as(u64, rows) * expert_hidden * @sizeOf(f32);
+}
+
+/// Bytes of forward scratch that do not scale with the token bound: one bf16
+/// head row (staging, not a result), the argmax cells, the selected-slot query
+/// gathers, the n-gram id stream and the mRoPE position grid.
+pub const forward_scratch_fixed: u64 = 4_743_168;
+
+/// The indexer's streaming score band, per token: `score_group_blocks` f32
+/// values, `kernels/attention.zig`'s `indexerScoreBytes`.
+pub const forward_scores_per_token: u64 = 131_072;
+
+/// Tokens at which the score band caps: it holds `min(tokens, 256)` rows.
+pub const forward_scores_tokens_max: u32 = 256;
+
+/// Bytes the indexer's streaming score band occupies at `tokens`.
+pub fn forwardScoresBytes(tokens: u32) u64 {
+    assert(tokens > 0);
+    assert(forward_scores_per_token > 0);
+
+    const rows = @min(tokens, forward_scores_tokens_max);
+    assert(rows > 0);
+    return @as(u64, rows) * forward_scores_per_token;
+}
+
+/// Bytes `push`'s per-buffer 4096 rounding adds at `layout`'s chunk.
+///
+/// Each of the forward's buffers is rounded up to a whole page, so the region is
+/// the sum of the rounded sizes rather than the rounded sum. It is the one term
+/// a formula cannot produce, so it is **measured** — once per layout, at the
+/// chunk that layout runs — and the carve's equality assert is what keeps it
+/// honest.
+pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
+    assert(forward_scratch_fixed > 0);
+
+    return switch (layout) {
+        // Measured on the loaded single-rank forward at 448 tokens: the carve
+        // spent 741,761,024 B against the formula's 741,747,200 B.
+        .slot => 13_824,
+        // Measured against the exact buffer table at 70 tokens, the bound this
+        // layout's own bytes fit.
+        .expert => 43_120,
+    };
+}
+
+/// Tokens one forward covers at `layout`, and the reason the two layouts differ.
+///
+/// **The single-rank deployment's chunk is the plan's input; the bytes are its
+/// output.** 448 tokens x 10 router picks over ~350 distinct experts per layer
+/// is 12.8 tokens per expert, inside the 8-16 band the grouped NVFP4 tiles want,
+/// against 1.9 at the old 66-token bound. It was 66 while one token cost 7.06
+/// MiB — 5.00 MiB of that a `[512 experts][token][hidden]` combine buffer of
+/// which the loaded forward writes ten rows; I-051 right-sized it and the bf16
+/// head staging row, so one token is now 1.50 MiB.
+///
+/// **The expert-parallel deployment's chunk is still derived from the budget**,
+/// because it keeps the `[num_experts]` combine shape: 5.1 MiB more per token
+/// buys it 70 tokens of the same 488.6 MB, not 448. That is the cost of the
+/// expert-id addressing its gather needs, and it is why this is a decision per
+/// layout rather than one number.
+pub fn prefillChunkTokens(layout: CombineLayout) u32 {
+    assert(prefill_slot_chunk_tokens > 0);
+    assert(forwardScratchPerToken(layout) > 0);
+
+    const bound: u32 = switch (layout) {
+        .slot => prefill_slot_chunk_tokens,
+        .expert => fitsBudget(layout),
+    };
+    assert(bound > 0);
+    assert(bound <= max_context_tokens);
+    return bound;
+}
+
+/// The single-rank chunk the plan asks for; see `prefillChunkTokens`.
+pub const prefill_slot_chunk_tokens: u32 = 448;
+
+/// How many tokens `forward_scratch_budget` carries at `layout`. The other
+/// direction of the same arithmetic, so the open-time print can show both.
+pub fn fitsBudget(layout: CombineLayout) u32 {
+    assert(forward_scratch_budget > forward_scratch_fixed);
+    assert(forwardScratchPerToken(layout) > 0);
+
+    var tokens: u32 = 1;
+    while (tokens < max_context_tokens and
+        forwardBufferBytesAt(layout, tokens + 1) <= forward_scratch_budget)
+    {
+        tokens += 1;
+    }
+    assert(tokens >= 1);
+    assert(forwardBufferBytesAt(layout, tokens) <= forward_scratch_budget);
+    return tokens;
+}
+
+/// Bytes one rank's forward activation buffers occupy at `tokens`.
+///
+/// The terms `model/state.zig`'s carve spends: every per-token activation, the
+/// indexer's score band at its own cap, the token-independent buffers, and the
+/// per-buffer page rounding. It does not depend on the context; the mRoPE tables
+/// beside it do.
+pub fn forwardBufferBytesAt(layout: CombineLayout, tokens: u32) u64 {
+    assert(tokens > 0);
+    assert(layout.rows(experts_total, num_experts_per_tok) > 0);
+
+    return forwardScratchPerToken(layout) * @as(u64, tokens) +
+        forward_scratch_fixed + forwardScoresBytes(tokens) +
+        forwardScratchAlignment(layout);
+}
+
+/// Bytes one rank's forward activation buffers occupy at `layout`'s chunk.
+pub fn forwardBufferBytes(layout: CombineLayout) u64 {
+    return forwardBufferBytesAt(layout, prefillChunkTokens(layout));
+}
+
+/// Bytes the PLE block's per-token device buffers occupy.
+///
+/// `kernels/ple.zig`'s `Block.init` allocates these **outside** the arena, so
+/// the forward's workspace is what pays for them rather than the state
+/// reservation. They scale with the token bound like every other per-token
+/// activation — one gathered n-gram row per head, the f32 embedding gather, and
+/// seven 10,240-wide hyper-stream buffers — so a bound raised here needs the
+/// difference in workspace. At the 66-token bound they were 19.7 MB of the
+/// workspace's 88 MB; a chunk that ignored this term died as
+/// `openPle: driver_out_of_memory` on the first 286-token load.
+pub fn pleBlockPerToken() u64 {
+    assert(ple_ngram_heads > 0);
+    assert(ple_embed_dim > 0);
+    assert(ple_hyper > 0);
+
+    const rows = @as(u64, ple_ngram_heads) * ple_table_row_bytes;
+    const embeddings = @as(u64, ple_embed_dim) * @sizeOf(f32);
+    const hyper_streams = ple_hyper_streams * @as(u64, ple_hyper) * @sizeOf(f32);
+    const gates = @as(u64, ple_hc_count) * @sizeOf(f32);
+    return rows + embeddings + hyper_streams + gates;
+}
+
+/// The same term at `tokens`, plus the block's one token-independent buffer
+/// (the causal conv's history ring).
+pub fn pleBlockBytes(tokens: u32) u64 {
+    assert(tokens > 0);
+    assert(pleBlockPerToken() > 0);
+
+    return @as(u64, tokens) * pleBlockPerToken() +
+        @as(u64, ple_hyper) * ple_conv_state_len * @sizeOf(f32);
+}
+
+/// N-gram heads per token the PLE gathers a row for.
+const ple_ngram_heads: u32 = 8;
+/// Hyper-connection streams: one gate value per stream, per token.
+const ple_hc_count: u32 = 4;
+/// Width of the checkpoint's n-gram table rows: one F8_E4M3 byte per column.
+const ple_table_row_bytes: u64 = 160;
+/// The PLE embedding's width.
+const ple_embed_dim: u32 = 2_560;
+/// The hyper-stream width every other PLE buffer is: `hc_count x hidden`.
+const ple_hyper: u32 = 10_240;
+/// PLE buffers that are one hyper-stream wide: key, value, key_normed,
+/// query_normed, gated_value, gated_value_normed and out.
+const ple_hyper_streams: u64 = 7;
+/// Taps the PLE's depthwise conv keeps of its history:
+/// `(ple_conv_kernel_size - 1) * dilation`, the checkpoint shipping 4 and 1.
+const ple_conv_state_len: u64 = 3;
 
 /// Rotary width of a position's key: `head_dim * partial_rotary_factor`.
 pub const rotary_dim: u32 = 64;
@@ -485,7 +741,7 @@ pub fn ropeBytesPerRank(context_tokens: u32) u64 {
 /// 32,500,000 B made the 48-layer carve die `StateArenaFull`. KV is the other
 /// term (`kvBytesPerRank`), and the two together are exactly what the carve
 /// spends.
-pub fn stateBytesPerRank(context_tokens: u32) u64 {
+pub fn stateBytesPerRank(context_tokens: u32, layout: CombineLayout) u64 {
     assert(context_tokens > 0);
     assert(gdn_layers + full_attention_layers == layer_count);
 
@@ -496,7 +752,7 @@ pub fn stateBytesPerRank(context_tokens: u32) u64 {
     // The forward buffers and the mRoPE tables are the scope-independent part:
     // `state.zig` asserts its carve spends exactly these terms.
     return indexer + recurrent + ropeBytesPerRank(context_tokens) +
-        forward_buffer_bytes;
+        forwardBufferBytes(layout);
 }
 
 /// What the planner is told about one rank.
@@ -505,6 +761,10 @@ pub const RankQuery = struct {
     vram_bytes: u64,
     /// Context the KV arena is sized for.
     context_tokens: u32,
+    /// Which combine layout the forward scratch is sized for; see
+    /// `CombineLayout`. The default is the larger one, so a query that says
+    /// nothing reserves the shape that serves both deployments.
+    layout: CombineLayout = .expert,
     /// Slabs to keep on the device; 0 lets the planner use every page the
     /// measured VRAM leaves free.
     hot_slab_count: u32 = 0,
@@ -606,6 +866,10 @@ pub const MeasuredSet = struct {
     /// paid beside the workspace because the modules spend the same free
     /// VRAM the workspace promises (I-017c stage L).
     modules_bytes: u64 = 0,
+    /// Which combine layout this deployment's forward scratch is sized for;
+    /// see `CombineLayout`. The default is the larger one, so a caller that
+    /// says nothing reserves the shape that serves both.
+    layout: CombineLayout = .expert,
 };
 
 /// Sizes one rank: everything that cannot move, then as many expert slabs as
@@ -620,7 +884,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         assert(query.context_tokens > 0);
     }
     const kv_bytes = kvBytesPerRank(query.context_tokens);
-    const state_bytes = stateBytesPerRank(query.context_tokens);
+    const state_bytes = stateBytesPerRank(query.context_tokens, query.layout);
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
     // KV + state reservation beside them.
@@ -674,6 +938,7 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
         .fixed_bytes = fixedWeightBytesPerRank(),
         .slab_bytes = expertSlabBytes(),
         .slab_count = expert_slabs_per_rank,
+        .layout = query.layout,
         .context_tokens = query.context_tokens,
         .hot_slab_count = query.hot_slab_count,
     });
@@ -708,7 +973,7 @@ pub fn plan(queries: [rank_count]RankQuery) PlacementError!Placement {
     result.kv_bytes_per_rank = kvBytesPerRank(queries[0].context_tokens);
     result.kv_bytes_total = kvBytesTotal(queries[0].context_tokens);
     result.state_bytes_per_rank =
-        stateBytesPerRank(queries[0].context_tokens);
+        stateBytesPerRank(queries[0].context_tokens, queries[0].layout);
     result.device_bytes_total = 0;
     result.tier_bytes_total = 0;
     for (queries, 0..) |query, index| {
@@ -1094,7 +1359,7 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 8_470_690_528), rank.weights_bytes);
+    try std.testing.expectEqual(@as(u64, 8_473_303_776), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1103,15 +1368,15 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         rank.weights_bytes + rank.tier_bytes,
     );
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
-    try std.testing.expectEqual(@as(u64, 1_747_148_800), rank.state_bytes);
+    try std.testing.expectEqual(@as(u64, 1_742_229_504), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 2_611),
+        @as(u32, 2_612),
         rank.hot_slab_count,
     );
-    try std.testing.expectEqual(@as(u32, 3_533), rank.cold_slab_count);
+    try std.testing.expectEqual(@as(u32, 3_532), rank.cold_slab_count);
     // 3 533 slabs x 2 613 248 B = 9.2326 GB: the host tier at 256 K.
-    try std.testing.expectEqual(@as(u64, 9_232_605_184), rank.tier_bytes);
+    try std.testing.expectEqual(@as(u64, 9_229_991_936), rank.tier_bytes);
     const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
     try std.testing.expectApproxEqAbs(@as(f64, 9.23), tier_gigabytes, 0.01);
     // The device total is under the measured card by construction.
@@ -1165,7 +1430,7 @@ test "a rank with no room for one slab is refused, not degraded" {
     const card_bytes: u64 = 16_660_430_848;
     const fixed = fixedWeightBytesPerRank() +
         kvBytesPerRank(max_context_tokens) +
-        stateBytesPerRank(max_context_tokens);
+        stateBytesPerRank(max_context_tokens, .expert);
     try std.testing.expectError(
         PlacementError.vram_below_resident_set,
         place(.{ .vram_bytes = fixed, .context_tokens = max_context_tokens }),
@@ -1266,7 +1531,6 @@ test "the report names every rank and states the bytes it was sized from" {
         },
     }, stream.writer());
     const text = stream.getWritten();
-
     // Every rank is named, and every rank's shard is spelled out.
     for (0..rank_count) |index| {
         var line: [64]u8 = undefined;
@@ -1285,13 +1549,13 @@ test "the report names every rank and states the bytes it was sized from" {
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "2611 slabs on device of 6144") != null,
+        std.mem.indexOf(u8, text, "2612 slabs on device of 6144") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "66641161088 B") != null,
+        std.mem.indexOf(u8, text, "66641723392 B") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "36930420736 B") != null,
+        std.mem.indexOf(u8, text, "36919967744 B") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
 }
