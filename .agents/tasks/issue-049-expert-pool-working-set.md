@@ -26,6 +26,14 @@ subject of I-053. Two smaller corrections:
   buys single-digit percent until I-053 says where the time actually goes.
 **Do not dispatch this issue before I-053 lands.** Kept for the record and for the reuse argument.
 
+## THE FIRST MOVE, from lane P's step 0 (2026-12-01) — costs no VRAM at all
+Measured: decode at M=1 is **499.5 ms/token** and the dense term is **4 %** of it, so the tier is ~96 % of decode as
+well as 84.8 % of prefill. And the arena holds **2,545 hot slabs = ~6.7 GB** while **84.8 % of fetches are still cold**.
+So the hot/pool split is *misallocated*: converting part of the hot set into a pooled LRU (which has cross-token
+router locality) needs **no new VRAM**, no TP arena, and no I-051 dependency. Track `cold_fetched / selections` per
+token (the counter exists) and sweep the hot:pool split before spending a byte on anything else. I-051's 219 MB and the
+TP arena's 1.68 GiB only matter if this sweep shows the pool is *still* the constraint afterwards.
+
 ## Why — and why this is probably the largest single number in the campaign
 Decode at 262k measures **~340 ms/token**, and the arithmetic accounts for it exactly: the fetch pool is
 carved from **whatever free VRAM is left beside the 16 GiB arena**, which is **27.6 MiB = 10.5 slabs**
