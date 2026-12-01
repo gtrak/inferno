@@ -7,7 +7,8 @@
 //!
 //! The hot path is Zig (`core/`); this crate is the layer that decides what to
 //! run and owns the lifetimes, and it is where the load pipeline, sequence
-//! control and lifetime policy grow. It links `libinferno_core.a` (`build.rs`).
+//! control, lifetime policy and the measurement harness (`perf`) grow. It links
+//! `libinferno_core.a` (`build.rs`).
 //!
 //! Transport lives in `inferno-server`, which depends on this crate. Nothing
 //! here may depend on `axum` in return.
@@ -17,6 +18,7 @@ pub mod config;
 pub mod engine;
 pub mod load;
 pub mod metrics;
+pub mod perf;
 pub mod sampling;
 pub mod stop;
 pub mod telemetry;

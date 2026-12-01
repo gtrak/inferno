@@ -8,3 +8,6 @@ bench/*.json
 **/__pycache__/
 *.pyc
 core/src/kernels/generated_cubins.zig
+
+# I-047 measurement harness state: one ledger and one lock, never committed.
+.agents/perf/
