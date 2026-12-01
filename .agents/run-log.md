@@ -978,3 +978,31 @@ Two things recorded rather than glossed:
 - **No GPU command of any kind from the orchestrator while a lane holds the device** — including "harmless" tiny tests.
 - The failure mode this campaign already tracks (two concurrent GPU contexts flaking the suite, I-041) is exactly what
   this creates, which is why a lane's re-run is not evidence until the interference is named.
+
+## Stage 34 — the hot:pool split earns a principled default — merged 2398ca1
+
+Lane Q's sweep, ids **279 at every point** (so the change is speed, not a broken write path):
+
+| split | pool slots | prefill cold / ms | decode cold / ms |
+|---|---:|---:|---:|
+| hot 2412 / pool 10 *(was)* | 10 | 5,011 / 4,778 | 3,041 / 4,284 |
+| hot 1200 | 1,231 | 3,492 / 3,348 | 1,684 / 3,094 |
+| **hot 480** | **1,951** | 3,617 / **3,091** | 1,511 / **2,878** |
+| hot 120 | 2,311 | 3,680 / 3,177 | 1,429 / 2,966 |
+
+**−35.3 % prefill, −32.8 % decode, decode cold fetches halved.** The default is now
+`hot_slab_preferred = num_experts_per_tok × layer_count` = **480 slabs — one route's worth**, which is the knee of the
+measured curve and a principled count rather than a tuned constant. The plan keeps one formula: shrinking the hot set
+gives the arena's bytes back to the pool, so the two shapes differ only in which tier holds them.
+`INFERNO_HOT_SLABS` overrides it for measurement and is documented in all three places that read env.
+
+**And it settles where the rest must come from**: a 16-token forward touches **3,617 distinct experts = 9.3 GiB** while
+the whole card can give the pool ~5 GiB. That gap is intrinsic — no split closes it. The next lever is **transport**
+(3.9× sits in 2.74 vs 6.56 GB/s and in serialising the fetch against compute), which is I-060, now in flight.
+
+## Stage 33 — the measurement harness — merged fc65ff0
+
+`host/src/perf/*` + `perfbench`: median/p10/p90 with a hard **6-sample minimum** (refuses below it, exit 2), a
+before/after fingerprint that **names** the changed field or tenant and **voids** the run, a non-blocking `flock`
+(`gpu-busy`), a watchdog that treats the cap as a **kill decision**, and an append-only JSONL ledger. From here on a
+timing that is not a median-of-≥6 with an unchanged fingerprint is not a number.
