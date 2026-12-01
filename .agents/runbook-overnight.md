@@ -382,3 +382,34 @@ bar, because 84.8 % of it is cold fetch and the chunk is 66. Decode at M=1 is be
 had no number before. So the ladder's targets are: prefill ≥ **2,000 tok/s** at chunk ≥ 256, then ≥ 4,000; decode M=1
 ≤ **30 ms/token**, then ≤ **15 ms**, then ≤ **8 ms** — each with a median of ≥6 samples through the I-047-style harness
 before it counts as a number, and each step's attribution table pasted next to the previous one.
+
+## AUTONOMOUS NIGHT 2026-12-01 (user asleep; orchestrator drives the sequence)
+
+**State at handover.** `main` clean at stage 32 (`3a40c08`): chunk 448 single-device / 70 for 4-rank, scratch
+1.50 MiB/token, both gates green, `real_quality` green at the new chunk. Basalt (the competitor) is **stopped**; all
+four GPUs idle; the box is clean.
+
+**Measured baselines to beat** (single runs unless noted):
+| metric | now | bar | where it goes |
+|---|---|---|---|
+| decode M=1 | **499.5 ms/token (2.0 tok/s)** | 100–150 tok/s | tier (~96 % of it) |
+| prefill, 57 tokens | 21.5 s (**377 ms/token**) | ~5,000 tok/s | tier (84.8 %) + chunk M |
+| cold fetch share | **84.8 % prefill / ~96 % decode** | — | the whole fight |
+| hot slabs / pool | 2,412 slabs (6.4 GB) / **10 slots** | — | misallocated |
+| expert products | 36.6 ms/token | 3.1 ms floor | 4 launches/pair |
+
+**Two lanes in flight.**
+| lane | what | why now |
+|---|---|---|
+| **Q** (slot-2, `b3daf0c8`, GPU) | hot:pool sweep — `pool_slots = device_slot_count - hot_slab_count`, LRU already exists in `multi.ExpertTier` | costs no VRAM; 84.8 % cold against 6.4 GB of "hot" |
+| **R** (slot-3, `8147ae85`, CPU-only) | I-047 harness: median-of-≥6, fingerprint-voided runs, watchdog, flock, ledger | every number above is a single run |
+
+**Then, in order** (each reviewed + gated by me before merge): expert launch batching (76 µs/pair vs 6.4 µs floor) →
+a ≥448-token prompt (the grouped-MoE M gain is still unmeasured) + fix the `head_ns` hole → **I-059** variable-extent EP
+exchange (the 4-rank deployment derives only a 70-token chunk) → **TP=4 dense collectives** (the loaded path still has
+zero; frees 1.68 GB/rank, the only source big enough for a 480-slab pool) → **I-048** indexer at 262k (2.619 ms vs a
+0.24 ms bound) → re-attribute, then **I-057** FP8 dense (8.0 vs 16.0 ms/token at M=1) → **I-058 MTP last**, per the
+user's sequencing.
+
+**Standing rule for this night:** the ladder targets only count from the harness — median of ≥6, environment recorded,
+voided if it moved. Tonight's numbers stay labelled single-run until lane R lands.
