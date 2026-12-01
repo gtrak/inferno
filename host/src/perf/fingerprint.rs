@@ -7,9 +7,23 @@
 //!
 //! The fields are deliberately the ones a competing load changes: the git tree
 //! revisions of the two halves of the tree, the load average, and per GPU its
-//! clocks, memory use and compute-app set. A foreign compute app is not a
-//! fingerprint *change* if it was there the whole time, so [`Fingerprint::foreign_tenant`]
+//! throttle state, memory use and compute-app set. A foreign compute app is not
+//! a fingerprint *change* if it was there the whole time, so [`Fingerprint::foreign_tenant`]
 //! is a separate pre-run refusal.
+//!
+//! **The clock fields are recorded, not compared** (deliberate widening,
+//! I-060). This box has no locked clocks and no root to lock them, so
+//! `clocks.current.graphics` is a function of *when the capture lands*, not of
+//! the measurement environment: a capture right after the model load sees
+//! 2,685 MHz on an idle GPU that has not decayed yet, and one 3 s later sees
+//! 495 MHz on the same idle GPU. Measured on the first I-060 decode run:
+//! `fingerprint changed: devices[1].clock_khz changed: 2685000 -> 495000`, with
+//! no foreign tenant and no memory movement — the run was voided by idle decay
+//! on a card it never used. What the field is for is whether the GPU *throttled*
+//! during the run, so that is what is compared: `clocks_throttle_reasons.active`
+//! exactly, with the clock values kept in the record for a reader. A run whose
+//! clocks genuinely moved under load still shows it in the sample spread
+//! (p10/p90) that every ledger line carries.
 
 use serde::{Deserialize, Serialize};
 
@@ -73,10 +87,15 @@ pub struct DeviceFingerprint {
     pub uuid: String,
     /// Marketing name.
     pub name: String,
-    /// Current graphics clock, in kHz.
+    /// Current graphics clock, in kHz. Recorded for the ledger, **not compared**:
+    /// see the module note on unlocked clocks.
     pub clock_khz: u64,
-    /// Current memory clock, in kHz.
+    /// Current memory clock, in kHz. Recorded, not compared.
     pub memory_clock_khz: u64,
+    /// `clocks_throttle_reasons.active`, the driver's own bitmask of active
+    /// throttle reasons. This *is* compared: a GPU that started or stopped
+    /// throttling during the run is an environment change.
+    pub throttle_reasons: u64,
     /// Used device memory, in bytes.
     pub memory_used_bytes: u64,
     /// Total device memory, in bytes.
@@ -218,15 +237,9 @@ impl Fingerprint {
             );
             note(
                 &mut change,
-                &format!("{prefix}.clock_khz"),
-                &before.clock_khz,
-                &later.clock_khz,
-            );
-            note(
-                &mut change,
-                &format!("{prefix}.memory_clock_khz"),
-                &before.memory_clock_khz,
-                &later.memory_clock_khz,
+                &format!("{prefix}.throttle_reasons"),
+                &format!("{:#x}", before.throttle_reasons),
+                &format!("{:#x}", later.throttle_reasons),
             );
             note(
                 &mut change,
@@ -371,10 +384,22 @@ mod tests {
     fn a_changed_device_field_names_itself() {
         let before = sample_fingerprint();
         let mut after = before.clone();
-        after.devices[0].clock_khz += 1;
-        let change = before.diff(&after).expect("the clock moved");
-        assert_eq!("devices[0].clock_khz", change.field);
-        assert!(change.to_string().contains("devices[0].clock_khz"));
+        after.devices[0].throttle_reasons |= 0x1;
+        let change = before.diff(&after).expect("the throttle state moved");
+        assert_eq!("devices[0].throttle_reasons", change.field);
+        assert!(change.to_string().contains("devices[0].throttle_reasons"));
+    }
+
+    /// The measured case: an idle GPU's clock decays between the two captures
+    /// and that alone must not void a run. What would void it is a throttle
+    /// change, which the next test covers.
+    #[test]
+    fn an_idle_clock_decay_is_not_an_environment_change() {
+        let before = sample_fingerprint();
+        let mut after = before.clone();
+        after.devices[1].clock_khz = 495_000;
+        after.devices[1].memory_clock_khz = 405_000;
+        assert_eq!(None, before.diff(&after));
     }
 
     #[test]

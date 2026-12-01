@@ -63,6 +63,14 @@ pub trait SampleSource {
     /// driver call, and a second lane must not start while this process still
     /// owns the VRAM. The default is for CPU-only test sources.
     fn release(&mut self) {}
+
+    /// The scenario's own counters for the run just measured, rendered as one
+    /// line for the ledger. The timing alone cannot say what the transport did;
+    /// a source that measures that returns it here. The default is silence, so
+    /// a scenario that has nothing to add writes no field.
+    fn notes(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What a run produced, including the ledger line it appended.
@@ -267,6 +275,9 @@ impl Harness {
         record.peak_rss_bytes = Some(watch_report.peak_rss_bytes);
         record.peak_vram_bytes = Some(watch_report.peak_vram_bytes);
         record.probe_errors = Some(watch_report.probe_errors);
+        // Read before `release`: the scenario's counters describe the samples,
+        // and a source frees the state it would read them from.
+        record.notes = source.notes();
 
         if killed.is_none() {
             killed = watch_report.breach.clone();
@@ -358,6 +369,7 @@ impl Harness {
             peak_rss_bytes: None,
             peak_vram_bytes: None,
             probe_errors: None,
+            notes: None,
         }
     }
 
@@ -595,7 +607,7 @@ mod tests {
         let directory = TempDirectory::new("changed");
         let before = sample_fingerprint();
         let mut after = before.clone();
-        after.devices[0].clock_khz += 1;
+        after.devices[0].throttle_reasons |= 0x1;
         let harness = harness(&directory, config(MIN_SAMPLES), before, after);
         let mut source = FakeSource::new((1..=6).map(Duration::from_millis).collect());
         let report = harness.run(&mut source).expect("the run is recorded");
@@ -604,7 +616,7 @@ mod tests {
         assert_eq!(6, report.record.samples_ms.len(), "the samples are kept");
         let reason = report.record.void_reason.expect("a void reason");
         assert!(
-            reason.contains("devices[0].clock_khz"),
+            reason.contains("devices[0].throttle_reasons"),
             "the reason names the field: {reason}"
         );
         assert_eq!(Some("fingerprint-changed".to_owned()), report.record.code);
@@ -672,6 +684,7 @@ mod tests {
             peak_rss_bytes: None,
             peak_vram_bytes: None,
             probe_errors: None,
+            notes: None,
         };
         let report = RunReport {
             record: record.clone(),

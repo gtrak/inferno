@@ -331,6 +331,17 @@ pub const ForwardReport = extern struct {
     /// Cold slabs the tier fetched and the wall time they took.
     cold_fetches: u32,
     cold_fetch_ns: u64,
+    /// Bytes those fetches moved across the link: `cold_fetches` slabs at the
+    /// tier's own `slab_bytes`. It is the numerator of the PCIe proof
+    /// (bytes/token divided by a measured copy rate), and it is the tier's
+    /// count rather than `slabs x stride` because stride includes padding no
+    /// copy moves.
+    cold_fetch_bytes: u64,
+    /// CPU wall time inside `cold_fetch_ns` that the tier spent assembling
+    /// slab images out of the checkpoint mapping: the twelve `memcpy`s and the
+    /// padding fill. A mapping-backed tier's fetch is host assembly plus a
+    /// device copy, and this is the half that is not the link.
+    assemble_ns: u64,
     /// Wall time of the whole forward.
     elapsed_ns: u64,
     /// Pinned host bytes the tier holds after the forward: its bounces, plus
@@ -350,6 +361,19 @@ pub const ForwardReport = extern struct {
     /// head streams its whole `lm_head` slice once per token (which is what a
     /// chunk larger than a few tokens cannot afford) or once per chunk.
     head_ns: u64,
+    /// Device time the tier's fetch pipeline was in flight: from the first
+    /// copy of a batch starting to the last copy of that batch landing, summed
+    /// over the forward's batches. Both ends are event timestamps on the fetch
+    /// lanes, so this is the device's measurement of the transport, not a host
+    /// clock around it.
+    fetch_span_ns: u64,
+    /// The part of `fetch_span_ns` the compute stream actually waited for: the
+    /// time from the stream reaching its first product to the last slab of the
+    /// batch landing. Zero means the fetch was fully hidden.
+    fetch_exposed_ns: u64,
+    /// `fetch_span_ns - fetch_exposed_ns`: fetch time that overlapped compute.
+    /// It is a subtraction of two measured device times, not an estimate.
+    fetch_overlapped_ns: u64,
 };
 
 /// The three numbers a chunked prefill sizes itself from, and the only ones it
@@ -408,6 +432,19 @@ pub const SequenceStepReport = extern struct {
     all_finite: u32,
     next_value: f32,
     padding: u32 = 0,
+    /// What the one-token forward inside the step cost the tier: the slabs it
+    /// fetched, the bytes they moved, the host assembly inside that wall time,
+    /// and the MoE laps it sits in. A step is the unit the decode target is
+    /// quoted in, so the fetch attribution travels with it.
+    cold_fetches: u32,
+    padding2: u32 = 0,
+    cold_fetch_ns: u64,
+    cold_fetch_bytes: u64,
+    assemble_ns: u64,
+    moe_ns: u64,
+    fetch_span_ns: u64,
+    fetch_exposed_ns: u64,
+    fetch_overlapped_ns: u64,
 };
 
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
@@ -3550,6 +3587,20 @@ pub const Model = struct {
         }
     };
 
+    /// The most moves one `prepare` batch can issue: one token's whole route.
+    /// The provider's `addresses`/`moves` arrays are this wide and the tier's
+    /// pending ledger is this wide, so a wider route is a refusal, not a
+    /// silently truncated batch.
+    const batch_slot_max: usize = 32;
+
+    /// One in-flight fetch the compute stream has not waited for yet.
+    const PendingSlab = struct {
+        /// The tier address being fetched, or `multi.no_slab` once consumed.
+        address: u32 = multi.no_slab,
+        /// The fetch lane carrying it.
+        lane: u8 = multi.no_lane,
+    };
+
     const TierProvider = struct {
         model: *Model,
         tier: *multi.ExpertTier,
@@ -3595,9 +3646,23 @@ pub const Model = struct {
         hot_selected: u32 = 0,
         cold_selected: u32 = 0,
         cold_fetched: u32 = 0,
-        /// Wall time the cold fetches of this provider took: assembly plus the
-        /// device copies plus the wait. Reported per fetch, never gated.
-        fetch_ns: u64 = 0,
+        /// Host wall time `prepare` spent: assembling the cold slabs and
+        /// queueing their copies. It is **not** the fetch's duration: with the
+        /// pipeline the copies run on the fetch lanes while the compute stream
+        /// works, and the device-side numbers are
+        /// `ExpertTier.fetch_span_ns` / `fetch_exposed_ns`.
+        prepare_ns: u64 = 0,
+        /// The batch the tier is currently fetching: one entry per move, the
+        /// slab address it fills and the lane carrying it. `slab()` consumes an
+        /// entry by making the compute stream wait for exactly that lane's copy
+        /// before the product reads the bytes, which is what lets the first
+        /// expert multiply while the rest are still in flight.
+        pending: [batch_slot_max]PendingSlab = [_]PendingSlab{.{}} ** batch_slot_max,
+        pending_count: u32 = 0,
+        /// Whether this batch has issued copies whose lane's copy the compute
+        /// stream has not yet been told to wait for. The first product records
+        /// the batch's `need` timestamp (see `ExpertTier.recordNeed`).
+        pending_need: bool = false,
         finite: u32 = 0xf,
         pool_slots: u32,
         /// The most experts one `prepare` batch may hold: one token's whole
@@ -3963,6 +4028,11 @@ pub const Model = struct {
 
             try self.refreshLayout(layer);
             const address = tierAddress(layer, expert, self.owners);
+            // The slab may still be in flight: wait on the compute stream for
+            // exactly this one before reading the slot it is being copied into.
+            // A hot or already-resident slab has no pending entry and this is a
+            // no-op.
+            try self.awaitPending(address);
             const slot = self.tier.residentSlot(address) orelse
                 return error.ExpertNotResident;
             const base = self.tier.slotBuffer(slot);
@@ -4037,9 +4107,10 @@ pub const Model = struct {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(selected.len > 0);
             assert(selected.len <= self.pool_slots);
+            assert(selected.len <= batch_slot_max);
             assert(layer < placement.layer_count);
             try self.refreshLayout(layer);
-            var addresses: [32]u32 = undefined;
+            var addresses: [batch_slot_max]u32 = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
                 addresses[index] = tierAddress(layer, expert, self.owners);
@@ -4056,36 +4127,85 @@ pub const Model = struct {
                     self.hot_selected += 1;
                 }
             }
-            var moves: [32]multi.Move = undefined;
+            var moves: [batch_slot_max]multi.Move = undefined;
             assert(selected.len <= moves.len);
-            // **The pool's read-after-write hazard.** The products of the
-            // token before this one were launched on the executor's stream and
-            // may still be reading the slots this batch is about to rewrite;
-            // the tier's copies run on its own stream. Nothing else orders the
-            // two, and the pool holds exactly one token's route, so every
-            // token boundary rewrites every slot that was just read. Measured,
-            // stage I-054: two identical prefills differed in the last bits
-            // until this wait was added. The graph-friendly form is an event
-            // the tier's stream waits on (`multi.ExpertTier.ready` is the
-            // same shape in the other direction); this is the synchronous one.
-            self.model.exec_model.ple.stream.synchronize() catch
-                return error.TimerUnavailable;
+            // **The pool's read-after-write hazard, now an event.** The products
+            // of the previous batch were launched on the compute stream and may
+            // still be reading the slots this batch is about to rewrite. The
+            // tier's `prefetch` records `compute_fence` on that stream before it
+            // queues any copy and makes every lane wait on it, so no slot is
+            // rewritten until every product that read it completed. The host
+            // does not block here: that is what lets this batch's copies start
+            // while the previous batch's products drain, and it is the same
+            // ordering the stage-30 `cuStreamSynchronize` enforced (measured
+            // then: two identical prefills differed in the last bits without
+            // it) with the serialisation removed.
             var started = std.time.Timer.start() catch
                 return error.TimerUnavailable;
             const planned = try self.tier.planLayer(
                 addresses[0..selected.len],
                 moves[0..],
             );
+            self.pending_count = 0;
+            self.pending_need = planned > 0;
             if (planned > 0) {
-                try self.tier.prefetch(moves[0..planned]);
-                try self.tier.waitReady();
+                try self.tier.prefetch(
+                    moves[0..planned],
+                    &self.model.exec_model.ple.stream,
+                );
+                for (moves[0..planned], 0..) |move, index| {
+                    self.pending[index] = .{
+                        .address = move.fetch_slab,
+                        .lane = move.lane,
+                    };
+                }
+                self.pending_count = planned;
                 self.cold_fetched += planned;
             } else {
                 assert(planned == 0);
+                assert(self.pending_need == false);
             }
-            // The cold fetch's own wall time: assembly, both copies and the
-            // wait. This is the number a decode step pays per cold slab.
-            self.fetch_ns += started.read();
+            // Host time spent here: assembly plus queueing. The waiting is the
+            // compute stream's, and the tier times it separately.
+            self.prepare_ns += started.read();
+            assert(self.pending_count <= batch_slot_max);
+        }
+
+        /// The compute-stream half of the pipeline: before this expert's bytes
+        /// are multiplied, wait for exactly this slab's copy.
+        ///
+        /// The first product of a batch also records the batch's `need`
+        /// timestamp, so the tier can measure how much of the fetch the compute
+        /// stream actually waited for. Both are enqueued on the compute stream
+        /// in the layer's own order, so a wait costs nothing unless the slab has
+        /// not landed; `slab()` then reads the slot the copy wrote.
+        fn awaitPending(provider: *TierProvider, address: u32) !void {
+            assert(provider.pending_count <= batch_slot_max);
+            const stream = &provider.model.exec_model.ple.stream;
+            if (provider.pending_need) {
+                try provider.tier.recordNeed(stream);
+                provider.pending_need = false;
+            } else {
+                assert(!provider.pending_need);
+            }
+            var index: usize = 0;
+            while (index < provider.pending_count) : (index += 1) {
+                const entry = &provider.pending[index];
+                if (entry.address != address) {
+                    continue;
+                } else {
+                    assert(entry.address == address);
+                }
+                if (entry.lane == multi.no_lane) {
+                    return error.FetchLaneMissing;
+                } else {
+                    assert(entry.lane < multi.lane_count);
+                }
+                try stream.wait_event(&provider.tier.lanes[entry.lane].landed);
+                entry.address = multi.no_slab;
+                entry.lane = multi.no_lane;
+                return;
+            }
         }
 
         /// Points `records` at `layer`'s twelve in-slab offsets. The offsets
@@ -4479,7 +4599,7 @@ pub const Model = struct {
             .hot_slabs = self.tier.?.hot_slot_count,
             .cold_slabs = self.tier.?.geometry.slab_count -
                 self.tier.?.hot_slot_count,
-            .cold_fetch_ns = provider.fetch_ns,
+            .cold_fetch_ns = provider.prepare_ns,
             .cold_fetch_bytes = self.tier.?.fetch_bytes,
             // Bits 0..2 are the provider's per-product answers; bit 3 is the
             // block's own output. A mask here would erase the provider's bits
@@ -4613,10 +4733,15 @@ pub const Model = struct {
             provider.cold_fetched
         else
             0;
-        const fetch_ns_before = if (self.forward_provider) |provider|
-            provider.fetch_ns
+        const prepare_ns_before = if (self.forward_provider) |provider|
+            provider.prepare_ns
         else
             0;
+        const fetch_bytes_before = if (self.tier) |tier| tier.fetch_bytes else 0;
+        const assemble_before = if (self.tier) |tier| tier.assemble_ns else 0;
+        const span_before = if (self.tier) |tier| tier.fetch_span_ns else 0;
+        const exposed_before = if (self.tier) |tier| tier.fetch_exposed_ns else 0;
+        const overlapped_before = if (self.tier) |tier| tier.fetch_overlapped_ns else 0;
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
@@ -4658,6 +4783,18 @@ pub const Model = struct {
         } else {
             assert(next_token < self.vocab);
         }
+        // The forward's counters are this forward's, so the fetch timing ring
+        // is drained here: the argmax copies above synchronised the compute
+        // stream, which is what every lane's copy was awaited by, so every
+        // batch this forward issued is complete.
+        if (self.tier) |*tier| {
+            tier.settleFetchTimings() catch |err| {
+                std.debug.print("loaded: fetch timings: {s}\n", .{@errorName(err)});
+                return BindError.Driver;
+            };
+        } else {
+            assert(self.tier == null);
+        }
         report.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
@@ -4674,7 +4811,27 @@ pub const Model = struct {
             else
                 0,
             .cold_fetch_ns = if (self.forward_provider) |provider|
-                provider.fetch_ns - fetch_ns_before
+                provider.prepare_ns - prepare_ns_before
+            else
+                0,
+            .cold_fetch_bytes = if (self.tier) |tier|
+                tier.fetch_bytes - fetch_bytes_before
+            else
+                0,
+            .assemble_ns = if (self.tier) |tier|
+                tier.assemble_ns - assemble_before
+            else
+                0,
+            .fetch_span_ns = if (self.tier) |tier|
+                tier.fetch_span_ns - span_before
+            else
+                0,
+            .fetch_exposed_ns = if (self.tier) |tier|
+                tier.fetch_exposed_ns - exposed_before
+            else
+                0,
+            .fetch_overlapped_ns = if (self.tier) |tier|
+                tier.fetch_overlapped_ns - overlapped_before
             else
                 0,
             .elapsed_ns = elapsed,
@@ -4857,6 +5014,14 @@ pub const Model = struct {
             .next_token = forward.next_token,
             .all_finite = forward.all_finite,
             .next_value = forward.next_value,
+            .cold_fetches = forward.cold_fetches,
+            .cold_fetch_ns = forward.cold_fetch_ns,
+            .cold_fetch_bytes = forward.cold_fetch_bytes,
+            .assemble_ns = forward.assemble_ns,
+            .moe_ns = forward.moe_ns,
+            .fetch_span_ns = forward.fetch_span_ns,
+            .fetch_exposed_ns = forward.fetch_exposed_ns,
+            .fetch_overlapped_ns = forward.fetch_overlapped_ns,
         };
     }
 
@@ -4919,7 +5084,10 @@ pub const Model = struct {
             }
             var timer = std.time.Timer.start() catch
                 return BindError.Driver;
-            try tier.prefetch(moves[0..planned]);
+            // The synchronous form: this probe wants the bytes, not a
+            // pipeline, so its fence is the load session's own stream and it
+            // waits for every lane afterwards.
+            try tier.prefetch(moves[0..planned], &self.session.stream);
             try tier.waitReady();
             fetch_ns = timer.read();
             slot = tier.residentSlot(address);

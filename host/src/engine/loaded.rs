@@ -105,6 +105,22 @@ pub struct StepReport {
     pub all_finite: u32,
     /// That argmax's logit value.
     pub next_value: f32,
+    /// Explicit padding, so the record is the core's size exactly.
+    pub padding: u32,
+    /// Slabs the tier fetched for this step, the bytes they moved, the host
+    /// assembly inside their wall time, and the MoE laps that time sits in.
+    pub cold_fetches: u32,
+    /// Explicit padding after `cold_fetches`.
+    pub padding2: u32,
+    pub cold_fetch_ns: u64,
+    pub cold_fetch_bytes: u64,
+    pub assemble_ns: u64,
+    pub moe_ns: u64,
+    /// Device time the fetch pipeline was in flight, the part of it the compute
+    /// stream waited for, and the difference (fetch hidden behind compute).
+    pub fetch_span_ns: u64,
+    pub fetch_exposed_ns: u64,
+    pub fetch_overlapped_ns: u64,
 }
 
 unsafe extern "C" {

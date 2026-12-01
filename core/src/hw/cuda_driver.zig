@@ -33,6 +33,7 @@ const cu_error_no_device: CuResult = 100;
 const cu_error_invalid_device: CuResult = 101;
 const cu_error_invalid_context: CuResult = 201;
 const cu_error_invalid_handle: CuResult = 400;
+const cu_error_not_ready: CuResult = 600;
 const cu_error_peer_access_already_enabled: CuResult = 704;
 const cu_error_peer_access_not_enabled: CuResult = 705;
 const cu_error_not_permitted: CuResult = 800;
@@ -85,6 +86,9 @@ pub const DriverError = error{
     driver_peer_access,
     driver_not_permitted,
     driver_not_supported,
+    /// A non-blocking query found the work unfinished. It is a state, not a
+    /// failure: the caller retries or skips.
+    driver_not_ready,
     driver_unknown_failure,
 };
 
@@ -223,6 +227,10 @@ pub const StreamFunctions = struct {
     create: *const fn (*CuStream, c_uint) callconv(.c) CuResult,
     destroy: *const fn (CuStream) callconv(.c) CuResult,
     synchronize: *const fn (CuStream) callconv(.c) CuResult,
+    /// `cuStreamWaitEvent`: everything queued on the stream after this call
+    /// runs only once `event`'s most recent record completed. It is what lets
+    /// one stream's work depend on another's without a host round trip.
+    wait_event: *const fn (CuStream, CuEvent, c_uint) callconv(.c) CuResult,
 };
 
 /// `cuEvent*` entry points.
@@ -231,6 +239,10 @@ pub const EventFunctions = struct {
     destroy: *const fn (CuEvent) callconv(.c) CuResult,
     record: *const fn (CuEvent, CuStream) callconv(.c) CuResult,
     synchronize: *const fn (CuEvent) callconv(.c) CuResult,
+    /// `cuEventQuery`: non-blocking completion test. `bookkeeping_inconsistent`
+    /// is the mapped answer for "not yet complete", the one failure that is a
+    /// state rather than an error.
+    query: *const fn (CuEvent) callconv(.c) CuResult,
     elapsed_ms: *const fn (*f32, CuEvent, CuEvent) callconv(.c) CuResult,
 };
 
@@ -518,6 +530,7 @@ fn resolve_stream_symbols(
         .synchronize = @ptrCast(
             try library.symbol("cuStreamSynchronize"),
         ),
+        .wait_event = @ptrCast(try library.symbol("cuStreamWaitEvent")),
     };
 }
 
@@ -532,6 +545,7 @@ fn resolve_event_symbols(
         .destroy = @ptrCast(try library.symbol("cuEventDestroy_v2")),
         .record = @ptrCast(try library.symbol("cuEventRecord")),
         .synchronize = @ptrCast(try library.symbol("cuEventSynchronize")),
+        .query = @ptrCast(try library.symbol("cuEventQuery")),
         .elapsed_ms = @ptrCast(try library.symbol("cuEventElapsedTime")),
     };
 }
@@ -679,6 +693,7 @@ fn map_result(result: CuResult) DriverError {
         cu_error_invalid_device => DriverError.driver_invalid_device,
         cu_error_invalid_context => DriverError.driver_invalid_context,
         cu_error_invalid_handle => DriverError.driver_invalid_handle,
+        cu_error_not_ready => DriverError.driver_not_ready,
         cu_error_peer_access_already_enabled => DriverError.driver_peer_access,
         cu_error_peer_access_not_enabled => DriverError.driver_peer_access,
         cu_error_not_permitted => DriverError.driver_not_permitted,

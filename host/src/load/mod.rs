@@ -81,10 +81,10 @@ pub mod pipeline;
 pub mod safetensors;
 
 pub use ffi::{
-    BlockReport, CHUNK_BYTES, ColdSlabReport, CopyExtent, CoreLoadTotal, CoreRankPlan, DenseMode,
-    DeviceSession, Extent, ForwardReport, LayerTotalReport, LoadError, LoadFile, LoadedModel,
-    LogitsStats, MixerReport, MoeReport, NO_SLAB, PhaseReport, PleReport, PrefillLimits,
-    PrefillReport, Session, TensorReport, TierSlabReport, witness_fold,
+    BlockReport, CHUNK_BYTES, ColdSlabReport, CopyBaseline, CopyExtent, CoreLoadTotal,
+    CoreRankPlan, DenseMode, DeviceSession, Extent, ForwardReport, LayerTotalReport, LoadError,
+    LoadFile, LoadedModel, LogitsStats, MixerReport, MoeReport, NO_SLAB, PhaseReport, PleReport,
+    PrefillLimits, PrefillReport, Session, TensorReport, TierSlabReport, witness_fold,
 };
 pub use mmap::{MapError, Shard, Shards};
 pub use pipeline::{

@@ -244,6 +244,7 @@ pub(crate) mod test_support {
                 name: "NVIDIA GeForce RTX 5060 Ti".to_owned(),
                 clock_khz: 2_602_000,
                 memory_clock_khz: 15_501_000,
+                throttle_reasons: 0,
                 memory_used_bytes: 512 * 1024 * 1024,
                 memory_total_bytes: 16_660_430_848,
                 tenants: Vec::new(),
