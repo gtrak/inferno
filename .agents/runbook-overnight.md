@@ -356,3 +356,29 @@ which both frees the VRAM I-049 needs and lifts the grouped-MoE M per expert fro
 allocates a 15.27 GiB arena (92 % of the card) for hot slabs + state + KV, which is why only ~39 MB is left beside it
 for the pool. Basalt being down removes tenant noise and PCIe contention, not the pool constraint — I-051 then I-049
 remain the fix.
+
+## Base-speed milestone (user decision 2026-12-01): make inference fast WITHOUT MTP first
+
+**Why:** MTP divides the per-token dense read by the accepted length *and* adds an acceptance rate that depends on
+workload and context. Enabling it before the base path is plateaued makes every later attribution ambiguous — a tok/s
+move could be the pool, the launch batching, or the acceptance rate, and those are not separable after the fact.
+
+**Therefore: I-058 (shipped MTP draft head) is gated.** No lane loads, runs or benchmarks it until the ladder below is
+met with the attribution tables to prove each step.
+
+### The ladder, in measured order (each step = one lane + its own attribution table)
+| # | lever | measured now | why it is next |
+|---|---|---|---|
+| 1 | **I-051** right-size the oracle-shaped scratch | 7.06 MiB/token, 6.42 of it oracle-only | frees the VRAM the pool needs; chunk 66 → ~630 |
+| 2 | **I-049** fetch pool + reuse, sized from the working set | pool 10 slabs, **84.8 % of the forward is cold fetch** | the single largest term |
+| 3 | **launch batching** (fuse gate+up, batch routed rows) | 36.6 ms/token vs a **3.1 ms** floor (76 µs/pair) | second largest once the pool lands |
+| 4 | re-attribute, then decide **TP=4 arena** vs **FP8 dense** for the M=1 dense term | 20.2 ms/token replicated bf16 | only after 1–3, so the dense term is visible instead of buried |
+| 5 | **CUDA graphs** | blocked: data-dependent tier fetches | becomes possible once the routed set is resident |
+| 6 | **indexer** at 262k | 2.619 ms vs a 0.24 ms bound | matters only at long context |
+
+### What "as fast as possible" has to mean, numerically
+Prefill is the bigger gap and it must be stated plainly: **66 tokens in 18.5 s = 3.6 tok/s** against a ~5,000 tok/s
+bar, because 84.8 % of it is cold fetch and the chunk is 66. Decode at M=1 is being measured now (lane P step 0) and
+had no number before. So the ladder's targets are: prefill ≥ **2,000 tok/s** at chunk ≥ 256, then ≥ 4,000; decode M=1
+≤ **30 ms/token**, then ≤ **15 ms**, then ≤ **8 ms** — each with a median of ≥6 samples through the I-047-style harness
+before it counts as a number, and each step's attribution table pasted next to the previous one.

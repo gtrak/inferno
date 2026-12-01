@@ -31,6 +31,17 @@ The draft costs one transformer layer plus its MoE per step, not 48. So the payo
 the FP8 dense quality trade (I-057) — which makes it strictly preferable to reach for first: same weights we ship,
 no precision reduction, no new artifact.
 
+## SEQUENCING DECISION (user, 2026-12-01): NOT YET — base inference first, MTP after
+"I want MTP, sure, but I think we get cleaner signal by making inference as fast as possible without it, then
+enabling it." Correct on experimental grounds: MTP changes *both* the cost structure (divides the per-token dense read
+by the accepted length) *and* the dynamics (acceptance rate is workload- and context-dependent), so enabling it early
+would make every later attribution ambiguous — a tok/s change could be the pool, the launch batching, or the
+acceptance rate, and the three are not separable after the fact.
+
+**Gate: this issue does not start until the base-speed milestone below is met and plateaued.** Until then, no lane may
+load, run, or benchmark the MTP head. The reason is recorded so that "we found the draft head" does not quietly become
+"we turned it on".
+
 ## Scope
 1. **Load and run the MTP head** as a draft: `mtp.*` is a separate tensor group with its own index entry; the loader
    must bind it as a distinct module (not silently ignored, and not mixed into the 48-layer walk).
