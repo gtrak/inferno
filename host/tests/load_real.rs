@@ -34,8 +34,25 @@ use inferno_host::load::{
 /// `inferno_host::load`.
 const CONTEXT_TOKENS: u32 = 4_096;
 
-/// The recorded load baseline: 62,629,923,456 B in 39,418 extents per rank,
-/// 15,657,480,864 B a rank, 78 read-back windows a rank, 3,196 hot slabs.
+/// The recorded load baseline: 32,592,875,520 B in 6,826 extents per rank,
+/// 8,148,218,880 B a rank, 15 read-back windows a rank, 480 hot slabs.
+///
+/// **Lane Q (I-049's first move, 2026-12-01) moved every number here by
+/// choosing the hot/pool split.** The hot prefix the loader's walk produces is
+/// a *layer* prefix (`walkExperts` numbers slabs `layer * 128 + local`), so at
+/// the old rule (every slab that fits) 3,196 slabs were spent keeping layers
+/// 0-24 warm while layers 25-47 were entirely cold — and the fetch pool that
+/// had the rest of the VRAM was capped at one route (10 slabs). The plan now
+/// keeps one token's route hot (`placement.hot_slab_preferred` = 480) and the
+/// pool takes the returned 2,716 slabs; the sweep measured that movement at
+/// 5,011 -> 3,492 cold fetches for a 16-token prefill and 3,041 -> 1,511 over
+/// seven decode steps, with prompt A's greedy chain bit-identical. So a rank
+/// copies 2,716 fewer slabs: 8,148,218,880 B in 6,826 extents, 15 read-back
+/// windows per rank (every 512th extent), 480 hot slabs. **The hot count is
+/// now a policy count, not the capacity**, so a page of module drift no longer
+/// moves it: the resident set and the extent count are exact at the baseline's
+/// free VRAM, and only drop (by whole slabs) when the rank is too small to
+/// hold one route.
 ///
 /// **I-031 M2 raised the forward bound from 5 to 66 tokens** so one prefill can
 /// score ten natural-text rows behind the 55-token chat-template prefix. The
@@ -66,15 +83,17 @@ const CONTEXT_TOKENS: u32 = 4_096;
 /// 2 MiB-rounded pool, tier mapping and staging), costing one more slab:
 /// 3,442 and 42,370. These are recomputed from that plan, not loosened.
 ///
-/// The resident set follows **free VRAM**, so it is only held to these figures
-/// when the measured free VRAM is the baseline's; anything else is reported as
-/// a difference, because a difference here is a finding and not a tolerance.
+/// The resident set follows **free VRAM** below one route's worth (a rank too
+/// small for the policy's 480 slabs clamps to what fits), so it is only held to
+/// these figures when the measured free VRAM is the baseline's; anything else
+/// is reported as a difference, because a difference here is a finding and not
+/// a tolerance.
 const BASELINE_FREE_VRAM: u64 = 16_514_613_248;
-const BASELINE_EXTENTS: u64 = 39_418;
-const BASELINE_RESIDENT: u64 = 15_657_480_864;
-const BASELINE_TOTAL: u64 = 62_629_923_456;
-const BASELINE_VERIFIED: u64 = 78;
-const BASELINE_HOT_SLABS: u32 = 3_196;
+const BASELINE_EXTENTS: u64 = 6_826;
+const BASELINE_RESIDENT: u64 = 8_148_218_880;
+const BASELINE_TOTAL: u64 = 32_592_875_520;
+const BASELINE_VERIFIED: u64 = 15;
+const BASELINE_HOT_SLABS: u32 = 480;
 const SLAB_COUNT: u32 = 6_144;
 
 /// Whether the 52 GB load was asked for. Without it this file's real-load test
@@ -329,7 +348,9 @@ fn the_real_checkpoint_loads_into_four_ranks_and_reproduces_the_baseline() {
         .all(|rank| rank.free_at_open == BASELINE_FREE_VRAM)
     {
         // Every rank saw the baseline's free VRAM, so the same resident set is
-        // required: a difference is a finding, not a tolerance.
+        // required: a difference is a finding, not a tolerance. The hot count
+        // is the policy's, so the set does not move with the modules' page
+        // rounding any more.
         assert_eq!(BASELINE_RESIDENT, report.ranks[0].bytes);
         assert_eq!(BASELINE_TOTAL, report.bytes_total);
         assert_eq!(BASELINE_HOT_SLABS, report.ranks[0].hot_slabs);

@@ -1176,6 +1176,11 @@ pub const Shards = struct {
     /// The dense placement this plan was sized for. Every rank's shard, the
     /// extents and the loaded model's views follow it.
     mode: placement.DenseMode,
+    /// Whether the plan chose a hot set smaller than the VRAM holds, i.e.
+    /// whether the arena gave bytes back. `model/loaded.zig`'s `openTier`
+    /// gives exactly those bytes to the fetch pool; `false` is the pre-split
+    /// shape (`INFERNO_HOT_SLABS=0`), where the pool keeps its old cap.
+    hot_split: bool,
 
     pub fn free(self: *Shards, allocator: std.mem.Allocator) void {
         assert(self.ranks.len == rank_count);
@@ -1200,6 +1205,31 @@ pub fn plan(
     assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.replica));
 
     const subject = &loaded.manifest;
+    const hot_request = try hotSlabRequest();
+    const hot_split = switch (hot_request) {
+        .auto => false,
+        .preferred, .exact => true,
+    };
+    if (hot_split) {
+        switch (hot_request) {
+            .exact => |hot| std.debug.print(
+                "shard plan: INFERNO_HOT_SLABS={d} fixes the hot set (sweep override)\n",
+                .{hot},
+            ),
+            .preferred => std.debug.print(
+                "shard plan: the default split keeps {d} slabs hot (one token's " ++
+                    "route) and gives the rest to the fetch pool\n",
+                .{placement.hot_slab_preferred},
+            ),
+            .auto => unreachable,
+        }
+    } else {
+        std.debug.print(
+            "shard plan: INFERNO_HOT_SLABS=0 keeps every slab that fits hot " ++
+                "(the pre-split shape)\n",
+            .{},
+        );
+    }
     const self = try allocator.create(Shards);
     errdefer allocator.destroy(self);
     self.* = .{
@@ -1214,6 +1244,7 @@ pub fn plan(
         .slab_count = 0,
         .context_tokens = context_tokens,
         .mode = mode,
+        .hot_split = hot_split,
     };
     var ready: u32 = 0;
     errdefer for (self.ranks[0..ready]) |*rank| rank.free(allocator);
@@ -1233,6 +1264,7 @@ pub fn plan(
             context_tokens,
             self.slab_bytes,
             mode,
+            hot_request,
         );
         ready += 1;
     }
@@ -1259,6 +1291,32 @@ pub fn plan(
     return self;
 }
 
+/// The hot-set request `shard.plan` was given: the policy default, an exact
+/// count, or the pre-split shape.
+const HotRequest = union(enum) {
+    /// No `INFERNO_HOT_SLABS`: `placement.hot_slab_preferred` slabs, clamped to
+    /// what the measured VRAM holds, and the pool takes the rest.
+    preferred,
+    /// `INFERNO_HOT_SLABS=N`: exactly N hot slabs, refused if N does not fit
+    /// (`hot_slab_count_too_large`). A measurement input.
+    exact: u32,
+    /// `INFERNO_HOT_SLABS=0`: every slab that fits stays hot and the pool keeps
+    /// its one-route cap — the shape before lane Q, kept as the control.
+    auto,
+};
+
+/// `INFERNO_HOT_SLABS`: the split's one operator-facing input. Unset is the
+/// policy, `0` is the pre-split shape, and `N` is an exact hot count for a
+/// measurement. A malformed value is a refusal, never a silent default.
+fn hotSlabRequest() !HotRequest {
+    const text = std.posix.getenv("INFERNO_HOT_SLABS") orelse
+        return .preferred;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.HotSlabOverrideInvalid;
+    if (value == 0) return .auto;
+    return .{ .exact = value };
+}
+
 /// Sizes one rank: account, then let the placement decide hot against cold.
 fn planRank(
     allocator: std.mem.Allocator,
@@ -1269,6 +1327,7 @@ fn planRank(
     context_tokens: u32,
     slab_bytes_total: u64,
     mode: placement.DenseMode,
+    hot_request: HotRequest,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
@@ -1293,6 +1352,15 @@ fn planRank(
         .workspace_bytes = workspaceBytes(placement.CombineLayout.forMode(mode)) + page_pad,
         .modules_bytes = modules_bytes,
         .layout = placement.CombineLayout.forMode(mode),
+        .hot_slab_count = switch (hot_request) {
+            .preferred => 0,
+            .exact => |hot| hot,
+            .auto => 0,
+        },
+        .preferred_hot_slab_count = switch (hot_request) {
+            .preferred => placement.hot_slab_preferred,
+            .exact, .auto => 0,
+        },
     });
     const extents = try collectExtents(
         allocator,
@@ -2339,6 +2407,14 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 /// **The number of record is the checkpoint's**: what a load reports is 3,442
 /// at context 4,096, and what the design projects is a projection until I-020
 /// rewrites the artifact.
+///
+/// **This probe answers the capacity question, not the policy one (lane Q).**
+/// The plan's default now keeps `placement.hot_slab_preferred` slabs warm (one
+/// token's route) and clamps to the capacity below, because the hot prefix the
+/// walk order produces is a *layer* prefix and the sweep measured the LRU pool
+/// serving the router better; the numbers here remain the clamp's upper bound
+/// and the record of what the pre-split shape took. `INFERNO_HOT_SLABS=N`
+/// reproduces any row exactly.
 fn hotSlabs(
     fixed_bytes: u64,
     slab_bytes: u64,

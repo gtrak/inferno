@@ -70,6 +70,20 @@ fn a_nested_log_key_still_comes_from_the_environment() {
 }
 
 #[test]
+fn inferno_hot_slabs_is_a_core_input_not_a_config_key() {
+    // The engine reads the split override itself (`weights/shard.zig`), the way
+    // it reads `INFERNO_MODEL_DIR`. It is not a configuration field, so the
+    // config layer must drop the bare name rather than refuse startup on it —
+    // and a nested key is still an unknown field, not a new namespace.
+    let config = config_document(&print_config(&[("INFERNO_HOT_SLABS", "480")]));
+    assert!(
+        config.get("hot_slabs").is_none(),
+        "the engine's split override became a server config key"
+    );
+    assert_eq!(config["max_context"], 32_768);
+}
+
+#[test]
 fn an_unknown_environment_key_is_still_refused() {
     let output = print_config(&[("INFERNO_LSTIEN", "0.0.0.0:9001")]);
     assert!(!output.status.success(), "a typo must refuse to start");

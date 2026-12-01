@@ -3075,10 +3075,18 @@ pub const Model = struct {
         }
         const fixed_region = rank.state_offset - hot_bytes;
         const hot_region = viewOf(self.arena, fixed_region, hot_bytes);
-        // The fetch pool is measured, not assumed: the placement's 52 MiB
+        // The fetch pool is measured, not assumed: the placement's 88 MiB
         // workspace is the budget, and the modules term beside it is already
         // paid, so the pool is the largest number of slabs that fits — capped
         // at one token's route.
+        //
+        // **The split changes the cap, not the measurement.** With the hot
+        // set shrunk to a chosen count (`INFERNO_HOT_SLABS`, recorded in the
+        // plan as `hot_split`), the VRAM the arena gave back is exactly this
+        // pool's: the plan keeps one formula, and the two shapes differ only
+        // in which tier holds the bytes. The workspace term does not bound it
+        // then, because the plan chose the hot set with the workspace already
+        // paid — the freed slab bytes are the bound.
         // One expert's dequantised staging is VRAM the pool cannot spend, so it
         // is allocated first and the pool is measured from what is left. A pool
         // sized without it takes the room the block needs and the forward dies
@@ -3098,7 +3106,18 @@ pub const Model = struct {
             .{ free, DeviceStaging.bytes(self.exec_model.config) },
         );
         const fit = free / stride;
-        const wanted = @min(fit, self.exec_model.config.num_experts_per_tok);
+        const split = shards.hot_split;
+        // The tier's own pinned buffers are mapped into the context **after**
+        // this pool is sized, and the tier's pinned slab costs 2,097,152 B of
+        // device free VRAM (the term `workspaceBytes` documents). The split's
+        // pool therefore leaves that much, so a pool that spends the arena's
+        // returned bytes does not eat the mapping.
+        const mapping_reserve: u64 = 2 << 20;
+        const room = if (free > mapping_reserve) free - mapping_reserve else 0;
+        const wanted = if (split)
+            room / stride
+        else
+            @min(fit, self.exec_model.config.num_experts_per_tok);
         if (wanted == 0) {
             std.debug.print(
                 "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
@@ -3108,7 +3127,17 @@ pub const Model = struct {
         } else {
             assert(wanted > 0);
         }
-        if (@as(u64, wanted) * stride > shard.workspace_bytes) {
+        if (split) {
+            // The plan chose a hot set smaller than the VRAM holds, so the
+            // pool's only bound is the VRAM the shrink returned; the driver is
+            // the final authority below.
+            std.debug.print(
+                "loaded: split: {d} B free beside the arena, {d} B kept for " ++
+                    "the tier's page mapping; the pool asks for {d} slabs\n",
+                .{ free, mapping_reserve, wanted },
+            );
+            assert(@as(u64, wanted) * stride <= free);
+        } else if (@as(u64, wanted) * stride > shard.workspace_bytes) {
             return BindError.OutOfRange;
         } else {
             assert(@as(u64, wanted) * stride <= shard.workspace_bytes);
@@ -3571,6 +3600,12 @@ pub const Model = struct {
         fetch_ns: u64 = 0,
         finite: u32 = 0xf,
         pool_slots: u32,
+        /// The most experts one `prepare` batch may hold: one token's whole
+        /// route, or the pool's size when the pool is smaller. The pool
+        /// itself may be larger — it is the LRU's capacity across tokens, not
+        /// the batch width — and `exec.moeBlockRouted` refuses a batch wider
+        /// than one route, so this is the number it sees.
+        batch_slots: u32,
         /// Whether this provider also computes the fp32 oracle while it serves
         /// the tier. The forward's provider does not: it fetches, and
         /// `exec.Model` does the arithmetic. The stage-L measurement run sets
@@ -3598,6 +3633,11 @@ pub const Model = struct {
             const hidden: usize = config.hidden_size;
             const intermediate: usize = config.moe_intermediate_size;
             const gate_values = 2 * intermediate * hidden;
+            const pool_slots: u32 = @intCast(tier.device_slot_count -
+                tier.hot_slot_count);
+            assert(pool_slots > 0);
+            const batch_slots = @min(pool_slots, config.num_experts_per_tok);
+            assert(batch_slots > 0);
             var provider = TierProvider{
                 .model = model,
                 .tier = tier,
@@ -3630,8 +3670,8 @@ pub const Model = struct {
                 .device_gate_up = undefined,
                 .device_act = undefined,
                 .device_down = undefined,
-                .pool_slots = @intCast(tier.device_slot_count -
-                    tier.hot_slot_count),
+                .pool_slots = pool_slots,
+                .batch_slots = batch_slots,
                 .measure = false,
             };
             errdefer provider.image.free();
@@ -3834,9 +3874,10 @@ pub const Model = struct {
         /// staged path's entry points and refuse under this purpose.
         fn interfaceSlab(provider: *TierProvider) exec.Model.ExpertProvider {
             assert(provider.pool_slots > 0);
+            assert(provider.batch_slots > 0);
             return .{
                 .user = @ptrCast(provider),
-                .capacity = provider.pool_slots,
+                .capacity = provider.batch_slots,
                 .purpose = .slab,
                 .prepare = prepare,
                 .fetch = refuseStagedFetch,
@@ -3850,9 +3891,10 @@ pub const Model = struct {
         /// bytes to compare against. `slab` refuses under this purpose.
         fn interfaceStaged(provider: *TierProvider) exec.Model.ExpertProvider {
             assert(provider.pool_slots > 0);
+            assert(provider.batch_slots > 0);
             return .{
                 .user = @ptrCast(provider),
-                .capacity = provider.pool_slots,
+                .capacity = provider.batch_slots,
                 .purpose = .staged,
                 .prepare = prepare,
                 .fetch = fetch,

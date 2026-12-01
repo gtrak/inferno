@@ -529,6 +529,23 @@ pub const CombineLayout = enum(u32) {
 /// Experts the router selects per token, as the checkpoint ships it.
 pub const num_experts_per_tok: u32 = 10;
 
+/// Slabs a plan keeps hot when no exact count is asked for: **one token's
+/// whole route across the layers** (`top_k * layer_count`).
+///
+/// **Measured, lane Q.** The hot prefix the loader's walk produces is a
+/// *layer* prefix (`shards.walkExperts` numbers slabs `layer * per_rank +
+/// local`, so the first `hot` slabs are the first layers' whole shard). In the
+/// replica shape the arena holds rank 0's 128-expert shard of every layer, so
+/// the old rule's 2,412 slabs were layers 0-18 of that shard — the last one
+/// partial — and layers 19-47 were entirely cold. The sweep held hot + pool
+/// constant and moved the split: every split that gave the pool more than one
+/// route cut prefill cold fetches 28-30 % and decode cold fetches 45-57 %,
+/// with prompt A's greedy chain bit-identical. So the plan reserves one
+/// route's worth for the hot side — where a *statistics-driven* hot set
+/// (I-021) would live — and hands the rest to the pool. `INFERNO_HOT_SLABS`
+/// overrides the split for a measurement.
+pub const hot_slab_preferred: u32 = num_experts_per_tok * layer_count;
+
 /// The reservation the 66-token bound already spent: 488,628,224 B at
 /// 7.06 MiB/token. It is the reference `fitsBudget` divides, so the open-time
 /// print can show how many tokens of the new per-token term those bytes would
@@ -855,6 +872,11 @@ pub const MeasuredSet = struct {
     context_tokens: u32,
     /// Slabs to keep on the device; 0 uses every slab the measured VRAM leaves.
     hot_slab_count: u32 = 0,
+    /// Slabs the plan would like hot when `hot_slab_count` is 0: clamped to
+    /// what the measured VRAM holds, never refused. This is the policy count
+    /// (`hot_slab_preferred`); an exact `hot_slab_count` above capacity is a
+    /// refusal, a preference above capacity is a clamp.
+    preferred_hot_slab_count: u32 = 0,
     /// Free VRAM that must remain after weights + KV + state: the forward's
     /// own workspace and the page rounding between the fixed region and the
     /// state region. The hot set is chosen from what is left once this is
@@ -903,7 +925,14 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         stride,
         query.slab_count,
     );
-    const hot = try chosenHotSlabs(query.hot_slab_count, capacity);
+    const hot = if (query.hot_slab_count > 0)
+        try chosenHotSlabs(query.hot_slab_count, capacity)
+    else if (query.preferred_hot_slab_count > 0)
+        // A preference is a policy, not a promise: a plan too small for one
+        // route's worth keeps what fits instead of refusing the load.
+        @min(query.preferred_hot_slab_count, capacity)
+    else
+        try chosenHotSlabs(0, capacity);
     const cold = query.slab_count - hot;
     assert(hot + cold == query.slab_count);
 
@@ -1472,6 +1501,53 @@ test "asking for more hot slabs than the measured VRAM allows is refused" {
     try std.testing.expectEqual(@as(u32, 2_000), smaller.hot_slab_count);
     try std.testing.expectEqual(@as(u32, 4_144), smaller.cold_slab_count);
     try std.testing.expect(smaller.device_bytes <= card_bytes);
+}
+
+test "the policy's hot preference is clamped to what fits, never refused" {
+    // The plan's default split asks for one token's route hot. Where that
+    // fits, it is what the rank keeps; where it does not, the preference
+    // clamps to the capacity (an exact count in the same place is refused by
+    // the test above). The two shapes must not be the same branch.
+    const slab = expertSlabBytes();
+    const stride = slabStrideBytes(slab);
+    const context: u32 = 4_096;
+    const fixed = fixedWeightBytesPerRank();
+    const resident = fixed + kvBytesPerRank(context) +
+        stateBytesPerRank(context, .expert);
+    // Room for exactly 100 slabs, which is less than one route's worth.
+    const tight_vram = resident + 100 * stride + 1;
+    const tight = try placeMeasured(.{
+        .vram_bytes = tight_vram,
+        .fixed_bytes = fixed,
+        .slab_bytes = slab,
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = context,
+        .preferred_hot_slab_count = hot_slab_preferred,
+    });
+    try std.testing.expectEqual(@as(u32, 100), tight.hot_slab_count);
+    try std.testing.expect(hot_slab_preferred > tight.hot_slab_count);
+    try std.testing.expectError(
+        PlacementError.hot_slab_count_too_large,
+        placeMeasured(.{
+            .vram_bytes = tight_vram,
+            .fixed_bytes = fixed,
+            .slab_bytes = slab,
+            .slab_count = expert_slabs_per_rank,
+            .context_tokens = context,
+            .hot_slab_count = hot_slab_preferred,
+        }),
+    );
+    // With room, the preference is what the rank keeps, not its capacity.
+    const roomy = try placeMeasured(.{
+        .vram_bytes = 16_660_430_848,
+        .fixed_bytes = fixed,
+        .slab_bytes = slab,
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = context,
+        .preferred_hot_slab_count = hot_slab_preferred,
+    });
+    try std.testing.expectEqual(hot_slab_preferred, roomy.hot_slab_count);
+    try std.testing.expect(roomy.cold_slab_count > 0);
 }
 
 test "a zero context is refused instead of sizing a zero arena" {
