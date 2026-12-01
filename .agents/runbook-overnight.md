@@ -413,3 +413,35 @@ user's sequencing.
 
 **Standing rule for this night:** the ladder targets only count from the harness — median of ≥6, environment recorded,
 voided if it moved. Tonight's numbers stay labelled single-run until lane R lands.
+
+## PLAN REVISION (user, 2026-12-01): maximise ONE GPU first, and PROVE PCIe is what remains
+
+Correcting my own jump: "EP=4 divides the working set by four" is a scale-out answer to a single-GPU question. The
+single-GPU ceilings are arithmetic, from measured PCIe rates (single-stream slab fetch 766 us/slab = **2.74 GB/s**;
+measured cold 4-stream **6.56 GB/s**) and measured expert traffic (216 cold slabs/token = **598 MB** at the hot480/pool1951
+split; a 448-token chunk touches ~all 24,576 experts = **68 GB**):
+
+| metric | measured now | fetch-bound ceiling, 1 stream | fetch-bound ceiling, 4 streams |
+|---|---:|---:|---:|
+| decode | 2.0-2.4 tok/s (411 ms/token) | 4.6 tok/s | **11.0 tok/s** |
+| prefill, 448-token chunk | ~5 tok/s | 18 tok/s | **43 tok/s** |
+
+**So the bar (100-150 decode, ~5,000 prefill) is 10x and 100x above anything one GPU can do** — that is arithmetic, not
+tuning, and it is the evidence that makes scale-out a decision rather than an assumption. The order is therefore:
+
+### Phase S — single GPU, maximised (do this before touching EP=4)
+1. **Pool rebalance** — done, lane Q: −35 % prefill, −33 % decode, cold fetches halved (stage 34).
+2. **Fetch pipeline**: move the slab fetch from one stream to several and **overlap it with compute** (prefetch layer
+   n+1's routed set while layer n runs). Ceiling: 218 ms → 91 ms/token just from bandwidth; overlapping can hide most of
+   the rest. This is the largest single-GPU lever left.
+3. **Launch batching** (compute side): 4 launches per (token, expert) at 76 us/pair against a 6.4 us floor.
+4. **Grouped MoE per (layer, expert)** for prefill (I-055): one pass per expert per chunk instead of per (token,
+   expert) — the prefill-side equivalent of the same idea.
+5. **The PCIe proof**: after 2-4, show the residual is *bytes/PCIe_bw* — a pure-copy baseline on the same box, the
+   fetch at 1 vs 4 streams, and a per-token byte count times the measured rate against the observed time. If those
+   agree, single-GPU is finished and the number is the ceiling.
+
+### Phase X — scale out, justified by Phase S's number
+EP=4 residency (I-059 + the 4-rank wiring, 68 GB of experts over 4 x 16.66 GB — marginal, which is why FP8 dense and
+tight KV matter), then re-run the same attribution. Only then does the ladder's higher rungs (decode <= 30 <= 15 <= 8 ms)
+mean anything at 4-rank.
