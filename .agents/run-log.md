@@ -913,3 +913,37 @@ while every natural-text aggregate improved. Since it is deterministic and 150×
 of the new path on those five template rows — plausibly the f32-accumulate-over-fp4 arithmetic landing differently from
 bf16-rounded weights. Worth one targeted look (row 4's per-expert products against `ref/`), not a blocker: the gate
 passes with 15× room.
+
+## Stage 32 — prefill chunk 66 → 448, at a cost of 347 MB — merged 3a40c08
+
+Scratch was 7.06 MiB/token, **6.42 of it oracle-shaped** (5.00 `[512 experts][token][hidden]` combine, 0.95 f32 logits
+row, 0.47 bf16 head row). Now:
+
+```
+forward scratch: 1,570,200 B/token x 448 + 4,743,168 + 13,824 = 741,761,024 B   (carve spent exactly that)
+chunk bound 66 -> 448;  scratch 7.06 -> 1.50 MiB/token
+```
+
+`CombineLayout {slot, expert}` is a **named state field**, not a convention: `.slot` is `[top_k][token][hidden]` addressed
+by router slot (single-device, `DenseMode.replica`), `.expert` keeps the dense layout because the EP=4 gather addresses a
+peer's product by expert id (`DenseMode.tensor_parallel`). The combine index comes from the layout (`moe_slots`,
+re-filled on every reset). **Per-layout chunk:** 448 single-device, **70 for the 4-rank deployment** — which is the
+deployment we target, so I-059 (variable-extent EP exchange) is not optional.
+
+### Two corrections to my own arithmetic, both worse than the chunk is good
+1. **It spends VRAM, it does not free it.** Scratch 488,628,224 → 741,761,024 (+253 MB) and the PLE block's per-token
+   buffers forced `workspaceBytes` +94 MB (at chunk 286 the old workspace died `openPle: driver_out_of_memory`). Paid by
+   hot slabs **2,545 → 2,412** (−133, ~351 MB). My "option (iii) frees 219 MB" was wrong — it required restricting the
+   logits rows, which I had ruled out. Defensible as a trade (the hot set is not serving this workload), but a trade.
+2. **The head is un-measured, not measured cheap.** `head_ns` reports 48 µs total / 3 µs per row at 16 rows, while
+   streaming the 1.27 GB `lm_head` slice once per row would be 47 ms there and ~2.6 s at 448 — so the instrument does
+   **not** cover `forwardHeadBf16`'s GEMV. The chunk-scaling question for the head stays open; do not move it to the GEMM
+   on this evidence.
+
+**The hang that ate a whole window was mutual recursion** (`prefillChunkTokens` ↔ `forwardBufferBytes`), which also broke
+the project's no-recursion rule. Removed; the call graph is a DAG.
+
+**Quality at the new chunk is identical to chunk 66** — prefix 5/5 KL 6.7696e-2, natural 8/10 KL 1.3631e-1 ΔPPL
+1.181641 — and that is correct rather than suspicious: those prefills are single-chunk (≤ 448), so the chunk does not
+enter them. The grouped-MoE M gain (1.9 → ~12 tokens/expert) still has **no measurement**: nobody has run a prompt
+longer than 448 tokens.
