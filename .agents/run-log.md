@@ -947,3 +947,23 @@ the project's no-recursion rule. Removed; the call graph is a DAG.
 1.181641 — and that is correct rather than suspicious: those prefills are single-chunk (≤ 448), so the chunk does not
 enter them. The grouped-MoE M gain (1.9 → ~12 tokens/expert) still has **no measurement**: nobody has run a prompt
 longer than 448 tokens.
+
+## Stage 34 (preliminary, lane Q in flight) — the hot:pool rebalance: −35 % prefill, −33 % decode, and it proves where the rest must come from
+
+Lane Q's own logs (`/tmp/laneQ-*.log`), ids 279 at every split, all exit 0. Single runs, no harness yet:
+
+| split | pool slots | prefill cold | prefill ms | decode cold | decode ms | vs baseline |
+|---|---:|---:|---:|---:|---:|---|
+| hot 2412 / pool 10 (today) | 10 | 5,011 | 4,778 | 3,041 | 4,284 | — |
+| hot 1200 | 1,231 | 3,492 | 3,348 | 1,684 | 3,094 | −29.9 % / −27.8 % |
+| **hot 480** | **1,951** | 3,617 | **3,091** | 1,511 | **2,878** | **−35.3 % / −32.8 %** |
+| hot 120 | 2,311 | 3,680 | 3,177 | 1,429 | 2,966 | −33.5 % / −30.8 % |
+
+Two things this establishes, and one it refutes:
+
+1. **The pool hypothesis holds:** trading frequency-selected hot slabs for a recency LRU buys ~a third of both timings, and
+   **decode cold fetches halve** (3,041 → 1,511). The `hot 480` knee is the sweet spot; below it the curve flattens.
+2. **It refutes "the pool is the fix".** After the rebalance the residual cold traffic is **intrinsic to the working
+   set**: a 16-token forward touches **3,617 distinct experts = 9.3 GiB**, while the whole card can only give the pool
+   ~5 GiB. No amount of tuning closes that gap — but **EP=4 divides it by four (2.3 GiB), which fits**. So the number
+   that remains is a *residency* problem, and I-059 / the 4-rank deployment is the answer, not a bigger pool.
