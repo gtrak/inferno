@@ -967,3 +967,14 @@ Two things this establishes, and one it refutes:
    set**: a 16-token forward touches **3,617 distinct experts = 9.3 GiB**, while the whole card can only give the pool
    ~5 GiB. No amount of tuning closes that gap — but **EP=4 divides it by four (2.3 GiB), which fits**. So the number
    that remains is a *residency* problem, and I-059 / the 4-rank deployment is the answer, not a bigger pool.
+
+### Orchestrator self-inflicted interference (2026-12-01, 22:36)
+
+While lane Q held the GPU running its hot:pool sweep, I appended `zig build test` to an unrelated command in the **main**
+tree. That runs the 4-rank tiny suite, which takes GPU contexts — the exact thing I had forbidden lane R from doing, done by
+the person who wrote the rule. Lane Q's own core gate then had to be re-run; it is running now.
+
+Two things recorded rather than glossed:
+- **No GPU command of any kind from the orchestrator while a lane holds the device** — including "harmless" tiny tests.
+- The failure mode this campaign already tracks (two concurrent GPU contexts flaking the suite, I-041) is exactly what
+  this creates, which is why a lane's re-run is not evidence until the interference is named.
