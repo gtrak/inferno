@@ -18,6 +18,30 @@ sync at the top of every token per layer). The single-GPU ceiling is ~11 tok/s d
 448-token chunk; this lane is how we approach it. It is also the measurement that proves PCIe is the remaining
 bottleneck — the premise for scaling out.
 
+## REFUTATION BEFORE IMPLEMENTATION (lane S, verified by the orchestrator)
+Item 2 as originally written — "fetch layer `n+1`'s routed set while layer `n` computes, because the router runs before
+that layer's MoE" — is **unbuildable**. `inject(n, .mlp)` writes `state.hyper` at the end of layer n (`exec.zig:2233-2290`)
+and `hyperMix(index, .mlp)` turns it into the router input (`:2075-2160`), so **layer n+1's route cannot exist until layer
+n's MoE has completed and been injected**. There is no hoistable router.
+
+What replaces it, approved:
+1. **N lanes, one pinned bounce and one stream each** (unchanged: the 3.9x transport lever).
+2. **Per-slab landed events** instead of a host-blocking `waitReady` per batch: queue the fetch, return, and have each
+   expert's products `cuStreamWaitEvent` on that slab. This is the genuine fetch/product overlap item 2 was reaching for.
+3. **`compute_fence`**: replace the host-blocking `ple.stream.synchronize()` at the top of `prepare` with an event recorded
+   on the compute stream that every lane waits on — stage 30's ordering preserved, ~48 host syncs per token removed.
+4. Reorder the top-k/ids download ahead of the shared expert so the fetch overlaps it.
+5. **Prefill has real lookahead** (`moeBlockRouted` downloads all `tokens x top_k` ids in one call); decode has none, and
+   that asymmetry is reported rather than glossed.
+
+## THE CONSTRAINT MAY NOT BE THE LINK (must be measured, not assumed)
+The tier is **mapping-backed** (`host_slot_count == 0`), so a "fetch" is a host gather of 12 extents + a ~2.7 MB memset
+into the bounce, then H2D. With a 132 GB checkpoint against ~50 GB of page cache, decode may be **NVMe-bound rather than
+PCIe-bound**. Report `assemble_ns`, the H2D span and the page-cache state (cold vs warm) **separately**; the PCIe proof
+must name which bottleneck it found. A 2.7 MB memset is order 270 us at memory speed, i.e. comparable to the 766 us fetch —
+if `assemble_ns` is dominated by zeroing bytes that the 12 extents immediately overwrite, that is a win to take here and
+report separately from the lane change.
+
 ## Scope
 1. **Several streams, one bounce each.** Today one rotating pinned bounce (5,537,792 B) is filled and drained on the
    load session's stream. Give the ring N bounces (N ≥ 4, from the 4-stream measurement) each with its own stream, so
