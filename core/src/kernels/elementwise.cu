@@ -581,29 +581,34 @@ ew_hyper_mix_bf16(const float *__restrict__ hyper_input,
 // bit-identical to the fused kernel; only the block that computes an output
 // changes. `normed` is `[hyper]` f32, `lowrank_values` `[lowrank]` f32 and
 // `mix_weight` `[hyper]` f32, caller-owned; `tokens` is one.
+//
+// One block per stream: the fused block runs the four stream reductions one
+// after another, and they are independent. A block still owns the same 256
+// threads over the same strided indices and the same `ew_block_sum` tree for
+// its stream, so its sum is the fused sum bit for bit.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_norm_bf16(const float *__restrict__ hyper_input,
                    const __nv_bfloat16 *__restrict__ norm_weight,
                    float *__restrict__ normed, int hidden, int streams,
                    float eps) {
     extern __shared__ float scratch[];
-    for (int group_index = 0; group_index < streams; ++group_index) {
-        const long start = static_cast<long>(group_index) * hidden;
-        float sum_squares = 0.0f;
-        for (int i = static_cast<int>(threadIdx.x); i < hidden;
-             i += ew_threads) {
-            const float value = hyper_input[start + i];
-            sum_squares += value * value;
-        }
-        const float total = ew_block_sum(sum_squares, scratch);
-        const float mean = total / static_cast<float>(hidden);
-        const float scale = 1.0f / sqrtf(mean + eps);
-        for (int i = static_cast<int>(threadIdx.x); i < hidden;
-             i += ew_threads) {
-            const long index = start + i;
-            normed[index] = hyper_input[index] * scale *
-                            (1.0f + ew_hc_weight(norm_weight[index]));
-        }
+    const int group_index = static_cast<int>(blockIdx.x);
+    assert(group_index < streams);
+    const long start = static_cast<long>(group_index) * hidden;
+    float sum_squares = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < hidden;
+         i += ew_threads) {
+        const float value = hyper_input[start + i];
+        sum_squares += value * value;
+    }
+    const float total = ew_block_sum(sum_squares, scratch);
+    const float mean = total / static_cast<float>(hidden);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    for (int i = static_cast<int>(threadIdx.x); i < hidden;
+         i += ew_threads) {
+        const long index = start + i;
+        normed[index] = hyper_input[index] * scale *
+                        (1.0f + ew_hc_weight(norm_weight[index]));
     }
 }
 
@@ -652,6 +657,12 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
     }
 }
 
+// The mixed mean is one independent `h`, so any partition of `h` over blocks
+// computes the same arithmetic; each block starts at its own thread and strides
+// by the whole grid. The injection is one warp-strided dot order per stream, so
+// the only order-preserving split is one stream per block: block `b` gives
+// stream `b` to warp 0, whose lanes walk the same `l, l+32, ...` indices and
+// the same `ew_warp_sum` tree as the fused block's warp `b`.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_combine_bf16(const float *__restrict__ normed,
                       const float *__restrict__ mix_weight,
@@ -659,10 +670,11 @@ ew_hyper_combine_bf16(const float *__restrict__ normed,
                       float *__restrict__ mixed, float *__restrict__ injection,
                       int hidden, int streams) {
     const int lane = static_cast<int>(threadIdx.x) % ew_warp;
-    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
     const int hyper = streams * hidden;
     const float divisor = static_cast<float>(streams);
-    for (int h = static_cast<int>(threadIdx.x); h < hidden; h += ew_threads) {
+    for (int h = static_cast<int>(blockIdx.x) * ew_threads +
+                     static_cast<int>(threadIdx.x);
+         h < hidden; h += static_cast<int>(gridDim.x) * ew_threads) {
         float total = 0.0f;
         for (int c = 0; c < streams; ++c) {
             const long index = static_cast<long>(c) * hidden + h;
@@ -672,7 +684,9 @@ ew_hyper_combine_bf16(const float *__restrict__ normed,
     }
     if (inject_weight != nullptr) {
         assert(injection != nullptr);
-        for (int c = warp; c < streams; c += ew_warps) {
+        const int c = static_cast<int>(blockIdx.x);
+        const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+        if (c < streams && warp == 0) {
             float sum = 0.0f;
             for (int i = lane; i < hyper; i += ew_warp) {
                 sum += normed[i] *
