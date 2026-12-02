@@ -88,3 +88,34 @@ kernel must interleave the variants and use cold weight copies**, or the measure
 unpaired single-run audit would have shipped it as a ~3 ms/step win.
 
 Verdict: this kernel is done. Do not spend further lanes on it.
+
+## Stage 43: hyper combine and norm split — and the batch-1 class is CLOSED
+
+| kernel | grid @1 token | each before → after | step before → after |
+|---|---|---|---:|
+| `ew_hyper_norm_bf16` | 1x1 → 4x1 | 11.6 → **4.0 / 4.1 µs** | 1.120 → 0.389 / 0.400 ms |
+| `ew_hyper_combine_bf16` | 1x1 → 10x1 | 24.0 → **15.9 / 15.8 µs** | 2.323 → 1.541 / 1.536 ms |
+| **hyper family (4 launches)** | | | **7.83 → 6.32 / 6.33 ms** |
+
+Both splits keep the *exact* summation: the norm's four streams were independent and ran serially in one block (each block now
+keeps the same 256 threads, the same `i += 256` indices and the same `ew_block_sum` tree), and the combine's injection cannot be
+divided without reordering its 320-term lane accumulation — so block `b < streams` gives stream `b` to warp 0, which walks the
+same indices and the same `ew_warp_sum` tree as the fused block's warp `b`.
+
+Controls, stated honestly: the **whole-step GPU sum is not a control** (66.61 before vs 65.76 / 67.71 after — a 1.95 ms spread
+over a 1.50 ms gain), and decode wall medians (171.87 → 172.83 / 172.75 ms) are **not evidence** against the ±10 ms fetch spread.
+The causal numbers are the per-launch `each` µs. Residual: ~12 µs of sequential lane chain per injection stream (what the order
+forbids splitting) and the norm at the ~3.5–4 µs launch floor.
+
+### Class closed
+| kernel | outcome |
+|---|---|
+| `moe_dense_f32_gemm` (3 launches) | split: 28.1 → **10.0 ms** |
+| `moe_router_topk` | threaded around its order: 6.27 → **0.37 ms** (16.8×) |
+| hyper family | split: 7.83 → **6.32 ms** |
+| `gemv_nvfp4_f32` | **retired** — block count (8 %, then 0 %), prefetch-unroll (+2.1 µs), vector loads (−0.6 %) all refuted against a 3.78 µs launch floor |
+| `gemv_bf16` in_proj, `lm_head` | already at the roofline / fine |
+
+**Next target is not a kernel**: prefill moves 57.7 MB/token of expert traffic at only **2.01 GB/s**, against decode's **6.85 GB/s**
+on the same link. That is an unsaturated transport, not an instruction bound — the first thing in the campaign since stage 35
+that is a *link* problem rather than a kernel problem.
