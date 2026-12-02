@@ -16,10 +16,16 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::efficiency::EfficiencySummary;
 use super::fingerprint::GitFingerprint;
 
 /// Schema version of one ledger line. Bumped when a field's meaning changes.
-pub const LEDGER_SCHEMA: u32 = 1;
+///
+/// * 1 — the timing line: scenario, revisions, fingerprints, samples, outcome.
+/// * 2 — added `efficiency`, the panel of energy, power, utilisation, clocks and
+///   the derived per-token columns. A schema-1 line has no panel and parses
+///   with `efficiency: null`.
+pub const LEDGER_SCHEMA: u32 = 2;
 
 /// What happened to an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +95,12 @@ pub struct LedgerRecord {
     /// meaning of a timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// The efficiency panel: one median/p10/p90 per field over the measured
+    /// samples, with the sampler's own cost and the energy audit. `None` for a
+    /// run without a meter, or one that never reached the samples; the field is
+    /// `default` so schema-1 lines still parse.
+    #[serde(default)]
+    pub efficiency: Option<EfficiencySummary>,
 }
 
 impl LedgerRecord {
@@ -224,6 +236,7 @@ mod tests {
             peak_vram_bytes: Some(16_000_000_000),
             probe_errors: Some(0),
             notes: None,
+            efficiency: None,
         }
     }
 
@@ -260,5 +273,19 @@ mod tests {
         let line = serde_json::to_string(&record).expect("the record serialises");
         assert!(line.contains("\"outcome\":\"void\""));
         assert!(line.contains("\"median_ms\":null"));
+    }
+
+    #[test]
+    fn a_schema_1_line_without_a_panel_still_parses() {
+        let line = serde_json::to_string(&sample_record()).expect("the record serialises");
+        let mut value: serde_json::Value = serde_json::from_str(&line).expect("the line is JSON");
+        value["schema"] = serde_json::json!(1);
+        value
+            .as_object_mut()
+            .expect("an object")
+            .remove("efficiency");
+        let parsed: LedgerRecord = serde_json::from_value(value).expect("a schema-1 line parses");
+        assert_eq!(1, parsed.schema);
+        assert!(parsed.efficiency.is_none());
     }
 }

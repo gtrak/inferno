@@ -18,12 +18,23 @@
 //!
 //! The named scenarios are the public loaded-model calls:
 //!
-//! * `forward` — one `LoadedModel::forward_ids` over `--ids`.
+//! * `forward` — one `LoadedModel::forward_ids` over `--ids`: a prefill.
+//! * `decode` — `--steps` sequence steps over the same prompt: a decode burst.
 //! * `moe` — one `LoadedModel::run_moe` for `--layer`.
 //! * `layer` — one `LoadedModel::run_layer_total` for `--layer`.
 //!
 //! Each sample resets the model first, outside the timer, so a sample is one
 //! independent call rather than the continuation of the previous one.
+//!
+//! # The efficiency panel
+//!
+//! Alongside the timing, `perfbench` opens the efficiency meter
+//! (`inferno_host::perf::efficiency`): a 10 Hz NVML sampler for power, SM/memory
+//! utilisation, clocks, pstate and throttle reasons, plus the GPU's cumulative
+//! energy counter and the CPU package counter read at each sample's window
+//! bounds. Every scenario brackets its own stopwatch with the meter, so the
+//! window is the timed region and not the reset around it. The panel is printed
+//! as median [p10, p90] over the samples and written into the ledger line.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -33,9 +44,12 @@ use std::time::{Duration, Instant};
 use clap::{Parser, ValueEnum};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DeviceSession, LoadedModel, Session};
+use inferno_host::perf::efficiency::{EfficiencySampler, MIN_SAMPLE_INTERVAL, NvmlSource};
 use inferno_host::perf::local::LocalEnvironment;
+use inferno_host::perf::summary::Spread;
 use inferno_host::perf::{
-    EXIT_NOT_REPORTED, Harness, MemoryCaps, Outcome, PerfPaths, RunConfig, SampleSource,
+    EXIT_NOT_REPORTED, EfficiencySummary, Harness, MemoryCaps, Outcome, PerfPaths, RunConfig,
+    SampleFacts, SampleMeter, SampleSource,
 };
 
 /// One expert slab's image bytes (the checkpoint's twelve records), the unit
@@ -49,20 +63,17 @@ const DEFAULT_IDS: [u32; 16] = [
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
 ];
 
-/// The three public entry points the harness can time.
+/// The public entry points the harness can time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Scenario {
     /// One whole forward over `--ids`: a prefill chunk when `--ids` is long.
     Forward,
+    /// `--steps` sequence steps over the same prompt: decode.
+    Decode,
     /// One routed MoE block for `--layer`.
     Moe,
     /// One composed decoder layer for `--layer`.
     Layer,
-    /// One decode step: reset, prefill `--ids` (untimed), then append one token
-    /// and time that forward. The prefill makes every sample the same shape, so
-    /// the median is "one token at position `ids.len()`, with the pool the
-    /// prompt left behind" — the unit the decode target is quoted in.
-    Decode,
     /// The transport control: one slab of pure host-to-device copy on one
     /// stream and on four, no checkpoint and no engine. It is the rate the
     /// fetch numbers are divided by.
@@ -73,9 +84,9 @@ impl Scenario {
     fn as_str(self) -> &'static str {
         match self {
             Scenario::Forward => "forward",
+            Scenario::Decode => "decode",
             Scenario::Moe => "moe",
             Scenario::Layer => "layer",
-            Scenario::Decode => "decode",
             Scenario::Copy => "copy",
         }
     }
@@ -100,6 +111,13 @@ struct Cli {
     /// Layer for `moe` and `layer`.
     #[arg(long, default_value_t = 0)]
     layer: u32,
+    /// Sequence steps one `decode` sample covers. A single step is shorter than
+    /// the 10 Hz sampler's period, so a decode sample is a burst.
+    #[arg(long, default_value_t = 16, value_name = "N")]
+    steps: u32,
+    /// Interval between the efficiency sampler's cheap reads, milliseconds.
+    #[arg(long, default_value_t = 100, value_name = "MS")]
+    sample_ms: u64,
     /// Rank to drive (rank r drives device r).
     #[arg(long, default_value_t = 0)]
     rank: u32,
@@ -158,6 +176,22 @@ fn run(cli: Cli) -> Result<u8, String> {
     if cli.scenario != Scenario::Forward && ids.is_empty() {
         return Err("the scenario needs at least one token id".to_owned());
     }
+    if cli.scenario == Scenario::Decode && cli.steps == 0 {
+        return Err("--steps must be at least one for the decode scenario".to_owned());
+    }
+
+    // The panel follows the rank the scenario drives: rank r runs on CUDA
+    // device r, and this box enumerates NVML in the same order (a homogeneous
+    // four-card machine), so the panel and the scenario are on one device. The
+    // summary records the device index and name it opened so a mismatch would
+    // be visible rather than silent.
+    let meter: Arc<dyn SampleMeter> = match NvmlSource::open(cli.rank) {
+        Ok(source) => Arc::new(EfficiencySampler::start(
+            Box::new(source),
+            Duration::from_millis(cli.sample_ms).max(MIN_SAMPLE_INTERVAL),
+        )),
+        Err(reason) => Arc::new(EfficiencySampler::unavailable(cli.rank, reason)),
+    };
 
     let environment = LocalEnvironment::discover()?;
     let harness = Harness::new(
@@ -165,7 +199,8 @@ fn run(cli: Cli) -> Result<u8, String> {
         config.clone(),
         Box::new(environment.clone()),
         Arc::new(environment),
-    );
+    )
+    .with_meter(Arc::clone(&meter));
     let mut source = CheckpointScenario::new(&cli, ids);
     let report = harness
         .run(&mut source)
@@ -195,12 +230,147 @@ fn run(cli: Cli) -> Result<u8, String> {
             );
         }
     }
+    print_panel(report.record.efficiency.as_ref());
     println!("ledger: {}", report.ledger_path.display());
     if let Some(notes) = report.record.notes.as_deref() {
         println!("{}", report.record.scenario);
         println!("  {notes}");
     }
     Ok(report.exit_code())
+}
+
+/// Prints one spread as `median [p10, p90]` in `unit`, or `n/a`.
+fn spread_text(field: Option<&Spread>, unit: &str) -> String {
+    match field {
+        Some(spread) => format!(
+            "{:.3} [{:.3}, {:.3}] {unit}",
+            spread.median, spread.p10, spread.p90
+        ),
+        None => "n/a".to_owned(),
+    }
+}
+
+/// Prints the efficiency panel below the timing line: medians of ≥6 with
+/// p10/p90, the sampler's measured cost and the energy audit.
+fn print_panel(panel: Option<&EfficiencySummary>) {
+    let Some(panel) = panel else {
+        println!("efficiency: no panel (this run had no meter)");
+        return;
+    };
+    if let Some(reason) = panel.unavailable.as_deref() {
+        println!("efficiency: unavailable — {reason}");
+        return;
+    }
+    println!(
+        "efficiency (device {} {}, median [p10, p90] over {} windows):",
+        panel.device_index, panel.device_name, panel.windows
+    );
+    println!(
+        "  energy    gpu {}  cpu {}  total {}",
+        spread_text(panel.gpu_energy_j.as_ref(), "J"),
+        spread_text(panel.cpu_energy_j.as_ref(), "J"),
+        spread_text(panel.total_energy_j.as_ref(), "J")
+    );
+    println!(
+        "  power     avg {}  sampled {}  peak {}",
+        spread_text(panel.avg_power_w.as_ref(), "W"),
+        spread_text(panel.sampled_mean_power_w.as_ref(), "W"),
+        spread_text(panel.peak_power_w.as_ref(), "W")
+    );
+    println!(
+        "  sm util   mean {}  max {}",
+        spread_text(panel.sm_util_mean_pct.as_ref(), "%"),
+        spread_text(panel.sm_util_max_pct.as_ref(), "%")
+    );
+    println!(
+        "  mem util  mean {}  max {}",
+        spread_text(panel.mem_util_mean_pct.as_ref(), "%"),
+        spread_text(panel.mem_util_max_pct.as_ref(), "%")
+    );
+    println!(
+        "  clocks    sm {}  mem {}",
+        spread_text(panel.sm_clock_mean_mhz.as_ref(), "MHz"),
+        spread_text(panel.mem_clock_mean_mhz.as_ref(), "MHz")
+    );
+    let histogram: Vec<String> = panel
+        .pstate_histogram
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(state, count)| format!("P{state}={count}"))
+        .collect();
+    match panel.pstate_mode {
+        Some(state) => println!("  pstate    P{state} ({})", histogram.join(" ")),
+        None => println!("  pstate    n/a"),
+    }
+    println!(
+        "  throttle  0x{:x} {}",
+        panel.throttle_reasons,
+        if panel.throttle_names.is_empty() {
+            "none".to_owned()
+        } else {
+            panel.throttle_names.join(", ")
+        }
+    );
+    println!(
+        "  vram      start {}  end {}  peak {}",
+        spread_text(panel.vram_start_bytes.as_ref(), "B"),
+        spread_text(panel.vram_end_bytes.as_ref(), "B"),
+        spread_text(panel.vram_peak_bytes.as_ref(), "B")
+    );
+    println!(
+        "  per token gpu {}  cpu {}  total {}",
+        spread_text(panel.gpu_j_per_token.as_ref(), "J/tok"),
+        spread_text(panel.cpu_j_per_token.as_ref(), "J/tok"),
+        spread_text(panel.total_j_per_token.as_ref(), "J/tok")
+    );
+    println!(
+        "  traffic   bytes {}  achieved {}  = {} of 427 GB/s = {} of 6.73 GiB/s link",
+        spread_text(panel.bytes_per_token.as_ref(), "B/tok"),
+        spread_text(panel.achieved_bytes_per_second.as_ref(), "B/s"),
+        spread_text(panel.pct_of_hbm_roofline.as_ref(), "%"),
+        spread_text(panel.pct_of_pcie_link.as_ref(), "%")
+    );
+    println!(
+        "  gpu busy  {}  (SM util x time)",
+        spread_text(panel.gpu_busy_seconds.as_ref(), "s")
+    );
+    println!(
+        "  sampler   {:.1} µs/read mean, {:.1} max, {} reads; window bracket {:.1} µs mean, {:.1} max",
+        panel.periodic_read_us_mean,
+        panel.periodic_read_us_max,
+        panel.reads,
+        panel.bracket_read_us_mean,
+        panel.bracket_read_us_max
+    );
+    if let Some(audit) = panel.energy_audit.as_ref() {
+        println!(
+            "  energy audit  sampled {:.3} J of {:.3} J counter delta (gap {:.2} %, tolerance {:.1} %, {}); \
+             J/token x tokens vs counter: residual {:.6} J vs resolution {:.6} J ({})",
+            audit.sampled_j,
+            audit.run_counter_j,
+            audit.gap_fraction * 100.0,
+            audit.gap_tolerance * 100.0,
+            if audit.run_covered { "covered" } else { "GAP" },
+            audit.token_sum_residual_j,
+            audit.resolution_j,
+            if audit.arithmetic_consistent {
+                "consistent"
+            } else {
+                "INCONSISTENT"
+            }
+        );
+        if !audit.run_covered {
+            println!(
+                "               the gap is work outside the timed windows (a reset, the \
+                 decode scenario's untimed prefill, or the panel's own bracket \
+                 reads), not panel error"
+            );
+        }
+    }
+    if !panel.unavailable_fields.is_empty() {
+        println!("  unavailable: {}", panel.unavailable_fields.join("; "));
+    }
 }
 
 /// The real checkpoint, opened once and sampled through the public ABI.
@@ -212,12 +382,18 @@ struct CheckpointScenario {
     scenario: Scenario,
     ids: Vec<u32>,
     layer: u32,
+    steps: u32,
     rank: u32,
     context: u32,
     /// The fetch attribution each sample's own report carried, in sample order.
     counters: Vec<Counters>,
     /// The transport control's per-sample reports (`--scenario copy`).
     baselines: Vec<inferno_host::load::CopyBaseline>,
+    /// One expert slab's bytes, from the core's own rank plan. The cold-fetch
+    /// counters are counts of slabs, so this is what turns them into bytes.
+    /// `None` when the plan did not answer; the panel then reports bytes/token
+    /// as unavailable rather than as zero.
+    slab_bytes: Option<u64>,
 }
 
 /// The fetch attribution one sample reported: what the tier moved, how long
@@ -267,6 +443,23 @@ impl Counters {
             elapsed_ns: report.elapsed_ns,
         }
     }
+
+    /// Adds one decode step's counters into a burst's sums. The notes divide
+    /// every field by the counter's own token count, so a summed burst gives
+    /// the same per-token terms a single-step sample reported.
+    fn add_step(&mut self, report: &inferno_host::engine::loaded::StepReport) {
+        let step = Counters::from_step(report);
+        self.tokens = self.tokens.saturating_add(step.tokens);
+        self.cold_fetches = self.cold_fetches.saturating_add(step.cold_fetches);
+        self.fetch_bytes = self.fetch_bytes.saturating_add(step.fetch_bytes);
+        self.fetch_ns = self.fetch_ns.saturating_add(step.fetch_ns);
+        self.assemble_ns = self.assemble_ns.saturating_add(step.assemble_ns);
+        self.span_ns = self.span_ns.saturating_add(step.span_ns);
+        self.exposed_ns = self.exposed_ns.saturating_add(step.exposed_ns);
+        self.overlapped_ns = self.overlapped_ns.saturating_add(step.overlapped_ns);
+        self.moe_ns = self.moe_ns.saturating_add(step.moe_ns);
+        self.elapsed_ns = self.elapsed_ns.saturating_add(step.elapsed_ns);
+    }
 }
 
 impl CheckpointScenario {
@@ -278,10 +471,12 @@ impl CheckpointScenario {
             scenario: cli.scenario,
             ids,
             layer: cli.layer,
+            steps: cli.steps,
             rank: cli.rank,
             context: cli.context,
             counters: Vec::new(),
             baselines: Vec::new(),
+            slab_bytes: None,
         }
     }
 }
@@ -345,6 +540,13 @@ impl SampleSource for CheckpointScenario {
             .ok_or_else(|| format!("rank {} was not loaded", self.rank))?
             .copies
             .clone();
+        // The panel's byte column needs the slab size, and the core owns it.
+        // A missed lookup is a missing column, never an invented slab size.
+        self.slab_bytes = plan
+            .rank_plan(self.rank)
+            .ok()
+            .map(|rank_plan| rank_plan.slab_bytes)
+            .filter(|bytes| *bytes > 0);
         let model = LoadedModel::open(&plan, &mut devices[rank], self.rank, &copies)
             .map_err(|error| format!("the loaded model did not bind: {error}"))?;
 
@@ -361,8 +563,9 @@ impl SampleSource for CheckpointScenario {
         self.plan = None;
     }
 
-    fn sample(&mut self) -> Result<Duration, String> {
+    fn sample(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
         if self.scenario == Scenario::Copy {
+            let start = meter.begin();
             let started = Instant::now();
             let report = self
                 .devices
@@ -370,18 +573,69 @@ impl SampleSource for CheckpointScenario {
                 .ok_or_else(|| "prepare did not open a device".to_owned())?
                 .copy_baseline(SLAB_BYTES, 5)
                 .map_err(|error| format!("the copy baseline failed: {error}"))?;
+            let elapsed = started.elapsed();
             self.baselines.push(report);
-            return Ok(started.elapsed());
+            // The control moves bytes but produces no tokens: the per-token
+            // columns are absent rather than divided by a fabricated count.
+            meter.end(
+                start,
+                elapsed,
+                SampleFacts {
+                    tokens: 0,
+                    engine_bytes: None,
+                },
+            );
+            return Ok(elapsed);
         }
         let model = self
             .model
             .as_mut()
             .ok_or_else(|| "prepare was not called".to_owned())?;
+        if self.scenario == Scenario::Decode {
+            // Opening the sequence resets the caches and prefills the prompt:
+            // both are setup, so both stay outside the timer and the window.
+            let steps = self.steps;
+            let mut sequence = model
+                .sequence(&self.ids)
+                .map_err(|error| format!("the decode prefill failed: {error}"))?;
+            let mut token = sequence.open_report().next_token;
+            let mut counters = Counters::default();
+            let start = meter.begin();
+            let started = Instant::now();
+            for _ in 0..steps {
+                let report = sequence
+                    .step(token)
+                    .map_err(|error| format!("decode step failed: {error}"))?;
+                if report.all_finite != 1 {
+                    return Err(format!(
+                        "decode step was not finite (position {})",
+                        report.position
+                    ));
+                }
+                counters.add_step(&report);
+                token = report.next_token;
+            }
+            let elapsed = started.elapsed();
+            self.counters.push(counters);
+            meter.end(
+                start,
+                elapsed,
+                SampleFacts {
+                    tokens: u64::from(steps),
+                    // The step path exposes no byte counter yet; the column is
+                    // absent, not zero.
+                    engine_bytes: None,
+                },
+            );
+            return Ok(elapsed);
+        }
+
         model
             .reset()
             .map_err(|error| format!("the reset failed: {error}"))?;
+        let start = meter.begin();
         let started = Instant::now();
-        match self.scenario {
+        let facts = match self.scenario {
             Scenario::Copy => {
                 // The copy scenario returned above; reaching here would mean it
                 // had a model, which it does not.
@@ -405,6 +659,12 @@ impl SampleSource for CheckpointScenario {
                     ));
                 }
                 self.counters.push(Counters::from_forward(&report));
+                SampleFacts {
+                    tokens: u64::from(report.tokens),
+                    engine_bytes: self
+                        .slab_bytes
+                        .map(|bytes| u64::from(report.cold_fetches).saturating_mul(bytes)),
+                }
             }
             Scenario::Moe => {
                 let report = model
@@ -416,6 +676,15 @@ impl SampleSource for CheckpointScenario {
                         report.finite
                     ));
                 }
+                // `cold_fetched` is this call's pool moves; the tier's
+                // `cold_fetch_bytes` is cumulative across samples, so the byte
+                // column is the per-call count times the slab size.
+                SampleFacts {
+                    tokens: u64::from(report.tokens),
+                    engine_bytes: self
+                        .slab_bytes
+                        .map(|bytes| u64::from(report.cold_fetched).saturating_mul(bytes)),
+                }
             }
             Scenario::Layer => {
                 let report = model
@@ -424,31 +693,16 @@ impl SampleSource for CheckpointScenario {
                 if report.finite == 0 {
                     return Err("layer total was not finite".to_owned());
                 }
-            }
-            Scenario::Decode => {
-                // The prefill is outside the timer on purpose: it is the shape
-                // that fills the expert pool, and every sample must start from
-                // the same one. The step is the token the decode target counts.
-                let mut sequence = model
-                    .sequence(&self.ids)
-                    .map_err(|error| format!("the prompt did not prefill: {error}"))?;
-                let next = sequence.open_report().next_token;
-                let started = Instant::now();
-                let report = sequence
-                    .step(next)
-                    .map_err(|error| format!("the decode step failed: {error}"))?;
-                let elapsed = started.elapsed();
-                if report.all_finite != 1 {
-                    return Err(format!(
-                        "the decode step was not finite (layer mask {:#x})",
-                        report.layer_finite
-                    ));
+                SampleFacts {
+                    tokens: u64::from(report.tokens),
+                    engine_bytes: None,
                 }
-                self.counters.push(Counters::from_step(&report));
-                return Ok(elapsed);
             }
-        }
-        Ok(started.elapsed())
+            Scenario::Decode => unreachable!("decode returned above"),
+        };
+        let elapsed = started.elapsed();
+        meter.end(start, elapsed, facts);
+        Ok(elapsed)
     }
 
     fn notes(&self) -> Option<String> {
@@ -485,9 +739,10 @@ impl SampleSource for CheckpointScenario {
         if self.counters.is_empty() {
             return None;
         }
-        // Per-token terms: a prefill sample covers `tokens`, a decode sample
-        // one, so every field is divided by its own sample's token count before
-        // the median. That is what makes the two scenarios one table.
+        // Per-token terms: a prefill sample covers `tokens` and a decode sample
+        // its `--steps` burst, so every field is divided by its own sample's
+        // token count before the median. That is what makes the two scenarios
+        // one table.
         let mut per_token = Vec::with_capacity(self.counters.len());
         for counters in &self.counters {
             let tokens = u64::from(counters.tokens.max(1));
