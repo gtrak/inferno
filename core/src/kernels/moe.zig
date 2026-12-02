@@ -213,6 +213,7 @@ pub const Kernels = struct {
     silu_quantize: kernel.Function,
     combine: kernel.Function,
     dense_f32: kernel.Function,
+    dense_f32_row: kernel.Function,
     gather_f32: kernel.Function,
     convert_f32: kernel.Function,
     silu_mul: kernel.Function,
@@ -236,6 +237,7 @@ pub const Kernels = struct {
             .silu_quantize = try module.function("moe_silu_quantize"),
             .combine = try module.function("moe_combine"),
             .dense_f32 = try module.function("moe_dense_f32_gemm"),
+            .dense_f32_row = try module.function("moe_dense_f32_gemm_row"),
             .gather_f32 = try module.function("moe_gather_f32"),
             .convert_f32 = try module.function("moe_convert_f32"),
             .silu_mul = try module.function("moe_silu_mul"),
@@ -851,6 +853,64 @@ pub fn launchDenseF32(
     try kernels.dense_f32.launch(
         grid,
         .{ dense_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Threads per block of `moe_dense_f32_gemm_row` (`dense_row_threads`).
+const dense_row_threads: u32 = 32;
+
+/// Launches `moe_dense_f32_gemm_row`: the one-row shape of `launchDenseF32`.
+///
+/// The fused kernel's grid is `n_cols / 64` blocks and it multiplies all 64
+/// rows of its tile, so one token costs 64x the arithmetic the step needs on
+/// 8-10 blocks. This launch gives each output column one thread, which is the
+/// only split that leaves every output's accumulation order untouched: the
+/// result is bit-identical to the fused kernel (there is a test that compares
+/// the bytes) and only the block count changes. The caller picks it when the
+/// forward covers one token, so a prefill chunk never reaches it.
+pub fn launchDenseF32Row(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a: *const cuda_context.DeviceBuffer,
+    b: *const cuda_context.DeviceBuffer,
+    c: *const cuda_context.DeviceBuffer,
+    epilogue_scale: f32,
+    n_cols: u32,
+    k_cols: u32,
+) KernelError!void {
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+    assert(a.bytes >= @as(u64, k_cols) * 4);
+    assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
+    assert(c.bytes >= @as(u64, n_cols) * 4);
+
+    var a_pointer = a.pointer;
+    var b_pointer = b.pointer;
+    var c_pointer = c.pointer;
+    var scale = epilogue_scale;
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var arguments = [_]?*anyopaque{
+        &a_pointer,
+        &b_pointer,
+        &scale,
+        &c_pointer,
+        &columns,
+        &contraction,
+    };
+    assert(arguments.len == 6);
+
+    const grid = [3]u32{
+        (n_cols + dense_row_threads - 1) / dense_row_threads,
+        1,
+        1,
+    };
+    try kernels.dense_f32_row.launch(
+        grid,
+        .{ dense_row_threads, 1, 1 },
         0,
         stream.handle,
         &arguments,
@@ -4129,6 +4189,103 @@ fn checkDenseF32Width(harness: *Harness, rows: u32, n_cols: u32, k_cols: u32) !v
             assert(byte == canary_fill);
         }
     }
+}
+
+/// Byte-for-byte comparison of the fused exact GEMM against its one-row
+/// decode launch at one shape, through the same device pointers.
+fn checkDenseF32RowAgrees(
+    harness: *Harness,
+    n_cols: u32,
+    k_cols: u32,
+) !void {
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+
+    const allocator = std.testing.allocator;
+    const x = try allocator.alloc(f32, k_cols);
+    defer allocator.free(x);
+    const weight = try allocator.alloc(f32, @as(usize, n_cols) * k_cols);
+    defer allocator.free(weight);
+    var gen = Generator.init(shared_seed);
+    fillMatrix(&gen, x, k_cols, 1.0);
+    fillMatrix(&gen, weight, k_cols, 0.02);
+    roundToBf16(weight);
+    const bits_of = try allocator.alloc(u16, weight.len);
+    defer allocator.free(bits_of);
+    for (weight, bits_of) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    const device_x = try allocate(@as(u64, k_cols) * 4);
+    defer device_x.free();
+    const device_b = try allocate(@as(u64, n_cols) * k_cols * 2);
+    defer device_b.free();
+    const fused_bytes = try allocate(@as(u64, n_cols) * 4);
+    defer fused_bytes.free();
+    const row_bytes = try allocate(@as(u64, n_cols) * 4);
+    defer row_bytes.free();
+    try uploadF32(&harness.stream, &device_x, x);
+    try uploadAt(&harness.stream, &device_b, 0, std.mem.sliceAsBytes(bits_of));
+
+    try launchDenseF32(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &fused_bytes,
+        1.0,
+        1,
+        n_cols,
+        k_cols,
+    );
+    try launchDenseF32Row(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &row_bytes,
+        1.0,
+        n_cols,
+        k_cols,
+    );
+    try harness.stream.synchronize();
+
+    const fused = try allocator.alloc(f32, n_cols);
+    defer allocator.free(fused);
+    const row = try allocator.alloc(f32, n_cols);
+    defer allocator.free(row);
+    try downloadSlice(&harness.stream, fused, &fused_bytes);
+    try downloadSlice(&harness.stream, row, &row_bytes);
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(fused), std.mem.sliceAsBytes(row))) {
+        var mismatches: usize = 0;
+        for (fused, row) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+                mismatches += 1;
+            }
+        }
+        std.debug.print(
+            "  FAIL dense_f32_row {d} columns {d} deep: {d} of {d} differ\n",
+            .{ n_cols, k_cols, mismatches, n_cols },
+        );
+        return error.DenseF32RowMismatch;
+    }
+    std.debug.print(
+        "  dense_f32_row {d} columns {d} deep: byte-identical to the fused tile\n",
+        .{ n_cols, k_cols },
+    );
+}
+
+test "the one-row exact GEMM is bit-identical to the fused tile" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The three decode shapes of the exact path: the router's 512 experts, the
+    // shared expert's 640 gate/up columns, and its 2,560-column down.
+    try checkDenseF32RowAgrees(&harness, 512, hidden_size);
+    try checkDenseF32RowAgrees(&harness, 640, hidden_size);
+    try checkDenseF32RowAgrees(&harness, hidden_size, 640);
+    // A width that is not a whole warp, so the tail guard is exercised too.
+    try checkDenseF32RowAgrees(&harness, 160, hidden_size);
 }
 
 test "the exact f32 GEMM returns a partial column tile unwritten" {
