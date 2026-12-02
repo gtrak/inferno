@@ -33,11 +33,22 @@ const assert = std.debug.assert;
 /// Threads per block in `kernels/gemv.cu` (`gemv_block_threads`).
 const block_threads: u32 = 256;
 
+/// Lanes in a warp, i.e. `lanes_per_row` times the rows one warp covers.
+const warp_threads: u32 = 32;
+
 /// Lanes that share one output row (`gemv_lanes_per_row`).
 const lanes_per_row: u32 = 8;
 
 /// Output rows covered by one block (`gemv_rows_per_block`).
 const rows_per_block: u32 = 32;
+
+/// Warps per block of the decode split of `gemv_nvfp4_f32`
+/// (`gemv_split_warps`), and the output rows that covers. The split's only
+/// difference from the full-width kernel is these two numbers: the per-row
+/// arithmetic, the lanes that share a row and their reduction are untouched.
+const split_warps: u32 = 2;
+const split_block_threads: u32 = split_warps * warp_threads;
+const split_rows_per_block: u32 = split_warps * (warp_threads / lanes_per_row);
 
 /// Largest decode batch the batched kernel specialises for.
 const max_decode_batch: u32 = 32;
@@ -202,11 +213,12 @@ pub const Kernels = struct {
     nvfp4: kernel.Function,
     nvfp4_batch: kernel.Function,
     nvfp4_f32: kernel.Function,
+    nvfp4_f32_split: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
     stream_read: kernel.Function,
 
-    /// Loads the module and resolves all six kernels.
+    /// Loads the module and resolves all seven kernels.
     pub fn load() kernel.KernelError!Kernels {
         const image = embeddedCubin("gemv") orelse
             return kernel.KernelError.module_load_failed;
@@ -219,6 +231,7 @@ pub const Kernels = struct {
             .nvfp4 = try module.function("gemv_nvfp4_bf16"),
             .nvfp4_batch = try module.function("gemv_nvfp4_bf16_batch"),
             .nvfp4_f32 = try module.function("gemv_nvfp4_f32"),
+            .nvfp4_f32_split = try module.function("gemv_nvfp4_f32_split"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
             .stream_read = try module.function("gemv_stream_read"),
@@ -235,12 +248,13 @@ pub const Kernels = struct {
     }
 };
 
-/// Rows per launch for `n` output rows; the kernel bounds-checks the last one.
-fn gridRows(n: u32) u32 {
+/// Rows per launch for `n` output rows at `rows` rows per block; the kernel
+/// bounds-checks the last block, which may cover rows the matrix does not have.
+fn gridRows(n: u32, rows: u32) u32 {
     assert(n > 0);
-    assert(rows_per_block > 0);
+    assert(rows > 0);
 
-    const blocks = (n + rows_per_block - 1) / rows_per_block;
+    const blocks = (n + rows - 1) / rows;
     assert(blocks > 0);
     assert(blocks <= n);
     return blocks;
@@ -325,7 +339,7 @@ pub fn launchGemvNvfp4(
     assert(parameters.len == 7);
 
     try kernels.nvfp4.launch(
-        .{ gridRows(n), 1, 1 },
+        .{ gridRows(n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -376,7 +390,7 @@ pub fn launchGemvNvfp4Batch(
     assert(parameters.len == 8);
 
     try kernels.nvfp4_batch.launch(
-        .{ gridRows(n), 1, 1 },
+        .{ gridRows(n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -385,23 +399,17 @@ pub fn launchGemvNvfp4Batch(
 }
 
 /// Launches `gemv_nvfp4_f32`: one NVFP4 weight matrix against one **f32**
-///
-/// I-065 audit (device events, one token, 48 layers): this is the second-largest
-/// decode launch class - 960 launches at grid 20 (an expert's 640-column
-/// gate/up, 921 KB each) plus 480 at grid 80 (its 2,560-column down, 461 KB),
-/// 20.2 ms of a ~85 ms GPU budget, moving 60-90 GB/s per launch. The cause is
-/// the block count, not the arithmetic: `rows_per_block` is 32, so a
-/// 640-column matrix gets 20 blocks on a 96-SM card. Halving `rows_per_block`
-/// doubles the blocks and is bit-identical (a row's eight-lane reduction and
-/// its k order do not depend on which block the row lands in), but it also
-/// halves the threads per block, so it is a kernel-and-launcher pair rather
-/// than a grid change. Recorded here so the next lane starts from these
-/// numbers instead of re-auditing from scratch.
 /// activation row, into one f32 output row, weights in the checkpoint's own
 /// row-major layout (no repack). This is the NVFP4 slab MoE's product: the
 /// loaded forward's activations and products are f32, and its weights are the
 /// tier's packed slab, so the BF16 entry points above would each add a rounding
 /// the reference path does not make.
+///
+/// This is the full-width grid: `rows_per_block` output rows per block. It is
+/// the grid every earlier measurement of this kernel was taken on, and the one
+/// `the split f32 nvfp4 gemv is bit-identical to the whole-block grid` compares
+/// the split against; the model's slab path launches
+/// `launchGemvNvfp4F32Split` instead.
 ///
 /// `k % 32 == 0` is this kernel's contract (the aligned `uint4` weight load);
 /// every matrix of this model satisfies it (2560 and 640).
@@ -416,8 +424,90 @@ pub fn launchGemvNvfp4F32(
     n: u32,
     k: u32,
 ) kernel.KernelError!void {
+    try emitGemvNvfp4F32(
+        kernels.nvfp4_f32,
+        rows_per_block,
+        block_threads,
+        stream,
+        weight_packed,
+        weight_scales,
+        weight_scale_2,
+        x,
+        y,
+        n,
+        k,
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split`: the same product, the same arithmetic and
+/// the same bytes out, on `split_rows_per_block` output rows per block.
+///
+/// I-065 audit (device events, one token, 48 layers, 2026-12-02): the class is
+/// the second-largest of the decode step — 960 launches of an expert's 640x2560
+/// gate and up (921 KB each) plus 480 of its 2560x640 down, 22.2 ms of a 74.3 ms
+/// GPU step. This split was made on the theory that the block count was the
+/// cost, because `rows_per_block` is 32 rows and 640 rows make 20 blocks on a
+/// 36-SM card. **Measured: 16.8 -> 15.4 us (gate/up) and 12.8 -> 12.5 us (down),
+/// i.e. the class went 22.25 -> 20.78 ms and the theory was mostly wrong** — a
+/// further 4x the blocks bought nothing, and prefetching the weight loads was
+/// 2.1 us slower. What the data points at is the activation side (32 scalar
+/// loads per unit, `kernels/gemv.cu` has the numbers).
+///
+/// What survives regardless is the correctness property: a row is computed by
+/// eight lanes whose k-strided accumulator never leaves the row, and
+/// `row_slot`'s only job is to say which block a row belongs to, so putting
+/// fewer rows in a block is a pure grid change — `n / 8` blocks instead of
+/// `n / 32`, every output bit-identical (pinned by `the split f32 nvfp4 gemv is
+/// bit-identical to the whole-block grid`). The model's slab GEMV is a one-row
+/// product at every token count, so it takes this grid at decode *and* prefill:
+/// a 448-token prefill chunk measured 22,423 -> 21,608 ms with the gate removed.
+pub fn launchGemvNvfp4F32Split(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight_packed: *const cuda_context.DeviceBuffer,
+    weight_scales: *const cuda_context.DeviceBuffer,
+    weight_scale_2: f32,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+) kernel.KernelError!void {
+    try emitGemvNvfp4F32(
+        kernels.nvfp4_f32_split,
+        split_rows_per_block,
+        split_block_threads,
+        stream,
+        weight_packed,
+        weight_scales,
+        weight_scale_2,
+        x,
+        y,
+        n,
+        k,
+    );
+}
+
+/// Launches one NVFP4 f32 GEMV: `function` covers `rows` output rows per block
+/// on `threads` threads. Both binaries of that pair agree with `kernels/gemv.cu`
+/// (`gemv_rows_per_block` and `gemv_split_warps`), and the grid is derived here
+/// so a block count and a row coverage cannot drift apart.
+fn emitGemvNvfp4F32(
+    function: kernel.Function,
+    rows: u32,
+    threads: u32,
+    stream: *const cuda_context.Stream,
+    weight_packed: *const cuda_context.DeviceBuffer,
+    weight_scales: *const cuda_context.DeviceBuffer,
+    weight_scale_2: f32,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+) kernel.KernelError!void {
     assert(n > 0);
     assert(k > 0);
+    assert(rows > 0);
+    assert(threads > 0);
     assert(@intFromPtr(stream.handle) != 0);
 
     assert(n % lanes_per_row == 0);
@@ -450,9 +540,9 @@ pub fn launchGemvNvfp4F32(
     };
     assert(parameters.len == 7);
 
-    try kernels.nvfp4_f32.launch(
-        .{ gridRows(n), 1, 1 },
-        .{ block_threads, 1, 1 },
+    try function.launch(
+        .{ gridRows(n, rows), 1, 1 },
+        .{ threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -501,7 +591,7 @@ pub fn launchGemvFp8Blockwise(
     assert(parameters.len == 6);
 
     try kernels.fp8_blockwise.launch(
-        .{ gridRows(n), 1, 1 },
+        .{ gridRows(n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -544,7 +634,7 @@ pub fn launchGemvBf16(
     assert(parameters.len == 5);
 
     try kernels.bf16.launch(
-        .{ gridRows(n), 1, 1 },
+        .{ gridRows(n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -1636,8 +1726,24 @@ test "shape byte counts follow the checkpoint layouts" {
     try std.testing.expectEqual(@as(u64, 12 * (1280 + 160)), shape.nvfp4Bytes());
     try std.testing.expectEqual(@as(u64, 12 * 2560 + 20 * 2), shape.fp8Bytes());
     try std.testing.expectEqual(@as(u64, 12 * 2560 * 2), shape.bf16Bytes());
-    try std.testing.expectEqual(@as(u32, 1), gridRows(rows_per_block));
-    try std.testing.expectEqual(@as(u32, 2), gridRows(rows_per_block + 1));
+    try std.testing.expectEqual(@as(u32, 1), gridRows(rows_per_block, rows_per_block));
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        gridRows(rows_per_block + 1, rows_per_block),
+    );
+    // The split covers a quarter of the rows per block (`gemv_split_warps` = 2
+    // warps x `gemv_rows_per_warp` = 4), so an expert's 640-row gate is 80
+    // blocks instead of 20 - the whole point of the split - and a row count
+    // that is not a whole number of blocks still covers every row once.
+    try std.testing.expectEqual(@as(u32, 8), split_rows_per_block);
+    try std.testing.expectEqual(
+        @as(u32, 80),
+        gridRows(640, split_rows_per_block),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        gridRows(10, split_rows_per_block),
+    );
 }
 
 test "nvfp4 decode gemv matches the fp32 oracle at the real model shapes" {
@@ -1972,4 +2078,271 @@ test "the f32 nvfp4 gemv reproduces the oracle on the slab's own layout" {
         "f32 nvfp4 gemv vs the f32 oracle: worst relative error {e:.3} (bound {e:.1})\n",
         .{ worst_ratio, slab_gemv_ratio_max },
     );
+}
+
+/// Byte-for-byte comparison of `gemv_nvfp4_f32` against its decode split at one
+/// shape, over the same weight bytes and the same activation row: the split
+/// changes which block a row lands in and nothing else, so every output word
+/// must be identical rather than close.
+fn checkNvfp4F32SplitAgrees(harness: *Harness, shape: Shape) !void {
+    assert(shape.n > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % 32 == 0);
+
+    const allocator = std.testing.allocator;
+    const packed_bytes = @as(usize, shape.n) * (shape.k / 2);
+    const scale_bytes = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+    const packed_weights = try allocator.alloc(u8, packed_bytes);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, scale_bytes);
+    defer allocator.free(scales);
+    const activation = try allocator.alloc(f32, shape.k);
+    defer allocator.free(activation);
+    const original = try allocator.alloc(f32, shape.k);
+    defer allocator.free(original);
+
+    var random_state = std.Random.DefaultPrng.init(0x006a_0200 + shape.n);
+    const random = random_state.random();
+    fillNormal(random, activation, activation_scale);
+    // The checkpoint's own layout, quantised by the harness's recipe, and the
+    // per-tensor second-level scale exercised at its real magnitude.
+    const weight_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    for (0..shape.n) |row| {
+        fillNormal(random, original, weight_scale);
+        quantiseNvfp4Row(
+            original,
+            packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+            scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+            weight_scale_2,
+        );
+    }
+
+    const weights_device = try upload(&harness.stream, packed_weights);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation));
+    defer x.free();
+    const whole_bytes = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer whole_bytes.free();
+    const split_bytes = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer split_bytes.free();
+
+    try launchGemvNvfp4F32(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        &whole_bytes,
+        shape.n,
+        shape.k,
+    );
+    try launchGemvNvfp4F32Split(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        &split_bytes,
+        shape.n,
+        shape.k,
+    );
+    try harness.stream.synchronize();
+
+    const whole = try allocator.alloc(f32, shape.n);
+    defer allocator.free(whole);
+    const split = try allocator.alloc(f32, shape.n);
+    defer allocator.free(split);
+    try download(&harness.stream, &whole_bytes, std.mem.sliceAsBytes(whole));
+    try download(&harness.stream, &split_bytes, std.mem.sliceAsBytes(split));
+    // Non-vacuity, two ways: the split kernel wrote its own buffer (an unwritten
+    // buffer would be zeros here, and a row's dot product of 640 or 2,560
+    // random terms is not), and - in the test below - the two launches resolve
+    // two different device entry points, so the comparison is never one kernel
+    // against itself.
+    var split_magnitude: f32 = 0.0;
+    for (split) |value| {
+        split_magnitude = @max(split_magnitude, @abs(value));
+    }
+    try std.testing.expect(split_magnitude > 0.0);
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(whole), std.mem.sliceAsBytes(split))) {
+        var mismatches: usize = 0;
+        for (whole, split) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+                mismatches += 1;
+            }
+        }
+        std.debug.print(
+            "  FAIL nvfp4_f32 split {d} rows {d} deep: {d} of {d} differ\n",
+            .{ shape.n, shape.k, mismatches, shape.n },
+        );
+        return error.Nvfp4F32SplitMismatch;
+    }
+    std.debug.print(
+        "  nvfp4_f32 split {d} rows {d} deep: byte-identical to the whole-block grid " ++
+            "({d} blocks vs {d})\n",
+        .{
+            shape.n,
+            shape.k,
+            gridRows(shape.n, split_rows_per_block),
+            gridRows(shape.n, rows_per_block),
+        },
+    );
+}
+
+test "the split f32 nvfp4 gemv is bit-identical to the whole-block grid" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The two launches must be two different kernels: `gemv_nvfp4_f32` and
+    // `gemv_nvfp4_f32_split` cover 32 and 8 rows per block, and if the second
+    // resolved to the first the equality below would compare a kernel with
+    // itself.
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32",
+        std.mem.span(harness.kernels.nvfp4_f32.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split",
+        std.mem.span(harness.kernels.nvfp4_f32_split.name),
+    );
+    try std.testing.expect(harness.kernels.nvfp4_f32_split.handle !=
+        harness.kernels.nvfp4_f32.handle);
+
+    // A routed expert's two decode shapes: the 640x2560 gate and up (20 blocks
+    // whole, 80 split) and the 2560x640 down (80 whole, 320 split).
+    try checkNvfp4F32SplitAgrees(&harness, .{ .n = 640, .k = 2560 });
+    try checkNvfp4F32SplitAgrees(&harness, .{ .n = 2560, .k = 640 });
+    // 40 rows: the whole-block grid's last block is 8 of 32 rows live, so the
+    // tail guard is exercised on the unsplit side of the comparison too.
+    try checkNvfp4F32SplitAgrees(&harness, .{ .n = 40, .k = 2560 });
+}
+
+/// Median nanoseconds of one launch of `function` at `shape`, one device event
+/// pair per launch - the audit's instrument, so the number is the kernel's own
+/// time and not the CPU's launch call. The caller's shape decides the work: a
+/// shape with trivial bytes prices the launch itself.
+fn medianLaunchNanos(
+    harness: *Harness,
+    function: kernel.Function,
+    rows: u32,
+    threads: u32,
+    shape: Shape,
+    packed_weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+) !u64 {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(timing_samples > 1);
+
+    // Warm up: load the cubin and fault the buffers in before the samples.
+    try emitGemvNvfp4F32(
+        function,
+        rows,
+        threads,
+        &harness.stream,
+        packed_weights,
+        scales,
+        harness_weight_scale_2,
+        x,
+        y,
+        shape.n,
+        shape.k,
+    );
+    try harness.stream.synchronize();
+
+    var samples: [timing_samples]u64 = undefined;
+    for (&samples) |*sample| {
+        const start = try cuda_context.Event.create();
+        defer start.destroy();
+        const end = try cuda_context.Event.create();
+        defer end.destroy();
+
+        try start.record(&harness.stream);
+        try emitGemvNvfp4F32(
+            function,
+            rows,
+            threads,
+            &harness.stream,
+            packed_weights,
+            scales,
+            harness_weight_scale_2,
+            x,
+            y,
+            shape.n,
+            shape.k,
+        );
+        try end.record(&harness.stream);
+        try end.synchronize();
+        sample.* = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+    }
+    return median(samples[0..]);
+}
+
+test "the slab gemv's empty launch, both grids" {
+    if (!benchMode()) return error.SkipZigTest;
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // Eight rows, one 32-element unit deep: both grids are a single block, the
+    // weight bytes are 144, and the only work left is the block's own setup -
+    // the 272-entry decode-table fill and the launch. That is this kernel's
+    // floor, and the audit's 15.3 us for a real 640x2560 launch can only be
+    // memory behind it.
+    const shape: Shape = .{ .n = 8, .k = 32 };
+    const packed_weights = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * (shape.k / 2)),
+    );
+    defer packed_weights.free();
+    const scales = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * (shape.k / nvfp4_block_elems)),
+    );
+    defer scales.free();
+    const x = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.k) * f32_bytes),
+    );
+    defer x.free();
+    const y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer y.free();
+
+    const split = try medianLaunchNanos(
+        &harness,
+        harness.kernels.nvfp4_f32_split,
+        split_rows_per_block,
+        split_block_threads,
+        shape,
+        &packed_weights,
+        &scales,
+        &x,
+        &y,
+    );
+    const whole = try medianLaunchNanos(
+        &harness,
+        harness.kernels.nvfp4_f32,
+        rows_per_block,
+        block_threads,
+        shape,
+        &packed_weights,
+        &scales,
+        &x,
+        &y,
+    );
+    std.debug.print(
+        "slab gemv floor (8 rows x 32 deep, one block): split {d} ns, whole-block {d} ns\n",
+        .{ split, whole },
+    );
+    try std.testing.expect(split > 0);
+    try std.testing.expect(whole > 0);
 }
