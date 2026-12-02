@@ -61,12 +61,19 @@ pub const witness_prime: u64 = 1_099_511_628_211;
 pub const code_ok: i32 = 0;
 pub const code_invalid_argument: i32 = 1;
 pub const code_out_of_range: i32 = 2;
-/// The session refused: no arena, a second arena, or a request past the free
-/// VRAM it measured. Always before a byte is copied.
+/// The session refused for any reason but capacity: no arena, a second arena,
+/// or the driver (or its allocator) would not do what was asked. Always before
+/// a byte is copied.
 pub const code_refused: i32 = 4;
 /// The driver library or the asked-for device is not there. A caller on a
 /// machine that is not this one skips; it is not a failure of the tree.
 pub const code_no_devices: i32 = 5;
+/// The request is past the free VRAM measured *at the moment of the decision*,
+/// so the capacity guard refused it and the driver was never asked. Distinct
+/// from `code_refused` on purpose: "it would not fit" and "the allocation
+/// failed" are different findings, and one code for both is a test that cannot
+/// tell a guard from an out-of-memory abort (I-052).
+pub const code_capacity: i32 = 15;
 
 /// One byte range to copy: the caller's buffer, the session's arena.
 ///
@@ -89,17 +96,16 @@ pub const Session = struct {
     context: cuda_context.Context,
     stream: cuda_context.Stream,
     staging: cuda_context.PinnedHostBuffer,
-    /// Free device bytes measured at open, before the arena existed: the number
-    /// the caller's placement decision is made against.
-    free_bytes: u64,
     /// The arena, once the caller has sized it. Null until then, so "not sized"
     /// and "sized to zero" cannot be confused.
     arena: ?cuda_context.DeviceBuffer = null,
 };
 
-/// Opens `device_index`, measures its free VRAM and prepares the staging
-/// buffer. The arena is a second call because its size is the caller's decision
-/// and that decision needs this measurement.
+/// Opens `device_index` and prepares the staging buffer. The arena is a second
+/// call because its size is the caller's decision; that decision is measured
+/// against free VRAM by `inferno_load_free_vram` and by the guard in
+/// `inferno_load_arena`, both of which read it live. This function caches no
+/// figure, because a cached one is what the two of them disagreed over (I-052).
 pub export fn inferno_load_open(device_index: u32, out: ?*?*Session) i32 {
     const target = out orelse return code_invalid_argument;
     target.* = null;
@@ -147,13 +153,11 @@ pub export fn inferno_load_open(device_index: u32, out: ?*?*Session) i32 {
         std.heap.page_allocator.destroy(session);
         return code_refused;
     };
-    const free_bytes = context.free_bytes() catch 0;
     session.* = .{
         .device_index = device_index,
         .context = context,
         .stream = stream,
         .staging = staging,
-        .free_bytes = free_bytes,
     };
     target.* = session;
     assert(target.* != null);
@@ -163,10 +167,12 @@ pub export fn inferno_load_open(device_index: u32, out: ?*?*Session) i32 {
 
 /// Free device bytes on this session's device, measured now.
 ///
-/// The measurement is live rather than the figure cached at open, so a caller
-/// can ask again after the arena exists and see what it actually cost. The
-/// cached figure stays where it belongs: the capacity check in
-/// `inferno_load_arena`.
+/// It is the same measurement the capacity guard in `inferno_load_arena` makes,
+/// taken by the same rule, so a caller reasoning about "what fits" and the
+/// guard deciding "does it fit" are answering from one kind of number. Nothing
+/// on this path is cached: a cached free figure compared against a live one is
+/// how this went wrong (I-043's flake, I-052's overcommit test that survived its
+/// own guard being deleted).
 pub export fn inferno_load_free_vram(
     session: ?*const Session,
     out: ?*u64,
@@ -183,9 +189,19 @@ pub export fn inferno_load_free_vram(
 }
 
 /// Allocates the session's one arena. Refused if it is already sized, or if the
-/// request is past the free VRAM the session measured: the capacity refusal
+/// request is past the free VRAM *measured by this call*: the capacity refusal
 /// happens here rather than at the driver, so an overcommitted plan fails with
-/// a named code instead of an out-of-memory abort.
+/// `code_capacity` instead of an out-of-memory abort that is indistinguishable
+/// from a broken allocator.
+///
+/// **No staleness is tolerated, by construction.** The ceiling is a
+/// `cuMemGetInfo` taken in this call, after the caller made its plan and before
+/// the driver is asked, and it is compared against the *page-rounded* size the
+/// driver will actually be asked for — the number the guard budgets is the
+/// number the allocator would see. The alternative this replaces kept the
+/// figure from `open`, which is a different moment: a plan sized from a live
+/// figure could be refused by a stale one, and a request past today's free VRAM
+/// could be passed to the driver because it fit an older measurement.
 pub export fn inferno_load_arena(session: ?*Session, bytes: u64) i32 {
     const self = session orelse return code_invalid_argument;
     if (self.arena != null) {
@@ -203,16 +219,22 @@ pub export fn inferno_load_arena(session: ?*Session, bytes: u64) i32 {
     } else {
         assert(bytes <= arena_bytes_max);
     }
-    if (bytes > self.free_bytes) {
-        return code_refused;
+
+    // The allocators want page multiples, so the guard budgets the rounded size
+    // the allocator will be asked for; a guard that checked `bytes` could pass a
+    // request whose rounding does not fit and blame the allocator for it.
+    const request = std.mem.alignForward(u64, bytes, 4096);
+    assert(request >= bytes);
+    self.context.set_current() catch return code_refused;
+    const free_now = self.context.free_bytes() catch return code_refused;
+    if (request > free_now) {
+        return code_capacity;
     } else {
-        assert(bytes <= self.free_bytes);
+        assert(request <= free_now);
     }
 
-    self.context.set_current() catch return code_refused;
-    const arena = cuda_context.DeviceBuffer.allocate(
-        std.mem.alignForward(u64, bytes, 4096),
-    ) catch return code_refused;
+    const arena = cuda_context.DeviceBuffer.allocate(request) catch
+        return code_refused;
     self.arena = arena;
     assert(self.arena != null);
     return code_ok;
@@ -675,4 +697,43 @@ test "a copied range comes back as the witness of the bytes lent to it" {
         1,
         source.ptr,
     ));
+}
+
+// The capacity refusal names itself, and it names itself *before* the driver is
+// asked: a request past the free VRAM measured in this call answers
+// `code_capacity`, where a driver out-of-memory abort answers `code_refused`.
+//
+// Two requests, because they fail for the same reason and only one of them can
+// be argued about: one byte past the free VRAM just measured (the boundary), and
+// 256 GiB less a page (no card in the fleet could hold it, so the answer cannot
+// be measurement drift). Deleting the guard makes both red - the driver then
+// answers `code_refused` - which is the property this code exists to buy.
+test "a request past the free VRAM is refused with the capacity code" {
+    const session = openDevice() orelse {
+        std.debug.print("SKIP: no CUDA device for the load session\n", .{});
+        return error.SkipZigTest;
+    };
+    defer inferno_load_close(session);
+
+    var free: u64 = 0;
+    try std.testing.expectEqual(code_ok, inferno_load_free_vram(session, &free));
+    try std.testing.expect(free > 8 * chunk_bytes);
+    // The guard measures again and budgets the page-rounded request, so its
+    // ceiling is up to 4,095 B below this one even when the two live
+    // measurements agree exactly. Only a page-sized *release* of VRAM in that
+    // window could move the answer, and the caller owning the card is the rule
+    // that keeps it still (I-043).
+    try std.testing.expectEqual(
+        code_capacity,
+        inferno_load_arena(session, free + 1),
+    );
+    try std.testing.expectEqual(
+        code_capacity,
+        inferno_load_arena(session, arena_bytes_max - 4096),
+    );
+    // Neither refusal allocated anything: the arena is still unsized, so a size
+    // that does fit is accepted, and only then does a second ask become the
+    // one-owner refusal.
+    try std.testing.expectEqual(code_ok, inferno_load_arena(session, 8 << 20));
+    try std.testing.expectEqual(code_refused, inferno_load_arena(session, 8 << 20));
 }

@@ -44,6 +44,11 @@ const CODE_MODEL_CLOSED: i32 = 12;
 const CODE_EMPTY_PROMPT: i32 = 13;
 /// The sequence's position and the caches disagree: the KV is not its.
 const CODE_SEQUENCE_STATE: i32 = 14;
+/// The request is past the free VRAM the capacity guard measured at the moment
+/// of the decision (`core/src/hw/load_session.zig`), so the guard refused it and
+/// the driver was never asked. Distinct from [`CODE_REFUSED`] on purpose: a
+/// guard's refusal and an allocator failure are different findings.
+const CODE_CAPACITY: i32 = 15;
 
 /// An open load session. The type is opaque on purpose: Rust never looks
 /// inside, it only passes it back.
@@ -791,6 +796,11 @@ pub enum LoadError {
     /// The plan was refused: the checkpoint does not fit the measured VRAM, or
     /// a second plan was asked for on one session.
     Refused,
+    /// The capacity guard refused the arena: the request is past the free VRAM it
+    /// measured when it decided, and nothing was allocated or copied. It is the
+    /// one refusal that cannot come from the driver, which is what lets a caller —
+    /// and a test — tell "it would not fit" from "the allocation failed".
+    Capacity,
     /// Fewer devices than ranks, so free VRAM cannot be measured. A caller on a
     /// machine that is not this one skips; it is not a failure of the tree.
     NoDevices,
@@ -828,6 +838,10 @@ impl fmt::Display for LoadError {
                 "the directory does not hold a checkpoint (is INFERNO_MODEL_DIR set?)"
             ),
             LoadError::Refused => write!(formatter, "the core refused the plan"),
+            LoadError::Capacity => write!(
+                formatter,
+                "the request is past the free VRAM the capacity guard measured"
+            ),
             LoadError::NoDevices => write!(
                 formatter,
                 "the core sees fewer GPUs than ranks, so it cannot measure free VRAM"
@@ -873,6 +887,7 @@ pub(crate) fn check(code: i32) -> Result<(), LoadError> {
         CODE_OUT_OF_RANGE => Err(LoadError::OutOfRange),
         CODE_NO_CHECKPOINT => Err(LoadError::NoCheckpoint),
         CODE_REFUSED => Err(LoadError::Refused),
+        CODE_CAPACITY => Err(LoadError::Capacity),
         CODE_NO_DEVICES => Err(LoadError::NoDevices),
         CODE_OFFSET_MISMATCH => Err(LoadError::OffsetMismatch),
         CODE_TENSOR => Err(LoadError::Tensor),
@@ -1090,9 +1105,9 @@ pub struct DeviceSession {
 }
 
 impl DeviceSession {
-    /// Opens one device: retains its context, measures its free VRAM and
-    /// prepares the staging buffer. No arena yet — that is sized from the plan,
-    /// which needs this measurement first.
+    /// Opens one device: retains its context and prepares the staging buffer. No
+    /// arena yet — that is sized from the plan, and the guard that decides
+    /// whether the size fits measures free VRAM when it decides.
     pub fn open(device_index: u32) -> Result<DeviceSession, LoadError> {
         let mut handle: *mut inferno_load_device = std::ptr::null_mut();
         // SAFETY: `handle` is a valid out-parameter for the call.
@@ -1111,7 +1126,11 @@ impl DeviceSession {
         self.device_index
     }
 
-    /// Free device bytes measured at open, before the arena existed.
+    /// Free device bytes on this session's device, measured now.
+    ///
+    /// Live, not the figure the session saw when it opened: the same measurement
+    /// the capacity guard makes, so a caller reasoning about what fits and the
+    /// guard deciding whether it fits answer from one kind of number.
     pub fn free_vram(&self) -> Result<u64, LoadError> {
         let mut bytes: u64 = 0;
         // SAFETY: the handle is live until `Drop`.
@@ -1119,8 +1138,10 @@ impl DeviceSession {
         Ok(bytes)
     }
 
-    /// Allocates the one arena, with the size the plan answered. A second call
-    /// is refused by the core, so the session cannot end up with two arenas.
+    /// Allocates the one arena, with the size the plan answered. A request past
+    /// the free VRAM at this call is refused with [`LoadError::Capacity`] before
+    /// the driver is asked; a second call is refused by the core, so the session
+    /// cannot end up with two arenas.
     pub fn arena(&mut self, bytes: u64) -> Result<(), LoadError> {
         // SAFETY: the handle is live and this is the only place the arena is
         // sized.

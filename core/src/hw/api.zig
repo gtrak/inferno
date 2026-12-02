@@ -66,6 +66,7 @@ pub const load_session = struct {
     pub const code_out_of_range = raw_load_session.code_out_of_range;
     pub const code_refused = raw_load_session.code_refused;
     pub const code_no_devices = raw_load_session.code_no_devices;
+    pub const code_capacity = raw_load_session.code_capacity;
 };
 
 test {
