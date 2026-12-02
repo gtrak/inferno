@@ -3513,28 +3513,8 @@ pub const Model = struct {
             (@as(u64, combine_row) * tokens + token) * hidden * 4,
             @as(u64, hidden) * 4,
         );
-        try gemv.launchGemvNvfp4F32(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &slab.gate.packed_weights,
-            &slab.gate.scales,
-            slab.gate.scale_2,
-            &row,
-            &gate,
-            intermediate,
-            hidden,
-        );
-        try gemv.launchGemvNvfp4F32(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &slab.up.packed_weights,
-            &slab.up.scales,
-            slab.up.scale_2,
-            &row,
-            &up,
-            intermediate,
-            hidden,
-        );
+        try self.slabGemv(slab.gate, &row, &gate);
+        try self.slabGemv(slab.up, &row, &up);
         try moe.launchSiluMul(
             &self.moe_kernels,
             &self.ple.stream,
@@ -3543,16 +3523,43 @@ pub const Model = struct {
             intermediate,
             &act,
         );
-        try gemv.launchGemvNvfp4F32(
+        try self.slabGemv(slab.down, &act, &down);
+    }
+
+    /// One packed NVFP4 projection of an expert's slab on one activation row:
+    /// gate, up and down all go through here, so the grid is chosen in one place
+    /// instead of three.
+    ///
+    /// **The slab GEMV is a one-row product at every token count**, not only at
+    /// decode: the caller loops tokens and hands this function a single row view
+    /// of `stream_in` (`moeBlockRouted`), and an expert's weights are read for
+    /// that row alone. So every forward takes the split grid, where a block
+    /// covers a quarter of the rows - an expert's 640-row gate is otherwise 20
+    /// blocks, which starts 20 of this card's 36 SMs and leaves 16 idle. The
+    /// split is bit-identical (the test `the split f32 nvfp4 gemv is
+    /// bit-identical to the whole-block grid` compares the bytes at both decode
+    /// shapes and at a partial block), so this choice cannot change a result and
+    /// only spreads the grid.
+    fn slabGemv(
+        self: *Model,
+        matrix: PackedMatrix,
+        x: *const cuda_context.DeviceBuffer,
+        y: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(matrix.rows > 0);
+        assert(matrix.cols % 32 == 0);
+        assert(matrix.scale_2 > 0);
+
+        try gemv.launchGemvNvfp4F32Split(
             &self.gemv_kernels,
             &self.ple.stream,
-            &slab.down.packed_weights,
-            &slab.down.scales,
-            slab.down.scale_2,
-            &act,
-            &down,
-            hidden,
-            intermediate,
+            &matrix.packed_weights,
+            &matrix.scales,
+            matrix.scale_2,
+            x,
+            y,
+            matrix.rows,
+            matrix.cols,
         );
     }
 

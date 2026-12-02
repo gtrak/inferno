@@ -2806,6 +2806,180 @@ test "the router matches the oracle on random and tied logits" {
     );
 }
 
+/// The selection the single-block router ran before the threaded one, written
+/// out again: scan every candidate in index order, keep the first maximum
+/// (`>` keeps the lower expert of an equal pair), mask the pick, repeat `top_k`
+/// times, then `norm_topk_prob`'s sum in selection order. The threaded kernel
+/// must produce these ids in this order, byte for byte, at the decode shape.
+fn serialRouterSelection(
+    probs: []const f32,
+    indices: []u32,
+    weights: []f32,
+) void {
+    assert(probs.len > 0);
+    assert(probs.len <= @as(usize, experts_total));
+    assert(indices.len == weights.len);
+    assert(indices.len > 0 and indices.len <= probs.len);
+
+    var taken: [experts_total]bool = [_]bool{false} ** experts_total;
+    var selected: [experts_total]f32 = undefined;
+    for (indices, 0..) |*index, slot| {
+        var best: u32 = 0;
+        var best_value = -std.math.inf(f32);
+        for (probs, 0..) |candidate, candidate_index| {
+            if (taken[candidate_index]) {
+                continue;
+            } else if (candidate > best_value) {
+                best_value = candidate;
+                best = @intCast(candidate_index);
+            }
+        }
+        taken[best] = true;
+        selected[slot] = best_value;
+        index.* = best;
+    }
+    var norm: f32 = 0.0;
+    for (selected[0..indices.len]) |value| {
+        norm += value;
+    }
+    const scale = 1.0 / norm;
+    for (weights, selected[0..indices.len]) |*weight, value| {
+        weight.* = value * scale;
+    }
+}
+
+/// The logit rows the threaded selection is gated on: each one makes a
+/// different kind of tie, and every tie is *exact* (equal f32 logits, not close
+/// ones) so the induced selection order is the same on the host and the device
+/// whatever either `exp` rounds to.
+const RouterTie = enum {
+    /// Every expert equal: the ten lowest ids must come out in ascending order.
+    all_equal,
+    /// Eleven levels over 512 experts, so ties span warps and threads.
+    strided,
+    /// A unique maximum at the last expert and the runner-up at the first: a
+    /// reduction that drops the last thread's or the last warp's candidate
+    /// picks the wrong expert here.
+    ends,
+    /// Twelve equal maxima for ten slots: the tie rule decides the boundary.
+    twelve,
+};
+
+/// Fills one logit row with the tie structure `tie` names.
+fn fillRouterLogits(row: []f32, tie: RouterTie) void {
+    assert(row.len == @as(usize, experts_total));
+
+    for (row, 0..) |*value, expert| {
+        value.* = switch (tie) {
+            .all_equal => 0.0,
+            .strided => @floatFromInt((expert * 37) % 11),
+            .ends => if (expert + 1 == experts_total)
+                2.0
+            else if (expert == 0)
+                1.0
+            else
+                0.0,
+            .twelve => if (expert < 12) 1.0 else 0.0,
+        };
+    }
+}
+
+/// The softmax the kernel computes, on the host, in the kernel's order: the
+/// serial index-order probability sum and the `1 / total` normalisation, then
+/// the probabilities the selection runs on.
+fn routerProbabilities(logits: []const f32, probs: []f32) void {
+    assert(logits.len == probs.len);
+    assert(logits.len > 0);
+
+    var largest = -std.math.inf(f32);
+    for (logits) |value| {
+        largest = @max(largest, value);
+    }
+    for (logits, probs) |value, *probability| {
+        probability.* = @exp(value - largest);
+    }
+    var total: f32 = 0.0;
+    for (probs) |value| {
+        total += value;
+    }
+    const inverse = 1.0 / total;
+    for (probs) |*probability| {
+        probability.* *= inverse;
+    }
+}
+
+test "the threaded router selection is the serial selection" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const tokens: u32 = 1;
+    const logits = try allocate(@as(u64, experts_total) * 4);
+    defer logits.free();
+    const indices = try allocate(@as(u64, top_k_total) * 4);
+    defer indices.free();
+    const router_weights = try allocate(@as(u64, top_k_total) * 4);
+    defer router_weights.free();
+
+    const row = try allocator.alloc(f32, experts_total);
+    defer allocator.free(row);
+    const probs = try allocator.alloc(f32, experts_total);
+    defer allocator.free(probs);
+    const expected_indices = try allocator.alloc(u32, top_k_total);
+    defer allocator.free(expected_indices);
+    const expected_weights = try allocator.alloc(f32, top_k_total);
+    defer allocator.free(expected_weights);
+    const measured_indices = try allocator.alloc(u32, top_k_total);
+    defer allocator.free(measured_indices);
+    const measured_weights = try allocator.alloc(f32, top_k_total);
+    defer allocator.free(measured_weights);
+
+    for (std.enums.values(RouterTie)) |tie| {
+        fillRouterLogits(row, tie);
+        try uploadF32(&harness.stream, &logits, row);
+        try launchRouterTopk(
+            &harness.kernels,
+            &harness.stream,
+            &logits,
+            &indices,
+            &router_weights,
+            tokens,
+            experts_total,
+            experts_total,
+            top_k_total,
+        );
+        try downloadSlice(&harness.stream, measured_indices, &indices);
+        try downloadSlice(&harness.stream, measured_weights, &router_weights);
+
+        routerProbabilities(row, probs);
+        serialRouterSelection(probs, expected_indices, expected_weights);
+
+        // Ids and their order, exactly: this is the contract the serial
+        // selection had, and a tie is where a threaded reduction can break it.
+        try std.testing.expectEqualSlices(u32, expected_indices, measured_indices);
+        var worst: f64 = 0.0;
+        for (expected_weights, measured_weights) |expected, measured| {
+            try std.testing.expect(expected > 0.0);
+            worst = @max(
+                worst,
+                @abs(@as(f64, measured) - @as(f64, expected)) / @as(f64, expected),
+            );
+        }
+        // The weights carry the same sum in the same order, so the only
+        // residual left is the host's `exp` against CUDA's (about one ulp);
+        // with every candidate equal that residual is exactly zero because both
+        // exponentials are `exp(0) = 1`.
+        try std.testing.expect(worst <= 1e-6);
+        if (tie == .all_equal) {
+            try std.testing.expectEqual(@as(f64, 0.0), worst);
+        }
+        std.debug.print(
+            "router selection {s:<10}: ids {any}, weight residual {e:.3}\n",
+            .{ @tagName(tie), measured_indices[0..4], worst },
+        );
+    }
+}
+
 test "the permute builds a stable expert-sorted list" {
     const allocator = std.testing.allocator;
     var harness = try Harness.open();

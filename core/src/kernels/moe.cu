@@ -430,22 +430,25 @@ moe_shared_gemm_bf16_split(const __nv_bfloat16 *__restrict__ a_high,
 // is claimed here about torch's tie order on a GPU. The oracle, not torch,
 // is what this kernel is gated against. One block per token: 128 threads
 // reduce the max, thread 0 sums the probabilities in index order (the
-// reference's summation order, needed for the 1e-6 weight contract), then
-// runs the selection serially over shared memory (10 x 512 comparisons).
+// reference's summation order, needed for the 1e-6 weight contract), and the
+// top-k selection is threaded over the same candidate set (see below).
 // ---------------------------------------------------------------------------
 
 // I-065 audit (device events, one token, 48 layers, audited 2026-12-02): this
 // kernel is `blockIdx.x = token`, so the step runs it as ONE block per layer -
 // 48 launches, 131 us each, 6.27 ms of a ~85 ms GPU budget, for 512 logits that
-// a full card could read in a microsecond. It is the largest remaining
-// one-block launch of the class I-063 found. It was NOT split in that lane
-// because two of its three serial sections are order-fixed by the reference:
-// the probability sum and the `norm_topk_prob` normalisation are accumulated in
-// index/selection order (a 1e-6 relative gate, where a tree reduction is not
-// the same number), so only the top-k selection loop can be threaded, and a
-// split that leaves the rest serial buys most of its cost back in barriers.
-// The next lane's move is a threaded selection with an index tie-break (equal
-// values keep the lower expert, which is what makes a max reduction exact).
+// a full card could read in a microsecond. Two of its three serial sections are
+// order-fixed by the reference - the probability sum and the `norm_topk_prob`
+// normalisation are accumulated in index/selection order, where a tree
+// reduction is not the same number - so they stay serial. The third, the
+// selection, was 10 x 512 comparisons on thread 0 and is now threaded: each
+// thread scans a strided slice and the block reduces `(value, expert)` pairs
+// with "greater value, or equal value and lower expert", which is exactly what
+// the serial scan's `probs[e] > best_value` over ascending e computes. The
+// picks, their order and every selected value are therefore unchanged, which is
+// what makes the 1e-6 weight contract and the id sequence survive the split
+// (pinned by `the threaded router selection is the serial selection` in
+// `moe.zig`, over logits built to tie).
 extern "C" __global__ void __launch_bounds__(router_threads_max)
 moe_router_topk(const float *__restrict__ logits, uint32_t *__restrict__ indices,
                 float *__restrict__ weights, int logit_stride, int n_experts,
@@ -454,6 +457,8 @@ moe_router_topk(const float *__restrict__ logits, uint32_t *__restrict__ indices
     __shared__ uint8_t taken[experts_static_max];
     __shared__ float selected[experts_static_max];
     __shared__ float partial[router_threads_max / warp_size];
+    __shared__ float chosen[router_threads_max / warp_size];
+    __shared__ int chosen_expert[router_threads_max / warp_size];
     __shared__ float largest;
     __shared__ float total;
 
@@ -507,23 +512,63 @@ moe_router_topk(const float *__restrict__ logits, uint32_t *__restrict__ indices
     }
     __syncthreads();
 
-    if (tid == 0) {
-        // Selection in the reference's order: strictly greater keeps the lower
-        // index of an equal pair, and the taken mask makes each pick unique.
-        for (int slot = 0; slot < top_k; ++slot) {
-            float best_value = -INFINITY;
-            int best = 0;
-            for (int e = 0; e < n_experts; ++e) {
-                if (!taken[e] && probs[e] > best_value) {
-                    best_value = probs[e];
-                    best = e;
+    // Selection in the reference's order, threaded over the candidate set. A
+    // thread scans every `router_threads_max`-th expert of `[0, n_experts)` in
+    // ascending order and keeps the first maximum it meets, so its own pick
+    // already uses the "equal values keep the lower expert" rule; the warp and
+    // then the block apply the same rule to those picks. Because an expert id is
+    // unique across threads, the block-level reduction is order independent, and
+    // the resulting pick is the one the serial scan over the whole row would
+    // make. `taken` still makes each pick unique, and thread 0 records it.
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+    constexpr int router_warps = router_threads_max / warp_size;
+    for (int slot = 0; slot < top_k; ++slot) {
+        float best_value = -INFINITY;
+        int best = 0;
+        for (int e = tid; e < n_experts; e += router_threads_max) {
+            if (taken[e]) {
+                continue;
+            }
+            if (probs[e] > best_value) {
+                best_value = probs[e];
+                best = e;
+            }
+        }
+        for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+            const float other_value =
+                __shfl_down_sync(0xffffffffu, best_value, offset);
+            const int other_best = __shfl_down_sync(0xffffffffu, best, offset);
+            if (other_value > best_value ||
+                (other_value == best_value && other_best < best)) {
+                best_value = other_value;
+                best = other_best;
+            }
+        }
+        if (lane == 0) {
+            chosen[warp] = best_value;
+            chosen_expert[warp] = best;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float value = chosen[0];
+            int expert = chosen_expert[0];
+            for (int w = 1; w < router_warps; ++w) {
+                if (chosen[w] > value ||
+                    (chosen[w] == value && chosen_expert[w] < expert)) {
+                    value = chosen[w];
+                    expert = chosen_expert[w];
                 }
             }
-            taken[best] = 1u;
-            selected[slot] = best_value;
+            taken[expert] = 1u;
+            selected[slot] = value;
             indices[static_cast<int64_t>(token) * top_k + slot] =
-                static_cast<uint32_t>(best);
+                static_cast<uint32_t>(expert);
         }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
         // `norm_topk_prob`: divide by the sum of the selected values, summed in
         // selection order exactly as the reference does, then cast.
         float norm = 0.f;

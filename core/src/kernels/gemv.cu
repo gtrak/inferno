@@ -73,9 +73,13 @@ __device__ __forceinline__ float e2m1_value(int code) {
 // Builds the per-block decode tables. Every E4M3 value is exact in f32, and the
 // hardware conversion used here is the FN (finite, no infinity) format the
 // checkpoint uses, so the tables match `weights/quant.zig` bit for bit.
+// The stride is the launched block width, not the widest block this file uses:
+// a narrower block still fills all 256 entries, which is what lets the decode
+// split of `gemv_nvfp4_f32` run with fewer warps per block.
 __device__ __forceinline__ void fill_decode_tables(DecodeTables *tables) {
     const int thread = static_cast<int>(threadIdx.x);
-    for (int code = thread; code < e4m3_table_entries; code += gemv_block_threads) {
+    const int stride = static_cast<int>(blockDim.x);
+    for (int code = thread; code < e4m3_table_entries; code += stride) {
         const __half decoded = __nv_cvt_fp8_to_halfraw(
             static_cast<__nv_fp8_storage_t>(code), __NV_E4M3);
         tables->e4m3[code] = __half2float(decoded);
@@ -155,18 +159,23 @@ __device__ __forceinline__ float reduce_row_group(float partial, uint32_t group_
 
 // Positions inside the block: each lane owns (row, chunk) where `chunk_lane`
 // selects which of the eight strided weight chunks it streams.
+//
+// `rows_per_block` is the block's row coverage, which is a property of the
+// launch: `gemv_rows_per_block` for the full-width blocks, fewer for the decode
+// split. It changes only *which block* a row lands in - never the eight lanes
+// that share it, nor their order - which is why the split is bit-identical.
 struct RowSlot {
     int row;
     int chunk_lane;
     uint32_t group_mask;
 };
 
-__device__ __forceinline__ RowSlot row_slot() {
+__device__ __forceinline__ RowSlot row_slot(int rows_per_block) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int row_in_warp = lane / gemv_lanes_per_row;
     RowSlot slot;
-    slot.row = static_cast<int>(blockIdx.x) * gemv_rows_per_block +
+    slot.row = static_cast<int>(blockIdx.x) * rows_per_block +
                warp * gemv_rows_per_warp + row_in_warp;
     slot.chunk_lane = lane % gemv_lanes_per_row;
     slot.group_mask = static_cast<uint32_t>(0xffu << (row_in_warp * gemv_lanes_per_row));
@@ -187,7 +196,7 @@ __device__ __forceinline__ void gemv_nvfp4_rows(
     __nv_bfloat16 *__restrict__ y,
     int n, int k, int m,
     const DecodeTables &tables) {
-    const RowSlot slot = row_slot();
+    const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
     }
@@ -323,18 +332,34 @@ gemv_nvfp4_bf16_batch(const uint8_t *__restrict__ w_packed,
 //
 // Contract: `k % 32 == 0` (asserted host-side), which is true for every matrix
 // of this model (2560 and 640).
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
-gemv_nvfp4_f32(const uint8_t *__restrict__ w_packed,
-               const uint8_t *__restrict__ w_scales,
-               float w_scale_2,
-               const float *__restrict__ x,
-               float *__restrict__ y,
-               int n, int k) {
+//
+// I-065 audit (device events, one token, 48 layers, 2026-12-02): 960 launches of
+// an expert's 640x2560 gate and up, 921 KB each, at 60-90 GB/s.
+//
+// Measured in the next lane, and it refutes the block count as the cause: the
+// split grid below (4x the blocks over the same rows) bought 16.8 -> 15.3 us,
+// and a further 4x on the down matrix bought nothing. Prefetching 5 units per
+// lane so five 16-byte weight loads are in flight was tried and is **2.1 us
+// slower** (15.3 -> 17.4 us), so the weight loads are not the limit either.
+// What is left is the activation side: `dot_e2m1_8_values` takes a `const float
+// *`, so each unit costs 32 separate 4-byte global loads (`LDG.E` in the SASS)
+// against one for the weights, and the two decode shapes - 10 dependent weight
+// round trips at k=2560, 3 at k=640 - run at the same 68-74 GB/s, which is the
+// signature of an instruction/wavefront bound and not of latency. The next move
+// is those 32 loads as 8 vector loads, not more weight prefetch.
+template <int kWarps>
+__device__ __forceinline__ void gemv_nvfp4_f32_block(
+    const uint8_t *__restrict__ w_packed,
+    const uint8_t *__restrict__ w_scales,
+    float w_scale_2,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
     __shared__ DecodeTables tables;
     fill_decode_tables(&tables);
     __syncthreads();
 
-    const RowSlot slot = row_slot();
+    const RowSlot slot = row_slot(kWarps * gemv_rows_per_warp);
     if (slot.row >= n) {
         return;
     }
@@ -366,6 +391,41 @@ gemv_nvfp4_f32(const uint8_t *__restrict__ w_packed,
     }
 }
 
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32(const uint8_t *__restrict__ w_packed,
+               const uint8_t *__restrict__ w_scales,
+               float w_scale_2,
+               const float *__restrict__ x,
+               float *__restrict__ y,
+               int n, int k) {
+    gemv_nvfp4_f32_block<gemv_warps_per_block>(
+        w_packed, w_scales, w_scale_2, x, y, n, k);
+}
+
+// The decode split of `gemv_nvfp4_f32`: the same product with fewer warps, i.e.
+// `gemv_split_warps * gemv_rows_per_warp` output rows, per block.
+//
+// A row is computed by **eight lanes and a k-strided accumulator that never
+// leave the row**, and `row_slot` only decides which block that row belongs to,
+// so halving the rows per block is a pure grid change: `n / 8` blocks instead of
+// `n / 32`, the same per-row arithmetic in the same order, byte-identical output
+// (there is a test that compares the bytes at both decode shapes, and at a row
+// count whose last whole block is partial). It measures +8 %; the note above the
+// template has the two refuted explanations for the rest.
+static constexpr int gemv_split_warps = 2;
+static constexpr int gemv_split_threads = gemv_split_warps * 32;
+
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_nvfp4_f32_split(const uint8_t *__restrict__ w_packed,
+                     const uint8_t *__restrict__ w_scales,
+                     float w_scale_2,
+                     const float *__restrict__ x,
+                     float *__restrict__ y,
+                     int n, int k) {
+    gemv_nvfp4_f32_block<gemv_split_warps>(
+        w_packed, w_scales, w_scale_2, x, y, n, k);
+}
+
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and
 // requantised dense layout): `y[n] = sum_k x[k] * w[n, k] * scale_inv[...]`.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
@@ -378,7 +438,7 @@ gemv_fp8_blockwise_bf16(const uint8_t *__restrict__ w,
     fill_decode_tables(&tables);
     __syncthreads();
 
-    const RowSlot slot = row_slot();
+    const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
     }
@@ -419,7 +479,7 @@ gemv_bf16(const __nv_bfloat16 *__restrict__ w,
           const __nv_bfloat16 *__restrict__ x,
           __nv_bfloat16 *__restrict__ y,
           int n, int k) {
-    const RowSlot slot = row_slot();
+    const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
     }
