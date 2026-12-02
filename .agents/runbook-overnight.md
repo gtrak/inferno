@@ -464,3 +464,24 @@ of the step, fetch exposed ~70, host assembly ~51. Basalt (the competitor) is st
 
 **Measurement rule from stage 40:** a wall delta under ~10 ms is not evidence — the fetch spread is ±10 ms. Use per-launch
 device events for anything smaller; keep the wall medians for the campaign-level number.
+
+## Efficiency metrics are now part of the harness (user, 2026-12-02) — I-067
+
+**The objection:** "the time windows are kind of a lossy measure without more context... having no visible effect on the time might
+still be a win if it's more efficient elsewhere."
+
+**Recorded as a standing rule:** a campaign number now carries, alongside ms: **J/token** (GPU + CPU), **bytes/token**, **achieved
+GB/s and % of the 427 GB/s roofline**, **SM/memory utilisation (mean/max)**, **SM clock**, **throttle reasons**, and the **GPU-busy
+integral**. Four lanes produced collapsed spans with flat walls, so wall alone cannot separate "overlapped term removed" from "nothing
+happened" — these columns can.
+
+**Measured range the panel must resolve** (live capture during another lane's forward): power **6.56 → 114.13 W**, SM util
+**0 → 100 %**, SM clock **397 → 3030 MHz**, sustained draw well under the 180 W limit.
+
+**Why it matters for the current bottleneck:** stage 46 showed the GPU is **65 % busy** in prefill and hidden under a host that is
+100 % busy issuing 1.33 M launches. So GPU time is now a *fraction* of wall, and **energy per token is the honest cost** — a launch-count
+reduction should show up as J/token falling even before the wall moves.
+
+**Implementation:** `host/src/perf/efficiency.rs`, NVML via `dlopen` (no `nvidia-smi` subprocesses) + RAPL, 10 Hz thread, per-sample
+medians with p10/p90, ledger schema 2, non-vacuity scripted idle-vs-loaded test, and timing medians asserted unchanged with the meter
+attached. Committed in slot-3 (`2e1bc90`); **full gate owed when the GPU frees**.
