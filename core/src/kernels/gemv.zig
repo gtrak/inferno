@@ -217,9 +217,11 @@ pub const Kernels = struct {
     nvfp4_f32_split_rows: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
+    bf16_rows: kernel.Function,
+    bf16_rows_f32: kernel.Function,
     stream_read: kernel.Function,
 
-    /// Loads the module and resolves all eight kernels.
+    /// Loads the module and resolves every entry point.
     pub fn load() kernel.KernelError!Kernels {
         const image = embeddedCubin("gemv") orelse
             return kernel.KernelError.module_load_failed;
@@ -236,6 +238,8 @@ pub const Kernels = struct {
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
+            .bf16_rows = try module.function("gemv_bf16_rows"),
+            .bf16_rows_f32 = try module.function("gemv_bf16_rows_f32"),
             .stream_read = try module.function("gemv_stream_read"),
         };
         assert(loaded.module.handle != null);
@@ -733,6 +737,144 @@ pub fn launchGemvBf16(
 
     try kernels.bf16.launch(
         .{ gridRows(n, rows_per_block), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_bf16_rows`: `m` bf16 activation rows through one weight, each
+/// product written where `x_rows`/`y_rows` say (or `y_row_stride` **elements**
+/// apart). One launch replaces the per-token `gemv_bf16` launches the dense
+/// path used to issue for the same projection.
+pub fn launchGemvBf16Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(k % lanes_per_row == 0);
+    assert(rows > 0);
+    assert(y_row_stride > 0);
+
+    assert(weight.bytes >= @as(u64, n) * k * bf16_bytes);
+    assert(x.bytes >= @as(u64, rows) * k * bf16_bytes);
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, n) * bf16_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + n) * bf16_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 9);
+
+    try kernels.bf16_rows.launch(
+        .{ gridRows(n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_bf16_rows_f32`: the same batched product with the f32 output
+/// the head's logits need, written `y_row_stride` elements apart from
+/// `y_first`. The bf16 rounding is the single-row kernel's, so a row's bytes
+/// match `gemv_bf16` followed by `moe_convert_f32`.
+pub fn launchGemvBf16RowsF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(k % lanes_per_row == 0);
+    assert(rows > 0);
+    assert(y_row_stride >= y_first + n);
+
+    assert(weight.bytes >= @as(u64, n) * k * bf16_bytes);
+    assert(x.bytes >= @as(u64, rows) * k * bf16_bytes);
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first + n) *
+            f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.bf16_rows_f32.launch(
+        .{ gridRows(n, rows_per_block), rows, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -2510,6 +2652,202 @@ fn checkNvfp4F32RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
             "(gathered + scattered, and strided by {d})\n",
         .{ shape.n, shape.k, m, m, row_stride },
     );
+}
+
+/// Byte-for-byte comparison of `gemv_bf16_rows` (and its f32 head form)
+/// against one `gemv_bf16` launch per row, at one shape and `m` rows, under a
+/// permuted gather and a permuted scatter.
+fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.k % lanes_per_row == 0);
+    assert(m > 0);
+
+    const allocator = std.testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x00b6_1600 + shape.n + m);
+    const random = random_state.random();
+
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    fillNormal(random, rows_host, activation_scale);
+    const x_bits = try allocator.alloc(u16, rows_host.len);
+    defer allocator.free(x_bits);
+    for (rows_host, x_bits) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    const weights_host = try allocator.alloc(f32, @as(usize, shape.n) * shape.k);
+    defer allocator.free(weights_host);
+    fillNormal(random, weights_host, weight_scale);
+    const weight_bits = try allocator.alloc(u16, weights_host.len);
+    defer allocator.free(weight_bits);
+    for (weights_host, weight_bits) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    // Two permutations of `0..m`: the gather a projection's row set is, and
+    // the scatter into a `[token][width]` accumulator.
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, std.mem.sliceAsBytes(weight_bits));
+    defer weights_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(x_bits));
+    defer x.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+
+    const row_stride: u32 = shape.n + 5;
+    const reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer reference.free();
+    const batched = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer batched.free();
+    const strided = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * row_stride * bf16_bytes),
+    );
+    defer strided.free();
+
+    for (0..m) |index| {
+        const row = subView(x, @as(u64, index) * shape.k * bf16_bytes, @as(u64, shape.k) * bf16_bytes);
+        const out = subView(reference, @as(u64, index) * shape.n * bf16_bytes, @as(u64, shape.n) * bf16_bytes);
+        try launchGemvBf16(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &row,
+            &out,
+            shape.n,
+            shape.k,
+        );
+    }
+    try launchGemvBf16Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &batched,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvBf16Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &strided,
+        null,
+        row_stride,
+        shape.n,
+        shape.k,
+        m,
+    );
+    // The head's f32 form: the same product, widened where it is written.
+    const head_stride: u32 = shape.n + 3;
+    const head_first: u32 = 2;
+    const head = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * head_stride * f32_bytes),
+    );
+    defer head.free();
+    try launchGemvBf16RowsF32(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &head,
+        null,
+        head_stride,
+        head_first,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try harness.stream.synchronize();
+
+    const reference_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(reference_host);
+    const batched_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(batched_host);
+    const strided_host = try allocator.alloc(u16, @as(usize, m) * row_stride);
+    defer allocator.free(strided_host);
+    const head_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
+    defer allocator.free(head_host);
+    try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &strided, std.mem.sliceAsBytes(strided_host));
+    try download(&harness.stream, &head, std.mem.sliceAsBytes(head_host));
+
+    var magnitude: u16 = 0;
+    for (batched_host) |bits| magnitude = @max(magnitude, bits & 0x7fff);
+    try std.testing.expect(magnitude > 0);
+
+    for (0..m) |index| {
+        const from = @as(usize, source[index]) * shape.n;
+        const to = @as(usize, destination[index]) * shape.n;
+        const want = std.mem.sliceAsBytes(reference_host[from..][0..shape.n]);
+        const got = std.mem.sliceAsBytes(batched_host[to..][0..shape.n]);
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print(
+                "  FAIL bf16 rows {d}x{d} m={d}: row {d} -> {d} differs\n",
+                .{ shape.n, shape.k, m, source[index], destination[index] },
+            );
+            return error.Bf16RowsMismatch;
+        }
+        const strided_row = @as(usize, index) * row_stride;
+        const strided_want = std.mem.sliceAsBytes(strided_host[strided_row..][0..shape.n]);
+        if (!std.mem.eql(u8, want, strided_want)) {
+            std.debug.print(
+                "  FAIL bf16 rows strided {d}x{d} m={d}: row {d} differs\n",
+                .{ shape.n, shape.k, m, index },
+            );
+            return error.Bf16RowsMismatch;
+        }
+        // The f32 head form is the bf16 word widened exactly, `head_first`
+        // elements into its own (unscattered) batch row.
+        for (0..shape.n) |column| {
+            const widened: f32 = @bitCast(@as(u32, reference_host[from + column]) << 16);
+            const written = head_host[index * head_stride + head_first + column];
+            if (@as(u32, @bitCast(widened)) != @as(u32, @bitCast(written))) {
+                std.debug.print(
+                    "  FAIL bf16 rows f32 {d}x{d} m={d}: row {d} column {d} differs\n",
+                    .{ shape.n, shape.k, m, index, column },
+                );
+                return error.Bf16RowsMismatch;
+            }
+        }
+    }
+    std.debug.print(
+        "  bf16 rows {d}x{d} m={d}: byte-identical to {d} single-row launches " ++
+            "(gathered + scattered, strided by {d}, and f32 head form)\n",
+        .{ shape.n, shape.k, m, m, row_stride },
+    );
+}
+
+test "the row-batched bf16 gemv is bit-identical to one launch per row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // A routed expert's down shape, the GDN block's z projection at a short
+    // chunk, and the one-row decode case.
+    try checkBf16RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 13);
+    try checkBf16RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, 5);
+    try checkBf16RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
 }
 
 test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {

@@ -540,12 +540,31 @@ gemv_fp8_blockwise_bf16(const uint8_t *__restrict__ w,
     }
 }
 
-// BF16 weights: the router, the lm_head fallback and the numerical tests.
-extern "C" __global__ void __launch_bounds__(gemv_block_threads)
-gemv_bf16(const __nv_bfloat16 *__restrict__ w,
-          const __nv_bfloat16 *__restrict__ x,
-          __nv_bfloat16 *__restrict__ y,
-          int n, int k) {
+// The destination half of the BF16 GEMV, one overload per output dtype. The
+// bf16 spelling rounds once; the f32 spelling rounds to bf16 and widens that
+// same value, which is what the head's separate `moe_convert_f32` launch would
+// compute - so a batched head can write logits directly and stay bit-identical
+// to the per-row launch plus its widen.
+__device__ __forceinline__ void store_bf16_row(
+    __nv_bfloat16 *__restrict__ y, int row, float total) {
+    y[row] = __float2bfloat16(total);
+}
+
+__device__ __forceinline__ void store_bf16_row(
+    float *__restrict__ y, int row, float total) {
+    y[row] = __bfloat162float(__float2bfloat16(total));
+}
+
+// One BF16 weight row set against one activation row: the body every BF16
+// spelling below runs, so the batched forms cannot drift from the single-row
+// one (the test `the row-batched bf16 gemv is bit-identical to one launch per
+// row` compares every word under a permuted gather and scatter).
+template <typename Out>
+__device__ __forceinline__ void gemv_bf16_block(
+    const __nv_bfloat16 *__restrict__ w,
+    const __nv_bfloat16 *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k) {
     const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
         return;
@@ -563,8 +582,83 @@ gemv_bf16(const __nv_bfloat16 *__restrict__ w,
 
     const float total = reduce_row_group(acc, slot.group_mask);
     if (slot.chunk_lane == 0) {
-        y[slot.row] = __float2bfloat16(total);
+        store_bf16_row(y, slot.row, total);
     }
+}
+
+// BF16 weights: the router, the lm_head fallback and the numerical tests.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_bf16(const __nv_bfloat16 *__restrict__ w,
+          const __nv_bfloat16 *__restrict__ x,
+          __nv_bfloat16 *__restrict__ y,
+          int n, int k) {
+    gemv_bf16_block(w, x, y, n, k);
+}
+
+// The **row-batched** BF16 form of `gemv_bf16`: `m` activation rows through one
+// weight matrix in one launch, each row's product written where the caller says.
+//
+// Batch row `b` reads activation row `x_rows[b]` (or `b`) and writes its `n`
+// output columns at `y_rows[b] * n` (or `b * y_row_stride` **elements**), and
+// `blockIdx.y` only says which row of the matrix the block works on. The stride
+// is in elements rather than output rows because a caller's row is often wider
+// than the product (the GDN block's 48-wide b/a gates live in a 2,560-wide
+// staging row). Every output word is `gemv_bf16`'s, and the dense path's
+// per-token launches become one launch per projection per chunk.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_bf16_rows(const __nv_bfloat16 *__restrict__ w,
+               const __nv_bfloat16 *__restrict__ x,
+               __nv_bfloat16 *__restrict__ y,
+               int n, int k, int m,
+               const int *__restrict__ x_rows,
+               const int *__restrict__ y_rows,
+               int y_row_stride) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                         static_cast<size_t>(y_row_stride);
+    gemv_bf16_block(
+        w,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k);
+}
+
+// The same batching with an f32 product: the head's logits, written where the
+// per-token `gemv_bf16` + `moe_convert_f32` pair put them (`y_row_stride` and
+// `y_first` are the logits row's width in elements and this rank's vocabulary
+// offset, so the output row stride is not tied to the `n` output columns). The
+// bf16 rounding is unchanged, so the bytes match that pair's.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_bf16_rows_f32(const __nv_bfloat16 *__restrict__ w,
+                   const __nv_bfloat16 *__restrict__ x,
+                   float *__restrict__ y,
+                   int n, int k, int m,
+                   const int *__restrict__ x_rows,
+                   const int *__restrict__ y_rows,
+                   int y_row_stride, int y_first) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                             static_cast<size_t>(y_row_stride) +
+                                         static_cast<size_t>(y_first);
+    gemv_bf16_block(
+        w,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k);
 }
 
 // Control run for the bandwidth harness: streams `bytes` of `src` with the same

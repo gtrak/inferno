@@ -340,7 +340,7 @@ pub const Function = struct {
                 ),
                 KernelError.launch_failed,
             );
-            if (host_timer) |*timer| kernel_audit.noteHostLaunch(timer.read());
+            if (host_timer) |*timer| kernel_audit.noteHostLaunch(function.name, timer.read());
             try launched;
             return;
         }
