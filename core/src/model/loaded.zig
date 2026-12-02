@@ -3685,8 +3685,11 @@ pub const Model = struct {
     const PendingSlab = struct {
         /// The tier address being fetched, or `multi.no_slab` once consumed.
         address: u32 = multi.no_slab,
-        /// The fetch lane carrying it.
+        /// The fetch lane carrying it and the lane bounce whose `landed` event
+        /// says it arrived. Two bounces per lane, so the lane alone does not
+        /// name the copy: the slot does.
         lane: u8 = multi.no_lane,
+        slot: u8 = multi.no_bounce,
     };
 
     const TierProvider = struct {
@@ -4185,6 +4188,7 @@ pub const Model = struct {
                     self.pending[index] = .{
                         .address = move.fetch_slab,
                         .lane = move.lane,
+                        .slot = move.slot,
                     };
                 }
                 self.pending_count = planned;
@@ -4229,9 +4233,15 @@ pub const Model = struct {
                 } else {
                     assert(entry.lane < multi.lane_count);
                 }
-                try stream.wait_event(&provider.tier.lanes[entry.lane].landed);
+                if (entry.slot == multi.no_bounce) {
+                    return error.FetchLaneMissing;
+                } else {
+                    assert(entry.slot < multi.bounces_per_lane);
+                }
+                try stream.wait_event(&provider.tier.lanes[entry.lane].landed[entry.slot]);
                 entry.address = multi.no_slab;
                 entry.lane = multi.no_lane;
+                entry.slot = multi.no_bounce;
                 return;
             }
         }
