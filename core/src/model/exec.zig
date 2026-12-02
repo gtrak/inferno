@@ -62,6 +62,82 @@ pub const Timings = struct {
     }
 };
 
+/// Whether a layer's route can be predicted from its own recent routes, measured
+/// on the routes the forward already reads back (`INFERNO_ROUTE_STATS`).
+///
+/// **The predictor is same-layer recency, not the layer before.** Layer `n`'s
+/// expert id names a parameter of layer `n`; layer `n-1`'s id names a different
+/// one, so a cross-layer row is a statement about router independence, not about
+/// what a prefetch could fetch. That row was measured anyway - 1.8 % on a
+/// 448-token chunk and 3.8 % on a decode step, against a 1.95 % uniform chance
+/// (10 of 512) - and is recorded here rather than shipped as a metric: the
+/// routers are independent across layers.
+///
+/// **The pool question and the prediction question are one measurement.** For a
+/// single-token step the stats keep each layer's last `route_lag_max` routes and
+/// report, per lag, how much of the current route the route `lag` steps back
+/// covers; and per window `k`, how many distinct slabs those `k` previous routes
+/// reference (the pool a perfect cache of that window needs) and how much of the
+/// current route they cover. A high lag overlap whose window fits the pool is a
+/// residency (pool-composition) problem; a low overlap at every lag is a
+/// locality limit and prediction is dead.
+///
+/// Counts are over route **entries** (one per selected expert per token).
+/// Statistics are off unless the environment asks for them.
+pub const route_lags = [_]u32{ 1, 2, 4, 8, 16 };
+pub const route_windows = route_lags;
+pub const route_lag_max: u32 = 16;
+/// The route comparison's bitset bound: one bit per expert id.
+const route_experts_max: u32 = 512;
+
+pub const RouteStats = struct {
+    enabled: bool = false,
+    /// Per layer, the last `route_lag_max` completed single-token routes: age 0
+    /// is the most recent previous step, age `k` is `k + 1` steps back.
+    history: []u32 = &.{},
+    /// Completed single-token steps since the last multi-token walk, capped at
+    /// `route_lag_max`.
+    steps_recorded: u32 = 0,
+    /// Ages of `history` that are valid at the start of this walk.
+    history_available: u32 = 0,
+    /// Set between `beginRouteStats` and the end of a layer walk: the route of
+    /// a probe outside a walk is not a prediction and is not counted.
+    walk_active: bool = false,
+    /// Per lag and layer: matching entries over predicted entries. Indexed
+    /// `lag_index * fixtures.layers_max + layer`.
+    lag_hits: [route_lags.len * fixtures.layers_max]u32 = @splat(0),
+    lag_entries: [route_lags.len * fixtures.layers_max]u32 = @splat(0),
+    /// Per window: current entries covered by the previous `k` routes, and the
+    /// distinct slabs those routes reference (summed over layers; each layer's
+    /// expert ids are a disjoint address space).
+    window_hits: [route_windows.len]u32 = @splat(0),
+    window_entries: [route_windows.len]u32 = @splat(0),
+    union_slabs: [route_windows.len]u32 = @splat(0),
+};
+
+/// Sets one expert's bit in a route bitset.
+fn setRouteBit(bits: *[route_experts_max / 32]u32, expert: u32) void {
+    assert(expert < route_experts_max);
+    assert(bits.len == route_experts_max / 32);
+    bits[expert / 32] |= @as(u32, 1) << @intCast(expert % 32);
+}
+
+/// Whether one expert's bit is set.
+fn hasRouteBit(bits: *const [route_experts_max / 32]u32, expert: u32) bool {
+    assert(expert < route_experts_max);
+    assert(bits.len == route_experts_max / 32);
+    return bits[expert / 32] & (@as(u32, 1) << @intCast(expert % 32)) != 0;
+}
+
+/// The number of distinct experts in a route bitset.
+fn countRouteBits(bits: *const [route_experts_max / 32]u32) u32 {
+    assert(bits.len == route_experts_max / 32);
+    assert(@sizeOf(@TypeOf(bits.*)) == route_experts_max / 8);
+    var total: u32 = 0;
+    for (bits) |word| total += @popCount(word);
+    return total;
+}
+
 /// Tokens one forward may cover; the executor's own bound, re-exported so a
 /// multi-rank driver can size its exchange buffers from one spelling.
 pub const tokens_max: u32 = state_module.tokens_max;
@@ -1018,6 +1094,8 @@ pub const Model = struct {
     /// cannot move the prefill chunk the carve derives.
     hc_scratch: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
     timings: Timings,
+    /// Route-prediction history and counts; see `RouteStats`.
+    route_stats: RouteStats = .{},
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
     /// weight code from it is a bug in the forward, and it says so instead of
@@ -1382,6 +1460,10 @@ pub const Model = struct {
             self.allocator.free(self.moe_selected);
             self.moe_selected = &[_]u32{};
         }
+        if (self.route_stats.history.len > 0) {
+            self.allocator.free(self.route_stats.history);
+            self.route_stats.history = &[_]u32{};
+        }
         if (self.route_pairs.len > 0) {
             self.allocator.free(self.route_pairs);
             self.route_pairs = &[_]u32{};
@@ -1736,6 +1818,19 @@ pub const Model = struct {
             tokens * self.config.num_experts_per_tok,
         );
         errdefer self.allocator.free(self.moe_selected);
+        self.route_stats.history = try self.allocator.alloc(
+            u32,
+            self.config.num_hidden_layers * route_lag_max *
+                self.config.num_experts_per_tok,
+        );
+        errdefer self.allocator.free(self.route_stats.history);
+        @memset(self.route_stats.history, 0);
+        // Off by default: the comparison is host work on a path whose host is
+        // the bottleneck, so it is a measurement instrument and not a step the
+        // forward takes on its own.
+        const route_stats = std.posix.getenv("INFERNO_ROUTE_STATS");
+        self.route_stats.enabled = route_stats != null and
+            !std.mem.eql(u8, route_stats.?, "0");
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -1881,6 +1976,12 @@ pub const Model = struct {
         assert(self.state.scope.count > 0);
 
         try self.uploadPositions(tokens, past);
+        self.beginRouteStats(tokens);
+        errdefer {
+            self.route_stats.walk_active = false;
+            self.route_stats.steps_recorded = 0;
+            self.route_stats.history_available = 0;
+        }
         if (self.check_layers) {
             try self.beginFiniteness();
         } else {
@@ -1904,6 +2005,15 @@ pub const Model = struct {
             } else {
                 assert(!guards.enabled());
             }
+        }
+        self.route_stats.walk_active = false;
+        // A completed single-token walk is one more age of history; a prefill
+        // is per-token and cannot serve that role.
+        if (self.route_stats.enabled and tokens == 1) {
+            self.route_stats.steps_recorded = @min(
+                self.route_stats.steps_recorded + 1,
+                route_lag_max,
+            );
         }
         if (self.check_layers) {
             try self.finishFiniteness();
@@ -3464,6 +3574,10 @@ pub const Model = struct {
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
         );
         if (route_timer) |*timer| self.timings.route_ns += timer.read();
+        // The route is now on the host, so it is both this layer's fetch plan
+        // and the next layer's only available prediction. The call records the
+        // prediction statistics when they are asked for and does nothing else.
+        self.observeRoute(layer.index, tokens, top_k);
         assert(provider.capacity > 0);
         if (provider.capacity > top_k) {
             return error.ProviderCapacityTooLarge;
@@ -3488,6 +3602,212 @@ pub const Model = struct {
                 self.config.num_experts_per_tok,
             )) * tokens * hidden * 4);
         assert(intermediate <= self.config.moe_intermediate_size);
+    }
+
+    /// Starts a layer walk's route statistics. A multi-token walk is a
+    /// prefill, whose per-token routes are not decode steps: it voids the
+    /// history. A single-token walk keeps the last `route_lag_max` steps.
+    fn beginRouteStats(self: *Model, tokens: u32) void {
+        assert(tokens > 0);
+        assert(self.state.tokens_max > 0);
+
+        const stats = &self.route_stats;
+        stats.walk_active = true;
+        if (!stats.enabled) return;
+        if (tokens == 1) {
+            stats.history_available = @min(stats.steps_recorded, route_lag_max);
+        } else {
+            stats.steps_recorded = 0;
+            stats.history_available = 0;
+        }
+        @memset(&stats.lag_hits, 0);
+        @memset(&stats.lag_entries, 0);
+        @memset(&stats.window_hits, 0);
+        @memset(&stats.window_entries, 0);
+        @memset(&stats.union_slabs, 0);
+        assert(stats.history.len >=
+            @as(usize, self.plan.layer_count) * route_lag_max *
+                self.config.num_experts_per_tok);
+    }
+
+    /// Records one layer's route for this walk. The cross-layer predictor was
+    /// measured at 1.8 % (prefill) and 3.8 % (decode) against a 1.95 % chance
+    /// and is not repeated here: the two layers' ids name different parameters.
+    /// The actionable predictor is the same layer's recent routes, so a
+    /// single-token walk records them and counts the lag and window coverage.
+    fn observeRoute(self: *Model, layer: u32, tokens: u32, top_k: u32) void {
+        assert(layer < self.plan.layer_count);
+        assert(tokens > 0 and top_k > 0);
+        assert(self.config.num_experts <= route_experts_max);
+
+        const stats = &self.route_stats;
+        assert(self.moe_selected.len >= @as(usize, tokens) * top_k);
+        if (!stats.enabled or !stats.walk_active) return;
+        if (tokens == 1) {
+            self.observeStepRoute(layer, top_k);
+        } else {
+            assert(tokens > 1);
+        }
+    }
+
+    /// One layer's route against the same layer's previous routes: the lag
+    /// overlap and, per window, the coverage and the distinct-slab count a
+    /// perfect cache of that window would need.
+    fn observeStepRoute(self: *Model, layer: u32, top_k: u32) void {
+        assert(layer < self.plan.layer_count);
+        assert(top_k > 0 and top_k <= route_experts_max);
+
+        const stats = &self.route_stats;
+        const current = self.moe_selected[0..top_k];
+        const base: usize = @as(usize, layer) * route_lag_max * top_k;
+        assert(base + @as(usize, route_lag_max) * top_k <= stats.history.len);
+        assert(layer < self.plan.layer_count);
+
+        for (route_lags, 0..) |lag, lag_index| {
+            if (stats.history_available < lag) continue;
+            const age: usize = @intCast(lag - 1);
+            const previous = stats.history[base + age * top_k ..][0..top_k];
+            const slot = lag_index * fixtures.layers_max + layer;
+            assert(slot < stats.lag_hits.len);
+            stats.lag_hits[slot] += routeMatches(previous, current, top_k);
+            stats.lag_entries[slot] += top_k;
+        }
+        for (route_windows, 0..) |window, window_index| {
+            if (stats.history_available < window) continue;
+            var seen: [route_experts_max / 32]u32 = @splat(0);
+            for (0..window) |age| {
+                const previous = stats.history[base + @as(usize, age) * top_k ..][0..top_k];
+                for (previous) |expert| setRouteBit(&seen, expert);
+            }
+            var covered: u32 = 0;
+            for (current) |expert| {
+                if (hasRouteBit(&seen, expert)) covered += 1;
+            }
+            stats.window_hits[window_index] += covered;
+            stats.window_entries[window_index] += top_k;
+            stats.union_slabs[window_index] += countRouteBits(&seen);
+        }
+        var age = @min(stats.history_available, route_lag_max - 1);
+        while (age > 0) : (age -= 1) {
+            const target = stats.history[base + @as(usize, age) * top_k ..][0..top_k];
+            const source = stats.history[base + @as(usize, age - 1) * top_k ..][0..top_k];
+            @memcpy(target, source);
+        }
+        @memcpy(stats.history[base..][0..top_k], current);
+    }
+
+    /// Prints the route statistics of the walk that just finished. The lag and
+    /// window rows exist only for a single-token step; a prefill prints none.
+    pub fn printRouteStats(self: *const Model, tokens: u32) void {
+        assert(tokens > 0);
+        assert(self.plan.layer_count > 0);
+
+        const stats = &self.route_stats;
+        if (!stats.enabled) return;
+        if (tokens == 1) {
+            printRouteLags(&stats.lag_hits, &stats.lag_entries);
+            printRouteWindows(
+                &stats.window_hits,
+                &stats.window_entries,
+                &stats.union_slabs,
+            );
+        } else {
+            assert(tokens > 1);
+        }
+    }
+
+    /// One line: each lag's overlap, aggregate over the layers in the walk.
+    fn printRouteLags(
+        hits: *const [route_lags.len * fixtures.layers_max]u32,
+        entries: *const [route_lags.len * fixtures.layers_max]u32,
+    ) void {
+        assert(hits.len == entries.len);
+        assert(hits.len > 0);
+
+        std.debug.print("route stats (lag):", .{});
+        for (route_lags, 0..) |lag, lag_index| {
+            var total_hits: u64 = 0;
+            var total_entries: u64 = 0;
+            for (0..fixtures.layers_max) |layer| {
+                const slot = lag_index * fixtures.layers_max + layer;
+                total_hits += hits[slot];
+                total_entries += entries[slot];
+            }
+            if (total_entries == 0) {
+                std.debug.print(" lag{d}:na", .{lag});
+            } else {
+                std.debug.print(
+                    " lag{d}:{d:.1}% ({d}/{d})",
+                    .{
+                        lag,
+                        100.0 * @as(f64, @floatFromInt(total_hits)) /
+                            @as(f64, @floatFromInt(total_entries)),
+                        total_hits,
+                        total_entries,
+                    },
+                );
+            }
+        }
+        std.debug.print("\n", .{});
+    }
+
+    /// One line: per window, how much of the current route the last `k` routes
+    /// cover and how many distinct slabs those routes reference.
+    fn printRouteWindows(
+        hits: *const [route_windows.len]u32,
+        entries: *const [route_windows.len]u32,
+        union_slabs: *const [route_windows.len]u32,
+    ) void {
+        assert(hits.len == entries.len);
+        assert(hits.len == union_slabs.len);
+
+        std.debug.print("route stats (window):", .{});
+        for (route_windows, 0..) |window, index| {
+            if (entries[index] == 0) {
+                std.debug.print(" k{d}:na", .{window});
+            } else {
+                std.debug.print(
+                    " k{d}:{d:.1}% of {d} slabs",
+                    .{
+                        window,
+                        100.0 * @as(f64, @floatFromInt(hits[index])) /
+                            @as(f64, @floatFromInt(entries[index])),
+                        union_slabs[index],
+                    },
+                );
+            }
+        }
+        std.debug.print("\n", .{});
+    }
+
+    /// Counts the entries of `predicted` that also appear in the same token's
+    /// `actual` block. Each predicted entry counts at most once per token: the
+    /// question is whether the predicted slab is read at all, not how many
+    /// times the route repeats it.
+    fn routeMatches(
+        predicted: []const u32,
+        actual: []const u32,
+        top_k: u32,
+    ) u32 {
+        assert(predicted.len == actual.len);
+        assert(top_k > 0 and predicted.len % top_k == 0);
+
+        var hits: u32 = 0;
+        var token: usize = 0;
+        while (token < predicted.len) : (token += top_k) {
+            for (predicted[token..][0..top_k]) |expert| {
+                for (actual[token..][0..top_k]) |candidate| {
+                    if (expert == candidate) {
+                        hits += 1;
+                        break;
+                    } else {
+                        assert(expert != candidate);
+                    }
+                }
+            }
+        }
+        assert(hits <= predicted.len);
+        return hits;
     }
 
     /// The routed MoE's `.staged` form: the pairs of one token at a time, each
@@ -5978,4 +6298,40 @@ test "the finiteness guard refuses the walk that scanned a non-finite layer, and
         ),
     );
     try std.testing.expectEqual(model.scopeMask(), model.layer_finite);
+}
+
+test "route matching counts a predicted expert once per token" {
+    const predicted = [_]u32{ 1, 2, 3, 4 };
+    // Token 0 predicts {1,2} and the route is {1,2}: both match. Token 1
+    // predicts {3,4} against {4,5}: one match. Three of four entries.
+    try std.testing.expectEqual(
+        @as(u32, 3),
+        Model.routeMatches(&predicted, &[_]u32{ 2, 1, 4, 5 }, 2),
+    );
+    // Disjoint routes are a zero, not a silent pass.
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        Model.routeMatches(&predicted, &[_]u32{ 5, 6, 7, 8 }, 2),
+    );
+    // Every predicted entry matches when the routes are the same.
+    try std.testing.expectEqual(
+        @as(u32, 4),
+        Model.routeMatches(&predicted, &predicted, 2),
+    );
+    // A repeated actual entry does not count the same predicted copy twice.
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        Model.routeMatches(&predicted, &[_]u32{ 2, 2, 4, 4 }, 2),
+    );
+}
+
+test "a route bitset counts each expert once" {
+    var bits: [route_experts_max / 32]u32 = @splat(0);
+    setRouteBit(&bits, 5);
+    setRouteBit(&bits, 5);
+    setRouteBit(&bits, 511);
+    try std.testing.expect(hasRouteBit(&bits, 5));
+    try std.testing.expect(hasRouteBit(&bits, 511));
+    try std.testing.expect(!hasRouteBit(&bits, 6));
+    try std.testing.expectEqual(@as(u32, 2), countRouteBits(&bits));
 }
