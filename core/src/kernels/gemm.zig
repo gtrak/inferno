@@ -50,6 +50,7 @@ const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_ops = @import("../ref/ops.zig");
 const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
 const quant = @import("../weights/quant.zig");
+const gemv = @import("gemv.zig");
 const generated_cubins = @import("generated_cubins");
 
 const assert = std.debug.assert;
@@ -1937,4 +1938,760 @@ test "the GEMM family holds at production magnitude with realistic values" {
     var weights = try Weights.init(allocator, &harness, shape.n, shape.k, .realistic);
     defer weights.deinit(allocator);
     try runShape(allocator, &harness, &weights, &peaks, shape);
+}
+
+// ---------------------------------------------------------------------------
+// I-073 stage A: one routed expert's slab on the tensor cores.
+//
+// The loaded forward multiplies every routed expert with
+// `gemv_nvfp4_f32_split_rows` - dequantise the FP4 weights to f32, then FFMA -
+// at every row count, prefill included. `gemm_nvfp4_mma` is the native
+// block-scaled path and it reads *fragment order*, so a slab has to be
+// repacked before it can reach the tensor cores. The two tests below are the
+// stage-A proof in the order the acceptance asks for it: the repack's size and
+// its cost, then one expert at a prefill chunk's row count through both paths.
+//
+// What is a gate here, and what is not. `checkKernel` above already validates
+// this kernel against `ref/ops.zig` on NVFP4-rounded operands (tier 1, 1e-6,
+// measured 5e-8). The comparison below is the **repack round trip**: the
+// repacked fragment must reproduce, on the same slab with the same operands,
+// the path the engine runs today. That is a permutation claim about a layout,
+// which is why the CPU reference - not a second GPU path - remains the
+// accuracy gate (plan.md §8.2).
+// ---------------------------------------------------------------------------
+
+/// Intermediate width of one routed expert of the checkpoint (`kernels/moe.zig`).
+const expert_intermediate: u32 = 640;
+
+/// Hidden width, i.e. what gate and up contract.
+const expert_hidden: u32 = 2560;
+
+/// The prefill chunk of I-073: 448 tokens, every one of which may route to one
+/// expert, so this is the `M` one expert's launch sees in the demo shape.
+const expert_rows: u32 = 448;
+
+/// Bytes one routed expert's slab occupies: three weight matrices, three
+/// per-16 scale planes. Identical in the checkpoint's layout and in fragments.
+const expert_slab_bytes: u64 = 2_764_800;
+
+/// The tier's slab stride (`model/loaded.zig`): the slab plus one page of
+/// per-tensor scales and the driver's allocation granularity.
+const expert_slab_stride_bytes: u64 = 2_768_896;
+
+/// Times the host repack is timed, and reported as a median.
+const repack_samples: u32 = 5;
+
+/// The repack round trip. Both sides multiply **the same operands** - one
+/// quantised activation, handed to each path - so the only residual is the two
+/// engines' f32 accumulation order. A random walk over K contraction steps of
+/// f32 rounding costs `sqrt(K) * 2^-24`, i.e. 3.0e-6 at K = 2560; the MMA's own
+/// tier-1 comparison against an f64 oracle measured 5e-8, so this is a bound
+/// derived from the dtype with two decades of headroom rather than a fitted
+/// number. It must not be confused with the W4A4 trade below, which is 1e-1.
+const repack_round_trip_tolerance: f64 = 3.0e-6;
+
+/// Deterministic bytes, so a failing repack reproduces exactly.
+fn fillBytes(bytes: []u8, seed: u32) void {
+    assert(bytes.len > 0);
+    assert(seed != 0);
+
+    var state = seed;
+    for (bytes) |*byte| {
+        state = state *% 1_664_525 +% 1_013_904_223;
+        byte.* = @truncate(state >> 16);
+    }
+}
+
+/// One `[N, K]` weight matrix in the checkpoint's layout and in fragments, with
+/// the buffers `packWeights` writes.
+const RepackFixture = struct {
+    n: u32,
+    k: u32,
+    packed_weights: []u8,
+    scales: []u8,
+    fragment: []u32,
+    fragment_scales: []u32,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        n: u32,
+        k: u32,
+        seed: u32,
+    ) !RepackFixture {
+        assert(n > 0 and k > 0);
+        assert(seed != 0);
+
+        const buffers = pack_nvfp4.weightBuffers(n, k);
+        const fixture: RepackFixture = .{
+            .n = n,
+            .k = k,
+            .packed_weights = try allocator.alloc(u8, @intCast(buffers.packed_bytes)),
+            .scales = try allocator.alloc(u8, @intCast(buffers.scale_bytes)),
+            .fragment = try allocator.alloc(
+                u32,
+                @intCast(buffers.fragment_bytes / 4),
+            ),
+            .fragment_scales = try allocator.alloc(
+                u32,
+                @intCast(buffers.fragment_scale_bytes / 4),
+            ),
+        };
+        fillBytes(fixture.packed_weights, seed);
+        fillBytes(fixture.scales, seed ^ 0x0001_dea1);
+        assert(fixture.packed_weights.len == @as(usize, n) * k / 2);
+        return fixture;
+    }
+
+    fn deinit(fixture: *RepackFixture, allocator: std.mem.Allocator) void {
+        assert(fixture.fragment.len > 0);
+        assert(fixture.packed_weights.len > 0);
+
+        allocator.free(fixture.fragment_scales);
+        allocator.free(fixture.fragment);
+        allocator.free(fixture.scales);
+        allocator.free(fixture.packed_weights);
+    }
+
+    /// Bytes the slab holds once, and that the repack therefore reads and
+    /// writes without growing: the fragment and scale planes are the slab's own
+    /// bytes in another order.
+    fn slabBytes(fixture: *const RepackFixture) u64 {
+        assert(fixture.fragment.len > 0);
+        assert(fixture.packed_weights.len == @as(usize, fixture.n) * fixture.k / 2);
+
+        const packed_weights: u64 = @intCast(fixture.packed_weights.len);
+        const scales: u64 = @intCast(fixture.scales.len);
+        assert(fixture.fragment.len * 4 == packed_weights);
+        assert(fixture.fragment_scales.len * 4 == scales);
+        return packed_weights + scales;
+    }
+
+    fn repack(fixture: *RepackFixture) void {
+        assert(fixture.fragment.len ==
+            pack_nvfp4.weightFragmentWords(fixture.n, fixture.k));
+        assert(fixture.fragment_scales.len ==
+            pack_nvfp4.weightScaleWords(fixture.n, fixture.k));
+
+        pack_nvfp4.packWeights(
+            fixture.packed_weights,
+            fixture.scales,
+            fixture.n,
+            fixture.k,
+            fixture.fragment,
+            fixture.fragment_scales,
+        );
+    }
+
+    /// Proves the repack is a permutation of the slab's own bytes at the
+    /// production expert shapes, not only at the layout test's small ones.
+    fn expectRoundTrip(
+        fixture: *const RepackFixture,
+        allocator: std.mem.Allocator,
+    ) !void {
+        assert(fixture.packed_weights.len > 0);
+        assert(fixture.scales.len > 0);
+
+        const rebuilt = try allocator.alloc(u8, fixture.packed_weights.len);
+        defer allocator.free(rebuilt);
+        const rebuilt_scales = try allocator.alloc(u8, fixture.scales.len);
+        defer allocator.free(rebuilt_scales);
+        pack_nvfp4.unpackWeights(
+            fixture.fragment,
+            fixture.fragment_scales,
+            fixture.n,
+            fixture.k,
+            rebuilt,
+            rebuilt_scales,
+        );
+        try std.testing.expectEqualSlices(u8, fixture.packed_weights, rebuilt);
+        try std.testing.expectEqualSlices(u8, fixture.scales, rebuilt_scales);
+    }
+};
+
+/// Median of `repack_samples` host repacks of one matrix.
+fn timeRepack(fixture: *RepackFixture) !u64 {
+    assert(repack_samples >= 3);
+    assert(fixture.n > 0);
+
+    var timer = std.time.Timer.start() catch return error.NoTimer;
+    var samples: [repack_samples]u64 = undefined;
+    for (&samples) |*sample| {
+        timer.reset();
+        fixture.repack();
+        sample.* = timer.read();
+    }
+    return gemm_peak.median(samples[0..]);
+}
+
+test "an expert's slab repacks into fragment order at its own size" {
+    const allocator = std.testing.allocator;
+    // gate, up then down, with the checkpoint's own shapes: 640x2560 twice and
+    // 2560x640 once.
+    const shapes = [_]struct { n: u32, k: u32, name: []const u8 }{
+        .{ .n = expert_intermediate, .k = expert_hidden, .name = "gate" },
+        .{ .n = expert_intermediate, .k = expert_hidden, .name = "up" },
+        .{ .n = expert_hidden, .k = expert_intermediate, .name = "down" },
+    };
+    var slab_bytes: u64 = 0;
+    var touched_bytes: u64 = 0;
+    var total_ns: u64 = 0;
+    for (shapes, 0..) |shape, index| {
+        const seed = 0x5eed_0001 + @as(u32, @intCast(index));
+        var fixture = try RepackFixture.init(allocator, shape.n, shape.k, seed);
+        defer fixture.deinit(allocator);
+        // The permutation first, so the cost below is measured on a proven repack.
+        fixture.repack();
+        try fixture.expectRoundTrip(allocator);
+        const nanoseconds = try timeRepack(&fixture);
+        const bytes = fixture.slabBytes();
+        slab_bytes += bytes;
+        touched_bytes += 2 * bytes;
+        total_ns += nanoseconds;
+        std.debug.print(
+            "-- I-073 repack {s:<5} [{d},{d}] {d} B -> {d} B in fragments " ++
+                "(+{d} B scales) {d} us = {d:.2} GB/s\n",
+            .{
+                shape.name,
+                shape.n,
+                shape.k,
+                fixture.packed_weights.len,
+                fixture.fragment.len * 4,
+                fixture.fragment_scales.len * 4,
+                nanoseconds / std.time.ns_per_us,
+                bytesPerSecond(2 * bytes, nanoseconds) / 1e9,
+            },
+        );
+        assert(bytes > 0);
+    }
+    // No growth: one expert's slab is the same bytes in either layout, and it is
+    // the stride the tier already reserves for it.
+    try std.testing.expectEqual(expert_slab_bytes, slab_bytes);
+    try std.testing.expect(slab_bytes <= expert_slab_stride_bytes);
+    std.debug.print(
+        "-- I-073 repack total: one expert slab = {d} B in {d} us " ++
+            "({d:.2} GB/s over {d} B touched); a 448-token chunk's 4,480 " ++
+            "pairs touch ~511 of a layer's 512 experts, so {d:.1} GB per " ++
+            "layer if a repack is not cached\n",
+        .{
+            slab_bytes,
+            total_ns / std.time.ns_per_us,
+            bytesPerSecond(touched_bytes, total_ns) / 1e9,
+            touched_bytes,
+            @as(f64, @floatFromInt(slab_bytes)) * 511.0 / 1e9,
+        },
+    );
+}
+
+/// Bytes per second of one timed pass.
+fn bytesPerSecond(bytes: u64, nanoseconds: u64) f64 {
+    assert(bytes > 0);
+    assert(nanoseconds > 0);
+
+    const seconds = @as(f64, @floatFromInt(nanoseconds)) / 1e9;
+    assert(seconds > 0);
+    return @as(f64, @floatFromInt(bytes)) / seconds;
+}
+
+/// Which arithmetic one expert's projections run: the engine's current
+/// row-batched GEMV, or the native block-scaled MMA.
+const ExpertPath = enum { gemv, mma };
+
+/// One routed expert: three weight matrices in both layouts, the two activation
+/// matrices its projections contract, and one output per path per projection.
+///
+/// The down projection's activation is a fresh matrix rather than the silu-mul
+/// of the gate pair: this compares two arithmetics on identical operands, and a
+/// random matrix is the stronger detector of a layout fault than a real
+/// intermediate is.
+const ExpertSlab = struct {
+    weights: [3]Weights,
+    activations: [2]Activations,
+    /// The MMA's operand as f32: every activation row NVFP4-quantised and
+    /// dequantised with the kernel's own per-16 recipe, which is what the
+    /// device quantiser writes into the fragment buffers.
+    x_quantised: [2]cuda_context.DeviceBuffer,
+    /// The same rows unquantised: the W4A16 operand the engine runs today, and
+    /// therefore the control for the W4A4 trade.
+    x_original: [2]cuda_context.DeviceBuffer,
+    y_gemv: [3]cuda_context.DeviceBuffer,
+    y_mma: [3]cuda_context.DeviceBuffer,
+    /// The control's own output: the GEMV on the unquantised activation must
+    /// not overwrite the quantised one it is compared against.
+    y_w4a16: [3]cuda_context.DeviceBuffer,
+
+    /// Output columns of gate, up and down.
+    const columns = [_]u32{ expert_intermediate, expert_intermediate, expert_hidden };
+    /// Contracted depth of gate, up and down.
+    const contraction = [_]u32{ expert_hidden, expert_hidden, expert_intermediate };
+    /// Which activation matrix gate, up and down contract.
+    const activation_of = [_]usize{ 0, 0, 1 };
+    /// The GEMM shape of one projection over the whole chunk.
+    const names = [_][]const u8{ "gate", "up", "down" };
+
+    fn init(allocator: std.mem.Allocator, harness: *Harness) !ExpertSlab {
+        assert(expert_rows > 0);
+        assert(expert_rows * expert_hidden > 0);
+
+        var slab: ExpertSlab = .{
+            .weights = .{
+                try Weights.init(allocator, harness, expert_intermediate, expert_hidden, .realistic),
+                try Weights.init(allocator, harness, expert_intermediate, expert_hidden, .realistic),
+                try Weights.init(allocator, harness, expert_hidden, expert_intermediate, .realistic),
+            },
+            .activations = .{
+                try Activations.init(
+                    allocator,
+                    harness,
+                    .{ .m = expert_rows, .n = expert_intermediate, .k = expert_hidden },
+                    .realistic,
+                ),
+                try Activations.init(
+                    allocator,
+                    harness,
+                    .{ .m = expert_rows, .n = expert_hidden, .k = expert_intermediate },
+                    .realistic,
+                ),
+            },
+            .x_quantised = undefined,
+            .x_original = undefined,
+            .y_gemv = undefined,
+            .y_mma = undefined,
+            .y_w4a16 = undefined,
+        };
+        for (&slab.activations, 0..) |*activations, index| {
+            const quantised = try quantisedActivations(allocator, activations);
+            defer allocator.free(quantised);
+            const original = try widenedActivations(allocator, activations);
+            defer allocator.free(original);
+            slab.x_quantised[index] = try allocateAndUpload(
+                &harness.stream,
+                std.mem.sliceAsBytes(quantised),
+            );
+            slab.x_original[index] = try allocateAndUpload(
+                &harness.stream,
+                std.mem.sliceAsBytes(original),
+            );
+            // The MMA reads its activation operand in fragment order.
+            try gemm.quantizeActivations(
+                &harness.kernels,
+                &harness.stream,
+                &activations.device,
+                &activations.device_fragment,
+                &activations.device_scales,
+                .{
+                    .m = expert_rows,
+                    .n = if (index == 0) expert_intermediate else expert_hidden,
+                    .k = activations.shape.k,
+                },
+            );
+        }
+        for (&slab.y_gemv, &slab.y_mma, 0..) |*gemv_output, *mma_output, projection| {
+            const bytes = @as(u64, expert_rows) * columns[projection] * 4;
+            gemv_output.* = try cuda_context.DeviceBuffer.allocate(bytes);
+            mma_output.* = try cuda_context.DeviceBuffer.allocate(bytes);
+            slab.y_w4a16[projection] = try cuda_context.DeviceBuffer.allocate(bytes);
+        }
+        assert(slab.x_quantised[0].bytes >= @as(u64, expert_rows) * expert_hidden * 4);
+        return slab;
+    }
+
+    fn deinit(slab: *ExpertSlab, allocator: std.mem.Allocator) void {
+        assert(slab.weights.len == 3);
+        assert(slab.activations.len == 2);
+
+        for (&slab.y_w4a16) |*output| output.free();
+        for (&slab.y_mma) |*output| output.free();
+        for (&slab.y_gemv) |*output| output.free();
+        for (&slab.x_original) |*buffer| buffer.free();
+        for (&slab.x_quantised) |*buffer| buffer.free();
+        for (&slab.activations) |*activations| activations.deinit(allocator);
+        for (&slab.weights) |*weights| weights.deinit(allocator);
+    }
+
+    /// The shape one projection's GEMM covers at the chunk's row count.
+    fn shapeOf(projection: usize) gemm.Shape {
+        assert(projection < 3);
+        assert(contraction[projection] % gemm.nvfp4_k == 0);
+
+        return .{
+            .m = expert_rows,
+            .n = columns[projection],
+            .k = contraction[projection],
+        };
+    }
+
+    /// Runs one projection through one path, on the operands both paths share.
+    fn launch(
+        slab: *ExpertSlab,
+        harness: *Harness,
+        gemv_kernels: *const gemv.Kernels,
+        path: ExpertPath,
+        projection: usize,
+    ) !void {
+        assert(projection < 3);
+        assert(path == .gemv or path == .mma);
+
+        const index = activation_of[projection];
+        assert(index < slab.activations.len);
+        const shape = shapeOf(projection);
+        const weights = &slab.weights[projection];
+        switch (path) {
+            .gemv => try slab.gemvLaunch(
+                harness,
+                gemv_kernels,
+                projection,
+                &slab.x_quantised[index],
+                &slab.y_gemv[projection],
+            ),
+            .mma => try gemm.launchNvfp4Mma(
+                &harness.kernels,
+                &harness.stream,
+                &slab.activations[index].device_fragment,
+                &slab.activations[index].device_scales,
+                &weights.device_fragment,
+                &weights.device_fragment_scales,
+                weights.scale2,
+                &slab.y_mma[projection],
+                shape,
+            ),
+        }
+    }
+
+    /// The engine's current path, `gemv_nvfp4_f32_split_rows`, on one
+    /// projection - the same launch `exec.slabGemvRows` issues per expert.
+    fn gemvLaunch(
+        slab: *ExpertSlab,
+        harness: *Harness,
+        gemv_kernels: *const gemv.Kernels,
+        projection: usize,
+        x: *const cuda_context.DeviceBuffer,
+        y: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(projection < 3);
+        assert(x.bytes > 0);
+
+        const shape = shapeOf(projection);
+        const weights = &slab.weights[projection];
+        try gemv.launchGemvNvfp4F32SplitRows(
+            gemv_kernels,
+            &harness.stream,
+            &weights.device_packed,
+            &weights.device_scales,
+            weights.scale2,
+            x,
+            null,
+            y,
+            null,
+            1,
+            shape.n,
+            shape.k,
+            expert_rows,
+        );
+    }
+
+    /// The control: the GEMV on the **unquantised** activation, which is the
+    /// W4A16 arithmetic the engine ships. The difference between this and
+    /// `launch(.gemv, ...)` is the W4A4 trade and nothing else.
+    fn launchW4a16(
+        slab: *ExpertSlab,
+        harness: *Harness,
+        gemv_kernels: *const gemv.Kernels,
+        projection: usize,
+    ) !void {
+        assert(projection < 3);
+        assert(activation_of[projection] < slab.x_original.len);
+
+        try slab.gemvLaunch(
+            harness,
+            gemv_kernels,
+            projection,
+            &slab.x_original[activation_of[projection]],
+            &slab.y_w4a16[projection],
+        );
+    }
+};
+
+/// Widens every row of an activation matrix to f32 without quantising it.
+fn widenedActivations(
+    allocator: std.mem.Allocator,
+    activations: *const Activations,
+) ![]f32 {
+    assert(activations.shape.k > 0);
+    assert(activations.bf16.len >= @as(usize, activations.shape.m) * activations.shape.k);
+
+    const k = activations.shape.k;
+    const rows: usize = activations.shape.m;
+    const values = try allocator.alloc(f32, rows * k);
+    for (0..rows) |row| {
+        for (values[row * k ..][0..k], 0..) |*value, column| {
+            value.* = quant.bf16_to_f32(activations.bf16[row * k + column]);
+        }
+    }
+    assert(values.len == rows * k);
+    return values;
+}
+
+/// Every row of an activation matrix NVFP4-quantised and dequantised, so an
+/// f32 consumer multiplies exactly what the MMA multiplies.
+fn quantisedActivations(
+    allocator: std.mem.Allocator,
+    activations: *const Activations,
+) ![]f32 {
+    assert(activations.shape.k > 0);
+    assert(activations.shape.k % quant.nvfp4_block_size == 0);
+
+    const k = activations.shape.k;
+    const values = try widenedActivations(allocator, activations);
+    errdefer allocator.free(values);
+    const packed_weights = try allocator.alloc(u8, k / 2);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, k / quant.nvfp4_block_size);
+    defer allocator.free(scales);
+    for (0..@as(usize, activations.shape.m)) |row| {
+        quantizeActivationRow(values[row * k ..][0..k], packed_weights, scales);
+    }
+    assert(values.len >= k);
+    return values;
+}
+
+/// Largest disagreement between two matrices, relative to max|expected|.
+fn relativeDisagreement(actual: []const f32, expected: []const f32) f64 {
+    assert(actual.len == expected.len);
+    assert(actual.len > 0);
+
+    var largest: f64 = 0;
+    var error_max: f64 = 0;
+    for (actual, expected) |value, reference| {
+        largest = @max(largest, @abs(@as(f64, reference)));
+        error_max = @max(error_max, @abs(@as(f64, value) - @as(f64, reference)));
+    }
+    if (largest <= 0) {
+        // An all-zero reference is a broken comparison, never a pass.
+        return std.math.inf(f64);
+    }
+    assert(error_max >= 0);
+    return error_max / largest;
+}
+
+/// Downloads one output matrix into host f32.
+fn readOutput(
+    allocator: std.mem.Allocator,
+    harness: *Harness,
+    output: *const cuda_context.DeviceBuffer,
+    values: usize,
+) ![]f32 {
+    assert(output.bytes >= @as(u64, values) * 4);
+    assert(values > 0);
+
+    const host = try allocator.alloc(f32, values);
+    errdefer allocator.free(host);
+    try gemm.download(&harness.stream, std.mem.sliceAsBytes(host), output);
+    assert(host.len == values);
+    return host;
+}
+
+/// Median of `timing_samples` timed launches of one projection.
+fn timeProjection(
+    slab: *ExpertSlab,
+    harness: *Harness,
+    gemv_kernels: *const gemv.Kernels,
+    path: ExpertPath,
+    projection: usize,
+) !u64 {
+    assert(projection < 3);
+    assert(timing_samples >= 3);
+
+    const stream = &harness.stream;
+    try slab.launch(harness, gemv_kernels, path, projection);
+    try stream.synchronize();
+    const start = try cuda_context.Event.create();
+    defer start.destroy();
+    const end = try cuda_context.Event.create();
+    defer end.destroy();
+
+    var samples: [timing_samples]u64 = undefined;
+    for (&samples) |*sample| {
+        try start.record(stream);
+        try slab.launch(harness, gemv_kernels, path, projection);
+        try end.record(stream);
+        try end.synchronize();
+        const elapsed = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+        if (elapsed == 0) {
+            return error.ImpossibleTiming;
+        } else {
+            sample.* = elapsed;
+        }
+    }
+    return gemm_peak.median(samples[0..]);
+}
+
+/// The device, both kernel modules and one expert's slab, in teardown order.
+const ExpertRig = struct {
+    harness: Harness,
+    gemv_kernels: gemv.Kernels,
+    slab: ExpertSlab,
+
+    /// Opens the device and one expert's slab. A host with no usable driver
+    /// skips the calling test instead of failing it.
+    fn open(allocator: std.mem.Allocator) !?ExpertRig {
+        assert(@sizeOf(ExpertSlab) > 0);
+        assert(!std.mem.eql(u8, ExpertSlab.names[0], ExpertSlab.names[1]));
+
+        var harness = Harness.open() catch |err| switch (err) {
+            error.driver_library_missing => return null,
+            else => return err,
+        };
+        errdefer harness.close();
+        const gemv_kernels = gemv.Kernels.load() catch |err| switch (err) {
+            error.driver_library_missing => return null,
+            else => return err,
+        };
+        errdefer gemv_kernels.unload();
+        return .{
+            .harness = harness,
+            .gemv_kernels = gemv_kernels,
+            .slab = try ExpertSlab.init(allocator, &harness),
+        };
+    }
+
+    fn deinit(rig: *ExpertRig, allocator: std.mem.Allocator) void {
+        assert(rig.slab.weights.len == 3);
+        assert(@intFromPtr(rig.harness.stream.handle) != 0);
+
+        rig.slab.deinit(allocator);
+        rig.gemv_kernels.unload();
+        rig.harness.close();
+    }
+};
+
+test "one expert's repacked slab reproduces the GEMV path at a prefill chunk's rows" {
+    const allocator = std.testing.allocator;
+    var opened = try ExpertRig.open(allocator);
+    if (opened == null) return error.SkipZigTest;
+    var rig = &opened.?;
+    defer rig.deinit(allocator);
+
+    for (0..3) |projection| {
+        const columns = rig.slab.weights[projection].n;
+        const values: usize = @as(usize, expert_rows) * columns;
+        try rig.slab.launch(&rig.harness, &rig.gemv_kernels, .gemv, projection);
+        try rig.slab.launch(&rig.harness, &rig.gemv_kernels, .mma, projection);
+        try rig.slab.launchW4a16(&rig.harness, &rig.gemv_kernels, projection);
+        try rig.harness.stream.synchronize();
+        const gemv_output = try readOutput(allocator, &rig.harness, &rig.slab.y_gemv[projection], values);
+        defer allocator.free(gemv_output);
+        const mma_output = try readOutput(allocator, &rig.harness, &rig.slab.y_mma[projection], values);
+        defer allocator.free(mma_output);
+        const w4a16_output = try readOutput(allocator, &rig.harness, &rig.slab.y_w4a16[projection], values);
+        defer allocator.free(w4a16_output);
+
+        const shape = ExpertSlab.shapeOf(projection);
+        const round_trip = relativeDisagreement(mma_output, gemv_output);
+        const trade = relativeDisagreement(gemv_output, w4a16_output);
+        std.debug.print(
+            "  I-073 {s:<5} M={d} N={d} K={d}: repacked fragment vs GEMV " ++
+                "path err/|ref|={e:.3} (band {e:.0}), W4A4 activation trade " ++
+                "{e:.3} (report only)\n",
+            .{
+                ExpertSlab.names[projection],
+                shape.m,
+                shape.n,
+                shape.k,
+                round_trip,
+                repack_round_trip_tolerance,
+                trade,
+            },
+        );
+        // The trade is reported, never gated: it is a property of e2m1, and the
+        // model-level question is I-031's, not this file's.
+        try std.testing.expect(trade > round_trip);
+        if (round_trip > repack_round_trip_tolerance) {
+            std.debug.print(
+                "  FAIL {s}: the repacked fragment does not reproduce the GEMV " ++
+                    "path: {e:.3} > {e:.3}\n",
+                .{ ExpertSlab.names[projection], round_trip, repack_round_trip_tolerance },
+            );
+            return error.RepackMismatch;
+        }
+    }
+}
+
+test "one expert at a prefill chunk's rows runs the MMA where the engine runs the GEMV" {
+    const allocator = std.testing.allocator;
+    var opened = try ExpertRig.open(allocator);
+    if (opened == null) return error.SkipZigTest;
+    var rig = &opened.?;
+    defer rig.deinit(allocator);
+
+    // Against the peak measured in this same run: the box is shared, so a
+    // borrowed 178.6 TFLOPS would be a number from another moment.
+    const peaks = try gemm_peak.measure(allocator, &rig.harness.kernels, &rig.harness.stream);
+    var gemv_ns: u64 = 0;
+    var mma_ns: u64 = 0;
+    var multiplies: f64 = 0;
+    for (0..3) |projection| {
+        const shape = ExpertSlab.shapeOf(projection);
+        // One MAC per output element per contraction step: `flops` counts both.
+        const projection_macs = 0.5 * gemm_peak.flops(shape);
+        const gemv_projection = try timeProjection(&rig.slab, &rig.harness, &rig.gemv_kernels, .gemv, projection);
+        const mma_projection = try timeProjection(&rig.slab, &rig.harness, &rig.gemv_kernels, .mma, projection);
+        gemv_ns += gemv_projection;
+        mma_ns += mma_projection;
+        multiplies += projection_macs;
+        std.debug.print(
+            "  I-073 {s:<5} M={d} N={d} K={d}: gemv {d} us = {d:.2} G MAC/s, " ++
+                "mma {d} us = {d:.1} G MAC/s = {d:.2} TFLOPS = {d:.1}% of the " ++
+                "{d:.1} TFLOPS peak measured here\n",
+            .{
+                ExpertSlab.names[projection],
+                shape.m,
+                shape.n,
+                shape.k,
+                gemv_projection / std.time.ns_per_us,
+                macRate(projection_macs, gemv_projection),
+                mma_projection / std.time.ns_per_us,
+                macRate(projection_macs, mma_projection),
+                mmaTflops(projection_macs, mma_projection),
+                mmaTflops(projection_macs, mma_projection) / peaks.nvfp4_mma * 100.0,
+                peaks.nvfp4_mma,
+            },
+        );
+    }
+    std.debug.print(
+        "-- I-073 expert family at M={d}: gemv {d} us = {d:.2} G MAC/s, " ++
+            "mma {d} us = {d:.1} G MAC/s = {d:.2} TFLOPS = {d:.1}% of the " ++
+            "{d:.1} TFLOPS peak; ratio {d:.1}x\n",
+        .{
+            expert_rows,
+            gemv_ns / std.time.ns_per_us,
+            macRate(multiplies, gemv_ns),
+            mma_ns / std.time.ns_per_us,
+            macRate(multiplies, mma_ns),
+            mmaTflops(multiplies, mma_ns),
+            mmaTflops(multiplies, mma_ns) / peaks.nvfp4_mma * 100.0,
+            peaks.nvfp4_mma,
+            @as(f64, @floatFromInt(gemv_ns)) / @as(f64, @floatFromInt(mma_ns)),
+        },
+    );
+    // Not a perf gate: a fallback detector. If the MMA path silently ran the
+    // GEMV instead, this failure is the only thing that would say so out loud.
+    try std.testing.expect(mma_ns * 2 < gemv_ns);
+}
+
+/// TFLOP/s of `multiplies` multiply-accumulates in `nanoseconds` (two FLOP each).
+fn mmaTflops(multiplies: f64, nanoseconds: u64) f64 {
+    assert(multiplies > 0);
+    assert(nanoseconds > 0);
+
+    return 2.0 * macRate(multiplies, nanoseconds) / 1e3;
+}
+
+/// Multiply-accumulate rate of `multiplies` MACs in `nanoseconds`, in G MAC/s.
+fn macRate(multiplies: f64, nanoseconds: u64) f64 {
+    assert(multiplies > 0);
+    assert(nanoseconds > 0);
+
+    const seconds = @as(f64, @floatFromInt(nanoseconds)) / 1e9;
+    assert(seconds > 0);
+    return multiplies / seconds / 1e9;
 }
