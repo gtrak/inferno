@@ -1041,3 +1041,37 @@ the total within 10 %, and a lane must report the split, not just the delta.
 a median-of-6 measurement (each run reloading a checkpoint) does not fit. The rules allow a longer window after a first
 failure, and lane U now has 90 minutes with a narrowed scope (double-buffer the bounces only; the finiteness batching is
 split out).
+
+## Stage 50 — route locality measured: prediction dead, window capacitable, decode was never 175 ms
+
+**Lane AI (I-068), measurement only, no prefetch shipped.** Prompted by stage 49 leaving one term largest in both phases.
+
+Same-layer overlap (32-step decode burst, 6 samples, 224 step lines): lag 1/2/4/8/16 = **44.6 / 36.2 / 38.0 / 33.0 / 10.6 %**. No lag reaches
+50 %, so **prefetch-by-prediction is dropped on evidence** rather than built. Cross-layer overlap was 1.8 %/3.8 % against a 1.95 % chance —
+expected and meaningless (experts are per-layer parameters); my own probe computed it first and the row was removed.
+
+Window coverage, the productive half: k=1/2/4/8/16 = **44.6 / 56.0 / 68.9 / 80.0 / 90.2 %**, needing **480 / 747 / 1,122 / 1,510 / 2,823**
+distinct slabs. So k=8 covers 80 % **inside today's 1,950-slot pool**, k=16 needs 2,343-2,823 (**20-45 % short = capacity, not policy**),
+and at fixed capacity there is a **7-point policy gap** (73 % measured vs 80 % reachable).
+
+**The correction that matters: 175 ms was cold start.** Horizon 1/16/32 = 175.7 / 120.0 / **94.0 ms/token**, hits 29.6 / 58.6 / **72.7 %**,
+bytes 934.5 / 549.0 / **362.3 MB**, **J/token 11.127 / 6.800 / 5.847**. Steady decode is **10.6 tok/s**, and the campaign had been judging
+decode by its worst sample for four lanes.
+
+## Stage 51 — window-scheduled MoE refuted before implementation: the host was never the wall
+
+**Lane AJ built nothing and that was the result.** Baseline table it measured first (median of 6):
+
+| run | per token | GPU busy | idle/token | route wait | bytes/token | J/token |
+|---|---:|---:|---:|---:|---:|---:|
+| decode 16 | 118.7 ms | 95.2 % | 5.75 ms | 52.1 ms | 549.0 MB | 6.825 |
+| decode 32 | 93.8 ms | 94.4 % | 5.25 ms | 46.4 ms | 362.3 MB | 5.899 |
+| prefill 448 | 24.29 ms | **100.0 %** | **0** | 4.38 s/fwd | 57.7 MB | 2.355 |
+
+The 46.4 ms "readback" is host time parked in `cuStreamSynchronize` **while the GPU runs the layer it owed anyway** (the copy is
+0.007-0.013 ms, stage 36). It cannot be idle inside a token with 5.25 ms of idle, and prefill has none at all. So computing the window
+(3.1x expert products) to remove it would have been strictly worse. **Third instance of the same lesson** (I-064, stage 45, here).
+
+**The ranking therefore inverted.** Levers are GPU bytes or GPU efficiency, not host milliseconds. Dense bf16 is 8.62 GB/token = 20.2 ms at
+roofline while decode spends 88.5 ms of GPU per token — the dense GEMVs are far off roofline, and **FP8 dense became the top lever**
+(issue 71), with the k=16 pool as its second effect.
