@@ -2229,20 +2229,28 @@ test "the split f32 nvfp4 gemv is bit-identical to the whole-block grid" {
 /// pair per launch - the audit's instrument, so the number is the kernel's own
 /// time and not the CPU's launch call. The caller's shape decides the work: a
 /// shape with trivial bytes prices the launch itself.
+///
+/// `packed_weights` and `scales` are parallel copy lists: sample `i` runs
+/// against copy `i + 1`, so a caller with enough copies can make every timed
+/// launch read a matrix the previous one did not. One copy measures the kernel
+/// with the same bytes resident in L2, which is not what a forward does: every
+/// launch there is a different expert's slab.
 fn medianLaunchNanos(
     harness: *Harness,
     function: kernel.Function,
     rows: u32,
     threads: u32,
     shape: Shape,
-    packed_weights: *const cuda_context.DeviceBuffer,
-    scales: *const cuda_context.DeviceBuffer,
+    packed_weights: []const cuda_context.DeviceBuffer,
+    scales: []const cuda_context.DeviceBuffer,
     x: *const cuda_context.DeviceBuffer,
     y: *const cuda_context.DeviceBuffer,
 ) !u64 {
     assert(shape.n > 0);
     assert(shape.k > 0);
     assert(timing_samples > 1);
+    assert(packed_weights.len > 0);
+    assert(scales.len == packed_weights.len);
 
     // Warm up: load the cubin and fault the buffers in before the samples.
     try emitGemvNvfp4F32(
@@ -2250,8 +2258,8 @@ fn medianLaunchNanos(
         rows,
         threads,
         &harness.stream,
-        packed_weights,
-        scales,
+        &packed_weights[0],
+        &scales[0],
         harness_weight_scale_2,
         x,
         y,
@@ -2261,20 +2269,21 @@ fn medianLaunchNanos(
     try harness.stream.synchronize();
 
     var samples: [timing_samples]u64 = undefined;
-    for (&samples) |*sample| {
+    for (&samples, 0..) |*sample, index| {
         const start = try cuda_context.Event.create();
         defer start.destroy();
         const end = try cuda_context.Event.create();
         defer end.destroy();
 
+        const copy = (index + 1) % packed_weights.len;
         try start.record(&harness.stream);
         try emitGemvNvfp4F32(
             function,
             rows,
             threads,
             &harness.stream,
-            packed_weights,
-            scales,
+            &packed_weights[copy],
+            &scales[copy],
             harness_weight_scale_2,
             x,
             y,
@@ -2323,8 +2332,8 @@ test "the slab gemv's empty launch, both grids" {
         split_rows_per_block,
         split_block_threads,
         shape,
-        &packed_weights,
-        &scales,
+        &.{packed_weights},
+        &.{scales},
         &x,
         &y,
     );
@@ -2334,8 +2343,8 @@ test "the slab gemv's empty launch, both grids" {
         rows_per_block,
         block_threads,
         shape,
-        &packed_weights,
-        &scales,
+        &.{packed_weights},
+        &.{scales},
         &x,
         &y,
     );
@@ -2345,4 +2354,101 @@ test "the slab gemv's empty launch, both grids" {
     );
     try std.testing.expect(split > 0);
     try std.testing.expect(whole > 0);
+}
+
+// The two products one routed expert takes through the slab GEMV, per launch,
+// on both grids. Same instrument as the audit (`medianLaunchNanos`: one device
+// event pair per launch, so it is the kernel's own time and not the CPU's
+// launch call), at the shapes the model actually launches: a 48-layer step runs
+// 960 gate/up (640x2560) and 480 down (2560x640) launches on the split grid.
+// Any change to `gemv_nvfp4_f32_block` is judged here first, because a per
+// launch number cannot hide in a step total.
+//
+// Each timed launch reads a different weight matrix: 64 copies of the slab are
+// 59 MB against this card's 32 MiB L2, so the previous launch's weights are
+// evicted, which is the real forward's situation (1440 launches, each a
+// different expert's slab). The activation row stays hot, as it does there.
+//
+// This is the instrument that refuted the activation vector loads (I-065): the
+// split kernel's 32 scalar 4-byte activation loads per unit against one 16-byte
+// weight load read like an instruction bound, but rewriting them as eight
+// `float4` loads left both shapes unchanged here (640x2560 11.68 -> 12.19 us,
+// 2560x640 7.74 -> 7.68 us, one run each side) and unchanged in a paired,
+// interleaved A/B of the two cubins (400 launches each per shape, cold copies:
+// -0.6 % and +0.0 %). The first A/B run showed a 19-22 % win that was entirely
+// L2 order: both variants had read the same weight copy back to back.
+//
+// `INFERNO_BENCH=1 zig build test-gemm-gemv` runs it.
+test "the slab gemv's two expert shapes, both grids" {
+    if (!benchMode()) return error.SkipZigTest;
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // One expert's whole slab at the larger orientation: gate and up are
+    // [640, 2560] packed nibbles, down is [2560, 640].
+    const packed_bytes = allocBytes(@as(u64, 2560) * (2560 / 2));
+    const scale_bytes = allocBytes(@as(u64, 2560) * (2560 / nvfp4_block_elems));
+    // 32 copies of the slab are 29.5 MB, inside a 32 MiB L2; 64 clear it.
+    const slab_copies = 64;
+    var weight_copies: [slab_copies]cuda_context.DeviceBuffer = undefined;
+    for (&weight_copies) |*copy| {
+        copy.* = try cuda_context.DeviceBuffer.allocate(packed_bytes);
+    }
+    defer for (&weight_copies) |*copy| copy.free();
+    var scale_copies: [slab_copies]cuda_context.DeviceBuffer = undefined;
+    for (&scale_copies) |*copy| {
+        copy.* = try cuda_context.DeviceBuffer.allocate(scale_bytes);
+    }
+    defer for (&scale_copies) |*copy| copy.free();
+    const x = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, 2560) * f32_bytes),
+    );
+    defer x.free();
+    const y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, 2560) * f32_bytes),
+    );
+    defer y.free();
+
+    const shapes = [_]Shape{
+        .{ .n = 640, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+    };
+    for (shapes) |shape| {
+        const split = try medianLaunchNanos(
+            &harness,
+            harness.kernels.nvfp4_f32_split,
+            split_rows_per_block,
+            split_block_threads,
+            shape,
+            &weight_copies,
+            &scale_copies,
+            &x,
+            &y,
+        );
+        const whole = try medianLaunchNanos(
+            &harness,
+            harness.kernels.nvfp4_f32,
+            rows_per_block,
+            block_threads,
+            shape,
+            &weight_copies,
+            &scale_copies,
+            &x,
+            &y,
+        );
+        std.debug.print(
+            "slab gemv {d}x{d}: split {d} ns ({d} blocks), whole-block {d} ns ({d} blocks)\n",
+            .{
+                shape.n,
+                shape.k,
+                split,
+                gridRows(shape.n, split_rows_per_block),
+                whole,
+                gridRows(shape.n, rows_per_block),
+            },
+        );
+        try std.testing.expect(split > 0);
+        try std.testing.expect(whole > 0);
+    }
 }
