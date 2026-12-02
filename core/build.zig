@@ -329,6 +329,28 @@ pub fn build(b: *std.Build) !void {
         step.dependOn(&single_device_runs[index].step);
     }
 
+    // I-071 Part 1's own entry point. With `INFERNO_MODEL_DIR` set, its
+    // real-checkpoint test converts ~6 GB twice, so iterating on it through the
+    // whole `support` shard would spend the suite's time on one file. The test
+    // also runs in `zig build test` (through `weights.`): this step is a
+    // convenience, not the gate.
+    const dense_fp8_tests = b.addTest(.{
+        .root_module = create_core_module(
+            b,
+            target,
+            optimize,
+            cubin_directory,
+            core_root_file,
+        ),
+        .filters = &.{"weights.dense_fp8."},
+    });
+    const run_dense_fp8_tests = b.addRunArtifact(dense_fp8_tests);
+    const dense_fp8_step = b.step(
+        "test-dense-fp8",
+        "Run the dense FP8 conversion tests (I-071 Part 1)",
+    );
+    dense_fp8_step.dependOn(&run_dense_fp8_tests.step);
+
     build_manifest(b, target, optimize);
 
     // The CPU reference is built by default so it cannot rot, and its golden

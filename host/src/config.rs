@@ -34,6 +34,15 @@ const LOG_FILTER_VARIABLE: &str = "log";
 /// are not documented and still refuse.
 const HOT_SLABS_VARIABLE: &str = "hot_slabs";
 
+/// The bare `INFERNO_DENSE_FP8` name, also not a configuration key.
+///
+/// `weights/dense_fp8.zig::enabled` reads it as the dense-weight dtype switch
+/// (I-071): unset means BF16, exactly as the checkpoint ships. It belongs to the
+/// engine's weight loading, not to the server's configuration, so the env layer
+/// drops this exact name rather than folding it onto a `dense_fp8` key that
+/// `deny_unknown_fields` would refuse.
+const DENSE_FP8_VARIABLE: &str = "dense_fp8";
+
 /// Where a configuration value came from, for the startup log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueSource {
@@ -150,13 +159,15 @@ fn default_model_path() -> PathBuf {
 
 /// The `INFERNO_*` environment layer: `INFERNO_A__B` maps onto the `a.b` key.
 ///
-/// `ignore` runs after `split`, so it drops exactly the bare `log` and
-/// `hot_slabs` names; every nested `log__*` key still reaches the `[log]`
+/// `ignore` runs after `split`, so it drops exactly the bare `log`, `hot_slabs`
+/// and `dense_fp8` names; every nested `log__*` key still reaches the `[log]`
 /// section, and nested `hot_slabs__*` keys still refuse as unknown fields.
 fn env_layer() -> Env {
-    Env::prefixed(ENV_PREFIX)
-        .split("__")
-        .ignore(&[LOG_FILTER_VARIABLE, HOT_SLABS_VARIABLE])
+    Env::prefixed(ENV_PREFIX).split("__").ignore(&[
+        LOG_FILTER_VARIABLE,
+        HOT_SLABS_VARIABLE,
+        DENSE_FP8_VARIABLE,
+    ])
 }
 
 impl Default for Config {
