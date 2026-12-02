@@ -1329,7 +1329,6 @@ pub const Model = struct {
         // until then. A loaded model frees and resets only what it opened
         // (`release`, `reset`), which `ple_open` is the one statement of.
         try self.allocateHostScratch();
-        try self.fillMoeSlots();
         assert(self.state.length == 0);
         assert(self.state.scope.count == scope.count);
         // The carve is the one number that says whether the reservation is being
@@ -1816,31 +1815,6 @@ pub const Model = struct {
     }
 
     /// Allocates the host scratch a forward writes into.
-    /// Writes the router-slot index array the combine reads when the state's
-    /// layout is `.slot`.
-    ///
-    /// `model_moe_combine` computes `expert_out[indices[token * top_k + slot] *
-    /// tokens + token]`, so a `[top_k]` buffer needs the *slot* there rather than
-    /// the expert id `moe_indices` holds. The pattern is the same for every
-    /// token (`0..top_k` in order) and never changes, so it is written once at
-    /// open: fifteen values per token at this model's route, one upload.
-    pub fn fillMoeSlots(self: *Model) !void {
-        assert(self.state.tokens_max > 0);
-        assert(self.config.num_experts_per_tok > 0);
-
-        const top_k: usize = self.config.num_experts_per_tok;
-        const count: usize = @as(usize, self.state.tokens_max) * top_k;
-        const slots = try self.allocator.alloc(u32, count);
-        defer self.allocator.free(slots);
-        for (slots, 0..) |*entry, index| {
-            assert(index < count);
-            entry.* = @intCast(index % top_k);
-        }
-        const bytes = std.mem.sliceAsBytes(slots[0..count]);
-        assert(bytes.len == count * @sizeOf(u32));
-        try self.state.uploadRaw(&self.state.moe_slots, bytes);
-    }
-
     fn allocateHostScratch(self: *Model) !void {
         assert(self.state.tokens_max > 0);
         assert(self.config.hidden_size > 0);
@@ -1918,12 +1892,6 @@ pub const Model = struct {
 
         try self.state.reset();
         try self.fillRopeTables();
-        // `State.reset` zeroes every forward buffer, `moe_slots` among them, so
-        // the slot pattern the combine reads is rewritten here. Without this the
-        // combine reads ten zeroes — every token sums slot 0's product ten times
-        // — which is finite, plausible and wrong: it took the quality gate's
-        // top-1 agreement from 5/5 to 3/5 with a mean KL of 4.03.
-        try self.fillMoeSlots();
         if (self.ple_open) {
             assert(self.ple_block.capacity_tokens > 0);
             try self.ple_block.reset();

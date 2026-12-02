@@ -98,6 +98,7 @@ const ref_layer = @import("../ref/layer.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_hc = @import("../ref/hc.zig");
 const ref_rope = @import("../ref/rope.zig");
+const state_module = @import("state.zig");
 const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
 const shard = @import("../weights/shard.zig");
@@ -6185,17 +6186,39 @@ pub const Model = struct {
                     moe_scratch.topk_indices[slot]);
             }
         }
-        // The device's routed sum, from the forward's own
-        // `[expert][token][hidden]` products and the router weights the
-        // combine read. The combine is one multiply-add per product; this is
-        // the same decomposition `injectionIncrement` does, over device data,
-        // so the routed half can be named apart from the shared half.
-        const expert_values_total =
-            @as(usize, config.num_experts) * @as(usize, tokens) * hidden;
-        const product_host = allocator.alloc(f32, expert_values_total) catch
-            return BindError.OutOfMemory;
-        defer allocator.free(product_host);
+        // The device's routed sum, from the forward's own products and the
+        // router weights the combine read. The combine is one multiply-add per
+        // product; this is the same decomposition `injectionIncrement` does,
+        // over device data, so the routed half can be named apart from the
+        // shared half.
+        //
+        // Every address here is the **combine layout's**, not a stride spelled
+        // at this call site: the layout owns the buffer's row count and the
+        // index the combine kernel reads. I-066 is what a second spelling
+        // costs - stage 32 right-sized `moe_expert_out` to `.slot` (ten rows of
+        // router slots) and this reconstruction kept `[num_experts][token]
+        // [hidden]`, so it read rows the forward never wrote and reported
+        // `rel_rms ≈ 1` per token while ids, quality rows and every per-expert
+        // phase stayed green.
+        const layout = self.exec_model.state.combine_layout;
         const top_k: usize = config.num_experts_per_tok;
+        const combine_rows: usize = layout.rows(
+            config.num_experts,
+            @intCast(top_k),
+        );
+        // The rows derived here and the rows the state carved are one
+        // statement, so a layout this file has not followed stops here instead
+        // of reading another slot's bytes.
+        assert(self.exec_model.state.moe_expert_out.bytes ==
+            state_module.allocationBytes(
+                @as(u64, combine_rows) *
+                    @as(u64, self.exec_model.state.tokens_max) * hidden * 4,
+            ));
+        const product_host = allocator.alloc(
+            f32,
+            combine_rows * @as(usize, tokens) * hidden,
+        ) catch return BindError.OutOfMemory;
+        defer allocator.free(product_host);
         const weight_host = allocator.alloc(f32, @as(usize, tokens) * top_k) catch
             return BindError.OutOfMemory;
         defer allocator.free(weight_host);
@@ -6207,7 +6230,18 @@ pub const Model = struct {
                 const at = token * top_k + slot;
                 const expert = self.exec_model.moe_selected[at];
                 const weight = weight_host[at];
-                const base = @as(usize, expert) * tokens * hidden + token * hidden;
+                // The router's top-k is distinct, so a one-element batch makes
+                // `productIndex` name this pair's own row: its slot in `.slot`,
+                // its expert id in `.expert`.
+                const single = [_]u32{expert};
+                const base = layout.productIndex(
+                    slot,
+                    &single,
+                    expert,
+                    token,
+                    tokens,
+                    @intCast(hidden),
+                );
                 for (0..hidden) |column| {
                     arena.routed_device[token * hidden + column] +=
                         product_host[base + column] * weight;
@@ -6297,8 +6331,18 @@ pub const Model = struct {
                 const at = token * top_k + slot;
                 const expert = self.exec_model.moe_selected[at];
                 const weight = weights[at];
-                const base = @as(usize, expert) * tokens * hidden +
-                    token * hidden;
+                // The same address `measureMoEDetails` reconstructs and the
+                // combine kernel reads: the layout's row, times the call's own
+                // token count. A stride spelled here would be a third copy.
+                const single = [_]u32{expert};
+                const base = self.exec_model.state.combine_layout.productIndex(
+                    slot,
+                    &single,
+                    expert,
+                    token,
+                    @intCast(tokens),
+                    @intCast(hidden),
+                );
                 for (0..hidden) |column| {
                     omitted[column] += products[base + column] * weight;
                 }

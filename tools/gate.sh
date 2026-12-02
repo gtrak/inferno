@@ -102,6 +102,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 step "cargo test --workspace --release"
 cargo test --workspace --release
 
+# The real-checkpoint tests are behind `INFERNO_SHARD_LOAD=1`, so the workspace
+# run above skips them silently - which is how `real_layers` failed its
+# routed-expert assertion on main for a day while this gate stayed green
+# (I-066). This step runs the one real-checkpoint test that measures the loaded
+# layer against the oracle, names every other gated file it does not run, and
+# fails if the discovered set and the step's own tables disagree. With no
+# checkpoint on disk it prints a single named SKIP line rather than passing
+# quietly.
+step "real checkpoint suite (host/tests/real_*.rs, I-066)"
+python3 tools/real_checkpoint_gate.py
+
 step "./target/release/inferno-server --probe (expect $expected_devices devices)"
 probe_output="$("./target/release/inferno-server" --probe)"
 echo "$probe_output"
