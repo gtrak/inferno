@@ -1006,3 +1006,38 @@ the whole card can give the pool ~5 GiB. That gap is intrinsic — no split clos
 before/after fingerprint that **names** the changed field or tenant and **voids** the run, a non-blocking `flock`
 (`gpu-busy`), a watchdog that treats the cap as a **kill decision**, and an append-only JSONL ledger. From here on a
 timing that is not a median-of-≥6 with an unchanged fingerprint is not a number.
+
+## Stage 36 correction — the 220 ms was NOT the router-id download (lane U, direct probes)
+
+Stage 36's commit message says decode's 220 ms is "the per-layer blocking router-id D2H + `cuStreamSynchronize`". **That
+reading was wrong**, and lane U killed it with instrumentation rather than argument:
+
+- the id copy is **0.007–0.013 ms end to end, including its `cuStreamSynchronize`** — it is not a round-trip cost;
+- the 220 ms is the host **waiting for the compute stream to reach the copy**: 5.23 ms per GDN layer, 2.67 ms per QSA layer;
+- `provider.prepare` needs `selected` on its first line, so `fetch(n-1) → products(n-1) → dense(n) → ids(n) → prepare(n) →
+  fetch(n)` is a **data dependency** — there is no earlier slot for the copy, and an async ring would buy nothing while
+  adding a stale-ring hazard.
+
+The corrected decode split (**408 ms**):
+
+| term | ms/token |
+|---|---:|
+| dense GDN/QSA GPU execution | **~186** (36 × 5.23 + 12 × 2.67, less fetch exposure) |
+| head/finish | 67 — **60 of it `recordLayerFiniteness`**, 48 readbacks/token |
+| host `prepare` | 84 (≈42 assembly + ≈42 `lane.landed` waits) |
+| fetch exposed | 34 (transport itself at 96 % of a pure copy) |
+| expert products | 3.2 (1 %) |
+
+So the MoE is not 71 % of decode, and the elephant is **the dense block** — filed as **I-063**, whose first deliverable is
+to explain **5.23 ms per GDN layer against the 20.3 µs/layer** measured for the GDN kernel chain in I-009 before anyone
+optimises anything.
+
+**The pattern, now four for four:** every attribution I have produced from *arithmetic on an isolated measurement* has died
+on contact with a direct per-span timer (KV bytes, pinned tier, PLE paging, router round-trip). The ones that survived were
+all measured by the lanes with probes. Standing rule from tonight: a span number is only accepted from a timer that sums to
+the total within 10 %, and a lane must report the split, not just the delta.
+
+**Lane-scoping lesson:** four consecutive 30-minute timeouts on this lane family were *my* mis-scoping — implementation plus
+a median-of-6 measurement (each run reloading a checkpoint) does not fit. The rules allow a longer window after a first
+failure, and lane U now has 90 minutes with a narrowed scope (double-buffer the bounces only; the finiteness batching is
+split out).
