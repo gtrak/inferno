@@ -7,7 +7,7 @@ Target end state: `.agents/design/target-state.md`. Alignment instrument: the ex
 
 ## Lane protocol (unchanged, restated so it survives a context restart)
 
-- Worker model `opencode-go/syn:large:text`; one worktree slot per lane
+- Worker model `syn:large:text`; one worktree slot per lane
   (`.agents/worktrees/slot-1..4`). Workers **never commit**, never touch main or another slot.
 - **A ceiling written in the brief is not a ceiling.** The subagent harness enforces 30 minutes by default, so
   four lanes were briefed "90-minute ceiling" and all four were killed at 30. Raising it means PASSING THE
