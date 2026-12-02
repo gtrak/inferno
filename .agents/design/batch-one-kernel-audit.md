@@ -1,0 +1,50 @@
+# I-065 audit table — every token-gridded launch at ONE token (Qwen3.8-Flash-Next, 48 layers)
+
+Instrument: `core/src/hw/kernel_audit.zig` (kept in the tree, `INFERNO_KERNEL_AUDIT=1`),
+a device-event pair around every `kernel.Function.launch` while a forward is in flight;
+`exec.Model.forward` dumps the first one-token forward and switches the recorder off.
+Source data: one `perfbench --scenario decode --samples 6 --vram-cap-gib 15.9` run on
+`gary-agents`, clocks sm 375-495 MHz / mem 405 MHz idle before the run, 4111 launches
+recorded, 0 dropped. `ms` is the sum over the whole 48-layer step; `each` is per launch.
+Event recording inflates absolute times slightly, so the RANK and the ratio to the
+roofline are the numbers to trust, not the total.
+
+Roofline: 427 GB/s (measured, THEORY.md). GPU execution in the step is ~85 ms of 186 ms.
+
+| kernel | grid at 1 token | blocks | bytes/block | each | step ms | bytes/block/ms | verdict |
+|---|---|---:|---:|---:|---:|---:|---|
+| moe_dense_f32_gemm (shared gate 640 cols) | 10x1 | 10 | 327 KB | 177 us | 17.0 | 1.9 GB/s | **split — FIXED** |
+| moe_dense_f32_gemm (router, 512 experts) | 8x1 | 8 | 327 KB | 153 us | 7.4 | 2.1 GB/s | **split — FIXED** |
+| moe_dense_f32_gemm (shared down 2560 cols) | 40x1 | 40 | 82 KB | 78 us | 3.8 | 1.1 GB/s | **split — FIXED** |
+| gemv_nvfp4_f32 (expert gate_up 640x2560) | 20x1 | 20 | 45 KB | 15.4 us | 14.7 | 2.9 GB/s | needs split: rows_per_block 32 -> 20 blocks |
+| gemv_nvfp4_f32 (expert down 2560x320) | 80x1 | 80 | 5.8 KB | 11.4 us | 5.5 | 0.5 GB/s | launch-latency bound (30 launches/layer) |
+| moe_router_topk | 1x1 | 1 | ~2 KB | 131 us | 6.3 | - | **one block — worst of the class left** |
+| gemv_bf16 (in_proj_qkv, n=10240) | 320x1 | 320 | 164 KB | 117 us | 4.2 | 1.4 GB/s | fine for 320 blocks; 36 launches |
+| ple_project_bf16 | 32x1 | 32 | - | 6.9 us | 4.0 | - | fine: 12 launches/layer, launch bound |
+| moe_silu_mul | 3x1 | 3 | 1.3 KB | 7.1 us | 3.7 | - | launch-latency bound (11/layer) |
+| gemv_bf16 (lm_head, n=248320) | 7760x1 | 7760 | 32 KB | 2700 us | 2.7 | 470 GB/s | **at/over roofline** |
+| ew_hyper_down_bf16 (split, 320 rows) | 40x1 | 40 | 82 KB | 25.4 us | 2.5 | 3.2 GB/s | fine after I-063 (was 1 block) |
+| ew_hyper_combine_bf16 | 1x1 | 1 | 100 KB | 23.9 us | 2.3 | 4.2 GB/s | one block; 3.45 ms with norm below |
+| ew_hyper_up_bf16 (split, 10240 rows) | 1280x1 | 1280 | 82 KB | 19.9 us | 1.9 | 4.1 GB/s | fine after I-063 |
+| ew_hyper_norm_bf16 | 1x1 | 1 | 60 KB | 11.7 us | 1.1 | 5.1 GB/s | one block, 4 serial group reductions |
+| indexer_project | 1x5 | 5 | 1.2 MB | 94.2 us | 1.1 | 12.7 GB/s | 5 blocks; 12 layers only |
+| gdn_decode | 48x1 | 48 | 2.4 MB | 27.0 us | 1.0 | 89 GB/s | out of scope (roofline, I-009/I-063) |
+| gemv_bf16 (in_proj_z, n=6144) | 192x1 | 192 | - | 73 us | 2.6 | - | fine |
+| model_moe_combine | 1x1 | 1 | 20 KB | 11.4 us | 0.5 | 1.8 GB/s | one block, 48 launches, small |
+| model_inject / record_finite / gdn_prepare | 40x1/80x1 | 40/80 | 100 KB | 3.5 us | 0.6 | - | launch-latency bound |
+| attn_prefill (indexed, decode uses prefill) | 6x1 | 6 | 0.7 MB | 19.4 us | 0.2 | 36 GB/s | fine |
+| moe_convert_f32 / cast / gather / rmsnorm / rope | flat | 1..970 | < 4 KB | 1.6-3.7 us | 1.1 | - | launch-latency bound; nothing to split |
+| ple_gate, ple_norm_conv | 1x1 | 1 | 1.7 KB | 18/16 us | 0.03 | - | one block, 1 launch for the step |
+
+## What changed
+`moe_dense_f32_gemm` (exact f32 FFMA over bf16) tiled 64 rows, so at one token 63 of
+its 64 tile rows were padding it multiplied anyway, on 8-40 blocks. `moe_dense_f32_gemm_row`
+gives each output column one thread and keeps the fused kernel's per-output accumulation
+order, so every column is byte-identical (pinned by a 4-shape test) and only the block
+count changes. Gate: `tokens == 1` at the three decode call sites (router logits, shared
+gate/up, shared down), so a prefill chunk of 448 can never reach it.
+
+Measured: 28.1 ms -> 10.0 ms of GPU per step (gate 177 -> 66 us, router 153 -> 41 us,
+down 78 -> 37 us); decode median 186.6 -> 179.7 ms/token (p10 177.9, p90 181.3), while the
+fetch's exposed span moved the *wrong* way in the same run (70.0 -> 79.3 ms), so the gain
+is not the fetch.
