@@ -444,6 +444,55 @@ gemv_nvfp4_f32_split(const uint8_t *__restrict__ w_packed,
         w_packed, w_scales, w_scale_2, x, y, n, k);
 }
 
+// The **row-batched** form of `gemv_nvfp4_f32_split`: `m` activation rows
+// through one weight matrix, in one launch, with each row's product written
+// where the caller says instead of next to its neighbours.
+//
+// This is the routed MoE's whole win against a host-paced forward: the slab
+// path used to light four launches per (token, expert) pair, and an expert that
+// twenty tokens route to paid twenty times for the same weight bytes. One
+// launch now covers every row that routes to the expert, so the launch count is
+// per (layer, expert) - the number of distinct experts - instead of per pair.
+//
+// **The arithmetic is `gemv_nvfp4_f32_block`'s, entirely**: batch row `b` is a
+// whole block grid over its own output row, x is that row of the activation
+// matrix, and the eight lanes, the k-strided accumulator, its order and the
+// `reduce_row_group` shuffle are the same code. `blockIdx.y` only says *which*
+// row of the matrix the block works on, exactly as `blockIdx.x` only says which
+// output rows it covers in the single-row kernel - so every output word is
+// bit-identical to the per-row launches it replaces (`the row-batched f32
+// nvfp4 gemv is bit-identical to one launch per row`).
+//
+// Row selection is an index, not an offset, because the routed MoE's rows are a
+// gather: batch row `b` reads activation row `x_rows[b]` and writes activation
+// row `y_rows[b]`. `y_row_stride` is the interleave the `[gate | up]` slot needs
+// (gate at `2 * b`, up at `2 * b + 1` of an `intermediate`-wide row pair) and is
+// used only when `y_rows` is null; with `y_rows` the caller owns the
+// destination row's bound.
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_nvfp4_f32_split_rows(const uint8_t *__restrict__ w_packed,
+                          const uint8_t *__restrict__ w_scales,
+                          float w_scale_2,
+                          const float *__restrict__ x,
+                          float *__restrict__ y,
+                          int n, int k, int m,
+                          const int *__restrict__ x_rows,
+                          const int *__restrict__ y_rows,
+                          int y_row_stride) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const int destination =
+        (y_rows != nullptr) ? y_rows[batch] : batch * y_row_stride;
+    gemv_nvfp4_f32_block<gemv_split_warps>(
+        w_packed, w_scales, w_scale_2,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + static_cast<size_t>(destination) * static_cast<size_t>(n), n, k);
+}
+
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and
 // requantised dense layout): `y[n] = sum_k x[k] * w[n, k] * scale_inv[...]`.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
