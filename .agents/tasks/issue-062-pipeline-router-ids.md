@@ -1,4 +1,17 @@
-# I-062 — pipeline the router-id download: 220 of 408 ms is 48 host round-trips per token
+# I-062 — REFUTED: the 220 ms is not the id download, it is dense compute the host waits behind
+
+**Status: refuted by measurement, re-scoped (2026-12-01).** The premise here came from reading `state.downloadRaw`'s span
+as "the copy costs 220 ms". Direct probes (temporary per-span timers + device events) show the copy is
+**0.007–0.013 ms end to end, including its `cuStreamSynchronize`**, and the 220 ms is the host waiting for the compute
+stream to *reach* that copy: 5.23 ms per GDN layer and 2.67 ms per QSA layer of dense execution. `provider.prepare` needs
+`selected` on its first line, so the chain `fetch(n-1) -> products(n-1) -> dense(n) -> ids(n) -> prepare(n) -> fetch(n)` is
+a data dependency and there is no earlier slot for the copy. The async-id ring is deferred to the device-side-dispatch
+lane, where it has a purpose; adding it here would buy nothing and add a stale-ring hazard.
+
+What this lane became: double-buffer the per-lane pinned bounces (host never waits on its own previous copy), and batch
+`recordLayerFiniteness` from 48 readbacks per token to one per forward with the guard intact.
+
+## The original (superseded) text
 
 ## The attribution, from direct per-span timers (stage 36 — not extrapolation)
 Decode is **408 ms/token**. The MoE lap is 308 ms and 302 of it is attributed:
