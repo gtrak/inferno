@@ -220,6 +220,41 @@ Also implied by "100-150 decode at any context": the competitor's decode does no
 a fast indexer **and** a warm expert cache. Our two decode gaps are exactly those two (2.619 ms indexer vs a 0.24 ms
 bound; a 10-slab pool with 91.7 % cold selections), not the weights.
 
+### The competitor's configuration, confirmed (user, 2026-12-02): FP8 dense weights
+Cold prompt, 64k context, **one 5060 Ti at PCIe 4.0 x8**: **107.4 tok/s decode, 2,686 tok/s prefill**, and the user confirms
+**FP8 dense weights**.
+
+That closes three questions at once, arithmetically:
+
+| per decode token, 64k, one card | bytes | at 427 GB/s | fits 9.31 ms? |
+|---|---:|---:|---|
+| dense **bf16** (our replica set) | 8.62 GB | **20.2 ms** | no - over 2x the whole budget |
+| dense **FP8** | 3.40 GB | **8.0 ms** | yes |
+| KV, indexer-sparse (2,048 x 12 layers) | ~48 MiB | 0.11 ms | yes |
+| experts at their implied traffic | ~130 MB | (over PCIe) | yes |
+| **total** | | **~8.3 ms -> 120 tok/s** | consistent with 107.4 |
+
+So: **107.4 tok/s is unreachable with bf16 dense weights** - dtype, not tuning. FP8 dense is not a differentiator for the
+competitor, it is table stakes, which means **I-057 is on the decode critical path now**, not "after the tier".
+
+And the caching half is real too - expert traffic per token:
+
+| | theirs | ours | gap |
+|---|---:|---:|---:|
+| decode | ~130 MB (~90 % hits) | **929 MB (~30 %)** | 7x |
+| prefill | ~5.2 MB | **57.7 MB** | 11x |
+
+**Revised one-card ceilings** (replacing the "7.7 tok/s PCIe-bound" figure I derived from our own miss rate): decode
+**~55 tok/s at x4 / ~110 at x8** with FP8 dense and a 90 % hit rate; prefill **~1,400 at x4** if 5.2 MB/token is
+achievable. Those are the numbers Phase A should be judged against, and they make Phase A worth 10-20x rather than 1.3x.
+
+The three gaps, ranked by measured ms:
+1. **host overhead** - 118 of our 171 ms/token: 71.6 ms of 48 synchronous router readbacks + 46.5 ms of slab assembly at
+   20 GB/s. The competitor's host path is evidently not on the critical path at all.
+2. **dense dtype** - 20.2 -> 8.0 ms of GPU per token, and it frees ~5.2 GB of VRAM, which is what un-caps the pool.
+3. **expert cache policy** - 929 -> 130 MB/token; the miss-rate-vs-pool-size curve has never been measured above 2,311 slabs
+   because VRAM capped us, and gap 2 is what un-caps it.
+
 ## 3. Prefill ceiling (compute bound)
 
 Active parameters per token: experts 10/512 × 40.3 B = 0.79 B, dense 3.63 B,

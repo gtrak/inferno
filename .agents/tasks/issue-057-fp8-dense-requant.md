@@ -69,7 +69,12 @@ Against the expert term's 3.1 ms floor, dense is 5× bigger — so **FP8 dense i
 tier is fixed**, and irrelevant to prefill. This is the number the 150 tok/s target needs (THEORY.md: indexer at bound
 + FP8 dense → 101–168 practical).
 
-## Sequencing (do not run this before the others)
+## PROMOTED to the decode critical path (2026-12-02)
+The competitor reaches **107.4 tok/s decode on ONE 5060 Ti at PCIe 4.0 x8** with **FP8 dense weights** (user-confirmed), and
+bf16 dense costs **20.2 ms/token** on that card's HBM - more than twice their entire 9.31 ms budget. So FP8 dense is not a
+nice-to-have scheduled after the tier: it is **table stakes**, and it also frees ~5.2 GB of VRAM that the expert pool needs.
+
+## Sequencing (superseded - see the promotion note above)
 1. **I-051** — right-size oracle-shaped scratch: frees VRAM with **no quality trade at all**.
 2. **I-049** — spend it on the fetch pool: cold fetch is **84.8 %** of the forward.
 3. **Measure a real decode step at M=1** — we have **no post-stage-30 number for it** (280 ms/token is a 66-token
