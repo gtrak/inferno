@@ -60,6 +60,13 @@
 //! Every run maps 132 GB and copies 65.7 GB into four cards, so it is behind
 //! `INFERNO_SHARD_LOAD=1` like the load itself, and the checkpoint is named by
 //! `INFERNO_MODEL_DIR` only.
+//!
+//! **The gate runs this file** (`tools/gate.sh`, step "real checkpoint suite"):
+//! a `SKIP` from `cargo test` is exit status 0, which is how this file's
+//! routed-expert assertion failed on main for a day while the gate reported
+//! green (I-066). `tools/real_checkpoint_gate.py` sets the flag, runs this
+//! test against the checkpoint, and fails if it skips or if a real-checkpoint
+//! test file appears that the gate neither runs nor names.
 
 use std::path::PathBuf;
 
@@ -119,7 +126,11 @@ fn shard_load_enabled() -> bool {
 #[test]
 fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
     if !shard_load_enabled() {
-        eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to read the ~52 GB the 4 ranks copy");
+        eprintln!(
+            "SKIP real-checkpoint test real_layers: INFERNO_SHARD_LOAD is not 1, so the \
+             ~52 GB the 4 ranks copy is not read. `tools/gate.sh` runs this file through \
+             tools/real_checkpoint_gate.py and fails if it skips there (I-066)."
+        );
         return;
     }
     let Some(directory) = checkpoint("real layers") else {
@@ -419,12 +430,25 @@ fn check_one_forward(model: &mut LoadedModel) {
 /// truncated: the carve is sized for a bound and a longer prefill would write
 /// past its buffers.
 fn check_forward_refuses_the_wrong_shape(model: &mut LoadedModel) {
-    // One id past the state's 66-token bound: the forward must refuse it rather
-    // than write past the carved buffers.
-    let too_long = vec![9707u32; 67];
+    // The bound is the state's own, **asked for** rather than assumed. It was
+    // a hard-coded 67 here, from the 66-token carve; stage 32 moved the bound
+    // to 448 when the combine was right-sized, so the old literal asserted
+    // nothing about this state at all (I-066's neighbour: a real-checkpoint
+    // assertion whose constant had drifted).
+    let limits = model
+        .prefill_limits()
+        .expect("the model states the forward bound its scratch was sized for");
+    assert!(
+        limits.chunk_tokens > 1,
+        "a {}-token bound is not a forward bound",
+        limits.chunk_tokens
+    );
+    let too_long = vec![9707u32; limits.chunk_tokens as usize + 1];
     assert!(
         model.forward_ids(&too_long).is_err(),
-        "a 67-id forward must be refused by the token bound"
+        "a {}-id forward must be refused by the {}-token bound",
+        too_long.len(),
+        limits.chunk_tokens,
     );
 }
 
@@ -1132,7 +1156,7 @@ fn check_routed_moe(model: &mut LoadedModel, hot: u32) {
 fn checkpoint(name: &str) -> Option<PathBuf> {
     let directory = checkpoint_directory();
     if directory.is_none() {
-        eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint ({name})");
+        eprintln!("SKIP real-checkpoint test {name}: INFERNO_MODEL_DIR names no checkpoint");
     }
     directory
 }

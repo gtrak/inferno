@@ -508,6 +508,37 @@ pub const CombineLayout = enum(u32) {
         };
     }
 
+    /// The `moe_expert_out` element index a selected expert's product for
+    /// `token` starts at, in a forward of `tokens` tokens: the address
+    /// `model_moe_combine` reads, `(row * tokens + token) * hidden`.
+    ///
+    /// This is [combineRow] multiplied out by the call's own token count, which
+    /// is the stride `exec.moeBlockRouted`'s scatter writes. **A caller that
+    /// spells this stride itself is the defect, not the offset**: stage 32
+    /// right-sized the combine from `[num_experts][token][hidden]` to `[top_k]`
+    /// and the measurement in `model/loaded.zig` kept the old index, so it read
+    /// a row the forward never wrote and reported `rel_rms ≈ 1` per token while
+    /// every other signal - ids, quality rows, per-expert phases - passed.
+    pub fn productIndex(
+        self: CombineLayout,
+        first: usize,
+        batch: []const u32,
+        expert: u32,
+        token: usize,
+        tokens: u32,
+        hidden: u32,
+    ) usize {
+        assert(batch.len > 0);
+        assert(hidden > 0);
+        assert(tokens > 0);
+        assert(token < tokens);
+
+        const row = self.combineRow(first, batch, expert);
+        assert(row < std.math.maxInt(u32) / tokens);
+        return (@as(usize, row) * @as(usize, tokens) + token) *
+            @as(usize, hidden);
+    }
+
     /// The layout `mode`'s deployment can serve.
     ///
     /// `replica` puts every non-expert tensor whole on every rank, so one rank
@@ -1792,4 +1823,72 @@ test "the modules term is paid beside the workspace, not out of the hot set's bu
         with.device_bytes + workspace + modules >
             card_bytes - expertSlabStrideBytes(),
     );
+}
+
+test "a product's combine address is the layout's, and tiles the rows it sized" {
+    // The stage-32 defect, made a test instead of a number: `moe_expert_out`
+    // was right-sized to `.slot` and the measurement in `model/loaded.zig` kept
+    // a `[num_experts][token][hidden]` index, which read a row the forward had
+    // never written. Every (token, slot) pair must land in a row of its own
+    // *inside* the rows `rows()` sized, and a layout whose row count and
+    // offsets disagree fails here rather than as `rel_rms ≈ 1` in a skipped
+    // real-checkpoint test.
+    const experts: u32 = 512;
+    const top_k: u32 = num_experts_per_tok;
+    const tokens: u32 = 5;
+    const hidden: u32 = 2_560;
+    // The route of the measured forward, distinct experts per token.
+    const route = [tokens * top_k]u32{
+        342, 290, 246, 371, 28,  11, 500, 7,  63, 1,
+        100, 200, 300, 400, 480, 12, 9,   88, 77, 66,
+        5,   44,  55,  500, 250, 3,  8,   13, 21, 34,
+        55,  89,  144, 233, 377, 1,  2,   3,  4,  5,
+        6,   7,   8,   9,   10,  11, 12,  13, 14, 15,
+    };
+
+    for ([_]CombineLayout{ .slot, .expert }) |layout| {
+        const rows: usize = layout.rows(experts, top_k);
+        var covered = [_]bool{false} ** (tokens * top_k);
+        for (0..tokens) |token| {
+            for (0..top_k) |slot| {
+                const expert = route[token * top_k + slot];
+                const single = [_]u32{expert};
+                const index = layout.productIndex(
+                    slot,
+                    &single,
+                    expert,
+                    token,
+                    tokens,
+                    hidden,
+                );
+                try std.testing.expect(index % hidden == 0);
+                const row = index / hidden;
+                try std.testing.expect(row < rows * tokens);
+                switch (layout) {
+                    // `[top_k][tokens][hidden]`, so the rows the forward wrote
+                    // are exactly `top_k * tokens` and no row is written twice.
+                    .slot => {
+                        const flat = slot * tokens + token;
+                        try std.testing.expectEqual(flat, row);
+                        try std.testing.expect(!covered[flat]);
+                        covered[flat] = true;
+                    },
+                    // `[num_experts][tokens][hidden]`, addressed by expert id.
+                    .expert => try std.testing.expectEqual(
+                        @as(usize, expert) * tokens + token,
+                        row,
+                    ),
+                }
+            }
+        }
+        if (layout == .slot) {
+            // The buffer's sized rows and the addresses are one statement: a
+            // row left uncovered is room nothing writes, a row written twice is
+            // one product overwriting another.
+            for (covered) |written| try std.testing.expect(written);
+            try std.testing.expectEqual(rows, top_k);
+        } else {
+            try std.testing.expectEqual(rows, experts);
+        }
+    }
 }

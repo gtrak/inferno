@@ -517,6 +517,10 @@ pub const State = struct {
         try state.allocateForwardBuffers();
         try state.allocateRope();
         try state.allocateLayers();
+        // A fresh state is a start-of-sequence state, which includes the
+        // combine's slot pattern: `reset` restores the same thing after it
+        // zeroes the buffers.
+        try state.fillCombineSlots();
         // With a carve, the region's cursor is the plan's formula, term for
         // term: this scope's layer caches, the mRoPE tables and the forward
         // buffers. A buffer added here without a plan term fails on the first
@@ -577,6 +581,16 @@ pub const State = struct {
     /// epoch: after a reset nothing may be *read* until a data path writes it
     /// again. A reset that only zeroed memory was the mRoPE bug — the tables
     /// were wiped and read back as zeros with no error anywhere.
+    ///
+    /// `moe_slots` is the one forward buffer whose content is a **constant
+    /// pattern** rather than something a lane writes per forward, so the fill
+    /// that zeroes it restores that pattern itself. It used to be rewritten by
+    /// `exec.Model.reset` alone, which made every other caller of this function
+    /// — `loaded.measureMixer` is one — leave the combine reading ten zeroes:
+    /// every token then sums slot 0's product ten times, which is finite,
+    /// plausible and wrong (I-066, and the top-1 5/5 -> 3/5 that found it).
+    /// Restoring it here is the invariant, not a workaround: whatever zeroes a
+    /// buffer owns what that buffer must hold afterwards.
     pub fn reset(self: *State) !void {
         assert(self.arena_length > 0);
         assert(self.layer_count > 0);
@@ -584,9 +598,37 @@ pub const State = struct {
         for (self.allocations.items) |buffer| {
             try epochs.fillVoid(buffer, self.stream(), &self.staging);
         }
+        try self.fillCombineSlots();
         self.length = 0;
         self.pooled_blocks = 0;
         assert(self.length == 0);
+    }
+
+    /// Writes the router-slot index array the combine reads when the layout is
+    /// `.slot`.
+    ///
+    /// `model_moe_combine` computes
+    /// `expert_out[indices[token * top_k + slot] * tokens + token]`, so a
+    /// `[top_k]` buffer needs the *slot* there rather than the expert id
+    /// `moe_indices` holds. The pattern is the same for every token
+    /// (`0..top_k` in order) and never changes, which is why it lives here and
+    /// not in a forward: a forward that had to remember it is a forward that
+    /// can forget.
+    pub fn fillCombineSlots(self: *State) !void {
+        assert(self.tokens_max > 0);
+        assert(self.config.num_experts_per_tok > 0);
+
+        const top_k: usize = self.config.num_experts_per_tok;
+        const count: usize = @as(usize, self.tokens_max) * top_k;
+        assert(self.moe_slots.bytes >= @as(u64, count) * 4);
+        const slots = self.allocator.alloc(u32, count) catch
+            return error.OutOfMemory;
+        defer self.allocator.free(slots);
+        for (slots, 0..) |*entry, index| {
+            assert(index < count);
+            entry.* = @intCast(index % top_k);
+        }
+        try self.uploadRaw(&self.moe_slots, std.mem.sliceAsBytes(slots));
     }
 
     /// Zeroes one layer's caches — the causal conv's history ring and the
