@@ -211,9 +211,8 @@ pub const BindError = error{
     ClusterInUse,
 };
 
-/// Twelve tensors make one shipped expert slab: gate, up and down, each as
-/// packed weights, per-16 scales, `weight_scale_2` and `input_scale`.
-const slab_record_max: u32 = 12;
+/// Twelve tensors make one shipped expert slab; the walk owns the number.
+const slab_record_max: u32 = shard.slab_record_max;
 
 /// Experts one layer holds; the all-512 deployment's slab count.
 const layer_expert_count: u32 = 512;
@@ -1788,9 +1787,17 @@ pub const Model = struct {
     /// decodes an address back into (layer, expert) for the assembler.
     tier_owners: u32 = 0,
     /// The twelve in-slab offsets of the shipped layout, bound once at tier
-    /// open from `shard.slabRecords`.
+    /// open from `shard.slabRecords`. The measurement and probe paths use it;
+    /// the token path reads `slab_index`.
     tier_layout: [slab_record_max]shard.SlabRecord = undefined,
     tier_layout_count: u32 = 0,
+    /// Every (layer, expert) slab's twelve extents and three per-tensor scales,
+    /// built once when the tier opens (`shard.buildSlabIndex`). The token path
+    /// reads this and never the manifest walk or the mapping: `slab()` used to
+    /// rebuild all twelve extents and re-read three scales out of the 132 GB
+    /// mapping for every routed expert of every token, and the cold-slab
+    /// assembler re-walked the same twelve records per fetch.
+    slab_index: ?shard.SlabIndex = null,
     /// The PLE layer's six bound tensors. The block itself lives in
     /// `exec_model` (`openPleLoaded`), because the forward is the one that
     /// runs it; this is the provenance the bind collected.
@@ -2515,10 +2522,17 @@ pub const Model = struct {
             } else {
                 assert(self.tier_pool == null);
             }
+            if (self.slab_index) |index| {
+                index.deinit(std.heap.page_allocator);
+                self.slab_index = null;
+            } else {
+                assert(self.slab_index == null);
+            }
         } else {
             assert(self.tier == null);
             assert(self.forward_provider == null);
             assert(self.tier_pool == null);
+            assert(self.slab_index == null);
         }
         if (self.forward_ready) {
             self.forward_ready = false;
@@ -3250,6 +3264,34 @@ pub const Model = struct {
         assert(tier.swap.deviceSlotsInUse() == hot);
         assert(tier.swap.hostSlotsInUse() == 0);
         self.tier_ready = true;
+        // Every slab's metadata, once, from the same walk the loader's extents
+        // use: twelve in-image extents, the mapping location of each, and the
+        // three per-tensor scales. Built here so the token path never re-walks
+        // the manifest or touches the mapping for an expert; a slab whose
+        // layout disagrees with its layer's is refused by name at this point
+        // (`shard.ShardError.slab_layout_mismatch`) instead of being scaled by
+        // another expert's tensor at the product.
+        assert(self.slab_index == null);
+        var index_timer = std.time.Timer.start() catch return BindError.Driver;
+        self.slab_index = try shard.buildSlabIndex(
+            std.heap.page_allocator,
+            &self.plan.loaded,
+            owners,
+        );
+        errdefer {
+            if (self.slab_index) |index| index.deinit(std.heap.page_allocator);
+            self.slab_index = null;
+        }
+        std.debug.print(
+            "loaded: slab index {d} slabs x {d} B = {d} B in {d} ms " ++
+                "(twelve extents and three scales per slab, read once)\n",
+            .{
+                addresses,
+                @sizeOf(shard.SlabMeta),
+                @as(u64, addresses) * @sizeOf(shard.SlabMeta),
+                index_timer.read() / std.time.ns_per_ms,
+            },
+        );
         // The forward's provider: fetch-only, over the same tier. Installed on
         // the execution model's one `ExpertProvider` seam, so `forwardLayers`
         // reads a routed expert through the tier and nowhere else.
@@ -3314,17 +3356,63 @@ pub const Model = struct {
         }
         const layer = address / owners;
         const expert = address % owners;
-        if (expert >= layer_expert_count) {
+        if (layer >= placement.layer_count or expert >= layer_expert_count) {
             return BindError.OutOfRange;
         } else {
+            assert(layer < placement.layer_count);
             assert(expert < layer_expert_count);
         }
-        const written = try self.assembleSlab(layer, expert, image);
+        const written = try self.assembleSlabFromIndex(address, image);
         if (written != slab_record_max) {
             return BindError.WrongShape;
         } else {
             assert(written == slab_record_max);
         }
+    }
+
+    /// The same image `assembleSlab` writes, from the slab index rather than a
+    /// fresh `shard.slabRecords` walk: twelve tensors in the walk's order,
+    /// sliced straight out of the checkpoint mapping, at the offsets the index
+    /// holds. Identical bytes by construction - the index entries *are* the
+    /// walk's records, converted once when the tier opened.
+    fn assembleSlabFromIndex(
+        self: *Model,
+        address: u32,
+        image: []u8,
+    ) !u32 {
+        assert(image.len > 0);
+        assert(self.slab_index != null);
+
+        const index = &self.slab_index.?;
+        const owners = index.owners;
+        if (owners == 0) {
+            return BindError.MissingTensor;
+        } else {
+            assert(owners > 0);
+        }
+        const meta = index.meta(address / owners, address % owners);
+        if (meta.imageBytes() > image.len) {
+            return BindError.OutOfRange;
+        } else {
+            assert(meta.imageBytes() <= image.len);
+        }
+        @memset(image, 0);
+        for (meta.extents, 0..) |extent, at| {
+            if (extent.offset + extent.bytes > image.len) {
+                return BindError.OutOfRange;
+            } else {
+                assert(extent.offset + extent.bytes <= image.len);
+            }
+            const bytes = self.plan.loaded.tensorBytesAt(
+                extent.file_index,
+                extent.file_offset,
+                extent.bytes,
+            );
+            const start: usize = @intCast(extent.offset);
+            @memcpy(image[start..][0..bytes.len], bytes);
+            assert(at < slab_record_max);
+        }
+        return slab_record_max;
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -3409,8 +3497,8 @@ pub const Model = struct {
     /// record whose byte count disagrees is a layout mismatch, not a view.
     fn packedMatrix(
         base: cuda_context.DeviceBuffer,
-        weight: shard.SlabRecord,
-        scales: shard.SlabRecord,
+        weight: shard.SlabExtent,
+        scales: shard.SlabExtent,
         rows: u32,
         cols: u32,
         scale_2: f32,
@@ -3607,14 +3695,10 @@ pub const Model = struct {
         /// Experts of one layer the tier addresses: the same number the tier
         /// was opened with, so the provider cannot invent a second space.
         owners: u32,
-        /// The layer whose twelve in-slab offsets `records` holds, and the
-        /// layer the oracle accounting was begun for.
-        layout_layer: u32,
+        /// The layer the oracle accounting was begun for.
         measured_layer: u32,
         tokens: u32,
         top_k: u32,
-        records: [slab_record_max]shard.SlabRecord,
-        record_count: u32,
         image: cuda_context.PinnedHostBuffer,
         gate_up_host: []u16,
         down_host: []u16,
@@ -3707,12 +3791,9 @@ pub const Model = struct {
                 .model = model,
                 .tier = tier,
                 .owners = owners,
-                .layout_layer = 0,
                 .measured_layer = 0,
                 .tokens = tokens,
                 .top_k = config.num_experts_per_tok,
-                .records = undefined,
-                .record_count = 0,
                 .image = try cuda_context.PinnedHostBuffer.allocate(
                     tier.geometry.slab_stride_bytes,
                 ),
@@ -3779,17 +3860,6 @@ pub const Model = struct {
             provider.device_act = &.{};
             provider.device_down = &.{};
             provider.oracle_scratch = undefined;
-            provider.record_count = try shard.slabRecords(
-                &model.plan.loaded.manifest,
-                provider.layout_layer,
-                0,
-                provider.records[0..],
-            );
-            if (provider.record_count != slab_record_max) {
-                return BindError.WrongShape;
-            } else {
-                assert(provider.record_count == slab_record_max);
-            }
             assert(provider.pool_slots > 0);
             return provider;
         }
@@ -4026,7 +4096,6 @@ pub const Model = struct {
             assert(expert < layer_expert_count);
             assert(layer < placement.layer_count);
 
-            try self.refreshLayout(layer);
             const address = tierAddress(layer, expert, self.owners);
             // The slab may still be in flight: wait on the compute stream for
             // exactly this one before reading the slot it is being copied into.
@@ -4036,67 +4105,27 @@ pub const Model = struct {
             const slot = self.tier.residentSlot(address) orelse
                 return error.ExpertNotResident;
             const base = self.tier.slotBuffer(slot);
-            // The offsets are the layer's (they are a function of the shapes,
-            // so every expert of a layer shares them), but the **refs** must be
-            // this expert's: `self.records` was built for expert 0, and reading
-            // a `weight_scale_2` through it would scale every expert by expert
-            // 0's tensor. That is a wrong answer, not a rounding difference -
-            // measured, stage I-054: top-1 13938 instead of 279.
-            const layout = self.records[0..self.record_count];
-            var records: [slab_record_max]shard.SlabRecord = undefined;
-            const count = try shard.slabRecords(
-                &self.model.plan.loaded.manifest,
-                layer,
-                expert,
-                records[0..],
-            );
-            if (count != self.record_count) {
-                return BindError.WrongShape;
-            } else {
-                assert(count == slab_record_max);
-            }
-            for (records[0..count], layout) |record, cached| {
-                if (record.offset != cached.offset or record.part != cached.part) {
-                    return BindError.WrongShape;
-                } else {
-                    assert(record.offset == cached.offset);
-                }
-            }
+            // The twelve extents and the three scales are the index's: built
+            // once from `shard.slabRecords` for **this** (layer, expert) and
+            // validated against the layer's layout when the tier opened, so
+            // nothing here re-walks the manifest or reads the mapping. The
+            // entry is per (layer, expert), not per layer, because reading a
+            // `weight_scale_2` through another expert's ref scales every expert
+            // by that one's tensor - a wrong answer, measured in stage I-054
+            // (top-1 13938 instead of 279).
+            const index = self.model.slab_index orelse
+                return BindError.MissingTensor;
+            const meta = index.meta(layer, expert);
             const hidden: u32 = self.model.hidden;
             const inter: u32 = @intCast(self.oracle_config.moe_intermediate_size);
-            // The checkpoint's gate and up share a `weight_scale_2` in every
-            // one of this model's 24,581 (layer, expert) groups, which is what
-            // lets `RoutedExpert` carry one scale for the pair; each matrix is
-            // still named separately so a checkpoint that stops sharing fails
-            // here instead of silently scaling the up product by gate's.
-            const gate_scale = self.scaleOf(records[2]);
-            const up_scale = self.scaleOf(records[6]);
-            const down_scale = self.scaleOf(records[10]);
-            if (gate_scale <= 0 or up_scale <= 0 or down_scale <= 0) {
-                return error.BadWeightScale;
-            } else {
-                assert(gate_scale > 0);
-            }
-            if (gate_scale != up_scale) {
-                return error.BadWeightScale;
-            } else {
-                assert(gate_scale == up_scale);
-            }
+            // gate, up, down: the index refuses a slab whose gate/up pair stops
+            // sharing one `weight_scale_2`, which is what lets `RoutedExpert`
+            // carry one scale for the pair.
             return .{
-                .gate = try packedMatrix(base, records[0], records[1], inter, hidden, gate_scale),
-                .up = try packedMatrix(base, records[4], records[5], inter, hidden, up_scale),
-                .down = try packedMatrix(base, records[8], records[9], hidden, inter, down_scale),
+                .gate = try packedMatrix(base, meta.extent(0), meta.extent(1), inter, hidden, meta.scales[0]),
+                .up = try packedMatrix(base, meta.extent(4), meta.extent(5), inter, hidden, meta.scales[1]),
+                .down = try packedMatrix(base, meta.extent(8), meta.extent(9), hidden, inter, meta.scales[2]),
             };
-        }
-
-        /// One `weight_scale_2` out of the checkpoint mapping: a 4-byte f32 the
-        /// loader already copied into every slab image this tier can serve, so
-        /// reading the mapping is reading the same number without a copy.
-        fn scaleOf(provider: *const TierProvider, record: shard.SlabRecord) f32 {
-            assert(record.part == .weight_scale_2);
-            assert(record.bytes == 4);
-
-            return readF32(provider.model.plan.loaded.tensorBytes(record.ref), 0);
         }
 
         fn prepare(
@@ -4109,7 +4138,6 @@ pub const Model = struct {
             assert(selected.len <= self.pool_slots);
             assert(selected.len <= batch_slot_max);
             assert(layer < placement.layer_count);
-            try self.refreshLayout(layer);
             var addresses: [batch_slot_max]u32 = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
@@ -4208,33 +4236,6 @@ pub const Model = struct {
             }
         }
 
-        /// Points `records` at `layer`'s twelve in-slab offsets. The offsets
-        /// are the slab's layout for that layer's own tensors - the refs in
-        /// them are the ones that layer's expert carries - so a fetch of
-        /// another layer's expert cannot read this one's offsets by accident.
-        fn refreshLayout(provider: *TierProvider, layer: u32) !void {
-            assert(layer < placement.layer_count);
-            assert(provider.record_count == slab_record_max);
-
-            if (provider.layout_layer == layer) {
-                return;
-            } else {
-                assert(provider.layout_layer != layer);
-            }
-            const count = try shard.slabRecords(
-                &provider.model.plan.loaded.manifest,
-                layer,
-                0,
-                provider.records[0..],
-            );
-            if (count != slab_record_max) {
-                return BindError.WrongShape;
-            } else {
-                assert(count == slab_record_max);
-            }
-            provider.layout_layer = layer;
-        }
-
         fn fetch(
             user: *anyopaque,
             layer: u32,
@@ -4242,7 +4243,7 @@ pub const Model = struct {
         ) anyerror!exec.Model.RoutedExpert {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(expert < layer_expert_count);
-            assert(layer == self.layout_layer);
+            assert(layer < placement.layer_count);
             const address = tierAddress(layer, expert, self.owners);
             const slot = self.tier.residentSlot(address) orelse
                 return error.ExpertNotResident;
@@ -4252,7 +4253,10 @@ pub const Model = struct {
             try stream.copy_d_to_h(&self.image, &source, slab_bytes);
             try stream.synchronize();
             const image = self.image.slice()[0..@intCast(slab_bytes)];
-            const records = self.records[0..self.record_count];
+            const index = self.model.slab_index orelse
+                return BindError.MissingTensor;
+            const meta = index.meta(layer, expert);
+            const records = meta.extents;
             const hidden: u32 = self.model.hidden;
             const hidden_usize: usize = hidden;
             // The slab's own order: gate, up, down; each weight, scales,
