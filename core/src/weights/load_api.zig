@@ -33,6 +33,7 @@ const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const dense_fp8 = @import("dense_fp8.zig");
 const device = @import("../hw/api.zig").load_session;
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
@@ -52,6 +53,10 @@ pub const code_invalid_argument: i32 = device.code_invalid_argument;
 pub const code_out_of_range: i32 = device.code_out_of_range;
 pub const code_no_checkpoint: i32 = 3;
 pub const code_refused: i32 = device.code_refused;
+/// `model/loaded.zig`'s tensor code, restated here so a tensor that cannot be
+/// converted answers with the vocabulary the Rust client already maps rather
+/// than with a new number nobody handles.
+pub const code_tensor: i32 = 7;
 /// Fewer devices than ranks: the caller skips rather than fails a machine that
 /// is not this one.
 pub const code_no_devices: i32 = device.code_no_devices;
@@ -248,6 +253,23 @@ pub export fn inferno_plan_open(
         return code_no_checkpoint;
     } else {
         assert(session.loaded.files.len > 0);
+    }
+    if (dense_fp8.enabled()) {
+        // I-071 Part 1: the converted set is a load-time pass with no consumer
+        // yet, so it is converted, hashed, measured and released rather than
+        // kept. `page_allocator`, not the session arena: an arena keeps what it
+        // is handed, and the report's peak is one tensor, not the set.
+        const report = dense_fp8.convertAtLoad(
+            std.heap.page_allocator,
+            &session.loaded,
+        ) catch |err| {
+            std.debug.print("load: dense fp8 conversion failed: {s}\n", .{
+                @errorName(err),
+            });
+            release(session);
+            return code_tensor;
+        };
+        dense_fp8.printReport(report);
     }
     session.mapped = true;
     session.context_tokens = context_tokens;

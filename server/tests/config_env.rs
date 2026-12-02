@@ -84,6 +84,20 @@ fn inferno_hot_slabs_is_a_core_input_not_a_config_key() {
 }
 
 #[test]
+fn inferno_dense_fp8_is_a_core_input_not_a_config_key() {
+    // `weights/dense_fp8.zig::enabled` reads the dense-weight dtype switch, the
+    // way the core reads `INFERNO_HOT_SLABS`. It must not be folded onto a
+    // `dense_fp8` config key, because `deny_unknown_fields` would then abort
+    // startup on the one variable the quantisation campaign sets.
+    let config = config_document(&print_config(&[("INFERNO_DENSE_FP8", "1")]));
+    assert!(
+        config.get("dense_fp8").is_none(),
+        "the engine's dense FP8 switch became a server config key"
+    );
+    assert_eq!(config["max_context"], 32_768);
+}
+
+#[test]
 fn an_unknown_environment_key_is_still_refused() {
     let output = print_config(&[("INFERNO_LSTIEN", "0.0.0.0:9001")]);
     assert!(!output.status.success(), "a typo must refuse to start");
