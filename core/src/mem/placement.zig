@@ -566,7 +566,11 @@ pub const forward_scratch_budget: u64 = 488_628_224;
 /// The two shapes that were right-sized: the combine buffer was
 /// `num_experts x hidden x 4` = 5,242,880 B/token against `top_k`'s 102,400, and
 /// the bf16 head row was a row per token when one row is staging, not a result.
-pub const forward_scratch_base_per_token: u64 = 1_467_800;
+///
+/// One later addition, and it is tiny: the routed MoE's pair plan (`moe_route`,
+/// two `u32` rows per (token, slot) pair, the gather and the scatter the
+/// row-batched GEMV reads) is 2 x 10 x 4 = **80 B/token**.
+pub const forward_scratch_base_per_token: u64 = 1_467_880;
 
 /// Bytes one token of forward scratch costs at `layout`'s combine shape.
 pub fn forwardScratchPerToken(layout: CombineLayout) u64 {
@@ -612,11 +616,15 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
 
     return switch (layout) {
         // Measured on the loaded single-rank forward at 448 tokens: the carve
-        // spent 741,761,024 B against the formula's 741,747,200 B.
-        .slot => 13_824,
+        // spent 741,761,024 B against the formula's 741,747,200 B. The routed
+        // MoE's pair-plan buffer (`moe_route`, 35,840 B at this chunk) added its
+        // own 4,096-rounding - the load was 1,024 B short at the old term, and
+        // 36,864 B of real growth against the raw 35,840 B is exactly that.
+        .slot => 14_848,
         // Measured against the exact buffer table at 70 tokens, the bound this
-        // layout's own bytes fit.
-        .expert => 43_120,
+        // layout's own bytes fit; `moe_route` is 80 B/token here too, which
+        // rounds 5,600 B to 8,192 (+2,592).
+        .expert => 45_712,
     };
 }
 
@@ -1397,7 +1405,9 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         rank.weights_bytes + rank.tier_bytes,
     );
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
-    try std.testing.expectEqual(@as(u64, 1_742_229_504), rank.state_bytes);
+    // +8,192 B at the routed MoE's pair-plan buffer's page rounding (I-053
+    // lane AF batching): the state term carries it at every context.
+    try std.testing.expectEqual(@as(u64, 1_742_237_696), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
         @as(u32, 2_612),

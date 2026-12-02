@@ -10101,17 +10101,19 @@ test "a reservation short on state is refused, not carved" {
     // state term stopped being a 130 MB literal (I-017c stage Q), again when the
     // forward bound became 66 tokens for natural-text quality (I-031 M2), and
     // again at I-051, where the chunk is 448 and the rank's combine buffer holds
-    // the `top_k` rows the loaded forward writes rather than one per expert.
+    // the `top_k` rows the loaded forward writes rather than one per expert, and
+    // again at I-053 lane AF, where the routed MoE's pair plan added 80 B/token
+    // (80 x 448 = 35,840) and its page rounding (+1,024).
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
     try std.testing.expectEqual(
-        @as(u64, 877_256_704),
+        @as(u64, 877_293_568),
         state,
     );
     // The forward scratch is the term that moved: 488,628,224 B at the 66-token
-    // bound, 741,761,024 B at 448. Its per-token term is the one that fell, from
+    // bound, 741,797,888 B at 448. Its per-token term is the one that fell, from
     // 7.06 MiB to 1.50 MiB.
     try std.testing.expectEqual(
-        @as(u64, 741_761_024),
+        @as(u64, 741_797_888),
         placement.forwardBufferBytes(layout),
     );
     try std.testing.expectEqual(
@@ -10126,8 +10128,8 @@ test "a reservation short on state is refused, not carved" {
         checkStateReservation(kv, state, kv + state - 1),
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 977,920,000 B, 928,231,424 B short.
-    try std.testing.expectEqual(@as(u64, 977_920_000), kv + state);
+    // against the plan's 977,956,864 B, 928,268,288 B short.
+    try std.testing.expectEqual(@as(u64, 977_956_864), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

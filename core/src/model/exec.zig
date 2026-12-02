@@ -980,6 +980,14 @@ pub const Model = struct {
     /// Host scratch: the router's selected expert ids of one forward, read
     /// back so the expert tier can prefetch them.
     moe_selected: []u32,
+    /// Host scratch: one layer's routed pairs in expert-major order, as the
+    /// slab form batches them. `route_pairs` is two halves - the activation row
+    /// (the token) and the `moe_expert_out` row - and the other three are the
+    /// counting sort's buckets; see `planRoutedPairs`.
+    route_pairs: []u32,
+    route_counts: []u32,
+    route_cursor: []u32,
+    route_experts: []u32,
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
     /// Non-null when the loaded forward has a tier to read the routed experts
@@ -1138,6 +1146,10 @@ pub const Model = struct {
             .sequence = &[_]i64{},
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
+            .route_pairs = &[_]u32{},
+            .route_counts = &[_]u32{},
+            .route_cursor = &[_]u32{},
+            .route_experts = &[_]u32{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
@@ -1277,6 +1289,10 @@ pub const Model = struct {
             .sequence = &[_]i64{},
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
+            .route_pairs = &[_]u32{},
+            .route_counts = &[_]u32{},
+            .route_cursor = &[_]u32{},
+            .route_experts = &[_]u32{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
@@ -1365,6 +1381,22 @@ pub const Model = struct {
         if (self.moe_selected.len > 0) {
             self.allocator.free(self.moe_selected);
             self.moe_selected = &[_]u32{};
+        }
+        if (self.route_pairs.len > 0) {
+            self.allocator.free(self.route_pairs);
+            self.route_pairs = &[_]u32{};
+        }
+        if (self.route_counts.len > 0) {
+            self.allocator.free(self.route_counts);
+            self.route_counts = &[_]u32{};
+        }
+        if (self.route_cursor.len > 0) {
+            self.allocator.free(self.route_cursor);
+            self.route_cursor = &[_]u32{};
+        }
+        if (self.route_experts.len > 0) {
+            self.allocator.free(self.route_experts);
+            self.route_experts = &[_]u32{};
         }
         if (self.embed_ids.len > 0) {
             self.allocator.free(self.embed_ids);
@@ -1703,6 +1735,18 @@ pub const Model = struct {
             u32,
             tokens * self.config.num_experts_per_tok,
         );
+        errdefer self.allocator.free(self.moe_selected);
+        self.route_pairs = try self.allocator.alloc(
+            u32,
+            2 * tokens * self.config.num_experts_per_tok,
+        );
+        errdefer self.allocator.free(self.route_pairs);
+        self.route_counts = try self.allocator.alloc(u32, self.config.num_experts);
+        errdefer self.allocator.free(self.route_counts);
+        self.route_cursor = try self.allocator.alloc(u32, self.config.num_experts);
+        errdefer self.allocator.free(self.route_cursor);
+        self.route_experts = try self.allocator.alloc(u32, self.config.num_experts);
+        errdefer self.allocator.free(self.route_experts);
         self.embed_bf16 = try self.allocator.alloc(
             u8,
             tokens * self.config.hidden_size * bf16_bytes_int,
@@ -3167,6 +3211,22 @@ pub const Model = struct {
         ) anyerror!void,
     };
 
+    /// One layer's routed pairs as the slab form batches them: the layer's
+    /// distinct experts and, per expert id, its span of the pair list (see
+    /// `planRoutedPairs`).
+    ///
+    /// It borrows `Model`'s own host scratch, so it is valid from
+    /// `planRoutedPairs` until the next layer's call - which is the whole of
+    /// `moeRoutedSlab`'s use.
+    const RoutePlan = struct {
+        /// The layer's distinct experts, ascending.
+        experts: []const u32,
+        /// Indexed by expert id: the pair index its span starts at.
+        first: []const u32,
+        /// Indexed by expert id: how many of the layer's pairs select it.
+        count: []const u32,
+    };
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -3393,12 +3453,45 @@ pub const Model = struct {
         } else {
             assert(provider.capacity <= top_k);
         }
+        // The two purposes batch differently and cannot share an iteration
+        // order: `.slab` groups the layer's pairs by expert (`moeRoutedSlab`,
+        // one launch chain per expert) and `.staged` walks one token's route at
+        // a time (`moeRoutedStaged`, one chain per pair, which is what its
+        // per-pair oracle hook records).
+        switch (provider.purpose) {
+            .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k),
+            .staged => try self.moeRoutedStaged(layer, tokens, provider, top_k),
+        }
+        try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
+        assert(self.state.stream_out.bytes >=
+            @as(u64, tokens) * hidden * 4);
+        assert(self.state.moe_expert_out.bytes >=
+            @as(u64, self.state.combine_layout.rows(
+                self.config.num_experts,
+                self.config.num_experts_per_tok,
+            )) * tokens * hidden * 4);
+        assert(intermediate <= self.config.moe_intermediate_size);
+    }
+
+    /// The routed MoE's `.staged` form: the pairs of one token at a time, each
+    /// a full per-pair launch chain over host-dequantised bf16 weights. This is
+    /// the oracle's path, so its order is the pair's: `observe` records the
+    /// products of exactly one (expert, token) before the next one overwrites
+    /// the scratch, and `prepare`/`noteReads` bracket one token's route.
+    fn moeRoutedStaged(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) !void {
+        assert(provider.purpose == .staged);
+        assert(layer.index < self.plan.layer_count);
+        assert(top_k > 0);
+
         for (0..tokens) |token_index| {
             const token: u32 = @intCast(token_index);
             const selected = self.moe_selected[token_index * top_k ..][0..top_k];
-            for (selected) |expert| {
-                assert(expert < self.config.num_experts);
-            }
             // The fetch pool is smaller than one token's route in the worst
             // case, so the route is prepared and computed in pool-sized
             // batches. An expert computed in an earlier batch is already in
@@ -3411,38 +3504,26 @@ pub const Model = struct {
                 try provider.prepare(provider.user, layer.index, batch);
                 // Once per layer, between the first batch's `prepare` (which
                 // queues the fetch) and its products. See the note at the top
-                // of this function.
+                // of `moeBlockRouted`.
                 if (token == 0 and first == 0) {
                     try self.loadedSharedExpert(layer, tokens);
                 } else {
                     assert(token != 0 or first != 0);
                 }
                 for (batch) |expert| {
-                    switch (provider.purpose) {
-                        .slab => try self.routedExpertSlab(
-                            provider,
-                            layer.index,
-                            expert,
-                            self.state.combine_layout.combineRow(first, batch, expert),
-                            token,
-                            tokens,
-                        ),
-                        .staged => {
-                            const weights = try provider.fetch(
-                                provider.user,
-                                layer.index,
-                                expert,
-                            );
-                            try self.routedExpertRow(
-                                weights,
-                                expert,
-                                self.state.combine_layout.combineRow(first, batch, expert),
-                                token,
-                                tokens,
-                                provider,
-                            );
-                        },
-                    }
+                    const weights = try provider.fetch(
+                        provider.user,
+                        layer.index,
+                        expert,
+                    );
+                    try self.routedExpertRow(
+                        weights,
+                        expert,
+                        self.state.combine_layout.combineRow(first, batch, expert),
+                        token,
+                        tokens,
+                        provider,
+                    );
                 }
                 // The other half of I-044's ordering: every product that
                 // reads this batch's slabs is now queued, so the tier may
@@ -3457,20 +3538,169 @@ pub const Model = struct {
                 first = end;
             }
         }
-        try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
-        assert(self.state.stream_out.bytes >=
-            @as(u64, tokens) * hidden * 4);
-        assert(self.state.moe_expert_out.bytes >=
-            @as(u64, self.state.combine_layout.rows(
-                self.config.num_experts,
-                self.config.num_experts_per_tok,
-            )) * tokens * hidden * 4);
-        assert(intermediate <= self.config.moe_intermediate_size);
     }
 
-    /// One selected expert's products for one token from the **packed NVFP4
-    /// slab the provider holds on the device**: gate, up, `silu * up`, down,
-    /// with each matrix read where the checkpoint's bytes lie.
+    /// The routed MoE's `.slab` form, **batched per (layer, expert)**: for each
+    /// expert the layer's route selects, one prepared fetch slot serves every
+    /// token that selects it, and each of its three projections is one
+    /// row-batched GEMV over those tokens' activation rows.
+    ///
+    /// Four launches per (token, expert) pair became four per expert, and an
+    /// expert that a chunk's worth of tokens route to was issuing its weight
+    /// reads once per pair. This is the launch-count lever, not a new
+    /// arithmetic: `gemv_nvfp4_f32_split_rows` runs the same block function on
+    /// every row, the gather names the same `stream_in` rows in the same token
+    /// order, and each product lands at the same `moe_expert_out` row its
+    /// per-pair form wrote (`planRoutedPairs`), so the combine reads the same
+    /// values at the same addresses in the same slot order.
+    ///
+    /// The fetch pipeline is the same protocol at a coarser unit: `prepare`
+    /// takes up to `capacity` experts (unchanged - it is the pool's batch), the
+    /// shared expert is launched between the first `prepare` and the first
+    /// products so the copies overlap it, and `noteReads` is called after every
+    /// product that reads the group, before the next `prepare` can evict.
+    fn moeRoutedSlab(
+        self: *Model,
+        layer: LoadedLayer,
+        tokens: u32,
+        provider: ExpertProvider,
+        top_k: u32,
+    ) !void {
+        assert(provider.purpose == .slab);
+        assert(layer.index < self.plan.layer_count);
+        assert(top_k > 0);
+
+        const plan = try self.planRoutedPairs(tokens, top_k);
+        assert(plan.experts.len > 0);
+        var first: usize = 0;
+        while (first < plan.experts.len) {
+            const end = @min(first + provider.capacity, plan.experts.len);
+            const batch = plan.experts[first..end];
+            assert(batch.len <= provider.capacity);
+            try provider.prepare(provider.user, layer.index, batch);
+            if (first == 0) {
+                try self.loadedSharedExpert(layer, tokens);
+            } else {
+                assert(first != 0);
+            }
+            for (batch) |expert| {
+                try self.routedExpertSlabRows(provider, layer.index, expert, plan, tokens);
+            }
+            try provider.noteReads(provider.user, layer.index, batch);
+            first = end;
+        }
+    }
+
+    /// One layer's routed pairs, transposed to expert-major order: the plan the
+    /// slab form's row-batched launches are addressed by.
+    ///
+    /// `plan.experts` is the layer's distinct experts, ascending, and
+    /// `plan.first`/`plan.count` (indexed by expert id) give each one's span of
+    /// the pair list. The span is in **token order**, because the per-pair path
+    /// walked tokens in order, and pair `i`'s destination is the row
+    /// `combineRow` gives it - the same expression, through the same function,
+    /// so a product cannot land one row away from where it used to. Together
+    /// those two make the batched pass a re-launch, not a re-ordering: the same
+    /// arithmetic per row, the same values, the same addresses.
+    ///
+    /// Both row lists go to the device in **one** copy per layer (`moe_route`:
+    /// the gather half then the scatter half), because the alternative - an
+    /// upload per expert - would put back a host call per expert, which is what
+    /// the batching removed.
+    fn planRoutedPairs(self: *Model, tokens: u32, top_k: u32) !RoutePlan {
+        const experts: usize = self.config.num_experts;
+        const pairs: usize = @as(usize, tokens) * top_k;
+        assert(experts > 0);
+        assert(pairs > 0);
+        assert(self.route_pairs.len >= 2 * pairs);
+        assert(self.route_counts.len >= experts);
+        assert(self.route_cursor.len >= experts);
+        assert(self.route_experts.len >= experts);
+        assert(self.moe_selected.len >= pairs);
+
+        const selected = self.moe_selected[0..pairs];
+        const counts = self.route_counts[0..experts];
+        @memset(counts, 0);
+        for (selected) |expert| {
+            assert(expert < experts);
+            counts[expert] += 1;
+        }
+        // Counting sort: `cursor[e]` is where e's span starts, and the span
+        // sizes are the counts this pass just took.
+        var total: u32 = 0;
+        var distinct: usize = 0;
+        for (counts, 0..) |count, expert| {
+            self.route_cursor[expert] = total;
+            total += count;
+            if (count > 0) {
+                self.route_experts[distinct] = @intCast(expert);
+                distinct += 1;
+            }
+        }
+        assert(total == pairs);
+        assert(distinct > 0);
+
+        const sources = self.route_pairs[0..pairs];
+        const destinations = self.route_pairs[pairs..][0..pairs];
+        const layout = self.state.combine_layout;
+        const combine_rows = layout.rows(
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+        );
+        for (0..tokens) |token_index| {
+            const token: u32 = @intCast(token_index);
+            const selection = self.moe_selected[token_index * top_k ..][0..top_k];
+            for (selection, 0..) |expert, slot| {
+                // This pair's combine row, through the one mapping both forms
+                // share: a one-element batch makes `combineRow` return the slot
+                // (`.slot`) or the expert (`.expert`), which is exactly the row
+                // the per-pair form writes.
+                const single = [_]u32{expert};
+                const combine_row = layout.combineRow(slot, &single, expert);
+                assert(combine_row < combine_rows);
+                const destination = combine_row * tokens + token;
+                assert(destination < combine_rows * tokens);
+                const place = self.route_cursor[expert];
+                self.route_cursor[expert] += 1;
+                sources[place] = token;
+                destinations[place] = destination;
+            }
+        }
+        // The placement pass consumed the cursor; restore it to each span's
+        // start, which is what every later access to `first` means.
+        for (0..experts) |expert| {
+            self.route_cursor[expert] -= counts[expert];
+        }
+        var listed: usize = 0;
+        for (self.route_experts[0..distinct]) |expert| {
+            assert(self.route_counts[expert] > 0);
+            listed += self.route_counts[expert];
+        }
+        assert(listed == pairs);
+
+        // One row per expert (decode) reads its rows as views, so the lists
+        // are only needed when an expert serves more than one: no host copy and
+        // no sync per layer on the step that can least afford them.
+        if (tokens > 1) {
+            try self.state.uploadRaw(
+                &self.state.moe_route,
+                std.mem.sliceAsBytes(self.route_pairs[0 .. 2 * pairs]),
+            );
+        } else {
+            assert(tokens == 1);
+        }
+
+        return .{
+            .experts = self.route_experts[0..distinct],
+            .first = self.route_cursor[0..experts],
+            .count = self.route_counts[0..experts],
+        };
+    }
+
+    /// One expert's products for **every token of this layer's route that
+    /// selects it**, from the **packed NVFP4 slab the provider holds on the
+    /// device**: gate, up, `silu * up`, down, each projection one row-batched
+    /// launch over the expert's whole row set.
     ///
     /// Not one weight byte crosses PCIe here and nothing is dequantised on the
     /// host. The GEMV decodes the E2M1 nibbles and E4M3 block scales in the
@@ -3479,30 +3709,38 @@ pub const Model = struct {
     /// the weights' bf16 rounding and f32 accumulation order — the slab path is
     /// the closer of the two to `ref/moe.zig`.
     ///
+    /// The rows are `planRoutedPairs`' span for this expert, in token order:
+    /// `sources` names the `stream_in` row each batch row reads and
+    /// `destinations` the `moe_expert_out` row its product lands in, so the
+    /// gather is a read index and the scatter is a write index over the same
+    /// pair list. Nothing is sorted, moved or recombined here.
+    ///
     /// A `.staged` provider is refused by name: it has no packed views, and
     /// reading its dequantised buffers here would be the reference path with
     /// the fast path's name on it.
-    fn routedExpertSlab(
+    fn routedExpertSlabRows(
         self: *Model,
         provider: ExpertProvider,
         layer: u32,
         expert: u32,
-        combine_row: u32,
-        token: u32,
+        plan: RoutePlan,
         tokens: u32,
     ) !void {
-        assert(token < tokens);
         assert(layer < self.plan.layer_count);
-        assert(combine_row < self.state.combine_layout.rows(
-            self.config.num_experts,
-            self.config.num_experts_per_tok,
-        ));
+        assert(expert < self.config.num_experts);
+        assert(tokens > 0 and expert < plan.first.len and expert < plan.count.len);
 
         if (provider.purpose != .slab) {
             return error.ProviderPurposeMismatch;
         } else {
             assert(provider.purpose == .slab);
         }
+        const rows: u32 = plan.count[expert];
+        const first: u32 = plan.first[expert];
+        assert(rows > 0);
+        assert(rows <= tokens);
+        const pairs: u64 = @as(u64, tokens) * self.config.num_experts_per_tok;
+        assert(@as(u64, first) + rows <= pairs);
         const hidden: u32 = self.config.hidden_size;
         const intermediate: u32 = self.config.moe_intermediate_size;
         const slab = try provider.slab(provider.user, layer, expert);
@@ -3517,81 +3755,142 @@ pub const Model = struct {
         } else {
             assert(slab.down.rows == hidden);
         }
-        const row = state_module.view(
-            &self.state.stream_in,
-            @as(u64, token) * hidden * 4,
-            @as(u64, hidden) * 4,
+        // One row per expert is decode, and it needs no index list at all: the
+        // row *is* the token, so the same views the per-pair form passed are
+        // the right ones and `planRoutedPairs` skips its upload. That keeps the
+        // decode step free of the per-layer host copy and its sync - the
+        // batching buys nothing there anyway, because a token selects an expert
+        // at most once.
+        const single = rows == 1;
+        const source = if (single)
+            state_module.view(
+                &self.state.stream_in,
+                @as(u64, self.route_pairs[first]) * hidden * 4,
+                @as(u64, hidden) * 4,
+            )
+        else
+            self.state.stream_in;
+        const source_rows = if (single) null else state_module.view(
+            &self.state.moe_route,
+            @as(u64, first) * 4,
+            @as(u64, rows) * 4,
         );
-        // gate and up land in the interleaved `[gate | up]` slot
-        // `moe_silu_mul` reads, so the shared expert and the routed expert
-        // spell the activation once.
-        const gate = state_module.view(
+        const destination_rows = if (single) null else state_module.view(
+            &self.state.moe_route,
+            (pairs + first) * 4,
+            @as(u64, rows) * 4,
+        );
+        const down = if (single)
+            state_module.view(
+                &self.state.moe_expert_out,
+                @as(u64, self.route_pairs[pairs + first]) * hidden * 4,
+                @as(u64, hidden) * 4,
+            )
+        else
+            self.state.moe_expert_out;
+        // gate and up land in the interleaved `[gate | up]` slots
+        // `moe_silu_mul` reads — gate at `2 * row`, up at `2 * row + 1` of an
+        // `intermediate`-wide pair — so the shared expert and the routed expert
+        // still spell the activation once, and the batched form needs no second
+        // layout: the row stride is the whole difference.
+        const gate_up = state_module.view(
             &self.state.moe_gate_up,
             0,
-            @as(u64, intermediate) * 4,
+            @as(u64, rows) * 2 * intermediate * 4,
         );
         const up = state_module.view(
             &self.state.moe_gate_up,
             @as(u64, intermediate) * 4,
-            @as(u64, intermediate) * 4,
+            self.state.moe_gate_up.bytes - @as(u64, intermediate) * 4,
         );
         const act = state_module.view(
             &self.state.moe_act,
             0,
-            @as(u64, intermediate) * 4,
+            @as(u64, rows) * intermediate * 4,
         );
-        const down = state_module.view(
-            &self.state.moe_expert_out,
-            (@as(u64, combine_row) * tokens + token) * hidden * 4,
-            @as(u64, hidden) * 4,
+        try self.slabGemvRows(
+            slab.gate,
+            &source,
+            source_rows,
+            &gate_up,
+            null,
+            2,
+            rows,
         );
-        try self.slabGemv(slab.gate, &row, &gate);
-        try self.slabGemv(slab.up, &row, &up);
+        try self.slabGemvRows(
+            slab.up,
+            &source,
+            source_rows,
+            &up,
+            null,
+            2,
+            rows,
+        );
         try moe.launchSiluMul(
             &self.moe_kernels,
             &self.ple.stream,
-            &self.state.moe_gate_up,
-            1,
+            &gate_up,
+            rows,
             intermediate,
             &act,
         );
-        try self.slabGemv(slab.down, &act, &down);
+        try self.slabGemvRows(
+            slab.down,
+            &act,
+            null,
+            &down,
+            destination_rows,
+            1,
+            rows,
+        );
     }
 
-    /// One packed NVFP4 projection of an expert's slab on one activation row:
-    /// gate, up and down all go through here, so the grid is chosen in one place
-    /// instead of three.
+    /// One packed NVFP4 projection of an expert's slab over `rows` activation
+    /// rows: gate, up and down all go through here, so the grid and the row
+    /// addressing are chosen in one place instead of three.
     ///
-    /// **The slab GEMV is a one-row product at every token count**, not only at
-    /// decode: the caller loops tokens and hands this function a single row view
-    /// of `stream_in` (`moeBlockRouted`), and an expert's weights are read for
-    /// that row alone. So every forward takes the split grid, where a block
-    /// covers a quarter of the rows - an expert's 640-row gate is otherwise 20
-    /// blocks, which starts 20 of this card's 36 SMs and leaves 16 idle. The
-    /// split is bit-identical (the test `the split f32 nvfp4 gemv is
-    /// bit-identical to the whole-block grid` compares the bytes at both decode
-    /// shapes and at a partial block), so this choice cannot change a result and
-    /// only spreads the grid.
-    fn slabGemv(
+    /// **One launch per projection per expert, not per (token, expert) pair.**
+    /// The kernel is `gemv_nvfp4_f32_split_rows`, whose per-row arithmetic is
+    /// `gemv_nvfp4_f32_split`'s bit for bit (the test `the row-batched f32 nvfp4
+    /// gemv is bit-identical to one launch per row` compares every word at both
+    /// decode shapes under a permuted gather and a scattered write). What the
+    /// batching removes is the host's launch call, of which this forward was
+    /// issuing 1,326,130 per 448-token chunk - 54 % of its wall.
+    ///
+    /// `x_rows` names the activation row each batch row reads when the caller's
+    /// rows are a gather (the gate and up of a routed expert); `y_rows` names
+    /// the row each product lands in when it is not contiguous (the down
+    /// projection's scatter into `moe_expert_out`). `y_row_stride` is the
+    /// `[gate | up]` interleave, used only when `y_rows` is null.
+    fn slabGemvRows(
         self: *Model,
         matrix: PackedMatrix,
         x: *const cuda_context.DeviceBuffer,
+        x_rows: ?cuda_context.DeviceBuffer,
         y: *const cuda_context.DeviceBuffer,
+        y_rows: ?cuda_context.DeviceBuffer,
+        y_row_stride: u32,
+        rows: u32,
     ) !void {
         assert(matrix.rows > 0);
         assert(matrix.cols % 32 == 0);
         assert(matrix.scale_2 > 0);
+        assert(rows > 0);
 
-        try gemv.launchGemvNvfp4F32Split(
+        try gemv.launchGemvNvfp4F32SplitRows(
             &self.gemv_kernels,
             &self.ple.stream,
             &matrix.packed_weights,
             &matrix.scales,
             matrix.scale_2,
             x,
+            x_rows,
             y,
+            y_rows,
+            y_row_stride,
             matrix.rows,
             matrix.cols,
+            rows,
         );
     }
 

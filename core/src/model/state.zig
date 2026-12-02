@@ -339,6 +339,12 @@ pub const State = struct {
     /// the layout is `.slot`, which is what makes a `[top_k]` buffer read the
     /// row the slot names rather than the row the expert id names.
     moe_slots: cuda_context.DeviceBuffer,
+    /// u32 `[2][tokens * top_k]`: one layer's routed pairs, expert-major. The
+    /// first half is each pair's activation row (its token), the second half
+    /// the row of `moe_expert_out` its product lands in, so the slab path's
+    /// row-batched GEMV reads its gather and its scatter from one upload. See
+    /// `exec.Model.planRoutedPairs`.
+    moe_route: cuda_context.DeviceBuffer,
     /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`, and
     /// the gated shared output `[tokens, hidden]`.
     moe_shared_gate_up: cuda_context.DeviceBuffer,
@@ -501,6 +507,7 @@ pub const State = struct {
             .moe_act = undefined,
             .moe_expert_out = undefined,
             .moe_slots = undefined,
+            .moe_route = undefined,
             .moe_shared_gate_up = undefined,
             .moe_shared_act = undefined,
             .moe_shared_out = undefined,
@@ -734,6 +741,7 @@ pub const State = struct {
             ) * tokens * hidden * 4,
         );
         self.moe_slots = try self.push("moe_slots", tokens * top_k * 4);
+        self.moe_route = try self.push("moe_route", 2 * tokens * top_k * 4);
         self.moe_shared_gate_up = try self.push("moe_shared_gate_up", tokens * 2 * shared * 4);
         self.moe_shared_act = try self.push("moe_shared_act", tokens * shared * 4);
         self.moe_shared_out = try self.push("moe_shared_out", tokens * hidden * 4);

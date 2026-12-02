@@ -214,11 +214,12 @@ pub const Kernels = struct {
     nvfp4_batch: kernel.Function,
     nvfp4_f32: kernel.Function,
     nvfp4_f32_split: kernel.Function,
+    nvfp4_f32_split_rows: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
     stream_read: kernel.Function,
 
-    /// Loads the module and resolves all seven kernels.
+    /// Loads the module and resolves all eight kernels.
     pub fn load() kernel.KernelError!Kernels {
         const image = embeddedCubin("gemv") orelse
             return kernel.KernelError.module_load_failed;
@@ -232,6 +233,7 @@ pub const Kernels = struct {
             .nvfp4_batch = try module.function("gemv_nvfp4_bf16_batch"),
             .nvfp4_f32 = try module.function("gemv_nvfp4_f32"),
             .nvfp4_f32_split = try module.function("gemv_nvfp4_f32_split"),
+            .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
             .stream_read = try module.function("gemv_stream_read"),
@@ -484,6 +486,102 @@ pub fn launchGemvNvfp4F32Split(
         y,
         n,
         k,
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_rows`: the **row-batched** split GEMV, `m`
+/// activation rows through one weight matrix in one launch, each row's product
+/// written where `y_rows` says.
+///
+/// The single-row `launchGemvNvfp4F32Split` is the same arithmetic per row (the
+/// kernel calls the same block function), so this is a launch-count lever and
+/// nothing else: `m` launch pairs collapse to one. The routed MoE passes the
+/// rows that route to an expert as `x_rows` (their row in `stream_in`) and their
+/// destinations as `y_rows` (their row in `moe_expert_out`), which is what lets
+/// the products land at `(combine_row * tokens + token) * hidden` - the addresses
+/// the per-pair path wrote - without a reordering pass.
+///
+/// `x_rows`/`y_rows` are `u32` row indices; passing null for `y_rows` uses
+/// `y_row_stride`, which is the `[gate | up]` interleave (`2 * b` and
+/// `2 * b + 1`). `x.bytes` must cover every row `x_rows` names, and with `y_rows`
+/// every destination row must be inside `y.bytes`; the caller owns those bounds
+/// because only it knows the indices.
+pub fn launchGemvNvfp4F32SplitRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight_packed: *const cuda_context.DeviceBuffer,
+    weight_scales: *const cuda_context.DeviceBuffer,
+    weight_scale_2: f32,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    m: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(m > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(weight_scale_2 > 0);
+    assert(y_row_stride > 0);
+    assert(weight_packed.pointer % vector_alignment == 0);
+    assert(weight_scales.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(weight_packed.bytes >= @as(u64, n) * (k / 2));
+    assert(weight_scales.bytes >= @as(u64, n) * (k / nvfp4_block_elems));
+    assert(x.bytes >= @as(u64, k) * f32_bytes);
+    if (x_rows) |rows| {
+        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
+    }
+    if (y_rows) |rows| {
+        // Every destination row is the caller's, so the only bound this can
+        // state is the one-row minimum; `exec` asserts the rest against the
+        // combine layout when it builds the rows.
+        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
+        assert(y.bytes >= @as(u64, n) * f32_bytes);
+    } else {
+        assert(y_row_stride >= 1);
+        assert(y.bytes >= ((@as(u64, m) - 1) * y_row_stride + 1) * n * f32_bytes);
+    }
+
+    var packed_arg = weight_packed.pointer;
+    var scales_arg = weight_scales.pointer;
+    var scale_2_arg = weight_scale_2;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var m_arg: c_int = @intCast(m);
+    var x_rows_arg: u64 = if (x_rows) |rows| rows.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |rows| rows.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&packed_arg),
+        @ptrCast(&scales_arg),
+        @ptrCast(&scale_2_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&m_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.nvfp4_f32_split_rows.launch(
+        .{ gridRows(n, split_rows_per_block), m, 1 },
+        .{ split_block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
     );
 }
 
@@ -2223,6 +2321,215 @@ test "the split f32 nvfp4 gemv is bit-identical to the whole-block grid" {
     // 40 rows: the whole-block grid's last block is 8 of 32 rows live, so the
     // tail guard is exercised on the unsplit side of the comparison too.
     try checkNvfp4F32SplitAgrees(&harness, .{ .n = 40, .k = 2560 });
+}
+
+/// A sub-view of `buffer` beginning `offset` bytes in and `bytes` long: the
+/// row views the batching test hands the single-row launcher.
+fn subView(buffer: cuda_context.DeviceBuffer, offset: u64, bytes: u64) cuda_context.DeviceBuffer {
+    assert(bytes > 0);
+    assert(offset + bytes <= buffer.bytes);
+
+    return .{ .pointer = buffer.pointer + offset, .bytes = bytes };
+}
+
+/// Byte-for-byte comparison of `gemv_nvfp4_f32_split` against its row-batched
+/// form at one shape and `m` activation rows.
+///
+/// The batched launch is given a **permuted gather and a permuted scatter**:
+/// batch row `i` reads activation row `source[i]` and writes destination row
+/// `destination[i]`, both permutations of `0..m`, so every product the
+/// single-row launches produced must appear at the row the batched one was told
+/// to put it in. That is the whole claim the routed MoE's batching rests on -
+/// same arithmetic per row, different launch count, same addresses - and it is
+/// checked as bytes rather than a tolerance.
+fn checkNvfp4F32RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % 32 == 0);
+    assert(m > 0);
+
+    const allocator = std.testing.allocator;
+    const packed_bytes = @as(usize, shape.n) * (shape.k / 2);
+    const scale_bytes = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+    const packed_weights = try allocator.alloc(u8, packed_bytes);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, scale_bytes);
+    defer allocator.free(scales);
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    const original = try allocator.alloc(f32, shape.k);
+    defer allocator.free(original);
+
+    var random_state = std.Random.DefaultPrng.init(0x006a_0300 + shape.n + m);
+    const random = random_state.random();
+    fillNormal(random, rows_host, activation_scale);
+    const weight_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    for (0..shape.n) |row| {
+        fillNormal(random, original, weight_scale);
+        quantiseNvfp4Row(
+            original,
+            packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+            scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+            weight_scale_2,
+        );
+    }
+
+    // Two permutations of `0..m`, deterministically shuffled: the source one is
+    // the gather a routed expert's row set really is, the destination one is
+    // the scatter into `[slot][token][hidden]`.
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, packed_weights);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+    const row_stride: u32 = 2;
+    const strided_rows = row_stride * (m - 1) + 1;
+    const reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * f32_bytes),
+    );
+    defer reference.free();
+    const batched = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * f32_bytes),
+    );
+    defer batched.free();
+    const strided = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * strided_rows * f32_bytes),
+    );
+    defer strided.free();
+
+    // The reference: one launch per row, exactly what the routed MoE used to
+    // issue per (token, expert) pair.
+    for (0..m) |index| {
+        const row = subView(x, @as(u64, index) * shape.k * f32_bytes, @as(u64, shape.k) * f32_bytes);
+        const out = subView(reference, @as(u64, index) * shape.n * f32_bytes, @as(u64, shape.n) * f32_bytes);
+        try launchGemvNvfp4F32Split(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            weight_scale_2,
+            &row,
+            &out,
+            shape.n,
+            shape.k,
+        );
+    }
+    try launchGemvNvfp4F32SplitRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &batched,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+    // The `[gate | up]` interleave: no destination list, a row stride instead.
+    try launchGemvNvfp4F32SplitRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &strided,
+        null,
+        row_stride,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try harness.stream.synchronize();
+
+    const reference_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
+    defer allocator.free(reference_host);
+    const batched_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
+    defer allocator.free(batched_host);
+    const strided_host = try allocator.alloc(f32, @as(usize, strided_rows) * shape.n);
+    defer allocator.free(strided_host);
+    try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &strided, std.mem.sliceAsBytes(strided_host));
+
+    // Non-vacuity: the batched launch wrote its own buffer, and the rows it
+    // wrote are not all the same value (a gather that ignored its index would
+    // still be non-zero but would repeat one row's product).
+    var magnitude: f32 = 0.0;
+    for (batched_host) |value| {
+        magnitude = @max(magnitude, @abs(value));
+    }
+    try std.testing.expect(magnitude > 0.0);
+    if (m > 1) {
+        try std.testing.expect(batched_host[0] != batched_host[shape.n]);
+    }
+
+    for (0..m) |index| {
+        const from = @as(usize, source[index]) * shape.n;
+        const to = @as(usize, destination[index]) * shape.n;
+        const want = std.mem.sliceAsBytes(reference_host[from..][0..shape.n]);
+        const got = std.mem.sliceAsBytes(batched_host[to..][0..shape.n]);
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print(
+                "  FAIL nvfp4_f32 rows {d}x{d} m={d}: row {d} -> {d} differs\n",
+                .{ shape.n, shape.k, m, source[index], destination[index] },
+            );
+            return error.Nvfp4F32RowsMismatch;
+        }
+        const strided_row = @as(usize, index) * row_stride;
+        const strided_want = std.mem.sliceAsBytes(strided_host[strided_row * shape.n ..][0..shape.n]);
+        if (!std.mem.eql(u8, want, strided_want)) {
+            std.debug.print(
+                "  FAIL nvfp4_f32 rows {d}x{d} m={d}: strided row {d} differs\n",
+                .{ shape.n, shape.k, m, index },
+            );
+            return error.Nvfp4F32RowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  nvfp4_f32 rows {d}x{d} m={d}: byte-identical to {d} single-row launches " ++
+            "(gathered + scattered, and strided by {d})\n",
+        .{ shape.n, shape.k, m, m, row_stride },
+    );
+}
+
+test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_rows",
+        std.mem.span(harness.kernels.nvfp4_f32_split_rows.name),
+    );
+    try std.testing.expect(harness.kernels.nvfp4_f32_split_rows.handle !=
+        harness.kernels.nvfp4_f32_split.handle);
+
+    // A routed expert's gate/up row count at the 448-token chunk (12.8 rows per
+    // expert), its down shape at a short route, and the degenerate one-row case
+    // that decode still is: a single row must come out of the batched kernel
+    // exactly as it came out of the single-row one.
+    try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 13);
+    try checkNvfp4F32RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 5);
+    try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
 }
 
 /// Median nanoseconds of one launch of `function` at `shape`, one device event
