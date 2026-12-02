@@ -939,6 +939,32 @@ const FetchLane = struct {
     landed: [bounces_per_lane]cuda_context.Event,
 };
 
+/// One fetch-pool device slot's read marker: the compute stream's position
+/// after the most recent product that read the slot, and whether that record
+/// exists. `prefetch` waits this event before it overwrites the slot
+/// (`RefillOrder.slot_read`); a slot with no record has never been read on the
+/// compute stream, so it has no reader to wait for.
+const SlotRead = struct {
+    event: cuda_context.Event,
+    armed: bool,
+};
+
+/// What `prefetch` must wait before a move's copies may touch its device slot.
+/// This is the ownership decision itself, in one place and testable: the lane
+/// wait that `prefetch` enqueues is chosen by it and nowhere else.
+pub const RefillOrder = enum {
+    /// The slot was free (`displaced_slab == no_slab`): it holds no bytes and
+    /// has no queued reader, so there is nothing to wait for.
+    free_slot,
+    /// The slot's last reader is marked: wait that event, and only that event.
+    slot_read,
+    /// The slot held a slab but has no read marker: it was populated outside a
+    /// provider batch (the synchronous `fetchAndWait`/probe paths). Fall back
+    /// to the global compute fence for this move only. The pipelined forward
+    /// never takes this branch.
+    compute_fence,
+};
+
 /// Batches whose device-side timing is in flight. The host runs at most a few
 /// batches ahead of the copy engines (it assembles each slab before queueing
 /// it), so eight is far more than the lookahead and an entry drains within a
@@ -946,21 +972,32 @@ const FetchLane = struct {
 const fetch_timing_slots: usize = 8;
 
 /// One batch's fetch timing, read from event timestamps rather than a host
-/// clock: `begin` on lane 0 before the batch's first copy, `lane_end` on each
-/// used lane after its last copy, and `need` on the compute stream when it
-/// reaches the batch's first product. The three published numbers are
-/// `span = max(lane_end) - begin`, `exposed = max(lane_end) - need` (saturating)
-/// and `overlapped = span - exposed`.
+/// clock: `lane_begin` and `lane_end` per lane around that lane's copies of
+/// the batch, and `need` on the compute stream when it reaches the batch's
+/// first product. The published numbers are `span = max(lane_end -
+/// lane_begin)` over the lanes the batch used, `exposed = max(lane_end -
+/// need, 0)` on the lane that bounded it, and `overlapped = span - exposed`.
+///
+/// **Per lane, not one `begin` for the batch.** The previous instrument had a
+/// single `begin` on lane 0 and relied on the global compute fence to order
+/// every lane's first copy after it. With the refill narrowed to per-slot
+/// markers that order no longer exists: lane 1 can finish its copy while lane
+/// 0 is still draining the previous batch, so a shared begin produces a
+/// negative elapsed. Each lane's span is therefore measured on its own stream.
 const FetchTiming = struct {
     live: bool,
-    begin: cuda_context.Event,
+    /// Recorded on each lane's own stream at the top of its first move, before
+    /// the host assembles that move: `lane_end - lane_begin` is the lane's
+    /// span, and `lane_copy_begin - lane_begin` the part before its first copy.
+    lane_begin: [lane_count]cuda_context.Event,
     lane_end: [lane_count]cuda_context.Event,
     need: cuda_context.Event,
     /// Per lane: recorded just before that lane's **first** copy of this batch,
     /// so the published span splits into the time the lane spent waiting for
-    /// the host to queue it and the time its copies took. Per ring entry and not
-    /// per lane, because one lane event would be re-recorded by a later batch
-    /// before the drain read it.
+    /// the host to queue it or for its slot's last reader (`precopy`) and the
+    /// time its copies took (`copy`). Per ring entry and not per lane, because
+    /// one lane event would be re-recorded by a later batch before the drain
+    /// read it.
     lane_copy_begin: [lane_count]cuda_context.Event,
     need_set: bool,
     /// Bit per lane: lanes this batch issued a copy on. `lane_end` is only
@@ -1000,12 +1037,22 @@ pub const ExpertTier = struct {
     /// and that many completion events per lane (`FetchLane`). Lane 0 is the
     /// stream the caller handed in; the rest are the tier's.
     lanes: [lane_count]FetchLane,
-    /// Recorded on the compute stream by every `prefetch`, before any of that
-    /// batch's copies are queued, and waited by each lane before its first
-    /// copy. It is stage 30's rule in event form: **no slot is rewritten until
-    /// every product that read it has completed**, because everything queued on
-    /// the compute stream before this record is exactly that readership.
+    /// The **fallback** for a slot that held a slab but has no `slot_read`
+    /// marker (see `RefillOrder.compute_fence`): recorded on the compute stream
+    /// by every `prefetch` before any of that batch's copies are queued, and
+    /// waited by a lane before such a move's first copy. It is stage 30's rule
+    /// in its old global form - *no slot is rewritten until every product
+    /// queued before now has completed* - kept only for the paths that populate
+    /// slots outside a provider batch. The pipelined forward waits the per-slot
+    /// markers instead.
     compute_fence: cuda_context.Event,
+    /// Per fetch-pool device slot, indexed by `slot - hot_slot_count`: the
+    /// compute-stream event that last read the slot (`SlotRead`). This is
+    /// I-044's invariant in its actual scope - *a slot may be refilled only
+    /// after the compute stream has finished reading that slot* - and it is the
+    /// primary ordering for `prefetch`; `compute_fence` above is the fallback.
+    /// Hot arena slots are absent: they are never overwritten.
+    slot_read: []SlotRead,
     /// Per host slot, only when the tier is pinned-host-slot backed rather than
     /// mapping backed: the event recording the last writeback queued into it,
     /// and whether the host has since waited for that event. I-044's rule — *a
@@ -1042,7 +1089,8 @@ pub const ExpertTier = struct {
     fetch_timings_dropped: u64,
     /// The span's own decomposition on the lane that bounded each batch: the
     /// part before that lane's first copy started (`fetch_precopy_ns`, the lane
-    /// waiting for the host) and the copies themselves (`fetch_copy_ns`).
+    /// waiting for the host to queue it or for its slot's last reader) and the
+    /// copies themselves (`fetch_copy_ns`).
     /// `precopy + copy == span` by construction, which is what makes the
     /// attribution a table rather than an estimate.
     fetch_precopy_ns: u64,
@@ -1065,6 +1113,20 @@ pub const ExpertTier = struct {
     issue_ns: u64,
     /// Moves issued since `beginFetchAttribution`.
     attribution_moves: u64,
+    /// Moves in batches whose timing entry existed: the denominator of the
+    /// per-move attribution. It can be smaller than `attribution_moves` when
+    /// the timing ring is full, and printing both makes that coverage gap
+    /// visible instead of silently biasing the per-move numbers.
+    timed_moves: u64,
+    /// `fetch_timings_dropped` at the last `beginFetchAttribution`, so the
+    /// print reports one forward's drops rather than the process's.
+    attribution_drop_mark: u64,
+    /// Moves since `beginFetchAttribution` that took the `compute_fence`
+    /// fallback instead of waiting a per-slot marker. Zero on the pipelined
+    /// forward's steady state; the synchronous `fetchAndWait` and
+    /// `tierSlabProbe` paths can make it nonzero, and the attribution prints
+    /// it so a silent fallback cannot hide.
+    fence_refills: u64,
     /// The timing ring (`FetchTiming`) and the batch whose `need` has not been
     /// recorded yet.
     fetch_timings: [fetch_timing_slots]FetchTiming,
@@ -1258,9 +1320,31 @@ pub const ExpertTier = struct {
         tier.issue_ns = 0;
         tier.attribution_mark = 0;
         tier.attribution_moves = 0;
+        tier.timed_moves = 0;
+        tier.attribution_drop_mark = 0;
+        tier.fence_refills = 0;
         tier.open_timing = fetch_timing_slots;
         tier.compute_fence = try cuda_context.Event.create();
         errdefer tier.compute_fence.destroy();
+        // One read marker per fetch-pool slot: the primary refill ordering.
+        // A hot arena slot is never overwritten, so it needs none.
+        const pool_slots: usize = tier.device_slot_count - tier.hot_slot_count;
+        assert(pool_slots > 0);
+        tier.slot_read = try std.heap.page_allocator.alloc(SlotRead, pool_slots);
+        errdefer std.heap.page_allocator.free(tier.slot_read);
+        var read_ready: usize = 0;
+        errdefer {
+            while (read_ready > 0) {
+                read_ready -= 1;
+                tier.slot_read[read_ready].event.destroy();
+            }
+        }
+        while (read_ready < pool_slots) : (read_ready += 1) {
+            tier.slot_read[read_ready] = .{
+                .event = try cuda_context.Event.create(),
+                .armed = false,
+            };
+        }
         var lane_ready: usize = 0;
         errdefer tier.deinitLanes(lane_ready);
         while (lane_ready < lane_count) : (lane_ready += 1) {
@@ -1301,10 +1385,18 @@ pub const ExpertTier = struct {
             timing.live = false;
             timing.need_set = false;
             timing.lanes_used = 0;
-            timing.begin = try cuda_context.Event.create();
-            errdefer timing.begin.destroy();
             timing.need = try cuda_context.Event.create();
             errdefer timing.need.destroy();
+            var lane_begin_ready: usize = 0;
+            errdefer {
+                while (lane_begin_ready > 0) {
+                    lane_begin_ready -= 1;
+                    timing.lane_begin[lane_begin_ready].destroy();
+                }
+            }
+            while (lane_begin_ready < lane_count) : (lane_begin_ready += 1) {
+                timing.lane_begin[lane_begin_ready] = try cuda_context.Event.create();
+            }
             var begin_ready: usize = 0;
             errdefer {
                 while (begin_ready > 0) {
@@ -1353,6 +1445,10 @@ pub const ExpertTier = struct {
     fn deinitPipeline(tier: *ExpertTier) void {
         assert(tier.lanes.len == lane_count);
 
+        for (tier.slot_read) |*read| {
+            read.event.destroy();
+        }
+        std.heap.page_allocator.free(tier.slot_read);
         tier.deinitHostWatch(tier.host_written.len);
         std.heap.page_allocator.free(tier.host_clean);
         std.heap.page_allocator.free(tier.host_written);
@@ -1409,8 +1505,10 @@ pub const ExpertTier = struct {
             for (&timing.lane_copy_begin) |*event| {
                 event.destroy();
             }
+            for (&timing.lane_begin) |*event| {
+                event.destroy();
+            }
             timing.need.destroy();
-            timing.begin.destroy();
         }
     }
 
@@ -1457,6 +1555,74 @@ pub const ExpertTier = struct {
         assert(slot < tier.device_slot_count);
         assert(tier.geometry.slab_bytes > 0);
         return tier.deviceSlot(slot);
+    }
+
+    /// Records, on the **compute** stream, the position after the products
+    /// that read `slot`. A later `prefetch` that overwrites this slot waits
+    /// this event (`RefillOrder.slot_read`) instead of the global fence, which
+    /// is I-044's invariant at its actual scope: only the slot being refilled
+    /// has to be idle, not the whole compute queue.
+    ///
+    /// The caller must call this once per batch, after every product of the
+    /// batch is queued and before the next `prepare` can plan an eviction. A
+    /// hot arena slot is refused: it is never overwritten, so it has no marker.
+    /// Re-recording is the normal case - the slot's next reader moves its
+    /// marker forward - and an already enqueued lane wait keeps the record it
+    /// captured when it was queued (`cuStreamWaitEvent`).
+    pub fn noteSlotRead(
+        tier: *ExpertTier,
+        slot: u32,
+        compute: *const cuda_context.Stream,
+    ) TierError!void {
+        assert(slot >= tier.hot_slot_count);
+        assert(slot < tier.device_slot_count);
+        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
+        assert(@intFromPtr(compute.handle) != 0);
+
+        const read = &tier.slot_read[slot - tier.hot_slot_count];
+        try read.event.record(compute);
+        read.armed = true;
+        assert(read.armed);
+    }
+
+    /// The wait a refill of `move`'s device slot must enqueue before its first
+    /// copy. `displaced_slab == no_slab` means the slot held nothing; an armed
+    /// marker means the slot's last reader is named; a displaced slot with no
+    /// marker was populated outside a provider batch and keeps the old fence.
+    pub fn refillOrder(
+        tier: *const ExpertTier,
+        displaced_slab: u32,
+        device_slot: u32,
+    ) RefillOrder {
+        assert(device_slot >= tier.hot_slot_count);
+        assert(device_slot < tier.device_slot_count);
+        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
+
+        if (displaced_slab == no_slab) {
+            return .free_slot;
+        } else {
+            assert(displaced_slab < tier.geometry.slab_count);
+        }
+        const read = &tier.slot_read[device_slot - tier.hot_slot_count];
+        if (read.armed) {
+            return .slot_read;
+        } else {
+            assert(!read.armed);
+            return .compute_fence;
+        }
+    }
+
+    /// The read marker of one fetch-pool slot. Only meaningful when
+    /// `refillOrder` says `.slot_read`.
+    pub fn slotReadEvent(
+        tier: *const ExpertTier,
+        device_slot: u32,
+    ) *const cuda_context.Event {
+        assert(device_slot >= tier.hot_slot_count);
+        assert(device_slot < tier.device_slot_count);
+        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
+
+        return &tier.slot_read[device_slot - tier.hot_slot_count].event;
     }
 
     /// The device arena a slot lives in.
@@ -1603,6 +1769,19 @@ pub const ExpertTier = struct {
     /// are written here so the caller can wait for exactly the slab it is
     /// about to multiply.
     ///
+    /// **The hazard, in one sentence:** a device slot must never be overwritten
+    /// while any queued read of it is in flight. The readers are not just this
+    /// batch: the compute stream's products read the slab a fetch put there,
+    /// and a lane's writeback reads the victim it evicts. The ownership table
+    /// for a device slot is therefore:
+    ///
+    /// | slot | writer | readers | reader completion waited by |
+    /// |---|---|---|---|
+    /// | fetch pool, being filled | H2D, lane L | compute products, any lane | `landed[L]` (compute) |
+    /// | fetch pool, being evicted | writeback D2H + H2D, lane L | compute products, any lane | `slot_read[slot]` (lane L) |
+    /// | fetch pool, free | H2D, lane L | none | nothing (`RefillOrder.free_slot`) |
+    /// | hot arena | loader, once | compute products, any lane | never rewritten |
+    ///
     /// **Ordering, stated as the three rules this function enforces.**
     ///
     /// 1. *A bounce is refilled only after the copy that read it completed*
@@ -1621,35 +1800,44 @@ pub const ExpertTier = struct {
     ///    Y to make room for X, move 1 fetches Y back), which is why the event
     ///    is per slot and not per stream: measured as expert 265 reading expert
     ///    314's slab before this rule existed.
-    /// 3. *No slot is rewritten until the products that read it have
-    ///    completed* (stage 30). That is `compute_fence`: recorded on the
-    ///    compute stream by this function before any copy is queued, and waited
-    ///    by each lane before its first copy. It replaces the host-blocking
-    ///    `cuStreamSynchronize` the serial pipeline needed, with the same
-    ///    ordering, and it lets the host run ahead of the device instead of
-    ///    stalling at every token boundary.
+    /// 3. *No device slot is rewritten until the products that last read it
+    ///    have completed* (I-044, per slot; it replaces stage 30's global
+    ///    `cuStreamSynchronize`). The marker is `slot_read[slot]`: the provider
+    ///    that queues a batch's products records it on the compute stream after
+    ///    the last product that reads the slot (`ExpertTier.noteSlotRead`), and
+    ///    the lane that overwrites the slot waits that event before it queues
+    ///    the writeback and the H2D. A wait captures the record in effect when
+    ///    it is enqueued, so the slot's next reader may move the marker without
+    ///    disturbing a copy already waiting on the old one. This is narrower
+    ///    than the global fence that preceded it: in prefill the host plans a
+    ///    layer ahead of the device, so the fence made every lane wait for the
+    ///    whole queue while this waits only for the slot's own last reader.
     ///
-    /// **Where prefill's fetch time actually goes (measured, 448-token chunk,
-    /// 2026-12-02).** Per token: 20.9 cold slabs = 57.7 MB in 11.3 batches of
-    /// 1.85 moves, across a span of 28.6 ms. That span splits, on the lane that
-    /// bounded each batch, into **22.5 ms before the lane's first copy** and
-    /// **6.1 ms of copies** - and rule 3 is the whole of the first term: the
-    /// lane is idle until the compute stream reaches the fence this function
-    /// recorded, which in prefill is up to a layer's worth of already-queued
-    /// products ahead of it. The copies themselves run at ~9.5 GB/s (the link's
-    /// rate; `--scenario copy` measures 7.1 GB/s for one 2.76 MB transfer), so
-    /// the achieved `bytes / span` of 2.0 GB/s is *not* a transport rate and
-    /// must not be read as one.
+    /// **Two exceptions, named rather than assumed away.** A free slot needs no
+    /// wait: it holds nothing, and a planned fetch owns it. A displaced slot
+    /// with no armed marker was populated outside a provider batch - the
+    /// synchronous `fetchAndWait`/`tierSlabProbe` paths, which synchronize
+    /// around their fetch - and falls back to `compute_fence`, the old global
+    /// wait, for that move only. The pipelined forward never takes that branch:
+    /// every product batch marks its fetch-pool slots before the next `prepare`
+    /// can plan an eviction.
     ///
-    /// The consequence for anyone adding depth here: **depth cannot buy the
-    /// time back.** Mean copies in flight in prefill is 0.86 of the 8 this
-    /// pipeline can hold, yet more lookahead only moves the fence later (it is
-    /// recorded when the host *plans*, not when the copy is needed), so a
-    /// deeper queue lengthens the first term instead of shrinking it. What the
-    /// compute stream waits for is exactly one copy-time per cold slab: that is
-    /// the `exposed` term, 7.0 ms/token, ~15 % of the 45.5 ms/token forward.
-    /// Recovering it means planning a slab **one batch earlier** so its copy
-    /// lands during the previous batch's products - not issuing more at once.
+    /// **Why the narrowing (measured, 448-token chunk, 2026-12-02).** Before
+    /// it, per token: 20.9 cold slabs = 57.7 MB in 11.3 batches of 1.85 moves,
+    /// across a span of 28.6 ms. That span split, on the lane that bounded each
+    /// batch, into **22.5 ms before the lane's first copy** and **6.1 ms of
+    /// copies** - and the global fence was the whole of the first term. The
+    /// copies themselves run at ~9.5 GB/s (the link's rate; `--scenario copy`
+    /// measures 7.1 GB/s for one 2.76 MB transfer), so the achieved
+    /// `bytes / span` of 2.0 GB/s is *not* a transport rate and must not be
+    /// read as one.
+    ///
+    /// Depth could not buy that time back: mean copies in flight was 0.86 of
+    /// the 8 this pipeline can hold, and a deeper queue only moved the fence
+    /// later, because the fence was recorded when the host *planned*, not when
+    /// the copy was needed. The fix is scope, not depth: the per-slot marker
+    /// above lets a copy start as soon as the slot's own last reader finished,
+    /// which with this pool's reuse distance is far behind the queue head.
     ///
     /// A move whose `lane` or `slot` is already set is refused: both are the
     /// pipeline's to assign, and a caller that pre-set one would make the
@@ -1663,14 +1851,15 @@ pub const ExpertTier = struct {
         assert(tier.geometry.slab_bytes > 0);
         assert(@intFromPtr(compute.handle) != 0);
 
-        // The fence first: everything the compute stream has queued so far is
-        // the readership of the slots this batch is about to overwrite.
+        // The fallback fence, for a displaced slot whose read marker is not
+        // armed (see `RefillOrder.compute_fence`): everything the compute
+        // stream has queued so far is that slot's potential readership. The
+        // forward's per-slot waits below use their own markers, so this record
+        // costs one event and orders nothing in the common path.
         try tier.compute_fence.record(compute);
         const timing = tier.beginTiming();
-        if (timing) |entry| {
-            // Before the first copy on lane 0, which is always the batch's
-            // first move: `index % lane_count` starts at lane 0.
-            try entry.begin.record(&tier.lanes[0].stream);
+        if (timing != null) {
+            tier.timed_moves += moves.len;
         }
         for (moves, 0..) |*move, index| {
             const lane_index: usize = index % lane_count;
@@ -1685,6 +1874,17 @@ pub const ExpertTier = struct {
             move.slot = @intCast(slot_index);
             tier.lane_moves[lane_index] += 1;
             tier.attribution_moves += 1;
+            // The lane's own span begins here, before the host assembles its
+            // first move. It is per lane and not one batch event on lane 0:
+            // with the per-slot refill, a lane may finish while another is
+            // still draining, so a shared begin would not precede its end.
+            if (index < lane_count) {
+                if (timing) |entry| {
+                    try entry.lane_begin[lane_index].record(&lane.stream);
+                }
+            } else {
+                assert(index >= lane_count);
+            }
             // Rule 1: this bounce is free only once the copy that read it
             // completed. It is also the host's forward progress: with four
             // lanes and two bounces the CPU is always assembling a bounce whose
@@ -1693,19 +1893,20 @@ pub const ExpertTier = struct {
                 return SwapError.bookkeeping_inconsistent;
             try lane.landed[slot_index].synchronize();
             tier.bounce_wait_ns += host.lap();
-            // Rule 3, once per lane per batch: the first `lane_count` moves hit
-            // distinct lanes, so each lane's queue gets exactly one fence wait
-            // before its first copy.
-            if (index < lane_count) {
-                try lane.stream.wait_event(&tier.compute_fence);
-                // The lane's first copy of this batch: everything between this
-                // record and `lane_end` is the lane copying, everything before
-                // it is the lane waiting for the host.
-                if (timing) |entry| {
-                    try entry.lane_copy_begin[lane_index].record(&lane.stream);
-                }
-            } else {
-                assert(index >= lane_count);
+            // Rule 3, per slot: wait this slot's own last reader, on the lane
+            // that is about to overwrite it. It is enqueued before the
+            // writeback (which reads the victim) and before the H2D (which
+            // overwrites it), and before `lane_copy_begin`, so the attribution's
+            // `precopy` term carries the wait instead of hiding it in `copy`.
+            switch (tier.refillOrder(move.displaced_slab, move.device_slot)) {
+                .free_slot => {},
+                .slot_read => try lane.stream.wait_event(
+                    tier.slotReadEvent(move.device_slot),
+                ),
+                .compute_fence => {
+                    tier.fence_refills += 1;
+                    try lane.stream.wait_event(&tier.compute_fence);
+                },
             }
             const bounce = cuda_context.PinnedHostBuffer{
                 .pointer = lane.bounces[slot_index].pointer,
@@ -1729,6 +1930,20 @@ pub const ExpertTier = struct {
                 // after the last writeback queued into it completed.
                 try tier.awaitHostSlot(move.host_slot);
                 @memcpy(image, tier.hostSlotBytes(move.host_slot));
+            }
+            // The lane's first copy of this batch, recorded **after** the host
+            // has assembled the bounce: everything between this event and
+            // `lane_end` is the lane copying, everything before it is the lane
+            // waiting for the host or for the slot's last reader. Recording it
+            // before the assembly (as it was when the global fence separated
+            // the two) would count the host's memcpy as copy time now that the
+            // lane is no longer blocked ahead of it.
+            if (index < lane_count) {
+                if (timing) |entry| {
+                    try entry.lane_copy_begin[lane_index].record(&lane.stream);
+                }
+            } else {
+                assert(index >= lane_count);
             }
             host.reset();
             if (move.displaced_slab == no_slab) {
@@ -1971,8 +2186,10 @@ pub const ExpertTier = struct {
             } else {
                 assert(timing.lanes_used & (@as(u8, 1) << @intCast(lanes)) != 0);
             }
+            // Per lane, on that lane's own stream: both events are recorded
+            // there and `lane_end` is always after `lane_begin`.
             const elapsed = try cuda_context.Event.elapsed_nanoseconds(
-                &timing.begin,
+                &timing.lane_begin[lanes],
                 &timing.lane_end[lanes],
             );
             tier.lane_span_ns[lanes] += elapsed;
@@ -1991,7 +2208,7 @@ pub const ExpertTier = struct {
         var copy_ns: u64 = 0;
         if (end_ns > 0) {
             const queued = try cuda_context.Event.elapsed_nanoseconds(
-                &timing.begin,
+                &timing.lane_begin[bound_lane],
                 &timing.lane_copy_begin[bound_lane],
             );
             const pre = @min(queued, end_ns);
@@ -2003,11 +2220,21 @@ pub const ExpertTier = struct {
         tier.fetch_copy_ns += copy_ns;
         var exposed_ns: u64 = end_ns;
         if (timing.need_set) {
-            const need_ns = try cuda_context.Event.elapsed_nanoseconds(
-                &timing.begin,
+            // `need` is on the compute stream and the lane begin on a fetch
+            // lane; with the refill narrowed, either may come first, so the
+            // difference is read signed. A non-positive difference means the
+            // compute stream reached the batch's first product before this
+            // lane's span began, and the whole span was exposed.
+            const need_from_begin = try cuda_context.Event.elapsed_nanoseconds_signed(
+                &timing.lane_begin[bound_lane],
                 &timing.need,
             );
-            exposed_ns = if (end_ns > need_ns) end_ns - need_ns else 0;
+            if (need_from_begin > 0) {
+                const need_ns: u64 = @intCast(need_from_begin);
+                exposed_ns = if (end_ns > need_ns) end_ns - need_ns else 0;
+            } else {
+                assert(need_from_begin <= 0);
+            }
         } else {
             // No product was ever marked (the synchronous `waitReady` path):
             // the whole span was exposed.
@@ -2062,6 +2289,9 @@ pub const ExpertTier = struct {
         tier.bounce_wait_ns = 0;
         tier.issue_ns = 0;
         tier.attribution_moves = 0;
+        tier.timed_moves = 0;
+        tier.attribution_drop_mark = tier.fetch_timings_dropped;
+        tier.fence_refills = 0;
         tier.attribution_mark = tier.assemble_ns;
     }
 
@@ -2082,9 +2312,11 @@ pub const ExpertTier = struct {
         const moves = tier.attribution_moves;
         const batches = tier.fetch_batches_timed;
         std.debug.print(
-            "fetch: {d} moves in {d} batches, span {d} us = precopy {d} + copy {d}; host: bounce wait {d} + assemble {d} + issue {d} us; lane moves [{d} {d} {d} {d}], lane span us [{d} {d} {d} {d}], lane batches [{d} {d} {d} {d}]\n",
+            "fetch: {d} moves ({d} timed, {d} dropped batches) in {d} batches, span {d} us = precopy {d} + copy {d}; host: bounce wait {d} + assemble {d} + issue {d} us, fence fallbacks {d}; lane moves [{d} {d} {d} {d}], lane span us [{d} {d} {d} {d}], lane batches [{d} {d} {d} {d}]\n",
             .{
                 moves,
+                tier.timed_moves,
+                tier.fetch_timings_dropped - tier.attribution_drop_mark,
                 batches,
                 tier.fetch_span_ns / 1000,
                 tier.fetch_precopy_ns / 1000,
@@ -2092,6 +2324,7 @@ pub const ExpertTier = struct {
                 tier.bounce_wait_ns / 1000,
                 (tier.assemble_ns - tier.attribution_mark) / 1000,
                 tier.issue_ns / 1000,
+                tier.fence_refills,
                 tier.lane_moves[0],
                 tier.lane_moves[1],
                 tier.lane_moves[2],
@@ -4046,6 +4279,74 @@ test "the tier moves a cold slab to the device and writes the victim back" {
     try tier.swap.verify();
     try std.testing.expectEqual(@as(u32, 2), tier.swap.deviceSlotsInUse());
     try std.testing.expectEqual(@as(u32, 2), tier.swap.hostSlotsInUse());
+}
+
+test "a refill waits its own slot's read marker, not the global fence" {
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < 1) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= 1);
+    }
+
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+
+    const geometry = SlabGeometry{
+        .slab_count = 4,
+        .slab_bytes = slab_bytes,
+        .slab_stride_bytes = placement.expertSlabStrideBytes(),
+    };
+    var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 2);
+    defer tier.deinit(std.testing.allocator);
+
+    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
+    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
+    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
+    try tier.swap.verify();
+
+    // The compute stream the products run on, distinct from every fetch lane.
+    const compute = try cuda_context.Stream.create();
+    defer compute.destroy();
+
+    // One move: the LRU tail is slab 0 in its device slot. Nothing has read
+    // that slot on the compute stream, so the refill takes the named fallback.
+    var moves: [4]Move = undefined;
+    const planned = try tier.planLayer(&.{2}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 1), planned);
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
+    try std.testing.expectEqual(
+        RefillOrder.compute_fence,
+        tier.refillOrder(moves[0].displaced_slab, moves[0].device_slot),
+    );
+
+    // The read marker names that slot's reader; the refill now waits it alone.
+    try tier.noteSlotRead(moves[0].device_slot, &compute);
+    try std.testing.expectEqual(
+        RefillOrder.slot_read,
+        tier.refillOrder(moves[0].displaced_slab, moves[0].device_slot),
+    );
+    // A free slot has no reader at all, whatever markers exist elsewhere.
+    try std.testing.expectEqual(
+        RefillOrder.free_slot,
+        tier.refillOrder(no_slab, moves[0].device_slot),
+    );
+
+    // The move still lands its bytes and writes its victim back: the marker
+    // changes *which* wait is enqueued, not the copy itself.
+    try tier.fetchAndWait(moves[0..planned]);
+    const fetched = try readDeviceSlot(&tier, moves[0].device_slot);
+    defer std.testing.allocator.free(fetched);
+    try std.testing.expect(equalPattern(fetched, 0xc2));
+    try std.testing.expect(equalPattern(tier.hostSlotBytes(moves[0].host_slot), 0xa0));
+    try tier.swap.verify();
 }
 
 test "a two-move batch fetches both slabs, not the last one twice" {

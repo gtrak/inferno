@@ -4018,6 +4018,7 @@ pub const Model = struct {
                 .capacity = provider.batch_slots,
                 .purpose = .slab,
                 .prepare = prepare,
+                .noteReads = noteReads,
                 .fetch = refuseStagedFetch,
                 .slab = slab,
                 .observe = refuseStagedObserve,
@@ -4035,6 +4036,7 @@ pub const Model = struct {
                 .capacity = provider.batch_slots,
                 .purpose = .staged,
                 .prepare = prepare,
+                .noteReads = noteReads,
                 .fetch = fetch,
                 .slab = refuseSlab,
                 .observe = observe,
@@ -4160,17 +4162,17 @@ pub const Model = struct {
             }
             var moves: [batch_slot_max]multi.Move = undefined;
             assert(selected.len <= moves.len);
-            // **The pool's read-after-write hazard, now an event.** The products
-            // of the previous batch were launched on the compute stream and may
-            // still be reading the slots this batch is about to rewrite. The
-            // tier's `prefetch` records `compute_fence` on that stream before it
-            // queues any copy and makes every lane wait on it, so no slot is
-            // rewritten until every product that read it completed. The host
-            // does not block here: that is what lets this batch's copies start
-            // while the previous batch's products drain, and it is the same
-            // ordering the stage-30 `cuStreamSynchronize` enforced (measured
-            // then: two identical prefills differed in the last bits without
-            // it) with the serialisation removed.
+            // **The pool's read-after-write hazard, now a per-slot event.** The
+            // products of a previous batch were launched on the compute stream
+            // and may still be reading the slots this batch is about to
+            // rewrite. The tier's `prefetch` makes each lane wait the read
+            // marker of the slot it overwrites (`noteReads` recorded it after
+            // that slot's last product) instead of a global fence, so a copy
+            // starts as soon as its own victim is idle. The host does not block
+            // here: that is what lets this batch's copies start while the
+            // previous batch's products drain. The named fallback - a displaced
+            // slot with no marker, which only the synchronous probe paths can
+            // produce - keeps the old global fence for that move.
             var started = std.time.Timer.start() catch
                 return error.TimerUnavailable;
             const planned = try self.tier.planLayer(
@@ -4201,6 +4203,44 @@ pub const Model = struct {
             // compute stream's, and the tier times it separately.
             self.prepare_ns += started.read();
             assert(self.pending_count <= batch_slot_max);
+        }
+
+        /// The read side of the ordering: every product that reads this batch's
+        /// slabs has been queued on the compute stream, so mark the stream's
+        /// position after them for each **fetch-pool** slot the batch read.
+        /// `prefetch` waits that marker before it overwrites the slot, which is
+        /// I-044's invariant at its actual scope instead of a global fence. Hot
+        /// arena slots are skipped: the loader owns them for the tier's life and
+        /// nothing evicts them.
+        ///
+        /// Called by `exec.moeBlockRouted` after each batch's products and
+        /// before the next `prepare`, so a slot's marker is always at least as
+        /// new as its last read when an eviction is planned. The staged path
+        /// reads the slot synchronously in `fetch`, so its marker is
+        /// conservative rather than required; recording it anyway keeps one
+        /// rule for both purposes.
+        fn noteReads(
+            user: *anyopaque,
+            layer: u32,
+            selected: []const u32,
+        ) anyerror!void {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(selected.len > 0);
+            assert(selected.len <= self.batch_slots);
+            assert(layer < placement.layer_count);
+
+            const stream = &self.model.exec_model.ple.stream;
+            for (selected) |expert| {
+                assert(expert < layer_expert_count);
+                const address = tierAddress(layer, expert, self.owners);
+                const slot = self.tier.residentSlot(address) orelse
+                    return error.ExpertNotResident;
+                if (slot >= self.tier.hot_slot_count) {
+                    try self.tier.noteSlotRead(slot, stream);
+                } else {
+                    assert(slot < self.tier.hot_slot_count);
+                }
+            }
         }
 
         /// The compute-stream half of the pipeline: before this expert's bytes

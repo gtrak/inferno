@@ -483,6 +483,29 @@ pub const Event = struct {
             return DriverError.driver_unknown_failure;
         }
     }
+
+    /// Nanoseconds from `start` to `end`, signed: a negative answer means
+    /// `end` was timestamped before `start`. That is a real answer when the
+    /// two events are on different streams with no order between them, which
+    /// the fetch attribution now has: `need` is recorded on the compute stream
+    /// and a lane's span begins on a fetch lane, so whichever the GPU reached
+    /// first is not fixed. Same-stream callers should use
+    /// `elapsed_nanoseconds`, where a negative difference is a bug.
+    pub fn elapsed_nanoseconds_signed(
+        start: *const Event,
+        end: *const Event,
+    ) DriverError!i64 {
+        assert(@intFromPtr(start.handle) != 0);
+        assert(@intFromPtr(end.handle) != 0);
+
+        const table = try cuda_driver.functions();
+        var milliseconds: f32 = 0;
+        try cuda_driver.check_result(
+            table.event.elapsed_ms(&milliseconds, start.handle, end.handle),
+        );
+        assert(@as(f64, @abs(@as(f64, milliseconds))) <= 1e9);
+        return @intFromFloat(@as(f64, milliseconds) * 1_000_000.0);
+    }
 };
 
 fn is_null_handle(handle: cuda_driver.CuContext) bool {

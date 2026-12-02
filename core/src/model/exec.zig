@@ -3120,6 +3120,18 @@ pub const Model = struct {
             layer: u32,
             selected: []const u32,
         ) anyerror!void,
+        /// Called **once after every product of a batch has been queued** on
+        /// the stream `slab` reads, and before the next `prepare` can plan an
+        /// eviction: the read side of I-044's ordering. The provider records
+        /// the compute stream's position after those products for each fetch
+        /// slot the batch read, so the fetch lane that later overwrites the
+        /// slot waits that event instead of the whole compute queue. `selected`
+        /// is the batch `prepare` was given, in the same order.
+        noteReads: *const fn (
+            user: *anyopaque,
+            layer: u32,
+            selected: []const u32,
+        ) anyerror!void,
         /// The dequantised, device-resident bf16 weights of one selected expert
         /// of `layer`. Only a `.staged` provider serves it.
         fetch: *const fn (
@@ -3342,12 +3354,13 @@ pub const Model = struct {
         // the download is a kernel the fetch cannot overlap; downloading first
         // makes the router's own wait the only one. The shared expert's launch
         // then goes *inside* the first batch's loop, after that batch's
-        // `prepare` and before its products: `prepare` records the tier's
-        // compute fence on this stream, so the fetch lanes wait for the previous
-        // layer's products and not for the shared expert, which runs on the
-        // compute stream while the copies run on the lanes. Nothing about the
-        // arithmetic changes - the shared expert writes its own buffers and the
-        // combine reads both halves after every product is queued.
+        // `prepare` and before its products. The fetch lanes wait the
+        // per-slot read markers of the previous batch, which are recorded
+        // before this layer's router and shared expert are queued, so the
+        // copies run under the shared expert instead of behind it. Nothing
+        // about the arithmetic changes - the shared expert writes its own
+        // buffers and the combine reads both halves after every product is
+        // queued.
         try moe.launchRouterTopk(
             &self.moe_kernels,
             &self.ple.stream,
@@ -3388,8 +3401,8 @@ pub const Model = struct {
                 assert(batch.len <= provider.capacity);
                 try provider.prepare(provider.user, layer.index, batch);
                 // Once per layer, between the first batch's `prepare` (which
-                // records the compute fence) and its products. See the note at
-                // the top of this function.
+                // queues the fetch) and its products. See the note at the top
+                // of this function.
                 if (token == 0 and first == 0) {
                     try self.loadedSharedExpert(layer, tokens);
                 } else {
@@ -3422,6 +3435,16 @@ pub const Model = struct {
                         },
                     }
                 }
+                // The other half of I-044's ordering: every product that
+                // reads this batch's slabs is now queued, so the tier may
+                // mark the compute stream position after them. The next
+                // `prepare` is what may evict a slot, and it can only run
+                // after this call returns.
+                try provider.noteReads(
+                    provider.user,
+                    layer.index,
+                    batch,
+                );
                 first = end;
             }
         }
