@@ -113,10 +113,16 @@ __device__ __forceinline__ float ple_proj_weight(__nv_bfloat16 value) {
 // One warp per output column: the weight row is read 32 lanes at a time, so it
 // is fully coalesced, and the activation row is re-read by every warp of the
 // block but stays in L1 for the whole block (2560 f32 = 10 KB).
+//
+// `out_row_stride`/`out_first` describe the product row's place in a wider
+// caller buffer: every real destination here is a slice of a `[tokens][width]`
+// accumulator (a head's query or gate block, the attention output), and those
+// are not `out_features` wide. The arithmetic is untouched by the addressing.
 template <typename Weight>
 __device__ __forceinline__ void ple_project_body(
     const float *__restrict__ x, const Weight *__restrict__ weight,
-    float *__restrict__ out, int rows, int in_features, int out_features) {
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
     const int lane = static_cast<int>(threadIdx.x) % ple_warp;
     const int warp = static_cast<int>(threadIdx.x) / ple_warp;
     const int row = static_cast<int>(blockIdx.y);
@@ -134,7 +140,8 @@ __device__ __forceinline__ void ple_project_body(
         sum += __shfl_down_sync(0xffffffffu, sum, offset);
     }
     if (lane == 0) {
-        out[static_cast<size_t>(row) * out_features + column] = sum;
+        out[static_cast<size_t>(row) * out_row_stride + out_first + column] =
+            sum;
     }
 }
 
@@ -142,7 +149,8 @@ extern "C" __global__ void __launch_bounds__(ple_threads)
 ple_project(const float *__restrict__ x, const float *__restrict__ weight,
             float *__restrict__ out, int rows, int in_features,
             int out_features) {
-    ple_project_body(x, weight, out, rows, in_features, out_features);
+    ple_project_body(x, weight, out, rows, in_features, out_features,
+                     out_features, 0);
 }
 
 // The real checkpoint's bf16 projection weights, read where they lie: no f32
@@ -153,7 +161,24 @@ ple_project_bf16(const float *__restrict__ x,
                  const __nv_bfloat16 *__restrict__ weight,
                  float *__restrict__ out, int rows, int in_features,
                  int out_features) {
-    ple_project_body(x, weight, out, rows, in_features, out_features);
+    ple_project_body(x, weight, out, rows, in_features, out_features,
+                     out_features, 0);
+}
+
+// The row-batched BF16 projection with the product rows placed in a wider
+// caller buffer: `rows` is a chunk of activation rows and one launch covers
+// them all. `blockIdx.y` is the row, exactly as in the contiguous form, so a
+// row's sum is `ple_project_bf16`'s bit for bit; only where the row lands
+// changes. The dense path reads one `[tokens][width]` accumulator per
+// projection (a head block, the attention output), which is why the stride is
+// a parameter and not `out_features`.
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_bf16_rows(const float *__restrict__ x,
+                      const __nv_bfloat16 *__restrict__ weight,
+                      float *__restrict__ out, int rows, int in_features,
+                      int out_features, int out_row_stride, int out_first) {
+    ple_project_body(x, weight, out, rows, in_features, out_features,
+                     out_row_stride, out_first);
 }
 
 // Per-stream RMSNorm of the projected key and of the hidden state, the

@@ -1007,10 +1007,14 @@ moe_combine(const uint32_t *__restrict__ indices,
 // columns are computed and discarded, never returned.
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void __launch_bounds__(dense_threads)
-moe_dense_f32_gemm(const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
-                   float scale, float *__restrict__ c, int rows, int n_cols,
-                   int k_cols) {
+// The fused exact GEMM's body, with the product rows placed in a wider caller
+// buffer (`c_row_stride`, `c_first`). Everything but the epilogue address is
+// shared by the contiguous form and the row-strided one, so the two cannot
+// compute different values.
+__device__ __forceinline__ void moe_dense_f32_gemm_body(
+    const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
+    float scale, float *__restrict__ c, int rows, int n_cols, int k_cols,
+    int c_row_stride, int c_first) {
     __shared__ float a_tile[dense_tile_m][dense_tile_k + 1];
     __shared__ float b_tile[dense_tile_n][dense_tile_k + 1];
 
@@ -1061,11 +1065,31 @@ moe_dense_f32_gemm(const float *__restrict__ a, const __nv_bfloat16 *__restrict_
             const int column = n0 + lane * 4 + j;
             // A partial last tile's dead columns are computed and dropped.
             if (row < rows && column < n_cols) {
-                c[static_cast<int64_t>(row) * n_cols + column] =
+                c[static_cast<int64_t>(row) * c_row_stride + c_first + column] =
                     acc[i][j] * scale;
             }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(dense_threads)
+moe_dense_f32_gemm(const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
+                   float scale, float *__restrict__ c, int rows, int n_cols,
+                   int k_cols) {
+    moe_dense_f32_gemm_body(a, b, scale, c, rows, n_cols, k_cols, n_cols, 0);
+}
+
+// The row-strided form: one launch over `rows` tokens whose products land
+// `c_first` elements into an `c_row_stride`-wide row (the shared expert's
+// `[token][gate | up]` layout). The grid and every accumulator are the
+// contiguous form's, so each output is bit-identical to it.
+extern "C" __global__ void __launch_bounds__(dense_threads)
+moe_dense_f32_gemm_rows(const float *__restrict__ a,
+                        const __nv_bfloat16 *__restrict__ b, float scale,
+                        float *__restrict__ c, int rows, int n_cols,
+                        int k_cols, int c_row_stride, int c_first) {
+    moe_dense_f32_gemm_body(a, b, scale, c, rows, n_cols, k_cols,
+                            c_row_stride, c_first);
 }
 
 // The decode shape of `moe_dense_f32_gemm`: the same product with **one** row.
@@ -1162,6 +1186,25 @@ moe_convert_f32(const __nv_bfloat16 *__restrict__ x, int count,
     for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          index < count; index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
         out[index] = bf16_to_f32(x[index]);
+    }
+}
+
+// The row-strided widening: `rows` bf16 rows of `count` elements, read from a
+// `x_row_stride`-wide source and written to an `out_row_stride`-wide one
+// `out_first` elements in. One launch replaces the per-token `moe_convert_f32`
+// at a caller whose rows are slices of a wider accumulator (the GDN block's
+// b/a gates and its output projection); each element is the same single widen.
+extern "C" __global__ void __launch_bounds__(256)
+moe_convert_f32_rows(const __nv_bfloat16 *__restrict__ x, int count, int rows,
+                     int x_row_stride, float *__restrict__ out,
+                     int out_row_stride, int out_first) {
+    const int64_t total = static_cast<int64_t>(rows) * count;
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < total; index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int row = static_cast<int>(index / count);
+        const int column = static_cast<int>(index % count);
+        out[static_cast<int64_t>(row) * out_row_stride + out_first + column] =
+            bf16_to_f32(x[static_cast<int64_t>(row) * x_row_stride + column]);
     }
 }
 

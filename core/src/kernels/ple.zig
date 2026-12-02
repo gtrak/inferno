@@ -857,6 +857,7 @@ pub const Kernels = struct {
     cast_rows: kernel.Function,
     project: kernel.Function,
     project_bf16: kernel.Function,
+    project_bf16_rows: kernel.Function,
     gate: kernel.Function,
     norm_conv: kernel.Function,
     conv_apply: kernel.Function,
@@ -876,6 +877,7 @@ pub const Kernels = struct {
             .cast_rows = try module.function("ple_cast_rows"),
             .project = try module.function("ple_project"),
             .project_bf16 = try module.function("ple_project_bf16"),
+            .project_bf16_rows = try module.function("ple_project_bf16_rows"),
             .gate = try module.function("ple_gate"),
             .norm_conv = try module.function("ple_norm_conv"),
             .conv_apply = try module.function("ple_conv_apply"),
@@ -908,6 +910,22 @@ fn cubinImage(name: []const u8) ![]const u8 {
     }
     return error.MissingCubin;
 }
+
+/// Arguments of `ple_project_bf16_rows`.
+pub const ProjectRowsArgs = struct {
+    /// f32 `[rows, in_features]`.
+    x: cuda_driver.DevicePtr,
+    /// bf16 `[out_features, in_features]`, the `nn.Linear` layout.
+    weight: cuda_driver.DevicePtr,
+    /// f32 `[rows, out_row_stride]`: each product row lands `out_first`
+    /// elements into a wider caller buffer.
+    out: cuda_driver.DevicePtr,
+    rows: u32,
+    in_features: u32,
+    out_features: u32,
+    out_row_stride: u32,
+    out_first: u32,
+};
 
 /// Arguments of `ple_cast_rows`.
 pub const CastArgs = struct {
@@ -1100,6 +1118,44 @@ pub const Ple = struct {
             .bf16 => &self.kernels.project_bf16,
         };
         try function.launch(
+            .{ columns, args.rows, 1 },
+            .{ conv_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// `out[row][out_first..] = x[row] @ weight^T` over `rows` activation rows
+    /// in one launch, for a product whose rows are slices of a wider buffer
+    /// (a head's query block, the attention output). The per-row arithmetic is
+    /// `project`'s, so it is bit-identical to one launch per row.
+    pub fn projectRows(self: *const Ple, args: ProjectRowsArgs) !void {
+        assert(args.rows > 0);
+        assert(args.out_features > 0);
+        assert(args.in_features > 0);
+        assert(args.out_row_stride >= args.out_first + args.out_features);
+
+        var x = args.x;
+        var weight = args.weight;
+        var out = args.out;
+        var rows: u32 = args.rows;
+        var in_features: u32 = args.in_features;
+        var out_features: u32 = args.out_features;
+        var out_row_stride: u32 = args.out_row_stride;
+        var out_first: u32 = args.out_first;
+        const columns: u32 = @intCast(std.math.divCeil(
+            u64,
+            args.out_features,
+            8,
+        ) catch unreachable);
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&x),              @ptrCast(&weight),
+            @ptrCast(&out),            @ptrCast(&rows),
+            @ptrCast(&in_features),    @ptrCast(&out_features),
+            @ptrCast(&out_row_stride), @ptrCast(&out_first),
+        };
+        try self.kernels.project_bf16_rows.launch(
             .{ columns, args.rows, 1 },
             .{ conv_threads, 1, 1 },
             0,
@@ -2739,6 +2795,105 @@ test "a bf16 projection is the same product as its widened f32 copy" {
         if (value != 0.0) non_zero += 1;
     }
     try std.testing.expect(non_zero > 0);
+}
+
+test "the row-batched bf16 projection is bit-identical to one launch per row" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+
+    // A head-sized block (4 outputs) over 5 activation rows, written 7 columns
+    // into a 12-wide accumulator at offset 3: the dense path's per-head
+    // `q_proj` shape. The weights are exact in bf16 so the two spellings differ
+    // only in how many rows one launch covers.
+    const rows: u32 = 5;
+    const in_features: u32 = 6;
+    const out_features: u32 = 4;
+    const stride: u32 = 12;
+    const first: u32 = 3;
+    const x_source = [_]f32{
+        0.5,  -1.0, 2.0,   0.25, -0.125, 1.0,
+        -1.5, 0.75, -0.5,  3.0,  0.0625, -2.0,
+        2.5,  0.0,  -0.25, 1.25, -3.0,   0.375,
+        1.0,  1.5,  -1.25, 0.5,  -0.75,  2.0,
+        -2.0, 0.25, 1.75,  -0.5, 2.25,   -1.0,
+    };
+    const f32_weights = [_]f32{
+        1.5,   -0.5,  0.0625, 2.0,     -1.25,  0.25,
+        -3.0,  0.125, -0.75,  1.0,     0.5,    -0.375,
+        0.875, -2.5,  1.75,   -0.0625, 3.0,    -1.125,
+        -0.25, 4.0,   -1.5,   0.375,   -0.875, 0.625,
+    };
+    var bf16_weights: [out_features * in_features * 2]u8 = undefined;
+    for (f32_weights, 0..) |value, index| {
+        const high: u16 = @truncate(@as(u32, @bitCast(value)) >> 16);
+        std.mem.writeInt(u16, bf16_weights[index * 2 ..][0..2], high, .little);
+    }
+
+    // The batched launch's input is the same rows in a permuted order, so the
+    // test also proves a row's product is its own `blockIdx.y` and not a
+    // neighbouring row's.
+    const permutation = [_]u32{ 3, 0, 4, 1, 2 };
+    var permuted: [rows * in_features]f32 = undefined;
+    for (0..rows) |index| {
+        const source = @as(usize, permutation[index]) * in_features;
+        @memcpy(permuted[index * in_features ..][0..in_features], x_source[source..][0..in_features]);
+    }
+
+    const x_device = try harness.uploadF32(permuted[0..]);
+    const weight_device = try harness.upload(bf16_weights[0..]);
+    const reference = try harness.allocate(rows * stride * 4);
+    const batched = try harness.allocate(rows * stride * 4);
+
+    // The reference: one launch per row, into the same strided slot.
+    for (0..rows) |index| {
+        try harness.ple.project(.{
+            .x = x_device + @as(u64, index) * in_features * 4,
+            .weight = weight_device,
+            .out = reference + @as(u64, index) * stride * 4 + @as(u64, first) * 4,
+            .rows = 1,
+            .in_features = in_features,
+            .out_features = out_features,
+            .weights = .bf16,
+        });
+    }
+    try harness.ple.projectRows(.{
+        .x = x_device,
+        .weight = weight_device,
+        .out = batched,
+        .rows = rows,
+        .in_features = in_features,
+        .out_features = out_features,
+        .out_row_stride = stride,
+        .out_first = first,
+    });
+    try harness.ple.stream.synchronize();
+
+    var want: [rows * stride]f32 = undefined;
+    var got: [rows * stride]f32 = undefined;
+    try harness.downloadF32(reference, want[0..]);
+    try harness.downloadF32(batched, got[0..]);
+    var non_zero: u32 = 0;
+    for (got) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > 0);
+    for (0..rows) |index| {
+        const expected = std.mem.sliceAsBytes(want[index * stride + first ..][0..out_features]);
+        const actual = std.mem.sliceAsBytes(got[index * stride + first ..][0..out_features]);
+        if (!std.mem.eql(u8, expected, actual)) {
+            std.debug.print(
+                "  FAIL ple project rows {d}x{d} row {d}: differs\n",
+                .{ out_features, in_features, index },
+            );
+            return error.PleProjectRowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  ple project rows {d}x{d}, {d} rows: byte-identical to one launch " ++
+            "per row (permuted), at stride {d} offset {d}\n",
+        .{ out_features, in_features, rows, stride, first },
+    );
 }
 
 test "the PLE block matches the HF golden layer1/ple/out" {

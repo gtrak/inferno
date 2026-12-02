@@ -2689,9 +2689,26 @@ pub const Model = struct {
         assert(loaded.head.cols == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
 
-        for (0..tokens) |token| {
-            try self.forwardHeadRow(loaded, @intCast(token), tokens);
-        }
+        // One launch for the whole chunk, not one per token: the head reads
+        // the same `lm_head` slice for every row, so a per-token launch paid
+        // that 1.27 GB stream once per token. `gemv_bf16_rows_f32` writes each
+        // row's logits where the per-token `gemv_bf16` + `moe_convert_f32`
+        // pair put them (same bf16 rounding, then the exact widen).
+        const vocab: u32 = @intCast(self.config.vocab_size);
+        try gemv.launchGemvBf16RowsF32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &loaded.head.data,
+            &self.state.stream_bf16,
+            null,
+            &self.state.logits,
+            null,
+            vocab,
+            @intCast(loaded.head_first),
+            loaded.head.rows,
+            @intCast(loaded.head.cols),
+            tokens,
+        );
         if (gather) {
             const cluster = self.cluster orelse return error.ClusterAbsent;
             // Every rank wrote its own vocabulary band above; the gather
@@ -2710,11 +2727,11 @@ pub const Model = struct {
             assert(loaded.headIsWhole() or self.cluster != null);
         }
         if (loaded.headIsWhole() or gather) {
-            const vocab: u64 = self.config.vocab_size;
+            const vocab_bytes: u64 = @as(u64, self.config.vocab_size) * 4;
             const last = state_module.view(
                 &self.state.logits,
-                @as(u64, tokens - 1) * vocab * 4,
-                vocab * 4,
+                @as(u64, tokens - 1) * vocab_bytes,
+                vocab_bytes,
             );
             try elementwise.launchArgmax(
                 &self.elementwise_kernels,
@@ -3979,10 +3996,12 @@ pub const Model = struct {
     }
 
     /// The shared expert's gate and up projections into the interleaved
-    /// `[token][gate | up]` layout `moe_silu_mul` reads. One launch per token
-    /// and projection because the layout interleaves at token granularity and
-    /// `moe_dense_f32_gemm` writes a contiguous row block; there is no repack
-    /// kernel and no host arithmetic in the path.
+    /// `[token][gate | up]` layout `moe_silu_mul` reads. One launch per
+    /// projection per chunk: `moe_dense_f32_gemm_rows` writes its 640-column
+    /// product `intermediate` elements into a `2 * intermediate`-wide row, so a
+    /// token's two halves land in the slot its consumer reads. The decode
+    /// shape stays on `denseF32Row` (one launch per projection either way, and
+    /// the fused kernel would multiply a 64-row tile for one token).
     fn sharedGateUp(
         self: *Model,
         gate: Bf16Matrix,
@@ -3995,35 +4014,48 @@ pub const Model = struct {
         assert(up.cols == gate.cols);
 
         const row_bytes = @as(u64, gate.cols) * 4;
-        const half_bytes = @as(u64, gate.rows) * 4;
-        const slot_bytes = 2 * half_bytes;
-        for (0..tokens) |index| {
-            const token: u64 = @intCast(index);
-            assert((token + 1) * slot_bytes <=
-                self.state.moe_shared_gate_up.bytes);
+        const slot_bytes = 2 * @as(u64, gate.rows) * 4;
+        assert(@as(u64, tokens) * slot_bytes <=
+            self.state.moe_shared_gate_up.bytes);
+        if (tokens == 1) {
             const row = state_module.view(
                 &self.state.stream_in,
-                token * row_bytes,
+                0,
                 row_bytes,
             );
             const gate_row = state_module.view(
                 &self.state.moe_shared_gate_up,
-                token * slot_bytes,
-                half_bytes,
+                0,
+                @as(u64, gate.rows) * 4,
             );
             const up_row = state_module.view(
                 &self.state.moe_shared_gate_up,
-                token * slot_bytes + half_bytes,
-                half_bytes,
+                @as(u64, gate.rows) * 4,
+                @as(u64, gate.rows) * 4,
             );
-            if (tokens == 1) {
-                try self.denseF32Row(&row, gate, &gate_row, 1.0);
-                try self.denseF32Row(&row, up, &up_row, 1.0);
-            } else {
-                try self.denseF32(&row, gate, &gate_row, 1, 1.0);
-                try self.denseF32(&row, up, &up_row, 1, 1.0);
-            }
+            try self.denseF32Row(&row, gate, &gate_row, 1.0);
+            try self.denseF32Row(&row, up, &up_row, 1.0);
+            return;
         }
+        const stride: u32 = 2 * gate.rows;
+        try self.denseF32Rows(
+            &self.state.stream_in,
+            gate,
+            &self.state.moe_shared_gate_up,
+            tokens,
+            1.0,
+            stride,
+            0,
+        );
+        try self.denseF32Rows(
+            &self.state.stream_in,
+            up,
+            &self.state.moe_shared_gate_up,
+            tokens,
+            1.0,
+            stride,
+            gate.rows,
+        );
     }
 
     /// `out = scale * activation x weight^T` through the exact f32 path over
@@ -4056,6 +4088,40 @@ pub const Model = struct {
             tokens,
             weight.rows,
             weight.cols,
+        );
+    }
+
+    /// `denseF32` with each product row placed `first` elements into an
+    /// `row_stride`-wide caller row: the shared expert's interleaved
+    /// `[token][gate | up]` layout, written by one launch per projection.
+    fn denseF32Rows(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        weight: Bf16Matrix,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        scale: f32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + weight.rows);
+        assert(x.bytes >= @as(u64, tokens) * weight.cols * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+        assert(scale > 0);
+
+        try moe.launchDenseF32Rows(
+            &self.moe_kernels,
+            &self.ple.stream,
+            x,
+            &weight.data,
+            out,
+            scale,
+            tokens,
+            weight.rows,
+            weight.cols,
+            row_stride,
+            first,
         );
     }
 
@@ -4647,39 +4713,35 @@ pub const Model = struct {
         const query = &self.state.attn_query;
         const gate = &self.state.attn_gate;
         const block_bytes: u64 = @as(u64, head_dim) * hidden * bf16_bytes;
-        // One head's output is `head_dim` f32 values, not a fraction of the
-        // weight block it came from: both accumulators are `[tokens][width]`.
-        const row_bytes: u64 = @as(u64, head_dim) * 4;
-        for (0..tokens) |token| {
-            const x = state_module.view(
-                &self.state.stream_in,
-                @as(u64, token) * hidden * 4,
-                @as(u64, hidden) * 4,
+        // One launch per head and half over every token: the per-token form
+        // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
+        // chunk - and re-read a 1.25 MB weight block per token. The product
+        // rows are the `[tokens][width]` accumulator's head block, which is
+        // what the stride and offset are for.
+        for (0..heads) |head| {
+            const start: u64 = @as(u64, head) * 2 * head_dim * hidden *
+                bf16_bytes;
+            const first: u32 = @intCast(@as(u64, head) * head_dim);
+            try self.projectRowsRaw(
+                self.state.stream_in.pointer,
+                hidden,
+                weight.data.pointer + start,
+                head_dim,
+                tokens,
+                query,
+                width,
+                first,
             );
-            for (0..heads) |head| {
-                const start: u64 = @as(u64, head) * 2 * head_dim * hidden *
-                    bf16_bytes;
-                const offset: u64 = @as(u64, token) * width * 4 +
-                    @as(u64, head) * head_dim * 4;
-                try self.projectBlock(
-                    x.pointer,
-                    state_module.view(&weight.data, start, block_bytes),
-                    state_module.view(query, offset, row_bytes),
-                    hidden,
-                    head_dim,
-                );
-                try self.projectBlock(
-                    x.pointer,
-                    state_module.view(
-                        &weight.data,
-                        start + block_bytes,
-                        block_bytes,
-                    ),
-                    state_module.view(gate, offset, row_bytes),
-                    hidden,
-                    head_dim,
-                );
-            }
+            try self.projectRowsRaw(
+                self.state.stream_in.pointer,
+                hidden,
+                weight.data.pointer + start + block_bytes,
+                head_dim,
+                tokens,
+                gate,
+                width,
+                first,
+            );
         }
     }
 
@@ -4710,39 +4772,10 @@ pub const Model = struct {
         }
     }
 
-    /// One row of a bf16 weight applied to the f32 residual, straight into
-    /// `out`: the shared body of the attention block's projections.
-    ///
-    /// The weight block's byte count is checked in bf16 element units, so the
-    /// launch must say so: `ProjectArgs.weights` defaults to f32, and a bf16
-    /// buffer read as f32 is a plausible-looking product from the wrong bytes.
-    fn projectBlock(
-        self: *Model,
-        x: cuda_driver.DevicePtr,
-        weight: cuda_context.DeviceBuffer,
-        out: cuda_context.DeviceBuffer,
-        in_features: u32,
-        out_features: u32,
-    ) !void {
-        assert(in_features > 0);
-        assert(out_features > 0);
-        assert(weight.bytes >= @as(u64, out_features) * in_features *
-            bf16_bytes);
-        assert(out.bytes >= @as(u64, out_features) * 4);
-
-        try self.ple.project(.{
-            .x = x,
-            .weight = weight.pointer,
-            .out = out.pointer,
-            .rows = 1,
-            .in_features = in_features,
-            .out_features = out_features,
-            .weights = .bf16,
-        });
-    }
-
-    /// A whole bf16 weight applied to the f32 residual, token by token, this
-    /// rank's `weight.rows` rows of `destination` starting at `first_row`.
+    /// A whole bf16 weight applied to the f32 residual over **every** token in
+    /// one launch, this rank's `weight.rows` rows of `destination` starting at
+    /// `first_row`. The product rows are slices of the `[tokens][row_width]`
+    /// accumulator, which is why the launch takes the stride.
     fn projectRows(
         self: *Model,
         weight: Bf16Matrix,
@@ -4761,24 +4794,51 @@ pub const Model = struct {
         assert(weight.cols == hidden);
         assert(first_row + weight.rows <= row_width);
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
-        for (0..tokens) |token| {
-            try self.projectBlock(
-                state_module.view(
-                    &self.state.stream_in,
-                    @as(u64, token) * hidden * 4,
-                    @as(u64, hidden) * 4,
-                ).pointer,
-                weight.data,
-                state_module.view(
-                    destination,
-                    @as(u64, token) * row_width * 4 +
-                        @as(u64, first_row) * 4,
-                    @as(u64, weight.rows) * 4,
-                ),
-                hidden,
-                weight.rows,
-            );
-        }
+        try self.projectRowsRaw(
+            self.state.stream_in.pointer,
+            hidden,
+            weight.data.pointer,
+            weight.rows,
+            tokens,
+            destination,
+            row_width,
+            first_row,
+        );
+    }
+
+    /// `projectRows` over a weight block that is a slice of a wider matrix (the
+    /// interleaved `q_proj`'s per-head blocks), so the caller passes the rows
+    /// it covers instead of a `Bf16Matrix` view whose byte count would not be
+    /// the block's.
+    fn projectRowsRaw(
+        self: *Model,
+        x: cuda_driver.DevicePtr,
+        in_features: u32,
+        weight: cuda_driver.DevicePtr,
+        weight_rows: u32,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+        first_row: u32,
+    ) !void {
+        assert(x != 0);
+        assert(in_features > 0);
+        assert(weight != 0);
+        assert(weight_rows > 0);
+        assert(tokens > 0);
+        assert(row_width >= first_row + weight_rows);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
+
+        try self.ple.projectRows(.{
+            .x = x,
+            .weight = weight,
+            .out = destination.pointer,
+            .rows = tokens,
+            .in_features = in_features,
+            .out_features = weight_rows,
+            .out_row_stride = row_width,
+            .out_first = first_row,
+        });
     }
 
     /// `attn_out * sigmoid(gate)`, then this rank's `o_proj` rows into
@@ -4823,24 +4883,18 @@ pub const Model = struct {
             self.state.attn_gated.pointer,
             elements,
         );
-        for (0..tokens) |token| {
-            try self.projectBlock(
-                state_module.view(
-                    &self.state.attn_gated,
-                    @as(u64, token) * width * 4,
-                    @as(u64, width) * 4,
-                ).pointer,
-                out.matrix.data,
-                state_module.view(
-                    &self.state.stream_out,
-                    @as(u64, token) * hidden * 4 +
-                        @as(u64, out.first_row) * 4,
-                    @as(u64, rows) * 4,
-                ),
-                width,
-                rows,
-            );
-        }
+        // One launch for this rank's `o_proj` rows over every token, into the
+        // residual row's `first_row` offset.
+        try self.projectRowsRaw(
+            self.state.attn_gated.pointer,
+            width,
+            out.matrix.data.pointer,
+            rows,
+            tokens,
+            &self.state.stream_out,
+            hidden,
+            out.first_row,
+        );
         assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
     }
 
@@ -5376,49 +5430,42 @@ pub const Model = struct {
             &self.state.gdn_core
         else
             &self.state.gdn_normed;
-        for (0..tokens) |token| {
-            const x = state_module.view(
-                normed,
-                @as(u64, token) * value_dim * bf16_bytes,
-                @as(u64, value_dim) * bf16_bytes,
-            );
-            const y = state_module.view(
-                &self.state.gdn_stage_bf16,
-                @as(u64, token) * hidden * bf16_bytes,
-                @as(u64, out.matrix.rows) * bf16_bytes,
-            );
-            try gemv.launchGemvBf16(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &out.matrix.data,
-                &x,
-                &y,
-                out.matrix.rows,
-                out.matrix.cols,
-            );
-            const target = state_module.view(
-                &self.state.stream_out,
-                @as(u64, token) * hidden * 4 +
-                    @as(u64, out.first_row) * 4,
-                @as(u64, out.matrix.rows) * 4,
-            );
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &y,
-                out.matrix.rows,
-                &target,
-            );
-        }
+        // The out projection and the widen into the residual, over every token
+        // in one launch each: the per-token form issued two launches per token
+        // and re-read the 31.5 MB `out_proj` once per token.
+        try gemv.launchGemvBf16Rows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &out.matrix.data,
+            normed,
+            null,
+            &self.state.gdn_stage_bf16,
+            null,
+            hidden,
+            out.matrix.rows,
+            out.matrix.cols,
+            tokens,
+        );
+        try moe.launchConvertF32Rows(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.gdn_stage_bf16,
+            out.matrix.rows,
+            tokens,
+            hidden,
+            &self.state.stream_out,
+            hidden,
+            out.first_row,
+        );
         self.timings.attention_ns += timer.lap();
         assert(self.state.gdn_query.bytes > 0);
     }
 
-    /// One `gemv_bf16` per token row: `weight` applied to `stream_bf16`, the
-    /// bf16 products written into `destination` with `row_width` elements per
-    /// token; `weight.rows` is the product width. The conv input and the gate
-    /// are their own BF16 buffers; only b/a and the output projection need the
-    /// one stage buffer.
+    /// `weight` applied to `stream_bf16` over **every** token in one launch,
+    /// the bf16 products written into `destination` `row_width` elements apart;
+    /// `weight.rows` is the product width. The conv input and the gate are
+    /// their own BF16 buffers; only b/a and the output projection need the one
+    /// stage buffer.
     fn projectBf16Rows(
         self: *Model,
         weight: Bf16Matrix,
@@ -5433,32 +5480,25 @@ pub const Model = struct {
         assert(@as(u64, self.config.hidden_size) * bf16_bytes % 16 == 0);
         assert(@as(u64, row_width) * bf16_bytes % 16 == 0);
         assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
-        for (0..tokens) |token| {
-            const x = state_module.view(
-                &self.state.stream_bf16,
-                @as(u64, token) * self.config.hidden_size * bf16_bytes,
-                @as(u64, self.config.hidden_size) * bf16_bytes,
-            );
-            const y = state_module.view(
-                destination,
-                @as(u64, token) * row_width * bf16_bytes,
-                @as(u64, weight.rows) * bf16_bytes,
-            );
-            try gemv.launchGemvBf16(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &weight.data,
-                &x,
-                &y,
-                weight.rows,
-                weight.cols,
-            );
-        }
+        try gemv.launchGemvBf16Rows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &weight.data,
+            &self.state.stream_bf16,
+            null,
+            destination,
+            null,
+            row_width,
+            weight.rows,
+            weight.cols,
+            tokens,
+        );
     }
 
-    /// Widens the first `tokens * width` bf16 values of `gdn_stage_bf16` into
-    /// `target` (f32, one row per token). Row by row because `convert_f32`
-    /// writes a contiguous run and the target's rows are `hidden` wide.
+    /// Widens the first `width` bf16 values of every `gdn_stage_bf16` row into
+    /// `target` (f32, one `width`-wide row per token) in one launch: the source
+    /// rows are `hidden` wide and the target's are `width`, which is the whole
+    /// reason the widen takes a stride instead of a count.
     fn widenStage(
         self: *Model,
         tokens: u32,
@@ -5469,25 +5509,17 @@ pub const Model = struct {
         assert(width > 0);
         assert(width <= self.config.hidden_size);
         assert(target.bytes >= @as(u64, tokens) * width * 4);
-        for (0..tokens) |token| {
-            const source = state_module.view(
-                &self.state.gdn_stage_bf16,
-                @as(u64, token) * self.config.hidden_size * bf16_bytes,
-                @as(u64, width) * bf16_bytes,
-            );
-            const destination = state_module.view(
-                target,
-                @as(u64, token) * width * 4,
-                @as(u64, width) * 4,
-            );
-            try moe.launchConvertF32(
-                &self.moe_kernels,
-                &self.ple.stream,
-                &source,
-                width,
-                &destination,
-            );
-        }
+        try moe.launchConvertF32Rows(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.gdn_stage_bf16,
+            width,
+            tokens,
+            self.config.hidden_size,
+            target,
+            width,
+            0,
+        );
     }
 
     /// The fixture's block: f32 projections through the f32 matmul.

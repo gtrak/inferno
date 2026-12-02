@@ -98,6 +98,23 @@ var host_launches: u64 = 0;
 var host_ns: u64 = 0;
 var host_reported = false;
 
+/// One entry of the per-kernel host tally: launches and host time under that
+/// `extern "C"` name, so the totals above can be read as *which* projections
+/// the launches are rather than only how many.
+const HostName = struct {
+    name: [*:0]const u8,
+    launches: u64 = 0,
+    ns: u64 = 0,
+};
+
+/// Distinct kernel names one forward may launch before the rest are counted as
+/// `other`. A 48-layer chunk launches ~40 distinct entry points.
+const host_names_max: usize = 64;
+var host_names: [host_names_max]HostName = undefined;
+var host_name_count: usize = 0;
+var host_other_launches: u64 = 0;
+var host_other_ns: u64 = 0;
+
 /// Whether the host side of the hook is on.
 pub fn hostActive() bool {
     readSettings();
@@ -105,11 +122,32 @@ pub fn hostActive() bool {
 }
 
 /// Adds one launch's host time; the caller owns the timer and only calls this
-/// when `hostActive` is true.
-pub fn noteHostLaunch(nanoseconds: u64) void {
+/// when `hostActive` is true. The name buckets the launch so the dump can rank
+/// the families.
+pub fn noteHostLaunch(name: [*:0]const u8, nanoseconds: u64) void {
     assert(hostActive());
+    assert(name[0] != 0);
+
     host_launches += 1;
     host_ns += nanoseconds;
+    for (host_names[0..host_name_count]) |*entry| {
+        if (std.mem.eql(u8, std.mem.span(entry.name), std.mem.span(name))) {
+            entry.launches += 1;
+            entry.ns += nanoseconds;
+            return;
+        }
+    }
+    if (host_name_count == host_names_max) {
+        host_other_launches += 1;
+        host_other_ns += nanoseconds;
+        return;
+    }
+    host_names[host_name_count] = .{
+        .name = name,
+        .launches = 1,
+        .ns = nanoseconds,
+    };
+    host_name_count += 1;
 }
 
 /// Starts a fresh buffer for one forward. Does nothing unless auditing is on
@@ -118,6 +156,9 @@ pub fn beginStep() void {
     if (hostActive()) {
         host_launches = 0;
         host_ns = 0;
+        host_name_count = 0;
+        host_other_launches = 0;
+        host_other_ns = 0;
     } else {
         assert(!hostActive());
     }
@@ -191,6 +232,26 @@ pub fn endStep(tokens: u32) void {
                 if (host_launches == 0) 0 else host_ns / host_launches,
             },
         );
+        // Rank the names by launch count: the batching target is whichever
+        // family is issuing the most calls, and that is a count, not a time.
+        const order = host_names[0..host_name_count];
+        std.sort.insertion(HostName, order, {}, greaterHostLaunches);
+        for (order) |entry| {
+            std.debug.print(
+                "kernel audit host name: {s:<30} {d:>9} launches, {d:>10} us\n",
+                .{
+                    std.mem.span(entry.name),
+                    entry.launches,
+                    entry.ns / 1000,
+                },
+            );
+        }
+        if (host_other_launches > 0) {
+            std.debug.print(
+                "kernel audit host name: {s:<30} {d:>9} launches, {d:>10} us\n",
+                .{ "other", host_other_launches, host_other_ns / 1000 },
+            );
+        }
     }
     if (!active() or dumped or tokens != dump_tokens) return;
     dumped = true;
@@ -283,6 +344,11 @@ pub fn endStep(tokens: u32) void {
 /// Descending total order for the dump's selection sort.
 fn greaterTotal(totals: []const u64, a: usize, b: usize) bool {
     return totals[a] > totals[b];
+}
+
+/// Descending launch order for the host tally's insertion sort.
+fn greaterHostLaunches(_: void, a: HostName, b: HostName) bool {
+    return a.launches > b.launches;
 }
 
 fn destroyAll() void {

@@ -214,8 +214,10 @@ pub const Kernels = struct {
     combine: kernel.Function,
     dense_f32: kernel.Function,
     dense_f32_row: kernel.Function,
+    dense_f32_rows: kernel.Function,
     gather_f32: kernel.Function,
     convert_f32: kernel.Function,
+    convert_f32_rows: kernel.Function,
     silu_mul: kernel.Function,
     silu_split: kernel.Function,
 
@@ -238,8 +240,10 @@ pub const Kernels = struct {
             .combine = try module.function("moe_combine"),
             .dense_f32 = try module.function("moe_dense_f32_gemm"),
             .dense_f32_row = try module.function("moe_dense_f32_gemm_row"),
+            .dense_f32_rows = try module.function("moe_dense_f32_gemm_rows"),
             .gather_f32 = try module.function("moe_gather_f32"),
             .convert_f32 = try module.function("moe_convert_f32"),
+            .convert_f32_rows = try module.function("moe_convert_f32_rows"),
             .silu_mul = try module.function("moe_silu_mul"),
             .silu_split = try module.function("moe_silu_split_bf16"),
         };
@@ -977,6 +981,113 @@ pub fn launchConvertF32(
     var arguments = [_]?*anyopaque{ &x_pointer, &elements, &out_pointer };
     try kernels.convert_f32.launch(
         .{ elementwiseGrid(count), 1, 1 },
+        .{ 256, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches `moe_dense_f32_gemm_rows`: `rows` activation rows through one bf16
+/// weight with each product row placed `out_first` elements into an
+/// `out_row_stride`-wide caller row. The shared expert's `[token][gate | up]`
+/// layout is the caller; one launch replaces a token's worth of the contiguous
+/// form, and each output is that form's bit for bit.
+pub fn launchDenseF32Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a: *const cuda_context.DeviceBuffer,
+    b: *const cuda_context.DeviceBuffer,
+    c: *const cuda_context.DeviceBuffer,
+    epilogue_scale: f32,
+    rows: u32,
+    n_cols: u32,
+    k_cols: u32,
+    c_row_stride: u32,
+    c_first: u32,
+) KernelError!void {
+    assert(rows > 0);
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+    assert(c_row_stride >= c_first + n_cols);
+    assert(a.bytes >= @as(u64, rows) * k_cols * 4);
+    assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
+    assert(c.bytes >= @as(u64, rows) * c_row_stride * 4);
+
+    var a_pointer = a.pointer;
+    var b_pointer = b.pointer;
+    var c_pointer = c.pointer;
+    var scale = epilogue_scale;
+    var row_count: i32 = @intCast(rows);
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var row_stride: i32 = @intCast(c_row_stride);
+    var first: i32 = @intCast(c_first);
+    var arguments = [_]?*anyopaque{
+        &a_pointer,
+        &b_pointer,
+        &scale,
+        &c_pointer,
+        &row_count,
+        &columns,
+        &contraction,
+        &row_stride,
+        &first,
+    };
+    const grid = [3]u32{
+        (n_cols + dense_columns - 1) / dense_columns,
+        (rows + dense_rows - 1) / dense_rows,
+        1,
+    };
+    try kernels.dense_f32_rows.launch(
+        grid,
+        .{ dense_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches `moe_convert_f32_rows`: `rows` bf16 rows of `count` elements,
+/// read `x_row_stride` apart and written `out_row_stride` apart from
+/// `out_first`. One launch replaces the per-token `moe_convert_f32` at the GDN
+/// block's row-sliced buffers; every element is the same single widen.
+pub fn launchConvertF32Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    x: *const cuda_context.DeviceBuffer,
+    count: u32,
+    rows: u32,
+    x_row_stride: u32,
+    out: *const cuda_context.DeviceBuffer,
+    out_row_stride: u32,
+    out_first: u32,
+) KernelError!void {
+    assert(count > 0);
+    assert(rows > 0);
+    assert(x_row_stride >= count);
+    assert(out_row_stride >= out_first + count);
+    assert(x.bytes >= @as(u64, rows) * x_row_stride * 2);
+    assert(out.bytes >= @as(u64, rows) * out_row_stride * 4);
+
+    var x_pointer = x.pointer;
+    var out_pointer = out.pointer;
+    var elements: i32 = @intCast(count);
+    var row_count: i32 = @intCast(rows);
+    var source_stride: i32 = @intCast(x_row_stride);
+    var target_stride: i32 = @intCast(out_row_stride);
+    var first: i32 = @intCast(out_first);
+    var arguments = [_]?*anyopaque{
+        &x_pointer,
+        &elements,
+        &row_count,
+        &source_stride,
+        &out_pointer,
+        &target_stride,
+        &first,
+    };
+    try kernels.convert_f32_rows.launch(
+        .{ elementwiseGrid(@as(u64, rows) * count), 1, 1 },
         .{ 256, 1, 1 },
         0,
         stream.handle,
@@ -4460,6 +4571,216 @@ test "the one-row exact GEMM is bit-identical to the fused tile" {
     try checkDenseF32RowAgrees(&harness, hidden_size, 640);
     // A width that is not a whole warp, so the tail guard is exercised too.
     try checkDenseF32RowAgrees(&harness, 160, hidden_size);
+}
+
+/// Byte-for-byte comparison of `moe_dense_f32_gemm_rows` against one
+/// contiguous launch per row, at `rows` activation rows, under a permuted row
+/// order: the row order is the kernel's `blockIdx.y`, so a permuted input must
+/// land each row's product in that row's slot.
+fn checkDenseF32RowsAgree(
+    harness: *Harness,
+    n_cols: u32,
+    k_cols: u32,
+    rows: u32,
+) !void {
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+    assert(rows > 1);
+
+    const allocator = std.testing.allocator;
+    const x = try allocator.alloc(f32, @as(usize, rows) * k_cols);
+    defer allocator.free(x);
+    const weight = try allocator.alloc(f32, @as(usize, n_cols) * k_cols);
+    defer allocator.free(weight);
+    var gen = Generator.init(shared_seed + rows);
+    fillMatrix(&gen, x, k_cols, 1.0);
+    fillMatrix(&gen, weight, k_cols, 0.02);
+    roundToBf16(weight);
+    const bits_of = try allocator.alloc(u16, weight.len);
+    defer allocator.free(bits_of);
+    for (weight, bits_of) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    // The permuted row order: batch row `i` is activation row `perm[i]`.
+    const perm = try allocator.alloc(u32, rows);
+    defer allocator.free(perm);
+    for (perm, 0..) |*slot, index| slot.* = @intCast(index);
+    var shuffle = std.Random.DefaultPrng.init(0x00d3_0000 + rows);
+    shuffle.random().shuffle(u32, perm);
+    const permuted = try allocator.alloc(f32, x.len);
+    defer allocator.free(permuted);
+    for (0..rows) |index| {
+        const source = @as(usize, perm[index]) * k_cols;
+        @memcpy(permuted[index * k_cols ..][0..k_cols], x[source..][0..k_cols]);
+    }
+
+    const row_stride: u32 = n_cols + 5;
+    const first: u32 = 2;
+    const device_x = try allocate(@as(u64, rows) * k_cols * 4);
+    defer device_x.free();
+    const device_b = try allocate(@as(u64, n_cols) * k_cols * 2);
+    defer device_b.free();
+    const reference = try allocate(@as(u64, rows) * n_cols * 4);
+    defer reference.free();
+    const batched = try allocate(@as(u64, rows) * row_stride * 4);
+    defer batched.free();
+    try uploadF32(&harness.stream, &device_x, permuted);
+    try uploadAt(&harness.stream, &device_b, 0, std.mem.sliceAsBytes(bits_of));
+
+    // The reference: one contiguous launch per row, the old per-token call.
+    for (0..rows) |index| {
+        const row = cuda_context.DeviceBuffer{
+            .pointer = device_x.pointer + @as(u64, index) * k_cols * 4,
+            .bytes = @as(u64, k_cols) * 4,
+        };
+        const out = cuda_context.DeviceBuffer{
+            .pointer = reference.pointer + @as(u64, index) * n_cols * 4,
+            .bytes = @as(u64, n_cols) * 4,
+        };
+        try launchDenseF32(
+            &harness.kernels,
+            &harness.stream,
+            &row,
+            &device_b,
+            &out,
+            1.0,
+            1,
+            n_cols,
+            k_cols,
+        );
+    }
+    try launchDenseF32Rows(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &batched,
+        1.0,
+        rows,
+        n_cols,
+        k_cols,
+        row_stride,
+        first,
+    );
+    try harness.stream.synchronize();
+
+    const want = try allocator.alloc(f32, @as(usize, rows) * n_cols);
+    defer allocator.free(want);
+    const got = try allocator.alloc(f32, @as(usize, rows) * row_stride);
+    defer allocator.free(got);
+    try downloadSlice(&harness.stream, want, &reference);
+    try downloadSlice(&harness.stream, got, &batched);
+    var non_zero: usize = 0;
+    for (got) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > 0);
+    for (0..rows) |index| {
+        const expected = std.mem.sliceAsBytes(want[index * n_cols ..][0..n_cols]);
+        const actual = std.mem.sliceAsBytes(
+            got[index * row_stride + first ..][0..n_cols],
+        );
+        if (!std.mem.eql(u8, expected, actual)) {
+            std.debug.print(
+                "  FAIL dense_f32_rows {d} columns {d} deep row {d}: differs\n",
+                .{ n_cols, k_cols, index },
+            );
+            return error.DenseF32RowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  dense_f32_rows {d} columns {d} deep, {d} rows: byte-identical to " ++
+            "one contiguous launch per row, strided by {d}\n",
+        .{ n_cols, k_cols, rows, row_stride },
+    );
+}
+
+/// The row-strided widen against one `moe_convert_f32` per row: every element
+/// is a single bf16->f32 widen, so the comparison is bytes.
+fn checkConvertF32RowsAgree(harness: *Harness, width: u32, rows: u32) !void {
+    assert(width > 0);
+    assert(rows > 1);
+
+    const allocator = std.testing.allocator;
+    const in_stride: u32 = width + 7;
+    const out_stride: u32 = width + 3;
+    const first: u32 = 1;
+    const values = try allocator.alloc(u16, @as(usize, rows) * in_stride);
+    defer allocator.free(values);
+    var gen = Generator.init(shared_seed + width);
+    for (values) |*bits| {
+        bits.* = quant.f32_to_bf16(gen.signed() * 0.5);
+    }
+
+    const source = try allocate(@as(u64, rows) * in_stride * 2);
+    defer source.free();
+    const reference = try allocate(@as(u64, rows) * width * 4);
+    defer reference.free();
+    const batched = try allocate(@as(u64, rows) * out_stride * 4);
+    defer batched.free();
+    try uploadAt(&harness.stream, &source, 0, std.mem.sliceAsBytes(values));
+
+    for (0..rows) |index| {
+        const row = cuda_context.DeviceBuffer{
+            .pointer = source.pointer + @as(u64, index) * in_stride * 2,
+            .bytes = @as(u64, width) * 2,
+        };
+        const out = cuda_context.DeviceBuffer{
+            .pointer = reference.pointer + @as(u64, index) * width * 4,
+            .bytes = @as(u64, width) * 4,
+        };
+        try launchConvertF32(&harness.kernels, &harness.stream, &row, width, &out);
+    }
+    try launchConvertF32Rows(
+        &harness.kernels,
+        &harness.stream,
+        &source,
+        width,
+        rows,
+        in_stride,
+        &batched,
+        out_stride,
+        first,
+    );
+    try harness.stream.synchronize();
+
+    const want = try allocator.alloc(f32, @as(usize, rows) * width);
+    defer allocator.free(want);
+    const got = try allocator.alloc(f32, @as(usize, rows) * out_stride);
+    defer allocator.free(got);
+    try downloadSlice(&harness.stream, want, &reference);
+    try downloadSlice(&harness.stream, got, &batched);
+    for (0..rows) |index| {
+        const expected = std.mem.sliceAsBytes(want[index * width ..][0..width]);
+        const actual = std.mem.sliceAsBytes(
+            got[index * out_stride + first ..][0..width],
+        );
+        if (!std.mem.eql(u8, expected, actual)) {
+            std.debug.print(
+                "  FAIL convert_f32_rows {d} wide row {d}: differs\n",
+                .{ width, index },
+            );
+            return error.ConvertF32RowsMismatch;
+        }
+    }
+    std.debug.print(
+        "  convert_f32_rows {d} wide, {d} rows: byte-identical to one launch " ++
+            "per row, strided by {d}\n",
+        .{ width, rows, out_stride },
+    );
+}
+
+test "the row-strided GEMM and widen are bit-identical to one launch per row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The shared expert's gate/up at a chunk (640 columns, 2,560 deep), and a
+    // width whose rows are narrower than their stride (the GDN block's b/a).
+    try checkDenseF32RowsAgree(&harness, 640, hidden_size, 5);
+    try checkDenseF32RowsAgree(&harness, 512, hidden_size, 3);
+    try checkConvertF32RowsAgree(&harness, 96, 7);
+    try checkConvertF32RowsAgree(&harness, hidden_size, 3);
 }
 
 test "the exact f32 GEMM returns a partial column tile unwritten" {
