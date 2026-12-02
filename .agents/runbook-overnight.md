@@ -7,7 +7,7 @@ Target end state: `.agents/design/target-state.md`. Alignment instrument: the ex
 
 ## Lane protocol (unchanged, restated so it survives a context restart)
 
-- Worker model `opencode-go/deepseek-v4.1-flash`; one worktree slot per lane
+- Worker model `opencode-go/syn:large:text`; one worktree slot per lane
   (`.agents/worktrees/slot-1..4`). Workers **never commit**, never touch main or another slot.
 - **A ceiling written in the brief is not a ceiling.** The subagent harness enforces 30 minutes by default, so
   four lanes were briefed "90-minute ceiling" and all four were killed at 30. Raising it means PASSING THE
@@ -508,3 +508,6 @@ rule was skipped.
 
 **Cross-lane interference, again:** one lane ran `gate.sh` (which uses GPUs) while another was measuring, and the fingerprint may have
 voided the measurement as a foreign tenant. The rule stands — **one GPU lane at a time, and a CPU-only lane must not run the gate.**
+
+> **Worker model (set by the user 2026-12-02): `syn:large:text`.** All lanes dispatch with `model: "syn:large:text"`. This replaced
+> `opencode-go/deepseek-v4.1-flash`; do not drift back to it by copying an old dispatch.
