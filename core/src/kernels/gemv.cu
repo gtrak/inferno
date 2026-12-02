@@ -344,9 +344,27 @@ gemv_nvfp4_bf16_batch(const uint8_t *__restrict__ w_packed,
 // What is left is the activation side: `dot_e2m1_8_values` takes a `const float
 // *`, so each unit costs 32 separate 4-byte global loads (`LDG.E` in the SASS)
 // against one for the weights, and the two decode shapes - 10 dependent weight
-// round trips at k=2560, 3 at k=640 - run at the same 68-74 GB/s, which is the
-// signature of an instruction/wavefront bound and not of latency. The next move
-// is those 32 loads as 8 vector loads, not more weight prefetch.
+// round trips at k=2560, 3 at k=640 - run at the same 68-74 GB/s, which looked
+// like the signature of an instruction/wavefront bound and not of latency.
+//
+// **That was then tried and refuted.** Eight `float4` activation loads per unit
+// (the SASS went from 33 scalar `LDG.E` to 9 `LDG.E.128`, same FFMA count, same
+// 40 registers, no spill) are bit-identical but buy nothing: in a paired,
+// interleaved A/B of the two cubins on cold weight copies, 400 launches each
+// per shape, the split kernel measured -0.6 % on 640x2560 and +0.0 % on
+// 2560x640; the audit in situ read 15.5/12.6 us scalar against 15.5/12.5 us
+// vector (three vector runs, and one scalar run that read 18.1/14.2 us - which
+// is what an unpaired two-run comparison would have mistaken for a win).
+//
+// So the 32 activation loads were not the cost: they are 4-byte L1 hits that
+// issue in the shadow of the ten dependent 16-byte DRAM weight loads. What
+// bounds this kernel is the weight-load latency at two warps per block, not
+// issue slots - which also explains why the five-unit prefetch above lost 2.1
+// us while adding blocks bought 8 %. A fix has to raise the number of
+// independent weight loads in flight without lengthening the dependent chain
+// (more warps per block costs the row-parallel reduction, so it is not free);
+// the scalar spelling is what the model ships and what every number above was
+// measured on.
 template <int kWarps>
 __device__ __forceinline__ void gemv_nvfp4_f32_block(
     const uint8_t *__restrict__ w_packed,

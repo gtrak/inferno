@@ -114,3 +114,50 @@ the real-checkpoint numbers are identical: prompt A `279, 2614, 10895, 11, 321, 
 74.29 -> 67.07 ms (-9.7 %), decode median 181.04 -> 173.60 ms/token. Per stage 40's rule the wall
 delta needs the per-launch numbers, and they are above: -5.9 ms of the -7.2 ms GPU delta is the
 router alone.
+
+### stage 42: the activation vector loads (REFUTED, reverted)
+
+Stage 41's diagnosis was that the split GEMV issues **32 scalar 4-byte activation loads per unit**
+against one 16-byte weight load, and that this instruction/wavefront bound is what holds both
+decode shapes at 68-74 GB/s. The SASS confirms the load shape: the split kernel's loop body carries
+33 scalar `LDG.E` (32 of them the unit's activations), one 16-byte `LDG.E.128` for the weights and
+one `LDG.E.U16` for the scale pair. The loads were rewritten as eight `float4` loads per unit in
+`gemv_nvfp4_f32_block`, behind a template parameter so the scalar spelling stayed available as a
+byte-identity control. The rewrite is exact: same eight FMAs per nibble word in the same order,
+same FFMA count, same 40 registers, no spill, and 9 `LDG.E.128` instead of 33 scalar `LDG.E` in
+the split kernel's SASS.
+
+**It does not help, on either instrument, and the first measurement that said it did was an L2
+artefact.**
+
+| instrument | scalar | vector | delta |
+|---|---:|---:|---:|
+| paired A/B, 400 launches each per shape, cold weight copies, interleaved | 11.36 us / 9.28 us | 11.30 us / 9.25 us | **-0.6 % / +0.0 %** |
+| audit in situ, gate/up / down | 15.5 / 12.6 us (one run; a second read 18.1 / 14.2 us) | 15.5 / 12.5 us (runs: 14.9/12.1, 15.5/12.7, 15.6/12.5) | **within spread** |
+| audit class per step (gate/up 960 + down 480) | 20.89 ms (the 18.1/14.2 run: 21.2 ms) | 20.17 / 20.99 / 20.96 ms | **within spread** |
+
+The A/B's first version ran both variants against the **same** weight copy, so the second launch
+hit the matrix the first had just pulled into L2 and the vector build looked 18.6 % / 22.1 %
+faster. Giving each variant its own cold copy removed the entire effect. The same trap in
+unpaired form is a one-run in-situ comparison: one scalar audit read 18.1/14.2 us, 18 % above the
+other scalar run and the stage-41 table, and taking that run alone against a 14.9/12.1 us vector
+run would have "proved" a 20 % win. Three vector runs (14.9/12.1, 15.5/12.7, 15.6/12.5) and two
+scalar runs (15.5/12.6, 18.1/14.2) overlap completely except for that outlier.
+
+So the bound is **not** activation-load issue slots: those 4-byte loads are L1 hits issued in the
+shadow of the ten dependent 16-byte DRAM weight loads. The remaining hypothesis is weight-load
+latency at two warps per block (which is also why five-unit prefetch lost 2.1 us and adding blocks
+bought only 8 %); any fix has to raise independent weight loads in flight without lengthening the
+dependent chain. A permanent instrument now exists for it
+(`the slab gemv's two expert shapes, both grids`, `INFERNO_BENCH=1`), with cold weight copies so
+an L2-warm comparison cannot happen again.
+
+Correctness side: the vector build passed the byte-identity gate at 640x2560, 2560x640 and the
+40-row partial block, which is what a pure load-width change should do. It was reverted anyway -
+bit-identical and zero-gain is complexity with no payoff.
+
+**Prefill too, because the split grid now shares the prefill path.** 448 ids (the published trace's
+first 16 repeated 28 times, six samples per run), `perfbench --scenario forward --samples 6`,
+two runs each side: candidate **21,594.8 / 21,602.3 ms**, shipped scalar **21,600.3 / 21,604.8 ms**
+(stage 41's baseline 21,608.5 ms). All four are within 14 ms (0.06 %), the fetch notes are identical
+(9,357 slabs, 57.7 MB moved, 7.0 ms exposed), and the spreads overlap - no prefill cost either way.
