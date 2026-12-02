@@ -55,6 +55,7 @@ pub const Kernels = struct {
     cast_f32_bf16: kernel.Function,
     gather_bf16: kernel.Function,
     inject: kernel.Function,
+    record_finite: kernel.Function,
     sigmoid_mul: kernel.Function,
     gdn_prepare: kernel.Function,
     gdn_decay: kernel.Function,
@@ -72,6 +73,7 @@ pub const Kernels = struct {
             .cast_f32_bf16 = try module.function("model_cast_f32_bf16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
             .inject = try module.function("model_inject"),
+            .record_finite = try module.function("model_record_finite"),
             .sigmoid_mul = try module.function("model_sigmoid_mul"),
             .gdn_prepare = try module.function("model_gdn_prepare"),
             .gdn_decay = try module.function("model_gdn_decay"),
@@ -164,6 +166,41 @@ pub fn launchGatherBf16(
     };
     try kernels.gather_bf16.launch(
         .{ flatGrid(@as(u64, count) * width), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_record_finite`: clears `layer`'s bit of `mask` when any of
+/// the `count` values is not finite. The launch is asynchronous, like every
+/// other kernel here — the mask is read back once, at the end of the walk.
+pub fn launchRecordFinite(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    values: cuda_driver.DevicePtr,
+    count: u32,
+    mask: cuda_driver.DevicePtr,
+    layer: u32,
+) KernelError!void {
+    assert(values != 0);
+    assert(mask != 0);
+    assert(count > 0);
+    assert(layer < 64);
+
+    var source = values;
+    var elements: i32 = @intCast(count);
+    var target = mask;
+    var index: i32 = @intCast(layer);
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&source),
+        @ptrCast(&elements),
+        @ptrCast(&target),
+        @ptrCast(&index),
+    };
+    try kernels.record_finite.launch(
+        .{ flatGrid(count), 1, 1 },
         .{ glue_threads, 1, 1 },
         0,
         stream,
@@ -1026,4 +1063,131 @@ test "the MoE combine matches the reference expression" {
             );
         }
     }
+}
+
+/// The mask the host scan would leave: `scope` with `layer` cleared when any of
+/// `values` is not finite. The oracle for `model_record_finite`, spelled with
+/// the host predicate the guard used before it moved to the device.
+fn finiteMaskAfter(values: []const f32, scope: u64, layer: u32) u64 {
+    assert(values.len > 0);
+    assert(layer < 64);
+
+    var mask: u64 = scope;
+    for (values) |value| {
+        if (!std.math.isFinite(value)) {
+            mask &= ~(@as(u64, 1) << @intCast(layer));
+        } else {
+            assert(std.math.isFinite(value));
+        }
+    }
+    return mask;
+}
+
+test "the finiteness reduction clears one layer's bit, and only for what it scans" {
+    assert(glue_threads == 256);
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9002 };
+
+    // 4099 values: seventeen blocks, the last one part full, so both the grid's
+    // stride and its tail are exercised.
+    const count: usize = 4099;
+    const values = try std.testing.allocator.alloc(f32, count);
+    defer std.testing.allocator.free(values);
+    for (values) |*value| {
+        value.* = generator.signed() * 8.0;
+    }
+    // The layers in scope, as the walk uploads them: every bit set, because a
+    // reduction can only clear.
+    const scope: u64 = 0b1111;
+
+    var mask_before: u64 = scope;
+    const mask = try gpu.upload(std.mem.asBytes(&mask_before));
+
+    // 1. A finite residual leaves every bit set.
+    const clean = try uploadF32(&gpu, values);
+    try launchRecordFinite(
+        &gpu.kernels,
+        gpu.stream.handle,
+        clean.pointer,
+        @intCast(count),
+        mask.pointer,
+        1,
+    );
+    var after: u64 = 0;
+    try gpu.download(&mask, std.mem.asBytes(&after));
+    try std.testing.expectEqual(scope, after);
+    try std.testing.expectEqual(finiteMaskAfter(values, scope, 1), after);
+
+    // 2. A NaN in the first block of a layer's residual clears that layer's bit
+    // and no other. The mask is re-uploaded per case, because a reduction is
+    // defined against the seeded scope and never sets a bit.
+    values[0] = std.math.nan(f32);
+    const poisoned = try uploadF32(&gpu, values);
+    mask_before = scope;
+    const second = try gpu.upload(std.mem.asBytes(&mask_before));
+    try launchRecordFinite(
+        &gpu.kernels,
+        gpu.stream.handle,
+        poisoned.pointer,
+        @intCast(count),
+        second.pointer,
+        2,
+    );
+    try gpu.download(&second, std.mem.asBytes(&after));
+    try std.testing.expectEqual(finiteMaskAfter(values, scope, 2), after);
+    try std.testing.expectEqual(scope & ~(@as(u64, 1) << 2), after);
+
+    // 3. The same values scanned for a different layer name a different bit:
+    // the answer is a function of (values, layer), not of a constant.
+    mask_before = scope;
+    const third = try gpu.upload(std.mem.asBytes(&mask_before));
+    try launchRecordFinite(
+        &gpu.kernels,
+        gpu.stream.handle,
+        poisoned.pointer,
+        @intCast(count),
+        third.pointer,
+        3,
+    );
+    try gpu.download(&third, std.mem.asBytes(&after));
+    try std.testing.expectEqual(scope & ~(@as(u64, 1) << 3), after);
+
+    // 4. An infinity in the LAST block — the grid's tail — is the other way out
+    // of the finite set, and a reduction that only reduced within a block would
+    // miss it here.
+    values[0] = -1.0;
+    values[count / 2] = std.math.inf(f32);
+    values[count - 1] = -std.math.inf(f32);
+    const infinite = try uploadF32(&gpu, values);
+    mask_before = scope;
+    const fourth = try gpu.upload(std.mem.asBytes(&mask_before));
+    try launchRecordFinite(
+        &gpu.kernels,
+        gpu.stream.handle,
+        infinite.pointer,
+        @intCast(count),
+        fourth.pointer,
+        0,
+    );
+    try gpu.download(&fourth, std.mem.asBytes(&after));
+    try std.testing.expectEqual(finiteMaskAfter(values, scope, 0), after);
+    try std.testing.expectEqual(scope & ~@as(u64, 1), after);
+
+    // 5. The vacuity half: a finite buffer scanned while the poisoned one still
+    // holds a NaN leaves the bit set. The reduction sees the buffer it is
+    // given, so cases 1-4 are statements about the residual the walk hands it.
+    mask_before = scope;
+    const fifth = try gpu.upload(std.mem.asBytes(&mask_before));
+    try launchRecordFinite(
+        &gpu.kernels,
+        gpu.stream.handle,
+        clean.pointer,
+        @intCast(count),
+        fifth.pointer,
+        0,
+    );
+    try gpu.download(&fifth, std.mem.asBytes(&after));
+    try std.testing.expectEqual(scope, after);
+    try std.testing.expect(after & 1 != 0);
 }

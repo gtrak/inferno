@@ -3,9 +3,10 @@
 // These are the operations the block kernels take as given: the dtype casts at
 // the block boundaries, the KV row gather the attention kernel consumes, the
 // residual injection the hyper-connection launches return as weights, the
-// attention output gate, the routed/shared MoE combine, and the two Gated
+// attention output gate, the routed/shared MoE combine, the two Gated
 // DeltaNet preprocessing steps the I-009 kernels deliberately leave to the
-// graph (l2-normalise q/k out of the conv output, and the beta/decay gates).
+// graph (l2-normalise q/k out of the conv output, and the beta/decay gates),
+// and the finiteness reduction the walk runs after every layer.
 //
 // Every entry point is `extern "C"` so the cubin exposes unmangled symbols.
 // The arithmetic is the reference's: `model_gdn_decay` reproduces
@@ -13,6 +14,7 @@
 // in the router's slot order, and the casts round to nearest even, which is
 // what `weights/quant.zig` calls `f32_to_bf16`.
 
+#include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
 
@@ -93,6 +95,47 @@ model_inject(const float *__restrict__ block,
         hyper[index] += block[static_cast<long long>(token) * hidden +
                               first_row + column] *
                         weight;
+    }
+}
+
+// The layer finiteness reduction: clear `layer`'s bit of the device mask when
+// any of the `count` values is not finite.
+//
+// One launch per decoder layer replaces the device-to-host copy and stream
+// synchronise that used to happen after every layer: the mask lives on the
+// device, starts with every layer in scope set (the host uploads that once),
+// and a launch only ever clears. A block that found a non-finite value clears
+// the bit with a single 64-bit atomic, so the common path (everything finite)
+// does not touch the mask at all.
+//
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_record_finite(const float *__restrict__ values, int count,
+                    unsigned long long *__restrict__ mask, int layer) {
+    __shared__ int bad_blocks[glue_threads / glue_warp];
+    const int tid = static_cast<int>(threadIdx.x);
+    int bad = 0;
+    for (int index = static_cast<int>(blockIdx.x) * glue_threads + tid;
+         index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
+        // The three ways out of the finite set. This is the host check's
+        // `std.math.isFinite` spelled for the device, not a wider or narrower
+        // test: a denormal, a zero and a normal all stay finite.
+        const float value = values[index];
+        bad |= !isfinite(value);
+    }
+    for (int offset = glue_warp / 2; offset > 0; offset /= 2) {
+        bad |= __shfl_down_sync(0xffffffffu, bad, offset);
+    }
+    if (tid % glue_warp == 0) {
+        bad_blocks[tid / glue_warp] = bad;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int warp = 0; warp < glue_threads / glue_warp; ++warp) {
+            bad |= bad_blocks[warp];
+        }
+        if (bad != 0) {
+            atomicAnd(mask, ~(1ull << layer));
+        }
     }
 }
 

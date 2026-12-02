@@ -983,14 +983,19 @@ pub const Model = struct {
     /// phases of the *same* run can each be compared against their oracle.
     probe: ?*LayerProbe = null,
     /// Whether the walk reads the residual back after every layer and records
-    /// whether it stayed finite. Off by default (it is one device-to-host copy
-    /// per layer); `runForwardLoaded` turns it on for the one-forward report,
-    /// because "finite at every layer" is a claim about the walk, not about the
-    /// final logits.
+    /// whether it stayed finite. Off by default (it is one launch per layer and
+    /// one readback per forward); `runForwardLoaded` turns it on for the
+    /// one-forward report, because "finite at every layer" is a claim about the
+    /// walk, not about the final logits.
     check_layers: bool = false,
     /// Bit `i` set when layer `i`'s residual was entirely finite. Read only
     /// when `check_layers` is on.
     layer_finite: u64 = 0,
+    /// u64 `[1]`: the device-resident mask `layer_finite` is read out of. Each
+    /// layer's reduction clears its own bit here and nothing crosses PCIe
+    /// until the walk ends — 48 device-to-host copies plus synchronises became
+    /// one readback, and the host can run ahead of the layers again.
+    finite_mask: cuda_context.DeviceBuffer,
     timings: Timings,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
@@ -1121,6 +1126,7 @@ pub const Model = struct {
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
             .cluster = null,
+            .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
         };
         // No blanket `release` here: on a partial model it would free fields
@@ -1157,6 +1163,7 @@ pub const Model = struct {
         self.attention = try attention.Attention.init();
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
+        try self.allocateFinitenessMask();
         // No PLE block yet: `model/loaded.zig` opens the real layer's through
         // `openPleLoaded` once it has bound the views, and `runPle` refuses
         // until then. A loaded model frees and resets only what it opened
@@ -1257,6 +1264,7 @@ pub const Model = struct {
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
             .cluster = null,
+            .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
         };
         errdefer self.release();
@@ -1289,6 +1297,7 @@ pub const Model = struct {
         self.attention = try attention.Attention.init();
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
+        try self.allocateFinitenessMask();
         try self.openPle();
         try self.allocateHostScratch();
         assert(self.state.length == 0);
@@ -1373,6 +1382,10 @@ pub const Model = struct {
         if (self.rope_section.pointer != 0) {
             self.rope_section.free();
         }
+        if (self.finite_mask.pointer != 0) {
+            self.finite_mask.free();
+            self.finite_mask = .{ .pointer = 0, .bytes = 0 };
+        }
         // A PLE block is freed only when one was opened: `ple_block`, `pool`
         // and `table` are undefined until then, whichever weight source this
         // model was built from.
@@ -1398,6 +1411,21 @@ pub const Model = struct {
             .loaded => |loaded| loaded.check(),
         }
         self.ple.deinit();
+    }
+
+    /// Allocates the one-page mask the walk's per-layer finiteness reductions
+    /// clear.
+    ///
+    /// It sits beside the arena rather than inside the carve: the carve's bytes
+    /// are the plan's reservation term for term, and adding a page to that
+    /// arithmetic would move the prefill chunk the expert-parallel deployment
+    /// derives from it. A page is what it costs either way.
+    fn allocateFinitenessMask(self: *Model) !void {
+        assert(self.finite_mask.pointer == 0);
+        assert(self.finite_mask.bytes == 0);
+
+        self.finite_mask = try cuda_context.DeviceBuffer.allocate(4096);
+        assert(self.finite_mask.bytes >= @sizeOf(u64));
     }
 
     /// Allocates the mRoPE buffers and fills the cos/sin tables.
@@ -1768,13 +1796,18 @@ pub const Model = struct {
         assert(self.state.scope.count > 0);
 
         try self.uploadPositions(tokens, past);
+        if (self.check_layers) {
+            try self.beginFiniteness();
+        } else {
+            assert(!self.check_layers);
+        }
         const recurrent_form = tokens == 1 and past > 0;
         const first = self.state.scope.first;
         const count = self.state.scope.count;
         for (first..first + count) |index| {
             try self.forwardLayer(@intCast(index), ids, tokens, past, recurrent_form);
             if (self.check_layers) {
-                try self.recordLayerFiniteness(@intCast(index), tokens);
+                try self.recordLayerFiniteness(@intCast(index), tokens, self.state.hyper);
             } else {
                 assert(!self.check_layers);
             }
@@ -1787,39 +1820,112 @@ pub const Model = struct {
                 assert(!guards.enabled());
             }
         }
+        if (self.check_layers) {
+            try self.finishFiniteness();
+        } else {
+            assert(!self.check_layers);
+        }
     }
 
-    /// Reads one layer's residual back and records whether it is finite.
+    /// Whether layer `index`'s residual was entirely finite in the last walk
+    /// that ran the guard.
+    fn layerFinite(self: *const Model, index: u32) bool {
+        assert(index < 64);
+
+        return self.layer_finite & (@as(u64, 1) << @intCast(index)) != 0;
+    }
+
+    /// The layers this state walks, as the mask's initial value.
+    fn scopeMask(self: *const Model) u64 {
+        const scope = self.state.scope;
+        assert(scope.count > 0);
+        assert(scope.count < 64);
+        assert(scope.first + scope.count < 64);
+
+        return ((@as(u64, 1) << @intCast(scope.count)) - 1) << @intCast(scope.first);
+    }
+
+    /// Seeds the device mask with every layer in scope set, so a layer's
+    /// reduction only ever clears its own bit and a bit nobody cleared means
+    /// "finite". One 8-byte host-to-device copy per forward, issued while the
+    /// queue holds nothing but this forward's embedding.
+    fn beginFiniteness(self: *Model) !void {
+        assert(self.check_layers);
+        assert(self.finite_mask.bytes >= @sizeOf(u64));
+
+        const mask: u64 = self.scopeMask();
+        try self.state.uploadRaw(&self.finite_mask, std.mem.asBytes(&mask)[0..8]);
+    }
+
+    /// Launches one layer's finiteness reduction over `source`: one kernel, no
+    /// host sync, and the mask stays on the device until `finishFiniteness`.
     ///
-    /// The residual is the multi-stream state `inject` writes, so a layer that
-    /// produced a NaN, an infinity or a denormal-collapsed zero shows up here
-    /// rather than 40 layers later in the logits. One device-to-host copy per
-    /// layer, only in the measurement run.
-    fn recordLayerFiniteness(self: *Model, index: u32, tokens: u32) !void {
+    /// `source` is the multi-stream residual `inject` writes, so a layer that
+    /// produced a NaN or an infinity is named by its own bit rather than 40
+    /// layers later in the logits. The residual is 40 KB per token; a
+    /// device-to-host copy of it per layer was 48 round-trips per token and the
+    /// largest attributable non-compute term in the decode step, which is why
+    /// the reduction runs where the values are.
+    fn recordLayerFiniteness(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        source: cuda_context.DeviceBuffer,
+    ) !void {
         assert(self.check_layers);
         assert(index < 64);
         assert(tokens > 0);
+        assert(self.finite_mask.bytes >= @sizeOf(u64));
 
-        const values: usize = @as(usize, tokens) * self.config.hyper_size();
-        if (self.hyper_host.len < values) {
-            return error.ProbeTooSmall;
+        const values: u32 = @intCast(@as(usize, tokens) * self.config.hyper_size());
+        assert(source.bytes >= @as(u64, tokens) * self.config.hyper_size() * 4);
+        try glue.launchRecordFinite(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            source.pointer,
+            values,
+            self.finite_mask.pointer,
+            index,
+        );
+    }
+
+    /// Reads the mask back once and records it: the walk's one host round trip
+    /// for the guard, where there used to be one per layer.
+    ///
+    /// A layer whose bit is clear refuses the forward **and names the layer**
+    /// (`error.NonFiniteLayer`), because a guard that only sets a bit in a
+    /// report does not stop the walk that is already 40 layers past the fault.
+    fn finishFiniteness(self: *Model) !void {
+        assert(self.check_layers);
+        assert(self.finite_mask.bytes >= @sizeOf(u64));
+
+        var mask: u64 = 0;
+        try self.state.downloadRaw(&self.finite_mask, std.mem.asBytes(&mask)[0..8]);
+        self.layer_finite = mask & self.scopeMask();
+        if (self.firstNonFiniteLayer()) |layer| {
+            std.debug.print(
+                "forward: layer {d} is not finite; the walk stops here\n",
+                .{layer},
+            );
+            return error.NonFiniteLayer;
         } else {
-            assert(self.hyper_host.len >= values);
+            assert(self.layer_finite == self.scopeMask());
         }
-        try self.state.downloadF32(&self.state.hyper, self.hyper_host[0..values]);
-        var finite = true;
-        for (self.hyper_host[0..values]) |value| {
-            if (!std.math.isFinite(value)) {
-                finite = false;
-            } else {
-                assert(std.math.isFinite(value));
+    }
+
+    /// The lowest layer the last guarded walk found non-finite, or null when
+    /// every layer in scope was finite. The one spelling of "which layer", so
+    /// the refusal and the test cannot disagree.
+    fn firstNonFiniteLayer(self: *const Model) ?u32 {
+        const scope = self.state.scope;
+        assert(scope.count > 0);
+
+        for (scope.first..scope.first + scope.count) |index| {
+            if (!self.layerFinite(@intCast(index))) {
+                return @intCast(index);
             }
         }
-        if (finite) {
-            self.layer_finite |= @as(u64, 1) << @intCast(index);
-        } else {
-            assert(self.layer_finite & (@as(u64, 1) << @intCast(index)) == 0);
-        }
+        return null;
     }
 
     /// Runs every layer in the scope over a loaded model's bound layers, then
@@ -5259,4 +5365,130 @@ pub fn selectionCount(visible: u32, ratio: u32, block_topk: u32) u32 {
     assert(tail < ratio);
     const kept = @min(blocks, block_topk);
     return kept * ratio + tail;
+}
+
+/// Runs the guard's walk as `forwardLayerWalk` runs it — one reduction per
+/// layer in scope, into the device mask, then one readback — over `source`, and
+/// returns the layer the refusal named, or null when every layer scanned finite.
+///
+/// `poisoned` is scanned at `poisoned_layer` instead of `source`, which is how
+/// the test puts a non-finite value in *one* layer's residual: the walk has no
+/// hook to poison a layer mid-flight, and the residual's shape is the only
+/// thing the reduction knows about the layer that wrote it.
+fn guardWalkOver(
+    model: *Model,
+    tokens: u32,
+    source: cuda_context.DeviceBuffer,
+    poisoned_layer: ?u32,
+    poisoned: cuda_context.DeviceBuffer,
+) !?u32 {
+    assert(tokens > 0);
+
+    model.check_layers = true;
+    try model.beginFiniteness();
+    const scope = model.state.scope;
+    for (scope.first..scope.first + scope.count) |index| {
+        const scan = if (poisoned_layer) |layer|
+            (if (layer == index) poisoned else source)
+        else
+            source;
+        try model.recordLayerFiniteness(@intCast(index), tokens, scan);
+    }
+    model.finishFiniteness() catch |err| switch (err) {
+        error.NonFiniteLayer => {},
+        else => return err,
+    };
+    return model.firstNonFiniteLayer();
+}
+
+test "the finiteness guard refuses the walk that scanned a non-finite layer, and names it" {
+    const allocator = std.testing.allocator;
+    var model: Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+    defer model.check_layers = false;
+
+    // 0. The real walk with the guard on: every layer in scope finite, which is
+    //    the mask the callers' `0xffff...` assertions read. This is the
+    //    end-to-end half — four real layers, four reductions, one readback.
+    const ids = [_]i64{ 5, 9, 13, 17 };
+    try model.reset();
+    model.check_layers = true;
+    try model.forward(ids[0..]);
+    try std.testing.expectEqual(model.scopeMask(), model.layer_finite);
+    try std.testing.expectEqual(@as(?u32, null), model.firstNonFiniteLayer());
+
+    const tokens: u32 = 3;
+    const width = model.config.hyper_size();
+    const values: usize = @as(usize, tokens) * width;
+    assert(values > 4);
+
+    // A residual of the shape the walk scans, and a copy with one NaN in it.
+    const finite = try allocator.alloc(f32, values);
+    defer allocator.free(finite);
+    for (finite, 0..) |*value, at| {
+        value.* = @as(f32, @floatFromInt(at % 7)) / 4.0 - 0.75;
+    }
+    const poisoned = try allocator.dupe(f32, finite);
+    defer allocator.free(poisoned);
+    poisoned[values / 2] = std.math.nan(f32);
+
+    const finite_source = try cuda_context.DeviceBuffer.allocate(
+        state_module.allocationBytes(@as(u64, values) * @sizeOf(f32)),
+    );
+    defer finite_source.free();
+    const poisoned_source = try cuda_context.DeviceBuffer.allocate(
+        state_module.allocationBytes(@as(u64, values) * @sizeOf(f32)),
+    );
+    defer poisoned_source.free();
+    try model.state.uploadF32(&finite_source, finite);
+    try model.state.uploadF32(&poisoned_source, poisoned);
+
+    const scope = model.state.scope;
+    assert(scope.count >= 3);
+    // A layer in the middle: the first layer would not tell "the layer that
+    // scanned the poison" from "the first layer", and the last one from "the
+    // last layer".
+    const poisoned_layer: u32 = scope.first + 2;
+
+    // 1. Every layer scans a finite residual: no refusal, every bit set.
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        try guardWalkOver(&model, tokens, finite_source, null, poisoned_source),
+    );
+    try std.testing.expectEqual(model.scopeMask(), model.layer_finite);
+
+    // 2. One layer scans the poisoned residual: the walk refuses, and the layer
+    //    it names is that one — not the first, not the last.
+    try std.testing.expectEqual(
+        @as(?u32, poisoned_layer),
+        try guardWalkOver(
+            &model,
+            tokens,
+            finite_source,
+            poisoned_layer,
+            poisoned_source,
+        ),
+    );
+    try std.testing.expectEqual(
+        model.scopeMask() & ~(@as(u64, 1) << @intCast(poisoned_layer)),
+        model.layer_finite,
+    );
+
+    // 3. Non-vacuity, in the form the issue allows — "point it at another
+    //    buffer": the identical walk, with the reduction handed a finite
+    //    residual instead, does not refuse. So case 2 is a statement about the
+    //    buffer the reduction scanned, and it would fail if the reduction
+    //    reported what it was not given (or reported nothing at all).
+    try std.testing.expectEqual(
+        @as(?u32, null),
+        try guardWalkOver(
+            &model,
+            tokens,
+            finite_source,
+            poisoned_layer,
+            finite_source,
+        ),
+    );
+    try std.testing.expectEqual(model.scopeMask(), model.layer_finite);
 }
