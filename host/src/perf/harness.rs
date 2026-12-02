@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use super::efficiency::{SampleFacts, SampleMeter, WindowStart};
 use super::fingerprint::{Fingerprint, GitFingerprint};
 use super::ledger::{self, LedgerError, LedgerRecord, Outcome, now_unix_s};
 use super::lock::{GpuLock, LockError};
@@ -56,7 +57,13 @@ pub trait SampleSource {
 
     /// One timed sample. The source owns the timer; the harness only summarises
     /// what it returns and never re-times an operation around a lock.
-    fn sample(&mut self) -> Result<Duration, String>;
+    ///
+    /// `meter` is the efficiency panel's seam: the source brackets its own
+    /// stopwatch with [`SampleMeter::begin`] and [`SampleMeter::end`], so the
+    /// energy window is the timed region and not the reset or setup around it.
+    /// A source that does not call the meter produces timings and no panel; the
+    /// harness never invents one.
+    fn sample(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String>;
 
     /// Releases every GPU-owned resource. The harness calls this **while the
     /// lock is still held**, before dropping the lock: freeing an arena is a
@@ -121,6 +128,20 @@ pub struct Harness {
     config: RunConfig,
     environment: Box<dyn EnvironmentProbe>,
     memory: Arc<dyn MemoryProbe>,
+    meter: Arc<dyn SampleMeter>,
+}
+
+/// The meter a harness without one uses: it brackets nothing and summarises
+/// nothing, so a CPU-only run records `efficiency: null` rather than a panel of
+/// invented zeros.
+struct NoopMeter;
+
+impl SampleMeter for NoopMeter {
+    fn begin(&self) -> WindowStart {
+        WindowStart::unbracketed()
+    }
+
+    fn end(&self, _start: WindowStart, _elapsed: Duration, _facts: SampleFacts) {}
 }
 
 impl Harness {
@@ -136,7 +157,15 @@ impl Harness {
             config,
             environment,
             memory,
+            meter: Arc::new(NoopMeter),
         }
+    }
+
+    /// Attaches the efficiency panel's meter. Without this call the harness
+    /// records timings only.
+    pub fn with_meter(mut self, meter: Arc<dyn SampleMeter>) -> Harness {
+        self.meter = meter;
+        self
     }
 
     /// The paths this harness writes.
@@ -170,7 +199,10 @@ impl Harness {
         }
 
         for _ in 0..self.config.warmup {
-            if let Err(error) = source.sample() {
+            // Warm-up passes are GPU work but not measurements: they run through
+            // the no-op meter so they cannot leak into the panel's samples.
+            let noop = NoopMeter;
+            if let Err(error) = source.sample(&noop) {
                 let mut record = self.base_record(source.name());
                 record.outcome = Outcome::Failed;
                 record.code = Some("warmup-failed".to_owned());
@@ -244,8 +276,9 @@ impl Harness {
         let mut samples_ms = Vec::with_capacity(self.config.samples);
         let mut killed = None;
         let mut failure = None;
+        self.meter.begin_run();
         for _ in 0..self.config.samples {
-            match source.sample() {
+            match source.sample(self.meter.as_ref()) {
                 Ok(duration) => samples_ms.push(duration.as_secs_f64() * 1000.0),
                 Err(error) => {
                     failure = Some(error);
@@ -261,6 +294,7 @@ impl Harness {
         }
 
         stop.store(true, Ordering::Release);
+        self.meter.end_run();
         if let Err(panic) = watchdog_thread.join() {
             source.release();
             drop(lock);
@@ -278,6 +312,7 @@ impl Harness {
         // Read before `release`: the scenario's counters describe the samples,
         // and a source frees the state it would read them from.
         record.notes = source.notes();
+        record.efficiency = self.meter.summary();
 
         if killed.is_none() {
             killed = watch_report.breach.clone();
@@ -370,6 +405,11 @@ impl Harness {
             peak_vram_bytes: None,
             probe_errors: None,
             notes: None,
+            // Every attempt carries what the panel knew: a prepare failure or a
+            // lost lock has no windows, and its line says so through the
+            // summary's own `unavailable_fields`. The completed run replaces
+            // this with the summary taken after the samples.
+            efficiency: self.meter.summary(),
         }
     }
 
@@ -513,15 +553,20 @@ mod tests {
             }
         }
 
-        fn sample(&mut self) -> Result<Duration, String> {
+        fn sample(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
             self.sample_calls.fetch_add(1, Ordering::Relaxed);
+            let start = meter.begin();
+            let started = std::time::Instant::now();
             if !self.delay.is_zero() {
                 thread::sleep(self.delay);
             }
-            Ok(self
+            let elapsed = started.elapsed();
+            let duration = self
                 .durations
                 .pop_front()
-                .unwrap_or(Duration::from_millis(1)))
+                .unwrap_or(Duration::from_millis(1));
+            meter.end(start, elapsed, SampleFacts::default());
+            Ok(duration)
         }
     }
 
@@ -552,6 +597,44 @@ mod tests {
                 usage: MemoryUsage::default(),
             }),
         )
+    }
+
+    /// A meter that counts the windows it is asked to bracket and returns a
+    /// fixed panel, so the harness's wiring is testable without a GPU.
+    struct RecordingMeter {
+        begins: AtomicUsize,
+        ends: AtomicUsize,
+        summary: crate::perf::EfficiencySummary,
+    }
+
+    impl RecordingMeter {
+        fn new(summary: crate::perf::EfficiencySummary) -> RecordingMeter {
+            RecordingMeter {
+                begins: AtomicUsize::new(0),
+                ends: AtomicUsize::new(0),
+                summary,
+            }
+        }
+    }
+
+    impl crate::perf::SampleMeter for RecordingMeter {
+        fn begin(&self) -> crate::perf::WindowStart {
+            self.begins.fetch_add(1, Ordering::Relaxed);
+            crate::perf::WindowStart::unbracketed()
+        }
+
+        fn end(
+            &self,
+            _start: crate::perf::WindowStart,
+            _elapsed: Duration,
+            _facts: crate::perf::SampleFacts,
+        ) {
+            self.ends.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn summary(&self) -> Option<crate::perf::EfficiencySummary> {
+            Some(self.summary.clone())
+        }
     }
 
     #[test]
@@ -623,6 +706,51 @@ mod tests {
     }
 
     #[test]
+    fn the_efficiency_panel_reaches_the_ledger_line() {
+        let directory = TempDirectory::new("panel");
+        let fingerprint = sample_fingerprint();
+        let unavailable = crate::perf::EfficiencySampler::unavailable(
+            2,
+            "no NVML in this CPU-only test".to_owned(),
+        );
+        let panel = unavailable.summary().expect("an unavailable summary");
+        let meter = Arc::new(RecordingMeter::new(panel));
+        let mut config = config(MIN_SAMPLES);
+        config.warmup = 2;
+        let harness = harness(&directory, config, fingerprint.clone(), fingerprint)
+            .with_meter(Arc::clone(&meter) as Arc<dyn crate::perf::SampleMeter>);
+        // Eight durations for two warm-up passes and six measured samples.
+        let mut source = FakeSource::new((1..=8).map(Duration::from_millis).collect());
+        let report = harness.run(&mut source).expect("the run is recorded");
+        assert_eq!(Outcome::Reported, report.record.outcome);
+        // Two warm-up passes plus six measured samples; only the measured ones
+        // reach the real meter.
+        assert_eq!(MIN_SAMPLES + 2, source.sample_calls.load(Ordering::Relaxed));
+        assert_eq!(MIN_SAMPLES, meter.begins.load(Ordering::Relaxed));
+        assert_eq!(MIN_SAMPLES, meter.ends.load(Ordering::Relaxed));
+        // The timing is the source's own stopwatch, not the meter's: the medians
+        // are those of the measured durations 3..=8 ms, exactly as an unmetered
+        // run of the same source would report them.
+        assert_eq!(Some((5.5, 3.5, 7.5)), report.timing());
+        let panel = report.record.efficiency.expect("the panel is recorded");
+        assert_eq!(2, panel.device_index);
+        assert_eq!(
+            Some("no NVML in this CPU-only test".to_owned()),
+            panel.unavailable
+        );
+
+        let records = ledger::read(&report.ledger_path).expect("the ledger reads back");
+        assert_eq!(1, records.len());
+        assert_eq!(
+            Some("no NVML in this CPU-only test".to_owned()),
+            records[0]
+                .efficiency
+                .as_ref()
+                .and_then(|panel| panel.unavailable.clone())
+        );
+    }
+
+    #[test]
     fn a_watchdog_breach_stops_the_loop_and_records_killed() {
         let directory = TempDirectory::new("watchdog-kill");
         let fingerprint = sample_fingerprint();
@@ -685,6 +813,7 @@ mod tests {
             peak_vram_bytes: None,
             probe_errors: None,
             notes: None,
+            efficiency: None,
         };
         let report = RunReport {
             record: record.clone(),

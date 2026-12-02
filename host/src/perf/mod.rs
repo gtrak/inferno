@@ -27,6 +27,13 @@
 //! * **Every attempt is a ledger line.** [`ledger::LedgerRecord`] is appended to
 //!   `.agents/perf/ledger.jsonl` (git-ignored) whether the run reported, was
 //!   voided, was killed, was refused or failed.
+//! * **Wall time is not the whole measurement.** [`efficiency`] reads the GPU's
+//!   cumulative energy counter, a 10 Hz sample of power, SM/memory utilisation,
+//!   clocks and throttle reasons, and the CPU package counter, integrates them
+//!   over exactly each sample's timed window, and reports medians of ≥6 with
+//!   p10/p90 beside the timing. It is the instrument for "flat wall, less
+//!   energy": a change that moves fewer bytes or joules per token is a win the
+//!   stopwatch alone cannot see.
 //!
 //! The terms that need a reason in the record, rather than a comment:
 //!
@@ -40,6 +47,7 @@
 //! * Compute apps owned by this process are excluded from the tenant set.
 //!   Anything else on a GPU is foreign and voids the run.
 
+pub mod efficiency;
 pub mod fingerprint;
 pub mod harness;
 pub mod ledger;
@@ -48,13 +56,18 @@ pub mod lock;
 pub mod summary;
 pub mod watchdog;
 
+pub use efficiency::{
+    EfficiencyReading, EfficiencySample, EfficiencySampler, EfficiencySource, EfficiencySummary,
+    EnergyAudit, HBM_ROOFLINE_BYTES_PER_SECOND, NvmlSource, PCIE_LINK_BYTES_PER_SECOND,
+    SAMPLE_INTERVAL, SampleFacts, SampleMeter, WindowStart,
+};
 pub use fingerprint::{
     DeviceFingerprint, Fingerprint, GitFingerprint, LoadAverage, TenantFingerprint,
 };
 pub use harness::{EnvironmentProbe, Harness, HarnessError, MemoryProbe, RunReport, SampleSource};
 pub use ledger::{LedgerError, LedgerRecord, Outcome};
 pub use lock::{GpuLock, LOCK_REFUSAL_CODE, LockError};
-pub use summary::{MIN_SAMPLES, Percentiles, SummaryError, summarize};
+pub use summary::{MIN_SAMPLES, Percentiles, Spread, SummaryError, spread, summarize};
 pub use watchdog::{Breach, MemoryCaps, MemoryUsage, WatchReport, Watchdog};
 
 use std::path::{Path, PathBuf};

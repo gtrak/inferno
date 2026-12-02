@@ -11,6 +11,23 @@ use serde::{Deserialize, Serialize};
 /// The smallest sample count a median may be reported from.
 pub const MIN_SAMPLES: usize = 6;
 
+/// Median, 10th and 90th percentiles of a set of measurements, in the unit the
+/// caller supplies.
+///
+/// This is the one percentile definition in the harness. [`summarize`] returns
+/// it in milliseconds; the efficiency panel ([`super::efficiency`]) returns one
+/// per field in that field's own unit, so the two instruments agree on what a
+/// median is instead of each carrying its own quantile code.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Spread {
+    /// The middle value.
+    pub median: f64,
+    /// The 10th percentile.
+    pub p10: f64,
+    /// The 90th percentile.
+    pub p90: f64,
+}
+
 /// Median, 10th and 90th percentiles of one run, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Percentiles {
@@ -50,13 +67,28 @@ pub enum SummaryError {
 /// for both even and odd counts, and p10/p90 do not collapse to the extremes at
 /// `n = 6`.
 pub fn summarize(samples_ms: &[f64]) -> Result<Percentiles, SummaryError> {
-    if samples_ms.len() < MIN_SAMPLES {
+    let spread = spread(samples_ms)?;
+    Ok(Percentiles {
+        median_ms: spread.median,
+        p10_ms: spread.p10,
+        p90_ms: spread.p90,
+    })
+}
+
+/// Median, p10 and p90 of `samples`, in the samples' own unit, or a refusal.
+///
+/// The same definition, the same six-sample minimum and the same refusal as
+/// [`summarize`]; only the unit differs. A panel field with fewer than six
+/// finite values is refused rather than summarised, for the same reason a
+/// timing is.
+pub fn spread(samples: &[f64]) -> Result<Spread, SummaryError> {
+    if samples.len() < MIN_SAMPLES {
         return Err(SummaryError::TooFewSamples {
-            samples: samples_ms.len(),
+            samples: samples.len(),
             minimum: MIN_SAMPLES,
         });
     }
-    for (index, value) in samples_ms.iter().enumerate() {
+    for (index, value) in samples.iter().enumerate() {
         if !value.is_finite() || *value < 0.0 {
             return Err(SummaryError::InvalidSample {
                 index,
@@ -65,12 +97,12 @@ pub fn summarize(samples_ms: &[f64]) -> Result<Percentiles, SummaryError> {
         }
     }
 
-    let mut sorted = samples_ms.to_vec();
+    let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
-    Ok(Percentiles {
-        median_ms: percentile(&sorted, 0.50),
-        p10_ms: percentile(&sorted, 0.10),
-        p90_ms: percentile(&sorted, 0.90),
+    Ok(Spread {
+        median: percentile(&sorted, 0.50),
+        p10: percentile(&sorted, 0.10),
+        p90: percentile(&sorted, 0.90),
     })
 }
 
@@ -110,6 +142,19 @@ mod tests {
         assert_eq!(35.0, reported.median_ms);
         assert_eq!(15.0, reported.p10_ms);
         assert_eq!(55.0, reported.p90_ms);
+    }
+
+    #[test]
+    fn a_generic_spread_is_the_timing_median_in_its_own_unit() {
+        let timing = summarize(&SIX).expect("six timings");
+        let generic = spread(&SIX).expect("six values");
+        assert_eq!(timing.median_ms, generic.median);
+        assert_eq!(timing.p10_ms, generic.p10);
+        assert_eq!(timing.p90_ms, generic.p90);
+        assert!(matches!(
+            spread(&SIX[..MIN_SAMPLES - 1]),
+            Err(SummaryError::TooFewSamples { .. })
+        ));
     }
 
     #[test]
