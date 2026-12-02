@@ -1104,6 +1104,14 @@ pub const ExpertTier = struct {
     /// `assemble_ns` at the last `beginFetchAttribution`, so the printed
     /// assembly term is one forward's and not the process's.
     attribution_mark: u64,
+    /// `fetch_span_ns` and `fetch_batches_timed` at the last
+    /// `beginFetchAttribution`. Unlike the per-move terms these two are not
+    /// zeroed there, because `loaded.zig` reports one forward by differencing
+    /// them; so the print differences them too. Printing a cumulative span
+    /// beside a per-forward precopy/copy is how a reader divided a whole
+    /// chunk's span by one forward's batch count.
+    attribution_span_mark: u64,
+    attribution_batch_mark: u64,
     /// Host wall time, summed over moves: blocked on a bounce's previous copy
     /// (`bounce_wait_ns`), assembling the slab out of the mapping
     /// (`assemble_ns`), and issuing the copy plus its events (`issue_ns`).
@@ -1111,6 +1119,11 @@ pub const ExpertTier = struct {
     /// the copy engine owns the gap between batches.
     bounce_wait_ns: u64,
     issue_ns: u64,
+    /// Host wall time blocked in `awaitHostSlot`: a host slot is readable only
+    /// after the writeback queued into it landed, and that block is neither the
+    /// bounce wait above nor the assembly copy, so it needs its own term or it
+    /// disappears into "other".
+    host_slot_wait_ns: u64,
     /// Moves issued since `beginFetchAttribution`.
     attribution_moves: u64,
     /// Moves in batches whose timing entry existed: the denominator of the
@@ -1318,7 +1331,10 @@ pub const ExpertTier = struct {
         tier.lane_span_ns = @splat(0);
         tier.bounce_wait_ns = 0;
         tier.issue_ns = 0;
+        tier.host_slot_wait_ns = 0;
         tier.attribution_mark = 0;
+        tier.attribution_span_mark = 0;
+        tier.attribution_batch_mark = 0;
         tier.attribution_moves = 0;
         tier.timed_moves = 0;
         tier.attribution_drop_mark = 0;
@@ -2014,7 +2030,13 @@ pub const ExpertTier = struct {
         } else {
             assert(!tier.host_clean[host_slot]);
         }
+        var timer = std.time.Timer.start() catch {
+            try tier.host_written[host_slot].synchronize();
+            tier.host_clean[host_slot] = true;
+            return;
+        };
         try tier.host_written[host_slot].synchronize();
+        tier.host_slot_wait_ns += timer.read();
         tier.host_clean[host_slot] = true;
         assert(tier.host_clean[host_slot]);
     }
@@ -2276,7 +2298,7 @@ pub const ExpertTier = struct {
         assert(tier.fetch_exposed_ns <= tier.fetch_span_ns);
     }
 
-    /// Zeroes the attribution counters and marks the assembly total, so
+    /// Zeroes the attribution counters and marks the cumulative totals, so
     /// `printFetchAttribution` reports one forward rather than the process.
     pub fn beginFetchAttribution(tier: *ExpertTier) void {
         assert(tier.lanes.len == lane_count);
@@ -2288,11 +2310,45 @@ pub const ExpertTier = struct {
         tier.lane_span_ns = @splat(0);
         tier.bounce_wait_ns = 0;
         tier.issue_ns = 0;
+        tier.host_slot_wait_ns = 0;
         tier.attribution_moves = 0;
         tier.timed_moves = 0;
         tier.attribution_drop_mark = tier.fetch_timings_dropped;
         tier.fence_refills = 0;
         tier.attribution_mark = tier.assemble_ns;
+        tier.attribution_span_mark = tier.fetch_span_ns;
+        tier.attribution_batch_mark = tier.fetch_batches_timed;
+    }
+
+    /// One forward's fetch attribution: the per-move terms the counters are
+    /// zeroed for at `beginFetchAttribution`, and the two cumulative totals
+    /// differenced against the marks it left. Every field is this forward's,
+    /// which is what makes `span / batches` a valid per-batch average.
+    pub fn forwardFetchAttribution(tier: *const ExpertTier) FetchAttribution {
+        assert(tier.lanes.len == lane_count);
+        assert(tier.fetch_span_ns >= tier.attribution_span_mark);
+        assert(tier.fetch_batches_timed >= tier.attribution_batch_mark);
+        assert(tier.assemble_ns >= tier.attribution_mark);
+        assert(tier.fetch_timings_dropped >= tier.attribution_drop_mark);
+
+        return .{
+            .moves = tier.attribution_moves,
+            .timed_moves = tier.timed_moves,
+            .dropped_batches = tier.fetch_timings_dropped -
+                tier.attribution_drop_mark,
+            .batches = tier.fetch_batches_timed - tier.attribution_batch_mark,
+            .span_ns = tier.fetch_span_ns - tier.attribution_span_mark,
+            .precopy_ns = tier.fetch_precopy_ns,
+            .copy_ns = tier.fetch_copy_ns,
+            .bounce_wait_ns = tier.bounce_wait_ns,
+            .host_slot_wait_ns = tier.host_slot_wait_ns,
+            .assemble_ns = tier.assemble_ns - tier.attribution_mark,
+            .issue_ns = tier.issue_ns,
+            .fence_refills = tier.fence_refills,
+            .lane_moves = tier.lane_moves,
+            .lane_span_ns = tier.lane_span_ns,
+            .lane_batches = tier.lane_batches,
+        };
     }
 
     /// One line per forward with the fetch span split into the terms the lane
@@ -2308,37 +2364,82 @@ pub const ExpertTier = struct {
         } else {
             assert(tier.lanes.len == lane_count);
         }
-
-        const moves = tier.attribution_moves;
-        const batches = tier.fetch_batches_timed;
+        const attr = tier.forwardFetchAttribution();
+        // `span` is one measured interval per batch and `precopy`/`copy` are
+        // its two halves, so the split closes exactly. Print the check rather
+        // than assert it: a report that cannot be read is worse than one that
+        // names its own arithmetic.
+        const closes = attr.closes();
         std.debug.print(
-            "fetch: {d} moves ({d} timed, {d} dropped batches) in {d} batches, span {d} us = precopy {d} + copy {d}; host: bounce wait {d} + assemble {d} + issue {d} us, fence fallbacks {d}; lane moves [{d} {d} {d} {d}], lane span us [{d} {d} {d} {d}], lane batches [{d} {d} {d} {d}]\n",
+            "fetch: {d} moves ({d} timed, {d} dropped batches) in {d} batches, span {d} us = precopy {d} + copy {d} (closes {s}); host: bounce wait {d} + host slot wait {d} + assemble {d} + issue {d} us, fence fallbacks {d}; lane moves [{d} {d} {d} {d}], lane span us [{d} {d} {d} {d}], lane batches [{d} {d} {d} {d}]\n",
             .{
-                moves,
-                tier.timed_moves,
-                tier.fetch_timings_dropped - tier.attribution_drop_mark,
-                batches,
-                tier.fetch_span_ns / 1000,
-                tier.fetch_precopy_ns / 1000,
-                tier.fetch_copy_ns / 1000,
-                tier.bounce_wait_ns / 1000,
-                (tier.assemble_ns - tier.attribution_mark) / 1000,
-                tier.issue_ns / 1000,
-                tier.fence_refills,
-                tier.lane_moves[0],
-                tier.lane_moves[1],
-                tier.lane_moves[2],
-                tier.lane_moves[3],
-                tier.lane_span_ns[0] / 1000,
-                tier.lane_span_ns[1] / 1000,
-                tier.lane_span_ns[2] / 1000,
-                tier.lane_span_ns[3] / 1000,
-                tier.lane_batches[0],
-                tier.lane_batches[1],
-                tier.lane_batches[2],
-                tier.lane_batches[3],
+                attr.moves,
+                attr.timed_moves,
+                attr.dropped_batches,
+                attr.batches,
+                attr.span_ns / 1000,
+                attr.precopy_ns / 1000,
+                attr.copy_ns / 1000,
+                if (closes) "yes" else "NO",
+                attr.bounce_wait_ns / 1000,
+                attr.host_slot_wait_ns / 1000,
+                attr.assemble_ns / 1000,
+                attr.issue_ns / 1000,
+                attr.fence_refills,
+                attr.lane_moves[0],
+                attr.lane_moves[1],
+                attr.lane_moves[2],
+                attr.lane_moves[3],
+                attr.lane_span_ns[0] / 1000,
+                attr.lane_span_ns[1] / 1000,
+                attr.lane_span_ns[2] / 1000,
+                attr.lane_span_ns[3] / 1000,
+                attr.lane_batches[0],
+                attr.lane_batches[1],
+                attr.lane_batches[2],
+                attr.lane_batches[3],
             },
         );
+    }
+};
+
+/// One forward's fetch numbers, all of them that forward's: the counters
+/// `beginFetchAttribution` zeroes plus the cumulative totals it marks.
+/// `span_ns` is the sum over batches of `[the bounding lane's first copy, its
+/// last copy]`, and `precopy_ns`/`copy_ns` are that same interval's two halves
+/// (see `drainTiming`), so `closes()` holds for every forward that timed a
+/// batch and holds trivially for one that timed none.
+pub const FetchAttribution = struct {
+    moves: u64,
+    timed_moves: u64,
+    dropped_batches: u64,
+    batches: u64,
+    span_ns: u64,
+    precopy_ns: u64,
+    copy_ns: u64,
+    bounce_wait_ns: u64,
+    host_slot_wait_ns: u64,
+    assemble_ns: u64,
+    issue_ns: u64,
+    fence_refills: u64,
+    lane_moves: [lane_count]u64,
+    lane_span_ns: [lane_count]u64,
+    lane_batches: [lane_count]u64,
+
+    /// `span = precopy + copy` per batch, therefore per forward.
+    pub fn closes(self: FetchAttribution) bool {
+        return self.precopy_ns + self.copy_ns == self.span_ns;
+    }
+
+    /// The span per batch, in nanoseconds: zero when no batch was timed.
+    pub fn spanPerBatch(self: FetchAttribution) u64 {
+        if (self.batches == 0) {
+            assert(self.span_ns == 0);
+            return 0;
+        } else {
+            assert(self.batches > 0);
+        }
+        return self.span_ns / self.batches;
     }
 };
 
@@ -4347,6 +4448,94 @@ test "a refill waits its own slot's read marker, not the global fence" {
     try std.testing.expect(equalPattern(fetched, 0xc2));
     try std.testing.expect(equalPattern(tier.hostSlotBytes(moves[0].host_slot), 0xa0));
     try tier.swap.verify();
+}
+
+test "the fetch attribution reports one forward, not the process" {
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < 1) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= 1);
+    }
+
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+
+    // Two device slots, four host slots: two batches of two cold slabs can run
+    // as two separate forwards, the second through the host slots the first
+    // left free.
+    const geometry = SlabGeometry{
+        .slab_count = 6,
+        .slab_bytes = slab_bytes,
+        .slab_stride_bytes = placement.expertSlabStrideBytes(),
+    };
+    var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 4);
+    defer tier.deinit(std.testing.allocator);
+
+    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
+    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
+    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
+    try tier.stageColdSlab(4, 2, slabPattern(0xe4));
+    try tier.stageColdSlab(5, 3, slabPattern(0xf5));
+    try tier.swap.verify();
+
+    const compute = try cuda_context.Stream.create();
+    defer compute.destroy();
+
+    // Forward one: one batch of two moves, published before the next forward
+    // begins (the order `loaded.zig` uses).
+    var moves: [4]Move = undefined;
+    tier.beginFetchAttribution();
+    const first_planned = try tier.planLayer(&.{ 2, 3 }, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 2), first_planned);
+    try tier.prefetch(moves[0..first_planned], &compute);
+    try tier.waitReady();
+    try tier.settleFetchTimings();
+    const first = tier.forwardFetchAttribution();
+    try std.testing.expectEqual(@as(u64, 2), first.moves);
+    try std.testing.expectEqual(@as(u64, 2), first.timed_moves);
+    try std.testing.expectEqual(@as(u64, 1), first.batches);
+    try std.testing.expect(first.span_ns > 0);
+    try std.testing.expect(first.closes());
+    // The first report has no mark to subtract, so it is the cumulative total.
+    try std.testing.expectEqual(tier.fetch_span_ns, first.span_ns);
+    var moved: u64 = 0;
+    for (first.lane_moves) |count| moved += count;
+    try std.testing.expectEqual(@as(u64, 2), moved);
+
+    // Forward two: the two cold slabs still staged in host slots 2 and 3,
+    // fetched through the device slots the first forward filled.
+    tier.beginFetchAttribution();
+    const second_planned = try tier.planLayer(&.{ 4, 5 }, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 2), second_planned);
+    try tier.prefetch(moves[0..second_planned], &compute);
+    try tier.waitReady();
+    try tier.settleFetchTimings();
+    const second = tier.forwardFetchAttribution();
+    try std.testing.expectEqual(@as(u64, 2), second.moves);
+    try std.testing.expectEqual(@as(u64, 1), second.batches);
+    try std.testing.expect(second.span_ns > 0);
+    try std.testing.expect(second.closes());
+    try std.testing.expectEqual(second.span_ns, second.spanPerBatch());
+    // The regression this guards: a cumulative span beside per-forward terms
+    // makes the second report as large as the process's total and `span /
+    // batches` a whole-chunk average over one forward's batches.
+    try std.testing.expect(second.span_ns < tier.fetch_span_ns);
+    try std.testing.expectEqual(
+        tier.fetch_span_ns,
+        first.span_ns + second.span_ns,
+    );
+    try std.testing.expectEqual(
+        tier.fetch_batches_timed,
+        first.batches + second.batches,
+    );
 }
 
 test "a two-move batch fetches both slabs, not the last one twice" {

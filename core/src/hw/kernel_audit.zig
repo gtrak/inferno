@@ -2,17 +2,31 @@
 //!
 //! `kernel.Function.launch` brackets every launch with an event pair while a
 //! forward is in flight, and `exec.Model.forward` dumps the aggregate for the
-//! first one-token forward, then switches the recorder off. Enabled only by
+//! first forward of `INFERNO_KERNEL_AUDIT_TOKENS` tokens (one by default — a
+//! decode step), then switches the recorder off. Enabled only by
 //! `INFERNO_KERNEL_AUDIT=1`; with the variable unset the hook is one
 //! `getenv`-cached branch per launch.
 //!
 //! It is diagnostic, not a harness: recording an event costs GPU time, so the
 //! numbers it reports are inflated relative to a clean run and the ranked
 //! order, not the absolute total, is what it is for.
+//!
+//! Two widenings keep it usable on a prefill chunk, which launches ~1.3 M
+//! kernels in one forward (measured, 448 tokens):
+//!
+//! * `INFERNO_KERNEL_AUDIT_STRIDE=N` records every Nth launch. A 1.3 M-launch
+//!   forward cannot hold an event pair per launch, and a uniform stride is a
+//!   sample of the whole chunk rather than the first few layers.
+//! * `INFERNO_KERNEL_AUDIT_HOST=1` counts launches and accumulates the **host**
+//!   time inside the driver's launch call, with no device events at all. That
+//!   is the term a host-paced forward is paced by, and it can be measured on
+//!   the full forward.
 
 const std = @import("std");
 
 const context = @import("cuda_context.zig");
+
+const assert = std.debug.assert;
 
 /// Launches one step may record before the rest are dropped. A 48-layer decode
 /// step is ~1,400 launches; the bound leaves room and the drop count is
@@ -30,6 +44,18 @@ const Entry = struct {
 
 /// 0 = the environment has not been read yet, 1 = off, 2 = on.
 var status: u8 = 0;
+/// The forward length the dump is for: one token (a decode step) unless
+/// `INFERNO_KERNEL_AUDIT_TOKENS` names a prefill chunk. Read once with the
+/// status, so the hook stays one branch per launch.
+var dump_tokens: u32 = 1;
+/// `INFERNO_KERNEL_AUDIT_STRIDE`: record every Nth launch (`0` = the next one
+/// takes no event pair). One means every launch, the only setting a decode
+/// step needs.
+var sample_stride: u32 = 1;
+var since_record: u32 = 0;
+/// Whether the launch currently in flight took an event pair, so `end` closes
+/// the right entry when a launch was skipped by the stride.
+var open_record = false;
 /// Whether launches are being recorded right now (false after the dump).
 var recording = false;
 /// Whether the one dump has happened.
@@ -38,20 +64,68 @@ var entries: [entry_max]Entry = undefined;
 var count: usize = 0;
 var dropped: usize = 0;
 
-fn active() bool {
-    if (status == 0) {
-        status = if (std.posix.getenv("INFERNO_KERNEL_AUDIT") != null) 2 else 1;
-        recording = status == 2;
+/// Reads the environment once: how long a forward the dump is for, the event
+/// stride, and whether the host side is on. Both entry points call it, because
+/// the host side must be able to name a 448-token forward with the event audit
+/// switched off.
+fn readSettings() void {
+    if (status != 0) return;
+    status = if (std.posix.getenv("INFERNO_KERNEL_AUDIT") != null) 2 else 1;
+    recording = status == 2;
+    if (std.posix.getenv("INFERNO_KERNEL_AUDIT_TOKENS")) |text| {
+        dump_tokens = std.fmt.parseInt(u32, text, 10) catch 1;
     }
+    if (std.posix.getenv("INFERNO_KERNEL_AUDIT_STRIDE")) |text| {
+        sample_stride = std.fmt.parseInt(u32, text, 10) catch 1;
+        if (sample_stride == 0) sample_stride = 1;
+    }
+    host_status = if (std.posix.getenv(host_variable) != null) 2 else 1;
+}
+
+fn active() bool {
+    readSettings();
     return recording;
+}
+
+/// Host issue accounting, independent of the event audit: one timer on each
+/// side of the driver's launch call while `INFERNO_KERNEL_AUDIT_HOST=1`. It is
+/// the only term measurable on a 1.3 M-launch forward, and it needs no GPU
+/// memory at all.
+const host_variable = "INFERNO_KERNEL_AUDIT_HOST";
+/// 0 = unread, 1 = off, 2 = on.
+var host_status: u8 = 0;
+var host_launches: u64 = 0;
+var host_ns: u64 = 0;
+var host_reported = false;
+
+/// Whether the host side of the hook is on.
+pub fn hostActive() bool {
+    readSettings();
+    return host_status == 2;
+}
+
+/// Adds one launch's host time; the caller owns the timer and only calls this
+/// when `hostActive` is true.
+pub fn noteHostLaunch(nanoseconds: u64) void {
+    assert(hostActive());
+    host_launches += 1;
+    host_ns += nanoseconds;
 }
 
 /// Starts a fresh buffer for one forward. Does nothing unless auditing is on
 /// and the single dump has not happened yet.
 pub fn beginStep() void {
+    if (hostActive()) {
+        host_launches = 0;
+        host_ns = 0;
+    } else {
+        assert(!hostActive());
+    }
     if (!active()) return;
     count = 0;
     dropped = 0;
+    since_record = 0;
+    open_record = false;
 }
 
 /// Records the start event of one launch.
@@ -61,12 +135,21 @@ pub fn begin(
     block: [3]u32,
     stream: context.Stream,
 ) void {
+    open_record = false;
     if (!active()) return;
+    since_record += 1;
+    if (sample_stride > 1 and since_record % sample_stride != 0) {
+        // Outside the sample: not a drop, a stride. The dump's `dropped`
+        // count is launches the event budget could not hold, which is a
+        // different and much smaller number.
+        return;
+    }
     if (count == entry_max) {
         dropped += 1;
         return;
     }
     const index = count;
+    open_record = true;
     count += 1;
     entries[index] = .{ .name = name, .grid = grid, .block = block };
     entries[index].start = context.Event.create() catch {
@@ -80,6 +163,8 @@ pub fn begin(
 
 /// Records the end event of the launch `begin` most recently opened.
 pub fn end(stream: context.Stream) void {
+    if (!open_record) return;
+    open_record = false;
     if (!active()) return;
     if (count == 0) return;
     const index = count - 1;
@@ -96,7 +181,18 @@ pub fn end(stream: context.Stream) void {
 /// Dumps the aggregate of the step that just ran, when `tokens` is one and the
 /// audit has not dumped yet.
 pub fn endStep(tokens: u32) void {
-    if (!active() or dumped or tokens != 1) return;
+    if (hostActive() and tokens == dump_tokens and !host_reported) {
+        host_reported = true;
+        std.debug.print(
+            "kernel audit host: {d} launches issued, host launch time {d} us ({d} ns each)\n",
+            .{
+                host_launches,
+                host_ns / 1000,
+                if (host_launches == 0) 0 else host_ns / host_launches,
+            },
+        );
+    }
+    if (!active() or dumped or tokens != dump_tokens) return;
     dumped = true;
     recording = false;
     defer destroyAll();
