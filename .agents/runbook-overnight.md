@@ -445,3 +445,22 @@ tuning, and it is the evidence that makes scale-out a decision rather than an as
 EP=4 residency (I-059 + the 4-rank wiring, 68 GB of experts over 4 x 16.66 GB — marginal, which is why FP8 dense and
 tight KV matter), then re-run the same attribution. Only then does the ladder's higher rungs (decode <= 30 <= 15 <= 8 ms)
 mean anything at 4-rank.
+
+## LANE QUEUE (so the pipeline never idles) — updated 2026-12-02
+
+**Rule learned the hard way (user asked "why did you stop?"):** never end a turn with an idle GPU while a lane is queued.
+Merging a lane is not the end of a cycle; dispatching the next one is.
+
+State: main `2daa04e`. Decode **179.7 ms/token (5.6 tok/s)**, prefill **61.4 ms/token (16.3 tok/s)**; GPU execution ~85 ms
+of the step, fetch exposed ~70, host assembly ~51. Basalt (the competitor) is stopped; the box is ours.
+
+| # | lane | measured headroom | gate |
+|---|---|---|---|
+| 1 | **Y (in flight, `a03732d8`)** `gemv_nvfp4_f32` rows/block + `moe_router_topk` threaded | 20.2 + 6.3 ms | bit-identity split vs unsplit; audit `each` µs before/after |
+| 2 | hyper combine/norm still 1 block | 7.9 ms | same |
+| 3 | **I-066** `real_layers` fails at baseline + the gate skips it | blind spot, not speed | verdict by inspection, named skip |
+| 4 | re-audit: GPU execution vs fetch exposed vs host assembly | attribution | the audit instrument is in-tree |
+| 5 | then decide FP8 dense (I-057) / TP=4 (scale) / MTP (I-058) on the *ratio*, now that decode has moved 5.6 tok/s | — | user's sequencing: base speed first |
+
+**Measurement rule from stage 40:** a wall delta under ~10 ms is not evidence — the fetch spread is ±10 ms. Use per-launch
+device events for anything smaller; keep the wall medians for the campaign-level number.
