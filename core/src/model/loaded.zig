@@ -4759,6 +4759,7 @@ pub const Model = struct {
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
+        if (self.tier) |*tier| tier.beginFetchAttribution();
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
@@ -4806,6 +4807,7 @@ pub const Model = struct {
                 std.debug.print("loaded: fetch timings: {s}\n", .{@errorName(err)});
                 return BindError.Driver;
             };
+            multi.ExpertTier.printFetchAttribution(tier);
         } else {
             assert(self.tier == null);
         }
