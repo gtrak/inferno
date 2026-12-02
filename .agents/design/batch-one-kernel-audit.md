@@ -161,3 +161,57 @@ first 16 repeated 28 times, six samples per run), `perfbench --scenario forward 
 two runs each side: candidate **21,594.8 / 21,602.3 ms**, shipped scalar **21,600.3 / 21,604.8 ms**
 (stage 41's baseline 21,608.5 ms). All four are within 14 ms (0.06 %), the fetch notes are identical
 (9,357 slabs, 57.7 MB moved, 7.0 ms exposed), and the spreads overlap - no prefill cost either way.
+
+### stage 43: the hyper combine and norm (FIXED)
+
+The instrument confirms both were still one block at one token: `ew_hyper_norm_bf16` grid 1x1,
+`ew_hyper_combine_bf16` grid 1x1, 97 launches each (48 layers x 2 blocks + the final mixer),
+**11.6 us and 24.0 us each, 1.120 + 2.323 ms of the step**. With the already-split down/up launches
+(25.3 + 19.9 us) the family was **7.83 ms**.
+
+**Norm: one block per stream.** The fused block ran the four stream reductions in series; the streams
+are independent and each is a 2560-term block sum. A block now owns one stream with the same 256
+threads, the same `i = threadIdx.x; i += 256` indices and the same `ew_block_sum` tree, so its sum is
+the fused sum bit for bit; only the block changes. **11.6 -> 4.0 us each, 1.120 -> 0.389 ms.** At
+~3.5 us of launch floor most of what is left is launch.
+
+**Combine: the `hidden` outputs over the grid, one block per injection stream.** The mixed mean is
+one independent `h` per output, so blocks partition `h` by their own thread and grid stride - the
+per-`h` four-term sum is untouched. The injection is the part with an order that cannot be split: one
+stream is one warp-strided lane chain (`i = lane; i += 32`) followed by `ew_warp_sum`, so a single
+stream's dot cannot be divided across blocks without reordering its 320-term accumulation. It does
+not need to be: the streams are independent, so block `b` gives stream `b` to warp 0, whose lanes
+walk the same indices and the same tree. **24.0 -> 15.8-15.9 us each, 2.323 -> 1.536-1.541 ms.**
+A single dot's sequential lane chain is what remains (~12 us of the 15.9), and it is exactly what
+the order forbids splitting; more blocks would only duplicate or reorder it.
+
+| kernel | grid before -> after | each before -> after | step before -> after |
+|---|---|---|---|
+| `ew_hyper_norm_bf16` | 1x1 -> 4x1 | 11.6 -> 4.0/4.1 us | 1.120 -> 0.389/0.400 ms |
+| `ew_hyper_combine_bf16` | 1x1 -> 10x1 | 24.0 -> 15.9/15.8 us | 2.323 -> 1.541/1.536 ms |
+| hyper family (4 launches) | | | **7.83 -> 6.32/6.33 ms** |
+
+Two audit runs after the change, one before, same instrument and box (clocks recorded, not compared).
+The whole-step GPU sum is **not** a control here: 66.61 ms before and 65.76 / 67.71 ms after, a
+1.95 ms spread that swamps the 1.50 ms the two kernels actually released. The per-launch pair is the
+evidence, and it moves by 2.9x and 1.5x, far outside the run-to-run spread of these two groups
+(combine 1.536/1.541, norm 0.389/0.400). Decode wall medians 171.87 -> 172.83 ms are **not evidence**:
+the fetch's exposed span moves +-10 ms between runs and the step is fetch-dominated.
+
+**Byte identity** is the shipped gate, unchanged: `the split decode block is bit-identical to the
+fused hyper-connection` compares both `mixed` and `injection` as bytes at the production shape
+(1 token, 2560 hidden, 4 streams, 320 lowrank) and passed on the split grids - the block partition
+and the warp-`c` assignment change no arithmetic. The bf16 oracle tests are unchanged at 1e-7 rel rms.
+
+**Prefill measured both ways, because the split is decode-only and the fused one-block-per-token
+kernel is what prefill still runs.** 448 ids (the trace's first 16 repeated 28 times), six samples
+per run, two runs each side: baseline **21,607.2 / 21,622.1 ms**, candidate **21,599.5 / 21,607.8
+ms**. All four inside 23 ms (0.1 %) and the fetch notes are identical (9,357 slabs, 57.7 MB moved,
+7.0 ms exposed). No prefill path is touched: `launchHyperMixBf16` still gates the split on
+`tokens == 1`.
+
+**Real checkpoint after the change:** prompt A `279, 2614, 10895, 11, 321, 3019, 25522, 1518`,
+cold fetches 3,617 prefill / 1,511 decode, GDN block rel_rms 4.127e-3 - all unchanged. The
+`real_layers` routed-MoE check then fails on the cold-slab tier (rel_rms 9.876e-1, "wrong expert's
+bytes"), and it fails with the same numbers on the pre-change tree, so it is a pre-existing tier
+failure, not this split.

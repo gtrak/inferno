@@ -880,7 +880,10 @@ pub fn hyperScratchBytes(hidden: u32, streams: u32, lowrank: u32) u64 {
 /// expressions with the same per-output dot order across `lowrank` and
 /// `hyper` output rows, so the result is bit-identical to the fused kernel
 /// (the two are tested against each other) and only the block that computes
-/// an output changes.
+/// an output changes. The norm gives each stream its own block, because the
+/// four stream reductions the fused block runs in series are independent; the
+/// combine spreads the independent `hidden` outputs over the grid and gives
+/// each injection stream its own block, because one stream is one warp.
 pub fn launchHyperMixDecode(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -902,8 +905,13 @@ pub fn launchHyperMixDecode(
         unreachable;
     const up_blocks = std.math.divCeil(u32, hyper, hyper_warps) catch
         unreachable;
+    const mixed_blocks = std.math.divCeil(u32, shape.hidden, norm_threads) catch
+        unreachable;
+    const combine_blocks = @max(shape.streams, mixed_blocks);
     assert(down_blocks > 0);
     assert(up_blocks > 0);
+    assert(mixed_blocks > 0);
+    assert(combine_blocks >= shape.streams);
 
     {
         var input = tensors.input;
@@ -922,7 +930,7 @@ pub fn launchHyperMixDecode(
         };
         assert(parameters.len == 6);
         try kernels.hyper_norm_bf16.launch(
-            .{ 1, 1, 1 },
+            .{ shape.streams, 1, 1 },
             .{ norm_threads, 1, 1 },
             normSharedBytes(),
             stream,
@@ -994,7 +1002,7 @@ pub fn launchHyperMixDecode(
         };
         assert(parameters.len == 7);
         try kernels.hyper_combine_bf16.launch(
-            .{ 1, 1, 1 },
+            .{ combine_blocks, 1, 1 },
             .{ norm_threads, 1, 1 },
             0,
             stream,
