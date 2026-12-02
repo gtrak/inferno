@@ -50,6 +50,14 @@ const split_warps: u32 = 2;
 const split_block_threads: u32 = split_warps * warp_threads;
 const split_rows_per_block: u32 = split_warps * (warp_threads / lanes_per_row);
 
+/// Activation rows one pass of the token-tiled forms accumulates at once
+/// (`gemv_tile_tokens` in `kernels/gemv.cu`). Those kernels put the weight rows
+/// on the grid and the token in the inner loop, so each decoded weight is used
+/// `tile_tokens` times instead of once; a caller switches to them when its row
+/// count fills at least one tile, so the tile can never waste more arithmetic
+/// than the reuse saves.
+pub const tile_tokens: u32 = 16;
+
 /// Largest decode batch the batched kernel specialises for.
 const max_decode_batch: u32 = 32;
 
@@ -215,9 +223,12 @@ pub const Kernels = struct {
     nvfp4_f32: kernel.Function,
     nvfp4_f32_split: kernel.Function,
     nvfp4_f32_split_rows: kernel.Function,
+    nvfp4_f32_split_rows_tiled: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
+    bf16_rows_tiled: kernel.Function,
+    bf16_rows_tiled_f32: kernel.Function,
     bf16_rows_f32: kernel.Function,
     stream_read: kernel.Function,
 
@@ -236,9 +247,12 @@ pub const Kernels = struct {
             .nvfp4_f32 = try module.function("gemv_nvfp4_f32"),
             .nvfp4_f32_split = try module.function("gemv_nvfp4_f32_split"),
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
+            .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
+            .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
+            .bf16_rows_tiled_f32 = try module.function("gemv_bf16_rows_tiled_f32"),
             .bf16_rows_f32 = try module.function("gemv_bf16_rows_f32"),
             .stream_read = try module.function("gemv_stream_read"),
         };
@@ -264,6 +278,16 @@ fn gridRows(n: u32, rows: u32) u32 {
     assert(blocks > 0);
     assert(blocks <= n);
     return blocks;
+}
+
+/// Token passes a tiled launch runs: the fast axis of its grid.
+fn gridTokenPasses(m: u32) u32 {
+    assert(m > 0);
+
+    const passes = (m + tile_tokens - 1) / tile_tokens;
+    assert(passes > 0);
+    assert(passes <= m);
+    return passes;
 }
 
 /// A sub-view of a device buffer beginning `offset` bytes in.
@@ -589,6 +613,95 @@ pub fn launchGemvNvfp4F32SplitRows(
     );
 }
 
+/// Launches `gemv_nvfp4_f32_split_rows_tiled`: the same product with the weight
+/// fetch amortised over `tile_tokens` activation rows.
+///
+/// The two kernels produce identical words per row - the tiled one keeps the
+/// eight-lane split, the ascending unit order and the two-scale `fmaf` pair, and
+/// adds only a per-token accumulator (the test `the token-tiled gemv is
+/// bit-identical to the row-batched one` compares both forms' bytes). What it
+/// removes is the re-read: the row-batched form streams the weight once per
+/// activation row, which a 448-token chunk paid 594.5 GB of expert traffic for
+/// against 25.9 GB of distinct slabs.
+///
+/// The grid's fast axis is the token pass, so one row tile's passes are
+/// consecutive blocks and the tile is fetched once from DRAM.
+pub fn launchGemvNvfp4F32SplitRowsTiled(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight_packed: *const cuda_context.DeviceBuffer,
+    weight_scales: *const cuda_context.DeviceBuffer,
+    weight_scale_2: f32,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    m: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(m > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(weight_scale_2 > 0);
+    assert(y_row_stride > 0);
+    assert(weight_packed.pointer % vector_alignment == 0);
+    assert(weight_scales.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(weight_packed.bytes >= @as(u64, n) * (k / 2));
+    assert(weight_scales.bytes >= @as(u64, n) * (k / nvfp4_block_elems));
+    assert(x.bytes >= @as(u64, k) * f32_bytes);
+    if (x_rows) |rows| {
+        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
+    }
+    if (y_rows) |rows| {
+        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
+        assert(y.bytes >= @as(u64, n) * f32_bytes);
+    } else {
+        assert(y_row_stride >= 1);
+        assert(y.bytes >= ((@as(u64, m) - 1) * y_row_stride + 1) * n * f32_bytes);
+    }
+
+    var packed_arg = weight_packed.pointer;
+    var scales_arg = weight_scales.pointer;
+    var scale_2_arg = weight_scale_2;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var m_arg: c_int = @intCast(m);
+    var x_rows_arg: u64 = if (x_rows) |rows| rows.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |rows| rows.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&packed_arg),
+        @ptrCast(&scales_arg),
+        @ptrCast(&scale_2_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&m_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.nvfp4_f32_split_rows_tiled.launch(
+        .{ gridTokenPasses(m), gridRows(n, split_rows_per_block), 1 },
+        .{ split_block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
 /// Launches one NVFP4 f32 GEMV: `function` covers `rows` output rows per block
 /// on `threads` threads. Both binaries of that pair agree with `kernels/gemv.cu`
 /// (`gemv_rows_per_block` and `gemv_split_warps`), and the grid is derived here
@@ -875,6 +988,145 @@ pub fn launchGemvBf16RowsF32(
 
     try kernels.bf16_rows_f32.launch(
         .{ gridRows(n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_bf16_rows_tiled`: `gemv_bf16_rows`'s product with the weight
+/// fetch amortised over `tile_tokens` activation rows.
+///
+/// Same arguments, same output words: the tiled kernel keeps the eight-lane
+/// split, the ascending unit order, `dot_bf16_8`'s eight `fmaf` calls and the
+/// `reduce_row_group` butterfly, and only interleaves the passes' tokens. It is
+/// chosen when `rows` fills a tile (`tile_tokens`), so the tile's padding can
+/// never cost more arithmetic than the reuse saves; a one-row decode launch
+/// keeps `gemv_bf16_rows`.
+pub fn launchGemvBf16RowsTiled(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(k % lanes_per_row == 0);
+    assert(rows > 0);
+    assert(y_row_stride > 0);
+    assert(weight.bytes >= @as(u64, n) * k * bf16_bytes);
+    assert(x.bytes >= @as(u64, rows) * k * bf16_bytes);
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, n) * bf16_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + n) * bf16_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 9);
+
+    try kernels.bf16_rows_tiled.launch(
+        .{ gridTokenPasses(rows), gridRows(n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_bf16_rows_tiled_f32`: the head's f32 product tiled the same
+/// way, written `y_row_stride` elements apart from `y_first`.
+pub fn launchGemvBf16RowsF32Tiled(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(k % lanes_per_row == 0);
+    assert(rows > 0);
+    assert(y_row_stride >= y_first + n);
+    assert(weight.bytes >= @as(u64, n) * k * bf16_bytes);
+    assert(x.bytes >= @as(u64, rows) * k * bf16_bytes);
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(y.pointer % vector_alignment == 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first + n) *
+            f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.bf16_rows_tiled_f32.launch(
+        .{ gridTokenPasses(rows), gridRows(n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -2868,6 +3120,436 @@ test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 13);
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 5);
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
+}
+
+/// Byte-for-byte comparison of the **token-tiled** bf16 kernel against the
+/// row-batched one it replaces, at one shape and `m` rows: gathered and
+/// scattered, `y_row_stride` apart, and the head's f32 form. The two kernels
+/// change only when a token's term is added inside its own ascending sum, so
+/// every output word must be the row-batched kernel's word.
+fn checkBf16TiledAgrees(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.k % lanes_per_row == 0);
+    assert(m >= tile_tokens);
+
+    const allocator = std.testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x00b6_7200 + shape.n + m);
+    const random = random_state.random();
+
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    fillNormal(random, rows_host, activation_scale);
+    const x_bits = try allocator.alloc(u16, rows_host.len);
+    defer allocator.free(x_bits);
+    for (rows_host, x_bits) |value, *bits| bits.* = quant.f32_to_bf16(value);
+
+    const weights_host = try allocator.alloc(f32, @as(usize, shape.n) * shape.k);
+    defer allocator.free(weights_host);
+    fillNormal(random, weights_host, weight_scale);
+    const weight_bits = try allocator.alloc(u16, weights_host.len);
+    defer allocator.free(weight_bits);
+    for (weights_host, weight_bits) |value, *bits| bits.* = quant.f32_to_bf16(value);
+
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, std.mem.sliceAsBytes(weight_bits));
+    defer weights_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(x_bits));
+    defer x.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+
+    const product_bytes = allocBytes(@as(u64, shape.n) * m * bf16_bytes);
+    const batched = try cuda_context.DeviceBuffer.allocate(product_bytes);
+    defer batched.free();
+    const tiled = try cuda_context.DeviceBuffer.allocate(product_bytes);
+    defer tiled.free();
+    try launchGemvBf16Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &batched,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvBf16RowsTiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &tiled,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+
+    const row_stride: u32 = shape.n + 5;
+    const strided_bytes = allocBytes(@as(u64, m) * row_stride * bf16_bytes);
+    const strided_batched = try cuda_context.DeviceBuffer.allocate(strided_bytes);
+    defer strided_batched.free();
+    const strided_tiled = try cuda_context.DeviceBuffer.allocate(strided_bytes);
+    defer strided_tiled.free();
+    try launchGemvBf16Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &strided_batched,
+        null,
+        row_stride,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvBf16RowsTiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &strided_tiled,
+        null,
+        row_stride,
+        shape.n,
+        shape.k,
+        m,
+    );
+
+    const head_stride: u32 = shape.n + 3;
+    const head_first: u32 = 2;
+    const head_bytes = allocBytes(@as(u64, m) * head_stride * f32_bytes);
+    const head_batched = try cuda_context.DeviceBuffer.allocate(head_bytes);
+    defer head_batched.free();
+    const head_tiled = try cuda_context.DeviceBuffer.allocate(head_bytes);
+    defer head_tiled.free();
+    try launchGemvBf16RowsF32(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &head_batched,
+        null,
+        head_stride,
+        head_first,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvBf16RowsF32Tiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &x,
+        source_device,
+        &head_tiled,
+        null,
+        head_stride,
+        head_first,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try harness.stream.synchronize();
+
+    const batched_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(batched_host);
+    const tiled_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(tiled_host);
+    const strided_batched_host = try allocator.alloc(u16, @as(usize, m) * row_stride);
+    defer allocator.free(strided_batched_host);
+    const strided_tiled_host = try allocator.alloc(u16, @as(usize, m) * row_stride);
+    defer allocator.free(strided_tiled_host);
+    const head_batched_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
+    defer allocator.free(head_batched_host);
+    const head_tiled_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
+    defer allocator.free(head_tiled_host);
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &tiled, std.mem.sliceAsBytes(tiled_host));
+    try download(&harness.stream, &strided_batched, std.mem.sliceAsBytes(strided_batched_host));
+    try download(&harness.stream, &strided_tiled, std.mem.sliceAsBytes(strided_tiled_host));
+    try download(&harness.stream, &head_batched, std.mem.sliceAsBytes(head_batched_host));
+    try download(&harness.stream, &head_tiled, std.mem.sliceAsBytes(head_tiled_host));
+
+    // Non-vacuity: the tiled launch wrote its own buffer and its rows differ,
+    // so a tiled kernel that wrote nothing (or one row repeatedly) cannot pass
+    // by agreeing with a matrix of zeros.
+    var magnitude: u16 = 0;
+    for (tiled_host) |bits| magnitude = @max(magnitude, bits & 0x7fff);
+    try std.testing.expect(magnitude > 0);
+    var distinct = false;
+    for (0..m) |index| {
+        if (!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(tiled_host[index * shape.n ..][0..shape.n]),
+            std.mem.sliceAsBytes(tiled_host[0..shape.n]),
+        )) distinct = true;
+    }
+    try std.testing.expect(distinct or m == 1);
+
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(batched_host), std.mem.sliceAsBytes(tiled_host))) {
+        std.debug.print(
+            "  FAIL bf16 tiled {d}x{d} m={d}: gathered+scattered bytes differ\n",
+            .{ shape.n, shape.k, m },
+        );
+        return error.Bf16TiledMismatch;
+    }
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(strided_batched_host), std.mem.sliceAsBytes(strided_tiled_host))) {
+        std.debug.print(
+            "  FAIL bf16 tiled strided {d}x{d} m={d}: bytes differ\n",
+            .{ shape.n, shape.k, m },
+        );
+        return error.Bf16TiledMismatch;
+    }
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(head_batched_host), std.mem.sliceAsBytes(head_tiled_host))) {
+        std.debug.print(
+            "  FAIL bf16 tiled f32 head {d}x{d} m={d}: bytes differ\n",
+            .{ shape.n, shape.k, m },
+        );
+        return error.Bf16TiledMismatch;
+    }
+    std.debug.print(
+        "  bf16 tiled {d}x{d} m={d}: byte-identical to the row-batched form " ++
+            "(gathered + scattered, strided, f32 head)\n",
+        .{ shape.n, shape.k, m },
+    );
+}
+
+/// Byte-for-byte comparison of the **token-tiled** NVFP4 split kernel against
+/// the row-batched one, at one shape and `m` rows: gathered and scattered, and
+/// the `[gate | up]` interleave the slab MoE writes through.
+fn checkNvfp4F32TiledAgrees(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % 32 == 0);
+    assert(m >= tile_tokens);
+
+    const allocator = std.testing.allocator;
+    const packed_bytes = @as(usize, shape.n) * (shape.k / 2);
+    const scale_bytes = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+    const packed_weights = try allocator.alloc(u8, packed_bytes);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, scale_bytes);
+    defer allocator.free(scales);
+    const original = try allocator.alloc(f32, shape.k);
+    defer allocator.free(original);
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+
+    var random_state = std.Random.DefaultPrng.init(0x006a_7200 + shape.n + m);
+    const random = random_state.random();
+    fillNormal(random, rows_host, activation_scale);
+    const weight_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    for (0..shape.n) |row| {
+        fillNormal(random, original, weight_scale);
+        quantiseNvfp4Row(
+            original,
+            packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
+            scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+            weight_scale_2,
+        );
+    }
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, packed_weights);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+
+    const product_bytes = allocBytes(@as(u64, shape.n) * m * f32_bytes);
+    const batched = try cuda_context.DeviceBuffer.allocate(product_bytes);
+    defer batched.free();
+    const tiled = try cuda_context.DeviceBuffer.allocate(product_bytes);
+    defer tiled.free();
+    try launchGemvNvfp4F32SplitRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &batched,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvNvfp4F32SplitRowsTiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &tiled,
+        destination_device,
+        1,
+        shape.n,
+        shape.k,
+        m,
+    );
+
+    // The `[gate | up]` interleave: gate at `2 * b`, up at `2 * b + 1`.
+    const interleave_stride: u32 = 2 * shape.n;
+    const interleave_bytes = allocBytes(@as(u64, m) * interleave_stride * f32_bytes);
+    const interleave_batched = try cuda_context.DeviceBuffer.allocate(interleave_bytes);
+    defer interleave_batched.free();
+    const interleave_tiled = try cuda_context.DeviceBuffer.allocate(interleave_bytes);
+    defer interleave_tiled.free();
+    try launchGemvNvfp4F32SplitRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &interleave_batched,
+        null,
+        2,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try launchGemvNvfp4F32SplitRowsTiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        weight_scale_2,
+        &x,
+        source_device,
+        &interleave_tiled,
+        null,
+        2,
+        shape.n,
+        shape.k,
+        m,
+    );
+    try harness.stream.synchronize();
+
+    const batched_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
+    defer allocator.free(batched_host);
+    const tiled_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
+    defer allocator.free(tiled_host);
+    const interleave_batched_host = try allocator.alloc(f32, @as(usize, m) * interleave_stride);
+    defer allocator.free(interleave_batched_host);
+    const interleave_tiled_host = try allocator.alloc(f32, @as(usize, m) * interleave_stride);
+    defer allocator.free(interleave_tiled_host);
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &tiled, std.mem.sliceAsBytes(tiled_host));
+    try download(&harness.stream, &interleave_batched, std.mem.sliceAsBytes(interleave_batched_host));
+    try download(&harness.stream, &interleave_tiled, std.mem.sliceAsBytes(interleave_tiled_host));
+
+    var magnitude: f32 = 0.0;
+    for (tiled_host) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0.0);
+    var distinct = false;
+    for (0..m) |index| {
+        if (tiled_host[index * shape.n] != tiled_host[0]) distinct = true;
+    }
+    try std.testing.expect(distinct or m == 1);
+
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(batched_host), std.mem.sliceAsBytes(tiled_host))) {
+        std.debug.print(
+            "  FAIL nvfp4 tiled {d}x{d} m={d}: gathered+scattered bytes differ\n",
+            .{ shape.n, shape.k, m },
+        );
+        return error.Nvfp4TiledMismatch;
+    }
+    if (!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(interleave_batched_host),
+        std.mem.sliceAsBytes(interleave_tiled_host),
+    )) {
+        std.debug.print(
+            "  FAIL nvfp4 tiled {d}x{d} m={d}: [gate | up] interleave differs\n",
+            .{ shape.n, shape.k, m },
+        );
+        return error.Nvfp4TiledMismatch;
+    }
+    std.debug.print(
+        "  nvfp4 tiled {d}x{d} m={d}: byte-identical to the row-batched form " ++
+            "(gathered + scattered, and the [gate | up] interleave)\n",
+        .{ shape.n, shape.k, m },
+    );
+}
+
+test "the token-tiled bf16 gemv is bit-identical to the row-batched one" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_bf16_rows_tiled",
+        std.mem.span(harness.kernels.bf16_rows_tiled.name),
+    );
+    try std.testing.expect(harness.kernels.bf16_rows_tiled.handle !=
+        harness.kernels.bf16_rows.handle);
+
+    // One tile exactly (no padding), a route that half-fills the second tile,
+    // and a chunk of the GDN block's z projection: the shapes the dense path
+    // launches at a 448-token prefill.
+    try checkBf16TiledAgrees(&harness, .{ .n = 2560, .k = 640 }, tile_tokens);
+    try checkBf16TiledAgrees(&harness, .{ .n = 2560, .k = 640 }, tile_tokens + 7);
+    try checkBf16TiledAgrees(&harness, .{ .n = 6144, .k = 2560 }, 37);
+    // One whole 448-token chunk of the GDN block's z projection, the shape the
+    // dense path actually launches.
+    try checkBf16TiledAgrees(&harness, .{ .n = 6144, .k = 2560 }, 448);
+}
+
+test "the token-tiled f32 nvfp4 gemv is bit-identical to the row-batched one" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_rows_tiled",
+        std.mem.span(harness.kernels.nvfp4_f32_split_rows_tiled.name),
+    );
+    try std.testing.expect(harness.kernels.nvfp4_f32_split_rows_tiled.handle !=
+        harness.kernels.nvfp4_f32_split_rows.handle);
+
+    // An expert's gate/up rows at one tile, the 23 rows the 448-token chunk's
+    // route averages, and a route long enough for three passes.
+    try checkNvfp4F32TiledAgrees(&harness, .{ .n = 640, .k = 2560 }, tile_tokens);
+    try checkNvfp4F32TiledAgrees(&harness, .{ .n = 640, .k = 2560 }, 23);
+    try checkNvfp4F32TiledAgrees(&harness, .{ .n = 640, .k = 2560 }, 37);
+    // A whole 448-token chunk routing to one expert: 28 passes, the longest
+    // pass loop the slab MoE can issue.
+    try checkNvfp4F32TiledAgrees(&harness, .{ .n = 640, .k = 2560 }, 448);
 }
 
 /// Median nanoseconds of one launch of `function` at `shape`, one device event

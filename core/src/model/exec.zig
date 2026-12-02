@@ -826,6 +826,62 @@ pub fn embeddingRow(table: []const u8, id: u32, width: u32) ?[]const u8 {
     return table[at..][0..span];
 }
 
+/// The dense projections' bf16 product over `rows` activation rows: the
+/// token-tiled kernel when the rows fill a tile, the row-batched one otherwise.
+///
+/// Both kernels write the same bytes (the tiling changes only when a token's
+/// term is added inside its own ascending sum), so the choice is purely about
+/// the weight fetch: `gemv_bf16_rows` streams the weight once per activation
+/// row, and a 448-token chunk read 1,574.9 GB of dense weights for 3.515 GB of
+/// distinct ones (stage 52). One row - a decode step - keeps the row-batched
+/// kernel, where a tile would be all padding.
+fn launchBf16Rows(
+    kernels: *const gemv.Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    row_width: u32,
+    n: u32,
+    k: u32,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(n > 0);
+    assert(k > 0);
+
+    if (rows >= gemv.tile_tokens) {
+        try gemv.launchGemvBf16RowsTiled(
+            kernels,
+            stream,
+            weight,
+            x,
+            null,
+            y,
+            null,
+            row_width,
+            n,
+            k,
+            rows,
+        );
+    } else {
+        assert(rows < gemv.tile_tokens);
+        try gemv.launchGemvBf16Rows(
+            kernels,
+            stream,
+            weight,
+            x,
+            null,
+            y,
+            null,
+            row_width,
+            n,
+            k,
+            rows,
+        );
+    }
+}
+
 /// BF16 bytes to f32 values. Exact: BF16 is the high half of an f32, so this
 /// widens and never rounds — the only rounding in the path is the kernel's own
 /// BF16 output, which is what the checkpoint's dtype asks for.
@@ -2808,22 +2864,41 @@ pub const Model = struct {
         // the same `lm_head` slice for every row, so a per-token launch paid
         // that 1.27 GB stream once per token. `gemv_bf16_rows_f32` writes each
         // row's logits where the per-token `gemv_bf16` + `moe_convert_f32`
-        // pair put them (same bf16 rounding, then the exact widen).
+        // pair put them (same bf16 rounding, then the exact widen), and the
+        // tiled form re-reads the slice once per `gemv.tile_tokens` rows.
         const vocab: u32 = @intCast(self.config.vocab_size);
-        try gemv.launchGemvBf16RowsF32(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &loaded.head.data,
-            &self.state.stream_bf16,
-            null,
-            &self.state.logits,
-            null,
-            vocab,
-            @intCast(loaded.head_first),
-            loaded.head.rows,
-            @intCast(loaded.head.cols),
-            tokens,
-        );
+        if (tokens >= gemv.tile_tokens) {
+            try gemv.launchGemvBf16RowsF32Tiled(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &loaded.head.data,
+                &self.state.stream_bf16,
+                null,
+                &self.state.logits,
+                null,
+                vocab,
+                @intCast(loaded.head_first),
+                loaded.head.rows,
+                @intCast(loaded.head.cols),
+                tokens,
+            );
+        } else {
+            assert(tokens < gemv.tile_tokens);
+            try gemv.launchGemvBf16RowsF32(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &loaded.head.data,
+                &self.state.stream_bf16,
+                null,
+                &self.state.logits,
+                null,
+                vocab,
+                @intCast(loaded.head_first),
+                loaded.head.rows,
+                @intCast(loaded.head.cols),
+                tokens,
+            );
+        }
         if (gather) {
             const cluster = self.cluster orelse return error.ClusterAbsent;
             // Every rank wrote its own vocabulary band above; the gather
@@ -4219,21 +4294,46 @@ pub const Model = struct {
         assert(matrix.scale_2 > 0);
         assert(rows > 0);
 
-        try gemv.launchGemvNvfp4F32SplitRows(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &matrix.packed_weights,
-            &matrix.scales,
-            matrix.scale_2,
-            x,
-            x_rows,
-            y,
-            y_rows,
-            y_row_stride,
-            matrix.rows,
-            matrix.cols,
-            rows,
-        );
+        if (rows >= gemv.tile_tokens) {
+            // Every token that routes to this expert in one pass: the weight is
+            // fetched once and used `gemv.tile_tokens` times rather than once
+            // per token, which is the 594.5 GB of expert traffic a 448-token
+            // chunk paid for 25.9 GB of distinct slabs (stage 52).
+            try gemv.launchGemvNvfp4F32SplitRowsTiled(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.packed_weights,
+                &matrix.scales,
+                matrix.scale_2,
+                x,
+                x_rows,
+                y,
+                y_rows,
+                y_row_stride,
+                matrix.rows,
+                matrix.cols,
+                rows,
+            );
+        } else {
+            // One row is a decode step, and a tile there is all padding: the
+            // row-batched kernel is already one fetch per weight byte.
+            assert(rows < gemv.tile_tokens);
+            try gemv.launchGemvNvfp4F32SplitRows(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.packed_weights,
+                &matrix.scales,
+                matrix.scale_2,
+                x,
+                x_rows,
+                y,
+                y_rows,
+                y_row_stride,
+                matrix.rows,
+                matrix.cols,
+                rows,
+            );
+        }
     }
 
     /// One selected expert's products for one token, into the
@@ -5757,15 +5857,14 @@ pub const Model = struct {
             &self.state.gdn_normed;
         // The out projection and the widen into the residual, over every token
         // in one launch each: the per-token form issued two launches per token
-        // and re-read the 31.5 MB `out_proj` once per token.
-        try gemv.launchGemvBf16Rows(
+        // and re-read the 31.5 MB `out_proj` once per token. The tiled form
+        // re-reads it once per `gemv.tile_tokens` tokens instead.
+        try launchBf16Rows(
             &self.gemv_kernels,
             &self.ple.stream,
             &out.matrix.data,
             normed,
-            null,
             &self.state.gdn_stage_bf16,
-            null,
             hidden,
             out.matrix.rows,
             out.matrix.cols,
@@ -5805,14 +5904,12 @@ pub const Model = struct {
         assert(@as(u64, self.config.hidden_size) * bf16_bytes % 16 == 0);
         assert(@as(u64, row_width) * bf16_bytes % 16 == 0);
         assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
-        try gemv.launchGemvBf16Rows(
+        try launchBf16Rows(
             &self.gemv_kernels,
             &self.ple.stream,
             &weight.data,
             &self.state.stream_bf16,
-            null,
             destination,
-            null,
             row_width,
             weight.rows,
             weight.cols,
