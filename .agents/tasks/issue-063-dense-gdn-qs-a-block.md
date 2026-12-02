@@ -14,6 +14,12 @@ Stage 36 and lane U's direct probes (temporary per-span timers + device events) 
 So the MoE is *not* 71 % of decode — it is mostly overlapped transport plus host work. **The dense GDN/QSA layers are the
 largest single term**, at 5.23 ms per GDN layer.
 
+## THE WALL IS GPU-TIMELINE BOUND (established by two lanes in a row)
+Lane U moved 40 ms of waiting from `prepare` into `exposed`; lane V moved 86 ms from `finish` (86.8 -> ~1 ms) into the MoE
+lap (+55 ms) with decode unchanged at ~405 ms. **Host spans are not where decode's time is** — the host has been sampling
+device completion it was going to wait for anyway. So the remaining terms are GPU execution, and this issue is the biggest
+of them. Do not spend the window on further host-side restructuring; measure the dense block.
+
 ## Why this needs a kernel lane, and what to measure before changing anything
 5.23 ms for one GDN layer at a batch of one is far above the previously measured **20.3 µs/layer** for the GDN
 decode kernel chain (I-009). Two explanations, and the lane must decide between them *before* optimising:
