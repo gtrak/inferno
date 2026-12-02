@@ -3265,38 +3265,46 @@ pub const Model = struct {
         down_scale: f32,
     };
 
-    /// One projection of a routed expert in the checkpoint's own NVFP4 layout,
-    /// as a view of the device bytes that hold it: `[rows, cols]` packed as
-    /// `[rows][cols / 2]` nibbles (low nibble first along the contracted
-    /// dimension) plus one F8_E4M3 block scale per 16 weights, and the tensor's
-    /// per-tensor f32 second-level scale. `gemv_nvfp4_f32` reads exactly this,
-    /// so nothing here is repacked or dequantised before the product.
-    pub const PackedMatrix = struct {
-        packed_weights: cuda_context.DeviceBuffer,
-        scales: cuda_context.DeviceBuffer,
+    /// One projection of a routed expert in **tensor-core fragment order**, as a
+    /// view of the device bytes that hold it: `[rows, cols]` packed as
+    /// `[rows][cols / 2]` nibbles plus one F8_E4M3 block scale per 16 weights,
+    /// permuted the way one block-scaled FP4 MMA reads them
+    /// (`pack_nvfp4.packWeights`), and the tensor's per-tensor f32 second-level
+    /// scale.
+    ///
+    /// **This is the one layout a tier slot holds** (I-074 stage B1). Decode
+    /// reads those bytes through `gemv_fragment_rows`, which is bit-identical to
+    /// the row-major GEMV because the repack is a permutation and the summation
+    /// order belongs to the kernel. The layout is also the one the block-scaled
+    /// MMA consumes, so stage B2 can launch `launchNvfp4Mma` over the same slot
+    /// with no second copy - nothing in the forward launches it yet. The byte
+    /// counts are the checkpoint's own, so a slot's size is unchanged.
+    pub const FragmentMatrix = struct {
+        fragment: cuda_context.DeviceBuffer,
+        fragment_scales: cuda_context.DeviceBuffer,
         rows: u32,
         cols: u32,
         /// The checkpoint's `weight_scale_2`, folded into the f32 accumulation.
         scale_2: f32,
 
-        pub fn check(self: PackedMatrix) void {
+        pub fn check(self: FragmentMatrix) void {
             assert(self.rows > 0);
             assert(self.cols > 0);
             assert(self.cols % 32 == 0);
             assert(self.scale_2 > 0);
-            assert(self.packed_weights.bytes >= self.bytes());
-            assert(self.scales.bytes >= self.scaleBytes());
+            assert(self.fragment.bytes >= self.bytes());
+            assert(self.fragment_scales.bytes >= self.scaleBytes());
         }
 
         /// Bytes the packed nibbles occupy: `rows * cols / 2`.
-        pub fn bytes(self: PackedMatrix) u64 {
+        pub fn bytes(self: FragmentMatrix) u64 {
             assert(self.rows > 0);
             assert(self.cols > 0);
             return @as(u64, self.rows) * (self.cols / 2);
         }
 
         /// Bytes the per-16 block scales occupy: `rows * cols / 16`.
-        pub fn scaleBytes(self: PackedMatrix) u64 {
+        pub fn scaleBytes(self: FragmentMatrix) u64 {
             assert(self.rows > 0);
             assert(self.cols > 0);
             return @as(u64, self.rows) * (self.cols / 16);
@@ -3305,9 +3313,9 @@ pub const Model = struct {
 
     /// One routed expert's three projections, packed, where the tier holds them.
     pub const RoutedSlab = struct {
-        gate: PackedMatrix,
-        up: PackedMatrix,
-        down: PackedMatrix,
+        gate: FragmentMatrix,
+        up: FragmentMatrix,
+        down: FragmentMatrix,
     };
 
     /// What a provider serves, and therefore which arithmetic the routed block
@@ -4235,11 +4243,12 @@ pub const Model = struct {
     /// addressing are chosen in one place instead of three.
     ///
     /// **One launch per projection per expert, not per (token, expert) pair.**
-    /// The kernel is `gemv_nvfp4_f32_split_rows`, whose per-row arithmetic is
-    /// `gemv_nvfp4_f32_split`'s bit for bit (the test `the row-batched f32 nvfp4
-    /// gemv is bit-identical to one launch per row` compares every word at both
-    /// decode shapes under a permuted gather and a scattered write). What the
-    /// batching removes is the host's launch call, of which this forward was
+    /// The kernel is `gemv_fragment_rows`, whose per-row arithmetic is
+    /// `gemv_nvfp4_f32_split_rows`'s bit for bit - the slab it reads is the same
+    /// slab in the one layout a slot holds, and the test `the fragment-order
+    /// gemv is bit-identical to the row-major one` compares every output word at
+    /// both decode shapes under a permuted gather and a scattered write. What
+    /// the batching removes is the host's launch call, of which this forward was
     /// issuing 1,326,130 per 448-token chunk - 54 % of its wall.
     ///
     /// `x_rows` names the activation row each batch row reads when the caller's
@@ -4249,7 +4258,7 @@ pub const Model = struct {
     /// `[gate | up]` interleave, used only when `y_rows` is null.
     fn slabGemvRows(
         self: *Model,
-        matrix: PackedMatrix,
+        matrix: FragmentMatrix,
         x: *const cuda_context.DeviceBuffer,
         x_rows: ?cuda_context.DeviceBuffer,
         y: *const cuda_context.DeviceBuffer,
@@ -4272,11 +4281,11 @@ pub const Model = struct {
         // its lever is batching experts per launch (a grouped GEMM), not
         // reuse. `launchGemvNvfp4F32SplitRowsTiled` stays in the kernel for
         // the dense family, where the reuse is real (14.2x, stage 53).
-        try gemv.launchGemvNvfp4F32SplitRows(
+        try gemv.launchGemvFragmentRows(
             &self.gemv_kernels,
             &self.ple.stream,
-            &matrix.packed_weights,
-            &matrix.scales,
+            &matrix.fragment,
+            &matrix.fragment_scales,
             matrix.scale_2,
             x,
             x_rows,
