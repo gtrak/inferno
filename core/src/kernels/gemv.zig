@@ -385,6 +385,18 @@ pub fn launchGemvNvfp4Batch(
 }
 
 /// Launches `gemv_nvfp4_f32`: one NVFP4 weight matrix against one **f32**
+///
+/// I-065 audit (device events, one token, 48 layers): this is the second-largest
+/// decode launch class - 960 launches at grid 20 (an expert's 640-column
+/// gate/up, 921 KB each) plus 480 at grid 80 (its 2,560-column down, 461 KB),
+/// 20.2 ms of a ~85 ms GPU budget, moving 60-90 GB/s per launch. The cause is
+/// the block count, not the arithmetic: `rows_per_block` is 32, so a
+/// 640-column matrix gets 20 blocks on a 96-SM card. Halving `rows_per_block`
+/// doubles the blocks and is bit-identical (a row's eight-lane reduction and
+/// its k order do not depend on which block the row lands in), but it also
+/// halves the threads per block, so it is a kernel-and-launcher pair rather
+/// than a grid change. Recorded here so the next lane starts from these
+/// numbers instead of re-auditing from scratch.
 /// activation row, into one f32 output row, weights in the checkpoint's own
 /// row-major layout (no repack). This is the NVFP4 slab MoE's product: the
 /// loaded forward's activations and products are f32, and its weights are the

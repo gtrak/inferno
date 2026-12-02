@@ -434,6 +434,18 @@ moe_shared_gemm_bf16_split(const __nv_bfloat16 *__restrict__ a_high,
 // runs the selection serially over shared memory (10 x 512 comparisons).
 // ---------------------------------------------------------------------------
 
+// I-065 audit (device events, one token, 48 layers, audited 2026-12-02): this
+// kernel is `blockIdx.x = token`, so the step runs it as ONE block per layer -
+// 48 launches, 131 us each, 6.27 ms of a ~85 ms GPU budget, for 512 logits that
+// a full card could read in a microsecond. It is the largest remaining
+// one-block launch of the class I-063 found. It was NOT split in that lane
+// because two of its three serial sections are order-fixed by the reference:
+// the probability sum and the `norm_topk_prob` normalisation are accumulated in
+// index/selection order (a 1e-6 relative gate, where a tree reduction is not
+// the same number), so only the top-k selection loop can be threaded, and a
+// split that leaves the rest serial buys most of its cost back in barriers.
+// The next lane's move is a threaded selection with an index tie-break (equal
+// values keep the lower expert, which is what makes a max reduction exact).
 extern "C" __global__ void __launch_bounds__(router_threads_max)
 moe_router_topk(const float *__restrict__ logits, uint32_t *__restrict__ indices,
                 float *__restrict__ weights, int logit_stride, int n_experts,
@@ -1009,6 +1021,74 @@ moe_dense_f32_gemm(const float *__restrict__ a, const __nv_bfloat16 *__restrict_
             }
         }
     }
+}
+
+// The decode shape of `moe_dense_f32_gemm`: the same product with **one** row.
+//
+// The fused kernel tiles 64 rows, so at one token 63 of its 64 tile rows are
+// padding it still multiplies, and its grid is `n_cols / 64` blocks: at the
+// production shape (router 512 columns, shared gate/up 640, shared down 2,560)
+// that is 8-10 blocks doing 64x the arithmetic the step needs. One thread per
+// output column is the only parallelism that is free of the accumulation
+// order - the fused kernel gives each output one f32 accumulator walked in
+// ascending k, and so does this - so a column is bit-identical and only the
+// block count and the wasted rows change. Four 16-byte loads are issued before
+// the first of them is used, so one warp per block still has enough loads in
+// flight to cover DRAM latency.
+//
+// Grid: `ceil(n_cols / dense_row_threads)`; block: `dense_row_threads`.
+constexpr int dense_row_threads = 32;
+
+// Folds eight consecutive bf16 weights into `acc` in ascending order, the
+// order the fused kernel's shared-memory tile walks them in.
+__device__ __forceinline__ float dense_row_accumulate(
+    float acc, const uint4 chunk, const float *__restrict__ values) {
+    const __nv_bfloat162 *pairs =
+        reinterpret_cast<const __nv_bfloat162 *>(&chunk);
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        acc += values[2 * pair] * bf16_to_f32(pairs[pair].x);
+        acc += values[2 * pair + 1] * bf16_to_f32(pairs[pair].y);
+    }
+    return acc;
+}
+
+extern "C" __global__ void __launch_bounds__(dense_row_threads)
+moe_dense_f32_gemm_row(const float *__restrict__ a,
+                       const __nv_bfloat16 *__restrict__ b, float scale,
+                       float *__restrict__ c, int n_cols, int k_cols) {
+    const int column = static_cast<int>(blockIdx.x) * dense_row_threads +
+                       static_cast<int>(threadIdx.x);
+    if (column >= n_cols) {
+        return;
+    }
+    const __nv_bfloat16 *row = b + static_cast<int64_t>(column) *
+                                       static_cast<int64_t>(k_cols);
+    float acc = 0.0f;
+    int k = 0;
+    // The vector path needs `k_cols * 2` to be a multiple of 16 so that every
+    // row starts 16-byte aligned; every matrix of this model does, and the
+    // scalar tail is the fallback rather than a rounding-up assumption.
+    if (k_cols % 8 == 0) {
+        for (; k + 32 <= k_cols; k += 32) {
+            const uint4 chunk0 = *reinterpret_cast<const uint4 *>(row + k);
+            const uint4 chunk1 = *reinterpret_cast<const uint4 *>(row + k + 8);
+            const uint4 chunk2 = *reinterpret_cast<const uint4 *>(row + k + 16);
+            const uint4 chunk3 = *reinterpret_cast<const uint4 *>(row + k + 24);
+            acc = dense_row_accumulate(acc, chunk0, a + k);
+            acc = dense_row_accumulate(acc, chunk1, a + k + 8);
+            acc = dense_row_accumulate(acc, chunk2, a + k + 16);
+            acc = dense_row_accumulate(acc, chunk3, a + k + 24);
+        }
+        for (; k + 8 <= k_cols; k += 8) {
+            const uint4 chunk = *reinterpret_cast<const uint4 *>(row + k);
+            acc = dense_row_accumulate(acc, chunk, a + k);
+        }
+    }
+    for (; k < k_cols; ++k) {
+        acc += a[k] * bf16_to_f32(row[k]);
+    }
+    c[column] = acc * scale;
 }
 
 // ---------------------------------------------------------------------------

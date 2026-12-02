@@ -26,6 +26,7 @@ const gdn = @import("../kernels/gdn.zig");
 const gemv = @import("../kernels/gemv.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
+const kernel_audit = @import("../hw/kernel_audit.zig");
 const load = @import("load.zig");
 const manifest = @import("../weights/manifest.zig");
 const moe = @import("../kernels/moe.zig");
@@ -1740,6 +1741,7 @@ pub const Model = struct {
     /// the layers `Loaded` bound, so a layer that was never bound refuses by
     /// name (`error.LayerNotBound`) instead of being skipped.
     pub fn forward(self: *Model, ids: []const i64) !void {
+        kernel_audit.beginStep();
         var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
         assert(tokens > 0);
@@ -1765,6 +1767,7 @@ pub const Model = struct {
             assert(!guards.enabled());
         }
         self.timings.total_ns += timer.read();
+        kernel_audit.endStep(tokens);
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
     }
@@ -3158,13 +3161,22 @@ pub const Model = struct {
         } else {
             assert(router.cols == hidden);
         }
-        try self.denseF32(
-            &self.state.stream_in,
-            router,
-            &self.state.moe_logits,
-            tokens,
-            1.0,
-        );
+        if (tokens == 1) {
+            try self.denseF32Row(
+                &self.state.stream_in,
+                router,
+                &self.state.moe_logits,
+                1.0,
+            );
+        } else {
+            try self.denseF32(
+                &self.state.stream_in,
+                router,
+                &self.state.moe_logits,
+                tokens,
+                1.0,
+            );
+        }
     }
 
     /// The shared expert's gate, up, `silu`, down and sigmoid gate weight, with
@@ -3206,13 +3218,22 @@ pub const Model = struct {
             shared,
             &self.state.moe_shared_act,
         );
-        try self.denseF32(
-            &self.state.moe_shared_act,
-            down,
-            &self.state.moe_shared_out,
-            tokens,
-            1.0,
-        );
+        if (tokens == 1) {
+            try self.denseF32Row(
+                &self.state.moe_shared_act,
+                down,
+                &self.state.moe_shared_out,
+                1.0,
+            );
+        } else {
+            try self.denseF32(
+                &self.state.moe_shared_act,
+                down,
+                &self.state.moe_shared_out,
+                tokens,
+                1.0,
+            );
+        }
     }
 
     /// One combine launch: the routed sum in router slot order plus the
@@ -3657,8 +3678,13 @@ pub const Model = struct {
                 token * slot_bytes + half_bytes,
                 half_bytes,
             );
-            try self.denseF32(&row, gate, &gate_row, 1, 1.0);
-            try self.denseF32(&row, up, &up_row, 1, 1.0);
+            if (tokens == 1) {
+                try self.denseF32Row(&row, gate, &gate_row, 1.0);
+                try self.denseF32Row(&row, up, &up_row, 1.0);
+            } else {
+                try self.denseF32(&row, gate, &gate_row, 1, 1.0);
+                try self.denseF32(&row, up, &up_row, 1, 1.0);
+            }
         }
     }
 
@@ -3690,6 +3716,40 @@ pub const Model = struct {
             out,
             scale,
             tokens,
+            weight.rows,
+            weight.cols,
+        );
+    }
+
+    /// One token's `scale * activation x weight^T` through the one-row exact
+    /// kernel: the decode shape of `denseF32`.
+    ///
+    /// The fused kernel's grid is `weight.rows / 64` blocks and it multiplies
+    /// all 64 rows of its tile whatever `tokens` is, so at one token it costs
+    /// 64x the arithmetic the step needs on 10 blocks - `moe_dense_f32_gemm_row`
+    /// gives each output column one thread and is bit-identical. Callers pass
+    /// the forward's own token count, so this is the decode branch only.
+    fn denseF32Row(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        weight: Bf16Matrix,
+        out: *const cuda_context.DeviceBuffer,
+        scale: f32,
+    ) !void {
+        assert(weight.cols == self.config.hidden_size or
+            weight.cols == self.config.shared_expert_intermediate_size or
+            weight.cols == self.config.moe_intermediate_size);
+        assert(x.bytes >= @as(u64, weight.cols) * 4);
+        assert(out.bytes >= @as(u64, weight.rows) * 4);
+        assert(scale > 0);
+
+        try moe.launchDenseF32Row(
+            &self.moe_kernels,
+            &self.ple.stream,
+            x,
+            &weight.data,
+            out,
+            scale,
             weight.rows,
             weight.cols,
         );

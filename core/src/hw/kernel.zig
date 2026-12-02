@@ -12,8 +12,10 @@
 
 const std = @import("std");
 
+const cuda_context = @import("cuda_context.zig");
 const cuda_driver = @import("cuda_driver.zig");
 const dl = @import("dl.zig");
+const kernel_audit = @import("kernel_audit.zig");
 
 const assert = std.debug.assert;
 
@@ -253,7 +255,7 @@ pub const Module = struct {
         );
         if (handle) |_| {
             assert(@intFromPtr(handle) != 0);
-            return .{ .handle = handle, .table = table };
+            return .{ .handle = handle, .name = name, .table = table };
         } else {
             return KernelError.function_not_found;
         }
@@ -263,6 +265,9 @@ pub const Module = struct {
 /// One kernel entry point, plus the symbol table needed to launch it.
 pub const Function = struct {
     handle: FunctionHandle,
+    /// The `extern "C"` symbol the function was looked up by. Only the audit
+    /// hook reads it; the driver does not need it back.
+    name: [*:0]const u8,
     table: *const Symbols,
 
     /// Raises the dynamic shared memory limit for kernels that need more than
@@ -311,6 +316,12 @@ pub const Function = struct {
         const parameter_count: u32 = @intCast(parameters.len);
         assert(parameter_count == parameters.len);
 
+        // I-065 audit hook: `INFERNO_KERNEL_AUDIT=1` brackets every launch with
+        // an event pair while a forward is in flight. `active()` is a cached
+        // boolean, so the cost of the hook in a normal run is one branch.
+        const audit_stream = cuda_context.Stream{ .handle = stream };
+        kernel_audit.begin(function.name, grid, block, audit_stream);
+        defer kernel_audit.end(audit_stream);
         try map_result(
             function.table.launch(
                 function.handle,
