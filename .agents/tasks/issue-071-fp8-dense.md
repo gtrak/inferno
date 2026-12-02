@@ -35,6 +35,20 @@ existing gate:
 If quality fails, that is a real result: report it and stop. Do not quietly narrow the whitelist until the numbers pass — report which
 tensors are responsible.
 
+## The bar, as set by the user: **30-40 % off decode** (94.0 -> 56-66 ms/token, i.e. 14-18 tok/s)
+
+**Scope: this is a decode-only lever.** In prefill the dense matrix is read once per 448-token chunk — 8.62 GB across a 10.9 s chunk is
+~0.2 % of it — so prefill is expected to move **~0** (it is 100 %-busy NVFP4 expert GEMMs). If prefill moves materially, say so: it means
+the prefill model is wrong and that is worth knowing.
+
+The bar only holds if dense is 60-80 % of the decode token's GPU time. Two ways it lands BELOW the bar, both of which must be reported with
+their measurement rather than smoothed over:
+1. **Request-bound rather than byte-bound.** At 22 % of roofline the limiter is outstanding loads, not bytes. Halving bytes halves the
+   time ONLY if the number of requests also halves — 2560 fp8 at 16 B/load is **160 loads against bf16's 320**. If the kernel degrades to
+   narrower loads, requests do not halve and the gain approaches zero. Report **loads per row** before and after.
+2. **Dequant becomes the new limiter.** The fp8->f32 widening is per element; in a register-bound loop it can replace precisely the time
+   the bandwidth saved. Report achieved GB/s per family so this is visible as "bytes fell, GB/s did not rise".
+
 ## Acceptance
 1. Conversion cost, bytes on disk, and a hash proving the converted weights are reproducible run-to-run.
 2. Decode steady state at horizon 16 and 32 and prefill 448 (baselines **93.8 / 118.7 ms**, **10,880.8 ms = 24.29 ms/token**), with
