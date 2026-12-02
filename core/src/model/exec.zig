@@ -1887,11 +1887,15 @@ pub const Model = struct {
     /// the layers `Loaded` bound, so a layer that was never bound refuses by
     /// name (`error.LayerNotBound`) instead of being skipped.
     pub fn forward(self: *Model, ids: []const i64) !void {
-        kernel_audit.beginStep();
-        var timer = try std.time.Timer.start();
         const tokens: u32 = @intCast(ids.len);
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
+        // The audit needs the forward's token count to tell a decode step from
+        // a prompt prefill; `INFERNO_KERNEL_AUDIT_SKIP` uses it to skip the
+        // cold forwards at the start of a burst. It is called before the timer
+        // starts so `timings.total_ns` keeps its exact bracket.
+        kernel_audit.beginStep(tokens);
+        var timer = try std.time.Timer.start();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
         assert(self.state.length == past);
@@ -1912,8 +1916,9 @@ pub const Model = struct {
         } else {
             assert(!guards.enabled());
         }
-        self.timings.total_ns += timer.read();
-        kernel_audit.endStep(tokens);
+        const forward_ns = timer.read();
+        self.timings.total_ns += forward_ns;
+        kernel_audit.endStep(tokens, forward_ns);
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
     }

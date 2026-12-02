@@ -11,16 +11,24 @@
 //! numbers it reports are inflated relative to a clean run and the ranked
 //! order, not the absolute total, is what it is for.
 //!
-//! Two widenings keep it usable on a prefill chunk, which launches ~1.3 M
+//! Two widenings keep it usable on a prefill chunk, which launches ~1.8 M
 //! kernels in one forward (measured, 448 tokens):
 //!
-//! * `INFERNO_KERNEL_AUDIT_STRIDE=N` records every Nth launch. A 1.3 M-launch
+//! * `INFERNO_KERNEL_AUDIT_STRIDE=N` records every Nth launch. A 1.8 M-launch
 //!   forward cannot hold an event pair per launch, and a uniform stride is a
-//!   sample of the whole chunk rather than the first few layers.
+//!   sample of the whole chunk rather than the first few layers. The dump
+//!   prints the sampled sum, the stride and the extrapolation, so a sample can
+//!   be checked against the run's own wall time rather than trusted.
 //! * `INFERNO_KERNEL_AUDIT_HOST=1` counts launches and accumulates the **host**
 //!   time inside the driver's launch call, with no device events at all. That
 //!   is the term a host-paced forward is paced by, and it can be measured on
 //!   the full forward.
+//!
+//! `INFERNO_KERNEL_AUDIT_SKIP=N` lets the first N forwards that match
+//! `dump_tokens` pass unrecorded. A decode step is cold for its first
+//! positions — the expert tier is filling and every slab is a miss — so the
+//! steady-state token is the seventeenth one-token forward of a burst, not the
+//! first, and a table over the first would attribute the cold start.
 
 const std = @import("std");
 
@@ -29,8 +37,9 @@ const context = @import("cuda_context.zig");
 const assert = std.debug.assert;
 
 /// Launches one step may record before the rest are dropped. A 48-layer decode
-/// step is ~1,400 launches; the bound leaves room and the drop count is
-/// printed so a truncated audit cannot be mistaken for a complete one.
+/// step is ~4,100 launches (measured, I-070); the bound covers it with room and
+/// the drop count is printed so a truncated audit cannot be mistaken for a
+/// complete one.
 pub const entry_max: usize = 8192;
 
 const Entry = struct {
@@ -49,10 +58,17 @@ var status: u8 = 0;
 /// status, so the hook stays one branch per launch.
 var dump_tokens: u32 = 1;
 /// `INFERNO_KERNEL_AUDIT_STRIDE`: record every Nth launch (`0` = the next one
-/// takes no event pair). One means every launch, the only setting a decode
-/// step needs.
+/// takes no event pair). One means every launch, which a decode step fits.
 var sample_stride: u32 = 1;
 var since_record: u32 = 0;
+/// `INFERNO_KERNEL_AUDIT_SKIP`: matching forwards to pass unrecorded.
+var skip_forwards: u32 = 0;
+/// Matching forwards seen so far, skipped or recorded.
+var matched_forwards: u32 = 0;
+/// Whether the forward in flight is the one being recorded. A forward whose
+/// token count does not match `dump_tokens` is not it (a decode scenario's
+/// prompt prefill, for instance).
+var in_target = false;
 /// Whether the launch currently in flight took an event pair, so `end` closes
 /// the right entry when a launch was skipped by the stride.
 var open_record = false;
@@ -78,6 +94,9 @@ fn readSettings() void {
     if (std.posix.getenv("INFERNO_KERNEL_AUDIT_STRIDE")) |text| {
         sample_stride = std.fmt.parseInt(u32, text, 10) catch 1;
         if (sample_stride == 0) sample_stride = 1;
+    }
+    if (std.posix.getenv("INFERNO_KERNEL_AUDIT_SKIP")) |text| {
+        skip_forwards = std.fmt.parseInt(u32, text, 10) catch 0;
     }
     host_status = if (std.posix.getenv(host_variable) != null) 2 else 1;
 }
@@ -151,8 +170,14 @@ pub fn noteHostLaunch(name: [*:0]const u8, nanoseconds: u64) void {
 }
 
 /// Starts a fresh buffer for one forward. Does nothing unless auditing is on
-/// and the single dump has not happened yet.
-pub fn beginStep() void {
+/// and the single dump has not happened yet, and does nothing for a forward
+/// that is not the recorded one: `tokens` is the forward's own token count, so
+/// a decode scenario's prompt prefill (16 tokens) cannot be mistaken for its
+/// decode step (1 token) and `INFERNO_KERNEL_AUDIT_SKIP` can pass the cold
+/// forwards at the start of a burst.
+pub fn beginStep(tokens: u32) void {
+    assert(tokens > 0);
+
     if (hostActive()) {
         host_launches = 0;
         host_ns = 0;
@@ -163,6 +188,11 @@ pub fn beginStep() void {
         assert(!hostActive());
     }
     if (!active()) return;
+    in_target = false;
+    if (tokens != dump_tokens) return;
+    matched_forwards += 1;
+    if (matched_forwards <= skip_forwards) return;
+    in_target = true;
     count = 0;
     dropped = 0;
     since_record = 0;
@@ -178,6 +208,7 @@ pub fn begin(
 ) void {
     open_record = false;
     if (!active()) return;
+    if (!in_target) return;
     since_record += 1;
     if (sample_stride > 1 and since_record % sample_stride != 0) {
         // Outside the sample: not a drop, a stride. The dump's `dropped`
@@ -207,6 +238,7 @@ pub fn end(stream: context.Stream) void {
     if (!open_record) return;
     open_record = false;
     if (!active()) return;
+    if (!in_target) return;
     if (count == 0) return;
     const index = count - 1;
     if (entries[index].end != null) return;
@@ -219,9 +251,15 @@ pub fn end(stream: context.Stream) void {
     };
 }
 
-/// Dumps the aggregate of the step that just ran, when `tokens` is one and the
-/// audit has not dumped yet.
-pub fn endStep(tokens: u32) void {
+/// Dumps the aggregate of the recorded forward, once: the per-family device
+/// time, the sampled total with its stride extrapolation, and one line per
+/// distinct launch shape.
+///
+/// `forward_ns` is that same forward's wall time on the host. It is the only
+/// honest control for the dump: the device time inside a wall cannot exceed the
+/// wall, and a sampled extrapolation that does is a broken sample (the test
+/// that invalidated the stride-200 sampler).
+pub fn endStep(tokens: u32, forward_ns: u64) void {
     if (hostActive() and tokens == dump_tokens and !host_reported) {
         host_reported = true;
         std.debug.print(
@@ -253,13 +291,23 @@ pub fn endStep(tokens: u32) void {
             );
         }
     }
-    if (!active() or dumped or tokens != dump_tokens) return;
+    if (!active() or dumped or !in_target or tokens != dump_tokens) return;
     dumped = true;
     recording = false;
+    in_target = false;
     defer destroyAll();
+    readElapsed();
+    printTotal(forward_ns);
+    printFamilies();
+    printShapes();
+}
 
-    // Every elapsed pair needs both its events complete; the streams are each
-    // in order, so waiting on every end event costs one wait and then returns.
+/// Waits out the recorded event pairs and stores each one's device time. The
+/// streams are each in order, so waiting on every end event costs one wait and
+/// then returns.
+fn readElapsed() void {
+    assert(count <= entry_max);
+
     for (entries[0..count]) |entry| {
         if (entry.end) |event| event.synchronize() catch {
             recording = false;
@@ -272,6 +320,118 @@ pub fn endStep(tokens: u32) void {
             &entry.end.?,
         ) catch 0;
     }
+}
+
+/// The step's recorded total and what it extrapolates to. A stride is a sample
+/// of the whole forward, so the product is an estimate and the sampled sum is
+/// the number a reader can check against the run's own wall time.
+fn printTotal(forward_ns: u64) void {
+    assert(count <= entry_max);
+
+    var sampled_ns: u64 = 0;
+    for (entries[0..count]) |entry| sampled_ns += entry.ns;
+    const stride: u64 = @intCast(sample_stride);
+    std.debug.print(
+        "kernel audit total: {d} launches recorded, {d} dropped, sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
+        .{
+            count,
+            dropped,
+            @as(f64, @floatFromInt(sampled_ns)) / 1e6,
+            sample_stride,
+            @as(f64, @floatFromInt(sampled_ns * stride)) / 1e6,
+            @as(f64, @floatFromInt(forward_ns)) / 1e6,
+            if (forward_ns == 0) 0 else @as(f64, @floatFromInt(sampled_ns * stride)) /
+                @as(f64, @floatFromInt(forward_ns)) * 100.0,
+        },
+    );
+}
+
+/// One family per kernel entry point: the row an attribution table wants,
+/// because a family's operands are what its bytes are computed from and a
+/// shape split would report the same kernel under two names.
+const Family = struct {
+    name: [*:0]const u8,
+    launches: u32 = 0,
+    ns: u64 = 0,
+};
+
+/// Distinct kernel entry points one forward may launch. Measured at 39 for a
+/// decode step and 41 for a 448-token chunk; anything past the bound is
+/// reported as `other` rather than dropped silently.
+const families_max: usize = 96;
+
+fn printFamilies() void {
+    assert(count <= entry_max);
+    assert(families_max > 0);
+
+    var families = [_]Family{.{ .name = undefined }} ** families_max;
+    var seen: usize = 0;
+    var other = Family{ .name = "other" };
+    var sampled_ns: u64 = 0;
+    for (entries[0..count]) |entry| {
+        sampled_ns += entry.ns;
+        if (familySlot(families[0..seen], entry.name)) |index| {
+            families[index].launches += 1;
+            families[index].ns += entry.ns;
+        } else if (seen == families_max) {
+            other.launches += 1;
+            other.ns += entry.ns;
+        } else {
+            families[seen] = .{
+                .name = entry.name,
+                .launches = 1,
+                .ns = entry.ns,
+            };
+            seen += 1;
+        }
+    }
+    if (other.launches > 0) {
+        families[seen] = other;
+        seen += 1;
+    }
+    std.sort.insertion(Family, families[0..seen], {}, greaterFamily);
+    const stride: u64 = @intCast(sample_stride);
+    for (families[0..seen]) |family| {
+        assert(family.launches > 0);
+        const total = @as(f64, @floatFromInt(family.ns * stride)) / 1e6;
+        std.debug.print(
+            "kernel audit family: {s:<30} {d:>6} launches {d:>9.4} ms {d:>8.4} ms each {d:>6.2} %\n",
+            .{
+                std.mem.span(family.name),
+                family.launches,
+                total,
+                @as(f64, @floatFromInt(family.ns)) /
+                    (@as(f64, @floatFromInt(family.launches)) * 1e6),
+                if (sampled_ns == 0) 0 else @as(f64, @floatFromInt(family.ns)) /
+                    @as(f64, @floatFromInt(sampled_ns)) * 100.0,
+            },
+        );
+    }
+}
+
+/// The index holding `name` in `families`, or null when it is not there yet.
+fn familySlot(families: []const Family, name: [*:0]const u8) ?usize {
+    assert(families.len <= families_max);
+    assert(name[0] != 0);
+
+    for (families, 0..) |family, index| {
+        if (std.mem.eql(u8, std.mem.span(family.name), std.mem.span(name))) {
+            return index;
+        }
+    }
+    return null;
+}
+
+/// Descending device-time order for the family table's insertion sort.
+fn greaterFamily(_: void, a: Family, b: Family) bool {
+    return a.ns > b.ns;
+}
+
+/// One line per distinct launch shape: the same family can appear twice when a
+/// tensor size changes the grid, and that is what the per-launch time is
+/// computed over.
+fn printShapes() void {
+    assert(count <= entry_max);
 
     // Aggregate by (name, grid, block): one line per distinct launch shape.
     var groups = [_]usize{0} ** entry_max;
