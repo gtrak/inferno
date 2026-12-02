@@ -1075,3 +1075,26 @@ The 46.4 ms "readback" is host time parked in `cuStreamSynchronize` **while the 
 **The ranking therefore inverted.** Levers are GPU bytes or GPU efficiency, not host milliseconds. Dense bf16 is 8.62 GB/token = 20.2 ms at
 roofline while decode spends 88.5 ms of GPU per token — the dense GEMVs are far off roofline, and **FP8 dense became the top lever**
 (issue 71), with the k=16 pool as its second effect.
+
+## Stage 53 — dense prefill tiling: 14.2x on its family, and the expert half refuted
+
+**Lane AL (I-072).** Measured with the audit instrument on both sides, one 448-token chunk, stride 13:
+
+| family | weight passes | bytes/chunk | device time | achieved | % of 427 |
+|---|---:|---:|---:|---:|---:|
+| dense bf16 before | 81,536 | 1,725 GB | 3.321 s | 519 GB/s | 121.6 |
+| dense bf16 after | 5,096 | 107.8 GB | **0.234 s** | 461 GB/s | 108.0 |
+| expert NVFP4 before | 605,748 | 456 GB | 3.460 s | 132 GB/s | 30.9 |
+| expert NVFP4 after | 131,430 | 99.6 GB | 3.542 s | 28 GB/s | 6.6 |
+
+Dense: token becomes the inner loop (tile 16), each weight row decoded once and reused — **16x fewer bytes, 14.2x less time, −3.09 s of the
+chunk**, at 108 % of roofline and 27 % of fp32 FFMA peak. Bit-identical (eight assertions incl. m=448), ids exact, gate green.
+
+Experts: **4.6x fewer bytes bought +2.3 % time.** Stage 52's "40 % of roofline" was never a bandwidth gap — a `(layer, expert)` launch reads
+a 0.92 MB slice that already hit L2 across its ~23 rows. The family is **launch-shape and latency bound at 2 % of fp32 FFMA peak**
+(234 G MAC/s over 28,496 launches of 80-320 blocks × 64 threads, dependent-load k-loop). 32 rows/block measured 1.5 % *slower*. The lever is
+batching experts per launch, not reuse.
+
+**Measurement trap #23, mine:** a stale `perfbench` binary. It is a Rust binary that **statically links the Zig core**, so every core change
+needs a rebuild; I read `moe lap 7,987,679 µs` as "the tiling did not land" when the binary predated the change. After rebuild the same
+scenario reads median 7,735.5 ms. Never infer a code defect from a timing artifact.
