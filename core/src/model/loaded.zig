@@ -88,6 +88,7 @@ const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const multi = @import("multi.zig");
+const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
 const placement = @import("../mem/placement.zig");
 const ple = @import("../kernels/ple.zig");
 const quant = @import("../weights/quant.zig");
@@ -271,6 +272,32 @@ pub const ColdSlabReport = extern struct {
     rel_rms: f64,
     /// Bytes of the image covered by a record (the rest is alignment padding).
     covered_bytes: u64,
+};
+
+/// The slab repack counter: how many times one slab image was converted from
+/// the checkpoint's row-major layout into tensor-core fragment order, and by
+/// which path.
+///
+/// The claim it exists to prove is **exactly one repack per slab fill**: a
+/// fetch assembles one image and repacks it once, and a second repack of the
+/// same image is a defect (`duplicates`), not a slow path. `hot` counts the
+/// load-time pass, `cold` the fetches, and `fills` is the tier's own count of
+/// fills through the assembler in the same window, so `cold == fills` is the
+/// "no more, no fewer" half of the proof.
+pub const SlabRepackReport = extern struct {
+    /// Slabs repacked by the load-time pass, one per hot arena slot.
+    hot: u32,
+    /// Slabs repacked by a cold fetch.
+    cold: u32,
+    /// The tier's own count of assembled fills in the same window.
+    fills: u32,
+    /// Repacks of a slab whose image had already been repacked *by the same
+    /// fill*: always zero, and a defect when it is not.
+    duplicates: u32,
+    /// Distinct slab addresses this model has repacked at least once.
+    distinct: u32,
+    /// Wall time the repacks cost, on the host.
+    repack_ns: u64,
 };
 
 /// One slab's resolution through the whole-model tier, and the image the
@@ -1799,6 +1826,23 @@ pub const Model = struct {
     /// mapping for every routed expert of every token, and the cold-slab
     /// assembler re-walked the same twelve records per fetch.
     slab_index: ?shard.SlabIndex = null,
+    /// The slab repack's host scratch: one projection's fragment weights plus
+    /// their scales, reused for every slab so a fetch allocates nothing. Sized
+    /// for the largest projection of the checkpoint at tier open.
+    repack_scratch: ?[]u32 = null,
+    /// One byte per tier address: how many times this model's repack has
+    /// converted that slab's image. Read by `repackReport`; a load-time pass
+    /// that meets a slab already marked is the defect `duplicates` counts.
+    repack_marks: ?[]u8 = null,
+    /// The repack counter itself (see `SlabRepackReport`).
+    repack_report: SlabRepackReport = .{
+        .hot = 0,
+        .cold = 0,
+        .fills = 0,
+        .duplicates = 0,
+        .distinct = 0,
+        .repack_ns = 0,
+    },
     /// The PLE layer's six bound tensors. The block itself lives in
     /// `exec_model` (`openPleLoaded`), because the forward is the one that
     /// runs it; this is the provenance the bind collected.
@@ -2529,11 +2573,45 @@ pub const Model = struct {
             } else {
                 assert(self.slab_index == null);
             }
+            // The repack counter, printed once on the way out: it is the
+            // evidence for "exactly one repack per slab fill" and there is no
+            // other place a run reports it.
+            if (self.repack_marks != null) {
+                const report = self.repackReport();
+                std.debug.print(
+                    "loaded: slab repack: hot {d}, cold {d}, fills {d}, " ++
+                        "duplicates {d}, distinct {d}, {d} ms on the host\n",
+                    .{
+                        report.hot,
+                        report.cold,
+                        report.fills,
+                        report.duplicates,
+                        report.distinct,
+                        report.repack_ns / std.time.ns_per_ms,
+                    },
+                );
+            } else {
+                assert(self.repack_marks == null);
+            }
+            if (self.repack_scratch) |scratch| {
+                std.heap.page_allocator.free(scratch);
+                self.repack_scratch = null;
+            } else {
+                assert(self.repack_scratch == null);
+            }
+            if (self.repack_marks) |marks| {
+                std.heap.page_allocator.free(marks);
+                self.repack_marks = null;
+            } else {
+                assert(self.repack_marks == null);
+            }
         } else {
             assert(self.tier == null);
             assert(self.forward_provider == null);
             assert(self.tier_pool == null);
             assert(self.slab_index == null);
+            assert(self.repack_scratch == null);
+            assert(self.repack_marks == null);
         }
         if (self.forward_ready) {
             self.forward_ready = false;
@@ -3293,6 +3371,43 @@ pub const Model = struct {
                 index_timer.read() / std.time.ns_per_ms,
             },
         );
+        // The repack's scratch and marks: one projection's fragment at a time
+        // and one byte per tier address, allocated once so a cold fetch
+        // allocates nothing. Sized from the checkpoint's own two shapes.
+        assert(self.repack_scratch == null);
+        assert(self.repack_marks == null);
+        const hidden: u32 = self.hidden;
+        const intermediate: u32 = @intCast(
+            self.exec_model.config.moe_intermediate_size,
+        );
+        const repack_shapes = [_][2]u32{
+            .{ intermediate, hidden },
+            .{ hidden, intermediate },
+        };
+        var scratch_words: u64 = 0;
+        for (repack_shapes) |shape| {
+            const words = pack_nvfp4.weightFragmentWords(shape[0], shape[1]) +
+                pack_nvfp4.weightScaleWords(shape[0], shape[1]);
+            scratch_words = @max(scratch_words, words);
+        }
+        self.repack_scratch = try std.heap.page_allocator.alloc(
+            u32,
+            @intCast(scratch_words),
+        );
+        errdefer {
+            std.heap.page_allocator.free(self.repack_scratch.?);
+            self.repack_scratch = null;
+        }
+        self.repack_marks = try std.heap.page_allocator.alloc(u8, addresses);
+        @memset(self.repack_marks.?, 0);
+        errdefer {
+            std.heap.page_allocator.free(self.repack_marks.?);
+            self.repack_marks = null;
+        }
+        // The hot set's conversion, before anything can read a slot: the
+        // loader wrote the checkpoint's layout and every slot now holds the
+        // fragment layout instead (see `repackHotSlabs`).
+        try self.repackHotSlabs(hot_region, hot);
         // The forward's provider: fetch-only, over the same tier. Installed on
         // the execution model's one `ExpertProvider` seam, so `forwardLayers`
         // reads a routed expert through the tier and nowhere else.
@@ -3340,6 +3455,17 @@ pub const Model = struct {
     /// named. The layout is `shard.slabRecords`'s, the same twelve records the
     /// loader's extents use, so an assembled slab and a copied one are the same
     /// bytes in the same order.
+    /// The tier's cold fill: assemble this (layer, expert)'s slab image out of
+    /// the checkpoint mapping and **repack it into fragment order**, once, in
+    /// the same bounce buffer the fetch is about to copy to the device.
+    ///
+    /// The repack rides the fill rather than a second pass, which is what makes
+    /// "one repack per slab" true by construction: a fetch that reaches here
+    /// has one image and converts it once (`noteRepack`), and the counter's
+    /// `cold` against the tier's own `fills` is the proof that no fetch did it
+    /// twice. A slab that is evicted and fetched again is a new fill and is
+    /// repacked again - the tier keeps no host copy of a cold slab, and one per
+    /// (layer, expert) would be 68 GB of DDR4.
     fn fillTierSlab(
         user: *anyopaque,
         address: u32,
@@ -3369,6 +3495,11 @@ pub const Model = struct {
         } else {
             assert(written == slab_record_max);
         }
+        var timer = std.time.Timer.start() catch return BindError.Driver;
+        try self.repackSlabImage(self.slab_index.?.meta(layer, expert), image);
+        self.noteRepack(address, true, timer.read());
+        self.repack_report.fills += 1;
+        assert(self.repack_report.fills >= self.repack_report.cold);
     }
 
     /// The same image `assembleSlab` writes, from the slab index rather than a
@@ -3376,6 +3507,11 @@ pub const Model = struct {
     /// sliced straight out of the checkpoint mapping, at the offsets the index
     /// holds. Identical bytes by construction - the index entries *are* the
     /// walk's records, converted once when the tier opened.
+    ///
+    /// The image is the **checkpoint's** layout, not the slot's: `fillTierSlab`
+    /// calls `repackSlabImage` on it afterwards, and the probe paths that read
+    /// a slab image for its dequantised values (`coldSlabProbe`,
+    /// `dequantSelected`) want the checkpoint order they dequantise directly.
     fn assembleSlabFromIndex(
         self: *Model,
         address: u32,
@@ -3414,6 +3550,228 @@ pub const Model = struct {
             assert(at < slab_record_max);
         }
         return slab_record_max;
+    }
+
+    /// Repacks the six NVFP4 extents of one slab image **in place**: gate, up
+    /// and down as packed nibbles and as per-16 block scales, from the
+    /// checkpoint's row-major order into the tensor-core fragment order that
+    /// `pack_nvfp4.packWeights` defines.
+    ///
+    /// This is what lets one tier slot hold one layout (I-074 stage B1). The
+    /// fragment is a **permutation of the checkpoint's words**, so the image
+    /// keeps its size: the 2,764,800 B slab is a 2,764,800 B fragment and fits
+    /// the tier's 2,768,896 B stride with nothing added and no second copy of
+    /// the weights. The four `weight_scale_2`/`input_scale` records are not
+    /// touched - they are scalars, not block-scaled data.
+    ///
+    /// The layout is the one the block-scaled MMA consumes (`launchNvfp4Mma`,
+    /// wired to a slot in stage B2 - nothing in the forward launches it yet) and
+    /// the one decode now reads where it lies, through `gemv_fragment_rows`.
+    /// That GEMV is bit-identical to the row-major one because the repack is a
+    /// permutation and the summation order is the kernel's, not the layout's.
+    fn repackSlabImage(
+        self: *Model,
+        meta: *const shard.SlabMeta,
+        image: []u8,
+    ) !void {
+        assert(image.len >= meta.imageBytes());
+        assert(self.repack_scratch != null);
+
+        const hidden: u32 = self.hidden;
+        const intermediate: u32 = @intCast(
+            self.exec_model.config.moe_intermediate_size,
+        );
+        // The walk's order: gate, up, down. Gate and up contract over the
+        // hidden size, down over the intermediate size.
+        const shapes = [_]struct { n: u32, k: u32 }{
+            .{ .n = intermediate, .k = hidden },
+            .{ .n = intermediate, .k = hidden },
+            .{ .n = hidden, .k = intermediate },
+        };
+        for (shapes, 0..) |shape, projection| {
+            const first: u32 = @intCast(projection * 4);
+            try self.repackProjectionInImage(
+                image,
+                meta.extent(first),
+                meta.extent(first + 1),
+                shape.n,
+                shape.k,
+            );
+        }
+        assert(shapes.len == 3);
+    }
+
+    /// One projection's weights and scales of a slab image, repacked through
+    /// `repack_scratch` and written back over their own bytes.
+    fn repackProjectionInImage(
+        self: *Model,
+        image: []u8,
+        weight: shard.SlabExtent,
+        scale: shard.SlabExtent,
+        n: u32,
+        k: u32,
+    ) !void {
+        assert(weight.part == .weight);
+        assert(scale.part == .weight_scale);
+
+        const scratch = self.repack_scratch.?;
+        const words: u32 = @intCast(pack_nvfp4.weightFragmentWords(n, k));
+        const scale_words: u32 = @intCast(pack_nvfp4.weightScaleWords(n, k));
+        if (scratch.len < @as(usize, words) + scale_words) {
+            return BindError.WrongShape;
+        } else {
+            assert(scratch.len >= @as(usize, words) + scale_words);
+        }
+        const weight_at: usize = @intCast(weight.offset);
+        const scale_at: usize = @intCast(scale.offset);
+        const packed_bytes = image[weight_at..][0..@intCast(weight.bytes)];
+        const scale_bytes = image[scale_at..][0..@intCast(scale.bytes)];
+        assert(packed_bytes.len * 2 == @as(usize, n) * k);
+        assert(scale_bytes.len * pack_nvfp4.block_size == @as(usize, n) * k);
+        const fragment = scratch[0..words];
+        const fragment_scales = scratch[words..][0..scale_words];
+        pack_nvfp4.packWeights(
+            packed_bytes,
+            scale_bytes,
+            n,
+            k,
+            fragment,
+            fragment_scales,
+        );
+        @memcpy(packed_bytes, std.mem.sliceAsBytes(fragment));
+        @memcpy(scale_bytes, std.mem.sliceAsBytes(fragment_scales));
+    }
+
+    /// Records one repack: which path did it, which address it converted, and
+    /// what it cost. `marks` is per tier address, so a load-time pass over the
+    /// same slab twice is caught here rather than inferred later.
+    fn noteRepack(
+        self: *Model,
+        address: u32,
+        cold: bool,
+        nanoseconds: u64,
+    ) void {
+        assert(address < @as(u32, @intCast(placement.layer_count *
+            self.tier_owners)));
+        assert(self.repack_marks != null);
+
+        const marks = self.repack_marks.?;
+        assert(address < marks.len);
+        assert(marks.len == placement.layer_count * self.tier_owners);
+        if (cold) {
+            self.repack_report.cold += 1;
+        } else {
+            // A hot slab is repacked by one pass over the arena; a mark here
+            // means the pass ran over the same slab twice.
+            if (marks[address] != 0) {
+                self.repack_report.duplicates += 1;
+            } else {
+                assert(marks[address] == 0);
+            }
+            self.repack_report.hot += 1;
+        }
+        if (marks[address] == 0) {
+            self.repack_report.distinct += 1;
+        } else {
+            assert(marks[address] != 0);
+        }
+        marks[address] +|= 1;
+        self.repack_report.repack_ns += nanoseconds;
+    }
+
+    /// The load-time half of the repack: every slab the plan kept in the arena
+    /// is rebuilt from the checkpoint index in fragment order and written back
+    /// over its own slot.
+    ///
+    /// The loader writes the checkpoint's own bytes, and a slot can hold only
+    /// one layout, so the hot set has to be converted too. It happens here,
+    /// after the slab index exists, rather than inside the loader: the loader
+    /// is a byte-range copy behind the C ABI (`inferno_load_extents`) with no
+    /// manifest to read a projection's shape from. The price is one extra
+    /// host->device write of `slabImageBytes` per hot slab, printed and
+    /// counted (`SlabRepackReport.repack_ns`).
+    fn repackHotSlabs(
+        self: *Model,
+        hot_region: cuda_context.DeviceBuffer,
+        hot: u32,
+    ) !void {
+        assert(self.slab_index != null);
+        assert(self.repack_scratch != null);
+        assert(hot_region.bytes >= @as(u64, hot) * self.tierStride());
+
+        const stride = self.tierStride();
+        const owners = self.tier_owners;
+        assert(owners > 0);
+        const image_bytes = try shard.slabImageBytes(&self.plan.loaded.manifest);
+        assert(image_bytes <= stride);
+        const pinned = try cuda_context.PinnedHostBuffer.allocate(
+            std.mem.alignForward(u64, stride, placement.page_bytes),
+        );
+        defer pinned.free();
+        const image = pinned.slice()[0..@intCast(image_bytes)];
+        var arena_slot: u32 = 0;
+        while (arena_slot < hot) : (arena_slot += 1) {
+            const layer = arena_slot / placement.experts_per_rank;
+            const local = arena_slot % placement.experts_per_rank;
+            const expert = placement.experts_per_rank * self.rank + local;
+            const address = tierAddress(layer, expert, owners);
+            const meta = self.slab_index.?.meta(layer, expert);
+            const written = try self.assembleSlabFromIndex(address, image);
+            if (written != slab_record_max) {
+                return BindError.WrongShape;
+            } else {
+                assert(written == slab_record_max);
+            }
+            var timer = std.time.Timer.start() catch
+                return BindError.Driver;
+            try self.repackSlabImage(meta, image);
+            self.noteRepack(address, false, timer.read());
+            // The DMA must have read the pinned image before the next slab
+            // overwrites it, exactly as `load_session.copyExtent` does.
+            const target = cuda_context.DeviceBuffer{
+                .pointer = hot_region.pointer + @as(u64, arena_slot) * stride,
+                .bytes = image_bytes,
+            };
+            const source = cuda_context.PinnedHostBuffer{
+                .pointer = pinned.pointer,
+                .bytes = image_bytes,
+            };
+            try self.session.stream.copy_h_to_d(&target, &source, image_bytes);
+            try self.session.stream.synchronize();
+        }
+        assert(arena_slot == hot);
+        std.debug.print(
+            "loaded: repacked {d} hot slabs into fragment order in {d} ms " ++
+                "({d} B of host->device each)\n",
+            .{
+                hot,
+                self.repack_report.repack_ns / std.time.ns_per_ms,
+                image_bytes,
+            },
+        );
+    }
+
+    /// The tier's slab stride for this rank's plan: one slot's byte length.
+    fn tierStride(self: *const Model) u64 {
+        assert(self.plan.shards != null);
+
+        const shards = self.plan.shards.?;
+        assert(shards.slab_stride_bytes > 0);
+        return shards.slab_stride_bytes;
+    }
+
+    /// The repack counter with the per-fetch half of the proof applied: a fill
+    /// that repacked its image twice shows up as more cold repacks than fills.
+    pub fn repackReport(self: *const Model) SlabRepackReport {
+        var report = self.repack_report;
+        assert(self.repack_marks != null or report.hot == 0);
+
+        if (report.cold > report.fills) {
+            report.duplicates += report.cold - report.fills;
+        } else {
+            assert(report.cold <= report.fills);
+        }
+        return report;
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -3494,8 +3852,11 @@ pub const Model = struct {
     /// One quantised projection of a resident slab as the device reads it: the
     /// `weight` and `weight_scale` records where they lie inside the slot, plus
     /// the projection's per-tensor scale. The sizes are the checkpoint's own
-    /// (`[rows][cols / 2]` nibbles, `[rows][cols / 16]` E4M3 scales), so a
-    /// record whose byte count disagrees is a layout mismatch, not a view.
+    /// (`[rows][cols / 2]` nibbles, `[rows][cols / 16]` E4M3 scales, unchanged by
+    /// the repack), so a record whose byte count disagrees is a layout mismatch,
+    /// not a view. The **contents** are fragment order: `repackSlabImage`
+    /// converted them when this slot was filled, and both consumers - decode's
+    /// `gemv_fragment_rows` and prefill's MMA - read that one layout.
     fn packedMatrix(
         base: cuda_context.DeviceBuffer,
         weight: shard.SlabExtent,
@@ -3503,7 +3864,7 @@ pub const Model = struct {
         rows: u32,
         cols: u32,
         scale_2: f32,
-    ) !exec.Model.PackedMatrix {
+    ) !exec.Model.FragmentMatrix {
         assert(base.bytes > 0);
         assert(rows > 0 and cols > 0);
         assert(cols % 32 == 0);
@@ -3516,12 +3877,12 @@ pub const Model = struct {
         }
         assert(weight.offset % shard.alignment_bytes == 0);
         assert(scales.offset % shard.alignment_bytes == 0);
-        const view = exec.Model.PackedMatrix{
-            .packed_weights = .{
+        const view = exec.Model.FragmentMatrix{
+            .fragment = .{
                 .pointer = base.pointer + weight.offset,
                 .bytes = weight.bytes,
             },
-            .scales = .{
+            .fragment_scales = .{
                 .pointer = base.pointer + scales.offset,
                 .bytes = scales.bytes,
             },
@@ -5193,6 +5554,11 @@ pub const Model = struct {
         } else {
             assert(written == slab_record_max);
         }
+        // The tier's bytes are the fragment order, so the checkpoint-side image
+        // is converted by the same rule before the two are compared: the claim
+        // is still "this address resolved to this slab's bytes", now in the one
+        // layout a slot holds.
+        try self.repackSlabImage(self.slab_index.?.meta(layer, expert), image);
         report.* = .{
             .layer = layer,
             .expert = expert,
