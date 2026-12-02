@@ -4864,6 +4864,9 @@ pub const Model = struct {
         } else {
             assert(self.tier == null);
         }
+        // Route-prediction statistics are off unless `INFERNO_ROUTE_STATS`
+        // named them; printing is a no-op otherwise.
+        self.exec_model.printRouteStats(tokens);
         report.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
