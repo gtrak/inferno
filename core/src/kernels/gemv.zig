@@ -24,7 +24,6 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const kernel = @import("../hw/kernel.zig");
 const ops = @import("../ref/ops.zig");
-const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
 const quant = @import("../weights/quant.zig");
 
 const generated_cubins = @import("generated_cubins");
@@ -64,10 +63,6 @@ const max_decode_batch: u32 = 32;
 
 /// Contracted elements per NVFP4 block scale.
 const nvfp4_block_elems: u32 = 16;
-
-/// Contraction depth of one block-scaled FP4 MMA tile (`pack_nvfp4.k_tile`):
-/// the granularity of the fragment layout's k tiles.
-const fragment_k_tile: u32 = 64;
 
 /// Side of the FP8 blockwise inverse-scale tile.
 const fp8_scale_tile: u32 = 128;
@@ -229,7 +224,6 @@ pub const Kernels = struct {
     nvfp4_f32_split: kernel.Function,
     nvfp4_f32_split_rows: kernel.Function,
     nvfp4_f32_split_rows_tiled: kernel.Function,
-    nvfp4_f32_fragment_rows: kernel.Function,
     fp8_blockwise: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
@@ -254,7 +248,6 @@ pub const Kernels = struct {
             .nvfp4_f32_split = try module.function("gemv_nvfp4_f32_split"),
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
-            .nvfp4_f32_fragment_rows = try module.function("gemv_nvfp4_f32_fragment_rows"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
@@ -702,96 +695,6 @@ pub fn launchGemvNvfp4F32SplitRowsTiled(
 
     try kernels.nvfp4_f32_split_rows_tiled.launch(
         .{ gridTokenPasses(m), gridRows(n, split_rows_per_block), 1 },
-        .{ split_block_threads, 1, 1 },
-        0,
-        stream.handle,
-        parameters[0..],
-    );
-}
-
-/// Launches `gemv_nvfp4_f32_fragment_rows`: one packed NVFP4 projection held in
-/// **tensor-core fragment order** over `m` activation rows, each row's product
-/// written where the caller says.
-///
-/// This is `launchGemvNvfp4F32SplitRows`'s replacement on the expert path once
-/// a tier slot holds fragment order (I-074 stage B1): the same buffers, the same
-/// gather and scatter, the same arithmetic - the bytes are addressed through
-/// the fragment tile map instead of row-major. The two kernels' outputs are
-/// compared word for word by `the fragment-order gemv is bit-identical to the
-/// row-major one`.
-pub fn launchGemvFragmentRows(
-    kernels: *const Kernels,
-    stream: *const cuda_context.Stream,
-    weight_fragment: *const cuda_context.DeviceBuffer,
-    weight_scales: *const cuda_context.DeviceBuffer,
-    weight_scale_2: f32,
-    x: *const cuda_context.DeviceBuffer,
-    x_rows: ?cuda_context.DeviceBuffer,
-    y: *const cuda_context.DeviceBuffer,
-    y_rows: ?cuda_context.DeviceBuffer,
-    y_row_stride: u32,
-    n: u32,
-    k: u32,
-    m: u32,
-) kernel.KernelError!void {
-    assert(n > 0);
-    assert(k > 0);
-    assert(m > 0);
-    assert(@intFromPtr(stream.handle) != 0);
-
-    assert(n % lanes_per_row == 0);
-    // A unit is 32 elements and a fragment tile is 64 deep, so a unit never
-    // straddles a tile only when k is a whole number of tiles.
-    assert(k % fragment_k_tile == 0);
-    assert(weight_scale_2 > 0);
-    assert(y_row_stride > 0);
-    assert(weight_fragment.pointer % vector_alignment == 0);
-    assert(weight_scales.pointer % vector_alignment == 0);
-    assert(x.pointer % vector_alignment == 0);
-    // Fragment order is the same number of bytes as the checkpoint's packed
-    // nibbles, so the capacity bound is unchanged.
-    assert(weight_fragment.bytes >= @as(u64, n) * (k / 2));
-    assert(weight_scales.bytes >= @as(u64, n) * (k / nvfp4_block_elems));
-    assert(x.bytes >= @as(u64, k) * f32_bytes);
-    if (x_rows) |rows| {
-        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
-    }
-    if (y_rows) |rows| {
-        assert(rows.bytes >= @as(u64, m) * @sizeOf(u32));
-        assert(y.bytes >= @as(u64, n) * f32_bytes);
-    } else {
-        assert(y_row_stride >= 1);
-        assert(y.bytes >= ((@as(u64, m) - 1) * y_row_stride + 1) * n * f32_bytes);
-    }
-
-    var fragment_arg = weight_fragment.pointer;
-    var scales_arg = weight_scales.pointer;
-    var scale_2_arg = weight_scale_2;
-    var x_arg = x.pointer;
-    var y_arg = y.pointer;
-    var n_arg: c_int = @intCast(n);
-    var k_arg: c_int = @intCast(k);
-    var m_arg: c_int = @intCast(m);
-    var x_rows_arg: u64 = if (x_rows) |rows| rows.pointer else 0;
-    var y_rows_arg: u64 = if (y_rows) |rows| rows.pointer else 0;
-    var stride_arg: c_int = @intCast(y_row_stride);
-    var parameters = [_]?*anyopaque{
-        @ptrCast(&fragment_arg),
-        @ptrCast(&scales_arg),
-        @ptrCast(&scale_2_arg),
-        @ptrCast(&x_arg),
-        @ptrCast(&y_arg),
-        @ptrCast(&n_arg),
-        @ptrCast(&k_arg),
-        @ptrCast(&m_arg),
-        @ptrCast(&x_rows_arg),
-        @ptrCast(&y_rows_arg),
-        @ptrCast(&stride_arg),
-    };
-    assert(parameters.len == 11);
-
-    try kernels.nvfp4_f32_fragment_rows.launch(
-        .{ gridRows(n, split_rows_per_block), m, 1 },
         .{ split_block_threads, 1, 1 },
         0,
         stream.handle,
@@ -3001,168 +2904,6 @@ fn checkNvfp4F32RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
             "(gathered + scattered, and strided by {d})\n",
         .{ shape.n, shape.k, m, m, row_stride },
     );
-}
-
-/// Byte-for-byte comparison of the **fragment-order** nvfp4 f32 kernel against
-/// the row-major one it replaces on the expert path, at one shape and `m` rows,
-/// under a permuted gather and a permuted scatter.
-///
-/// Both kernels read the same weights - one from the checkpoint's `[n, k/2]`
-/// nibbles plus `[n, k/16]` scales, the other from `pack_nvfp4.packWeights`'
-/// permutation of exactly those bytes - and accumulate in the same order, so
-/// every output word must be identical. This is the decode bit-identity bar for
-/// I-074 stage B1: not a tolerance, a byte comparison.
-fn checkFragmentAgrees(harness: *Harness, shape: Shape, m: u32) !void {
-    assert(shape.n > 0);
-    assert(shape.n % lanes_per_row == 0);
-    assert(shape.k % fragment_k_tile == 0);
-    assert(m > 0);
-
-    const allocator = std.testing.allocator;
-    const packed_bytes = @as(usize, shape.n) * (shape.k / 2);
-    const scale_bytes = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
-    const packed_weights = try allocator.alloc(u8, packed_bytes);
-    defer allocator.free(packed_weights);
-    const scales = try allocator.alloc(u8, scale_bytes);
-    defer allocator.free(scales);
-    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
-    defer allocator.free(rows_host);
-    const original = try allocator.alloc(f32, shape.k);
-    defer allocator.free(original);
-
-    var random_state = std.Random.DefaultPrng.init(0x00f4_0000 + shape.n + m);
-    const random = random_state.random();
-    fillNormal(random, rows_host, activation_scale);
-    const weight_scale_2: f32 = 1.0 / (6.0 * 448.0);
-    for (0..shape.n) |row| {
-        fillNormal(random, original, weight_scale);
-        quantiseNvfp4Row(
-            original,
-            packed_weights[row * (shape.k / 2) ..][0 .. shape.k / 2],
-            scales[row * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
-            weight_scale_2,
-        );
-    }
-
-    const fragment_words = pack_nvfp4.weightFragmentWords(shape.n, shape.k);
-    const fragment_scale_words = pack_nvfp4.weightScaleWords(shape.n, shape.k);
-    const fragment = try allocator.alloc(u32, @intCast(fragment_words));
-    defer allocator.free(fragment);
-    const fragment_scales = try allocator.alloc(u32, @intCast(fragment_scale_words));
-    defer allocator.free(fragment_scales);
-    pack_nvfp4.packWeights(
-        packed_weights,
-        scales,
-        shape.n,
-        shape.k,
-        fragment,
-        fragment_scales,
-    );
-
-    const source = try allocator.alloc(u32, m);
-    defer allocator.free(source);
-    const destination = try allocator.alloc(u32, m);
-    defer allocator.free(destination);
-    for (source, 0..) |*slot, index| slot.* = @intCast(index);
-    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
-    random.shuffle(u32, source);
-    random.shuffle(u32, destination);
-
-    const rowmajor_weights = try upload(&harness.stream, packed_weights);
-    defer rowmajor_weights.free();
-    const rowmajor_scales = try upload(&harness.stream, scales);
-    defer rowmajor_scales.free();
-    const fragment_weights = try upload(&harness.stream, std.mem.sliceAsBytes(fragment));
-    defer fragment_weights.free();
-    const fragment_scale_bytes = try upload(&harness.stream, std.mem.sliceAsBytes(fragment_scales));
-    defer fragment_scale_bytes.free();
-    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
-    defer x.free();
-    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
-    defer source_device.free();
-    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
-    defer destination_device.free();
-    const product_bytes = allocBytes(@as(u64, shape.n) * m * f32_bytes);
-    const rowmajor = try cuda_context.DeviceBuffer.allocate(product_bytes);
-    defer rowmajor.free();
-    const fragment_product = try cuda_context.DeviceBuffer.allocate(product_bytes);
-    defer fragment_product.free();
-
-    try launchGemvNvfp4F32SplitRows(
-        &harness.kernels,
-        &harness.stream,
-        &rowmajor_weights,
-        &rowmajor_scales,
-        weight_scale_2,
-        &x,
-        source_device,
-        &rowmajor,
-        destination_device,
-        1,
-        shape.n,
-        shape.k,
-        m,
-    );
-    try launchGemvFragmentRows(
-        &harness.kernels,
-        &harness.stream,
-        &fragment_weights,
-        &fragment_scale_bytes,
-        weight_scale_2,
-        &x,
-        source_device,
-        &fragment_product,
-        destination_device,
-        1,
-        shape.n,
-        shape.k,
-        m,
-    );
-    try harness.stream.synchronize();
-
-    const rowmajor_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
-    defer allocator.free(rowmajor_host);
-    const fragment_host = try allocator.alloc(f32, @as(usize, m) * shape.n);
-    defer allocator.free(fragment_host);
-    try download(&harness.stream, &rowmajor, std.mem.sliceAsBytes(rowmajor_host));
-    try download(&harness.stream, &fragment_product, std.mem.sliceAsBytes(fragment_host));
-
-    // Non-vacuity: the fragment kernel wrote its own buffer and the words are
-    // not all zero (a kernel that read nothing would match a zeroed buffer).
-    var magnitude: f32 = 0.0;
-    for (fragment_host) |value| {
-        magnitude = @max(magnitude, @abs(value));
-    }
-    try std.testing.expect(magnitude > 0.0);
-
-    for (0..m) |index| {
-        const to = @as(usize, destination[index]) * shape.n;
-        const want = std.mem.sliceAsBytes(rowmajor_host[to..][0..shape.n]);
-        const got = std.mem.sliceAsBytes(fragment_host[to..][0..shape.n]);
-        if (!std.mem.eql(u8, want, got)) {
-            std.debug.print(
-                "  FAIL fragment nvfp4_f32 {d}x{d} m={d}: row {d} -> {d} differs\n",
-                .{ shape.n, shape.k, m, source[index], destination[index] },
-            );
-            return error.Nvfp4F32FragmentMismatch;
-        }
-    }
-    std.debug.print(
-        "  fragment nvfp4_f32 {d}x{d} m={d}: byte-identical to the row-major kernel\n",
-        .{ shape.n, shape.k, m },
-    );
-}
-
-test "the fragment-order gemv is bit-identical to the row-major one" {
-    var harness = try Harness.open();
-    defer harness.close();
-
-    // A routed expert's three projections, at its real per-expert row count in
-    // a 448-token chunk (13 rows for gate/up here, as above), at a short route,
-    // and at the one row decode still is.
-    try checkFragmentAgrees(&harness, .{ .n = 640, .k = 2560 }, 13);
-    try checkFragmentAgrees(&harness, .{ .n = 2560, .k = 640 }, 5);
-    try checkFragmentAgrees(&harness, .{ .n = 640, .k = 2560 }, 1);
 }
 
 /// Byte-for-byte comparison of `gemv_bf16_rows` (and its f32 head form)
