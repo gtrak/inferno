@@ -573,6 +573,120 @@ ew_hyper_mix_bf16(const float *__restrict__ hyper_input,
                       mixed, injection, tokens, hidden, streams, lowrank, eps);
 }
 
+// The decode split of `ew_hyper_mix_bf16`, one kernel per phase. The fused
+// kernel is one block per token, so a single-token step streams the mix
+// weights (two 6.55 MB matrices) through one SM; at the production shape that
+// is 2.3 ms of the decode step. These four kernels run the phases over the
+// same expressions and the same per-output dot order, so every output is
+// bit-identical to the fused kernel; only the block that computes an output
+// changes. `normed` is `[hyper]` f32, `lowrank_values` `[lowrank]` f32 and
+// `mix_weight` `[hyper]` f32, caller-owned; `tokens` is one.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_norm_bf16(const float *__restrict__ hyper_input,
+                   const __nv_bfloat16 *__restrict__ norm_weight,
+                   float *__restrict__ normed, int hidden, int streams,
+                   float eps) {
+    extern __shared__ float scratch[];
+    for (int group_index = 0; group_index < streams; ++group_index) {
+        const long start = static_cast<long>(group_index) * hidden;
+        float sum_squares = 0.0f;
+        for (int i = static_cast<int>(threadIdx.x); i < hidden;
+             i += ew_threads) {
+            const float value = hyper_input[start + i];
+            sum_squares += value * value;
+        }
+        const float total = ew_block_sum(sum_squares, scratch);
+        const float mean = total / static_cast<float>(hidden);
+        const float scale = 1.0f / sqrtf(mean + eps);
+        for (int i = static_cast<int>(threadIdx.x); i < hidden;
+             i += ew_threads) {
+            const long index = start + i;
+            normed[index] = hyper_input[index] * scale *
+                            (1.0f + ew_hc_weight(norm_weight[index]));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_down_bf16(const float *__restrict__ normed,
+                   const __nv_bfloat16 *__restrict__ mix_down,
+                   float *__restrict__ lowrank_values, int hyper, int lowrank,
+                   int streams) {
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const float divisor = static_cast<float>(streams);
+    for (int output = static_cast<int>(blockIdx.x) * ew_warps + warp;
+         output < lowrank; output += static_cast<int>(gridDim.x) * ew_warps) {
+        float sum = 0.0f;
+        for (int i = lane; i < hyper; i += ew_warp) {
+            sum += normed[i] *
+                   ew_hc_weight(
+                       mix_down[static_cast<long>(output) * hyper + i]);
+        }
+        sum = ew_warp_sum(sum);
+        if (lane == 0) {
+            lowrank_values[output] =
+                ew_activate(sum / divisor, activation_silu);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
+                 const __nv_bfloat16 *__restrict__ mix_up,
+                 float *__restrict__ mix_weight, int hyper, int lowrank) {
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    for (int output = static_cast<int>(blockIdx.x) * ew_warps + warp;
+         output < hyper; output += static_cast<int>(gridDim.x) * ew_warps) {
+        float sum = 0.0f;
+        for (int i = lane; i < lowrank; i += ew_warp) {
+            sum += lowrank_values[i] *
+                   ew_hc_weight(
+                       mix_up[static_cast<long>(output) * lowrank + i]);
+        }
+        sum = ew_warp_sum(sum);
+        if (lane == 0) {
+            mix_weight[output] = ew_sigmoid(sum);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_combine_bf16(const float *__restrict__ normed,
+                      const float *__restrict__ mix_weight,
+                      const __nv_bfloat16 *__restrict__ inject_weight,
+                      float *__restrict__ mixed, float *__restrict__ injection,
+                      int hidden, int streams) {
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int hyper = streams * hidden;
+    const float divisor = static_cast<float>(streams);
+    for (int h = static_cast<int>(threadIdx.x); h < hidden; h += ew_threads) {
+        float total = 0.0f;
+        for (int c = 0; c < streams; ++c) {
+            const long index = static_cast<long>(c) * hidden + h;
+            total += mix_weight[index] * normed[index];
+        }
+        mixed[h] = total / divisor;
+    }
+    if (inject_weight != nullptr) {
+        assert(injection != nullptr);
+        for (int c = warp; c < streams; c += ew_warps) {
+            float sum = 0.0f;
+            for (int i = lane; i < hyper; i += ew_warp) {
+                sum += normed[i] *
+                       ew_hc_weight(
+                           inject_weight[static_cast<long>(c) * hyper + i]);
+            }
+            sum = ew_warp_sum(sum);
+            if (lane == 0) {
+                injection[c] = 2.0f * ew_sigmoid(sum / divisor);
+            }
+        }
+    }
+}
+
 // `out = silu(a) * b`, the MLP's elementwise product.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_silu_mul(const float *__restrict__ a, const float *__restrict__ b,

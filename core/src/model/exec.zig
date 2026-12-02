@@ -996,6 +996,11 @@ pub const Model = struct {
     /// until the walk ends — 48 device-to-host copies plus synchronises became
     /// one readback, and the host can run ahead of the layers again.
     finite_mask: cuda_context.DeviceBuffer,
+    /// f32 scratch of the split decode hyper-connection launch: `[hyper]`
+    /// normalised stream, `[lowrank]` mix vector, `[hyper]` sigmoid weights.
+    /// Beside the arena like the finiteness mask, so a page-scale side buffer
+    /// cannot move the prefill chunk the carve derives.
+    hc_scratch: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
     timings: Timings,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
@@ -1164,6 +1169,7 @@ pub const Model = struct {
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
         try self.allocateFinitenessMask();
+        try self.allocateHyperScratch();
         // No PLE block yet: `model/loaded.zig` opens the real layer's through
         // `openPleLoaded` once it has bound the views, and `runPle` refuses
         // until then. A loaded model frees and resets only what it opened
@@ -1386,6 +1392,10 @@ pub const Model = struct {
             self.finite_mask.free();
             self.finite_mask = .{ .pointer = 0, .bytes = 0 };
         }
+        if (self.hc_scratch.pointer != 0) {
+            self.hc_scratch.free();
+            self.hc_scratch = .{ .pointer = 0, .bytes = 0 };
+        }
         // A PLE block is freed only when one was opened: `ple_block`, `pool`
         // and `table` are undefined until then, whichever weight source this
         // model was built from.
@@ -1426,6 +1436,27 @@ pub const Model = struct {
 
         self.finite_mask = try cuda_context.DeviceBuffer.allocate(4096);
         assert(self.finite_mask.bytes >= @sizeOf(u64));
+    }
+
+    /// Allocates the one-token scratch of the split hyper-connection launch.
+    ///
+    /// The loaded decode path calls the split when a launch covers one token;
+    /// prefill keeps the fused one-block-per-token kernel, whose blocks already
+    /// spread across the SMs. The buffer is the production `hc_*` shape and is
+    /// rounded to the driver's allocation granularity.
+    fn allocateHyperScratch(self: *Model) !void {
+        assert(self.hc_scratch.pointer == 0);
+        assert(self.hc_scratch.bytes == 0);
+
+        const bytes = elementwise.hyperScratchBytes(
+            self.config.hidden_size,
+            self.config.hc_count,
+            self.config.hc_lowrank,
+        );
+        self.hc_scratch = try cuda_context.DeviceBuffer.allocate(
+            glue.allocationBytes(bytes),
+        );
+        assert(self.hc_scratch.bytes >= bytes);
     }
 
     /// Allocates the mRoPE buffers and fills the cos/sin tables.
@@ -2313,22 +2344,48 @@ pub const Model = struct {
             self.state.injection.pointer
         else
             0;
-        try elementwise.launchHyperMixBf16(
-            &self.elementwise_kernels,
-            self.ple.stream.handle,
-            .{
-                .input = self.state.hyper.pointer,
-                .norm_weight = weights.norm.data.pointer,
-                .mix_down = weights.mix_down.data.pointer,
-                .mix_up = weights.mix_up.data.pointer,
-                .inject_weight = inject_pointer,
-                .mixed = mixed.pointer,
-                .injection = injection_pointer,
-                .weights = .bf16,
-            },
-            self.hyperShape(tokens),
-            self.config.rms_norm_eps,
-        );
+        const tensors = elementwise.HyperTensors{
+            .input = self.state.hyper.pointer,
+            .norm_weight = weights.norm.data.pointer,
+            .mix_down = weights.mix_down.data.pointer,
+            .mix_up = weights.mix_up.data.pointer,
+            .inject_weight = inject_pointer,
+            .mixed = mixed.pointer,
+            .injection = injection_pointer,
+            .weights = .bf16,
+        };
+        const shape = self.hyperShape(tokens);
+        if (tokens == 1 and self.hc_scratch.pointer != 0) {
+            // One token is one block in the fused kernel, and that block
+            // streams 13 MB of mix weights through a single SM. The split
+            // runs the same per-output arithmetic across the output rows; it
+            // is bit-identical and this is the decode shape only.
+            const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
+            const lowrank: u64 = self.config.hc_lowrank;
+            assert(self.hc_scratch.bytes >=
+                (2 * hyper + lowrank) * @sizeOf(f32));
+            try elementwise.launchHyperMixDecode(
+                &self.elementwise_kernels,
+                self.ple.stream.handle,
+                tensors,
+                shape,
+                self.config.rms_norm_eps,
+                .{
+                    .normed = self.hc_scratch.pointer,
+                    .lowrank = self.hc_scratch.pointer + hyper * @sizeOf(f32),
+                    .mix_weight = self.hc_scratch.pointer +
+                        (hyper + lowrank) * @sizeOf(f32),
+                },
+            );
+        } else {
+            try elementwise.launchHyperMixBf16(
+                &self.elementwise_kernels,
+                self.ple.stream.handle,
+                tensors,
+                shape,
+                self.config.rms_norm_eps,
+            );
+        }
     }
 
     /// Adds the block output back into every residual stream.
