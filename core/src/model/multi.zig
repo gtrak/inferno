@@ -956,8 +956,17 @@ const FetchTiming = struct {
     begin: cuda_context.Event,
     lane_end: [lane_count]cuda_context.Event,
     need: cuda_context.Event,
+    /// Per lane: recorded just before that lane's **first** copy of this batch,
+    /// so the published span splits into the time the lane spent waiting for
+    /// the host to queue it and the time its copies took. Per ring entry and not
+    /// per lane, because one lane event would be re-recorded by a later batch
+    /// before the drain read it.
+    lane_copy_begin: [lane_count]cuda_context.Event,
     need_set: bool,
-    /// Lanes this batch issued a copy on; `lane_end` is only recorded for them.
+    /// Bit per lane: lanes this batch issued a copy on. `lane_end` is only
+    /// recorded for them, and a mask rather than a count because the lanes a
+    /// batch uses are not necessarily `0 .. n` (`prefetch` hands out lanes
+    /// round-robin across batches, not from zero each time).
     lanes_used: u8,
 };
 
@@ -1031,6 +1040,31 @@ pub const ExpertTier = struct {
     fetch_overlapped_ns: u64,
     fetch_batches_timed: u64,
     fetch_timings_dropped: u64,
+    /// The span's own decomposition on the lane that bounded each batch: the
+    /// part before that lane's first copy started (`fetch_precopy_ns`, the lane
+    /// waiting for the host) and the copies themselves (`fetch_copy_ns`).
+    /// `precopy + copy == span` by construction, which is what makes the
+    /// attribution a table rather than an estimate.
+    fetch_precopy_ns: u64,
+    fetch_copy_ns: u64,
+    /// Per lane: copies issued, batches that used it, and the span that lane
+    /// contributed (`begin -> its last copy`), summed over batches. A lane with
+    /// no batches is idle: that is the lane-utilisation column.
+    lane_moves: [lane_count]u64,
+    lane_batches: [lane_count]u64,
+    lane_span_ns: [lane_count]u64,
+    /// `assemble_ns` at the last `beginFetchAttribution`, so the printed
+    /// assembly term is one forward's and not the process's.
+    attribution_mark: u64,
+    /// Host wall time, summed over moves: blocked on a bounce's previous copy
+    /// (`bounce_wait_ns`), assembling the slab out of the mapping
+    /// (`assemble_ns`), and issuing the copy plus its events (`issue_ns`).
+    /// Their sum against the provider's `prepare_ns` says whether the host or
+    /// the copy engine owns the gap between batches.
+    bounce_wait_ns: u64,
+    issue_ns: u64,
+    /// Moves issued since `beginFetchAttribution`.
+    attribution_moves: u64,
     /// The timing ring (`FetchTiming`) and the batch whose `need` has not been
     /// recorded yet.
     fetch_timings: [fetch_timing_slots]FetchTiming,
@@ -1215,6 +1249,15 @@ pub const ExpertTier = struct {
         tier.fetch_overlapped_ns = 0;
         tier.fetch_batches_timed = 0;
         tier.fetch_timings_dropped = 0;
+        tier.fetch_precopy_ns = 0;
+        tier.fetch_copy_ns = 0;
+        tier.lane_moves = @splat(0);
+        tier.lane_batches = @splat(0);
+        tier.lane_span_ns = @splat(0);
+        tier.bounce_wait_ns = 0;
+        tier.issue_ns = 0;
+        tier.attribution_mark = 0;
+        tier.attribution_moves = 0;
         tier.open_timing = fetch_timing_slots;
         tier.compute_fence = try cuda_context.Event.create();
         errdefer tier.compute_fence.destroy();
@@ -1262,6 +1305,16 @@ pub const ExpertTier = struct {
             errdefer timing.begin.destroy();
             timing.need = try cuda_context.Event.create();
             errdefer timing.need.destroy();
+            var begin_ready: usize = 0;
+            errdefer {
+                while (begin_ready > 0) {
+                    begin_ready -= 1;
+                    timing.lane_copy_begin[begin_ready].destroy();
+                }
+            }
+            while (begin_ready < lane_count) : (begin_ready += 1) {
+                timing.lane_copy_begin[begin_ready] = try cuda_context.Event.create();
+            }
             var ends_ready: usize = 0;
             errdefer {
                 var ends = ends_ready;
@@ -1351,6 +1404,9 @@ pub const ExpertTier = struct {
             index -= 1;
             const timing = &tier.fetch_timings[index];
             for (&timing.lane_end) |*event| {
+                event.destroy();
+            }
+            for (&timing.lane_copy_begin) |*event| {
                 event.destroy();
             }
             timing.need.destroy();
@@ -1573,6 +1629,28 @@ pub const ExpertTier = struct {
     ///    ordering, and it lets the host run ahead of the device instead of
     ///    stalling at every token boundary.
     ///
+    /// **Where prefill's fetch time actually goes (measured, 448-token chunk,
+    /// 2026-12-02).** Per token: 20.9 cold slabs = 57.7 MB in 11.3 batches of
+    /// 1.85 moves, across a span of 28.6 ms. That span splits, on the lane that
+    /// bounded each batch, into **22.5 ms before the lane's first copy** and
+    /// **6.1 ms of copies** - and rule 3 is the whole of the first term: the
+    /// lane is idle until the compute stream reaches the fence this function
+    /// recorded, which in prefill is up to a layer's worth of already-queued
+    /// products ahead of it. The copies themselves run at ~9.5 GB/s (the link's
+    /// rate; `--scenario copy` measures 7.1 GB/s for one 2.76 MB transfer), so
+    /// the achieved `bytes / span` of 2.0 GB/s is *not* a transport rate and
+    /// must not be read as one.
+    ///
+    /// The consequence for anyone adding depth here: **depth cannot buy the
+    /// time back.** Mean copies in flight in prefill is 0.86 of the 8 this
+    /// pipeline can hold, yet more lookahead only moves the fence later (it is
+    /// recorded when the host *plans*, not when the copy is needed), so a
+    /// deeper queue lengthens the first term instead of shrinking it. What the
+    /// compute stream waits for is exactly one copy-time per cold slab: that is
+    /// the `exposed` term, 7.0 ms/token, ~15 % of the 45.5 ms/token forward.
+    /// Recovering it means planning a slab **one batch earlier** so its copy
+    /// lands during the previous batch's products - not issuing more at once.
+    ///
     /// A move whose `lane` or `slot` is already set is refused: both are the
     /// pipeline's to assign, and a caller that pre-set one would make the
     /// ledger lie.
@@ -1605,16 +1683,27 @@ pub const ExpertTier = struct {
             }
             move.lane = @intCast(lane_index);
             move.slot = @intCast(slot_index);
+            tier.lane_moves[lane_index] += 1;
+            tier.attribution_moves += 1;
             // Rule 1: this bounce is free only once the copy that read it
             // completed. It is also the host's forward progress: with four
             // lanes and two bounces the CPU is always assembling a bounce whose
             // last reader completed a whole batch of moves ago.
+            var host = std.time.Timer.start() catch
+                return SwapError.bookkeeping_inconsistent;
             try lane.landed[slot_index].synchronize();
+            tier.bounce_wait_ns += host.lap();
             // Rule 3, once per lane per batch: the first `lane_count` moves hit
             // distinct lanes, so each lane's queue gets exactly one fence wait
             // before its first copy.
             if (index < lane_count) {
                 try lane.stream.wait_event(&tier.compute_fence);
+                // The lane's first copy of this batch: everything between this
+                // record and `lane_end` is the lane copying, everything before
+                // it is the lane waiting for the host.
+                if (timing) |entry| {
+                    try entry.lane_copy_begin[lane_index].record(&lane.stream);
+                }
             } else {
                 assert(index >= lane_count);
             }
@@ -1641,6 +1730,7 @@ pub const ExpertTier = struct {
                 try tier.awaitHostSlot(move.host_slot);
                 @memcpy(image, tier.hostSlotBytes(move.host_slot));
             }
+            host.reset();
             if (move.displaced_slab == no_slab) {
                 // A slot that was never used holds nothing to write back.
             } else if (move.host_slot == no_slot) {
@@ -1668,17 +1758,22 @@ pub const ExpertTier = struct {
             // bounce: the host may refill it and the compute stream may read
             // the slot once this completes.
             try lane.landed[slot_index].record(&lane.stream);
+            tier.issue_ns += host.lap();
             tier.fetch_bytes += tier.geometry.slab_bytes;
         }
         if (timing) |entry| {
             // One end event per used lane, after that lane's last copy of this
-            // batch. `lanes_used` is what the drain reads them for.
+            // batch. `lanes_used` is the mask the drain reads them for.
             const used: usize = @min(moves.len, lane_count);
-            entry.lanes_used = @intCast(used);
+            var mask: u8 = 0;
             var lane_index: usize = 0;
             while (lane_index < used) : (lane_index += 1) {
                 try entry.lane_end[lane_index].record(&tier.lanes[lane_index].stream);
+                mask |= @as(u8, 1) << @intCast(lane_index);
+                tier.lane_batches[lane_index] += 1;
             }
+            entry.lanes_used = mask;
+            assert(entry.lanes_used != 0);
         }
         assert(tier.fetch_bytes > 0);
     }
@@ -1833,7 +1928,7 @@ pub const ExpertTier = struct {
 
     fn drainTiming(tier: *ExpertTier, timing: *FetchTiming) TierError!void {
         assert(timing.live);
-        assert(timing.lanes_used <= lane_count);
+        assert(timing.lanes_used <= (1 << lane_count) - 1);
 
         if (timing.lanes_used == 0) {
             // Nothing was issued under this entry: it cannot be measured, and
@@ -1844,11 +1939,21 @@ pub const ExpertTier = struct {
             assert(timing.lanes_used > 0);
         }
         var lanes: usize = 0;
-        while (lanes < timing.lanes_used) : (lanes += 1) {
+        while (lanes < lane_count) : (lanes += 1) {
+            if (timing.lanes_used & (@as(u8, 1) << @intCast(lanes)) == 0) {
+                continue;
+            } else {
+                assert(timing.lanes_used & (@as(u8, 1) << @intCast(lanes)) != 0);
+            }
             if (!try timing.lane_end[lanes].completed()) {
                 return;
             } else {
                 assert(try timing.lane_end[lanes].completed());
+            }
+            if (!try timing.lane_copy_begin[lanes].completed()) {
+                return;
+            } else {
+                assert(try timing.lane_copy_begin[lanes].completed());
             }
         }
         if (timing.need_set and !try timing.need.completed()) {
@@ -1857,14 +1962,45 @@ pub const ExpertTier = struct {
             assert(!timing.need_set or try timing.need.completed());
         }
         var end_ns: u64 = 0;
+        var bound_lane: usize = 0;
+        var have_lane = false;
         lanes = 0;
-        while (lanes < timing.lanes_used) : (lanes += 1) {
+        while (lanes < lane_count) : (lanes += 1) {
+            if (timing.lanes_used & (@as(u8, 1) << @intCast(lanes)) == 0) {
+                continue;
+            } else {
+                assert(timing.lanes_used & (@as(u8, 1) << @intCast(lanes)) != 0);
+            }
             const elapsed = try cuda_context.Event.elapsed_nanoseconds(
                 &timing.begin,
                 &timing.lane_end[lanes],
             );
-            end_ns = @max(end_ns, elapsed);
+            tier.lane_span_ns[lanes] += elapsed;
+            if (!have_lane or elapsed > end_ns) {
+                end_ns = elapsed;
+                bound_lane = lanes;
+                have_lane = true;
+            } else {
+                assert(have_lane and elapsed <= end_ns);
+            }
         }
+        assert(have_lane);
+        // The span's own split, on the lane that bounded the batch: the lane's
+        // copies are `first copy -> last copy`, and everything before its first
+        // copy is the lane waiting for the host to hand it one.
+        var copy_ns: u64 = 0;
+        if (end_ns > 0) {
+            const queued = try cuda_context.Event.elapsed_nanoseconds(
+                &timing.begin,
+                &timing.lane_copy_begin[bound_lane],
+            );
+            const pre = @min(queued, end_ns);
+            tier.fetch_precopy_ns += pre;
+            copy_ns = end_ns - pre;
+        } else {
+            assert(end_ns == 0);
+        }
+        tier.fetch_copy_ns += copy_ns;
         var exposed_ns: u64 = end_ns;
         if (timing.need_set) {
             const need_ns = try cuda_context.Event.elapsed_nanoseconds(
@@ -1911,6 +2047,65 @@ pub const ExpertTier = struct {
             }
         }
         assert(tier.fetch_exposed_ns <= tier.fetch_span_ns);
+    }
+
+    /// Zeroes the attribution counters and marks the assembly total, so
+    /// `printFetchAttribution` reports one forward rather than the process.
+    pub fn beginFetchAttribution(tier: *ExpertTier) void {
+        assert(tier.lanes.len == lane_count);
+
+        tier.fetch_precopy_ns = 0;
+        tier.fetch_copy_ns = 0;
+        tier.lane_moves = @splat(0);
+        tier.lane_batches = @splat(0);
+        tier.lane_span_ns = @splat(0);
+        tier.bounce_wait_ns = 0;
+        tier.issue_ns = 0;
+        tier.attribution_moves = 0;
+        tier.attribution_mark = tier.assemble_ns;
+    }
+
+    /// One line per forward with the fetch span split into the terms the lane
+    /// that closed the batch spent it on, and the host's own wall time for the
+    /// same moves. `INFERNO_FETCH_AUDIT=1` only: the numbers it prints are the
+    /// ones `fetch_span_ns` is the sum of, so a table built from them closes by
+    /// construction, and the attribution costs nothing when nobody asked.
+    pub fn printFetchAttribution(tier: *const ExpertTier) void {
+        assert(tier.lanes.len == lane_count);
+
+        if (std.posix.getenv("INFERNO_FETCH_AUDIT") == null) {
+            return;
+        } else {
+            assert(tier.lanes.len == lane_count);
+        }
+
+        const moves = tier.attribution_moves;
+        const batches = tier.fetch_batches_timed;
+        std.debug.print(
+            "fetch: {d} moves in {d} batches, span {d} us = precopy {d} + copy {d}; host: bounce wait {d} + assemble {d} + issue {d} us; lane moves [{d} {d} {d} {d}], lane span us [{d} {d} {d} {d}], lane batches [{d} {d} {d} {d}]\n",
+            .{
+                moves,
+                batches,
+                tier.fetch_span_ns / 1000,
+                tier.fetch_precopy_ns / 1000,
+                tier.fetch_copy_ns / 1000,
+                tier.bounce_wait_ns / 1000,
+                (tier.assemble_ns - tier.attribution_mark) / 1000,
+                tier.issue_ns / 1000,
+                tier.lane_moves[0],
+                tier.lane_moves[1],
+                tier.lane_moves[2],
+                tier.lane_moves[3],
+                tier.lane_span_ns[0] / 1000,
+                tier.lane_span_ns[1] / 1000,
+                tier.lane_span_ns[2] / 1000,
+                tier.lane_span_ns[3] / 1000,
+                tier.lane_batches[0],
+                tier.lane_batches[1],
+                tier.lane_batches[2],
+                tier.lane_batches[3],
+            },
+        );
     }
 };
 
