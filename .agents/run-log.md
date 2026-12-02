@@ -1098,3 +1098,44 @@ batching experts per launch, not reuse.
 **Measurement trap #23, mine:** a stale `perfbench` binary. It is a Rust binary that **statically links the Zig core**, so every core change
 needs a rebuild; I read `moe lap 7,987,679 µs` as "the tiling did not land" when the binary predated the change. After rebuild the same
 scenario reads median 7,735.5 ms. Never infer a code defect from a timing artifact.
+
+## Stage 54 — I-052: a guard that can be proven to exist
+
+**Lane AO.** `inferno_load_open` cached `free_bytes`; `inferno_load_arena`'s guard compared against that cached figure while the pipeline's
+plan sizing and `inferno_load_free_vram` were live — **three consumers, two numbers**. And the overcommit test asserted bare
+`LoadError::Refused`, which `cuMemAlloc`'s OOM also produces, so **deleting the guard left it green** (its own comment admitted it "cannot
+*see* which of the two refused it").
+
+Fix: `code_capacity = 15` → `LoadError::Capacity`, distinct from driver/allocator failure; the cached field is **gone**, and
+`inferno_load_arena` takes a live `cuMemGetInfo` **in the deciding call**, after the plan and before the driver, budgeting the
+**page-rounded** request so a byte-tight fit cannot pass the guard and then blame the allocator. Two mutations proven red (guard deleted;
+cache-and-never-refresh), plus a test where a second session takes 1 GiB and the first then asks for half of it.
+
+**The issue text was backwards**, and the lane said so: a free-VRAM **drop** makes the cached figure the *larger* one, so the guard is
+permissive, not refusing. The refusing direction is free VRAM **rising** after `open`.
+
+Flagged, deliberately not fixed: `inferno_load_free_vram` still `assert`s `target.* > 0`, so a completely full card **panics across the C
+ABI** — a tiger-style violation that needs a decision about what "0 free" means to plan sizing.
+
+## Stage 55 — I-066: the test's harness was wrong twice, and the gate could not see it
+
+**Lane AM.** `real_layers` had been red on a pristine tree for ~20 stages. Both defects are in the **measurement path**; the engine's routed
+arithmetic was right. Both date to stage 32 (`311e591`):
+
+- **A — stale stride.** `measureMoEDetails` reconstructed the routed sum with a `[num_experts][token][hidden]` stride over a buffer stage 32
+  right-sized to `CombineLayout.slot`, reading rows the forward never wrote — hence `rel_rms` **exactly 1.000**. Fixed by letting the layout
+  own the stride: `CombineLayout.productIndex()`, with a test verified non-vacuous by breaking it (`expected 5, found 6`).
+- **B — the one that actually gated, and it was not in the test.** With A fixed, per-token routed fell straight to 1.4e-6 but the whole MoE
+  output was still 0.605 off. An instrumented run gave an exact identity: `D − gated_shared` = 4.28740e-2 against `prod[slot 0][col 0]` =
+  4.287350e-2 — the combine summed **slot 0's product ten times**, because `moe_slots` was all zeros. Cause: `loaded.measureMixer`'s raw
+  `State.reset()` zeroed the **constant pattern** that only `exec.Model.reset` refilled. Fixed at the owning type: `State.reset()` now calls
+  `State.fillCombineSlots()`, `State.init` fills it, and `exec.fillMoeSlots` plus both call sites are **deleted**. Whatever zeroes a buffer
+  owns what it must hold afterwards.
+
+**Restoration, not re-baseline**: routed per token 9.9e-1 → 1.4e-6, layer total 4.796e-1 → **2.376e-3**, matching stage N to every printed
+digit, `ROUTED_TOKEN_TOL` untouched at 1e-3.
+
+**Blind spot closed structurally**: `tools/real_checkpoint_gate.py` inside `gate.sh` — discovery-scanned (a new real-checkpoint file cannot be
+forgotten), `NAMED_SKIP` with reason + issue for the other five, and **a skip marker while the checkpoint is present is a hard failure**.
+
+Gate on the merged tree: **passed**, 4m40s, `real_layers` green in 25.32 s.
