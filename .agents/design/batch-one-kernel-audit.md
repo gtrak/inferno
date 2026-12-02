@@ -68,3 +68,23 @@ ascending order => still bit-identical), bounded by the kernel's ~8.5 us launch 
 Also recorded: the slab GEMV is a **one-row product at every `tokens`** — the caller loops tokens and passes a single row view
 (`exec.zig:3400`) — so the `tokens == 1` gate on the split is a scope choice, not a bit-identity requirement, and prefill can
 have the same 8 % if a measurement shows it does not regress the 448-token chunk.
+
+## Stage 42: the f32 slab GEMV is not cheaply addressable — three mechanisms refuted
+
+| mechanism | result | evidence |
+|---|---|---|
+| block count (20 → 80 → 320) | **8 %, then 0 %** | audit `each` µs |
+| prefetch-unroll (5 units/lane) | **+2.1 µs SLOWER**, reverted | paired cubin A/B |
+| vector activation loads (32 `LDG.E` → 9 `LDG.E.128`) | **−0.6 % / +0.0 %**, reverted | paired interleaved A/B, 400 launches/shape, **cold weight copies**; in-situ audit inside the spread |
+
+The SASS premise was real: the committed kernel issues 32 scalar 4-byte activation loads per unit against one 16-byte weight
+load, and the vectorised candidate was byte-identical (same 34 FFMAs, same 40 registers, no spill). It simply does not help:
+with a measured **3.78 µs empty-launch floor** and ~11.6 µs of memory time that none of the three mechanisms moved, the
+remaining cost is not addressable by scheduling or grid shape.
+
+**The methodology trap worth keeping:** the first A/B showed a **19–22 % "win"** because both variants read the *same* weight
+copy back to back, so the second launch hit **L2**. Cold weight copies removed it entirely. Rule: **any A/B on a bandwidth-bound
+kernel must interleave the variants and use cold weight copies**, or the measurement is of the cache and not of the kernel. An
+unpaired single-run audit would have shipped it as a ~3 ms/step win.
+
+Verdict: this kernel is done. Do not spend further lanes on it.
