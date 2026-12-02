@@ -485,3 +485,26 @@ reduction should show up as J/token falling even before the wall moves.
 **Implementation:** `host/src/perf/efficiency.rs`, NVML via `dlopen` (no `nvidia-smi` subprocesses) + RAPL, 10 Hz thread, per-sample
 medians with p10/p90, ledger schema 2, non-vacuity scripted idle-vs-loaded test, and timing medians asserted unchanged with the meter
 attached. Committed in slot-3 (`2e1bc90`); **full gate owed when the GPU frees**.
+
+## HARD RULE before every dispatch (learned by losing a lane, 2026-12-02)
+
+**A lane was dispatched on a slot 42 commits behind main**, built a coherent 2,100-line feature against stale code, and then a merge
+reverted main's newer fingerprint test (my `--theirs` resolution) before a union resolution duplicated a function. The rebase cost a
+full window and it was entirely avoidable.
+
+**Every dispatch now begins with:**
+```
+git -C .agents/worktrees/slot-N checkout --detach main     # and the brief quotes the resulting sha
+git -C .agents/worktrees/slot-N status --porcelain          # must be empty
+```
+and the brief's first line states **the sha the lane is based on**. If a lane's work later needs rebasing, that is the evidence that the
+rule was skipped.
+
+**Two merge rules that came out of it:**
+- **Never resolve a conflict with `--theirs` wholesale.** AE's `notes`/`efficiency` conflict was *additive on both sides*; the union was
+  right and `--theirs` reverted a test fix.
+- **A rebase beats a merge when the base is far behind.** Check `git merge-base main <commit>` and `git rev-list --count base..main`
+  first: if the answer is "dozens of commits", rebase.
+
+**Cross-lane interference, again:** one lane ran `gate.sh` (which uses GPUs) while another was measuring, and the fingerprint may have
+voided the measurement as a foreign tenant. The rule stands — **one GPU lane at a time, and a CPU-only lane must not run the gate.**
