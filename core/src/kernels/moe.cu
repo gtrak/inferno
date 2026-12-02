@@ -14,6 +14,9 @@
 //   moe_build_tiles        per-row-tile expert map for the grouped GEMM
 //   moe_quantize_gathered  gathered bf16 rows -> FP4 fragments + ue4m3 scales
 //   moe_grouped_gemm       OMMA.SF m16n8k64, one expert per 16-row tile
+//   moe_grouped_gemm_inplace  the same, reading each expert's packed slab in
+//                           place: the fragment order is the stage's two
+//                           `ld.shared` indices, not a repack
 //   moe_silu_quantize      silu(gate)*up in f32, fed straight into FP4 fragments
 //   moe_combine            weighted scatter-add + sigmoid-gated shared expert
 //   moe_dense_f32_gemm     exact FFMA path over bf16-dequantised weights
@@ -788,6 +791,174 @@ __device__ __forceinline__ void prefetch_b(uint32_t *dst, uint32_t *dst_scale,
         (static_cast<int64_t>(k_tile) * n_tiles + n_tile0) * omma_n;
     cp_async4(&dst_scale[lane], &src_scale[scale_base + lane]);
     cp_async4(&dst_scale[lane + warp_size], &src_scale[scale_base + lane + warp_size]);
+}
+
+// The in-place B stage: the checkpoint's packed bytes for one 64-column block
+// and one k tile, copied verbatim into the word layout the MMA reads.
+//
+// `pack_nvfp4.zig`'s `packWeightTile` permutes the 512 words of this window
+// among themselves, so the *destination* of each 16 B chunk is where the
+// permutation is undone: chunk `2c` of the byte stream is column `c`'s low 16
+// bytes (its four `q` at `r = 0`) and chunk `2c + 1` its high 16, and the MMA's
+// `ld.shared` indices carry the rest. Nothing is repacked and no byte is split;
+// `pack_nvfp4.zig`'s in-place tests hold this indexing to the fragment image
+// byte for byte.
+//
+// Requires `k_cols % 32 == 0` (16 B-aligned packed rows) and `k_cols % 64 == 0`
+// (4 B-aligned scale rows); `moe.zig`'s launcher asserts both.
+struct b_inplace_offsets {
+    // Packed byte offset of each of the lane's four 16 B chunks, and the shared
+    // memory word each lands in.
+    int64_t weight[4];
+    int32_t word[4];
+    // The same for the lane's two scale words, whose stage index is the
+    // column's offset from the block's first column.
+    int64_t scale[2];
+};
+
+// The lane's addresses inside one 64-column block: the block geometry, not the
+// k step, so they are computed once per block and the per-stage work is one
+// add. Nothing here depends on the k tile.
+__device__ __forceinline__ b_inplace_offsets
+b_inplace_lane_offsets(int n_tile0, int k_cols, int lane) {
+    b_inplace_offsets offsets;
+    const int n_first = n_tile0 * omma_n;
+    const int64_t packed_row_bytes = k_cols / 2;
+    for (int index = 0; index < 4; ++index) {
+        const int chunk = lane + index * warp_size;
+        const int column = chunk / 2;
+        const int half = chunk % 2;
+        offsets.weight[index] =
+            static_cast<int64_t>(n_first + column) * packed_row_bytes +
+            half * 16;
+        offsets.word[index] = half * (b_stage_words / 2) + column * 4;
+    }
+    const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
+    offsets.scale[0] =
+        static_cast<int64_t>(n_first + lane) * scale_row_bytes;
+    offsets.scale[1] =
+        static_cast<int64_t>(n_first + lane + warp_size) * scale_row_bytes;
+    return offsets;
+}
+
+// One stage of the in-place B pipeline: the k tile moves each of the lane's
+// addresses by 32 packed bytes (or four scale bytes), so a stage is one add per
+// chunk and nothing more.
+__device__ __forceinline__ void prefetch_b_inplace(
+    uint32_t *dst, uint32_t *dst_scale, const char *weight_base,
+    const char *scale_base, const b_inplace_offsets &offsets, int k_tile,
+    int lane) {
+    const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
+    for (int index = 0; index < 4; ++index) {
+        cp_async16(&dst[offsets.word[index]],
+                   weight_base + offsets.weight[index] + k_byte);
+    }
+    // One scale word per column, in column order: the stage's index *is* the
+    // column's offset from `n_first`, so no permutation applies here at all.
+    const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
+    cp_async4(&dst_scale[lane], scale_base + offsets.scale[0] + scale_byte);
+    cp_async4(&dst_scale[lane + warp_size],
+              scale_base + offsets.scale[1] + scale_byte);
+}
+
+extern "C" __global__ void __launch_bounds__(threads_per_block)
+moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
+                         const uint32_t *__restrict__ a_scale_frag,
+                         const int64_t *__restrict__ expert_weight,
+                         const int64_t *__restrict__ expert_scale,
+                         const int *__restrict__ tile_expert,
+                         const int *__restrict__ tile_row_base,
+                         const int *__restrict__ tile_rows_live, float scale2,
+                         float *__restrict__ c, int n_cols, int k_cols) {
+    __shared__ uint32_t b_stage[stages][b_stage_words];
+    __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
+
+    const int lane = threadIdx.x;
+    const int row_tile = blockIdx.y;
+    const int expert = tile_expert[row_tile];
+    if (expert < 0) {
+        return;
+    }
+    const int row_base = tile_row_base[row_tile];
+    const int rows_live = tile_rows_live[row_tile];
+    const int k_tiles = k_cols / omma_k;
+    const int n_tiles = n_cols / omma_n;
+    const int n_tile0 = blockIdx.x * omma_n_tiles;
+
+    // The one indirection the packed slab needs: this block's expert base, in
+    // place of the fragment image's per-expert stride.
+    const char *weight_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(expert_weight[expert]));
+    const char *scale_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(expert_scale[expert]));
+    const b_inplace_offsets offsets =
+        b_inplace_lane_offsets(n_tile0, k_cols, lane);
+    const int64_t a_tile_index =
+        static_cast<int64_t>(row_base / omma_m) * k_tiles;
+    const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
+
+    for (int stage = 0; stage < stages - 1; ++stage) {
+        if (stage < k_tiles) {
+            prefetch_b_inplace(b_stage[stage], b_scale_stage[stage],
+                               weight_base, scale_base, offsets, stage, lane);
+        }
+        cp_async_commit();
+    }
+
+    float acc[omma_n_tiles][4];
+    for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+        for (int value = 0; value < 4; ++value) {
+            acc[n_tile][value] = 0.f;
+        }
+    }
+
+    for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+        cp_async_wait<stages - 2>();
+        __syncthreads();
+        const int prefetch = k_tile + stages - 1;
+        if (prefetch < k_tiles) {
+            prefetch_b_inplace(b_stage[prefetch % stages],
+                               b_scale_stage[prefetch % stages], weight_base,
+                               scale_base, offsets, prefetch, lane);
+        }
+        cp_async_commit();
+
+        const uint32_t *b_words = &b_stage[k_tile % stages][0];
+        const uint32_t *b_scales = &b_scale_stage[k_tile % stages][0];
+        const int64_t a_tile_base =
+            a_base + static_cast<int64_t>(k_tile) * (warp_size * omma_a_words);
+        uint32_t a[omma_a_words];
+        for (int word = 0; word < omma_a_words; ++word) {
+            a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
+        }
+        const uint32_t scale_a =
+            a_scale_frag[(a_tile_index + k_tile) * warp_size + lane];
+
+        for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+            const uint32_t b0 = b_words[n_tile * warp_size + lane];
+            const uint32_t b1 =
+                b_words[(b_stage_words / 2) + n_tile * warp_size + lane];
+            const uint32_t scale_b = b_scales[n_tile * omma_n + lane / 4];
+            omma_nvfp4(acc[n_tile], a, b0, b1, scale_a, scale_b);
+        }
+    }
+
+    const int row_low = row_base + lane / 4;
+    const int column = blockIdx.x * tile_n + 2 * (lane % 4);
+    for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+        const int n = column + n_tile * omma_n;
+        if (lane / 4 < rows_live) {
+            float *destination = c + static_cast<int64_t>(row_low) * n_cols + n;
+            destination[0] = acc[n_tile][0] * scale2;
+            destination[1] = acc[n_tile][1] * scale2;
+        }
+        if (lane / 4 + 8 < rows_live) {
+            float *destination =
+                c + static_cast<int64_t>(row_low + 8) * n_cols + n;
+            destination[0] = acc[n_tile][2] * scale2;
+            destination[1] = acc[n_tile][3] * scale2;
+        }
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(threads_per_block)
