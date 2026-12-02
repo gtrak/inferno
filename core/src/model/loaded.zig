@@ -4799,6 +4799,7 @@ pub const Model = struct {
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
+        const route_before = self.exec_model.timings.route_ns;
         if (self.tier) |*tier| tier.beginFetchAttribution();
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
@@ -4848,6 +4849,18 @@ pub const Model = struct {
                 return BindError.Driver;
             };
             multi.ExpertTier.printFetchAttribution(tier);
+            // The route readback is one synchronous D2H per layer, so it is
+            // counted with the fetch table rather than inside a kernel's lap.
+            std.debug.print(
+                "host thread: route readback {d} us per forward ({d} us/layer), " ++
+                    "moe lap {d} us\n",
+                .{
+                    (self.exec_model.timings.route_ns - route_before) / 1000,
+                    (self.exec_model.timings.route_ns - route_before) /
+                        1000 / placement.layer_count,
+                    (self.exec_model.timings.moe_ns - moe_before) / 1000,
+                },
+            );
         } else {
             assert(self.tier == null);
         }

@@ -320,6 +320,30 @@ pub const Function = struct {
         // an event pair while a forward is in flight. `active()` is a cached
         // boolean, so the cost of the hook in a normal run is one branch.
         const audit_stream = cuda_context.Stream{ .handle = stream };
+        if (kernel_audit.hostActive()) {
+            var host_timer = std.time.Timer.start() catch null;
+            kernel_audit.begin(function.name, grid, block, audit_stream);
+            defer kernel_audit.end(audit_stream);
+            const launched = map_result(
+                function.table.launch(
+                    function.handle,
+                    grid[0],
+                    grid[1],
+                    grid[2],
+                    block[0],
+                    block[1],
+                    block[2],
+                    shared_bytes,
+                    stream,
+                    @constCast(parameters.ptr),
+                    null,
+                ),
+                KernelError.launch_failed,
+            );
+            if (host_timer) |*timer| kernel_audit.noteHostLaunch(timer.read());
+            try launched;
+            return;
+        }
         kernel_audit.begin(function.name, grid, block, audit_stream);
         defer kernel_audit.end(audit_stream);
         try map_result(

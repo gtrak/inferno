@@ -44,6 +44,12 @@ pub const Timings = struct {
     moe_ns: u64 = 0,
     head_ns: u64 = 0,
     total_ns: u64 = 0,
+    /// Host wall time blocked in the per-layer router readback
+    /// (`moeBlockRouted`'s `downloadRaw` of the top-k ids). It is a synchronous
+    /// copy that waits the router kernel, so it is both a host block and a
+    /// device drain, and at decode it is the one term that is neither a kernel
+    /// nor a copy.
+    route_ns: u64 = 0,
 
     /// Adds `other` into `self`.
     pub fn accumulate(self: *Timings, other: Timings) void {
@@ -52,6 +58,7 @@ pub const Timings = struct {
         self.moe_ns += other.moe_ns;
         self.head_ns += other.head_ns;
         self.total_ns += other.total_ns;
+        self.route_ns += other.route_ns;
     }
 };
 
@@ -3374,10 +3381,12 @@ pub const Model = struct {
         );
         const count: usize = @as(usize, tokens) * top_k;
         assert(self.moe_selected.len >= count);
+        var route_timer = std.time.Timer.start() catch null;
         try self.state.downloadRaw(
             &self.state.moe_indices,
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
         );
+        if (route_timer) |*timer| self.timings.route_ns += timer.read();
         assert(provider.capacity > 0);
         if (provider.capacity > top_k) {
             return error.ProviderCapacityTooLarge;
