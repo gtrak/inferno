@@ -159,6 +159,7 @@ const verify_stride: usize = 512;
 pub const ShardError = error{
     shard_not_divisible,
     slab_layout_mismatch,
+    bad_weight_scale,
     tensor_bytes_disagree,
     rank_bytes_disagree,
     extent_out_of_order,
@@ -790,6 +791,12 @@ pub fn slabBytes(subject: *const manifest.Manifest) !u64 {
     return total;
 }
 
+/// Twelve tensors make one shipped expert slab: gate, up and down, each as
+/// packed weights, per-16 scales, `weight_scale_2` and `input_scale`. The walk
+/// emits exactly this many, and a record set of another length is a layout
+/// mismatch rather than a shorter slab.
+pub const slab_record_max: u32 = 12;
+
 /// One of the four tensors a quantized projection contributes to a slab.
 /// Declaration order is the walk's order: the walk emits these four in this
 /// order for gate, then up, then down.
@@ -889,6 +896,232 @@ pub fn slabImageBytes(subject: *const manifest.Manifest) !u64 {
     assert(count == records.len);
     const last = records[count - 1];
     return last.offset + last.bytes;
+}
+
+/// One tensor's place in a slab image and in the checkpoint, without the ref.
+///
+/// `offset`, `bytes` and `part` are `SlabRecord`'s own; `file_index` and
+/// `file_offset` are where the same bytes start in the mapping. Both consumers
+/// of a slab need one of those halves and neither needs a `TensorRef`: the
+/// packed views read `offset`/`bytes`/`part`, the assembler slices the mapping
+/// by `file_index`/`file_offset`/`bytes`. Written by `buildSlabIndex`.
+pub const SlabExtent = struct {
+    /// Byte offset inside the slab image.
+    offset: u64,
+    /// The tensor's byte length.
+    bytes: u64,
+    /// Checkpoint file the same bytes live in, and where in it.
+    file_index: u32,
+    file_offset: u64,
+    /// Which of the four tensors of a projection it is.
+    part: SlabPart,
+};
+
+/// One (layer, expert) slab's immutable metadata: the twelve extents of its
+/// tensors, in the walk's order, and the three per-tensor `weight_scale_2`
+/// values the epilogue folds in.
+///
+/// None of it can change for the life of the process, and it used to be rebuilt
+/// per routed expert of every token: `slab()` re-walked `shard.slabRecords` for
+/// twelve extents and re-read three scales out of the mapping, and the
+/// assembler re-walked the same twelve records for every cold fetch. `Shard`
+/// builds this once (`buildSlabIndex`); the token path only reads it. The
+/// slab's *bytes* are still the mapping's - this is metadata only.
+pub const SlabMeta = struct {
+    extents: [slab_record_max]SlabExtent,
+    /// `weight_scale_2` of gate, up and down, in that order.
+    scales: [3]f32,
+
+    /// One extent by its index in the walk's order.
+    pub fn extent(self: SlabMeta, index: u32) SlabExtent {
+        assert(self.extents.len == slab_record_max);
+        assert(index < slab_record_max);
+
+        return self.extents[index];
+    }
+
+    /// The image bytes the twelve extents cover: the last one's end, which is
+    /// what an assembled slab image has to hold.
+    pub fn imageBytes(self: SlabMeta) u64 {
+        assert(self.extents.len == slab_record_max);
+        const last = self.extents[slab_record_max - 1];
+        assert(last.bytes > 0);
+
+        return last.offset + last.bytes;
+    }
+};
+
+/// Every slab's metadata, in the tier's layer-major address order
+/// (`layer * owners + expert`), built once when the tier opens.
+pub const SlabIndex = struct {
+    /// Experts of one layer: the address space's row width.
+    owners: u32,
+    slabs: []const SlabMeta,
+
+    /// One (layer, expert)'s metadata.
+    pub fn meta(self: SlabIndex, layer: u32, expert: u32) *const SlabMeta {
+        assert(self.owners > 0);
+        assert(layer < placement.layer_count);
+        assert(expert < self.owners);
+        assert(self.slabs.len ==
+            @as(usize, placement.layer_count) * self.owners);
+
+        const address: usize = @as(usize, layer) * self.owners + expert;
+        assert(address < self.slabs.len);
+        return &self.slabs[address];
+    }
+
+    pub fn deinit(self: SlabIndex, allocator: std.mem.Allocator) void {
+        assert(self.slabs.len > 0);
+        assert(self.owners > 0);
+        allocator.free(self.slabs);
+    }
+};
+
+/// Reads one `weight_scale_2` out of the checkpoint mapping, exactly the number
+/// the loader copied into every slab image this tier can serve.
+fn scaleOf(loaded: *const manifest.Loaded, record: SlabRecord) f32 {
+    assert(record.part == .weight_scale_2);
+    assert(record.bytes == 4);
+    assert(!record.ref.isEmpty());
+
+    return loaded.tensorF32(record.ref);
+}
+
+/// One slab's metadata from a freshly built record set: the twelve extents,
+/// the mapping location of each, and the three scales. A record whose scale is
+/// not positive, or a gate/up pair that stops sharing one - the checkpoint
+/// shares it in every one of this model's (layer, expert) groups, which is what
+/// lets `RoutedExpert` carry one scale for the pair - is a refusal, not a
+/// silently scaled product.
+fn metaOf(
+    loaded: *const manifest.Loaded,
+    records: []const SlabRecord,
+) !SlabMeta {
+    assert(records.len == slab_record_max);
+    assert(loaded.files.len > 0);
+
+    var meta: SlabMeta = undefined;
+    for (records, 0..) |record, index| {
+        if (record.bytes == 0) {
+            return ShardError.slab_layout_mismatch;
+        } else {
+            assert(record.bytes > 0);
+        }
+        if (record.ref.file_index >= loaded.files.len) {
+            return ShardError.slab_layout_mismatch;
+        } else {
+            assert(record.ref.file_index < loaded.files.len);
+        }
+        meta.extents[index] = .{
+            .offset = record.offset,
+            .bytes = record.bytes,
+            .file_index = record.ref.file_index,
+            .file_offset = record.ref.file_offset,
+            .part = record.part,
+        };
+    }
+    const gate_scale = scaleOf(loaded, records[2]);
+    const up_scale = scaleOf(loaded, records[6]);
+    const down_scale = scaleOf(loaded, records[10]);
+    if (gate_scale <= 0 or up_scale <= 0 or down_scale <= 0) {
+        return ShardError.bad_weight_scale;
+    } else {
+        assert(gate_scale > 0);
+    }
+    if (gate_scale != up_scale) {
+        return ShardError.bad_weight_scale;
+    } else {
+        assert(gate_scale == up_scale);
+    }
+    meta.scales = .{ gate_scale, up_scale, down_scale };
+    return meta;
+}
+
+/// Refuses a slab whose in-image layout is not its layer's. Every expert of a
+/// layer has the same shapes, so the walk must produce the same offsets,
+/// lengths and parts for all of them - and that is the check that caught the
+/// expert-0 scale bug (stage I-054: reading one expert's `weight_scale_2`
+/// through another's ref scaled every expert by expert 0's tensor). It runs
+/// here, once per slab, instead of once per expert per token.
+fn requireSameLayout(layer_layout: SlabMeta, candidate: SlabMeta) !void {
+    assert(layer_layout.scales[0] > 0);
+    assert(candidate.scales[0] > 0);
+
+    for (layer_layout.extents, candidate.extents) |expected, actual| {
+        if (actual.offset != expected.offset or
+            actual.bytes != expected.bytes or
+            actual.part != expected.part)
+        {
+            return ShardError.slab_layout_mismatch;
+        } else {
+            assert(actual.offset == expected.offset);
+        }
+    }
+    assert(layer_layout.extents.len == slab_record_max);
+}
+
+/// Builds every slab's metadata once, from the same walk the loader's extents
+/// use (`slabRecords`), and validates each entry against its layer's layout as
+/// it goes. A manifest change that moves, resizes or renumerates a tensor
+/// therefore fails here - at open, named - rather than silently reusing a
+/// layout the token path built for an older manifest.
+pub fn buildSlabIndex(
+    allocator: std.mem.Allocator,
+    loaded: *const manifest.Loaded,
+    owners: u32,
+) !SlabIndex {
+    assert(loaded.manifest.layers.len > 0);
+    assert(loaded.files.len > 0);
+
+    const subject = &loaded.manifest;
+    // The address space is the tier's, layer-major over the experts this
+    // deployment owns; the manifest has to agree per layer or the index would
+    // answer for an expert the tier cannot address.
+    if (owners == 0) {
+        return ShardError.slab_layout_mismatch;
+    } else {
+        assert(owners > 0);
+    }
+    if (subject.layers.len != placement.layer_count) {
+        return ShardError.slab_layout_mismatch;
+    } else {
+        assert(subject.layers.len == placement.layer_count);
+    }
+    const total: usize = @as(usize, subject.layers.len) * owners;
+    const slabs = try allocator.alloc(SlabMeta, total);
+    errdefer allocator.free(slabs);
+    var records: [slab_record_max]SlabRecord = undefined;
+    for (subject.layers, 0..) |layer, layer_index| {
+        if (layer.experts.len != owners) {
+            return ShardError.slab_layout_mismatch;
+        } else {
+            assert(layer.experts.len == owners);
+        }
+        var layer_layout: SlabMeta = undefined;
+        for (0..owners) |expert| {
+            const count = try slabRecords(
+                subject,
+                @intCast(layer_index),
+                @intCast(expert),
+                records[0..],
+            );
+            if (count != slab_record_max) {
+                return ShardError.slab_layout_mismatch;
+            } else {
+                assert(count == slab_record_max);
+            }
+            const address: usize = @as(usize, layer_index) * owners + expert;
+            slabs[address] = try metaOf(loaded, records[0..count]);
+            if (expert == 0) {
+                layer_layout = slabs[address];
+            } else {
+                try requireSameLayout(layer_layout, slabs[address]);
+            }
+        }
+    }
+    assert(slabs.len == total);
+    return .{ .owners = owners, .slabs = slabs };
 }
 
 /// Bytes every rank's share of the text path should total: the whole checkpoint
@@ -2590,4 +2823,343 @@ test "the real shard plan loads into the four cards and reports headroom" {
             },
         );
     }
+}
+
+/// A synthetic `Loaded` whose slabs the walk accepts: `layers` layers of
+/// `experts` experts, every projection's four tensors 16-byte-aligned and
+/// non-empty, with each `weight_scale_2` a positive f32 that gate and up share.
+///
+/// The bytes live in one in-memory "file" laid out exactly like a checkpoint's
+/// data section, so `tensorBytes`/`tensorF32` slice real bytes and the scales
+/// the index stores are the ones the mapping holds. Nothing here reads
+/// `manifest.text`, which the walk does not touch either.
+const SyntheticCheckpoint = struct {
+    bytes: []u8,
+    files: []safetensors.File,
+    layers: []manifest.Layer,
+    experts: [][]manifest.Expert,
+    loaded: manifest.Loaded,
+
+    fn build(
+        allocator: std.mem.Allocator,
+        layer_count_arg: u32,
+        expert_count: u32,
+        gate_scale: f32,
+        up_scale: f32,
+    ) !SyntheticCheckpoint {
+        assert(layer_count_arg > 0);
+        assert(expert_count > 0);
+        assert(gate_scale > 0);
+
+        // Four tensors per projection: 64 B of packed weights, 16 B of per-16
+        // scales, and two 4-byte per-tensor scales. Three projections, so one
+        // expert is 264 B and one layer's expert table is contiguous.
+        //
+        // The data section starts past zero: `TensorRef.isEmpty` uses offset 0
+        // as the empty sentinel, so no real tensor lives there.
+        const data_start: u64 = 16;
+        const record_bytes = [_]u64{ 64, 16, 4, 4, 64, 16, 4, 4, 64, 16, 4, 4 };
+        const expert_bytes: u64 = 264;
+        const total = data_start +
+            @as(u64, layer_count_arg) * expert_count * expert_bytes;
+        const bytes = try allocator.alloc(u8, @intCast(total));
+        errdefer allocator.free(bytes);
+        @memset(bytes, 0);
+        const files = try allocator.alloc(safetensors.File, 1);
+        errdefer allocator.free(files);
+        const layers = try allocator.alloc(manifest.Layer, layer_count_arg);
+        errdefer allocator.free(layers);
+        const experts = try allocator.alloc([]manifest.Expert, layer_count_arg);
+        errdefer allocator.free(experts);
+        var built: u32 = 0;
+        errdefer for (experts[0..built]) |row| allocator.free(row);
+
+        for (layers, 0..) |*layer, layer_index| {
+            const row = try allocator.alloc(manifest.Expert, expert_count);
+            experts[layer_index] = row;
+            built += 1;
+            for (row, 0..) |*expert, expert_index| {
+                var base = data_start +
+                    (@as(u64, @intCast(layer_index)) * expert_count +
+                        @as(u64, @intCast(expert_index))) * expert_bytes;
+                var refs: [12]manifest.TensorRef = undefined;
+                for (record_bytes, 0..) |length, at| {
+                    refs[at] = .{
+                        .dtype = if (length == 4) .f32 else .u8,
+                        .file_index = 0,
+                        .file_offset = base,
+                        .byte_len = length,
+                    };
+                    base += length;
+                }
+                // The per-tensor scales the index refuses when they are not
+                // positive or when gate and up stop sharing one.
+                writeF32(bytes, refs[2].file_offset, gate_scale);
+                writeF32(bytes, refs[6].file_offset, up_scale);
+                writeF32(bytes, refs[10].file_offset, gate_scale);
+                expert.* = .{
+                    .gate_proj = .{
+                        .weight = refs[0],
+                        .weight_scale = refs[1],
+                        .weight_scale_2 = refs[2],
+                        .input_scale = refs[3],
+                    },
+                    .up_proj = .{
+                        .weight = refs[4],
+                        .weight_scale = refs[5],
+                        .weight_scale_2 = refs[6],
+                        .input_scale = refs[7],
+                    },
+                    .down_proj = .{
+                        .weight = refs[8],
+                        .weight_scale = refs[9],
+                        .weight_scale_2 = refs[10],
+                        .input_scale = refs[11],
+                    },
+                };
+            }
+            layer.* = .{
+                .index = @intCast(layer_index),
+                .experts = row,
+            };
+        }
+        files[0] = .{
+            .path = "synthetic.safetensors",
+            .bytes = bytes,
+            .map = null,
+            .header_len = 0,
+        };
+        const subject = manifest.Manifest{
+            .text = undefined,
+            .layers = layers,
+        };
+        return .{
+            .bytes = bytes,
+            .files = files,
+            .layers = layers,
+            .experts = experts,
+            .loaded = .{
+                .manifest = subject,
+                .files = files,
+                .headers = &.{},
+            },
+        };
+    }
+
+    fn deinit(self: *SyntheticCheckpoint, allocator: std.mem.Allocator) void {
+        assert(self.layers.len > 0);
+
+        for (self.experts) |row| allocator.free(row);
+        allocator.free(self.experts);
+        allocator.free(self.layers);
+        allocator.free(self.files);
+        allocator.free(self.bytes);
+    }
+};
+
+fn writeF32(bytes: []u8, offset: u64, value: f32) void {
+    assert(offset + 4 <= bytes.len);
+
+    const at: usize = @intCast(offset);
+    std.mem.writeInt(u32, bytes[at..][0..4], @bitCast(value), .little);
+}
+
+test "the slab index matches a freshly built record set, slab by slab" {
+    const allocator = std.testing.allocator;
+    // The tier's address space is `placement.layer_count` rows, so the
+    // synthetic checkpoint has that many layers of two experts each.
+    var synthetic = try SyntheticCheckpoint.build(
+        allocator,
+        placement.layer_count,
+        2,
+        0.5,
+        0.5,
+    );
+    defer synthetic.deinit(allocator);
+
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    defer index.deinit(allocator);
+    try std.testing.expectEqual(
+        @as(usize, placement.layer_count) * 2,
+        index.slabs.len,
+    );
+
+    // Every entry must be the walk's own answer for **that** (layer, expert):
+    // the offsets, lengths and parts, the mapping location of each tensor, and
+    // the three scales. A cached entry that disagrees with a fresh build is
+    // exactly the stale-metadata case this test exists to catch.
+    var records: [slab_record_max]SlabRecord = undefined;
+    for (synthetic.layers, 0..) |*layer, layer_index| {
+        for (0..layer.experts.len) |expert| {
+            const count = try slabRecords(
+                &synthetic.loaded.manifest,
+                @intCast(layer_index),
+                @intCast(expert),
+                records[0..],
+            );
+            try std.testing.expectEqual(slab_record_max, count);
+            const meta = index.meta(@intCast(layer_index), @intCast(expert));
+            for (records[0..count], 0..) |record, at| {
+                const extent = meta.extent(@intCast(at));
+                try std.testing.expectEqual(record.offset, extent.offset);
+                try std.testing.expectEqual(record.bytes, extent.bytes);
+                try std.testing.expectEqual(record.part, extent.part);
+                try std.testing.expectEqual(
+                    record.ref.file_index,
+                    extent.file_index,
+                );
+                try std.testing.expectEqual(
+                    record.ref.file_offset,
+                    extent.file_offset,
+                );
+            }
+            try std.testing.expectEqual(
+                synthetic.loaded.tensorF32(records[2].ref),
+                meta.scales[0],
+            );
+            try std.testing.expectEqual(
+                synthetic.loaded.tensorF32(records[6].ref),
+                meta.scales[1],
+            );
+            try std.testing.expectEqual(
+                synthetic.loaded.tensorF32(records[10].ref),
+                meta.scales[2],
+            );
+        }
+    }
+}
+
+test "a manifest change that moves a slab is refused, not silently reused" {
+    const allocator = std.testing.allocator;
+    var synthetic = try SyntheticCheckpoint.build(
+        allocator,
+        placement.layer_count,
+        2,
+        0.5,
+        0.5,
+    );
+    defer synthetic.deinit(allocator);
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    defer index.deinit(allocator);
+
+    // A manifest change that resizes one expert's packed weights: the walk
+    // moves every later tensor of that slab, which the layer's layout check
+    // has to refuse. Without the check the index would hold offsets from the
+    // old manifest for ever, because it is built once.
+    const moved = &synthetic.layers[3].experts[1].down_proj.weight;
+    moved.byte_len += 16;
+    try std.testing.expectError(
+        ShardError.slab_layout_mismatch,
+        buildSlabIndex(allocator, &synthetic.loaded, 2),
+    );
+    moved.byte_len -= 16;
+
+    // The same slab rebuilt after the revert is the layout the open index
+    // holds: the refusal above was the change, not a drift in the builder.
+    const again = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    defer again.deinit(allocator);
+    for (index.slabs, again.slabs) |before, after| {
+        try std.testing.expectEqual(before.imageBytes(), after.imageBytes());
+    }
+}
+
+test "a slab whose gate and up stop sharing a scale is refused" {
+    const allocator = std.testing.allocator;
+    // Gate 0.5, up 0.25: `RoutedExpert` carries one scale for the pair, so a
+    // checkpoint that stops sharing them must fail at open instead of scaling
+    // the up product by gate's.
+    var synthetic = try SyntheticCheckpoint.build(
+        allocator,
+        placement.layer_count,
+        2,
+        0.5,
+        0.25,
+    );
+    defer synthetic.deinit(allocator);
+    try std.testing.expectError(
+        ShardError.bad_weight_scale,
+        buildSlabIndex(allocator, &synthetic.loaded, 2),
+    );
+}
+
+test "the real checkpoint's slab index is the walk's own record set" {
+    var arena = testing_alloc.arena();
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const maybe_directory = try checkpointDirectory(allocator);
+    if (maybe_directory == null) {
+        std.debug.print("SKIP: no checkpoint (set INFERNO_MODEL_DIR)\n", .{});
+        return error.SkipZigTest;
+    }
+    const directory = maybe_directory.?;
+    var loaded = try manifest.build(allocator, directory);
+    defer manifest.unload(&loaded);
+
+    var timer = std.time.Timer.start() catch unreachable;
+    const index = try buildSlabIndex(allocator, &loaded, placement.experts_total);
+    defer index.deinit(allocator);
+    const build_ns = timer.read();
+    try std.testing.expectEqual(
+        @as(usize, placement.layer_count) * placement.experts_total,
+        index.slabs.len,
+    );
+
+    // Every one of the 24,576 slabs, against a fresh walk of the real
+    // manifest: the offsets, lengths and parts, where the bytes live, and the
+    // three scales. This is the per-token work the token path no longer does,
+    // done once as proof that the cached answer is the walk's.
+    var records: [slab_record_max]SlabRecord = undefined;
+    var compared: u64 = 0;
+    for (loaded.manifest.layers, 0..) |*layer, layer_index| {
+        try std.testing.expectEqual(
+            @as(usize, placement.experts_total),
+            layer.experts.len,
+        );
+        for (0..layer.experts.len) |expert| {
+            const count = try slabRecords(
+                &loaded.manifest,
+                @intCast(layer_index),
+                @intCast(expert),
+                records[0..],
+            );
+            try std.testing.expectEqual(slab_record_max, count);
+            const meta = index.meta(@intCast(layer_index), @intCast(expert));
+            for (records[0..count], 0..) |record, at| {
+                const extent = meta.extent(@intCast(at));
+                try std.testing.expectEqual(record.offset, extent.offset);
+                try std.testing.expectEqual(record.bytes, extent.bytes);
+                try std.testing.expectEqual(record.part, extent.part);
+                try std.testing.expectEqual(
+                    record.ref.file_index,
+                    extent.file_index,
+                );
+                try std.testing.expectEqual(
+                    record.ref.file_offset,
+                    extent.file_offset,
+                );
+            }
+            try std.testing.expectEqual(
+                loaded.tensorF32(records[2].ref),
+                meta.scales[0],
+            );
+            try std.testing.expectEqual(
+                loaded.tensorF32(records[6].ref),
+                meta.scales[1],
+            );
+            try std.testing.expectEqual(
+                loaded.tensorF32(records[10].ref),
+                meta.scales[2],
+            );
+            compared += 1;
+        }
+    }
+    std.debug.print(
+        "slab index: {d} slabs compared against a fresh walk, built in {d} ms, " ++
+            "{d} B\n",
+        .{
+            compared,
+            build_ns / std.time.ns_per_ms,
+            index.slabs.len * @sizeOf(SlabMeta),
+        },
+    );
 }

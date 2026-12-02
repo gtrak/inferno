@@ -332,12 +332,38 @@ pub const Loaded = struct {
         assert(!ref.isEmpty());
         assert(ref.file_index < self.files.len);
 
-        const file = &self.files[ref.file_index];
-        const offset: usize = @intCast(ref.file_offset);
-        const length: usize = @intCast(ref.byte_len);
+        return self.tensorBytesAt(ref.file_index, ref.file_offset, ref.byte_len);
+    }
+
+    /// View of the bytes at one location in one file, for a caller that carries
+    /// where a tensor lives without carrying the ref (the slab index does: it
+    /// is built once and must not re-enter the manifest per fetch).
+    pub fn tensorBytesAt(
+        self: *const Loaded,
+        file_index: u32,
+        file_offset: u64,
+        byte_len: u64,
+    ) []const u8 {
+        assert(file_index < self.files.len);
+        assert(byte_len > 0);
+
+        const file = &self.files[file_index];
+        const offset: usize = @intCast(file_offset);
+        const length: usize = @intCast(byte_len);
         const bytes = file.bytes[offset..][0..length];
-        assert(bytes.len == ref.byte_len);
+        assert(bytes.len == byte_len);
         return bytes;
+    }
+
+    /// One tensor's first four bytes as a little-endian f32: the checkpoint's
+    /// per-tensor scales (`weight_scale_2`, `input_scale`), read where they lie.
+    pub fn tensorF32(self: *const Loaded, ref: TensorRef) f32 {
+        assert(ref.byte_len == @sizeOf(f32));
+        assert(@sizeOf(f32) == 4);
+
+        const bytes = self.tensorBytes(ref);
+        const bits = std.mem.readInt(u32, bytes[0..4], .little);
+        return @bitCast(bits);
     }
 };
 
