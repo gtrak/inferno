@@ -4294,46 +4294,31 @@ pub const Model = struct {
         assert(matrix.scale_2 > 0);
         assert(rows > 0);
 
-        if (rows >= gemv.tile_tokens) {
-            // Every token that routes to this expert in one pass: the weight is
-            // fetched once and used `gemv.tile_tokens` times rather than once
-            // per token, which is the 594.5 GB of expert traffic a 448-token
-            // chunk paid for 25.9 GB of distinct slabs (stage 52).
-            try gemv.launchGemvNvfp4F32SplitRowsTiled(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &matrix.packed_weights,
-                &matrix.scales,
-                matrix.scale_2,
-                x,
-                x_rows,
-                y,
-                y_rows,
-                y_row_stride,
-                matrix.rows,
-                matrix.cols,
-                rows,
-            );
-        } else {
-            // One row is a decode step, and a tile there is all padding: the
-            // row-batched kernel is already one fetch per weight byte.
-            assert(rows < gemv.tile_tokens);
-            try gemv.launchGemvNvfp4F32SplitRows(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &matrix.packed_weights,
-                &matrix.scales,
-                matrix.scale_2,
-                x,
-                x_rows,
-                y,
-                y_rows,
-                y_row_stride,
-                matrix.rows,
-                matrix.cols,
-                rows,
-            );
-        }
+        // The expert family takes the row-batched form at every row count,
+        // including a full prefill chunk. Stage 53 measured the alternative:
+        // token-tiling cut the passes 4.6x (456 -> 99.6 GB per 448-token
+        // chunk) and made the family 2.3 % SLOWER (3.460 -> 3.542 s), because
+        // a `(layer, expert)` launch already reads a 0.92 MB slice that hits
+        // L2 across its ~23 rows - the traffic was never the cost. The family
+        // runs at 2 % of fp32 FFMA peak, launch-shape and latency bound, so
+        // its lever is batching experts per launch (a grouped GEMM), not
+        // reuse. `launchGemvNvfp4F32SplitRowsTiled` stays in the kernel for
+        // the dense family, where the reuse is real (14.2x, stage 53).
+        try gemv.launchGemvNvfp4F32SplitRows(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &matrix.packed_weights,
+            &matrix.scales,
+            matrix.scale_2,
+            x,
+            x_rows,
+            y,
+            y_rows,
+            y_row_stride,
+            matrix.rows,
+            matrix.cols,
+            rows,
+        );
     }
 
     /// One selected expert's products for one token, into the
