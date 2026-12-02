@@ -199,7 +199,7 @@ fn download(
     try downloadAt(stream, destination, source, 0);
 }
 
-/// The fifteen kernels of `moe.cu`, resolved once and launched many times.
+/// The sixteen kernels of `moe.cu`, resolved once and launched many times.
 pub const Kernels = struct {
     module: kernel.Module,
     router_logits: kernel.Function,
@@ -210,6 +210,7 @@ pub const Kernels = struct {
     build_tiles: kernel.Function,
     quantize_gathered: kernel.Function,
     grouped_gemm: kernel.Function,
+    grouped_gemm_inplace: kernel.Function,
     silu_quantize: kernel.Function,
     combine: kernel.Function,
     dense_f32: kernel.Function,
@@ -236,6 +237,7 @@ pub const Kernels = struct {
             .build_tiles = try module.function("moe_build_tiles"),
             .quantize_gathered = try module.function("moe_quantize_gathered"),
             .grouped_gemm = try module.function("moe_grouped_gemm"),
+            .grouped_gemm_inplace = try module.function("moe_grouped_gemm_inplace"),
             .silu_quantize = try module.function("moe_silu_quantize"),
             .combine = try module.function("moe_combine"),
             .dense_f32 = try module.function("moe_dense_f32_gemm"),
@@ -707,6 +709,80 @@ pub fn launchGroupedGemm(
         &contraction,
     };
     try kernels.grouped_gemm.launch(
+        .{ n_cols / dense_columns, tiles, 1 },
+        .{ grouped_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches one grouped block-scaled FP4 GEMM over gathered rows, reading each
+/// expert's **packed checkpoint weights in place**.
+///
+/// `expert_weight` and `expert_scale` are per-expert base pointers into the
+/// packed `[N, K/2]` weights and the `[N, K/16]` scales the tier holds - the
+/// same bytes the decode GEMV reads, in the same layout. The kernel copies each
+/// 64-column block's packed bytes into the stage the MMA reads and pays for the
+/// fragment permutation in its `ld.shared` indices, so no repacked copy of a
+/// weight exists anywhere.
+///
+/// Two alignment constraints come with reading the checkpoint's layout, and
+/// both are asserted: `k_cols % 32 == 0` puts every 16 B stage chunk on a
+/// 16-byte boundary of a packed row, and `k_cols % 64 == 0` does the same for
+/// the 4 B scale words. The checkpoint's two expert shapes (2560 and 640) hold.
+pub fn launchGroupedGemmInPlace(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a_frag: *const cuda_context.DeviceBuffer,
+    a_scale: *const cuda_context.DeviceBuffer,
+    expert_weight: *const cuda_context.DeviceBuffer,
+    expert_scale: *const cuda_context.DeviceBuffer,
+    tile_expert: *const cuda_context.DeviceBuffer,
+    tile_row_base: *const cuda_context.DeviceBuffer,
+    tile_rows_live: *const cuda_context.DeviceBuffer,
+    weight_scale: f32,
+    output: *const cuda_context.DeviceBuffer,
+    tiles: u32,
+    n_cols: u32,
+    k_cols: u32,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(n_cols % dense_columns == 0);
+    // A packed row must be 16-byte aligned: that is `k % 32 == 0`.
+    assert(k_cols % 32 == 0);
+    assert(k_cols % nvfp4_k == 0);
+    assert(weight_scale > 0);
+    // One `int64` base pointer per expert, at least one entry.
+    assert(expert_weight.bytes % 8 == 0 and expert_weight.bytes >= 8);
+    assert(expert_scale.bytes % 8 == 0 and expert_scale.bytes >= 8);
+    assert(output.bytes >= @as(u64, tiles) * mma_rows * n_cols * 4);
+
+    var a_frag_pointer = a_frag.pointer;
+    var a_scale_pointer = a_scale.pointer;
+    var weight_pointer = expert_weight.pointer;
+    var scale_table_pointer = expert_scale.pointer;
+    var tile_expert_pointer = tile_expert.pointer;
+    var tile_base_pointer = tile_row_base.pointer;
+    var tile_live_pointer = tile_rows_live.pointer;
+    var scale = weight_scale;
+    var output_pointer = output.pointer;
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var arguments = [_]?*anyopaque{
+        &a_frag_pointer,
+        &a_scale_pointer,
+        &weight_pointer,
+        &scale_table_pointer,
+        &tile_expert_pointer,
+        &tile_base_pointer,
+        &tile_live_pointer,
+        &scale,
+        &output_pointer,
+        &columns,
+        &contraction,
+    };
+    try kernels.grouped_gemm_inplace.launch(
         .{ n_cols / dense_columns, tiles, 1 },
         .{ grouped_threads, 1, 1 },
         0,
@@ -4322,6 +4398,448 @@ test "the MoE block matches the fp32 oracle at the real shape" {
         &session.fixture,
         hosts[0].expert,
     );
+}
+
+// ---------------------------------------------------------------------------
+// I-076: the grouped MMA reading the packed slab in place.
+//
+// The I-075 verdict's decisive measurement. One expert's projection at the real
+// grouped tile - 16 rows, 640 columns, 2560 contraction, and its transpose -
+// launched twice: once over the fragment image `packWeights` builds, once over
+// the checkpoint's own packed bytes read where they lie. Both launches run the
+// same `OMMA.SF` over the same operand bytes in the same k order, so the bar is
+// **bit-identity**, and the only open question is whether the in-place read's
+// 32-byte strided column fetches cost throughput.
+// ---------------------------------------------------------------------------
+
+/// Rows one grouped tile covers: the production per-expert M of a prefill
+/// chunk rounded to the MMA's row granularity.
+const ab_rows: u32 = 16;
+
+/// Timing samples per path, median reported.
+const ab_samples: u32 = 9;
+
+/// Floor under the in-place/fragment throughput ratio: a fallback detector, not
+/// a perf gate. The measured values are 1.005 (gate) and 0.912 (down); a future
+/// drop below this is a change, not noise.
+const minimum_ratio: f64 = 0.85;
+
+/// Launches per sample. One launch is ~10 us at this tile, so a single-launch
+/// sample would be quantised by the event timer to ~10%; the repeats make a
+/// sample ~1 ms and the comparison worth its 3% band. Re-launching the same
+/// shape over the same buffers is the kernel's own steady state: the second
+/// launch onwards finds the weights in L2, exactly as a layer's remaining
+/// experts do.
+const ab_repeats: u32 = 200;
+
+/// Which B layout a launch reads.
+const OperandPath = enum { fragment, in_place };
+
+/// One `[n, k]` projection wired for the A/B: the same quantised activations,
+/// the same weight bytes in both layouts, one output buffer per path.
+const InPlaceAb = struct {
+    n: u32,
+    k: u32,
+    x: cuda_context.DeviceBuffer,
+    row_index: cuda_context.DeviceBuffer,
+    tile_expert: cuda_context.DeviceBuffer,
+    tile_row_base: cuda_context.DeviceBuffer,
+    tile_rows_live: cuda_context.DeviceBuffer,
+    a_frag: cuda_context.DeviceBuffer,
+    a_scale: cuda_context.DeviceBuffer,
+    fragment_weights: cuda_context.DeviceBuffer,
+    fragment_scales: cuda_context.DeviceBuffer,
+    packed_weights: cuda_context.DeviceBuffer,
+    packed_scales: cuda_context.DeviceBuffer,
+    weight_table: cuda_context.DeviceBuffer,
+    scale_table: cuda_context.DeviceBuffer,
+    out_fragment: cuda_context.DeviceBuffer,
+    out_in_place: cuda_context.DeviceBuffer,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        harness: *Harness,
+        n: u32,
+        k: u32,
+        packed_bytes: []const u8,
+        scale_bytes: []const u8,
+    ) !InPlaceAb {
+        assert(packed_bytes.len == @as(usize, n) * k / 2);
+        assert(scale_bytes.len == @as(usize, n) * k / nvfp4_block);
+        assert(n % dense_columns == 0 and k % nvfp4_k == 0);
+
+        const stream = &harness.stream;
+        const k_tiles = k / nvfp4_k;
+        var rig = InPlaceAb{
+            .n = n,
+            .k = k,
+            .x = try allocate(@as(u64, ab_rows) * k * 2),
+            .row_index = try allocate(@as(u64, ab_rows) * 4),
+            .tile_expert = try allocate(4),
+            .tile_row_base = try allocate(4),
+            .tile_rows_live = try allocate(4),
+            .a_frag = try allocate(pack_nvfp4.activationFragmentWords(ab_rows, k) * 4),
+            .a_scale = try allocate(pack_nvfp4.activationScaleWords(ab_rows, k) * 4),
+            .fragment_weights = try allocate(pack_nvfp4.weightFragmentWords(n, k) * 4),
+            .fragment_scales = try allocate(pack_nvfp4.weightScaleWords(n, k) * 4),
+            .packed_weights = try allocate(@as(u64, n) * k / 2),
+            .packed_scales = try allocate(@as(u64, n) * k / nvfp4_block),
+            .weight_table = try allocate(8),
+            .scale_table = try allocate(8),
+            .out_fragment = try allocate(@as(u64, ab_rows) * n * 4),
+            .out_in_place = try allocate(@as(u64, ab_rows) * n * 4),
+        };
+        assert(k_tiles > 0);
+
+        // Activations: 16 rows, quantised by the same kernel the engine's
+        // prefill path uses, gathered by an identity row index.
+        const values = try allocator.alloc(f32, @as(usize, ab_rows) * k);
+        defer allocator.free(values);
+        var gen = Generator.init(input_seed ^ 0x5b5b_5b5b);
+        fillMatrix(&gen, values, k, 0.02);
+        roundToBf16(values);
+        try uploadBf16(allocator, stream, &rig.x, values);
+        var rows: [ab_rows]u32 = undefined;
+        for (&rows, 0..) |*row, index| {
+            row.* = @intCast(index);
+        }
+        try uploadAt(stream, &rig.row_index, 0, std.mem.sliceAsBytes(rows[0..]));
+        var expert: [1]u32 = .{0};
+        var row_base: [1]u32 = .{0};
+        var rows_live: [1]u32 = .{ab_rows};
+        try uploadAt(stream, &rig.tile_expert, 0, std.mem.sliceAsBytes(expert[0..]));
+        try uploadAt(stream, &rig.tile_row_base, 0, std.mem.sliceAsBytes(row_base[0..]));
+        try uploadAt(stream, &rig.tile_rows_live, 0, std.mem.sliceAsBytes(rows_live[0..]));
+        try launchQuantizeGathered(
+            &harness.kernels,
+            stream,
+            &rig.x,
+            &rig.row_index,
+            1,
+            k,
+            &rig.a_frag,
+            &rig.a_scale,
+        );
+
+        // The same weight bytes, both ways round.
+        try uploadAt(stream, &rig.packed_weights, 0, packed_bytes);
+        try uploadAt(stream, &rig.packed_scales, 0, scale_bytes);
+        const fragment = try allocator.alloc(u32, @intCast(pack_nvfp4.weightFragmentWords(n, k)));
+        defer allocator.free(fragment);
+        const fragment_scales = try allocator.alloc(u32, @intCast(pack_nvfp4.weightScaleWords(n, k)));
+        defer allocator.free(fragment_scales);
+        pack_nvfp4.packWeights(packed_bytes, scale_bytes, n, k, fragment, fragment_scales);
+        try uploadAt(stream, &rig.fragment_weights, 0, std.mem.sliceAsBytes(fragment));
+        try uploadAt(stream, &rig.fragment_scales, 0, std.mem.sliceAsBytes(fragment_scales));
+
+        // The one indirection in-place reads need: this expert's two bases.
+        var weight_base: [1]u64 = .{rig.packed_weights.pointer};
+        var scale_base: [1]u64 = .{rig.packed_scales.pointer};
+        try uploadAt(stream, &rig.weight_table, 0, std.mem.sliceAsBytes(weight_base[0..]));
+        try uploadAt(stream, &rig.scale_table, 0, std.mem.sliceAsBytes(scale_base[0..]));
+        try stream.synchronize();
+        return rig;
+    }
+
+    fn deinit(rig: *InPlaceAb) void {
+        assert(rig.n > 0);
+        assert(rig.k > 0);
+
+        rig.out_in_place.free();
+        rig.out_fragment.free();
+        rig.scale_table.free();
+        rig.weight_table.free();
+        rig.packed_scales.free();
+        rig.packed_weights.free();
+        rig.fragment_scales.free();
+        rig.fragment_weights.free();
+        rig.a_scale.free();
+        rig.a_frag.free();
+        rig.tile_rows_live.free();
+        rig.tile_row_base.free();
+        rig.tile_expert.free();
+        rig.row_index.free();
+        rig.x.free();
+    }
+
+    /// One launch of the grouped GEMM, reading `path`'s copy of the weights.
+    fn launch(rig: *InPlaceAb, harness: *Harness, path: OperandPath) !void {
+        assert(rig.n % dense_columns == 0);
+        assert(rig.k % nvfp4_k == 0);
+
+        const stream = &harness.stream;
+        switch (path) {
+            .fragment => try launchGroupedGemm(
+                &harness.kernels,
+                stream,
+                &rig.a_frag,
+                &rig.a_scale,
+                &rig.fragment_weights,
+                &rig.fragment_scales,
+                &rig.tile_expert,
+                &rig.tile_row_base,
+                &rig.tile_rows_live,
+                weight_scale2,
+                &rig.out_fragment,
+                1,
+                rig.n,
+                rig.k,
+            ),
+            .in_place => try launchGroupedGemmInPlace(
+                &harness.kernels,
+                stream,
+                &rig.a_frag,
+                &rig.a_scale,
+                &rig.weight_table,
+                &rig.scale_table,
+                &rig.tile_expert,
+                &rig.tile_row_base,
+                &rig.tile_rows_live,
+                weight_scale2,
+                &rig.out_in_place,
+                1,
+                rig.n,
+                rig.k,
+            ),
+        }
+    }
+
+    /// Median nanoseconds of one `path` launch, over `ab_repeats` launches per
+    /// sample.
+    fn time(rig: *InPlaceAb, harness: *Harness, path: OperandPath) !u64 {
+        assert(ab_samples >= 3);
+        assert(ab_repeats >= 2);
+        assert(rig.k % nvfp4_k == 0);
+
+        try rig.launch(harness, path);
+        try harness.stream.synchronize();
+        const start = try cuda_context.Event.create();
+        defer start.destroy();
+        const end = try cuda_context.Event.create();
+        defer end.destroy();
+
+        var samples: [ab_samples]u64 = undefined;
+        for (&samples) |*sample| {
+            try start.record(&harness.stream);
+            for (0..ab_repeats) |_| {
+                try rig.launch(harness, path);
+            }
+            try end.record(&harness.stream);
+            try end.synchronize();
+            const elapsed = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+            if (elapsed == 0) {
+                return error.ImpossibleTiming;
+            }
+            sample.* = elapsed / ab_repeats;
+            assert(sample.* > 0);
+        }
+        std.mem.sort(u64, samples[0..], {}, std.sort.asc(u64));
+        return samples[ab_samples / 2];
+    }
+};
+
+test "the grouped MMA reads the packed slab in place, bit-identically" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // One expert's two projections, at the real shapes, generated and
+    // quantised by the same recipes the block's oracle uses.
+    const source_expert: u32 = 3;
+    const gate_up = try allocator.alloc(
+        f32,
+        @as(usize, 2 * expert_intermediate) * hidden_size,
+    );
+    defer allocator.free(gate_up);
+    const down = try allocator.alloc(
+        f32,
+        @as(usize, hidden_size) * expert_intermediate,
+    );
+    defer allocator.free(down);
+    generateExpert(source_expert, gate_up, down);
+
+    const gate_packed = try allocator.alloc(u8, @as(usize, expert_intermediate) * hidden_size / 2);
+    defer allocator.free(gate_packed);
+    const gate_scales = try allocator.alloc(u8, @as(usize, expert_intermediate) * hidden_size / nvfp4_block);
+    defer allocator.free(gate_scales);
+    quantizeMatrix(
+        gate_up[0 .. @as(usize, expert_intermediate) * hidden_size],
+        expert_intermediate,
+        hidden_size,
+        gate_packed,
+        gate_scales,
+    );
+    const down_packed = try allocator.alloc(u8, @as(usize, hidden_size) * expert_intermediate / 2);
+    defer allocator.free(down_packed);
+    const down_scales = try allocator.alloc(u8, @as(usize, hidden_size) * expert_intermediate / nvfp4_block);
+    defer allocator.free(down_scales);
+    quantizeMatrix(down, hidden_size, expert_intermediate, down_packed, down_scales);
+
+    // Scratch bytes for the two diagnostic shapes: random fp4 codes under a
+    // unit ue4m3 block scale, no structure required beyond being finite.
+    const diag_packed = try allocator.alloc(u8, @as(usize, hidden_size) * hidden_size / 2);
+    defer allocator.free(diag_packed);
+    const diag_scales = try allocator.alloc(u8, @as(usize, hidden_size) * hidden_size / nvfp4_block);
+    defer allocator.free(diag_scales);
+    var diag_gen = Generator.init(input_seed ^ 0x1234_5678);
+    for (diag_packed) |*byte| byte.* = @truncate(diag_gen.next() >> 24);
+    for (diag_scales) |*byte| byte.* = 0x38;
+
+    // The two production projections are gated. The two square shapes are
+    // diagnostics and are not gated: with the same 16 rows they separate the
+    // contraction depth - 40 k tiles against 10, and the scale row stride that
+    // follows it - from the column count. Their bytes are scratch, not an
+    // expert's weights: both paths read the same bytes, so bit-identity holds
+    // there as well and only the addresses differ.
+    const shapes = [_]struct {
+        name: []const u8,
+        n: u32,
+        k: u32,
+        packed_bytes: []const u8,
+        scale_bytes: []const u8,
+        gated: bool,
+    }{
+        .{
+            .name = "gate",
+            .n = expert_intermediate,
+            .k = hidden_size,
+            .packed_bytes = gate_packed,
+            .scale_bytes = gate_scales,
+            .gated = true,
+        },
+        .{
+            .name = "down",
+            .n = hidden_size,
+            .k = expert_intermediate,
+            .packed_bytes = down_packed,
+            .scale_bytes = down_scales,
+            .gated = true,
+        },
+        .{
+            .name = "diag-a",
+            .n = hidden_size,
+            .k = hidden_size,
+            .packed_bytes = diag_packed[0 .. @as(usize, hidden_size) * hidden_size / 2],
+            .scale_bytes = diag_scales[0 .. @as(usize, hidden_size) * hidden_size / nvfp4_block],
+            .gated = false,
+        },
+        .{
+            .name = "diag-b",
+            .n = expert_intermediate,
+            .k = expert_intermediate,
+            .packed_bytes = diag_packed[0 .. @as(usize, expert_intermediate) * expert_intermediate / 2],
+            .scale_bytes = diag_scales[0 .. @as(usize, expert_intermediate) * expert_intermediate / nvfp4_block],
+            .gated = false,
+        },
+    };
+    var gated_worst: f64 = 1.0;
+    var gated_best: f64 = 1.0;
+    for (shapes) |shape| {
+        var rig = try InPlaceAb.init(
+            allocator,
+            &harness,
+            shape.n,
+            shape.k,
+            shape.packed_bytes,
+            shape.scale_bytes,
+        );
+        defer rig.deinit();
+
+        try rig.launch(&harness, .fragment);
+        try rig.launch(&harness, .in_place);
+        try harness.stream.synchronize();
+        const words: usize = @as(usize, ab_rows) * shape.n;
+        const fragment_out = try allocator.alloc(f32, words);
+        defer allocator.free(fragment_out);
+        const in_place_out = try allocator.alloc(f32, words);
+        defer allocator.free(in_place_out);
+        try downloadSlice(&harness.stream, fragment_out, &rig.out_fragment);
+        try downloadSlice(&harness.stream, in_place_out, &rig.out_in_place);
+
+        // Bit-identity, not a tolerance: the operands and the summation order
+        // are the same, so only the addresses moved.
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(fragment_out),
+            std.mem.sliceAsBytes(in_place_out),
+        );
+        // And the comparison is not vacuous.
+        var max_abs: f64 = 0;
+        var distinct: usize = 0;
+        for (fragment_out) |value| {
+            max_abs = @max(max_abs, @abs(@as(f64, value)));
+            if (value != fragment_out[0]) {
+                distinct += 1;
+            }
+        }
+        try std.testing.expect(max_abs > 1e-3);
+        try std.testing.expect(distinct > words / 2);
+
+        const fragment_ns = try rig.time(&harness, .fragment);
+        const in_place_ns = try rig.time(&harness, .in_place);
+        // One MAC per output element per contraction step, on the padded tile.
+        const multiplies = 0.5 * 2.0 *
+            @as(f64, @floatFromInt(ab_rows)) *
+            @as(f64, @floatFromInt(shape.n)) *
+            @as(f64, @floatFromInt(shape.k));
+        const fragment_tflops = macRate(multiplies, fragment_ns) * 2.0 / 1e3;
+        const in_place_tflops = macRate(multiplies, in_place_ns) * 2.0 / 1e3;
+        const ratio = in_place_tflops / fragment_tflops;
+        std.debug.print(
+            "  I-076 {s:<4} M={d} N={d} K={d}: {d} output words bit-identical; " ++
+                "fragment {d} us = {d:.1} G MAC/s = {d:.3} TFLOPS, in place {d} us = " ++
+                "{d:.1} G MAC/s = {d:.3} TFLOPS, ratio {d:.4}\n",
+            .{
+                shape.name,
+                ab_rows,
+                shape.n,
+                shape.k,
+                words,
+                fragment_ns / std.time.ns_per_us,
+                macRate(multiplies, fragment_ns),
+                fragment_tflops,
+                in_place_ns / std.time.ns_per_us,
+                macRate(multiplies, in_place_ns),
+                in_place_tflops,
+                ratio,
+            },
+        );
+        // The one performance risk the analysis named: 64 strided 32 B reads
+        // instead of one contiguous 2048 B run per (block, k tile). Gated on
+        // the two production projections only.
+        if (shape.gated) {
+            gated_worst = @min(gated_worst, ratio);
+            gated_best = @max(gated_best, ratio);
+        }
+    }
+    // A fallback detector, not a perf gate: bit-identity above is the bar, and
+    // this is what says out loud that the in-place read has not collapsed.
+    //
+    // Measured on this box at M=16: gate **1.005**, down **0.912**,
+    // and the two unGated diagnostics 0.917 (2560x2560) and 1.004 (640x640).
+    // The 8.5% is the scale stream: a stage's 64 scale words are 4 B each at
+    // the packed row stride `K/16`, so one `cp_async4` per lane is 64 sector
+    // requests against the fragment path's 8 - 8x the request rate on 1/9 of
+    // the bytes - and it only shows once 40 column blocks are in flight rather
+    // than 10. Weighted over the family that is ~2.8%. The pre-registered fix is
+    // a deeper stage (two or four k tiles, so a column's scales become 8 or 16
+    // contiguous bytes), which is a staging redesign, not a layout change.
+    std.debug.print(
+        "-- I-076 gated projections at M={d}: in-place/fragment TFLOPS in [{d:.4}, {d:.4}] " ++
+            "(floor {d:.2}, measured 1.005 gate / 0.912 down)\n",
+        .{ ab_rows, gated_worst, gated_best, minimum_ratio },
+    );
+    try std.testing.expect(gated_worst > minimum_ratio and gated_best < 1.03);
+}
+
+/// Multiply-accumulate rate of `multiplies` MACs in `nanoseconds`, in G MAC/s.
+fn macRate(multiplies: f64, nanoseconds: u64) f64 {
+    assert(multiplies > 0);
+    assert(nanoseconds > 0);
+
+    const seconds = @as(f64, @floatFromInt(nanoseconds)) / 1e9;
+    assert(seconds > 0);
+    return multiplies / seconds / 1e9;
 }
 
 /// Measurement sweeps are opt-in. `zig build test` asserts correctness; the throughput and

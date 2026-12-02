@@ -30,3 +30,73 @@
 ## Do not
 Do not repack any weight, in DRAM, on disk, or in host RAM. Do not add a fragment slot layout or a fragment decode GEMV. Do not change any
 kernel's summation order. Do not weaken bit-identity. Do not merge two changes.
+
+---
+
+## Step 1 — PASSED (zero GPU): the in-place map reproduces the fragment image exactly
+
+`core/src/weights/pack_nvfp4.zig` now carries the in-place stage geometry and the two address
+functions the kernel mirrors (`InPlaceStage`, `inPlaceChunkWord`, `inPlaceChunkSource`,
+`inPlaceOperandWord`, `inPlaceScaleWord`, `inPlaceScaleSource`), and two tests:
+
+- `the in-place stage reproduces the fragment image byte for byte` — at **1280×2560**, **2560×640**
+  and 64×128, it rebuilds the whole fragment image out of the stages a kernel copies from the
+  checkpoint's own packed bytes and compares it to `packWeights`' output whole
+  (`expectEqualSlices`, every B word and every scale word). All three shapes match exactly.
+- `the in-place map is a bijection inside one 64-k by 8-n tile` — every 512-word window of the
+  real shapes, at the first/last/middle k tile and the first/last column block, is covered exactly
+  once, and the closed-form inverse (`q = (offset % 16) / 4`, `r = offset / 16`) agrees with
+  `packWeightTile`'s own source expression for every lane and word of every tile.
+
+So the I-075 analysis holds: the permutation is a 4-byte-word permutation inside one 64-k × 8-n
+tile, bijective, with no cross-tile dependence, and no nibble or byte surgery anywhere. The repack
+question does **not** reopen.
+
+## Step 2 — bit-identity PASSES on every shape; the ±3 % TFLOPS band fails on `down`, accepted
+
+`moe_grouped_gemm_inplace` (`core/src/kernels/moe.cu`) and `launchGroupedGemmInPlace`
+(`core/src/kernels/moe.zig`) sit beside the fragment-order kernel; the A/B is
+`the grouped MMA reads the packed slab in place, bit-identically` (moe.zig). One expert's
+projection, 16 rows, fragment order against the checkpoint's packed bytes read in place:
+
+| shape | N | K | grid.x | output | in-place / fragment TFLOPS |
+|---|---|---:|---:|---|---:|
+| gate | 640 | 2560 | 10 | **bit-identical**, 10240 words | **1.005** |
+| down | 2560 | 640 | 40 | **bit-identical**, 40960 words | **0.912** |
+| diag-a (ungated) | 2560 | 2560 | 40 | bit-identical | 0.917 |
+| diag-b (ungated) | 640 | 640 | 10 | bit-identical | 1.004 |
+
+Bit-identity is exact, not a tolerance: both launches run the same `OMMA.SF` over the same operand
+bytes in the same k order, so only addresses moved. The two ungated shapes are the diagnostic: the
+loss tracks **N = 2560 (40 column blocks), not K** — gate and diag-b are free at 10 blocks.
+
+**The mechanism is the scale stream, not the weight stream.** The weight side is free: a column's
+32-byte k segment is one fully-used sector, so the 64 strided 32-byte reads move exactly the bytes
+the fragment image does. The scales are not: a stage's 64 scale words are 4 bytes each at the
+packed row stride `K/16`, so one `cp_async4` per lane generates **64 sector requests against the
+fragment path's 8** — 8× the request rate on 1/9 of the bytes — and it only becomes visible once 40
+column blocks are in flight instead of 10. Weighted over the three projections that is **~2.8 %**.
+
+**Accepted as a recorded cost, by the supervisor's decision:** the family win is 50–100× (the GEMV
+path's 0.47 TFLOP/s against 6–16 TFLOP/s here at M=16), so ~30 ms of a ~1.5 s/448-token-chunk
+expert term does not justify a staging redesign ahead of wiring. The test prints the ratio on every
+run and asserts a **0.85 floor** as a fallback detector — the ±3 % band was a detector, never a
+perf gate, and bit-identity is untouched.
+
+**The pre-registered follow-up lever** (I-075's own fallback, unchanged): deepen the stage to two or
+four k tiles so a column's scale words become 8 or 16 contiguous bytes and one `cp_async8`/`16`
+replaces four 4-byte requests. That is a *staging depth* change, not a layout change, and it is the
+one lever that closes the remaining 8.5 % on `down`/`diag-a`.
+
+## Steps 3–5 — NOT DONE in this lane (see the lane report)
+
+Step 3 (wiring the prefill expert path) is a larger change than the I-075 estimate implied, for a
+reason that is worth recording before anyone starts it: the slab provider holds only `capacity` = 10
+experts, so the grouped launch must be **per batch of ≤10 experts**, which means a batch-local tile
+map built on the host, a batch-local padded gather (`row_index` with padding, which the loaded path
+has no device-side permute for), `moe_gate_up` and both activation fragment buffers resized from
+`tokens` rows to `rowsUpper(tokens, top_k, capacity)` rows (~23 MB + ~46 MB at a 448-token chunk),
+and a scatter of the down projection's contiguous output rows onto `planRoutedPairs`' combine rows
+(`moe_expert_out` is read by combine row, the grouped epilogue writes gathered-row order). Decode
+must stay on the GEMV path throughout. Quality (step 5) is therefore **unmeasured**, and prefill is
+still W4A16 in the engine: nothing in the forward changed.

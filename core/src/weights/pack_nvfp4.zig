@@ -288,11 +288,114 @@ pub fn weightBuffers(n: u32, k: u32) WeightBuffers {
     };
 }
 
+/// Geometry of the in-place B stage: the checkpoint's packed bytes for one
+/// 64-column block and one 64-deep k step, which is exactly the fragment image
+/// `moe_grouped_gemm` stages for that block.
+///
+/// `packWeightTile` above is a permutation *inside* this window - eight
+/// columns' 32-byte k-segments permuted among the 512 words - so a kernel can
+/// copy the packed bytes into shared memory unchanged and pay for the
+/// permutation in its two `ld.shared` addresses instead of in a repack.
+/// `core/src/kernels/moe.cu`'s `prefetch_b` is the device-side spelling of the
+/// two functions below, and the tests at the end of this file are what hold the
+/// two spellings together.
+pub const InPlaceStage = struct {
+    /// MMA n tiles one stage covers: 64 output columns.
+    pub const n_tiles: u32 = 8;
+
+    /// Columns one stage covers.
+    pub const columns: u32 = n_tiles * n_tile;
+
+    /// Packed bytes one column contributes: one k tile of 64 nibbles.
+    pub const column_bytes: u32 = k_tile / 2;
+
+    /// 16 B chunks one stage copies, two per column.
+    pub const chunks: u32 = columns * column_bytes / 16;
+
+    /// B words one stage holds.
+    pub const words: u32 = columns * column_bytes / 4;
+
+    /// B words one half holds: the low (or the high) 16 B of every column,
+    /// laid out column-major so that a lane's word is `half * half_words +
+    /// n_tile * warp_size + lane`.
+    pub const half_words: u32 = words / 2;
+
+    /// Scale words one stage holds, one per column.
+    pub const scale_words: u32 = columns;
+};
+
+/// B word of the stage one 16 B chunk of the packed bytes lands in.
+///
+/// Chunk `2c` is column `c`'s low 16 bytes (the four words `q = 0..3, r = 0`)
+/// and chunk `2c + 1` its high 16 (the same q at `r = 1`), so a chunk's four
+/// words are contiguous on both sides.
+pub fn inPlaceChunkWord(chunk: u32) u32 {
+    assert(chunk < InPlaceStage.chunks);
+    assert(InPlaceStage.chunks == InPlaceStage.columns * 2);
+
+    const column = chunk / 2;
+    const half = chunk % 2;
+    assert(column < InPlaceStage.columns);
+    assert((half + 1) * InPlaceStage.half_words <= InPlaceStage.words);
+    return half * InPlaceStage.half_words + column * b_words_per_lane * 2;
+}
+
+/// Packed byte offset of the same 16 B chunk, inside a `[N, K/2]` matrix whose
+/// columns start at `n_first` (a multiple of the stage's 64).
+pub fn inPlaceChunkSource(k: u32, n_first: u32, k_tile_index: u32, chunk: u32) u32 {
+    assert(chunk < InPlaceStage.chunks);
+    assert(k > 0 and k % 32 == 0);
+    assert(k_tile_index * InPlaceStage.column_bytes < k / 2);
+    assert(n_first % InPlaceStage.columns == 0);
+
+    const column = n_first + chunk / 2;
+    const half = chunk % 2;
+    assert(half * 16 + 16 <= InPlaceStage.column_bytes);
+    return column * (k / 2) + k_tile_index * InPlaceStage.column_bytes + half * 16;
+}
+
+/// B word the MMA reads for `(n_tile, word)` of the stage, on `lane`: the
+/// index expression `packWeightTile` writes the same value to, reached through
+/// the stage instead of through the repack.
+pub fn inPlaceOperandWord(n_tile_index: u32, word: u32, lane: u32) u32 {
+    assert(n_tile_index < InPlaceStage.n_tiles);
+    assert(word < b_words_per_lane);
+    assert(lane < warp_size);
+
+    return word * InPlaceStage.half_words + n_tile_index * warp_size + lane;
+}
+
+/// Scale word of the stage that column `n_first + index` occupies. The stage's
+/// scale words are one per column in column order, which is why the kernel's
+/// destination index is the source index.
+pub fn inPlaceScaleWord(index: u32) u32 {
+    assert(index < InPlaceStage.scale_words);
+    assert(InPlaceStage.scale_words == InPlaceStage.columns);
+
+    return index;
+}
+
+/// Packed scale byte offset of the same column, inside a `[N, K/16]` matrix
+/// whose columns start at `n_first`.
+pub fn inPlaceScaleSource(k: u32, n_first: u32, k_tile_index: u32, index: u32) u32 {
+    assert(index < InPlaceStage.scale_words);
+    assert(k > 0 and k % 64 == 0);
+    assert(n_first % InPlaceStage.columns == 0);
+
+    const column = n_first + index;
+    assert(k_tile_index * (k_tile / block_size) + 4 <= k / block_size);
+    return column * (k / block_size) + k_tile_index * (k_tile / block_size);
+}
+
 test {
     // The layout helpers are checked by the round-trip tests below; referencing
     // the decoder here keeps the two definitions of the block size linked.
     assert(scale_bytes_per_word * 4 == block_size);
     assert(a_scale_words_per_tile == warp_size);
+    // The in-place stage holds the same bytes as the fragment image of one
+    // 64-column block: 2048 B of weights and 256 B of scales.
+    assert(InPlaceStage.words * 4 == InPlaceStage.columns * InPlaceStage.column_bytes);
+    assert(InPlaceStage.scale_words == InPlaceStage.columns);
 }
 
 /// Deterministic pseudo-random bytes: a linear congruential generator, so a
@@ -410,4 +513,198 @@ test "fragment and scale sizes match the documented tile arithmetic" {
         buffers.scale_bytes,
         buffers.fragment_scale_bytes,
     );
+}
+
+/// The stage a kernel gets by copying the checkpoint's packed bytes for one
+/// 64-column block and one k tile: `words` of B and `scale_words` of scales,
+/// both in the destination order `inPlaceChunkWord` / `inPlaceScaleWord` name.
+fn buildInPlaceStage(
+    packed_weights: []const u8,
+    scales: []const u8,
+    k: u32,
+    n_first: u32,
+    k_tile_index: u32,
+    words: []u32,
+    stage_scales: []u32,
+) void {
+    assert(words.len == InPlaceStage.words);
+    assert(stage_scales.len == InPlaceStage.scale_words);
+
+    for (0..InPlaceStage.chunks) |chunk_index| {
+        const chunk: u32 = @intCast(chunk_index);
+        const destination = inPlaceChunkWord(chunk);
+        const source = inPlaceChunkSource(k, n_first, k_tile_index, chunk);
+        // The four words of a chunk are contiguous on both sides: one
+        // `cp.async` of 16 B, and no nibble or byte surgery anywhere.
+        for (0..b_words_per_lane * 2) |word| {
+            words[destination + word] = readWord(packed_weights, source + word * 4);
+        }
+    }
+    for (0..InPlaceStage.scale_words) |index| {
+        const source = inPlaceScaleSource(k, n_first, k_tile_index, @intCast(index));
+        stage_scales[inPlaceScaleWord(@intCast(index))] = readWord(scales, source);
+    }
+}
+
+test "the in-place stage reproduces the fragment image byte for byte" {
+    // The two real expert shapes, plus a small one so a failure is readable.
+    const shapes = [_]struct { n: u32, k: u32 }{
+        .{ .n = 2 * 640, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+        .{ .n = 64, .k = 128 },
+    };
+    const allocator = std.testing.allocator;
+    for (shapes) |shape| {
+        const n = shape.n;
+        const k = shape.k;
+        assert(n % InPlaceStage.columns == 0);
+
+        const buffers = weightBuffers(n, k);
+        const packed_weights = try allocator.alloc(u8, @intCast(buffers.packed_bytes));
+        defer allocator.free(packed_weights);
+        const scales = try allocator.alloc(u8, @intCast(buffers.scale_bytes));
+        defer allocator.free(scales);
+        fillPseudorandom(packed_weights, 0x1a2b_3c4d);
+        fillPseudorandom(scales, 0x5e6f_7a8b);
+
+        const fragment = try allocator.alloc(u32, @intCast(weightFragmentWords(n, k)));
+        defer allocator.free(fragment);
+        const fragment_scales = try allocator.alloc(u32, @intCast(weightScaleWords(n, k)));
+        defer allocator.free(fragment_scales);
+        packWeights(packed_weights, scales, n, k, fragment, fragment_scales);
+
+        // Rebuild the whole fragment image out of the stages a kernel would
+        // copy, then compare the two images whole.
+        const rebuilt = try allocator.alloc(u32, fragment.len);
+        defer allocator.free(rebuilt);
+        const rebuilt_scales = try allocator.alloc(u32, fragment_scales.len);
+        defer allocator.free(rebuilt_scales);
+        var stage: [InPlaceStage.words]u32 = undefined;
+        var stage_scales: [InPlaceStage.scale_words]u32 = undefined;
+        const n_tiles = n / n_tile;
+        for (0..k / k_tile) |k_tile_index| {
+            var n_first: u32 = 0;
+            while (n_first < n) : (n_first += InPlaceStage.columns) {
+                buildInPlaceStage(
+                    packed_weights,
+                    scales,
+                    k,
+                    n_first,
+                    @intCast(k_tile_index),
+                    stage[0..],
+                    stage_scales[0..],
+                );
+                for (0..InPlaceStage.n_tiles) |n_tile_index| {
+                    const tile = @as(u32, @intCast(k_tile_index)) * n_tiles +
+                        n_first / n_tile + @as(u32, @intCast(n_tile_index));
+                    for (0..warp_size) |lane| {
+                        for (0..b_words_per_lane) |word| {
+                            const word_index = tile * warp_size * b_words_per_lane +
+                                @as(u32, @intCast(lane)) * b_words_per_lane +
+                                @as(u32, @intCast(word));
+                            rebuilt[word_index] = stage[
+                                inPlaceOperandWord(
+                                    @intCast(n_tile_index),
+                                    @intCast(word),
+                                    @intCast(lane),
+                                )
+                            ];
+                        }
+                    }
+                    const scale_base = tile * b_scale_words_per_tile;
+                    for (0..b_scale_words_per_tile) |column_local| {
+                        rebuilt_scales[scale_base + column_local] = stage_scales[
+                            inPlaceScaleWord(
+                                @intCast(n_tile_index * n_tile + column_local),
+                            )
+                        ];
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqualSlices(u32, fragment, rebuilt);
+        try std.testing.expectEqualSlices(u32, fragment_scales, rebuilt_scales);
+        std.debug.print(
+            "in-place stage {d}x{d}: {d} tiles read in place reproduce the fragment image exactly\n",
+            .{ n, k, fragment.len / (warp_size * b_words_per_lane) },
+        );
+    }
+}
+
+/// The packed byte a stage word holds, from the word alone: the closed form
+/// `q = (offset % 16) / 4`, `r = offset / 16` of the tile permutation, applied
+/// to the stage's destination index instead of to the packed offset.
+fn inPlaceWordPosition(stage_word: u32) struct { column: u32, offset: u32 } {
+    assert(stage_word < InPlaceStage.words);
+    assert(InPlaceStage.half_words == InPlaceStage.columns * 4);
+
+    const half = stage_word / InPlaceStage.half_words;
+    const local = stage_word % InPlaceStage.half_words;
+    const column = local / 4;
+    const quad = local % 4;
+    assert(half * 16 < InPlaceStage.column_bytes);
+    assert(quad < b_words_per_lane * 2);
+    return .{ .column = column, .offset = half * 16 + quad * 4 };
+}
+
+test "the in-place map is a bijection inside one 64-k by 8-n tile" {
+    const shapes = [_]struct { n: u32, k: u32 }{
+        .{ .n = 2 * 640, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+    };
+    for (shapes) |shape| {
+        const n = shape.n;
+        const k = shape.k;
+        const k_tiles = k / k_tile;
+        // The first, the last and one middle k tile, at the first and the last
+        // 64-column block: a per-tile property, so four windows per shape at
+        // the real geometry is the whole claim.
+        const k_tile_indices = [_]u32{ 0, k_tiles / 3, k_tiles - 1 };
+        const n_firsts = [_]u32{ 0, n - InPlaceStage.columns };
+        for (k_tile_indices) |k_tile_index| {
+            for (n_firsts) |n_first| {
+                // The window is 512 packed words - 16 B per column half, 8
+                // columns, two halves - so the stage's 512 words must cover
+                // each of them exactly once.
+                var coverage: [InPlaceStage.words]bool =
+                    [_]bool{false} ** InPlaceStage.words;
+                for (0..InPlaceStage.words) |word_index| {
+                    const position = inPlaceWordPosition(@intCast(word_index));
+                    const word_position = position.column * (InPlaceStage.column_bytes / 4) +
+                        position.offset / 4;
+                    try std.testing.expect(!coverage[word_position]);
+                    coverage[word_position] = true;
+                }
+                for (coverage) |covered| {
+                    try std.testing.expect(covered);
+                }
+                // And the inverse agrees with `packWeightTile`'s own source
+                // expression for every lane and word of every tile.
+                for (0..InPlaceStage.n_tiles) |n_tile_index| {
+                    for (0..warp_size) |lane| {
+                        for (0..b_words_per_lane) |word| {
+                            const stage_word = inPlaceOperandWord(
+                                @intCast(n_tile_index),
+                                @intCast(word),
+                                @intCast(lane),
+                            );
+                            const position = inPlaceWordPosition(stage_word);
+                            const column = n_first + n_tile_index * n_tile + lane / 4;
+                            const expected = column * (k / 2) +
+                                k_tile_index * InPlaceStage.column_bytes +
+                                4 * (lane % 4) + 16 * word;
+                            const actual = (n_first + position.column) * (k / 2) +
+                                k_tile_index * InPlaceStage.column_bytes +
+                                position.offset;
+                            try std.testing.expectEqual(expected, actual);
+                        }
+                    }
+                }
+            }
+        }
+        std.debug.print(
+            "in-place map {d}x{d}: bijective over {d} tiles per window, inverse exact\n",
+            .{ n, k, InPlaceStage.n_tiles },
+        );
+    }
 }
