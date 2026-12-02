@@ -48,3 +48,23 @@ Measured: 28.1 ms -> 10.0 ms of GPU per step (gate 177 -> 66 us, router 153 -> 4
 down 78 -> 37 us); decode median 186.6 -> 179.7 ms/token (p10 177.9, p90 181.3), while the
 fetch's exposed span moved the *wrong* way in the same run (70.0 -> 79.3 ms), so the gain
 is not the fetch.
+
+## Update (lane Y, 2026-12-02): block count was NOT the limiter — memory-level parallelism is
+
+| item | before | after | verdict |
+|---|---:|---:|---|
+| `moe_router_topk` (threaded, order-preserving tie rule) | 130.6 us | **7.8 us** | **16.8x** — 6.27 -> 0.37 ms/step, ids and order bit-identical |
+| `gemv_nvfp4_f32` gate/up, 20 -> 80 blocks | 16.8 us | 15.3 us | 8 % only |
+| `gemv_nvfp4_f32` down, 80 -> 320 blocks | 12.8 us | 12.4 us | 3 % only |
+
+**4x the blocks bought 8 %, and 4x again bought 0 %.** The limiter is per-lane memory parallelism: the f32 slab GEMV's k-loop is
+**10 dependent DRAM round-trips deep** at k=2560 (one 16 B weight load per lane, consumed before the next issues), and 160 warps
+keep only **~80 KB in flight** against the ~256 KB a 427 GB/s roofline needs. The control is in the same file: `gemv_bf16`
+reaches **447 GB/s** with the same one-load-per-iteration shape and **2,560 warps**.
+
+So the next mechanism for this kernel is a **prefetch-unroll of the `unit` loop** (load 2–4 units ahead, apply in the same
+ascending order => still bit-identical), bounded by the kernel's ~8.5 us launch floor (`moe_silu_mul` shows it).
+
+Also recorded: the slab GEMV is a **one-row product at every `tokens`** — the caller loops tokens and passes a single row view
+(`exec.zig:3400`) — so the `tokens == 1` gate on the split is a scope choice, not a bit-identity requirement, and prefill can
+have the same 8 % if a measurement shows it does not regress the 448-token chunk.
