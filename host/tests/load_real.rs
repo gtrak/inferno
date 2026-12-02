@@ -15,10 +15,11 @@
 //! The checkpoint is never a build input and never a default path: `cargo test`
 //! with no environment reads no weights at all.
 //!
-//! Device rule: four of the tests below touch a device — three on device 0, the
-//! opt-in load on all four — and one of them measures device 0's free VRAM and
-//! asks for one byte more, so every test that opens a device session holds
-//! [`device`] for its whole body (I-043).
+//! Device rule: five of the tests below touch a device — four on device 0, the
+//! opt-in load on all four — and two of them reason about device 0's free VRAM
+//! (one asks for a byte more than it measures, one asks for half of what a second
+//! session just took), so every test that opens a device session holds [`device`]
+//! for its whole body (I-043).
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -105,17 +106,20 @@ fn shard_load_enabled() -> bool {
 /// The device session every VRAM-touching test in this file shares, held for the
 /// whole body of each.
 ///
-/// The overcommit test's premise is a *quiet* card: it asks for one byte past
-/// the free VRAM it just measured, and the core's capacity guard compares that
-/// request against the figure it measured at `open`. Cargo runs this binary's
-/// tests in parallel (24 threads here), and two of them allocate a 1 MiB arena
-/// on device 0 — 2 MiB in the driver's granularity — so without this lock that
-/// arena lands between the overcommit test's `open` and its measurement, the
-/// request stops being past the guard's ceiling, and `cuMemAlloc` grants it
-/// instead of refusing it. Measured on this machine before the lock existed: 4
-/// failures in 20 runs at the default thread count, 0 in 20 with
-/// `--test-threads=1`, every one of them a request the guard had to refuse and
-/// the driver granted (I-043).
+/// Every premise here is a *quiet* card: the overcommit test asks for one byte
+/// past the free VRAM it just measured and expects the core's capacity guard (a
+/// live `cuMemGetInfo` inside the same call) to refuse it by name, and
+/// [`the_capacity_guard_measures_free_vram_when_it_decides`] reasons about
+/// exactly how much another session took. Cargo runs this binary's tests in
+/// parallel (24 threads here), and two of them allocate a 1 MiB arena on device
+/// 0 — 2 MiB in the driver's granularity — so without this lock that arena lands
+/// between a test's measurement and the guard's, the request stops being past the
+/// ceiling, and `cuMemAlloc` grants it instead of refusing it. Measured on this
+/// machine before the lock existed: 4 failures in 20 runs at the default thread
+/// count, 0 in 20 with `--test-threads=1` (I-043).
+///
+/// The lock cannot cover a second *process* on the card, which is why the rule is
+/// that a lane owns the cards it tests.
 ///
 /// A poisoned lock is recovered because one failed test must not turn every
 /// later test into a poisoned-lock panic — the same rule as
@@ -205,18 +209,23 @@ fn a_range_past_the_borrowed_bytes_is_refused_before_the_call() {
     ));
 }
 
-/// The capacity guard refuses a request past the free VRAM the session measured
-/// at `open`, and the refused call allocated nothing.
+/// The capacity guard refuses a request past the free VRAM it measures when it
+/// decides, and the refusal names itself.
 ///
-/// **What it depends on, stated instead of implied.** The guard's ceiling is the
-/// figure `DeviceSession::open` measured, and `free_vram()` is a *live* second
-/// measurement — so this test is exact only while device 0's free VRAM does not
-/// move between the open, the measurement and the refusal. Holding [`device`] is
-/// what buys that inside this binary, and inside this binary is where the flake
-/// lived: 4 failures in 20 runs before the lock (I-043). A second *process* on
-/// this box taking or releasing VRAM in that window could still move it, and no
-/// lock here can serialise against that; the signing-off rule is that a lane
-/// owns the cards it tests.
+/// **The code is the assertion, not the refusal.** This test used to assert
+/// `LoadError::Refused`, and that is why mutation B2 — delete the guard — left it
+/// green: a `cuMemAlloc` out-of-memory abort answers `Refused` too, so the test
+/// could not tell a guard that refused from an allocator that failed, and its old
+/// comment said as much. `LoadError::Capacity` can only come from the guard, so
+/// deleting the guard turns this red (I-052).
+///
+/// **What it depends on, stated instead of implied.** Both figures are live: this
+/// test's `free_vram()` and the guard's own `cuMemGetInfo`, taken later inside the
+/// same call. The guard also budgets the *page-rounded* request,
+/// so its ceiling sits up to 4,095 B below `free + 1` even when the two
+/// measurements agree exactly — only a page-sized release of VRAM in that window
+/// could make the request fit, which is what holding [`device`] buys inside this
+/// binary (I-043: 4 failures in 20 runs before the lock).
 #[test]
 fn an_overcommitted_arena_is_refused_before_anything_is_allocated() {
     let _device = device();
@@ -224,19 +233,64 @@ fn an_overcommitted_arena_is_refused_before_anything_is_allocated() {
         eprintln!("SKIP: no CUDA device");
         return;
     };
-    let free = device.free_vram().expect("the session measured free VRAM");
+    let free = device.free_vram().expect("free VRAM is readable");
     assert!(free > 0);
-    // One byte past what the session measured: a request the capacity guard must
-    // refuse. The ABI answers a driver `cuMemAlloc` failure with the same
-    // `Refused`, so this cannot *see* which of the two refused it — what it pins
-    // is that an overcommit is refused with a named code, that nothing on the
-    // card was consumed, and that a guard which clamps instead of refusing fails
-    // it.
-    assert!(matches!(device.arena(free + 1), Err(LoadError::Refused)));
+    // One byte past what the guard measures: a request no allocator could grant
+    // on this card, refused by the guard rather than by the driver.
+    let refused = device.arena(free + 1);
+    assert!(
+        matches!(refused, Err(LoadError::Capacity)),
+        "a request past the free VRAM ({free} B) must be refused by the capacity \
+         guard, which is the only refuser that can report it: {refused:?}"
+    );
     // Nothing was allocated by the refused call, so a sensible arena still fits
     // and a second arena is refused: exactly one owner of device memory.
     device.arena(1 << 20).expect("a small arena still fits");
     assert!(matches!(device.arena(1 << 20), Err(LoadError::Refused)));
+}
+
+/// The guard's ceiling is the free VRAM at the decision, not the figure the
+/// session saw when it opened.
+///
+/// **This is the test for the staleness, and it is deterministic.** Two sessions
+/// on one device: the second takes a gigabyte, so what the first can see moves
+/// after the first one opened. The first then asks for a size that the *open-time*
+/// figure would have allowed and the free VRAM now does not — half a gigabyte more
+/// than is free. A guard that measures when it decides answers
+/// [`LoadError::Capacity`]; a guard that kept the figure from `open` passes the
+/// request to `cuMemAlloc`, which answers `Refused` and turns this red. That is
+/// the cached-versus-live shape I-043 found in the test and I-052 found in the
+/// guard, tested where the two numbers are guaranteed to differ instead of where
+/// they merely might.
+#[test]
+fn the_capacity_guard_measures_free_vram_when_it_decides() {
+    let _device = device();
+    let Ok(mut first) = DeviceSession::open(0) else {
+        eprintln!("SKIP: no CUDA device");
+        return;
+    };
+    let before = first.free_vram().expect("free VRAM is readable");
+    let Ok(mut second) = DeviceSession::open(0) else {
+        eprintln!("SKIP: a second session on device 0 cannot open");
+        return;
+    };
+    // A gigabyte the first session can no longer see: 6 % of the card, so it
+    // fits, and 512 of the driver's 2 MiB pages, so the movement is not noise.
+    const HOLD: u64 = 1 << 30;
+    second.arena(HOLD).expect("a gigabyte fits a 16 GiB card");
+    let now = first.free_vram().expect("free VRAM is readable");
+    assert!(
+        now + HOLD / 2 <= before,
+        "the second session's {HOLD} B arena must take VRAM the first was using: \
+         {before} B free before, {now} B after"
+    );
+    let refused = first.arena(now + HOLD / 2);
+    assert!(
+        matches!(refused, Err(LoadError::Capacity)),
+        "a request {} B past the free VRAM at the decision must be refused by the \
+         guard, which is the only refuser that can report capacity: {refused:?}",
+        HOLD / 2
+    );
 }
 
 #[test]
