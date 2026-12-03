@@ -19,6 +19,7 @@
 
 const std = @import("std");
 
+const fp8_verify = @import("../weights/fp8_verify.zig");
 const load_api = @import("../weights/load_api.zig");
 const load_session = @import("../hw/load_session.zig");
 const handles = @import("../model/handles.zig");
@@ -86,6 +87,19 @@ pub const records = [_]Record{
         .zig_module = "load_session",
         .zig_name = "CopyBaseline",
         .rust_path = "crate::load::ffi::CopyBaseline",
+    },
+    // ---- weights/fp8_verify.zig --------------------------------------------------
+    .{
+        .zig_type = fp8_verify.inferno_fp8_verify,
+        .zig_module = "fp8_verify",
+        .zig_name = "inferno_fp8_verify",
+        .rust_path = "crate::load::ffi::Fp8Verify",
+    },
+    .{
+        .zig_type = fp8_verify.inferno_fp8_class,
+        .zig_module = "fp8_verify",
+        .zig_name = "inferno_fp8_class",
+        .rust_path = "crate::load::ffi::Fp8ClassVerify",
     },
     // ---- model/handles.zig -------------------------------------------------------
     .{
@@ -236,6 +250,7 @@ pub const function_namespaces = [_]FunctionNamespace{
     .{ .zig_module = "load_api", .namespace = load_api },
     .{ .zig_module = "load_session", .namespace = load_session },
     .{ .zig_module = "loaded", .namespace = loaded },
+    .{ .zig_module = "fp8_verify", .namespace = fp8_verify },
 };
 
 /// One exported function that is declared in a Rust module other than

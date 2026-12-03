@@ -39,7 +39,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::load::ffi::{
-    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_RAW, Extent, LoadError, Session, witness_fold,
+    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_RAW, Extent, LoadError,
+    Session, quantise_rows, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -173,6 +174,18 @@ pub enum LoadPipelineError {
         device: u64,
         host: u64,
     },
+    /// A converted extent's device bytes are not what the quantiser produces
+    /// for the same source rows. Never a tolerance: both sides are the same
+    /// arithmetic on the same input, so a difference is a defect - a wrong
+    /// slot, a short copy or a staging window reused too early.
+    ConvertedMismatch {
+        rank: u32,
+        extent: usize,
+        dst_offset: u64,
+        len: u64,
+        device: u64,
+        quantised: u64,
+    },
     /// The ranks the plan describes and the devices this machine has differ.
     RankCountMismatch { ranks: u32, devices: usize },
 }
@@ -196,6 +209,19 @@ impl std::fmt::Display for LoadPipelineError {
                 formatter,
                 "rank {rank} extent {extent}: the device holds {device:016x} at \
                  {dst_offset}+{len}, the mapping says {host:016x}"
+            ),
+            LoadPipelineError::ConvertedMismatch {
+                rank,
+                extent,
+                dst_offset,
+                len,
+                device,
+                quantised,
+            } => write!(
+                formatter,
+                "rank {rank} extent {extent}: the device holds {device:016x} over \
+                 {dst_offset}+{len}, the quantiser produces {quantised:016x} for the \
+                 same rows"
             ),
             LoadPipelineError::RankCountMismatch { ranks, devices } => write!(
                 formatter,
@@ -494,20 +520,30 @@ fn verify_rank(
     Ok(compared)
 }
 
-/// One extent's head and tail windows, device against mapping.
-fn compare_extent(
+/// One extent's head and tail windows, device against its producer.
+///
+/// **A converted extent is compared too, against the quantiser.** I-090 left
+/// this function returning early for `EXTENT_MODE_E4M3`, which made every
+/// converted byte a blind spot: the copy was the only producer of those bytes
+/// and nothing else looked at them. The comparison here is the one that means
+/// something for that layout - the device's E4M3 codes and FP32 scales against
+/// `dense_fp8.quantiseRow`'s output for the same source rows (`quantise_rows`,
+/// the core's own quantiser), byte for byte.
+pub fn compare_extent(
     shards: &Shards,
     device: &mut DeviceSession,
     extent: &Extent,
     index: usize,
     options: &LoadOptions,
 ) -> Result<(), LoadPipelineError> {
-    // A converted extent's device bytes are E4M3 codes and scales, not the
-    // file's BF16 bytes, so this comparison would be a guaranteed mismatch. The
-    // converted set's own proof is its provenance hash (`dense_fp8`), which is
-    // folded from the same `quantiseRow` arithmetic the copy applies.
+    if extent.mode == EXTENT_MODE_E4M3 {
+        return compare_converted_extent(shards, device, extent, index, options);
+    }
     if extent.mode != EXTENT_MODE_RAW {
-        return Ok(());
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: format!("fill mode {} is not one the core copies", extent.mode),
+        });
     }
     let bytes = shards.shard(extent.file_index)?.bytes();
     for (source_offset, slot) in windows(extent, options) {
@@ -539,6 +575,105 @@ fn compare_extent(
     Ok(())
 }
 
+/// One converted extent's head and tail **rows**, device against quantiser.
+///
+/// The converted layout is the extent's E4M3 codes followed by one FP32 scale
+/// per row (`dense_fp8.Resident`), so the window is a row range rather than a
+/// byte range: the codes for those rows start at `slot + first_row * cols` and
+/// their scales at `slot + codes_bytes + first_row * 4`. Both are compared —
+/// a scale that disagrees makes every code in its row dequantise wrongly while
+/// the codes themselves stay correct, which is the failure a codes-only check
+/// would miss.
+fn compare_converted_extent(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extent: &Extent,
+    index: usize,
+    options: &LoadOptions,
+) -> Result<(), LoadPipelineError> {
+    if extent.rows == 0 || !extent.byte_len.is_multiple_of(extent.rows) {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: String::from("a converted extent has no whole row width"),
+        });
+    }
+    let row_bytes = extent.byte_len / extent.rows;
+    if row_bytes == 0 || !row_bytes.is_multiple_of(2) || row_bytes > u64::from(u32::MAX) {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: String::from("a converted extent's row is not a whole number of BF16 elements"),
+        });
+    }
+    let cols = row_bytes / 2;
+    let codes_bytes = extent.rows * cols;
+    let scales_at = extent.slot + codes_bytes;
+    // At least one row, so the check is never vacuous, and at most every row.
+    let window_rows = (options.verify_window / row_bytes).clamp(1, extent.rows);
+    let bytes = shards.shard(extent.file_index)?.bytes();
+    for first_row in [0u64, extent.rows - window_rows] {
+        let source_start = extent
+            .file_offset
+            .checked_add(first_row * row_bytes)
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        let start = usize::try_from(source_start)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let span = usize::try_from(window_rows * row_bytes)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let end = start
+            .checked_add(span)
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        let source = bytes
+            .get(start..end)
+            .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
+        let rows =
+            u32::try_from(window_rows).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let (codes, scales) = quantise_rows(
+            source,
+            u32::try_from(row_bytes).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?,
+            rows,
+        )?;
+        let codes_at = extent.slot + first_row * cols;
+        require_equal(device, index, codes_at, &codes)?;
+        // A scale is compared as four little-endian bytes, not as an `f32`:
+        // `-0.0 == 0.0` in floating point and this comparison is about bytes.
+        let scale_bytes: Vec<u8> = scales
+            .iter()
+            .flat_map(|scale| scale.to_bits().to_le_bytes())
+            .collect();
+        let scale_at = scales_at + first_row * 4;
+        require_equal(device, index, scale_at, &scale_bytes)?;
+    }
+    Ok(())
+}
+
+/// Reads `at .. at + expected.len()` back off the device and refuses if it is
+/// not `expected`, byte for byte.
+fn require_equal(
+    device: &mut DeviceSession,
+    index: usize,
+    at: u64,
+    expected: &[u8],
+) -> Result<(), LoadPipelineError> {
+    if expected.is_empty() {
+        return Err(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: String::from("a converted window of zero bytes proves nothing"),
+        });
+    }
+    let landed = device.read_back(at, expected.len() as u64)?;
+    if landed.as_slice() == expected {
+        return Ok(());
+    }
+    Err(LoadPipelineError::ConvertedMismatch {
+        rank: device.device_index(),
+        extent: index,
+        dst_offset: at,
+        len: expected.len() as u64,
+        device: witness_fold(&landed),
+        quantised: witness_fold(expected),
+    })
+}
+
 /// One extent read from the file itself with `pread` and compared with the
 /// device.
 ///
@@ -546,6 +681,15 @@ fn compare_extent(
 /// offset would agree with itself and pass the read-back above. A file read
 /// does not share it: the file the core named, at the offset the core derived,
 /// is what the device must hold.
+///
+/// **Both fill modes are covered**, which is the exclusion I-090 left here
+/// removed rather than narrowed. A raw extent is compared byte for byte against
+/// the file. A converted extent is compared against the *quantiser run on the
+/// file's own bytes* — the same arithmetic the copy applies, from a source that
+/// did not come through the mapping, so neither the offset nor the staging
+/// window is shared with the copy. The middle extent is always checked, and a
+/// raw extent beside it too, because the raw comparison is the one that catches
+/// a wrong base offset and I-017a's baseline is stated over it.
 fn cross_check(
     shards: &Shards,
     device: &mut DeviceSession,
@@ -555,48 +699,115 @@ fn cross_check(
     if extents.is_empty() {
         return Ok(());
     }
-    // The middle of the list, so the check is not the extent the walk emits
-    // first - then the nearest raw extent, because a converted one holds E4M3
-    // codes where the file holds BF16 and the comparison is not defined.
     let middle = extents.len() / 2;
-    let mut index = middle;
-    while index < extents.len() && extents[index].mode != EXTENT_MODE_RAW {
-        index += 1;
+    cross_check_extent(shards, device, &extents[middle], middle, options)?;
+    if extents[middle].mode == EXTENT_MODE_RAW {
+        return Ok(());
     }
-    if index == extents.len() {
-        index = 0;
-        while index < extents.len() && extents[index].mode != EXTENT_MODE_RAW {
-            index += 1;
-        }
-    }
-    let extent = extents
-        .get(index)
-        .filter(|extent| extent.mode == EXTENT_MODE_RAW)
-        .ok_or(LoadPipelineError::LayoutMismatch {
-            name: String::from("extent"),
-            what: String::from("every extent is converted; the file read has no raw control"),
-        })?;
-    let shard = shards.shard(extent.file_index)?;
-    let window = extent.byte_len.min(options.verify_window);
-    let mut buffer = vec![
-        0u8;
-        usize::try_from(window)
-            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?
-    ];
-    pread_exact(&shard.path, extent.file_offset, &mut buffer)?;
-    let host = witness_fold(&buffer);
-    let landed = device.witness(extent.slot, window)?;
-    if host != landed {
-        return Err(LoadPipelineError::WitnessMismatch {
-            rank: device.device_index(),
-            extent: index,
-            dst_offset: extent.slot,
-            len: window,
-            device: landed,
-            host,
-        });
+    if let Some(index) = raw_extent_near(extents, middle)
+        && index != middle
+    {
+        cross_check_extent(shards, device, &extents[index], index, options)?;
     }
     Ok(())
+}
+
+/// The nearest raw extent to `middle`, if the list has one: the control the
+/// converted comparison cannot provide.
+fn raw_extent_near(extents: &[Extent], middle: usize) -> Option<usize> {
+    if extents.is_empty() {
+        return None;
+    }
+    let step = |index: usize| -> Option<usize> {
+        (index < extents.len())
+            .then_some(index)
+            .filter(|at| extents[*at].mode == EXTENT_MODE_RAW)
+    };
+    for offset in 0..extents.len() {
+        if let Some(index) = middle.checked_sub(offset).and_then(step) {
+            return Some(index);
+        }
+        if let Some(index) = middle.checked_add(offset).and_then(step) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// One extent, read out of its file with `pread`, against the device.
+fn cross_check_extent(
+    shards: &Shards,
+    device: &mut DeviceSession,
+    extent: &Extent,
+    index: usize,
+    options: &LoadOptions,
+) -> Result<(), LoadPipelineError> {
+    let shard = shards.shard(extent.file_index)?;
+    match extent.mode {
+        EXTENT_MODE_RAW => {
+            let window = extent.byte_len.min(options.verify_window);
+            let mut buffer = vec![
+                0u8;
+                usize::try_from(window)
+                    .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?
+            ];
+            pread_exact(&shard.path, extent.file_offset, &mut buffer)?;
+            let host = witness_fold(&buffer);
+            let landed = device.witness(extent.slot, window)?;
+            if host != landed {
+                return Err(LoadPipelineError::WitnessMismatch {
+                    rank: device.device_index(),
+                    extent: index,
+                    dst_offset: extent.slot,
+                    len: window,
+                    device: landed,
+                    host,
+                });
+            }
+            Ok(())
+        }
+        EXTENT_MODE_E4M3 => {
+            if extent.rows == 0 || !extent.byte_len.is_multiple_of(extent.rows) {
+                return Err(LoadPipelineError::LayoutMismatch {
+                    name: String::from("extent"),
+                    what: String::from("a converted extent has no whole row width"),
+                });
+            }
+            let row_bytes = extent.byte_len / extent.rows;
+            let window_rows = (options.verify_window / row_bytes.max(1)).clamp(1, extent.rows);
+            let cols = row_bytes / 2;
+            let span = usize::try_from(window_rows * row_bytes)
+                .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+            let mut source = vec![0u8; span];
+            pread_exact(&shard.path, extent.file_offset, &mut source)?;
+            let rows = u32::try_from(window_rows)
+                .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+            let (codes, scales) = quantise_rows(
+                &source,
+                u32::try_from(row_bytes)
+                    .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?,
+                rows,
+            )?;
+            // The head rows: their codes open the codes region, their scales
+            // open the scale region.
+            require_equal(device, index, extent.slot, &codes)?;
+            let scale_bytes: Vec<u8> = scales
+                .iter()
+                .flat_map(|scale| scale.to_bits().to_le_bytes())
+                .collect();
+            require_equal(
+                device,
+                index,
+                extent.slot + extent.rows * cols,
+                &scale_bytes,
+            )?;
+            Ok(())
+        }
+        other => Err(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: format!("fill mode {other} is not one the core copies"),
+        }),
+    }
 }
 
 /// Reads exactly `into.len()` bytes at `offset` out of the file, bypassing the

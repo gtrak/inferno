@@ -548,6 +548,44 @@ pub export fn inferno_plan_rank(
     return code_ok;
 }
 
+/// Fills `codes` (`rows * cols` bytes) and `scales` (`rows` f32) with what the
+/// quantiser produces for `rows` BF16 rows of `row_bytes` source bytes.
+///
+/// This is the **reference producer** the load's converted extents are compared
+/// against (`host/src/load/pipeline.rs`): the copy that fills a converted slot
+/// applies `dense_fp8.quantiseRow`, and a comparison that reimplemented the
+/// arithmetic on the Rust side would be a second quantiser agreeing with
+/// itself. The buffers are the caller's, sized by `rows * cols` and `rows` —
+/// the same borrowed-pointer contract `inferno_load_extents` uses.
+pub export fn inferno_dense_fp8_quantise_rows(
+    source: ?[*]const u8,
+    row_bytes: u32,
+    rows: u32,
+    codes: ?[*]u8,
+    scales: ?[*]f32,
+) i32 {
+    const from = source orelse return code_invalid_argument;
+    const to_codes = codes orelse return code_invalid_argument;
+    const to_scales = scales orelse return code_invalid_argument;
+    if (row_bytes == 0 or rows == 0 or row_bytes % 2 != 0) {
+        return code_invalid_argument;
+    } else {
+        assert(row_bytes > 0 and rows > 0);
+    }
+    const cols: u32 = row_bytes / 2;
+    assert(cols > 0);
+    for (0..rows) |row| {
+        const span: usize = row_bytes;
+        dense_fp8.quantiseRow(
+            to_codes[row * cols ..][0..cols],
+            &to_scales[row],
+            from[row * span ..][0..span],
+            cols,
+        ) catch return code_tensor;
+    }
+    return code_ok;
+}
+
 /// Writes the checkpoint totals into `out`.
 pub export fn inferno_plan_totals(
     session: ?*const Session,

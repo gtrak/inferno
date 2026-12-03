@@ -421,16 +421,20 @@ fn copyConverted(
         // the same reason.
         try self.stream.synchronize();
         const codes = window[0..block_bytes];
-        for (0..@as(usize, @intCast(block))) |index| {
-            const row = done + index;
-            const from: usize = @intCast(extent.src_offset + row * extent.row_bytes);
-            try dense_fp8.quantiseRow(
-                codes[index * @as(usize, cols) ..][0..@as(usize, cols)],
-                &scales[index],
-                source[from..][0..extent.row_bytes],
-                cols,
-            );
-        }
+        // The whole block in one row-parallel call: rows are independent, so
+        // the bytes are identical to the per-row loop this replaces, and the
+        // quantiser - not the DMA - was the whole cost of this copy (I-091:
+        // 0.21 GB/s with one core, while the link moved half the bytes).
+        const block_from: usize = @intCast(
+            extent.src_offset + done * extent.row_bytes,
+        );
+        dense_fp8.quantiseRowsParallel(
+            codes,
+            scales[0..@intCast(block)],
+            source[block_from..][0..@intCast(block * cols * 2)],
+            cols,
+            @intCast(block),
+        ) catch return error.invalid_extent;
         const codes_at = arena.pointer + extent.dst_offset + done * cols;
         try self.stream.copy_h_to_d(
             &cuda_context.DeviceBuffer{ .pointer = codes_at, .bytes = block_bytes },
@@ -614,6 +618,65 @@ pub export fn inferno_load_witness(
     return code_ok;
 }
 
+/// Copies `len` device bytes at `dst_offset` into the caller's buffer,
+/// synchronously.
+///
+/// `inferno_load_witness` answers a fold of the same bytes, which is enough to
+/// compare the device against the producer this file owns (the copy). A
+/// converted extent cannot be compared that way: its device bytes are the
+/// *quantiser's* output for the source rows, not the source bytes, so the
+/// caller has to hold both sides and a fold cannot name the byte that
+/// differs. The chunking is the staging buffer's: one DMA per staging window,
+/// awaited before the window is reused, exactly as the copy does it.
+pub export fn inferno_load_read_back(
+    session: ?*Session,
+    dst_offset: u64,
+    len: u64,
+    out: ?[*]u8,
+) i32 {
+    const self = session orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    if (len == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(len > 0);
+    }
+    const arena = self.arena orelse return code_refused;
+    if (dst_offset > arena.bytes or len > arena.bytes - dst_offset) {
+        return code_out_of_range;
+    } else {
+        assert(dst_offset + len <= arena.bytes);
+    }
+
+    self.context.set_current() catch return code_refused;
+    const window = self.staging.slice();
+    assert(window.len > 0);
+    var done: u64 = 0;
+    while (done < len) {
+        const chunk = @min(len - done, @as(u64, window.len));
+        const span: usize = @intCast(chunk);
+        assert(span > 0);
+        self.stream.copy_d_to_h(
+            &cuda_context.PinnedHostBuffer{
+                .pointer = window.ptr,
+                .bytes = chunk,
+            },
+            &cuda_context.DeviceBuffer{
+                .pointer = arena.pointer + dst_offset + done,
+                .bytes = chunk,
+            },
+            chunk,
+        ) catch return code_refused;
+        // The DMA must have landed before the window is copied out of and
+        // reused: the same contract the copy's staging buffer has.
+        self.stream.synchronize() catch return code_refused;
+        @memcpy(target[@intCast(done)..][0..span], window[0..span]);
+        done += chunk;
+    }
+    assert(done == len);
+    return code_ok;
+}
+
 /// The witness fold over a window of bytes.
 fn witness(bytes: []const u8) u64 {
     assert(witness_prime > 0);
@@ -686,6 +749,10 @@ test "a refused call answers with a code and leaves nothing allocated" {
     try std.testing.expectEqual(
         code_invalid_argument,
         inferno_load_witness(null, 0, 4096, undefined),
+    );
+    try std.testing.expectEqual(
+        code_invalid_argument,
+        inferno_load_read_back(null, 0, 4096, undefined),
     );
     inferno_load_close(null);
     try std.testing.expect(handle == null);

@@ -307,6 +307,7 @@ pub fn renderZig() []const u8 {
         \\const assert = std.debug.assert;
         \\
         \\const load_api = @import("../weights/load_api.zig");
+        \\const fp8_verify = @import("../weights/fp8_verify.zig");
         \\const load_session = @import("../hw/load_session.zig");
         \\const handles = @import("../model/handles.zig");
         \\const loaded = @import("../model/loaded.zig");

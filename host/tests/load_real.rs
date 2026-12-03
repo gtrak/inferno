@@ -24,11 +24,13 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use inferno_host::load::ffi::EXTENT_MODE_RAW;
-use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load, mapping_witness};
+use inferno_host::load::ffi::{EXTENT_MODE_E4M3, EXTENT_MODE_RAW};
+use inferno_host::load::pipeline::{
+    LoadOptions, checkpoint_directory, compare_extent, load, load_with, mapping_witness,
+};
 use inferno_host::load::{
     CopyExtent, DeviceSession, Extent, LoadError, MapError, NO_SLAB, Session, Shard, Shards,
-    WITNESS_PRIME, extent_fingerprint, witness_fold,
+    WITNESS_PRIME, extent_fingerprint, quantise_rows, verify_fp8, witness_fold,
 };
 
 /// Context the plan is made for here: 4,096 tokens, the figure I-017a's load
@@ -528,4 +530,200 @@ fn extent(file_index: u32, file_offset: u64, byte_len: u64) -> Extent {
         mode: EXTENT_MODE_RAW,
         padding: 0,
     }
+}
+
+/// The class count and Part 1's provenance hash for the converted set: 301
+/// tensors, 7,090,995,200 B BF16 -> 3,545,497,600 B E4M3 + 5,220,352 B scales.
+///
+/// The hash is `dense_fp8.Provenance`'s SHA-256 over the whitelist, the
+/// per-row scales and the codes — Part 1's own value for this checkpoint, so a
+/// verification that reproduces it from the **device** proves the resident set
+/// is the set Part 1 measured and not a second one that happens to be the right
+/// size.
+const CONVERTED_MEMBERS: u32 = 301;
+const PART_ONE_HASH: [u8; 32] = [
+    0x30, 0xa4, 0x34, 0xfc, 0xbf, 0x59, 0x55, 0x6f, 0xde, 0x6a, 0xfb, 0xa7, 0x80, 0x76, 0x24, 0xf1,
+    0xf4, 0xc8, 0x48, 0xa6, 0x51, 0x30, 0x31, 0x2f, 0xa6, 0x8e, 0x1c, 0x1d, 0xfd, 0xe9, 0xf2, 0x3d,
+];
+
+/// Whether the converted set was asked for: `verify_fp8` has nothing to verify
+/// with `INFERNO_DENSE_FP8` unset, because then every extent is BF16.
+fn dense_fp8_enabled() -> bool {
+    std::env::var("INFERNO_DENSE_FP8").is_ok_and(|value| value != "0")
+}
+
+#[test]
+fn a_corrupted_converted_extent_is_caught_by_the_quantised_comparison() {
+    // The check I-090's exclusion removed: a converted extent's device bytes
+    // are compared with what `dense_fp8.quantiseRow` produces for the same
+    // source rows. Both halves matter - the comparison must pass on the bytes
+    // the copy wrote, and it must go red when one of them is changed - or the
+    // exclusion has been narrowed rather than replaced.
+    let _device = device();
+    let Ok(mut device) = DeviceSession::open(0) else {
+        eprintln!("SKIP: no CUDA device");
+        return;
+    };
+    let scratch = Scratch::new("converted");
+    // One 8 x 4 BF16 tensor (64 B) and a one-byte probe tensor after it.
+    let header = concat!(
+        r#"{"w":{"dtype":"BF16","shape":[8,4],"data_offsets":[0,64]},"#,
+        r#""probe":{"dtype":"U8","shape":[1],"data_offsets":[64,65]}}"#
+    );
+    let mut image = (header.len() as u64).to_le_bytes().to_vec();
+    image.extend_from_slice(header.as_bytes());
+    let weights_start = image.len() as u64;
+    for row in 0..8u32 {
+        for column in 0..4u32 {
+            let value = (row as f32 + 1.0) * 0.03125 * (column as f32 - 1.5);
+            let bits = ((value.to_bits() >> 16) as u16).to_le_bytes();
+            image.extend_from_slice(&bits);
+        }
+    }
+    let probe_at = image.len();
+    image.push(0u8);
+    std::fs::write(scratch.path.join("tiny.safetensors"), &image).expect("the image is written");
+
+    let names = [String::from("tiny.safetensors")];
+    let source = &image[weights_start as usize..][..64];
+    let (codes, _scales) = quantise_rows(source, 8, 8).expect("the quantiser answers");
+    // The probe byte is the *opposite* of the quantiser's first code, so the
+    // corruption below is a real change: a probe that happened to equal the
+    // code would make this test prove nothing.
+    let probe = codes[0] ^ 0xff;
+    std::fs::write(scratch.path.join("tiny.safetensors"), {
+        let mut copy = image.clone();
+        copy[probe_at] = probe;
+        copy
+    })
+    .expect("the probe byte is written");
+    let shards = Shards::open(&scratch.path, &names).expect("the image remaps");
+
+    device.arena(1 << 20).expect("a 1 MiB arena fits");
+    let extent = Extent {
+        slot: 0,
+        file_offset: weights_start,
+        byte_len: 64,
+        first_row: 0,
+        rows: 8,
+        file_index: 0,
+        slab: NO_SLAB,
+        role: 0,
+        layer: -1,
+        slot_bytes: 8 * 4 + 8 * 4,
+        mode: EXTENT_MODE_E4M3,
+        padding: 0,
+    };
+    device
+        .copy(
+            &[CopyExtent {
+                src_offset: weights_start,
+                dst_offset: 0,
+                len: 64,
+                dst_len: extent.slot_bytes,
+                row_bytes: 8,
+                mode: EXTENT_MODE_E4M3,
+            }],
+            &image,
+        )
+        .expect("the converted extent copies");
+    let options = LoadOptions::new(4_096);
+    compare_extent(&shards, &mut device, &extent, 0, &options)
+        .expect("the device holds what the quantiser produces");
+
+    // One byte over the first code, through the raw path: the codes region now
+    // disagrees with the quantiser at element 0.
+    device
+        .copy(
+            &[CopyExtent {
+                src_offset: probe_at as u64,
+                dst_offset: 0,
+                len: 1,
+                dst_len: 1,
+                row_bytes: 0,
+                mode: EXTENT_MODE_RAW,
+            }],
+            &image,
+        )
+        .expect("the corruption copies");
+    let caught = compare_extent(&shards, &mut device, &extent, 0, &options);
+    match caught {
+        Err(inferno_host::load::LoadPipelineError::ConvertedMismatch { dst_offset, .. }) => {
+            assert_eq!(0, dst_offset, "the mismatched code is the first one");
+        }
+        other => panic!("a corrupted converted code must be reported, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_converted_set_reads_back_byte_identical_to_the_quantiser() {
+    if !shard_load_enabled() {
+        eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to read the ~52 GB the 4 ranks copy");
+        return;
+    }
+    if !dense_fp8_enabled() {
+        eprintln!("SKIP: set INFERNO_DENSE_FP8=1 to load the converted set");
+        return;
+    }
+    let _device = device();
+    let Some(directory) = checkpoint_directory() else {
+        eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint");
+        return;
+    };
+    let mut session = Session::open(&directory, CONTEXT_TOKENS).expect("the checkpoint opens");
+    let mut devices: Vec<DeviceSession> = (0..4u32)
+        .map(DeviceSession::open)
+        .collect::<Result<_, _>>()
+        .expect("four device sessions open");
+    let loaded = load_with(
+        &mut session,
+        &directory,
+        &LoadOptions::new(CONTEXT_TOKENS),
+        &mut devices,
+    )
+    .expect("the converted set loads");
+    let verify = verify_fp8(&session, &mut devices).expect("the converted set verifies");
+    eprintln!(
+        "dense fp8 verify: {} members, {} extents over {} ranks, {} B codes + {} B scales, \
+         {} classes in {:.3} s",
+        verify.members,
+        verify.extents,
+        verify.ranks,
+        verify.codes_bytes,
+        verify.scale_bytes,
+        verify.classes,
+        verify.elapsed_ns as f64 / 1e9,
+    );
+    for tally in &verify.per_class {
+        if tally.members == 0 {
+            continue;
+        }
+        eprintln!(
+            "  class {}: {} tensors, {} rows, {} B codes, {}",
+            tally.class,
+            tally.members,
+            tally.rows,
+            tally.codes_bytes,
+            if tally.matched == 1 {
+                "byte-identical"
+            } else {
+                "MISMATCH"
+            }
+        );
+    }
+    assert_eq!(CONVERTED_MEMBERS, verify.members);
+    assert_eq!(4, verify.ranks);
+    assert_eq!(
+        1, verify.matched,
+        "every converted byte must match the quantiser"
+    );
+    assert_eq!(
+        PART_ONE_HASH, verify.source_hash,
+        "the host quantisation must reproduce Part 1's provenance hash"
+    );
+    assert_eq!(
+        verify.device_hash, verify.source_hash,
+        "the set read back off the device must hash to Part 1's value"
+    );
+    assert!(loaded.bytes_total > 0);
 }

@@ -17,6 +17,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 
 const load_api = @import("../weights/load_api.zig");
+const fp8_verify = @import("../weights/fp8_verify.zig");
 const load_session = @import("../hw/load_session.zig");
 const handles = @import("../model/handles.zig");
 const loaded = @import("../model/loaded.zig");
@@ -208,6 +209,52 @@ pub fn verify() void {
     assert(fieldIs(load_session.CopyBaseline, "streams", "u32"));
     assert(@offsetOf(load_session.CopyBaseline, "padding") == 28);
     assert(fieldIs(load_session.CopyBaseline, "padding", "u32"));
+
+    // fp8_verify.inferno_fp8_verify: 560 bytes, align 8.
+    assert(@sizeOf(fp8_verify.inferno_fp8_verify) == 560);
+    assert(@alignOf(fp8_verify.inferno_fp8_verify) == 8);
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "members") == 0);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "members", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "ranks") == 4);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "ranks", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "extents") == 8);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "extents", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "source_bytes") == 16);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "source_bytes", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "codes_bytes") == 24);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "codes_bytes", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "scale_bytes") == 32);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "scale_bytes", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "device_hash") == 40);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "device_hash", "[32]u8"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "source_hash") == 72);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "source_hash", "[32]u8"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "matched") == 104);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "matched", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "classes") == 108);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "classes", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "per_class") == 112);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "per_class", "[11]weights.fp8_verify.inferno_fp8_class"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_verify, "elapsed_ns") == 552);
+    assert(fieldIs(fp8_verify.inferno_fp8_verify, "elapsed_ns", "u64"));
+
+    // fp8_verify.inferno_fp8_class: 40 bytes, align 8.
+    assert(@sizeOf(fp8_verify.inferno_fp8_class) == 40);
+    assert(@alignOf(fp8_verify.inferno_fp8_class) == 8);
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "class") == 0);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "class", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "members") == 4);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "members", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "rows") == 8);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "rows", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "codes_bytes") == 16);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "codes_bytes", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "scale_bytes") == 24);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "scale_bytes", "u64"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "matched") == 32);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "matched", "u32"));
+    assert(@offsetOf(fp8_verify.inferno_fp8_class, "padding") == 36);
+    assert(fieldIs(fp8_verify.inferno_fp8_class, "padding", "u32"));
 
     // handles.Counts: 24 bytes, align 4.
     assert(@sizeOf(handles.Counts) == 24);
@@ -770,6 +817,16 @@ pub fn verify() void {
     assert(paramIs(load_api.inferno_plan_rank, 1, "u32"));
     assert(paramIs(load_api.inferno_plan_rank, 2, "?*weights.load_api.inferno_rank_plan"));
 
+    // load_api.inferno_dense_fp8_quantise_rows: 5 parameters, i32.
+    assert(isC(load_api.inferno_dense_fp8_quantise_rows));
+    assert(arity(load_api.inferno_dense_fp8_quantise_rows) == 5);
+    assert(returns(load_api.inferno_dense_fp8_quantise_rows, i32));
+    assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 0, "?[*]const u8"));
+    assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 1, "u32"));
+    assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 2, "u32"));
+    assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 3, "?[*]u8"));
+    assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 4, "?[*]f32"));
+
     // load_api.inferno_plan_totals: 2 parameters, i32.
     assert(isC(load_api.inferno_plan_totals));
     assert(arity(load_api.inferno_plan_totals) == 2);
@@ -833,6 +890,15 @@ pub fn verify() void {
     assert(paramIs(load_session.inferno_load_witness, 1, "u64"));
     assert(paramIs(load_session.inferno_load_witness, 2, "u64"));
     assert(paramIs(load_session.inferno_load_witness, 3, "?*u64"));
+
+    // load_session.inferno_load_read_back: 4 parameters, i32.
+    assert(isC(load_session.inferno_load_read_back));
+    assert(arity(load_session.inferno_load_read_back) == 4);
+    assert(returns(load_session.inferno_load_read_back, i32));
+    assert(paramIs(load_session.inferno_load_read_back, 0, "?*hw.load_session.Session"));
+    assert(paramIs(load_session.inferno_load_read_back, 1, "u64"));
+    assert(paramIs(load_session.inferno_load_read_back, 2, "u64"));
+    assert(paramIs(load_session.inferno_load_read_back, 3, "?[*]u8"));
 
     // load_session.inferno_load_close: 1 parameter, void.
     assert(isC(load_session.inferno_load_close));
@@ -1069,4 +1135,13 @@ pub fn verify() void {
     assert(paramIs(loaded.inferno_model_tier_slab_loaded, 1, "u32"));
     assert(paramIs(loaded.inferno_model_tier_slab_loaded, 2, "u32"));
     assert(paramIs(loaded.inferno_model_tier_slab_loaded, 3, "?*model.loaded.TierSlabReport"));
+
+    // fp8_verify.inferno_load_verify_fp8: 4 parameters, i32.
+    assert(isC(fp8_verify.inferno_load_verify_fp8));
+    assert(arity(fp8_verify.inferno_load_verify_fp8) == 4);
+    assert(returns(fp8_verify.inferno_load_verify_fp8, i32));
+    assert(paramIs(fp8_verify.inferno_load_verify_fp8, 0, "?*const weights.load_api.Session"));
+    assert(paramIs(fp8_verify.inferno_load_verify_fp8, 1, "?[*]const ?*hw.load_session.Session"));
+    assert(paramIs(fp8_verify.inferno_load_verify_fp8, 2, "u32"));
+    assert(paramIs(fp8_verify.inferno_load_verify_fp8, 3, "?*weights.fp8_verify.inferno_fp8_verify"));
 }

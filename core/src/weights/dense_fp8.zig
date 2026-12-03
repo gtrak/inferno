@@ -498,19 +498,151 @@ pub fn quantise(
     const scales = try allocator.alloc(f32, rows);
     errdefer allocator.free(scales);
 
-    const row_bytes: usize = @as(usize, cols) * 2;
-    for (0..rows) |row| {
-        const row_source = source[row * row_bytes ..][0..row_bytes];
-        try quantiseRow(
-            std.mem.sliceAsBytes(weights[row * cols ..][0..cols]),
-            &scales[row],
-            row_source,
-            cols,
-        );
-    }
+    try quantiseRowsParallel(
+        std.mem.sliceAsBytes(weights),
+        scales,
+        source,
+        cols,
+        rows,
+    );
     out.* = .{ .weights = weights, .scales = scales };
     assert(out.weights.len == @as(usize, rows) * cols);
 }
+
+/// Quantises `rows` BF16 rows of `cols` elements in place: the serial body
+/// every other form in this file reduces to.
+pub fn quantiseRows(
+    codes: []u8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(codes.len == @as(usize, rows) * cols);
+    assert(scales.len == rows);
+    assert(source.len == @as(usize, rows) * cols * 2);
+
+    const row_bytes: usize = @as(usize, cols) * 2;
+    for (0..rows) |row| {
+        try quantiseRow(
+            codes[row * cols ..][0..cols],
+            &scales[row],
+            source[row * row_bytes ..][0..row_bytes],
+            cols,
+        );
+    }
+    assert(scales.len == rows);
+}
+
+/// Rows per worker below which a split is not worth a thread: one thread's
+/// share is then under a millisecond of work, and the spawn would cost more
+/// than it saves.
+const rows_per_worker: u64 = 1_024;
+
+/// Largest number of workers one quantisation starts. The copy's DMA is on the
+/// calling thread, so the box keeps a core for it.
+pub const worker_count_max: u32 = 12;
+
+/// The row-parallel form of `quantiseRows`: same arithmetic, same bytes out.
+///
+/// Every worker owns a contiguous row range and calls `quantiseRow` on exactly
+/// the input bytes it would have had serially, so the output is **bit-identical
+/// whatever the thread count** - which is what lets the provenance hash and the
+/// device comparison keep meaning the same thing. Rows are independent by
+/// construction (one scale per row), so there is nothing to order here.
+///
+/// Measured on four ranks of the shipped checkpoint (I-091): the converted
+/// copy went from 0.21 GB/s to the figure the load report prints, and the
+/// quantiser is what bounded it - the DMA is half the bytes it used to move.
+pub fn quantiseRowsParallel(
+    codes: []u8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(codes.len == @as(usize, rows) * cols);
+    assert(scales.len == rows);
+    assert(source.len == @as(usize, rows) * cols * 2);
+
+    const cores = std.Thread.getCpuCount() catch 1;
+    const by_rows: u64 = @max(@as(u64, 1), @as(u64, rows) / rows_per_worker);
+    const workers: u32 = @intCast(@min(
+        @min(@as(u64, cores), @as(u64, worker_count_max)),
+        @min(by_rows, @as(u64, rows)),
+    ));
+    assert(workers > 0);
+    if (workers == 1) {
+        return quantiseRows(codes, scales, source, cols, rows);
+    }
+
+    const row_bytes: u64 = @as(u64, cols) * 2;
+    var threads: [worker_count_max]std.Thread = undefined;
+    var spawned: u32 = 0;
+    var failure = std.atomic.Value(bool).init(false);
+    var index: u32 = 0;
+    while (index < workers) : (index += 1) {
+        const first: u64 = @as(u64, rows) * index / workers;
+        const count: u64 = @as(u64, rows) * (index + 1) / workers - first;
+        if (count == 0) {
+            continue;
+        } else {
+            assert(count > 0);
+        }
+        const work = RowBatch{
+            .codes = codes[@intCast(first * cols)..][0..@intCast(count * cols)],
+            .scales = scales[@intCast(first)..][0..@intCast(count)],
+            .source = source[@intCast(first * row_bytes)..][0..@intCast(count * row_bytes)],
+            .cols = cols,
+            .failed = &failure,
+        };
+        threads[spawned] = std.Thread.spawn(.{}, RowBatch.run, .{work}) catch {
+            // A machine that will not give a thread still gets the bytes: the
+            // range runs here, and the output is the same bytes either way.
+            work.run();
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |thread| {
+        thread.join();
+    }
+    if (failure.load(.monotonic)) {
+        return error.not_finite;
+    } else {
+        assert(!failure.load(.monotonic));
+    }
+    assert(scales.len == rows);
+}
+
+/// One worker's contiguous row range.
+const RowBatch = struct {
+    codes: []u8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    failed: *std.atomic.Value(bool),
+
+    fn run(self: RowBatch) void {
+        assert(self.cols > 0);
+        assert(self.scales.len > 0);
+
+        quantiseRows(
+            self.codes,
+            self.scales,
+            self.source,
+            self.cols,
+            @intCast(self.scales.len),
+        ) catch {
+            self.failed.store(true, .monotonic);
+        };
+        assert(self.codes.len == self.scales.len * self.cols);
+    }
+};
 
 /// Quantises one BF16 row into `codes` and answers its scale: the streaming
 /// form of `quantise`, for a copy that holds one row at a time rather than the
@@ -814,15 +946,42 @@ pub const Provenance = struct {
         assert(converted.scales.len == member.rows);
         assert(converted.weights.len == @as(usize, member.rows) * member.cols);
 
+        self.beginMember(member);
+        self.addScales(converted.scales);
+        self.addCodes(std.mem.sliceAsBytes(converted.weights));
+        self.members += 1;
+    }
+
+    /// The header of one member: class, layer, shape. Split out of
+    /// `addMember` so a stream can be built from bytes that were never in one
+    /// `Converted` - the device read-back folds the same numbers in the same
+    /// order, and therefore hashes to the same value when the bytes agree.
+    pub fn beginMember(self: *Provenance, member: Member) void {
+        assert(member.rows > 0);
+        assert(member.cols > 0);
+
         self.addU32(@intFromEnum(member.class));
         self.addU32(member.layer orelse std.math.maxInt(u32));
         self.addU32(member.rows);
         self.addU32(member.cols);
-        for (converted.scales) |scale| {
+    }
+
+    /// One member's FP32 scales, one per output row, in row order.
+    pub fn addScales(self: *Provenance, scales: []const f32) void {
+        assert(scales.len > 0);
+        assert(scales.len <= @as(usize, member_capacity) * 4096);
+
+        for (scales) |scale| {
             self.addU32(@bitCast(scale));
         }
-        self.hasher.update(std.mem.sliceAsBytes(converted.weights));
-        self.members += 1;
+    }
+
+    /// One member's E4M3 codes, row-major, in row order.
+    pub fn addCodes(self: *Provenance, codes: []const u8) void {
+        assert(codes.len > 0);
+        assert(self.members <= member_capacity);
+
+        self.hasher.update(codes);
     }
 
     fn addU32(self: *Provenance, value: u32) void {
@@ -1479,4 +1638,64 @@ test "the real whitelist converts, verifies and hashes the same twice" {
         try std.testing.expect(tally.at(class).worst_ratio > 0.99);
         try std.testing.expect(tally.at(class).worst_ratio <= 1.0 + bound_slack);
     }
+}
+
+test "the row-parallel quantiser produces the serial bytes, whatever the thread count" {
+    // The claim the whole speedup rests on: a parallel conversion must be
+    // bit-identical to the serial one, or the converted set would depend on the
+    // box it was built on and every provenance hash would move with the core
+    // count. `rows_per_worker` is what decides the split, so the row count here
+    // is chosen to bring several workers in on any machine.
+    const allocator = std.testing.allocator;
+
+    const rows: u32 = 4_096;
+    const cols: u32 = 96;
+    const pattern = TestWeight{ .rows = rows, .cols = cols, .seed = 0x0dd1_5eed };
+    const source = try pattern.toBytes(allocator);
+    defer allocator.free(source);
+
+    const serial_codes = try allocator.alloc(u8, @as(usize, rows) * cols);
+    defer allocator.free(serial_codes);
+    const serial_scales = try allocator.alloc(f32, rows);
+    defer allocator.free(serial_scales);
+    try quantiseRows(serial_codes, serial_scales, source, cols, rows);
+
+    const parallel_codes = try allocator.alloc(u8, @as(usize, rows) * cols);
+    defer allocator.free(parallel_codes);
+    const parallel_scales = try allocator.alloc(f32, rows);
+    defer allocator.free(parallel_scales);
+    try quantiseRowsParallel(parallel_codes, parallel_scales, source, cols, rows);
+
+    try std.testing.expectEqualSlices(u8, serial_codes, parallel_codes);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(serial_scales),
+        std.mem.sliceAsBytes(parallel_scales),
+    );
+    // And not vacuous: the codes are not all one value, so the equality above
+    // is comparing real output.
+    var distinct: [256]bool = [_]bool{false} ** 256;
+    var count: u32 = 0;
+    for (parallel_codes) |code| {
+        if (!distinct[code]) {
+            distinct[code] = true;
+            count += 1;
+        }
+    }
+    try std.testing.expect(count > 16);
+    // `quantise` is the same arithmetic again, through the allocation path the
+    // load uses.
+    var converted = Converted{};
+    try quantise(allocator, source, rows, cols, &converted);
+    defer converted.deinit(allocator);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(converted.weights),
+        serial_codes,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(converted.scales),
+        std.mem.sliceAsBytes(serial_scales),
+    );
 }

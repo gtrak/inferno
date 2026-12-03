@@ -45,7 +45,7 @@ const HANDLE_ABI_SYMBOLS: [&str; 10] = [
 /// Every symbol of the load pipeline's seam (I-038) that `src/load/ffi.rs`
 /// declares. Like the handle ABI, this one has no fallback: the load module is
 /// a client of the core, so the archive must define all of it.
-const LOAD_ABI_SYMBOLS: [&str; 20] = [
+const LOAD_ABI_SYMBOLS: [&str; 23] = [
     "inferno_plan_rank_count",
     "inferno_plan_open",
     "inferno_plan_close",
@@ -61,6 +61,12 @@ const LOAD_ABI_SYMBOLS: [&str; 20] = [
     "inferno_load_arena",
     "inferno_load_extents",
     "inferno_load_witness",
+    // I-091: the converted bytes' own comparison. `read_back` hands the caller
+    // the device bytes a fold cannot name, and `verify_fp8` reads the whole
+    // converted set back and compares it with the quantiser on every rank.
+    "inferno_load_read_back",
+    "inferno_dense_fp8_quantise_rows",
+    "inferno_load_verify_fp8",
     "inferno_load_close",
     // The bridge (I-017c): the real checkpoint's weights opened as a model from
     // the session the load filled, and the head run over those bytes.

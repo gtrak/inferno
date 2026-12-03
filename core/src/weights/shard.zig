@@ -2257,6 +2257,21 @@ fn copyExtent(
     assert(extent.rows > 0);
     assert(arena.pointer != 0);
 
+    // This loader copies source bytes verbatim, so a converted extent - whose
+    // device range is half its source range plus the scales - would be written
+    // 2x past its slot and out of the arena. The converted copy lives in
+    // `hw/load_session.zig` (`copyConverted`), which the Rust pipeline drives;
+    // refusing here keeps the two from disagreeing silently (I-091).
+    if (extent.mode != .raw) {
+        std.debug.print(
+            "shard: extent at slot {d} is converted; this loader copies raw " ++
+                "bytes only\n",
+            .{extent.slot},
+        );
+        return ShardError.tensor_bytes_disagree;
+    } else {
+        assert(extent.mode == .raw);
+    }
     const row_bytes = rowBytes(extent.ref);
     const source_start = extent.ref.file_offset + extent.first_row * row_bytes;
     const bytes = extent.rows * row_bytes;
