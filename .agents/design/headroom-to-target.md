@@ -53,3 +53,27 @@ Everything above is arithmetic from **measured** bandwidth and **measured** byte
 code defect, an aggregate count over a per-rank denominator, an infinity norm compared with an RMS, and a round-trip bar a correct block cannot meet), so
 the ceiling figures should be read as **bounds with their inputs stated**, and re-derived if the byte model changes — not as predictions of what the engine
 will do.
+
+## UPDATE (I-096, measured): the balance flipped — decode is now paced by fetch and host, not kernels
+
+The grouped decode expert GEMV took its family from **18.2022 → 7.3946 ms (2.46×)** and from **17.1 % → 42.0 % of roofline**, and decode went **77.633 →
+77.500 ms/token (−0.17 %)**. **12.7 ms of kernel time left the audit and none of it left the step.** The step's kernels are now **42.27 ms of 77.5**, paced by:
+
+| term | measured | note |
+|---|---:|---|
+| expert fetch | **33.4 ms** (268.2 MB at 8.0 GB/s, **17.5 ms exposed**) | the link is saturated; only fewer bytes or residency helps |
+| host per-layer route readback | **~540–630 µs × 48 = 26–30 ms** | masked while the GPU was saturated; **exposed now** |
+
+**This reverses stage 51's conclusion, and the reason is a changed condition, not a changed mind.** When kernels filled the step, host-blocked time was
+overlapped and I-068's device-side dispatch was refuted on that basis. Kernels are 55 % of the step now, so host time is wall time again. I-068 must be
+**re-measured**, not re-argued.
+
+### Re-ranked levers, in the new order
+1. **Residency (EP=4 / the 262k plan)** — kills the 33.4 ms fetch term outright, and takes the ceiling 114 → 155 tok/s. This is the "big" move that makes
+   decode fast, exactly as the ceiling arithmetic said.
+2. **Remove the per-layer route readback from the critical path** (device-side dispatch / async ids) — 26–30 ms of exposed host time, no memory cost, and the
+   condition that refuted it no longer holds.
+3. **Kernel work on decode is now exhausted for wall time.** Two families were made faster tonight (attention −13.1 % of the chunk, expert GEMV 2.46×) and the
+   wall has stopped responding, because what remains is a saturated link and a host round trip.
+4. **Router + shared f32 (14.7 % of roofline, ~9.5 ms)** — still worth doing for **energy** (the grouped change cut J/token 2.6 % with no wall change), but it
+   is no longer a wall lever.
