@@ -54,6 +54,7 @@ use clap::{Parser, ValueEnum};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DeviceSession, LoadedModel, Session};
 use inferno_host::perf::efficiency::{EfficiencySampler, MIN_SAMPLE_INTERVAL, NvmlSource};
+use inferno_host::perf::ledger;
 use inferno_host::perf::local::LocalEnvironment;
 use inferno_host::perf::summary::Spread;
 use inferno_host::perf::{
@@ -133,6 +134,10 @@ struct Cli {
     /// Context the plan is sized for.
     #[arg(long, default_value_t = 4096, value_name = "N")]
     context: u32,
+    /// Where the ids came from, for the ledger's study field. Filled by `run`
+    /// after the ids are resolved; not a command-line argument.
+    #[arg(skip)]
+    study_source: String,
     /// Token ids for the scenario, comma separated. Defaults to the published
     /// trace's first sixteen.
     #[arg(long, value_delimiter = ',', value_name = "ID,ID,...")]
@@ -199,9 +204,12 @@ fn run(cli: Cli) -> Result<u8, String> {
     };
     config.validate().map_err(|error| error.to_string())?;
 
+    let mut cli = cli;
     let ids = if cli.ids.is_empty() {
+        cli.study_source = "perfbench published default".to_owned();
         DEFAULT_IDS.to_vec()
     } else {
+        cli.study_source = "perfbench --ids".to_owned();
         cli.ids.clone()
     };
     if cli.scenario != Scenario::Forward && ids.is_empty() {
@@ -427,6 +435,8 @@ struct CheckpointScenario {
     /// `None` when the plan did not answer; the panel then reports bytes/token
     /// as unavailable rather than as zero.
     slab_bytes: Option<u64>,
+    /// Where this run's ids came from, for the ledger's study field.
+    study_source: String,
 }
 
 /// The fetch attribution one sample reported: what the tier moved, how long
@@ -511,7 +521,33 @@ impl CheckpointScenario {
             counters: Vec::new(),
             baselines: Vec::new(),
             slab_bytes: None,
+            study_source: cli.study_source.clone(),
         }
+    }
+
+    /// The declared time budget for this run, derived from the 2026-12-03
+    /// measurements rather than guessed: a prefill is ~25 ms/token at short
+    /// context and ~216 ms/token at `past` 4,000, and a decode step is
+    /// ~100-220 ms depending on context. A 4x overshoot is a kill, and
+    /// exceeding the expectation is a finding to diagnose (time-blindness).
+    fn declared_budget(&self) -> ledger::Budget {
+        let per_unit_ms = match self.scenario {
+            Scenario::Forward => 25.0_f64.max(1.2 * f64::from(self.past_tokens).max(1.0) / 20.0),
+            Scenario::Decode => 250.0,
+            _ => 250.0,
+        };
+        let units = match self.scenario {
+            Scenario::Forward => f64::from(self.ids.len() as u32),
+            Scenario::Decode => f64::from(self.steps.max(1)),
+            _ => f64::from(self.steps.max(1)),
+        };
+        let expected = 2_000.0_f64.max(per_unit_ms * units);
+        ledger::Budget::judge(
+            Some(expected),
+            Some(expected * 4.0),
+            "derived: 2026-12-03 measurements, 25 ms/token short-context prefill and 250 ms decode step",
+            0.0,
+        )
     }
 
     /// Prefills `--past-tokens` ids, untimed, so the timed `forward` runs at that
@@ -569,6 +605,14 @@ impl CheckpointScenario {
 }
 
 impl SampleSource for CheckpointScenario {
+    fn study(&self) -> Option<ledger::Study> {
+        Some(ledger::Study::of(self.study_source.clone(), &self.ids))
+    }
+
+    fn budget(&self) -> Option<ledger::Budget> {
+        Some(self.declared_budget())
+    }
+
     fn name(&self) -> &str {
         self.scenario.as_str()
     }

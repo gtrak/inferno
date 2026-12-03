@@ -25,7 +25,7 @@ use super::fingerprint::GitFingerprint;
 /// * 2 — added `efficiency`, the panel of energy, power, utilisation, clocks and
 ///   the derived per-token columns. A schema-1 line has no panel and parses
 ///   with `efficiency: null`.
-pub const LEDGER_SCHEMA: u32 = 2;
+pub const LEDGER_SCHEMA: u32 = 3;
 
 /// What happened to an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +42,98 @@ pub enum Outcome {
     Refused,
     /// Preparation or an internal step failed; no timing is meaningful.
     Failed,
+}
+
+/// The id list a run measured, with the hash that makes it quotable.
+///
+/// The campaign rule (earned twice): every wall number carries its id list, the
+/// way every quality number carries its chunk size. Two lanes' numbers were
+/// incomparable for want of exactly this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Study {
+    /// Where the ids came from: a path, or the scenario's built-in default.
+    pub source: String,
+    /// How many ids.
+    pub ids: usize,
+    /// FNV-1a-64 over the ids' little-endian bytes, as hex.
+    pub fnv1a64: String,
+}
+
+impl Study {
+    /// The study for `ids`, attributed to `source`.
+    pub fn of(source: impl Into<String>, ids: &[u32]) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in ids {
+            for byte in id.to_le_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        Self {
+            source: source.into(),
+            ids: ids.len(),
+            fnv1a64: format!("{hash:016x}"),
+        }
+    }
+}
+
+/// How a run stands against its time budget (the time-blindness skill).
+///
+/// A number without a budget is not reportable: `NoBudget` says so explicitly
+/// rather than leaving a reader to assume the duration was expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BudgetVerdict {
+    /// Inside the expected duration.
+    Within,
+    /// Past `expected_ms`: diagnose, do not simply wait longer.
+    ExceededExpected,
+    /// Reached `cap_ms`: the operation is wedged or pathological, not slow.
+    ExceededCap,
+    /// No expectation exists for this run.
+    NoBudget,
+}
+
+/// The expectation a run was judged against.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Duration past which the run is a finding.
+    pub expected_ms: Option<f64>,
+    /// Duration at which continuing to wait is itself the error.
+    pub cap_ms: Option<f64>,
+    /// `measured`, `derived` or `unmeasured`, with the reason.
+    pub source: String,
+    /// How the run stood against it.
+    pub verdict: BudgetVerdict,
+}
+
+impl Budget {
+    /// Judges `elapsed_ms` against an expectation, or reports `NoBudget`.
+    pub fn judge(
+        expected_ms: Option<f64>,
+        cap_ms: Option<f64>,
+        source: &str,
+        elapsed_ms: f64,
+    ) -> Self {
+        let verdict = match (expected_ms, cap_ms) {
+            (None, None) => BudgetVerdict::NoBudget,
+            (expected, cap) => {
+                if cap.is_some_and(|cap| elapsed_ms >= cap) {
+                    BudgetVerdict::ExceededCap
+                } else if expected.is_some_and(|expected| elapsed_ms > expected) {
+                    BudgetVerdict::ExceededExpected
+                } else {
+                    BudgetVerdict::Within
+                }
+            }
+        };
+        Self {
+            expected_ms,
+            cap_ms,
+            source: source.to_owned(),
+            verdict,
+        }
+    }
 }
 
 /// One run's ledger line.
@@ -95,6 +187,17 @@ pub struct LedgerRecord {
     /// meaning of a timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// The Zig core stamp this binary was built from (I-086). A number produced
+    /// by a binary older than the core it links is a wrong number, and without
+    /// this a reader cannot tell; `default` so older lines still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_stamp: Option<String>,
+    /// The id list this run measured, with its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study: Option<Study>,
+    /// The time expectation this run was judged against, and how it stood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
     /// The efficiency panel: one median/p10/p90 per field over the measured
     /// samples, with the sampler's own cost and the energy audit. `None` for a
     /// run without a meter, or one that never reached the samples; the field is
@@ -209,6 +312,50 @@ mod tests {
     use super::*;
     use crate::perf::test_support::TempDirectory;
 
+    #[test]
+    fn a_study_carries_its_count_and_hash() {
+        let study = Study::of("plan.md", &[1, 2, 3]);
+        assert_eq!(study.ids, 3);
+        assert_eq!(study.source, "plan.md");
+        assert_eq!(
+            study.fnv1a64, "fd1f0f4381eb0395",
+            "the study hash is a promise: two lanes quoting different lists must be visible"
+        );
+        assert_ne!(
+            Study::of("plan.md", &[1, 2, 3]).fnv1a64,
+            Study::of("plan.md", &[1, 2, 4]).fnv1a64,
+            "an id change must change the hash"
+        );
+    }
+
+    #[test]
+    fn a_budget_verdict_says_what_a_reader_needs() {
+        let within = Budget::judge(Some(100.0), Some(400.0), "measured", 99.0);
+        assert_eq!(within.verdict, BudgetVerdict::Within);
+        let over = Budget::judge(Some(100.0), Some(400.0), "measured", 250.0);
+        assert_eq!(over.verdict, BudgetVerdict::ExceededExpected);
+        let capped = Budget::judge(Some(100.0), Some(400.0), "measured", 400.0);
+        assert_eq!(capped.verdict, BudgetVerdict::ExceededCap);
+        let none = Budget::judge(None, None, "unmeasured", 1.0);
+        assert_eq!(none.verdict, BudgetVerdict::NoBudget);
+    }
+
+    #[test]
+    fn a_schema_two_line_still_parses_without_the_new_fields() {
+        let mut value = serde_json::to_value(sample_record()).expect("a record serializes");
+        let object = value.as_object_mut().expect("a record is an object");
+        let _ = object.remove("core_stamp");
+        let _ = object.remove("study");
+        let _ = object.remove("budget");
+        object.insert("schema".to_owned(), serde_json::json!(2));
+        let record: LedgerRecord =
+            serde_json::from_value(value).expect("an older line still parses");
+        assert_eq!(record.schema, 2);
+        assert!(record.core_stamp.is_none());
+        assert!(record.study.is_none());
+        assert!(record.budget.is_none());
+    }
+
     fn sample_record() -> LedgerRecord {
         LedgerRecord {
             schema: LEDGER_SCHEMA,
@@ -236,6 +383,9 @@ mod tests {
             peak_vram_bytes: Some(16_000_000_000),
             probe_errors: Some(0),
             notes: None,
+            core_stamp: None,
+            study: None,
+            budget: None,
             efficiency: None,
         }
     }

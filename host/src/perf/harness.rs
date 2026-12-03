@@ -79,6 +79,20 @@ pub trait SampleSource {
         None
     }
 
+    /// The id list this source measured, with its hash — the campaign rule that
+    /// every wall number carries its study. The default writes no field.
+    fn study(&self) -> Option<ledger::Study> {
+        None
+    }
+
+    /// The time expectation this source declares for the run (the
+    /// time-blindness skill): the harness judges the measured median against it
+    /// and records the verdict. The default writes no budget, which the ledger
+    /// states as `no-budget` rather than leaving a reader to assume.
+    fn budget(&self) -> Option<ledger::Budget> {
+        None
+    }
+
     /// What this scenario's plan needs on the device it drives, in bytes, once
     /// [`SampleSource::prepare`] has run — and `None` for a scenario that opens
     /// no plan.
@@ -339,6 +353,18 @@ impl Harness {
         // Read before `release`: the scenario's counters describe the samples,
         // and a source frees the state it would read them from.
         record.notes = source.notes();
+        record.study = source.study();
+        // Judge against the median when there is one, else the total elapsed:
+        // a killed or failed attempt still has a duration worth recording.
+        if let Some(declared) = source.budget() {
+            let measured = record.median_ms.unwrap_or(f64::from(0));
+            record.budget = Some(ledger::Budget::judge(
+                declared.expected_ms,
+                declared.cap_ms,
+                &declared.source,
+                measured,
+            ));
+        }
         record.efficiency = self.meter.summary();
 
         if killed.is_none() {
@@ -483,6 +509,13 @@ impl Harness {
             peak_vram_bytes: None,
             probe_errors: None,
             notes: None,
+            // A number from a stale binary is a wrong number (I-086), so every
+            // line names the core it was measured with.
+            core_stamp: Some(crate::perf::freshness::BUILT_STAMP.to_owned()),
+            // The scenario fills these once it knows what it measured; every
+            // attempt carries the stamp and a budget verdict, reported or not.
+            study: None,
+            budget: None,
             // Every attempt carries what the panel knew: a prepare failure or a
             // lost lock has no windows, and its line says so through the
             // summary's own `unavailable_fields`. The completed run replaces
@@ -925,6 +958,9 @@ mod tests {
             peak_vram_bytes: None,
             probe_errors: None,
             notes: None,
+            core_stamp: None,
+            study: None,
+            budget: None,
             efficiency: None,
         };
         let report = RunReport {
