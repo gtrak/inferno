@@ -2707,32 +2707,45 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     //    of state is one slab. The planned-slab rows move by the same term
     //    where it crosses a slab and stay put where it does not (5,066). The single-rank layout, whose chunk is 448, is the
     //    one that spends 253 MB more.
+    //
+    //    I-083 is the same kind of term in the other direction: the union gather
+    //    adds 4,198,400 B of forward scratch, and the expert-parallel bound this
+    //    row sizes by answers with three fewer tokens of chunk (70 -> 67), so the
+    //    state at this context falls 2,635,892 B instead of rising. That is less
+    //    than the shipped slab's 2,768,896 B stride, so whether a row moves
+    //    depends on the room it had left over its last slab; this one had less
+    //    than 2,635,892 B of it and goes 3,197 -> 3,198.
     try std.testing.expectEqual(
-        @as(u32, 3_197),
+        @as(u32, 3_198),
         try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 2. The same checkpoint at the target context: KV costs 2,419 slabs, which
-    //    is why a 4,096-token plan must never be read as a 262k one.
+    //    is why a 4,096-token plan must never be read as a 262k one. 501 -> 502
+    //    at I-083 for the term derived under row 1.
     try std.testing.expectEqual(
-        @as(u32, 501),
+        @as(u32, 502),
         try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
     );
     // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
-    //    requant is worth 2,132 slabs on its own.
+    //    requant is worth 2,132 slabs on its own. Unmoved at I-083: the 2,635,892
+    //    B of state the union gives back is 95 % of a 2,768,896 B shipped stride
+    //    and the remainder this plan had over its last slab was larger than that,
+    //    so the count stays 5,066.
     try std.testing.expectEqual(
         @as(u32, 5_066),
         try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
     );
     // 4. The probe's number: the requantised design at the target context.
+    //    2,511 -> 2,512 at I-083.
     try std.testing.expectEqual(
-        @as(u32, 2_511),
+        @as(u32, 2_512),
         try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
     );
     // 5. And the requantised design at 4,096, for completeness: even fully
     //    requantised, 600 slabs stay cold, which is the measured case for the
-    //    cold tier rather than a preference.
+    //    cold tier rather than a preference. 5,367 -> 5,368 at I-083.
     try std.testing.expectEqual(
-        @as(u32, 5_367),
+        @as(u32, 5_368),
         try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
     );
     // The KV term itself, which is the term the two reports disagreed about.

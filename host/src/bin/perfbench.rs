@@ -137,6 +137,14 @@ struct Cli {
     /// trace's first sixteen.
     #[arg(long, value_delimiter = ',', value_name = "ID,ID,...")]
     ids: Vec<u32>,
+    /// Tokens prefilled **untimed** before the timed `forward`, so the measured
+    /// chunk runs at a nonzero `past`. The prefix is the id list cycled to this
+    /// length and prefilled in the plan's own chunks; it is setup, like the
+    /// decode scenario's prompt prefill, and stays outside the timer. The
+    /// attention batch is exact only while `past + rows <= 2051` without a union
+    /// gather, so this is how the union path is reached at all.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    past_tokens: u32,
     /// RSS cap in GiB. A breach kills the run.
     #[arg(long, default_value_t = 56.0)]
     rss_cap_gib: f64,
@@ -402,6 +410,8 @@ struct CheckpointScenario {
     steps: u32,
     rank: u32,
     context: u32,
+    /// Tokens prefilled untimed before each timed `forward` (`--past-tokens`).
+    past_tokens: u32,
     /// The fetch attribution each sample's own report carried, in sample order.
     counters: Vec<Counters>,
     /// The transport control's per-sample reports (`--scenario copy`).
@@ -491,10 +501,64 @@ impl CheckpointScenario {
             steps: cli.steps,
             rank: cli.rank,
             context: cli.context,
+            past_tokens: cli.past_tokens,
             counters: Vec::new(),
             baselines: Vec::new(),
             slab_bytes: None,
         }
+    }
+
+    /// Prefills `--past-tokens` ids, untimed, so the timed `forward` runs at that
+    /// `past`. The ids are the measured list cycled to the length asked for, and
+    /// the prefix is fed in the plan's own chunk so it is the same sequence the
+    /// engine would prefill; the state carries between the calls, which is the
+    /// documented continuation (`prefill_logits_at`).
+    fn prefill_prefix(
+        past_tokens: u32,
+        ids: &[u32],
+        model: &mut LoadedModel,
+    ) -> Result<(), String> {
+        let wanted = usize::try_from(past_tokens)
+            .map_err(|_| format!("--past-tokens {past_tokens} does not fit a usize"))?;
+        // Half the plan's bound, so no untimed prefix forward carries the
+        // measured chunk's token count: `INFERNO_KERNEL_AUDIT_TOKENS` picks its
+        // forward by token count, and a prefix the same size would be the one
+        // the launch table described.
+        let chunk = usize::try_from(
+            model
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens,
+        )
+        .map_err(|_| "the plan's chunk does not fit a usize".to_owned())?
+        .max(2)
+            / 2;
+        if chunk == 0 || ids.is_empty() {
+            return Err("the prefix needs a chunk and at least one id".to_owned());
+        }
+        let mut prefix: Vec<u32> = Vec::with_capacity(wanted);
+        while prefix.len() < wanted {
+            let take = wanted - prefix.len();
+            prefix.extend(ids.iter().copied().take(take.min(ids.len())));
+        }
+        if prefix.len() != wanted {
+            return Err(format!(
+                "the prefix built {} ids for the {wanted} asked for",
+                prefix.len()
+            ));
+        }
+        for part in prefix.chunks(chunk) {
+            let report = model
+                .forward_ids(part)
+                .map_err(|error| format!("the untimed prefix prefill failed: {error}"))?;
+            if report.all_finite != 1 {
+                return Err(format!(
+                    "the prefix prefill was not finite (layer mask {:#x})",
+                    report.layer_finite
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -661,6 +725,9 @@ impl SampleSource for CheckpointScenario {
         model
             .reset()
             .map_err(|error| format!("the reset failed: {error}"))?;
+        if self.past_tokens > 0 {
+            Self::prefill_prefix(self.past_tokens, &self.ids, model)?;
+        }
         let start = meter.begin();
         let started = Instant::now();
         let facts = match self.scenario {

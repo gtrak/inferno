@@ -33,6 +33,7 @@ const moe = @import("../kernels/moe.zig");
 const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
 const ple = @import("../kernels/ple.zig");
+const selection_union = @import("selection_union.zig");
 const state_module = @import("state.zig");
 // Buffers whose element dtype is part of their type (I-079).
 const typed = @import("../hw/api.zig").typed_buffer;
@@ -1108,6 +1109,18 @@ pub const Model = struct {
     ngram_ids: []i64,
     /// Host scratch: the absolute positions of one forward.
     positions_host: []i32,
+    /// Host scratch: one prefill batch's selection lists, downloaded from
+    /// `state.index_selected` so the union can be built past 2,051 visible
+    /// tokens (I-083). `prefill_mma_rows * slots` i32 words.
+    union_selected: []i32,
+    /// Host scratch: the union those lists produce - `slots + (rows - 1) * ratio`
+    /// ascending token positions, then the `rows` bitmaps over them.
+    union_index: []i32,
+    union_mask: []u32,
+    /// Host scratch: the union's `seen` bitmap and its position-to-slot map,
+    /// both one entry per token of the arena.
+    union_seen: []u32,
+    union_slot_of: []i32,
     /// Host scratch: the sequence a recompute-form step forwards.
     sequence: []i64,
     /// Host scratch: one forward's ids as the loaded gather takes them.
@@ -1291,6 +1304,11 @@ pub const Model = struct {
             .hyper_host = &[_]f32{},
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
+            .union_selected = &[_]i32{},
+            .union_index = &[_]i32{},
+            .union_mask = &[_]u32{},
+            .union_seen = &[_]u32{},
+            .union_slot_of = &[_]i32{},
             .sequence = &[_]i64{},
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
@@ -1435,6 +1453,11 @@ pub const Model = struct {
             .hyper_host = &[_]f32{},
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
+            .union_selected = &[_]i32{},
+            .union_index = &[_]i32{},
+            .union_mask = &[_]u32{},
+            .union_seen = &[_]u32{},
+            .union_slot_of = &[_]i32{},
             .sequence = &[_]i64{},
             .embed_ids = &[_]u32{},
             .moe_selected = &[_]u32{},
@@ -1576,6 +1599,26 @@ pub const Model = struct {
         if (self.positions_host.len > 0) {
             self.allocator.free(self.positions_host);
             self.positions_host = &[_]i32{};
+        }
+        if (self.union_selected.len > 0) {
+            self.allocator.free(self.union_selected);
+            self.union_selected = &[_]i32{};
+        }
+        if (self.union_index.len > 0) {
+            self.allocator.free(self.union_index);
+            self.union_index = &[_]i32{};
+        }
+        if (self.union_mask.len > 0) {
+            self.allocator.free(self.union_mask);
+            self.union_mask = &[_]u32{};
+        }
+        if (self.union_seen.len > 0) {
+            self.allocator.free(self.union_seen);
+            self.union_seen = &[_]u32{};
+        }
+        if (self.union_slot_of.len > 0) {
+            self.allocator.free(self.union_slot_of);
+            self.union_slot_of = &[_]i32{};
         }
         if (self.ngram_ids.len > 0) {
             self.allocator.free(self.ngram_ids);
@@ -1867,6 +1910,33 @@ pub const Model = struct {
         errdefer self.allocator.free(self.ngram_ids);
         self.positions_host = try self.allocator.alloc(i32, tokens);
         errdefer self.allocator.free(self.positions_host);
+        // The union gather's host side: one batch's selection lists, the union
+        // they produce, and the map the mask is built from. Allocated once here
+        // (`attendUnion` allocates nothing), sized by the same
+        // `attention.unionSlotsOf` the device buffers are sized by.
+        const slots: usize = self.config.indexer_selected_slots();
+        const union_slots: usize = attention.unionSlotsOf(
+            self.attentionShapes(),
+            self.state.arena_length,
+        );
+        self.union_selected = try self.allocator.alloc(
+            i32,
+            @as(usize, attention.prefill_mma_rows) * slots,
+        );
+        errdefer self.allocator.free(self.union_selected);
+        self.union_index = try self.allocator.alloc(i32, union_slots);
+        errdefer self.allocator.free(self.union_index);
+        self.union_mask = try self.allocator.alloc(
+            u32,
+            @as(usize, attention.prefill_mma_rows) *
+                selection_union.maskWords(@intCast(union_slots)),
+        );
+        errdefer self.allocator.free(self.union_mask);
+        const arena: usize = self.state.arena_length;
+        self.union_seen = try self.allocator.alloc(u32, (arena + 31) / 32);
+        errdefer self.allocator.free(self.union_seen);
+        self.union_slot_of = try self.allocator.alloc(i32, arena);
+        errdefer self.allocator.free(self.union_slot_of);
         self.sequence = try self.allocator.alloc(
             i64,
             self.config.max_position_embeddings,
@@ -5999,9 +6069,12 @@ pub const Model = struct {
     /// kernel (I-081: 5,376 launches per 448-token chunk, 11.2 % of the chunk).
     /// A batch shares one gather, and the per-row attention that batch computes
     /// is exact only while the rows' selections nest, which
-    /// `selectionsNest` decides; outside that window each row keeps its own
-    /// gather and its own launch, which is the identical arithmetic the loop
-    /// always ran.
+    /// `selectionsNest` decides. Outside that window — past 2,051 visible tokens
+    /// on this checkpoint — the batch shares the **union** of its selections
+    /// with a per-row bitmap (`attendUnion`), which is the same arithmetic at
+    /// one launch per sixteen rows instead of one per row. A batch whose union
+    /// does not fit, and a remainder narrower than the MMA's m-tile, keep the
+    /// one-row launch this loop always ran.
     fn attend(
         self: *Model,
         tokens: u32,
@@ -6015,7 +6088,6 @@ pub const Model = struct {
         const block_topk: u32 = self.config.indexer_block_topk();
         const kv_dim: u32 =
             self.config.num_key_value_heads * self.config.head_dim;
-        const slots: u32 = self.attentionShapes().slots();
         // The KV rows this loop gathers were appended on the executor's queue.
         try self.ple.stream.synchronize();
         var first: u32 = 0;
@@ -6033,11 +6105,24 @@ pub const Model = struct {
                 first += batch;
                 continue;
             }
+            // Past the nesting window: the union gather, which needs a full
+            // m-tile of rows to pay for its bitmap and its host round trip.
+            if (batch >= attention.prefill_mma_min_rows and
+                try self.attendUnion(first, batch, past, cache))
+            {
+                first += batch;
+                continue;
+            }
             try self.attendRow(first, past, cache);
             first += 1;
         }
         try self.attention.stream.synchronize();
-        assert(self.state.gathered_key.bytes >= @as(u64, slots) * kv_dim * 2);
+        const union_slots: u32 = attention.unionSlotsOf(
+            self.attentionShapes(),
+            self.state.arena_length,
+        );
+        assert(self.state.gathered_key.bytes >= @as(u64, union_slots) * kv_dim * 2);
+        assert(self.state.gather_index.bytes >= @as(u64, union_slots) * 4);
     }
 
     /// One batched prefill launch over rows `[first, first + rows)`.
@@ -6102,6 +6187,136 @@ pub const Model = struct {
             .count = count,
             .shapes = self.attentionShapes(),
         });
+    }
+
+    /// One batched prefill launch whose rows select **different** token sets.
+    ///
+    /// Past 2,051 visible tokens the indexer drops blocks by score, so the rows
+    /// of a batch no longer share one selection list: the last row's list is not
+    /// the batch's union, and the kernel's own causal mask is not each row's QSA
+    /// selection. The gather becomes the union of the rows' selections and
+    /// `selection_mask` becomes the per-row bitmap over it, which both prefill
+    /// kernels score as `-inf` for a cleared bit. The keys a row attends to are
+    /// then exactly the keys it selected — the only difference from the per-row
+    /// launch is the order the union walks them in.
+    ///
+    /// Returns `false` when the union does not fit the gather buffers, which is
+    /// the one case the rows' selections are wider than
+    /// `slots + (rows - 1) * ratio`; the caller then runs the batch one row per
+    /// launch, the arithmetic this loop ran before the batch shared a gather.
+    ///
+    /// The host round trip is what this costs: one download of the batch's
+    /// `rows * slots` selection words, one upload of the union and its bitmap,
+    /// and a fence so the previous batch's launch is finished before the
+    /// uploads overwrite the buffers it reads. A device-side builder would keep
+    /// the fence out of the loop but still needs the union count on the host
+    /// before `attn_prefill_mma` can be launched, because `count` is a launch
+    /// argument.
+    fn attendUnion(
+        self: *Model,
+        first: u32,
+        rows: u32,
+        past: u32,
+        cache: *const state_module.AttentionCache,
+    ) !bool {
+        assert(rows >= attention.prefill_mma_min_rows);
+        assert(rows <= attention.prefill_mma_rows);
+        assert(past + first + rows <= self.config.max_position_embeddings);
+
+        const shapes = self.attentionShapes();
+        const ratio: u32 = self.config.indexer_compress_ratio;
+        const block_topk: u32 = self.config.indexer_block_topk();
+        const slots: u32 = shapes.slots();
+        const head_dim: u32 = self.config.head_dim;
+        const kv_dim: u32 = self.config.num_key_value_heads * head_dim;
+        const width: u32 = self.config.num_attention_heads * head_dim;
+        assert(slots > 0);
+
+        // How many entries each row's list really holds: `selectionCount` is
+        // the rule `indexer_expand` wrote them with, and the padding beyond it
+        // is `-1`.
+        var counts: [attention.prefill_mma_rows]u32 = undefined;
+        for (0..rows) |row| {
+            counts[row] = selectionCount(
+                past + first + @as(u32, @intCast(row)) + 1,
+                ratio,
+                block_topk,
+            );
+        }
+        const words: usize = @as(usize, rows) * slots;
+        const lists = state_module.view(
+            &self.state.index_selected,
+            @as(u64, first) * slots * 4,
+            @as(u64, rows) * slots * 4,
+        );
+        try self.state.downloadRaw(
+            &lists,
+            std.mem.sliceAsBytes(self.union_selected[0..words]),
+        );
+        const gathered = selection_union.build(
+            self.union_selected[0..words],
+            counts[0..rows],
+            rows,
+            slots,
+            self.union_seen,
+            self.union_slot_of,
+            self.union_index,
+            self.union_mask,
+        ) catch |err| switch (err) {
+            error.UnionOverflow => return false,
+            else => return err,
+        };
+        assert(gathered.count > 0);
+        assert(gathered.count <= self.union_index.len);
+
+        // The previous batch's launch reads `gather_index` and `selection_mask`
+        // on the attention queue, and these uploads overwrite both.
+        try self.attention.stream.synchronize();
+        const index = state_module.view(
+            &self.state.gather_index,
+            0,
+            @as(u64, gathered.count) * 4,
+        );
+        try self.state.uploadRaw(
+            &index,
+            std.mem.sliceAsBytes(self.union_index[0..gathered.count]),
+        );
+        const mask = state_module.view(
+            &self.state.selection_mask,
+            0,
+            @as(u64, rows) * gathered.stride * 4,
+        );
+        try self.state.uploadRaw(
+            &mask,
+            std.mem.sliceAsBytes(self.union_mask[0 .. @as(usize, rows) * gathered.stride]),
+        );
+        try self.gatherRow(cache, index, gathered.count, kv_dim);
+        try self.attention.prefill(.{
+            .queries = state_module.view(
+                &self.state.attn_query_bf16,
+                @as(u64, first) * width * 2,
+                @as(u64, rows) * width * 2,
+            ).pointer,
+            .gathered_k = self.state.gathered_key.pointer,
+            .gathered_v = self.state.gathered_value.pointer,
+            .gather_index = index.pointer,
+            .positions = state_module.view(
+                &self.state.positions,
+                @as(u64, first) * 4,
+                @as(u64, rows) * 4,
+            ).pointer,
+            .selection_mask = mask.pointer,
+            .out = state_module.view(
+                &self.state.attn_out,
+                @as(u64, first) * width * 2,
+                @as(u64, rows) * width * 2,
+            ).pointer,
+            .violations = self.state.violations.pointer,
+            .rows = rows,
+            .count = gathered.count,
+            .shapes = shapes,
+        });
+        return true;
     }
 
     /// One single-row prefill launch: gather this row's own selection and
@@ -6734,20 +6949,7 @@ pub const Model = struct {
         assert(self.config.head_dim > 0);
         assert(self.config.indexer_head_dim > 0);
 
-        return .{
-            .heads = self.config.num_attention_heads,
-            .kv_heads = self.config.num_key_value_heads,
-            .head_dim = self.config.head_dim,
-            .index_heads = self.config.indexer_n_heads,
-            .index_kv_heads = self.config.indexer_kv_heads,
-            .index_dim = self.config.indexer_head_dim,
-            .compress_ratio = self.config.indexer_compress_ratio,
-            .budget = self.config.indexer_budget,
-            .rotary_dim = self.config.rotary_dim(),
-            .section = self.config.mrope_section,
-            .eps = self.config.rms_norm_eps,
-            .theta = self.config.rope_theta,
-        };
+        return attention.shapesOf(self.config);
     }
 
     /// DIAGNOSTIC (temporary): runs three full forwards from a reset, keeping
