@@ -86,6 +86,9 @@ pub const no_slab: u32 = std.math.maxInt(u32);
 /// A slot index that does not exist.
 pub const no_slot: u32 = std.math.maxInt(u32);
 
+/// A route number a slab has never been selected at (I-087).
+pub const no_route: u32 = std.math.maxInt(u32);
+
 /// How many bytes one expert slab holds, from the placement's geometry.
 pub const slab_bytes: u64 = placement.expertSlabBytes();
 
@@ -354,6 +357,13 @@ pub const SlabGeometry = struct {
     slab_bytes: u64,
     /// Page rounded: what one arena slot occupies.
     slab_stride_bytes: u64,
+    /// Experts of one layer this deployment owns, which is also the stride of
+    /// the slab address table: a slab is `layer * experts_per_rank + expert`,
+    /// so this divisor recovers the layer a slab belongs to (I-087's route
+    /// window is per layer). One is the default so a geometry written for a
+    /// flat address table stays valid; every caller that builds one from the
+    /// plan's `owners` sets it.
+    experts_per_rank: u32 = 1,
 
     /// The checkpoint's geometry: every layer, this rank's 128 experts.
     pub fn checkpoint() SlabGeometry {
@@ -361,10 +371,18 @@ pub const SlabGeometry = struct {
             .slab_count = placement.expert_slabs_per_rank,
             .slab_bytes = placement.expertSlabBytes(),
             .slab_stride_bytes = placement.expertSlabStrideBytes(),
+            .experts_per_rank = placement.experts_per_rank,
         };
         assert(geometry.slab_count > 0);
         assert(geometry.slab_stride_bytes >= geometry.slab_bytes);
         return geometry;
+    }
+
+    /// Layers this geometry's address table covers.
+    pub fn layerCount(geometry: SlabGeometry) u32 {
+        assert(geometry.experts_per_rank > 0);
+        assert(geometry.slab_count >= geometry.experts_per_rank);
+        return geometry.slab_count / geometry.experts_per_rank;
     }
 };
 
@@ -450,6 +468,41 @@ pub const SwapSet = struct {
     /// shape, where a cold slab is assembled from the checkpoint mapping and
     /// nothing is kept in this process's pinned memory.
     host_slot_count: u32,
+    /// The **route window** (I-087): how many of a layer's most recent routes
+    /// a slab must have been selected in to count as `inWindow`. Zero is the
+    /// policy off - pure LRU, which is the control every measurement compares
+    /// against - and `enableWindow` is the only way to set it.
+    window_routes: u32,
+    /// Per slab: the route this slab was last selected in, as a **sweep**
+    /// number - one per `planLayer` call, so a sweep counts tokens in a decode
+    /// forward and chunks in a prefill, times the layer count. `no_route` if
+    /// the slab was never selected.
+    route_of_slab: []u32,
+    /// Routes planned so far, one per `planLayer` call.
+    sweep: u32,
+    /// How many sweeps `window_routes` routes of one layer span:
+    /// `window_routes * layerCount`. A slab is in the window while its mark is
+    /// inside that many sweeps of the current one, which is the last
+    /// `window_routes` routes of **its own layer** up to the at-most-one-token
+    /// skew a layer-major walk gives (the same route is reached by no other
+    /// layer's sweeps, and adjacent layers' routes are within one layer count).
+    window_span: u32,
+    /// Evictions that landed on a slab the window still references, and ones
+    /// that landed outside it. The first is what the policy exists to avoid:
+    /// it is nonzero only when every resident pool slot is inside the window
+    /// (`window_victim_fallbacks` counts those, and LRU then decides).
+    window_evictions_in: u64,
+    window_evictions_out: u64,
+    window_victim_fallbacks: u64,
+    /// Chain slots examined while choosing a victim, so the policy's own cost
+    /// is a number rather than an assumption.
+    window_probes: u64,
+    /// Pool slots reached by `planLayer` while their slab was resident (a hit)
+    /// and top-level slabs planned into the pool (a miss). `hits + misses` is
+    /// the route's own slab count, which is what makes the hit rate derivable
+    /// from the counters rather than inferred from the wall time.
+    pool_hits: u64,
+    pool_misses: u64,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -502,6 +555,17 @@ pub const SwapSet = struct {
         set.geometry = geometry;
         set.hot_slot_count = hot_slot_count;
         set.host_slot_count = host_slot_count;
+        set.window_routes = 0;
+        set.window_evictions_in = 0;
+        set.window_evictions_out = 0;
+        set.window_victim_fallbacks = 0;
+        set.window_probes = 0;
+        set.pool_hits = 0;
+        set.pool_misses = 0;
+        set.sweep = 0;
+        set.window_span = 0;
+        set.route_of_slab = try allocator.alloc(u32, geometry.slab_count);
+        @memset(set.route_of_slab, no_route);
         set.device_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.host_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.slab_of_device_slot = try allocator.alloc(u32, device_slot_count);
@@ -533,6 +597,48 @@ pub const SwapSet = struct {
         allocator.free(set.slab_of_device_slot);
         allocator.free(set.host_slot_of_slab);
         allocator.free(set.device_slot_of_slab);
+        allocator.free(set.route_of_slab);
+    }
+
+    /// Turns the route window on (I-087): on eviction, a pool slot whose slab
+    /// no recent route of that slab's layer references is preferred over the
+    /// least recently used one. `routes == 0` leaves pure LRU, which is what
+    /// `init` starts in, so every existing caller and test is unchanged.
+    pub fn enableWindow(set: *SwapSet, routes: u32) void {
+        assert(set.geometry.experts_per_rank > 0);
+        assert(set.route_of_slab.len == set.geometry.slab_count);
+        assert(routes <= window_routes_max);
+        assert(routes * set.geometry.layerCount() <= no_route - 1);
+
+        // A geometry with one expert per layer has one slab in every route of
+        // every layer, so a window spares nothing there: a flat address table
+        // keeps pure LRU and says so, rather than paying for a chain walk that
+        // cannot change a decision.
+        set.window_routes = if (set.geometry.experts_per_rank > 1) routes else 0;
+        set.window_span = set.window_routes * set.geometry.layerCount();
+        assert(set.window_routes == 0 or set.window_span > 0);
+    }
+
+    /// Whether a recent route of the slab's own layer references it. Always
+    /// false with the window off, which is what keeps the control path pure
+    /// LRU.
+    pub fn inWindow(set: *const SwapSet, slab: u32) bool {
+        assert(slab < set.geometry.slab_count);
+        assert(set.route_of_slab.len == set.geometry.slab_count);
+
+        if (set.window_routes == 0) {
+            return false;
+        } else {
+            assert(set.window_routes > 0);
+        }
+        const mark = set.route_of_slab[slab];
+        if (mark == no_route) {
+            return false;
+        } else {
+            assert(mark != no_route);
+        }
+        assert(mark <= set.sweep);
+        return set.sweep - mark < set.window_span;
     }
 
     /// Records that `slab` already sits in device slot `slot`, as the loader
@@ -601,6 +707,17 @@ pub const SwapSet = struct {
         assert(set.geometry.slab_count > 0);
         assert(moves.len > 0);
 
+        // One call is one route of one layer (I-087): the sweep advances here
+        // and every selected slab is marked with it **before** any victim is
+        // chosen, so this route's own slabs cannot be evicted by this route.
+        // With the window off all of this is skipped and the order is exactly
+        // the LRU order it was.
+        if (set.window_routes > 0) {
+            set.beginRoute(selected);
+        } else {
+            assert(set.window_routes == 0);
+        }
+
         var count: u32 = 0;
         for (selected) |slab| {
             if (slab >= set.geometry.slab_count) {
@@ -609,6 +726,11 @@ pub const SwapSet = struct {
                 assert(slab < set.geometry.slab_count);
             }
             if (set.device_slot_of_slab[slab] != no_slot) {
+                if (set.device_slot_of_slab[slab] >= set.hot_slot_count) {
+                    set.pool_hits += 1;
+                } else {
+                    assert(set.device_slot_of_slab[slab] < set.hot_slot_count);
+                }
                 set.touch(set.device_slot_of_slab[slab]);
             } else {
                 if (count >= moves.len) {
@@ -618,10 +740,27 @@ pub const SwapSet = struct {
                 }
                 moves[count] = try set.planFetch(slab);
                 count += 1;
+                set.pool_misses += 1;
             }
         }
         assert(count <= moves.len);
         return count;
+    }
+
+    /// Opens one route: advances the sweep and marks every slab the route
+    /// selected with it. The caller's selection is one layer's routing, which
+    /// is why one sweep number per route is enough to answer "did the last k
+    /// routes of this slab's layer reference it" - see `window_span`.
+    fn beginRoute(set: *SwapSet, selected: []const u32) void {
+        assert(set.window_routes > 0);
+        assert(set.window_span > 0);
+        assert(set.sweep < no_route - 1);
+
+        set.sweep += 1;
+        for (selected) |slab| {
+            assert(slab < set.geometry.slab_count);
+            set.route_of_slab[slab] = set.sweep;
+        }
     }
 
     /// Reserves a device slot for one cold slab and describes the swap.
@@ -682,7 +821,7 @@ pub const SwapSet = struct {
                 assert(set.tail < set.slab_of_device_slot.len);
             }
         }
-        const device_slot = set.tail;
+        const device_slot = set.victimSlot();
         const displaced = set.slab_of_device_slot[device_slot];
         assert(displaced != no_slab);
         set.unlink(device_slot);
@@ -713,6 +852,43 @@ pub const SwapSet = struct {
             .device_slot = device_slot,
             .displaced_slab = displaced,
         };
+    }
+
+    /// The pool slot this fetch evicts. **The route window is this function**
+    /// (I-087): with the window on, the chain is walked from its eviction end
+    /// towards the most recently used slot and the first slot whose slab no
+    /// recent route of that slab's layer references wins, so a slab the
+    /// current window still needs is passed over in favour of one it does not.
+    /// A slab inside the window can still be evicted when the pool is entirely
+    /// inside it - then LRU decides, as before, and the fallback counter says
+    /// so.
+    fn victimSlot(set: *SwapSet) u32 {
+        assert(set.tail < set.slab_of_device_slot.len);
+        assert(set.slab_of_device_slot[set.tail] != no_slab);
+
+        if (set.window_routes == 0) {
+            return set.tail;
+        } else {
+            assert(set.window_routes > 0);
+        }
+        var cursor = set.tail;
+        while (cursor != no_slot) {
+            assert(cursor >= set.hot_slot_count);
+            assert(cursor < set.slab_of_device_slot.len);
+            const slab = set.slab_of_device_slot[cursor];
+            assert(slab != no_slab);
+            set.window_probes += 1;
+            if (!set.inWindow(slab)) {
+                set.window_evictions_out += 1;
+                return cursor;
+            } else {
+                assert(set.inWindow(slab));
+                cursor = set.previous[cursor];
+            }
+        }
+        set.window_victim_fallbacks += 1;
+        set.window_evictions_in += 1;
+        return set.tail;
     }
 
     /// An unoccupied fetch-pool slot, or null when the pool is full.
@@ -833,7 +1009,24 @@ pub const SwapSet = struct {
         } else {
             assert(device_count == set.device_resident);
         }
+        try set.verifyWindow();
         try set.verifyChain();
+    }
+
+    /// The window's own invariant: a slab's route number is one this layer has
+    /// actually planned, so a stale mark can never read as `inWindow`.
+    fn verifyWindow(set: *const SwapSet) SwapError!void {
+        assert(set.route_of_slab.len == set.geometry.slab_count);
+
+        for (set.route_of_slab) |mark| {
+            if (mark == no_route) {
+                assert(set.sweep >= 0);
+            } else if (mark > set.sweep) {
+                return SwapError.bookkeeping_inconsistent;
+            } else {
+                assert(mark <= set.sweep);
+            }
+        }
     }
 
     /// Walks the LRU chain: it must be a simple list of the resident pool
@@ -1007,6 +1200,69 @@ const FetchTiming = struct {
     lanes_used: u8,
 };
 
+/// The route window's widest allowed `k`. The pool's own working set bounds
+/// the useful value (k = 8 needs 1,510 slabs, k = 16 needs 2,343-2,823 against
+/// a 1,950-slot pool), so anything past this is a caller that meant a different
+/// knob.
+pub const window_routes_max: u32 = 64;
+
+/// `INFERNO_POOL_WINDOW`: how many of a layer's most recent routes a slab must
+/// have been selected in to be spared eviction (I-087).
+///
+/// **The default is 0 - pure recency - because that is what the measurement
+/// found.** A slab inside the window is by definition more recently selected
+/// than any slab outside it, so on a chain ordered by selection recency the
+/// window's criterion *is* the LRU order: the eviction walk picks the tail
+/// whenever any out-of-window slab is resident, and falls back to the tail when
+/// every pool slot is inside the window, where nothing can be spared. Measured
+/// on prompt A's 32-step decode burst, k=8 and k=0 plan the same fetch: 3,941
+/// cold slabs per burst, 340.5 MB/token, on both. The knob stays because the
+/// counters below are how that equivalence is re-checked on another workload,
+/// and a value that is not a number, or is past `window_routes_max`, is a
+/// refusal: an input that silently falls back to a default is a measurement of
+/// the default.
+pub const window_routes_default: u32 = 0;
+
+fn poolWindowRoutes() !u32 {
+    const text = std.posix.getenv("INFERNO_POOL_WINDOW") orelse
+        return window_routes_default;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.PoolWindowInvalid;
+    if (value > window_routes_max) {
+        return error.PoolWindowInvalid;
+    } else {
+        assert(value <= window_routes_max);
+    }
+    return value;
+}
+
+/// One forward's route-window counters (I-087), all read from the swap set so
+/// they are the policy's own arithmetic and not a reconstruction.
+/// `evictions_in_window + evictions_out_of_window` is every eviction the
+/// forward planned, and `hits + misses` is every slab its routes named.
+pub const PoolWindow = struct {
+    routes: u32,
+    hits: u64,
+    misses: u64,
+    evictions_in_window: u64,
+    evictions_out_of_window: u64,
+    fallbacks: u64,
+    probes: u64,
+
+    /// Hits over selections, zero when the forward selected nothing.
+    pub fn hitRate(self: PoolWindow) f64 {
+        const total = self.hits + self.misses;
+        if (total == 0) {
+            assert(self.hits == 0);
+            return 0.0;
+        } else {
+            assert(total > 0);
+        }
+        return @as(f64, @floatFromInt(self.hits)) /
+            @as(f64, @floatFromInt(total));
+    }
+};
+
 /// One rank's host-DRAM expert tier: cold slabs in pinned host memory, hot
 /// slabs in one contiguous device arena, and the swap protocol that moves a
 /// slab between them on the prefetch stream.
@@ -1140,6 +1396,9 @@ pub const ExpertTier = struct {
     /// `tierSlabProbe` paths can make it nonzero, and the attribution prints
     /// it so a silent fallback cannot hide.
     fence_refills: u64,
+    /// I-087's policy counters at the last `beginFetchAttribution`, so the
+    /// printed eviction table is one forward's and not the process's.
+    window_marks: PoolWindow,
     /// The timing ring (`FetchTiming`) and the batch whose `need` has not been
     /// recorded yet.
     fetch_timings: [fetch_timing_slots]FetchTiming,
@@ -1198,6 +1457,8 @@ pub const ExpertTier = struct {
             device_slot_count,
             host_slot_count,
         );
+        tier.swap.enableWindow(try poolWindowRoutes());
+        tier.window_marks = tier.poolWindow();
         assert(tier.pool.bytes >= device_bytes);
         return tier;
     }
@@ -1272,6 +1533,8 @@ pub const ExpertTier = struct {
             host_slot_count,
             hot_slot_count,
         );
+        tier.swap.enableWindow(try poolWindowRoutes());
+        tier.window_marks = tier.poolWindow();
         // The arena's slabs are admitted by the caller, which is the only
         // place that knows how a slab address maps onto the loader's slot
         // order (`admitArena`): a whole-model address space is layer-major over
@@ -2318,6 +2581,48 @@ pub const ExpertTier = struct {
         tier.attribution_mark = tier.assemble_ns;
         tier.attribution_span_mark = tier.fetch_span_ns;
         tier.attribution_batch_mark = tier.fetch_batches_timed;
+        tier.window_marks = tier.poolWindow();
+    }
+
+    /// The route window's counters since init, read from the swap set.
+    pub fn poolWindow(tier: *const ExpertTier) PoolWindow {
+        assert(tier.swap.route_of_slab.len == tier.geometry.slab_count);
+        assert(tier.swap.window_routes <= window_routes_max);
+
+        return .{
+            .routes = tier.swap.window_routes,
+            .hits = tier.swap.pool_hits,
+            .misses = tier.swap.pool_misses,
+            .evictions_in_window = tier.swap.window_evictions_in,
+            .evictions_out_of_window = tier.swap.window_evictions_out,
+            .fallbacks = tier.swap.window_victim_fallbacks,
+            .probes = tier.swap.window_probes,
+        };
+    }
+
+    /// This forward's route-window counters: the cumulative ones differenced
+    /// against the marks `beginFetchAttribution` left.
+    pub fn forwardPoolWindow(tier: *const ExpertTier) PoolWindow {
+        const now = tier.poolWindow();
+        const marks = tier.window_marks;
+        assert(now.hits >= marks.hits);
+        assert(now.misses >= marks.misses);
+        assert(now.evictions_in_window >= marks.evictions_in_window);
+        assert(now.evictions_out_of_window >= marks.evictions_out_of_window);
+        assert(now.fallbacks >= marks.fallbacks);
+        assert(now.probes >= marks.probes);
+
+        return .{
+            .routes = now.routes,
+            .hits = now.hits - marks.hits,
+            .misses = now.misses - marks.misses,
+            .evictions_in_window = now.evictions_in_window -
+                marks.evictions_in_window,
+            .evictions_out_of_window = now.evictions_out_of_window -
+                marks.evictions_out_of_window,
+            .fallbacks = now.fallbacks - marks.fallbacks,
+            .probes = now.probes - marks.probes,
+        };
     }
 
     /// One forward's fetch attribution: the per-move terms the counters are
@@ -2398,6 +2703,20 @@ pub const ExpertTier = struct {
                 attr.lane_batches[1],
                 attr.lane_batches[2],
                 attr.lane_batches[3],
+            },
+        );
+        const window = tier.forwardPoolWindow();
+        std.debug.print(
+            "pool window: k={d}, {d} hits of {d} selections ({d:.1} %), evictions {d} out of window + {d} in window ({d} whole-pool fallbacks), {d} chain probes\n",
+            .{
+                window.routes,
+                window.hits,
+                window.hits + window.misses,
+                window.hitRate() * 100.0,
+                window.evictions_out_of_window,
+                window.evictions_in_window,
+                window.fallbacks,
+                window.probes,
             },
         );
     }
@@ -2997,6 +3316,7 @@ pub const Forward = struct {
             .slab_count = self.shard.expertSlabs(),
             .slab_bytes = self.geometry.slab_bytes,
             .slab_stride_bytes = self.geometry.slab_stride_bytes,
+            .experts_per_rank = self.shard.experts_per_rank,
         };
         var tier = try ExpertTier.initOn(
             self.allocator,
@@ -4053,6 +4373,20 @@ test "the router's expert ids map onto consecutive shards without comms" {
 }
 
 /// A tier of `slab_count` slabs split into two halves, for the pure tests.
+/// A pinned-tier swap set for the route-window tests: nine slabs of three
+/// experts each (three layers), two admitted hot and seven staged into the host
+/// tier, with a three-slot fetch pool beside them. k=2 is two routes of a
+/// layer, and one route of a layer is one sweep, so the window spans six.
+fn testWindowSet(allocator: std.mem.Allocator) !SwapSet {
+    assert(@intFromPtr(allocator.ptr) != 0);
+    return SwapSet.initHot(allocator, .{
+        .slab_count = 9,
+        .slab_bytes = 4096,
+        .slab_stride_bytes = 4096,
+        .experts_per_rank = 3,
+    }, 5, 7, 2);
+}
+
 fn testSwapSet(
     allocator: std.mem.Allocator,
     slab_count: u32,
@@ -4067,6 +4401,97 @@ fn testSwapSet(
         .slab_bytes = 4096,
         .slab_stride_bytes = 4096,
     }, device_slots, host_slots);
+}
+
+test "the route window marks what each route selected and counts its hits" {
+    var set = try testWindowSet(std.testing.allocator);
+    defer set.deinit(std.testing.allocator);
+    set.enableWindow(2);
+    try std.testing.expectEqual(@as(u32, 2), set.window_routes);
+    try std.testing.expectEqual(@as(u32, 6), set.window_span);
+
+    try set.admit(0, 0);
+    try set.admit(1, 1);
+    // The seven cold slabs the host tier holds: 2 .. 8.
+    for (2..9) |slab| {
+        try set.stage(@intCast(slab), @intCast(slab - 2));
+    }
+    try set.verify();
+
+    var moves: [8]Move = undefined;
+    const fetched = try set.planLayer(&.{2}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 1), fetched);
+    try std.testing.expectEqual(@as(u32, 1), set.sweep);
+    try std.testing.expectEqual(@as(u32, 1), set.route_of_slab[2]);
+    // The slab this route selected is in the window; one it did not is not.
+    try std.testing.expect(set.inWindow(2));
+    try std.testing.expect(!set.inWindow(3));
+    try std.testing.expectEqual(@as(u64, 1), set.pool_misses);
+    try std.testing.expectEqual(@as(u64, 0), set.pool_hits);
+
+    // A second route over the same slab is a pool hit, and re-marks it.
+    const resident = try set.planLayer(&.{2}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 0), resident);
+    try std.testing.expectEqual(@as(u32, 2), set.sweep);
+    try std.testing.expectEqual(@as(u32, 2), set.route_of_slab[2]);
+    try std.testing.expectEqual(@as(u64, 1), set.pool_hits);
+    try std.testing.expectEqual(@as(u64, 1), set.pool_misses);
+
+    // The window is finite: eight sweeps later the mark has fallen out of it.
+    // A hot slab's route advances the sweep without marking anything, because
+    // a hot slot is read in place and has no chain position.
+    for (0..8) |_| {
+        _ = try set.planLayer(&.{1}, moves[0..]);
+    }
+    try std.testing.expectEqual(@as(u32, 10), set.sweep);
+    try std.testing.expect(!set.inWindow(2));
+    try set.verify();
+}
+
+test "the window's victim is the LRU tail whenever an out-of-window slab exists" {
+    var set = try testWindowSet(std.testing.allocator);
+    defer set.deinit(std.testing.allocator);
+    set.enableWindow(2);
+
+    try set.admit(0, 0);
+    try set.admit(1, 1);
+    for (2..9) |slab| {
+        try set.stage(@intCast(slab), @intCast(slab - 2));
+    }
+    var moves: [8]Move = undefined;
+    // Three routes fill the pool: slabs 6, 7 and 8 in slots 2, 3 and 4, with 6
+    // the least recently selected and therefore the eviction end.
+    _ = try set.planLayer(&.{6}, moves[0..]);
+    _ = try set.planLayer(&.{7}, moves[0..]);
+    _ = try set.planLayer(&.{8}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 6), set.slab_of_device_slot[set.tail]);
+    // Two hot slabs read in place and three pool slots now holding slabs.
+    try std.testing.expectEqual(@as(u32, 5), set.deviceSlotsInUse());
+
+    // Every resident slab is inside the window, so nothing can be spared: the
+    // walk covers the whole chain, says so, and LRU decides.
+    const inside = try set.planLayer(&.{5}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 1), inside);
+    try std.testing.expectEqual(@as(u32, 6), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u64, 1), set.window_victim_fallbacks);
+    try std.testing.expectEqual(@as(u64, 1), set.window_evictions_in);
+    try std.testing.expectEqual(@as(u64, 0), set.window_evictions_out);
+    try std.testing.expectEqual(@as(u64, 3), set.window_probes);
+    try set.verify();
+
+    // Eight sweeps later the resident set is out of the window, and the walk
+    // stops on its first probe: the tail, which is LRU's own choice.
+    for (0..8) |_| {
+        _ = try set.planLayer(&.{0}, moves[0..]);
+    }
+    try std.testing.expect(!set.inWindow(set.slab_of_device_slot[set.tail]));
+    const probes_before = set.window_probes;
+    const outside = try set.planLayer(&.{2}, moves[0..]);
+    try std.testing.expectEqual(@as(u32, 1), outside);
+    try std.testing.expectEqual(@as(u64, probes_before + 1), set.window_probes);
+    try std.testing.expectEqual(@as(u64, 1), set.window_evictions_out);
+    try std.testing.expectEqual(@as(u64, 1), set.window_victim_fallbacks);
+    try set.verify();
 }
 
 test "the swap set keeps every slab in exactly one tier" {
