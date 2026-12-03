@@ -7982,6 +7982,25 @@ const Binder = struct {
         } else {
             assert(extent.rows * row_bytes == item.rows * row_bytes);
         }
+        // Every view this binder builds is a BF16 view: `item.rows * row_bytes`
+        // bytes at the slot, read two bytes per element. A converted extent's
+        // slot is E4M3 codes plus FP32 scales - half the elements' bytes plus
+        // four per row - so a BF16 view over it would read one tensor's codes
+        // as another tensor's weights and produce plausible garbage rather than
+        // a failure. It is refused here, once, for every role: the E4M3 view
+        // (`gemv.cu`'s `gemv_fp8_rows_f32x`) is what has to be bound instead,
+        // and until that exists `INFERNO_DENSE_FP8=1` cannot open a forward
+        // (I-092).
+        if (extent.mode != .raw) {
+            std.debug.print(
+                "loaded: extent at slot {d} is converted; the binder has no " ++
+                    "E4M3 view for role {s}\n",
+                .{ extent.slot, @tagName(extent.role) },
+            );
+            return BindError.WrongDtype;
+        } else {
+            assert(extent.mode == .raw);
+        }
         if (item.role == .lm_head) {
             try self.bindHead(item, extent);
         } else if (item.role == .hyper_connection_mixer) {
