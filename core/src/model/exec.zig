@@ -152,6 +152,9 @@ const bf16_bytes: u64 = 2;
 /// The same width as a `usize`, for slicing host scratch.
 const bf16_bytes_int: usize = @intCast(bf16_bytes);
 
+/// Bytes per f32 element: the dtype of one converted row's scale.
+const f32_bytes: u64 = 4;
+
 /// One BF16 weight matrix as a view into the loaded arena: `[rows, cols]`,
 /// row-major, `rows * cols * 2` bytes and not one byte more.
 pub const Bf16Matrix = struct {
@@ -165,6 +168,171 @@ pub const Bf16Matrix = struct {
         assert(self.cols > 0);
         assert(self.data.bytes == @as(u64, self.rows) * self.cols *
             bf16_bytes);
+    }
+};
+
+/// One E4M3 weight matrix as the loader left it at its slot: `rows * cols`
+/// codes, then one FP32 scale per output row.
+///
+/// The two ranges are the tensor's whole resident cost (`dense_fp8.Resident`),
+/// in the order `hw/load_session.zig`'s `copyConverted` writes them, and the
+/// kernel applies each row's scale at accumulation. A view whose two ranges are
+/// not those byte counts is not this layout: `check` is where a BF16 view (twice
+/// the codes' bytes) is refused rather than read.
+pub const Fp8Matrix = struct {
+    /// E4M3 codes, one per element, row-major: `rows * cols` bytes.
+    codes: cuda_context.DeviceBuffer,
+    /// f32 scale of each output row: `rows` values, after the codes.
+    scales: cuda_context.DeviceBuffer,
+    rows: u32,
+    cols: u32,
+
+    /// Whether the view is exactly its matrix, in the layout the copy writes.
+    pub fn check(self: Fp8Matrix) void {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+        assert(self.codes.bytes == @as(u64, self.rows) * self.cols);
+        assert(self.scales.bytes == @as(u64, self.rows) * f32_bytes);
+    }
+};
+
+/// One bound weight matrix, in the dtype the loader left at its slot.
+///
+/// The tag is the **only** thing that decides which kernel family reads a bound
+/// weight: there is no second table saying what a slot holds, and `switch`ing on
+/// it is exhaustive, so an unhandled dtype cannot fall through to a BF16 read.
+/// That is the property the binder's `BindError.WrongDtype` was standing in for -
+/// a slot holding E4M3 codes plus scales is a different reading of the bytes, not
+/// a differently-typed pointer, and the type is where that is recorded.
+pub const Weight = union(enum) {
+    bf16: Bf16Matrix,
+    fp8: Fp8Matrix,
+
+    /// Output rows of the product.
+    pub fn rows(self: Weight) u32 {
+        return switch (self) {
+            .bf16 => |matrix| matrix.rows,
+            .fp8 => |matrix| matrix.rows,
+        };
+    }
+
+    /// Contraction width.
+    pub fn cols(self: Weight) u32 {
+        return switch (self) {
+            .bf16 => |matrix| matrix.cols,
+            .fp8 => |matrix| matrix.cols,
+        };
+    }
+
+    /// The bytes the whole view occupies at its slot: `rows * cols` BF16 words,
+    /// or the E4M3 codes followed by the per-row scales.
+    pub fn slotBytes(self: Weight) u64 {
+        const out_rows: u64 = self.rows();
+        const width: u64 = self.cols();
+        return switch (self) {
+            .bf16 => out_rows * width * bf16_bytes,
+            .fp8 => out_rows * width + out_rows * f32_bytes,
+        };
+    }
+
+    /// The view of `rows` rows of this weight starting at `first_row`, as the
+    /// raw pointers one launch takes. A row block is what the interleaved
+    /// `q_proj` is read as: a slice of a wider matrix, so its bytes are not a
+    /// matrix's and a `Weight` view of its own would be a lie.
+    pub fn block(self: Weight, first_row: u32, count: u32) WeightBlock {
+        assert(count > 0);
+        assert(first_row + count <= self.rows());
+
+        const width: u64 = self.cols();
+        const at: u64 = first_row;
+        return switch (self) {
+            .bf16 => |matrix| .{
+                .rows = count,
+                .cols = matrix.cols,
+                .first = matrix.data.pointer + at * width * bf16_bytes,
+                .scales = 0,
+                .fp8 = false,
+            },
+            .fp8 => |matrix| .{
+                .rows = count,
+                .cols = matrix.cols,
+                .first = matrix.codes.pointer + at * width,
+                .scales = matrix.scales.pointer + at * f32_bytes,
+                .fp8 = true,
+            },
+        };
+    }
+
+    /// Refuses a view that is not its own matrix, printing the tag and the two
+    /// byte counts: the dtype and the shape are one claim, so a mismatch names
+    /// both rather than falling into an assertion with no numbers.
+    pub fn check(self: Weight) void {
+        const out_rows: u64 = self.rows();
+        const width: u64 = self.cols();
+        switch (self) {
+            .bf16 => |matrix| {
+                if (matrix.data.bytes != out_rows * width * bf16_bytes) {
+                    std.debug.print(
+                        "loaded: bf16 view {d} x {d} in {d} B\n",
+                        .{ matrix.rows, matrix.cols, matrix.data.bytes },
+                    );
+                }
+                matrix.check();
+            },
+            .fp8 => |matrix| {
+                if (matrix.codes.bytes != out_rows * width or
+                    matrix.scales.bytes != out_rows * f32_bytes)
+                {
+                    std.debug.print(
+                        "loaded: fp8 view {d} x {d} in {d} B codes + {d} B " ++
+                            "scales\n",
+                        .{
+                            matrix.rows,
+                            matrix.cols,
+                            matrix.codes.bytes,
+                            matrix.scales.bytes,
+                        },
+                    );
+                }
+                matrix.check();
+            },
+        }
+    }
+};
+
+/// One row block of a bound weight: what a single launch reads, in the terms the
+/// launch names it. `scales` is 0 for a BF16 block, which has none, and the tag
+/// is the same one `Weight` carries — a block cannot be built without it, so a
+/// BF16 block cannot be handed to an E4M3 entry point.
+const WeightBlock = struct {
+    rows: u32,
+    cols: u32,
+    first: cuda_driver.DevicePtr,
+    scales: cuda_driver.DevicePtr,
+    fp8: bool,
+
+    /// The codes (or BF16 words) of the block as the kernel's weight argument.
+    pub fn weightBuffer(self: WeightBlock) cuda_context.DeviceBuffer {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+        assert(self.first != 0);
+
+        const words: u64 = @as(u64, self.rows) * self.cols;
+        return .{
+            .pointer = self.first,
+            .bytes = if (self.fp8) words else words * bf16_bytes,
+        };
+    }
+
+    /// The block's per-row scales. Only an E4M3 block has them.
+    pub fn scaleBuffer(self: WeightBlock) cuda_context.DeviceBuffer {
+        assert(self.fp8);
+        assert(self.scales != 0);
+
+        return .{
+            .pointer = self.scales,
+            .bytes = @as(u64, self.rows) * f32_bytes,
+        };
     }
 };
 
@@ -246,7 +414,8 @@ pub const LoadedTensor = struct {
     /// its slice's place in the stream it projects onto (the out projection),
     /// so this is not decoration: it is where the product belongs.
     first_row: u32 = 0,
-    matrix: Bf16Matrix,
+    /// The weight, tagged with the dtype the loader left at its slot.
+    matrix: Weight,
 
     pub fn check(self: LoadedTensor) void {
         assert(self.role <= manifest_role_max);
@@ -455,7 +624,7 @@ pub const LoadedLayer = struct {
     params: LoadedParams = .{},
 
     /// The bound view of `role`, or null when this layer does not carry it.
-    pub fn find(self: LoadedLayer, role: u32) ?Bf16Matrix {
+    pub fn find(self: LoadedLayer, role: u32) ?Weight {
         assert(self.tensors.len > 0);
 
         for (self.tensors) |tensor| {
@@ -470,7 +639,7 @@ pub const LoadedLayer = struct {
 
     /// The bound view of `kind`; null when this layer does not carry it. A
     /// missing GDN weight is a refusal in the block, never a zero view.
-    pub fn findKind(self: LoadedLayer, kind: LoadedKind) ?Bf16Matrix {
+    pub fn findKind(self: LoadedLayer, kind: LoadedKind) ?Weight {
         const tensor = self.findTensor(kind) orelse return null;
         assert(tensor.kind == kind);
         return tensor.matrix;
@@ -546,8 +715,8 @@ pub const LoadedMixer = struct {
 pub const Loaded = struct {
     /// bf16 `[vocab, hidden]` out of the read-only mapping: gather only.
     embed: []const u8,
-    /// This rank's BF16 `lm_head` row slice.
-    head: Bf16Matrix,
+    /// This rank's `lm_head` row slice, in the dtype the loader left it in.
+    head: Weight,
     /// First vocabulary row of `head`.
     head_first: u32,
     /// The decoder layers this source has bound.
@@ -567,36 +736,31 @@ pub const Loaded = struct {
         // they are asserted at construction instead of read as facts.
         assert(self.vocab > 0);
         assert(self.head_first < self.vocab);
-        assert(self.head.cols == self.hidden);
+        assert(self.head.cols() == self.hidden);
         // The table the gather reads must hold the vocabulary it bounds ids by:
         // a short mapping would make a legal id read past the end, and
         // `embeddingRow`'s refusal would name the wrong cause.
         assert(self.embed.len >= @as(u64, self.vocab) * self.hidden *
             bf16_bytes);
-        assert(self.head_first + self.head.rows <= self.vocab);
+        assert(self.head_first + self.head.rows() <= self.vocab);
         self.head.check();
         self.mixer.check();
         for (self.layers) |bound| {
             for (bound.tensors) |tensor| {
-                if (tensor.role > manifest_role_max or
-                    tensor.matrix.data.bytes !=
-                        @as(u64, tensor.matrix.rows) * tensor.matrix.cols *
-                            bf16_bytes)
-                {
+                if (tensor.role > manifest_role_max) {
                     std.debug.print(
-                        "loaded: layer {d} role {d}: {d} x {d} in {d} B\n",
-                        .{
-                            bound.index,
-                            tensor.role,
-                            tensor.matrix.rows,
-                            tensor.matrix.cols,
-                            tensor.matrix.data.bytes,
-                        },
+                        "loaded: layer {d} carries role {d}\n",
+                        .{ bound.index, tensor.role },
                     );
-                    @panic("a bound view is not its matrix");
+                    @panic("a bound tensor names no role");
                 } else {
-                    assert(tensor.matrix.rows > 0);
+                    assert(tensor.role <= manifest_role_max);
                 }
+                // The tag is what says which reading the slot's bytes support,
+                // so this is the one place a view is checked against its own
+                // dtype: a bf16 view is `rows * cols * 2` bytes, an E4M3 one is
+                // its codes plus one scale per row.
+                tensor.matrix.check();
             }
         }
     }
@@ -617,9 +781,9 @@ pub const Loaded = struct {
     /// Whether this rank's head slice is the whole vocabulary, which is the only
     /// case where its argmax is the model's next token.
     pub fn headIsWhole(self: Loaded) bool {
-        assert(self.head.rows > 0);
+        assert(self.head.rows() > 0);
 
-        return self.head_first == 0 and self.head.rows == self.vocab;
+        return self.head_first == 0 and self.head.rows() == self.vocab;
     }
 };
 
@@ -884,6 +1048,17 @@ fn launchBf16Rows(
             rows,
         );
     }
+}
+
+/// The BF16 view of a bound weight, or a refusal: the blocks whose tensors the
+/// conversion's whitelist does not name (`hyperMixLoaded`'s four, the indexer's
+/// projection) read BF16 words, so a converted slot is a whitelist/walk
+/// disagreement rather than a differently-typed pointer.
+fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
+    return switch (weight) {
+        .bf16 => |matrix| matrix,
+        .fp8 => error.WeightConverted,
+    };
 }
 
 /// BF16 bytes to f32 values. Exact: BF16 is the high half of an f32, so this
@@ -1216,11 +1391,17 @@ pub const Model = struct {
     }
 
     /// The live weight source as the union the head reads: the fixture's f32
-    /// `lm_head`, or this rank's BF16 slice.
-    pub fn headMatrix(self: *const Model) Matrix {
+    /// `lm_head`, or this rank's slice in its own dtype. Null for a loaded head
+    /// in E4M3: `Matrix` is the f32/BF16 spelling the fixture's path reads, and
+    /// an E4M3 slice has no view in it — the head's own launches take the tag
+    /// (`forwardHeadRow`, `forwardHeadBf16`), never this union.
+    pub fn headMatrix(self: *const Model) ?Matrix {
         return switch (self.weights) {
             .fixture => |weights| .{ .f32 = weights.lm_head },
-            .loaded => |loaded| .{ .bf16 = loaded.head },
+            .loaded => |loaded| switch (loaded.head) {
+                .bf16 => |matrix| .{ .bf16 = matrix },
+                .fp8 => null,
+            },
         };
     }
 
@@ -2620,9 +2801,17 @@ pub const Model = struct {
             return error.LayerNotBound;
         const inject_weight = layer.findKind(kinds[3]) orelse
             return error.LayerNotBound;
+        // The four hyper-connection tensors are not in the conversion's
+        // whitelist, so their views are BF16 bytes; a converted slot here would
+        // mean the whitelist and the walk disagree, and is refused rather than
+        // read as words.
         try self.launchHyperMixBf16(
-            .{ .norm = norm, .mix_down = mix_down, .mix_up = mix_up },
-            inject_weight,
+            .{
+                .norm = try bf16MatrixOf(norm),
+                .mix_down = try bf16MatrixOf(mix_down),
+                .mix_up = try bf16MatrixOf(mix_up),
+            },
+            try bf16MatrixOf(inject_weight),
             tokens,
             mixed,
         );
@@ -2738,7 +2927,7 @@ pub const Model = struct {
                     return error.LayerNotBound;
                 break :blk BlockColumns{
                     .first_row = @intCast(out_proj.first_row),
-                    .rows = out_proj.matrix.rows,
+                    .rows = out_proj.matrix.rows(),
                 };
             },
         };
@@ -2889,12 +3078,16 @@ pub const Model = struct {
     /// nothing reads: at a 297-token bound that was 294 MB of the reservation.
     /// Splitting it out is also what lets `runHeadOnly` download a row per token
     /// instead of holding every row at once.
+    ///
+    /// The head's dtype is the tag's: an E4M3 `lm_head` writes the same BF16
+    /// row through `gemv_fp8_rows`, so the widen below and every reader of
+    /// `head_bf16` are unchanged.
     fn forwardHeadRow(self: *Model, loaded: Loaded, token: u32, tokens: u32) !void {
         assert(token < tokens);
-        assert(loaded.head.cols == self.config.hidden_size);
-        assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
+        assert(loaded.head.cols() == self.config.hidden_size);
+        assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
 
-        const rows: u32 = loaded.head.rows;
+        const rows: u32 = loaded.head.rows();
         const hidden: u64 = self.config.hidden_size;
         const x = state_module.view(
             &self.state.stream_bf16.raw,
@@ -2907,15 +3100,31 @@ pub const Model = struct {
             @as(u64, rows) * bf16_bytes,
         );
         assert(self.state.head_bf16.bytes >= @as(u64, rows) * bf16_bytes);
-        try gemv.launchGemvBf16(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &loaded.head.data,
-            &x,
-            &y,
-            rows,
-            @intCast(hidden),
-        );
+        loaded.head.check();
+        switch (loaded.head) {
+            .bf16 => |matrix| try gemv.launchGemvBf16(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.data,
+                &x,
+                &y,
+                rows,
+                @intCast(hidden),
+            ),
+            .fp8 => |matrix| try gemv.launchGemvFp8Rows(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.codes,
+                &matrix.scales,
+                &x,
+                null,
+                &y,
+                null,
+                rows,
+                .{ .n = rows, .k = @intCast(hidden) },
+                1,
+            ),
+        }
         const target = state_module.view(
             &self.state.logits,
             @as(u64, token) * self.config.vocab_size * 4 +
@@ -2946,47 +3155,86 @@ pub const Model = struct {
         gather: bool,
     ) !void {
         assert(tokens > 0);
-        assert(loaded.head.cols == self.config.hidden_size);
-        assert(loaded.head_first + loaded.head.rows <= self.config.vocab_size);
+        assert(loaded.head.cols() == self.config.hidden_size);
+        assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
 
         // One launch for the whole chunk, not one per token: the head reads
         // the same `lm_head` slice for every row, so a per-token launch paid
         // that 1.27 GB stream once per token. `gemv_bf16_rows_f32` writes each
         // row's logits where the per-token `gemv_bf16` + `moe_convert_f32`
         // pair put them (same bf16 rounding, then the exact widen), and the
-        // tiled form re-reads the slice once per `gemv.tile_tokens` rows.
+        // tiled form re-reads the slice once per `gemv.tile_tokens` rows. An
+        // E4M3 slice takes the w8a16 f32-logits form of the same two shapes.
         const vocab: u32 = @intCast(self.config.vocab_size);
-        if (tokens >= gemv.tile_tokens) {
-            try gemv.launchGemvBf16RowsF32Tiled(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &loaded.head.data,
-                &self.state.stream_bf16.raw,
-                null,
-                &self.state.logits,
-                null,
-                vocab,
-                @intCast(loaded.head_first),
-                loaded.head.rows,
-                @intCast(loaded.head.cols),
-                tokens,
-            );
-        } else {
-            assert(tokens < gemv.tile_tokens);
-            try gemv.launchGemvBf16RowsF32(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &loaded.head.data,
-                &self.state.stream_bf16.raw,
-                null,
-                &self.state.logits,
-                null,
-                vocab,
-                @intCast(loaded.head_first),
-                loaded.head.rows,
-                @intCast(loaded.head.cols),
-                tokens,
-            );
+        const rows: u32 = loaded.head.rows();
+        const cols: u32 = loaded.head.cols();
+        const first: u32 = @intCast(loaded.head_first);
+        loaded.head.check();
+        switch (loaded.head) {
+            .bf16 => |matrix| if (tokens >= gemv.tile_tokens) {
+                try gemv.launchGemvBf16RowsF32Tiled(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.data,
+                    &self.state.stream_bf16.raw,
+                    null,
+                    &self.state.logits,
+                    null,
+                    vocab,
+                    first,
+                    rows,
+                    cols,
+                    tokens,
+                );
+            } else {
+                assert(tokens < gemv.tile_tokens);
+                try gemv.launchGemvBf16RowsF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.data,
+                    &self.state.stream_bf16.raw,
+                    null,
+                    &self.state.logits,
+                    null,
+                    vocab,
+                    first,
+                    rows,
+                    cols,
+                    tokens,
+                );
+            },
+            .fp8 => |matrix| if (tokens >= gemv.tile_tokens) {
+                try gemv.launchGemvFp8RowsTiledF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &self.state.stream_bf16.raw,
+                    null,
+                    &self.state.logits,
+                    null,
+                    vocab,
+                    first,
+                    .{ .n = rows, .k = cols },
+                    tokens,
+                );
+            } else {
+                assert(tokens < gemv.tile_tokens);
+                try gemv.launchGemvFp8RowsF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &self.state.stream_bf16.raw,
+                    null,
+                    &self.state.logits,
+                    null,
+                    vocab,
+                    first,
+                    .{ .n = rows, .k = cols },
+                    tokens,
+                );
+            },
         }
         if (gather) {
             const cluster = self.cluster orelse return error.ClusterAbsent;
@@ -2994,7 +3242,7 @@ pub const Model = struct {
             // copies the peers' bands into this rank's full row. This is the
             // loaded path's one collective: a row split is completed by a
             // concat, not a sum, so the reduction is a gather.
-            assert(cluster.head_rows == loaded.head.rows);
+            assert(cluster.head_rows == rows);
             assert(cluster.head_first == loaded.head_first);
             try cluster.gather_head(
                 cluster.user,
@@ -3139,7 +3387,7 @@ pub const Model = struct {
         const layer = loaded.layer(index) orelse return error.LayerNotBound;
         const out_weight = layer.findTensor(.out_proj) orelse
             return error.LayerNotBound;
-        const rows: usize = out_weight.matrix.rows;
+        const rows: usize = out_weight.matrix.rows();
         assert(out.len >= ids.len * rows);
 
         try self.loadEmbeddingBf16(loaded, ids);
@@ -3162,7 +3410,7 @@ pub const Model = struct {
         var timer = try std.time.Timer.start();
         try self.gdnBlock(index, tokens, false);
         stats.tokens = tokens;
-        stats.rows = out_weight.matrix.rows;
+        stats.rows = out_weight.matrix.rows();
         stats.first_row = out_weight.first_row;
         // `stream_out` rows are `hidden` wide and only this rank's slice is
         // this rank's; the caller gets a compact copy.
@@ -3180,7 +3428,7 @@ pub const Model = struct {
         // includes the device work rather than only the launches.
         stats.elapsed_ns = timer.read();
         assert(stats.elapsed_ns > 0);
-        assert(stats.rows == out_weight.matrix.rows);
+        assert(stats.rows == out_weight.matrix.rows());
     }
 
     /// Runs the staged indexed-attention block — layer 3 today — over `ids`'s
@@ -3555,10 +3803,12 @@ pub const Model = struct {
 
         const hidden: u32 = self.config.hidden_size;
         const router = layer.findKind(.router) orelse return error.LayerNotBound;
-        if (router.cols != hidden or router.rows != self.config.num_experts) {
+        if (router.cols() != hidden or
+            router.rows() != self.config.num_experts)
+        {
             return error.LayerNotBound;
         } else {
-            assert(router.cols == hidden);
+            assert(router.cols() == hidden);
         }
         if (tokens == 1) {
             try self.denseF32Row(
@@ -3597,16 +3847,16 @@ pub const Model = struct {
         } else {
             assert(layer.params.shared_gate != null);
         }
-        if (gate.rows != shared or up.rows != shared or
-            gate.cols != hidden or up.cols != hidden or
-            down.rows != hidden or down.cols != shared)
+        if (gate.rows() != shared or up.rows() != shared or
+            gate.cols() != hidden or up.cols() != hidden or
+            down.rows() != hidden or down.cols() != shared)
         {
             // A rank-sliced bind is the reversal path and needs a peer gather
             // before the down projection contracts; it is never answered from
             // a partial activation.
             return error.SharedExpertNeedsGather;
         } else {
-            assert(down.cols == shared);
+            assert(down.cols() == shared);
         }
         try self.sharedGateUp(gate, up, tokens);
         try moe.launchSiluMul(
@@ -4934,7 +5184,7 @@ pub const Model = struct {
         );
         try self.denseF32(
             &row,
-            weights.gate_up,
+            .{ .bf16 = weights.gate_up },
             &gate_up,
             1,
             weights.gate_up_scale,
@@ -4954,7 +5204,7 @@ pub const Model = struct {
         );
         try self.denseF32(
             &act,
-            weights.down,
+            .{ .bf16 = weights.down },
             &down,
             1,
             weights.down_scale,
@@ -4978,17 +5228,18 @@ pub const Model = struct {
     /// the fused kernel would multiply a 64-row tile for one token).
     fn sharedGateUp(
         self: *Model,
-        gate: Bf16Matrix,
-        up: Bf16Matrix,
+        gate: Weight,
+        up: Weight,
         tokens: u32,
     ) !void {
         assert(tokens > 0);
-        assert(gate.rows == up.rows);
-        assert(gate.rows > 0 and gate.cols > 0);
-        assert(up.cols == gate.cols);
+        assert(gate.rows() == up.rows());
+        assert(gate.rows() > 0 and gate.cols() > 0);
+        assert(up.cols() == gate.cols());
 
-        const row_bytes = @as(u64, gate.cols) * 4;
-        const slot_bytes = 2 * @as(u64, gate.rows) * 4;
+        const rows: u32 = gate.rows();
+        const row_bytes = @as(u64, gate.cols()) * 4;
+        const slot_bytes = 2 * @as(u64, rows) * 4;
         assert(@as(u64, tokens) * slot_bytes <=
             self.state.moe_shared_gate_up.bytes);
         if (tokens == 1) {
@@ -5000,18 +5251,18 @@ pub const Model = struct {
             const gate_row = state_module.view(
                 &self.state.moe_shared_gate_up,
                 0,
-                @as(u64, gate.rows) * 4,
+                @as(u64, rows) * 4,
             );
             const up_row = state_module.view(
                 &self.state.moe_shared_gate_up,
-                @as(u64, gate.rows) * 4,
-                @as(u64, gate.rows) * 4,
+                @as(u64, rows) * 4,
+                @as(u64, rows) * 4,
             );
             try self.denseF32Row(&row, gate, &gate_row, 1.0);
             try self.denseF32Row(&row, up, &up_row, 1.0);
             return;
         }
-        const stride: u32 = 2 * gate.rows;
+        const stride: u32 = 2 * rows;
         try self.denseF32Rows(
             &self.state.stream_in.raw,
             gate,
@@ -5028,41 +5279,60 @@ pub const Model = struct {
             tokens,
             1.0,
             stride,
-            gate.rows,
+            rows,
         );
     }
 
-    /// `out = scale * activation x weight^T` through the exact f32 path over
-    /// bf16 weights. One row per token, `weight.rows` columns, `weight.cols`
+    /// `out = scale * activation x weight^T` through the exact f32 path over a
+    /// bound weight. One row per token, `weight.rows()` columns, `weight.cols()`
     /// deep. `scale` is the checkpoint's per-tensor `weight_scale_2` for a
-    /// routed expert and 1 for every BF16 dense/shared weight.
+    /// routed expert and 1 for every dense/shared weight.
+    ///
+    /// The dtype is the tag's: a BF16 weight keeps `moe_dense_f32_gemm_rows`, an
+    /// E4M3 one reads the f32-activation w8a16 family (`gemv_fp8_rows_f32x`),
+    /// whose product is the same f32 arithmetic with the row scale applied at
+    /// accumulation. The E4M3 kernels carry the quantiser's own scale and no
+    /// second one, so a converted weight with a per-tensor scale is refused
+    /// rather than quietly multiplied by 1.
     fn denseF32(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
-        weight: Bf16Matrix,
+        weight: Weight,
         out: *const cuda_context.DeviceBuffer,
         tokens: u32,
         scale: f32,
     ) !void {
         assert(tokens > 0);
-        assert(weight.cols == self.config.hidden_size or
-            weight.cols == self.config.shared_expert_intermediate_size or
-            weight.cols == self.config.moe_intermediate_size);
-        assert(x.bytes >= @as(u64, tokens) * weight.cols * 4);
-        assert(out.bytes >= @as(u64, tokens) * weight.rows * 4);
+        assert(weight.cols() == self.config.hidden_size or
+            weight.cols() == self.config.shared_expert_intermediate_size or
+            weight.cols() == self.config.moe_intermediate_size);
+        assert(x.bytes >= @as(u64, tokens) * weight.cols() * 4);
+        assert(out.bytes >= @as(u64, tokens) * weight.rows() * 4);
         assert(scale > 0);
+        weight.check();
 
-        try moe.launchDenseF32(
-            &self.moe_kernels,
-            &self.ple.stream,
-            x,
-            &weight.data,
-            out,
-            scale,
-            tokens,
-            weight.rows,
-            weight.cols,
-        );
+        switch (weight) {
+            .bf16 => |matrix| try moe.launchDenseF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                x,
+                &matrix.data,
+                out,
+                scale,
+                tokens,
+                matrix.rows,
+                matrix.cols,
+            ),
+            .fp8 => |matrix| try self.denseFp8F32x(
+                x,
+                matrix,
+                out,
+                tokens,
+                scale,
+                matrix.rows,
+                0,
+            ),
+        }
     }
 
     /// `denseF32` with each product row placed `first` elements into an
@@ -5071,7 +5341,7 @@ pub const Model = struct {
     fn denseF32Rows(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
-        weight: Bf16Matrix,
+        weight: Weight,
         out: *const cuda_context.DeviceBuffer,
         tokens: u32,
         scale: f32,
@@ -5079,24 +5349,36 @@ pub const Model = struct {
         first: u32,
     ) !void {
         assert(tokens > 0);
-        assert(row_stride >= first + weight.rows);
-        assert(x.bytes >= @as(u64, tokens) * weight.cols * 4);
+        assert(row_stride >= first + weight.rows());
+        assert(x.bytes >= @as(u64, tokens) * weight.cols() * 4);
         assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
         assert(scale > 0);
+        weight.check();
 
-        try moe.launchDenseF32Rows(
-            &self.moe_kernels,
-            &self.ple.stream,
-            x,
-            &weight.data,
-            out,
-            scale,
-            tokens,
-            weight.rows,
-            weight.cols,
-            row_stride,
-            first,
-        );
+        switch (weight) {
+            .bf16 => |matrix| try moe.launchDenseF32Rows(
+                &self.moe_kernels,
+                &self.ple.stream,
+                x,
+                &matrix.data,
+                out,
+                scale,
+                tokens,
+                matrix.rows,
+                matrix.cols,
+                row_stride,
+                first,
+            ),
+            .fp8 => |matrix| try self.denseFp8F32x(
+                x,
+                matrix,
+                out,
+                tokens,
+                scale,
+                row_stride,
+                first,
+            ),
+        }
     }
 
     /// One token's `scale * activation x weight^T` through the one-row exact
@@ -5110,27 +5392,108 @@ pub const Model = struct {
     fn denseF32Row(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
-        weight: Bf16Matrix,
+        weight: Weight,
         out: *const cuda_context.DeviceBuffer,
         scale: f32,
     ) !void {
-        assert(weight.cols == self.config.hidden_size or
-            weight.cols == self.config.shared_expert_intermediate_size or
-            weight.cols == self.config.moe_intermediate_size);
-        assert(x.bytes >= @as(u64, weight.cols) * 4);
-        assert(out.bytes >= @as(u64, weight.rows) * 4);
+        assert(weight.cols() == self.config.hidden_size or
+            weight.cols() == self.config.shared_expert_intermediate_size or
+            weight.cols() == self.config.moe_intermediate_size);
+        assert(x.bytes >= @as(u64, weight.cols()) * 4);
+        assert(out.bytes >= @as(u64, weight.rows()) * 4);
         assert(scale > 0);
+        weight.check();
 
-        try moe.launchDenseF32Row(
-            &self.moe_kernels,
-            &self.ple.stream,
-            x,
-            &weight.data,
-            out,
-            scale,
-            weight.rows,
-            weight.cols,
-        );
+        switch (weight) {
+            .bf16 => |matrix| try moe.launchDenseF32Row(
+                &self.moe_kernels,
+                &self.ple.stream,
+                x,
+                &matrix.data,
+                out,
+                scale,
+                matrix.rows,
+                matrix.cols,
+            ),
+            // The row-batched w8a16 kernel is already the one-row shape: one
+            // launch, `weight.rows` output rows, no tile to pad.
+            .fp8 => |matrix| try self.denseFp8F32x(
+                x,
+                matrix,
+                out,
+                1,
+                scale,
+                matrix.rows,
+                0,
+            ),
+        }
+    }
+
+    /// One converted weight's f32-activation product: `gemv_fp8_rows_f32x`, the
+    /// row-batched form below a tile of tokens and the tiled one at or above it,
+    /// each product row placed `first` elements into a `row_stride`-wide row.
+    ///
+    /// `scale` is the caller's per-tensor multiplier, and the E4M3 family has
+    /// none: the row scale `dense_fp8` chose *is* the quantiser's, so a converted
+    /// weight asked for a second factor is a refusal, never a product.
+    fn denseFp8F32x(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        matrix: Fp8Matrix,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        scale: f32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + matrix.rows);
+        assert(x.bytes >= @as(u64, tokens) * matrix.cols * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+        matrix.check();
+        if (scale != 1.0) {
+            std.debug.print(
+                "exec: an E4M3 weight with a per-tensor scale {d}\n",
+                .{scale},
+            );
+            return error.Fp8WeightScale;
+        } else {
+            assert(scale == 1.0);
+        }
+
+        const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
+        if (tokens >= gemv.tile_tokens) {
+            try gemv.launchGemvFp8RowsTiledF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.codes,
+                &matrix.scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+        } else {
+            assert(tokens < gemv.tile_tokens);
+            try gemv.launchGemvFp8RowsF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.codes,
+                &matrix.scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+        }
     }
 
     /// The MoE block's router and whole shared expert over a loaded layer:
@@ -5176,12 +5539,12 @@ pub const Model = struct {
             .fixture => return error.NotLoaded,
         };
         assert(ids.len > 0);
-        assert(out.len >= ids.len * loaded.head.rows);
+        assert(out.len >= ids.len * loaded.head.rows());
         assert(self.state.tokens_max > 0);
         self.checkConfigAgrees(loaded);
 
         var timer = try std.time.Timer.start();
-        const rows: usize = loaded.head.rows;
+        const rows: usize = loaded.head.rows();
         const row_bytes: usize = rows * bf16_bytes_int;
         stats.* = .{};
         var done: usize = 0;
@@ -5208,7 +5571,7 @@ pub const Model = struct {
             }
             stats.embed_bytes += @as(u64, @intCast(chunk)) *
                 loaded.hidden * bf16_bytes;
-            stats.head_bytes += loaded.head.data.bytes * @as(u64, @intCast(chunk));
+            stats.head_bytes += loaded.head.slotBytes() * @as(u64, @intCast(chunk));
             done += chunk;
         }
         assert(done == ids.len);
@@ -5594,12 +5957,17 @@ pub const Model = struct {
         const out_weight = layer.findTensor(.out_proj) orelse
             return error.LayerNotBound;
         out_weight.matrix.check();
-        assert(q_weight.rows == 2 * width);
-        assert(q_weight.cols == config.hidden_size);
-        assert(k_weight.rows == kv_dim and v_weight.rows == kv_dim);
-        assert(out_weight.matrix.cols == width);
-        assert(index_weight.cols == config.hidden_size);
-        assert(out_weight.first_row + out_weight.matrix.rows <= config.hidden_size);
+        q_weight.check();
+        k_weight.check();
+        v_weight.check();
+        index_weight.check();
+        assert(q_weight.rows() == 2 * width);
+        assert(q_weight.cols() == config.hidden_size);
+        assert(k_weight.rows() == kv_dim and v_weight.rows() == kv_dim);
+        assert(out_weight.matrix.cols() == width);
+        assert(index_weight.cols() == config.hidden_size);
+        assert(out_weight.first_row + out_weight.matrix.rows() <=
+            config.hidden_size);
         // The scope is the loaded model's: a layer it reserved no cache for is
         // a named refusal, not a dereference of an absent optional.
         const cache = if (self.state.hasLayer(layer.index))
@@ -5654,10 +6022,18 @@ pub const Model = struct {
             tokens * kv_dim,
         );
         try self.ropeAndCache(tokens, past, cache);
+        // The indexer's projection is not in the converted set (its class is
+        // `index_qk_proj`, and `dense_fp8`'s whitelist has no such tensor), so
+        // an E4M3 tag here would mean the whitelist and the forward disagree:
+        // it is refused rather than read as BF16 words.
+        const index_view = switch (index_weight) {
+            .bf16 => |matrix| matrix.data,
+            .fp8 => return error.IndexerWeightConverted,
+        };
         try self.indexer(
             tokens,
             past,
-            index_weight.data,
+            index_view,
             params.index_q_norm.?,
             params.index_k_norm.?,
             cache,
@@ -5671,9 +6047,9 @@ pub const Model = struct {
     /// buffers the norm and the rotation read: `(((query, gate) per head))`.
     /// Two launches per head, each a row block of the one weight, so the
     /// checkpoint's layout costs a launch and no copy.
-    fn projectQHeads(self: *Model, weight: Bf16Matrix, tokens: u32) !void {
+    fn projectQHeads(self: *Model, weight: Weight, tokens: u32) !void {
         assert(tokens > 0);
-        assert(weight.rows > 0);
+        assert(weight.rows() > 0);
 
         const config = &self.config;
         const heads: u32 = config.num_attention_heads;
@@ -5681,36 +6057,31 @@ pub const Model = struct {
         const width: u32 = heads * head_dim;
         const hidden: u32 = config.hidden_size;
         weight.check();
-        assert(weight.rows == 2 * width);
-        assert(weight.cols == hidden);
+        assert(weight.rows() == 2 * width);
+        assert(weight.cols() == hidden);
         try self.checkQHeadBuffers(tokens);
         const query = &self.state.attn_query;
         const gate = &self.state.attn_gate;
-        const block_bytes: u64 = @as(u64, head_dim) * hidden * bf16_bytes;
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
         // chunk - and re-read a 1.25 MB weight block per token. The product
         // rows are the `[tokens][width]` accumulator's head block, which is
-        // what the stride and offset are for.
+        // what the stride and offset are for. The block's two pointers are the
+        // tag's: a converted weight's codes and row scales, a BF16 one's words.
         for (0..heads) |head| {
-            const start: u64 = @as(u64, head) * 2 * head_dim * hidden *
-                bf16_bytes;
+            const start: u32 = @as(u32, @intCast(head)) * 2 * head_dim;
             const first: u32 = @intCast(@as(u64, head) * head_dim);
-            try self.projectRowsRaw(
-                self.state.stream_in.raw.pointer,
-                hidden,
-                weight.data.pointer + start,
-                head_dim,
+            try self.projectBlock(
+                &self.state.stream_in.raw,
+                weight.block(start, head_dim),
                 tokens,
                 query,
                 width,
                 first,
             );
-            try self.projectRowsRaw(
-                self.state.stream_in.raw.pointer,
-                hidden,
-                weight.data.pointer + start + block_bytes,
-                head_dim,
+            try self.projectBlock(
+                &self.state.stream_in.raw,
+                weight.block(start + head_dim, head_dim),
                 tokens,
                 gate,
                 width,
@@ -5746,13 +6117,13 @@ pub const Model = struct {
         }
     }
 
-    /// A whole bf16 weight applied to the f32 residual over **every** token in
-    /// one launch, this rank's `weight.rows` rows of `destination` starting at
+    /// A whole bound weight applied to the f32 residual over **every** token in
+    /// one launch, this rank's `weight.rows()` rows of `destination` starting at
     /// `first_row`. The product rows are slices of the `[tokens][row_width]`
     /// accumulator, which is why the launch takes the stride.
     fn projectRows(
         self: *Model,
-        weight: Bf16Matrix,
+        weight: Weight,
         tokens: u32,
         destination: *const cuda_context.DeviceBuffer,
         row_width: u32,
@@ -5760,19 +6131,17 @@ pub const Model = struct {
     ) !void {
         assert(tokens > 0);
         assert(row_width > 0);
-        assert(weight.rows > 0);
+        assert(weight.rows() > 0);
 
         const config = &self.config;
         const hidden: u32 = config.hidden_size;
         weight.check();
-        assert(weight.cols == hidden);
-        assert(first_row + weight.rows <= row_width);
+        assert(weight.cols() == hidden);
+        assert(first_row + weight.rows() <= row_width);
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
-        try self.projectRowsRaw(
-            self.state.stream_in.raw.pointer,
-            hidden,
-            weight.data.pointer,
-            weight.rows,
+        try self.projectBlock(
+            &self.state.stream_in.raw,
+            weight.block(0, weight.rows()),
             tokens,
             destination,
             row_width,
@@ -5780,39 +6149,82 @@ pub const Model = struct {
         );
     }
 
-    /// `projectRows` over a weight block that is a slice of a wider matrix (the
-    /// interleaved `q_proj`'s per-head blocks), so the caller passes the rows
-    /// it covers instead of a `Bf16Matrix` view whose byte count would not be
-    /// the block's.
-    fn projectRowsRaw(
+    /// One row block of a bound weight against f32 activation rows: the product
+    /// the attention and shared-expert blocks read, written into `destination`
+    /// rows `row_width` wide from `first_row`. The block is a slice of a wider
+    /// matrix for the interleaved `q_proj`, so a caller names the rows it covers
+    /// instead of a view whose byte count would not be the block's.
+    ///
+    /// **The kernel family is the block's tag and nothing else.** A BF16 block
+    /// keeps the fused f32-activation GEMM the BF16 path has always read; an
+    /// E4M3 block reads `gemv_fp8_rows_f32x`, the f32-activation w8a16 family,
+    /// tiled by rows the way the BF16 row-batched path is chosen by rows.
+    fn projectBlock(
         self: *Model,
-        x: cuda_driver.DevicePtr,
-        in_features: u32,
-        weight: cuda_driver.DevicePtr,
-        weight_rows: u32,
+        x: *const cuda_context.DeviceBuffer,
+        block: WeightBlock,
         tokens: u32,
         destination: *const cuda_context.DeviceBuffer,
         row_width: u32,
         first_row: u32,
     ) !void {
-        assert(x != 0);
-        assert(in_features > 0);
-        assert(weight != 0);
-        assert(weight_rows > 0);
+        assert(x.pointer != 0);
+        assert(block.rows > 0);
+        assert(block.cols > 0);
         assert(tokens > 0);
-        assert(row_width >= first_row + weight_rows);
+        assert(row_width >= first_row + block.rows);
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
+        assert(x.bytes >= @as(u64, tokens) * block.cols * 4);
 
-        try self.ple.projectRows(.{
-            .x = x,
-            .weight = weight,
-            .out = destination.pointer,
-            .rows = tokens,
-            .in_features = in_features,
-            .out_features = weight_rows,
-            .out_row_stride = row_width,
-            .out_first = first_row,
-        });
+        if (block.fp8) {
+            const weight = block.weightBuffer();
+            const row_scale = block.scaleBuffer();
+            const shape = gemv.Shape{ .n = block.rows, .k = block.cols };
+            if (tokens >= gemv.tile_tokens) {
+                try gemv.launchGemvFp8RowsTiledF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &weight,
+                    &row_scale,
+                    x,
+                    null,
+                    destination,
+                    null,
+                    row_width,
+                    first_row,
+                    shape,
+                    tokens,
+                );
+            } else {
+                assert(tokens < gemv.tile_tokens);
+                try gemv.launchGemvFp8RowsF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &weight,
+                    &row_scale,
+                    x,
+                    null,
+                    destination,
+                    null,
+                    row_width,
+                    first_row,
+                    shape,
+                    tokens,
+                );
+            }
+        } else {
+            assert(!block.fp8);
+            try self.ple.projectRows(.{
+                .x = x.pointer,
+                .weight = block.first,
+                .out = destination.pointer,
+                .rows = tokens,
+                .in_features = block.cols,
+                .out_features = block.rows,
+                .out_row_stride = row_width,
+                .out_first = first_row,
+            });
+        }
     }
 
     /// `attn_out * sigmoid(gate)`, then this rank's `o_proj` rows into
@@ -5829,8 +6241,9 @@ pub const Model = struct {
         const width: u32 = config.num_attention_heads * config.head_dim;
         const hidden: u32 = config.hidden_size;
         const elements: u32 = tokens * width;
-        const rows: u32 = out.matrix.rows;
-        assert(out.matrix.cols == width);
+        const rows: u32 = out.matrix.rows();
+        out.matrix.check();
+        assert(out.matrix.cols() == width);
         assert(out.first_row + rows <= hidden);
         const source = state_module.view(
             &self.state.attn_out,
@@ -5859,11 +6272,9 @@ pub const Model = struct {
         );
         // One launch for this rank's `o_proj` rows over every token, into the
         // residual row's `first_row` offset.
-        try self.projectRowsRaw(
-            self.state.attn_gated.pointer,
-            width,
-            out.matrix.data.pointer,
-            rows,
+        try self.projectBlock(
+            &self.state.attn_gated,
+            out.matrix.block(0, rows),
             tokens,
             &self.state.stream_out,
             hidden,
@@ -6534,16 +6945,16 @@ pub const Model = struct {
         const out = layer.findTensor(.out_proj) orelse
             return error.LayerNotBound;
         out.matrix.check();
-        assert(out.matrix.cols == value_dim);
-        assert(out.matrix.rows <= hidden);
-        assert(out.first_row + out.matrix.rows <= hidden);
+        assert(out.matrix.cols() == value_dim);
+        assert(out.matrix.rows() <= hidden);
+        assert(out.first_row + out.matrix.rows() <= hidden);
         assert(@as(u64, hidden) * bf16_bytes % 16 == 0);
         qkv.check();
         z.check();
         b.check();
         a.check();
-        assert(qkv.cols == hidden and z.cols == hidden);
-        assert(b.cols == hidden and a.cols == hidden);
+        assert(qkv.cols() == hidden and z.cols() == hidden);
+        assert(b.cols() == hidden and a.cols() == hidden);
 
         // The stream is f32 (the residual is f32); every projection reads
         // BF16, so the cast is once for the block.
@@ -6666,23 +7077,20 @@ pub const Model = struct {
         // The out projection and the widen into the residual, over every token
         // in one launch each: the per-token form issued two launches per token
         // and re-read the 31.5 MB `out_proj` once per token. The tiled form
-        // re-reads it once per `gemv.tile_tokens` tokens instead.
-        try launchBf16Rows(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &out.matrix.data,
+        // re-reads it once per `gemv.tile_tokens` tokens instead, and the
+        // kernel family is the bound weight's tag.
+        try self.projectBf16Activations(
+            out.matrix,
             normed,
             &self.state.gdn_stage_bf16,
             hidden,
-            out.matrix.rows,
-            out.matrix.cols,
             tokens,
         );
         try moe.launchConvertF32Rows(
             &self.moe_kernels,
             &self.ple.stream,
             &self.state.gdn_stage_bf16,
-            out.matrix.rows,
+            out.matrix.rows(),
             tokens,
             hidden,
             &self.state.stream_out,
@@ -6700,29 +7108,96 @@ pub const Model = struct {
     /// stage buffer.
     fn projectBf16Rows(
         self: *Model,
-        weight: Bf16Matrix,
+        weight: Weight,
         tokens: u32,
         destination: *const cuda_context.DeviceBuffer,
         row_width: u32,
     ) !void {
         assert(tokens > 0);
         assert(row_width > 0);
-        assert(weight.cols == self.config.hidden_size);
-        assert(row_width >= weight.rows);
+        assert(weight.cols() == self.config.hidden_size);
+        assert(row_width >= weight.rows());
         assert(@as(u64, self.config.hidden_size) * bf16_bytes % 16 == 0);
         assert(@as(u64, row_width) * bf16_bytes % 16 == 0);
         assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
-        try launchBf16Rows(
-            &self.gemv_kernels,
-            &self.ple.stream,
-            &weight.data,
+        weight.check();
+        try self.projectBf16Activations(
+            weight,
             &self.state.stream_bf16.raw,
             destination,
             row_width,
-            weight.rows,
-            weight.cols,
             tokens,
         );
+    }
+
+    /// `y = x @ weight^T` over `tokens` BF16 activation rows, each product
+    /// written into a `row_width`-wide row of `destination`.
+    ///
+    /// **The kernel family is the tag's and the shape is the token count's.**
+    /// A BF16 weight keeps the row-batched/tiled choice the dense path has
+    /// always made (`launchBf16Rows`: tiled once the rows fill a tile); an E4M3
+    /// weight makes the same choice on `gemv_fp8_rows` / `gemv_fp8_rows_tiled`,
+    /// whose products are the same BF16 words.
+    fn projectBf16Activations(
+        self: *Model,
+        weight: Weight,
+        x: *const cuda_context.DeviceBuffer,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+        tokens: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_width >= weight.rows());
+        assert(x.bytes >= @as(u64, tokens) * weight.cols() * bf16_bytes);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
+        weight.check();
+
+        switch (weight) {
+            .bf16 => |matrix| try launchBf16Rows(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &matrix.data,
+                x,
+                destination,
+                row_width,
+                matrix.rows,
+                matrix.cols,
+                tokens,
+            ),
+            .fp8 => |matrix| {
+                const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
+                if (tokens >= gemv.tile_tokens) {
+                    try gemv.launchGemvFp8RowsTiled(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                } else {
+                    assert(tokens < gemv.tile_tokens);
+                    try gemv.launchGemvFp8Rows(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                }
+            },
+        }
     }
 
     /// Widens the first `width` bf16 values of every `gdn_stage_bf16` row into
