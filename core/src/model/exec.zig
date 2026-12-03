@@ -155,6 +155,17 @@ const bf16_bytes_int: usize = @intCast(bf16_bytes);
 /// Bytes per f32 element: the dtype of one converted row's scale.
 const f32_bytes: u64 = 4;
 
+/// Slots in the grouped decode GEMV's pinned table ring.
+///
+/// A slot holds one layer's three group tables (gate, up, down) and is rewritten
+/// as the host walks the layer's experts; the copy that read it must have
+/// completed first, because a pinned host buffer is the copy's *source* and
+/// nothing else orders the two. Eight slots is eight layers of enqueue depth
+/// (~13 ms of decode work on this box) against a host that runs at most a
+/// token ahead, so the event query is a fact and a synchronise here is a
+/// fallback that should never fire.
+const gemv_group_ring: usize = 8;
+
 /// One BF16 weight matrix as a view into the loaded arena: `[rows, cols]`,
 /// row-major, `rows * cols * 2` bytes and not one byte more.
 pub const Bf16Matrix = struct {
@@ -1322,6 +1333,16 @@ pub const Model = struct {
     /// `groupedBatchProducts`.
     grouped_tables_pinned: cuda_context.PinnedHostBuffer = undefined,
     grouped_tables_open: bool = false,
+    /// Pinned host scratch: `gemv_group_ring` slots of the grouped decode
+    /// GEMV's three group tables, one slot per layer as the host walks them.
+    /// A slot may only be rewritten once the copy that read it has completed,
+    /// which `gemv_group_events` answers instead of assuming; see
+    /// `routedExpertSlabGrouped`.
+    gemv_groups_pinned: cuda_context.PinnedHostBuffer = undefined,
+    gemv_groups_open: bool = false,
+    gemv_group_events: [gemv_group_ring]?cuda_context.Event =
+        .{null} ** gemv_group_ring,
+    gemv_group_slot: usize = 0,
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
     /// Non-null when the loaded forward has a tier to read the routed experts
@@ -1769,6 +1790,14 @@ pub const Model = struct {
             self.grouped_tables_pinned.free();
             self.grouped_tables_open = false;
         }
+        if (self.gemv_groups_open) {
+            self.gemv_groups_pinned.free();
+            self.gemv_groups_open = false;
+        }
+        for (&self.gemv_group_events) |*slot| {
+            if (slot.*) |event| event.destroy();
+            slot.* = null;
+        }
         if (self.embed_ids.len > 0) {
             self.allocator.free(self.embed_ids);
             self.embed_ids = &[_]u32{};
@@ -2174,6 +2203,21 @@ pub const Model = struct {
             ),
         );
         self.grouped_tables_open = true;
+        // The grouped decode GEMV's table ring: `gemv_group_ring` slots of the
+        // three per-projection tables, page-rounded once for the whole ring.
+        self.gemv_groups_pinned = try cuda_context.PinnedHostBuffer.allocate(
+            std.mem.alignForward(
+                u64,
+                @as(u64, gemv_group_ring) * 3 *
+                    self.state.moe_gemv_groups.bytes,
+                4096,
+            ),
+        );
+        self.gemv_groups_open = true;
+        for (&self.gemv_group_events) |*slot| {
+            assert(slot.* == null);
+            slot.* = try cuda_context.Event.create();
+        }
         self.embed_bf16 = try self.allocator.alloc(
             u8,
             tokens * self.config.hidden_size * bf16_bytes_int,
@@ -4406,13 +4450,41 @@ pub const Model = struct {
                     top_k,
                 );
             } else {
-                for (batch) |expert| {
+                if (tokens == 1) {
+                    // Decode: one activation row per expert, so every expert of
+                    // the batch shares one launch per projection. The offset
+                    // `plan.first[expert]` is the pair index either way, so the
+                    // two forms read the same `route_pairs` entries and write
+                    // the same `moe_expert_out` rows.
+                    try self.routedExpertSlabGrouped(
+                        provider,
+                        layer.index,
+                        batch,
+                        plan,
+                        top_k,
+                    );
+                } else for (batch) |expert| {
                     try self.routedExpertSlabRows(provider, layer.index, expert, plan, tokens);
                 }
             }
             try provider.noteReads(provider.user, layer.index, batch);
             first = end;
         }
+    }
+
+    /// `count` `F32Group` records over one pinned table region.
+    ///
+    /// The region is page-aligned and every region starts on a multiple of the
+    /// record size (40 bytes, which divides the 1.2 KB table), so the cast's
+    /// alignment claim is a property of the two callers' arithmetic rather than
+    /// a hope; both assert it with `@alignCast`'s trap.
+    fn groupRecords(base: [*]u8, count: usize, group_bytes: u64) []gemv.F32Group {
+        assert(count > 0);
+        assert(group_bytes == gemv.f32_group_bytes);
+        assert(@intFromPtr(base) % @sizeOf(u64) == 0);
+
+        const records: [*]gemv.F32Group = @ptrCast(@alignCast(base));
+        return records[0..count];
     }
 
     /// One layer's routed pairs, transposed to expert-major order: the plan the
@@ -5074,6 +5146,225 @@ pub const Model = struct {
             1,
             rows,
         );
+    }
+
+    /// The routed MoE's **decode** form: one launch per projection for the
+    /// whole batch of experts instead of one per expert.
+    ///
+    /// The family this replaces is 1,440 launches a token (48 layers x 10
+    /// experts x 3 projections) at 80 blocks each for the 640x2560 gate and up,
+    /// i.e. 2.2 blocks per SM, at 16.652 ms for 1,327.1 MB - 79.7 GB/s, 18.7 %
+    /// of the 427 GB/s roofline. Every projection now carries its ten experts'
+    /// weight bytes in one launch, which is the shape that measured **1.91x**
+    /// (ten launches of n=640 at 95.7 GB/s against one of n=6400 at 182.9).
+    ///
+    /// **The arithmetic does not move.** `gemv_nvfp4_f32_split_grouped` runs
+    /// `gemv_nvfp4_f32_block` with the same warps and the same `blockIdx.x`, and
+    /// `blockIdx.y` only says which expert's matrix a block reads - the same
+    /// kind of change `blockIdx.y` already made for the row-batched form, and
+    /// bit-identical for the same reason (one test compares the bytes of every
+    /// group against one launch per expert). The k order, the weights and the
+    /// activation rows are the ones the per-expert form read.
+    ///
+    /// The scratch is **re-indexed, not resized**: gate lands in row `2 * slot`
+    /// of `moe_gate_up` and up in `2 * slot + 1` - the interleave
+    /// `moe_silu_mul` already reads - and the activation in row `slot` of
+    /// `moe_act`, where the per-expert form had every expert overwrite rows 0
+    /// and 1 because it ran one expert at a time. Both buffers hold
+    /// `forwardGroupedRows` (160 at one token) rows, so a batch of ten experts
+    /// fits ten times over.
+    ///
+    /// The group table is the one thing that must be built on the host: the
+    /// slab tier's device slot for an expert moves with every eviction, so the
+    /// base pointers can only be read **after** `prepare` placed them, exactly
+    /// as the grouped MMA's tables are. It is 1.2 KB per layer, one upload per
+    /// projection, and it goes through a ring of pinned slots because a pinned
+    /// source may not be rewritten until the copy that read it completed.
+    ///
+    /// **Measured, and the wall is the finding**: paired on one tree in one
+    /// session, the family went 1,440 -> **144 launches** and 18.2022 ->
+    /// **7.3946 ms** (72.9 -> 179.5 GB/s), and the audited device total fell
+    /// 54.98 -> 42.27 ms - yet the decode wall read **77.633 -> 77.500
+    /// ms/token** (-0.17 %). The 12.7 ms came off a path the step does not
+    /// wait on: the kernels are 42.27 ms of a 77.5 ms step, and what paces it
+    /// is the 33.4 ms expert fetch (268.2 MB at 8.0 GB/s) plus the host's
+    /// per-layer route readback (~540-630 us x 48). The lever is real and the
+    /// next one is not in this family.
+    fn routedExpertSlabGrouped(
+        self: *Model,
+        provider: ExpertProvider,
+        layer: u32,
+        batch: []const u32,
+        plan: RoutePlan,
+        top_k: u32,
+    ) !void {
+        assert(provider.purpose == .slab);
+        assert(layer < self.plan.layer_count);
+        assert(batch.len > 0 and batch.len <= provider.capacity);
+        assert(top_k > 0);
+
+        const stream = &self.ple.stream;
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        // One token, so the layer's pair list is its route: `route_pairs`' two
+        // halves are the token and the combine row of each of `top_k` pairs.
+        const pairs: u64 = top_k;
+        const group_bytes: u64 = gemv.f32_group_bytes;
+        // One region per projection, `capacity` records wide, in that order.
+        const width: u64 = @as(u64, provider.capacity) * group_bytes;
+        assert(self.state.moe_gemv_groups.bytes >= 3 * width);
+        assert(self.gemv_groups_open);
+        assert(self.gemv_groups_pinned.bytes >=
+            @as(u64, gemv_group_ring) * 3 * width);
+
+        // The slot's copy must have been read before the slot is rewritten. In
+        // steady state this is `gemv_group_ring` layers of GPU work behind the
+        // host and the query answers immediately; a synchronise here is the
+        // fallback, not the path.
+        const slot_index = self.gemv_group_slot;
+        assert(slot_index < gemv_group_ring);
+        self.gemv_group_slot = (slot_index + 1) % gemv_group_ring;
+        if (self.gemv_group_events[slot_index]) |event| {
+            if (!try event.completed()) {
+                try stream.synchronize();
+            }
+        }
+
+        const slot_base = self.gemv_groups_pinned.pointer +
+            @as(usize, slot_index) * @as(usize, 3 * width);
+        const gate_groups = groupRecords(slot_base, batch.len, group_bytes);
+        const up_groups = groupRecords(slot_base + width, batch.len, group_bytes);
+        const down_groups = groupRecords(slot_base + 2 * width, batch.len, group_bytes);
+
+        // The scratch bounds this form owns. They are views for the assert in
+        // `state.view`, and their pointers are what the records are offset
+        // from, so the address arithmetic and the bound cannot disagree.
+        const gate_up = self.state.moe_gate_up.view(
+            0,
+            @as(u64, 2 * batch.len) * intermediate * f32_bytes,
+        );
+        const act = self.state.moe_act.view(
+            0,
+            @as(u64, batch.len) * intermediate * f32_bytes,
+        );
+
+        for (batch, 0..) |expert, index| {
+            assert(plan.count[expert] == 1);
+            const first = plan.first[expert];
+            assert(@as(u64, first) + 1 <= pairs);
+            const source_row = self.route_pairs[first];
+            const destination_row = self.route_pairs[pairs + first];
+            const slab = try provider.slab(provider.user, layer, expert);
+            slab.gate.check();
+            slab.up.check();
+            slab.down.check();
+            if (slab.gate.rows != intermediate or slab.gate.cols != hidden or
+                slab.up.rows != intermediate or slab.up.cols != hidden or
+                slab.down.rows != hidden or slab.down.cols != intermediate)
+            {
+                return error.LayerNotBound;
+            } else {
+                assert(slab.down.rows == hidden);
+            }
+            const source = self.state.stream_in.view(
+                @as(u64, source_row) * hidden * f32_bytes,
+                @as(u64, hidden) * f32_bytes,
+            );
+            const destination = self.state.moe_expert_out.view(
+                @as(u64, destination_row) * hidden * f32_bytes,
+                @as(u64, hidden) * f32_bytes,
+            );
+            gate_groups[index] = .{
+                .w_packed = slab.gate.packed_weights.pointer,
+                .w_scales = slab.gate.scales.pointer,
+                .x = source.raw.pointer,
+                .y = gate_up.raw.pointer +
+                    @as(u64, 2 * index) * intermediate * f32_bytes,
+                .scale_2 = slab.gate.scale_2,
+                .pad = 0,
+            };
+            up_groups[index] = .{
+                .w_packed = slab.up.packed_weights.pointer,
+                .w_scales = slab.up.scales.pointer,
+                .x = source.raw.pointer,
+                .y = gate_up.raw.pointer +
+                    @as(u64, 2 * index + 1) * intermediate * f32_bytes,
+                .scale_2 = slab.up.scale_2,
+                .pad = 0,
+            };
+            down_groups[index] = .{
+                .w_packed = slab.down.packed_weights.pointer,
+                .w_scales = slab.down.scales.pointer,
+                .x = act.raw.pointer +
+                    @as(u64, index) * intermediate * f32_bytes,
+                .y = destination.raw.pointer,
+                .scale_2 = slab.down.scale_2,
+                .pad = 0,
+            };
+        }
+
+        // One copy per projection on the compute stream, in the order the
+        // launches read them: the stream orders the three tables against their
+        // launches, the ring orders the pinned source against the copies.
+        const table_bytes: u64 = @as(u64, batch.len) * group_bytes;
+        for (0..3) |projection| {
+            const offset = @as(u64, projection) * width;
+            const staged = cuda_context.PinnedHostBuffer{
+                .pointer = slot_base + offset,
+                .bytes = table_bytes,
+            };
+            const device = state_module.view(
+                &self.state.moe_gemv_groups,
+                offset,
+                table_bytes,
+            );
+            try stream.copy_h_to_d(&device, &staged, table_bytes);
+        }
+        const gate_device = state_module.view(&self.state.moe_gemv_groups, 0, table_bytes);
+        const up_device = state_module.view(&self.state.moe_gemv_groups, width, table_bytes);
+        const down_device = state_module.view(
+            &self.state.moe_gemv_groups,
+            2 * width,
+            table_bytes,
+        );
+        try gemv.launchGemvNvfp4F32SplitGrouped(
+            &self.gemv_kernels,
+            stream,
+            &gate_device,
+            intermediate,
+            hidden,
+            @intCast(batch.len),
+        );
+        try gemv.launchGemvNvfp4F32SplitGrouped(
+            &self.gemv_kernels,
+            stream,
+            &up_device,
+            intermediate,
+            hidden,
+            @intCast(batch.len),
+        );
+        // The gate/up interleave is the one `moe_silu_mul` already reads, so the
+        // activation is one launch over the batch's rows and needs no new
+        // kernel.
+        try moe.launchSiluMul(
+            &self.moe_kernels,
+            stream,
+            &gate_up.raw,
+            @intCast(batch.len),
+            intermediate,
+            &act.raw,
+        );
+        try gemv.launchGemvNvfp4F32SplitGrouped(
+            &self.gemv_kernels,
+            stream,
+            &down_device,
+            hidden,
+            intermediate,
+            @intCast(batch.len),
+        );
+        if (self.gemv_group_events[slot_index]) |event| {
+            try event.record(stream);
+        }
     }
 
     /// One packed NVFP4 projection of an expert's slab over `rows` activation

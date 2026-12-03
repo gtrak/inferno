@@ -636,6 +636,62 @@ gemv_nvfp4_f32_split_rows(const uint8_t *__restrict__ w_packed,
         y + static_cast<size_t>(destination) * static_cast<size_t>(n), n, k);
 }
 
+// One group of the grouped decode GEMV: a whole projection of one expert with
+// its activation row and its destination row resolved on the host.
+//
+// The five operands are exactly what one `gemv_nvfp4_f32_split` launch takes,
+// so a group cannot carry arithmetic the single launch did not have - only
+// addresses. `pad` keeps the record 40 bytes, which is what the host writes and
+// what `gemv.zig`'s `f32_group_bytes` asserts; the layout is the ABI between the
+// two and is checked on both sides.
+struct GemvF32Group {
+    const uint8_t *w_packed;
+    const uint8_t *w_scales;
+    const float *x;
+    float *y;
+    float scale_2;
+    uint32_t pad;
+};
+
+static_assert(sizeof(GemvF32Group) == 40, "the grouped GEMV's record is 40 bytes");
+
+// The **grouped** decode form: `blockIdx.y` selects the group, and each group's
+// block grid is `gemv_nvfp4_f32_block`'s, unchanged.
+//
+// Why the launch shape and not the arithmetic: the routed decode issued one
+// launch per (layer, expert, projection) - 1,440 per token - at 80 blocks for
+// the 640x2560 gate and up, i.e. 2.2 blocks per SM. The same bytes and the same
+// arithmetic in one launch carrying ten experts' weights measured **1.91x**
+// (10 launches of n=640 at 95.7 GB/s against 1 launch of n=6400 at 182.9
+// GB/s), so the concurrency the extra blocks pay for is real traffic and not
+// one launch's rows spread thinner (which is what stages 41/43 measured).
+//
+// The body is `gemv_nvfp4_f32_block<gemv_split_warps>`, the same template the
+// single-row split kernel runs, and `blockIdx.x` still selects the output rows
+// while the block's own row arithmetic is `row_slot`'s - so every output word is
+// bit-identical to the per-expert launch it replaces (`the grouped f32 nvfp4
+// gemv is bit-identical to one launch per expert`).
+//
+// The grid is `.x = rows / rows_per_block`, `.y = group count`, so `blockIdx.y`
+// is always a live group: there is no bounds check to write and none is
+// claimed.
+//
+// Measured (audit, one decode step, paired on the same tree and in the same
+// session): the family went **1,440 -> 144 launches** and **18.2022 -> 7.3946
+// ms** of device time for the same 1,327.1 MB, i.e. 72.9 -> **179.5 GB/s**
+// (17.1 % -> 42.0 % of the 427 GB/s roofline). The **decode wall did not move**
+// (77.633 -> 77.500 ms/token, -0.17 %): the step's kernels are 42.27 ms of a
+// 77.5 ms step, so the 12.7 ms the family gave back was off the critical path,
+// which the 33.4 ms expert fetch and the host's per-layer route readback pace.
+extern "C" __global__ void __launch_bounds__(gemv_split_threads)
+gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
+                             int n, int k) {
+    const GemvF32Group group = groups[static_cast<int>(blockIdx.y)];
+    gemv_nvfp4_f32_block<gemv_split_warps>(
+        group.w_packed, group.w_scales, group.scale_2,
+        group.x, group.y, n, k);
+}
+
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and
 // requantised dense layout): `y[n] = sum_k x[k] * w[n, k] * scale_inv[...]`.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)

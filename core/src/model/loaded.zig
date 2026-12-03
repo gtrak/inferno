@@ -10655,15 +10655,22 @@ test "a reservation short on state is refused, not carved" {
     // page-rounded), less the 4,096-row buffers they replace. This is also the
     // set of buffers the real-config carve reproduces byte for byte at context
     // 4,096 **and** at 262,144.
+    //
+    // +4,096 at I-096: `moe_gemv_groups`, the grouped decode GEMV's 1,200-byte
+    // group table, page-rounded, plus the 2,896 B that rounding moves into
+    // `forwardScratchAlignment`. Nothing is resized - the routed decode's
+    // scratch change is an index (`moe_gate_up` row `2e`/`2e+1`, `moe_act` row
+    // `e`), which both buffers already hold ten of.
     try std.testing.expectEqual(
-        @as(u64, 1_029_632_000),
+        @as(u64, 1_029_636_096),
         state,
     );
     // The forward scratch is the term that moved: 488,628,224 B at the 66-token
     // bound, 741,797,888 B at 448. Its per-token term is the one that fell, from
     // 7.06 MiB to 1.50 MiB.
+    // +4,096 at I-096: the grouped decode GEMV's group table and its rounding.
     try std.testing.expectEqual(
-        @as(u64, 894_119_936),
+        @as(u64, 894_124_032),
         placement.forwardBufferBytes(layout),
     );
     try std.testing.expectEqual(
@@ -10679,7 +10686,7 @@ test "a reservation short on state is refused, not carved" {
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
     // against the plan's 1,130,295,296 B, 1,080,606,720 B short.
-    try std.testing.expectEqual(@as(u64, 1_130_295_296), kv + state);
+    try std.testing.expectEqual(@as(u64, 1_130_299_392), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

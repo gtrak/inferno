@@ -19,6 +19,7 @@
 const std = @import("std");
 
 const moe = @import("../kernels/moe.zig");
+const gemv = @import("../kernels/gemv.zig");
 const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
 
 const assert = std.debug.assert;
@@ -803,6 +804,17 @@ pub fn forwardGroupedTableBytes() u64 {
     return bytes;
 }
 
+/// Bytes the grouped decode GEMV's group table occupies: one `F32Group` record
+/// per expert for each of gate, up and down. The record size is `kernels/
+/// gemv.zig`'s `f32_group_bytes`, which is asserted equal to the CUDA struct's
+/// `sizeof` on both sides of the ABI, so the plan cannot drift from the kernel.
+pub fn forwardGemvGroupBytes() u64 {
+    assert(num_experts_per_tok > 0);
+    assert(gemv.f32_group_bytes > 0);
+
+    return @as(u64, 3) * num_experts_per_tok * gemv.f32_group_bytes;
+}
+
 /// Bytes of forward scratch that do not scale with the token bound: one bf16
 /// head row (staging, not a result), the argmax cells, the selected-slot query
 /// gathers, the two hit tables, the routed MoE's weight tables, the n-gram id
@@ -903,7 +915,10 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
         // 18,156 -> 26,028. The carve's equality assert is what a wrong value
         // fails on, and it reproduces the carve exactly at 4,096 **and** at
         // 262,144.
-        .slot => 26_028,
+        //
+        // +2,896 at I-096: the grouped decode GEMV's group table is 1,200 B of
+        // raw `F32Group` records, which `push` rounds to one page.
+        .slot => 28_924,
         // Measured against the exact buffer table at 70 tokens, the bound this
         // layout's own bytes fit; `moe_route` is 80 B/token here too, which
         // rounds 5,600 B to 8,192 (+2,592).
@@ -911,7 +926,7 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
         // -6,132 for I-083's union buffers, the same term the `.slot` layout
         // takes: they are the same buffers either way, and +3,788 for I-084's
         // capped 32,816-row ones.
-        .expert => 47_452,
+        .expert => 50_348,
     };
 }
 
@@ -976,7 +991,8 @@ pub fn forwardBufferBytesAt(layout: CombineLayout, tokens: u32) u64 {
     return forwardScratchPerToken(layout) * @as(u64, tokens) +
         forward_scratch_fixed + forwardScoresBytes(tokens) +
         forwardScratchAlignment(layout) + forwardGroupedBytes(tokens) +
-        forwardGroupedScheduleBytes(tokens) + forwardGroupedTableBytes();
+        forwardGroupedScheduleBytes(tokens) + forwardGroupedTableBytes() +
+        forwardGemvGroupBytes();
 }
 
 /// Bytes one rank's forward activation buffers occupy at `layout`'s chunk.
@@ -1747,7 +1763,9 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     // +3,763,460 B net at I-084, which is the capped union gather's +63,199,232 B
     // *less* the eight 6,703,080 B per-token chunks the expert-parallel bound gave
     // up to pay for it (67 -> 59 tokens; see the derivation above).
-    try std.testing.expectEqual(@as(u64, 1_745_843_268), rank.state_bytes);
+    // +4,096 B at I-096: the grouped decode GEMV's 1,200-byte group table plus
+    // its page rounding, which soaks a further 2,896 B of alignment term.
+    try std.testing.expectEqual(@as(u64, 1_745_847_364), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
         @as(u32, 2_611),
