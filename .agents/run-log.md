@@ -1184,3 +1184,34 @@ quantities I had been comparing. The 448-in-place-of-6 control reads 98 % either
 
 That is a measured property of 4-bit **activations** — a trade **not** in the closed quality ceiling — so it is a user decision, not a merge
 decision. Flag stays off by default; the default path reproduces exactly.
+
+## Stage 59 — the grouped MMA measured: 9.8x on the term, 1.6 % on the chunk, and the estimate's premise was wrong
+
+**Lane AW**, box otherwise idle, fingerprint recorded per run, one id list for both sides (448 ids of `README.md`: 409 experts/layer, **12,756
+cold slab fetches** per chunk — far more diverse than prompt A's 3,617).
+
+| | flag off (W4A16 GEMV) | flag on (grouped in-place MMA) |
+|---|---:|---:|
+| prefill 448-chunk, run 1 / run 2 median | 8,880.5 / 8,902.9 ms | **8,748.5 / 8,748.0 ms** |
+| per token | 19.83 ms | **19.52 ms** (+1.6 %) |
+| expert family, useful MAC/s | 253.9 GMAC/s | **2,483 GMAC/s — 9.8×** |
+| expert family, % of the 192.0 TFLOPS peak | 0.26 % | **2.6 % useful, 6.7 % padded** (MMA kernel alone 17.65 TFLOPS = 9.2 %) |
+| launches / chunk | 72,223 | **27,807** (expert family 52,408 -> 7,944) |
+| rows per expert launch | 10.95, no padding | 10.95 useful, **108 per batch launch padded to 263.5 = 2.44×** |
+| fetch span / chunk | 5.15-5.24 s | 5.11-5.24 s (unchanged - nothing is repacked) |
+| cold slab fetches / chunk | 12,756 = 35.3 GB | 12,689 = 35.1 GB |
+| **J/token (gpu)** | **1.634** | **1.180 (-27.8 %)** |
+| avg GPU power | 82.9 W | 60.4 W |
+
+**The premise of my estimate was wrong: the 3.46 s expert term is a FETCH term, not a compute term.** The family did exactly what was priced -
+9.8× in device time, −3.73 s - and the chunk moved **−143 ms (−1.6 %)**, because that chunk pulls 35.3 GB at 6.7 GB/s = **5.2 s of copy span**
+and the host-measured **MoE lap is 15.9 -> 15.7 ms/token = 7.0 s of an 8.8 s chunk on BOTH sides**. Removing compute removes what the copy was
+hiding behind: overlapped 8.8 -> 6.8 ms/token, **exposed 2.9 -> 4.9**. So 3.7 s of arithmetic bought 143 ms of wall and −28 % of energy.
+
+Decode: 93.84 -> 98.35 ms/token (**+4.8 %**) though the 1-token launch profile is **byte-identical** (4,110 launches, zero grouped launches) -
+the whole delta is +9.7 % cold slabs entering the burst (4,213 -> 4,620/token) because a grouped prefill leaves the pool holding a different slab
+set. A carry-over defect, not a kernel change.
+
+**The rule this installs:** at a 448-token chunk the lever is **fewer slab bytes per token**, not a faster GEMM. Chunk size (16,384 = 36× fewer
+fetches per token), hot/cold split, and VRAM freed for the pool are what this engine needs next; a faster expert GEMM only pays once the copy is no
+longer the thing it hides behind.
