@@ -29,7 +29,7 @@ use super::fingerprint::{Fingerprint, GitFingerprint};
 use super::ledger::{self, LedgerError, LedgerRecord, Outcome, now_unix_s};
 use super::lock::{GpuLock, LockError};
 use super::summary::{self, SummaryError};
-use super::watchdog::{Breach, MemoryUsage, WatchReport, Watchdog};
+use super::watchdog::{Breach, MemoryCaps, MemoryUsage, WatchReport, Watchdog};
 use super::{ConfigError, PerfPaths, RunConfig};
 
 /// Reads the environment around a run.
@@ -76,6 +76,19 @@ pub trait SampleSource {
     /// a source that measures that returns it here. The default is silence, so
     /// a scenario that has nothing to add writes no field.
     fn notes(&self) -> Option<String> {
+        None
+    }
+
+    /// What this scenario's plan needs on the device it drives, in bytes, once
+    /// [`SampleSource::prepare`] has run — and `None` for a scenario that opens
+    /// no plan.
+    ///
+    /// It exists so the VRAM cap can be derived instead of guessed: the plan
+    /// fills the card to within the driver's own residency, so a literal cap
+    /// below the plan kills a legitimate run. The harness consents to this
+    /// number (plus [`crate::perf::PLAN_VRAM_ALLOWANCE_BYTES`]) when no explicit
+    /// cap was given, and refuses a run whose explicit cap is below it.
+    fn vram_requirement_bytes(&self) -> Option<u64> {
         None
     }
 }
@@ -198,6 +211,20 @@ impl Harness {
             return self.finish_locked(source, lock, record, &ledger_path);
         }
 
+        // The cap is decided here, after the plan exists and before the first
+        // warm-up pass: the plan's own number is the only one that can be right
+        // for a chunk of any size, and a cap below it is a refusal, not a kill.
+        let caps = match self.resolve_caps(source) {
+            Ok(caps) => caps,
+            Err(refusal) => {
+                let mut record = self.base_record(source.name());
+                record.outcome = Outcome::Refused;
+                record.code = Some(refusal.code.to_owned());
+                record.void_reason = Some(refusal.reason);
+                return self.finish_locked(source, lock, record, &ledger_path);
+            }
+        };
+
         for _ in 0..self.config.warmup {
             // Warm-up passes are GPU work but not measurements: they run through
             // the no-op meter so they cannot leak into the panel's samples.
@@ -236,7 +263,7 @@ impl Harness {
         let stop = Arc::new(AtomicBool::new(false));
         let breach_slot: Arc<Mutex<Option<Breach>>> = Arc::new(Mutex::new(None));
         let report_slot: Arc<Mutex<Option<WatchReport>>> = Arc::new(Mutex::new(None));
-        let watchdog = Watchdog::new(self.config.caps);
+        let watchdog = Watchdog::new(caps);
         let interval = self.config.poll_interval;
         let exit_on_breach = self.config.exit_on_breach;
         let memory = Arc::clone(&self.memory);
@@ -363,6 +390,57 @@ impl Harness {
         self.finish_locked(source, lock, record, &ledger_path)
     }
 
+    /// The caps this run is watched against.
+    ///
+    /// An explicit `--vram-cap-gib` is the operator's number and wins; without
+    /// one the per-device cap is the plan's own budget plus
+    /// [`crate::perf::PLAN_VRAM_ALLOWANCE_BYTES`], which is what a chunk of any
+    /// size actually needs. A source with no plan keeps
+    /// [`crate::perf::DEFAULT_VRAM_CAP_BYTES`].
+    ///
+    /// A cap that is below the plan is refused here, before a warm-up pass, so
+    /// the ledger records `outcome: "refused"` with both numbers instead of
+    /// killing a run inside its first sample — which is what the literal 15.5
+    /// GiB did to every 448-token chunk: 16,642,998,272 B against the
+    /// 17,051,484,160 B a 448-token chunk needs (I-082).
+    fn resolve_caps(&self, source: &dyn SampleSource) -> Result<MemoryCaps, CapRefusal> {
+        assert!(self.config.samples >= crate::perf::MIN_SAMPLES);
+        assert!(self.config.caps.rss_bytes > 0);
+
+        let requirement = source
+            .vram_requirement_bytes()
+            .map(|planned| planned.saturating_add(crate::perf::PLAN_VRAM_ALLOWANCE_BYTES));
+        let vram_bytes = match (self.config.vram_cap, requirement) {
+            (Some(explicit), _) => explicit,
+            (None, Some(required)) => required,
+            (None, None) => self.config.caps.vram_bytes,
+        };
+        if let Some(required) = requirement
+            && vram_bytes < required
+        {
+            return Err(CapRefusal {
+                code: CAP_BELOW_PLAN_CODE,
+                reason: format!(
+                    "the plan needs {required} B of VRAM on this device (the plan's own \
+                     budget plus {} B of driver allowance) and the cap is {vram_bytes} B; \
+                     raise --vram-cap-gib or drop it so the cap follows the plan",
+                    crate::perf::PLAN_VRAM_ALLOWANCE_BYTES
+                ),
+            });
+        }
+        if self.config.vram_cap.is_none()
+            && let Some(required) = requirement
+        {
+            // The ledger has no field for the caps, so the derived one is said
+            // out loud: a number the harness chose must be quotable.
+            eprintln!("perfbench: vram cap derived from the plan: {required} B");
+        }
+        Ok(MemoryCaps {
+            rss_bytes: self.config.caps.rss_bytes,
+            vram_bytes,
+        })
+    }
+
     /// Releases the source's GPU resources, then the lock, then writes the
     /// ledger line. The order is the lock's whole point: freeing the model is a
     /// driver call and belongs inside the same critical section as the timing.
@@ -435,6 +513,18 @@ fn summary_code(error: &SummaryError) -> &'static str {
     }
 }
 
+/// The ledger code of a run whose VRAM cap is below what its plan needs.
+pub const CAP_BELOW_PLAN_CODE: &str = "vram-cap-below-plan";
+
+/// A run the harness will not start because its cap cannot hold its plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapRefusal {
+    /// The ledger's `code`.
+    code: &'static str,
+    /// The ledger's `void_reason`, naming both numbers.
+    reason: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +590,7 @@ mod tests {
         durations: VecDeque<Duration>,
         delay: Duration,
         lock_to_observe: Option<std::path::PathBuf>,
+        vram_requirement: Option<u64>,
         prepare_calls: AtomicUsize,
         sample_calls: AtomicUsize,
         release_calls: AtomicUsize,
@@ -511,6 +602,7 @@ mod tests {
                 durations: durations.into(),
                 delay: Duration::ZERO,
                 lock_to_observe: None,
+                vram_requirement: None,
                 prepare_calls: AtomicUsize::new(0),
                 sample_calls: AtomicUsize::new(0),
                 release_calls: AtomicUsize::new(0),
@@ -525,6 +617,13 @@ mod tests {
 
         fn observing_lock(mut self, path: std::path::PathBuf) -> FakeSource {
             self.lock_to_observe = Some(path);
+            self
+        }
+
+        /// A source whose prepared plan needs `bytes` on the device, the way a
+        /// real-checkpoint scenario reports the placement's own budget.
+        fn planning(mut self, bytes: u64) -> FakeSource {
+            self.vram_requirement = Some(bytes);
             self
         }
     }
@@ -568,6 +667,10 @@ mod tests {
             meter.end(start, elapsed, SampleFacts::default());
             Ok(duration)
         }
+
+        fn vram_requirement_bytes(&self) -> Option<u64> {
+            self.vram_requirement
+        }
     }
 
     fn config(samples: usize) -> RunConfig {
@@ -578,6 +681,7 @@ mod tests {
                 rss_bytes: u64::MAX,
                 vram_bytes: u64::MAX,
             },
+            vram_cap: None,
             poll_interval: Duration::from_millis(1),
             exit_on_breach: false,
         }
@@ -589,13 +693,21 @@ mod tests {
         before: Fingerprint,
         after: Fingerprint,
     ) -> Harness {
+        harness_with_memory(directory, config, before, after, MemoryUsage::default())
+    }
+
+    fn harness_with_memory(
+        directory: &TempDirectory,
+        config: RunConfig,
+        before: Fingerprint,
+        after: Fingerprint,
+        usage: MemoryUsage,
+    ) -> Harness {
         Harness::new(
             directory.perf_paths(),
             config,
             Box::new(FakeEnvironment::new(vec![before, after])),
-            Arc::new(FakeMemory {
-                usage: MemoryUsage::default(),
-            }),
+            Arc::new(FakeMemory { usage }),
         )
     }
 
@@ -852,6 +964,113 @@ mod tests {
         assert_eq!(Some("foreign-tenant".to_owned()), report.record.code);
         assert_eq!(0, source.sample_calls.load(Ordering::Relaxed));
         assert!(report.timing().is_none());
+    }
+
+    #[test]
+    fn an_explicit_vram_cap_below_the_plan_is_refused_before_the_first_sample() {
+        // I-082: 15.5 GiB against a 448-token chunk's 16,659,775,488 B killed a
+        // legitimate run inside its first sample. A cap below the plan is now a
+        // refusal with both numbers in the ledger.
+        let directory = TempDirectory::new("cap-below-plan");
+        let fingerprint = sample_fingerprint();
+        let mut configuration = config(MIN_SAMPLES);
+        configuration.vram_cap = Some(1_000);
+        let harness = harness(&directory, configuration, fingerprint.clone(), fingerprint);
+        let mut source = FakeSource::new(Vec::new()).planning(2_000);
+        let report = harness.run(&mut source).expect("the refusal is recorded");
+
+        assert_eq!(Outcome::Refused, report.record.outcome);
+        assert_eq!(Some(CAP_BELOW_PLAN_CODE.to_owned()), report.record.code);
+        let reason = report
+            .record
+            .void_reason
+            .as_ref()
+            .expect("a refusal reason");
+        let needed = 2_000 + crate::perf::PLAN_VRAM_ALLOWANCE_BYTES;
+        assert!(
+            reason.contains(&needed.to_string()),
+            "the reason names what the plan needs: {reason}"
+        );
+        assert!(
+            reason.contains("1000 B"),
+            "the reason names the cap: {reason}"
+        );
+        assert_eq!(0, source.sample_calls.load(Ordering::Relaxed));
+        assert_eq!(1, source.release_calls.load(Ordering::Relaxed));
+        assert!(report.timing().is_none(), "a refusal emits no timing");
+        assert!(report.record.samples_ms.is_empty());
+    }
+
+    #[test]
+    fn the_vram_cap_follows_the_plan_when_none_is_given() {
+        // The plan fills the card, so its own number plus the allowance is the
+        // only cap that consents to a legitimate run. The old 15.5 GiB literal
+        // is below it, and this usage figure is above that literal.
+        let directory = TempDirectory::new("cap-from-plan");
+        let fingerprint = sample_fingerprint();
+        let plan_bytes = 16_514_613_248_u64;
+        let usage = MemoryUsage {
+            rss_bytes: 1,
+            devices: vec![crate::perf::watchdog::DeviceMemory {
+                index: 0,
+                used_bytes: plan_bytes + crate::perf::PLAN_VRAM_ALLOWANCE_BYTES - 1,
+            }],
+        };
+        let harness = harness_with_memory(
+            &directory,
+            config(MIN_SAMPLES),
+            fingerprint.clone(),
+            fingerprint,
+            usage,
+        );
+        let mut source =
+            FakeSource::new((1..=6).map(Duration::from_millis).collect()).planning(plan_bytes);
+        let report = harness.run(&mut source).expect("the run is recorded");
+
+        assert_eq!(Outcome::Reported, report.record.outcome);
+        assert_eq!(6, report.record.samples_ms.len());
+        assert!(
+            plan_bytes + crate::perf::PLAN_VRAM_ALLOWANCE_BYTES
+                > crate::perf::DEFAULT_VRAM_CAP_BYTES,
+            "the derived cap must sit above the literal this fix removes"
+        );
+    }
+
+    #[test]
+    fn a_run_that_grows_past_the_plan_derived_cap_is_still_killed() {
+        // The mutation: the same plan, one byte past the allowance. The cap
+        // consents to the plan and to nothing beyond it.
+        let directory = TempDirectory::new("cap-derived-breach");
+        let fingerprint = sample_fingerprint();
+        let plan_bytes = 16_514_613_248_u64;
+        let usage = MemoryUsage {
+            rss_bytes: 1,
+            devices: vec![crate::perf::watchdog::DeviceMemory {
+                index: 0,
+                used_bytes: plan_bytes + crate::perf::PLAN_VRAM_ALLOWANCE_BYTES + 1,
+            }],
+        };
+        let harness = harness_with_memory(
+            &directory,
+            config(MIN_SAMPLES),
+            fingerprint.clone(),
+            fingerprint,
+            usage,
+        );
+        let mut source = FakeSource::with_delay(
+            (1..=6).map(Duration::from_millis).collect(),
+            Duration::from_millis(100),
+        )
+        .planning(plan_bytes);
+        let report = harness.run(&mut source).expect("the kill is recorded");
+
+        assert_eq!(Outcome::Killed, report.record.outcome);
+        assert_eq!(Some("memory-cap".to_owned()), report.record.code);
+        let reason = report.record.void_reason.as_ref().expect("a breach reason");
+        assert!(
+            reason.contains(&(plan_bytes + crate::perf::PLAN_VRAM_ALLOWANCE_BYTES).to_string()),
+            "the breach names the derived cap: {reason}"
+        );
     }
 
     #[test]

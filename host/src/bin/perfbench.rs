@@ -26,6 +26,15 @@
 //! Each sample resets the model first, outside the timer, so a sample is one
 //! independent call rather than the continuation of the previous one.
 //!
+//! # The VRAM cap follows the plan
+//!
+//! `--vram-cap-gib` defaults to nothing: the run's cap is the plan's own budget
+//! for the device it drives plus `PLAN_VRAM_ALLOWANCE` for the driver residency
+//! the budget never saw. A literal cannot be right for every chunk — the plan
+//! fills the card, and 15.5 GiB killed every 448-token run for using 16.6 GB
+//! (I-082) — so an explicit `--vram-cap-gib` below the plan is now a refusal
+//! with both numbers in the ledger, not a kill inside the first sample.
+//!
 //! # The efficiency panel
 //!
 //! Alongside the timing, `perfbench` opens the efficiency meter
@@ -48,8 +57,8 @@ use inferno_host::perf::efficiency::{EfficiencySampler, MIN_SAMPLE_INTERVAL, Nvm
 use inferno_host::perf::local::LocalEnvironment;
 use inferno_host::perf::summary::Spread;
 use inferno_host::perf::{
-    EXIT_NOT_REPORTED, EfficiencySummary, Harness, MemoryCaps, Outcome, PerfPaths, RunConfig,
-    SampleFacts, SampleMeter, SampleSource,
+    DEFAULT_VRAM_CAP_BYTES, EXIT_NOT_REPORTED, EfficiencySummary, Harness, MemoryCaps, Outcome,
+    PerfPaths, RunConfig, SampleFacts, SampleMeter, SampleSource,
 };
 
 /// One expert slab's image bytes (the checkpoint's twelve records), the unit
@@ -131,9 +140,13 @@ struct Cli {
     /// RSS cap in GiB. A breach kills the run.
     #[arg(long, default_value_t = 56.0)]
     rss_cap_gib: f64,
-    /// Per-device VRAM cap in GiB. A breach kills the run.
-    #[arg(long, default_value_t = 15.5)]
-    vram_cap_gib: f64,
+    /// Per-device VRAM cap in GiB. A breach kills the run. **Omit it and the
+    /// cap follows the plan**: the plan fills the card, so a literal below it
+    /// kills a legitimate chunk size, which is what 15.5 GiB did to every
+    /// 448-token run. An explicit value is still enforced as given, and a run
+    /// whose plan needs more than it is refused before the first sample.
+    #[arg(long, value_name = "GIB")]
+    vram_cap_gib: Option<f64>,
     /// Watchdog poll interval in milliseconds.
     #[arg(long, default_value_t = 1000)]
     poll_ms: u64,
@@ -159,8 +172,12 @@ fn run(cli: Cli) -> Result<u8, String> {
         warmup: cli.warmup,
         caps: MemoryCaps {
             rss_bytes: gib_to_bytes(cli.rss_cap_gib, "rss-cap-gib")?,
-            vram_bytes: gib_to_bytes(cli.vram_cap_gib, "vram-cap-gib")?,
+            vram_bytes: DEFAULT_VRAM_CAP_BYTES,
         },
+        vram_cap: cli
+            .vram_cap_gib
+            .map(|gib| gib_to_bytes(gib, "vram-cap-gib"))
+            .transpose()?,
         poll_interval: Duration::from_millis(cli.poll_ms.max(1)),
         // A cap breach is a kill, not a warning: the watchdog thread writes its
         // killed ledger line and exits before the in-flight sample can continue.
@@ -561,6 +578,17 @@ impl SampleSource for CheckpointScenario {
         self.model = None;
         self.devices.clear();
         self.plan = None;
+    }
+
+    /// The plan's own per-device budget, so the watchdog consents to what the
+    /// chunk needs rather than to a literal. `vram_bytes` is what the placement
+    /// planned against for this rank (the pre-module free VRAM it saw), which is
+    /// the number that makes a 448-token chunk legal at 15.9 GiB of a 16 GiB
+    /// card. A plan that did not answer is a cap that falls back, never a zero.
+    fn vram_requirement_bytes(&self) -> Option<u64> {
+        let plan = self.plan.as_ref()?;
+        let rank_plan = plan.rank_plan(self.rank).ok()?;
+        Some(rank_plan.vram_bytes).filter(|bytes| *bytes > 0)
     }
 
     fn sample(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
