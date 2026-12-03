@@ -3401,7 +3401,7 @@ fn gatherExperts(
         }
         const offset: u64 = @as(u64, peer) * per_rank * tokens * hidden * 4;
         const source = view(
-            &f.models[peer].state.moe_expert_out.raw,
+            &f.models[peer].state.moe_expert_out,
             offset,
             slot_bytes,
         );

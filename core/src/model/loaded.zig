@@ -1102,11 +1102,11 @@ const AttentionHost = struct {
             entry
         else
             return BindError.MissingTensor;
-        try model.download(&state.stream_in.raw, self.stream_in);
+        try model.download(&state.stream_in, self.stream_in);
         try model.download(&state.index_projected, self.index_projected);
         try model.download(&state.index_selected, self.selected);
         try model.download(&state.stream_out, self.block);
-        try model.downloadWidened(&state.stream_bf16.raw, self.index_hidden);
+        try model.downloadWidened(&state.stream_bf16, self.index_hidden);
         try model.downloadWidened(&state.attn_query_bf16, self.query);
         try model.downloadWidened(&state.attn_out, self.attend);
         // The device's indexer query buffer is `[rows][index_heads][index_dim]`
@@ -2017,9 +2017,9 @@ pub const Model = struct {
             .head_rows = per_rank,
             .expert_first = 0,
             .expert_count = 1,
-            .dense_slice = self.exec_model.state.stream_bf16.raw,
-            .shared_gate_up_slice = self.exec_model.state.stream_bf16.raw,
-            .shared_act_slice = self.exec_model.state.stream_bf16.raw,
+            .dense_slice = self.exec_model.state.stream_bf16,
+            .shared_gate_up_slice = self.exec_model.state.stream_bf16,
+            .shared_act_slice = self.exec_model.state.stream_bf16,
             .head_slice = self.head.?.data,
             .gather_dense = struct {
                 fn refuse(
@@ -2998,7 +2998,7 @@ pub const Model = struct {
         );
         // The MLP block's mix, over the residual the injection produced.
         try self.exec_model.runLoadedMix(layer, .mlp, tokens);
-        try self.download(&self.exec_model.state.stream_in.raw, scratch.mixed);
+        try self.download(&self.exec_model.state.stream_in, scratch.mixed);
         const hc_mlp = try self.hcOracle(.mlp, layer, tokens, scratch.hyper_after);
         defer hc_mlp.deinit();
         const mlp_error = relativeRms(scratch.mixed, hc_mlp.mixed);
@@ -4583,7 +4583,7 @@ pub const Model = struct {
         };
         try self.exec_model.runLoadedInject(layer, .attn, tokens);
         try self.exec_model.runLoadedMix(layer, .mlp, tokens);
-        try self.download(&self.exec_model.state.stream_in.raw, input_host);
+        try self.download(&self.exec_model.state.stream_in, input_host);
         const provider = if (self.forward_provider) |*stored|
             stored
         else
@@ -6209,7 +6209,7 @@ pub const Model = struct {
         // The rows derived here and the rows the state carved are one
         // statement, so a layout this file has not followed stops here instead
         // of reading another slot's bytes.
-        assert(self.exec_model.state.moe_expert_out.raw.bytes ==
+        assert(self.exec_model.state.moe_expert_out.bytes ==
             state_module.allocationBytes(
                 @as(u64, combine_rows) *
                     @as(u64, self.exec_model.state.tokens_max) * hidden * 4,
@@ -6222,7 +6222,7 @@ pub const Model = struct {
         const weight_host = allocator.alloc(f32, @as(usize, tokens) * top_k) catch
             return BindError.OutOfMemory;
         defer allocator.free(weight_host);
-        try self.download(&self.exec_model.state.moe_expert_out.raw, product_host);
+        try self.download(&self.exec_model.state.moe_expert_out, product_host);
         try self.download(&self.exec_model.state.moe_weights, weight_host);
         @memset(arena.routed_device, 0);
         for (0..tokens) |token| {

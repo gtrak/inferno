@@ -34,8 +34,6 @@ const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
 const ple = @import("../kernels/ple.zig");
 const state_module = @import("state.zig");
-// Buffers whose element dtype is part of their type (I-079).
-const typed = @import("../hw/api.zig").typed_buffer;
 
 const assert = std.debug.assert;
 
@@ -2328,7 +2326,7 @@ pub const Model = struct {
                 .loaded => assert(self.plan.layer(index).has_ple == false),
             }
         }
-        try self.hyperMix(index, .attn, tokens, &self.state.stream_in.raw);
+        try self.hyperMix(index, .attn, tokens, &self.state.stream_in);
         if (self.probe) |probe| {
             try self.capture(
                 &self.state.injection,
@@ -2364,10 +2362,10 @@ pub const Model = struct {
         } else {
             assert(self.probe == null);
         }
-        try self.hyperMix(index, .mlp, tokens, &self.state.stream_in.raw);
+        try self.hyperMix(index, .mlp, tokens, &self.state.stream_in);
         if (self.probe) |probe| {
             try self.capture(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 probe.moe_input,
                 tokens,
                 self.config.hidden_size,
@@ -2730,7 +2728,7 @@ pub const Model = struct {
             &self.glue_kernels,
             self.ple.stream.handle,
             self.state.mixed.pointer,
-            self.state.stream_bf16.raw.pointer,
+            self.state.stream_bf16.pointer,
             tokens * self.config.hidden_size,
         );
     }
@@ -2828,7 +2826,7 @@ pub const Model = struct {
         const rows: u32 = loaded.head.rows;
         const hidden: u64 = self.config.hidden_size;
         const x = state_module.view(
-            &self.state.stream_bf16.raw,
+            &self.state.stream_bf16,
             @as(u64, token) * hidden * bf16_bytes,
             hidden * bf16_bytes,
         );
@@ -2892,7 +2890,7 @@ pub const Model = struct {
                 &self.gemv_kernels,
                 &self.ple.stream,
                 &loaded.head.data,
-                &self.state.stream_bf16.raw,
+                &self.state.stream_bf16,
                 null,
                 &self.state.logits,
                 null,
@@ -2908,7 +2906,7 @@ pub const Model = struct {
                 &self.gemv_kernels,
                 &self.ple.stream,
                 &loaded.head.data,
-                &self.state.stream_bf16.raw,
+                &self.state.stream_bf16,
                 null,
                 &self.state.logits,
                 null,
@@ -2977,7 +2975,7 @@ pub const Model = struct {
             @memcpy(self.embed_bf16[token * row_bytes ..][0..row_bytes], row);
         }
         try self.state.uploadRaw(
-            &self.state.stream_bf16.raw,
+            &self.state.stream_bf16,
             self.embed_bf16[0 .. ids.len * row_bytes],
         );
     }
@@ -3004,7 +3002,7 @@ pub const Model = struct {
         const streams: u32 = self.config.hc_count;
         for (0..tokens) |token| {
             const row = state_module.view(
-                &self.state.stream_bf16.raw,
+                &self.state.stream_bf16,
                 @as(u64, token) * hidden * bf16_bytes,
                 @as(u64, hidden) * bf16_bytes,
             );
@@ -3088,7 +3086,7 @@ pub const Model = struct {
             self.embed_host[0..values],
             self.embed_bf16[0 .. values * bf16_bytes_int],
         );
-        try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
+        try self.state.uploadF32(&self.state.stream_in, self.embed_host[0..values]);
 
         var timer = try std.time.Timer.start();
         try self.gdnBlock(index, tokens, false);
@@ -3143,7 +3141,7 @@ pub const Model = struct {
             self.embed_host[0..values],
             self.embed_bf16[0 .. values * bf16_bytes_int],
         );
-        try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
+        try self.state.uploadF32(&self.state.stream_in, self.embed_host[0..values]);
         try self.uploadPositions(tokens, 0);
         try self.attentionBlock(index, tokens, 0);
         if (guards.enabled()) {
@@ -3256,7 +3254,7 @@ pub const Model = struct {
         const layer = loaded.layer(index) orelse return error.LayerNotBound;
         const target = switch (which) {
             .attn => &self.state.mixed,
-            .mlp => &self.state.stream_in.raw,
+            .mlp => &self.state.stream_in,
         };
         try self.hyperMixLoaded(layer, which, tokens, target);
     }
@@ -3493,14 +3491,14 @@ pub const Model = struct {
         }
         if (tokens == 1) {
             try self.denseF32Row(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 router,
                 &self.state.moe_logits,
                 1.0,
             );
         } else {
             try self.denseF32(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 router,
                 &self.state.moe_logits,
                 tokens,
@@ -3593,12 +3591,12 @@ pub const Model = struct {
         try glue.launchMoeCombine(
             &self.glue_kernels,
             self.ple.stream.handle,
-            self.state.moe_expert_out.raw.pointer,
+            self.state.moe_expert_out.pointer,
             index,
             self.state.moe_weights.pointer,
             self.state.moe_shared_out.pointer,
             logit.pointer,
-            self.state.stream_in.raw.pointer,
+            self.state.stream_in.pointer,
             out.pointer,
             tokens,
             self.config.hidden_size,
@@ -3720,7 +3718,7 @@ pub const Model = struct {
         try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
         assert(self.state.stream_out.bytes >=
             @as(u64, tokens) * hidden * 4);
-        assert(self.state.moe_expert_out.raw.bytes >=
+        assert(self.state.moe_expert_out.bytes >=
             @as(u64, self.state.combine_layout.rows(
                 self.config.num_experts,
                 self.config.num_experts_per_tok,
@@ -4677,7 +4675,8 @@ pub const Model = struct {
         // at most once.
         const single = rows == 1;
         const source = if (single)
-            self.state.stream_in.view(
+            state_module.view(
+                &self.state.stream_in,
                 @as(u64, self.route_pairs[first]) * hidden * 4,
                 @as(u64, hidden) * 4,
             )
@@ -4694,7 +4693,8 @@ pub const Model = struct {
             @as(u64, rows) * 4,
         );
         const down = if (single)
-            self.state.moe_expert_out.view(
+            state_module.view(
+                &self.state.moe_expert_out,
                 @as(u64, self.route_pairs[pairs + first]) * hidden * 4,
                 @as(u64, hidden) * 4,
             )
@@ -4705,15 +4705,18 @@ pub const Model = struct {
         // `intermediate`-wide pair — so the shared expert and the routed expert
         // still spell the activation once, and the batched form needs no second
         // layout: the row stride is the whole difference.
-        const gate_up = self.state.moe_gate_up.view(
+        const gate_up = state_module.view(
+            &self.state.moe_gate_up,
             0,
             @as(u64, rows) * 2 * intermediate * 4,
         );
-        const up = self.state.moe_gate_up.view(
+        const up = state_module.view(
+            &self.state.moe_gate_up,
             @as(u64, intermediate) * 4,
-            self.state.moe_gate_up.raw.bytes - @as(u64, intermediate) * 4,
+            self.state.moe_gate_up.bytes - @as(u64, intermediate) * 4,
         );
-        const act = self.state.moe_act.view(
+        const act = state_module.view(
+            &self.state.moe_act,
             0,
             @as(u64, rows) * intermediate * 4,
         );
@@ -4735,16 +4738,13 @@ pub const Model = struct {
             2,
             rows,
         );
-        // `moe_silu_mul` is not one of the tagged wrappers (its other callers
-        // are the shared expert's untagged buffers), so the unwrap is named
-        // here rather than assumed.
         try moe.launchSiluMul(
             &self.moe_kernels,
             &self.ple.stream,
-            &gate_up.raw,
+            &gate_up,
             rows,
             intermediate,
-            &act.raw,
+            &act,
         );
         try self.slabGemvRows(
             slab.down,
@@ -4777,9 +4777,9 @@ pub const Model = struct {
     fn slabGemvRows(
         self: *Model,
         matrix: PackedMatrix,
-        x: *const typed.Buffer(f32),
+        x: *const cuda_context.DeviceBuffer,
         x_rows: ?cuda_context.DeviceBuffer,
-        y: *const typed.Buffer(f32),
+        y: *const cuda_context.DeviceBuffer,
         y_rows: ?cuda_context.DeviceBuffer,
         y_row_stride: u32,
         rows: u32,
@@ -4805,9 +4805,9 @@ pub const Model = struct {
             &matrix.packed_weights,
             &matrix.scales,
             matrix.scale_2,
-            &x.raw,
+            x,
             x_rows,
-            &y.raw,
+            y,
             y_rows,
             y_row_stride,
             matrix.rows,
@@ -4849,17 +4849,17 @@ pub const Model = struct {
         assert(weights.gate_up_scale > 0);
         assert(weights.down_scale > 0);
         const row = state_module.view(
-            &self.state.stream_in.raw,
+            &self.state.stream_in,
             @as(u64, token) * hidden * 4,
             @as(u64, hidden) * 4,
         );
         const gate_up = state_module.view(
-            &self.state.moe_gate_up.raw,
+            &self.state.moe_gate_up,
             0,
             @as(u64, 2 * intermediate) * 4,
         );
         const act = state_module.view(
-            &self.state.moe_act.raw,
+            &self.state.moe_act,
             0,
             @as(u64, intermediate) * 4,
         );
@@ -4879,7 +4879,7 @@ pub const Model = struct {
             &act,
         );
         const down = state_module.view(
-            &self.state.moe_expert_out.raw,
+            &self.state.moe_expert_out,
             (@as(u64, combine_row) * tokens + token) * hidden * 4,
             @as(u64, hidden) * 4,
         );
@@ -4924,7 +4924,7 @@ pub const Model = struct {
             self.state.moe_shared_gate_up.bytes);
         if (tokens == 1) {
             const row = state_module.view(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 0,
                 row_bytes,
             );
@@ -4944,7 +4944,7 @@ pub const Model = struct {
         }
         const stride: u32 = 2 * gate.rows;
         try self.denseF32Rows(
-            &self.state.stream_in.raw,
+            &self.state.stream_in,
             gate,
             &self.state.moe_shared_gate_up,
             tokens,
@@ -4953,7 +4953,7 @@ pub const Model = struct {
             0,
         );
         try self.denseF32Rows(
-            &self.state.stream_in.raw,
+            &self.state.stream_in,
             up,
             &self.state.moe_shared_gate_up,
             tokens,
@@ -5218,7 +5218,7 @@ pub const Model = struct {
         }
         const weights = &self.fixture().layers[index].moe;
         try self.project(
-            &self.state.stream_in.raw,
+            &self.state.stream_in,
             weights.router,
             &self.state.moe_logits,
             tokens,
@@ -5266,7 +5266,7 @@ pub const Model = struct {
             }
             try cluster.gather_experts(
                 cluster.user,
-                &self.state.moe_expert_out.raw,
+                &self.state.moe_expert_out,
                 tokens,
                 self.config.hidden_size,
             );
@@ -5278,12 +5278,12 @@ pub const Model = struct {
         try glue.launchMoeCombine(
             &self.glue_kernels,
             self.ple.stream.handle,
-            self.state.moe_expert_out.raw.pointer,
+            self.state.moe_expert_out.pointer,
             self.state.moe_indices.pointer,
             self.state.moe_weights.pointer,
             self.state.moe_shared_out.pointer,
             weights.shared_gate_logit.pointer,
-            self.state.stream_in.raw.pointer,
+            self.state.stream_in.pointer,
             self.state.stream_out.pointer,
             tokens,
             self.config.hidden_size,
@@ -5320,7 +5320,7 @@ pub const Model = struct {
                 self.config.shared_expert_intermediate_size);
             const shard = cluster.shared_gate_up[index];
             try self.project(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 shard,
                 &cluster.shared_gate_up_slice,
                 tokens,
@@ -5347,7 +5347,7 @@ pub const Model = struct {
             );
         } else {
             try self.project(
-                &self.state.stream_in.raw,
+                &self.state.stream_in,
                 weights.shared_gate_up,
                 &self.state.moe_shared_gate_up,
                 tokens,
@@ -5439,26 +5439,26 @@ pub const Model = struct {
         // every expert but the first.
         const offset = @as(u64, expert) * tokens * hidden * 4;
         const slot = state_module.view(
-            &self.state.moe_expert_out.raw,
+            &self.state.moe_expert_out,
             offset,
             @as(u64, tokens) * hidden * 4,
         );
         try self.project(
-            &self.state.stream_in.raw,
+            &self.state.stream_in,
             gate_up,
-            &self.state.moe_gate_up.raw,
+            &self.state.moe_gate_up,
             tokens,
         );
         try moe.launchSiluMul(
             &self.moe_kernels,
             &self.ple.stream,
-            &self.state.moe_gate_up.raw,
+            &self.state.moe_gate_up,
             tokens,
             self.config.moe_intermediate_size,
-            &self.state.moe_act.raw,
+            &self.state.moe_act,
         );
-        try self.project(&self.state.moe_act.raw, down, &slot, tokens);
-        assert(self.state.moe_expert_out.raw.bytes >= offset + tokens * hidden * 4);
+        try self.project(&self.state.moe_act, down, &slot, tokens);
+        assert(self.state.moe_expert_out.bytes >= offset + tokens * hidden * 4);
     }
 
     /// The indexed-attention block over `stream_in`, writing `stream_out`.
@@ -5628,7 +5628,7 @@ pub const Model = struct {
                 bf16_bytes;
             const first: u32 = @intCast(@as(u64, head) * head_dim);
             try self.projectRowsRaw(
-                self.state.stream_in.raw.pointer,
+                self.state.stream_in.pointer,
                 hidden,
                 weight.data.pointer + start,
                 head_dim,
@@ -5638,7 +5638,7 @@ pub const Model = struct {
                 first,
             );
             try self.projectRowsRaw(
-                self.state.stream_in.raw.pointer,
+                self.state.stream_in.pointer,
                 hidden,
                 weight.data.pointer + start + block_bytes,
                 head_dim,
@@ -5700,7 +5700,7 @@ pub const Model = struct {
         assert(first_row + weight.rows <= row_width);
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
         try self.projectRowsRaw(
-            self.state.stream_in.raw.pointer,
+            self.state.stream_in.pointer,
             hidden,
             weight.data.pointer,
             weight.rows,
@@ -5816,10 +5816,10 @@ pub const Model = struct {
         const width: u32 = heads * head_dim;
         const kv_dim: u32 = self.config.num_key_value_heads * head_dim;
 
-        try self.project(&self.state.stream_in.raw, weights.q_only, &self.state.attn_query, tokens);
-        try self.project(&self.state.stream_in.raw, weights.q_gate, &self.state.attn_gate, tokens);
-        try self.project(&self.state.stream_in.raw, weights.k_proj, &self.state.attn_key, tokens);
-        try self.project(&self.state.stream_in.raw, weights.v_proj, &self.state.attn_value, tokens);
+        try self.project(&self.state.stream_in, weights.q_only, &self.state.attn_query, tokens);
+        try self.project(&self.state.stream_in, weights.q_gate, &self.state.attn_gate, tokens);
+        try self.project(&self.state.stream_in, weights.k_proj, &self.state.attn_key, tokens);
+        try self.project(&self.state.stream_in, weights.v_proj, &self.state.attn_value, tokens);
         try elementwise.launchRmsnorm(
             &self.elementwise_kernels,
             self.ple.stream.handle,
@@ -5952,13 +5952,13 @@ pub const Model = struct {
         try glue.launchCastF32Bf16(
             &self.glue_kernels,
             self.ple.stream.handle,
-            self.state.stream_in.raw.pointer,
-            self.state.stream_bf16.raw.pointer,
+            self.state.stream_in.pointer,
+            self.state.stream_bf16.pointer,
             tokens * self.config.hidden_size,
         );
         try self.ple.stream.synchronize();
         try self.attention.indexerScores(.{
-            .hidden = self.state.stream_bf16.raw.pointer,
+            .hidden = self.state.stream_bf16.pointer,
             .weight = qk_proj.pointer,
             .projected = self.state.index_projected.pointer,
             .q_layernorm = q_layernorm.pointer,
@@ -6222,8 +6222,8 @@ pub const Model = struct {
         try glue.launchCastF32Bf16(
             &self.glue_kernels,
             self.ple.stream.handle,
-            self.state.stream_in.raw.pointer,
-            self.state.stream_bf16.raw.pointer,
+            self.state.stream_in.pointer,
+            self.state.stream_bf16.pointer,
             tokens * hidden,
         );
         try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
@@ -6388,7 +6388,7 @@ pub const Model = struct {
             &self.gemv_kernels,
             &self.ple.stream,
             &weight.data,
-            &self.state.stream_bf16.raw,
+            &self.state.stream_bf16,
             destination,
             row_width,
             weight.rows,
@@ -6445,10 +6445,10 @@ pub const Model = struct {
         const conv_dim: u32 = config.conv_dim();
         const value_dim: u32 = config.value_dim();
 
-        try self.project(&self.state.stream_in.raw, weights.in_proj_qkv, &self.state.gdn_qkv, tokens);
-        try self.project(&self.state.stream_in.raw, weights.in_proj_z, &self.state.gdn_z, tokens);
-        try self.project(&self.state.stream_in.raw, weights.in_proj_b, &self.state.gdn_b, tokens);
-        try self.project(&self.state.stream_in.raw, weights.in_proj_a, &self.state.gdn_a, tokens);
+        try self.project(&self.state.stream_in, weights.in_proj_qkv, &self.state.gdn_qkv, tokens);
+        try self.project(&self.state.stream_in, weights.in_proj_z, &self.state.gdn_z, tokens);
+        try self.project(&self.state.stream_in, weights.in_proj_b, &self.state.gdn_b, tokens);
+        try self.project(&self.state.stream_in, weights.in_proj_a, &self.state.gdn_a, tokens);
         try glue.launchCastF32Bf16(
             &self.glue_kernels,
             self.ple.stream.handle,

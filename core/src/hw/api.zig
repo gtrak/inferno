@@ -15,7 +15,6 @@
 const raw_context = @import("cuda_context.zig");
 const raw_driver = @import("cuda_driver.zig");
 const raw_load_session = @import("load_session.zig");
-const raw_typed_buffer = @import("typed_buffer.zig");
 
 /// Typed driver-resource handles. Each owns exactly one driver resource.
 pub const cuda_context = struct {
@@ -70,23 +69,9 @@ pub const load_session = struct {
     pub const code_capacity = raw_load_session.code_capacity;
 };
 
-/// Device buffers that carry their element dtype (I-079). `Buffer(f32)` and
-/// `Buffer(bf16)` are different types, so a kernel wrapper that declares one
-/// cannot be handed the other: the `moe_quantize_gathered` defect — an f32
-/// buffer read as bf16 — is a compile error at the call site.
-pub const typed_buffer = struct {
-    pub const Bf16 = raw_typed_buffer.Bf16;
-    pub const Fp4Pair = raw_typed_buffer.Fp4Pair;
-    pub const Ue4m3 = raw_typed_buffer.Ue4m3;
-    pub const ElementType = raw_typed_buffer.ElementType;
-    pub const Buffer = raw_typed_buffer.Buffer;
-    pub const elementOf = raw_typed_buffer.elementOf;
-};
-
 test {
     _ = @import("cuda_context.zig");
     _ = @import("cuda_driver.zig");
     _ = @import("epochs.zig");
     _ = @import("load_session.zig");
-    _ = @import("typed_buffer.zig");
 }
