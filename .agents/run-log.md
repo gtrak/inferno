@@ -1294,3 +1294,46 @@ worktrees hold **84.1 GB** of zig caches and **27.1 GB** of cargo targets. Also 
 (`bench.`, `c_api.`, `kernels.fp4_mma_probe.`, `model.selection_union.`) — pre-existing.
 
 Full gate: **passed (tier FULL)**.
+
+## Stage 63 — FP8 dense measured end to end: decode −14.6 %, prefill **+2.0 %**, quality gates pass, and GDN is the class that moves
+
+**Lane BR (I-094), measurement only, tree unchanged.** Chunk sizes stated per stage 24: the natural-text forward is **one chunk of 66 ids** inside
+the plan's 448-token bound, the prefix forward 5 ids, the chunk-equivalence probe 64 ids as 1×64 vs 2×32 — all short context against the published
+2,048-position trace, standing for nothing at 262,144.
+
+| decode (prompt A, 16 ids, 32 steps) | BF16 | FP8 | Δ |
+|---|---:|---:|---:|
+| median / token | 90.930 ms | **77.616 ms** | **−14.64 %** |
+| J/token | 5.944 | 4.789 | −19.4 % |
+| bytes/token (cold) | 340.5 MB | **268.2 MB** | −21.2 % |
+| fetch span | 42.6 ms | 33.5 ms | −9.1 ms |
+| pool slots | 1,896 | **3,174** | +1,278 |
+
+| prefill 448-chunk | BF16 | FP8 | Δ |
+|---|---:|---:|---:|
+| median | 7,758.477 ms | **7,915.212 ms** | **+2.02 %** |
+| per token | 17.318 ms | 17.668 ms | +0.35 ms |
+| J/token | 1.492 | 1.456 | −2.4 % |
+
+**Prefill gets slower, and the reason is the opposite of decode's.** At a 448-token chunk the dense weights are read once per chunk, so the dtype's byte
+saving is amortised away while the FP8 kernel's lower efficiency (92.6 % of the BF16 control on the big shapes, 80.5 % on 2560×6144) and the activation
+conversion remain. Decode reads all dense bytes every token, so there the dtype halves the traffic *and* frees the VRAM.
+
+**Quality: both gates pass, and the attribution is the useful part.**
+| whitelist | tensors | prefix KL | natural top-1 | natural KL |
+|---|---:|---:|---:|---:|
+| BF16 all (shipped) | 0 | 6.7696e-2 | 8/10 | 1.3945e-1 |
+| **FP8 all** | 301 | **9.0522e-3** | **9/10** | 1.4686e-1 |
+| FP8, `lm_head` BF16 | 300 | 8.9764e-3 | 8/10 | 1.4723e-1 |
+| FP8, attention BF16 | 253 | 8.7235e-3 | 9/10 | 1.8573e-1 |
+| GDN-only FP8 | 108 | 1.3318e-2 | 8/10 | 1.4697e-1 |
+
+- **`lm_head` explains 0.8 % of the prefix KL and none of the scale** — the sharp end is exonerated by measurement.
+- **Attention explains none of it**; FP8 attention costs 0.3e-3 on the prefix and *helps* natural text.
+- **GDN is the class responsible**, and GDN-only already reproduces most of the movement.
+- **The prefix KL improvement is NOT a quality gain** — it is one row (row 4) where our engine's distribution differs, and the lane says so explicitly.
+  Natural text moves the other way (+5.3 % KL) and top-1 goes 8/10 → 9/10, which on ten rows is noise. Both sides repeat bit-identically, so the
+  movement is deterministic rather than run noise.
+
+Both sides bit-identical on repeat; every run with empty compute-apps and `loadavg` recorded; one FP8 prefill run **voided** by the fingerprint because
+the in-process conversion moved load average 3.000 → 1.910 (the instrument doing its job).
