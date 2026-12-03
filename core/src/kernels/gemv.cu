@@ -1,6 +1,10 @@
-// Decode GEMV family: NVFP4 / FP8-blockwise / BF16 weights, BF16 activations
-// (and one f32-activation NVFP4 sibling for the loaded forward's MoE slab),
-// f32 accumulation.
+// Decode GEMV family: NVFP4 / FP8-blockwise / FP8-row-scale / BF16 weights, BF16
+// activations (and one f32-activation NVFP4 sibling for the loaded forward's MoE
+// slab), f32 accumulation.
+//
+// The **FP8-row-scale** (w8a16) forms are `weights/dense_fp8.zig`'s consumer:
+// E4M3 codes with one FP32 scale per output row, which is what the converted
+// dense whitelist is laid out as (I-071 Part 1, `INFERNO_DENSE_FP8`).
 //
 // Decode is bandwidth bound (THEORY.md §2): a token reads every weight byte
 // exactly once and no arithmetic is reusable, so the only thing that matters is
@@ -139,6 +143,35 @@ __device__ __forceinline__ float dot_e4m3_4(
     sum = fmaf(e4m3[(packed >> 8) & 0xffu], bf16_high(x0), sum);
     sum = fmaf(e4m3[(packed >> 16) & 0xffu], bf16_low(x1), sum);
     sum = fmaf(e4m3[packed >> 24], bf16_high(x1), sum);
+    return sum;
+}
+
+// The 16 E4M3 codes of one `uint4`, decoded through the block's table once. The
+// token-tiled w8a16 form holds these across its token loop, so a code is looked
+// up once per `gemv_tile_tokens` products instead of once per product.
+__device__ __forceinline__ void decode_e4m3_16(uint4 packed,
+                                              const float *e4m3,
+                                              float weight[16]) {
+    const uint32_t words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+    for (int word = 0; word < 4; ++word) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            weight[word * 4 + j] = e4m3[(words[word] >> (8 * j)) & 0xffu];
+        }
+    }
+}
+
+// `dot_e4m3_4` against four pre-decoded weights: the same four `fmaf` calls from
+// zero, in the same order, so the tiled form's accumulator is the row-batched
+// form's.
+__device__ __forceinline__ float dot_decoded_e4m3_4(const float *weight,
+                                                    uint32_t x0, uint32_t x1) {
+    float sum = 0.0f;
+    sum = fmaf(weight[0], bf16_low(x0), sum);
+    sum = fmaf(weight[1], bf16_high(x0), sum);
+    sum = fmaf(weight[2], bf16_low(x1), sum);
+    sum = fmaf(weight[3], bf16_high(x1), sum);
     return sum;
 }
 
@@ -867,6 +900,258 @@ gemv_bf16_rows_tiled_f32(const __nv_bfloat16 *__restrict__ w,
     __syncthreads();
     gemv_bf16_rows_tiled_block(w, x, y, n, k, m, offsets, y_rows, y_row_stride,
                                y_first);
+}
+
+// ---------------------------------------------------------------------------
+// The **w8a16** forms: E4M3 weights with one FP32 scale per output row.
+//
+// This is the dense path's dtype, and it is not one the checkpoint chose - the
+// checkpoint ships the dense half of the model at BF16 (`hf_quant_config.json`
+// excludes it) and `weights/dense_fp8.zig` converts a 301-tensor whitelist to
+// E4M3 at load, one tensor at a time, one row scale each. These kernels are the
+// consumer those bytes did not have: the read halves (1 byte per weight instead
+// of 2) and the scale stays a per-row constant, so the arithmetic is the same
+// product in the same eight-lane order as `gemv_bf16_block`.
+//
+// **Activations stay BF16.** No FP8 activation path exists here and none should:
+// W4A4/W8A8 activation quantisation is a quality trade this campaign has not
+// approved, and decode is bandwidth bound, so the activation dtype buys nothing
+// on the axis that matters.
+//
+// **Where the scale is applied.** `acc = fmaf(partial, scale, acc)` per unit, as
+// `gemv_nvfp4_rows` applies its per-block `w_scale_2`, rather than once on the
+// reduced total. Hoisting it past the k-loop would save one FFMA per 16 elements
+// and cost nothing numerically (the scale is constant along the row), but then
+// the accumulate would no longer be the shape the NVFP4 path uses and the two
+// kernels' rounding would differ for no measured gain.
+//
+// The E4M3 codes are decoded through `DecodeTables`' 256-entry table, i.e. the
+// same table and the same four-lookup `dot_e4m3_4` the MTP/blockwise path uses,
+// so an E4M3 code means one value everywhere in this file.
+
+// Body of every entry point below: `Out` is BF16 or FP32 (the head's logits),
+// and `store_bf16_row` makes the two write the same word.
+template <typename Out>
+__device__ __forceinline__ void gemv_fp8_block(
+    const uint8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k,
+    const DecodeTables &tables) {
+    const RowSlot slot = row_slot(gemv_rows_per_block);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const uint8_t *w_row =
+        w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const float scale = w_scale[slot.row];
+    const int units = k / 16;  // one uint4 == 16 E4M3 weights
+    float acc = 0.0f;
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        const __nv_bfloat16 *column = x + unit * 16;
+        const uint4 xa = *reinterpret_cast<const uint4 *>(column);
+        const uint4 xb = *reinterpret_cast<const uint4 *>(column + 8);
+        const float partial = dot_e4m3_4(packed.x, xa.x, xa.y, tables.e4m3) +
+                              dot_e4m3_4(packed.y, xa.z, xa.w, tables.e4m3) +
+                              dot_e4m3_4(packed.z, xb.x, xb.y, tables.e4m3) +
+                              dot_e4m3_4(packed.w, xb.z, xb.w, tables.e4m3);
+        acc = fmaf(partial, scale, acc);
+    }
+
+    const float total = reduce_row_group(acc, slot.group_mask);
+    if (slot.chunk_lane == 0) {
+        store_bf16_row(y, slot.row, total);
+    }
+}
+
+// The **row-batched** w8a16 form: `m` BF16 activation rows through one E4M3
+// weight matrix in one launch, each row's product written where the caller says.
+//
+// Same arguments and same conventions as `gemv_bf16_rows` - `batch` on
+// `blockIdx.y`, `x_rows[batch]` for a gathered activation row, `y_rows[batch] *
+// n` or `batch * y_row_stride` **elements** for the destination - because the
+// dense path issues both from one place and a caller should not have to know
+// which dtype a whitelisted tensor ended up in.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_rows(const uint8_t *__restrict__ w,
+              const float *__restrict__ w_scale,
+              const __nv_bfloat16 *__restrict__ x,
+              __nv_bfloat16 *__restrict__ y,
+              int n, int k, int m,
+              const int *__restrict__ x_rows,
+              const int *__restrict__ y_rows,
+              int y_row_stride) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                         static_cast<size_t>(y_row_stride);
+    gemv_fp8_block(
+        w, w_scale,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k, tables);
+}
+
+// The head's f32 form: the same product, rounded to BF16 and widened where it
+// is written, exactly as `gemv_bf16_rows_f32` does, so a quantised `lm_head`
+// produces the same output words its BF16 spelling would.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_rows_f32(const uint8_t *__restrict__ w,
+                  const float *__restrict__ w_scale,
+                  const __nv_bfloat16 *__restrict__ x,
+                  float *__restrict__ y,
+                  int n, int k, int m,
+                  const int *__restrict__ x_rows,
+                  const int *__restrict__ y_rows,
+                  int y_row_stride, int y_first) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+
+    const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
+    const size_t destination = (y_rows != nullptr)
+                                   ? static_cast<size_t>(y_rows[batch]) *
+                                         static_cast<size_t>(n)
+                                   : static_cast<size_t>(batch) *
+                                             static_cast<size_t>(y_row_stride) +
+                                         static_cast<size_t>(y_first);
+    gemv_fp8_block(
+        w, w_scale,
+        x + static_cast<size_t>(source) * static_cast<size_t>(k),
+        y + destination, n, k, tables);
+}
+
+// Body of both token-tiled w8a16 entry points: the weight row set on the grid
+// and the token in the inner loop, so one decoded E4M3 weight serves
+// `gemv_tile_tokens` products instead of one.
+//
+// Every output word is `gemv_fp8_block`'s: the same eight lanes per row, the
+// same ascending unit order into the same f32 accumulator, the same four
+// `dot_e4m3_4` calls from zero per unit, the same `fmaf(partial, scale, acc)`
+// and the same `reduce_row_group` butterfly. Only *when* a token's term is added
+// changes.
+template <typename Out>
+__device__ __forceinline__ void gemv_fp8_rows_tiled_block(
+    const uint8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k, int m,
+    const int *offsets,
+    const int *__restrict__ y_rows,
+    int y_row_stride, int y_first,
+    const DecodeTables &tables) {
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
+                                     gemv_rows_per_block);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const uint8_t *w_row =
+        w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const float scale = w_scale[slot.row];
+    const int units = k / 16;  // one uint4 == 16 E4M3 weights
+    float acc[gemv_tile_tokens];
+#pragma unroll
+    for (int t = 0; t < gemv_tile_tokens; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        float weight[16];
+        decode_e4m3_16(packed, tables.e4m3, weight);
+#pragma unroll
+        for (int t = 0; t < gemv_tile_tokens; ++t) {
+            const uint4 xa =
+                *reinterpret_cast<const uint4 *>(x + offsets[t] + unit * 16);
+            const uint4 xb =
+                *reinterpret_cast<const uint4 *>(x + offsets[t] + unit * 16 + 8);
+            const float partial =
+                dot_decoded_e4m3_4(weight, xa.x, xa.y) +
+                dot_decoded_e4m3_4(weight + 4, xa.z, xa.w) +
+                dot_decoded_e4m3_4(weight + 8, xb.x, xb.y) +
+                dot_decoded_e4m3_4(weight + 12, xb.z, xb.w);
+            acc[t] = fmaf(partial, scale, acc[t]);
+        }
+    }
+
+    const int token0 = static_cast<int>(blockIdx.x) * gemv_tile_tokens;
+#pragma unroll
+    for (int t = 0; t < gemv_tile_tokens; ++t) {
+        const float total = reduce_row_group(acc[t], slot.group_mask);
+        const int token = token0 + t;
+        if (slot.chunk_lane == 0 && token < m) {
+            const size_t destination = (y_rows != nullptr)
+                                           ? static_cast<size_t>(y_rows[token]) *
+                                                 static_cast<size_t>(n)
+                                           : static_cast<size_t>(token) *
+                                                     static_cast<size_t>(y_row_stride) +
+                                                 static_cast<size_t>(y_first);
+            store_bf16_row(y + destination, slot.row, total);
+        }
+    }
+}
+
+// The prefill form: `ceil(m / gemv_tile_tokens)` passes over `gemv_tile_tokens`
+// activated rows each, the weight fetch amortised over the tile.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_rows_tiled(const uint8_t *__restrict__ w,
+                    const float *__restrict__ w_scale,
+                    const __nv_bfloat16 *__restrict__ x,
+                    __nv_bfloat16 *__restrict__ y,
+                    int n, int k, int m,
+                    const int *__restrict__ x_rows,
+                    const int *__restrict__ y_rows,
+                    int y_row_stride) {
+    __shared__ DecodeTables tables;
+    __shared__ int offsets[gemv_tile_tokens];
+
+    fill_decode_tables(&tables);
+    fill_token_offsets(offsets, x_rows,
+                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
+    __syncthreads();
+    gemv_fp8_rows_tiled_block(w, w_scale, x, y, n, k, m, offsets, y_rows,
+                              y_row_stride, 0, tables);
+}
+
+// The same tiling for the head's f32 product.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_rows_tiled_f32(const uint8_t *__restrict__ w,
+                        const float *__restrict__ w_scale,
+                        const __nv_bfloat16 *__restrict__ x,
+                        float *__restrict__ y,
+                        int n, int k, int m,
+                        const int *__restrict__ x_rows,
+                        const int *__restrict__ y_rows,
+                        int y_row_stride, int y_first) {
+    __shared__ DecodeTables tables;
+    __shared__ int offsets[gemv_tile_tokens];
+
+    fill_decode_tables(&tables);
+    fill_token_offsets(offsets, x_rows,
+                       static_cast<int>(blockIdx.x) * gemv_tile_tokens, m, k);
+    __syncthreads();
+    gemv_fp8_rows_tiled_block(w, w_scale, x, y, n, k, m, offsets, y_rows,
+                              y_row_stride, y_first, tables);
 }
 
 // The token-tiled form of `gemv_nvfp4_f32_split_rows`: `m` f32 activation rows

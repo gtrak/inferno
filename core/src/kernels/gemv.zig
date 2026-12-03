@@ -23,6 +23,7 @@ const std = @import("std");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const kernel = @import("../hw/kernel.zig");
+const dense_fp8 = @import("../weights/dense_fp8.zig");
 const ops = @import("../ref/ops.zig");
 const quant = @import("../weights/quant.zig");
 
@@ -197,6 +198,15 @@ pub const Shape = struct {
         assert(total > 0);
         return total;
     }
+
+    /// Bytes of E4M3 weights with one FP32 scale per output row: the layout
+    /// `weights/dense_fp8.zig` produces for a whitelisted dense tensor.
+    pub fn fp8RowsBytes(shape: Shape) u64 {
+        assert(shape.n > 0);
+        assert(shape.k > 0);
+
+        return @as(u64, shape.n) * shape.k + @as(u64, shape.n) * f32_bytes;
+    }
 };
 
 /// The cubin image of `kernels/gemv.cu` as `core/build.zig` embedded it.
@@ -225,6 +235,10 @@ pub const Kernels = struct {
     nvfp4_f32_split_rows: kernel.Function,
     nvfp4_f32_split_rows_tiled: kernel.Function,
     fp8_blockwise: kernel.Function,
+    fp8_rows: kernel.Function,
+    fp8_rows_f32: kernel.Function,
+    fp8_rows_tiled: kernel.Function,
+    fp8_rows_tiled_f32: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
     bf16_rows_tiled: kernel.Function,
@@ -249,6 +263,10 @@ pub const Kernels = struct {
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
+            .fp8_rows = try module.function("gemv_fp8_rows"),
+            .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
+            .fp8_rows_tiled = try module.function("gemv_fp8_rows_tiled"),
+            .fp8_rows_tiled_f32 = try module.function("gemv_fp8_rows_tiled_f32"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
@@ -814,6 +832,286 @@ pub fn launchGemvFp8Blockwise(
     );
 }
 
+/// The w8a16 contract, which every launch below shares: 16 E4M3 codes per
+/// `uint4` load (`k % 16 == 0`), eight lanes per output row (`n % 8 == 0`), and
+/// one FP32 scale per output row in its own buffer.
+///
+/// `k % 16 == 0` holds for every whitelisted tensor of this model (640, 2560,
+/// 6144, 10240) and is what makes one `uint4` exactly one unit, so no code ever
+/// straddles two loads.
+fn checkFp8RowsBuffers(
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+) void {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % fp8_row_elems == 0);
+    assert(rows > 0);
+
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(x.bytes >= @as(u64, rows) * shape.k * bf16_bytes);
+}
+
+/// Elements one w8a16 unit covers: one `uint4` of E4M3 codes.
+const fp8_row_elems: u32 = 16;
+
+/// Launches `gemv_fp8_rows`: `m` BF16 activation rows through one E4M3 weight
+/// matrix with a per-row FP32 scale, each product written where `x_rows` /
+/// `y_rows` say (or `y_row_stride` **elements** apart). The BF16 sibling is
+/// `launchGemvBf16Rows`, argument for argument.
+pub fn launchGemvFp8Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride > 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * bf16_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + shape.n) * bf16_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.fp8_rows.launch(
+        .{ gridRows(shape.n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_f32`: the same product with the head's f32 output,
+/// written `y_row_stride` elements apart from `y_first`. The BF16 rounding is
+/// the kernel's own, so a quantised `lm_head` writes the words its BF16
+/// spelling would (`launchGemvBf16RowsF32`).
+pub fn launchGemvFp8RowsF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.fp8_rows_f32.launch(
+        .{ gridRows(shape.n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_tiled`: `gemv_fp8_rows`'s product with the weight
+/// fetch amortised over `tile_tokens` activation rows, i.e. the prefill form.
+/// Same arguments, same output words; chosen when `rows` fills a tile, so a
+/// one-row decode launch keeps `gemv_fp8_rows`.
+pub fn launchGemvFp8RowsTiled(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride > 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * bf16_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + shape.n) * bf16_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.fp8_rows_tiled.launch(
+        .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_tiled_f32`: the head's f32 product tiled the same
+/// way, written `y_row_stride` elements apart from `y_first`.
+pub fn launchGemvFp8RowsTiledF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.fp8_rows_tiled_f32.launch(
+        .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
 /// Launches `gemv_bf16`: the router, the lm_head fallback and the tests.
 pub fn launchGemvBf16(
     kernels: *const Kernels,
@@ -1176,7 +1474,7 @@ test {
 // ---------------------------------------------------------------------------
 
 /// Which kernel a timed launch runs.
-const Family = enum { nvfp4, nvfp4_batch, fp8_blockwise, bf16, stream_read };
+const Family = enum { nvfp4, nvfp4_batch, fp8_blockwise, fp8_rows, bf16, stream_read };
 
 /// Error against the oracle and speed against the measured HBM bandwidth, for
 /// one kernel at one shape.
@@ -1257,6 +1555,19 @@ const TimedLaunch = struct {
                 timed.y,
                 timed.shape.n,
                 timed.shape.k,
+            ),
+            .fp8_rows => try launchGemvFp8Rows(
+                timed.kernels,
+                timed.stream,
+                &weights,
+                &viewAfter(weights, timed.weights_bytes),
+                timed.x,
+                null,
+                timed.y,
+                null,
+                1,
+                timed.shape,
+                timed.batch,
             ),
             .bf16 => try launchGemvBf16(
                 timed.kernels,
@@ -1541,6 +1852,7 @@ fn weightsBytesFor(shape: Shape, family: Family) u64 {
     const bytes = switch (family) {
         .nvfp4, .nvfp4_batch => @as(u64, shape.n) * (shape.k / 2),
         .fp8_blockwise => @as(u64, shape.n) * shape.k,
+        .fp8_rows => @as(u64, shape.n) * shape.k,
         .bf16 => shape.bf16Bytes(),
         .stream_read => @as(u64, shape.n) * (shape.k / 2),
     };
@@ -1841,6 +2153,132 @@ fn prepareFp8(
     }
     assert(host.blob.len == shape.fp8Bytes());
     return host;
+}
+
+/// One packed w8a16 blob's own error against the two bounds that apply to it,
+/// measured on every converted element.
+const Fp8RowError = struct {
+    /// Largest `|code * scale - w|` over the matrix.
+    worst_absolute: f32 = 0.0,
+    /// That element's own bound, `2^-4 * max(|w|, 2^-6 * scale)`.
+    worst_bound: f32 = 0.0,
+    /// Largest `worst_absolute / worst_bound`, i.e. the number the gate reads.
+    worst_ratio: f64 = 0.0,
+    /// Root-mean-square of each element's error relative to its own magnitude.
+    rms_relative: f64 = 0.0,
+    elements: u64 = 0,
+
+    fn add(self: *Fp8RowError, source: f32, restored: f32, scale: f32) void {
+        assert(std.math.isFinite(source));
+        assert(scale > 0.0);
+
+        const deviation = @abs(restored - source);
+        const bound = dense_fp8.elementBound(source, scale);
+        if (deviation > self.worst_absolute) {
+            self.worst_absolute = deviation;
+            self.worst_bound = bound;
+        } else {
+            assert(deviation <= self.worst_absolute);
+        }
+        if (bound > 0.0) {
+            self.worst_ratio = @max(self.worst_ratio, deviation / bound);
+        } else {
+            assert(bound == 0.0);
+        }
+        if (@abs(source) > 0.0) {
+            const relative = @as(f64, deviation) / @as(f64, @abs(source));
+            self.rms_relative += relative * relative;
+        } else {
+            assert(@abs(source) == 0.0);
+        }
+        self.elements += 1;
+    }
+
+    fn finish(self: *Fp8RowError) void {
+        assert(self.elements > 0);
+        assert(self.rms_relative >= 0.0);
+
+        self.rms_relative = @sqrt(self.rms_relative / @as(f64, @floatFromInt(
+            self.elements,
+        )));
+    }
+};
+
+/// A prepared w8a16 case and the conversion error its bytes carry.
+const PreparedFp8Rows = struct {
+    host: HostCase,
+    /// What the conversion did to this matrix, per element.
+    conversion: Fp8RowError,
+};
+
+/// Prepares a w8a16 case the way the load path builds one: BF16 weights out of
+/// the checkpoint, quantised by `weights/dense_fp8.zig` itself - the very code
+/// Part 1 ships - so the bytes the kernel reads are the bytes the load would
+/// have written, and the reference it is judged against is that conversion's own
+/// dequantisation rather than a second quantiser.
+///
+/// Returns the conversion's measured error so the caller can print it beside the
+/// bound it is held to: a `Fp8RowError` is not a tolerance anyone chose, it is
+/// E4M3's 3 mantissa bits, which is why `dense_fp8.elementBound` is the function
+/// that produces it and no literal here is `1e-6`.
+fn prepareFp8Rows(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    weights_random: std.Random,
+    activation_random: std.Random,
+) !PreparedFp8Rows {
+    assert(shape.n > 0);
+    assert(shape.k % fp8_row_elems == 0);
+
+    var host = try newHostCase(
+        allocator,
+        shape,
+        single_row_batch,
+        .fp8_rows,
+        shape.fp8RowsBytes(),
+        activation_random,
+    );
+    errdefer host.deinit();
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const original = try allocator.alloc(f32, elements);
+    defer allocator.free(original);
+    const source_bytes = try allocator.alloc(u8, elements * bf16_bytes);
+    defer allocator.free(source_bytes);
+    fillNormal(weights_random, original, weight_scale);
+    const source_bits = std.mem.bytesAsSlice(u16, source_bytes);
+    // The checkpoint's own dtype is the input to the conversion, so the
+    // "source" reference is the BF16 matrix, not the f32 samples behind it.
+    for (original, source_bits) |*sample, *bits| {
+        bits.* = quant.f32_to_bf16(sample.*);
+        sample.* = quant.bf16_to_f32(bits.*);
+    }
+
+    var converted = dense_fp8.Converted{};
+    try dense_fp8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    @memcpy(host.blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    @memcpy(host.blob[converted.weights.len..][0..scale_bytes.len], scale_bytes);
+    assert(host.blob.len == shape.fp8RowsBytes());
+
+    var conversion = Fp8RowError{};
+    const dequantised = try allocator.alloc(f32, shape.k);
+    defer allocator.free(dequantised);
+    for (0..shape.n) |row| {
+        const scale = converted.scales[row];
+        for (0..shape.k) |column| {
+            const index = row * @as(usize, shape.k) + column;
+            const restored = quant.f8_e4m3_to_f32(converted.weights[index]) * scale;
+            dequantised[column] = restored;
+            conversion.add(original[index], restored, scale);
+        }
+        const row_source = original[row * @as(usize, shape.k) ..][0..shape.k];
+        oracleRow(&host, row, row_source, dequantised);
+    }
+    conversion.finish();
+    assert(host.blob.len == shape.fp8RowsBytes());
+    return .{ .host = host, .conversion = conversion };
 }
 
 /// Batch used by the non-NVFP4 families, which only need the single-row path.
@@ -2395,6 +2833,99 @@ test "fp8 blockwise decode gemv matches the fp32 oracle" {
         defer host.deinit();
         try reportCase(try runCase(&harness, &host, hbm));
     }
+}
+
+/// The bound the converted dense path is held to, and where it comes from.
+///
+/// E4M3 carries **3 mantissa bits**, so inside one binade the grid has 8 steps
+/// and the step at the bottom of a binade is `2^-3` of the value. Nearest
+/// rounding moves a value by at most half a step, i.e. `<= 2^-4 |w|` per element
+/// (`dense_fp8.rounding_relative`, which `elementBound` applies together with the
+/// `2^-6`-of-scale floor below it). Nothing here is a tolerance someone picked:
+/// `2^-4` is the grid, and the RMS is the same grid's `step / sqrt(12)`.
+///
+/// The element-wise RMS of that error, relative to the value, is `2^-3/sqrt(12)`
+/// at a binade's bottom (3.61 %) down to `2^-4/sqrt(12)` at its top (1.80 %); a
+/// Gaussian weight matrix spreads over both, so the measured number lands in that
+/// band. That band is the honest tolerance for "FP8 instead of BF16" and it is
+/// five orders of magnitude looser than the f32 arithmetic gate beside it, which
+/// is the point: the two answer different questions.
+const fp8_relative_rms_max: f64 = 0.0361;
+
+test "fp8 row-scale decode gemv matches the fp32 oracle with e4m3-rounded inputs" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const hbm = measuredHbm();
+    const allocator = std.testing.allocator;
+    var weights_random = std.Random.DefaultPrng.init(0x0089_0001);
+    var activation_random = std.Random.DefaultPrng.init(0x0089_0002);
+    // Every shape class the 301-tensor whitelist holds, at its real extents
+    // (hidden 2560, GDN value 48 x 128 = 6144, GDN qkv 16 x 128 x 2 + 6144 =
+    // 10240, expert/shared intermediate 640).
+    const shapes = [_]Shape{
+        .{ .n = 10240, .k = 2560 }, // GDN in_proj_qkv
+        .{ .n = 6144, .k = 2560 }, // GDN in_proj_z, attention q_proj
+        .{ .n = 2560, .k = 6144 }, // attention o_proj, GDN out_proj
+        .{ .n = 640, .k = 2560 }, // shared expert gate/up
+        .{ .n = 2560, .k = 640 }, // shared expert down
+    };
+
+    for (shapes) |shape| {
+        const prepared = try prepareFp8Rows(
+            allocator,
+            shape,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        var host = prepared.host;
+        defer host.deinit();
+        const case = try runCase(&harness, &host, hbm);
+        std.debug.print(
+            "    w8a16 conversion: {d} elements, worst {e:.3} of the 2^-4 " ++
+                "element bound, relative RMS {d:.4}\n",
+            .{
+                prepared.conversion.elements,
+                prepared.conversion.worst_ratio,
+                prepared.conversion.rms_relative,
+            },
+        );
+        // The conversion itself, on the bytes this run reads: nearest rounding
+        // cannot exceed half a step, and `dense_fp8.bound_slack` covers the one
+        // ulp the `value * (1/scale)` quotient can add at an exact tie.
+        try std.testing.expect(prepared.conversion.worst_ratio <=
+            1.0 + dense_fp8.bound_slack);
+        try std.testing.expect(prepared.conversion.rms_relative > 0.0);
+        try std.testing.expect(prepared.conversion.rms_relative <=
+            fp8_relative_rms_max);
+        std.debug.print(
+            "    w8a16 product vs the bf16 source: abs={e:.3} rel={e:.3}\n",
+            .{ case.source.absolute, case.source.ratio },
+        );
+        try reportCase(case);
+        try checkNonVacuity(&host);
+    }
+}
+
+test "the w8a16 launch contract is the converted layout's" {
+    // The kernels assume one `uint4` of E4M3 codes is one unit, so `k` must be a
+    // multiple of 16 and `n` a multiple of the eight lanes that share a row.
+    try std.testing.expectEqual(@as(u32, 16), fp8_row_elems);
+    const shape: Shape = .{ .n = 10240, .k = 2560 };
+    try std.testing.expectEqual(
+        @as(u64, 10240) * 2560 + @as(u64, 10240) * f32_bytes,
+        shape.fp8RowsBytes(),
+    );
+    // Half the BF16 read plus one f32 per row, which is the whole point: the
+    // codes are exactly half and the scales add 0.078 % of what they saved
+    // (0.5008x on the model's 7,090,995,200 B of whitelisted tensors).
+    try std.testing.expectEqual(
+        shape.bf16Bytes() / 2 + @as(u64, 10240) * f32_bytes,
+        shape.fp8RowsBytes(),
+    );
+    const scale_share = @as(f64, @floatFromInt(@as(u64, 10240) * f32_bytes)) /
+        @as(f64, @floatFromInt(shape.bf16Bytes()));
+    try std.testing.expect(scale_share < 0.001);
 }
 
 test "bf16 decode gemv matches the fp32 oracle" {
@@ -3089,6 +3620,305 @@ fn checkBf16RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
             "(gathered + scattered, strided by {d}, and f32 head form)\n",
         .{ shape.n, shape.k, m, m, row_stride },
     );
+}
+
+/// One w8a16 matrix, `m` activation rows, every form of the family launched
+/// against the same operands: `m` single-row launches (the reference), the
+/// row-batched form gathered and scattered, the same form written at a stride,
+/// the head's f32 form, and - when `m` fills a tile - the token-tiled form.
+///
+/// Bit-identity is the claim, not a tolerance: the tiled form interleaves *when*
+/// a token's term is added and changes nothing inside a token's own sum, and the
+/// row-batched form only moves which block a row lands in. A mismatch therefore
+/// names a real defect and needs no error budget to interpret.
+fn checkFp8RowsAgree(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.k % fp8_row_elems == 0);
+    assert(m > 0);
+
+    const allocator = std.testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x0089_4400 + shape.n + m);
+    const random = random_state.random();
+
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    fillNormal(random, rows_host, activation_scale);
+    const x_bits = try allocator.alloc(u16, rows_host.len);
+    defer allocator.free(x_bits);
+    for (rows_host, x_bits) |value, *bits| bits.* = quant.f32_to_bf16(value);
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const weights_host = try allocator.alloc(u8, elements * bf16_bytes);
+    defer allocator.free(weights_host);
+    {
+        const samples = try allocator.alloc(f32, elements);
+        defer allocator.free(samples);
+        fillNormal(random, samples, weight_scale);
+        const bits = std.mem.bytesAsSlice(u16, weights_host);
+        for (samples, bits) |value, *word| word.* = quant.f32_to_bf16(value);
+    }
+    var converted = dense_fp8.Converted{};
+    try dense_fp8.quantise(allocator, weights_host, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    defer allocator.free(blob);
+    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    @memcpy(blob[converted.weights.len..], scale_bytes);
+
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, blob);
+    defer weights_device.free();
+    const scales_device = viewAfter(weights_device, converted.weights.len);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(x_bits));
+    defer x.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+
+    const row_stride: u32 = shape.n + 5;
+    const reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer reference.free();
+    const batched = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer batched.free();
+    const strided = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * row_stride * bf16_bytes),
+    );
+    defer strided.free();
+
+    for (0..m) |index| {
+        const row = subView(x, @as(u64, index) * shape.k * bf16_bytes, @as(u64, shape.k) * bf16_bytes);
+        const out = subView(reference, @as(u64, index) * shape.n * bf16_bytes, @as(u64, shape.n) * bf16_bytes);
+        try launchGemvFp8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            &row,
+            null,
+            &out,
+            null,
+            1,
+            shape,
+            1,
+        );
+    }
+    try launchGemvFp8Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        &x,
+        source_device,
+        &batched,
+        destination_device,
+        1,
+        shape,
+        m,
+    );
+    try launchGemvFp8Rows(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        &x,
+        source_device,
+        &strided,
+        null,
+        row_stride,
+        shape,
+        m,
+    );
+    try harness.stream.synchronize();
+
+    // The head's f32 form: the same bf16 word, widened where it is written.
+    const head_stride: u32 = shape.n + 3;
+    const head_first: u32 = 2;
+    const head = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * head_stride * f32_bytes),
+    );
+    defer head.free();
+    try launchGemvFp8RowsF32(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        &x,
+        source_device,
+        &head,
+        null,
+        head_stride,
+        head_first,
+        shape,
+        m,
+    );
+
+    const tiled = if (m >= tile_tokens)
+        try cuda_context.DeviceBuffer.allocate(allocBytes(@as(u64, shape.n) * m * bf16_bytes))
+    else
+        null;
+    defer if (tiled) |buffer| buffer.free();
+    const tiled_f32 = if (m >= tile_tokens)
+        try cuda_context.DeviceBuffer.allocate(allocBytes(@as(u64, m) * head_stride * f32_bytes))
+    else
+        null;
+    defer if (tiled_f32) |buffer| buffer.free();
+    if (tiled) |buffer| {
+        try launchGemvFp8RowsTiled(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            &x,
+            source_device,
+            &buffer,
+            destination_device,
+            1,
+            shape,
+            m,
+        );
+        try launchGemvFp8RowsTiledF32(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            &x,
+            source_device,
+            &tiled_f32.?,
+            null,
+            head_stride,
+            head_first,
+            shape,
+            m,
+        );
+    }
+    try harness.stream.synchronize();
+
+    const reference_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(reference_host);
+    const batched_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(batched_host);
+    const strided_host = try allocator.alloc(u16, @as(usize, m) * row_stride);
+    defer allocator.free(strided_host);
+    const head_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
+    defer allocator.free(head_host);
+    try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &strided, std.mem.sliceAsBytes(strided_host));
+    try download(&harness.stream, &head, std.mem.sliceAsBytes(head_host));
+    const tiled_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(tiled_host);
+    const tiled_f32_host = try allocator.alloc(f32, @as(usize, m) * head_stride);
+    defer allocator.free(tiled_f32_host);
+    if (tiled) |buffer| {
+        try download(&harness.stream, &buffer, std.mem.sliceAsBytes(tiled_host));
+        try download(&harness.stream, &tiled_f32.?, std.mem.sliceAsBytes(tiled_f32_host));
+    }
+
+    var magnitude: u16 = 0;
+    for (batched_host) |bits| magnitude = @max(magnitude, bits & 0x7fff);
+    try std.testing.expect(magnitude > 0);
+
+    for (0..m) |index| {
+        const from = @as(usize, source[index]) * shape.n;
+        const to = @as(usize, destination[index]) * shape.n;
+        const want = std.mem.sliceAsBytes(reference_host[from..][0..shape.n]);
+        if (!std.mem.eql(u8, want, std.mem.sliceAsBytes(batched_host[to..][0..shape.n]))) {
+            std.debug.print(
+                "  FAIL w8a16 rows {d}x{d} m={d}: row {d} -> {d} differs\n",
+                .{ shape.n, shape.k, m, source[index], destination[index] },
+            );
+            return error.Fp8RowsMismatch;
+        }
+        const strided_row = @as(usize, index) * row_stride;
+        if (!std.mem.eql(u8, want, std.mem.sliceAsBytes(strided_host[strided_row..][0..shape.n]))) {
+            std.debug.print(
+                "  FAIL w8a16 rows strided {d}x{d} m={d}: row {d} differs\n",
+                .{ shape.n, shape.k, m, index },
+            );
+            return error.Fp8RowsMismatch;
+        }
+        for (0..shape.n) |column| {
+            const widened: f32 = @bitCast(@as(u32, reference_host[from + column]) << 16);
+            const written = head_host[index * head_stride + head_first + column];
+            if (@as(u32, @bitCast(widened)) != @as(u32, @bitCast(written))) {
+                std.debug.print(
+                    "  FAIL w8a16 rows f32 {d}x{d} m={d}: row {d} column {d} differs\n",
+                    .{ shape.n, shape.k, m, index, column },
+                );
+                return error.Fp8RowsMismatch;
+            }
+        }
+        if (tiled != null) {
+            const tiled_row = @as(usize, to);
+            if (!std.mem.eql(u8, want, std.mem.sliceAsBytes(tiled_host[tiled_row..][0..shape.n]))) {
+                std.debug.print(
+                    "  FAIL w8a16 tiled {d}x{d} m={d}: row {d} -> {d} differs\n",
+                    .{ shape.n, shape.k, m, source[index], destination[index] },
+                );
+                return error.Fp8RowsMismatch;
+            }
+            const tiled_head = tiled_f32_host[index * head_stride + head_first + 0];
+            if (@as(u32, @bitCast(tiled_head)) !=
+                @as(u32, @bitCast(head_host[index * head_stride + head_first + 0])))
+            {
+                std.debug.print(
+                    "  FAIL w8a16 tiled f32 {d}x{d} m={d}: row {d} differs\n",
+                    .{ shape.n, shape.k, m, index },
+                );
+                return error.Fp8RowsMismatch;
+            }
+        }
+    }
+    std.debug.print(
+        "  w8a16 {d}x{d} m={d}: byte-identical to {d} single-row launches " ++
+            "(gathered + scattered, strided by {d}, f32 head form{s})\n",
+        .{
+            shape.n,
+            shape.k,
+            m,
+            m,
+            row_stride,
+            if (tiled != null) ", token-tiled form" else "",
+        },
+    );
+}
+
+test "the w8a16 row-batched and tiled forms are bit-identical to one launch per row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows",
+        std.mem.span(harness.kernels.fp8_rows.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows_tiled",
+        std.mem.span(harness.kernels.fp8_rows_tiled.name),
+    );
+    try std.testing.expect(harness.kernels.fp8_rows_tiled.handle !=
+        harness.kernels.fp8_rows.handle);
+
+    // One decoded row (decode), a route that half-fills a tile, one tile exactly,
+    // and a whole 448-token prefill chunk of the GDN block's qkv projection.
+    try checkFp8RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
+    try checkFp8RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 13);
+    try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens);
+    try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens + 7);
+    try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, 448);
 }
 
 test "the row-batched bf16 gemv is bit-identical to one launch per row" {

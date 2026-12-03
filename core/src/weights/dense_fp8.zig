@@ -23,10 +23,12 @@
 //!   hash, measured and released, so the load's peak is one tensor. Part 1 has
 //!   no consumer for the bytes; the hash, the cost and the two byte totals are
 //!   what a resident set (Part 2) gets sized from.
-//! * **it does not touch the forward path's arithmetic** and ships no kernel.
-//!   Until the `gemv_fp8_rows` family exists, a converted weight would be read
-//!   by a BF16 kernel and produce garbage, so the switch below gates the
-//!   load-time pass only.
+//! * **it does not touch the forward path's arithmetic.** The consumer exists
+//!   as of I-089 Part 2 - `kernels/gemv.cu`'s `gemv_fp8_rows` family, w8a16
+//!   with one FP32 scale per output row, validated against `ref/` in
+//!   `kernels/gemv.zig` - but **nothing in the forward calls it yet**: the dense
+//!   path still binds and reads BF16, so the switch below still gates the
+//!   load-time pass only and no number has moved.
 //!
 //! `INFERNO_DENSE_FP8` is that switch: unset (or `0`) means BF16, exactly as
 //! today, and the whole file costs one `getenv` per load. It is the variable the
