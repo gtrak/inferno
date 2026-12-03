@@ -133,6 +133,21 @@ fn the_staged_layers_bind_real_bytes_and_match_the_f32_oracle() {
         );
         return;
     }
+    // **This file pins the BF16 dense path**, and it does so deliberately: its
+    // probe reads the bound slot's own words and compares them to the mapping's
+    // BF16 source, which is a statement about the *binder's view arithmetic*
+    // (I-066), not about a dtype. Since 2026-12-03 the shipped default converts
+    // the dense whitelist to E4M3, and a converted slot has no BF16 words to
+    // read - the probe refuses it by name. Converting the probe instead would
+    // mean comparing dequantised weights to a BF16 oracle at an e4m3-derived
+    // tolerance, i.e. a different test. So the BF16 arm is selected here, and
+    // the converted path is covered where it belongs: `weights/fp8_verify.zig`
+    // (byte-for-byte read-back on all four ranks), the kernel suite's
+    // `ref/`-validated fp8 family, and `real_quality`'s KL/ids gates.
+    // SAFETY: this binary has one test and it runs on the main test thread
+    // before any other thread reads the environment; nothing else in the
+    // process mutates it.
+    unsafe { std::env::set_var("INFERNO_DENSE_FP8", "0") };
     let Some(directory) = checkpoint("real layers") else {
         return;
     };

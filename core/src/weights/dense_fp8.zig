@@ -156,6 +156,20 @@ pub fn className(class: Class) []const u8 {
 var enabled_override: ?bool = null;
 
 /// Whether the converted set is asked for.
+///
+/// **ON by default since 2026-12-03 (I-094 measured it), with `INFERNO_DENSE_FP8=0`
+/// as the opt-out.** The default changed because the byte model says it is the
+/// difference between a reachable and an unreachable target, not because it is
+/// 14 % faster: the one-card roofline is 69.6 tok/s with BF16 dense and 114.1 with
+/// FP8 against a 107.4 tok/s bar (`.agents/design/headroom-to-target.md`).
+///
+/// The evidence behind the flip, at one chunk size and short context (I-094):
+/// prefix top-1 5/5 either way, prefix mean KL 6.7696e-2 -> 9.0522e-3, natural
+/// text 8/10 -> 9/10 with KL 1.3945e-1 -> 1.4686e-1, both sides repeat
+/// bit-identically, all gates pass. `lm_head` was measured and exonerated (0.8 %
+/// of the prefix KL, none of the scale) and **GDN is the class that moves**.
+/// Costs on the record: prefill at a 448-token chunk is **2.0 % slower** because a
+/// chunk amortises the dense bytes away, and the load converts the set in ~47 s.
 pub fn enabled() bool {
     assert(enable_variable.len > 0);
     assert(rounding_relative > 0.0);
@@ -163,7 +177,8 @@ pub fn enabled() bool {
     if (enabled_override) |value| {
         return value;
     } else {
-        return switchText(std.posix.getenv(enable_variable));
+        // Absent means ON; only an explicit `0`/empty turns it off.
+        return switchTextDefaultOn(std.posix.getenv(enable_variable));
     }
 }
 
@@ -177,6 +192,17 @@ fn switchText(text: ?[]const u8) bool {
 
     const value = text orelse return false;
     return value.len > 0 and !std.mem.eql(u8, value, "0");
+}
+
+/// The default-ON reading: absent or empty is on, an explicit `0` is off, and any
+/// other value is on. The empty string is treated as on because an empty
+/// environment value is how a shell passes a switch through without a meaning.
+fn switchTextDefaultOn(text: ?[]const u8) bool {
+    assert(enable_variable.len > 0);
+
+    const value = text orelse return true;
+    if (value.len == 0) return true;
+    return !std.mem.eql(u8, value, "0");
 }
 
 /// Overrides `enabled` for tests; pass `null` to return to the environment.
@@ -1547,22 +1573,27 @@ test "the provenance hash is reproducible and sensitive to every part" {
     try std.testing.expect(!std.mem.eql(u8, &hash_a, &provenance_f.finish()));
 }
 
-test "the conversion switch is off unless the variable asks for it" {
-    // The spellings: absent, empty and `0` are off; `1` and any other text are
-    // on. `0` matters because the campaign will pass the variable through from
-    // a script that also sets it to `1` in the other arm of the A/B.
+test "the conversion switch is ON unless the variable says 0" {
+    // The contract since the 2026-12-03 flip (I-094 measured it): **absent and
+    // empty mean ON**, and only an explicit `0` turns it off. The old reading
+    // had absent as off, which is why this test changed with the default rather
+    // than beside it.
+    try std.testing.expect(switchTextDefaultOn(null));
+    try std.testing.expect(switchTextDefaultOn(""));
+    try std.testing.expect(!switchTextDefaultOn("0"));
+    try std.testing.expect(switchTextDefaultOn("1"));
+    try std.testing.expect(switchTextDefaultOn("on"));
+    // The old reading stays for `switchText`, which the A/B arms still use.
     try std.testing.expect(!switchText(null));
-    try std.testing.expect(!switchText(""));
     try std.testing.expect(!switchText("0"));
     try std.testing.expect(switchText("1"));
-    try std.testing.expect(switchText("on"));
 
-    // And the environment plumbing: unset means off, because the gate runs
-    // without it and must not pay a conversion it did not ask for.
+    // And the environment plumbing: with the variable unset the engine converts,
+    // which is the shipped default.
     setEnabledForTest(null);
     defer setEnabledForTest(null);
     if (std.posix.getenv(enable_variable) == null) {
-        try std.testing.expect(!enabled());
+        try std.testing.expect(enabled());
     } else {
         assert(std.posix.getenv(enable_variable) != null);
     }

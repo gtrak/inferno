@@ -1337,3 +1337,26 @@ conversion remain. Decode reads all dense bytes every token, so there the dtype 
 
 Both sides bit-identical on repeat; every run with empty compute-apps and `loadavg` recorded; one FP8 prefill run **voided** by the fingerprint because
 the in-process conversion moved load average 3.000 → 1.910 (the instrument doing its job).
+
+## Stage 64 — FP8 dense becomes the shipped default (user direction: "keep fp8 on as we go")
+
+`dense_fp8.enabled()` flips to **ON unless `INFERNO_DENSE_FP8=0`**, with the evidence recorded in its own doc comment: it is not a 14 % optimisation, it is the
+difference between a reachable and an unreachable target — the one-card roofline is **69.6 tok/s with BF16 dense and 114.1 with FP8** against a **107.4 tok/s
+bar** (`.agents/design/headroom-to-target.md`).
+
+Proven live: with the variable unset a load prints the conversion (**301 tensors, 7,090,995,200 → 3,545,497,600 B, hash
+30a434fcbf59556fde6afba7807624f1f4c848a65130312fa68e1c1dfde9f23d**) and the fetch pool asks for **3,174 slabs** instead of 1,896.
+
+**New baselines for every brief from here:** decode **77.616 ms/token** (12.9 tok/s), prefill 448-chunk **17.668 ms/token** (FP8) or 17.318 (BF16 opt-out).
+Prefill is **2.0 % slower** under FP8 and that stays on the record.
+
+Two test consequences, both handled rather than silenced:
+- `weights.dense_fp8.test.the conversion switch is off unless the variable asks for it` asserted the old contract; it is now *"ON unless the variable says 0"*,
+  with the old `switchText` reading kept for the A/B arms.
+- `real_layers` (I-066) failed with **`WrongDtype`** — "the slot is converted and the probe reads BF16" — which is the typed view refusing exactly the read it
+  was built to refuse. That file now **pins the BF16 arm**, with the reason stated in it: its probe compares a slot's own words to the mapping's BF16 source,
+  which is a statement about the **binder's view arithmetic**, not about a dtype. The converted path is covered where it belongs: `fp8_verify.zig`'s
+  byte-for-byte read-back on four ranks, the `ref/`-validated kernel suite, and `real_quality`'s KL/ids gates.
+
+`zig build test`: 32/32 steps, 350 passed, 11 skipped. **The full gate is owed** — it was not run because a measurement lane held all four cards, and running
+it beside one voids the measurement (the mistake that produced a false revert earlier in this campaign).
