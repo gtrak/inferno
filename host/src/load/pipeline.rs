@@ -39,8 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::load::ffi::{
-    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_RAW, Extent, LoadError, Session,
-    witness_fold,
+    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_RAW, Extent, LoadError, Session, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -389,15 +388,21 @@ fn copy_rank(
         // A converted tensor's two are not equal — that difference is the
         // conversion's whole saving, and the core refuses a mismatch it cannot
         // honour rather than writing BF16 bytes into an E4M3 slot.
-        let row_bytes = if extent.rows == 0 {
-            0
-        } else {
-            u32::try_from(extent.byte_len / extent.rows).map_err(|_| {
-                LoadPipelineError::LayoutMismatch {
+        let row_bytes = match extent.byte_len.checked_div(extent.rows) {
+            // A zero-row extent copies nothing, so it has no row width.
+            None if extent.rows == 0 => 0,
+            None => {
+                return Err(LoadPipelineError::LayoutMismatch {
                     name: String::from("extent"),
                     what: String::from("a row does not fit a u32"),
-                }
-            })?
+                });
+            }
+            Some(per_row) => {
+                u32::try_from(per_row).map_err(|_| LoadPipelineError::LayoutMismatch {
+                    name: String::from("extent"),
+                    what: String::from("a row does not fit a u32"),
+                })?
+            }
         };
         let copy = CopyExtent {
             src_offset: extent.file_offset,

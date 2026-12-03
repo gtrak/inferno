@@ -24,8 +24,8 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load, mapping_witness};
 use inferno_host::load::ffi::EXTENT_MODE_RAW;
+use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load, mapping_witness};
 use inferno_host::load::{
     CopyExtent, DeviceSession, Extent, LoadError, MapError, NO_SLAB, Session, Shard, Shards,
     WITNESS_PRIME, extent_fingerprint, witness_fold,
