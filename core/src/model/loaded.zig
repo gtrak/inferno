@@ -3118,6 +3118,9 @@ pub const Model = struct {
             .slab_count = addresses,
             .slab_bytes = image_bytes,
             .slab_stride_bytes = stride,
+            // The address table's stride, so the tier can recover a slab's
+            // layer for I-087's route window: `layer * owners + expert`.
+            .experts_per_rank = owners,
         };
         // The hot region starts where the fixed region ends: the loader's own
         // `state_offset` is fixed_region + hot_slab_count * stride.
