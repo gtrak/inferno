@@ -51,6 +51,32 @@ const split_warps: u32 = 2;
 const split_block_threads: u32 = split_warps * warp_threads;
 const split_rows_per_block: u32 = split_warps * (warp_threads / lanes_per_row);
 
+/// One group of the grouped decode GEMV (`GemvF32Group` in `kernels/gemv.cu`):
+/// a whole projection of one expert with its activation row and its destination
+/// row already resolved, i.e. the five operands one `gemv_nvfp4_f32_split`
+/// launch takes. A group cannot carry arithmetic that launch did not have, only
+/// addresses - which is what makes the grouped grid bit-identical to it.
+///
+/// `pad` is part of the ABI: the record is 40 bytes on both sides and neither
+/// side may change it alone.
+pub const F32Group = extern struct {
+    w_packed: u64,
+    w_scales: u64,
+    x: u64,
+    y: u64,
+    scale_2: f32,
+    pad: u32,
+};
+
+/// Bytes one `F32Group` record occupies; `kernels/gemv.cu` static-asserts the
+/// same number against its own struct.
+pub const f32_group_bytes: u64 = 40;
+
+comptime {
+    assert(@sizeOf(F32Group) == f32_group_bytes);
+    assert(@alignOf(F32Group) == 8);
+}
+
 /// Activation rows one pass of the token-tiled forms accumulates at once
 /// (`gemv_tile_tokens` in `kernels/gemv.cu`). Those kernels put the weight rows
 /// on the grid and the token in the inner loop, so each decoded weight is used
@@ -234,6 +260,7 @@ pub const Kernels = struct {
     nvfp4_f32_split: kernel.Function,
     nvfp4_f32_split_rows: kernel.Function,
     nvfp4_f32_split_rows_tiled: kernel.Function,
+    nvfp4_f32_split_grouped: kernel.Function,
     fp8_blockwise: kernel.Function,
     fp8_rows: kernel.Function,
     fp8_rows_f32: kernel.Function,
@@ -264,6 +291,7 @@ pub const Kernels = struct {
             .nvfp4_f32_split = try module.function("gemv_nvfp4_f32_split"),
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
+            .nvfp4_f32_split_grouped = try module.function("gemv_nvfp4_f32_split_grouped"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .fp8_rows = try module.function("gemv_fp8_rows"),
             .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
@@ -628,6 +656,60 @@ pub fn launchGemvNvfp4F32SplitRows(
 
     try kernels.nvfp4_f32_split_rows.launch(
         .{ gridRows(n, split_rows_per_block), m, 1 },
+        .{ split_block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped`: **one launch for `group_count`
+/// projections**, each group being a different expert's matrix over its own
+/// activation row.
+///
+/// This is the routed decode's launch-shape lever. The per-expert form issues
+/// one launch per (layer, expert, projection) - 1,440 per token, 80 blocks each
+/// at the 640x2560 gate and up, i.e. 2.2 blocks per SM - and the same bytes with
+/// ten experts' weights in one launch measured **1.91x** (95.7 GB/s for ten
+/// launches of n=640 against 182.9 GB/s for one of n=6400, paired in one
+/// process on cold copies).
+///
+/// The arithmetic does not move: the kernel runs `gemv_nvfp4_f32_block` with the
+/// same warps and `blockIdx.x`, so each group's output is `gemv_nvfp4_f32_split`'s
+/// word for the same operands (`the grouped f32 nvfp4 gemv is bit-identical to
+/// one launch per expert`). What the caller owns is every address: `groups` is
+/// a host-built `F32Group` table, one record per expert, and the pointers in it
+/// must be valid for the whole projection's grid.
+pub fn launchGemvNvfp4F32SplitGrouped(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % lanes_per_row == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32Group) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * f32_group_bytes);
+
+    var groups_arg = groups.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 3);
+
+    try kernels.nvfp4_f32_split_grouped.launch(
+        .{ gridRows(n, split_rows_per_block), group_count, 1 },
         .{ split_block_threads, 1, 1 },
         0,
         stream.handle,
@@ -4684,6 +4766,199 @@ test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 13);
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 2560, .k = 640 }, 5);
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
+}
+
+test "the grouped f32 nvfp4 gemv is bit-identical to one launch per expert" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_grouped",
+        std.mem.span(harness.kernels.nvfp4_f32_split_grouped.name),
+    );
+    try std.testing.expect(harness.kernels.nvfp4_f32_split_grouped.handle !=
+        harness.kernels.nvfp4_f32_split_rows.handle);
+
+    // A routed expert's gate/up shape and its down shape, each with the ten
+    // experts a decode token selects - the shape the 1.91x was measured on -
+    // plus a single group (the degenerate case the launch must survive) and two
+    // groups that straddle a block boundary of the 40-byte record.
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 640, .k = 2560 }, 10);
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 10);
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 640, .k = 2560 }, 3);
+}
+
+/// Byte-for-byte comparison of `gemv_nvfp4_f32_split_grouped` against one
+/// single-row launch per group, at one shape and `group_count` groups.
+///
+/// Each group is a **different** weight matrix, a **different** activation row
+/// and a **different** per-tensor scale, into its own destination row: the
+/// grouped grid's only change is which block reads which matrix, so a group
+/// table that mixed two groups up (or ignored a record's `scale_2`) would
+/// still produce plausible numbers and must be caught by the bytes.
+fn checkNvfp4F32GroupedAgree(harness: *Harness, shape: Shape, group_count: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % 32 == 0);
+    assert(group_count > 0);
+
+    const allocator = std.testing.allocator;
+    const groups: usize = group_count;
+    const packed_per = @as(usize, shape.n) * (shape.k / 2);
+    const scale_per = @as(usize, shape.n) * (shape.k / nvfp4_block_elems);
+    const packed_weights = try allocator.alloc(u8, packed_per * groups);
+    defer allocator.free(packed_weights);
+    const scales = try allocator.alloc(u8, scale_per * groups);
+    defer allocator.free(scales);
+    const rows_host = try allocator.alloc(f32, groups * shape.k);
+    defer allocator.free(rows_host);
+    const original = try allocator.alloc(f32, shape.k);
+    defer allocator.free(original);
+
+    var random_state = std.Random.DefaultPrng.init(0x0096_0100 + shape.n + group_count);
+    const random = random_state.random();
+    fillNormal(random, rows_host, activation_scale);
+    // One per-tensor scale per group, distinct so that a record's `scale_2` is
+    // load-bearing: the weights are quantised against the same value the record
+    // carries, which is what the checkpoint's per-tensor scale is.
+    const base_scale_2: f32 = 1.0 / (6.0 * 448.0);
+    const scale_2_of = struct {
+        fn get(base: f32, index: usize) f32 {
+            return base * (1.0 + 0.25 * @as(f32, @floatFromInt(index)));
+        }
+    }.get;
+    for (0..groups) |group| {
+        const scale_2 = scale_2_of(base_scale_2, group);
+        for (0..shape.n) |row| {
+            const at = group * @as(usize, shape.n) + row;
+            fillNormal(random, original, weight_scale);
+            quantiseNvfp4Row(
+                original,
+                packed_weights[at * (shape.k / 2) ..][0 .. shape.k / 2],
+                scales[at * (shape.k / nvfp4_block_elems) ..][0 .. shape.k / nvfp4_block_elems],
+                scale_2,
+            );
+        }
+    }
+
+    const weights_device = try upload(&harness.stream, packed_weights);
+    defer weights_device.free();
+    const scales_device = try upload(&harness.stream, scales);
+    defer scales_device.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x.free();
+    const reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * group_count * f32_bytes),
+    );
+    defer reference.free();
+    const grouped = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * group_count * f32_bytes),
+    );
+    defer grouped.free();
+
+    // The reference: one launch per group, which is what the routed decode
+    // issued per (layer, expert, projection).
+    for (0..groups) |group| {
+        const group_weights = subView(
+            weights_device,
+            @as(u64, group) * packed_per,
+            packed_per,
+        );
+        const group_scales = subView(
+            scales_device,
+            @as(u64, group) * scale_per,
+            scale_per,
+        );
+        const source = subView(
+            x,
+            @as(u64, group) * shape.k * f32_bytes,
+            @as(u64, shape.k) * f32_bytes,
+        );
+        const out = subView(
+            reference,
+            @as(u64, group) * shape.n * f32_bytes,
+            @as(u64, shape.n) * f32_bytes,
+        );
+        try launchGemvNvfp4F32Split(
+            &harness.kernels,
+            &harness.stream,
+            &group_weights,
+            &group_scales,
+            scale_2_of(base_scale_2, group),
+            &source,
+            &out,
+            shape.n,
+            shape.k,
+        );
+    }
+
+    // The grouped launch: one record per group, built on the host exactly as
+    // `exec.routedExpertSlabGrouped` builds it.
+    const records = try allocator.alloc(F32Group, groups);
+    defer allocator.free(records);
+    for (records, 0..) |*record, group| {
+        record.* = .{
+            .w_packed = weights_device.pointer + @as(u64, group) * packed_per,
+            .w_scales = scales_device.pointer + @as(u64, group) * scale_per,
+            .x = x.pointer + @as(u64, group) * shape.k * f32_bytes,
+            .y = grouped.pointer + @as(u64, group) * shape.n * f32_bytes,
+            .scale_2 = scale_2_of(base_scale_2, group),
+            .pad = 0,
+        };
+    }
+    try std.testing.expectEqual(
+        @as(u64, group_count) * f32_group_bytes,
+        records.len * @sizeOf(F32Group),
+    );
+    const table = try upload(&harness.stream, std.mem.sliceAsBytes(records));
+    defer table.free();
+    try launchGemvNvfp4F32SplitGrouped(
+        &harness.kernels,
+        &harness.stream,
+        &table,
+        shape.n,
+        shape.k,
+        group_count,
+    );
+    try harness.stream.synchronize();
+
+    const reference_host = try allocator.alloc(f32, groups * shape.n);
+    defer allocator.free(reference_host);
+    const grouped_host = try allocator.alloc(f32, groups * shape.n);
+    defer allocator.free(grouped_host);
+    try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
+    try download(&harness.stream, &grouped, std.mem.sliceAsBytes(grouped_host));
+
+    // Non-vacuity: the grouped launch wrote values, and they are not one group's
+    // product repeated (a table that ignored `blockIdx.y` would repeat it).
+    var magnitude: f32 = 0.0;
+    for (grouped_host) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0.0);
+    if (group_count > 1) {
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(grouped_host[0..shape.n]),
+            std.mem.sliceAsBytes(grouped_host[shape.n..][0..shape.n]),
+        ));
+    }
+
+    for (0..groups) |group| {
+        const want = std.mem.sliceAsBytes(reference_host[group * shape.n ..][0..shape.n]);
+        const got = std.mem.sliceAsBytes(grouped_host[group * shape.n ..][0..shape.n]);
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print(
+                "  FAIL nvfp4_f32 grouped {d}x{d}: group {d} of {d} differs\n",
+                .{ shape.n, shape.k, group, group_count },
+            );
+            return error.Nvfp4F32GroupedMismatch;
+        }
+    }
+    std.debug.print(
+        "  nvfp4_f32 grouped {d}x{d}: {d} groups byte-identical to {d} " ++
+            "single-row launches\n",
+        .{ shape.n, shape.k, group_count, group_count },
+    );
 }
 
 /// Byte-for-byte comparison of the **token-tiled** bf16 kernel against the

@@ -10,6 +10,7 @@
 const std = @import("std");
 
 const attention_kernels = @import("../kernels/attention.zig");
+const gemv_kernels = @import("../kernels/gemv.zig");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const epochs = @import("../hw/epochs.zig");
@@ -387,6 +388,12 @@ pub const State = struct {
     /// the tile map names. The slab tier's slot for an expert moves with every
     /// eviction, so these can only be filled after `prepare`.
     moe_grouped_tables: cuda_context.DeviceBuffer,
+    /// The grouped decode GEMV's group table: `3 x capacity` `F32Group`
+    /// records - one per expert for each of gate, up and down - which is
+    /// ~1.2 KB. Filled after `prepare` (the slab tier's slots move), uploaded
+    /// on the compute stream, and read once per projection by
+    /// `gemv_nvfp4_f32_split_grouped`.
+    moe_gemv_groups: cuda_context.DeviceBuffer,
     /// FP4 activation fragments and scales of the gathered rows: `[grouped
     /// rows, hidden]` for the gate/up stage and `[grouped rows, intermediate]`
     /// for the down stage.
@@ -568,6 +575,7 @@ pub const State = struct {
             .moe_route = undefined,
             .moe_grouped_schedule = undefined,
             .moe_grouped_tables = undefined,
+            .moe_gemv_groups = undefined,
             .moe_a_frag = undefined,
             .moe_a_scale = undefined,
             .moe_down_frag = undefined,
@@ -905,6 +913,15 @@ pub const State = struct {
         self.moe_grouped_tables = try self.push(
             "moe_grouped_tables",
             placement.forwardGroupedTableBytes(),
+        );
+        // Three projections, `capacity` experts wide: the routed decode's
+        // group table. One record is a `F32Group`, which is the kernel's own
+        // layout - `gemv_kernels.f32_group_bytes` is asserted equal to
+        // `@sizeOf` on both sides of the ABI.
+        self.moe_gemv_groups = try self.push(
+            "moe_gemv_groups",
+            @as(u64, 3) * self.config.num_experts_per_tok *
+                gemv_kernels.f32_group_bytes,
         );
         self.moe_expert_out = try self.pushTyped(
             f32,
