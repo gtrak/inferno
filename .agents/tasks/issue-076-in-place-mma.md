@@ -100,3 +100,79 @@ and a scatter of the down projection's contiguous output rows onto `planRoutedPa
 (`moe_expert_out` is read by combine row, the grouped epilogue writes gathered-row order). Decode
 must stay on the GEMV path throughout. Quality (step 5) is therefore **unmeasured**, and prefill is
 still W4A16 in the engine: nothing in the forward changed.
+
+---
+
+## Step 3 — WIRED, EXERCISED, AND **OFF BY DEFAULT**: the ids move, so the wiring is not the result
+
+The grouped in-place MMA is now the engine's routed prefill path, behind
+`INFERNO_GROUPED_PREFILL=1`. It runs, it is finite, and it **does not reproduce prompt A's ids**:
+next-token 279 becomes 72,905. So the default is the path that has measured ids, and step 3 is
+wired but not accepted.
+
+### What the wiring is (all of it, in this order, per batch of `provider.capacity` = 10 experts)
+
+1. **`planGroupedSchedule`** (`exec.zig`) builds one layer's schedule on the host and uploads it in
+   **one** copy per layer: every batch's padded gather (`row_index`, `row_invalid` for the rows an
+   expert's last tile pads to 16), every gathered row's **combine destination**
+   (`CombineLayout.productIndex`'s element row divided out by the width), and its three row-tile
+   arrays (expert slot, first gathered row, live rows). `moe_permute`/`moe_build_tiles` are the
+   fixture path's device-side permute and the loaded path has none, so all three are host work.
+   The tile rows are **local to their batch**, which is what lets one set of product buffers serve
+   every batch.
+2. **`groupedBatchProducts`** issues six launches per batch: `moe_quantize_gathered` once (gate and
+   up read the same operand), the grouped in-place gate, the grouped in-place up, `moe_silu_quantize`
+   straight into the down stage's fragments, the grouped in-place down, and `moe_scatter_rows` from
+   gathered rows onto the combine rows.
+3. **Two kernel changes, neither arithmetic**: `moe_grouped_gemm_inplace` gained the epilogue's
+   `c_row_stride`/`c_first` (the routed `[row][gate | up]` layout takes one launch per half, exactly
+   as `moe_dense_f32_gemm_rows` writes the shared expert's) and `expert_scale2` as a **table**
+   instead of a scalar - the checkpoint calibrates `weight_scale_2` per matrix **per expert**, which
+   the per-expert GEMV could fold into a launch and a ten-expert batch cannot. `moe_scatter_rows` is
+   new and copies only; it is where the gathered order and the combine order meet.
+4. **Buffers** (`state.zig`), sized by one batch of gathered rows
+   (`placement.forwardGroupedRows` = `tokens*top_k + 150` rounded to 16) rather than by `tokens`:
+   `moe_gate_up` 4640 x 1280 f32 = 23.8 MB, `moe_act` 11.9 MB, `moe_down_out` 47.5 MB, the two
+   stages' FP4 fragments and scales 9.3 MB, the layer schedule 110.9 KB, the per-batch tables
+   32.8 KB. **+92.6 MB of forward scratch at a 448-token chunk**, of which 3.4 MB is the routed
+   gate/up/act leaving the per-token term (double-counting it is what the carve's equality assert
+   caught). Cost in the plan: **+2,478,004 B of state at 262k, one hot slab (2,612 -> 2,611)**.
+5. **The fetch pipeline is untouched**: `prepare` and `noteReads` bracket exactly as they did, and
+   the six bases per expert are read **after** `prepare` because a slot moves with every eviction.
+   Each batch writes its own slice of a pinned table staging and enqueues one copy on the compute
+   stream - **no stream wait per batch**. One wait per layer, before the layer's first table write,
+   is the whole of the pinned-staging hazard. `moe_route`, the gather/scatter order and I-044's
+   read ordering are unchanged.
+
+### Measured
+
+| run | prefill next | prefill cold | decode ids | gate |
+|---|---:|---:|---|---|
+| **`INFERNO_GROUPED_PREFILL` unset** (default, GEMV) | **279** | **3,617** | exact, 8/8 | `zig build test` banded, all shards: pass |
+| **`=1`** (grouped W4A4) | **72,905** | - | - | same tree |
+
+The default path matches the acceptance bar exactly (`next 279`, `cold 3,617`), which is the
+control that says the tree did not move under the change. Prefill wall and fetch span on the same
+run: 16 tokens in 4.308 s, `cold_fetch_ns` 3.957 s; decode 7 forwards in 1.558 s with
+`cold_fetch_ns` 1.100 s and ids `[279, 2614, 10895, 11, 321, 3019, 25522, 1518]`. Those spans are
+this instrument's (a 16-token prefill), **not** the 448-token-chunk 1.389 s / 0.378 s the acceptance
+names, so they neither confirm nor refute it. Run-to-run spread on this box was 108-269 ms/token for
+the same work; the ids and the cold count were stable across runs.
+
+### Why it is off, and what the finding is
+
+The grouped path is **W4A4**: it quantises the activation to FP4 per 16-element block as well as the
+weight, where the GEMV path keeps the activation in f32. I-073 priced that trade at **1.03e-1**
+relative on one gate/up projection ("report only", never gated); step 2's 3.2e-7 is the in-place
+read against the *fragment* read with the **same** FP4 activations and says nothing about it. Two
+defects were found and fixed on the way (a per-tensor scale section addressed at the wrong offset,
+which gave non-finite layers; and the decode/gather keyword mismatch that a fresh flag exposed), and
+what remains is a **first-token flip**, not a crash: the pipeline runs, is finite, and answers a
+different token. Whether that is W4A4's price or a last wiring error is the open question, and the
+discriminating experiment is cheap and not yet run: **feed the grouped path `stream_in` quantised to
+FP4 and the GEMV path the same, and compare per-projection** - or simply run step 5's quality gate on
+the grouped path and read the KL, which is the instrument that answers "is it still the same model".
+
+Nothing was repacked, no fragment slot layout exists, no fragment decode GEMV was added, and no
+kernel's summation order changed: the in-place/fragment bit-identity test still asserts every word
+at all four shapes.

@@ -18,6 +18,9 @@
 
 const std = @import("std");
 
+const moe = @import("../kernels/moe.zig");
+const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
+
 const assert = std.debug.assert;
 
 // --- the machine ------------------------------------------------------------
@@ -601,7 +604,14 @@ pub const forward_scratch_budget: u64 = 488_628_224;
 /// One later addition, and it is tiny: the routed MoE's pair plan (`moe_route`,
 /// two `u32` rows per (token, slot) pair, the gather and the scatter the
 /// row-batched GEMV reads) is 2 x 10 x 4 = **80 B/token**.
-pub const forward_scratch_base_per_token: u64 = 1_467_880;
+///
+/// **One term left it (I-076 step 3).** The routed MoE's gate/up product and
+/// its `silu` activation were 7,680 B/token here; the grouped W4A4 prefill path
+/// sizes them by one **batch** of gathered rows instead, so they are
+/// `forwardGroupedRowBytes`'s term now and the constant dropped by exactly that
+/// 7,680 B. Counting them twice would have reserved 3,440,640 B more than the
+/// carve spends, which the carve's equality assert caught at the first load.
+pub const forward_scratch_base_per_token: u64 = 1_460_200;
 
 /// Bytes one token of forward scratch costs at `layout`'s combine shape.
 pub fn forwardScratchPerToken(layout: CombineLayout) u64 {
@@ -611,6 +621,130 @@ pub fn forwardScratchPerToken(layout: CombineLayout) u64 {
     const rows = layout.rows(experts_total, num_experts_per_tok);
     return forward_scratch_base_per_token +
         @as(u64, rows) * expert_hidden * @sizeOf(f32);
+}
+
+/// Bytes `rows` gathered rows' FP4 activation fragments occupy for a
+/// `width`-wide contraction: `pack_nvfp4.activationFragmentWords`, the layout
+/// `moe_quantize_gathered` writes and `moe_grouped_gemm_inplace` reads.
+pub fn groupedFragmentBytes(rows: u32, width: u32) u64 {
+    assert(rows > 0 and rows % moe.mma_rows == 0);
+    assert(width > 0);
+
+    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
+    return pack_nvfp4.activationFragmentWords(rows, padded) * @sizeOf(u32);
+}
+
+/// Bytes the same rows' FP4 block scales occupy.
+pub fn groupedScaleBytes(rows: u32, width: u32) u64 {
+    assert(rows > 0 and rows % moe.mma_rows == 0);
+    assert(width > 0);
+
+    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
+    return pack_nvfp4.activationScaleWords(rows, padded) * @sizeOf(u32);
+}
+
+/// Bytes one gathered row of the grouped MMA's scratch costs.
+///
+/// The engine's W4A4 prefill path keeps four f32 products and two quantised
+/// operands per gathered row: the `[row][gate | up]` product, its `silu`
+/// activation, the down projection in gathered order, and the two stages'
+/// activation fragments and scales. Per row the fragments are `width / 2`
+/// bytes and the scales `width / 8`, which is what the 16-row tile's
+/// `activationFragmentWords`/`activationScaleWords` divide out to.
+pub fn forwardGroupedRowBytes() u64 {
+    assert(expert_hidden % moe.mma_rows == 0);
+    assert(expert_intermediate % moe.mma_rows == 0);
+
+    const products = @as(u64, 2 * expert_intermediate + expert_intermediate +
+        expert_hidden) * @sizeOf(f32);
+    return products + operandBytes(expert_hidden) + operandBytes(expert_intermediate);
+}
+
+/// Bytes one gathered row's fragment and scale words occupy for `width`.
+fn operandBytes(width: u32) u64 {
+    assert(width > 0);
+    assert(width % moe.mma_rows == 0);
+
+    const rows = moe.mma_rows;
+    const bytes = groupedFragmentBytes(rows, width) + groupedScaleBytes(rows, width);
+    assert(bytes % rows == 0);
+    return bytes / rows;
+}
+
+/// Gathered rows one batch of the grouped MMA covers at `tokens`: the routed
+/// expert path's own bound (`moe.batchRowsUpper`), because the slab tier holds
+/// `top_k` experts at a time and the batch's row space is reused.
+pub fn forwardGroupedRows(tokens: u32) u32 {
+    assert(tokens > 0);
+
+    return moe.batchRowsUpper(tokens, num_experts_per_tok, num_experts_per_tok);
+}
+
+/// Gathered rows one layer's grouped schedule spans at `tokens`: every batch's
+/// padded rows, one after another, in the order the batches run.
+pub fn forwardGroupedScheduleRows(tokens: u32) u32 {
+    assert(tokens > 0);
+
+    return moe.rowsUpper(tokens, num_experts_per_tok, experts_total);
+}
+
+/// Row tiles one layer's grouped schedule holds.
+pub fn forwardGroupedScheduleTiles(tokens: u32) u32 {
+    const rows = forwardGroupedScheduleRows(tokens);
+    assert(rows % moe.mma_rows == 0);
+
+    return rows / moe.mma_rows;
+}
+
+/// Bytes the grouped MMA's per-batch scratch occupies at `tokens`.
+pub fn forwardGroupedBytes(tokens: u32) u64 {
+    assert(forwardGroupedRows(tokens) > 0);
+
+    return @as(u64, forwardGroupedRows(tokens)) * forwardGroupedRowBytes();
+}
+
+/// Bytes one layer's grouped schedule occupies: the gather and the combine
+/// destination per gathered row, and three words per row tile.
+pub fn forwardGroupedScheduleBytes(tokens: u32) u64 {
+    assert(forwardGroupedScheduleRows(tokens) > 0);
+    assert(forwardGroupedScheduleTiles(tokens) > 0);
+
+    return (@as(u64, forwardGroupedScheduleRows(tokens)) * 2 +
+        @as(u64, forwardGroupedScheduleTiles(tokens)) * 3) * @sizeOf(u32);
+}
+
+/// Bytes one batch's weight tables occupy: six `u64` bases (the weight and the
+/// scale of gate, up and down) and three `f32` per-tensor scales, one per
+/// expert the batch holds.
+///
+/// The tables are keyed by the expert's **slot in this batch**, because the
+/// slab tier's device slot for an expert moves with every eviction, so a group
+/// is `capacity` entries wide and there is one group per batch.
+pub fn forwardGroupedTableStride(capacity: u32) u64 {
+    assert(capacity > 0);
+    assert(capacity <= num_experts_per_tok);
+
+    const bases = @as(u64, capacity) * 6 * @sizeOf(u64);
+    const scales = @as(u64, capacity) * 3 * @sizeOf(f32);
+    return std.mem.alignForward(u64, bases + scales, @sizeOf(u64));
+}
+
+/// Bytes the per-batch weight tables occupy, over **every** batch width the
+/// pool can present: a narrower pool makes the batches more numerous as well as
+/// shallower, so the bound is the maximum of the two effects rather than the
+/// value at `num_experts_per_tok`.
+pub fn forwardGroupedTableBytes() u64 {
+    assert(experts_total > 0);
+    assert(num_experts_per_tok > 0);
+
+    var bytes: u64 = 0;
+    var capacity: u32 = 1;
+    while (capacity <= num_experts_per_tok) : (capacity += 1) {
+        const batches = (experts_total + capacity - 1) / capacity;
+        bytes = @max(bytes, @as(u64, batches) * forwardGroupedTableStride(capacity));
+    }
+    assert(bytes > 0);
+    return bytes;
 }
 
 /// Bytes of forward scratch that do not scale with the token bound: one bf16
@@ -651,7 +785,11 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
         // MoE's pair-plan buffer (`moe_route`, 35,840 B at this chunk) added its
         // own 4,096-rounding - the load was 1,024 B short at the old term, and
         // 36,864 B of real growth against the raw 35,840 B is exactly that.
-        .slot => 14_848,
+        //
+        // Re-measured at I-076 step 3, whose seven grouped buffers re-round:
+        // the carve spent 830,939,136 B against the formula's 830,914,848 B,
+        // so 24,288 B (+9,440).
+        .slot => 24_288,
         // Measured against the exact buffer table at 70 tokens, the bound this
         // layout's own bytes fit; `moe_route` is 80 B/token here too, which
         // rounds 5,600 B to 8,192 (+2,592).
@@ -719,7 +857,8 @@ pub fn forwardBufferBytesAt(layout: CombineLayout, tokens: u32) u64 {
 
     return forwardScratchPerToken(layout) * @as(u64, tokens) +
         forward_scratch_fixed + forwardScoresBytes(tokens) +
-        forwardScratchAlignment(layout);
+        forwardScratchAlignment(layout) + forwardGroupedBytes(tokens) +
+        forwardGroupedScheduleBytes(tokens) + forwardGroupedTableBytes();
 }
 
 /// Bytes one rank's forward activation buffers occupy at `layout`'s chunk.
@@ -1420,14 +1559,17 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     // Weights per rank 17.69 GB + 6 GiB KV + 1.63 GiB of state does not fit in
     // 16.66 GB, so the tier holds the difference as whole expert slabs, and the
     // device keeps 2,611. Recomputed at stage Q, when the state term became a
-    // function of the layer schedule and the KV term its real dtype, and again
+    // function of the layer schedule and the KV term its real dtype, again
     // at I-031 M2, when the forward bound rose from 5 to 66 tokens for
-    // natural-text quality (+447,606,784 B of state, 171 fewer hot slabs).
+    // natural-text quality (+447,606,784 B of state, 171 fewer hot slabs), and
+    // at I-076 step 3, whose grouped-MMA scratch left the per-token term and
+    // costs +2,478,004 B of state at this context (+36.2 MB at 448 tokens):
+    // 1,742,237,696 -> 1,744,715,700, one fewer hot slab (2,612 -> 2,611).
     try std.testing.expectEqual(
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 8_473_303_776), rank.weights_bytes);
+    try std.testing.expectEqual(@as(u64, 8_470_690_528), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1438,15 +1580,15 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
     // +8,192 B at the routed MoE's pair-plan buffer's page rounding (I-053
     // lane AF batching): the state term carries it at every context.
-    try std.testing.expectEqual(@as(u64, 1_742_237_696), rank.state_bytes);
+    try std.testing.expectEqual(@as(u64, 1_744_715_700), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 2_612),
+        @as(u32, 2_611),
         rank.hot_slab_count,
     );
-    try std.testing.expectEqual(@as(u32, 3_532), rank.cold_slab_count);
+    try std.testing.expectEqual(@as(u32, 3_533), rank.cold_slab_count);
     // 3 533 slabs x 2 613 248 B = 9.2326 GB: the host tier at 256 K.
-    try std.testing.expectEqual(@as(u64, 9_229_991_936), rank.tier_bytes);
+    try std.testing.expectEqual(@as(u64, 9_232_605_184), rank.tier_bytes);
     const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
     try std.testing.expectApproxEqAbs(@as(f64, 9.23), tier_gigabytes, 0.01);
     // The device total is under the measured card by construction.
@@ -1666,13 +1808,13 @@ test "the report names every rank and states the bytes it was sized from" {
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "2612 slabs on device of 6144") != null,
+        std.mem.indexOf(u8, text, "2611 slabs on device of 6144") != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, text, "66641723392 B") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "36919967744 B") != null,
+        std.mem.indexOf(u8, text, "36930420736 B") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
 }

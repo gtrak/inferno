@@ -10153,14 +10153,14 @@ test "a reservation short on state is refused, not carved" {
     // (80 x 448 = 35,840) and its page rounding (+1,024).
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
     try std.testing.expectEqual(
-        @as(u64, 877_293_568),
+        @as(u64, 966_434_816),
         state,
     );
     // The forward scratch is the term that moved: 488,628,224 B at the 66-token
     // bound, 741,797,888 B at 448. Its per-token term is the one that fell, from
     // 7.06 MiB to 1.50 MiB.
     try std.testing.expectEqual(
-        @as(u64, 741_797_888),
+        @as(u64, 830_939_136),
         placement.forwardBufferBytes(layout),
     );
     try std.testing.expectEqual(
@@ -10176,7 +10176,7 @@ test "a reservation short on state is refused, not carved" {
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
     // against the plan's 977,956,864 B, 928,268,288 B short.
-    try std.testing.expectEqual(@as(u64, 977_956_864), kv + state);
+    try std.testing.expectEqual(@as(u64, 1_067_098_112), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

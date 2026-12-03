@@ -328,7 +328,14 @@ pub const State = struct {
     /// u32 `[tokens, top_k]` and f32 `[tokens, top_k]`.
     moe_indices: cuda_context.DeviceBuffer,
     moe_weights: cuda_context.DeviceBuffer,
-    /// f32 `[tokens, 2 * intermediate]` and `[tokens, intermediate]`.
+    /// f32 `[grouped_rows, 2 * intermediate]` and `[grouped_rows, intermediate]`.
+    ///
+    /// `grouped_rows` is one **batch** of the grouped MMA's gathered row span
+    /// (`placement.forwardGroupedRows`), not `tokens`: the slab tier holds
+    /// `top_k` experts at a time, so the W4A4 prefill path quantises a padded
+    /// gather of each expert's routed rows and reuses these buffers batch by
+    /// batch. The row-batched GEMV paths use the front of them at `tokens`
+    /// rows, which is smaller.
     moe_gate_up: cuda_context.DeviceBuffer,
     moe_act: cuda_context.DeviceBuffer,
     /// f32 `[combine_layout.rows()][tokens, hidden]`: see `CombineLayout` for
@@ -345,6 +352,27 @@ pub const State = struct {
     /// row-batched GEMV reads its gather and its scatter from one upload. See
     /// `exec.Model.planRoutedPairs`.
     moe_route: cuda_context.DeviceBuffer,
+    /// u32 `[2 * grouped_schedule_rows + 3 * grouped_schedule_tiles]`: one
+    /// layer's grouped-MMA schedule for **every** batch, in run order - each
+    /// batch's gather (`row_index`, padded with `row_invalid`), its combine
+    /// destinations, and its three tile maps (expert slot, first gathered row,
+    /// live rows). One upload per layer, see `exec.Model.planGroupedSchedule`.
+    moe_grouped_schedule: cuda_context.DeviceBuffer,
+    /// u64 `[batches][6][top_k]`: per batch, the checkpoint-order base pointer
+    /// of gate, up and down and their scale arrays, indexed by the sidebar
+    /// the tile map names. The slab tier's slot for an expert moves with every
+    /// eviction, so these can only be filled after `prepare`.
+    moe_grouped_tables: cuda_context.DeviceBuffer,
+    /// FP4 activation fragments and scales of the gathered rows: `[grouped
+    /// rows, hidden]` for the gate/up stage and `[grouped rows, intermediate]`
+    /// for the down stage.
+    moe_a_frag: cuda_context.DeviceBuffer,
+    moe_a_scale: cuda_context.DeviceBuffer,
+    moe_down_frag: cuda_context.DeviceBuffer,
+    moe_down_scale: cuda_context.DeviceBuffer,
+    /// f32 `[grouped_rows, hidden]`: the down projection in gathered row order,
+    /// which `moe_scatter_rows` moves onto the combine rows.
+    moe_down_out: cuda_context.DeviceBuffer,
     /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`, and
     /// the gated shared output `[tokens, hidden]`.
     moe_shared_gate_up: cuda_context.DeviceBuffer,
@@ -508,6 +536,13 @@ pub const State = struct {
             .moe_expert_out = undefined,
             .moe_slots = undefined,
             .moe_route = undefined,
+            .moe_grouped_schedule = undefined,
+            .moe_grouped_tables = undefined,
+            .moe_a_frag = undefined,
+            .moe_a_scale = undefined,
+            .moe_down_frag = undefined,
+            .moe_down_scale = undefined,
+            .moe_down_out = undefined,
             .moe_shared_gate_up = undefined,
             .moe_shared_act = undefined,
             .moe_shared_out = undefined,
@@ -542,13 +577,17 @@ pub const State = struct {
                 placement.ropeBytesPerRank(context_tokens) - layers;
             std.debug.print(
                 "loaded: forward scratch: {d} B/token x {d} tokens + {d} B " ++
-                    "once + {d} B alignment = {d} B (carve spent {d} B), against " ++
+                    "once + {d} B alignment + {d} B grouped = {d} B " ++
+                    "(carve spent {d} B), against " ++
                     "the {d} B the 66-token bound spent, which fits {d} tokens\n",
                 .{
                     placement.forwardScratchPerToken(combine_layout),
                     token_bound,
                     placement.forward_scratch_fixed,
                     placement.forwardScratchAlignment(combine_layout),
+                    placement.forwardGroupedBytes(token_bound) +
+                        placement.forwardGroupedScheduleBytes(token_bound) +
+                        placement.forwardGroupedTableBytes(),
                     spent,
                     measured,
                     placement.forward_scratch_budget,
@@ -773,8 +812,39 @@ pub const State = struct {
         self.moe_logits = try self.push("moe_logits", tokens * experts * 4);
         self.moe_indices = try self.push("moe_indices", tokens * top_k * 4);
         self.moe_weights = try self.push("moe_weights", tokens * top_k * 4);
-        self.moe_gate_up = try self.push("moe_gate_up", tokens * 2 * intermediate * 4);
-        self.moe_act = try self.push("moe_act", tokens * intermediate * 4);
+        // The grouped MMA's scratch: one batch of gathered rows, and one
+        // layer's schedule for every batch. `placement.forwardGroupedRows` is
+        // the bound and the carve's own term, so the two cannot disagree.
+        const grouped_rows: u32 = placement.forwardGroupedRows(@intCast(tokens));
+        const grouped: u64 = grouped_rows;
+        assert(grouped >= tokens);
+        self.moe_gate_up = try self.push("moe_gate_up", grouped * 2 * intermediate * 4);
+        self.moe_act = try self.push("moe_act", grouped * intermediate * 4);
+        self.moe_down_out = try self.push("moe_down_out", grouped * hidden * 4);
+        self.moe_a_frag = try self.push(
+            "moe_a_frag",
+            placement.groupedFragmentBytes(grouped_rows, @intCast(hidden)),
+        );
+        self.moe_a_scale = try self.push(
+            "moe_a_scale",
+            placement.groupedScaleBytes(grouped_rows, @intCast(hidden)),
+        );
+        self.moe_down_frag = try self.push(
+            "moe_down_frag",
+            placement.groupedFragmentBytes(grouped_rows, @intCast(intermediate)),
+        );
+        self.moe_down_scale = try self.push(
+            "moe_down_scale",
+            placement.groupedScaleBytes(grouped_rows, @intCast(intermediate)),
+        );
+        self.moe_grouped_schedule = try self.push(
+            "moe_grouped_schedule",
+            placement.forwardGroupedScheduleBytes(@intCast(tokens)),
+        );
+        self.moe_grouped_tables = try self.push(
+            "moe_grouped_tables",
+            placement.forwardGroupedTableBytes(),
+        );
         self.moe_expert_out = try self.push(
             "moe_expert_out",
             self.combine_layout.rows(
