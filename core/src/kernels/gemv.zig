@@ -237,8 +237,10 @@ pub const Kernels = struct {
     fp8_blockwise: kernel.Function,
     fp8_rows: kernel.Function,
     fp8_rows_f32: kernel.Function,
+    fp8_rows_f32x: kernel.Function,
     fp8_rows_tiled: kernel.Function,
     fp8_rows_tiled_f32: kernel.Function,
+    fp8_rows_tiled_f32x: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
     bf16_rows_tiled: kernel.Function,
@@ -265,8 +267,10 @@ pub const Kernels = struct {
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .fp8_rows = try module.function("gemv_fp8_rows"),
             .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
+            .fp8_rows_f32x = try module.function("gemv_fp8_rows_f32x"),
             .fp8_rows_tiled = try module.function("gemv_fp8_rows_tiled"),
             .fp8_rows_tiled_f32 = try module.function("gemv_fp8_rows_tiled_f32"),
+            .fp8_rows_tiled_f32x = try module.function("gemv_fp8_rows_tiled_f32x"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
@@ -1104,6 +1108,166 @@ pub fn launchGemvFp8RowsTiledF32(
     assert(parameters.len == 11);
 
     try kernels.fp8_rows_tiled_f32.launch(
+        .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// The f32-activation w8a16 contract: `checkFp8RowsBuffers`'s weight side, and
+/// 4 bytes per activation element instead of 2.
+///
+/// `k % 16 == 0` is what makes one `uint4` of E4M3 codes exactly one unit and
+/// keeps a 16-float activation read 16-byte aligned; both hold for every
+/// whitelisted tensor of this model (640, 2560, 6144, 10240).
+fn checkFp8RowsF32xBuffers(
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+) void {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(shape.n % lanes_per_row == 0);
+    assert(shape.k % fp8_row_elems == 0);
+    assert(rows > 0);
+
+    assert(weight.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(x.bytes >= @as(u64, rows) * shape.k * f32_bytes);
+}
+
+/// Launches `gemv_fp8_rows_f32x`: `m` **f32** activation rows through one E4M3
+/// weight matrix with a per-row FP32 scale, into f32 products, each row written
+/// where `x_rows` / `y_rows` say (or `y_row_stride` **elements** apart from
+/// `y_first`).
+///
+/// Same arguments as `launchGemvFp8RowsF32`, because the dense dispatcher issues
+/// one call shape whatever dtype a whitelisted tensor ended up in: the two
+/// differ only in the activation dtype the kernel reads.
+pub fn launchGemvFp8RowsF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsF32xBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.fp8_rows_f32x.launch(
+        .{ gridRows(shape.n, rows_per_block), rows, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_tiled_f32x`: the f32-activation product with the
+/// weight fetch amortised over `tile_tokens` activation rows, i.e. its prefill
+/// form. Same arguments, same output values; chosen when `rows` fills a tile,
+/// so a one-row decode launch keeps the row-batched kernel.
+pub fn launchGemvFp8RowsTiledF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsF32xBuffers(weight, row_scale, x, shape, rows);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.fp8_rows_tiled_f32x.launch(
         .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -3919,6 +4083,576 @@ test "the w8a16 row-batched and tiled forms are bit-identical to one launch per 
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens);
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens + 7);
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, 448);
+}
+
+/// One f32-activation w8a16 case: the converted blob the kernel reads, the f32
+/// activation row it contracts, and both f32 references - over the dequantised
+/// weights and over the checkpoint's BF16 ones.
+const PreparedFp8F32x = struct {
+    allocator: std.mem.Allocator,
+    blob: []u8,
+    /// Bytes of E4M3 codes, i.e. where the scale section starts.
+    codes_bytes: u64,
+    activation: []f32,
+    dequantised: []f32,
+    source: []f32,
+    conversion: Fp8RowError,
+
+    fn deinit(prepared: *PreparedFp8F32x) void {
+        assert(prepared.blob.len > 0);
+        assert(prepared.activation.len > 0);
+
+        prepared.allocator.free(prepared.blob);
+        prepared.allocator.free(prepared.activation);
+        prepared.allocator.free(prepared.dequantised);
+        prepared.allocator.free(prepared.source);
+    }
+};
+
+/// Fills both f32 references for every output row - `ops.matmul` over the row
+/// the conversion produced, and over the checkpoint's BF16 row - and returns
+/// what the conversion cost, element by element.
+fn fillFp32xReferences(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    original: []const f32,
+    converted: dense_fp8.Converted,
+    activation: []const f32,
+    dequantised: []f32,
+    source: []f32,
+) !Fp8RowError {
+    assert(original.len == @as(usize, shape.n) * shape.k);
+    assert(dequantised.len == shape.n);
+    assert(source.len == shape.n);
+
+    const row_values = try allocator.alloc(f32, shape.k);
+    defer allocator.free(row_values);
+    const one: ops.MatmulShape = .{
+        .rows = 1,
+        .in_features = shape.k,
+        .out_features = 1,
+    };
+    var conversion = Fp8RowError{};
+    for (0..shape.n) |row| {
+        const scale = converted.scales[row];
+        for (0..shape.k) |column| {
+            const index = row * @as(usize, shape.k) + column;
+            const restored = quant.f8_e4m3_to_f32(converted.weights[index]) * scale;
+            row_values[column] = restored;
+            conversion.add(original[index], restored, scale);
+        }
+        ops.matmul(activation, row_values, dequantised[row..][0..1], one);
+        const checkpoint = original[row * @as(usize, shape.k) ..][0..shape.k];
+        ops.matmul(activation, checkpoint, source[row..][0..1], one);
+    }
+    conversion.finish();
+    return conversion;
+}
+
+/// Builds one f32-activation case out of BF16 weights quantised by
+/// `weights/dense_fp8.zig` itself, so the bytes the kernel reads are the bytes
+/// the load path writes and both references are the fp32 oracle's product over
+/// those bytes (`core/src/ref/`) and over the checkpoint's matrix.
+fn prepareFp8RowsF32x(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    weights_random: std.Random,
+    activation_random: std.Random,
+) !PreparedFp8F32x {
+    assert(shape.n > 0);
+    assert(shape.k % fp8_row_elems == 0);
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const source_bytes = try allocator.alloc(u8, elements * bf16_bytes);
+    defer allocator.free(source_bytes);
+    const original = try allocator.alloc(f32, elements);
+    defer allocator.free(original);
+    fillNormal(weights_random, original, weight_scale);
+    const source_bits = std.mem.bytesAsSlice(u16, source_bytes);
+    for (original, source_bits) |*sample, *bits| {
+        bits.* = quant.f32_to_bf16(sample.*);
+        sample.* = quant.bf16_to_f32(bits.*);
+    }
+
+    var converted = dense_fp8.Converted{};
+    try dense_fp8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    errdefer allocator.free(blob);
+    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    @memcpy(blob[converted.weights.len..], scale_bytes);
+
+    const activation = try allocator.alloc(f32, shape.k);
+    errdefer allocator.free(activation);
+    fillNormal(activation_random, activation, activation_scale);
+    const dequantised = try allocator.alloc(f32, shape.n);
+    errdefer allocator.free(dequantised);
+    const source = try allocator.alloc(f32, shape.n);
+    errdefer allocator.free(source);
+    const conversion = try fillFp32xReferences(
+        allocator,
+        shape,
+        original,
+        converted,
+        activation,
+        dequantised,
+        source,
+    );
+    assert(blob.len == shape.fp8RowsBytes());
+    assert(conversion.elements == @as(u64, shape.n) * shape.k);
+    return .{
+        .allocator = allocator,
+        .blob = blob,
+        .codes_bytes = @as(u64, shape.n) * shape.k,
+        .activation = activation,
+        .dequantised = dequantised,
+        .source = source,
+        .conversion = conversion,
+    };
+}
+
+/// What one f32-activation product cost against its two references.
+const Fp32xAgreement = struct {
+    /// Largest |measured - dequantised| over the largest |dequantised|: the
+    /// kernel's own arithmetic against `ops.matmul` on identical operands.
+    dequantised_ratio: f64,
+    /// Largest |measured - source| over the largest |source|.
+    source_ratio: f64,
+    /// Root-mean-square of (measured - source) over the largest |source|. The
+    /// divisor is the largest magnitude rather than each element's own, because
+    /// a cancelling output near zero would make a per-element ratio measure the
+    /// cancellation instead of the conversion.
+    source_rms: f64,
+    /// Largest |source|, the divisor of both source figures.
+    magnitude: f32,
+};
+
+/// Compares a downloaded f32 product against both references.
+fn fp32xAgreement(
+    measured: []const f32,
+    dequantised: []const f32,
+    source: []const f32,
+) Fp32xAgreement {
+    assert(measured.len == dequantised.len);
+    assert(measured.len == source.len);
+    assert(measured.len > 0);
+
+    var own_magnitude: f32 = 0.0;
+    var magnitude: f32 = 0.0;
+    var own_absolute: f32 = 0.0;
+    var source_absolute: f32 = 0.0;
+    var squares: f64 = 0.0;
+    for (measured, dequantised, source) |value, restored, expected| {
+        own_magnitude = @max(own_magnitude, @abs(restored));
+        magnitude = @max(magnitude, @abs(expected));
+        own_absolute = @max(own_absolute, @abs(value - restored));
+        source_absolute = @max(source_absolute, @abs(value - expected));
+        const difference = @as(f64, value) - @as(f64, expected);
+        squares += difference * difference;
+    }
+    // A reference of all zeros would make every ratio vacuous; the callers
+    // assert the magnitudes instead, so a zero cannot pass as agreement.
+    const divisor: f64 = @as(f64, @max(magnitude, 1e-30));
+    const own_divisor: f64 = @as(f64, @max(own_magnitude, 1e-30));
+    const count: f64 = @floatFromInt(measured.len);
+    const agreement = Fp32xAgreement{
+        .dequantised_ratio = @as(f64, own_absolute) / own_divisor,
+        .source_ratio = @as(f64, source_absolute) / divisor,
+        .source_rms = @sqrt(squares / count) / divisor,
+        .magnitude = magnitude,
+    };
+    assert(agreement.dequantised_ratio >= 0.0);
+    assert(agreement.source_rms >= 0.0);
+    return agreement;
+}
+
+/// Bound on `gemv_fp8_rows_f32x` against the f32 oracle over its **own**
+/// operands. A dot of `k` terms accumulated in f32 carries at most `k * 2^-24`
+/// of its largest term: for the 2560-wide projections that is 1.5e-4 of a term
+/// of order 0.1-0.5, against outputs of order 2.5, i.e. ~1e-5 relative to the
+/// largest output. 2^-10 leaves a 64x margin over that and is still three
+/// orders of magnitude below what a wrong kernel costs.
+const fp32x_dequantised_ratio_max: f64 = 1.0 / 1024.0;
+
+/// Runs one shape through the f32-activation kernel and holds it to both
+/// references.
+fn checkFp8RowsF32xOracle(
+    harness: *Harness,
+    shape: Shape,
+    weights_random: std.Random,
+    activation_random: std.Random,
+) !void {
+    assert(shape.n > 0);
+    assert(shape.k % fp8_row_elems == 0);
+
+    const allocator = std.testing.allocator;
+    var prepared = try prepareFp8RowsF32x(
+        allocator,
+        shape,
+        weights_random,
+        activation_random,
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer y.free();
+    try launchGemvFp8RowsF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        null,
+        &y,
+        null,
+        shape.n,
+        0,
+        shape,
+        1,
+    );
+    try harness.stream.synchronize();
+    const measured = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured);
+    try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+    const agreement = fp32xAgreement(measured, prepared.dequantised, prepared.source);
+    std.debug.print(
+        "    f32x w8a16 {d}x{d}: conversion worst {e:.3} of the 2^-4 element " ++
+            "bound, relative RMS {d:.4}; product |y|max={e:.3} vs the f32 " ++
+            "oracle rel={e:.3}, vs the BF16 source rel={e:.3} (RMS {e:.3})\n",
+        .{
+            shape.n,
+            shape.k,
+            prepared.conversion.worst_ratio,
+            prepared.conversion.rms_relative,
+            agreement.magnitude,
+            agreement.dequantised_ratio,
+            agreement.source_ratio,
+            agreement.source_rms,
+        },
+    );
+    // The conversion on the bytes this run reads: nearest rounding cannot
+    // exceed half an E4M3 step, and `dense_fp8.bound_slack` covers the one ulp
+    // the `value * (1/scale)` quotient can add at an exact tie.
+    try std.testing.expect(prepared.conversion.worst_ratio <=
+        1.0 + dense_fp8.bound_slack);
+    try std.testing.expect(prepared.conversion.rms_relative > 0.0);
+    try std.testing.expect(prepared.conversion.rms_relative <= fp8_relative_rms_max);
+    // The kernel against the oracle on the same operands: f32 accumulation
+    // order, and nothing else.
+    try std.testing.expect(agreement.magnitude > 0.0);
+    try std.testing.expect(agreement.dequantised_ratio <=
+        fp32x_dequantised_ratio_max);
+    // What the E4M3 conversion cost the product, held to the dtype's own bound:
+    // every weight is within 2^-4 of where it was, so the product's RMS error
+    // is that bound times a factor the terms' independence only shrinks.
+    try std.testing.expect(agreement.source_rms > 0.0);
+    try std.testing.expect(agreement.source_rms <=
+        @as(f64, dense_fp8.rounding_relative));
+}
+
+test "the f32-activation w8a16 gemv matches the fp32 oracle" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows_f32x",
+        std.mem.span(harness.kernels.fp8_rows_f32x.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows_tiled_f32x",
+        std.mem.span(harness.kernels.fp8_rows_tiled_f32x.name),
+    );
+    try std.testing.expect(harness.kernels.fp8_rows_f32x.handle !=
+        harness.kernels.fp8_rows.handle);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0092_0011);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_0012);
+    // The five shape classes the whitelist's f32-activation tensors hold, at
+    // their real extents: attention q/k/v/o, all three shared_* and the GDN
+    // block's three projections.
+    const shapes = [_]Shape{
+        .{ .n = 10240, .k = 2560 }, // GDN in_proj_qkv
+        .{ .n = 6144, .k = 2560 }, // GDN in_proj_z, attention q_proj
+        .{ .n = 2560, .k = 6144 }, // attention o_proj, GDN out_proj
+        .{ .n = 640, .k = 2560 }, // shared expert gate/up
+        .{ .n = 2560, .k = 640 }, // shared expert down
+    };
+    for (shapes) |shape| {
+        try checkFp8RowsF32xOracle(
+            &harness,
+            shape,
+            weights_random.random(),
+            activation_random.random(),
+        );
+    }
+}
+
+/// Byte-for-byte comparison of the f32-activation family against the BF16 one
+/// it sits beside, at one shape and `m` rows.
+///
+/// The activations are rounded to BF16 first, so the two kernels contract
+/// exactly the same values and the only thing left between them is the output
+/// format: the BF16 family stores `__float2bfloat16(total)` and the
+/// f32-activation form stores `total`. Every f32 product must therefore round to
+/// the BF16 kernel's word and not one ulp away from it - the claim is that the
+/// accumulation is identical, which is what makes the two families' numbers
+/// comparable at all.
+fn checkFp8RowsF32xAgrees(harness: *Harness, shape: Shape, m: u32) !void {
+    assert(shape.n > 0);
+    assert(shape.k % fp8_row_elems == 0);
+    assert(m > 0);
+
+    const allocator = std.testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x0092_2200 + shape.n + m);
+    const random = random_state.random();
+
+    const rows_host = try allocator.alloc(f32, @as(usize, m) * shape.k);
+    defer allocator.free(rows_host);
+    fillNormal(random, rows_host, activation_scale);
+    const x_bits = try allocator.alloc(u16, rows_host.len);
+    defer allocator.free(x_bits);
+    // The one rounding this comparison allows, made on the host: BF16 is the
+    // narrow side, so the values the f32 kernel reads are exactly BF16.
+    for (rows_host, x_bits) |*value, *bits| {
+        bits.* = quant.f32_to_bf16(value.*);
+        value.* = quant.bf16_to_f32(bits.*);
+    }
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const weights_host = try allocator.alloc(u8, elements * bf16_bytes);
+    defer allocator.free(weights_host);
+    {
+        const samples = try allocator.alloc(f32, elements);
+        defer allocator.free(samples);
+        fillNormal(random, samples, weight_scale);
+        const bits = std.mem.bytesAsSlice(u16, weights_host);
+        for (samples, bits) |value, *word| word.* = quant.f32_to_bf16(value);
+    }
+    var converted = dense_fp8.Converted{};
+    try dense_fp8.quantise(allocator, weights_host, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    defer allocator.free(blob);
+    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    @memcpy(blob[converted.weights.len..], scale_bytes);
+
+    const source = try allocator.alloc(u32, m);
+    defer allocator.free(source);
+    const destination = try allocator.alloc(u32, m);
+    defer allocator.free(destination);
+    for (source, 0..) |*slot, index| slot.* = @intCast(index);
+    for (destination, 0..) |*slot, index| slot.* = @intCast(index);
+    random.shuffle(u32, source);
+    random.shuffle(u32, destination);
+
+    const weights_device = try upload(&harness.stream, blob);
+    defer weights_device.free();
+    const scales_device = viewAfter(weights_device, converted.weights.len);
+    const x_bf16 = try upload(&harness.stream, std.mem.sliceAsBytes(x_bits));
+    defer x_bf16.free();
+    const x_f32 = try upload(&harness.stream, std.mem.sliceAsBytes(rows_host));
+    defer x_f32.free();
+    const source_device = try upload(&harness.stream, std.mem.sliceAsBytes(source));
+    defer source_device.free();
+    const destination_device = try upload(&harness.stream, std.mem.sliceAsBytes(destination));
+    defer destination_device.free();
+
+    const reference = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * m * bf16_bytes),
+    );
+    defer reference.free();
+    for (0..m) |index| {
+        const row = subView(
+            x_bf16,
+            @as(u64, index) * shape.k * bf16_bytes,
+            @as(u64, shape.k) * bf16_bytes,
+        );
+        const out = subView(
+            reference,
+            @as(u64, index) * shape.n * bf16_bytes,
+            @as(u64, shape.n) * bf16_bytes,
+        );
+        try launchGemvFp8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            &row,
+            null,
+            &out,
+            null,
+            1,
+            shape,
+            1,
+        );
+    }
+
+    // A nonzero `first` and a padded stride: the shared expert's interleaved
+    // `[token][gate | up]` row is where the f32-activation dispatch will put a
+    // product, so the offset arithmetic is exercised here rather than trusted.
+    const row_stride: u32 = shape.n + 5;
+    const first: u32 = 2;
+    const batched = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * row_stride * f32_bytes),
+    );
+    defer batched.free();
+    const strided = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, m) * row_stride * f32_bytes),
+    );
+    defer strided.free();
+    try launchGemvFp8RowsF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        &x_f32,
+        source_device,
+        &strided,
+        null,
+        row_stride,
+        first,
+        shape,
+        m,
+    );
+    try launchGemvFp8RowsF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights_device,
+        &scales_device,
+        &x_f32,
+        source_device,
+        &batched,
+        destination_device,
+        row_stride,
+        first,
+        shape,
+        m,
+    );
+    const tiled = if (m >= tile_tokens)
+        try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, m) * row_stride * f32_bytes),
+        )
+    else
+        null;
+    defer if (tiled) |buffer| buffer.free();
+    if (tiled) |buffer| {
+        try launchGemvFp8RowsTiledF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights_device,
+            &scales_device,
+            &x_f32,
+            source_device,
+            &buffer,
+            null,
+            row_stride,
+            first,
+            shape,
+            m,
+        );
+    }
+    try harness.stream.synchronize();
+
+    const reference_host = try allocator.alloc(u16, @as(usize, m) * shape.n);
+    defer allocator.free(reference_host);
+    const batched_host = try allocator.alloc(f32, @as(usize, m) * row_stride);
+    defer allocator.free(batched_host);
+    const strided_host = try allocator.alloc(f32, @as(usize, m) * row_stride);
+    defer allocator.free(strided_host);
+    const tiled_host = try allocator.alloc(f32, @as(usize, m) * row_stride);
+    defer allocator.free(tiled_host);
+    try download(&harness.stream, &reference, std.mem.sliceAsBytes(reference_host));
+    try download(&harness.stream, &batched, std.mem.sliceAsBytes(batched_host));
+    try download(&harness.stream, &strided, std.mem.sliceAsBytes(strided_host));
+    if (tiled) |buffer| {
+        try download(&harness.stream, &buffer, std.mem.sliceAsBytes(tiled_host));
+    }
+
+    for (0..m) |index| {
+        const from = @as(usize, source[index]) * shape.n;
+        const to = @as(usize, destination[index]) * shape.n;
+        for (0..shape.n) |column| {
+            // The BF16 family's word is the value the two kernels share, rounded
+            // to its own output format; the f32-activation form writes that value
+            // unrounded. So the claim is `f32_to_bf16(f32 product) == the BF16
+            // word`, i.e. one rounding away from identical rather than close.
+            // Two destination conventions, both of which the dense dispatcher
+            // uses: a row table (`y_rows[batch] * n`, the gathered/scattered
+            // form) and a padded stride with an offset inside the row (the
+            // shared expert's interleaved `[token][gate | up]`). Every value
+            // must be the BF16 kernel's word.
+            const row_start = @as(usize, index) * row_stride + first;
+            if (quant.f32_to_bf16(batched_host[to + column]) !=
+                reference_host[from + column])
+            {
+                std.debug.print(
+                    "  FAIL f32x w8a16 rows {d}x{d} m={d}: row {d} -> {d} " ++
+                        "column {d} differs\n",
+                    .{ shape.n, shape.k, m, source[index], destination[index], column },
+                );
+                return error.Fp8RowsF32xMismatch;
+            }
+            if (quant.f32_to_bf16(strided_host[row_start + column]) !=
+                reference_host[from + column])
+            {
+                std.debug.print(
+                    "  FAIL f32x w8a16 strided {d}x{d} m={d}: row {d} " ++
+                        "column {d} differs\n",
+                    .{ shape.n, shape.k, m, index, column },
+                );
+                return error.Fp8RowsF32xMismatch;
+            }
+            if (tiled != null) {
+                if (quant.f32_to_bf16(tiled_host[row_start + column]) !=
+                    reference_host[from + column])
+                {
+                    std.debug.print(
+                        "  FAIL f32x w8a16 tiled {d}x{d} m={d}: row {d} " ++
+                            "column {d} differs\n",
+                        .{ shape.n, shape.k, m, index, column },
+                    );
+                    return error.Fp8RowsF32xMismatch;
+                }
+            }
+        }
+    }
+    std.debug.print(
+        "  f32x w8a16 {d}x{d} m={d}: the BF16-x family's word for every output " ++
+            "({d} single-row launches; gathered + scattered, strided by {d} " ++
+            "from {d}{s})\n",
+        .{
+            shape.n,
+            shape.k,
+            m,
+            m,
+            row_stride,
+            first,
+            if (tiled != null) ", token-tiled form" else "",
+        },
+    );
+}
+
+test "the f32-activation w8a16 gemv is bit-identical to the BF16-x family" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // One row (decode), a partial tile, one tile exactly, one past it, and a
+    // whole 448-token prefill chunk.
+    try checkFp8RowsF32xAgrees(&harness, .{ .n = 2560, .k = 640 }, 1);
+    try checkFp8RowsF32xAgrees(&harness, .{ .n = 2560, .k = 640 }, 13);
+    try checkFp8RowsF32xAgrees(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens);
+    try checkFp8RowsF32xAgrees(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens + 7);
+    try checkFp8RowsF32xAgrees(&harness, .{ .n = 6144, .k = 2560 }, 448);
 }
 
 test "the row-batched bf16 gemv is bit-identical to one launch per row" {
