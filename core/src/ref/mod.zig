@@ -15,6 +15,7 @@ const assert = std.debug.assert;
 
 pub const fixtures = @import("fixtures.zig");
 pub const ops = @import("ops.zig");
+pub const nvfp4 = @import("nvfp4.zig");
 pub const conv = @import("conv.zig");
 pub const rope = @import("rope.zig");
 pub const hc = @import("hc.zig");
@@ -55,6 +56,7 @@ pub fn deinit_scratch(
 test {
     _ = fixtures;
     _ = ops;
+    _ = nvfp4;
     _ = conv;
     _ = rope;
     _ = hc;

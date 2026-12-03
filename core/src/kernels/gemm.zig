@@ -47,6 +47,7 @@ const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const gemm = @import("../hw/gemm.zig");
 const gemm_peak = @import("../hw/gemm_peak.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
+const ref_nvfp4 = @import("../ref/nvfp4.zig");
 const ref_ops = @import("../ref/ops.zig");
 const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
 const quant = @import("../weights/quant.zig");
@@ -2694,4 +2695,74 @@ fn macRate(multiplies: f64, nanoseconds: u64) f64 {
     const seconds = @as(f64, @floatFromInt(nanoseconds)) / 1e9;
     assert(seconds > 0);
     return multiplies / seconds / 1e9;
+}
+
+// The engine's activation quantiser against `ref/nvfp4.zig`, block for block
+// (I-077 step 1).
+//
+// `quantizeWeightRow` with `scale2 = 1` **is** the recipe the device kernels
+// run for activations (`quantize_activations_nvfp4` in `gemm.cu`,
+// `moe_quantize_gathered` in `moe.cu`): `amax / 6` written to `e4m3` with
+// round-to-nearest-even, then each element to `e2m1` against the scale's
+// *stored* value. The host twin is compared here because only it can be
+// compared word for word; the device kernels are compared by their outputs in
+// `the grouped MMA and the row GEMV agree on identical FP4 activations`
+// (`moe.zig`), which no quantiser disagreement could survive.
+test "the engine's activation quantiser agrees with the reference block for block" {
+    var generator = std.Random.DefaultPrng.init(0x77_2026);
+    const random = generator.random();
+    var packed_row: [quant.nvfp4_block_size / 2]u8 = undefined;
+    var scales: [1]u8 = undefined;
+    var values: [quant.nvfp4_block_size]f32 = undefined;
+
+    const blocks: usize = 8192;
+    for (0..blocks) |block_index| {
+        const shape = block_index % 4;
+        const row_scale: f32 = 1.0 + 0.5 * random.float(f32);
+        for (&values) |*value| {
+            const draw: f32 = switch (shape) {
+                0 => gaussianDraw(random),
+                1 => gaussianDraw(random) * (0.3 + 2.7 * random.float(f32)),
+                2 => 2.0 * random.float(f32) - 1.0,
+                else => 0.15 * gaussianDraw(random),
+            };
+            value.* = draw * row_scale;
+        }
+        if (shape == 3) {
+            values[random.uintLessThan(usize, values.len)] = 6.0 * row_scale;
+        }
+
+        quantizeWeightRow(&values, 1.0, &packed_row, &scales);
+        const reference = ref_nvfp4.quantize(&values, ref_nvfp4.value_max_magnitude);
+        // The scale byte first: a 448-vs-6 or a truncating scale shows up here
+        // and nowhere else.
+        try std.testing.expectEqual(reference.scale_byte, scales[0]);
+        for (reference.codes, 0..) |code, offset| {
+            const produced = if (offset % 2 == 0)
+                packed_row[offset / 2] & 0x0f
+            else
+                packed_row[offset / 2] >> 4;
+            try std.testing.expectEqual(code, produced);
+        }
+        // And the scale really is an e4m3 value of `amax / 6`: decode both and
+        // compare, so the check is not satisfied by two spellings of the same
+        // byte arithmetic.
+        const stored = ref_nvfp4.decodeScale(scales[0]);
+        var largest: f32 = 0.0;
+        for (values) |value| {
+            largest = @max(largest, @abs(value));
+        }
+        try std.testing.expectApproxEqRel(largest / ref_nvfp4.value_max_magnitude, stored, 0.0625);
+    }
+}
+
+/// One standard normal draw for the block battery, Box-Muller over two
+/// uniforms.
+fn gaussianDraw(random: std.Random) f32 {
+    var first: f32 = random.float(f32);
+    if (first <= 0.0) {
+        first = 0x1p-24;
+    }
+    const second = random.float(f32);
+    return std.math.sqrt(-2.0 * @log(first)) * @cos(2.0 * std.math.pi * second);
 }
