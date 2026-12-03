@@ -10104,15 +10104,15 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
     };
     // row_bytes is 32: a fake `[rows, 16]` bf16 tensor.
     const copies = [_]device.Extent{
-        .{ .src_offset = 16384, .dst_offset = 0, .len = 128 },
-        .{ .src_offset = 49152, .dst_offset = 1024, .len = 256 },
+        .{ .src_offset = 16384, .dst_offset = 0, .len = 128, .dst_len = 128, .row_bytes = 0, .mode = 0 },
+        .{ .src_offset = 49152, .dst_offset = 1024, .len = 256, .dst_len = 256, .row_bytes = 0, .mode = 0 },
     };
     try verifyCopies(extents[0..], copies[0..]);
 
     // One byte of destination drift is a finding, not a tolerance.
     const shifted = [_]device.Extent{
         copies[0],
-        .{ .src_offset = copies[1].src_offset, .dst_offset = 1025, .len = 256 },
+        .{ .src_offset = copies[1].src_offset, .dst_offset = 1025, .len = 256, .dst_len = 256, .row_bytes = 0, .mode = 0 },
     };
     try std.testing.expectError(
         BindError.CopyMismatch,
@@ -10120,7 +10120,7 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
     );
     // A short copy: the byte total alone would not catch it.
     const short = [_]device.Extent{
-        .{ .src_offset = copies[0].src_offset, .dst_offset = 0, .len = 64 },
+        .{ .src_offset = copies[0].src_offset, .dst_offset = 0, .len = 64, .dst_len = 64, .row_bytes = 0, .mode = 0 },
         copies[1],
     };
     try std.testing.expectError(
@@ -10129,7 +10129,7 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
     );
     // A source range that names another tensor.
     const other = [_]device.Extent{
-        .{ .src_offset = 8192, .dst_offset = 0, .len = 128 },
+        .{ .src_offset = 8192, .dst_offset = 0, .len = 128, .dst_len = 128, .row_bytes = 0, .mode = 0 },
         copies[1],
     };
     try std.testing.expectError(
@@ -10408,6 +10408,9 @@ fn fakeExtent(
         .first_row = 0,
         .rows = rows,
         .slot = slot,
+        // A raw extent: the device bytes equal the source bytes.
+        .byte_len = ref.byte_len,
+        .slot_bytes = ref.byte_len,
     };
     assert(extent.role == role);
     return extent;

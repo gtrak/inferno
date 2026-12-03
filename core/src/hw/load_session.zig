@@ -649,11 +649,19 @@ pub export fn inferno_load_close(session: ?*Session) void {
 
 // --- tests ------------------------------------------------------------------
 
-test "the descriptors this ABI reads are 24 bytes of explicit widths" {
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Extent));
+test "the descriptors this ABI reads are 40 bytes of explicit widths" {
+    // 24 bytes of raw range (source offset, destination offset, source length)
+    // plus the converted mode's three fields: `dst_len` 8 + `row_bytes` 4 +
+    // `mode` 4 = 40. The Rust mirror is `load::ffi::CopyExtent`, and
+    // `host/src/load/abi_generated.rs` pins the same 40 and these offsets, so a
+    // change here that the generator does not see fails the gate (I-090).
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(Extent));
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Extent, "src_offset"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Extent, "dst_offset"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Extent, "len"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(Extent, "dst_len"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(Extent, "row_bytes"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(Extent, "mode"));
     try std.testing.expectEqual(@as(u64, 1 << 26), chunk_bytes);
     try std.testing.expect(chunk_bytes % 4096 == 0);
 }
@@ -729,8 +737,8 @@ test "a copied range comes back as the witness of the bytes lent to it" {
     }
     const half: u64 = arena_bytes / 2;
     const extents = [_]Extent{
-        .{ .src_offset = 0, .dst_offset = 0, .len = half },
-        .{ .src_offset = half, .dst_offset = half, .len = half },
+        .{ .src_offset = 0, .dst_offset = 0, .len = half, .dst_len = half, .row_bytes = 0, .mode = 0 },
+        .{ .src_offset = half, .dst_offset = half, .len = half, .dst_len = half, .row_bytes = 0, .mode = 0 },
     };
     try std.testing.expectEqual(code_ok, inferno_load_extents(
         session,
@@ -799,7 +807,7 @@ test "a copied range comes back as the witness of the bytes lent to it" {
         &device_hash,
     ));
     const beyond = [_]Extent{
-        .{ .src_offset = 0, .dst_offset = arena_bytes - 1024, .len = 4096 },
+        .{ .src_offset = 0, .dst_offset = arena_bytes - 1024, .len = 4096, .dst_len = 4096, .row_bytes = 0, .mode = 0 },
     };
     try std.testing.expectEqual(code_out_of_range, inferno_load_extents(
         session,
@@ -807,7 +815,7 @@ test "a copied range comes back as the witness of the bytes lent to it" {
         1,
         source.ptr,
     ));
-    const empty = [_]Extent{.{ .src_offset = 0, .dst_offset = 0, .len = 0 }};
+    const empty = [_]Extent{.{ .src_offset = 0, .dst_offset = 0, .len = 0, .dst_len = 0, .row_bytes = 0, .mode = 0 }};
     try std.testing.expectEqual(code_invalid_argument, inferno_load_extents(
         session,
         empty[0..].ptr,
