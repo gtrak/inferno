@@ -317,10 +317,18 @@ pub const State = struct {
     index_partial: cuda_context.DeviceBuffer,
     /// i32 `[tokens, slots]`.
     index_selected: cuda_context.DeviceBuffer,
-    /// i32 `[slots]` and bf16 `[slots, kv_dim]` each: one row's gather.
+    /// i32 `[union_slots]` and bf16 `[union_slots, kv_dim]` each: the gather a
+    /// prefill batch reads. `union_slots` is `attention.unionSlotsOf` — the
+    /// arena, capped by every row of a full batch keeping its own `slots` —
+    /// because past 2,051 visible tokens the rows of a batch no longer share one
+    /// selection list (I-083).
     gather_index: cuda_context.DeviceBuffer,
     gathered_key: cuda_context.DeviceBuffer,
     gathered_value: cuda_context.DeviceBuffer,
+    /// u32 `[prefill_mma_rows, ceil(union_slots / 32)]`: the per-row bitmap over
+    /// that gather, which is what keeps a batched launch exact QSA once the
+    /// rows' selections diverge. Unused while the selections nest.
+    selection_mask: cuda_context.DeviceBuffer,
     /// bf16 `[tokens, heads * head_dim]`: the attention output.
     attn_out: cuda_context.DeviceBuffer,
     /// f32 `[tokens, heads * head_dim]`: the same, gated.
@@ -530,6 +538,7 @@ pub const State = struct {
             .gather_index = undefined,
             .gathered_key = undefined,
             .gathered_value = undefined,
+            .selection_mask = undefined,
             .attn_out = undefined,
             .attn_out_f32 = undefined,
             .attn_gated = undefined,
@@ -811,9 +820,20 @@ pub const State = struct {
         self.index_scores = try self.push("index_scores", self.indexScoreBytes());
         self.index_partial = try self.push("index_partial", tokens * block_topk * 8);
         self.index_selected = try self.push("index_selected", tokens * slots * 4);
-        self.gather_index = try self.push("gather_index", slots * 4);
-        self.gathered_key = try self.push("gathered_key", slots * kv_dim * 2);
-        self.gathered_value = try self.push("gathered_value", slots * kv_dim * 2);
+        // The gather a prefill batch shares: `union_slots` rows, not one row's
+        // `slots`, so a batch whose rows diverge still fits (I-083).
+        const union_slots: u64 = attention_kernels.unionSlotsOf(
+            attention_kernels.shapesOf(self.config),
+            @intCast(self.arena_length),
+        );
+        self.gather_index = try self.push("gather_index", union_slots * 4);
+        self.gathered_key = try self.push("gathered_key", union_slots * kv_dim * 2);
+        self.gathered_value = try self.push("gathered_value", union_slots * kv_dim * 2);
+        self.selection_mask = try self.push(
+            "selection_mask",
+            @as(u64, attention_kernels.prefill_mma_rows) *
+                attention_kernels.selectionMaskWords(@intCast(union_slots)) * 4,
+        );
         self.attn_out = try self.push("attn_out", tokens * width * 2);
         self.attn_out_f32 = try self.push("attn_out_f32", tokens * width * 4);
         self.attn_gated = try self.push("attn_gated", tokens * width * 4);

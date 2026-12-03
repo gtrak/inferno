@@ -25,6 +25,7 @@ const generated_cubins = @import("generated_cubins");
 const ops = @import("../ref/ops.zig");
 const reference_attention = @import("../ref/attention.zig");
 const reference_fixtures = @import("../ref/fixtures.zig");
+const selection_union = @import("../model/selection_union.zig");
 const reference_rope = @import("../ref/rope.zig");
 const quant = @import("../weights/quant.zig");
 
@@ -67,7 +68,11 @@ const prefill_mma_head_dim_max: u32 = 256;
 /// A single-row launch is a decode-shaped step and stays on the warp-scalar
 /// kernel, which does not pad fifteen rows of tensor-core work and keeps the
 /// `decode == prefill` invariant on identical arithmetic.
-const prefill_mma_min_rows: u32 = 8;
+///
+/// Public because it is also the narrowest batch the engine gives a **union**
+/// gather to: fewer rows than this do not pay for the bitmap and the host round
+/// trip the union costs, and keep the single-row launch.
+pub const prefill_mma_min_rows: u32 = 8;
 
 /// Threads per norm, pool and score block.
 const index_threads: u32 = 128;
@@ -81,6 +86,42 @@ const select_threads: u32 = 1024;
 
 /// Selected slots the decode kernel holds in shared memory.
 const selected_slots_max: u32 = 2064;
+
+/// The widest a prefill batch's union gather can be, from the shapes alone:
+/// every row of a full batch keeps its own `slots` and no two share a key. It is
+/// the count the prefill kernels are bounded by, and the structural maximum a
+/// union gather can reach.
+pub fn unionSlotsMax(shapes: Shapes) u32 {
+    assert(shapes.budget > 0);
+    assert(shapes.compress_ratio > 0);
+
+    return prefill_mma_rows * shapes.slots();
+}
+
+/// Entries the engine actually reserves for a union gather: every token of the
+/// arena in the worst case, never more than `unionSlotsMax`.
+///
+/// A union is **not** `slots + (rows - 1) * ratio`. The rows of a batch sit a
+/// few tokens apart, so their top-k block sets differ by however many blocks
+/// reorder near the k-th place; measured past 2,051 visible tokens, only 4 of a
+/// chunk's 28 sixteen-row batches fitted that bound and the rest fell back to
+/// one launch per row (I-083). The arena is the honest bound — a union cannot
+/// hold more distinct positions than the batch's widest row can see — and at a
+/// 4,096-token arena it is 4,096 rows, 8.4 MB across the four buffers.
+pub fn unionSlotsOf(shapes: Shapes, arena_length: u32) u32 {
+    assert(shapes.budget > 0);
+    assert(arena_length > 0);
+
+    return @min(unionSlotsMax(shapes), arena_length);
+}
+
+/// Words of the per-row selection bitmap over `count` gathered rows:
+/// `[rows, ceil(count / 32)]`, the layout both prefill kernels read.
+pub fn selectionMaskWords(count: u32) u32 {
+    assert(count > 0);
+
+    return (count + 31) / 32;
+}
 
 /// Block count the selection can keep; `block_topk` is `budget / ratio`.
 const block_topk_max: u32 = 512;
@@ -923,7 +964,7 @@ pub const Attention = struct {
     pub fn prefill(self: *const Attention, args: PrefillArgs) !void {
         assert(args.rows > 0);
         assert(args.count > 0);
-        assert(args.count <= selected_slots_max);
+        assert(args.count <= unionSlotsMax(args.shapes));
         args.shapes.validate();
 
         if (prefillUsesMma(args.shapes, args.rows)) {
@@ -1071,6 +1112,31 @@ pub const Attention = struct {
         );
     }
 };
+
+/// The shapes `config` runs this layer at, from the config alone.
+///
+/// One spelling: `Model.attentionShapes` returns it for every launch, and
+/// `state.zig` sizes the gather buffers from it, so a buffer cannot be carved for
+/// a shape the kernels are not launched with.
+pub fn shapesOf(config: reference_fixtures.RefConfig) Shapes {
+    assert(config.head_dim > 0);
+    assert(config.indexer_head_dim > 0);
+
+    return .{
+        .heads = config.num_attention_heads,
+        .kv_heads = config.num_key_value_heads,
+        .head_dim = config.head_dim,
+        .index_heads = config.indexer_n_heads,
+        .index_kv_heads = config.indexer_kv_heads,
+        .index_dim = config.indexer_head_dim,
+        .compress_ratio = config.indexer_compress_ratio,
+        .budget = config.indexer_budget,
+        .rotary_dim = config.rotary_dim(),
+        .section = config.mrope_section,
+        .eps = config.rms_norm_eps,
+        .theta = config.rope_theta,
+    };
+}
 
 /// `1 / sqrt(head_dim)`, the attention scaling of the reference.
 pub fn attentionScale(shapes: Shapes) f32 {
@@ -5227,6 +5293,284 @@ test "the indexer selection matches the reference at rows above one" {
             0x51ce_1000 + rows,
         );
     }
+}
+
+/// Builds one prefill batch's real-shaped indexer selections at a window, runs
+/// the two paths the engine has for it — one launch per row, and one union
+/// gather with a per-row bitmap — and asserts they select the same keys for
+/// every row.
+///
+/// `visible` is the widest row's window. At 2,051 the indexer drops nothing, so
+/// every row selects the whole prefix it sees and the rows nest; one token past
+/// it the rows keep different blocks. Both are asserted here because the union
+/// path must be exact at the boundary and past it, and the boundary case is
+/// where a builder that sorted or deduped wrongly would still look right.
+fn checkUnionBatch(harness: *Harness, shapes: Shapes, rows: u32, visible: u32) !void {
+    assert(visible > rows);
+    assert(rows >= prefill_mma_min_rows);
+    assert(rows <= prefill_mma_rows);
+
+    const allocator = harness.allocator;
+    const ratio: u32 = shapes.compress_ratio;
+    const block_topk: u32 = shapes.blockTopk();
+    const slots: u32 = shapes.slots();
+    const kv_dim: usize = @as(usize, shapes.kv_heads) * shapes.head_dim;
+    // The engine reserves `attention.unionSlotsOf` entries: every token of the
+    // arena at most, which for a 2,100-token window is the window itself.
+    const capacity: u32 = unionSlotsOf(shapes, visible + ratio);
+    try std.testing.expect(capacity >= visible);
+
+    // One list per row, in the indexer's own shape: `min(complete, block_topk)`
+    // blocks of `ratio` tokens each, then the incomplete block's tail. The rows
+    // of a batch see consecutive windows, so the last row's window is `visible`.
+    const lists = try allocator.alloc(i32, @as(usize, rows) * slots);
+    defer allocator.free(lists);
+    @memset(lists, -1);
+    const counts = try allocator.alloc(u32, rows);
+    defer allocator.free(counts);
+    for (0..rows) |row| {
+        const window: u32 = visible - (rows - 1) + @as(u32, @intCast(row));
+        const complete: u32 = window / ratio;
+        const tail: u32 = window - complete * ratio;
+        const kept: u32 = @min(complete, block_topk);
+        var written: u32 = 0;
+        for (0..kept) |rank| {
+            // Inside the window every row keeps the whole prefix. Past it the
+            // rows keep the same top-k with the last `row` places swapped for
+            // the `row` newest blocks before the cutoff, which is the shape the
+            // indexer produces: adjacent rows' score orders differ only near the
+            // k-th place, so their selections overlap in all but a few blocks.
+            const swap: u32 = @intCast(@min(row + 1, block_topk));
+            const place: u32 = @intCast(rank);
+            const block: u32 = if (complete <= block_topk or place + swap <= block_topk)
+                place
+            else
+                complete - (place + swap - block_topk) - 1;
+            for (0..ratio) |offset| {
+                lists[row * slots + written] = @intCast(block * ratio + offset);
+                written += 1;
+            }
+        }
+        for (0..tail) |offset| {
+            lists[row * slots + written] = @intCast(complete * ratio + offset);
+            written += 1;
+        }
+        counts[row] = written;
+        assert(written <= slots);
+    }
+
+    // The union, built by the engine's own builder over the engine's own buffers
+    // the shape of the state's.
+    const seen = try allocator.alloc(u32, (visible + 31) / 32);
+    defer allocator.free(seen);
+    const slot_of = try allocator.alloc(i32, visible);
+    defer allocator.free(slot_of);
+    const index_buffer = try allocator.alloc(i32, capacity);
+    defer allocator.free(index_buffer);
+    const mask_buffer = try allocator.alloc(
+        u32,
+        @as(usize, rows) * selection_union.maskWords(capacity),
+    );
+    defer allocator.free(mask_buffer);
+    const gathered = try selection_union.build(
+        lists,
+        counts,
+        rows,
+        slots,
+        seen,
+        slot_of,
+        index_buffer,
+        mask_buffer,
+    );
+    try std.testing.expect(gathered.count > 0);
+    try std.testing.expect(gathered.count <= capacity);
+    try std.testing.expectEqual(selection_union.maskWords(gathered.count), gathered.stride);
+
+    // 1. The claim: for every row, the union slots its mask marks are exactly
+    //    the tokens its own list holds. This is what makes one launch over the
+    //    union the same arithmetic as one launch per row — the union adds keys
+    //    the row did not select, and the mask is what refuses them.
+    const own = try allocator.alloc(bool, visible);
+    defer allocator.free(own);
+    for (0..rows) |row| {
+        @memset(own, false);
+        for (0..counts[row]) |item| {
+            const position = lists[row * slots + item];
+            try std.testing.expect(position >= 0);
+            try std.testing.expect(!own[@intCast(position)]);
+            own[@intCast(position)] = true;
+        }
+        var marked: u32 = 0;
+        for (0..gathered.count) |slot| {
+            const bit = (gathered.mask[row * gathered.stride + slot / 32] >>
+                @as(u5, @intCast(slot % 32))) & 1;
+            try std.testing.expectEqual(own[@intCast(gathered.index[slot])], bit == 1);
+            marked += bit;
+        }
+        try std.testing.expectEqual(counts[row], marked);
+    }
+    // 2. And the window's shape, so the two cases are the two the issue names:
+    //    inside 2,051 every row selects the whole prefix it sees and the last
+    //    row's list already is the union; past it the rows keep different sets
+    //    and the union is strictly wider than any one row.
+    const last: u32 = rows - 1;
+    if (visible / ratio <= block_topk) {
+        try std.testing.expectEqual(counts[last], gathered.count);
+    } else {
+        try std.testing.expect(gathered.count > counts[last]);
+    }
+
+    // 3. The kernels: the same arena, gathered two ways. The union gather is one
+    //    launch at `rows`; the per-row path is the one-row launch the engine
+    //    falls back to, and it is the scalar kernel (a lone row never fills the
+    //    MMA's m-tile), so this compares the two paths the engine really has.
+    const arena_k = try randomValues(allocator, @as(usize, visible) * kv_dim, 0x0e11_a000 + visible);
+    defer allocator.free(arena_k);
+    const arena_v = try randomValues(allocator, @as(usize, visible) * kv_dim, 0x0e11_b000 + visible);
+    defer allocator.free(arena_v);
+    roundTripBf16(arena_k);
+    roundTripBf16(arena_v);
+    const row_elements: usize = @as(usize, shapes.heads) * shapes.head_dim;
+    const queries = try randomValues(allocator, @as(usize, rows) * row_elements, 0x0e11_c000 + visible);
+    defer allocator.free(queries);
+    roundTripBf16(queries);
+    const positions = try allocator.alloc(i32, rows);
+    defer allocator.free(positions);
+    for (0..rows) |row| {
+        positions[row] = @intCast(visible - (rows - 1) + @as(u32, @intCast(row)));
+    }
+
+    const union_k = try gatherArena(allocator, arena_k, gathered.index, kv_dim);
+    defer allocator.free(union_k);
+    const union_v = try gatherArena(allocator, arena_v, gathered.index, kv_dim);
+    defer allocator.free(union_v);
+    const union_out = try harness.allocate(@as(u64, rows) * row_elements * 2);
+    try harness.attention.prefill(.{
+        .queries = try harness.uploadBf16(queries),
+        .gathered_k = try harness.uploadBf16(union_k),
+        .gathered_v = try harness.uploadBf16(union_v),
+        .gather_index = try harness.uploadI32(index_buffer[0..gathered.count]),
+        .positions = try harness.uploadI32(positions),
+        .out = union_out,
+        .violations = null,
+        .selection_mask = try harness.upload(std.mem.sliceAsBytes(gathered.mask)),
+        .rows = rows,
+        .count = gathered.count,
+        .shapes = shapes,
+    });
+    const union_actual = try allocator.alloc(f32, @as(usize, rows) * row_elements);
+    defer allocator.free(union_actual);
+    try harness.downloadBf16(union_out, union_actual);
+
+    const per_row = try allocator.alloc(f32, @as(usize, rows) * row_elements);
+    defer allocator.free(per_row);
+    const row_k = try allocator.alloc(f32, @as(usize, slots) * kv_dim);
+    defer allocator.free(row_k);
+    const row_v = try allocator.alloc(f32, @as(usize, slots) * kv_dim);
+    defer allocator.free(row_v);
+    const row_index = try allocator.alloc(i32, slots);
+    defer allocator.free(row_index);
+    const own_position = try allocator.alloc(i32, 1);
+    defer allocator.free(own_position);
+    for (0..rows) |row| {
+        const count = counts[row];
+        for (0..count) |item| {
+            const position: u32 = @intCast(lists[row * slots + item]);
+            @memcpy(
+                row_k[item * kv_dim ..][0..kv_dim],
+                arena_k[@as(usize, position) * kv_dim ..][0..kv_dim],
+            );
+            @memcpy(
+                row_v[item * kv_dim ..][0..kv_dim],
+                arena_v[@as(usize, position) * kv_dim ..][0..kv_dim],
+            );
+            row_index[item] = @intCast(position);
+        }
+        own_position[0] = positions[row];
+        const single = try harness.allocate(@as(u64, row_elements) * 2);
+        try harness.attention.prefill(.{
+            .queries = try harness.uploadBf16(queries[row * row_elements ..][0..row_elements]),
+            .gathered_k = try harness.uploadBf16(row_k[0 .. @as(usize, count) * kv_dim]),
+            .gathered_v = try harness.uploadBf16(row_v[0 .. @as(usize, count) * kv_dim]),
+            .gather_index = try harness.uploadI32(row_index[0..count]),
+            .positions = try harness.uploadI32(own_position),
+            .out = single,
+            .violations = null,
+            .rows = 1,
+            .count = count,
+            .shapes = shapes,
+        });
+        try harness.downloadBf16(single, per_row[row * row_elements ..][0..row_elements]);
+    }
+
+    std.debug.print(
+        "union batch visible={d} rows={d} union={d} last_row={d} ratio {d:.3}\n",
+        .{
+            visible,
+            rows,
+            gathered.count,
+            counts[rows - 1],
+            @as(f64, @floatFromInt(gathered.count)) /
+                @as(f64, @floatFromInt(counts[rows - 1])),
+        },
+    );
+    // The numeric difference, against a bound derived here rather than the
+    // 4e-3 the oracle comparisons use. Both sides run the same masked softmax
+    // over the same keys, so what separates them is the accumulation order and
+    // the wider path's operand widths: `P` is stored as fp16 (2^-11 per weight,
+    // and a row's weights sum to 1) and the output is bf16 (2^-8 of each value).
+    // A union that dropped or added one key moves a row's output by order |v|,
+    // which is what this bound is three orders of magnitude away from.
+    var largest: f32 = 0.0;
+    var magnitude: f32 = 0.0;
+    for (union_actual, per_row) |got, want| {
+        largest = @max(largest, @abs(got - want));
+        magnitude = @max(magnitude, @abs(want));
+    }
+    const bound: f32 = std.math.pow(f32, 2.0, -11.0) +
+        std.math.pow(f32, 2.0, -8.0) * magnitude;
+    std.debug.print(
+        "union prefill vs per-row: max_abs {e:.3} against {e:.3} (fp16 P + bf16 out)\n",
+        .{ largest, bound },
+    );
+    try std.testing.expect(largest <= bound);
+}
+
+/// `index` rows of `source` gathered dense: the device gather's result, built on
+/// the host so this test can compare the two prefill paths without a second
+/// kernel in between.
+fn gatherArena(
+    allocator: std.mem.Allocator,
+    source: []const f32,
+    index: []const i32,
+    width: usize,
+) ![]f32 {
+    assert(index.len > 0);
+    assert(width > 0);
+    assert(source.len >= width);
+
+    const out = try allocator.alloc(f32, @as(usize, index.len) * width);
+    for (index, 0..) |position, slot| {
+        assert(position >= 0);
+        const at = @as(usize, @intCast(position)) * width;
+        assert(at + width <= source.len);
+        @memcpy(out[slot * width ..][0..width], source[at..][0..width]);
+    }
+    return out;
+}
+
+test "the union gather is exact for every row at and past 2,051 visible tokens" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The checkpoint's indexer: `compress_ratio` 4 and a 512-block top-k, so the
+    // rows nest at 2,051 visible tokens and diverge at 2,052.
+    const ratio: u32 = Shapes.real.compress_ratio;
+    const boundary: u32 = Shapes.real.blockTopk() * ratio + ratio - 1;
+    assert(boundary == 2051);
+    try checkUnionBatch(&harness, Shapes.real, prefill_mma_min_rows, boundary);
+    try checkUnionBatch(&harness, Shapes.real, prefill_mma_min_rows, boundary + 1);
+    try checkUnionBatch(&harness, Shapes.real, prefill_mma_min_rows, boundary + 49);
 }
 
 test "the per-row bitmap makes prefill exactly QSA at rows above one" {

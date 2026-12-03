@@ -749,8 +749,43 @@ pub fn forwardGroupedTableBytes() u64 {
 
 /// Bytes of forward scratch that do not scale with the token bound: one bf16
 /// head row (staging, not a result), the argmax cells, the selected-slot query
-/// gathers, the n-gram id stream and the mRoPE position grid.
-pub const forward_scratch_fixed: u64 = 4_743_168;
+/// gathers, the two hit tables, the routed MoE's weight tables, the n-gram id
+/// stream and the mRoPE position grid.
+///
+/// **The gathers grew for the union (I-083).** `gathered_key`, `gathered_value`
+/// and `gather_index` hold `attention.unionSlotsOf` rows instead of one row's
+/// `slots`, because past 2,051 visible tokens a prefill batch shares the union of
+/// its rows' selections, and `selection_mask` is the per-row bitmap over that
+/// union — a buffer that did not exist before. At the 4,096-token arena this
+/// term is measured at (a load of the real config at context 4,096):
+///
+/// | buffer | was | is | raw growth |
+/// |---|---|---:|---:|
+/// | `gathered_key` | 2,051 x 512 x 2 = 2,100,224 | 4,096 x 512 x 2 = 4,194,304 | 2,094,080 |
+/// | `gathered_value` | same | same | 2,094,080 |
+/// | `gather_index` | 2,051 x 4 = 8,204 | 4,096 x 4 = 16,384 | 8,180 |
+/// | `selection_mask` | - | 16 x ceil(4,096/32) x 4 = 8,192 | 8,192 |
+/// | | | | **4,204,532** |
+///
+/// The page rounding on those four falls, from 2,101,248 + 2,101,248 + 12,288 to
+/// 4,194,304 + 4,194,304 + 16,384 + 8,192, i.e. **-6,132** (see
+/// `forwardScratchAlignment`), so the term's exact rise is 4,198,400 B: 4,743,168
+/// -> **8,947,700**. Measured against a real-config state carve at context 4,096,
+/// which the corrected term reproduces byte for byte (1,071,296,512 B of
+/// allocations against the formula's 1,071,296,512 B).
+///
+/// **NOTE (I-083, measured, unresolved):** `unionSlotsOf` is
+/// `min(prefill_mma_rows * slots, arena_length)`, so the three gather buffers
+/// grow with the **context**, and this constant cannot carry that: it is the
+/// 4,096-token figure and nothing else. Measured on the same real-config carve
+/// at context 262,144, the carve spends 60,030,976 B more than the formula —
+/// 58,998,784 B of union gather (32,816 rows x 512 x 2 twice over, at 8,203
+/// pages each) plus 1,032,192 B of `rope_positions`, which is context-scaled and
+/// already sat here before I-083. So a 262,144-token load fits 22 fewer expert
+/// slabs than the plan below promises, and `State.bind`'s carve equality assert
+/// would refuse the region. Making this term a function of the arena, or capping
+/// `unionSlotsOf`, is a plan change and is **not** made here.
+pub const forward_scratch_fixed: u64 = 8_947_700;
 
 /// The indexer's streaming score band, per token: `score_group_blocks` f32
 /// values, `kernels/attention.zig`'s `indexerScoreBytes`.
@@ -789,11 +824,23 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
         // Re-measured at I-076 step 3, whose seven grouped buffers re-round:
         // the carve spent 830,939,136 B against the formula's 830,914,848 B,
         // so 24,288 B (+9,440).
-        .slot => 24_288,
+        //
+        // I-083's union buffers move this term by -6,132: at a 4,096-token arena
+        // the gathers are 4,194,304 B each (exactly 1,024 pages, up from
+        // 2,101,248 B at 513 pages), `gather_index` 16,384 B (4 pages, up from
+        // 12,288) and `selection_mask` 8,192 B, which is already two pages. So
+        // the buffer set rounds *better* than the 2,051-row one it replaced:
+        // 4,198,400 B of rounded growth against 4,204,532 B of raw growth
+        // (`forward_scratch_fixed`). The carve's equality assert is what a wrong
+        // value fails on, and it now reproduces the 4,096-token carve exactly.
+        .slot => 18_156,
         // Measured against the exact buffer table at 70 tokens, the bound this
         // layout's own bytes fit; `moe_route` is 80 B/token here too, which
         // rounds 5,600 B to 8,192 (+2,592).
-        .expert => 45_712,
+        //
+        // -6,132 for I-083's union buffers, the same term the `.slot` layout
+        // takes: they are the same buffers either way.
+        .expert => 39_580,
     };
 }
 
@@ -1565,11 +1612,20 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     // at I-076 step 3, whose grouped-MMA scratch left the per-token term and
     // costs +2,478,004 B of state at this context (+36.2 MB at 448 tokens):
     // 1,742,237,696 -> 1,744,715,700, one fewer hot slab (2,612 -> 2,611).
+    //
+    // I-083 moved it the other way, and *not* by the 4,198,400 B the gathers
+    // grew. This plan's layout is the expert-parallel one, whose chunk is
+    // `fitsBudget`: 70 -> 67 tokens of the same forward budget, so 3 x 6,703,080
+    // B of per-token scratch left the term while 4,198,400 B of gather entered
+    // it, and the state at 256 K fell 2,635,892 B (1,744,715,700 ->
+    // 1,742,079,808). That is more than one planned slab stride (2,613,248), so
+    // one more slab stays on the device: 2,611 -> 2,612 hot, 3,533 -> 3,532
+    // cold, and the tier loses that slab (9,232,605,184 -> 9,229,991,936).
     try std.testing.expectEqual(
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 8_470_690_528), rank.weights_bytes);
+    try std.testing.expectEqual(@as(u64, 8_473_303_776), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1580,15 +1636,18 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
     // +8,192 B at the routed MoE's pair-plan buffer's page rounding (I-053
     // lane AF batching): the state term carries it at every context.
-    try std.testing.expectEqual(@as(u64, 1_744_715_700), rank.state_bytes);
+    // -2,635,892 B at I-083, which is the union gather's +4,198,400 B *less* the
+    // three 6,703,080 B per-token chunks the expert-parallel bound gave up to
+    // pay for it (see the derivation above).
+    try std.testing.expectEqual(@as(u64, 1_742_079_808), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 2_611),
+        @as(u32, 2_612),
         rank.hot_slab_count,
     );
-    try std.testing.expectEqual(@as(u32, 3_533), rank.cold_slab_count);
-    // 3 533 slabs x 2 613 248 B = 9.2326 GB: the host tier at 256 K.
-    try std.testing.expectEqual(@as(u64, 9_232_605_184), rank.tier_bytes);
+    try std.testing.expectEqual(@as(u32, 3_532), rank.cold_slab_count);
+    // 3 532 slabs x 2 613 248 B = 9.2300 GB: the host tier at 256 K.
+    try std.testing.expectEqual(@as(u64, 9_229_991_936), rank.tier_bytes);
     const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
     try std.testing.expectApproxEqAbs(@as(f64, 9.23), tier_gigabytes, 0.01);
     // The device total is under the measured card by construction.
@@ -1808,13 +1867,15 @@ test "the report names every rank and states the bytes it was sized from" {
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "2611 slabs on device of 6144") != null,
+        std.mem.indexOf(u8, text, "2612 slabs on device of 6144") != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, text, "66641723392 B") != null,
     );
+    // The host tier at 256 K, after I-083 moved one slab back onto the device:
+    // 3,532 x 2,613,248 B (36,919,967,744) across the four ranks' own copies.
     try std.testing.expect(
-        std.mem.indexOf(u8, text, "36930420736 B") != null,
+        std.mem.indexOf(u8, text, "36919967744 B") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
 }
