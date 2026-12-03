@@ -1917,7 +1917,6 @@ pub const Model = struct {
         const slots: usize = self.config.indexer_selected_slots();
         const union_slots: usize = attention.unionSlotsOf(
             self.attentionShapes(),
-            self.state.arena_length,
         );
         self.union_selected = try self.allocator.alloc(
             i32,
@@ -6119,7 +6118,6 @@ pub const Model = struct {
         try self.attention.stream.synchronize();
         const union_slots: u32 = attention.unionSlotsOf(
             self.attentionShapes(),
-            self.state.arena_length,
         );
         assert(self.state.gathered_key.bytes >= @as(u64, union_slots) * kv_dim * 2);
         assert(self.state.gather_index.bytes >= @as(u64, union_slots) * 4);

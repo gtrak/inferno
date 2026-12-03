@@ -87,32 +87,36 @@ const select_threads: u32 = 1024;
 /// Selected slots the decode kernel holds in shared memory.
 const selected_slots_max: u32 = 2064;
 
-/// The widest a prefill batch's union gather can be, from the shapes alone:
-/// every row of a full batch keeps its own `slots` and no two share a key. It is
-/// the count the prefill kernels are bounded by, and the structural maximum a
-/// union gather can reach.
-pub fn unionSlotsMax(shapes: Shapes) u32 {
+/// Entries the engine reserves for a prefill batch's union gather, and the
+/// count both prefill kernels are bounded by: **a constant**, `16 x slots`.
+///
+/// The derivation, which is why no arena term appears: a union holds the
+/// distinct positions of at most `prefill_mma_rows` rows' selection lists, and
+/// the indexer caps **each** list at `slots` = `budget + ratio - 1` entries —
+/// 2,051 on this checkpoint, the saturation I-081 measured at `visible > 2051`.
+/// So a batch can never need more than `16 x 2,051 = 32,816` entries, whatever
+/// the arena, and that is a structural bound rather than a measurement: the
+/// rows' row-counts are bounded, so their union is too.
+///
+/// The arena is **not** the bound it looks like. `min(16 x slots, arena_length)`
+/// grows the three gather buffers with the context while the plan's
+/// `forward_scratch_fixed` is one constant, so a 262,144-token carve spent
+/// 58,998,784 B more than the formula and `State.bind`'s carve equality refused
+/// the region (I-083 measured it, I-084 caps it). At most `32,816` rows are
+/// reachable at **any** context, so the buffers are sized once, for the worst
+/// case, and the term stays honestly fixed.
+///
+/// A union is **not** `slots + (rows - 1) * ratio` either: the rows sit a few
+/// tokens apart, so their top-k block sets differ by however many blocks reorder
+/// near the k-th place; measured past 2,051 visible tokens, only 4 of a chunk's
+/// 28 sixteen-row batches fitted that bound and the rest fell back to one launch
+/// per row (I-083). The structural maximum above is what is reserved.
+pub fn unionSlotsOf(shapes: Shapes) u32 {
     assert(shapes.budget > 0);
     assert(shapes.compress_ratio > 0);
+    assert(shapes.slots() > 0);
 
     return prefill_mma_rows * shapes.slots();
-}
-
-/// Entries the engine actually reserves for a union gather: every token of the
-/// arena in the worst case, never more than `unionSlotsMax`.
-///
-/// A union is **not** `slots + (rows - 1) * ratio`. The rows of a batch sit a
-/// few tokens apart, so their top-k block sets differ by however many blocks
-/// reorder near the k-th place; measured past 2,051 visible tokens, only 4 of a
-/// chunk's 28 sixteen-row batches fitted that bound and the rest fell back to
-/// one launch per row (I-083). The arena is the honest bound — a union cannot
-/// hold more distinct positions than the batch's widest row can see — and at a
-/// 4,096-token arena it is 4,096 rows, 8.4 MB across the four buffers.
-pub fn unionSlotsOf(shapes: Shapes, arena_length: u32) u32 {
-    assert(shapes.budget > 0);
-    assert(arena_length > 0);
-
-    return @min(unionSlotsMax(shapes), arena_length);
 }
 
 /// Words of the per-row selection bitmap over `count` gathered rows:
@@ -964,7 +968,7 @@ pub const Attention = struct {
     pub fn prefill(self: *const Attention, args: PrefillArgs) !void {
         assert(args.rows > 0);
         assert(args.count > 0);
-        assert(args.count <= unionSlotsMax(args.shapes));
+        assert(args.count <= unionSlotsOf(args.shapes));
         args.shapes.validate();
 
         if (prefillUsesMma(args.shapes, args.rows)) {
@@ -5315,9 +5319,9 @@ fn checkUnionBatch(harness: *Harness, shapes: Shapes, rows: u32, visible: u32) !
     const block_topk: u32 = shapes.blockTopk();
     const slots: u32 = shapes.slots();
     const kv_dim: usize = @as(usize, shapes.kv_heads) * shapes.head_dim;
-    // The engine reserves `attention.unionSlotsOf` entries: every token of the
-    // arena at most, which for a 2,100-token window is the window itself.
-    const capacity: u32 = unionSlotsOf(shapes, visible + ratio);
+    // The engine reserves `attention.unionSlotsOf` entries: the 16 x slots a
+    // full batch can reach at any arena, which covers this window's rows.
+    const capacity: u32 = unionSlotsOf(shapes);
     try std.testing.expect(capacity >= visible);
 
     // One list per row, in the indexer's own shape: `min(complete, block_topk)`
@@ -5557,6 +5561,61 @@ fn gatherArena(
         @memcpy(out[slot * width ..][0..width], source[at..][0..width]);
     }
     return out;
+}
+
+test "the union gather's reservation is a constant, and a full batch fills it exactly" {
+    // Arithmetic only, no device: `unionSlotsOf` is what the state reserves and
+    // the plan's `forward_scratch_fixed` carries, so it must not follow the
+    // arena. The bound is the union of a full batch's lists, each capped at
+    // `slots`, which saturates at 2,051 visible tokens (I-081 measured it).
+    const shapes = Shapes.real;
+    const ratio = shapes.compress_ratio;
+    const saturated: u32 = shapes.blockTopk() * ratio + ratio - 1;
+    assert(saturated == 2_051);
+    assert(shapes.slots() == saturated);
+
+    const reserved = unionSlotsOf(shapes);
+    // 16 x 2,051: a batch's 16 rows can hold at most `slots` distinct positions
+    // each, so no union can need a 32,817th entry — at any arena.
+    try std.testing.expectEqual(@as(u32, 32_816), reserved);
+    try std.testing.expectEqual(prefill_mma_rows * saturated, reserved);
+
+    // The worst legal batch: every row of a full one selecting `slots`
+    // **disjoint** positions. It fills the reservation to the last entry, which
+    // is what makes 32,816 a bound rather than a guess — and it is why a 17th row
+    // would overflow (`selection_union.build` refuses rather than truncates).
+    const allocator = std.testing.allocator;
+    const lists = try allocator.alloc(i32, @as(usize, prefill_mma_rows) * saturated);
+    defer allocator.free(lists);
+    for (0..prefill_mma_rows) |row| {
+        for (0..saturated) |item| {
+            lists[row * saturated + item] = @intCast(row * saturated + item);
+        }
+    }
+    const counts = [_]u32{saturated} ** prefill_mma_rows;
+    const seen = try allocator.alloc(u32, (reserved + 31) / 32);
+    defer allocator.free(seen);
+    const slot_of = try allocator.alloc(i32, reserved);
+    defer allocator.free(slot_of);
+    const index = try allocator.alloc(i32, reserved);
+    defer allocator.free(index);
+    const mask = try allocator.alloc(
+        u32,
+        @as(usize, prefill_mma_rows) * selection_union.maskWords(reserved),
+    );
+    defer allocator.free(mask);
+    const gathered = try selection_union.build(
+        lists,
+        &counts,
+        prefill_mma_rows,
+        saturated,
+        seen,
+        slot_of,
+        index,
+        mask,
+    );
+    try std.testing.expectEqual(reserved, gathered.count);
+    try std.testing.expectEqual(selection_union.maskWords(reserved), gathered.stride);
 }
 
 test "the union gather is exact for every row at and past 2,051 visible tokens" {
