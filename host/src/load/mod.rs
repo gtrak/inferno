@@ -82,14 +82,15 @@ pub mod safetensors;
 
 pub use ffi::{
     BlockReport, CHUNK_BYTES, ColdSlabReport, CopyBaseline, CopyExtent, CoreLoadTotal,
-    CoreRankPlan, DenseMode, DeviceSession, Extent, ForwardReport, LayerTotalReport, LoadError,
-    LoadFile, LoadedModel, LogitsStats, MixerReport, MoeReport, NO_SLAB, PhaseReport, PleReport,
-    PrefillLimits, PrefillReport, Session, TensorReport, TierSlabReport, witness_fold,
+    CoreRankPlan, DenseMode, DeviceSession, Extent, ForwardReport, Fp8ClassVerify, Fp8Verify,
+    LayerTotalReport, LoadError, LoadFile, LoadedModel, LogitsStats, MixerReport, MoeReport,
+    NO_SLAB, PhaseReport, PleReport, PrefillLimits, PrefillReport, Session, TensorReport,
+    TierSlabReport, quantise_rows, verify_fp8, witness_fold,
 };
 pub use mmap::{MapError, Shard, Shards};
 pub use pipeline::{
-    LoadOptions, LoadPipelineError, LoadReport, RankLoad, VERIFY_STRIDE, VERIFY_WINDOW, load,
-    load_with,
+    LoadOptions, LoadPipelineError, LoadReport, RankLoad, VERIFY_STRIDE, VERIFY_WINDOW,
+    compare_extent, load, load_with,
 };
 
 /// The witness's multiplier: FNV-1a's 64-bit prime, as `weights/shard.zig`

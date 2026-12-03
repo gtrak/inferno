@@ -602,6 +602,77 @@ pub struct CopyExtent {
 pub const EXTENT_MODE_RAW: u32 = 0;
 pub const EXTENT_MODE_E4M3: u32 = 1;
 
+/// One dense-E4M3 class's share of a converted-set verification.
+///
+/// The mirror of `weights/fp8_verify.zig`'s `inferno_fp8_class`: the rows and
+/// bytes the class covers, and whether every one of them matched the
+/// quantiser.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fp8ClassVerify {
+    /// `dense_fp8.Class` as its tag value; the Zig side prints its name.
+    pub class: u32,
+    /// Whitelisted tensors of this class compared.
+    pub members: u32,
+    /// Source rows those tensors hold.
+    pub rows: u64,
+    /// E4M3 codes read back and compared.
+    pub codes_bytes: u64,
+    /// FP32 scale bytes read back and compared.
+    pub scale_bytes: u64,
+    /// 1 when every byte of every member of this class matched.
+    pub matched: u32,
+    pub padding: u32,
+}
+
+/// The converted set read back off the device and compared with the quantiser.
+///
+/// The mirror of `weights/fp8_verify.zig`'s `inferno_fp8_verify`. Both hashes
+/// are `SHA-256` of `dense_fp8.Provenance`: `device_hash` from the bytes the
+/// device holds, `source_hash` from the host quantisation of the same rows,
+/// which is the value Part 1's conversion report prints.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Fp8Verify {
+    pub members: u32,
+    pub ranks: u32,
+    pub extents: u32,
+    pub source_bytes: u64,
+    pub codes_bytes: u64,
+    pub scale_bytes: u64,
+    pub device_hash: [u8; 32],
+    pub source_hash: [u8; 32],
+    /// 1 when every byte compared equal.
+    pub matched: u32,
+    pub classes: u32,
+    pub per_class: [Fp8ClassVerify; CLASS_COUNT],
+    pub elapsed_ns: u64,
+}
+
+/// `dense_fp8.Class`'s length, from the generated ABI (`per_class`'s size).
+pub const CLASS_COUNT: usize = 11;
+
+impl Fp8Verify {
+    /// A zeroed record, so a refused call leaves numbers rather than
+    /// uninitialised bytes in the caller's hands.
+    pub fn blank() -> Fp8Verify {
+        Fp8Verify {
+            members: 0,
+            ranks: 0,
+            extents: 0,
+            source_bytes: 0,
+            codes_bytes: 0,
+            scale_bytes: 0,
+            device_hash: [0u8; 32],
+            source_hash: [0u8; 32],
+            matched: 0,
+            classes: 0,
+            per_class: [Fp8ClassVerify::default(); CLASS_COUNT],
+            elapsed_ns: 0,
+        }
+    }
+}
+
 /// Bytes the core's staging buffer covers: one copy chunk.
 pub const CHUNK_BYTES: u64 = 1 << 26;
 
@@ -669,6 +740,25 @@ unsafe extern "C" {
         dst_offset: u64,
         len: u64,
         out: *mut u64,
+    ) -> i32;
+    fn inferno_load_read_back(
+        session: *mut inferno_load_device,
+        dst_offset: u64,
+        len: u64,
+        out: *mut u8,
+    ) -> i32;
+    fn inferno_dense_fp8_quantise_rows(
+        source: *const u8,
+        row_bytes: u32,
+        rows: u32,
+        codes: *mut u8,
+        scales: *mut f32,
+    ) -> i32;
+    fn inferno_load_verify_fp8(
+        plan: *const inferno_load_session,
+        devices: *const *mut inferno_load_device,
+        count: u32,
+        out: *mut Fp8Verify,
     ) -> i32;
     fn inferno_copy_baseline(
         session: *mut inferno_load_device,
@@ -1214,6 +1304,25 @@ impl DeviceSession {
         Ok(hash)
     }
 
+    /// Reads `len` device bytes at `dst_offset` back and hands them to the
+    /// caller.
+    ///
+    /// `witness` answers a fold, which is all a comparison against this file's
+    /// own copy needs. A converted extent's device bytes have to be compared
+    /// against the **quantiser**, so the caller has to hold both sides and a
+    /// fold cannot name the byte that differs.
+    pub fn read_back(&mut self, dst_offset: u64, len: u64) -> Result<Vec<u8>, LoadError> {
+        let size = usize::try_from(len).map_err(|_| LoadError::OutOfRange)?;
+        let mut bytes = vec![0u8; size];
+        if size == 0 {
+            return Err(LoadError::InvalidArgument);
+        }
+        // SAFETY: the handle is live, the range was proved inside the arena by
+        // the core, and `bytes` is `len` long.
+        check(unsafe { inferno_load_read_back(self.handle, dst_offset, len, bytes.as_mut_ptr()) })?;
+        Ok(bytes)
+    }
+
     /// The core's handle, for the calls that take a device session as one
     /// argument of several (`inferno_model_open_loaded`).
     pub(crate) fn raw(&mut self) -> *mut inferno_load_device {
@@ -1227,6 +1336,63 @@ impl Session {
     pub(crate) fn raw(&self) -> *const inferno_load_session {
         self.handle
     }
+}
+
+/// The E4M3 codes and FP32 scales the quantiser produces for `rows` BF16 rows
+/// of `source`.
+///
+/// The arithmetic is `dense_fp8.quantiseRow`'s — the same function the copy
+/// applies to fill a converted slot — so a comparison against this is a
+/// comparison against the producer, not against a second implementation that
+/// could agree with itself.
+pub fn quantise_rows(
+    source: &[u8],
+    row_bytes: u32,
+    rows: u32,
+) -> Result<(Vec<u8>, Vec<f32>), LoadError> {
+    if row_bytes == 0 || rows == 0 || !row_bytes.is_multiple_of(2) {
+        return Err(LoadError::InvalidArgument);
+    }
+    let span = usize::try_from(row_bytes).map_err(|_| LoadError::OutOfRange)?;
+    let count = usize::try_from(rows).map_err(|_| LoadError::OutOfRange)?;
+    let expected = span.checked_mul(count).ok_or(LoadError::OutOfRange)?;
+    if source.len() < expected {
+        return Err(LoadError::InvalidArgument);
+    }
+    let cols = span / 2;
+    let mut codes = vec![0u8; cols * count];
+    let mut scales = vec![0f32; count];
+    // SAFETY: `source` holds `rows * row_bytes` bytes and both output buffers
+    // are sized from the same two numbers, which the core writes exactly.
+    check(unsafe {
+        inferno_dense_fp8_quantise_rows(
+            source.as_ptr(),
+            row_bytes,
+            rows,
+            codes.as_mut_ptr(),
+            scales.as_mut_ptr(),
+        )
+    })?;
+    Ok((codes, scales))
+}
+
+/// Verifies a loaded converted set against the quantiser, off the device.
+///
+/// Every rank's arena is read back — one session per rank, all from the same
+/// plan — and each converted extent's codes and scales are compared byte for
+/// byte with `dense_fp8.quantiseRow`'s output for the same source rows. The two
+/// `SHA-256` provenance hashes in the answer must be equal: the device set
+/// reproduced from the bytes it holds, against Part 1's value for the same
+/// checkpoint.
+pub fn verify_fp8(plan: &Session, devices: &mut [DeviceSession]) -> Result<Fp8Verify, LoadError> {
+    let count = u32::try_from(devices.len()).map_err(|_| LoadError::OutOfRange)?;
+    let handles: Vec<*mut inferno_load_device> =
+        devices.iter_mut().map(|device| device.raw()).collect();
+    let mut report = Fp8Verify::blank();
+    // SAFETY: the handles are live for the call and the slice of them is
+    // `count` long; `report` is a valid out-parameter.
+    check(unsafe { inferno_load_verify_fp8(plan.raw(), handles.as_ptr(), count, &mut report) })?;
+    Ok(report)
 }
 
 impl Drop for DeviceSession {

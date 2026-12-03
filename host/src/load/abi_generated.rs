@@ -143,6 +143,35 @@ abi_record!(crate::load::ffi::CopyBaseline, 32, 8, {
     padding: u32 = 28,
 });
 
+// fp8_verify.inferno_fp8_verify: 560 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::load::ffi::Fp8Verify, 560, 8, {
+    members: u32 = 0,
+    ranks: u32 = 4,
+    extents: u32 = 8,
+    source_bytes: u64 = 16,
+    codes_bytes: u64 = 24,
+    scale_bytes: u64 = 32,
+    device_hash: [u8; 32] = 40,
+    source_hash: [u8; 32] = 72,
+    matched: u32 = 104,
+    classes: u32 = 108,
+    per_class: [crate::load::ffi::Fp8ClassVerify; 11] = 112,
+    elapsed_ns: u64 = 552,
+});
+
+// fp8_verify.inferno_fp8_class: 40 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::load::ffi::Fp8ClassVerify, 40, 8, {
+    class: u32 = 0,
+    members: u32 = 4,
+    rows: u64 = 8,
+    codes_bytes: u64 = 16,
+    scale_bytes: u64 = 24,
+    matched: u32 = 32,
+    padding: u32 = 36,
+});
+
 // handles.Counts: 24 bytes, align 4.
 #[rustfmt::skip]
 abi_record!(crate::engine::handles::HandleCounts, 24, 4, {
@@ -544,6 +573,10 @@ const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_load_session, *cons
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*const crate::load::ffi::inferno_load_session, u32, *mut crate::load::ffi::CoreRankPlan) -> i32 = crate::load::ffi::inferno_plan_rank;
 
+// load_api.inferno_dense_fp8_quantise_rows.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*const u8, u32, u32, *mut u8, *mut f32) -> i32 = crate::load::ffi::inferno_dense_fp8_quantise_rows;
+
 // load_api.inferno_plan_totals.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*const crate::load::ffi::inferno_load_session, *mut crate::load::ffi::CoreLoadTotal) -> i32 = crate::load::ffi::inferno_plan_totals;
@@ -575,6 +608,10 @@ const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_load_device, u64, u
 // load_session.inferno_load_witness.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_load_device, u64, u64, *mut u64) -> i32 = crate::load::ffi::inferno_load_witness;
+
+// load_session.inferno_load_read_back.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_load_device, u64, u64, *mut u8) -> i32 = crate::load::ffi::inferno_load_read_back;
 
 // load_session.inferno_load_close.
 #[rustfmt::skip]
@@ -667,4 +704,8 @@ const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, *mut 
 // loaded.inferno_model_tier_slab_loaded.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, u32, u32, *mut crate::load::ffi::TierSlabReport) -> i32 = crate::load::ffi::inferno_model_tier_slab_loaded;
+
+// fp8_verify.inferno_load_verify_fp8.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*const crate::load::ffi::inferno_load_session, *const *mut crate::load::ffi::inferno_load_device, u32, *mut crate::load::ffi::Fp8Verify) -> i32 = crate::load::ffi::inferno_load_verify_fp8;
 
