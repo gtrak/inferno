@@ -263,14 +263,33 @@ pub fn build(b: *std.Build) !void {
     //
     // The multi-rank group needs ALL four devices, so it runs alone, after the single-device
     // shards have finished.
-    const Shard = struct { name: []const u8, device: ?[]const u8, filters: []const []const u8 };
+    //
+    // I-088: the shard is selected by what the code under test *touches*, not by which
+    // directory it lives in, because a shard pinned to a card makes every lane wait for that
+    // card. `no_devices` hides every GPU from the shard, so a test in it that opens a device
+    // fails at `cuInit` and cannot pass by quietly skipping. Zig's filter cannot exclude one
+    // test from a file, so a file with a single device test keeps its whole family in
+    // `gpu-support`: `mem/module_reserve.zig`, `weights/shard.zig`, `weights/load_api.zig`,
+    // `model/loaded.zig`, `model/handles.zig` and `model/runtime_check.zig` all open a
+    // context, and all of them skip (or fail) without one.
+    const no_devices = "";
+    const Shard = struct { name: []const u8, device: []const u8, filters: []const []const u8 };
     const shards = [_]Shard{
         // The kernels group was 50 s of a 54 s suite, so it is split rather than
         // left whole behind the others.
         .{ .name = "moe", .device = "0", .filters = &.{"kernels.moe."} },
         .{ .name = "attn-ew", .device = "1", .filters = &.{ "kernels.attention.", "kernels.elementwise." } },
         .{ .name = "gemm-gemv", .device = "2", .filters = &.{ "kernels.gemm.", "kernels.gemv." } },
-        .{ .name = "support", .device = "3", .filters = &.{ "kernels.ple.", "kernels.gdn.", "model.tiny_check.", "model.handles.", "model.exec.", "model.state.", "model.generate.", "model.snapshot.", "model.runtime_check.", "model.load.", "model.loaded.", "model.glue.", "model.plan.", "model.config_bridge.", "model.mod.", "hw.", "weights.", "ref.", "mem.", "testing_alloc." } },
+        // Device-free: the fp32 oracle, placement/sizing/carve/policy math, the weight
+        // parsers and the allocator test surface. This is what the sizing, carve and plan
+        // lanes iterate on, and none of it needs a card — `zig build test-cpu` is that whole
+        // loop, and it is green only because nothing here opens a device.
+        .{ .name = "cpu", .device = no_devices, .filters = &.{ "ref.", "mem.placement.", "weights.safetensors.", "weights.config.", "weights.quant.", "weights.pack_nvfp4.", "weights.dense_fp8.", "model.config_bridge.", "model.plan.", "model.mod.", "testing_alloc." } },
+        // Everything that loads a cubin, opens a context, or asserts what a device handle
+        // means. The union of `cpu` and `gpu-support` is exactly the old `support` filter
+        // set, family for family, so no test moved out of the suite: it moved to a shard
+        // that can actually run it.
+        .{ .name = "gpu-support", .device = "3", .filters = &.{ "kernels.ple.", "kernels.gdn.", "model.tiny_check.", "model.exec.", "model.generate.", "model.load.", "model.glue.", "model.loaded.", "model.handles.", "model.runtime_check.", "model.state.", "model.snapshot.", "hw.", "weights.shard.", "weights.load_api.", "mem.module_reserve." } },
     };
 
     var single_device_runs: [shards.len]*std.Build.Step.Run = undefined;
@@ -286,11 +305,10 @@ pub fn build(b: *std.Build) !void {
             .filters = shard.filters,
         });
         const run = b.addRunArtifact(filtered);
-        if (shard.device) |device| {
-            run.setEnvironmentVariable("CUDA_VISIBLE_DEVICES", device);
-        } else {
-            // The quad-rank group must see every card.
-        }
+        // Every shard is told which cards it may see, including the empty answer: the
+        // quad-rank group gets its own run below, and a device-free shard has to be unable
+        // to open a device rather than merely not trying to.
+        run.setEnvironmentVariable("CUDA_VISIBLE_DEVICES", shard.device);
         single_device_runs[index] = run;
     }
 

@@ -9,6 +9,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# Where cargo puts the binaries this gate executes. It is the workspace default
+# unless a caller has redirected it; honour the redirect rather than assume
+# ./target (a shared or off-disk target directory is a legitimate setup).
+target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda-13.2}"
 export PATH="$CUDA_HOME/bin:$PATH"
 
@@ -34,12 +39,17 @@ expected_devices=4
 # twice as early (user-facing reason: lane throughput, not tidiness).
 run_core=1
 run_rust=1
+fast=0
 for argument in "$@"; do
     case "$argument" in
         --core-only) run_rust=0 ;;
         --rust-only) run_core=0 ;;
+        --fast) fast=1 ;;
         -h|--help)
-            echo "usage: tools/gate.sh [--core-only|--rust-only]"
+            echo "usage: tools/gate.sh [--fast | --core-only | --rust-only]"
+            echo "  --fast  fmt + core compile + ABI diff + the device-free test shard."
+            echo "          A fast tier, NOT the merge check: it runs no Rust step and no GPU"
+            echo "          shard. The bare invocation is the full gate."
             exit 0
             ;;
         *)
@@ -52,10 +62,65 @@ if [ "$run_core" -eq 0 ] && [ "$run_rust" -eq 0 ]; then
     echo "gate: --core-only and --rust-only are mutually exclusive" >&2
     exit 2
 fi
+if [ "$fast" -eq 1 ] && { [ "$run_core" -eq 0 ] || [ "$run_rust" -eq 0 ]; }; then
+    echo "gate: --fast covers both sides, so it takes neither --core-only nor --rust-only" >&2
+    exit 2
+fi
+
+# ---- Per-step wall clock, in the tail (I-088) ----------------------------------
+# `zig build --summary all` already times every build step, but it prints them
+# in dependency order and buries them mid-output. The tail lists the expensive
+# steps in order, so a lane can see what its cycle actually cost.
+step_names=()
+step_ms=()
+step_started_ms=0
+
+# Monotonic (CLOCK_BOOTTIME) and fork-free: wall-clock deltas are not usable
+# here — this box's realtime clock stepped backwards twice in 200 reads.
+now_ms() {
+    local uptime
+    read -r uptime _ < /proc/uptime
+    # "12345.67" — seconds and hundredths, always two decimal places — so the
+    # digits concatenated are centiseconds and a step to milliseconds is x10.
+    printf '%s' $(( 10#${uptime/./} * 10 ))
+}
 
 step() {
+    local started
+    started="$(now_ms)"
+    if [ "$step_started_ms" -ne 0 ]; then
+        # Close the previous step: the cost between its banner and this one.
+        step_ms[$(( ${#step_ms[@]} - 1 ))]=$(( started - step_started_ms ))
+    fi
+    step_started_ms="$started"
+    step_names+=("$1")
+    step_ms+=(0)
     echo "== $1"
 }
+
+report_timings() {
+    if [ "${#step_names[@]}" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$step_started_ms" -ne 0 ]; then
+        step_ms[$(( ${#step_ms[@]} - 1 ))]=$(( $(now_ms) - step_started_ms ))
+        step_started_ms=0
+    fi
+    local total index
+    total=0
+    for index in "${!step_ms[@]}"; do
+        total=$(( total + step_ms[index] ))
+    done
+    echo "== slowest steps"
+    for index in "${!step_ms[@]}"; do
+        printf '%.3f %s\n' "$(echo "${step_ms[index]}" | awk '{print $1/1000}')" "${step_names[index]}"
+    done | sort -rn | head -8 | while read -r seconds name; do
+        printf '  %7s s  %s\n' "$seconds" "$name"
+    done
+    printf '  %7s s  %s\n' "$(echo "$total" | awk '{print $1/1000}')" "sum of every step"
+}
+
+trap report_timings EXIT
 
 if [ "$run_core" -eq 1 ]; then
 step "zig fmt --check core/src core/build.zig"
@@ -84,14 +149,21 @@ fi
 step "zig build abi (ABI artifacts regenerate to the checked-in bytes, I-079 part 2)"
 (cd core && zig build abi)
 
+if [ "$fast" -eq 1 ]; then
+# I-088 fast tier: the device-free shard only. `zig build test` below runs every
+# shard, including the GPU ones, so it is deliberately not part of this tier.
+step "zig build test-cpu (device-free shard, INFERNO_GUARD_BANDS=$guard_bands)"
+(cd core && INFERNO_GUARD_BANDS="$guard_bands" zig build test-cpu)
+else
 step "zig build test (core, INFERNO_GUARD_BANDS=$guard_bands)"
 (cd core && INFERNO_GUARD_BANDS="$guard_bands" zig build test)
+fi
 
 else
     echo "== skipped: core steps (--rust-only)"
 fi
 
-if [ "$run_rust" -eq 1 ]; then
+if [ "$run_rust" -eq 1 ] && [ "$fast" -eq 0 ]; then
 step "cargo fmt --all -- --check"
 cargo fmt --all -- --check
 
@@ -121,8 +193,8 @@ cargo test --workspace --release
 step "real checkpoint suite (host/tests/real_*.rs, I-066)"
 python3 tools/real_checkpoint_gate.py
 
-step "./target/release/inferno-server --probe (expect $expected_devices devices)"
-probe_output="$("./target/release/inferno-server" --probe)"
+step "$target_dir/release/inferno-server --probe (expect $expected_devices devices)"
+probe_output="$("$target_dir/release/inferno-server" --probe)"
 echo "$probe_output"
 probe_check='
 import json
@@ -145,12 +217,15 @@ print(
 )
 '
 printf '%s' "$probe_output" | python3 -c "$probe_check" "$expected_devices"
+elif [ "$fast" -eq 1 ]; then
+    echo "== skipped: rust steps (--fast)"
+    echo "   note: --fast builds, lints and tests no Rust and does not probe the server"
 else
     echo "== skipped: rust steps (--core-only)"
     echo "   note: --core-only does not build or probe the server"
 fi
 
-echo "== quant fixtures are regenerable (drift guard)"
+step "quant fixtures are regenerable (drift guard)"
 if [ ! -f tools/ref-trace/quant_oracle.py ]; then
     echo "SKIP quant fixture drift guard: tools/ref-trace/quant_oracle.py not present"
 elif [ ! -x tools/ref-trace/.venv/bin/python ]; then
@@ -166,7 +241,7 @@ else
         cp "$drift_dir"/*.safetensors tests/golden/quant/ 2>/dev/null || true
         rm -rf "$drift_dir"
     }
-    trap restore_fixtures EXIT INT TERM
+    trap 'restore_fixtures; report_timings' EXIT INT TERM
     cp tests/golden/quant/*.safetensors "$drift_dir/"
     drift_status=0
     if ! ( cd tools/ref-trace && ./.venv/bin/python quant_oracle.py >/dev/null ); then
@@ -184,12 +259,37 @@ else
     fi
     restore_fixtures
     trap - EXIT INT TERM
+    trap report_timings EXIT
     if [ "$drift_status" -ne 0 ]; then
         exit 1
     fi
     echo "quant fixtures reproduce byte-for-byte"
 fi
 
-echo "== structural invariants (dep-free core, contained unsafe mass)"
+step "structural invariants (dep-free core, contained unsafe mass)"
 python3 tools/invariants.py
-echo "== gate passed"
+
+# The tier is stated here, last, and with what it did not cover: a lane must not
+# be able to read a green tail and believe it ran the merge check.
+if [ "$fast" -eq 1 ]; then
+    fast_wall=$(( $(now_ms) - step_started_ms ))
+    for index in "${!step_ms[@]}"; do
+        fast_wall=$(( fast_wall + step_ms[index] ))
+    done
+    echo "== tier: FAST — fmt, core compile, ABI diff and the device-free core shard only"
+    echo "   NOT the merge check. Not run here: cargo fmt/build/clippy/test, the real-checkpoint"
+    echo "   suite, the server probe, and every GPU shard — kernels.*, hw.*, model.{tiny_check,"
+    echo "   exec,glue,load,loaded,handles,runtime_check,state,snapshot}, weights.{shard,"
+    echo "   load_api}, mem.module_reserve. The drift guard and tools/invariants.py did run."
+    echo "   The merge check is the bare invocation: tools/gate.sh"
+    fast_budget=60
+    if [ "$fast_wall" -gt $(( fast_budget * 1000 )) ]; then
+        echo "   budget: ${fast_budget} s; this run took $(( fast_wall / 1000 )) s. Over budget means a"
+        echo "   recompiled core binary or a cold cache, not a failure."
+    else
+        echo "   budget: ${fast_budget} s; this run took $(( fast_wall / 1000 )) s"
+    fi
+    echo "== gate passed (tier FAST, budget $(( fast_wall / 1000 )) s of ${fast_budget} s)"
+else
+    echo "== gate passed (tier FULL)"
+fi
