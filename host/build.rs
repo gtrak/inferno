@@ -191,7 +191,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 
     // The stamp a directly-run binary compares against at startup (I-086).
-    println!("cargo:rustc-env=INFERNO_CORE_STAMP={:016x}", core_stamp(&core_directory));
+    println!(
+        "cargo:rustc-env=INFERNO_CORE_STAMP={:016x}",
+        core_stamp(&core_directory)
+    );
 }
 
 /// True when the archive defines every engine ABI name.
