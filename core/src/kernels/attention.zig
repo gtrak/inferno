@@ -52,8 +52,9 @@ const decode_passes_max: u32 =
     lane_passes_max * dims_per_warp_pass / decode_dims_per_pass;
 
 /// Query rows one tensor-core prefill block attends to; mirrors `mma_rows` in
-/// the device file.
-const prefill_mma_rows: u32 = 16;
+/// the device file. Public because it is also the batch width the engine
+/// prefill loops over: a launch of exactly this many rows fills one m-tile.
+pub const prefill_mma_rows: u32 = 16;
 
 /// Threads per tensor-core prefill block; mirrors `mma_threads`.
 const prefill_mma_threads: u32 = 128;

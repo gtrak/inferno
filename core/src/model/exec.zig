@@ -5982,16 +5982,26 @@ pub const Model = struct {
         assert(self.state.index_scores.bytes > 0);
     }
 
-    /// Attention for every row of this step: gather the row's selection out of
-    /// the KV cache and run one `attn_prefill` over it.
+    /// Attention for every row of this step, in launches of up to
+    /// `attention.prefill_mma_rows` rows when the rows can share one gather.
     ///
     /// The gathers run on the attention module's queue, not the executor's,
-    /// because their output is the *next* row's input: `gathered_key` and
-    /// `gathered_value` are one buffer pair, so row `r + 1`'s gather overwrites
-    /// what row `r`'s prefill is reading. On one queue the next gather cannot
-    /// start before this row's prefill finished, and the loop needs no host
-    /// fence at all. The single fence before it is the row-independent
-    /// hand-over: the KV append the executor queued, which every row reads.
+    /// because their output is the *next* launch's input: `gathered_key` and
+    /// `gathered_value` are one buffer pair, so the next gather overwrites what
+    /// the previous prefill is reading. On one queue the next gather cannot
+    /// start before that prefill finished, and the loop needs no host fence at
+    /// all. The single fence before it is the row-independent hand-over: the KV
+    /// append the executor queued, which every row reads.
+    ///
+    /// **Row batching is what makes the tensor cores reachable.**
+    /// `prefillUsesMma` refuses a launch narrower than eight rows, so a
+    /// one-row-per-launch loop left every prefill chunk on the warp-scalar
+    /// kernel (I-081: 5,376 launches per 448-token chunk, 11.2 % of the chunk).
+    /// A batch shares one gather, and the per-row attention that batch computes
+    /// is exact only while the rows' selections nest, which
+    /// `selectionsNest` decides; outside that window each row keeps its own
+    /// gather and its own launch, which is the identical arithmetic the loop
+    /// always ran.
     fn attend(
         self: *Model,
         tokens: u32,
@@ -5999,54 +6009,154 @@ pub const Model = struct {
         cache: *const state_module.AttentionCache,
     ) !void {
         assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+
+        const ratio: u32 = self.config.indexer_compress_ratio;
+        const block_topk: u32 = self.config.indexer_block_topk();
+        const kv_dim: u32 =
+            self.config.num_key_value_heads * self.config.head_dim;
+        const slots: u32 = self.attentionShapes().slots();
+        // The KV rows this loop gathers were appended on the executor's queue.
+        try self.ple.stream.synchronize();
+        var first: u32 = 0;
+        while (first < tokens) {
+            const batch: u32 = @min(
+                tokens - first,
+                attention.prefill_mma_rows,
+            );
+            // A batch's last row is the widest window it holds, and the
+            // selection only grows with the window, so one test covers the
+            // batch. A lone row keeps the single-row launch it always had,
+            // which is what leaves decode (`tokens == 1`) untouched.
+            if (batch > 1 and selectionsNest(past + first + batch, ratio, block_topk)) {
+                try self.attendBatch(first, batch, past, cache);
+                first += batch;
+                continue;
+            }
+            try self.attendRow(first, past, cache);
+            first += 1;
+        }
+        try self.attention.stream.synchronize();
+        assert(self.state.gathered_key.bytes >= @as(u64, slots) * kv_dim * 2);
+    }
+
+    /// One batched prefill launch over rows `[first, first + rows)`.
+    ///
+    /// While `selectionsNest` holds, each row of the batch selects the whole
+    /// prefix it can see, so the last row's selection list contains every
+    /// earlier row's and *is* the batch's union working set: one gather, one
+    /// `attn_prefill_mma` launch, and the causal mask the kernel applies from
+    /// each row's own `positions` entry is exactly that row's QSA selection. No
+    /// per-row bitmap is needed here, and none is passed.
+    fn attendBatch(
+        self: *Model,
+        first: u32,
+        rows: u32,
+        past: u32,
+        cache: *const state_module.AttentionCache,
+    ) !void {
+        assert(rows > 1);
+        assert(rows <= attention.prefill_mma_rows);
+
+        const head_dim: u32 = self.config.head_dim;
+        const kv_dim: u32 = self.config.num_key_value_heads * head_dim;
+        const width: u32 = self.config.num_attention_heads * head_dim;
+        const slots: u32 = self.attentionShapes().slots();
+        const last: u32 = first + rows - 1;
+        const visible: u32 = past + last + 1;
+        const count = selectionCount(
+            visible,
+            self.config.indexer_compress_ratio,
+            self.config.indexer_block_topk(),
+        );
+        assert(count > 0);
+        assert(count <= slots);
+        assert(last < self.state.tokens_max);
+        const index = state_module.view(
+            &self.state.index_selected,
+            @as(u64, last) * slots * 4,
+            @as(u64, count) * 4,
+        );
+        try self.gatherRow(cache, index, count, kv_dim);
+        try self.attention.prefill(.{
+            .queries = state_module.view(
+                &self.state.attn_query_bf16,
+                @as(u64, first) * width * 2,
+                @as(u64, rows) * width * 2,
+            ).pointer,
+            .gathered_k = self.state.gathered_key.pointer,
+            .gathered_v = self.state.gathered_value.pointer,
+            .gather_index = index.pointer,
+            .positions = state_module.view(
+                &self.state.positions,
+                @as(u64, first) * 4,
+                @as(u64, rows) * 4,
+            ).pointer,
+            .out = state_module.view(
+                &self.state.attn_out,
+                @as(u64, first) * width * 2,
+                @as(u64, rows) * width * 2,
+            ).pointer,
+            .violations = self.state.violations.pointer,
+            .rows = rows,
+            .count = count,
+            .shapes = self.attentionShapes(),
+        });
+    }
+
+    /// One single-row prefill launch: gather this row's own selection and
+    /// attend over it alone.
+    fn attendRow(
+        self: *Model,
+        row: u32,
+        past: u32,
+        cache: *const state_module.AttentionCache,
+    ) !void {
+        assert(row < self.state.tokens_max);
         assert(self.attentionShapes().slots() > 0);
 
         const head_dim: u32 = self.config.head_dim;
         const kv_dim: u32 = self.config.num_key_value_heads * head_dim;
         const width: u32 = self.config.num_attention_heads * head_dim;
         const slots: u32 = self.attentionShapes().slots();
-        const ratio: u32 = self.config.indexer_compress_ratio;
-        const block_topk: u32 = self.config.indexer_block_topk();
-        // The KV rows this loop gathers were appended on the executor's queue.
-        try self.ple.stream.synchronize();
-        for (0..tokens) |row| {
-            const visible: u32 = past + @as(u32, @intCast(row)) + 1;
-            const count = selectionCount(visible, ratio, block_topk);
-            assert(count > 0);
-            assert(count <= slots);
-            const index = state_module.view(
-                &self.state.index_selected,
-                @as(u64, row) * slots * 4,
-                @as(u64, count) * 4,
-            );
-            try self.gatherRow(cache, index, count, kv_dim);
-            try self.attention.prefill(.{
-                .queries = state_module.view(
-                    &self.state.attn_query_bf16,
-                    @as(u64, row) * width * 2,
-                    @as(u64, width) * 2,
-                ).pointer,
-                .gathered_k = self.state.gathered_key.pointer,
-                .gathered_v = self.state.gathered_value.pointer,
-                .gather_index = index.pointer,
-                .positions = state_module.view(
-                    &self.state.positions,
-                    @as(u64, row) * 4,
-                    4,
-                ).pointer,
-                .out = state_module.view(
-                    &self.state.attn_out,
-                    @as(u64, row) * width * 2,
-                    @as(u64, width) * 2,
-                ).pointer,
-                .violations = self.state.violations.pointer,
-                .rows = 1,
-                .count = count,
-                .shapes = self.attentionShapes(),
-            });
-        }
-        try self.attention.stream.synchronize();
-        assert(self.state.gathered_key.bytes >= @as(u64, slots) * kv_dim * 2);
+        const visible: u32 = past + row + 1;
+        const count = selectionCount(
+            visible,
+            self.config.indexer_compress_ratio,
+            self.config.indexer_block_topk(),
+        );
+        assert(count > 0);
+        assert(count <= slots);
+        const index = state_module.view(
+            &self.state.index_selected,
+            @as(u64, row) * slots * 4,
+            @as(u64, count) * 4,
+        );
+        try self.gatherRow(cache, index, count, kv_dim);
+        try self.attention.prefill(.{
+            .queries = state_module.view(
+                &self.state.attn_query_bf16,
+                @as(u64, row) * width * 2,
+                @as(u64, width) * 2,
+            ).pointer,
+            .gathered_k = self.state.gathered_key.pointer,
+            .gathered_v = self.state.gathered_value.pointer,
+            .gather_index = index.pointer,
+            .positions = state_module.view(
+                &self.state.positions,
+                @as(u64, row) * 4,
+                4,
+            ).pointer,
+            .out = state_module.view(
+                &self.state.attn_out,
+                @as(u64, row) * width * 2,
+                @as(u64, width) * 2,
+            ).pointer,
+            .violations = self.state.violations.pointer,
+            .rows = 1,
+            .count = count,
+            .shapes = self.attentionShapes(),
+        });
     }
 
     /// Gathers one row's selected keys and values into the shared gather
@@ -6756,6 +6866,25 @@ pub fn selectionCount(visible: u32, ratio: u32, block_topk: u32) u32 {
     return kept * ratio + tail;
 }
 
+/// Whether every query row of the batch whose last row sees `visible` tokens
+/// selects the whole prefix it can see, so that the last row's selection list
+/// contains every earlier row's and one causal-masked launch over it is exact
+/// QSA for the lot.
+///
+/// `indexer_expand` keeps `min(complete, block_topk)` blocks and every complete
+/// block's `ratio` tokens plus the tail, so the selection is the full prefix
+/// exactly while the completed block count is inside `block_topk`. Past that the
+/// indexer drops blocks by score, two rows of one batch select different sets,
+/// and the batch needs a union gather with a per-row bitmap the engine does not
+/// build (see I-081).
+pub fn selectionsNest(visible: u32, ratio: u32, block_topk: u32) bool {
+    assert(visible > 0);
+    assert(ratio > 0);
+    assert(block_topk > 0);
+
+    return visible / ratio <= block_topk;
+}
+
 /// Runs the guard's walk as `forwardLayerWalk` runs it — one reduction per
 /// layer in scope, into the device mask, then one readback — over `source`, and
 /// returns the layer the refusal named, or null when every layer scanned finite.
@@ -6916,4 +7045,46 @@ test "a route bitset counts each expert once" {
     try std.testing.expect(hasRouteBit(&bits, 511));
     try std.testing.expect(!hasRouteBit(&bits, 6));
     try std.testing.expectEqual(@as(u32, 2), countRouteBits(&bits));
+}
+
+test "a prefill batch shares one gather exactly while no block is dropped" {
+    // The checkpoint's indexer: `compress_ratio` 4 and a 512-block top-k, so a
+    // row selects the whole prefix up to 2051 tokens and starts dropping blocks
+    // at 2052. The last row of a batch is the widest window it holds, so this
+    // one predicate is the whole batch's.
+    const ratio: u32 = 4;
+    const block_topk: u32 = 512;
+    try std.testing.expect(selectionsNest(4 * block_topk, ratio, block_topk));
+    try std.testing.expect(selectionsNest(
+        4 * block_topk + ratio - 1,
+        ratio,
+        block_topk,
+    ));
+    try std.testing.expect(!selectionsNest(
+        4 * block_topk + ratio,
+        ratio,
+        block_topk,
+    ));
+    // Inside the window the count is the whole prefix, which is what makes the
+    // last row's selection list contain every earlier row's.
+    for ([_]u32{ 1, 4, 224, 2048, 4 * block_topk + ratio - 1 }) |visible| {
+        try std.testing.expectEqual(
+            visible,
+            selectionCount(visible, ratio, block_topk),
+        );
+    }
+    // The boundary is a real one: outside it the count saturates below
+    // the prefix, so two rows of one batch select different sets.
+    try std.testing.expect(
+        selectionCount(4 * block_topk + ratio, ratio, block_topk) <
+            4 * block_topk + ratio,
+    );
+
+    // A batch of 16 rows from token zero of a 448-token chunk nests all the way
+    // to the chunk's last row, which is the measured case.
+    try std.testing.expect(selectionsNest(448, ratio, block_topk));
+    // The same chunk appended at 1,792 tokens crosses the window: its first 16
+    // groups nest and the rest fall back to one row per launch.
+    try std.testing.expect(selectionsNest(1792 + 256, ratio, block_topk));
+    try std.testing.expect(!selectionsNest(1792 + 272, ratio, block_topk));
 }
