@@ -85,10 +85,20 @@ pub const EXIT_KILLED: u8 = 3;
 /// resident growth past this is runaway rather than a legitimate load.
 pub const DEFAULT_RSS_CAP_BYTES: u64 = 56 * 1024 * 1024 * 1024;
 
-/// Default per-device VRAM cap: 15.5 GiB on a 16 GiB card. The cap is a
-/// watchdog, not the placement budget; a run that reaches it is already past
-/// the plan.
+/// Default per-device VRAM cap, in bytes: 15.5 GiB. It is the fallback the
+/// watchdog uses for a scenario with no plan to derive from; a scenario that
+/// drives the checkpoint derives its cap instead (see [`RunConfig::vram_cap`]).
 pub const DEFAULT_VRAM_CAP_BYTES: u64 = 16_642_867_200;
+
+/// What the plan-derived VRAM cap adds above the plan's own budget.
+///
+/// The plan's `vram_bytes` is the pre-module free VRAM the placement planned
+/// against, and what a run then uses is that plus the driver's own residency
+/// (the CUDA context and allocator slack the budget never saw). Measured at a
+/// 448-token chunk: 16,659,775,488 B used against a 16,514,613,248 B plan, so
+/// 145,162,240 B of it. The allowance is that with room beside it, and it is a
+/// *slack*: the plan's own number is what makes the cap consent to the run.
+pub const PLAN_VRAM_ALLOWANCE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default poll interval of the memory watchdog.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -138,8 +148,19 @@ pub struct RunConfig {
     pub samples: usize,
     /// Passes before the before-fingerprint. They are not recorded.
     pub warmup: usize,
-    /// The memory caps the watchdog enforces.
+    /// The memory caps the watchdog enforces. `vram_bytes` is the fallback for
+    /// a scenario that reports no plan requirement; a real-checkpoint run
+    /// replaces it with [`RunConfig::vram_cap`] or the plan's own budget.
     pub caps: MemoryCaps,
+    /// The operator's per-device VRAM cap, when one was given.
+    ///
+    /// `None` means the cap is derived from the plan the run prepares, because
+    /// a literal cannot be right for every chunk: at a 448-token chunk the plan
+    /// fills the card (16,659,775,488 B used) and the 15.5 GiB literal killed a
+    /// legitimate run for doing what it was told to do. An explicit value is
+    /// still enforced as given, and a run whose plan needs more than it is
+    /// refused before the first sample instead of killed inside it.
+    pub vram_cap: Option<u64>,
     /// How often the watchdog polls.
     pub poll_interval: Duration,
     /// When the watchdog breaches, write its killed ledger line and exit the
@@ -158,6 +179,7 @@ impl Default for RunConfig {
                 rss_bytes: DEFAULT_RSS_CAP_BYTES,
                 vram_bytes: DEFAULT_VRAM_CAP_BYTES,
             },
+            vram_cap: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             exit_on_breach: true,
         }
@@ -180,6 +202,9 @@ impl RunConfig {
             return Err(ConfigError::ZeroCap {
                 field: "vram_bytes",
             });
+        }
+        if self.vram_cap == Some(0) {
+            return Err(ConfigError::ZeroCap { field: "vram_cap" });
         }
         Ok(())
     }

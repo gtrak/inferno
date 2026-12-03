@@ -29,6 +29,15 @@
 //! positions — the expert tier is filling and every slab is a miss — so the
 //! steady-state token is the seventeenth one-token forward of a burst, not the
 //! first, and a table over the first would attribute the cold start.
+//!
+//! **The instrument reports why it is silent (I-082).** Every attribution since
+//! stage 46 was made with this file, and a lane that saw it print nothing had no
+//! way to tell a broken hook from a wrong `_TOKENS`, a switch set without
+//! `INFERNO_KERNEL_AUDIT=1`, or a recorder that stopped itself when
+//! `cuEventCreate` was refused — all three used to be indistinguishable from a
+//! run with the audit off. Each now prints one line naming the cause, and a
+//! recorder that stopped mid-forward still dumps the launches it holds rather
+//! than dropping the table.
 
 const std = @import("std");
 
@@ -79,6 +88,15 @@ var dumped = false;
 var entries: [entry_max]Entry = undefined;
 var count: usize = 0;
 var dropped: usize = 0;
+/// Whether the one-line "this is not the forward you named" note has been
+/// printed. The instrument used to answer a mismatched `_TOKENS` with silence,
+/// which is indistinguishable from an audit that found nothing to say.
+var mismatch_reported = false;
+/// Whether the note about a switch without `INFERNO_KERNEL_AUDIT=1` has been
+/// printed.
+var switch_reported = false;
+/// Whether the note about the recorder stopping itself has been printed.
+var abandon_reported = false;
 
 /// Reads the environment once: how long a forward the dump is for, the event
 /// stride, and whether the host side is on. Both entry points call it, because
@@ -86,6 +104,7 @@ var dropped: usize = 0;
 /// switched off.
 fn readSettings() void {
     if (status != 0) return;
+    assert(status == 0);
     status = if (std.posix.getenv("INFERNO_KERNEL_AUDIT") != null) 2 else 1;
     recording = status == 2;
     if (std.posix.getenv("INFERNO_KERNEL_AUDIT_TOKENS")) |text| {
@@ -99,6 +118,45 @@ fn readSettings() void {
         skip_forwards = std.fmt.parseInt(u32, text, 10) catch 0;
     }
     host_status = if (std.posix.getenv(host_variable) != null) 2 else 1;
+    reportSwitchesWithoutMaster();
+}
+
+/// The three widening switches are read whether or not the master switch is on,
+/// so `INFERNO_KERNEL_AUDIT_TOKENS=448 INFERNO_KERNEL_AUDIT_STRIDE=9` on its own
+/// reads as a configured audit and records nothing at all. It says so instead.
+fn reportSwitchesWithoutMaster() void {
+    assert(status != 0);
+    assert(!switch_reported);
+
+    if (status == 2) return;
+    const named = std.posix.getenv("INFERNO_KERNEL_AUDIT_TOKENS") != null or
+        std.posix.getenv("INFERNO_KERNEL_AUDIT_STRIDE") != null or
+        std.posix.getenv("INFERNO_KERNEL_AUDIT_SKIP") != null;
+    if (!named) return;
+    switch_reported = true;
+    std.debug.print(
+        "kernel audit: INFERNO_KERNEL_AUDIT_TOKENS/STRIDE/SKIP are set but " ++
+            "INFERNO_KERNEL_AUDIT is not, so no launch is being recorded; " ++
+            "set INFERNO_KERNEL_AUDIT=1 as well\n",
+        .{},
+    );
+}
+
+/// Turns the recorder off and says why, once. An instrument that stops
+/// recording without a word is the failure I-082 exists to fix: the dump would
+/// then never appear and nothing would distinguish it from a run with the audit
+/// switched off.
+fn abandon(reason: []const u8, name: [*:0]const u8) void {
+    assert(reason.len > 0);
+    assert(name[0] != 0);
+
+    recording = false;
+    if (abandon_reported) return;
+    abandon_reported = true;
+    std.debug.print(
+        "kernel audit: stopped recording at {s}: {s}; the dump below is short\n",
+        .{ std.mem.span(name), reason },
+    );
 }
 
 fn active() bool {
@@ -187,9 +245,13 @@ pub fn beginStep(tokens: u32) void {
     } else {
         assert(!hostActive());
     }
-    if (!active()) return;
+    if (!active() and !hostActive()) return;
     in_target = false;
-    if (tokens != dump_tokens) return;
+    if (tokens != dump_tokens) {
+        reportMismatch(tokens);
+        return;
+    }
+    if (!active()) return;
     matched_forwards += 1;
     if (matched_forwards <= skip_forwards) return;
     in_target = true;
@@ -197,6 +259,22 @@ pub fn beginStep(tokens: u32) void {
     dropped = 0;
     since_record = 0;
     open_record = false;
+}
+
+/// Names the forward the audit waited for against the one that arrived, once.
+/// The dump is gated on an exact token count, so a wrong `_TOKENS` produces a
+/// run with no audit in it and no error; this is the line that says which.
+fn reportMismatch(tokens: u32) void {
+    assert(tokens > 0);
+    assert(dump_tokens > 0);
+
+    if (mismatch_reported) return;
+    mismatch_reported = true;
+    std.debug.print(
+        "kernel audit: this forward is {d} tokens, not the {d} " ++
+            "INFERNO_KERNEL_AUDIT_TOKENS names; no event dump yet\n",
+        .{ tokens, dump_tokens },
+    );
 }
 
 /// Records the start event of one launch.
@@ -225,11 +303,11 @@ pub fn begin(
     count += 1;
     entries[index] = .{ .name = name, .grid = grid, .block = block };
     entries[index].start = context.Event.create() catch {
-        recording = false;
+        abandon("cuEventCreate refused", name);
         return;
     };
     entries[index].start.?.record(&stream) catch {
-        recording = false;
+        abandon("cuEventRecord refused", name);
     };
 }
 
@@ -243,11 +321,11 @@ pub fn end(stream: context.Stream) void {
     const index = count - 1;
     if (entries[index].end != null) return;
     entries[index].end = context.Event.create() catch {
-        recording = false;
+        abandon("cuEventCreate refused", entries[index].name);
         return;
     };
     entries[index].end.?.record(&stream) catch {
-        recording = false;
+        abandon("cuEventRecord refused", entries[index].name);
     };
 }
 
@@ -291,7 +369,10 @@ pub fn endStep(tokens: u32, forward_ns: u64) void {
             );
         }
     }
-    if (!active() or dumped or !in_target or tokens != dump_tokens) return;
+    // `dumped` and `in_target`, not `active()`: a recorder that stopped itself
+    // mid-forward still holds the launches it did record, and a short table is
+    // evidence where a missing one is why this instrument went blind (I-082).
+    if (dumped or !in_target or tokens != dump_tokens) return;
     dumped = true;
     recording = false;
     in_target = false;
@@ -310,7 +391,7 @@ fn readElapsed() void {
 
     for (entries[0..count]) |entry| {
         if (entry.end) |event| event.synchronize() catch {
-            recording = false;
+            abandon("cuEventSynchronize refused", entry.name);
         };
     }
     for (entries[0..count]) |*entry| {
