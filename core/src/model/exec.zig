@@ -30,6 +30,7 @@ const kernel_audit = @import("../hw/kernel_audit.zig");
 const load = @import("load.zig");
 const manifest = @import("../weights/manifest.zig");
 const moe = @import("../kernels/moe.zig");
+const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
 const ple = @import("../kernels/ple.zig");
 const state_module = @import("state.zig");
@@ -1120,6 +1121,17 @@ pub const Model = struct {
     route_counts: []u32,
     route_cursor: []u32,
     route_experts: []u32,
+    /// Host scratch: one layer's grouped-MMA schedule, laid out exactly as
+    /// `moe_grouped_schedule` holds it - every batch's gather, its combine
+    /// destinations and its three tile arrays - so the layer costs one upload.
+    grouped_schedule_host: []u32,
+    /// Host scratch: the batches the plan cuts the layer's route into.
+    grouped_batches: []GroupedBatch,
+    /// Pinned host scratch: one layer's per-batch weight and scale tables, one
+    /// batch's slice at a time, copied without a stream wait. See
+    /// `groupedBatchProducts`.
+    grouped_tables_pinned: cuda_context.PinnedHostBuffer = undefined,
+    grouped_tables_open: bool = false,
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
     /// Non-null when the loaded forward has a tier to read the routed experts
@@ -1284,6 +1296,8 @@ pub const Model = struct {
             .route_counts = &[_]u32{},
             .route_cursor = &[_]u32{},
             .route_experts = &[_]u32{},
+            .grouped_schedule_host = &[_]u32{},
+            .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
@@ -1426,6 +1440,8 @@ pub const Model = struct {
             .route_counts = &[_]u32{},
             .route_cursor = &[_]u32{},
             .route_experts = &[_]u32{},
+            .grouped_schedule_host = &[_]u32{},
+            .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
             .timings = .{},
@@ -1534,6 +1550,18 @@ pub const Model = struct {
         if (self.route_experts.len > 0) {
             self.allocator.free(self.route_experts);
             self.route_experts = &[_]u32{};
+        }
+        if (self.grouped_schedule_host.len > 0) {
+            self.allocator.free(self.grouped_schedule_host);
+            self.grouped_schedule_host = &[_]u32{};
+        }
+        if (self.grouped_batches.len > 0) {
+            self.allocator.free(self.grouped_batches);
+            self.grouped_batches = &[_]GroupedBatch{};
+        }
+        if (self.grouped_tables_open) {
+            self.grouped_tables_pinned.free();
+            self.grouped_tables_open = false;
         }
         if (self.embed_ids.len > 0) {
             self.allocator.free(self.embed_ids);
@@ -1872,6 +1900,28 @@ pub const Model = struct {
         errdefer self.allocator.free(self.route_cursor);
         self.route_experts = try self.allocator.alloc(u32, self.config.num_experts);
         errdefer self.allocator.free(self.route_experts);
+        // The grouped MMA's schedule is one word per gathered row and three per
+        // row tile; the device buffer is the plan's term for it, so its size is
+        // the one host scratch is divided out of.
+        assert(self.state.moe_grouped_schedule.bytes % 4 == 0);
+        self.grouped_schedule_host = try self.allocator.alloc(
+            u32,
+            @intCast(self.state.moe_grouped_schedule.bytes / 4),
+        );
+        errdefer self.allocator.free(self.grouped_schedule_host);
+        self.grouped_batches = try self.allocator.alloc(
+            GroupedBatch,
+            self.config.num_experts,
+        );
+        errdefer self.allocator.free(self.grouped_batches);
+        self.grouped_tables_pinned = try cuda_context.PinnedHostBuffer.allocate(
+            std.mem.alignForward(
+                u64,
+                self.state.moe_grouped_tables.bytes,
+                4096,
+            ),
+        );
+        self.grouped_tables_open = true;
         self.embed_bf16 = try self.allocator.alloc(
             u8,
             tokens * self.config.hidden_size * bf16_bytes_int,
@@ -3402,6 +3452,30 @@ pub const Model = struct {
         count: []const u32,
     };
 
+    /// Where one batch of the grouped MMA's schedule lives: its slice of the
+    /// layer's pair list, of `moe_grouped_schedule` and of
+    /// `moe_grouped_tables`.
+    ///
+    /// A batch is at most the slab tier's `capacity` experts, so a layer's
+    /// route takes `ceil(distinct / capacity)` of them and their row spaces are
+    /// **disjoint** ranges of the schedule but each start at row 0 of the
+    /// per-batch scratch: the tile maps carry rows local to their batch, which
+    /// is what lets one set of product buffers serve every batch.
+    const GroupedBatch = struct {
+        /// The batch's first pair index in `route_pairs`' two halves.
+        pair_first: u32,
+        pair_count: u32,
+        /// Its first row in the schedule's gather and destination half.
+        row_first: u32,
+        /// Its gathered rows, a multiple of `moe.mma_rows`.
+        rows: u32,
+        /// Its first entry in each of the schedule's three tile arrays.
+        tile_first: u32,
+        tiles: u32,
+        /// Its index in `moe_grouped_tables`, one `capacity`-wide table group.
+        table_index: u32,
+    };
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -3957,6 +4031,34 @@ pub const Model = struct {
 
         const plan = try self.planRoutedPairs(tokens, top_k);
         assert(plan.experts.len > 0);
+        // A chunk takes the grouped block-scaled FP4 path when
+        // `INFERNO_GROUPED_PREFILL=1`, a single token always takes the
+        // row-batched GEMV the decode step has run since stage 30.
+        //
+        // **Off by default until the model-level numbers exist.** The wiring is
+        // complete (I-076 step 3) and the kernel is bit-identical to the
+        // fragment image (step 2), but the grouped path is **W4A4**: it
+        // quantises the activation to FP4 per 16-element block as well as the
+        // weight, where the GEMV path keeps the activation in f32. I-073 priced
+        // that trade at 1.03e-1 relative on one gate/up projection (reported,
+        // never gated), and the whole 48-layer forward over the real checkpoint
+        // does not survive it: the walk stops at `NonFiniteLayer` layer 47 with
+        // layers 0-46 finite. That is a finding about W4A4 in the engine, not
+        // about the addresses, and it is the step-5 question. Until it is
+        // answered the default is the path that has measured ids.
+        const grouped = tokens > 1 and groupedPrefillEnabled();
+        const schedule = if (grouped)
+            try self.planGroupedSchedule(plan, tokens, top_k, provider.capacity)
+        else
+            &[_]GroupedBatch{};
+        if (grouped) {
+            assert(schedule.len > 0);
+        } else {
+            // The row-batched GEMV serves both shapes: one token per expert is
+            // the decode step, `tokens` rows per expert is the prefill the
+            // grouped path above replaces when it is enabled.
+            assert(schedule.len == 0);
+        }
         var first: usize = 0;
         while (first < plan.experts.len) {
             const end = @min(first + provider.capacity, plan.experts.len);
@@ -3968,8 +4070,24 @@ pub const Model = struct {
             } else {
                 assert(first != 0);
             }
-            for (batch) |expert| {
-                try self.routedExpertSlabRows(provider, layer.index, expert, plan, tokens);
+            if (grouped) {
+                // `first` walks the same `capacity`-wide cut the schedule was
+                // built on, so batch `i` is schedule entry `i`.
+                const index = first / provider.capacity;
+                assert(first % provider.capacity == 0);
+                assert(index < schedule.len);
+                try self.groupedBatchProducts(
+                    provider,
+                    layer.index,
+                    batch,
+                    schedule[index],
+                    tokens,
+                    top_k,
+                );
+            } else {
+                for (batch) |expert| {
+                    try self.routedExpertSlabRows(provider, layer.index, expert, plan, tokens);
+                }
             }
             try provider.noteReads(provider.user, layer.index, batch);
             first = end;
@@ -4080,6 +4198,413 @@ pub const Model = struct {
             .first = self.route_cursor[0..experts],
             .count = self.route_counts[0..experts],
         };
+    }
+
+    /// Whether the routed prefill runs the grouped W4A4 MMA.
+    /// `INFERNO_GROUPED_PREFILL=1` turns it on; anything else leaves the
+    /// row-batched GEMV in place. Read once per forward, like every other
+    /// measurement switch in this file.
+    fn groupedPrefillEnabled() bool {
+        const value = std.posix.getenv("INFERNO_GROUPED_PREFILL") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
+    /// One layer's grouped-MMA schedule, built on the host and uploaded in one
+    /// copy: every batch's padded gather, its combine destinations and its
+    /// three row-tile arrays.
+    ///
+    /// The row-batched GEMV needed none of this. It read `stream_in` rows
+    /// through `moe_route` and wrote `moe_expert_out` rows through the same
+    /// list, one expert at a time. A grouped MMA launch instead needs the
+    /// activation **quantised in fragment order from a gathered row index**
+    /// (`moe_quantize_gathered`), a tile map saying which expert each 16-row
+    /// tile belongs to, and - because the epilogue writes gathered order while
+    /// the combine reads by (row, token) - each gathered row's own destination.
+    /// The loaded path has no device-side permute (`moe_permute` /
+    /// `moe_build_tiles` are the fixture path's), so all three are built here
+    /// and cost one upload per layer instead of one per batch.
+    ///
+    /// The batches are the ones `moeRoutedSlab` then runs: `capacity` experts
+    /// wide, in `plan.experts` order. Their row ranges in this schedule are
+    /// disjoint, but each batch's tile rows are local to row 0, which is what
+    /// lets the product buffers be reused batch by batch.
+    fn planGroupedSchedule(
+        self: *Model,
+        plan: RoutePlan,
+        tokens: u32,
+        top_k: u32,
+        capacity: u32,
+    ) ![]const GroupedBatch {
+        assert(tokens > 1);
+        assert(top_k > 0);
+        assert(capacity > 0 and capacity <= top_k);
+        assert(plan.experts.len > 0);
+
+        const pairs: usize = @as(usize, tokens) * top_k;
+        assert(self.route_pairs.len >= 2 * pairs);
+        assert(self.grouped_batches.len >= plan.experts.len);
+        const row_max: u32 = moe.rowsUpper(tokens, top_k, self.config.num_experts);
+        const tile_max: u32 = row_max / moe.mma_rows;
+        const words: u64 = @as(u64, row_max) * 2 + @as(u64, tile_max) * 3;
+        assert(words * 4 <= self.state.moe_grouped_schedule.bytes);
+        assert(self.grouped_schedule_host.len >= words);
+        const batch_row_max: u32 = moe.batchRowsUpper(tokens, top_k, capacity);
+
+        const sources = self.route_pairs[0..pairs];
+        const destinations = self.route_pairs[pairs..][0..pairs];
+        const index = self.grouped_schedule_host[0..row_max];
+        const dest = self.grouped_schedule_host[row_max..][0..row_max];
+        const tile_expert = self.grouped_schedule_host[row_max * 2 ..][0..tile_max];
+        const tile_base = self.grouped_schedule_host[row_max * 2 + tile_max ..][0..tile_max];
+        const tile_live = self.grouped_schedule_host[row_max * 2 + tile_max * 2 ..][0..tile_max];
+
+        var batches: usize = 0;
+        var first: usize = 0;
+        var row_cursor: u32 = 0;
+        var tile_cursor: u32 = 0;
+        while (first < plan.experts.len) {
+            const end = @min(first + capacity, plan.experts.len);
+            const batch = plan.experts[first..end];
+            assert(batch.len > 0 and batch.len <= capacity);
+            const pair_first = plan.first[batch[0]];
+            const last_expert = batch[batch.len - 1];
+            const pair_count = plan.first[last_expert] + plan.count[last_expert] - pair_first;
+            const row_first = row_cursor;
+            const tile_first = tile_cursor;
+            for (batch, 0..) |expert, slot| {
+                const count: u32 = plan.count[expert];
+                assert(count > 0);
+                var pair: u32 = plan.first[expert];
+                var remaining: u32 = count;
+                while (remaining > 0) {
+                    const live = @min(remaining, moe.mma_rows);
+                    assert(tile_cursor < tile_max);
+                    assert(row_cursor + moe.mma_rows <= row_max);
+                    // `slot` is the expert's index in this batch, i.e. its
+                    // entry in the tables `groupedBatchProducts` fills.
+                    tile_expert[tile_cursor] = @intCast(slot);
+                    // Rows local to the batch: the product buffers restart at
+                    // row 0 for every batch.
+                    tile_base[tile_cursor] = row_cursor - row_first;
+                    tile_live[tile_cursor] = live;
+                    for (0..moe.mma_rows) |row_index| {
+                        const row: u32 = row_cursor + @as(u32, @intCast(row_index));
+                        if (row_index < live) {
+                            assert(pair < pairs);
+                            index[row] = sources[pair];
+                            dest[row] = destinations[pair];
+                            pair += 1;
+                        } else {
+                            index[row] = moe.row_invalid;
+                            dest[row] = moe.row_invalid;
+                        }
+                    }
+                    remaining -= live;
+                    row_cursor += moe.mma_rows;
+                    tile_cursor += 1;
+                }
+                assert(pair == plan.first[expert] + count);
+            }
+            const rows = row_cursor - row_first;
+            assert(pair_count > 0 and pair_count <= @as(u32, @intCast(tokens)) * top_k);
+            assert(rows > 0 and rows <= batch_row_max);
+            self.grouped_batches[batches] = .{
+                .pair_first = pair_first,
+                .pair_count = pair_count,
+                .row_first = row_first,
+                .rows = rows,
+                .tile_first = tile_first,
+                .tiles = tile_cursor - tile_first,
+                .table_index = @intCast(batches),
+            };
+            batches += 1;
+            first = end;
+        }
+        assert(batches > 0 and batches <= self.grouped_batches.len);
+        // One copy for the whole layer, the shape the pair list already uses:
+        // an upload per batch would be a host call and a stream wait per batch,
+        // and the wait would drain the compute queue the fetch overlaps.
+        try self.state.uploadRaw(
+            &self.state.moe_grouped_schedule,
+            std.mem.sliceAsBytes(self.grouped_schedule_host[0..words]),
+        );
+        return self.grouped_batches[0..batches];
+    }
+
+    /// One batch of this layer's routed products through the grouped,
+    /// block-scaled FP4 MMA, reading the slab tier's packed bytes **in place**.
+    ///
+    /// Six launches serve every (token, expert) pair of the batch: the gather's
+    /// FP4 activation quantisation once (gate and up read the same operand),
+    /// gate, up, `silu(gate) * up` quantised straight into the down stage's
+    /// fragments, down, and the move of the down product from gathered rows
+    /// onto the combine rows. The row-batched GEMV issued four launches per
+    /// *expert* and did its arithmetic in scalar FFMA at ~0.5 TFLOP/s; this is
+    /// the tensor-core path over the same operand bytes (I-076 steps 1-2 hold
+    /// the in-place read to the fragment image bit for bit).
+    ///
+    /// Two things are the tier's, not this file's:
+    /// `prepare`/`noteReads` bracket exactly as before, and the six `u64` bases
+    /// per expert can only be read **after** `prepare` has placed the slabs,
+    /// because a slot moves with every eviction. Each batch writes its own
+    /// slice of the pinned table staging and enqueues one small copy: no stream
+    /// wait, so `noteReads` still lets the next batch's fetch start while this
+    /// one's products drain.
+    fn groupedBatchProducts(
+        self: *Model,
+        provider: ExpertProvider,
+        layer: u32,
+        batch: []const u32,
+        schedule: GroupedBatch,
+        tokens: u32,
+        top_k: u32,
+    ) !void {
+        assert(provider.purpose == .slab);
+        assert(layer < self.plan.layer_count);
+        assert(batch.len > 0 and batch.len <= provider.capacity);
+        assert(tokens > 1);
+        assert(schedule.rows > 0 and schedule.rows % moe.mma_rows == 0);
+        assert(schedule.tiles == schedule.rows / moe.mma_rows);
+
+        const stream = &self.ple.stream;
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const capacity: u32 = provider.capacity;
+        const pairs: u64 = @as(u64, tokens) * top_k;
+        assert(@as(u64, schedule.pair_first) + schedule.pair_count <= pairs);
+        const row_max: u32 = moe.rowsUpper(tokens, top_k, self.config.num_experts);
+        const tile_max: u32 = row_max / moe.mma_rows;
+        assert(schedule.row_first + schedule.rows <= row_max);
+        assert(schedule.tile_first + schedule.tiles <= tile_max);
+        const word: u64 = @sizeOf(u32);
+        const schedule_buffer = self.state.moe_grouped_schedule;
+        const index_rows = state_module.view(
+            &schedule_buffer,
+            @as(u64, schedule.row_first) * word,
+            @as(u64, schedule.rows) * word,
+        );
+        const destination_rows = state_module.view(
+            &schedule_buffer,
+            (@as(u64, row_max) + schedule.row_first) * word,
+            @as(u64, schedule.rows) * word,
+        );
+        const tile_expert = state_module.view(
+            &schedule_buffer,
+            (@as(u64, row_max) * 2 + schedule.tile_first) * word,
+            @as(u64, schedule.tiles) * word,
+        );
+        const tile_row_base = state_module.view(
+            &schedule_buffer,
+            (@as(u64, row_max) * 2 + tile_max + schedule.tile_first) * word,
+            @as(u64, schedule.tiles) * word,
+        );
+        const tile_rows_live = state_module.view(
+            &schedule_buffer,
+            (@as(u64, row_max) * 2 + tile_max * 2 + schedule.tile_first) * word,
+            @as(u64, schedule.tiles) * word,
+        );
+
+        // The batch's tables: six `u64` bases per expert, then the three
+        // per-tensor scales.
+        const stride: u64 = placement.forwardGroupedTableStride(capacity);
+        const bases_bytes = @as(u64, capacity) * 6 * @sizeOf(u64);
+        const table_offset = @as(u64, schedule.table_index) * stride;
+        assert(table_offset + stride <= self.state.moe_grouped_tables.bytes);
+        assert(table_offset + stride <= self.grouped_tables_pinned.bytes);
+        const table = self.grouped_tables_pinned.pointer + table_offset;
+        const tables: []u64 = @alignCast(std.mem.bytesAsSlice(
+            u64,
+            table[0..bases_bytes],
+        ));
+        const scales: []f32 = @alignCast(std.mem.bytesAsSlice(
+            f32,
+            table[bases_bytes..][0 .. @as(u64, capacity) * 3 * @sizeOf(f32)],
+        ));
+        for (batch, 0..) |expert, slot| {
+            const slab = try provider.slab(provider.user, layer, expert);
+            slab.gate.check();
+            slab.up.check();
+            slab.down.check();
+            if (slab.gate.rows != intermediate or slab.gate.cols != hidden or
+                slab.up.rows != intermediate or slab.up.cols != hidden or
+                slab.down.rows != hidden or slab.down.cols != intermediate)
+            {
+                return error.LayerNotBound;
+            } else {
+                assert(slab.down.rows == hidden);
+            }
+            tables[slot] = slab.gate.packed_weights.pointer;
+            tables[capacity + slot] = slab.gate.scales.pointer;
+            tables[capacity * 2 + slot] = slab.up.packed_weights.pointer;
+            tables[capacity * 3 + slot] = slab.up.scales.pointer;
+            tables[capacity * 4 + slot] = slab.down.packed_weights.pointer;
+            tables[capacity * 5 + slot] = slab.down.scales.pointer;
+            scales[slot] = slab.gate.scale_2;
+            scales[capacity + slot] = slab.up.scale_2;
+            scales[capacity * 2 + slot] = slab.down.scale_2;
+        }
+        if (schedule.table_index == 0) {
+            // The pinned table staging holds one layer's tables, so the previous
+            // layer's copies must have read it before this layer's first write.
+            // Once per layer, before the first write: inside a layer every
+            // batch has its own slice. Waiting per batch instead would drain the
+            // compute queue between batches and take the fetch overlap with it.
+            try stream.synchronize();
+        }
+        // The unused tail of a narrow batch is left as it was: no tile map names
+        // an entry past `batch.len`, and the group is otherwise scratch.
+        {
+            const staged = cuda_context.PinnedHostBuffer{
+                .pointer = table,
+                .bytes = stride,
+            };
+            const device = state_module.view(
+                &self.state.moe_grouped_tables,
+                table_offset,
+                stride,
+            );
+            try stream.copy_h_to_d(&device, &staged, stride);
+        }
+        const tables_device = self.state.moe_grouped_tables;
+        const bases_offset = @as(u64, capacity) * @sizeOf(u64);
+        // The three per-tensor scales start where the six `u64` tables end,
+        // which is the layout `groupedBatchProducts` wrote: `bases_offset * 6`
+        // is the group's float section, one `capacity`-wide table each.
+        const scales_offset = bases_offset * 6;
+        // gate, up, down: the weight table then the scale table of each, in the
+        // order `tables` was filled, and the three per-tensor scales after them.
+        const gate_weight = state_module.view(
+            &tables_device,
+            table_offset,
+            bases_offset,
+        );
+        const gate_scale = state_module.view(
+            &tables_device,
+            table_offset + bases_offset,
+            bases_offset,
+        );
+        const up_weight = state_module.view(
+            &tables_device,
+            table_offset + bases_offset * 2,
+            bases_offset,
+        );
+        const up_scale = state_module.view(
+            &tables_device,
+            table_offset + bases_offset * 3,
+            bases_offset,
+        );
+        const down_weight = state_module.view(
+            &tables_device,
+            table_offset + bases_offset * 4,
+            bases_offset,
+        );
+        const down_scale = state_module.view(
+            &tables_device,
+            table_offset + bases_offset * 5,
+            bases_offset,
+        );
+        const scalars: [3]cuda_context.DeviceBuffer = .{
+            state_module.view(
+                &tables_device,
+                table_offset + scales_offset + @as(u64, capacity) * @sizeOf(f32) * 0,
+                @as(u64, capacity) * @sizeOf(f32),
+            ),
+            state_module.view(
+                &tables_device,
+                table_offset + scales_offset + @as(u64, capacity) * @sizeOf(f32) * 1,
+                @as(u64, capacity) * @sizeOf(f32),
+            ),
+            state_module.view(
+                &tables_device,
+                table_offset + scales_offset + @as(u64, capacity) * @sizeOf(f32) * 2,
+                @as(u64, capacity) * @sizeOf(f32),
+            ),
+        };
+
+        // One gathered FP4 quantisation serves gate and up: both read the same
+        // `stream_in` rows, and a fragment is an operand of the MMA, not of a
+        // particular weight.
+        try moe.launchQuantizeGathered(
+            &self.moe_kernels,
+            stream,
+            &self.state.stream_in,
+            &index_rows,
+            schedule.tiles,
+            hidden,
+            &self.state.moe_a_frag,
+            &self.state.moe_a_scale,
+        );
+        // Gate at column 0 and up at `intermediate` of the same
+        // `2 * intermediate`-wide row: the layout `moe_silu_quantize` reads, and
+        // the one the GEMV path's `y_row_stride` wrote.
+        const halves = [2]struct {
+            weight: *const cuda_context.DeviceBuffer,
+            scale: *const cuda_context.DeviceBuffer,
+            scalar: *const cuda_context.DeviceBuffer,
+            first: u32,
+        }{
+            .{ .weight = &gate_weight, .scale = &gate_scale, .scalar = &scalars[0], .first = 0 },
+            .{ .weight = &up_weight, .scale = &up_scale, .scalar = &scalars[1], .first = intermediate },
+        };
+        for (halves) |half| {
+            try moe.launchGroupedGemmInPlace(
+                &self.moe_kernels,
+                stream,
+                &self.state.moe_a_frag,
+                &self.state.moe_a_scale,
+                half.weight,
+                half.scale,
+                half.scalar,
+                &tile_expert,
+                &tile_row_base,
+                &tile_rows_live,
+                &self.state.moe_gate_up,
+                schedule.tiles,
+                intermediate,
+                hidden,
+                intermediate * 2,
+                half.first,
+            );
+        }
+        try moe.launchSiluQuantize(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_gate_up,
+            &index_rows,
+            schedule.tiles,
+            intermediate,
+            &self.state.moe_down_frag,
+            &self.state.moe_down_scale,
+        );
+        try moe.launchGroupedGemmInPlace(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_down_frag,
+            &self.state.moe_down_scale,
+            &down_weight,
+            &down_scale,
+            &scalars[2],
+            &tile_expert,
+            &tile_row_base,
+            &tile_rows_live,
+            &self.state.moe_down_out,
+            schedule.tiles,
+            hidden,
+            intermediate,
+            hidden,
+            0,
+        );
+        // The grouped epilogue wrote gathered rows; the combine reads by
+        // (row, token). This is where the two orders meet.
+        try moe.launchScatterRows(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_down_out,
+            &destination_rows,
+            schedule.rows,
+            hidden,
+            &self.state.moe_expert_out,
+        );
     }
 
     /// One expert's products for **every token of this layer's route that

@@ -18,6 +18,7 @@
 //                           place: the fragment order is the stage's two
 //                           `ld.shared` indices, not a repack
 //   moe_silu_quantize      silu(gate)*up in f32, fed straight into FP4 fragments
+//   moe_scatter_rows       gathered f32 rows -> the rows the combine reads
 //   moe_combine            weighted scatter-add + sigmoid-gated shared expert
 //   moe_dense_f32_gemm     exact FFMA path over bf16-dequantised weights
 //   moe_gather_f32         bf16 -> f32 gathered rows, zeros for padding
@@ -866,10 +867,12 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ a_scale_frag,
                          const int64_t *__restrict__ expert_weight,
                          const int64_t *__restrict__ expert_scale,
+                         const float *__restrict__ expert_scale2,
                          const int *__restrict__ tile_expert,
                          const int *__restrict__ tile_row_base,
-                         const int *__restrict__ tile_rows_live, float scale2,
-                         float *__restrict__ c, int n_cols, int k_cols) {
+                         const int *__restrict__ tile_rows_live,
+                         float *__restrict__ c, int n_cols, int k_cols,
+                         int c_row_stride, int c_first) {
     __shared__ uint32_t b_stage[stages][b_stage_words];
     __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
 
@@ -891,6 +894,12 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
         reinterpret_cast<const char *>(static_cast<uintptr_t>(expert_weight[expert]));
     const char *scale_base =
         reinterpret_cast<const char *>(static_cast<uintptr_t>(expert_scale[expert]));
+    // The per-tensor scale is the **expert's**, not the launch's: the
+    // checkpoint calibrates one per matrix per expert, so a batch of ten carries
+    // ten of them. The GEMV path could fold it into a scalar launch because it
+    // ran one expert at a time; a batched launch reads it from the table beside
+    // the two base pointers. It multiplies the epilogue and no product.
+    const float scale2 = expert_scale2[expert];
     const b_inplace_offsets offsets =
         b_inplace_lane_offsets(n_tile0, k_cols, lane);
     const int64_t a_tile_index =
@@ -947,14 +956,21 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
     const int column = blockIdx.x * tile_n + 2 * (lane % 4);
     for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
         const int n = column + n_tile * omma_n;
+        // The caller's row stride and column offset are the only epilogue
+        // difference from the contiguous form: the routed gate/up stage writes
+        // both halves of its `[row][gate | up]` layout from two launches, so
+        // each lands `c_first` elements into a `2 * intermediate`-wide row.
+        // They address the write, not the product: every accumulator above is
+        // reached in the same k order.
         if (lane / 4 < rows_live) {
-            float *destination = c + static_cast<int64_t>(row_low) * n_cols + n;
+            float *destination = c +
+                static_cast<int64_t>(row_low) * c_row_stride + c_first + n;
             destination[0] = acc[n_tile][0] * scale2;
             destination[1] = acc[n_tile][1] * scale2;
         }
         if (lane / 4 + 8 < rows_live) {
-            float *destination =
-                c + static_cast<int64_t>(row_low + 8) * n_cols + n;
+            float *destination = c +
+                static_cast<int64_t>(row_low + 8) * c_row_stride + c_first + n;
             destination[0] = acc[n_tile][2] * scale2;
             destination[1] = acc[n_tile][3] * scale2;
         }
@@ -1334,6 +1350,31 @@ moe_dense_f32_gemm_row(const float *__restrict__ a,
 // ---------------------------------------------------------------------------
 // 10. Setup kernels for the exact path: gather + convert + silu-mul.
 // ---------------------------------------------------------------------------
+
+// The down projection's placement onto the combine rows.
+//
+// `moe_grouped_gemm_inplace` writes its rows in **gathered** order - expert
+// major, token order inside an expert - because that is the order the fetch
+// pipeline reads and the order `moe_silu_quantize` consumes. The combine reads
+// `moe_expert_out` by (row, token) instead, so each live gathered row is copied
+// to the element row its pair owns. `destination[row]` is that row's
+// `CombineLayout.productIndex` divided out by the width; a padding row is
+// `row_invalid` and nothing was computed for it, so it is skipped.
+extern "C" __global__ void __launch_bounds__(256)
+moe_scatter_rows(const float *__restrict__ src,
+                 const uint32_t *__restrict__ destination, int rows, int k_cols,
+                 float *__restrict__ out) {
+    const int64_t count = static_cast<int64_t>(rows) * k_cols;
+    for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         index < count; index += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int row = static_cast<int>(index / k_cols);
+        const uint32_t target = destination[row];
+        if (target == row_invalid) {
+            continue;
+        }
+        out[static_cast<int64_t>(target) * k_cols + index % k_cols] = src[index];
+    }
+}
 
 extern "C" __global__ void __launch_bounds__(256)
 moe_gather_f32(const __nv_bfloat16 *__restrict__ x,

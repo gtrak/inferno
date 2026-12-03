@@ -85,6 +85,11 @@ pub const nvfp4_block: u32 = 16;
 /// Rows one MMA covers, i.e. the expert row-padding granularity.
 pub const mma_rows: u32 = 16;
 
+/// The gather's padding marker (`moe.cu`'s `row_invalid`): a gathered row no
+/// pair owns. `moe_quantize_gathered` and `moe_silu_quantize` write zeros for
+/// it and `moe_scatter_rows` skips it.
+pub const row_invalid: u32 = 0xffff_ffff;
+
 /// Bytes pages round to; `cuMemAlloc` and the pinned staging both need it.
 const page_bytes: u64 = 4096;
 
@@ -212,6 +217,7 @@ pub const Kernels = struct {
     grouped_gemm: kernel.Function,
     grouped_gemm_inplace: kernel.Function,
     silu_quantize: kernel.Function,
+    scatter_rows: kernel.Function,
     combine: kernel.Function,
     dense_f32: kernel.Function,
     dense_f32_row: kernel.Function,
@@ -239,6 +245,7 @@ pub const Kernels = struct {
             .grouped_gemm = try module.function("moe_grouped_gemm"),
             .grouped_gemm_inplace = try module.function("moe_grouped_gemm_inplace"),
             .silu_quantize = try module.function("moe_silu_quantize"),
+            .scatter_rows = try module.function("moe_scatter_rows"),
             .combine = try module.function("moe_combine"),
             .dense_f32 = try module.function("moe_dense_f32_gemm"),
             .dense_f32_row = try module.function("moe_dense_f32_gemm_row"),
@@ -288,6 +295,24 @@ pub fn rowsUpper(tokens: u32, top_k: u32, n_experts: u32) u32 {
     assert(tiles > 0);
 
     return tiles * mma_rows;
+}
+
+/// Gathered rows **one batch** of at most `capacity` experts can need.
+///
+/// The slab tier holds `capacity` experts at a time, so the engine's grouped
+/// launch is per batch and its gathered row space is reused: this is the bound
+/// the batch's activation, fragment and product buffers are sized by, and it is
+/// `capacity` padding rows per expert rather than `n_experts`.
+/// `rowsUpper` is the whole layer's bound, which is what the layer's *schedule*
+/// (index, destinations and tile maps for every batch) is sized by.
+pub fn batchRowsUpper(tokens: u32, top_k: u32, capacity: u32) u32 {
+    assert(tokens > 0);
+    assert(top_k > 0);
+    assert(capacity > 0 and capacity <= top_k);
+
+    const pairs = tokens * top_k;
+    const padded = pairs + capacity * (mma_rows - 1);
+    return (padded + mma_rows - 1) / mma_rows * mma_rows;
 }
 
 /// Launches the router logits GEMM.
@@ -731,6 +756,18 @@ pub fn launchGroupedGemm(
 /// both are asserted: `k_cols % 32 == 0` puts every 16 B stage chunk on a
 /// 16-byte boundary of a packed row, and `k_cols % 64 == 0` does the same for
 /// the 4 B scale words. The checkpoint's two expert shapes (2560 and 640) hold.
+///
+/// `output_row_stride` and `output_first` place the product in a wider caller
+/// buffer - the routed gate/up stage's `[row][gate | up]` layout, which the
+/// activation quantiser reads and which takes one launch per half. They are the
+/// epilogue's write address and nothing else: with
+/// `output_row_stride == n_cols` and `output_first == 0` this is the contiguous
+/// form bit for bit, which is what the A/B test launches.
+///
+/// `expert_scale2` is one `f32` per table index: the checkpoint calibrates its
+/// per-tensor scale **per expert**, so a batch that serves ten experts carries
+/// ten of them and the launch cannot fold one into a scalar. It multiplies the
+/// epilogue only.
 pub fn launchGroupedGemmInPlace(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -738,49 +775,60 @@ pub fn launchGroupedGemmInPlace(
     a_scale: *const cuda_context.DeviceBuffer,
     expert_weight: *const cuda_context.DeviceBuffer,
     expert_scale: *const cuda_context.DeviceBuffer,
+    expert_scale2: *const cuda_context.DeviceBuffer,
     tile_expert: *const cuda_context.DeviceBuffer,
     tile_row_base: *const cuda_context.DeviceBuffer,
     tile_rows_live: *const cuda_context.DeviceBuffer,
-    weight_scale: f32,
     output: *const cuda_context.DeviceBuffer,
     tiles: u32,
     n_cols: u32,
     k_cols: u32,
+    output_row_stride: u32,
+    output_first: u32,
 ) KernelError!void {
     assert(tiles > 0);
     assert(n_cols % dense_columns == 0);
     // A packed row must be 16-byte aligned: that is `k % 32 == 0`.
     assert(k_cols % 32 == 0);
     assert(k_cols % nvfp4_k == 0);
-    assert(weight_scale > 0);
+    assert(output_row_stride >= output_first + n_cols);
     // One `int64` base pointer per expert, at least one entry.
     assert(expert_weight.bytes % 8 == 0 and expert_weight.bytes >= 8);
     assert(expert_scale.bytes % 8 == 0 and expert_scale.bytes >= 8);
-    assert(output.bytes >= @as(u64, tiles) * mma_rows * n_cols * 4);
+    assert(expert_weight.bytes == expert_scale.bytes);
+    assert(expert_scale2.bytes >= expert_weight.bytes / 8 * 4);
+    // The last row tile's last column is the furthest write.
+    assert(output.bytes >=
+        (@as(u64, tiles) * mma_rows - 1) * output_row_stride * 4 +
+            @as(u64, output_first + n_cols) * 4);
 
     var a_frag_pointer = a_frag.pointer;
     var a_scale_pointer = a_scale.pointer;
     var weight_pointer = expert_weight.pointer;
     var scale_table_pointer = expert_scale.pointer;
+    var scale2_pointer = expert_scale2.pointer;
     var tile_expert_pointer = tile_expert.pointer;
     var tile_base_pointer = tile_row_base.pointer;
     var tile_live_pointer = tile_rows_live.pointer;
-    var scale = weight_scale;
     var output_pointer = output.pointer;
     var columns: i32 = @intCast(n_cols);
     var contraction: i32 = @intCast(k_cols);
+    var row_stride: i32 = @intCast(output_row_stride);
+    var column_first: i32 = @intCast(output_first);
     var arguments = [_]?*anyopaque{
         &a_frag_pointer,
         &a_scale_pointer,
         &weight_pointer,
         &scale_table_pointer,
+        &scale2_pointer,
         &tile_expert_pointer,
         &tile_base_pointer,
         &tile_live_pointer,
-        &scale,
         &output_pointer,
         &columns,
         &contraction,
+        &row_stride,
+        &column_first,
     };
     try kernels.grouped_gemm_inplace.launch(
         .{ n_cols / dense_columns, tiles, 1 },
@@ -823,6 +871,47 @@ pub fn launchSiluQuantize(
     try kernels.silu_quantize.launch(
         .{ intermediate / nvfp4_k, tiles, 1 },
         .{ grouped_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches the down projection's move onto the combine rows.
+///
+/// `destination` is one `u32` per gathered row: the element row of
+/// `CombineLayout.productIndex` the row's product belongs at, or
+/// `row_invalid` for a padding row. The grouped MMA writes gathered order, so
+/// this is the only place the two orders meet.
+pub fn launchScatterRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    source: *const cuda_context.DeviceBuffer,
+    destination: *const cuda_context.DeviceBuffer,
+    rows: u32,
+    k_cols: u32,
+    out: *const cuda_context.DeviceBuffer,
+) KernelError!void {
+    assert(rows > 0);
+    assert(k_cols > 0);
+    assert(source.bytes >= @as(u64, rows) * k_cols * 4);
+    assert(destination.bytes >= @as(u64, rows) * 4);
+
+    var source_pointer = source.pointer;
+    var destination_pointer = destination.pointer;
+    var out_pointer = out.pointer;
+    var row_count: i32 = @intCast(rows);
+    var columns: i32 = @intCast(k_cols);
+    var arguments = [_]?*anyopaque{
+        &source_pointer,
+        &destination_pointer,
+        &row_count,
+        &columns,
+        &out_pointer,
+    };
+    try kernels.scatter_rows.launch(
+        .{ elementwiseGrid(@as(u64, rows) * k_cols), 1, 1 },
+        .{ 256, 1, 1 },
         0,
         stream.handle,
         &arguments,
@@ -4453,6 +4542,7 @@ const InPlaceAb = struct {
     packed_scales: cuda_context.DeviceBuffer,
     weight_table: cuda_context.DeviceBuffer,
     scale_table: cuda_context.DeviceBuffer,
+    scale2_table: cuda_context.DeviceBuffer,
     out_fragment: cuda_context.DeviceBuffer,
     out_in_place: cuda_context.DeviceBuffer,
 
@@ -4486,6 +4576,7 @@ const InPlaceAb = struct {
             .packed_scales = try allocate(@as(u64, n) * k / nvfp4_block),
             .weight_table = try allocate(8),
             .scale_table = try allocate(8),
+            .scale2_table = try allocate(4),
             .out_fragment = try allocate(@as(u64, ab_rows) * n * 4),
             .out_in_place = try allocate(@as(u64, ab_rows) * n * 4),
         };
@@ -4537,6 +4628,8 @@ const InPlaceAb = struct {
         var scale_base: [1]u64 = .{rig.packed_scales.pointer};
         try uploadAt(stream, &rig.weight_table, 0, std.mem.sliceAsBytes(weight_base[0..]));
         try uploadAt(stream, &rig.scale_table, 0, std.mem.sliceAsBytes(scale_base[0..]));
+        var scale2: [1]f32 = .{weight_scale2};
+        try uploadAt(stream, &rig.scale2_table, 0, std.mem.sliceAsBytes(scale2[0..]));
         try stream.synchronize();
         return rig;
     }
@@ -4547,6 +4640,7 @@ const InPlaceAb = struct {
 
         rig.out_in_place.free();
         rig.out_fragment.free();
+        rig.scale2_table.free();
         rig.scale_table.free();
         rig.weight_table.free();
         rig.packed_scales.free();
@@ -4592,14 +4686,16 @@ const InPlaceAb = struct {
                 &rig.a_scale,
                 &rig.weight_table,
                 &rig.scale_table,
+                &rig.scale2_table,
                 &rig.tile_expert,
                 &rig.tile_row_base,
                 &rig.tile_rows_live,
-                weight_scale2,
                 &rig.out_in_place,
                 1,
                 rig.n,
                 rig.k,
+                rig.n,
+                0,
             ),
         }
     }
