@@ -49,6 +49,7 @@
 
 pub mod efficiency;
 pub mod fingerprint;
+pub mod freshness;
 pub mod harness;
 pub mod ledger;
 pub mod local;

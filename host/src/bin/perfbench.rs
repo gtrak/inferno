@@ -164,6 +164,12 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // A measurement from a binary older than the core it links is a wrong number
+    // (I-086: three lanes were lost to exactly that). Refuse rather than report.
+    if let Err(stale) = inferno_host::perf::freshness::check() {
+        eprintln!("perfbench: {stale}");
+        return ExitCode::from(EXIT_NOT_REPORTED);
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(code) => ExitCode::from(code),

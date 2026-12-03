@@ -85,6 +85,42 @@ const ENGINE_ABI_SYMBOLS: [&str; 7] = [
     "inferno_core_metrics",
 ];
 
+/// A content stamp over `core/src`, so a binary can tell whether the Zig core it
+/// statically links still matches the sources beside it.
+///
+/// `cargo:rerun-if-changed=core/src` (emitted below) makes *cargo-driven* builds
+/// correct, but nothing protects a binary that is **run directly**: three lanes
+/// were lost to that — I-079 read "the tiling did not land" from a binary that
+/// predated the change, I-082's audit looked dead for the same reason, and I-085
+/// was opened by a `perfbench` built before I-084. So the stamp is baked into
+/// the binary here and compared at startup (I-086).
+fn core_stamp(core_directory: &Path) -> u64 {
+    fn walk(directory: &Path, hash: &mut u64) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(directory)
+            .expect("the core source directory is readable")
+            .map(|entry| entry.expect("a readable entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, hash);
+            } else {
+                let bytes = std::fs::read(&path).expect("a readable core source file");
+                for byte in &bytes {
+                    *hash = (*hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+                }
+                for byte in path.to_string_lossy().bytes() {
+                    *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    walk(&core_directory.join("src"), &mut hash);
+    hash
+}
+
 fn main() {
     let manifest_directory =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
@@ -153,6 +189,9 @@ fn main() {
         core_directory.join("src").display()
     );
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
+
+    // The stamp a directly-run binary compares against at startup (I-086).
+    println!("cargo:rustc-env=INFERNO_CORE_STAMP={:016x}", core_stamp(&core_directory));
 }
 
 /// True when the archive defines every engine ABI name.
