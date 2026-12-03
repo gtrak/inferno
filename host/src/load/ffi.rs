@@ -138,7 +138,7 @@ pub struct Extent {
     pub slot: u64,
     /// Absolute offset of the first byte inside its file.
     pub file_offset: u64,
-    /// Bytes this extent covers.
+    /// Source bytes this extent covers: the checkpoint's own dtype.
     pub byte_len: u64,
     /// First row of the tensor this rank opens.
     pub first_row: u64,
@@ -151,6 +151,14 @@ pub struct Extent {
     pub role: u32,
     /// Layer the tensor belongs to, or -1.
     pub layer: i32,
+    /// Bytes of `slot` this extent occupies on the device: `byte_len` unless the
+    /// dense-E4M3 conversion claims the tensor, in which case it is the codes
+    /// plus the per-row scales and the arena is sized from it.
+    pub slot_bytes: u64,
+    /// `EXTENT_MODE_RAW` or `EXTENT_MODE_E4M3`.
+    pub mode: u32,
+    /// Keeps the record 8-byte aligned; the core writes zero.
+    pub padding: u32,
 }
 
 /// `Extent::slab` when the extent is not part of an expert slab.
@@ -578,8 +586,21 @@ pub struct PrefillReport {
 pub struct CopyExtent {
     pub src_offset: u64,
     pub dst_offset: u64,
+    /// Source bytes: the checkpoint's own dtype, which is what the mapping
+    /// range is bounded by.
     pub len: u64,
+    /// Device bytes the destination range covers. Equal to `len` for a raw
+    /// extent; E4M3 codes plus FP32 scales for a converted one.
+    pub dst_len: u64,
+    /// Bytes of one source row; read only by the converted mode.
+    pub row_bytes: u32,
+    /// `EXTENT_MODE_RAW` copies, `EXTENT_MODE_E4M3` quantises.
+    pub mode: u32,
 }
+
+/// The copy's two fill modes, mirroring `hw/load_session.zig`'s tags.
+pub const EXTENT_MODE_RAW: u32 = 0;
+pub const EXTENT_MODE_E4M3: u32 = 1;
 
 /// Bytes the core's staging buffer covers: one copy chunk.
 pub const CHUNK_BYTES: u64 = 1 << 26;
@@ -1067,6 +1088,9 @@ impl Session {
                 slab: 0,
                 role: 0,
                 layer: 0,
+                slot_bytes: 0,
+                mode: 0,
+                padding: 0,
             };
             usize::try_from(required).map_err(|_| LoadError::Refused)?
         ];

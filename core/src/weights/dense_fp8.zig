@@ -501,19 +501,125 @@ pub fn quantise(
     const row_bytes: usize = @as(usize, cols) * 2;
     for (0..rows) |row| {
         const row_source = source[row * row_bytes ..][0..row_bytes];
-        const scale = rowScale(try rowMaxMagnitude(row_source, cols));
-        // One reciprocal per row instead of a division per element. A tie is
-        // half a step away from both neighbours, so the extra ulp this can add
-        // at an exact tie cannot break the 2^-4 bound the tests assert.
-        const inverse = 1.0 / scale;
-        scales[row] = scale;
-        for (0..cols) |column| {
-            const value = bf16At(row_source, column);
-            weights[row * cols + column] = f32_to_f8_e4m3(value * inverse);
-        }
+        try quantiseRow(
+            std.mem.sliceAsBytes(weights[row * cols ..][0..cols]),
+            &scales[row],
+            row_source,
+            cols,
+        );
     }
     out.* = .{ .weights = weights, .scales = scales };
     assert(out.weights.len == @as(usize, rows) * cols);
+}
+
+/// Quantises one BF16 row into `codes` and answers its scale: the streaming
+/// form of `quantise`, for a copy that holds one row at a time rather than the
+/// whole matrix.
+///
+/// It is the same arithmetic `quantise` calls, so a resident set built row by
+/// row hashes to the same provenance as one built tensor by tensor - which is
+/// what lets the load compare its device bytes against Part 1's hash instead
+/// of against a second quantiser.
+pub fn quantiseRow(
+    codes: []u8,
+    scale: *f32,
+    source_row: []const u8,
+    cols: u32,
+) !void {
+    assert(cols > 0);
+    assert(codes.len == cols);
+    assert(source_row.len == @as(usize, cols) * 2);
+
+    const row_scale_value = rowScale(try rowMaxMagnitude(source_row, cols));
+    // One reciprocal per row instead of a division per element. A tie is half
+    // a step away from both neighbours, so the extra ulp this can add at an
+    // exact tie cannot break the 2^-4 bound the tests assert.
+    const inverse = 1.0 / row_scale_value;
+    scale.* = row_scale_value;
+    for (0..cols) |column| {
+        const value = bf16At(source_row, column);
+        codes[column] = @intFromEnum(f32_to_f8_e4m3(value * inverse));
+    }
+    assert(std.math.isFinite(scale.*));
+}
+
+/// Device bytes a converted matrix occupies in the resident set: one E4M3 code
+/// per element, then one FP32 scale per output row, adjacent with no padding.
+///
+/// This is the number the arena is sized from, so it is the one that makes the
+/// converted bytes **replace** the BF16 ones rather than accompany them.
+pub const Resident = struct {
+    /// E4M3 codes, one per element.
+    codes: u64,
+    /// FP32 scales, one per output row.
+    scales: u64,
+
+    /// Both regions, in the order the load writes them.
+    pub fn total(self: Resident) u64 {
+        assert(self.codes > 0);
+        assert(self.scales > 0);
+
+        return self.codes + self.scales;
+    }
+};
+
+/// The resident bytes of one converted row slice: `rows` rows of `cols`
+/// elements, at the slice's own scale count.
+pub fn residentSlice(rows: u64, cols: u32) Resident {
+    assert(rows > 0);
+    assert(cols > 0);
+
+    return .{
+        .codes = rows * cols * fp8_code_bytes,
+        .scales = rows * @sizeOf(f32),
+    };
+}
+
+/// Whether `a` and `b` name the same checkpoint tensor. A rank's whitelist and
+/// the load walk both take their refs from one manifest, so identity here is
+/// the tensor's file range and shape, not the tensor's name.
+pub fn sameTensor(a: manifest.TensorRef, b: manifest.TensorRef) bool {
+    assert(a.dims.rank <= safetensors.rank_max);
+    assert(b.dims.rank <= safetensors.rank_max);
+
+    if (a.byte_len == 0 or b.byte_len == 0) {
+        return false;
+    } else {
+        assert(a.byte_len > 0 and b.byte_len > 0);
+    }
+    return a.file_index == b.file_index and
+        a.file_offset == b.file_offset and
+        a.byte_len == b.byte_len and
+        a.dtype == b.dtype and
+        a.dims.rank == b.dims.rank and
+        std.mem.eql(u32, a.dims.values[0..a.dims.rank], b.dims.values[0..b.dims.rank]);
+}
+
+/// The resident bytes of the row slice `first_row .. first_row + rows` of
+/// `ref`, or null when the tensor is not in the converted set.
+///
+/// The load path asks this question with the walk's own `Item`, so the arena is
+/// sized by the whitelist rather than by a second list of names: a tensor this
+/// function does not recognise keeps its BF16 bytes, which is the failure mode
+/// that leaves both copies resident.
+pub fn residentFor(
+    members: []const Member,
+    ref: manifest.TensorRef,
+    rows: u64,
+) ?Resident {
+    assert(members.len > 0);
+    assert(rows > 0);
+
+    for (members) |member| {
+        if (sameTensor(member.ref, ref)) {
+            if (rows > member.rows) return null;
+            assert(rows <= member.rows);
+            return residentSlice(rows, member.cols);
+        } else {
+            assert(!sameTensor(member.ref, ref));
+        }
+    }
+    return null;
 }
 
 /// Dequantises a converted matrix back to f32: `code * scale`, in the order the
