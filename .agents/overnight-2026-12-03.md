@@ -29,3 +29,51 @@
 - **No quality trade is taken.** W4A4, FP8 dense and anything else that moves ids or KL is measured and reported, never enabled.
 - **Merge only after I run the gate myself on a quiet box**, and re-verify any claim whose evidence came from a contended box.
 - Stop conditions: a lane that needs > 2 GB of download, > 15 min of disk writing, or a user decision parks itself and says so in `.agents/run-log.md`.
+
+---
+
+# Standing instruction (user, before bed): **do not stop when the queue empties — keep going.**
+
+The four-item queue above is the *first* pass, not the night. Rules from here on:
+1. **A GPU lane is always running until the user returns.** When one reports, dispatch the next from the backlog below; never end a turn with the
+   cards idle while work remains. A measuring lane alone on the box; the gate is serialised with it.
+2. **A CPU-only lane may run beside it** (no GPU allocation, no `zig build test`), because that costs no measurement.
+3. Order by **expected wall-clock gain per lane**, ties broken by risk (quality trades last, and never taken).
+4. **Write a status snapshot into `.agents/run-log.md` every ~3 stages**: what landed, what was refuted, what is next. The morning should be
+   readable without replaying the night.
+5. If a lane's result closes a branch, **say so and re-rank** — the backlog is not a to-do list to grind through, it is a ranked bet each time.
+
+## Backlog, ranked (re-rank after every result)
+
+**Prefill — 19.5 ms/token, GPU-bound, fetch-dominated (35.3 GB/chunk at 6.7 GB/s)**
+- **P1. I-081 chunk budget upward** (queued next). The one lever stage 59 identified: fewer slab bytes per token, 36× at 16,384.
+- **P2. Pool capacity via FP8 dense part 2** (`gemv_fp8_rows` + prefill form): ~5.4 GB of VRAM that buys pool slots, and 7 % of decode dtype.
+  Measured expectation from stage 52: dtype alone is −6.5 ms/token decode; the VRAM is worth more than the dtype.
+- **P3. `attn_prefill` (1.129 s/chunk, 11.6 %) on tensor cores.** Mandatory before any large-chunk claim: 12 full layers see 36× more keys per token
+  at 16,384, so attention may well be the wall rather than the fetch.
+- **P4. `ew_hyper_mix_bf16` (1.022 s/chunk, 10.5 %).** This family was the one-SM bug in stage 39 (grid `blockIdx.x = token`); audit it at prefill the
+  way I-065 audited batch 1, and at batch 1 again.
+- **P5. Grouped batch capacity.** The provider holds 10 experts, so a batch launch pads 108 useful rows to 263.5 (2.44×). Only matters once compute
+  is the wall again — i.e. after P1.
+- **P6. Cold-fetch path is at the link** (8.02 GB/s against 7.11 single-stream). No lever there except fewer bytes: P1 + P2.
+
+**Decode — 93.8 ms/token, 5.85 J/token, kernels 72 % of wall, 26 % copy-engine**
+- **D1. I-082 the carry-over** (queued): grouped prefill leaves the pool shifted → 4,213 → 4,620 cold/token, 93.84 → 98.35 ms.
+- **D2. Pool size** (needs P2's VRAM): cold fetches 338/token at 29.6 % hit on a cold start, 131 at 72.7 % steady. The link is saturated, so bytes are
+  the only lever.
+- **D3. The 262k measurement nobody has run**: `INFERNO_LONG_CONTEXT=2103` (~2.8 h, never executed) and the indexer's 2,619 µs/token at 262k against a
+  0.24 ms bound. This is the context the product is for; measuring it is worth a whole lane even with no fix attached.
+- **D4. Dense GEMV efficiency at batch 1** (343.6 GB/s = 80.5 % of roofline — already good; leave unless a number says otherwise).
+
+**Correctness / durability (CPU-only, cheap, run beside a GPU lane)**
+- **C1. I-079b ABI generator** (running).
+- **C2. Finish the typed-buffer census**: 56 raw `State` fields and 57 raw `launch*` wrappers remain; `gemv.*`, `elementwise.*`, `gdn.*`, `glue.*`,
+  `moe_shared_*` can still carry a dtype the wrong way.
+- **C3. `inferno_load_free_vram` asserts `target.* > 0`** — a panic across the C ABI if a card is ever completely full (tiger-style violation).
+  Decision is mine to make: return a named refusal code, not an assert.
+- **D5. I-041** (Zig shards abort ~1 in 3 at `c.free`) — flaky, invisible in green runs.
+
+**Not tonight, on purpose**
+- **MTP (I-058)** — the user gated it: enable only after base speed plateaus. Still true.
+- **Phase X (TP=4 / EP=4)** — single GPU first, twice instructed.
+- **Any quality trade** — W4A4, FP8 dense enablement, MXFP4 requant: measured and reported, never enabled.
