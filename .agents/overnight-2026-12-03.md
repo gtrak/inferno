@@ -10,7 +10,12 @@
 - **W4A4 is measured and NOT accepted**: KL 1.3526e-1 vs 6.7696e-2, natural 7/10 vs 8/10, for +1.6 % wall. `INFERNO_GROUPED_PREFILL` stays OFF.
 
 ## Queue for the night (one GPU lane at a time; one CPU lane may run beside it)
-1. **I-081 — raise the derived chunk budget and measure UPWARD** (GPU). `prefill_logits_at` refuses any chunk above `limits.chunk_tokens`, and the
+0. **I-081 — ATTENTION: micro-batch `attend()` so the existing 16-row MMA path fires** (GPU). **Promoted to first by I-080.** `attend()` launches
+   `rows = 1`, so `prefillUsesMma` (needs ≥8) never fires: **5,376 warp-scalar launches per 448 chunk**, 1.129 s = 11.2 % of the chunk, at 0.184 ms
+   per (row, layer). Same class as I-065's batch-1 bug; the 16-row MMA path already exists and is unused. Worth 3–10x on that term.
+   **Chunk growth is NOT the next lane** (see the I-080 pricing below).
+
+1. **RAISE THE CHUNK — now known to be blocked, kept for the record.** I-080 priced it: `prefill_logits_at` refuses any chunk above `limits.chunk_tokens`, and the
    plan derives 448, so the curve can only be walked downward today. Make the budget derivable with VRAM accounting, behind an env knob, default
    unchanged; measure 448 / 512 / 768 / 1024 / 2048 with fetch bytes/token, wall, J/token and the VRAM cost per step. Predicts: expert bytes/token
    falls as `slabs(c) × 0.92 MB / c` until saturation. **This is the lever stage 59 identified.**
@@ -42,6 +47,16 @@ The four-item queue above is the *first* pass, not the night. Rules from here on
 4. **Write a status snapshot into `.agents/run-log.md` every ~3 stages**: what landed, what was refuted, what is next. The morning should be
    readable without replaying the night.
 5. If a lane's result closes a branch, **say so and re-rank** — the backlog is not a to-do list to grind through, it is a ranked bet each time.
+
+## The three walls I-080 found on the way to a 16,384 chunk (record these)
+1. **Forward scratch is O(tokens)**: 1,761,887 B/token (993,280 of it a per-token full-vocab f32 row) => 26.92 GiB/rank, so a 16,384 chunk needs
+   **36.69 GiB on a 15.38 GiB card**. Removing the vocab row still leaves 11.75 GiB before weights. **The scratch must become O(tile).**
+2. **Host RAM**: the Rust prefill scratch `vec![0.0f32; chunk*vocab]` is **15.16 GiB zeroed every call**; with the 47.7 GiB PLE table that is
+   **62.9 GiB against 62 GB**. It must sample only the requested rows.
+3. **At context 262,144 the checkpoint does not open at all**: `load: the checkpoint does not fit: vram_below_resident_set`. The user's target
+   context therefore needs **I-042's layer-sharded KV** before any long-context number is even measurable.
+Bonus: `state.tokens_max` (448), not `token_bound_max` (1024), is what refuses a bigger chunk - and the refusal says "the core refused the arguments"
+when it is the host refusing, which will mislead the next lane.
 
 ## Backlog, ranked (re-rank after every result)
 
