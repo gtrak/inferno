@@ -290,3 +290,9 @@ impl Drop for Sequence<'_> {
         self.release();
     }
 }
+
+// The sequence ABI's Rust-side pins (I-079 part 2): the three sequence calls'
+// `extern "C"` signatures, generated from the Zig exports by `zig build abi`.
+// Included rather than written as a module because the pins must see the
+// private `extern "C"` items they pin.
+include!("loaded_abi_generated.rs");

@@ -56,6 +56,12 @@ const fixtures_directory = "tests/golden/tiny";
 /// Root of the core module, and of the test binary `zig build test` runs.
 const core_root_file = "src/c_api.zig";
 
+/// Root of the `abi` step (I-079 part 2): the generator that renders the ABI
+/// artifacts from `@typeInfo` and diffs them.
+const abi_main_path = "src/abi_main.zig";
+const abi_binary_name = "inferno-abi";
+const abi_write_option = "abi-write";
+
 /// Root of the `attntest` step (issue I-008): the indexed-attention harness
 /// on its own, so iterating on those kernels need not build the C ABI surface.
 const attn_tests_file = "src/attn_tests.zig";
@@ -352,6 +358,7 @@ pub fn build(b: *std.Build) !void {
     dense_fp8_step.dependOn(&run_dense_fp8_tests.step);
 
     build_manifest(b, target, optimize);
+    build_abi(b, target, optimize, cubin_directory);
 
     // The CPU reference is built by default so it cannot rot, and its golden
     // comparison suite is a separate step (it reads the committed fixtures).
@@ -469,6 +476,49 @@ fn build_manifest(
     const report = run.addOutputFileArg(manifest_file_name);
     const install = b.addInstallFileWithDir(report, .prefix, manifest_file_name);
     step.dependOn(&install.step);
+}
+
+/// Adds the `abi` step (I-079 part 2): renders the ABI artifacts from the types
+/// themselves and diffs them against the checked-in bytes.
+///
+/// The step is a check by default, because that is what the gate needs: an
+/// artifact that no longer matches the types is a red gate, not a stale file
+/// nobody reads. `-Dabi-write=true` rewrites the artifacts, so accepting a
+/// layout change is one command plus a reviewable diff. The step is not on the
+/// install path, so a bare `zig build` stays exactly what it was.
+fn build_abi(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    cubin_directory: std.Build.LazyPath,
+) void {
+    assert(abi_main_path.len > 0);
+    assert(abi_binary_name.len > 0);
+
+    const module = create_core_module(
+        b,
+        target,
+        optimize,
+        cubin_directory,
+        abi_main_path,
+    );
+    const tool = b.addExecutable(.{ .name = abi_binary_name, .root_module = module });
+    const run = b.addRunArtifact(tool);
+    // The step reads the artifacts off disk and its answer depends on nothing in
+    // the build graph, so it must not be treated as up to date.
+    run.has_side_effects = true;
+    run.addArg(b.pathFromRoot(".."));
+    const write = b.option(
+        bool,
+        abi_write_option,
+        "Rewrite the ABI artifacts instead of checking them (I-079 part 2)",
+    ) orelse false;
+    run.addArg(if (write) "write" else "check");
+    const step = b.step(
+        "abi",
+        "Render the ABI artifacts and diff them against the checked-in bytes",
+    );
+    step.dependOn(&run.step);
 }
 
 /// Checkpoint directory from `-Dmodel-dir` or `INFERNO_MODEL_DIR`, else null.

@@ -64,6 +64,14 @@ comptime {
     _ = loaded.inferno_model_sequence_open_loaded;
     _ = loaded.inferno_model_sequence_step_loaded;
     _ = loaded.inferno_model_sequence_close_loaded;
+
+    // The ABI's layout pins (I-079 part 2): `core/src/abi/generated.zig` is
+    // rendered from the types themselves by `zig build abi`, and calling it
+    // here is what makes the pins part of this build. A record whose shape
+    // changed since the artifact was blessed fails to compile, naming the
+    // field, and the gate's regenerate-and-diff reports the same thing as a
+    // stale artifact. Nothing is emitted: the call is comptime only.
+    @import("abi/generated.zig").verify();
 }
 
 const Cubin = generated_cubins.Cubin;
