@@ -1252,3 +1252,45 @@ needs a union builder. That is the next lane.
    here every wall number carries its id list, the way every quality number carries its chunk size.**
 
 **Cumulative prefill: 46.18 → 24.33 → 19.83 → 17.22 ms/token (58 tok/s), from 21.6 tok/s at session start.**
+
+## Stage 61 — the pool is already at 93.4 %, and my "7 points" was a units error
+
+**Lane BK, refuted twice — the second refutation is of me.**
+
+1. **The window policy is a tautology.** A slab inside the route window is *by definition* more recently selected than any slab outside it, so on an
+   eviction chain ordered by selection recency **the window criterion IS the LRU order**. It can only differ when every pool slot is inside the window,
+   where nothing can be spared. Measured: k=8 and k=0 plan the **identical fetch** on both contexts — **3,941 cold slabs/burst, 340.5 MB/token** steady;
+   **546/burst, 754.8 MB/token** at past 4,000.
+2. **There were never 7 points.** Stage 50's "72.7 % hit" compared the **4-rank aggregate** cold count (131/token) against **one rank's** 480 selections.
+   Per rank the same counter measures **31 misses of 470 pool selections = 93.4 % hit** (4 × 31 = 124 ≈ the 123 aggregate) — already *past* the 80 %
+   ceiling I quoted as reachable. The past-4,000 row has the same shape: 770 slabs is a **2-step burst** (385/token), not per token.
+
+So the pool is not under-performing; it is doing 93.4 %, and `bytes/token` can only fall with **capacity** (more slots) or **smaller slabs**, not with
+policy. Kept from the lane: per-rank hit/miss/eviction/probe counters, `SlabGeometry.experts_per_rank`, `SwapSet` sweep/mark arrays with
+`enableWindow`/`inWindow`/`beginRoute`/`victimSlot`/`verifyWindow`, `PoolWindow`, `INFERNO_POOL_WINDOW` (**default 0**), and two tests. Stage-45
+ownership intact: `victimSlot` changes only *which* slot is evicted.
+
+**Third units error of the night, all mine**: a 5 % NVFP4 round-trip bar that cannot fire (a correct block is 9–10 % RMS), an infinity norm compared
+with an RMS, and now an aggregate count divided by a per-rank denominator. The pattern is the same each time — **a rate whose numerator and
+denominator come from different scopes**. Add it to every measurement brief: state the scope of both.
+
+## Stage 62 — the dev loop: 240 s → 0.18 s, and shared caches are impossible
+
+**Lane BL (I-088).** `support` → `cpu` + `gpu-support`, every shard given `CUDA_VISIBLE_DEVICES` so the device-free one **cannot** open a device
+rather than merely not trying:
+
+| | before | after |
+|---|---:|---:|
+| warm cycle, sizing/carve/policy work | ~**240 s** | **0.18 s** (3 runs) |
+| after one source edit | same | **35 s** (34 s compile + 0.07 s run) |
+| device-free proof | — | `test-cpu` under `CUDA_VISIBLE_DEVICES=""`: 95 passed, 2 skipped, 0 failed |
+| `gate.sh --fast` | — | **1.45 s** warm, green ×4, **prints its tier** |
+
+Partition, not re-selection: 218 = 99 + 119 over the 341 declared tests. `touch` does not recompile (Zig keys on content).
+
+**Shared Zig caches are measured impossible**: the cache key includes the **absolute module path**, so two worktrees never hit each other (same file
+at two paths → two entries; a copied worktree 41.1 s vs a cold 51.2 s; only same-tree re-runs hit at 32 ms). Disk is the unbounded cost: five
+worktrees hold **84.1 GB** of zig caches and **27.1 GB** of cargo targets. Also surfaced: **30 declared tests sit in no shard at all**
+(`bench.`, `c_api.`, `kernels.fp4_mma_probe.`, `model.selection_union.`) — pre-existing.
+
+Full gate: **passed (tier FULL)**.
