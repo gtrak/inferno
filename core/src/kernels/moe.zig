@@ -39,6 +39,7 @@ const ref_ops = @import("../ref/ops.zig");
 // The host weight recipe (e2m1/e4m3 rounding and the per-16 quantiser) is the
 // one the I-006b harness already proved reproduces the GPU quantiser.
 const host_quant = @import("gemm.zig");
+const gemv = @import("gemv.zig");
 
 const assert = std.debug.assert;
 
@@ -5407,4 +5408,279 @@ test "the exact f32 GEMM returns a partial column tile unwritten" {
     try checkDenseF32Width(&harness, 5, 160, hidden_size);
     try checkDenseF32Width(&harness, 2, 96, 64);
     try checkDenseF32Width(&harness, 5, 1, hidden_size);
+}
+
+// ---------------------------------------------------------------------------
+// I-077 step 2: is the grouped prefill's 279 -> 72,905 a wiring fault or the
+// activation dtype?
+//
+// The two paths are given **the same FP4 activations**. The grouped MMA reads
+// its operand in fragment order, written by `moe_quantize_gathered` from the
+// gathered bf16 rows; the row GEMV is a W4A16 kernel, so it is handed those
+// same rows quantised and dequantised on the host (`quantizeActivationRow`, the
+// recipe `the engine's activation quantiser agrees with the reference block for
+// block` pins to `ref/nvfp4.zig`). Both sides then multiply bit-identical
+// operand values with the same weight bytes, so what is left is the wiring: the
+// gathered row index, the tile map, the per-expert table, the `[gate | up]`
+// half split the epilogue reaches through `c_row_stride`/`c_first`, and the
+// epilogue's own addresses.
+//
+// The engine's geometry is used, not a simplification of it: two experts, one
+// 16-row tile each, gate into columns 0..639 and up into 640..1,279 of one
+// 1,280-wide row, with a per-expert `weight_scale_2` the two experts do not
+// share and a gathered row order that is not the identity.
+// ---------------------------------------------------------------------------
+
+/// A defective quantiser or a wiring error multiplies the operand by something
+/// of order one; the two paths' f32 accumulation order is all that is left, and
+/// a K = 2,560 random walk of f32 rounding is `sqrt(K) * 2^-24` = 3.0e-6. This
+/// is the same bound `kernels/gemm.zig` holds the dense MMA/gemv pair to.
+const prefill_ab_tolerance: f64 = 3.0e-6;
+
+test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+    const stream = &harness.stream;
+
+    const tokens: u32 = 2 * ab_rows;
+    const tiles: u32 = tokens / ab_rows;
+    const width: u32 = 2 * expert_intermediate;
+    const experts = [_]u32{ 3, 77 };
+    const scales_2 = [_]f32{ weight_scale2, weight_scale2 * 3.0 };
+
+    // Two experts' gate and up matrices, quantised by the checkpoint's own
+    // recipe; the same bytes serve both paths.
+    const gate_bytes = @as(usize, expert_intermediate) * hidden_size / 2;
+    const gate_scale_bytes = @as(usize, expert_intermediate) * hidden_size / nvfp4_block;
+    const packed_weights = try allocator.alloc(u8, 2 * gate_bytes);
+    defer allocator.free(packed_weights);
+    const scale_bytes = try allocator.alloc(u8, 2 * gate_scale_bytes);
+    defer allocator.free(scale_bytes);
+    const matrix = try allocator.alloc(f32, @as(usize, expert_intermediate) * hidden_size);
+    defer allocator.free(matrix);
+    const scratch_rows = try allocator.alloc(f32, @as(usize, tokens) * hidden_size);
+    defer allocator.free(scratch_rows);
+    for (experts, 0..) |expert, slot| {
+        var gen = Generator.init(expertSeed(expert));
+        fillMatrix(&gen, matrix, hidden_size, 0.02);
+        quantizeMatrix(
+            matrix,
+            expert_intermediate,
+            hidden_size,
+            packed_weights[slot * gate_bytes ..][0..gate_bytes],
+            scale_bytes[slot * gate_scale_bytes ..][0..gate_scale_bytes],
+        );
+    }
+
+    // The activation rows, rounded to bf16 so both sides read the same values,
+    // and a gather whose order is not the identity.
+    var gen = Generator.init(input_seed ^ 0x1_077);
+    fillMatrix(&gen, scratch_rows, hidden_size, 0.02);
+    roundToBf16(scratch_rows);
+    const gather = [_]u32{ 5, 0, 9, 3, 7, 1, 15, 12, 8, 2, 11, 4, 14, 6, 13, 10, 21, 17, 30, 19, 24, 16, 28, 18, 23, 22, 26, 20, 29, 25, 27, 31 };
+    try std.testing.expectEqual(tokens, @as(u32, @intCast(gather.len)));
+
+    var stream_in = try allocate(@as(u64, tokens) * hidden_size * 2);
+    defer stream_in.free();
+    try uploadBf16(allocator, stream, &stream_in, scratch_rows);
+
+    // The host's copy of the same quantisation, in f32: the W4A16 kernel's
+    // operand.
+    const quantised = try allocator.alloc(f32, scratch_rows.len);
+    defer allocator.free(quantised);
+    @memcpy(quantised, scratch_rows);
+    var packed_row: [hidden_size / 2]u8 = undefined;
+    var row_scales: [hidden_size / nvfp4_block]u8 = undefined;
+    for (0..tokens) |row| {
+        quantizeActivationRow(
+            quantised[row * hidden_size ..][0..hidden_size],
+            packed_row[0..],
+            row_scales[0..],
+        );
+    }
+    var x_rows = try allocate(@as(u64, tokens) * hidden_size * 4);
+    defer x_rows.free();
+    try uploadF32(stream, &x_rows, quantised);
+
+    // The grouped path's schedule: the gathered row index, the two tiles and
+    // this batch's table of six bases and three per-tensor scales per expert.
+    var row_index = try allocate(@as(u64, tokens) * 4);
+    defer row_index.free();
+    try uploadAt(stream, &row_index, 0, std.mem.sliceAsBytes(gather[0..]));
+    const tile_expert = [_]u32{ 0, 1 };
+    const tile_row_base = [_]u32{ 0, ab_rows };
+    const tile_live = [_]u32{ ab_rows, ab_rows };
+    var tile_expert_buffer = try allocate(2 * 4);
+    defer tile_expert_buffer.free();
+    var tile_row_base_buffer = try allocate(2 * 4);
+    defer tile_row_base_buffer.free();
+    var tile_live_buffer = try allocate(2 * 4);
+    defer tile_live_buffer.free();
+    try uploadAt(stream, &tile_expert_buffer, 0, std.mem.sliceAsBytes(tile_expert[0..]));
+    try uploadAt(stream, &tile_row_base_buffer, 0, std.mem.sliceAsBytes(tile_row_base[0..]));
+    try uploadAt(stream, &tile_live_buffer, 0, std.mem.sliceAsBytes(tile_live[0..]));
+
+    const capacity: usize = 2;
+    var weight_table = try allocate(capacity * 8);
+    defer weight_table.free();
+    var scale_table = try allocate(capacity * 8);
+    defer scale_table.free();
+    var scale2_table = try allocate(capacity * 4);
+    defer scale2_table.free();
+    var gate_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    var gate_scale_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    defer {
+        for (&gate_device) |*buffer| buffer.free();
+        for (&gate_scale_device) |*buffer| buffer.free();
+    }
+    var weight_bases: [capacity]u64 = undefined;
+    var scale_bases: [capacity]u64 = undefined;
+    for (0..capacity) |slot| {
+        gate_device[slot] = try allocate(gate_bytes);
+        gate_scale_device[slot] = try allocate(gate_scale_bytes);
+        try uploadAt(
+            stream,
+            &gate_device[slot],
+            0,
+            packed_weights[slot * gate_bytes ..][0..gate_bytes],
+        );
+        try uploadAt(
+            stream,
+            &gate_scale_device[slot],
+            0,
+            scale_bytes[slot * gate_scale_bytes ..][0..gate_scale_bytes],
+        );
+        weight_bases[slot] = gate_device[slot].pointer;
+        scale_bases[slot] = gate_scale_device[slot].pointer;
+    }
+    try uploadAt(stream, &weight_table, 0, std.mem.sliceAsBytes(weight_bases[0..]));
+    try uploadAt(stream, &scale_table, 0, std.mem.sliceAsBytes(scale_bases[0..]));
+    try uploadAt(stream, &scale2_table, 0, std.mem.sliceAsBytes(scales_2[0..]));
+
+    var a_frag = try allocate(pack_nvfp4.activationFragmentWords(tokens, hidden_size) * 4);
+    defer a_frag.free();
+    var a_scale = try allocate(pack_nvfp4.activationScaleWords(tokens, hidden_size) * 4);
+    defer a_scale.free();
+    var gate_up = try allocate(@as(u64, tokens) * width * 4);
+    defer gate_up.free();
+    try launchQuantizeGathered(
+        &harness.kernels,
+        stream,
+        &stream_in,
+        &row_index,
+        tiles,
+        hidden_size,
+        &a_frag,
+        &a_scale,
+    );
+    // The two halves of the `[row][gate | up]` layout, in the engine's order.
+    for (0..2) |half| {
+        try launchGroupedGemmInPlace(
+            &harness.kernels,
+            stream,
+            &a_frag,
+            &a_scale,
+            &weight_table,
+            &scale_table,
+            &scale2_table,
+            &tile_expert_buffer,
+            &tile_row_base_buffer,
+            &tile_live_buffer,
+            &gate_up,
+            tiles,
+            expert_intermediate,
+            hidden_size,
+            width,
+            @intCast(half * expert_intermediate),
+        );
+    }
+
+    // The GEMV's own outputs: one launch per expert over its gathered rows,
+    // writing the same halves of the same rows.
+    const gemv_kernels = try gemv.Kernels.load();
+    defer gemv_kernels.unload();
+    var gemv_out = try allocate(@as(u64, tokens) * width * 4);
+    defer gemv_out.free();
+    for (0..capacity) |slot| {
+        const first = @as(u32, @intCast(slot)) * ab_rows;
+        const row_view = view(&row_index, first * 4, ab_rows * 4);
+        for (0..2) |half| {
+            const offset = (@as(u64, first) * width + half * expert_intermediate) * 4;
+            const y_view = view(&gemv_out, offset, gemv_out.bytes - offset);
+            try gemv.launchGemvNvfp4F32SplitRows(
+                &gemv_kernels,
+                stream,
+                &gate_device[slot],
+                &gate_scale_device[slot],
+                scales_2[slot],
+                &x_rows,
+                row_view,
+                &y_view,
+                null,
+                // The GEMV's stride is counted in `n`-wide rows, not elements:
+                // the `[row][gate | up]` layout is two of them.
+                width / expert_intermediate,
+                expert_intermediate,
+                hidden_size,
+                ab_rows,
+            );
+        }
+    }
+    try stream.synchronize();
+
+    const grouped = try allocator.alloc(f32, @as(usize, tokens) * width);
+    defer allocator.free(grouped);
+    try downloadSlice(stream, grouped, &gate_up);
+    const reference = try allocator.alloc(f32, @as(usize, tokens) * width);
+    defer allocator.free(reference);
+    try downloadSlice(stream, reference, &gemv_out);
+
+    const comparison = compareOutput(grouped, reference);
+    reportPrefillAb("gate and up", tokens, width, grouped, reference, comparison);
+}
+
+/// Prints and asserts one prefill A/B: two buffers the same operands and the
+/// same addresses should reach, with the band the f32 accumulation order
+/// allows.
+fn reportPrefillAb(
+    stage: []const u8,
+    rows: u32,
+    columns: u32,
+    actual: []const f32,
+    expected: []const f32,
+    comparison: Comparison,
+) void {
+    assert(stage.len > 0);
+    assert(actual.len == expected.len);
+    assert(actual.len > 0);
+
+    var distinct: usize = 0;
+    var largest: f64 = 0.0;
+    for (expected) |value| {
+        largest = @max(largest, @abs(@as(f64, value)));
+        if (value != expected[0]) {
+            distinct += 1;
+        }
+    }
+    std.debug.print(
+        "  I-077 A/B {s:<26} {d} rows x {d} columns, identical FP4 " ++
+            "activations: err/|ref| = {e:.3} (band {e:.0}), max |ref| = {e:.3}, " ++
+            "{d} of {d} outputs distinct\n",
+        .{
+            stage,
+            rows,
+            columns,
+            comparison.relative(),
+            prefill_ab_tolerance,
+            largest,
+            distinct,
+            expected.len,
+        },
+    );
+    // Not vacuous: a buffer of zeros agrees with itself, and so does one value
+    // repeated to fill it.
+    assert(largest > 1e-3);
+    assert(distinct > expected.len / 2);
+    assert(comparison.relative() < prefill_ab_tolerance);
 }
