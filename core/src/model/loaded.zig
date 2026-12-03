@@ -499,7 +499,14 @@ pub const LayerTensor = struct {
     rows: u32,
     /// Columns of a matrix view; one for a parameter vector.
     cols: u32,
-    /// The bound bytes: `rows * shard.rowBytes(ref)` exactly.
+    /// The dtype the loader left at this tensor's slot. `.raw` views are
+    /// `rows * shard.rowBytes(ref)` BF16 bytes; a converted tensor's `view` is
+    /// its whole slot (codes then scales), because no BF16 view of it exists,
+    /// and every reader of `view` except `probeLayer` is a parameter's - the
+    /// conversion's whitelist names no parameter.
+    mode: shard.ExtentMode = .raw,
+    /// The bound bytes: `rows * shard.rowBytes(ref)` for a raw slot, and the
+    /// slot's own (codes plus scales) for a converted one.
     view: cuda_context.DeviceBuffer,
 
     /// Whether `gemv_bf16` can read it as a matrix.
@@ -1728,8 +1735,9 @@ pub const Model = struct {
     /// `[vocab, hidden]` bf16, straight out of the read-only mapping: the
     /// placement keeps the table host-side and the gather is one row.
     embed: []const u8 = &.{},
-    /// `[vocab / ranks, hidden]` bf16: this rank's output-row slice.
-    head: ?Matrix = null,
+    /// `[vocab / ranks, hidden]`: this rank's output-row slice, in the dtype
+    /// the loader left it in.
+    head: ?exec.Weight = null,
     /// First vocabulary row of `head`.
     head_first: u32 = 0,
     /// The weight views of the staged decoder layers, in the walk's order.
@@ -1938,30 +1946,34 @@ pub const Model = struct {
                 if (joined_peer != peer) return BindError.ClusterInUse;
             }
         }
-        const row_bytes: u64 = @as(u64, self.hidden) * bf16_bytes;
         const first: u32 = self.rank * per_rank;
-        if (head.rows == self.vocab) {
-            const sliced = viewOf(
-                head.data,
-                @as(u64, first) * row_bytes,
-                @as(u64, per_rank) * row_bytes,
-            );
-            self.head = .{
-                .data = sliced,
-                .rows = per_rank,
-                .cols = self.hidden,
-            };
-        } else if (head.rows != per_rank or self.head_first != first) {
+        if (head.rows() == self.vocab) {
+            self.head = sliceHead(head, first, per_rank);
+        } else if (head.rows() != per_rank or self.head_first != first) {
             return BindError.WrongShape;
         }
         self.head_first = first;
+        // The head's cluster hooks move BF16 logits and BF16 weight rows
+        // (`multi.zig`'s `gatherHead` / `gatherSlices`). A converted head's band
+        // is E4M3 codes with their per-row scales, a layout no hook here moves,
+        // so the join is refused by name rather than gathering the wrong bytes
+        // into a logit row. Single-rank conversion is unaffected: `connect` is
+        // the cluster's entry, not the forward's.
+        const whole = self.head orelse return BindError.MissingTensor;
+        const band: exec.Bf16Matrix = switch (whole) {
+            .bf16 => |matrix| matrix,
+            .fp8 => {
+                std.debug.print(
+                    "loaded: rank {d} head is converted; the head gather moves " ++
+                        "BF16 rows\n",
+                    .{self.rank},
+                );
+                return BindError.WrongDtype;
+            },
+        };
         const source = self.exec_model.loadedSourceMut() orelse
             return BindError.MissingTensor;
-        source.head = .{
-            .data = self.head.?.data,
-            .rows = per_rank,
-            .cols = self.hidden,
-        };
+        source.head = self.head orelse return BindError.MissingTensor;
         source.head_first = first;
 
         // Peer access is per ordered pair and per context: the gather reads a
@@ -2022,7 +2034,7 @@ pub const Model = struct {
             .dense_slice = self.exec_model.state.stream_bf16.raw,
             .shared_gate_up_slice = self.exec_model.state.stream_bf16.raw,
             .shared_act_slice = self.exec_model.state.stream_bf16.raw,
-            .head_slice = self.head.?.data,
+            .head_slice = band.data,
             .gather_dense = struct {
                 fn refuse(
                     _: *anyopaque,
@@ -2388,11 +2400,11 @@ pub const Model = struct {
                         .role = @intFromEnum(tensor.role),
                         .kind = tensor.kind,
                         .first_row = @intCast(tensor.first_row),
-                        .matrix = .{
-                            .data = tensor.view,
-                            .rows = tensor.rows,
-                            .cols = tensor.cols,
-                        },
+                        // The forward's views are the typed ones the binder
+                        // bound; `tensor.view` is the probe's and is only BF16
+                        // for a raw slot, which is why the probe refuses the
+                        // converted ones by name.
+                        .matrix = try self.forwardWeight(tensor),
                     };
                     count += 1;
                 } else {
@@ -2433,11 +2445,7 @@ pub const Model = struct {
         const head = self.head orelse return BindError.MissingTensor;
         const loaded = exec.Loaded{
             .embed = self.embed,
-            .head = .{
-                .data = head.data,
-                .rows = head.rows,
-                .cols = head.cols,
-            },
+            .head = head,
             .head_first = self.head_first,
             .layers = layers[0..layer_count],
             .mixer = .{
@@ -2603,7 +2611,52 @@ pub const Model = struct {
         } else {
             assert(self.layer_count == layer_tensor_max);
         }
-        assert(self.head_first + head.rows <= self.vocab);
+        assert(self.head_first + head.rows() <= self.vocab);
+    }
+
+    /// The forward's typed view of one bound tensor: the tag is the slot's own
+    /// mode, and each dtype's ranges are its own byte counts. The binder built
+    /// `tensor.view` from the same mode, so this is a re-statement of one fact
+    /// rather than a second opinion about it.
+    fn forwardWeight(self: *Model, tensor: LayerTensor) !exec.Weight {
+        assert(self.hidden > 0);
+        assert(tensor.rows > 0);
+        assert(tensor.cols > 0);
+        assert(tensor.view.pointer != 0);
+
+        const rows: u64 = tensor.rows;
+        const codes = rows * tensor.cols;
+        return switch (tensor.mode) {
+            .raw => .{ .bf16 = .{
+                .data = tensor.view,
+                .rows = tensor.rows,
+                .cols = tensor.cols,
+            } },
+            .e4m3 => blk: {
+                const scales = rows * @sizeOf(f32);
+                if (tensor.view.bytes != codes + scales) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(tensor.view.bytes == codes + scales);
+                }
+                // The scales are read as f32 by the kernel, so their offset
+                // has to be one: every converted tensor's row is a whole number
+                // of f32s, and this states it rather than assuming it.
+                assert(codes % @sizeOf(f32) == 0);
+                break :blk .{ .fp8 = .{
+                    .codes = .{
+                        .pointer = tensor.view.pointer,
+                        .bytes = codes,
+                    },
+                    .scales = .{
+                        .pointer = tensor.view.pointer + codes,
+                        .bytes = scales,
+                    },
+                    .rows = tensor.rows,
+                    .cols = tensor.cols,
+                } };
+            },
+        };
     }
 
     /// The one-row buffers the head and the layer probe share, sized for the
@@ -2613,7 +2666,7 @@ pub const Model = struct {
         assert(self.head != null);
 
         const head = self.head.?;
-        var rows_max = head.rows;
+        var rows_max = head.rows();
         var cols_max = self.hidden;
         for (self.layer_tensors[0..self.layer_count]) |tensor| {
             rows_max = @max(rows_max, tensor.rows);
@@ -2624,7 +2677,7 @@ pub const Model = struct {
             cols_max,
             rows_max,
         ) catch |err| return headError(err);
-        assert(self.head_scratch.?.rows_max >= head.rows);
+        assert(self.head_scratch.?.rows_max >= head.rows());
         assert(self.head_scratch.?.cols_max >= self.hidden);
     }
 
@@ -2644,7 +2697,7 @@ pub const Model = struct {
     ) !void {
         const head = self.head orelse return BindError.MissingTensor;
         assert(ids.len > 0);
-        assert(out.len >= ids.len * head.rows);
+        assert(out.len >= ids.len * head.rows());
 
         try setCurrent(self.session);
         if (!self.forward_ready) {
@@ -2660,7 +2713,7 @@ pub const Model = struct {
             .rank = self.rank,
             .device_index = self.session.device_index,
             .tokens = @intCast(ids.len),
-            .rows = head.rows,
+            .rows = head.rows(),
             .vocab = self.vocab,
             .hidden = self.hidden,
             .first_row = self.head_first,
@@ -2670,7 +2723,7 @@ pub const Model = struct {
             .elapsed_ns = measured.elapsed_ns,
         };
         assert(stats.tokens == ids.len);
-        assert(stats.rows == head.rows);
+        assert(stats.rows == head.rows());
     }
 
     /// Widens one bound view out of the mapping into a new f32 device buffer —
@@ -7732,6 +7785,22 @@ pub const Model = struct {
         assert(tensor.rows > 0);
         assert(tensor.view.bytes > 0);
 
+        // The probe's kernel is `gemv_bf16` and its oracle is the mapping's
+        // BF16 words, so it has nothing to say about a converted slot: the
+        // bytes there are E4M3 codes and their scales, and reading them as
+        // words is the exact confusion the typed views exist to prevent. The
+        // forward reads converted weights through their own family
+        // (`exec.Weight`); this path refuses by name.
+        if (tensor.mode != .raw) {
+            std.debug.print(
+                "loaded: probe of layer {d} role {s}: the slot is converted " ++
+                    "and the probe reads BF16\n",
+                .{ tensor.layer, @tagName(tensor.role) },
+            );
+            return BindError.WrongDtype;
+        } else {
+            assert(tensor.mode == .raw);
+        }
         if (tensor.isMatrix()) {
             return self.probeMatrix(tensor, scratch);
         } else {
@@ -7975,32 +8044,19 @@ const Binder = struct {
             assert(self.next < self.extents.len);
         }
         const extent = self.extents[@intCast(self.next)];
-        const row_bytes = shard.rowBytes(item.ref);
         if (!sameVisit(item, extent)) {
             reportVisit(item, extent, self.next);
             return BindError.OffsetMismatch;
         } else {
-            assert(extent.rows * row_bytes == item.rows * row_bytes);
+            assert(extent.rows == item.rows);
         }
-        // Every view this binder builds is a BF16 view: `item.rows * row_bytes`
-        // bytes at the slot, read two bytes per element. A converted extent's
-        // slot is E4M3 codes plus FP32 scales - half the elements' bytes plus
-        // four per row - so a BF16 view over it would read one tensor's codes
-        // as another tensor's weights and produce plausible garbage rather than
-        // a failure. It is refused here, once, for every role: the E4M3 view
-        // (`gemv.cu`'s `gemv_fp8_rows_f32x`) is what has to be bound instead,
-        // and until that exists `INFERNO_DENSE_FP8=1` cannot open a forward
-        // (I-092).
-        if (extent.mode != .raw) {
-            std.debug.print(
-                "loaded: extent at slot {d} is converted; the binder has no " ++
-                    "E4M3 view for role {s}\n",
-                .{ extent.slot, @tagName(extent.role) },
-            );
-            return BindError.WrongDtype;
-        } else {
-            assert(extent.mode == .raw);
-        }
+        // The extent's mode is the dtype the slot holds, and every view below
+        // is built from it (`weightViewOf`): a BF16 view of a converted slot
+        // would read one tensor's E4M3 codes as another tensor's weights. The
+        // roles that still read raw bytes only refuse a converted slot by name
+        // (`bf16ViewOf`), because the conversion's whitelist has no tensor of
+        // theirs - a converted slot there would mean the whitelist and the walk
+        // disagree.
         if (item.role == .lm_head) {
             try self.bindHead(item, extent);
         } else if (item.role == .hyper_connection_mixer) {
@@ -8019,7 +8075,6 @@ const Binder = struct {
         assert(item.layer == null);
 
         const model = self.model;
-        const row_bytes = shard.rowBytes(item.ref);
         try checkTensor(item.ref, model.vocab, model.hidden);
         const per_rank = model.vocab / shard.rank_count;
         switch (self.mode) {
@@ -8040,11 +8095,12 @@ const Binder = struct {
                 }
             },
         }
-        model.head = .{
-            .data = viewOf(model.arena, extent.slot, item.rows * row_bytes),
-            .rows = @intCast(item.rows),
-            .cols = model.hidden,
-        };
+        model.head = try weightViewOf(
+            model.arena,
+            extent,
+            item.rows,
+            model.hidden,
+        );
         model.head_first = @intCast(item.first_row);
     }
 
@@ -8070,12 +8126,15 @@ const Binder = struct {
         }
         const model = self.model;
         const mixer = model.plan.loaded.manifest.final_mixer;
-        const bytes = item.rows * shard.rowBytes(item.ref);
-        const view = exec.Bf16Matrix{
-            .data = viewOf(model.arena, extent.slot, bytes),
-            .rows = @intCast(item.rows),
-            .cols = try matrixCols(item.ref),
-        };
+        // The hyper-connection tensors are not in the conversion's whitelist, so
+        // their view is BF16 and a converted slot here is a whitelist/walk
+        // disagreement: refused by name, never read as words.
+        const view = try bf16ViewOf(
+            model.arena,
+            extent,
+            item.rows,
+            try matrixCols(item.ref),
+        );
         view.check();
         if (sameTensor(mixer.norm, item.ref)) {
             model.mixer_views.norm = view;
@@ -8138,15 +8197,23 @@ const Binder = struct {
             assert(item.ref.dtype == .bf16);
         }
         const model = self.model;
-        const bytes = item.rows * shard.rowBytes(item.ref);
+        // The PLE block's six tensors are not in the conversion's whitelist
+        // either: their views are BF16 bytes at a raw slot, and a converted one
+        // is refused by name.
+        const view = try bf16ViewOf(
+            model.arena,
+            extent,
+            item.rows,
+            try matrixCols(item.ref),
+        );
         const tensor: LayerTensor = .{
             .ref = item.ref,
             .role = item.role,
             .layer = layer,
             .first_row = item.first_row,
             .rows = @intCast(item.rows),
-            .cols = try matrixCols(item.ref),
-            .view = viewOf(model.arena, extent.slot, bytes),
+            .cols = view.cols,
+            .view = view.data,
         };
         switch (kind) {
             .key_proj => model.ple_bindings.key_proj = tensor,
@@ -8249,7 +8316,15 @@ const Binder = struct {
             assert(model.layer_count < layer_tensor_max);
         }
         const cols = try matrixCols(item.ref);
-        const bytes = item.rows * shard.rowBytes(item.ref);
+        // The probe's view. A converted slot has no BF16 view (its bytes are
+        // E4M3 codes and scales), so it is the whole slot and `mode` is what
+        // says so; `probeLayer` refuses it rather than reading codes as
+        // weights. The forward never reads this field: it reads the typed
+        // `LoadedTensor` the same visit binds below.
+        const bytes = if (extent.mode == .raw)
+            item.rows * shard.rowBytes(item.ref)
+        else
+            extent.slot_bytes;
         const view = viewOf(model.arena, extent.slot, bytes);
         const tensor: LayerTensor = .{
             .ref = item.ref,
@@ -8258,6 +8333,7 @@ const Binder = struct {
             .first_row = item.first_row,
             .rows = @intCast(item.rows),
             .cols = cols,
+            .mode = extent.mode,
             .view = view,
         };
         // The GDN block reads four parameter vectors that are not matrices, and
@@ -8986,6 +9062,70 @@ fn headError(err: anyerror) BindError {
     };
 }
 
+test "a slot's mode is the only thing that decides how its bytes are read" {
+    // The non-vacuity of the typed weight view (I-093): lifting
+    // `BindError.WrongDtype` with a correct view must not delete the refusal
+    // for a wrong one. A raw extent is BF16 words and a converted one is E4M3
+    // codes plus scales; each constructor refuses the other's slot, and the tag
+    // `weightViewOf` returns follows the extent rather than a caller's belief.
+    //
+    // No device: these two functions only compute byte ranges inside the
+    // arena, which is why an invented pointer is enough here.
+    const arena: cuda_context.DeviceBuffer = .{
+        .pointer = 0x1_0000_0000,
+        .bytes = 1 << 20,
+    };
+    const raw = fakeExtent(.q_proj, 0, 16, 0, 4096);
+    var converted = fakeExtent(.q_proj, 0, 16, 0, 4096);
+    converted.mode = .e4m3;
+    converted.slot_bytes = 16 * 16 + 16 * @sizeOf(f32);
+    const elements: u64 = 16 * 16;
+
+    // The raw slot: a BF16 view of exactly its matrix, and no E4M3 view.
+    const bf16 = try weightViewOf(arena, raw, 16, 16);
+    try std.testing.expect(bf16 == .bf16);
+    bf16.check();
+    try std.testing.expectEqual(elements * bf16_bytes, bf16.slotBytes());
+    if (fp8ViewOf(arena, raw, 16, 16)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(BindError.WrongDtype, err);
+    }
+
+    // The converted slot: the E4M3 view, whose two ranges are the extent's own
+    // halves, and a BF16 read of it is a refusal. That refusal is what I-092
+    // measured as the only thing standing between the switch and a
+    // plausible-garbage forward.
+    const fp8 = try weightViewOf(arena, converted, 16, 16);
+    try std.testing.expect(fp8 == .fp8);
+    fp8.check();
+    try std.testing.expectEqual(
+        elements + 16 * @sizeOf(f32),
+        fp8.slotBytes(),
+    );
+    try std.testing.expectEqual(converted.slot, fp8.fp8.codes.pointer - arena.pointer);
+    try std.testing.expectEqual(
+        converted.slot + elements,
+        fp8.fp8.scales.pointer - arena.pointer,
+    );
+    if (bf16ViewOf(arena, converted, 16, 16)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(BindError.WrongDtype, err);
+    }
+
+    // And the tag, not a second lookup, is what a launch reads: the BF16 block
+    // of a BF16 weight carries no scales, and the E4M3 one does.
+    const words = bf16.block(0, 16);
+    try std.testing.expect(!words.fp8);
+    try std.testing.expectEqual(@as(cuda_driver.DevicePtr, 0), words.scales);
+    const codes = fp8.block(0, 16);
+    try std.testing.expect(codes.fp8);
+    try std.testing.expectEqual(fp8.fp8.scales.pointer, codes.scales);
+    try std.testing.expectEqual(elements, codes.weightBuffer().bytes);
+    try std.testing.expectEqual(elements * bf16_bytes, words.weightBuffer().bytes);
+}
+
 /// True when one walk visit and one extent describe the same bytes.
 fn sameVisit(item: shard.Item, extent: shard.Extent) bool {
     assert(item.rows > 0);
@@ -9125,6 +9265,150 @@ fn viewOf(
     };
     assert(view.bytes == bytes);
     return view;
+}
+
+/// The BF16 view of one **raw** extent: `rows * cols` BF16 words at the slot.
+///
+/// A converted extent's slot is E4M3 codes plus FP32 scales - half the
+/// elements' bytes plus four per row - so a BF16 view over it would read one
+/// tensor's codes as another tensor's weights and produce plausible garbage
+/// rather than a failure. This is where that is refused, once, for every role
+/// whose tensor the conversion's whitelist does not name; a whitelisted role
+/// takes `fp8ViewOf` instead, through the extent's own mode.
+fn bf16ViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.Bf16Matrix {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(extent.rows == rows);
+
+    if (extent.mode != .raw) {
+        std.debug.print(
+            "loaded: extent at slot {d} is converted; role {s} has no E4M3 " ++
+                "view\n",
+            .{ extent.slot, @tagName(extent.role) },
+        );
+        return BindError.WrongDtype;
+    } else {
+        assert(extent.mode == .raw);
+    }
+    if (rows > std.math.maxInt(u32)) {
+        return BindError.WrongShape;
+    } else {
+        assert(rows <= std.math.maxInt(u32));
+    }
+    const bytes = extent.rows * shard.rowBytes(extent.ref);
+    assert(bytes == rows * cols * bf16_bytes);
+    return .{
+        .data = viewOf(arena, extent.slot, bytes),
+        .rows = @intCast(rows),
+        .cols = cols,
+    };
+}
+
+/// The E4M3 view of one **converted** extent: `rows * cols` codes at the slot,
+/// then one FP32 scale per row, which is the order `copyConverted` writes and
+/// the byte count the placement sized the slot from.
+///
+/// A raw extent is twice the codes' bytes, so the two layouts are
+/// distinguishable by size alone: this refuses a raw extent, and
+/// `bf16ViewOf` refuses a converted one. Neither reads the other's bytes.
+fn fp8ViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.Fp8Matrix {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(extent.rows == rows);
+
+    if (extent.mode != .e4m3) {
+        std.debug.print(
+            "loaded: extent at slot {d} is not converted; role {s} has no " ++
+                "BF16 view here\n",
+            .{ extent.slot, @tagName(extent.role) },
+        );
+        return BindError.WrongDtype;
+    } else {
+        assert(extent.mode == .e4m3);
+    }
+    if (rows > std.math.maxInt(u32)) {
+        return BindError.WrongShape;
+    } else {
+        assert(rows <= std.math.maxInt(u32));
+    }
+    const codes = rows * cols;
+    const scales = rows * @sizeOf(f32);
+    if (extent.slot_bytes != codes + scales) {
+        std.debug.print(
+            "loaded: converted extent at slot {d} holds {d} B; role {s} is " ++
+                "{d} codes + {d} scales = {d} B\n",
+            .{ extent.slot, extent.slot_bytes, @tagName(extent.role), codes, scales, codes + scales },
+        );
+        return BindError.WrongShape;
+    } else {
+        assert(extent.slot_bytes == codes + scales);
+    }
+    return .{
+        .codes = viewOf(arena, extent.slot, codes),
+        .scales = viewOf(arena, extent.slot + codes, scales),
+        .rows = @intCast(rows),
+        .cols = cols,
+    };
+}
+
+/// The typed view of one extent: which dtype a slot holds is the mode the
+/// loader filled it in, so the tag and the bytes cannot disagree.
+fn weightViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.Weight {
+    assert(rows > 0);
+    assert(cols > 0);
+
+    return switch (extent.mode) {
+        .raw => .{ .bf16 = try bf16ViewOf(arena, extent, rows, cols) },
+        .e4m3 => .{ .fp8 = try fp8ViewOf(arena, extent, rows, cols) },
+    };
+}
+
+/// This rank's vocabulary band of the whole-table head, in the layout the head
+/// is in: rows `[first, first + count)` of a BF16 table, or the same rows'
+/// codes and their scales.
+fn sliceHead(head: exec.Weight, first: u32, count: u32) exec.Weight {
+    assert(count > 0);
+    assert(first + count <= head.rows());
+
+    const cols: u64 = head.cols();
+    const at: u64 = first;
+    const words: u64 = count;
+    return switch (head) {
+        .bf16 => |matrix| .{ .bf16 = .{
+            .data = viewOf(
+                matrix.data,
+                at * cols * bf16_bytes,
+                words * cols * bf16_bytes,
+            ),
+            .rows = count,
+            .cols = matrix.cols,
+        } },
+        .fp8 => |matrix| .{ .fp8 = .{
+            .codes = viewOf(matrix.codes, at * cols, words * cols),
+            .scales = viewOf(
+                matrix.scales,
+                at * @sizeOf(f32),
+                words * @sizeOf(f32),
+            ),
+            .rows = count,
+            .cols = matrix.cols,
+        } },
+    };
 }
 
 /// Makes the arena's context current, so every call below names one device.
@@ -9535,7 +9819,7 @@ pub export fn inferno_model_logits_loaded(
     } else {
         assert(count > 0);
     }
-    const values: u64 = @as(u64, count) * head.rows;
+    const values: u64 = @as(u64, count) * head.rows();
     if (capacity < values * @sizeOf(f32)) {
         return code_out_of_range;
     } else {
