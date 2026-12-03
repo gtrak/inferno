@@ -82,12 +82,14 @@
 const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
+const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const device = @import("../hw/api.zig").load_session;
 const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const multi = @import("multi.zig");
+const plan_module = @import("plan.zig");
 const placement = @import("../mem/placement.zig");
 const ple = @import("../kernels/ple.zig");
 const quant = @import("../weights/quant.zig");
@@ -10138,6 +10140,195 @@ test "the copy check agrees on a matching list and refuses a shifted slot" {
     );
 }
 
+/// The checkpoint's own geometry, field by field from its `config.json`
+/// (`text_config`), so the sweep below runs on a machine with no 132 GB
+/// checkpoint on disk; `config_bridge.loadReal` is used instead whenever the
+/// checkpoint is there.
+///
+/// Nothing here is a second source of truth: every term the reservation is made
+/// of is asserted against `mem/placement.zig`'s constants by
+/// `State.initScoped` itself, so a field that drifts from the shipped
+/// checkpoint's geometry fails on the first context rather than passing quietly.
+fn shippedGeometry() ref_fixtures.RefConfig {
+    var config = ref_fixtures.RefConfig{};
+    config.hidden_size = 2_560;
+    config.hc_count = 4;
+    config.hc_lowrank = 320;
+    config.num_hidden_layers = 48;
+    config.vocab_size = 248_320;
+    config.num_attention_heads = 24;
+    config.num_key_value_heads = 2;
+    config.head_dim = 256;
+    config.attention_bias = false;
+    config.linear_num_key_heads = 16;
+    config.linear_num_value_heads = 48;
+    config.linear_key_head_dim = 128;
+    config.linear_value_head_dim = 128;
+    config.linear_conv_kernel_dim = 4;
+    config.num_experts = 512;
+    config.num_experts_per_tok = 10;
+    config.moe_intermediate_size = 640;
+    config.shared_expert_intermediate_size = 640;
+    config.norm_topk_prob = true;
+    config.rms_norm_eps = 1e-6;
+    config.eos_token_id = 248_044;
+    config.max_position_embeddings = 262_144;
+    config.rope_theta = 10_000_000;
+    config.partial_rotary_factor = 0.25;
+    config.mrope_section = .{ 11, 11, 10 };
+    config.indexer_budget = 2_048;
+    config.indexer_compress_ratio = 4;
+    config.indexer_head_dim = 128;
+    config.indexer_kv_heads = 1;
+    config.indexer_n_heads = 4;
+    config.ple_embed_dim = 2_560;
+    config.ple_conv_kernel_size = 4;
+    config.ngram_size = 3;
+    config.heads_per_ngram = 8;
+    config.ngram_vocab_size_base = 20_000_000;
+    config.make_ngram_vocab_size_divisible_by = 128;
+    config.split_ngram_parts = 128;
+    config.seed = 1_234;
+    config.output_gate_type = .sigmoid;
+    // `full_attention_interval: 4`: every fourth layer is the indexed block.
+    for (0..config.num_hidden_layers) |index| {
+        config.layer_types[index] = if (index % 4 == 3)
+            .indexed_attention
+        else
+            .linear_attention;
+    }
+    config.ple_layer_ids[0] = 1;
+    config.ple_layer_ids_count = 1;
+    assert(config.hyper_size() == 10_240);
+    assert(config.conv_dim() == 10_240);
+    assert(config.indexer_selected_slots() == 2_051);
+    return config;
+}
+
+/// The real checkpoint's config when it is on disk, otherwise the shipped
+/// geometry above. The state grid is geometry, so both are the same arithmetic.
+fn realOrShippedConfig(allocator: std.mem.Allocator) !ref_fixtures.RefConfig {
+    assert(allocator.vtable != undefined);
+    assert(allocator.ptr != undefined);
+
+    const config = (try config_bridge.loadReal(allocator)) orelse
+        shippedGeometry();
+    // The one shape the reservation is made for: a config with a different
+    // layer count is a different grid, and `initScoped` would refuse it anyway.
+    assert(config.num_hidden_layers == placement.layer_count);
+    return config;
+}
+
+/// The contexts the state grid is swept at. The campaign's own four
+/// (32,768 / 65,536 / 131,072 / 262,144) plus the piecewise boundaries its terms
+/// have: `indexer_compress_ratio` divides the pooled indexer key (4, 64), the
+/// position grid is `4 x context_tokens` and only a multiple of 1,024 is a whole
+/// page, and 2,051 is the saturation I-081 measured. The odd values are the ones
+/// a two-point check cannot see, and they are where the grid was short.
+const grid_contexts = [_]u32{
+    1_024,   2_048,   2_051,   4_096,   4_097,
+    8_192,   16_384,  30_000,  32_768,  32_769,
+    65_536,  65_537,  100_003, 131_072, 131_073,
+    262_143, 262_144,
+};
+
+test "the state grid holds at every context, not at two endpoints" {
+    // I-084 checked the formula at 4,096 and 262,144 — both exact — and the
+    // grid was short in between, which a two-point check cannot see. This is
+    // the property instead: the reservation equals the sum of the allocations
+    // the carve takes, at every context, compared against the carve itself and
+    // not against a second spelling of the formula.
+    //
+    // `mem/placement.zig`'s context-scaled terms are all sums of **rounded**
+    // allocations (K and V one at a time, the indexer's key and pooled key one
+    // at a time, cos and sin one at a time, the position grid once), because
+    // that is what `Carve.take` spends. A raw sum is short by the rounding and
+    // is not even a whole number of pages: at context 2,051 that is 75,252 B,
+    // and the load died there as `StateArenaFull` (or, with the arena's own
+    // rounding, as a reservation that lies about its size).
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const config = try realOrShippedConfig(allocator);
+    const plan = try plan_module.Plan.init(config);
+    const layout: state_module.CombineLayout =
+        placement.CombineLayout.forMode(.replica);
+    const bound = placement.prefillChunkTokens(layout);
+    // The replica deployment's layout and chunk are the ones this rank opens a
+    // real load on (`loaded.openForward`), so they are the ones the grid is.
+    try std.testing.expectEqual(@as(u32, 448), bound);
+
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const count = cuda_driver.query_devices(devices[0..]) catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (count == 0) {
+        return error.SkipZigTest;
+    } else {
+        assert(count > 0);
+    }
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+    var queue = try cuda_context.Stream.create();
+    defer queue.destroy();
+
+    for (grid_contexts) |tokens| {
+        const reserved = placement.kvBytesPerRank(tokens) +
+            placement.stateBytesPerRank(tokens, layout);
+        // A reservation is a whole number of pages or the arena cannot be asked
+        // for it (`DeviceBuffer.allocate`'s own assertion).
+        if (reserved % placement.page_bytes != 0) {
+            std.debug.print(
+                "state grid: context {d} reserves {d} B, {d} B past a whole " ++
+                    "page: the terms are not each rounded\n",
+                .{
+                    tokens,
+                    reserved,
+                    reserved % placement.page_bytes,
+                },
+            );
+            return error.NotWholePages;
+        } else {
+            assert(reserved % placement.page_bytes == 0);
+        }
+        const region = try cuda_context.DeviceBuffer.allocate(reserved);
+        defer cuda_context.DeviceBuffer.free(&region);
+        var built = state_module.State.initScoped(
+            allocator,
+            &queue,
+            config,
+            plan,
+            tokens,
+            bound,
+            layout,
+            .{ .first = 0, .count = placement.layer_count },
+            .{ .buffer = region },
+        ) catch |err| {
+            std.debug.print(
+                "state grid: context {d} does not fit its own {d} B reservation: {s}\n",
+                .{ tokens, reserved, @errorName(err) },
+            );
+            return err;
+        };
+        const carved = built.carve.?;
+        // Not an over-reservation either: the carve spends the reservation it
+        // was given, to the byte, or the plan is holding VRAM nothing uses.
+        try std.testing.expectEqual(reserved, carved.cursor);
+        try std.testing.expectEqual(tokens, built.arena_length);
+        built.deinit();
+    }
+    std.debug.print(
+        "state grid: {d} contexts, {d}..{d} tokens, every reservation equal " ++
+            "to the carve byte for byte\n",
+        .{
+            grid_contexts.len,
+            grid_contexts[0],
+            grid_contexts[grid_contexts.len - 1],
+        },
+    );
+}
 test "a reservation short on state is refused, not carved" {
     const kv = placement.kvBytesPerRank(4_096);
     const layout = placement.CombineLayout.forMode(.replica);
