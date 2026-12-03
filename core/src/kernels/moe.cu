@@ -13,6 +13,7 @@
 //   moe_permute            stable expert-sorted assignment list + padded offsets
 //   moe_build_tiles        per-row-tile expert map for the grouped GEMM
 //   moe_quantize_gathered  gathered bf16 rows -> FP4 fragments + ue4m3 scales
+//   moe_quantize_gathered_f32  the same for the engine's f32 activation rows
 //   moe_grouped_gemm       OMMA.SF m16n8k64, one expert per 16-row tile
 //   moe_grouped_gemm_inplace  the same, reading each expert's packed slab in
 //                           place: the fragment order is the stage's two
@@ -728,11 +729,25 @@ __device__ __forceinline__ void write_fragment(uint32_t *frag, uint32_t *scales,
     scale_out[k_block] = static_cast<uint8_t>(scale_byte);
 }
 
-extern "C" __global__ void __launch_bounds__(warp_size)
-moe_quantize_gathered(const __nv_bfloat16 *__restrict__ x,
-                      const uint32_t *__restrict__ row_index, int k_cols,
-                      uint32_t *__restrict__ frag,
-                      uint32_t *__restrict__ scale_frag) {
+// One gathered activation element in f32. The engine's `stream_in` is f32 and
+// the fixture block's is bf16, so the row read is the only thing that differs
+// between the two entry points: an entry point that declared the wrong dtype
+// reads the caller's bytes as something else and quantises noise.
+__device__ __forceinline__ float gathered_activation(const __nv_bfloat16 *x,
+                                                    int64_t index) {
+    return bf16_to_f32(x[index]);
+}
+
+__device__ __forceinline__ float gathered_activation(const float *x,
+                                                    int64_t index) {
+    return x[index];
+}
+
+template <typename Element>
+__device__ __forceinline__ void quantize_gathered_body(
+    const Element *__restrict__ x, const uint32_t *__restrict__ row_index,
+    int k_cols, uint32_t *__restrict__ frag,
+    uint32_t *__restrict__ scale_frag) {
     const int lane = threadIdx.x;
     const int k_tile = blockIdx.x;
     const int m_tile = blockIdx.y;
@@ -751,9 +766,10 @@ moe_quantize_gathered(const __nv_bfloat16 *__restrict__ x,
 
         float values[nvfp4_block_k];
         for (int j = 0; j < nvfp4_block_k; ++j) {
-            values[j] = live ? bf16_to_f32(
-                                   x[static_cast<int64_t>(token) * k_cols + k0 + j])
-                             : 0.f;
+            values[j] = live
+                            ? gathered_activation(
+                                  x, static_cast<int64_t>(token) * k_cols + k0 + j)
+                            : 0.f;
         }
         uint32_t packed[2];
         uint32_t scale_byte;
@@ -761,6 +777,25 @@ moe_quantize_gathered(const __nv_bfloat16 *__restrict__ x,
         write_fragment(frag, scale_frag, frag_base, scale_base, row, k_block,
                        packed, scale_byte);
     }
+}
+
+// The fixture block's activation dtype.
+extern "C" __global__ void __launch_bounds__(warp_size)
+moe_quantize_gathered(const __nv_bfloat16 *__restrict__ x,
+                      const uint32_t *__restrict__ row_index, int k_cols,
+                      uint32_t *__restrict__ frag,
+                      uint32_t *__restrict__ scale_frag) {
+    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag);
+}
+
+// The engine's: `model/state.zig`'s `stream_in` is f32, and so is the block's
+// `moe_silu_mul` operand. Same tile, same fragment, same quantiser.
+extern "C" __global__ void __launch_bounds__(warp_size)
+moe_quantize_gathered_f32(const float *__restrict__ x,
+                          const uint32_t *__restrict__ row_index, int k_cols,
+                          uint32_t *__restrict__ frag,
+                          uint32_t *__restrict__ scale_frag) {
+    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag);
 }
 
 // ---------------------------------------------------------------------------

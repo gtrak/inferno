@@ -4523,8 +4523,10 @@ pub const Model = struct {
 
         // One gathered FP4 quantisation serves gate and up: both read the same
         // `stream_in` rows, and a fragment is an operand of the MMA, not of a
-        // particular weight.
-        try moe.launchQuantizeGathered(
+        // particular weight. The rows are **f32** - `state.stream_in`'s dtype,
+        // the one the row GEMV reads and every other MoE operand is in - so the
+        // f32 entry point is the one this caller can hand them to.
+        try moe.launchQuantizeGatheredF32(
             &self.moe_kernels,
             stream,
             &self.state.stream_in,

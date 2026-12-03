@@ -215,6 +215,7 @@ pub const Kernels = struct {
     permute: kernel.Function,
     build_tiles: kernel.Function,
     quantize_gathered: kernel.Function,
+    quantize_gathered_f32: kernel.Function,
     grouped_gemm: kernel.Function,
     grouped_gemm_inplace: kernel.Function,
     silu_quantize: kernel.Function,
@@ -243,6 +244,7 @@ pub const Kernels = struct {
             .permute = try module.function("moe_permute"),
             .build_tiles = try module.function("moe_build_tiles"),
             .quantize_gathered = try module.function("moe_quantize_gathered"),
+            .quantize_gathered_f32 = try module.function("moe_quantize_gathered_f32"),
             .grouped_gemm = try module.function("moe_grouped_gemm"),
             .grouped_gemm_inplace = try module.function("moe_grouped_gemm_inplace"),
             .silu_quantize = try module.function("moe_silu_quantize"),
@@ -584,9 +586,71 @@ pub fn launchBuildTiles(
     );
 }
 
-/// Launches the gathered activation quantiser for the gate_up stage.
+/// Launches the gathered activation quantiser over **bf16** activation rows:
+/// the fixture block's dtype (`Stage.x`). The engine's `stream_in` is f32 and
+/// takes `launchQuantizeGatheredF32`; the two read the same tile and write the
+/// same fragment, so only the row load differs.
 pub fn launchQuantizeGathered(
     kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    x: *const cuda_context.DeviceBuffer,
+    row_index: *const cuda_context.DeviceBuffer,
+    tiles: u32,
+    k_cols: u32,
+    frag: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(k_cols % nvfp4_k == 0);
+    // The rows are named by `row_index`, so the only bound this can state is
+    // one bf16 row of `k_cols` elements.
+    assert(x.bytes >= @as(u64, k_cols) * 2);
+
+    return launchQuantizeGatheredWith(
+        &kernels.quantize_gathered,
+        stream,
+        x,
+        row_index,
+        tiles,
+        k_cols,
+        frag,
+        scales,
+    );
+}
+
+/// The same launch over **f32** activation rows: `model/state.zig`'s
+/// `stream_in`, which is the dtype every other MoE operand is in.
+pub fn launchQuantizeGatheredF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    x: *const cuda_context.DeviceBuffer,
+    row_index: *const cuda_context.DeviceBuffer,
+    tiles: u32,
+    k_cols: u32,
+    frag: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(k_cols % nvfp4_k == 0);
+    // Read through `row_index`, so one f32 row is the only static bound.
+    assert(x.bytes >= @as(u64, k_cols) * 4);
+
+    return launchQuantizeGatheredWith(
+        &kernels.quantize_gathered_f32,
+        stream,
+        x,
+        row_index,
+        tiles,
+        k_cols,
+        frag,
+        scales,
+    );
+}
+
+/// The launch both entry points share: one warp per 16-row tile, one block per
+/// `nvfp4_k`-deep k tile.
+fn launchQuantizeGatheredWith(
+    function: *const kernel.Function,
     stream: *const cuda_context.Stream,
     x: *const cuda_context.DeviceBuffer,
     row_index: *const cuda_context.DeviceBuffer,
@@ -613,7 +677,7 @@ pub fn launchQuantizeGathered(
         &frag_pointer,
         &scale_pointer,
     };
-    try kernels.quantize_gathered.launch(
+    try function.launch(
         .{ k_cols / nvfp4_k, tiles, 1 },
         .{ grouped_threads, 1, 1 },
         0,
@@ -5481,9 +5545,12 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     const gather = [_]u32{ 5, 0, 9, 3, 7, 1, 15, 12, 8, 2, 11, 4, 14, 6, 13, 10, 21, 17, 30, 19, 24, 16, 28, 18, 23, 22, 26, 20, 29, 25, 27, 31 };
     try std.testing.expectEqual(tokens, @as(u32, @intCast(gather.len)));
 
-    var stream_in = try allocate(@as(u64, tokens) * hidden_size * 2);
+    // The engine's dtype: `state.stream_in` is f32 and the grouped quantiser is
+    // its reader. A bf16 buffer here would agree with the kernel's declaration
+    // and disagree with the caller it exists to hold to the row GEMV.
+    var stream_in = try allocate(@as(u64, tokens) * hidden_size * 4);
     defer stream_in.free();
-    try uploadBf16(allocator, stream, &stream_in, scratch_rows);
+    try uploadF32(stream, &stream_in, scratch_rows);
 
     // The host's copy of the same quantisation, in f32: the W4A16 kernel's
     // operand.
@@ -5564,7 +5631,7 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     defer a_scale.free();
     var gate_up = try allocate(@as(u64, tokens) * width * 4);
     defer gate_up.free();
-    try launchQuantizeGathered(
+    try launchQuantizeGatheredF32(
         &harness.kernels,
         stream,
         &stream_in,
@@ -5637,12 +5704,20 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     try downloadSlice(stream, reference, &gemv_out);
 
     const comparison = compareOutput(grouped, reference);
-    reportPrefillAb("gate and up", tokens, width, grouped, reference, comparison);
+    reportPrefillAb(
+        "gate and up",
+        tokens,
+        width,
+        grouped,
+        reference,
+        comparison,
+        prefill_ab_tolerance,
+    );
 }
 
 /// Prints and asserts one prefill A/B: two buffers the same operands and the
 /// same addresses should reach, with the band the f32 accumulation order
-/// allows.
+/// allows at that contraction depth.
 fn reportPrefillAb(
     stage: []const u8,
     rows: u32,
@@ -5650,10 +5725,12 @@ fn reportPrefillAb(
     actual: []const f32,
     expected: []const f32,
     comparison: Comparison,
+    tolerance: f64,
 ) void {
     assert(stage.len > 0);
     assert(actual.len == expected.len);
     assert(actual.len > 0);
+    assert(tolerance > 0);
 
     var distinct: usize = 0;
     var largest: f64 = 0.0;
@@ -5672,7 +5749,7 @@ fn reportPrefillAb(
             rows,
             columns,
             comparison.relative(),
-            prefill_ab_tolerance,
+            tolerance,
             largest,
             distinct,
             expected.len,
@@ -5682,5 +5759,432 @@ fn reportPrefillAb(
     // repeated to fill it.
     assert(largest > 1e-3);
     assert(distinct > expected.len / 2);
-    assert(comparison.relative() < prefill_ab_tolerance);
+    assert(comparison.relative() < tolerance);
+}
+
+// ---------------------------------------------------------------------------
+// I-078: the grouped down stage's row write.
+//
+// The gate/up A/B above holds the gathered quantiser, the tile map, the
+// per-expert table and the `[gate | up]` epilogue split to 9.664e-8 against the
+// row GEMV. The down stage is the same launches at the **transposed** geometry
+// - N = 2,560, K = 640 rather than N = 640, K = 2,560 - with
+// `moe_silu_quantize` in place of `moe_quantize_gathered` in front of it and
+// `moe_scatter_rows` behind it. This test runs it at the real shape: 32
+// gathered rows in two 16-row tiles, two experts with different per-tensor
+// scales, a gather that is not the identity, and the scatter onto the combine
+// rows.
+// ---------------------------------------------------------------------------
+
+/// Gathered rows this test runs: two 16-row tiles, one per expert.
+const down_tokens: u32 = 2 * ab_rows;
+
+/// Rows of the buffer the scatter writes into: twice the gathered count, with
+/// the destinations occupying the upper half in reverse, so neither the base nor
+/// the stride can coincide with a source row.
+const down_out_rows: u32 = 2 * down_tokens;
+
+/// The down stage contracts 640 elements, so an f32 random walk of its rounding
+/// is `sqrt(640) * 2^-24` = 1.5e-6, the gate/up A/B's 3.0e-6 at K = 2,560
+/// derived the same way. Both sides multiply bit-identical operands - the
+/// activation the engine's own `moe_silu_mul` wrote, quantised by the recipe
+/// `quantizeActivationRow` pins to `ref/nvfp4.zig` - so accumulation order is
+/// the only thing that separates them.
+const down_ab_tolerance: f64 = 1.5e-6;
+
+/// Asserts every gathered row of a product carries one, and prints how many do.
+///
+/// A row the grouped MMA never writes reads as zeros: the "1 of 32 rows"
+/// symptom stated as an assertion rather than folded into a tolerance, because a
+/// band on the whole buffer cannot tell 31 lost rows from a noisy operand.
+fn expectEveryRowWritten(stage: []const u8, rows: u32, columns: u32, values: []const f32) !void {
+    assert(stage.len > 0);
+    assert(rows > 0 and columns > 0);
+    assert(values.len == @as(usize, rows) * columns);
+
+    var empty: usize = 0;
+    var filled: usize = 0;
+    for (0..rows) |row| {
+        const elements = values[row * columns ..][0..columns];
+        var products: usize = 0;
+        for (elements) |value| {
+            if (value != 0) {
+                products += 1;
+            }
+        }
+        if (products == 0) {
+            empty += 1;
+        } else {
+            filled += 1;
+        }
+    }
+    std.debug.print(
+        "  I-078 {s:<24} {d} of {d} gathered rows written, {d} left empty\n",
+        .{ stage, filled, rows, empty },
+    );
+    try std.testing.expectEqual(@as(usize, 0), empty);
+}
+
+/// Asserts the scatter copied every gathered row to its destination row and
+/// moved nothing else.
+///
+/// The move is a copy, not arithmetic, so the comparison is bit-identical: a
+/// rounding difference here would mean the destination row was computed, not
+/// copied. Rows no destination names are zero because the caller zeroed the
+/// buffer, which is what makes a write past the named rows visible.
+fn expectScatter(
+    gathered: []const f32,
+    scattered: []const f32,
+    destinations: []const u32,
+    rows: u32,
+    columns: u32,
+    total_rows: u32,
+) !void {
+    assert(gathered.len == @as(usize, rows) * columns);
+    assert(scattered.len == @as(usize, total_rows) * columns);
+    assert(destinations.len == rows);
+    assert(total_rows >= rows);
+
+    var moved: usize = 0;
+    for (0..rows) |row| {
+        const destination = destinations[row];
+        try std.testing.expect(destination < total_rows);
+        for (gathered[row * columns ..][0..columns], scattered[destination * columns ..][0..columns]) |expected, actual| {
+            try std.testing.expectEqual(expected, actual);
+        }
+        moved += 1;
+    }
+    for (0..total_rows) |row| {
+        var named = false;
+        for (destinations) |destination| {
+            named = named or destination == row;
+        }
+        if (named) {
+            continue;
+        }
+        for (scattered[row * columns ..][0..columns]) |value| {
+            try std.testing.expectEqual(@as(f32, 0), value);
+        }
+    }
+    std.debug.print(
+        "  I-078 {s:<24} {d} of {d} gathered rows copied to their own destination row\n",
+        .{ "scatter", moved, rows },
+    );
+}
+
+test "the grouped down stage writes every gathered row" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+    const stream = &harness.stream;
+
+    const tiles: u32 = down_tokens / ab_rows;
+    const width: u32 = 2 * expert_intermediate;
+    const capacity: usize = 2;
+    const experts = [_]u32{ 3, 77 };
+    // Two experts, two different per-tensor scales: the epilogue reads the
+    // expert's own, so a table indexed wrongly changes the product's scale.
+    const scales_2 = [_]f32{ weight_scale2, weight_scale2 * 3.0 };
+    const gather = [_]u32{ 5, 0, 9, 3, 7, 1, 15, 12, 8, 2, 11, 4, 14, 6, 13, 10, 21, 17, 30, 19, 24, 16, 28, 18, 23, 22, 26, 20, 29, 25, 27, 31 };
+    try std.testing.expectEqual(down_tokens, @as(u32, @intCast(gather.len)));
+
+    // Both experts' weights in the checkpoint layout - the bytes the slab tier
+    // hands the launches. One `[1,280, 2,560]` matrix per expert carries the
+    // gate in rows 0-639 and up in 640-1,279, which is how this test gives the
+    // two halves one matrix without a second generation; the down matrix is the
+    // checkpoint's `[2,560, 640]`.
+    var checkpoint: [capacity]ExpertPacked = undefined;
+    var opened: usize = 0;
+    defer for (checkpoint[0..opened]) |*quantised| quantised.deinit(allocator);
+    while (opened < capacity) : (opened += 1) {
+        checkpoint[opened] = try ExpertPacked.init(allocator);
+        const values_gate_up = try allocator.alloc(f32, @as(usize, width) * hidden_size);
+        defer allocator.free(values_gate_up);
+        const values_down = try allocator.alloc(f32, @as(usize, hidden_size) * expert_intermediate);
+        defer allocator.free(values_down);
+        generateExpert(experts[opened], values_gate_up, values_down);
+        checkpoint[opened].fill(values_gate_up, values_down);
+    }
+    const packed_row_bytes = @as(usize, hidden_size) / 2;
+    const packed_row_scales = @as(usize, hidden_size) / nvfp4_block;
+    const half_weight_bytes = @as(usize, expert_intermediate) * packed_row_bytes;
+    const half_scale_bytes = @as(usize, expert_intermediate) * packed_row_scales;
+    try std.testing.expectEqual(2 * half_weight_bytes, checkpoint[0].gate_up.len);
+
+    // The activation rows in the **engine's** dtype: `state.stream_in` is f32,
+    // so the grouped quantiser reads f32 (the fixture path's bf16 buffer is the
+    // other caller). Getting this wrong is invisible in every per-block
+    // quantiser check: they all feed the dtype the kernel declares.
+    const scratch_rows = try allocator.alloc(f32, @as(usize, down_tokens) * hidden_size);
+    defer allocator.free(scratch_rows);
+    var gen = Generator.init(input_seed ^ 0x1_078);
+    fillMatrix(&gen, scratch_rows, hidden_size, 1.0);
+    var stream_in = try allocate(@as(u64, down_tokens) * hidden_size * 4);
+    defer stream_in.free();
+    try uploadF32(stream, &stream_in, scratch_rows);
+
+    // Three launches read three tables of this batch's per-expert bases: gate,
+    // up (640 rows into the same matrix) and down.
+    var weight_tables: [3]cuda_context.DeviceBuffer = undefined;
+    var scale_tables: [3]cuda_context.DeviceBuffer = undefined;
+    defer for (&weight_tables) |*table| table.free();
+    defer for (&scale_tables) |*table| table.free();
+    var weight_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    var weight_scales_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    var down_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    var down_scale_device: [capacity]cuda_context.DeviceBuffer = undefined;
+    defer for (&weight_device) |*buffer| buffer.free();
+    defer for (&weight_scales_device) |*buffer| buffer.free();
+    defer for (&down_device) |*buffer| buffer.free();
+    defer for (&down_scale_device) |*buffer| buffer.free();
+    for (&weight_tables, 0..) |*table, stage| {
+        table.* = try allocate(capacity * 8);
+        scale_tables[stage] = try allocate(capacity * 8);
+    }
+    for (0..capacity) |slot| {
+        weight_device[slot] = try allocate(@as(u64, width) * hidden_size / 2);
+        weight_scales_device[slot] = try allocate(@as(u64, width) * hidden_size / nvfp4_block);
+        down_device[slot] = try allocate(@as(u64, hidden_size) * expert_intermediate / 2);
+        down_scale_device[slot] = try allocate(@as(u64, hidden_size) * expert_intermediate / nvfp4_block);
+        try uploadAt(stream, &weight_device[slot], 0, checkpoint[slot].gate_up);
+        try uploadAt(stream, &weight_scales_device[slot], 0, checkpoint[slot].scales_gate_up);
+        try uploadAt(stream, &down_device[slot], 0, checkpoint[slot].down);
+        try uploadAt(stream, &down_scale_device[slot], 0, checkpoint[slot].scales_down);
+    }
+    var scale2_table = try allocate(capacity * 4);
+    defer scale2_table.free();
+    try uploadAt(stream, &scale2_table, 0, std.mem.sliceAsBytes(scales_2[0..]));
+
+    // The schedule: the gathered row index, two row tiles (one per expert, both
+    // fully live), and each stage's table of per-expert bases.
+    var row_index = try allocate(@as(u64, down_tokens) * 4);
+    defer row_index.free();
+    try uploadAt(stream, &row_index, 0, std.mem.sliceAsBytes(gather[0..]));
+    const tile_expert = [_]u32{ 0, 1 };
+    const tile_row_base = [_]u32{ 0, ab_rows };
+    const tile_live = [_]u32{ ab_rows, ab_rows };
+    var tile_expert_buffer = try allocate(2 * 4);
+    defer tile_expert_buffer.free();
+    var tile_row_base_buffer = try allocate(2 * 4);
+    defer tile_row_base_buffer.free();
+    var tile_live_buffer = try allocate(2 * 4);
+    defer tile_live_buffer.free();
+    try uploadAt(stream, &tile_expert_buffer, 0, std.mem.sliceAsBytes(tile_expert[0..]));
+    try uploadAt(stream, &tile_row_base_buffer, 0, std.mem.sliceAsBytes(tile_row_base[0..]));
+    try uploadAt(stream, &tile_live_buffer, 0, std.mem.sliceAsBytes(tile_live[0..]));
+    var weight_bases: [capacity]u64 = undefined;
+    var scale_bases: [capacity]u64 = undefined;
+    for (0..capacity) |slot| {
+        // Gate is rows 0-639 of the matrix, up rows 640-1,279.
+        weight_bases[slot] = weight_device[slot].pointer;
+        scale_bases[slot] = weight_scales_device[slot].pointer;
+    }
+    try uploadAt(stream, &weight_tables[0], 0, std.mem.sliceAsBytes(weight_bases[0..]));
+    try uploadAt(stream, &scale_tables[0], 0, std.mem.sliceAsBytes(scale_bases[0..]));
+    for (0..capacity) |slot| {
+        weight_bases[slot] = weight_device[slot].pointer + half_weight_bytes;
+        scale_bases[slot] = weight_scales_device[slot].pointer + half_scale_bytes;
+    }
+    try uploadAt(stream, &weight_tables[1], 0, std.mem.sliceAsBytes(weight_bases[0..]));
+    try uploadAt(stream, &scale_tables[1], 0, std.mem.sliceAsBytes(scale_bases[0..]));
+    for (0..capacity) |slot| {
+        weight_bases[slot] = down_device[slot].pointer;
+        scale_bases[slot] = down_scale_device[slot].pointer;
+    }
+    try uploadAt(stream, &weight_tables[2], 0, std.mem.sliceAsBytes(weight_bases[0..]));
+    try uploadAt(stream, &scale_tables[2], 0, std.mem.sliceAsBytes(scale_bases[0..]));
+
+    // The gate/up stage, exactly as the engine runs it: one gathered
+    // quantisation, then the two halves of the `[row][gate | up]` layout.
+    var a_frag = try allocate(pack_nvfp4.activationFragmentWords(down_tokens, hidden_size) * 4);
+    defer a_frag.free();
+    var a_scale = try allocate(pack_nvfp4.activationScaleWords(down_tokens, hidden_size) * 4);
+    defer a_scale.free();
+    var gate_up = try allocate(@as(u64, down_tokens) * width * 4);
+    defer gate_up.free();
+    try launchQuantizeGatheredF32(
+        &harness.kernels,
+        stream,
+        &stream_in,
+        &row_index,
+        tiles,
+        hidden_size,
+        &a_frag,
+        &a_scale,
+    );
+    for (0..2) |half| {
+        try launchGroupedGemmInPlace(
+            &harness.kernels,
+            stream,
+            &a_frag,
+            &a_scale,
+            &weight_tables[half],
+            &scale_tables[half],
+            &scale2_table,
+            &tile_expert_buffer,
+            &tile_row_base_buffer,
+            &tile_live_buffer,
+            &gate_up,
+            tiles,
+            expert_intermediate,
+            hidden_size,
+            width,
+            @intCast(half * expert_intermediate),
+        );
+    }
+
+    // The down stage's operand, computed on the device so the host reads the
+    // kernel's own `silu` rather than a second implementation of it: the row
+    // GEMV below must be handed the same values `moe_silu_quantize` quantises.
+    var act = try allocate(@as(u64, down_tokens) * expert_intermediate * 4);
+    defer act.free();
+    try launchSiluMul(&harness.kernels, stream, &gate_up, down_tokens, expert_intermediate, &act);
+    const act_f32 = try allocator.alloc(f32, @as(usize, down_tokens) * expert_intermediate);
+    defer allocator.free(act_f32);
+    try downloadSlice(stream, act_f32, &act);
+    var packed_row: [expert_intermediate / 2]u8 = undefined;
+    var row_scales: [expert_intermediate / nvfp4_block]u8 = undefined;
+    for (0..down_tokens) |row| {
+        quantizeActivationRow(act_f32[row * expert_intermediate ..][0..expert_intermediate], packed_row[0..], row_scales[0..]);
+    }
+    var x_rows = try allocate(@as(u64, down_tokens) * expert_intermediate * 4);
+    defer x_rows.free();
+    try uploadF32(stream, &x_rows, act_f32);
+
+    // The down stage: silu(gate) * up quantised into fragments, the grouped MMA
+    // over N = 2,560 / K = 640, then the move onto the combine rows.
+    var down_frag = try allocate(pack_nvfp4.activationFragmentWords(down_tokens, expert_intermediate) * 4);
+    defer down_frag.free();
+    var down_frag_scale = try allocate(pack_nvfp4.activationScaleWords(down_tokens, expert_intermediate) * 4);
+    defer down_frag_scale.free();
+    var down_out = try allocate(@as(u64, down_tokens) * hidden_size * 4);
+    defer down_out.free();
+    try launchSiluQuantize(
+        &harness.kernels,
+        stream,
+        &gate_up,
+        &row_index,
+        tiles,
+        expert_intermediate,
+        &down_frag,
+        &down_frag_scale,
+    );
+    try launchGroupedGemmInPlace(
+        &harness.kernels,
+        stream,
+        &down_frag,
+        &down_frag_scale,
+        &weight_tables[2],
+        &scale_tables[2],
+        &scale2_table,
+        &tile_expert_buffer,
+        &tile_row_base_buffer,
+        &tile_live_buffer,
+        &down_out,
+        tiles,
+        hidden_size,
+        expert_intermediate,
+        hidden_size,
+        0,
+    );
+
+    // The scatter's destinations: gathered row `r` belongs at row
+    // `down_tokens + (down_tokens - 1 - r)` of a twice-as-tall buffer. The
+    // engine's own value is `combine_row * tokens + token`; what matters here is
+    // that no destination is its own source row.
+    var destinations: [down_tokens]u32 = undefined;
+    for (&destinations, 0..) |*destination, row| {
+        destination.* = down_tokens + (down_tokens - 1 - @as(u32, @intCast(row)));
+    }
+    var destination_rows = try allocate(@as(u64, down_tokens) * 4);
+    defer destination_rows.free();
+    try uploadAt(stream, &destination_rows, 0, std.mem.sliceAsBytes(destinations[0..]));
+    var scattered = try allocate(@as(u64, down_out_rows) * hidden_size * 4);
+    defer scattered.free();
+    // The rows no destination names are expected to stay zero, so the buffer is
+    // zeroed: that is the assertion's baseline, not a mask for a missing write
+    // (every destination row is compared bit for bit against its source).
+    const zeros = try allocator.alloc(f32, @as(usize, down_out_rows) * hidden_size);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    try uploadF32(stream, &scattered, zeros);
+    try launchScatterRows(
+        &harness.kernels,
+        stream,
+        &down_out,
+        &destination_rows,
+        down_tokens,
+        hidden_size,
+        &scattered,
+    );
+
+    // The row GEMV over the same weight bytes and the same operand values, one
+    // launch per expert over its gathered rows: gathered order, like the MMA.
+    const gemv_kernels = try gemv.Kernels.load();
+    defer gemv_kernels.unload();
+    var reference_down = try allocate(@as(u64, down_tokens) * hidden_size * 4);
+    defer reference_down.free();
+    // `x_rows` already holds the gathered rows in gathered order, which is the
+    // order the MMA's own rows are in: the GEMV's row list is therefore the
+    // identity over the 16 rows each launch serves, not the gather the
+    // gate/up stage's operand is read through.
+    var ordered: [down_tokens]u32 = undefined;
+    for (&ordered, 0..) |*value, index| {
+        value.* = @intCast(index);
+    }
+    var sequence = try allocate(@as(u64, down_tokens) * 4);
+    defer sequence.free();
+    try uploadAt(stream, &sequence, 0, std.mem.sliceAsBytes(ordered[0..]));
+    for (0..capacity) |slot| {
+        const first = @as(u32, @intCast(slot)) * ab_rows;
+        const offset = @as(u64, first) * hidden_size * 4;
+        const row_view = view(&sequence, first * 4, ab_rows * 4);
+        const y_view = view(&reference_down, offset, reference_down.bytes - offset);
+        try gemv.launchGemvNvfp4F32SplitRows(
+            &gemv_kernels,
+            stream,
+            &down_device[slot],
+            &down_scale_device[slot],
+            scales_2[slot],
+            &x_rows,
+            row_view,
+            &y_view,
+            null,
+            1,
+            hidden_size,
+            expert_intermediate,
+            ab_rows,
+        );
+    }
+    try stream.synchronize();
+
+    const grouped_down = try allocator.alloc(f32, @as(usize, down_tokens) * hidden_size);
+    defer allocator.free(grouped_down);
+    try downloadSlice(stream, grouped_down, &down_out);
+    const reference = try allocator.alloc(f32, @as(usize, down_tokens) * hidden_size);
+    defer allocator.free(reference);
+    try downloadSlice(stream, reference, &reference_down);
+    const scattered_host = try allocator.alloc(f32, @as(usize, down_out_rows) * hidden_size);
+    defer allocator.free(scattered_host);
+    try downloadSlice(stream, scattered_host, &scattered);
+
+    try expectEveryRowWritten("grouped down", down_tokens, hidden_size, grouped_down);
+    try expectEveryRowWritten("row GEMV", down_tokens, hidden_size, reference);
+    reportPrefillAb(
+        "down vs row GEMV",
+        down_tokens,
+        hidden_size,
+        grouped_down,
+        reference,
+        compareOutput(grouped_down, reference),
+        down_ab_tolerance,
+    );
+    try expectScatter(
+        grouped_down,
+        scattered_host,
+        destinations[0..],
+        down_tokens,
+        hidden_size,
+        down_out_rows,
+    );
 }
