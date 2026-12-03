@@ -84,6 +84,25 @@ fn inferno_hot_slabs_is_a_core_input_not_a_config_key() {
 }
 
 #[test]
+fn inferno_core_stamp_is_a_build_artifact_not_a_config_key() {
+    // build.rs bakes INFERNO_CORE_STAMP into every binary and cargo exports it
+    // while tests run, so the server must drop the bare name rather than refuse
+    // startup on it (I-086).
+    let config = config_document(&print_config(&[("INFERNO_CORE_STAMP", "afcfebadeee06148")]));
+    assert!(
+        config.get("core_stamp").is_none(),
+        "the core build stamp became a server config key"
+    );
+    assert_eq!(config["max_context"], 32_768);
+
+    let config = config_document(&print_config(&[("INFERNO_ALLOW_STALE", "1")]));
+    assert!(
+        config.get("allow_stale").is_none(),
+        "the staleness escape hatch became a server config key"
+    );
+}
+
+#[test]
 fn inferno_dense_fp8_is_a_core_input_not_a_config_key() {
     // `weights/dense_fp8.zig::enabled` reads the dense-weight dtype switch, the
     // way the core reads `INFERNO_HOT_SLABS`. It must not be folded onto a

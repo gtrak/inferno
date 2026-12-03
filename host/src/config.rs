@@ -43,6 +43,17 @@ const HOT_SLABS_VARIABLE: &str = "hot_slabs";
 /// `deny_unknown_fields` would refuse.
 const DENSE_FP8_VARIABLE: &str = "dense_fp8";
 
+/// The bare `INFERNO_CORE_STAMP` and `INFERNO_ALLOW_STALE` names, also not
+/// configuration keys.
+///
+/// `build.rs` bakes the core stamp into every binary of this workspace and cargo
+/// exports it while the tests run, so the server would refuse startup on it as an
+/// unknown field. Both belong to I-086's staleness guard, not to configuration:
+/// the stamp is a build artifact and the escape hatch is a deliberate override,
+/// so the env layer drops these exact names rather than inventing keys for them.
+const CORE_STAMP_VARIABLE: &str = "core_stamp";
+const ALLOW_STALE_VARIABLE: &str = "allow_stale";
+
 /// Where a configuration value came from, for the startup log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueSource {
@@ -167,6 +178,8 @@ fn env_layer() -> Env {
         LOG_FILTER_VARIABLE,
         HOT_SLABS_VARIABLE,
         DENSE_FP8_VARIABLE,
+        CORE_STAMP_VARIABLE,
+        ALLOW_STALE_VARIABLE,
     ])
 }
 
