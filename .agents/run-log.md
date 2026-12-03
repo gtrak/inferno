@@ -1215,3 +1215,40 @@ set. A carry-over defect, not a kernel change.
 **The rule this installs:** at a 448-token chunk the lever is **fewer slab bytes per token**, not a faster GEMM. Chunk size (16,384 = 36× fewer
 fetches per token), hot/cold split, and VRAM freed for the pool are what this engine needs next; a faster expert GEMM only pays once the copy is no
 longer the thing it hides behind.
+
+## Stage 60 — prefill attention was launching one row at a time: -13.1 %, and an unused MMA path reached
+
+**Lane BB (I-081).** `attend()` launched `rows = 1` and `prefillUsesMma` needs `>= 8`, so **every prefill attention launch was warp-scalar**: 5,376
+launches per 448-token chunk at ~25 GFLOPS-equivalent (**0.013 % of the 192.0 TFLOPS peak**) for the 29.6 GFLOP the chunk needs. Launch-bound, not
+arithmetic-bound — the same class as I-065's batch-1 bug.
+
+A 16-row MMA path **already existed and was never reached**. The fix is a batch loop, not a kernel: for each batch of <= 16 rows ask
+`selectionsNest(past + first + batch, ratio, block_topk)`, true exactly while the indexer drops no block (`visible <= 2051`). Inside that window each
+row selects the whole prefix it sees, so **the last row's selection list already is the batch's union gather**, the kernel's per-row causal mask is
+exactly that row's QSA selection, and no bitmap is built. Outside it, each row keeps its own gather and launch. A lone remainder row never batches,
+which leaves decode on its old launch.
+
+| | before | after |
+|---|---:|---:|
+| prefill 448-chunk, two runs | 8,878.852 / 8,879.185 ms | **7,712.776 / 7,712.792 ms** |
+| per token | 19.82 ms | **17.22 ms (-13.1 %, -2.60 ms/token)** |
+| attn_prefill launches / chunk | 5,376 | **336** (16×) |
+| gather pairs / chunk | 10,752 | **672** (16×) |
+| decode | 119.06 ms/token | 118.58 (same single-row launch) |
+
+Correctness: ids exact, prefill cold 3,622 vs 3,617 (+5 = pool ordering), `real_quality` prefix 5/5 with mean KL **6.7696e-2 identical to 4 dp** (a
+5-token chunk stays bit-identical) and natural 8/10 (KL 1.3945e-1 vs 1.3631e-1). Gates green.
+
+**Residual limit, with arithmetic:** past 2,051 visible the indexer drops blocks, two rows of a batch select different sets, and a union is at least
+`slots + 15·ratio = 2,111` entries — beyond the 2,051-entry gather buffer, and it needs a per-row bitmap the engine does not build. So long context
+needs a union builder. That is the next lane.
+
+**Three defects recorded by this lane, and two are mine:**
+1. **`INFERNO_KERNEL_AUDIT` no longer activates in the Rust-driven process** (nothing printed with `TOKENS=448 HOST=1 STRIDE=9`; `INFERNO_BENCH=1`
+   silent; `nsys` makes the forward fail). Three of its acceptance numbers had to be arithmetic, and no family table exists on this tree. The
+   instrument is broken and must be restored — it is how every attribution since stage 46 was made.
+2. **`perfbench`'s literal `--vram-cap-gib 15.5` kills a 448-chunk run** (used 16,659,775,488 > cap 16,642,998,272). It must derive from the plan.
+3. **Decode's 93.8 ms/token did not reproduce on either side** (119.06 / 118.58): that figure belongs to prompt A, this run used README ids. **From
+   here every wall number carries its id list, the way every quality number carries its chunk size.**
+
+**Cumulative prefill: 46.18 → 24.33 → 19.83 → 17.22 ms/token (58 tok/s), from 21.6 tok/s at session start.**
