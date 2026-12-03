@@ -10152,19 +10152,21 @@ test "a reservation short on state is refused, not carved" {
     // again at I-053 lane AF, where the routed MoE's pair plan added 80 B/token
     // (80 x 448 = 35,840) and its page rounding (+1,024).
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
-    // +4,198,400 B at I-083: the union gather's four buffers at a 4,096-token
-    // arena -- `forward_scratch_fixed` +4,204,532 (4,188,160 key + value, 8,180
-    // index, 8,192 for the selection mask that did not exist before) less the
-    // 6,132 B of page rounding they no longer need (`forwardScratchAlignment`).
+    // +58,998,784 at I-084: the union gather's four buffers, now sized by the
+    // constant `16 x slots = 32,816` rows instead of the arena (33,603,584 B each
+    // for key and value, 135,168 for `gather_index`, 69,632 for the mask, all
+    // page-rounded), less the 4,096-row buffers they replace. This is also the
+    // set of buffers the real-config carve reproduces byte for byte at context
+    // 4,096 **and** at 262,144.
     try std.testing.expectEqual(
-        @as(u64, 970_633_216),
+        @as(u64, 1_029_632_000),
         state,
     );
     // The forward scratch is the term that moved: 488,628,224 B at the 66-token
     // bound, 741,797,888 B at 448. Its per-token term is the one that fell, from
     // 7.06 MiB to 1.50 MiB.
     try std.testing.expectEqual(
-        @as(u64, 835_137_536),
+        @as(u64, 894_119_936),
         placement.forwardBufferBytes(layout),
     );
     try std.testing.expectEqual(
@@ -10179,8 +10181,8 @@ test "a reservation short on state is refused, not carved" {
         checkStateReservation(kv, state, kv + state - 1),
     );
     // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 977,956,864 B, 928,268,288 B short.
-    try std.testing.expectEqual(@as(u64, 1_071_296_512), kv + state);
+    // against the plan's 1,130,295,296 B, 1,080,606,720 B short.
+    try std.testing.expectEqual(@as(u64, 1_130_295_296), kv + state);
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

@@ -13,10 +13,13 @@
 //!   `slots` plus one run per row: the rows are a few tokens apart, so their
 //!   top-k block sets differ by however many blocks reorder near the k-th place,
 //!   and the measured cost of that is why the engine sizes the gather by
-//!   `min(prefill_mma_rows * slots, arena_length)` — every token of the arena in
-//!   the worst case, so a batch can never overflow it. (I-083's own arithmetic,
-//!   `slots + (rows - 1) * ratio`, fits only the first few batches of a chunk
-//!   past 2,051: measured, 4 of 28.)
+//!   `prefill_mma_rows * slots` — every row of a full batch keeping its own
+//!   `slots`, which is the structural maximum, so a batch can never overflow it.
+//!   (I-083's own arithmetic, `slots + (rows - 1) * ratio`, fits only the first
+//!   few batches of a chunk past 2,051: measured, 4 of 28. I-083 sized the
+//!   buffers by `min(prefill_mma_rows * slots, arena_length)` instead, which made
+//!   them grow with the context while the plan's term was constant; I-084 caps
+//!   them at the structural maximum, which is a constant.)
 //! * a **per-row bitmap** over that union, bit `slot` set when the row selected
 //!   the union's `slot`-th token. `attn_prefill_mma` and `attn_prefill` both
 //!   take it (`selection_mask`) and score a cleared bit as `-inf`, so the

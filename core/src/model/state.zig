@@ -318,10 +318,10 @@ pub const State = struct {
     /// i32 `[tokens, slots]`.
     index_selected: cuda_context.DeviceBuffer,
     /// i32 `[union_slots]` and bf16 `[union_slots, kv_dim]` each: the gather a
-    /// prefill batch reads. `union_slots` is `attention.unionSlotsOf` — the
-    /// arena, capped by every row of a full batch keeping its own `slots` —
-    /// because past 2,051 visible tokens the rows of a batch no longer share one
-    /// selection list (I-083).
+    /// prefill batch reads. `union_slots` is `attention.unionSlotsOf` —
+    /// `16 x slots`, a constant — because past 2,051 visible tokens the rows of a
+    /// batch no longer share one selection list (I-083) and a full batch's union
+    /// is bounded by the lists themselves, not by the arena (I-084).
     gather_index: cuda_context.DeviceBuffer,
     gathered_key: cuda_context.DeviceBuffer,
     gathered_value: cuda_context.DeviceBuffer,
@@ -588,7 +588,8 @@ pub const State = struct {
             // print is the only place a reader has to look to check it.
             const spent = placement.forwardBufferBytes(combine_layout);
             const measured = carved.cursor -
-                placement.ropeBytesPerRank(context_tokens) - layers;
+                placement.ropeBytesPerRank(context_tokens) -
+                placement.ropePositionsBytesPerRank(context_tokens) - layers;
             std.debug.print(
                 "loaded: forward scratch: {d} B/token x {d} tokens + {d} B " ++
                     "once + {d} B alignment + {d} B grouped = {d} B " ++
@@ -610,7 +611,7 @@ pub const State = struct {
             );
             assert(carved.cursor == layers +
                 placement.ropeBytesPerRank(context_tokens) +
-                spent);
+                placement.ropePositionsBytesPerRank(context_tokens) + spent);
         } else {
             assert(carve == null);
         }
@@ -824,7 +825,6 @@ pub const State = struct {
         // `slots`, so a batch whose rows diverge still fits (I-083).
         const union_slots: u64 = attention_kernels.unionSlotsOf(
             attention_kernels.shapesOf(self.config),
-            @intCast(self.arena_length),
         );
         self.gather_index = try self.push("gather_index", union_slots * 4);
         self.gathered_key = try self.push("gathered_key", union_slots * kv_dim * 2);
