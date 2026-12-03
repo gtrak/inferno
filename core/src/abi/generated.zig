@@ -151,8 +151,8 @@ pub fn verify() void {
     assert(@offsetOf(load_api.inferno_load_total, "slab_stride_bytes") == 64);
     assert(fieldIs(load_api.inferno_load_total, "slab_stride_bytes", "u64"));
 
-    // load_api.inferno_load_extent: 56 bytes, align 8.
-    assert(@sizeOf(load_api.inferno_load_extent) == 56);
+    // load_api.inferno_load_extent: 72 bytes, align 8.
+    assert(@sizeOf(load_api.inferno_load_extent) == 72);
     assert(@alignOf(load_api.inferno_load_extent) == 8);
     assert(@offsetOf(load_api.inferno_load_extent, "slot") == 0);
     assert(fieldIs(load_api.inferno_load_extent, "slot", "u64"));
@@ -172,9 +172,15 @@ pub fn verify() void {
     assert(fieldIs(load_api.inferno_load_extent, "role", "u32"));
     assert(@offsetOf(load_api.inferno_load_extent, "layer") == 52);
     assert(fieldIs(load_api.inferno_load_extent, "layer", "i32"));
+    assert(@offsetOf(load_api.inferno_load_extent, "slot_bytes") == 56);
+    assert(fieldIs(load_api.inferno_load_extent, "slot_bytes", "u64"));
+    assert(@offsetOf(load_api.inferno_load_extent, "mode") == 64);
+    assert(fieldIs(load_api.inferno_load_extent, "mode", "u32"));
+    assert(@offsetOf(load_api.inferno_load_extent, "padding") == 68);
+    assert(fieldIs(load_api.inferno_load_extent, "padding", "u32"));
 
-    // load_session.Extent: 24 bytes, align 8.
-    assert(@sizeOf(load_session.Extent) == 24);
+    // load_session.Extent: 40 bytes, align 8.
+    assert(@sizeOf(load_session.Extent) == 40);
     assert(@alignOf(load_session.Extent) == 8);
     assert(@offsetOf(load_session.Extent, "src_offset") == 0);
     assert(fieldIs(load_session.Extent, "src_offset", "u64"));
@@ -182,6 +188,12 @@ pub fn verify() void {
     assert(fieldIs(load_session.Extent, "dst_offset", "u64"));
     assert(@offsetOf(load_session.Extent, "len") == 16);
     assert(fieldIs(load_session.Extent, "len", "u64"));
+    assert(@offsetOf(load_session.Extent, "dst_len") == 24);
+    assert(fieldIs(load_session.Extent, "dst_len", "u64"));
+    assert(@offsetOf(load_session.Extent, "row_bytes") == 32);
+    assert(fieldIs(load_session.Extent, "row_bytes", "u32"));
+    assert(@offsetOf(load_session.Extent, "mode") == 36);
+    assert(fieldIs(load_session.Extent, "mode", "u32"));
 
     // load_session.CopyBaseline: 32 bytes, align 8.
     assert(@sizeOf(load_session.CopyBaseline) == 32);

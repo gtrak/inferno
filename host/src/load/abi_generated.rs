@@ -105,9 +105,9 @@ abi_record!(crate::load::ffi::CoreLoadTotal, 72, 8, {
     slab_stride_bytes: u64 = 64,
 });
 
-// load_api.inferno_load_extent: 56 bytes, align 8.
+// load_api.inferno_load_extent: 72 bytes, align 8.
 #[rustfmt::skip]
-abi_record!(crate::load::ffi::Extent, 56, 8, {
+abi_record!(crate::load::ffi::Extent, 72, 8, {
     slot: u64 = 0,
     file_offset: u64 = 8,
     byte_len: u64 = 16,
@@ -117,14 +117,20 @@ abi_record!(crate::load::ffi::Extent, 56, 8, {
     slab: u32 = 44,
     role: u32 = 48,
     layer: i32 = 52,
+    slot_bytes: u64 = 56,
+    mode: u32 = 64,
+    padding: u32 = 68,
 });
 
-// load_session.Extent: 24 bytes, align 8.
+// load_session.Extent: 40 bytes, align 8.
 #[rustfmt::skip]
-abi_record!(crate::load::ffi::CopyExtent, 24, 8, {
+abi_record!(crate::load::ffi::CopyExtent, 40, 8, {
     src_offset: u64 = 0,
     dst_offset: u64 = 8,
     len: u64 = 16,
+    dst_len: u64 = 24,
+    row_bytes: u32 = 32,
+    mode: u32 = 36,
 });
 
 // load_session.CopyBaseline: 32 bytes, align 8.

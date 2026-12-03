@@ -56,6 +56,7 @@ const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const dense_fp8 = @import("dense_fp8.zig");
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
@@ -684,12 +685,67 @@ pub const Accounting = struct {
     slab_count: u32 = 0,
     /// Tensors this rank opens or maps.
     tensors: u64 = 0,
+    /// BF16 bytes of the slices the dense-E4M3 conversion replaces. Zero with
+    /// `INFERNO_DENSE_FP8` unset, which is the inert setting.
+    converted_source_bytes: u64 = 0,
+    /// E4M3 codes plus FP32 scales those slices are replaced by, i.e. what the
+    /// arena holds where `converted_source_bytes` used to be.
+    converted_resident_bytes: u64 = 0,
+    /// Tensors of this rank the conversion covers.
+    converted_tensors: u64 = 0,
     per_role: [manifest.all_roles.len]manifest.RoleTotal =
         [_]manifest.RoleTotal{.{}} ** manifest.all_roles.len,
+
+    /// Bytes the conversion saves this rank: the whole reason the arena is
+    /// sized from the converted set and not from the checkpoint's dtypes.
+    pub fn convertedBytesFreed(self: Accounting) u64 {
+        assert(self.converted_source_bytes >= self.converted_resident_bytes);
+        assert(self.converted_tensors <= self.tensors);
+
+        return self.converted_source_bytes - self.converted_resident_bytes;
+    }
 };
+
+/// Device bytes one walk item occupies, which is its BF16 bytes unless the
+/// dense-E4M3 conversion claims it.
+///
+/// One function decides this for both the accounting pass and the extent pass,
+/// so the arena cannot be sized from one answer and filled from another.
+pub fn itemDeviceBytes(
+    item: Item,
+    members: ?[]const dense_fp8.Member,
+) u64 {
+    assert(item.rows > 0);
+    assert(item.ref.byte_len > 0);
+
+    const list = members orelse return itemBytes(item);
+    if (list.len == 0) return itemBytes(item);
+    if (item.storage != .device_fixed) return itemBytes(item);
+    if (dense_fp8.residentFor(list, item.ref, item.rows)) |resident| {
+        return resident.total();
+    } else {
+        return itemBytes(item);
+    }
+}
+
+/// Whether the conversion claims `item`; the extent mode follows it.
+pub fn itemConverted(
+    item: Item,
+    members: ?[]const dense_fp8.Member,
+) bool {
+    assert(item.rows > 0);
+    assert(item.ref.byte_len > 0);
+
+    const list = members orelse return false;
+    if (list.len == 0) return false;
+    if (item.storage != .device_fixed) return false;
+    return dense_fp8.residentFor(list, item.ref, item.rows) != null;
+}
 
 const CountSink = struct {
     accounting: Accounting = .{},
+    /// The dense-E4M3 whitelist, or null when the conversion is off.
+    members: ?[]const dense_fp8.Member = null,
 
     fn sink(self: *CountSink) Sink {
         assert(@intFromPtr(self) != 0);
@@ -698,7 +754,14 @@ const CountSink = struct {
 
     fn add(user: *anyopaque, item: Item) anyerror!void {
         const self: *CountSink = @ptrCast(@alignCast(user));
-        const bytes = itemBytes(item);
+        const bytes = itemDeviceBytes(item, self.members);
+        if (itemConverted(item, self.members)) {
+            self.accounting.converted_source_bytes += itemBytes(item);
+            self.accounting.converted_resident_bytes += bytes;
+            self.accounting.converted_tensors += 1;
+        } else {
+            assert(!itemConverted(item, self.members));
+        }
         switch (item.storage) {
             .device_fixed => {
                 self.accounting.fixed_bytes += bytes;
@@ -724,15 +787,20 @@ const CountSink = struct {
 };
 
 /// Sizes one rank's share of the checkpoint from the typed manifest.
+///
+/// `members` is the dense-E4M3 whitelist when the conversion is on, and null
+/// when it is off; either way the same walk produces the numbers, so the two
+/// settings differ only in the dtype of the tensors the whitelist names.
 pub fn account(
     subject: *const manifest.Manifest,
     rank: u32,
     mode: placement.DenseMode,
+    members: ?[]const dense_fp8.Member,
 ) !Accounting {
     assert(rank < rank_count);
     assert(subject.layers.len > 0);
 
-    var counter = CountSink{};
+    var counter = CountSink{ .members = members };
     try walkRank(subject, rank, mode, counter.sink());
     const slab = try slabBytes(subject);
     if (counter.accounting.slab_count == 0) {
@@ -1188,7 +1256,12 @@ fn checkCompleteness(
     assert(accounting.tensors > 0);
     assert(accounting.device_bytes_all > 0);
 
-    const expected = try expectedRankBytes(subject, mode);
+    // The manifest's totals are the checkpoint's dtypes. A converted rank holds
+    // less, and how much less is exactly what the walk measured, so the
+    // control is applied to the difference rather than dropped: an accounting
+    // pass that converted a tensor but sized it as BF16 still fails here.
+    const expected = try expectedRankBytes(subject, mode) -
+        accounting.convertedBytesFreed();
     const actual = accounting.device_bytes_all + accounting.mapping_bytes;
     if (actual != expected) {
         std.debug.print(
@@ -1203,6 +1276,18 @@ fn checkCompleteness(
 
 // --- the load list ----------------------------------------------------------
 
+/// How the loader fills one extent: verbatim BF16 bytes, or the dense-E4M3
+/// conversion of them. The tag travels with the extent because the copy is the
+/// only place that can apply it, and adding the field is what lets a converted
+/// tensor's device range be smaller than its source range.
+pub const ExtentMode = enum(u32) {
+    /// Copy `byte_len` bytes from the mapping to the same count on the device.
+    raw = 0,
+    /// Quantise each E4M3 row of the source into `slot_bytes - scales`, then
+    /// write the per-row FP32 scales after them.
+    e4m3 = 1,
+};
+
 /// One byte range this rank copies into its arena.
 pub const Extent = struct {
     /// Which tensor, and which of its rows.
@@ -1213,12 +1298,21 @@ pub const Extent = struct {
     rows: u64,
     /// Byte offset inside the rank's device arena.
     slot: u64,
+    /// Bytes this extent's source range covers, i.e. the checkpoint's own.
+    byte_len: u64,
+    /// Bytes of `slot` it occupies on the device: `byte_len` for a raw extent,
+    /// E4M3 codes plus FP32 scales for a converted one.
+    slot_bytes: u64,
     /// Slab this extent belongs to; `no_slab` for the fixed region.
     slab: u32 = no_slab,
+    /// Raw or converted; the copy switches on it.
+    mode: ExtentMode = .raw,
 };
 
 const ExtentSink = struct {
     extents: std.ArrayList(Extent),
+    /// The dense-E4M3 whitelist, or null when the conversion is off.
+    members: ?[]const dense_fp8.Member = null,
     /// Bytes of the region that cannot move, page-rounded: where slabs start.
     fixed_region_bytes: u64,
     slab_stride_bytes: u64,
@@ -1236,7 +1330,7 @@ const ExtentSink = struct {
 
     fn add(user: *anyopaque, item: Item) anyerror!void {
         const self: *ExtentSink = @ptrCast(@alignCast(user));
-        const bytes = itemBytes(item);
+        const bytes = itemDeviceBytes(item, self.members);
         switch (item.storage) {
             .device_fixed => {
                 const slot = std.mem.alignForward(
@@ -1300,6 +1394,8 @@ const ExtentSink = struct {
         assert(item.rows > 0);
         assert(slot % alignment_bytes == 0);
 
+        const converted = itemConverted(item, self.members);
+        const slot_bytes = itemDeviceBytes(item, self.members);
         try self.extents.append(.{
             .ref = item.ref,
             .role = item.role,
@@ -1307,7 +1403,10 @@ const ExtentSink = struct {
             .first_row = item.first_row,
             .rows = item.rows,
             .slot = slot,
+            .byte_len = itemBytes(item),
+            .slot_bytes = slot_bytes,
             .slab = slab,
+            .mode = if (converted) .e4m3 else .raw,
         });
     }
 };
@@ -1321,12 +1420,14 @@ fn collectExtents(
     slab_bytes_total: u64,
     hot_slabs: u32,
     mode: placement.DenseMode,
+    members: ?[]const dense_fp8.Member,
 ) ![]Extent {
     assert(rank < rank_count);
     assert(hot_slabs <= accounting.slab_count);
 
     var collector = ExtentSink{
         .extents = std.ArrayList(Extent).init(allocator),
+        .members = members,
         .fixed_region_bytes = std.mem.alignForward(
             u64,
             accounting.fixed_bytes,
@@ -1566,7 +1667,17 @@ fn planRank(
     assert(vram_bytes > 0);
     assert(modules_bytes > 0);
 
-    const accounting = try account(subject, rank, mode);
+    // The whitelist is built once per rank from the same manifest the walk
+    // reads, and only when the switch asks for it: with `INFERNO_DENSE_FP8`
+    // unset the accounting, the extents and the arena bytes are the BF16 ones,
+    // byte for byte, because the list below is null.
+    var whitelist = dense_fp8.MemberList{};
+    const members: ?[]const dense_fp8.Member = if (dense_fp8.enabled()) blk: {
+        whitelist = try dense_fp8.collect(subject);
+        break :blk whitelist.items();
+    } else null;
+
+    const accounting = try account(subject, rank, mode, members);
     // The fixed region starts on a page boundary, and that rounding is VRAM
     // the placement has to leave free just like the forward's workspace; both
     // are handed to it so the hot set is sized with them already paid.
@@ -1603,6 +1714,7 @@ fn planRank(
         slab_bytes_total,
         record.hot_slab_count,
         mode,
+        members,
     );
     errdefer allocator.free(extents);
     const stride = placement.slabStrideBytes(slab_bytes_total);

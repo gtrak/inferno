@@ -39,7 +39,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::load::ffi::{
-    CopyExtent, DenseMode, DeviceSession, Extent, LoadError, Session, witness_fold,
+    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_RAW, Extent, LoadError, Session,
+    witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -383,10 +384,28 @@ fn copy_rank(
                 name: String::from("extent"),
                 what: String::from("file_index does not fit a usize"),
             })?;
+        // One instruction per extent, carrying both lengths: the source range
+        // the mapping is bounded by, and the device range the arena reserved.
+        // A converted tensor's two are not equal — that difference is the
+        // conversion's whole saving, and the core refuses a mismatch it cannot
+        // honour rather than writing BF16 bytes into an E4M3 slot.
+        let row_bytes = if extent.rows == 0 {
+            0
+        } else {
+            u32::try_from(extent.byte_len / extent.rows).map_err(|_| {
+                LoadPipelineError::LayoutMismatch {
+                    name: String::from("extent"),
+                    what: String::from("a row does not fit a u32"),
+                }
+            })?
+        };
         let copy = CopyExtent {
             src_offset: extent.file_offset,
             dst_offset: extent.slot,
             len: extent.byte_len,
+            dst_len: extent.slot_bytes,
+            row_bytes,
+            mode: extent.mode,
         };
         let ranges = by_file
             .get_mut(index)
@@ -478,6 +497,13 @@ fn compare_extent(
     index: usize,
     options: &LoadOptions,
 ) -> Result<(), LoadPipelineError> {
+    // A converted extent's device bytes are E4M3 codes and scales, not the
+    // file's BF16 bytes, so this comparison would be a guaranteed mismatch. The
+    // converted set's own proof is its provenance hash (`dense_fp8`), which is
+    // folded from the same `quantiseRow` arithmetic the copy applies.
+    if extent.mode != EXTENT_MODE_RAW {
+        return Ok(());
+    }
     let bytes = shards.shard(extent.file_index)?.bytes();
     for (source_offset, slot) in windows(extent, options) {
         let window = extent.byte_len.min(options.verify_window);
@@ -525,9 +551,26 @@ fn cross_check(
         return Ok(());
     }
     // The middle of the list, so the check is not the extent the walk emits
-    // first.
-    let index = extents.len() / 2;
-    let extent = &extents[index];
+    // first - then the nearest raw extent, because a converted one holds E4M3
+    // codes where the file holds BF16 and the comparison is not defined.
+    let middle = extents.len() / 2;
+    let mut index = middle;
+    while index < extents.len() && extents[index].mode != EXTENT_MODE_RAW {
+        index += 1;
+    }
+    if index == extents.len() {
+        index = 0;
+        while index < extents.len() && extents[index].mode != EXTENT_MODE_RAW {
+            index += 1;
+        }
+    }
+    let extent = extents
+        .get(index)
+        .filter(|extent| extent.mode == EXTENT_MODE_RAW)
+        .ok_or(LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: String::from("every extent is converted; the file read has no raw control"),
+        })?;
     let shard = shards.shard(extent.file_index)?;
     let window = extent.byte_len.min(options.verify_window);
     let mut buffer = vec![

@@ -29,6 +29,7 @@ const std = @import("std");
 
 const cuda_context = @import("cuda_context.zig");
 const cuda_driver = @import("cuda_driver.zig");
+const dense_fp8 = @import("../weights/dense_fp8.zig");
 
 const assert = std.debug.assert;
 
@@ -85,9 +86,23 @@ pub const Extent = extern struct {
     src_offset: u64,
     /// Offset inside the session's arena.
     dst_offset: u64,
-    /// Bytes this range covers.
+    /// Source bytes this range covers: the checkpoint's own dtype.
     len: u64,
+    /// Device bytes `dst_offset` covers. Equal to `len` for a raw extent; E4M3
+    /// codes plus FP32 scales for a converted one, which is what makes the
+    /// converted bytes replace the BF16 ones rather than accompany them.
+    dst_len: u64,
+    /// Bytes of one source row, i.e. two per element. Only read when `mode` is
+    /// `e4m3`, where it is what turns a byte range into rows.
+    row_bytes: u32,
+    /// `raw` copies `len` bytes; `e4m3` quantises each row of them.
+    mode: u32,
 };
+
+/// The two fill modes of one extent. `raw` is the BF16 path and is the only
+/// one that existed before the dense-E4M3 conversion.
+pub const extent_mode_raw: u32 = 0;
+pub const extent_mode_e4m3: u32 = 1;
 
 /// One device with an arena, a stream and a staging buffer: the single owner of
 /// the bytes a load puts on it.
@@ -264,22 +279,37 @@ pub export fn inferno_load_extents(
     var index: u32 = 0;
     while (index < count) : (index += 1) {
         const extent = records[@intCast(index)];
-        if (extent.len == 0) {
+        if (extent.len == 0 or extent.dst_len == 0) {
             return code_invalid_argument;
         } else {
             assert(extent.len > 0);
         }
         if (extent.dst_offset > arena.bytes or
-            extent.len > arena.bytes - extent.dst_offset)
+            extent.dst_len > arena.bytes - extent.dst_offset)
         {
             return code_out_of_range;
         } else {
-            assert(extent.dst_offset + extent.len <= arena.bytes);
+            assert(extent.dst_offset + extent.dst_len <= arena.bytes);
         }
         // The source side is bounded by the caller's borrow of `base`; this is
         // the one bound the ABI cannot check, which is why the pointer is
         // borrowed for the call and never stored.
-        copyExtent(self, arena, extent, source) catch return code_refused;
+        switch (extent.mode) {
+            extent_mode_raw => {
+                if (extent.dst_len != extent.len) return code_invalid_argument;
+                copyExtent(self, arena, extent, source) catch return code_refused;
+            },
+            extent_mode_e4m3 => copyConverted(
+                self,
+                arena,
+                extent,
+                source,
+            ) catch |err| switch (err) {
+                error.invalid_extent => return code_invalid_argument,
+                else => return code_refused,
+            },
+            else => return code_invalid_argument,
+        }
     }
     assert(index == count);
     return code_ok;
@@ -331,6 +361,93 @@ fn copyExtent(
     // caller's mapping is free and the next extent may reuse the window.
     try self.stream.synchronize();
     assert(copied == extent.len);
+}
+
+/// Bytes of the staging buffer reserved for one block of FP32 scales. The
+/// buffer is one allocation and the session has no second one, so the scales
+/// take the tail of the window and the codes take the rest; 64 KiB is 16,384
+/// scales, which bounds a block of rows without bounding a real tensor.
+const scale_room_bytes: u64 = 1 << 16;
+
+/// Fills one converted extent: every source row is quantised to E4M3 codes,
+/// which land at `dst_offset`, and its FP32 scale, which lands after all the
+/// codes.
+///
+/// The arithmetic is `dense_fp8.quantiseRow`'s, the function the conversion
+/// report's provenance hash is computed with, so a resident set built by this
+/// copy is byte-identical to the one Part 1 measured — that identity is what
+/// makes "the converted bytes replace the BF16 ones" checkable against a hash
+/// instead of against a second opinion.
+fn copyConverted(
+    self: *Session,
+    arena: cuda_context.DeviceBuffer,
+    extent: Extent,
+    source: [*]const u8,
+) !void {
+    assert(extent.len > 0);
+    assert(extent.dst_len > 0);
+    assert(extent.row_bytes > 0);
+
+    if (extent.row_bytes % 2 != 0) return error.invalid_extent;
+    if (extent.len % extent.row_bytes != 0) return error.invalid_extent;
+    const cols: u32 = @intCast(extent.row_bytes / 2);
+    const rows: u64 = extent.len / extent.row_bytes;
+    const codes_bytes: u64 = rows * cols;
+    const scales_bytes: u64 = rows * @sizeOf(f32);
+    if (codes_bytes + scales_bytes != extent.dst_len) {
+        return error.invalid_extent;
+    } else {
+        assert(codes_bytes + scales_bytes == extent.dst_len);
+    }
+
+    const window = self.staging.slice();
+    const scale_offset: usize = @intCast(window.len - scale_room_bytes);
+    const codes_room: usize = scale_offset;
+    const scales_room: usize = @intCast(scale_room_bytes / @sizeOf(f32));
+    if (codes_room == 0 or scales_room == 0) return error.invalid_extent;
+    const scales: [*]f32 = @ptrCast(@alignCast(window.ptr + scale_offset));
+
+    var done: u64 = 0;
+    while (done < rows) {
+        const rows_left = rows - done;
+        const block: u64 = @min(
+            rows_left,
+            @min(codes_room / cols, scales_room),
+        );
+        if (block == 0) return error.invalid_extent;
+        const block_bytes: usize = @intCast(block * cols);
+        // The previous block's two DMAs must have read the window before this
+        // block overwrites it: the same synchronise `copyExtent` needs, and for
+        // the same reason.
+        try self.stream.synchronize();
+        const codes = window[0..block_bytes];
+        for (0..@as(usize, @intCast(block))) |index| {
+            const row = done + index;
+            const from: usize = @intCast(extent.src_offset + row * extent.row_bytes);
+            try dense_fp8.quantiseRow(
+                codes[index * @as(usize, cols) ..][0..@as(usize, cols)],
+                &scales[index],
+                source[from..][0..extent.row_bytes],
+                cols,
+            );
+        }
+        const codes_at = arena.pointer + extent.dst_offset + done * cols;
+        try self.stream.copy_h_to_d(
+            &cuda_context.DeviceBuffer{ .pointer = codes_at, .bytes = block_bytes },
+            &cuda_context.PinnedHostBuffer{ .pointer = window.ptr, .bytes = block_bytes },
+            @intCast(block_bytes),
+        );
+        const scale_bytes: usize = @intCast(block * @sizeOf(f32));
+        const scales_at = arena.pointer + extent.dst_offset + codes_bytes + done * 4;
+        try self.stream.copy_h_to_d(
+            &cuda_context.DeviceBuffer{ .pointer = scales_at, .bytes = scale_bytes },
+            &cuda_context.PinnedHostBuffer{ .pointer = @ptrCast(scales), .bytes = scale_bytes },
+            @intCast(scale_bytes),
+        );
+        done += block;
+    }
+    try self.stream.synchronize();
+    assert(done == rows);
 }
 
 /// Reads `len` bytes back off the device and answers with the witness fold over

@@ -191,6 +191,14 @@ pub const inferno_load_extent = extern struct {
     role: u32,
     /// Layer the tensor belongs to, or `no_layer`.
     layer: i32,
+    /// Bytes of `slot` this extent occupies on the device. Equal to `byte_len`
+    /// for a raw extent; E4M3 codes plus FP32 scales for a converted one, which
+    /// is how a converted tensor's device range is smaller than its source.
+    slot_bytes: u64,
+    /// `shard.ExtentMode`: raw bytes or the dense-E4M3 conversion.
+    mode: u32,
+    /// Explicit padding: the record stays 8-byte aligned.
+    padding: u32,
 };
 
 /// One built plan and the typed checkpoint behind it.
@@ -604,6 +612,9 @@ pub export fn inferno_plan_extents(
             .slab = extent.slab,
             .role = @intFromEnum(extent.role),
             .layer = if (extent.layer) |layer| @intCast(layer) else no_layer,
+            .slot_bytes = extent.slot_bytes,
+            .mode = @intFromEnum(extent.mode),
+            .padding = 0,
         };
     }
     return extents.len;
@@ -633,7 +644,7 @@ test "the records a Rust #[repr(C)] parse reads are these records" {
         "page_bytes",
     ));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(inferno_load_total));
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(inferno_load_extent));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(inferno_load_extent));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(
         inferno_load_extent,
         "file_index",

@@ -25,6 +25,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load, mapping_witness};
+use inferno_host::load::ffi::EXTENT_MODE_RAW;
 use inferno_host::load::{
     CopyExtent, DeviceSession, Extent, LoadError, MapError, NO_SLAB, Session, Shard, Shards,
     WITNESS_PRIME, extent_fingerprint, witness_fold,
@@ -186,6 +187,9 @@ fn a_range_past_the_borrowed_bytes_is_refused_before_the_call() {
         src_offset: 4_096,
         dst_offset: 0,
         len: 1,
+        dst_len: 1,
+        row_bytes: 2,
+        mode: EXTENT_MODE_RAW,
     }];
     assert!(matches!(
         device.copy(&outside, &base),
@@ -196,6 +200,9 @@ fn a_range_past_the_borrowed_bytes_is_refused_before_the_call() {
         src_offset: 0,
         dst_offset: arena_bytes - 512,
         len: 1_024,
+        dst_len: 1_024,
+        row_bytes: 2,
+        mode: EXTENT_MODE_RAW,
     }];
     assert!(matches!(
         device.copy(&too_far, &base),
@@ -310,6 +317,9 @@ fn the_device_read_back_witness_can_disagree_with_the_mapping() {
         src_offset: 0,
         dst_offset: 0,
         len: 8_192,
+        dst_len: 8_192,
+        row_bytes: 2,
+        mode: EXTENT_MODE_RAW,
     }];
     device.copy(&extents, &base).expect("the range copies");
     let landed = device.witness(0, 4_096).expect("the read-back answers");
@@ -514,5 +524,8 @@ fn extent(file_index: u32, file_offset: u64, byte_len: u64) -> Extent {
         slab: NO_SLAB,
         role: 0,
         layer: -1,
+        slot_bytes: byte_len,
+        mode: EXTENT_MODE_RAW,
+        padding: 0,
     }
 }
