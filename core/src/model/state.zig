@@ -17,6 +17,7 @@ const guards = @import("../hw/buffer.zig");
 const fixtures = @import("../ref/fixtures.zig");
 const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
+const typed = @import("../hw/api.zig").typed_buffer;
 
 const assert = std.debug.assert;
 
@@ -232,11 +233,15 @@ pub const State = struct {
     /// f32 `[tokens, hc_count]`.
     injection: cuda_context.DeviceBuffer,
     /// f32 `[tokens, hidden]`: a block's single-stream input.
-    stream_in: cuda_context.DeviceBuffer,
+    ///
+    /// Tagged (I-079): this is the buffer `moe_quantize_gathered` read as bf16.
+    /// Its dtype is now part of its type, so the quantiser that declares bf16
+    /// cannot be handed it.
+    stream_in: typed.Buffer(f32),
     /// f32 `[tokens, hidden]`: a block's single-stream output.
     stream_out: cuda_context.DeviceBuffer,
     /// bf16 `[tokens, hidden]`: the same stream for the bf16 kernels.
-    stream_bf16: cuda_context.DeviceBuffer,
+    stream_bf16: typed.Buffer(typed.Bf16),
     /// f32 `[tokens, hidden]`: the final mixer's output and the logits input.
     mixed: cuda_context.DeviceBuffer,
     /// f32 `[tokens, vocab]`.
@@ -336,11 +341,11 @@ pub const State = struct {
     /// gather of each expert's routed rows and reuses these buffers batch by
     /// batch. The row-batched GEMV paths use the front of them at `tokens`
     /// rows, which is smaller.
-    moe_gate_up: cuda_context.DeviceBuffer,
-    moe_act: cuda_context.DeviceBuffer,
+    moe_gate_up: typed.Buffer(f32),
+    moe_act: typed.Buffer(f32),
     /// f32 `[combine_layout.rows()][tokens, hidden]`: see `CombineLayout` for
     /// which rows and what addresses them.
-    moe_expert_out: cuda_context.DeviceBuffer,
+    moe_expert_out: typed.Buffer(f32),
     /// u32 `[tokens, top_k]`: router **slots**, `0..top_k` in order, the same
     /// pattern for every token. The combine reads it as its index array when
     /// the layout is `.slot`, which is what makes a `[top_k]` buffer read the
@@ -366,13 +371,13 @@ pub const State = struct {
     /// FP4 activation fragments and scales of the gathered rows: `[grouped
     /// rows, hidden]` for the gate/up stage and `[grouped rows, intermediate]`
     /// for the down stage.
-    moe_a_frag: cuda_context.DeviceBuffer,
-    moe_a_scale: cuda_context.DeviceBuffer,
-    moe_down_frag: cuda_context.DeviceBuffer,
-    moe_down_scale: cuda_context.DeviceBuffer,
+    moe_a_frag: typed.Buffer(typed.Fp4Pair),
+    moe_a_scale: typed.Buffer(typed.Ue4m3),
+    moe_down_frag: typed.Buffer(typed.Fp4Pair),
+    moe_down_scale: typed.Buffer(typed.Ue4m3),
     /// f32 `[grouped_rows, hidden]`: the down projection in gathered row order,
     /// which `moe_scatter_rows` moves onto the combine rows.
-    moe_down_out: cuda_context.DeviceBuffer,
+    moe_down_out: typed.Buffer(f32),
     /// f32 `[tokens, 2 * shared]`, `[tokens, shared]`, `[tokens, hidden]`, and
     /// the gated shared output `[tokens, hidden]`.
     moe_shared_gate_up: cuda_context.DeviceBuffer,
@@ -750,9 +755,13 @@ pub const State = struct {
 
         self.hyper = try self.push("hyper", tokens * hyper * 4);
         self.injection = try self.push("injection", tokens * self.config.hc_count * 4);
-        self.stream_in = try self.push("stream_in", tokens * hidden * 4);
+        self.stream_in = try self.pushTyped(f32, "stream_in", tokens * hidden);
         self.stream_out = try self.push("stream_out", tokens * hidden * 4);
-        self.stream_bf16 = try self.push("stream_bf16", tokens * hidden * 2);
+        self.stream_bf16 = try self.pushTyped(
+            typed.Bf16,
+            "stream_bf16",
+            tokens * hidden,
+        );
         self.mixed = try self.push("mixed", tokens * hidden * 4);
         self.logits = try self.push("logits", tokens * self.config.vocab_size * 4);
         self.argmax_index = try self.push("argmax_index", 4);
@@ -818,22 +827,38 @@ pub const State = struct {
         const grouped_rows: u32 = placement.forwardGroupedRows(@intCast(tokens));
         const grouped: u64 = grouped_rows;
         assert(grouped >= tokens);
-        self.moe_gate_up = try self.push("moe_gate_up", grouped * 2 * intermediate * 4);
-        self.moe_act = try self.push("moe_act", grouped * intermediate * 4);
-        self.moe_down_out = try self.push("moe_down_out", grouped * hidden * 4);
-        self.moe_a_frag = try self.push(
+        self.moe_gate_up = try self.pushTyped(
+            f32,
+            "moe_gate_up",
+            grouped * 2 * intermediate,
+        );
+        self.moe_act = try self.pushTyped(
+            f32,
+            "moe_act",
+            grouped * intermediate,
+        );
+        self.moe_down_out = try self.pushTyped(
+            f32,
+            "moe_down_out",
+            grouped * hidden,
+        );
+        self.moe_a_frag = try self.pushTypedBytes(
+            typed.Fp4Pair,
             "moe_a_frag",
             placement.groupedFragmentBytes(grouped_rows, @intCast(hidden)),
         );
-        self.moe_a_scale = try self.push(
+        self.moe_a_scale = try self.pushTypedBytes(
+            typed.Ue4m3,
             "moe_a_scale",
             placement.groupedScaleBytes(grouped_rows, @intCast(hidden)),
         );
-        self.moe_down_frag = try self.push(
+        self.moe_down_frag = try self.pushTypedBytes(
+            typed.Fp4Pair,
             "moe_down_frag",
             placement.groupedFragmentBytes(grouped_rows, @intCast(intermediate)),
         );
-        self.moe_down_scale = try self.push(
+        self.moe_down_scale = try self.pushTypedBytes(
+            typed.Ue4m3,
             "moe_down_scale",
             placement.groupedScaleBytes(grouped_rows, @intCast(intermediate)),
         );
@@ -845,12 +870,13 @@ pub const State = struct {
             "moe_grouped_tables",
             placement.forwardGroupedTableBytes(),
         );
-        self.moe_expert_out = try self.push(
+        self.moe_expert_out = try self.pushTyped(
+            f32,
             "moe_expert_out",
             self.combine_layout.rows(
                 self.config.num_experts,
                 self.config.num_experts_per_tok,
-            ) * tokens * hidden * 4,
+            ) * tokens * hidden,
         );
         self.moe_slots = try self.push("moe_slots", tokens * top_k * 4);
         self.moe_route = try self.push("moe_route", 2 * tokens * top_k * 4);
@@ -973,6 +999,44 @@ pub const State = struct {
 
         const sealed = try self.pushSealed(label, bytes);
         return sealed.device();
+    }
+
+    /// `push`, addressed in elements of `T`: the byte count is derived from the
+    /// element size, so a tagged buffer's size cannot be stated in a different
+    /// dtype than its type. Refuses a one-byte element type, where the element
+    /// count and the byte count are the same number and the call site would not
+    /// say which it meant; those go through `pushTypedBytes`.
+    fn pushTyped(
+        self: *State,
+        comptime T: type,
+        comptime label: []const u8,
+        elements: u64,
+    ) !typed.Buffer(T) {
+        typed.requireElementUnits(T);
+        assert(elements > 0);
+        assert(label.len > 0);
+
+        return self.pushTypedBytes(T, label, elements * @sizeOf(T));
+    }
+
+    /// `push`, addressed in **bytes** of `T`: for a buffer whose size comes from
+    /// a byte-oriented layout helper (`placement.groupedFragmentBytes`,
+    /// `placement.groupedScaleBytes`), so the call site states the unit the
+    /// helper already returns instead of dividing by an element size of one.
+    fn pushTypedBytes(
+        self: *State,
+        comptime T: type,
+        comptime label: []const u8,
+        bytes: u64,
+    ) !typed.Buffer(T) {
+        assert(bytes > 0);
+        assert(bytes % @sizeOf(T) == 0);
+        assert(label.len > 0);
+
+        const sealed = try self.pushSealed(label, bytes);
+        const buffer = typed.Buffer(T).fromSealed(sealed);
+        assert(buffer.raw.bytes >= bytes);
+        return buffer;
     }
 
     /// `push`, but keeping the readable capability handle.
