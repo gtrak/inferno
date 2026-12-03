@@ -1768,53 +1768,16 @@ impl Drop for LoadedModel {
     }
 }
 
+// The ABI's Rust-side pins (I-079 part 2): every record's size, alignment and
+// field offsets, every mirrored constant and enum discriminant, and every
+// `extern "C"` signature this module declares, all generated from the Zig types
+// by `zig build abi`. Included rather than written as a module because these
+// pins must see the private `extern "C"` items they pin.
+include!("abi_generated.rs");
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_core_records_are_the_records_this_module_parses() {
-        // Mirror of `core/src/weights/load_api.zig`'s own pins.
-        assert_eq!(48, std::mem::size_of::<CoreLoadFile>());
-        assert_eq!(0, std::mem::offset_of!(CoreLoadFile, name));
-        assert_eq!(40, std::mem::offset_of!(CoreLoadFile, data_complete));
-        assert_eq!(144, std::mem::size_of::<CoreRankPlan>());
-        assert_eq!(24, std::mem::offset_of!(CoreRankPlan, vram_bytes));
-        assert_eq!(136, std::mem::offset_of!(CoreRankPlan, page_bytes));
-        assert_eq!(72, std::mem::size_of::<CoreLoadTotal>());
-        assert_eq!(56, std::mem::size_of::<Extent>());
-        assert_eq!(40, std::mem::offset_of!(Extent, file_index));
-        assert_eq!(52, std::mem::offset_of!(Extent, layer));
-        // And `core/src/hw/load_session.zig`'s device descriptor.
-        assert_eq!(24, std::mem::size_of::<CopyExtent>());
-        assert_eq!(0, std::mem::offset_of!(CopyExtent, src_offset));
-        assert_eq!(8, std::mem::offset_of!(CopyExtent, dst_offset));
-        assert_eq!(16, std::mem::offset_of!(CopyExtent, len));
-        // And `model/loaded.zig`'s stage-B record.
-        assert_eq!(48, std::mem::size_of::<TensorReport>());
-        assert_eq!(0, std::mem::offset_of!(TensorReport, role));
-        assert_eq!(20, std::mem::offset_of!(TensorReport, kind));
-        assert_eq!(24, std::mem::offset_of!(TensorReport, finite));
-        assert_eq!(32, std::mem::offset_of!(TensorReport, rel_rms));
-        assert_eq!(40, std::mem::offset_of!(TensorReport, bytes));
-        // And `model/loaded.zig`'s layer-total record: eight per-token routed
-        // numbers sit before the timing, so the offsets either side pin them.
-        assert_eq!(104, std::mem::offset_of!(LayerTotalReport, peer_rel_rms));
-        assert_eq!(
-            112,
-            std::mem::offset_of!(LayerTotalReport, routed_token_rel_rms)
-        );
-        assert_eq!(176, std::mem::offset_of!(LayerTotalReport, elapsed_ns));
-        assert_eq!(184, std::mem::size_of::<LayerTotalReport>());
-        // And `model/loaded.zig`'s `PrefillLimits`: three numbers and the pad
-        // that makes the record the core's size, so a field added on one side
-        // fails here rather than reading a neighbour's bytes.
-        assert_eq!(16, std::mem::size_of::<PrefillLimits>());
-        assert_eq!(0, std::mem::offset_of!(PrefillLimits, chunk_tokens));
-        assert_eq!(4, std::mem::offset_of!(PrefillLimits, context_tokens));
-        assert_eq!(8, std::mem::offset_of!(PrefillLimits, vocab));
-        assert_eq!(12, std::mem::offset_of!(PrefillLimits, padding));
-    }
 
     #[test]
     fn the_witness_fold_is_the_one_the_core_applies() {

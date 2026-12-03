@@ -120,3 +120,55 @@ namespace's types, and the generated Rust must mirror `ffi.rs`'s existing spelli
 field (`*mut c_void`, `u64`, etc.) rather than Zig's. Nothing was written for part 2: a
 print-only generator that no gate consumes is scaffolding, and part 1's runtime verification is
 still outstanding (the suite is unrun — see the report).
+
+## Outcome — part 2 done (lane BA)
+
+**Everything is derived, and both directions are compiled.** `core/src/abi/manifest.zig` holds the
+two lists Zig cannot enumerate — the 27 record types (a `[]const type`, since `@typeInfo` describes
+a type, not a namespace) and the Rust spelling of each (`CoreLoadFile` here, `inferno_load_file`
+there) — and nothing else: every number comes from `@typeInfo`. `core/src/abi/walk.zig` renders
+three artifacts, `core/src/abi_main.zig` is the `zig build abi` tool that renders them and diffs them
+against the checked-in bytes (`-Dabi-write=true` rewrites them).
+
+| artifact | size | content |
+|---|---:|---|
+| `core/src/abi/generated.zig` | 1,060 lines | 27 sizes, 27 alignments, **265 field offsets**, 266 field-type pins, 2 enum discriminants, and 270 pins over the **41 exports** (calling convention, arity, return type, every parameter's type name) |
+| `host/src/load/abi_generated.rs` | 664 lines | **22 records** (258 field pins: size, alignment, every field name + Rust type + offset), 17 constant pins, `DenseMode`'s 2 variants, **38 `extern "C"` signatures** |
+| `host/src/engine/loaded_abi_generated.rs` | 27 lines | the 3 sequence exports, which are declared in that module rather than in `ffi.rs` |
+
+**What each direction catches.** The Rust files are `include!`d *inside* `ffi.rs` and
+`engine/loaded.rs`, so their pins see those modules' private `extern "C"` items: every record pin is
+a `const` item comparing the hand-written mirror's `size_of`/`align_of`/`offset_of!` and every
+field's *declared type* against the numbers the Zig compiler answered, and every export pin is a
+`const _: unsafe extern "C" fn(..) -> R = path;` coercion, so a Rust declaration that drifts from
+the Zig export is a **compile error in every profile**, not a test someone has to run. That is the
+direction the tree had nothing in. The Zig file is called at comptime from `c_api.zig`, so it is
+compiled into the library as well as the tests: it is *stale-detecting* rather than discovery (it is
+generated from the same struct, so it holds when generated), and it earns its place the moment
+someone edits a record — the checked-in literal stops matching and `zig build` fails naming the
+field. The gate step **regenerate-and-diff** (`tools/gate.sh`, `zig build abi`) catches the third
+case: neither artefact was touched yet, but they are no longer what the walk would emit.
+
+**What it still does not catch.** A field whose *Rust* width changes while its size, alignment and
+offset stay put is caught by the field-type pin, but a *Zig* field type change of the same size and
+offset is only caught as a diff (the Zig type pin is `@typeName`, so text). Enum *ordering* is
+pinned by value, not by position. The `inferno_handle_counts` export lives in `c_api.zig` rather
+than the three walked load-path files, so its signature is not pinned; and five records have no Rust
+mirror at all, each with its reason recorded in the artifact (`handles.Cell`, `loaded.Sequence` — the
+handle's address is the ABI and Rust never reads a field; `Bf16`, `Fp4Pair`, `Ue4m3` — element tags
+that never cross the C ABI).
+
+**The hand-written assertions: all 21 absorbed, none dropped.** The old
+`the_core_records_are_the_records_this_module_parses` test is gone, replaced by the generated set:
+its 21 `offset_of!` and 8 `size_of` assertions cover 8 records; the artifact pins 22 records and all
+258 mirrored fields, compile-time. Everything it asserted is asserted here, together with every
+field it did not name.
+
+**What the walk found that disagrees today: nothing, and that is now a checked claim rather than a
+hope.** The generated Rust pins compile against the hand-written declarations, which is exactly the
+statement "all 22 record layouts, 17 constants, the `DenseMode` discriminants and all 41 signatures
+agree on this tree". The one spelling difference it recorded is `inferno_plan_open`'s directory:
+Zig declares `[*]const u8`, Rust declares `*const c_char` (an `i8` pointer). The address is
+identical, so this is a spelling choice and not an ABI defect, and it is carried as a *named*
+exception in `manifest.param_overrides` with its reason instead of being derived by a rule that
+would then apply to every byte path in the tree. The other 148 parameters needed no exception.

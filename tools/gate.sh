@@ -76,6 +76,14 @@ if [ -e "$absent_checkpoint" ]; then
 fi
 (cd core && INFERNO_MODEL_DIR="$absent_checkpoint" zig build -Doptimize=ReleaseSafe)
 
+# The ABI artifacts are generated from the types themselves (I-079 part 2), so a
+# record or an export that changed without its artifact changing is drift. This
+# step regenerates every artifact in memory and diffs it against the checked-in
+# bytes: a stale artifact is red here, and `zig build abi -Dabi-write=true` is
+# how it gets accepted (one command, plus a diff a reviewer can read).
+step "zig build abi (ABI artifacts regenerate to the checked-in bytes, I-079 part 2)"
+(cd core && zig build abi)
+
 step "zig build test (core, INFERNO_GUARD_BANDS=$guard_bands)"
 (cd core && INFERNO_GUARD_BANDS="$guard_bands" zig build test)
 
