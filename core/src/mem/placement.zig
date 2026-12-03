@@ -387,15 +387,64 @@ pub fn kvBytesPerLayerToken() u64 {
     return 2 * kv_heads * per_head;
 }
 
+/// Rounds `bytes` up to a whole device allocation: what every buffer the state
+/// carve takes costs.
+///
+/// **The reservation is the sum of the rounded allocations, not the rounded
+/// sum.** `model/state.zig`'s `Carve.take` rounds each buffer to
+/// `state.allocationBytes`' granularity as it hands it out, so every
+/// context-scaled term below rounds **per buffer** — the K and V caches one at
+/// a time, the indexer's key and pooled key one at a time, the mRoPE cos/sin
+/// pair one at a time — and a formula that summed raw sizes is short by the sum
+/// of those roundings, which the carve then reports as `StateArenaFull` at the
+/// last buffer it cannot take. (The reservation is also not a whole number of
+/// pages in that case, which `cuda_context.DeviceBuffer.allocate` refuses
+/// outright; the load's own arena is rounded up, so the shortfall surfaces on
+/// the carve rather than on the arena.)
+///
+/// The rounding is a no-op only when every term happens to be page-aligned, and
+/// that is rarer than it looks: `4 x context_tokens` (the position grid) needs
+/// a context that is a multiple of 1,024, and `256 x (context / 4)` (a pooled
+/// indexer key) needs one that is a multiple of 64. The campaign's own
+/// 32,768 / 65,536 / 131,072 / 262,144 are all multiples of 1,024 and so round
+/// to nothing; **2,051, 4,097, 30,000 and 100,003 do not.** At context 2,051
+/// the twenty-four K/V caches round 1,024 B each (24,576), the twelve indexer
+/// key tables 3,328 B each (39,936), the two mRoPE tables 3,328 B each (6,656)
+/// and the position grid 4,084: **75,252 B** the raw sum does not carry.
+///
+/// **The 14,966,784 B shortfall I-085 was opened for is not this term, and the
+/// arithmetic says so.** At 32,768 `kvBytesPerLayerToken()` is 2,048
+/// B/token/layer, so each K/V buffer is 1,024 x 32,768 = 33,554,432 B = 8,192
+/// whole pages and the twenty-four of them round by zero; the indexer's are
+/// 8,388,608 and 2,097,152 B, also whole pages; the mRoPE tables and the grid
+/// are 8,388,608 and 131,072 B. Per-buffer rounding cannot produce 3,654 pages
+/// there. That shortfall was `unionSlotsOf`'s `min(16 x slots, arena_length)`,
+/// which I-084 fixed: at 32,768 the arena is smaller than the 32,816-row
+/// ceiling, so the three gathers were sized by the *arena* (32,768 rows, i.e.
+/// two 33,554,432 B buffers, 131,072 B of indices and a 65,536 B mask =
+/// 67,305,472 B) while `forward_scratch_fixed` was the 4,096-token measurement
+/// (8,413,184 B), and the grid's 131,072 B buffer sat against a 16,384 B
+/// constant. The pre-I-084 tree's reservation was 1,900,720,128 B and its carve
+/// spent 1,959,727,104 B: **short by 59,006,976 B**, and the 14,966,784 B in the
+/// log is only where the last 33,554,432 B ask ran out (1,882,132,480 +
+/// 33,554,432 - 1,900,720,128), not the size of the deficit.
+pub fn allocationBytes(bytes: u64) u64 {
+    assert(bytes > 0);
+    assert(page_bytes == 4096);
+
+    return std.mem.alignForward(u64, bytes, page_bytes);
+}
+
 /// KV bytes one rank holds at `context_tokens`, at the dtype the carve spends
 /// (bf16): one copy per rank, because replicated attention reads the whole cache
 /// from its own HBM.
 pub fn kvBytesPerRank(context_tokens: u32) u64 {
     assert(full_attention_layers > 0);
     assert(context_tokens > 0);
+    assert(attentionLayerKvBytes(context_tokens) > 0);
 
-    return @as(u64, full_attention_layers) * kvBytesPerLayerToken() *
-        context_tokens;
+    return @as(u64, full_attention_layers) *
+        attentionLayerKvBytes(context_tokens);
 }
 
 /// KV bytes across all ranks, i.e. the replicated total.
@@ -419,16 +468,20 @@ pub fn kvTailBytesPerToken() u64 {
         kvBytesPerLayerToken();
 }
 
-/// Bytes one indexed-attention layer's K and V occupy at `context_tokens`.
+/// Bytes one indexed-attention layer's K and V occupy at `context_tokens`:
+/// **two allocations**, so each is rounded before they are summed.
 pub fn attentionLayerKvBytes(context_tokens: u32) u64 {
     assert(context_tokens > 0);
-    assert(kvBytesPerLayerToken() > 0);
+    assert(kvBytesPerLayerToken() % 2 == 0);
 
-    return kvBytesPerLayerToken() * context_tokens;
+    const per_buffer = kvBytesPerLayerToken() / 2 * context_tokens;
+    assert(per_buffer > 0);
+    return 2 * allocationBytes(per_buffer);
 }
 
 /// Bytes one indexed-attention layer's indexer holds at `context_tokens`: a
-/// key per token and a pooled key per compression ratio, both bf16.
+/// key per token and a pooled key per compression ratio, both bf16 — **two
+/// allocations**, rounded one at a time.
 pub fn attentionLayerIndexerBytes(context_tokens: u32) u64 {
     assert(context_tokens > 0);
     assert(indexer_compress_ratio > 0);
@@ -437,11 +490,14 @@ pub fn attentionLayerIndexerBytes(context_tokens: u32) u64 {
     const keys = per_key * context_tokens;
     const pooled = per_key * (context_tokens / indexer_compress_ratio);
     assert(keys > 0);
-    return keys + pooled;
+    assert(pooled > 0);
+    return allocationBytes(keys) + allocationBytes(pooled);
 }
 
 /// Bytes one GatedDeltaNet layer's recurrent state and conv ring occupy. It does
-/// not depend on the context: the state is per sequence, not per token.
+/// not depend on the context: the state is per sequence, not per token. Two
+/// allocations, rounded one at a time (a no-op on this checkpoint, whose ring is
+/// 122,880 B and whose state is 3,145,728 B, but the shape is the carve's).
 pub fn gdnLayerStateBytes() u64 {
     assert(gdn_conv_kernel_dim > 1);
     assert(gdn_value_heads > 0);
@@ -451,7 +507,7 @@ pub fn gdnLayerStateBytes() u64 {
     const recurrent = @as(u64, gdn_value_heads) * gdn_head_dim * gdn_head_dim *
         @sizeOf(f32);
     assert(recurrent > conv);
-    return conv + recurrent;
+    return allocationBytes(conv) + allocationBytes(recurrent);
 }
 
 /// Which rows the `moe_expert_out` combine buffer carries, and therefore what
@@ -989,20 +1045,27 @@ pub const rotary_dim: u32 = 64;
 /// B more than the formula on it alone, which is exactly `(262,144 - 4,096) x 4`.
 /// The mRoPE tables beside it are the other arena-scaled pair and were already
 /// carried (`ropeBytesPerRank`); this one was not, so it is its own term rather
-/// than a second spelling inside that one.
+/// than a second spelling inside that one. It is one allocation, so it rounds
+/// once: at a context that is not a multiple of 1,024 it is up to 4,092 B more
+/// than the raw `4 x context_tokens`.
 pub fn ropePositionsBytesPerRank(context_tokens: u32) u64 {
     assert(context_tokens > 0);
 
-    return @as(u64, context_tokens) * @sizeOf(i32);
+    const raw = @as(u64, context_tokens) * @sizeOf(i32);
+    assert(raw > 0);
+    return allocationBytes(raw);
 }
 
 /// Bytes the mRoPE tables occupy on one rank: cos and sin, f32, one row per
-/// position of the context.
+/// position of the context — **two allocations**, so each is rounded before
+/// they are summed.
 pub fn ropeBytesPerRank(context_tokens: u32) u64 {
     assert(context_tokens > 0);
     assert(rotary_dim > 0);
 
-    return 2 * @as(u64, context_tokens) * rotary_dim * @sizeOf(f32);
+    const per_table = @as(u64, context_tokens) * rotary_dim * @sizeOf(f32);
+    assert(per_table > 0);
+    return 2 * allocationBytes(per_table);
 }
 
 /// State bytes one rank holds for one sequence, for the layer schedule and the
@@ -1025,10 +1088,15 @@ pub fn stateBytesPerRank(context_tokens: u32, layout: CombineLayout) u64 {
     // The forward buffers and the mRoPE tables are the scope-independent part:
     // `state.zig` asserts its carve spends exactly these terms. The mRoPE part
     // is two terms, because the position grid is arena-scaled and the cos/sin
-    // tables are too; the grid was missing until I-084.
-    return indexer + recurrent + ropeBytesPerRank(context_tokens) +
+    // tables are too; the grid was missing until I-084. Every term above is a
+    // whole number of pages because each one is a sum of rounded allocations,
+    // so the reservation is a page multiple at *every* context and the arena
+    // allocation cannot refuse it.
+    const terms = indexer + recurrent + ropeBytesPerRank(context_tokens) +
         ropePositionsBytesPerRank(context_tokens) +
         forwardBufferBytes(layout);
+    assert(terms > 0);
+    return terms;
 }
 
 /// What the planner is told about one rank.

@@ -24,8 +24,19 @@ use std::path::PathBuf;
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DeviceSession, LoadedModel, Session};
 
-/// The same 4,096 the load tests plan for.
+/// The context the plan is made for: the same 4,096 the load tests use, unless
+/// `INFERNO_CONTEXT_TOKENS` names another. The grid is the state reservation's
+/// input, so a lane checking it at 32,768 or 262,144 runs this same one load
+/// with that context rather than keeping a second copy of the harness.
 const CONTEXT_TOKENS: u32 = 4_096;
+
+/// `CONTEXT_TOKENS`, or the context the environment names.
+fn context_tokens() -> u32 {
+    match std::env::var("INFERNO_CONTEXT_TOKENS") {
+        Ok(text) => text.parse().expect("INFERNO_CONTEXT_TOKENS is a u32"),
+        Err(_) => CONTEXT_TOKENS,
+    }
+}
 
 /// Prompt A: the published trace's first 16 ids.
 const PROMPT_A: [u32; 16] = [
@@ -57,14 +68,14 @@ fn the_hot_pool_split_moves_cold_fetches_not_ids() {
     let Some(directory) = checkpoint() else {
         return;
     };
-    let mut plan = Session::open(&directory, CONTEXT_TOKENS).expect("the checkpoint opens");
+    let mut plan = Session::open(&directory, context_tokens()).expect("the checkpoint opens");
     let mut devices: Vec<DeviceSession> = (0..plan.rank_count())
         .map(|index| DeviceSession::open(index).expect("the device opens"))
         .collect();
     let load = load_with(
         &mut plan,
         &directory,
-        &LoadOptions::replica(CONTEXT_TOKENS),
+        &LoadOptions::replica(context_tokens()),
         &mut devices,
     )
     .expect("the load ends");

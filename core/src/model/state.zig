@@ -189,6 +189,14 @@ fn gdnRecurrentBytes(config: fixtures.RefConfig) u64 {
 /// One layer's cache bytes, from the config alone: what `allocateLayer` carves,
 /// in one expression, so `initScoped` can assert the plan's own per-layer terms
 /// are this arithmetic and not a second guess.
+///
+/// Every term is a **separately rounded allocation**, because that is what the
+/// carve spends: `allocateLayer` takes the key, the value, the indexer's key and
+/// its pooled key one at a time (`Carve.take` rounds each), and a GDN layer's
+/// conv ring and recurrent state likewise. A raw sum here is short of the carve
+/// by the sum of those roundings — 75,252 B at context 2,051 — which is the
+/// grid defect I-085 measured, so the rounding is where the size is decided
+/// rather than a correction applied to it.
 pub fn cacheBytes(
     config: fixtures.RefConfig,
     kind: plan_module.BlockKind,
@@ -198,9 +206,12 @@ pub fn cacheBytes(
     assert(config.hidden_size > 0);
 
     return switch (kind) {
-        .indexed_attention => 2 * attentionKeyBytes(config, arena) +
-            indexerKeyBytes(config, arena) + indexerPooledBytes(config, arena),
-        .linear_attention => gdnConvBytes(config) + gdnRecurrentBytes(config),
+        .indexed_attention => 2 * allocationBytes(
+            attentionKeyBytes(config, arena),
+        ) + allocationBytes(indexerKeyBytes(config, arena)) +
+            allocationBytes(indexerPooledBytes(config, arena)),
+        .linear_attention => allocationBytes(gdnConvBytes(config)) +
+            allocationBytes(gdnRecurrentBytes(config)),
     };
 }
 
@@ -479,7 +490,12 @@ pub const State = struct {
         }
         const arena_length = context_tokens;
         const staging = try cuda_context.PinnedHostBuffer.allocate(staging_bytes);
-        errdefer staging.free();
+        // The `State` below owns this window from construction (`release` frees
+        // it), so there is no `errdefer staging.free()` beside it: two owners of
+        // one pinned allocation is a double `cuMemFreeHost`, which logged
+        // `driver_invalid_value` on this function's failure path and made
+        // I-085's carve overrun look like a second driver defect. The struct
+        // literal in between cannot fail.
         var state = State{
             .allocator = allocator,
             .stream_handle = queue,
