@@ -1139,3 +1139,48 @@ digit, `ROUTED_TOKEN_TOL` untouched at 1e-3.
 forgotten), `NAMED_SKIP` with reason + issue for the other five, and **a skip marker while the checkpoint is present is a hard failure**.
 
 Gate on the merged tree: **passed**, 4m40s, `real_layers` green in 25.32 s.
+
+## Stage 56-58 — the MMA reads our bytes in place; and a dtype mismatch across the C ABI was the whole of 279 -> 72,905
+
+**Lanes AR/AS/AT/AU/AV, one thread.** The competitor repacks expert weights **on disk once, up front** (a per-expert blob container) and then reads
+them "in place" with a cheap smem swizzle. Analysis of *our* code (lane AR) found we need no artifact at all: `launchNvfp4Mma`'s `b_frag` is a
+plain pointer (`assert(b_frag.bytes > 0)`, `hw/gemm.zig:253`) and the kernel stages it through a 3-stage `cp.async` pipeline (`gemm.cu:412-426`,
+`b_stage[3][512]`, read with `ld.shared` before `OMMA.SF` at `:492-497`). **The DRAM fragment order exists only in two index expressions.** The
+permutation is a 4-byte-word permutation within one 64-k x 8-n tile, bijective, no cross-tile dependence, no nibble surgery.
+
+Empirical: the stage built from the checkpoint's own bytes reproduces the fragment image **word for word** at three real shapes with an exact
+closed-form inverse (step 1, zero GPU), and the in-place kernel is **bit-identical** to the fragment kernel (step 2). In-place/fragment TFLOPS:
+gate 1.005, down 0.912, diag-a 0.917, diag-b 1.004 — the 8.5 % is the **scale stream** (64 x 4-byte words at stride K/16 = 64 sector requests per
+lane vs 8), visible only at N=2560's 40 column blocks, mechanism recorded with its pre-registered fix (staging depth 2-4 k-tiles).
+
+Price per 448-token chunk: **in place 0 bytes, 0 ms** vs GPU permute ~0.3 s (and still needs a fragment decode GEMV) vs fused permute 7.4-11 s vs
+host repack **12.0 s measured**. So the fragment slot layout, the fragment decode GEMV and the whole repack question are **dead, not deferred** —
+checkpoint untouched, nothing written anywhere, `fillTierSlab` and decode unchanged.
+
+**Then the wiring, and the bug.** Prefill grouped MMA behind `INFERNO_GROUPED_PREFILL` moved prompt A's first id **279 -> 72,905**. Both obvious
+suspects were exonerated with numbers: the activation quantiser matches an **independent** reference (`core/src/ref/nvfp4.zig`) block for block over
+8,192 blocks (scale byte and all 16 nibbles), and gate/up agree with the row GEMV at **9.664e-8**. The down leg appeared to write 1 of 32 rows.
+
+**Root cause: a type confusion across the C ABI.** `moe_quantize_gathered` declares a bf16 pointer (`const __nv_bfloat16 *x`) and the engine handed
+it `state.stream_in`, which is **f32** — so every grouped gate/up operand was the first half of each f32's bits read as a bf16 pair, while the row
+GEMV and `moe_silu_mul` read the same buffer as f32. Invisible to every per-block quantiser check (they feed the dtype the kernel declares) and
+invisible to the down leg (which reads f32 `moe_gate_up`). Fixed with an f32 entry point sharing the body, plus a test that asserts **every** row
+rather than a tolerance.
+
+**TOLERANCE CORRECTION (mine, third of the campaign): a correct NVFP4 block round-trips at ~9-10 % RMS**, because e2m1's steps are 0.5, 1, 2, 3, 6.
+My ">5 % RMS means defect" tripwire could not fire on a correct quantiser, and I-073's `1.03e-1` was an **infinity norm**, not RMS — two different
+quantities I had been comparing. The 448-in-place-of-6 control reads 98 % either way, so the divisor is observable.
+
+**What correctly-wired W4A4 costs** (`real_quality`, 5-token chunk):
+
+| | W4A16 control | W4A4 |
+|---|---:|---:|
+| prefix top-1 | 5/5 | **5/5** |
+| prefix mean KL | **6.7696e-2** | **1.3526e-1** (2.0x) |
+| prefix scale | 0.8352-0.9984x | 0.803-1.000x |
+| natural top-1 | **8/10** | **7/10** |
+| natural mean KL | 1.3631e-1 | 2.1605e-1 |
+| dPPL | 1.025 | 1.031 |
+
+That is a measured property of 4-bit **activations** — a trade **not** in the closed quality ceiling — so it is a user decision, not a merge
+decision. Flag stays off by default; the default path reproduces exactly.
