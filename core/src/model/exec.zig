@@ -6106,7 +6106,12 @@ pub const Model = struct {
             }
             // Past the nesting window: the union gather, which needs a full
             // m-tile of rows to pay for its bitmap and its host round trip.
-            if (batch >= attention.prefill_mma_min_rows and
+            // `INFERNO_PREFILL_UNION=0` keeps the per-row launch instead, which
+            // is the arithmetic this loop ran before the union existed; it is
+            // the control side of the lane that measured the union's price and
+            // is never the default.
+            if (unionPrefillEnabled() and
+                batch >= attention.prefill_mma_min_rows and
                 try self.attendUnion(first, batch, past, cache))
             {
                 first += batch;
@@ -7083,6 +7088,26 @@ pub fn selectionsNest(visible: u32, ratio: u32, block_topk: u32) bool {
     assert(block_topk > 0);
 
     return visible / ratio <= block_topk;
+}
+
+/// Whether a prefill batch past the nesting window shares the **union** of its
+/// rows' selections (`attendUnion`) instead of one launch per row.
+///
+/// `INFERNO_PREFILL_UNION=0` leaves the per-row fallback in place — the
+/// arithmetic `attend` ran before I-083 — and anything else, including unset,
+/// keeps the union on. That is the only reason this switch exists: the union is
+/// bit-identical to the per-row path, so the question left open is what it
+/// *costs* (a host round trip per batch), and a cost has to have a control side.
+/// Read once per `attend`, like the other measurement switches in this file.
+pub fn unionPrefillEnabled() bool {
+    const value = std.posix.getenv("INFERNO_PREFILL_UNION") orelse "1";
+    if (std.mem.eql(u8, value, "0")) {
+        assert(value.len == 1);
+        return false;
+    } else {
+        assert(value.len == 0 or !std.mem.eql(u8, value, "0"));
+        return true;
+    }
 }
 
 /// Runs the guard's walk as `forwardLayerWalk` runs it — one reduction per
