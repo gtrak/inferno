@@ -1,0 +1,33 @@
+# I-111 — HC8: int8 hyper-connections (approved: minimal quality loss). The largest single kernel win on the board.
+
+## Why this is first among the kernel families
+Measured against our own manifest and today's audit:
+
+| | bytes/token | byte floor | measured | at 47 % → roofline-fixed |
+|---|---:|---:|---:|---:|
+| hyper-connections, BF16 | **≈1.27 GB** (`input_mix_weight_up/down`, `block_inject_weight`, `hc_norm` = 1,320,796,160 B total, read in full per token) | 2.97 ms | **6.32 ms** | **≈2.97 ms** |
+| **with HC8 (int8 + fp16 scale per 32)** | **≈0.66 GB** | **1.55 ms** | 3.30 ms | **≈1.7 ms** |
+
+**≈−4.6 ms of the 42.27 ms kernel total**, from a pure dtype change on 1.5 % of the model's bytes. User decision 2026-12-04: *"HC8 is a minimal quality loss, it can
+be on the table for us."* The ceiling is now FP8 weights · FP8 KV · native 4-bit experts · **int8 hyper-connections**.
+
+## Scope
+1. **The conversion**: int8 payload with one **fp16 scale per 32 elements**, applied to `input_mix_weight_up/down`, `block_inject_weight` (and `hc_norm` only if it
+   measures positive — it is 2 MB and may not be worth a separate path). Follow the shape of the FP8 dense path (`dense_fp8.zig`): a whitelist, a content hash, an
+   arena saving printed at load, and an env switch defaulting **on** with an opt-out (`INFERNO_DENSE_HC8=0`), because a switch nobody can turn off is not a switch.
+2. **One kernel per shape** (dequant-on-read, like the w8a16 family), validated against `core/src/ref/` with **identical dtype-rounded inputs** and a **dtype-derived
+   tolerance with its reason** — never a blanket 1e-6.
+3. **Provenance**: the converted bytes verified byte-for-byte against the quantiser on every converted class, the way I-089 verified its ten.
+4. **Measure**: the family's ms before/after, its bytes/token, the arena delta, and the **decode wall** — with the caveat that the wall will not move much until the
+   28.8 ms non-kernel term does (I-096's lesson), so **the family ms is the primary number and the wall is reported as secondary**.
+
+## Acceptance
+1. The family's per-token bytes halved and its ms reported before/after, both measured.
+2. **Quality**: KL gate at 2,048 positions (`9.0522e-3` today, top-1 `9/10`) with its chunk size stated; ids exact (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`);
+   `real_quality` unchanged or improved, and **no movement in the KL gate that is not reported**.
+3. Converted bytes byte-identical to the quantiser's own output; load path inert with the switch off.
+4. Both gates; the switch defaults on and is proven live (load prints the arena saving).
+
+## Rules
+One lane; runs start under load < 1.5; voided runs reported not quoted. Do not touch GDN, attention, the expert path, or the chunk. If HC8 turns out to cost more
+quality than the KL gate tolerates, **report the number and stop** — the user approved "minimal loss", not "any loss".
