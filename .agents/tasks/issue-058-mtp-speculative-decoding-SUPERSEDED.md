@@ -1,5 +1,10 @@
 # I-058 — the checkpoint SHIPS a speculative draft head (3,101 MTP tensors). Use it.
 
+> **SUPERSEDED (stage 67).** Kept for the discovery record — the container section list and the 3,101-tensor count are accurate. Its cost model is not: it
+> argued from MTP's *resident* bytes. The corrected per-token arithmetic is in `.agents/design/mtp-feasibility.md` (draft pass **867.0 MB**, **73.4 % of it the
+> second read of the shared `lm_head`**, k=1 ceiling **1.27x**, 314.3 MB with a restricted 32k draft vocabulary) and the implementation shape is in
+> `.agents/tasks/issue-058-mtp.md`. Note it also records that the competitor's container carries a `mtp/draft_vocab` section and **ours does not**.
+
 ## What was discovered (while answering "is basalt the competitor?")
 Inspecting the competitor engine's container (`BASALTMF`, 132,367,747,589 B) listed a section we had never looked for:
 `mtp/dense`, `mtp/experts`, `mtp/draft_vocab`. So the **checkpoint itself carries a multi-token-prediction head** —
