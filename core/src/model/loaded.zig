@@ -10580,6 +10580,13 @@ const grid_contexts = [_]u32{
     262_143, 262_144,
 };
 
+/// The deployment shapes the state grid is swept at: `replica` is the one this
+/// tree loads today (`loaded.openForward`) and `tensor_parallel` is the
+/// expert-parallel plan, whose state reservation is the larger of the two
+/// because its combine buffer holds a row per expert instead of a row per
+/// router slot.
+const grid_modes = [_]placement.DenseMode{ .replica, .tensor_parallel };
+
 test "the state grid holds at every context, not at two endpoints" {
     // I-084 checked the formula at 4,096 and 262,144 — both exact — and the
     // grid was short in between, which a two-point check cannot see. This is
@@ -10599,12 +10606,6 @@ test "the state grid holds at every context, not at two endpoints" {
     const allocator = arena.allocator();
     const config = try realOrShippedConfig(allocator);
     const plan = try plan_module.Plan.init(config);
-    const layout: state_module.CombineLayout =
-        placement.CombineLayout.forMode(.replica);
-    const bound = placement.prefillChunkTokens(layout);
-    // The replica deployment's layout and chunk are the ones this rank opens a
-    // real load on (`loaded.openForward`), so they are the ones the grid is.
-    try std.testing.expectEqual(@as(u32, 448), bound);
 
     var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
     const count = cuda_driver.query_devices(devices[0..]) catch |err| switch (err) {
@@ -10622,61 +10623,90 @@ test "the state grid holds at every context, not at two endpoints" {
     var queue = try cuda_context.Stream.create();
     defer queue.destroy();
 
-    for (grid_contexts) |tokens| {
-        const reserved = placement.kvBytesPerRank(tokens) +
-            placement.stateBytesPerRank(tokens, layout);
-        // A reservation is a whole number of pages or the arena cannot be asked
-        // for it (`DeviceBuffer.allocate`'s own assertion).
-        if (reserved % placement.page_bytes != 0) {
-            std.debug.print(
-                "state grid: context {d} reserves {d} B, {d} B past a whole " ++
-                    "page: the terms are not each rounded\n",
-                .{
-                    tokens,
-                    reserved,
-                    reserved % placement.page_bytes,
-                },
-            );
-            return error.NotWholePages;
-        } else {
-            assert(reserved % placement.page_bytes == 0);
+    // Both deployment shapes, because they are two reservations: `replica`
+    // addresses a routed product by router slot and `tensor_parallel` by expert
+    // id, so their combine buffers are `[top_k]` and `[num_experts]` rows wide
+    // and their forward chunks are 448 tokens and whatever the same budget
+    // carries at the larger shape. The `.expert` reservation was never carved
+    // (I-085 found it refusing at every context, I-097 fixes it), so a sweep of
+    // one layout says nothing about the other.
+    for (grid_modes) |mode| {
+        const layout: state_module.CombineLayout =
+            placement.CombineLayout.forMode(mode);
+        const bound = placement.prefillChunkTokens(layout);
+        // The replica deployment's layout and chunk are the ones this rank
+        // opens a real load on (`loaded.openForward`); the expert-parallel
+        // one's chunk is the token count its `[num_experts]` combine buffer
+        // leaves the budget, and `forwardScratchAlignment(.expert)` is measured
+        // at that count, so the two are pinned together here.
+        switch (mode) {
+            .replica => try std.testing.expectEqual(@as(u32, 448), bound),
+            .tensor_parallel => try std.testing.expectEqual(@as(u32, 59), bound),
         }
-        const region = try cuda_context.DeviceBuffer.allocate(reserved);
-        defer cuda_context.DeviceBuffer.free(&region);
-        var built = state_module.State.initScoped(
-            allocator,
-            &queue,
-            config,
-            plan,
-            tokens,
-            bound,
-            layout,
-            .{ .first = 0, .count = placement.layer_count },
-            .{ .buffer = region },
-        ) catch |err| {
-            std.debug.print(
-                "state grid: context {d} does not fit its own {d} B reservation: {s}\n",
-                .{ tokens, reserved, @errorName(err) },
-            );
-            return err;
-        };
-        const carved = built.carve.?;
-        // Not an over-reservation either: the carve spends the reservation it
-        // was given, to the byte, or the plan is holding VRAM nothing uses.
-        try std.testing.expectEqual(reserved, carved.cursor);
-        try std.testing.expectEqual(tokens, built.arena_length);
-        built.deinit();
+
+        for (grid_contexts) |tokens| {
+            const reserved = placement.kvBytesPerRank(tokens) +
+                placement.stateBytesPerRank(tokens, layout);
+            // A reservation is a whole number of pages or the arena cannot be
+            // asked for it (`DeviceBuffer.allocate`'s own assertion).
+            if (reserved % placement.page_bytes != 0) {
+                std.debug.print(
+                    "state grid: {s} context {d} reserves {d} B, {d} B past a " ++
+                        "whole page: the terms are not each rounded\n",
+                    .{
+                        mode.label(),
+                        tokens,
+                        reserved,
+                        reserved % placement.page_bytes,
+                    },
+                );
+                return error.NotWholePages;
+            } else {
+                assert(reserved % placement.page_bytes == 0);
+            }
+            const region = try cuda_context.DeviceBuffer.allocate(reserved);
+            defer cuda_context.DeviceBuffer.free(&region);
+            var built = state_module.State.initScoped(
+                allocator,
+                &queue,
+                config,
+                plan,
+                tokens,
+                bound,
+                layout,
+                .{ .first = 0, .count = placement.layer_count },
+                .{ .buffer = region },
+            ) catch |err| {
+                std.debug.print(
+                    "state grid: {s} context {d} does not fit its own {d} B " ++
+                        "reservation: {s}\n",
+                    .{ mode.label(), tokens, reserved, @errorName(err) },
+                );
+                return err;
+            };
+            const carved = built.carve.?;
+            // Not an over-reservation either: the carve spends the reservation
+            // it was given, to the byte, or the plan is holding VRAM nothing
+            // uses.
+            try std.testing.expectEqual(reserved, carved.cursor);
+            try std.testing.expectEqual(tokens, built.arena_length);
+            built.deinit();
+        }
+        std.debug.print(
+            "state grid: {s}, {d} contexts, {d}..{d} tokens, {d} tokens of " ++
+                "forward scratch, every reservation equal to the carve byte " ++
+                "for byte\n",
+            .{
+                mode.label(),
+                grid_contexts.len,
+                grid_contexts[0],
+                grid_contexts[grid_contexts.len - 1],
+                bound,
+            },
+        );
     }
-    std.debug.print(
-        "state grid: {d} contexts, {d}..{d} tokens, every reservation equal " ++
-            "to the carve byte for byte\n",
-        .{
-            grid_contexts.len,
-            grid_contexts[0],
-            grid_contexts[grid_contexts.len - 1],
-        },
-    );
 }
+
 test "a reservation short on state is refused, not carved" {
     const kv = placement.kvBytesPerRank(4_096);
     const layout = placement.CombineLayout.forMode(.replica);

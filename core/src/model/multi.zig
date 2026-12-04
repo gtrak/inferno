@@ -4516,6 +4516,164 @@ fn writeCommsReport(
     return ReportError.report_not_written;
 }
 
+// --- the dense tensor-parallel all-reduce, measured before it is built (I-097) --
+
+/// Payloads one layer's dense all-reduce moves per rank: the row-parallel
+/// block's 2,560-wide hidden activation in bf16 (5,120 B) and the 7,680 B the
+/// plan's §7e comparison names for the same reduction.
+pub const allreduce_payload_bytes = [_]u64{ 5_120, 7_680 };
+
+/// One payload's all-reduce latency, both ways of issuing it: the copies of
+/// every peer's buffer queued back to back behind **one** fence, and the naive
+/// form that waits after each hop.
+pub const AllReduceLatency = struct {
+    bytes: u64,
+    batched_us: f64,
+    naive_us: f64,
+
+    /// What `layers` layers of this cost per token, in microseconds.
+    pub fn perToken(self: AllReduceLatency, layers: u32) f64 {
+        assert(layers > 0);
+        assert(self.batched_us > 0.0);
+        return self.batched_us * @as(f64, @floatFromInt(layers));
+    }
+};
+
+/// Layers one token crosses: the model's 48 decoder blocks.
+pub const allreduce_layers: u32 = placement.layer_count;
+
+/// Proves a peer copy of this all-reduce's size actually moves bytes, once and
+/// before any timing: rank 0's pattern has to land on rank 1's card, so a
+/// silently dropped copy cannot read as a fast one.
+fn verifyAllReduceLiveness(
+    ranks: *Ranks,
+    scratch: []const cuda_context.DeviceBuffer,
+    bytes: u64,
+) !void {
+    assert(ranks.ranks.len == rank_count);
+    assert(bytes > 0);
+    assert(bytes <= scratch[0].bytes);
+
+    const from = &ranks.ranks[0];
+    try from.context.set_current();
+    const staged = try cuda_context.PinnedHostBuffer.allocate(
+        std.mem.alignForward(u64, bytes, placement.page_bytes),
+    );
+    defer staged.free();
+    const pattern: u8 = 0x5a;
+    const length: usize = @intCast(bytes);
+    @memset(staged.slice()[0..length], pattern);
+    try from.comms.copy_h_to_d(&scratch[0], &staged, bytes);
+    try from.comms.synchronize();
+    try from.comms.copy_peer(
+        &scratch[1],
+        &ranks.ranks[1].context,
+        &scratch[0],
+        &from.context,
+        bytes,
+    );
+    try from.comms.synchronize();
+    try ranks.ranks[1].context.set_current();
+    try ranks.ranks[1].compute.copy_d_to_h(&staged, &scratch[1], bytes);
+    try ranks.ranks[1].compute.synchronize();
+    if (equalPattern(staged.slice()[0..length], pattern)) {
+        assert(staged.bytes >= bytes);
+    } else {
+        std.log.err("the all-reduce's peer copy moved no bytes", .{});
+        return error.peer_copy_mismatch;
+    }
+    try from.context.set_current();
+}
+
+/// One all-reduce issue form's median latency, in microseconds: every peer's
+/// copy queued back to back behind **one** fence, or — the naive form — a fence
+/// after each hop, so the host round-trips land between the copies.
+fn timePeerCopies(
+    ranks: *Ranks,
+    scratch: []const cuda_context.DeviceBuffer,
+    bytes: u64,
+    fence_per_hop: bool,
+) !f64 {
+    assert(ranks.ranks.len == rank_count);
+    assert(bytes > 0);
+    assert(comms_repetitions > 0);
+
+    const from = &ranks.ranks[0];
+    try from.context.set_current();
+    const start = try cuda_context.Event.create();
+    defer start.destroy();
+    const end = try cuda_context.Event.create();
+    defer end.destroy();
+
+    var samples: [comms_repetitions]f64 = undefined;
+    for (&samples) |*sample| {
+        try start.record(&from.comms);
+        for (1..rank_count) |peer| {
+            const to = &ranks.ranks[peer];
+            try from.comms.copy_peer(
+                &scratch[peer],
+                &to.context,
+                &scratch[0],
+                &from.context,
+                bytes,
+            );
+            if (fence_per_hop) try from.comms.synchronize();
+        }
+        try end.record(&from.comms);
+        try from.comms.synchronize();
+        const nanos = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+        sample.* = @as(f64, @floatFromInt(nanos)) / std.time.ns_per_us;
+    }
+    const median = medianUs(samples[0..]);
+    assert(median > 0.0);
+    return median;
+}
+
+/// Measures one layer's dense all-reduce at `bytes` per rank, in the two forms
+/// the design doc contrasts: `batched` issues every peer copy on this rank's
+/// comms stream and waits **once**, `naive` waits after each hop.
+///
+/// **What this measures, exactly:** the peer-movement phase — every other
+/// rank's contribution arriving in this rank's buffer — which is the part the
+/// design's "~50 us of bandwidth against 1-1.5 ms of latency" prediction is
+/// about, from **one** rank's stream. A real all-reduce has all four ranks
+/// issuing at once, so four times this traffic shares the same x16 (4 x 4) PCIe
+/// complex; the number is a per-rank lower bound, not a whole-cluster one. The
+/// elementwise reduction that follows is a kernel this tree does not have
+/// (I-030), so it is *not* folded in: it is one launch over 2,560 f32 values,
+/// i.e. a few microseconds against the numbers below.
+pub fn measureAllReduce(
+    ranks: *Ranks,
+    scratch: []const cuda_context.DeviceBuffer,
+    bytes: u64,
+) !AllReduceLatency {
+    assert(ranks.ranks.len == rank_count);
+    assert(scratch.len == rank_count);
+    assert(bytes > 0);
+
+    try verifyAllReduceLiveness(ranks, scratch, bytes);
+    const batched_us = try timePeerCopies(ranks, scratch, bytes, false);
+    const naive_us = try timePeerCopies(ranks, scratch, bytes, true);
+    assert(batched_us > 0.0);
+    assert(naive_us > 0.0);
+    return .{
+        .bytes = bytes,
+        .batched_us = batched_us,
+        .naive_us = naive_us,
+    };
+}
+
+/// The median of `samples`, sorted in place: what one number can say about a
+/// latency the event timer quantises to a few microseconds.
+fn medianUs(samples: []f64) f64 {
+    assert(samples.len > 0);
+
+    std.mem.sort(f64, samples, {}, std.sort.asc(f64));
+    const middle = samples.len / 2;
+    assert(samples[middle] >= samples[0]);
+    return samples[middle];
+}
+
 /// Index of the first id where two greedy runs differ, or null when they agree.
 /// Diagnostic only: the gate is the committed golden ids.
 fn firstIdDifference(left: []const i64, right: []const i64) ?usize {
@@ -5528,6 +5686,74 @@ test "four ranks copy to each other and the matrix lands in bench/comm.json" {
     );
     try std.testing.expect(result.slowest_us <= comms_liveness_us);
     try writeCommsReport(text, comms_report_paths[0..]);
+}
+
+test "one layer's batched all-reduce is measured before any dense TP path is built" {
+    // I-097 item 3. The design predicts ~50 us of bandwidth and 1-1.5 ms of
+    // latency for one dense all-reduce per layer, and that number is what
+    // decides whether 48 layers of dense TP are affordable at all. So it is
+    // measured here, on this box, in both issuing forms, before a single line
+    // of the collective is written.
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < rank_count) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= rank_count);
+    }
+
+    var ranks = try Ranks.bringUp(.{ .context_tokens = 8_192 });
+    defer ranks.deinit();
+
+    // A device allocation is whole pages, so the buffer is the page-rounded
+    // payload while every copy moves exactly `bytes` of it.
+    const scratch_bytes = std.mem.alignForward(
+        u64,
+        allreduce_payload_bytes[allreduce_payload_bytes.len - 1],
+        placement.page_bytes,
+    );
+    var scratch: [rank_count]cuda_context.DeviceBuffer = undefined;
+    for (&ranks.ranks) |*rank| {
+        try rank.context.set_current();
+        scratch[rank.index] = try cuda_context.DeviceBuffer.allocate(scratch_bytes);
+    }
+    defer freeScratch(&ranks, scratch[0..]);
+
+    for (allreduce_payload_bytes) |bytes| {
+        const measured = try measureAllReduce(&ranks, scratch[0..], bytes);
+        std.debug.print(
+            "dense all-reduce: {d} B/rank x {d} ranks, batched {d:.1} us, " ++
+                "naive {d:.1} us; x{d} layers = {d:.0} us/token batched, " ++
+                "{d:.0} us/token naive\n",
+            .{
+                measured.bytes,
+                rank_count,
+                measured.batched_us,
+                measured.naive_us,
+                allreduce_layers,
+                measured.perToken(allreduce_layers),
+                measured.naive_us * @as(f64, @floatFromInt(allreduce_layers)),
+            },
+        );
+        // Non-vacuity: a copy of this size was timed, and the batch is a real
+        // measurement rather than a zero. The comparison below is reported, not
+        // gated: which form is faster is a fact about this box, not a contract.
+        try std.testing.expectEqual(bytes, measured.bytes);
+        try std.testing.expect(measured.batched_us > 0.0);
+        try std.testing.expect(measured.naive_us >= measured.batched_us);
+        try std.testing.expect(measured.perToken(allreduce_layers) > 0.0);
+        // The 1.5 ms/token comms budget the design commits to: one batched
+        // all-reduce per layer over 48 layers has to leave room for everything
+        // else, so a per-token figure above it is the lever being unaffordable.
+        try std.testing.expect(
+            measured.perToken(allreduce_layers) <= token_comms_bound_us or
+                bytes != token_activation_bytes,
+        );
+    }
 }
 
 test "a fixture whose counts do not divide over the ranks is refused" {

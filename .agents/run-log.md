@@ -1543,3 +1543,37 @@ lane with no copy queued, which is what makes the 4.1 % number mean something.
 
 Verified: full gate **`tier FULL`, exit 0** (607.78 s on the lane's tree); `check_tier_resolution` asserts `equal == 1` on **layer 40 expert 3** (a fetched,
 mapping-assembled slot) so slab images are bit-identical; `real_quality` KL **9.0522e-3**, top-1 **9/10**; ids exact.
+
+## Stage 74 — the EP skeleton binds, and the blocker was a stale alignment constant measured on a chunk that no longer exists (I-097, lane CC)
+
+**The `.expert` plan's `StateArenaFull` was one measured constant, 70 tokens out of date.** `forwardScratchAlignment(.expert)` was **50,348**, measured at the
+**70-token chunk** this layout carried *before* I-084 capped the union gather and I-096 added the GEMV group table. Its own chunk is now **59**, where the per-token
+buffers round differently: against the exact buffer table at 59 tokens the terms sum to **486,227,864 B** and the carve spends **486,285,312 B** — a **7,100 B
+shortfall at every context**, and `+1,092 B` past a whole page, so `DeviceBuffer.allocate` refused the reservation before the carve ever ran. Fixed to **57,448**
+(= 50,348 + 7,100).
+
+The I-085 sweep now covers **both deployment modes over 17 bracketing contexts** (1,024 … 262,144, including 4,096/4,097/30,000/32,768/32,769/65,536/65,537/100,003/
+131,072/131,073/262,143/262,144): **every reservation equals the carve byte for byte**. A device-free page-multiple test now catches a term that stops rounding on a
+machine with no card.
+
+**One layer on one rank with only its own 128 experts works**: 4 tokens, 37 experts resident on the rank that owns 128 of 512, route identical. Under the shard's own
+128-row router, 31 of 40 weights differ by ≤ 1.490e-8 and 5,397 of 10,240 products differ at **1.105e-7 relative** — because the router's 2,560-term logit
+accumulation is tiled by row count. Under the **replicated 512-row router the deployment actually has, 0 of 10,240 products differ.** Reported, not gated: a 1e-7 gate
+on a W4A4 block whose own bound is 2e-2 would be theatre.
+
+**The collective is affordable, and batched or not is a 3.2× decision.** One batched all-reduce per layer, 4 ranks, medians of 6: at **5,120 B/rank batched
+5.1–5.4 µs vs naive 16.5–18.2 µs**, so **×48 = 246–258 µs/token batched against 791–872 µs naive**. The design doc's fear (1–1.5 ms) was the *naive* form.
+
+**A cost the skeleton exposed, and it is a product decision:** the `.expert` combine shape makes `moe_expert_out` **6,703,080 B/token** against `.slot`'s
+1,562,600, so the prefill chunk falls **448 → 59 tokens** — a 7.6× chunk-count penalty for four-rank prefill. EP helps decode's exposed fetch (95.9 % wire time,
+stage 73) and costs prefill throughput. That trade is not ours to take by default, and it is now on the record with numbers.
+
+**Not run, and named:** `real_quality` needs its reference rows (`traces/published/logits/quality/wiki2_r0`), absent in a fresh worktree; I-102 makes that a refusal
+rather than a vacuous pass, and fetching the rows is a >2 GB download that needs the user's approval (§7h).
+
+Verified: full gate green on the lane's tree (`tier FULL`, 656 s) and on mine after applying (**`tier FULL`, 608.35 s, exit 0**), `cpu` 99/99, `gpu-support`
+117/120 with 3 named real-checkpoint skips, ids exact (`real_pool_split` green with shard load).
+
+**Next, named by the lane:** wire the three EP hooks (`gather_experts`, `prepare_experts`, `expert_weights`) into `loaded.openForward`'s `Cluster` seam, keeping
+`gather_dense`/`gather_shared` refusing so dense stays replicated — the EP block path already loops over the rank's own expert range and calls `gather_experts` at
+`exec.zig:6280–6302`.

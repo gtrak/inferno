@@ -2292,8 +2292,12 @@ fn prepareExperts(
     offsets: []const u32,
 ) ![]HostExpert {
     assert(experts.len > 0);
-    assert(counts.len == experts_total);
-    assert(offsets.len == experts_total + 1);
+    // One entry per expert the stage holds, which is all 512 for the single-rank
+    // block and one rank's 128 for the expert-parallel shard (I-097); the ids in
+    // `experts` are that stage's own, so they must index these arrays.
+    assert(counts.len > 0 and counts.len <= experts_total);
+    assert(offsets.len == counts.len + 1);
+    assert(experts.len <= counts.len);
 
     const hosts = try allocator.alloc(HostExpert, experts.len);
     var scratch = try FragmentScratch.init(allocator);
@@ -6326,4 +6330,318 @@ test "the grouped down stage writes every gathered row" {
         hidden_size,
         down_out_rows,
     );
+}
+
+// ---------------------------------------------------------------------------
+// I-097 item 2: one layer on one rank, with only its own expert shard.
+//
+// The expert-parallel deployment's claim is that holding **one rank's 128
+// consecutive experts** and multiplying only those reproduces the single-rank
+// block. That is a property of the arithmetic, not of the scheduler: a token's
+// product depends on its own expert's weights and its own activation, and on
+// nothing about which other experts the device happens to hold. So it is
+// checked as a comparison between two stages - the shard's 128 experts and all
+// 512 - fed the same input, the same gate and the same quantiser.
+//
+// **The route is constructed into the shard, not hoped for.** With a random
+// 512-expert gate a ten-expert route landing entirely inside 128 experts has
+// probability (1/4)^10 ~ 1e-6, so `random` routing would make this test vacuous
+// in the other direction: it would never exercise an in-shard route at all. The
+// gate's rows outside the shard are scaled by 1/100, so both stages select the
+// same ten in-shard experts over their own full row counts, and the comparison
+// is about the products rather than about the router's luck.
+// ---------------------------------------------------------------------------
+
+/// Ranks the design's expert-parallel deployment spans.
+const ep_rank_count: u32 = 4;
+
+/// One rank's expert shard: 128 consecutive experts, the design's EP=4 split
+/// and the same `experts_total / 4` as `mem/placement.zig`'s
+/// `experts_per_rank`. It is spelled here rather than imported because
+/// `mem/placement.zig` imports this file for the MMA's shape and the kernel
+/// layer must not import it back.
+const ep_shard_experts: u32 = experts_total / ep_rank_count;
+
+comptime {
+    assert(experts_total % ep_rank_count == 0);
+}
+
+/// One stage and everything the comparison needs to read back out of it: the
+/// route it selected, the block's output, and the host weights it uploaded.
+const EpStage = struct {
+    stage: Stage,
+    weights: ExpertWeights,
+    indices: []u32,
+    router_weights: []f32,
+    counts: []u32,
+    offsets: []u32,
+    hosts: ?[]HostExpert = null,
+    out: []f32,
+    tokens: u32,
+
+    /// Builds one stage over `experts` experts, uploads `gate`'s rows and the
+    /// shared expert, and routes `tokens` tokens through it.
+    fn open(
+        allocator: std.mem.Allocator,
+        harness: *Harness,
+        tokens: u32,
+        experts: u32,
+        gate: []const f32,
+        fixture: *const Fixture,
+    ) !EpStage {
+        assert(experts > 0 and experts <= experts_total);
+        assert(gate.len == @as(usize, experts) * hidden_size);
+        assert(tokens > 0);
+
+        const stream = &harness.stream;
+        var result: EpStage = .{
+            .stage = try Stage.init(tokens, experts, top_k_total),
+            .weights = try ExpertWeights.init(experts),
+            .indices = try allocator.alloc(u32, @as(usize, tokens) * top_k_total),
+            .router_weights = try allocator.alloc(f32, @as(usize, tokens) * top_k_total),
+            .counts = try allocator.alloc(u32, experts),
+            .offsets = try allocator.alloc(u32, experts + 1),
+            .out = try allocator.alloc(f32, @as(usize, tokens) * hidden_size),
+            .tokens = tokens,
+        };
+        try uploadBf16(allocator, stream, &result.stage.gate, gate);
+        try uploadBf16(allocator, stream, &result.stage.shared_gate_up, fixture.shared.gate_up);
+        try uploadBf16(allocator, stream, &result.stage.shared_down, fixture.shared.down);
+        try uploadF32(stream, &result.stage.shared_gate_logit, fixture.shared.gate_logit);
+        try uploadAt(stream, &result.stage.x.raw, 0, std.mem.sliceAsBytes(fixture.x_bf16));
+
+        try result.stage.runDispatch(&harness.kernels, stream, tokens);
+        try downloadSlice(stream, result.indices, &result.stage.indices);
+        try downloadSlice(stream, result.router_weights, &result.stage.router_weights);
+        try downloadSlice(stream, result.counts, &result.stage.expert_counts);
+        try downloadSlice(stream, result.offsets, &result.stage.expert_offsets);
+        return result;
+    }
+
+    fn close(stage: *EpStage, allocator: std.mem.Allocator) void {
+        assert(stage.tokens > 0);
+        assert(stage.out.len == @as(usize, stage.tokens) * hidden_size);
+
+        if (stage.hosts) |hosts| releaseExperts(allocator, hosts);
+        allocator.free(stage.out);
+        allocator.free(stage.offsets);
+        allocator.free(stage.counts);
+        allocator.free(stage.router_weights);
+        allocator.free(stage.indices);
+        stage.weights.deinit();
+        stage.stage.deinit();
+    }
+
+    /// Makes the experts this stage's route selected resident, so a later
+    /// `block` can multiply them.
+    fn prepare(stage: *EpStage, allocator: std.mem.Allocator, harness: *Harness) !void {
+        const stream = &harness.stream;
+        // Fixed arrays rather than allocations: at most `experts_total` ids can
+        // be selected, so the route's distinct set needs no heap at all.
+        var seen = [_]bool{false} ** experts_total;
+        var selected = [_]u32{undefined} ** experts_total;
+        var selected_len: usize = 0;
+        for (stage.indices) |expert| {
+            assert(expert < stage.counts.len);
+            if (!seen[expert]) {
+                seen[expert] = true;
+                selected[selected_len] = expert;
+                selected_len += 1;
+            }
+        }
+        // Non-vacuity: the route the product comparison runs over is non-empty.
+        std.debug.assert(selected_len > 0);
+        stage.hosts = try prepareExperts(
+            allocator,
+            stream,
+            &stage.weights,
+            selected[0..selected_len],
+            stage.counts,
+            stage.offsets,
+        );
+    }
+
+    /// Runs the block's products and its epilogue over the route this stage
+    /// already selected, leaving its output in `out`.
+    ///
+    /// `combine_weights`, when given, replaces the router weights the combine
+    /// adds with: the expert-parallel deployment runs **one** router over the
+    /// whole 512-expert gate on every rank (it is a replicated tensor), so every
+    /// rank combines with the same ten weights, bit for bit. Passing the full
+    /// stage's weights is that deployment; passing null is this stage's own
+    /// 128-row router, which is the comparison that shows what the row count
+    /// alone does to the arithmetic.
+    fn block(
+        stage: *EpStage,
+        harness: *Harness,
+        combine_weights: ?[]const f32,
+    ) !void {
+        assert(stage.hosts != null);
+        assert(stage.tokens > 0);
+
+        const stream = &harness.stream;
+        try stage.stage.runRouted(
+            &harness.kernels,
+            stream,
+            &stage.weights,
+            stage.tokens,
+        );
+        if (combine_weights) |weights| {
+            try std.testing.expectEqual(stage.router_weights.len, weights.len);
+            try uploadF32(stream, &stage.stage.router_weights, weights);
+        }
+        try stage.stage.runShared(&harness.kernels, stream, stage.tokens, .tensor_core);
+        try stage.stage.runCombine(&harness.kernels, stream, stage.tokens);
+        try downloadSlice(stream, stage.out, &stage.stage.out);
+    }
+};
+
+test "one layer on one rank with only its own 128 experts matches the single-rank block" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const tokens: u32 = 4;
+    var fixture = try Fixture.init(allocator, tokens, input_seed);
+    defer fixture.deinit(allocator);
+    // The construction described above the test: the shard's 128 gate rows stay
+    // as they are and every row outside it is 100x smaller, so both stages
+    // select the same ten experts - all of them rank 0's - over their own full
+    // row counts.
+    for (fixture.gate[@as(usize, ep_shard_experts) * hidden_size ..]) |*value| {
+        value.* *= 0.01;
+    }
+    roundToBf16(fixture.gate);
+
+    // The single rank, holding every expert: the block the shard must match.
+    var full = try EpStage.open(
+        allocator,
+        &harness,
+        tokens,
+        experts_total,
+        fixture.gate[0..],
+        &fixture,
+    );
+    defer full.close(allocator);
+    try full.prepare(allocator, &harness);
+    try full.block(&harness, null);
+
+    // Rank 0, holding only its own 128: the same gate rows, the same experts
+    // (ids 0..127, whose weights are seeded by expert id), the same input.
+    var shard = try EpStage.open(
+        allocator,
+        &harness,
+        tokens,
+        ep_shard_experts,
+        fixture.gate[0 .. @as(usize, ep_shard_experts) * hidden_size],
+        &fixture,
+    );
+    defer shard.close(allocator);
+    try shard.prepare(allocator, &harness);
+
+    // (a) The shard combining with **its own** 128-row router's weights. The
+    // selection is one decision (below) and only the ten weights move, because
+    // the logits' 2,560-term f32 accumulation is tiled by row count and not by
+    // k order: the same dot products, summed in a different-numbered tile grid.
+    try shard.block(&harness, shard.router_weights);
+    const own = compareBlocks(full.out, shard.out);
+
+    // The route is one decision on both sides, or the comparison below is
+    // against a different set of experts and proves nothing.
+    try std.testing.expectEqualSlices(u32, full.indices, shard.indices);
+    std.debug.assert(full.indices.len == shard.indices.len);
+    var in_shard: usize = 0;
+    for (full.indices) |expert| {
+        if (expert < ep_shard_experts) in_shard += 1;
+    }
+    try std.testing.expectEqual(full.indices.len, in_shard);
+
+    const weight_gap = compareBlocks(full.router_weights, shard.router_weights);
+
+    // (b) The shard combining with the weights the deployment's replicated
+    // router gives every rank: one 512-row router, so every rank holds the same
+    // ten weights. Here the products must be **bit-identical**, because nothing
+    // in a token's product depends on which other experts the rank holds.
+    try shard.block(&harness, full.router_weights);
+    const replicated = compareBlocks(full.out, shard.out);
+
+    std.debug.print(
+        "EP one layer: {d} tokens, {d} experts resident on the rank that owns " ++
+            "{d} of {d} - route identical; own 128-row router: {d} of {d} " ++
+            "weights differ by <= {e:.3}, {d} of {d} products differ, " ++
+            "relative {e:.3}; replicated router: {d} of {d} products differ\n",
+        .{
+            tokens,
+            shard.hosts.?.len,
+            ep_shard_experts,
+            experts_total,
+            weight_gap.differing,
+            full.router_weights.len,
+            weight_gap.max_abs,
+            own.differing,
+            full.out.len,
+            own.relative(),
+            replicated.differing,
+            full.out.len,
+        },
+    );
+
+    // The gate: with the router weights the deployment actually has, the
+    // expert-parallel decomposition is bit-identical, and that is what the
+    // comparison is stated against. The own-router column is reported, not
+    // gated: it is a fact about one kernel's tiling, and it is one f32 ulp of a
+    // weight whose magnitude is <= 1 (max|d| 1.5e-8 is 0.25 ulp), so it cannot
+    // be a wrong answer.
+    try std.testing.expectEqual(@as(usize, 0), replicated.differing);
+    try std.testing.expect(replicated.max_reference > 0.0);
+    // Non-vacuity for the reported column: the difference that is reported is a
+    // real, non-zero f32 quantity and not an artefact of comparing zeros.
+    try std.testing.expect(own.differing > 0);
+    try std.testing.expect(weight_gap.max_abs <= one_ulp_f32);
+    try std.testing.expect(own.relative() <= ep_block_relative);
+}
+
+/// One f32 ulp at 1.0: 2^-23. The largest gap a router weight can carry from
+/// the same dot product summed in a different tile grid.
+const one_ulp_f32: f64 = 1.0 / 8_388_608.0;
+
+/// Band on the reported own-router comparison: the products sum ten terms whose
+/// weights differ by at most one ulp, so the output's relative move is bounded
+/// by that ulp composed over the sum. 1e-6 is 8.4 ulp, and it is ~2,000x
+/// tighter than the W4A4 block's own 2e-2 gate.
+const ep_block_relative: f64 = 1e-6;
+
+/// How two blocks differ: the count of differing f32 bit patterns, the largest
+/// absolute gap, and the largest magnitude compared against.
+const BlockGap = struct {
+    differing: usize,
+    max_abs: f64,
+    max_reference: f64,
+
+    fn relative(gap: BlockGap) f64 {
+        assert(gap.max_reference >= 0.0);
+        if (gap.max_reference > 0.0) {
+            return gap.max_abs / gap.max_reference;
+        } else {
+            return std.math.inf(f64);
+        }
+    }
+};
+
+fn compareBlocks(expected: []const f32, actual: []const f32) BlockGap {
+    assert(expected.len == actual.len);
+    assert(expected.len > 0);
+
+    var gap = BlockGap{ .differing = 0, .max_abs = 0.0, .max_reference = 0.0 };
+    for (expected, actual) |reference, value| {
+        if (@as(u32, @bitCast(reference)) != @as(u32, @bitCast(value))) {
+            gap.differing += 1;
+        }
+        const distance = @abs(@as(f64, reference) - @as(f64, value));
+        if (distance > gap.max_abs) gap.max_abs = distance;
+        if (@abs(@as(f64, reference)) > gap.max_reference) {
+            gap.max_reference = @abs(@as(f64, reference));
+        }
+    }
+    return gap;
 }

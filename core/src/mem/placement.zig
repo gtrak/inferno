@@ -926,7 +926,20 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
         // -6,132 for I-083's union buffers, the same term the `.slot` layout
         // takes: they are the same buffers either way, and +3,788 for I-084's
         // capped 32,816-row ones.
-        .expert => 50_348,
+        //
+        // **+7,100 at I-097, and it is the term that made `.expert` unwritable.**
+        // The 50,348 above was measured at **70 tokens**, which is the chunk this
+        // layout carried before I-084 capped the union gather at `16 x slots` and
+        // I-096 added the grouped decode GEMV's group table; its own chunk is now
+        // `fitsBudget`'s **59**, and the per-token buffers round differently at a
+        // different token count (`moe_expert_out` alone is 512 rows x 59 tokens
+        // against 512 x 70, and every per-token buffer rounds on its own).
+        // Measured against the exact buffer table at 59 tokens, the terms above
+        // sum to 486,227,864 B and the carve spends **486,285,312 B**, so the
+        // reservation was 7,100 B short at *every* context and, at 1,092 B past a
+        // whole page, was not an allocation `DeviceBuffer.allocate` would even
+        // accept. That is the `StateArenaFull` I-085 recorded for this plan.
+        .expert => 57_448,
     };
 }
 
@@ -942,7 +955,7 @@ pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
 ///
 /// **The expert-parallel deployment's chunk is still derived from the budget**,
 /// because it keeps the `[num_experts]` combine shape: 5.1 MiB more per token
-/// buys it 70 tokens of the same 488.6 MB, not 448. That is the cost of the
+/// buys it 59 tokens of the same 488.6 MB, not 448. That is the cost of the
 /// expert-id addressing its gather needs, and it is why this is a decision per
 /// layout rather than one number.
 pub fn prefillChunkTokens(layout: CombineLayout) u32 {
@@ -1765,7 +1778,10 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
     // up to pay for it (67 -> 59 tokens; see the derivation above).
     // +4,096 B at I-096: the grouped decode GEMV's 1,200-byte group table plus
     // its page rounding, which soaks a further 2,896 B of alignment term.
-    try std.testing.expectEqual(@as(u64, 1_745_847_364), rank.state_bytes);
+    // +7,100 B at I-097: `forwardScratchAlignment(.expert)`, measured at this
+    // layout's own 59-token chunk instead of the 70-token one I-083 left behind.
+    // Too small a slab stride to move the hot count (2,613,248 B).
+    try std.testing.expectEqual(@as(u64, 1_745_854_464), rank.state_bytes);
     try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
         @as(u32, 2_611),
@@ -2219,5 +2235,25 @@ test "a product's combine address is the layout's, and tiles the rows it sized" 
         } else {
             try std.testing.expectEqual(rows, experts);
         }
+    }
+}
+
+test "each layout's forward region is a whole number of pages" {
+    // I-097. The carve spends a sum of **rounded** allocations, so every term it
+    // is reserved must be a page multiple or the reservation is not even
+    // something `DeviceBuffer.allocate` will accept — which is what `.expert`
+    // refused with before the alignment term was measured at its own 59-token
+    // chunk (`forwardScratchAlignment`). This is the cheap half of that
+    // property: device-free, so a machine with no card still catches a term that
+    // stops rounding.
+    for ([_]CombineLayout{ .slot, .expert }) |layout| {
+        const bytes = forwardBufferBytes(layout);
+        try std.testing.expect(bytes > 0);
+        try std.testing.expectEqual(@as(u64, 0), bytes % page_bytes);
+        // And the reservation it is one term of: KV + state at the context the
+        // campaign is quoted at.
+        const reserved = kvBytesPerRank(max_context_tokens) +
+            stateBytesPerRank(max_context_tokens, layout);
+        try std.testing.expectEqual(@as(u64, 0), reserved % page_bytes);
     }
 }
