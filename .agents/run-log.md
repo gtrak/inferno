@@ -1841,3 +1841,42 @@ bit-identical outputs against the non-aliased build across contexts. Filed as I-
 chunk rising 9.1×, which means **9.1× fewer slabs per token** in principle.
 
 Verified: full gate `tier FULL`, exit 0, guard bands on, real-checkpoint suite green.
+
+## Stage 83 — prefill 56.6 → 75.22 tok/s (+32.9 %) at the widest chunk that executes, and a 4× mismatch that *is* a blocker (I-117, lane CM)
+
+**The blocker first, because it decides the rung.** The arena derives a **4,096-token** chunk, and the forward body cannot take it: `loaded.zig:152` declares
+**`token_bound_max = 1024`**, and `runForwardIds` asserts it at 5089 immediately before `var sequence: [token_bound_max]i64`. Measured, not read:
+
+| ids passed | result |
+|---|---|
+| 1,024 | reported |
+| **1,025** | `thread panic: reached unreachable code`, **exit 134** |
+| **4,096** | same, after load, at the warm-up sample |
+
+So the executable ceiling is exactly **1,024**, the arena's chunk is **4× wider than the forward can execute**, and — worse — **the ABI accepts `count` up to 4,096 at `loaded.zig:10574` and then panics *inside* the C
+ABI** instead of returning a code. That is the rule-1b failure mode (no panic across the C ABI). It is unreachable in production only because the shipped sequence path chunks by
+`min(tokens_max, logits_rows=66) = 66`, which is why the ids gate still passes.
+
+**What the arena bought anyway, measured at 1,024:**
+
+| chunk (one forward) | median | ms/token | tok/s | p10 / p90 |
+|---:|---:|---:|---:|---|
+| 448 (stage 63 baseline) | 7,915.212 ms | 17.668 | 56.6 | — |
+| **1,024 (this lane)** | **13,613.472 ms** | **13.294** | **75.22** | 13.231 / 13.457 |
+| 4,096 | — | **not executable** | — | — |
+
+**−24.8 % ms/token, ×1.329 tok/s.** Six samples, `outcome=reported`, fingerprints equal.
+
+**The tier stream fell and then hid completely:** **31.3 MB/token** (from 55.4, **−43.5 %**), moves/token **20.04 → 11.35**, and **exposed 0.0 ms of a 4.6 ms span — 100 % hidden** (it was 53 % hidden at
+448). At this chunk prefill is **compute-bound** and the tier is fully pipelined under it.
+
+**Why it did not amortise by 1/chunk, measured:** the **3.32 GB arena took the fetch pool from 3,174 → 1,947 slabs**, so moves/token fell **1.77×** for a **2.29×** chunk instead of 2.29×.
+**The arena bought scratch with pool coverage** — a real trade that needs its own optimum, not a free win.
+
+**`assemble_ns` tracks moves, not tokens**: 2.1 ms/token = **185 µs/move** (2.77 MB slab image ⇒ 15 GB/s of memcpy), and it is **46 % of the tier wall**. So host assembly, not the wire, is now the
+fetch's own bottleneck.
+
+**A reusable measurement finding:** the four wall runs that died tonight on `load_average.one` were dying because the **checkpoint load's own CPU spike decays under the samples**. `--warmup 12` lets
+it decay *before* the before-fingerprint, and the window is then fingerprint-stable. That is the mechanism any future prefill lane needs.
+
+**Not run:** `real_quality` — runnable (its chunk is 66) but the two-run budget went to the blocker. No KL number for the arena change yet.
