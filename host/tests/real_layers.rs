@@ -441,9 +441,16 @@ fn check_one_forward(model: &mut LoadedModel) {
     );
 }
 
-/// A forward over more ids than the state's token bound is refused, not
-/// truncated: the carve is sized for a bound and a longer prefill would write
-/// past its buffers.
+/// A forward over more ids than the state's context is refused, not truncated:
+/// the carve is sized for a context and a longer prefill would write past the KV
+/// arena.
+///
+/// **`prefill_limits.chunk_tokens` is no longer this bound (I-113b).** That
+/// field answers the widest chunk a caller may ask for *and read every logits
+/// row of*, which is now the head's window (`forward_arena.logits_rows`), while
+/// the forward itself runs at the chunk the card's free VRAM derived — up to the
+/// PLE block's ceiling. So the refusal worth pinning here is the context, which
+/// is still one number and still the arena's.
 fn check_forward_refuses_the_wrong_shape(model: &mut LoadedModel) {
     // The bound is the state's own, **asked for** rather than assumed. It was
     // a hard-coded 67 here, from the 66-token carve; stage 32 moved the bound
@@ -455,15 +462,15 @@ fn check_forward_refuses_the_wrong_shape(model: &mut LoadedModel) {
         .expect("the model states the forward bound its scratch was sized for");
     assert!(
         limits.chunk_tokens > 1,
-        "a {}-token bound is not a forward bound",
+        "a {}-token logits window is not a chunk",
         limits.chunk_tokens
     );
-    let too_long = vec![9707u32; limits.chunk_tokens as usize + 1];
+    let too_long = vec![9707u32; limits.context_tokens as usize + 1];
     assert!(
         model.forward_ids(&too_long).is_err(),
-        "a {}-id forward must be refused by the {}-token bound",
+        "a {}-id forward must be refused by the {}-token context",
         too_long.len(),
-        limits.chunk_tokens,
+        limits.context_tokens,
     );
 }
 

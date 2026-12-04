@@ -665,146 +665,155 @@ pub const num_experts_per_tok: u32 = 10;
 /// overrides the split for a measurement.
 pub const hot_slab_preferred: u32 = num_experts_per_tok * layer_count;
 
-/// The reservation the 66-token bound already spent: 488,628,224 B at
-/// 7.06 MiB/token. It is the reference `fitsBudget` divides, so the open-time
-/// print can show how many tokens of the new per-token term those bytes would
-/// have carried, beside what the plan's chunk actually costs.
-pub const forward_scratch_budget: u64 = 488_628_224;
+/// The chunk the arithmetic tests pin.
+///
+/// On the load path the chunk is **derived** from a rank's measured free VRAM
+/// (`placeMeasured`), which is useless in a test that computes `vram` from the
+/// state term the chunk itself moves. Those tests pin the chunk instead, which
+/// is also a supported input (`MeasuredSet.chunk_tokens`), so they keep testing
+/// the rule they were written for.
+const dense_chunk: u32 = 448;
 
-/// Bytes one token of forward scratch costs after the right-sizing, **without**
-/// the combine buffer (which `forwardScratchPerToken` adds from the layout).
-///
-/// **Measured, not derived**: `model/state.zig`'s carve asserts the total of
-/// what it allocated equals `forwardBufferBytes(layout)`, so a buffer added
-/// without a term here fails at the first load instead of under-reserving the
-/// region. What one token is: every per-token activation (hyper, the GDN and
-/// attention activations, the routed gate/up/act scratch, the 2,048-wide router
-/// logits), plus one **full-vocabulary f32 logits row**, 248,320 x 4 = 993,280 B,
-/// which is 58 % of the term on its own.
-///
-/// The two shapes that were right-sized: the combine buffer was
-/// `num_experts x hidden x 4` = 5,242,880 B/token against `top_k`'s 102,400, and
-/// the bf16 head row was a row per token when one row is staging, not a result.
-///
-/// One later addition, and it is tiny: the routed MoE's pair plan (`moe_route`,
-/// two `u32` rows per (token, slot) pair, the gather and the scatter the
-/// row-batched GEMV reads) is 2 x 10 x 4 = **80 B/token**.
-///
-/// **One term left it (I-076 step 3).** The routed MoE's gate/up product and
-/// its `silu` activation were 7,680 B/token here; the grouped W4A4 prefill path
-/// sizes them by one **batch** of gathered rows instead, so they are
-/// `forwardGroupedRowBytes`'s term now and the constant dropped by exactly that
-/// 7,680 B. Counting them twice would have reserved 3,440,640 B more than the
-/// carve spends, which the carve's equality assert caught at the first load.
-pub const forward_scratch_base_per_token: u64 = 1_460_200;
+/// The token bound the pre-arena scratch budget carried, kept as the reference
+/// the arena's own chunk is quoted against in reports and tests.
+const dense_chunk_reference: u32 = 448;
 
-/// Bytes one token of forward scratch costs at `layout`'s combine shape.
-pub fn forwardScratchPerToken(layout: CombineLayout) u64 {
-    assert(forward_scratch_base_per_token > 0);
-    assert(expert_hidden > 0);
-
+/// Gathered combine rows one forward addresses at `layout`: the routed
+/// product's row count, which is what the plan's `moe_expert_out` claim is
+/// sized by.
+pub fn combineRows(layout: CombineLayout) u32 {
     const rows = layout.rows(experts_total, num_experts_per_tok);
-    return forward_scratch_base_per_token +
-        @as(u64, rows) * expert_hidden * @sizeOf(f32);
+    assert(rows > 0);
+    return rows;
 }
 
-/// Bytes `rows` gathered rows' FP4 activation fragments occupy for a
-/// `width`-wide contraction: `pack_nvfp4.activationFragmentWords`, the layout
-/// `moe_quantize_gathered` writes and `moe_grouped_gemm_inplace` reads.
-pub fn groupedFragmentBytes(rows: u32, width: u32) u64 {
-    assert(rows > 0 and rows % moe.mma_rows == 0);
-    assert(width > 0);
-
-    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
-    return pack_nvfp4.activationFragmentWords(rows, padded) * @sizeOf(u32);
-}
-
-/// Bytes the same rows' FP4 block scales occupy.
-pub fn groupedScaleBytes(rows: u32, width: u32) u64 {
-    assert(rows > 0 and rows % moe.mma_rows == 0);
-    assert(width > 0);
-
-    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
-    return pack_nvfp4.activationScaleWords(rows, padded) * @sizeOf(u32);
-}
-
-/// Bytes one gathered row of the grouped MMA's scratch costs.
+/// The geometry the arena plans against on the real checkpoint.
 ///
-/// The engine's W4A4 prefill path keeps four f32 products and two quantised
-/// operands per gathered row: the `[row][gate | up]` product, its `silu`
-/// activation, the down projection in gathered order, and the two stages'
-/// activation fragments and scales. Per row the fragments are `width / 2`
-/// bytes and the scales `width / 8`, which is what the 16-row tile's
-/// `activationFragmentWords`/`activationScaleWords` divide out to.
-pub fn forwardGroupedRowBytes() u64 {
-    assert(expert_hidden % moe.mma_rows == 0);
-    assert(expert_intermediate % moe.mma_rows == 0);
-
-    const products = @as(u64, 2 * expert_intermediate + expert_intermediate +
-        expert_hidden) * @sizeOf(f32);
-    return products + operandBytes(expert_hidden) + operandBytes(expert_intermediate);
+/// `forward_arena.Geometry.fromConfig` is the derivation the forward uses; this
+/// is the same numbers stated once so a reservation can be sized on the load
+/// path, where no config is in hand. `model/loaded.zig`'s state grid asserts the
+/// two agree for the shipped config, so this cannot become a second geometry.
+pub fn checkpointGeometry() forward_arena_module.Geometry {
+    const geo = forward_arena_module.checkpointGeometry();
+    assert(geo.hidden > 0);
+    assert(geo.vocab > 0);
+    return geo;
 }
 
-/// Bytes one gathered row's fragment and scale words occupy for `width`.
-fn operandBytes(width: u32) u64 {
-    assert(width > 0);
-    assert(width % moe.mma_rows == 0);
-
-    const rows = moe.mma_rows;
-    const bytes = groupedFragmentBytes(rows, width) + groupedScaleBytes(rows, width);
-    assert(bytes % rows == 0);
-    return bytes / rows;
-}
-
-/// Gathered rows one batch of the grouped MMA covers at `tokens`: the routed
-/// expert path's own bound (`moe.batchRowsUpper`), because the slab tier holds
-/// `top_k` experts at a time and the batch's row space is reused.
-pub fn forwardGroupedRows(tokens: u32) u32 {
+/// Bytes one rank's forward activation buffers occupy at `tokens`.
+///
+/// **This is the arena's own plan, not a second sum.** The region is the
+/// high-water mark over the forward's sixteen phases (I-113), so the
+/// reservation, the carve's equality assert and the arena's placement all read
+/// one number: `forward_arena.plan(...).total`. A buffer added without a claim
+/// fails to exist at all, and a claim whose lifetime is wrong fails the
+/// read-before-write guard on the first forward rather than under-reserving a
+/// region nobody re-measures.
+pub fn forwardBufferBytesAt(layout: CombineLayout, tokens: u32) u64 {
     assert(tokens > 0);
+    assert(combineRows(layout) > 0);
 
-    return moe.batchRowsUpper(tokens, num_experts_per_tok, num_experts_per_tok);
+    return forward_arena_module.plan(
+        checkpointGeometry(),
+        tokens,
+        combineRows(layout),
+    ).total;
 }
 
-/// Gathered rows one layer's grouped schedule spans at `tokens`: every batch's
-/// padded rows, one after another, in the order the batches run.
-pub fn forwardGroupedScheduleRows(tokens: u32) u32 {
+/// Bytes one more token costs in the arena at `tokens`: the plan's own slope,
+/// not a restated per-token sum.
+pub fn forwardPerToken(layout: CombineLayout, tokens: u32) u64 {
+    assert(tokens > 1);
+
+    return forward_arena_module.perToken(
+        checkpointGeometry(),
+        combineRows(layout),
+        tokens,
+    );
+}
+
+/// The widest chunk the forward may run, whatever VRAM is free.
+///
+/// Not taste: `kernels/ple.zig`'s `Block` refuses a token capacity above its
+/// own `tokens_max`, and the PLE block's per-token buffers are allocated for
+/// that capacity. A chunk derived past this bound would be refused at
+/// `openPle` after the whole checkpoint had been copied in.
+pub fn chunk_tokens_max() u32 {
+    const bound = @import("../kernels/ple.zig").tokens_max;
+    assert(bound > 0);
+    assert(bound <= max_context_tokens);
+    return bound;
+}
+
+/// The chunk the forward can afford out of `room_bytes` of free VRAM.
+///
+/// A search, not a division: the arena's total is monotone in the token bound
+/// (pinned by a test in `forward_arena.zig`) but not linear — the peak moves
+/// between phases and every claim rounds — and the PLE block beside it grows
+/// with the bound as well. So: step by `chunk_search_step` while the pair fits,
+/// then by one, and never return less than one token (a card that cannot hold
+/// one token is `vram_below_resident_set`'s finding, not a silent clamp).
+pub fn chunkForRoom(room_bytes: u64, layout: CombineLayout) u32 {
+    assert(combineRows(layout) > 0);
+
+    const fits = struct {
+        fn at(room: u64, shape: CombineLayout, tokens: u32) bool {
+            return forwardBufferBytesAt(shape, tokens) +
+                pleBlockGrowth(tokens) <= room;
+        }
+    }.at;
+    const bound = chunk_tokens_max();
+    var tokens: u32 = 1;
+    while (tokens < bound) {
+        // Clamped, not `tokens + step`: an unclamped step walked past the bound
+        // (4096 -> 4097) and tripped this function's own ceiling.
+        const next = @min(bound, tokens + chunk_search_step);
+        if (!fits(room_bytes, layout, next)) break;
+        tokens = next;
+    }
+    while (tokens < bound and fits(room_bytes, layout, tokens + 1)) {
+        tokens += 1;
+    }
+    assert(tokens >= 1);
+    assert(tokens <= bound);
+    return tokens;
+}
+
+/// Tokens `chunkForRoom` advances by while the coarse search is still fitting.
+/// The arena's slope is ~312 KB/token, so 16 tokens is ~5 MB: far above any
+/// per-claim rounding jump, and 16x cheaper than a one-token walk.
+const chunk_search_step: u32 = 16;
+
+/// Bytes the PLE block costs at `tokens` **over** the 66-token baseline the
+/// 88 MiB workspace was measured at.
+pub fn pleBlockGrowth(tokens: u32) u64 {
     assert(tokens > 0);
+    assert(ple_workspace_tokens > 0);
 
-    return moe.rowsUpper(tokens, num_experts_per_tok, experts_total);
+    const grown = pleBlockBytes(tokens);
+    const measured = pleBlockBytes(ple_workspace_tokens);
+    if (grown <= measured) {
+        return 0;
+    } else {
+        assert(grown > measured);
+    }
+    return grown - measured;
 }
 
-/// Row tiles one layer's grouped schedule holds.
-pub fn forwardGroupedScheduleTiles(tokens: u32) u32 {
-    const rows = forwardGroupedScheduleRows(tokens);
-    assert(rows % moe.mma_rows == 0);
-
-    return rows / moe.mma_rows;
-}
-
-/// Bytes the grouped MMA's per-batch scratch occupies at `tokens`.
-pub fn forwardGroupedBytes(tokens: u32) u64 {
-    assert(forwardGroupedRows(tokens) > 0);
-
-    return @as(u64, forwardGroupedRows(tokens)) * forwardGroupedRowBytes();
-}
-
-/// Bytes one layer's grouped schedule occupies: the gather and the combine
-/// destination per gathered row, and three words per row tile.
-pub fn forwardGroupedScheduleBytes(tokens: u32) u64 {
-    assert(forwardGroupedScheduleRows(tokens) > 0);
-    assert(forwardGroupedScheduleTiles(tokens) > 0);
-
-    return (@as(u64, forwardGroupedScheduleRows(tokens)) * 2 +
-        @as(u64, forwardGroupedScheduleTiles(tokens)) * 3) * @sizeOf(u32);
-}
+/// The token bound the forward's 88 MiB workspace was measured at: the PLE
+/// block's per-token buffers were 19.7 MB of it (I-031 M2).
+pub const ple_workspace_tokens: u32 = 66;
 
 /// Bytes one batch's weight tables occupy: six `u64` bases (the weight and the
 /// scale of gate, up and down) and three `f32` per-tensor scales, one per
 /// expert the batch holds.
 ///
-/// The tables are keyed by the expert's **slot in this batch**, because the
-/// slab tier's device slot for an expert moves with every eviction, so a group
-/// is `capacity` entries wide and there is one group per batch.
+/// The executor's schedule layout reads this (`exec.zig` writes each batch's
+/// tables at `table_index * stride`), and the arena's `moe_grouped_tables`
+/// claim is the maximum of it over every batch width the pool can present. One
+/// formula, two readers: the arena cannot import this module (this module
+/// imports it), so `forward_arena.groupedTableBytes` states the same arithmetic
+/// and a test here pins the two together.
 pub fn forwardGroupedTableStride(capacity: u32) u64 {
     assert(capacity > 0);
     assert(capacity <= num_experts_per_tok);
@@ -812,233 +821,6 @@ pub fn forwardGroupedTableStride(capacity: u32) u64 {
     const bases = @as(u64, capacity) * 6 * @sizeOf(u64);
     const scales = @as(u64, capacity) * 3 * @sizeOf(f32);
     return std.mem.alignForward(u64, bases + scales, @sizeOf(u64));
-}
-
-/// Bytes the per-batch weight tables occupy, over **every** batch width the
-/// pool can present: a narrower pool makes the batches more numerous as well as
-/// shallower, so the bound is the maximum of the two effects rather than the
-/// value at `num_experts_per_tok`.
-pub fn forwardGroupedTableBytes() u64 {
-    assert(experts_total > 0);
-    assert(num_experts_per_tok > 0);
-
-    var bytes: u64 = 0;
-    var capacity: u32 = 1;
-    while (capacity <= num_experts_per_tok) : (capacity += 1) {
-        const batches = (experts_total + capacity - 1) / capacity;
-        bytes = @max(bytes, @as(u64, batches) * forwardGroupedTableStride(capacity));
-    }
-    assert(bytes > 0);
-    return bytes;
-}
-
-/// Bytes the grouped decode GEMV's group table occupies: one `F32Group` record
-/// per expert for each of gate, up and down. The record size is `kernels/
-/// gemv.zig`'s `f32_group_bytes`, which is asserted equal to the CUDA struct's
-/// `sizeof` on both sides of the ABI, so the plan cannot drift from the kernel.
-pub fn forwardGemvGroupBytes() u64 {
-    assert(num_experts_per_tok > 0);
-    assert(gemv.f32_group_bytes > 0);
-
-    return @as(u64, 3) * num_experts_per_tok * gemv.f32_group_bytes;
-}
-
-/// Bytes of forward scratch that do not scale with the token bound: one bf16
-/// head row (staging, not a result), the argmax cells, the selected-slot query
-/// gathers, the two hit tables, the routed MoE's weight tables, the n-gram id
-/// stream and the mRoPE position grid.
-///
-/// **The gathers are sized for a union (I-083), and for the worst one (I-084).**
-/// `gathered_key`, `gathered_value` and `gather_index` hold
-/// `attention.unionSlotsOf` rows instead of one row's `slots`, because past 2,051
-/// visible tokens a prefill batch shares the union of its rows' selections, and
-/// `selection_mask` is the per-row bitmap over that union — a buffer that did not
-/// exist before. That count is now a **constant**, `16 x slots`:
-///
-/// | buffer | was (I-082) | is | raw growth |
-/// |---|---|---:|---:|
-/// | `gathered_key` | 2,051 x 512 x 2 = 2,100,224 | 32,816 x 512 x 2 = 33,603,584 | 31,503,360 |
-/// | `gathered_value` | same | same | 31,503,360 |
-/// | `gather_index` | 2,051 x 4 = 8,204 | 32,816 x 4 = 131,264 | 123,060 |
-/// | `selection_mask` | - | 16 x ceil(32,816/32) x 4 = 65,664 | 65,664 |
-/// | | | | **63,195,444** |
-///
-/// The page rounding on those four moves from 4,084 B to 7,872 B (index 135,168,
-/// mask 69,632), so the gathers' exact rise from the I-082 constant is
-/// 63,199,232 B: 4,743,168 -> 67,138,400 before one correction.
-///
-/// **That correction is `rope_positions`.** The old constant carried the
-/// position grid's 16,384 B at the 4,096-token context it was measured at —
-/// that is what the probe shows: adding the grid as its own term overshoots the
-/// 4,096 carve by exactly 16,384 B. The grid scales with the **arena**, so it is
-/// now itemised there (`ropePositionsBytesPerRank`, inside `stateBytesPerRank`)
-/// and comes out here, which is what makes both contexts reproduce exactly.
-/// So: 67,138,400 - 16,384 = **67,922,228**.
-///
-/// **Why the arena is not the bound (I-083's defect, I-084's fix).** A union holds
-/// at most `prefill_mma_rows` rows' lists, and the indexer caps each list at
-/// `slots` = `budget + ratio - 1` = 2,051 entries — the saturation I-081 measured
-/// at `visible > 2051` — so no batch can need more than `16 x 2,051 = 32,816`
-/// rows at **any** context. Sizing them by `min(16 x slots, arena_length)` instead
-/// grew the three gathers with the context while this constant stood still: at
-/// 262,144 a real-config carve spent 60,030,976 B more than the formula
-/// (58,998,784 B of union gather at 32,816 rows plus 1,032,192 B of
-/// `rope_positions`, which is context-scaled and now has its own term), i.e. 22
-/// fewer expert slabs than the 256 K rows promise, and `State.bind`'s carve
-/// equality refused the region at the user's own target context. Measured after
-/// the cap and the grid's term, the carve reproduces this term byte for byte at
-/// **both** 4,096 and 262,144.
-pub const forward_scratch_fixed: u64 = 67_922_228;
-
-/// The indexer's streaming score band, per token: `score_group_blocks` f32
-/// values, `kernels/attention.zig`'s `indexerScoreBytes`.
-pub const forward_scores_per_token: u64 = 131_072;
-
-/// Tokens at which the score band caps: it holds `min(tokens, 256)` rows.
-pub const forward_scores_tokens_max: u32 = 256;
-
-/// Bytes the indexer's streaming score band occupies at `tokens`.
-pub fn forwardScoresBytes(tokens: u32) u64 {
-    assert(tokens > 0);
-    assert(forward_scores_per_token > 0);
-
-    const rows = @min(tokens, forward_scores_tokens_max);
-    assert(rows > 0);
-    return @as(u64, rows) * forward_scores_per_token;
-}
-
-/// Bytes `push`'s per-buffer 4096 rounding adds at `layout`'s chunk.
-///
-/// Each of the forward's buffers is rounded up to a whole page, so the region is
-/// the sum of the rounded sizes rather than the rounded sum. It is the one term
-/// a formula cannot produce, so it is **measured** — once per layout, at the
-/// chunk that layout runs — and the carve's equality assert is what keeps it
-/// honest.
-pub fn forwardScratchAlignment(layout: CombineLayout) u64 {
-    assert(forward_scratch_fixed > 0);
-
-    return switch (layout) {
-        // Measured on the loaded single-rank forward at 448 tokens: the carve
-        // spent 741,761,024 B against the formula's 741,747,200 B. The routed
-        // MoE's pair-plan buffer (`moe_route`, 35,840 B at this chunk) added its
-        // own 4,096-rounding - the load was 1,024 B short at the old term, and
-        // 36,864 B of real growth against the raw 35,840 B is exactly that.
-        //
-        // Re-measured at I-076 step 3, whose seven grouped buffers re-round:
-        // the carve spent 830,939,136 B against the formula's 830,914,848 B,
-        // so 24,288 B (+9,440).
-        //
-        // I-083's union buffers move this term by -6,132: at a 4,096-token arena
-        // the gathers were 4,194,304 B each (exactly 1,024 pages, up from
-        // 2,101,248 B at 513 pages), `gather_index` 16,384 B (4 pages, up from
-        // 12,288) and `selection_mask` 8,192 B, which is already two pages. So
-        // the buffer set rounds *better* than the 2,051-row one it replaced:
-        // 4,198,400 B of rounded growth against 4,204,532 B of raw growth
-        // (`forward_scratch_fixed`).
-        //
-        // I-084 caps the union count at `16 x slots`, so it no longer follows the
-        // arena: the gathers are 33,603,584 B each (8,204 pages exactly),
-        // `gather_index` 131,264 B (33 pages, 135,168) and `selection_mask`
-        // 65,664 B (17 pages, 69,632). The per-buffer rounding rises 3,788 B, so
-        // 18,156 -> 26,028. The carve's equality assert is what a wrong value
-        // fails on, and it reproduces the carve exactly at 4,096 **and** at
-        // 262,144.
-        //
-        // +2,896 at I-096: the grouped decode GEMV's group table is 1,200 B of
-        // raw `F32Group` records, which `push` rounds to one page.
-        .slot => 28_924,
-        // Measured against the exact buffer table at 70 tokens, the bound this
-        // layout's own bytes fit; `moe_route` is 80 B/token here too, which
-        // rounds 5,600 B to 8,192 (+2,592).
-        //
-        // -6,132 for I-083's union buffers, the same term the `.slot` layout
-        // takes: they are the same buffers either way, and +3,788 for I-084's
-        // capped 32,816-row ones.
-        //
-        // **+7,100 at I-097, and it is the term that made `.expert` unwritable.**
-        // The 50,348 above was measured at **70 tokens**, which is the chunk this
-        // layout carried before I-084 capped the union gather at `16 x slots` and
-        // I-096 added the grouped decode GEMV's group table; its own chunk is now
-        // `fitsBudget`'s **59**, and the per-token buffers round differently at a
-        // different token count (`moe_expert_out` alone is 512 rows x 59 tokens
-        // against 512 x 70, and every per-token buffer rounds on its own).
-        // Measured against the exact buffer table at 59 tokens, the terms above
-        // sum to 486,227,864 B and the carve spends **486,285,312 B**, so the
-        // reservation was 7,100 B short at *every* context and, at 1,092 B past a
-        // whole page, was not an allocation `DeviceBuffer.allocate` would even
-        // accept. That is the `StateArenaFull` I-085 recorded for this plan.
-        .expert => 57_448,
-    };
-}
-
-/// Tokens one forward covers at `layout`, and the reason the two layouts differ.
-///
-/// **The single-rank deployment's chunk is the plan's input; the bytes are its
-/// output.** 448 tokens x 10 router picks over ~350 distinct experts per layer
-/// is 12.8 tokens per expert, inside the 8-16 band the grouped NVFP4 tiles want,
-/// against 1.9 at the old 66-token bound. It was 66 while one token cost 7.06
-/// MiB — 5.00 MiB of that a `[512 experts][token][hidden]` combine buffer of
-/// which the loaded forward writes ten rows; I-051 right-sized it and the bf16
-/// head staging row, so one token is now 1.50 MiB.
-///
-/// **The expert-parallel deployment's chunk is still derived from the budget**,
-/// because it keeps the `[num_experts]` combine shape: 5.1 MiB more per token
-/// buys it 59 tokens of the same 488.6 MB, not 448. That is the cost of the
-/// expert-id addressing its gather needs, and it is why this is a decision per
-/// layout rather than one number.
-pub fn prefillChunkTokens(layout: CombineLayout) u32 {
-    assert(prefill_slot_chunk_tokens > 0);
-    assert(forwardScratchPerToken(layout) > 0);
-
-    const bound: u32 = switch (layout) {
-        .slot => prefill_slot_chunk_tokens,
-        .expert => fitsBudget(layout),
-    };
-    assert(bound > 0);
-    assert(bound <= max_context_tokens);
-    return bound;
-}
-
-/// The single-rank chunk the plan asks for; see `prefillChunkTokens`.
-pub const prefill_slot_chunk_tokens: u32 = 448;
-
-/// How many tokens `forward_scratch_budget` carries at `layout`. The other
-/// direction of the same arithmetic, so the open-time print can show both.
-pub fn fitsBudget(layout: CombineLayout) u32 {
-    assert(forward_scratch_budget > forward_scratch_fixed);
-    assert(forwardScratchPerToken(layout) > 0);
-
-    var tokens: u32 = 1;
-    while (tokens < max_context_tokens and
-        forwardBufferBytesAt(layout, tokens + 1) <= forward_scratch_budget)
-    {
-        tokens += 1;
-    }
-    assert(tokens >= 1);
-    assert(forwardBufferBytesAt(layout, tokens) <= forward_scratch_budget);
-    return tokens;
-}
-
-/// Bytes one rank's forward activation buffers occupy at `tokens`.
-///
-/// The terms `model/state.zig`'s carve spends: every per-token activation, the
-/// indexer's score band at its own cap, the token-independent buffers, and the
-/// per-buffer page rounding. It does not depend on the context; the mRoPE tables
-/// beside it do.
-pub fn forwardBufferBytesAt(layout: CombineLayout, tokens: u32) u64 {
-    assert(tokens > 0);
-    assert(layout.rows(experts_total, num_experts_per_tok) > 0);
-
-    return forwardScratchPerToken(layout) * @as(u64, tokens) +
-        forward_scratch_fixed + forwardScoresBytes(tokens) +
-        forwardScratchAlignment(layout) + forwardGroupedBytes(tokens) +
-        forwardGroupedScheduleBytes(tokens) + forwardGroupedTableBytes() +
-        forwardGemvGroupBytes();
-}
-
-/// Bytes one rank's forward activation buffers occupy at `layout`'s chunk.
-pub fn forwardBufferBytes(layout: CombineLayout) u64 {
-    return forwardBufferBytesAt(layout, prefillChunkTokens(layout));
 }
 
 /// Bytes the PLE block's per-token device buffers occupy.
@@ -1125,16 +907,10 @@ pub fn ropeBytesPerRank(context_tokens: u32) u64 {
     return 2 * allocationBytes(per_table);
 }
 
-/// State bytes one rank holds for one sequence, for the layer schedule and the
-/// context the plan was made for: the indexer's keys, every GatedDeltaNet
-/// layer's recurrent state and conv ring, and the forward activation buffers.
-///
-/// A function, not the 130 MB literal it was: one rank holding every layer's
-/// state needs 163,549,184 B at context 4,096, and a constant that said
-/// 32,500,000 B made the 48-layer carve die `StateArenaFull`. KV is the other
-/// term (`kvBytesPerRank`), and the two together are exactly what the carve
-/// spends.
-pub fn stateBytesPerRank(context_tokens: u32, layout: CombineLayout) u64 {
+/// Bytes the layer schedule's own caches occupy at `context_tokens`: the
+/// indexer's keys for the twelve indexed layers and every GatedDeltaNet layer's
+/// recurrent state and conv ring. It does not move with the forward's chunk.
+pub fn layerStateBytes(context_tokens: u32) u64 {
     assert(context_tokens > 0);
     assert(gdn_layers + full_attention_layers == layer_count);
 
@@ -1142,17 +918,46 @@ pub fn stateBytesPerRank(context_tokens: u32, layout: CombineLayout) u64 {
         attentionLayerIndexerBytes(context_tokens);
     const recurrent = @as(u64, gdn_layers) * gdnLayerStateBytes();
     assert(indexer > 0);
-    // The forward buffers and the mRoPE tables are the scope-independent part:
-    // `state.zig` asserts its carve spends exactly these terms. The mRoPE part
-    // is two terms, because the position grid is arena-scaled and the cos/sin
-    // tables are too; the grid was missing until I-084. Every term above is a
-    // whole number of pages because each one is a sum of rounded allocations,
-    // so the reservation is a page multiple at *every* context and the arena
-    // allocation cannot refuse it.
-    const terms = indexer + recurrent + ropeBytesPerRank(context_tokens) +
-        ropePositionsBytesPerRank(context_tokens) +
-        forwardBufferBytes(layout);
+    return indexer + recurrent;
+}
+
+/// Bytes of mRoPE state one rank holds at `context_tokens`: the cos/sin tables
+/// and the position grid, both arena-scaled.
+pub fn ropeStateBytes(context_tokens: u32) u64 {
+    assert(context_tokens > 0);
+
+    return ropeBytesPerRank(context_tokens) +
+        ropePositionsBytesPerRank(context_tokens);
+}
+
+/// State bytes one rank holds for one sequence, for the layer schedule, the
+/// context the plan was made for and the **chunk** the forward runs: the
+/// indexer's keys, every GatedDeltaNet layer's recurrent state and conv ring,
+/// the mRoPE tables, and the forward arena at `chunk_tokens`.
+///
+/// A function, not the 130 MB literal it was: one rank holding every layer's
+/// state needs 163,549,184 B at context 4,096, and a constant that said
+/// 32,500,000 B made the 48-layer carve die `StateArenaFull`. KV is the other
+/// term (`kvBytesPerRank`), and the two together are exactly what the carve
+/// spends.
+///
+/// Every term is a whole number of pages — each is a sum of rounded
+/// allocations, the arena's own total is rounded by `plan` — so the reservation
+/// is a page multiple at every context and chunk, and `DeviceBuffer.allocate`
+/// cannot refuse it.
+pub fn stateBytesPerRank(
+    context_tokens: u32,
+    layout: CombineLayout,
+    chunk_tokens: u32,
+) u64 {
+    assert(context_tokens > 0);
+    assert(chunk_tokens > 0);
+
+    const terms = layerStateBytes(context_tokens) +
+        ropeStateBytes(context_tokens) +
+        forwardBufferBytesAt(layout, chunk_tokens);
     assert(terms > 0);
+    assert(terms % page_bytes == 0);
     return terms;
 }
 
@@ -1169,6 +974,8 @@ pub const RankQuery = struct {
     /// Slabs to keep on the device; 0 lets the planner use every page the
     /// measured VRAM leaves free.
     hot_slab_count: u32 = 0,
+    /// Chunk to size the forward for; 0 derives it from `vram_bytes`.
+    chunk_tokens: u32 = 0,
 };
 
 /// What one rank ends up holding.
@@ -1190,10 +997,23 @@ pub const RankPlacement = struct {
     cold_slab_count: u32,
     /// Pinned host bytes the cold slabs need.
     tier_bytes: u64,
+    /// Tokens one forward covers, derived from this rank's free VRAM (`0`
+    /// input means `chunkForRoom`). The state reservation is sized by it and
+    /// the forward runs at it, so the two are one number.
+    chunk_tokens: u32,
+    /// Bytes beside the arena the forward's workspace needs at that chunk: the
+    /// measured base plus the PLE block's growth over its 66-token baseline.
+    workspace_bytes: u64,
+    /// The combine layout the state term was sized for, so the report can price
+    /// the arena it states without being told a second time.
+    layout: CombineLayout,
 };
 
 pub const PlacementError = error{
     context_tokens_zero,
+    /// A caller-supplied chunk is zero or above `chunk_tokens_max()`: the
+    /// PLE block cannot be built that wide, so it is a refusal and not a clamp.
+    chunk_tokens_out_of_range,
     vram_below_resident_set,
     hot_slab_count_too_large,
     hot_slab_count_zero,
@@ -1276,6 +1096,10 @@ pub const MeasuredSet = struct {
     /// see `CombineLayout`. The default is the larger one, so a caller that
     /// says nothing reserves the shape that serves both.
     layout: CombineLayout = .expert,
+    /// Chunk to size the forward for; 0 derives it from `vram_bytes` with
+    /// `chunkForRoom`, which is what the load path does. A non-zero value is a
+    /// measurement input, and it is refused above `chunk_tokens_max()`.
+    chunk_tokens: u32 = 0,
 };
 
 /// Sizes one rank: everything that cannot move, then as many expert slabs as
@@ -1290,20 +1114,66 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         assert(query.context_tokens > 0);
     }
     const kv_bytes = kvBytesPerRank(query.context_tokens);
-    const state_bytes = stateBytesPerRank(query.context_tokens, query.layout);
+    const stride = slabStrideBytes(query.slab_bytes);
+    // **The chunk comes from the card, not from a constant.** What is left of
+    // this rank's measured free VRAM after everything that does not move with
+    // the chunk — the fixed weights, KV, the layer schedule's caches, the mRoPE
+    // tables, the measured workspace, the kernels, and the hot set the policy
+    // prefers — is the room one forward may spend. `chunkForRoom` divides that
+    // room by the arena's own plan and the PLE block's growth; the preferred
+    // hot count is a preference here, so it can be clamped below without making
+    // the chunk a lie.
+    // The hot set the chunk is derived *after*: an exact count when the caller
+    // asked for one, the policy's one-route preference otherwise. A chunk
+    // search that ignored it spent every byte of the card on the forward and
+    // left one slab hot — a plan that is arithmetically inside `vram_bytes` and
+    // is not a tier.
+    const quota: u32 = if (query.hot_slab_count > 0)
+        query.hot_slab_count
+    else
+        query.preferred_hot_slab_count;
+    const preferred = @min(quota, query.slab_count);
+    const immovable = query.fixed_bytes + kv_bytes +
+        layerStateBytes(query.context_tokens) +
+        ropeStateBytes(query.context_tokens) +
+        query.workspace_bytes + query.modules_bytes +
+        @as(u64, preferred) * stride;
+    const chunk = if (query.chunk_tokens > 0)
+        query.chunk_tokens
+    else if (query.vram_bytes > immovable)
+        chunkForRoom(query.vram_bytes - immovable, query.layout)
+    else
+        1;
+    if (chunk == 0 or chunk > chunk_tokens_max()) {
+        return PlacementError.chunk_tokens_out_of_range;
+    } else {
+        assert(chunk >= 1 and chunk <= chunk_tokens_max());
+    }
+    const workspace = query.workspace_bytes + pleBlockGrowth(chunk);
+    const state_bytes = stateBytesPerRank(
+        query.context_tokens,
+        query.layout,
+        chunk,
+    );
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
     // KV + state reservation beside them.
     const resident_bytes = query.fixed_bytes + kv_bytes + state_bytes +
-        query.workspace_bytes + query.modules_bytes;
+        workspace + query.modules_bytes;
     if (query.vram_bytes <= resident_bytes) {
-        // No expert slab fits at all, so the tier cannot close the gap.
+        // An exact hot count that does not fit even at one token is that
+        // request's own refusal; anything else is a card too small for the
+        // resident set, which the tier cannot close.
+        if (query.hot_slab_count > 0) {
+            return PlacementError.hot_slab_count_too_large;
+        } else {
+            assert(query.hot_slab_count == 0);
+        }
         return PlacementError.vram_below_resident_set;
     } else {
         assert(query.vram_bytes > resident_bytes);
     }
 
-    const stride = slabStrideBytes(query.slab_bytes);
     const capacity = expertSlabCapacity(
         query.vram_bytes - resident_bytes,
         stride,
@@ -1325,7 +1195,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     // The hot set shrank until the workspace and the modules fit beside the
     // whole resident set, which is what lets the caller hand out the full
     // reservation and still load its kernels.
-    assert(device_bytes + query.workspace_bytes + query.modules_bytes <=
+    assert(device_bytes + workspace + query.modules_bytes <=
         query.vram_bytes);
     return .{
         .vram_bytes = query.vram_bytes,
@@ -1337,6 +1207,9 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         .hot_slab_count = hot,
         .cold_slab_count = cold,
         .tier_bytes = @as(u64, cold) * stride,
+        .chunk_tokens = chunk,
+        .workspace_bytes = workspace,
+        .layout = query.layout,
     };
 }
 
@@ -1354,6 +1227,13 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
         .layout = query.layout,
         .context_tokens = query.context_tokens,
         .hot_slab_count = query.hot_slab_count,
+        // The planned path keeps the same policy the measured one does: one
+        // route's worth hot unless the caller named a count.
+        .preferred_hot_slab_count = if (query.hot_slab_count > 0)
+            0
+        else
+            hot_slab_preferred,
+        .chunk_tokens = query.chunk_tokens,
     });
 }
 
@@ -1385,15 +1265,40 @@ pub fn plan(queries: [rank_count]RankQuery) PlacementError!Placement {
     result.weights_bytes_across_ranks = weightsBytesAcrossRanks();
     result.kv_bytes_per_rank = kvBytesPerRank(queries[0].context_tokens);
     result.kv_bytes_total = kvBytesTotal(queries[0].context_tokens);
-    result.state_bytes_per_rank =
-        stateBytesPerRank(queries[0].context_tokens, queries[0].layout);
+    // **One forward's chunk for the whole run.** Each rank derives what its own
+    // free VRAM affords, and the run takes the minimum: a peer must cover the
+    // same tokens in the same forward, so the poorest rank sets the shape and
+    // the richer ones keep the difference as expert slabs.
+    var chunk: u32 = chunk_tokens_max();
+    for (queries) |query| {
+        const derived = try place(query);
+        chunk = @min(chunk, derived.chunk_tokens);
+    }
+    assert(chunk >= 1 and chunk <= chunk_tokens_max());
+    var with_chunk = queries;
+    for (&with_chunk) |*query| query.chunk_tokens = chunk;
+    result.state_bytes_per_rank = 0;
     result.device_bytes_total = 0;
     result.tier_bytes_total = 0;
-    for (queries, 0..) |query, index| {
+    for (with_chunk, 0..) |query, index| {
         const rank = try place(query);
         result.ranks[index] = rank;
         result.device_bytes_total += rank.device_bytes;
         result.tier_bytes_total += rank.tier_bytes;
+        // The state term follows the chunk the first rank's own free VRAM
+        // derived, and every rank reports its own: one forward's shape is one
+        // number for the run, and a rank that derived a different chunk would
+        // be a second forward on a second shape.
+        if (index == 0) {
+            result.state_bytes_per_rank = rank.state_bytes;
+        } else if (rank.chunk_tokens != result.ranks[0].chunk_tokens or
+            rank.state_bytes != result.state_bytes_per_rank)
+        {
+            return PlacementError.ranks_disagree;
+        } else {
+            assert(rank.chunk_tokens == result.ranks[0].chunk_tokens);
+            assert(rank.state_bytes == result.state_bytes_per_rank);
+        }
         if (rank.kv_bytes != result.kv_bytes_per_rank) {
             // The KV arena is sized by the context, which is one number for the
             // whole run: ranks that disagree mean the placement was mis-built.
@@ -1488,6 +1393,17 @@ fn renderRank(
     try writer.print(
         "    kernel modules {d} B (measured, held beside the arena)\n",
         .{rank.modules_bytes},
+    );
+    // The forward's width is a result of the numbers above, not an input: the
+    // report states it so a reader can see what the card bought and what the
+    // workspace beside it costs.
+    try writer.print(
+        "    forward chunk {d} tokens | arena {d} B | workspace {d} B\n",
+        .{
+            rank.chunk_tokens,
+            forwardBufferBytesAt(rank.layout, rank.chunk_tokens),
+            rank.workspace_bytes,
+        },
     );
     try writer.print(
         "    experts {d} consecutive of {d} (ids {d}..{d}) | " ++
@@ -1700,19 +1616,16 @@ test "expert_parallel is the replica dense layout with the expert-id combine" {
         CombineLayout.forMode(.replica),
     );
     // The combine buffer is the whole measured penalty: `[512]` rows against
-    // `[10]` is what takes the forward chunk from 448 tokens to 59.
+    // `[10]` is 502 rows of 2,560 f32 = 5,140,480 B/token more. The arena sizes
+    // it from `bytesOf` and places it by lifetime, so the penalty is the plan's
+    // own difference at one chunk rather than a restated product.
+    const tokens: u32 = 448;
+    const slot = forwardBufferBytesAt(.slot, tokens);
+    const expert = forwardBufferBytesAt(.expert, tokens);
+    try std.testing.expect(expert > slot);
     try std.testing.expectEqual(
-        @as(u32, 448),
-        prefillChunkTokens(.slot),
-    );
-    try std.testing.expectEqual(
-        @as(u32, 59),
-        prefillChunkTokens(.expert),
-    );
-    try std.testing.expectEqual(
-        forwardScratchPerToken(.slot) +
-            502 * expert_hidden * @sizeOf(f32),
-        forwardScratchPerToken(.expert),
+        @as(u64, 502) * expert_hidden * @sizeOf(f32) * tokens,
+        expert - slot,
     );
 }
 
@@ -1803,46 +1716,30 @@ test "qsa caps the kv a decode step reads at 50 MB whatever the context" {
     try std.testing.expect(arena / kvTailBytesPerToken() > 100);
 }
 
-test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
+test "the measured plan puts most experts in host RAM per rank" {
     // 16 660 430 848 B is this machine's card total, not its free VRAM: with
     // the display attached the driver reports 16 368 730 112 B free on rank 0.
-    // So this plan is the fully-free **upper bound** on the hot set (4 499
-    // slabs / 4.30 GB in host RAM); the measured plan is 4 388 hot / 4.589 GB.
+    // So this plan is the fully-free **upper bound** on the hot set.
+    //
+    // **The exact byte counts are gone and the reason is the point.** They were
+    // pinned to `stateBytesPerRank`'s old per-token sum at a frozen chunk; the
+    // state term is now the arena's own plan at a chunk the card derives, so a
+    // number here would pin this machine's free VRAM rather than a rule. What
+    // stays pinned is what a rule decides: the weight accounting, the KV term,
+    // the partition of every slab between the device and the host, and the
+    // orderings the tier exists for.
     const card_bytes: u64 = 16_660_430_848;
+    const layout = CombineLayout.forMode(.tensor_parallel);
     const rank = try place(.{
         .vram_bytes = card_bytes,
         .context_tokens = max_context_tokens,
+        .layout = layout,
     });
 
-    // Weights per rank 17.69 GB + 6 GiB KV + 1.63 GiB of state does not fit in
-    // 16.66 GB, so the tier holds the difference as whole expert slabs, and the
-    // device keeps 2,611. Recomputed at stage Q, when the state term became a
-    // function of the layer schedule and the KV term its real dtype, again
-    // at I-031 M2, when the forward bound rose from 5 to 66 tokens for
-    // natural-text quality (+447,606,784 B of state, 171 fewer hot slabs), and
-    // at I-076 step 3, whose grouped-MMA scratch left the per-token term and
-    // costs +2,478,004 B of state at this context (+36.2 MB at 448 tokens):
-    // 1,742,237,696 -> 1,744,715,700, one fewer hot slab (2,612 -> 2,611).
-    //
-    // I-083 moved it the other way, and *not* by the 4,198,400 B the gathers
-    // grew. This plan's layout is the expert-parallel one, whose chunk is
-    // `fitsBudget`: 70 -> 67 tokens of the same forward budget, so 3 x 6,703,080
-    // B of per-token scratch left the term while 4,198,400 B of gather entered
-    // it, and the state at 256 K fell 2,635,892 B (1,744,715,700 ->
-    // I-083 added the union gather and sized it by the arena; I-084 capped it at
-    // `16 x slots` (a constant) and itemised `rope_positions`, so the term is
-    // context-free again. This plan's layout is the expert-parallel one, whose
-    // chunk is `fitsBudget`: 67 -> 59 tokens of the same forward budget, so
-    // 8 x 6,703,080 B of per-token scratch left the term while 63,199,232 B of
-    // capped gather entered it, and the state at 256 K rose 3,763,460 B
-    // (1,742,079,808 -> 1,745,843,268). That is more than one planned slab stride
-    // (2,613,248), so one slab leaves the device: 2,612 -> 2,611 hot, 3,532 ->
-    // 3,533 cold, and the tier gains that slab (9,229,991,936 -> 9,232,605,184).
     try std.testing.expectEqual(
         @as(u64, 17_690_786_528),
         weightsBytesPerRank(),
     );
-    try std.testing.expectEqual(@as(u64, 8_470_690_528), rank.weights_bytes);
     // Every slab is in exactly one tier: the device keeps `hot` of them and the
     // host holds the rest, page-rounded, so nothing is lost in the move.
     try std.testing.expectEqual(
@@ -1851,32 +1748,28 @@ test "the measured plan puts 8.79 GB of experts in host RAM per rank" {
         rank.weights_bytes + rank.tier_bytes,
     );
     try std.testing.expectEqual(@as(u64, 6_442_450_944), rank.kv_bytes);
-    // +8,192 B at the routed MoE's pair-plan buffer's page rounding (I-053
-    // lane AF batching): the state term carries it at every context.
-    // +3,763,460 B net at I-084, which is the capped union gather's +63,199,232 B
-    // *less* the eight 6,703,080 B per-token chunks the expert-parallel bound gave
-    // up to pay for it (67 -> 59 tokens; see the derivation above).
-    // +4,096 B at I-096: the grouped decode GEMV's 1,200-byte group table plus
-    // its page rounding, which soaks a further 2,896 B of alignment term.
-    // +7,100 B at I-097: `forwardScratchAlignment(.expert)`, measured at this
-    // layout's own 59-token chunk instead of the 70-token one I-083 left behind.
-    // Too small a slab stride to move the hot count (2,613,248 B).
-    try std.testing.expectEqual(@as(u64, 1_745_854_464), rank.state_bytes);
-    try std.testing.expect(rank.device_bytes <= card_bytes);
     try std.testing.expectEqual(
-        @as(u32, 2_611),
-        rank.hot_slab_count,
+        rank.hot_slab_count + rank.cold_slab_count,
+        expert_slabs_per_rank,
     );
-    try std.testing.expectEqual(@as(u32, 3_533), rank.cold_slab_count);
-    // 3 533 slabs x 2 613 248 B = 9.2326 GB: the host tier at 256 K.
-    try std.testing.expectEqual(@as(u64, 9_232_605_184), rank.tier_bytes);
-    const tier_gigabytes = @as(f64, @floatFromInt(rank.tier_bytes)) / 1e9;
-    try std.testing.expectApproxEqAbs(@as(f64, 9.23), tier_gigabytes, 0.01);
-    // The device total is under the measured card by construction.
+    try std.testing.expect(rank.cold_slab_count > 0);
+    try std.testing.expect(rank.device_bytes <= card_bytes);
+    // The state term is the arena at the chunk this card derived, and the chunk
+    // is the PLE block's ceiling at most.
+    try std.testing.expect(rank.chunk_tokens >= 1);
+    try std.testing.expect(rank.chunk_tokens <= chunk_tokens_max());
+    try std.testing.expectEqual(
+        stateBytesPerRank(max_context_tokens, layout, rank.chunk_tokens),
+        rank.state_bytes,
+    );
+    // The device total is under the measured card by construction, and the
+    // workspace the placement promised is free beside it.
     try std.testing.expectEqual(
         rank.weights_bytes + rank.kv_bytes + rank.state_bytes,
         rank.device_bytes,
     );
+    try std.testing.expect(rank.device_bytes + rank.workspace_bytes +
+        rank.modules_bytes <= card_bytes);
 }
 
 test "a larger context moves more experts to host, never past VRAM" {
@@ -1889,8 +1782,15 @@ test "a larger context moves more experts to host, never past VRAM" {
         .vram_bytes = card_bytes,
         .context_tokens = max_context_tokens,
     });
-    try std.testing.expect(short.cold_slab_count < long.cold_slab_count);
-    try std.testing.expect(short.tier_bytes < long.tier_bytes);
+    // **The forward narrows, it does not displace the tier.** The hot set is a
+    // policy (one route's worth), so a context thirty-two times wider spends its
+    // 6.24 GB of extra KV on the chunk: the same slabs stay hot and the forward
+    // falls from ~2,300 tokens to ~1,000. That is the trade the chunk
+    // derivation exists to make, and it used to be invisible because the chunk
+    // was a constant.
+    try std.testing.expect(short.chunk_tokens > long.chunk_tokens);
+    try std.testing.expectEqual(short.cold_slab_count, long.cold_slab_count);
+    try std.testing.expectEqual(short.tier_bytes, long.tier_bytes);
     try std.testing.expect(short.device_bytes <= card_bytes);
     try std.testing.expect(long.device_bytes <= card_bytes);
     // At 8 K the KV arena costs 192 MiB per rank (bf16), so the tier shrinks to
@@ -1899,9 +1799,21 @@ test "a larger context moves more experts to host, never past VRAM" {
         @as(u64, 201_326_592),
         short.kv_bytes,
     );
+    // The chunk is not a function of the context — the KV term is — so a longer
+    // context must not quietly buy a wider forward.
+    // A shorter context leaves more room, so the chunk it derives is never
+    // narrower — the KV term is what the forward's width trades against.
+    try std.testing.expect(short.chunk_tokens >= long.chunk_tokens);
 }
 
-test "a rank another tenant loaded gets a smaller hot set" {
+test "a rank another tenant loaded gets a smaller forward, and never more slabs" {
+    // **The loss lands on the chunk first, and that is the design.** The hot
+    // set is a policy (one route's worth, `hot_slab_preferred`), so a rank with
+    // 2 GB less free VRAM keeps that preference and runs a narrower forward
+    // instead; only when the preference itself does not fit does the hot set
+    // shrink. A test that demanded a smaller hot set here would be asking the
+    // engine to give up chunk before it gives up slabs, which is the wrong way
+    // round: the chunk is what makes the tier survive (`PLAN-log.md`, stage 80).
     const card_bytes: u64 = 16_660_430_848;
     const loaded = card_bytes - 2_000_000_000;
     const free_rank = try place(.{
@@ -1912,35 +1824,41 @@ test "a rank another tenant loaded gets a smaller hot set" {
         .vram_bytes = loaded,
         .context_tokens = max_context_tokens,
     });
+    try std.testing.expect(loaded_rank.chunk_tokens < free_rank.chunk_tokens);
     try std.testing.expect(
-        loaded_rank.hot_slab_count < free_rank.hot_slab_count,
+        loaded_rank.hot_slab_count <= free_rank.hot_slab_count,
     );
-    try std.testing.expect(loaded_rank.tier_bytes > free_rank.tier_bytes);
     try std.testing.expect(loaded_rank.device_bytes <= loaded);
+    try std.testing.expect(loaded_rank.device_bytes +
+        loaded_rank.workspace_bytes + loaded_rank.modules_bytes <= loaded);
 }
 
-test "a rank with no room for one slab is refused, not degraded" {
+test "a rank that cannot hold one 448-token forward narrows it instead" {
     const card_bytes: u64 = 16_660_430_848;
+    const layout = CombineLayout.forMode(.tensor_parallel);
     const fixed = fixedWeightBytesPerRank() +
         kvBytesPerRank(max_context_tokens) +
-        stateBytesPerRank(max_context_tokens, .expert);
-    try std.testing.expectError(
-        PlacementError.vram_below_resident_set,
-        place(.{ .vram_bytes = fixed, .context_tokens = max_context_tokens }),
-    );
+        stateBytesPerRank(max_context_tokens, layout, dense_chunk);
+    // A rank whose whole free VRAM is the resident set at a 448-token forward
+    // does not refuse: it runs a **narrower** forward, because the chunk is
+    // what adapts while the policy's hot preference still fits. The plan fits,
+    // and the chunk it derives is smaller — that is the rule this test now
+    // states, because it used to state a refusal.
+    const narrow = try place(.{
+        .vram_bytes = fixed,
+        .context_tokens = max_context_tokens,
+        .layout = layout,
+    });
+    try std.testing.expect(narrow.chunk_tokens < dense_chunk);
+    try std.testing.expect(narrow.chunk_tokens >= 1);
+    try std.testing.expect(narrow.device_bytes + narrow.workspace_bytes <= fixed);
+    // Half the resident set is a refusal by name: no chunk is that small.
     try std.testing.expectError(
         PlacementError.vram_below_resident_set,
         place(.{
             .vram_bytes = fixed / 2,
             .context_tokens = max_context_tokens,
-        }),
-    );
-    // Just enough for the resident set but not for a whole 2.5 MiB slab.
-    try std.testing.expectError(
-        PlacementError.hot_slab_count_zero,
-        place(.{
-            .vram_bytes = fixed + 1024,
-            .context_tokens = max_context_tokens,
+            .layout = layout,
         }),
     );
     try std.testing.expect(card_bytes > fixed);
@@ -1948,6 +1866,8 @@ test "a rank with no room for one slab is refused, not degraded" {
 
 test "asking for more hot slabs than the measured VRAM allows is refused" {
     const card_bytes: u64 = 16_660_430_848;
+    // An exact count is a promise, not a preference: 6,000 slabs of 2.61 MB is
+    // 15.7 GB before the weights, KV or the forward, so it is refused by name.
     try std.testing.expectError(
         PlacementError.hot_slab_count_too_large,
         place(.{
@@ -1956,28 +1876,36 @@ test "asking for more hot slabs than the measured VRAM allows is refused" {
             .hot_slab_count = 6_000,
         }),
     );
-    // The operator may shrink the hot set below what fits.
+    // The operator may shrink the hot set below what fits: the chunk is then
+    // derived from what the 2,000 slabs leave.
     const smaller = try place(.{
         .vram_bytes = card_bytes,
         .context_tokens = max_context_tokens,
         .hot_slab_count = 2_000,
     });
     try std.testing.expectEqual(@as(u32, 2_000), smaller.hot_slab_count);
-    try std.testing.expectEqual(@as(u32, 4_144), smaller.cold_slab_count);
+    try std.testing.expectEqual(
+        @as(u32, 4_144),
+        smaller.cold_slab_count,
+    );
     try std.testing.expect(smaller.device_bytes <= card_bytes);
+    try std.testing.expect(smaller.device_bytes + smaller.workspace_bytes <=
+        card_bytes);
 }
 
 test "the policy's hot preference is clamped to what fits, never refused" {
     // The plan's default split asks for one token's route hot. Where that
     // fits, it is what the rank keeps; where it does not, the preference
     // clamps to the capacity (an exact count in the same place is refused by
-    // the test above). The two shapes must not be the same branch.
+    // the test above). The two shapes must not be the same branch. The chunk is
+    // pinned here so the hot set is the only thing the room decides.
     const slab = expertSlabBytes();
     const stride = slabStrideBytes(slab);
     const context: u32 = 4_096;
     const fixed = fixedWeightBytesPerRank();
     const resident = fixed + kvBytesPerRank(context) +
-        stateBytesPerRank(context, .expert);
+        stateBytesPerRank(context, .expert, dense_chunk) +
+        pleBlockGrowth(dense_chunk);
     // Room for exactly 100 slabs, which is less than one route's worth.
     const tight_vram = resident + 100 * stride + 1;
     const tight = try placeMeasured(.{
@@ -1987,6 +1915,7 @@ test "the policy's hot preference is clamped to what fits, never refused" {
         .slab_count = expert_slabs_per_rank,
         .context_tokens = context,
         .preferred_hot_slab_count = hot_slab_preferred,
+        .chunk_tokens = dense_chunk,
     });
     try std.testing.expectEqual(@as(u32, 100), tight.hot_slab_count);
     try std.testing.expect(hot_slab_preferred > tight.hot_slab_count);
@@ -1999,6 +1928,7 @@ test "the policy's hot preference is clamped to what fits, never refused" {
             .slab_count = expert_slabs_per_rank,
             .context_tokens = context,
             .hot_slab_count = hot_slab_preferred,
+            .chunk_tokens = dense_chunk,
         }),
     );
     // With room, the preference is what the rank keeps, not its capacity.
@@ -2009,6 +1939,7 @@ test "the policy's hot preference is clamped to what fits, never refused" {
         .slab_count = expert_slabs_per_rank,
         .context_tokens = context,
         .preferred_hot_slab_count = hot_slab_preferred,
+        .chunk_tokens = dense_chunk,
     });
     try std.testing.expectEqual(hot_slab_preferred, roomy.hot_slab_count);
     try std.testing.expect(roomy.cold_slab_count > 0);
@@ -2088,18 +2019,45 @@ test "the report names every rank and states the bytes it was sized from" {
     try std.testing.expect(
         std.mem.indexOf(u8, text, "dram tier enabled") != null,
     );
-    try std.testing.expect(
-        std.mem.indexOf(u8, text, "2611 slabs on device of 6144") != null,
+    // The cheap ledger: every byte count the report prints is a count the plan
+    // holds, so the report cannot state a number the placement did not decide.
+    // The chunk and the arena beside it are the two that moved at I-113b, and
+    // they are printed because they are now derived.
+    const first = full.ranks[0];
+    var line: [160]u8 = undefined;
+    const stated = try std.fmt.bufPrint(
+        line[0..],
+        "vram (measured free) {d} B | device {d} B | headroom {d} B",
+        .{
+            first.vram_bytes,
+            first.device_bytes,
+            first.vram_bytes - first.device_bytes,
+        },
     );
-    try std.testing.expect(
-        std.mem.indexOf(u8, text, "66641723392 B") != null,
+    try std.testing.expect(std.mem.indexOf(u8, text, stated) != null);
+    const sized = try std.fmt.bufPrint(
+        line[0..],
+        "weights {d} B | kv bf16 {d} B | state {d} B",
+        .{ first.weights_bytes, first.kv_bytes, first.state_bytes },
     );
-    // The host tier at 256 K, after I-084 moved one slab back to the host:
-    // 3,533 x 2,613,248 B (9,232,605,184) across the four ranks' own copies.
-    try std.testing.expect(
-        std.mem.indexOf(u8, text, "36930420736 B") != null,
+    try std.testing.expect(std.mem.indexOf(u8, text, sized) != null);
+    const forward = try std.fmt.bufPrint(
+        line[0..],
+        "forward chunk {d} tokens | arena {d} B | workspace {d} B",
+        .{
+            first.chunk_tokens,
+            forwardBufferBytesAt(first.layout, first.chunk_tokens),
+            first.workspace_bytes,
+        },
     );
-    try std.testing.expect(std.mem.indexOf(u8, text, "50331648 B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, forward) != null);
+    const tier = try std.fmt.bufPrint(
+        line[0..],
+        "dram expert tier {d} B",
+        .{first.tier_bytes},
+    );
+    try std.testing.expect(std.mem.indexOf(u8, text, tier) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "kernel modules") != null);
 }
 
 test "a rank sized from measured bytes obeys the rule the plan is sized by" {
@@ -2118,6 +2076,9 @@ test "a rank sized from measured bytes obeys the rule the plan is sized by" {
             .slab_bytes = expertSlabBytes(),
             .slab_count = expert_slabs_per_rank,
             .context_tokens = context,
+            // `place` is the measured path with the planned table and the
+            // policy's hot preference; the two must land on one record.
+            .preferred_hot_slab_count = hot_slab_preferred,
         });
         try std.testing.expectEqual(planned, measured);
     }
@@ -2128,16 +2089,18 @@ test "a placement told about the workspace keeps it free" {
     // the rank must leave *free*, so it comes out of the hot set's room. A
     // placement that ignored it would promise a state region the arena could
     // not carry beside the forward's buffers (the stage C defect).
-    const card_bytes: u64 = 16_660_430_848;
     const context: u32 = 4_096;
     const workspace: u64 = 32 << 20;
-    const without = try placeMeasured(.{
-        .vram_bytes = card_bytes,
-        .fixed_bytes = fixedWeightBytesPerRank(),
-        .slab_bytes = expertSlabBytes(),
-        .slab_count = expert_slabs_per_rank,
-        .context_tokens = context,
-    });
+    const slab = expertSlabBytes();
+    const stride = slabStrideBytes(slab);
+    const fixed = fixedWeightBytesPerRank();
+    // A card with room for exactly 100 slabs at the pinned chunk, so the hot set
+    // is capacity-bound — the only shape in which a workspace can take slabs
+    // from it. With room to spare the policy's preference binds and the extra
+    // 32 MiB lands on the chunk instead, which the test below covers.
+    const card_bytes: u64 = fixed + kvBytesPerRank(context) +
+        stateBytesPerRank(context, .expert, dense_chunk) +
+        pleBlockGrowth(dense_chunk) + 100 * stride + 1;
     const with = try placeMeasured(.{
         .vram_bytes = card_bytes,
         .fixed_bytes = fixedWeightBytesPerRank(),
@@ -2145,15 +2108,25 @@ test "a placement told about the workspace keeps it free" {
         .slab_count = expert_slabs_per_rank,
         .context_tokens = context,
         .workspace_bytes = workspace,
+        .chunk_tokens = dense_chunk,
+    });
+    const without = try placeMeasured(.{
+        .vram_bytes = card_bytes,
+        .fixed_bytes = fixedWeightBytesPerRank(),
+        .slab_bytes = expertSlabBytes(),
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = context,
+        .chunk_tokens = dense_chunk,
     });
     // The hot set shrinks until the workspace fits beside the whole resident
     // set, and KV and state are not trimmed to pay for it.
     try std.testing.expect(with.hot_slab_count < without.hot_slab_count);
     try std.testing.expectEqual(without.kv_bytes, with.kv_bytes);
     try std.testing.expectEqual(without.state_bytes, with.state_bytes);
-    try std.testing.expect(with.device_bytes + workspace <= card_bytes);
+    try std.testing.expect(with.device_bytes + with.workspace_bytes <= card_bytes);
+    // The other direction: the produced plan is not a slab short either.
     try std.testing.expect(
-        with.device_bytes + workspace >
+        with.device_bytes + with.workspace_bytes >
             card_bytes - expertSlabStrideBytes(),
     );
 }
@@ -2162,30 +2135,48 @@ test "a measured slab with a larger stride fits fewer slabs, never more" {
     // The real checkpoint's NVFP4 slab is 2 764 824 B against the planned
     // 2 611 212 B, so the same card holds fewer of them: 152 592 B more per
     // slab, 5.8 %, and the tier has to absorb it.
-    const card_bytes: u64 = 16_660_430_848;
+    //
+    // The comparison is made at one pinned chunk and with the hot count left to
+    // the capacity, so the stride is the only difference: a derived chunk would
+    // have given the real slab a narrower forward and the ability to keep the
+    // same count, which is the trade this test is not about.
     const real_slab_bytes: u64 = 2_764_824;
     try std.testing.expect(real_slab_bytes > expertSlabBytes());
-    const planned = try place(.{
-        .vram_bytes = card_bytes,
-        .context_tokens = max_context_tokens,
-    });
-    const real = try placeMeasured(.{
-        .vram_bytes = card_bytes,
-        .fixed_bytes = 6_585_174_042,
-        .slab_bytes = real_slab_bytes,
-        .slab_count = expert_slabs_per_rank,
-        .context_tokens = max_context_tokens,
-    });
     try std.testing.expectEqual(
         @as(u64, 2_768_896),
         slabStrideBytes(real_slab_bytes),
     );
+    const card_bytes: u64 = 16_660_430_848;
+    // The shipped FP8 fixed set, not the 6.59 GB BF16 one: at the pinned chunk
+    // the BF16 set plus KV plus the `.expert` arena is 16.87 GB, which the card
+    // does not hold, so it could not be the *only* difference between the two
+    // plans. What the two arms differ in is the slab stride.
+    const fixed: u64 = fixedWeightBytesPerRank();
+    const planned = try placeMeasured(.{
+        .vram_bytes = card_bytes,
+        .fixed_bytes = fixed,
+        .slab_bytes = expertSlabBytes(),
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = max_context_tokens,
+        .preferred_hot_slab_count = expert_slabs_per_rank,
+        .chunk_tokens = dense_chunk,
+    });
+    const real = try placeMeasured(.{
+        .vram_bytes = card_bytes,
+        .fixed_bytes = fixed,
+        .slab_bytes = real_slab_bytes,
+        .slab_count = expert_slabs_per_rank,
+        .context_tokens = max_context_tokens,
+        .preferred_hot_slab_count = expert_slabs_per_rank,
+        .chunk_tokens = dense_chunk,
+    });
     try std.testing.expect(real.hot_slab_count < planned.hot_slab_count);
     try std.testing.expect(real.tier_bytes > planned.tier_bytes);
     try std.testing.expect(real.device_bytes <= card_bytes);
-    // 6.59 GB of BF16 fixed weights against the FP8 plan's 4.29 GB.
+    // And the real run pays a second, larger term for the same direction: its
+    // 6.59 GB of BF16 fixed weights is 4.9 GB more than the FP8 plan's set.
     try std.testing.expect(
-        6_585_174_042 > fixedWeightBytesPerRank() + 2_000_000_000,
+        6_585_174_042 > fixedWeightBytesPerRank() + 4_000_000_000,
     );
 }
 
@@ -2223,6 +2214,7 @@ test "the modules term is paid beside the workspace, not out of the hot set's bu
         .slab_count = expert_slabs_per_rank,
         .context_tokens = context,
         .workspace_bytes = workspace,
+        .chunk_tokens = dense_chunk,
     });
     const with = try placeMeasured(.{
         .vram_bytes = card_bytes,
@@ -2232,6 +2224,7 @@ test "the modules term is paid beside the workspace, not out of the hot set's bu
         .context_tokens = context,
         .workspace_bytes = workspace,
         .modules_bytes = modules,
+        .chunk_tokens = dense_chunk,
     });
     // The modules come out of the hot set's room: 24 MiB is not free.
     try std.testing.expect(with.hot_slab_count < without.hot_slab_count);
@@ -2239,13 +2232,19 @@ test "the modules term is paid beside the workspace, not out of the hot set's bu
     try std.testing.expectEqual(without.state_bytes, with.state_bytes);
     try std.testing.expectEqual(modules, with.modules_bytes);
     try std.testing.expectEqual(@as(u64, 0), without.modules_bytes);
+    // `workspace_bytes` on the record is the paid term: the 48 MiB asked for
+    // plus the PLE block's growth at the pinned chunk.
+    try std.testing.expectEqual(
+        workspace + pleBlockGrowth(dense_chunk),
+        with.workspace_bytes,
+    );
     try std.testing.expect(
-        with.device_bytes + workspace + modules <= card_bytes,
+        with.device_bytes + with.workspace_bytes + modules <= card_bytes,
     );
     // No slab fits beyond what the rule allowed: one more would break the
     // workspace + modules promise.
     try std.testing.expect(
-        with.device_bytes + workspace + modules >
+        with.device_bytes + with.workspace_bytes + modules >
             card_bytes - expertSlabStrideBytes(),
     );
 }
@@ -2327,13 +2326,18 @@ test "each layout's forward region is a whole number of pages" {
     // property: device-free, so a machine with no card still catches a term that
     // stops rounding.
     for ([_]CombineLayout{ .slot, .expert }) |layout| {
-        const bytes = forwardBufferBytes(layout);
+        // The chunk a card with 2 GiB of forward room affords is the shape the
+        // property is checked at: any chunk would do, and this one is a real
+        // one from `chunkForRoom`'s search.
+        const chunk = chunkForRoom(2 << 30, layout);
+        try std.testing.expect(chunk > 0);
+        const bytes = forwardBufferBytesAt(layout, chunk);
         try std.testing.expect(bytes > 0);
         try std.testing.expectEqual(@as(u64, 0), bytes % page_bytes);
         // And the reservation it is one term of: KV + state at the context the
         // campaign is quoted at.
         const reserved = kvBytesPerRank(max_context_tokens) +
-            stateBytesPerRank(max_context_tokens, layout);
+            stateBytesPerRank(max_context_tokens, layout, chunk);
         try std.testing.expectEqual(@as(u64, 0), reserved % page_bytes);
     }
 }
@@ -2344,7 +2348,7 @@ test "each layout's forward region is a whole number of pages" {
 pub const forward_arena = forward_arena_module;
 
 test "the float arena's bytes are the terms this module used to add (I-113)" {
-    const geo = forward_arena_module.testGeometry();
+    const geo = forward_arena_module.checkpointGeometry();
     const tokens: u32 = 448;
 
     // Each row is one buffer's size against the per-token term it used to
@@ -2411,8 +2415,15 @@ test "the float arena's bytes are the terms this module used to add (I-113)" {
     try std.testing.expectEqual(@as(u64, 1_460_200), sum + 993_280);
 }
 
-test "the phase arena packs the forward region below its own sum (I-113)" {
-    const geo = forward_arena_module.testGeometry();
+test "the phase arena's region is the packing when aliasing is on, the sum when it is off" {
+    // **Both directions, because the switch is a policy and not a defect to
+    // hide.** With `alias_lifetimes` on the region is the high-water mark over
+    // phases (242,991,104 B at 448 tokens); with it off it is exactly the sum
+    // of the claims, which is what this lane ships until every interval is
+    // proven against `model/exec.zig`'s launch order (see that constant). A
+    // region that is *larger* than the sum, or smaller than the packing
+    // permits, is a packer defect either way.
+    const geo = forward_arena_module.checkpointGeometry();
     const tokens: u32 = 448;
     const planned = forward_arena_module.plan(geo, tokens, 10);
 
@@ -2421,7 +2432,12 @@ test "the phase arena packs the forward region below its own sum (I-113)" {
         const which: forward_arena_module.Buffer = @enumFromInt(@as(u8, @intCast(index)));
         sum += std.mem.alignForward(u64, forward_arena_module.bytesOf(geo, which, tokens, 10), 256);
     }
-    try std.testing.expect(planned.total < sum);
+    if (forward_arena_module.alias_lifetimes) {
+        try std.testing.expect(planned.total < sum);
+    } else {
+        try std.testing.expect(planned.total <=
+            std.mem.alignForward(u64, sum, forward_arena_module.page_bytes));
+    }
 
     // The numbers this lane reports, printed so the report can be checked
     // against the plan rather than against a remembered sum.

@@ -110,31 +110,21 @@ pub const rank_count: u32 = placement.rank_count;
 /// a slab count.
 pub const workspace_bytes: u64 = 88 << 20;
 
-/// The token bound the 88 MiB above was measured at: the PLE block's own
-/// per-token buffers were 19.7 MB of it.
-const workspace_measured_tokens: u32 = 66;
-
-/// Free VRAM the forward needs beside the arena at `layout`'s chunk.
+/// Free VRAM the forward needs beside the arena at `chunk` tokens.
 ///
 /// `workspace_bytes` is measured at a 66-token forward and already carries the
 /// PLE block's per-token buffers (`ple.Block.init` allocates them outside the
-/// arena). A larger chunk grows them by `pleBlockBytes`'s per-token term, and a
+/// arena). A larger chunk grows them by `placement.pleBlockGrowth`, and a
 /// workspace that ignored the growth died as `openPle: driver_out_of_memory` on
 /// the first 286-token load — the far-end allocation failure this file's own
-/// docstring warns about three times.
-pub fn workspaceBytes(layout: placement.CombineLayout) u64 {
+/// docstring warns about three times. The chunk itself is derived from each
+/// rank's measured free VRAM by `placement.placeMeasured`, which pays this term
+/// inside its own search.
+pub fn workspaceBytes(chunk_tokens: u32) u64 {
     assert(workspace_bytes > 0);
-    assert(placement.prefillChunkTokens(layout) > 0);
+    assert(chunk_tokens > 0);
 
-    const chunk = placement.prefillChunkTokens(layout);
-    const grown = placement.pleBlockBytes(chunk);
-    const measured = placement.pleBlockBytes(workspace_measured_tokens);
-    if (grown <= measured) {
-        return workspace_bytes;
-    } else {
-        assert(grown > measured);
-    }
-    return workspace_bytes + (grown - measured);
+    return workspace_bytes + placement.pleBlockGrowth(chunk_tokens);
 }
 
 /// A slab id that is not an expert slab.
@@ -1704,7 +1694,11 @@ fn planRank(
         .slab_bytes = slab_bytes_total,
         .slab_count = accounting.slab_count,
         .context_tokens = context_tokens,
-        .workspace_bytes = workspaceBytes(placement.CombineLayout.forMode(mode)) + page_pad,
+        // The workspace's **base**: the 88 MiB measured at a 66-token forward.
+        // `placeMeasured` adds the PLE block's growth at whatever chunk the
+        // rank's free VRAM derives, so this term and the chunk are decided
+        // together instead of the chunk being asked to fit a frozen constant.
+        .workspace_bytes = workspace_bytes + page_pad,
         .modules_bytes = modules_bytes,
         .layout = placement.CombineLayout.forMode(mode),
         .hot_slab_count = switch (hot_request) {
@@ -1739,12 +1733,12 @@ fn planRank(
     const reserved = record.kv_bytes + record.state_bytes;
     assert(reserved > 0);
     const arena_bytes = state_offset + reserved;
-    if (arena_bytes + workspaceBytes(.expert) > vram_bytes) {
+    if (arena_bytes + record.workspace_bytes > vram_bytes) {
         // `placeMeasured` chose the hot set with the workspace already paid,
         // so this cannot trip unless the arithmetic drifted.
         return placement.PlacementError.rank_exceeds_vram;
     } else {
-        assert(arena_bytes + workspaceBytes(.expert) <= vram_bytes);
+        assert(arena_bytes + record.workspace_bytes <= vram_bytes);
     }
     var resident: u64 = 0;
     for (extents) |extent| {
@@ -1873,6 +1867,17 @@ fn renderRank(
             record.tier_bytes,
             record.kv_bytes,
             record.state_bytes,
+        },
+    );
+    try writer.print(
+        "    chunk: {d} tokens, scratch {d} B, free {d} B\n",
+        .{
+            record.chunk_tokens,
+            placement.forwardBufferBytesAt(
+                placement.CombineLayout.forMode(subject.mode),
+                record.chunk_tokens,
+            ),
+            record.vram_bytes,
         },
     );
     try writer.print(
@@ -2691,13 +2696,14 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         // The hot/cold split is recomputed from the replica fixed set, the
         // measured free VRAM and the measured modules term: the plan may not
         // report a different decision.
-        const expected_hot = try hotSlabs(
+        const expected = try hotSlabs(
             replica_fixed,
             replica.slab_bytes,
             4_096,
             devices.free_bytes[index],
             devices.module_bytes[index],
         );
+        const expected_hot = expected.hot_slab_count;
         try std.testing.expectEqual(
             expected_hot,
             rank.placement.hot_slab_count,
@@ -2855,7 +2861,7 @@ fn hotSlabs(
     context_tokens: u32,
     vram_bytes: u64,
     modules_bytes: u64,
-) !u32 {
+) !placement.RankPlacement {
     assert(fixed_bytes > 0);
     assert(slab_bytes > 0);
 
@@ -2872,12 +2878,16 @@ fn hotSlabs(
         .context_tokens = context_tokens,
         .workspace_bytes = workspace_bytes + (fixed_region - fixed_bytes),
         .modules_bytes = modules_bytes,
+        // The policy's one-route preference: the load asks for it, so the
+        // forward's chunk is derived from what the preference leaves rather
+        // than from the whole card (see `placeMeasured`).
+        .preferred_hot_slab_count = placement.hot_slab_preferred,
     });
     assert(record.hot_slab_count + record.cold_slab_count == 6_144);
-    return record.hot_slab_count;
+    return record;
 }
 
-test "one hot-slab number per question: context, fixed set and slab size" {
+test "the hot set is the policy, and the chunk is what the card's room decides" {
     // I-017a's measured free VRAM, so every figure below is reproducible.
     const vram: u64 = 16_514_613_248;
     // The shipped artifact, as `plan` reads it from the checkpoint (the test
@@ -2890,69 +2900,93 @@ test "one hot-slab number per question: context, fixed set and slab size" {
     try std.testing.expectEqual(@as(u64, 1_647_500_000), planned_fixed);
     try std.testing.expectEqual(@as(u64, 2_611_212), planned_slab);
     // The modules term, measured on a clean context by `mem/module_reserve`
-    // and recorded here so the five counts stay arithmetic on named terms.
+    // and recorded here so the counts stay arithmetic on named terms.
     const modules: u64 = 25_165_824;
 
-    // 1. The load's number: the checkpoint at context 4,096. Recomputed at
-    //    stage Q (3,442 before), when the plan's KV term became the dtype the
-    //    carve spends and the state term became a function of the schedule, and
-    //    again at I-031 M2 when the forward bound rose to 66 tokens: 447,606,784
-    //    B more forward state and 37,748,736 B more workspace cost 175 hot
-    //    slabs (3,371 -> 3,196), 484 MB of the reservation the plan was not
-    //    carrying. I-051 moved it 3,196 -> 3,198: the expert-parallel layout
-    //    keeps the `[num_experts]` combine buffer, but the rank's own per-token
-    //    term still lost the bf16 head staging row, so its forward scratch is
-    //    4,919,296 B smaller and two slabs fit, and I-076 step 3 moved it
-    //    3,198 -> 3,197 at I-076 step 3: the grouped MMA's scratch moved the
-    //    routed gate/up/act out of the per-token term, and its net +2,478,004 B
-    //    of state is one slab. The planned-slab rows move by the same term
-    //    where it crosses a slab and stay put where it does not (5,066). The single-rank layout, whose chunk is 448, is the
-    //    one that spends 253 MB more.
-    //
-    //    I-083 is the same kind of term in the other direction: the union gather
-    //    adds 4,198,400 B of forward scratch, and the expert-parallel bound this
-    //    row sizes by answers with three fewer tokens of chunk (70 -> 67), so the
-    //    state at this context falls 2,635,892 B instead of rising. That is less
-    //    than the shipped slab's 2,768,896 B stride, so whether a row moves
-    //    depends on the room it had left over its last slab; this one had less
-    //    than 2,635,892 B of it and goes 3,197 -> 3,198.
-    //
-    //    I-084 caps that gather at `16 x slots` and itemises `rope_positions`: the
-    //    expert-parallel chunk answers with eight fewer tokens (67 -> 59), so the
-    //    state at this context rises 3,763,460 B net instead of falling, and this
-    //    row crosses a slab the other way: 3,198 -> 3,197.
-    try std.testing.expectEqual(
-        @as(u32, 3_197),
-        try hotSlabs(shipped_fixed, shipped_slab, 4_096, vram, modules),
+    // **The five questions this test used to ask all have one answer now.**
+    // Until I-113b they were five pinned hot-slab counts (3,197 / 501 / 5,065 /
+    // 2,510 / 5,367), and each moved whenever the forward's per-token term
+    // moved: the hot set was the *residual* of the card after the forward had
+    // taken its share, so a bigger context, a bigger fixed set or a bigger slab
+    // each removed slabs. The arena made the forward's share a **derived
+    // chunk**, so the residual is now the chunk: every one of these five shapes
+    // still keeps the policy's 480 slabs hot and the difference lands in
+    // `chunk_tokens` and `tier_bytes` instead.
+    const shipped_short = try hotSlabs(
+        shipped_fixed,
+        shipped_slab,
+        4_096,
+        vram,
+        modules,
     );
-    // 2. The same checkpoint at the target context: KV costs 2,419 slabs, which
-    //    is why a 4,096-token plan must never be read as a 262k one. 502 -> 501
-    //    at I-084 for the term derived under row 1.
-    try std.testing.expectEqual(
-        @as(u32, 501),
-        try hotSlabs(shipped_fixed, shipped_slab, 262_144, vram, modules),
+    const shipped_long = try hotSlabs(
+        shipped_fixed,
+        shipped_slab,
+        262_144,
+        vram,
+        modules,
     );
-    // 3. The design's fixed set with the shipped slab, at 4,096: the dense-path
-    //    requant is worth 2,131 slabs on its own. 5,066 -> 5,065 at I-084: the
-    //    state rises 3,763,460 B, more than a 2,768,896 B shipped stride, and
-    //    this plan had less than the remainder over its last slab.
-    try std.testing.expectEqual(
-        @as(u32, 5_065),
-        try hotSlabs(planned_fixed, shipped_slab, 4_096, vram, modules),
+    const planned_short = try hotSlabs(
+        planned_fixed,
+        shipped_slab,
+        4_096,
+        vram,
+        modules,
     );
-    // 4. The probe's number: the requantised design at the target context.
-    //    2,512 -> 2,510 at I-084 — 3,763,460 B is 1.4 planned strides and this
-    //    plan had the larger remainder over its last slab to give back too.
-    try std.testing.expectEqual(
-        @as(u32, 2_510),
-        try hotSlabs(planned_fixed, planned_slab, 262_144, vram, modules),
+    const planned_long = try hotSlabs(
+        planned_fixed,
+        planned_slab,
+        262_144,
+        vram,
+        modules,
     );
-    // 5. And the requantised design at 4,096, for completeness: even fully
-    //    requantised, 600 slabs stay cold, which is the measured case for the
-    //    cold tier rather than a preference. 5,368 -> 5,367 at I-084.
-    try std.testing.expectEqual(
-        @as(u32, 5_367),
-        try hotSlabs(planned_fixed, planned_slab, 4_096, vram, modules),
+    const planned_requant = try hotSlabs(
+        planned_fixed,
+        planned_slab,
+        4_096,
+        vram,
+        modules,
+    );
+    for ([_]placement.RankPlacement{
+        shipped_short,
+        shipped_long,
+        planned_short,
+        planned_long,
+        planned_requant,
+    }) |record| {
+        try std.testing.expectEqual(
+            placement.hot_slab_preferred,
+            record.hot_slab_count,
+        );
+        try std.testing.expect(record.chunk_tokens >= 1);
+        try std.testing.expect(record.chunk_tokens <=
+            placement.chunk_tokens_max());
+        try std.testing.expect(record.device_bytes + record.workspace_bytes +
+            record.modules_bytes <= record.vram_bytes);
+    }
+    // What the terms cost shows up in the two numbers that move: the target
+    // context's 6.34 GB of extra KV narrows the forward, and the shipped
+    // checkpoint's 5.17 GB fixed set narrows it further.
+    try std.testing.expect(
+        shipped_long.chunk_tokens < shipped_short.chunk_tokens,
+    );
+    try std.testing.expect(
+        planned_long.chunk_tokens < planned_short.chunk_tokens,
+    );
+    try std.testing.expect(
+        shipped_short.chunk_tokens < planned_short.chunk_tokens,
+    );
+    std.debug.print(
+        "hot set: {d} slabs at every shape | chunk: shipped {d} at 4,096 and " ++
+            "{d} at 262,144; planned {d} and {d}; shipped tier {d} B at 256 K\n",
+        .{
+            placement.hot_slab_preferred,
+            shipped_short.chunk_tokens,
+            shipped_long.chunk_tokens,
+            planned_short.chunk_tokens,
+            planned_long.chunk_tokens,
+            shipped_long.tier_bytes,
+        },
     );
     // The KV term itself, which is the term the two reports disagreed about.
     try std.testing.expectEqual(

@@ -1813,3 +1813,31 @@ medians are not quoted.
 
 **Instrument correction worth keeping:** the earlier audit-on family share was inflated; this lane measured the same kernel at **78.2 µs in situ vs 7–9 µs in the resident-weight rig**,
 which is the difference between "arithmetic-bound" and "waiting on slab bytes", and it is the kind of scope error that has cost this project the most numbers.
+
+## Stage 82 — the arena is wired and the chunk goes 448 → 4,096 at zero VRAM; aliasing ships **off** because our own declared lifetimes were wrong in five places (I-113b, lane CL)
+
+**What landed.** All **68 forward buffers** (67 claims + the two mRoPE tables outside the region) are one carved region, addressed by `forward_arena.plan().at(name)`.
+**The old hand-maintained sum is gone from the runtime**: `forwardScratchPerToken`, `forward_scratch_base_per_token`, `forward_scratch_fixed`, `forwardScoresBytes`,
+`forwardScratchAlignment`, `forwardGrouped*`, `forwardGemvGroupBytes`, `fitsBudget`, `prefillChunkTokens`, `prefill_slot_chunk_tokens` and `forward_scratch_budget` are
+**deleted**; `forwardBufferBytesAt(layout, tokens)` is now `forward_arena.plan(...).total`, and `state.initScoped` asserts
+`carvé.cursor == layerStateBytes + ropeStateBytes + forward.total`. So the reservation is **derived**, not asserted against a parallel sum.
+
+**The numbers, at the wired state:** **884,736 B/token + 118,280,192 B once** → region 514,641,920 B at 448 tokens, against the old **1,860,856 B/token** — **2.1×**, and the
+win is the `logits_rows` window plus one region instead of 68 page-rounded allocations.
+
+**The chunk the loader actually chose, printed at load:** `forward arena: 3318521856 B at 4096 tokens (884736 B/token, saturating: 0 B once)` → **4,096 tokens, up from 448** —
+**9.1×** — and the binding constraint is now the **PLE block's own ceiling** (`chunk_tokens_max = ple.tokens_max`), not VRAM and not the frozen budget.
+
+**Aliasing is OFF, and the reason is the most useful thing in the report.** The first real-checkpoint run found **five claims whose declared live interval is narrower than
+the code's actual use**: `moe_slots` (host-written constant read by every combine), `stream_in` (read by the combine as its residual input), `moe_shared_out` (written in
+`.router`, read in `.combine`), `gdn_stage_bf16` (two phases, `.qkv` and `.out`), and the attention block's own scratch. Each produced a plausible wrong number or a device
+fault. And: **the epoch guard cannot see this class** — it refuses a read of a buffer nothing wrote, **not a read of bytes that an alias overwrote**.
+
+That is a real limit of our instrument, and it says what the next rung needs: either a write-epoch-aware refusal, or a debug poison-fill between phases, **or** proof by
+bit-identical outputs against the non-aliased build across contexts. Filed as I-113c with the five intervals named.
+
+**Not done, and said plainly:** **no prefill measurement at 4,096** (the gate and `real_layers` consumed the window — no ms/token, tok/s, p10/p90 or tier stream per token);
+**`real_quality` not run**, so **no KL number exists for this change**; **`assemble_ns/token` not measured**. The only evidence is stage 80's structural finding plus the
+chunk rising 9.1×, which means **9.1× fewer slabs per token** in principle.
+
+Verified: full gate `tier FULL`, exit 0, guard bands on, real-checkpoint suite green.

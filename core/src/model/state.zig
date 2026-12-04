@@ -16,6 +16,7 @@ const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
 const fixtures = @import("../ref/fixtures.zig");
+const forward_arena = @import("../mem/forward_arena.zig");
 const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
 const typed = @import("../hw/api.zig").typed_buffer;
@@ -236,6 +237,15 @@ pub const State = struct {
     /// bytes instead of allocated: then nothing here is freed individually and
     /// the arena belongs to the load session.
     carve: ?Carve,
+    /// The geometry and the plan the forward's activation buffers are placed
+    /// by (`mem/forward_arena.zig`). The plan is the region's size **and** every
+    /// buffer's offset, so a buffer cannot be sized beside it.
+    forward_geometry: forward_arena.Geometry,
+    forward: forward_arena.Plan,
+    /// The one region the forward's activation buffers live in, when this state
+    /// was carved. Null for the fixture state, whose buffers are allocated
+    /// individually at the plan's own sizes.
+    forward_region: ?cuda_context.DeviceBuffer,
     allocations: std.ArrayList(cuda_context.DeviceBuffer),
     staging: cuda_context.PinnedHostBuffer,
     /// Host nanoseconds spent in the two halves of `downloadRaw` over this
@@ -262,7 +272,14 @@ pub const State = struct {
     stream_bf16: typed.Buffer(typed.Bf16),
     /// f32 `[tokens, hidden]`: the final mixer's output and the logits input.
     mixed: cuda_context.DeviceBuffer,
-    /// f32 `[tokens, vocab]`.
+    /// f32 `[forward_arena.logits_rows, vocab]`: **a window of the chunk's last
+    /// rows**, not one row per token. The head used to write
+    /// `[tokens, vocab]` — 993,280 B/token, 68 % of the old per-token term —
+    /// and generation reads one row of it. `forwardHeadBf16` writes the last
+    /// `min(tokens, logits_rows)` rows of the forward here, at window row
+    /// `token - (tokens - rows)`, so a chunked prefill keeps the buffer small
+    /// and keeps its last row; a caller that needs *every* row of a longer
+    /// chunk is refused and must chunk by `logits_rows`.
     logits: cuda_context.DeviceBuffer,
     /// u32 `[1]` and f32 `[1]`: the device-side argmax.
     argmax_index: cuda_context.DeviceBuffer,
@@ -490,6 +507,7 @@ pub const State = struct {
                     placement.stateBytesPerRank(
                         context_tokens,
                         combine_layout,
+                        token_bound,
                     ));
             // One spelling of the per-layer sizes: the config's shapes and the
             // plan's constants must be the same arithmetic for both kinds.
@@ -519,6 +537,9 @@ pub const State = struct {
             .combine_layout = combine_layout,
             .scope = scope,
             .carve = carve,
+            .forward_geometry = undefined,
+            .forward = .{ .total = 0 },
+            .forward_region = null,
             .allocations = std.ArrayList(cuda_context.DeviceBuffer).init(allocator),
             .staging = staging,
             .hyper = undefined,
@@ -600,10 +621,10 @@ pub const State = struct {
         // combine's slot pattern: `reset` restores the same thing after it
         // zeroes the buffers.
         try state.fillCombineSlots();
-        // With a carve, the region's cursor is the plan's formula, term for
+        // With a carve, the region's cursor is the plan's own total, term for
         // term: this scope's layer caches, the mRoPE tables and the forward
-        // buffers. A buffer added here without a plan term fails on the first
-        // load instead of under-reserving a reservation nobody re-measures.
+        // arena. A buffer added here without a claim fails on the first load
+        // instead of under-reserving a reservation nobody re-measures.
         if (state.carve) |carved| {
             var layers: u64 = 0;
             for (scope.first..scope.first + scope.count) |index| {
@@ -611,37 +632,32 @@ pub const State = struct {
                     state.plan.layer(@intCast(index)).kind;
                 layers += cacheBytes(config, kind, arena_length);
             }
-            // The derivation, printed once and from one table: what one token of
-            // forward scratch costs, the part that does not scale with the token
-            // bound, the bound itself, and the budget the bound was divided out
-            // of. `placement.forwardBufferBytes` is that arithmetic, and this
-            // print is the only place a reader has to look to check it.
-            const spent = placement.forwardBufferBytes(combine_layout);
-            const measured = carved.cursor -
-                placement.ropeBytesPerRank(context_tokens) -
-                placement.ropePositionsBytesPerRank(context_tokens) - layers;
+            // The arena the carve spends, from the plan that placed it: the
+            // slope, the fixed part and the reservation it came out of. The
+            // chunk itself is derived at load from the rank's free VRAM
+            // (`placement.placeMeasured`), and `weights/shard.zig`'s rank
+            // report prints it beside the same numbers.
+            const slope: u64 = if (token_bound > 1)
+                placement.forwardPerToken(combine_layout, token_bound)
+            else
+                0;
             std.debug.print(
-                "loaded: forward scratch: {d} B/token x {d} tokens + {d} B " ++
-                    "once + {d} B alignment + {d} B grouped = {d} B " ++
-                    "(carve spent {d} B), against " ++
-                    "the {d} B the 66-token bound spent, which fits {d} tokens\n",
+                "loaded: forward arena: {d} B at {d} tokens ({d} B/token, " ++
+                    "saturating: {d} B once), of the {d} B state carve\n",
                 .{
-                    placement.forwardScratchPerToken(combine_layout),
+                    state.forward.total,
                     token_bound,
-                    placement.forward_scratch_fixed,
-                    placement.forwardScratchAlignment(combine_layout),
-                    placement.forwardGroupedBytes(token_bound) +
-                        placement.forwardGroupedScheduleBytes(token_bound) +
-                        placement.forwardGroupedTableBytes(),
-                    spent,
-                    measured,
-                    placement.forward_scratch_budget,
-                    placement.fitsBudget(combine_layout),
+                    slope,
+                    // Saturating, because a slope read between two adjacent
+                    // bounds can exceed the average: a claim that crosses its
+                    // own page rounding moves more than its per-token share.
+                    state.forward.total -| slope * @as(u64, token_bound),
+                    carved.cursor,
                 },
             );
             assert(carved.cursor == layers +
-                placement.ropeBytesPerRank(context_tokens) +
-                placement.ropePositionsBytesPerRank(context_tokens) + spent);
+                placement.ropeStateBytes(context_tokens) +
+                state.forward.total);
         } else {
             assert(carve == null);
         }
@@ -679,8 +695,25 @@ pub const State = struct {
         assert(self.arena_length > 0);
         assert(self.layer_count > 0);
 
+        if (self.forward_region) |region| {
+            // One region, one zero fill, and every claim voided. The aliased
+            // buffers share bytes, so filling each of them would zero the same
+            // region several times over; `fillVoid` voids the address it fills
+            // and `markEmpty` voids each claim's own base, because the epoch
+            // registry is keyed by base address and one region is many bases.
+            try epochs.fillVoid(region, self.stream(), &self.staging);
+        } else {
+            assert(self.forward_region == null);
+        }
         for (self.allocations.items) |buffer| {
-            try epochs.fillVoid(buffer, self.stream(), &self.staging);
+            if (self.isInForwardRegion(&buffer)) {
+                epochs.markEmpty(buffer.pointer);
+            } else {
+                // The mRoPE tables, the position grid and — with no carve — the
+                // whole forward are outside the region and are filled one by
+                // one, which is also their epoch's own void.
+                try epochs.fillVoid(buffer, self.stream(), &self.staging);
+            }
         }
         try self.fillCombineSlots();
         self.length = 0;
@@ -771,198 +804,224 @@ pub const State = struct {
         self.staging.free();
     }
 
-    /// Allocates the per-forward activation buffers.
+    /// Allocates the per-forward activation buffers: **one region**, placed by
+    /// `mem/forward_arena.zig`'s lifetime plan, and one view per named buffer.
+    ///
+    /// The 68 individual pushes this replaces each spent a page-rounded
+    /// allocation and each sized itself from an expression restated beside the
+    /// reservation's. Both are gone: `forward_arena.bytesOf` is the size (moved
+    /// out of here, not changed) and `forward_arena.plan()` is the layout, so
+    /// the region the carve takes and the offsets the buffers sit at are one
+    /// plan. A buffer this forward uses but the plan does not claim cannot be
+    /// allocated at all, which is the invariance the old 66-term sum could only
+    /// assert after the fact.
+    ///
+    /// **What aliasing costs, stated.** Two buffers with disjoint phase
+    /// lifetimes share bytes, so a write to one provably ends before the other
+    /// is read. The proof is checked at runtime by the epoch registry: every
+    /// claim is opened here with its own base address, so a forward that reads
+    /// before writing fails with `read_before_write` and names the buffer. That
+    /// is why the plan refuses to give two claims one base — one address is one
+    /// epoch, and a shared base would blind exactly this check.
     fn allocateForwardBuffers(self: *State) !void {
         assert(self.tokens_max > 0);
         assert(self.config.hidden_size > 0);
 
-        const tokens: u64 = self.tokens_max;
-        const hidden: u64 = self.config.hidden_size;
-        const hyper: u64 = self.config.hyper_size();
-        const heads: u64 = self.config.num_attention_heads;
-        const head_dim: u64 = self.config.head_dim;
-        const kv_dim: u64 = self.config.num_key_value_heads * head_dim;
-        const width: u64 = heads * head_dim;
-        const index_dim: u64 = self.config.indexer_head_dim;
-        const index_heads: u64 = self.config.indexer_n_heads;
-        const projected: u64 = index_heads + self.config.indexer_kv_heads;
-        const slots: u64 = self.config.indexer_selected_slots();
-        const block_topk: u64 = self.config.indexer_block_topk();
-        const experts: u64 = self.config.num_experts;
-        const top_k: u64 = self.config.num_experts_per_tok;
-        const intermediate: u64 = self.config.moe_intermediate_size;
-        const shared: u64 = self.config.shared_expert_intermediate_size;
-
-        self.hyper = try self.push("hyper", tokens * hyper * 4);
-        self.injection = try self.push("injection", tokens * self.config.hc_count * 4);
-        self.stream_in = try self.pushTyped(f32, "stream_in", tokens * hidden);
-        self.stream_out = try self.push("stream_out", tokens * hidden * 4);
-        self.stream_bf16 = try self.pushTyped(
-            typed.Bf16,
-            "stream_bf16",
-            tokens * hidden,
+        const rows: u32 = self.combine_layout.rows(
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
         );
-        self.mixed = try self.push("mixed", tokens * hidden * 4);
-        self.logits = try self.push("logits", tokens * self.config.vocab_size * 4);
-        self.argmax_index = try self.push("argmax_index", 4);
-        self.argmax_value = try self.push("argmax_value", 4);
-        self.positions = try self.push("positions", tokens * 4);
-        self.violations = try self.push("violations", 4);
+        assert(rows > 0);
+        self.forward_geometry = forward_arena.Geometry.fromConfig(self.config);
+        self.forward = forward_arena.plan(
+            self.forward_geometry,
+            self.tokens_max,
+            rows,
+        );
+        assert(self.forward.total > 0);
+        if (self.carve) |*reserved| {
+            // One allocation, the plan's own total. `Carve.take` rounds it to a
+            // page, which `plan` has already done, so the region is exactly what
+            // the reservation promised.
+            self.forward_region = try reserved.take(self.forward.total);
+            assert(self.forward_region.?.bytes >= self.forward.total);
+        } else {
+            assert(self.forward_region == null);
+        }
+
+        self.hyper = try self.claim(.hyper);
+        self.injection = try self.claim(.injection);
+        self.stream_in = try self.claimTyped(f32, .stream_in);
+        self.stream_out = try self.claim(.stream_out);
+        self.stream_bf16 = try self.claimTyped(typed.Bf16, .stream_bf16);
+        self.mixed = try self.claim(.mixed);
+        self.logits = try self.claim(.logits);
+        self.argmax_index = try self.claim(.argmax_index);
+        self.argmax_value = try self.claim(.argmax_value);
+        self.positions = try self.claim(.positions);
+        self.violations = try self.claim(.violations);
         self.rope_positions = try self.push("rope_positions", self.arena_length * 4);
 
-        const conv_dim: u64 = self.config.conv_dim();
-        const value_dim: u64 = self.config.value_dim();
-        const key_dim: u64 = self.config.key_dim();
-        const gdn_heads: u64 = self.config.linear_num_value_heads;
-        self.gdn_qkv = try self.push("gdn_qkv", tokens * conv_dim * 4);
-        self.gdn_z = try self.push("gdn_z", tokens * value_dim * 4);
-        self.gdn_a = try self.push("gdn_a", tokens * gdn_heads * 4);
-        self.gdn_b = try self.push("gdn_b", tokens * gdn_heads * 4);
-        self.gdn_beta = try self.push("gdn_beta", tokens * gdn_heads * 4);
-        self.gdn_decay = try self.push("gdn_decay", tokens * gdn_heads * 4);
-        self.gdn_conv_in = try self.push("gdn_conv_in", tokens * conv_dim * 2);
-        self.gdn_conv_out = try self.push("gdn_conv_out", tokens * conv_dim * 2);
-        self.gdn_query = try self.push("gdn_query", tokens * key_dim * 4);
-        self.gdn_key = try self.push("gdn_key", tokens * key_dim * 4);
-        self.gdn_value = try self.push("gdn_value", tokens * value_dim * 4);
-        self.gdn_core = try self.push("gdn_core", tokens * value_dim * 2);
-        self.gdn_gate = try self.push("gdn_gate", tokens * value_dim * 2);
-        self.gdn_normed = try self.push("gdn_normed", tokens * value_dim * 2);
-        self.gdn_normed_f32 = try self.push("gdn_normed_f32", tokens * value_dim * 4);
-        self.gdn_stage_bf16 = try self.push("gdn_stage_bf16", tokens * hidden * 2);
-        // One row, not `tokens`: the head writes this buffer per token and
-        // reads it back immediately (`forwardHeadBf16`'s widen, `runHeadOnly`'s
-        // download), so a row per token is `tokens - 1` rows of scratch nothing
-        // ever reads. It is staging, not a result.
-        self.head_bf16 = try self.push(
-            "head_bf16",
-            self.config.vocab_size * 2,
-        );
+        self.gdn_qkv = try self.claim(.gdn_qkv);
+        self.gdn_z = try self.claim(.gdn_z);
+        self.gdn_a = try self.claim(.gdn_a);
+        self.gdn_b = try self.claim(.gdn_b);
+        self.gdn_beta = try self.claim(.gdn_beta);
+        self.gdn_decay = try self.claim(.gdn_decay);
+        self.gdn_conv_in = try self.claim(.gdn_conv_in);
+        self.gdn_conv_out = try self.claim(.gdn_conv_out);
+        self.gdn_query = try self.claim(.gdn_query);
+        self.gdn_key = try self.claim(.gdn_key);
+        self.gdn_value = try self.claim(.gdn_value);
+        self.gdn_core = try self.claim(.gdn_core);
+        self.gdn_gate = try self.claim(.gdn_gate);
+        self.gdn_normed = try self.claim(.gdn_normed);
+        self.gdn_normed_f32 = try self.claim(.gdn_normed_f32);
+        self.gdn_stage_bf16 = try self.claim(.gdn_stage_bf16);
+        self.head_bf16 = try self.claim(.head_bf16);
 
-        self.attn_query = try self.push("attn_query", tokens * width * 4);
-        self.attn_gate = try self.push("attn_gate", tokens * width * 4);
-        self.attn_key = try self.push("attn_key", tokens * kv_dim * 4);
-        self.attn_value = try self.push("attn_value", tokens * kv_dim * 4);
-        self.attn_query_bf16 = try self.push("attn_query_bf16", tokens * width * 2);
-        self.attn_key_bf16 = try self.push("attn_key_bf16", tokens * kv_dim * 2);
-        self.attn_value_bf16 = try self.push("attn_value_bf16", tokens * kv_dim * 2);
-        self.index_query = try self.push("index_query", tokens * index_heads * index_dim * 2);
-        self.index_projected = try self.push("index_projected", tokens * projected * index_dim * 4);
-        self.index_scores = try self.push("index_scores", self.indexScoreBytes());
-        self.index_partial = try self.push("index_partial", tokens * block_topk * 8);
-        self.index_selected = try self.push("index_selected", tokens * slots * 4);
-        // The gather a prefill batch shares: `union_slots` rows, not one row's
-        // `slots`, so a batch whose rows diverge still fits (I-083).
-        const union_slots: u64 = attention_kernels.unionSlotsOf(
-            attention_kernels.shapesOf(self.config),
-        );
-        self.gather_index = try self.push("gather_index", union_slots * 4);
-        self.gathered_key = try self.push("gathered_key", union_slots * kv_dim * 2);
-        self.gathered_value = try self.push("gathered_value", union_slots * kv_dim * 2);
-        self.selection_mask = try self.push(
-            "selection_mask",
-            @as(u64, attention_kernels.prefill_mma_rows) *
-                attention_kernels.selectionMaskWords(@intCast(union_slots)) * 4,
-        );
-        self.attn_out = try self.push("attn_out", tokens * width * 2);
-        self.attn_out_f32 = try self.push("attn_out_f32", tokens * width * 4);
-        self.attn_gated = try self.push("attn_gated", tokens * width * 4);
+        self.attn_query = try self.claim(.attn_query);
+        self.attn_gate = try self.claim(.attn_gate);
+        self.attn_key = try self.claim(.attn_key);
+        self.attn_value = try self.claim(.attn_value);
+        self.attn_query_bf16 = try self.claim(.attn_query_bf16);
+        self.attn_key_bf16 = try self.claim(.attn_key_bf16);
+        self.attn_value_bf16 = try self.claim(.attn_value_bf16);
+        self.index_query = try self.claim(.index_query);
+        self.index_projected = try self.claim(.index_projected);
+        self.index_scores = try self.claim(.index_scores);
+        self.index_partial = try self.claim(.index_partial);
+        self.index_selected = try self.claim(.index_selected);
+        self.gather_index = try self.claim(.gather_index);
+        self.gathered_key = try self.claim(.gathered_key);
+        self.gathered_value = try self.claim(.gathered_value);
+        self.selection_mask = try self.claim(.selection_mask);
+        self.attn_out = try self.claim(.attn_out);
+        self.attn_out_f32 = try self.claim(.attn_out_f32);
+        self.attn_gated = try self.claim(.attn_gated);
 
-        self.moe_logits = try self.push("moe_logits", tokens * experts * 4);
-        self.moe_indices = try self.push("moe_indices", tokens * top_k * 4);
-        self.moe_weights = try self.push("moe_weights", tokens * top_k * 4);
-        // The grouped MMA's scratch: one batch of gathered rows, and one
-        // layer's schedule for every batch. `placement.forwardGroupedRows` is
-        // the bound and the carve's own term, so the two cannot disagree.
-        const grouped_rows: u32 = placement.forwardGroupedRows(@intCast(tokens));
-        const grouped: u64 = grouped_rows;
-        assert(grouped >= tokens);
-        self.moe_gate_up = try self.pushTyped(
-            f32,
-            "moe_gate_up",
-            grouped * 2 * intermediate,
-        );
-        self.moe_act = try self.pushTyped(
-            f32,
-            "moe_act",
-            grouped * intermediate,
-        );
-        self.moe_down_out = try self.pushTyped(
-            f32,
-            "moe_down_out",
-            grouped * hidden,
-        );
-        self.moe_a_frag = try self.pushTypedBytes(
-            typed.Fp4Pair,
-            "moe_a_frag",
-            placement.groupedFragmentBytes(grouped_rows, @intCast(hidden)),
-        );
-        self.moe_a_scale = try self.pushTypedBytes(
-            typed.Ue4m3,
-            "moe_a_scale",
-            placement.groupedScaleBytes(grouped_rows, @intCast(hidden)),
-        );
-        self.moe_down_frag = try self.pushTypedBytes(
-            typed.Fp4Pair,
-            "moe_down_frag",
-            placement.groupedFragmentBytes(grouped_rows, @intCast(intermediate)),
-        );
-        self.moe_down_scale = try self.pushTypedBytes(
-            typed.Ue4m3,
-            "moe_down_scale",
-            placement.groupedScaleBytes(grouped_rows, @intCast(intermediate)),
-        );
-        self.moe_grouped_schedule = try self.push(
-            "moe_grouped_schedule",
-            placement.forwardGroupedScheduleBytes(@intCast(tokens)),
-        );
-        self.moe_grouped_tables = try self.push(
-            "moe_grouped_tables",
-            placement.forwardGroupedTableBytes(),
-        );
-        // Three projections, `capacity` experts wide: the routed decode's
-        // group table. One record is a `F32Group`, which is the kernel's own
-        // layout - `gemv_kernels.f32_group_bytes` is asserted equal to
-        // `@sizeOf` on both sides of the ABI.
-        self.moe_gemv_groups = try self.push(
-            "moe_gemv_groups",
-            @as(u64, 3) * self.config.num_experts_per_tok *
-                gemv_kernels.f32_group_bytes,
-        );
-        self.moe_expert_out = try self.pushTyped(
-            f32,
-            "moe_expert_out",
-            self.combine_layout.rows(
-                self.config.num_experts,
-                self.config.num_experts_per_tok,
-            ) * tokens * hidden,
-        );
-        self.moe_slots = try self.push("moe_slots", tokens * top_k * 4);
-        self.moe_route = try self.push("moe_route", 2 * tokens * top_k * 4);
-        self.moe_shared_gate_up = try self.push("moe_shared_gate_up", tokens * 2 * shared * 4);
-        self.moe_shared_act = try self.push("moe_shared_act", tokens * shared * 4);
-        self.moe_shared_out = try self.push("moe_shared_out", tokens * hidden * 4);
-        self.moe_shared_gated = try self.push("moe_shared_gated", tokens * hidden * 4);
+        self.moe_logits = try self.claim(.moe_logits);
+        self.moe_indices = try self.claim(.moe_indices);
+        self.moe_weights = try self.claim(.moe_weights);
+        self.moe_gate_up = try self.claimTyped(f32, .moe_gate_up);
+        self.moe_act = try self.claimTyped(f32, .moe_act);
+        self.moe_down_out = try self.claimTyped(f32, .moe_down_out);
+        self.moe_a_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_a_frag);
+        self.moe_a_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_a_scale);
+        self.moe_down_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_down_frag);
+        self.moe_down_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_down_scale);
+        self.moe_grouped_schedule = try self.claim(.moe_grouped_schedule);
+        self.moe_grouped_tables = try self.claim(.moe_grouped_tables);
+        self.moe_gemv_groups = try self.claim(.moe_gemv_groups);
+        self.moe_expert_out = try self.claimTyped(f32, .moe_expert_out);
+        self.moe_slots = try self.claim(.moe_slots);
+        self.moe_route = try self.claim(.moe_route);
+        self.moe_shared_gate_up = try self.claim(.moe_shared_gate_up);
+        self.moe_shared_act = try self.claim(.moe_shared_act);
+        self.moe_shared_out = try self.claim(.moe_shared_out);
+        self.moe_shared_gated = try self.claim(.moe_shared_gated);
         assert(self.staging.bytes >= staging_bytes);
     }
 
-    /// Bytes the indexer's streaming score buffer needs: one
-    /// `score_group_blocks`-wide group per row, as `attention.zig` sizes it.
-    ///
-    /// The kernel writes at `scores[row * score_group_blocks + block]`, so the
-    /// stride is the group width, not the context's block count. Sizing this
-    /// buffer by the block count under-allocates it by two orders of magnitude
-    /// at the production context and the score kernel then writes past its end
-    /// into whatever the next allocation is.
-    fn indexScoreBytes(self: *const State) u64 {
-        assert(self.arena_length > 0);
-        assert(self.config.indexer_compress_ratio > 0);
+    /// Whether `buffer` is one of the forward arena's claims, i.e. bytes inside
+    /// the one carved region rather than an allocation of its own.
+    fn isInForwardRegion(self: *const State, buffer: *const cuda_context.DeviceBuffer) bool {
+        assert(buffer.pointer != 0);
+        assert(buffer.bytes > 0);
 
-        const blocks = self.arena_length / self.config.indexer_compress_ratio;
-        return attention_kernels.Attention.indexerScoreBytes(
+        const region = self.forward_region orelse return false;
+        return buffer.pointer >= region.pointer and
+            buffer.pointer < region.pointer + region.bytes;
+    }
+
+    /// The bytes `which` occupies in this forward's arena at this state's token
+    /// bound, from the plan that placed it.
+    fn claimBytes(self: *const State, which: forward_arena.Buffer) u64 {
+        assert(self.tokens_max > 0);
+        assert(self.forward.total > 0);
+
+        const bytes = forward_arena.bytesOf(
+            self.forward_geometry,
+            which,
             self.tokens_max,
-            blocks,
+            self.combine_layout.rows(
+                self.config.num_experts,
+                self.config.num_experts_per_tok,
+            ),
         );
+        assert(bytes > 0);
+        assert(self.forward.at(which) + bytes <= self.forward.total);
+        return bytes;
+    }
+
+    /// One forward buffer at its planned offset: a view into the carved region
+    /// when there is one, an allocation of its own when there is not (the
+    /// fixture state, which has no reservation to carve).
+    fn claimSealed(
+        self: *State,
+        which: forward_arena.Buffer,
+    ) !epochs.Sealed {
+        const bytes = self.claimBytes(which);
+        if (self.forward_region) |region| {
+            const carved = view(&region, self.forward.at(which), bytes);
+            // The label is the claim's own name, so an epoch refusal names the
+            // buffer the plan placed rather than a call site's spelling.
+            const writable = try epochs.open(@tagName(which), carved, .must_write);
+            const sealed = writable.seal();
+            try self.allocations.append(sealed.device());
+            assert(sealed.device().bytes >= bytes);
+            return sealed;
+        } else {
+            assert(self.forward_region == null);
+        }
+        const writable = try guards.allocate(
+            @tagName(which),
+            allocationBytes(bytes),
+            self.stream(),
+            .must_write,
+        );
+        const sealed = writable.seal();
+        const device = sealed.device();
+        errdefer guards.free(&device) catch {};
+        try self.allocations.append(device);
+        return sealed;
+    }
+
+    /// `claimSealed`, as the raw view the forward's kernels take.
+    fn claim(self: *State, which: forward_arena.Buffer) !cuda_context.DeviceBuffer {
+        const sealed = try self.claimSealed(which);
+        return sealed.device();
+    }
+
+    /// `claimSealed`, addressed in elements of `T`.
+    fn claimTyped(
+        self: *State,
+        comptime T: type,
+        which: forward_arena.Buffer,
+    ) !typed.Buffer(T) {
+        typed.requireElementUnits(T);
+        const bytes = self.claimBytes(which);
+        assert(bytes % @sizeOf(T) == 0);
+        const sealed = try self.claimSealed(which);
+        const buffer = typed.Buffer(T).fromSealed(sealed);
+        assert(buffer.raw.bytes >= bytes);
+        return buffer;
+    }
+
+    /// `claimSealed`, for a buffer whose bytes come from a packed layout
+    /// (`forward_arena.groupedFragmentBytes`/`groupedScaleBytes`): the unit is
+    /// bytes and the element type only says how the kernels address it.
+    fn claimTypedBytes(
+        self: *State,
+        comptime T: type,
+        which: forward_arena.Buffer,
+    ) !typed.Buffer(T) {
+        const bytes = self.claimBytes(which);
+        assert(bytes % @sizeOf(T) == 0);
+        const sealed = try self.claimSealed(which);
+        const buffer = typed.Buffer(T).fromSealed(sealed);
+        assert(buffer.raw.bytes >= bytes);
+        return buffer;
     }
 
     /// Allocates the mRoPE cos/sin tables and their position grid.

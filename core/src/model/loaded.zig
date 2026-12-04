@@ -97,6 +97,7 @@ const ref_attention = @import("../ref/attention.zig");
 const ref_ple = @import("../ref/ple.zig");
 const ref_gdn = @import("../ref/gdn.zig");
 const ref_layer = @import("../ref/layer.zig");
+const forward_arena = @import("../mem/forward_arena.zig");
 const ref_fixtures = @import("../ref/fixtures.zig");
 const ref_hc = @import("../ref/hc.zig");
 const ref_rope = @import("../ref/rope.zig");
@@ -120,22 +121,28 @@ const head_gather_audit_variable = "INFERNO_HEAD_GATHER_AUDIT";
 
 /// Tokens one forward of this model may cover.
 ///
-/// Derived, not chosen: `mem/placement.zig` divides the forward scratch's byte
-/// budget by the per-token term the carve spends and this is the quotient, so
-/// the bound and the reservation cannot disagree. It was a 66-token constant
-/// while the per-token term was 7.06 MiB, of which the routed combine's
-/// `[512 experts][token][hidden]` copy was 5.00 MiB; I-051 right-sized that to
-/// the `top_k` rows the forward actually writes, so the same bytes now cover
-/// ten times the tokens instead of one large buffer nothing filled.
+/// **Derived at load from this rank's measured free VRAM**, not chosen here:
+/// `placement.placeMeasured` searches for the widest chunk the card's room
+/// carries and carries it on the rank's record, so the state's token bound, the
+/// reservation the arena was carved out of and the chunk the forward runs are
+/// one number. It was a 66-token constant while the per-token term was 7.06 MiB,
+/// then 448 from the old scratch budget; both were constants because the
+/// reservation could not ask the card.
 ///
 /// The head pass chunks by this number rather than by the caller's id count,
 /// and its logits are bit-identical either way (pinned in
 /// `host/tests/real_logits.rs`).
-fn tokenBound(layout: placement.CombineLayout) u32 {
-    assert(placement.forward_scratch_budget > 0);
+fn tokenBound(plan: *const load_api.Session, rank: u32) !u32 {
+    assert(rank < shard.rank_count);
+    assert(plan.context_tokens > 0);
 
-    const bound = placement.prefillChunkTokens(layout);
-    assert(bound > 0);
+    const shards = plan.shards orelse return BindError.NotPlanned;
+    const bound = shards.ranks[rank].placement.chunk_tokens;
+    if (bound == 0 or bound > placement.chunk_tokens_max()) {
+        return BindError.StateNotReserved;
+    } else {
+        assert(bound > 0 and bound <= placement.chunk_tokens_max());
+    }
     return bound;
 }
 
@@ -2622,7 +2629,7 @@ pub const Model = struct {
             self.session,
             loaded,
             self.plan.context_tokens,
-            tokenBound(combine_layout),
+            try tokenBound(self.plan, self.rank),
             combine_layout,
             viewOf(self.arena, rank.state_offset, reserved),
             // The whole decoder stack: every layer of the plan holds its
@@ -5301,9 +5308,15 @@ pub const Model = struct {
         }
         const elapsed = timer.read();
         if (logits_out) |logits| {
+            // The head wrote the chunk's **last** `min(take, logits_rows)` rows
+            // into the window, so the prompt's last row is the window's last —
+            // not row `take - 1`, which is outside the window once a chunk is
+            // wider than it.
+            const rows: usize = @min(last_take, forward_arena.logits_rows);
+            assert(rows > 0);
             const row = rowView(
                 self.exec_model.state.logits,
-                @intCast(last_take - 1),
+                @intCast(rows - 1),
                 self.vocab,
             );
             self.exec_model.state.downloadF32(
@@ -10606,6 +10619,17 @@ pub export fn inferno_model_forward_logits_loaded(
     } else {
         assert(count > 0);
     }
+    // **Every row, so the chunk is the logits window.** `state.logits` holds
+    // `forward_arena.logits_rows` rows; a forward covers up to the plan's
+    // chunk, which is larger. A caller that wants every row therefore chunks
+    // by the smaller of the two — that is what `prefill_limits` answers — and a
+    // refusal here is the alternative to silently returning the last rows for
+    // the first ones.
+    if (count > forward_arena.logits_rows) {
+        return code_out_of_range;
+    } else {
+        assert(count <= forward_arena.logits_rows);
+    }
     const values: u64 = @as(u64, count) * self.vocab;
     if (capacity < values * @sizeOf(f32)) {
         return code_out_of_range;
@@ -10638,8 +10662,16 @@ pub export fn inferno_model_prefill_limits_loaded(
 ) i32 {
     const self = model orelse return code_invalid_argument;
     const limits = out orelse return code_invalid_argument;
+    // The chunk a caller that wants **every** logits row may ask for: the
+    // forward's own bound, capped by the head's window. `prefill_logits_at`
+    // walks a prompt in chunks of this, which is what keeps a 2,048-position
+    // quality run at `forward_arena.logits_rows` tokens per forward and states
+    // that number with the result.
     limits.* = .{
-        .chunk_tokens = self.exec_model.state.tokens_max,
+        .chunk_tokens = @min(
+            self.exec_model.state.tokens_max,
+            forward_arena.logits_rows,
+        ),
         .context_tokens = self.exec_model.state.arena_length,
         .vocab = self.vocab,
     };
@@ -10927,22 +10959,36 @@ test "the state grid holds at every context, not at two endpoints" {
     for (grid_modes) |mode| {
         const layout: state_module.CombineLayout =
             placement.CombineLayout.forMode(mode);
-        const bound = placement.prefillChunkTokens(layout);
-        // The replica deployment's layout and chunk are the ones this rank
-        // opens a real load on (`loaded.openForward`); the expert-parallel
-        // one's chunk is the token count its `[num_experts]` combine buffer
-        // leaves the budget, and `forwardScratchAlignment(.expert)` is measured
-        // at that count, so the two are pinned together here.
-        switch (mode) {
-            .replica => try std.testing.expectEqual(@as(u32, 448), bound),
-            .expert_parallel,
-            .tensor_parallel,
-            => try std.testing.expectEqual(@as(u32, 59), bound),
-        }
-
+        var last_bound: u32 = 0;
         for (grid_contexts) |tokens| {
+            // **The chunk comes from the placement, at a stated free-VRAM
+            // figure**, because it is derived from the card's own free bytes at
+            // load and a device-free sizing test must not depend on what this
+            // machine happens to have free. One card's worth here, with the
+            // shipped FP8 fixed set and the policy's hot preference, is the
+            // same arithmetic the load runs.
+            const record = placement.placeMeasured(.{
+                .vram_bytes = 16_660_430_848,
+                .fixed_bytes = placement.fixedWeightBytesPerRank(),
+                .slab_bytes = placement.expertSlabBytes(),
+                .slab_count = placement.experts_per_rank,
+                .context_tokens = tokens,
+                .layout = layout,
+                .preferred_hot_slab_count = placement.hot_slab_preferred,
+            }) catch |err| {
+                std.debug.print(
+                    "state grid: {s} context {d}: {s}\n",
+                    .{ mode.label(), tokens, @errorName(err) },
+                );
+                return err;
+            };
+            const bound = record.chunk_tokens;
+            std.debug.print("GRID {s} ctx {d} chunk {d} reserved {d}\n", .{ mode.label(), tokens, bound, placement.kvBytesPerRank(tokens) + record.state_bytes });
+            try std.testing.expect(bound >= 1);
+            try std.testing.expect(bound <= placement.chunk_tokens_max());
+            last_bound = bound;
             const reserved = placement.kvBytesPerRank(tokens) +
-                placement.stateBytesPerRank(tokens, layout);
+                record.state_bytes;
             // A reservation is a whole number of pages or the arena cannot be
             // asked for it (`DeviceBuffer.allocate`'s own assertion).
             if (reserved % placement.page_bytes != 0) {
@@ -10997,53 +11043,52 @@ test "the state grid holds at every context, not at two endpoints" {
                 grid_contexts.len,
                 grid_contexts[0],
                 grid_contexts[grid_contexts.len - 1],
-                bound,
+                last_bound,
             },
         );
     }
+    // The arena's own geometry and the config's must be one geometry: the
+    // placement sizes the reservation from the constant and the state plans
+    // from `Geometry.fromConfig`, so a drift is a reservation for a different
+    // model.
+    try std.testing.expectEqual(
+        placement.checkpointGeometry(),
+        forward_arena.Geometry.fromConfig(config),
+    );
 }
 
 test "a reservation short on state is refused, not carved" {
     const kv = placement.kvBytesPerRank(4_096);
     const layout = placement.CombineLayout.forMode(.replica);
-    const state = placement.stateBytesPerRank(4_096, layout);
+    // The chunk a 448-token replica forward has (the shape this campaign quotes
+    // prefill at), passed explicitly: the reservation is a function of the chunk
+    // and `placeMeasured` derives that from a card's free bytes.
+    const chunk: u32 = 448;
+    const state = placement.stateBytesPerRank(4_096, layout, chunk);
     // bf16 K and V over 12 layers at 4,096 tokens, and the whole schedule's
     // state beside them: the indexer, 36 GatedDeltaNet layers and the forward
-    // activation buffers. Recomputed from the plan's own functions when the
-    // state term stopped being a 130 MB literal (I-017c stage Q), again when the
-    // forward bound became 66 tokens for natural-text quality (I-031 M2), and
-    // again at I-051, where the chunk is 448 and the rank's combine buffer holds
-    // the `top_k` rows the loaded forward writes rather than one per expert, and
-    // again at I-053 lane AF, where the routed MoE's pair plan added 80 B/token
-    // (80 x 448 = 35,840) and its page rounding (+1,024).
+    // arena.
     try std.testing.expectEqual(@as(u64, 100_663_296), kv);
-    // +58,998,784 at I-084: the union gather's four buffers, now sized by the
-    // constant `16 x slots = 32,816` rows instead of the arena (33,603,584 B each
-    // for key and value, 135,168 for `gather_index`, 69,632 for the mask, all
-    // page-rounded), less the 4,096-row buffers they replace. This is also the
-    // set of buffers the real-config carve reproduces byte for byte at context
-    // 4,096 **and** at 262,144.
-    //
-    // +4,096 at I-096: `moe_gemv_groups`, the grouped decode GEMV's 1,200-byte
-    // group table, page-rounded, plus the 2,896 B that rounding moves into
-    // `forwardScratchAlignment`. Nothing is resized - the routed decode's
-    // scratch change is an index (`moe_gate_up` row `2e`/`2e+1`, `moe_act` row
-    // `e`), which both buffers already hold ten of.
+    // **The state term is the arena's own plan now.** It used to be a pinned
+    // number recomputed by hand at every issue; at I-113b the reservation is
+    // `layerStateBytes + ropeStateBytes + forward_arena.plan().total`, so the
+    // guard that matters is that the carve spends exactly that and that the
+    // arena's total is the plan's — not that a remembered byte count agrees
+    // with itself. `mem/placement.zig` and `mem/forward_arena.zig` carry the
+    // arithmetic tests; this one is the *carve*.
     try std.testing.expectEqual(
-        @as(u64, 1_029_636_096),
+        placement.layerStateBytes(4_096) + placement.ropeStateBytes(4_096) +
+            placement.forwardBufferBytesAt(layout, chunk),
         state,
     );
-    // The forward scratch is the term that moved: 488,628,224 B at the 66-token
-    // bound, 741,797,888 B at 448. Its per-token term is the one that fell, from
-    // 7.06 MiB to 1.50 MiB.
-    // +4,096 at I-096: the grouped decode GEMV's group table and its rounding.
-    try std.testing.expectEqual(
-        @as(u64, 894_124_032),
-        placement.forwardBufferBytes(layout),
-    );
-    try std.testing.expectEqual(
-        @as(u32, 448),
-        placement.prefillChunkTokens(layout),
+    try std.testing.expect(state % placement.page_bytes == 0);
+    // The arena is the term that moved, and its per-token slope is the arena's
+    // own: 1,460,200 B/token of per-token sum (993,280 of it one f32 logits row)
+    // became a packed region with a 66-row logits window.
+    try std.testing.expect(
+        placement.forwardBufferBytesAt(layout, chunk) <
+            placement.forwardBufferBytesAt(layout, chunk - 1) +
+                placement.forwardPerToken(layout, chunk) + 4096,
     );
     // What the plan promises at context 4,096 is what the arena must carry.
     try checkStateReservation(kv, state, kv + state);
@@ -11052,9 +11097,8 @@ test "a reservation short on state is refused, not carved" {
         BindError.StateNotReserved,
         checkStateReservation(kv, state, kv + state - 1),
     );
-    // The stage C defect in its own numbers: the arena carried 49,688,576 B
-    // against the plan's 1,130,295,296 B, 1,080,606,720 B short.
-    try std.testing.expectEqual(@as(u64, 1_130_299_392), kv + state);
+    // The stage C defect in its own numbers: an arena carrying 49,688,576 B
+    // against this reservation is refused, not carved smaller.
     try std.testing.expectError(
         BindError.StateNotReserved,
         checkStateReservation(kv, state, 49_688_576),

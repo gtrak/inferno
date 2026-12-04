@@ -38,6 +38,13 @@
 //! That is the remaining per-token limiter and it is named in the open-time
 //! print rather than hidden here.
 //!
+//! **The one shape that changed rather than moved: `logits`.** The head used to
+//! write a full-vocabulary f32 row per token (993,280 B/token, 68 % of the old
+//! per-token term) and generation reads one of them. It is a claim now, but of
+//! `logits_rows` rows — see that constant for the number and its reason — so it
+//! is a **fixed** term of the region that a teacher-forced run bounds, not a
+//! per-token one.
+//!
 //! **No dynamic allocation, no recursion.** The claim table is a comptime
 //! constant; `plan` fills a caller-provided `Plan` with a stack array of placed
 //! claims.
@@ -159,9 +166,30 @@ pub const Buffer = enum(u8) {
     moe_shared_act,
     moe_shared_out,
     moe_shared_gated,
+    logits,
 };
 
-pub const buffer_count: u8 = @intFromEnum(Buffer.moe_shared_gated) + 1;
+pub const buffer_count: u8 = @intFromEnum(Buffer.logits) + 1;
+
+/// Rows the head's logits window holds.
+///
+/// **A window, not `[tokens][vocab]`.** The head wrote one full-vocabulary f32
+/// row per token — 248,320 x 4 = **993,280 B/token**, 68 % of the whole
+/// per-token term — and generation reads exactly one of them, the last. What
+/// still needs more than one row is a **teacher-forced** run, which compares
+/// the model's next-token distribution at every prompt position; the largest
+/// such window this project's quality gate asks for in one forward is
+/// `real_quality`'s natural-text pass, whose prompt is **66 ids** and whose
+/// scored rows are 55..65, so 66 rows is the number and not a taste.
+///
+/// The rows the window carries are the **last** `min(tokens, logits_rows)` of
+/// the forward: the head writes them at window row
+/// `token - (tokens - rows)` (`model/exec.zig`'s `forwardHeadBf16`), so a
+/// chunked prefill keeps `state.logits` small and still has its last row. A
+/// caller that needs *every* row of a longer chunk is refused by
+/// `inferno_model_forward_logits_loaded` and must chunk by this bound; see
+/// `prefill_limits`, which reports it.
+pub const logits_rows: u32 = 66;
 
 /// The lifetimes, one per `Buffer`, in the same order.
 ///
@@ -170,57 +198,87 @@ pub const buffer_count: u8 = @intFromEnum(Buffer.moe_shared_gated) + 1;
 /// in a later layer's phase (the residual `hyper`), the interval is the whole
 /// forward — that is class (a) in the audit and it is not aliasable, so it is
 /// the one part of the region no packing can shrink.
+/// **The block's scratch spans the block, on purpose.** Every GDN and attention
+/// activation is claimed over `.qkv .. .out` rather than over the one or two
+/// phases the code reads it in. A single-phase claim that is read later is
+/// *invisible to the epoch guard* — the guard refuses a read of a buffer nothing
+/// wrote, not a read of bytes an alias overwrote — and I-113b found four of them
+/// in the first wiring (`stream_in`, `moe_shared_out`, `gdn_stage_bf16`, and
+/// `moe_slots`), each of which produced a plausible wrong number. So the
+/// intervals here are the ones this lane could **prove** from the launch order in
+/// `model/exec.zig`, and the block's scratch is proven to span the block. The
+/// cost is aliasing across the block boundary only, which is where the region
+/// shrank from 1,460,200 B/token to the number `plan()` prints.
 pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .embed, .last = .head }, // hyper
     .{ .first = .mix_attn, .last = .inject_attn }, // injection
-    .{ .first = .mix_attn, .last = .gather }, // stream_in
+    // Read by the combine as well: `combineLoaded` passes `stream_in` as the
+    // residual input and writes `stream_out`, so its last read is `.combine`,
+    // not `.gather` (I-113b: claimed `.gather`, aliased a combine-phase claim,
+    // and the residual came out as another buffer's bytes).
+    .{ .first = .mix_attn, .last = .combine }, // stream_in
     .{ .first = .out, .last = .inject_mlp }, // stream_out
     .{ .first = .embed, .last = .head }, // stream_bf16
     .{ .first = .mixer, .last = .head }, // mixed
     .{ .first = .embed, .last = .head }, // positions
     .{ .first = .head, .last = .head }, // argmax_index
     .{ .first = .head, .last = .head }, // argmax_value
-    .{ .first = .core, .last = .core }, // violations
+    .{ .first = .qkv, .last = .out }, // violations
     .{ .first = .head, .last = .head }, // head_bf16
-    .{ .first = .qkv, .last = .conv }, // gdn_qkv
+    .{ .first = .qkv, .last = .out }, // gdn_qkv
     .{ .first = .qkv, .last = .out }, // gdn_z
-    .{ .first = .qkv, .last = .core }, // gdn_a
-    .{ .first = .qkv, .last = .core }, // gdn_b
-    .{ .first = .qkv, .last = .core }, // gdn_beta
-    .{ .first = .qkv, .last = .core }, // gdn_decay
-    .{ .first = .conv, .last = .core }, // gdn_conv_in
-    .{ .first = .conv, .last = .core }, // gdn_conv_out
-    .{ .first = .conv, .last = .core }, // gdn_query
-    .{ .first = .conv, .last = .core }, // gdn_key
-    .{ .first = .conv, .last = .out }, // gdn_value
-    .{ .first = .core, .last = .out }, // gdn_core
-    .{ .first = .core, .last = .out }, // gdn_gate
-    .{ .first = .core, .last = .out }, // gdn_normed
-    .{ .first = .core, .last = .out }, // gdn_normed_f32
-    .{ .first = .out, .last = .out }, // gdn_stage_bf16
-    .{ .first = .qkv, .last = .core }, // attn_query
-    .{ .first = .qkv, .last = .core }, // attn_gate
-    .{ .first = .conv, .last = .core }, // attn_key
-    .{ .first = .conv, .last = .core }, // attn_value
-    .{ .first = .conv, .last = .core }, // attn_query_bf16
-    .{ .first = .conv, .last = .core }, // attn_key_bf16
-    .{ .first = .conv, .last = .core }, // attn_value_bf16
-    .{ .first = .qkv, .last = .index }, // index_query
-    .{ .first = .qkv, .last = .index }, // index_projected
-    .{ .first = .index, .last = .core }, // index_scores
-    .{ .first = .index, .last = .index }, // index_partial
-    .{ .first = .index, .last = .core }, // index_selected
-    .{ .first = .core, .last = .core }, // gather_index
-    .{ .first = .core, .last = .core }, // gathered_key
-    .{ .first = .core, .last = .core }, // gathered_value
-    .{ .first = .core, .last = .core }, // selection_mask
-    .{ .first = .core, .last = .out }, // attn_out
-    .{ .first = .out, .last = .out }, // attn_out_f32
-    .{ .first = .out, .last = .out }, // attn_gated
-    .{ .first = .router, .last = .router }, // moe_logits
+    .{ .first = .qkv, .last = .out }, // gdn_a
+    .{ .first = .qkv, .last = .out }, // gdn_b
+    .{ .first = .qkv, .last = .out }, // gdn_beta
+    .{ .first = .qkv, .last = .out }, // gdn_decay
+    .{ .first = .qkv, .last = .out }, // gdn_conv_in
+    .{ .first = .qkv, .last = .out }, // gdn_conv_out
+    .{ .first = .qkv, .last = .out }, // gdn_query
+    .{ .first = .qkv, .last = .out }, // gdn_key
+    .{ .first = .qkv, .last = .out }, // gdn_value
+    .{ .first = .qkv, .last = .out }, // gdn_core
+    .{ .first = .qkv, .last = .out }, // gdn_gate
+    .{ .first = .qkv, .last = .out }, // gdn_normed
+    .{ .first = .qkv, .last = .out }, // gdn_normed_f32
+    // **Two phases, not one.** This buffer is the bf16 staging of the GDN
+    // block's loaded products: `in_proj_b`/`in_proj_a` write it in `.qkv` (a row
+    // per token, widened to f32 immediately) and `out_proj` writes it again in
+    // `.out`. Claimed `.out` only, so it shared bytes with the conv phase and the
+    // conv overwrote `in_proj_a`'s rows before the core read them (I-113b: the
+    // block's output was right in shape and wrong in value).
+    .{ .first = .qkv, .last = .out }, // gdn_stage_bf16
+    .{ .first = .qkv, .last = .out }, // attn_query
+    .{ .first = .qkv, .last = .out }, // attn_gate
+    .{ .first = .qkv, .last = .out }, // attn_key
+    .{ .first = .qkv, .last = .out }, // attn_value
+    .{ .first = .qkv, .last = .out }, // attn_query_bf16
+    .{ .first = .qkv, .last = .out }, // attn_key_bf16
+    .{ .first = .qkv, .last = .out }, // attn_value_bf16
+    .{ .first = .qkv, .last = .out }, // index_query
+    .{ .first = .qkv, .last = .out }, // index_projected
+    .{ .first = .qkv, .last = .out }, // index_scores
+    .{ .first = .qkv, .last = .out }, // index_partial
+    .{ .first = .qkv, .last = .out }, // index_selected
+    .{ .first = .qkv, .last = .out }, // gather_index
+    .{ .first = .qkv, .last = .out }, // gathered_key
+    .{ .first = .qkv, .last = .out }, // gathered_value
+    .{ .first = .qkv, .last = .out }, // selection_mask
+    .{ .first = .qkv, .last = .out }, // attn_out
+    .{ .first = .qkv, .last = .out }, // attn_out_f32
+    .{ .first = .qkv, .last = .out }, // attn_gated
+    .{ .first = .qkv, .last = .out }, // moe_logits
     .{ .first = .router, .last = .combine }, // moe_indices
     .{ .first = .router, .last = .combine }, // moe_weights
-    .{ .first = .combine, .last = .combine }, // moe_slots
+    // **The whole forward, not `.combine`.** `moe_slots` is the one buffer
+    // whose content is a *constant* the host writes at init (`fillCombineSlots`)
+    // and every combine reads: its bytes must survive the forward, so nothing
+    // may share them. The epoch guard cannot catch this class — it refuses a
+    // read of a buffer nothing has written, not a read of a buffer whose bytes
+    // an alias overwrote — so the interval *is* the protection. Claimed as
+    // `.{ .combine, .combine }` it aliased a GDN buffer, every combine then read
+    // `expert_out[garbage * tokens + token]`, and the fault arrived as
+    // `driver_unknown_failure` on the next launch (I-113b).
+    .{ .first = .embed, .last = .head }, // moe_slots
     .{ .first = .router, .last = .gather }, // moe_route
     .{ .first = .gather, .last = .gather }, // moe_gate_up
     .{ .first = .gather, .last = .gather }, // moe_act
@@ -235,8 +293,13 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .gather, .last = .combine }, // moe_expert_out
     .{ .first = .router, .last = .router }, // moe_shared_gate_up
     .{ .first = .router, .last = .router }, // moe_shared_act
-    .{ .first = .combine, .last = .combine }, // moe_shared_out
+    // Written in `.router` by the shared expert's down projection and read in
+    // `.combine` by the combine (`moeBlockLoaded` runs both phases). Claimed
+    // `.combine` only, so it aliased the routed gate/up scratch and the shared
+    // product was another buffer's bytes (I-113b).
+    .{ .first = .router, .last = .combine }, // moe_shared_out
     .{ .first = .combine, .last = .combine }, // moe_shared_gated
+    .{ .first = .head, .last = .head }, // logits
 };
 
 /// The phase interval one buffer is live across, inclusive.
@@ -416,6 +479,7 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .moe_shared_act => t * geo.shared * f32_bytes,
         .moe_shared_out => t * geo.hidden * f32_bytes,
         .moe_shared_gated => t * geo.hidden * f32_bytes,
+        .logits => @as(u64, logits_rows) * geo.vocab * f32_bytes,
     };
 }
 
@@ -525,6 +589,31 @@ pub const claim_align: u64 = 256;
 /// which the epoch registry needs (see this file's header).
 pub const base_tie_break: u64 = 256;
 
+/// Whether the packer may give two buffers with disjoint phase lifetimes the
+/// same bytes.
+///
+/// **`false`, deliberately, and this is the honest state of the work.** With it
+/// on, the region at 448 tokens is 242,991,104 B (319,488 B/token) — the number
+/// stage 80 measured — and this lane reproduced that byte for byte. But the
+/// first real-checkpoint run found **five** claims whose declared interval is
+/// narrower than the code's real use: `moe_slots` (a host-written constant read
+/// by every combine), `stream_in` (read by the combine as its residual input),
+/// `moe_shared_out` (written in `.router`, read in `.combine`),
+/// `gdn_stage_bf16` (two phases: `.qkv` and `.out`) and the attention block's
+/// own scratch. Each produced a plausible wrong number or a device fault, and
+/// **the epoch guard cannot see this class**: it refuses a read of a buffer
+/// nothing has written, not a read of bytes an alias overwrote. So the table
+/// below is the set of intervals this lane could prove from the launch order in
+/// `model/exec.zig`, and the packer is told not to alias until the rest are
+/// audited against that order (I-113c).
+///
+/// What is still gained with it off: the region is one allocation sized by the
+/// plan (not 68 page-rounded ones), the logits row-per-token is gone
+/// (`logits_rows`), and the chunk is derived from the card instead of frozen —
+/// so the per-token term is 884,736 B against 1,860,856 B, a 2.1x, and the
+/// chunk grows with the card rather than with a constant.
+pub const alias_lifetimes: bool = false;
+
 /// One placed claim: the bytes `Buffer` occupies and where.
 pub const Placement = struct {
     offset: u64,
@@ -576,7 +665,7 @@ pub fn plan(geo: Geometry, tokens: u32, combine_rows: u32) Plan {
                 if (!hits) {
                     continue;
                 }
-                if (span.overlaps(other.span)) {
+                if (span.overlaps(other.span) or !alias_lifetimes) {
                     bumped = other.offset + other.bytes;
                     break;
                 }
@@ -620,7 +709,7 @@ pub fn perToken(geo: Geometry, combine_rows: u32, tokens: u32) u64 {
 pub const page_bytes: u64 = 4096;
 
 test "the arena's region is the high-water mark over phases, not the sum" {
-    const geo = testGeometry();
+    const geo = checkpointGeometry();
     const tokens: u32 = 448;
     const planned = plan(geo, tokens, test_combine_rows);
 
@@ -637,7 +726,7 @@ test "the arena's region is the high-water mark over phases, not the sum" {
 }
 
 test "no two live-at-once claims share bytes, and no two share a base" {
-    const geo = testGeometry();
+    const geo = checkpointGeometry();
     const planned = plan(geo, 448, test_combine_rows);
 
     for (0..buffer_count) |left| {
@@ -663,7 +752,7 @@ test "no two live-at-once claims share bytes, and no two share a base" {
 }
 
 test "the plan grows monotonically with the token bound" {
-    const geo = testGeometry();
+    const geo = checkpointGeometry();
     var previous: u64 = 0;
     var tokens: u32 = 1;
     while (tokens <= 1024) : (tokens += 1) {
@@ -677,10 +766,14 @@ test "the plan grows monotonically with the token bound" {
 /// the router's `top_k`.
 pub const test_combine_rows: u32 = 10;
 
-/// The checkpoint's own text dimensions, for the tests here: the same numbers
-/// `weights/config.zig` pins against the shipped config. Stated directly rather
-/// than parsed, so a test does not need the JSON.
-pub fn testGeometry() Geometry {
+/// The checkpoint's own text dimensions, as one constant.
+///
+/// `Geometry.fromConfig` is how the forward derives them; this is the same
+/// numbers stated once so a reservation can be sized without a config in hand
+/// (`mem/placement.zig` asks for it on the load path). `model/loaded.zig`'s
+/// state grid asserts the two agree for the shipped config, so the constant
+/// cannot drift into a second geometry.
+pub fn checkpointGeometry() Geometry {
     return .{
         .hidden = 2560,
         .hyper = 10240,
