@@ -119,6 +119,41 @@ pub const RouteStats = struct {
     union_slabs: [route_windows.len]u32 = @splat(0),
 };
 
+/// What the per-layer route readback waits on, per layer (`INFERNO_ROUTE_AUDIT=1`).
+///
+/// The readback is `downloadRaw` of 10 top-k ids - 40 bytes - and it measures
+/// 540-630 us per layer, so it is not a transfer. `State.copy_ns`/`wait_ns`
+/// split the host's time into issuing the D2H copy and blocking in
+/// `cuStreamSynchronize`, and the event marks split the wall between two
+/// readbacks into the **device span** the GPU actually used and the host time
+/// beside it. Those three numbers decide the fix: a wait on prior GPU work is
+/// not a host cost to remove, and a wait on a copy is.
+pub const RouteAudit = struct {
+    enabled: bool = false,
+    layers: u32 = 0,
+    /// Host time issuing the D2H copy of the ids.
+    copy_ns: u64 = 0,
+    /// Host time blocked in the synchronise that waits the copy.
+    wait_ns: u64 = 0,
+    /// Device time between the previous layer's router and this one's, from two
+    /// event marks on the compute stream: the GPU's own per-layer span, which
+    /// counts both the kernels and any stall waiting a fetch.
+    span_ns: u64 = 0,
+    wait_min_ns: u64 = @as(u64, @intCast(std.math.maxInt(u64))),
+    wait_max_ns: u64 = 0,
+    span_min_ns: u64 = @as(u64, @intCast(std.math.maxInt(u64))),
+    span_max_ns: u64 = 0,
+    /// Layers whose synchronise was shorter than the device span between the
+    /// marks: the host never caught the GPU, so the GPU was not waiting on it.
+    wait_short_layers: u32 = 0,
+
+    /// Forgets the accumulated layers, keeping `enabled`.
+    pub fn restart(self: *RouteAudit) void {
+        assert(self.enabled or self.layers == 0);
+        self.* = .{ .enabled = self.enabled };
+    }
+};
+
 /// Sets one expert's bit in a route bitset.
 fn setRouteBit(bits: *[route_experts_max / 32]u32, expert: u32) void {
     assert(expert < route_experts_max);
@@ -1375,6 +1410,18 @@ pub const Model = struct {
     timings: Timings,
     /// Route-prediction history and counts; see `RouteStats`.
     route_stats: RouteStats = .{},
+    /// What the per-layer route readback actually waits on
+    /// (`INFERNO_ROUTE_AUDIT=1`); see `RouteAudit`.
+    route_audit: RouteAudit = .{},
+    /// The two event marks `RouteAudit` brackets the router with, created with
+    /// the host scratch and null on the fixture path.
+    route_marks: [2]?cuda_context.Event = .{ null, null },
+    route_mark_slot: usize = 0,
+    /// Whether the slot's event has been recorded in this walk. Both events
+    /// exist from init, and `cuEventElapsedTime` on one that was never
+    /// recorded is an invalid handle — so the first readback of a walk has no
+    /// predecessor rather than a null one.
+    route_mark_recorded: bool = false,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
     /// weight code from it is a bug in the forward, and it says so instead of
@@ -1798,6 +1845,10 @@ pub const Model = struct {
             if (slot.*) |event| event.destroy();
             slot.* = null;
         }
+        for (&self.route_marks) |*slot| {
+            if (slot.*) |event| event.destroy();
+            slot.* = null;
+        }
         if (self.embed_ids.len > 0) {
             self.allocator.free(self.embed_ids);
             self.embed_ids = &[_]u32{};
@@ -2170,6 +2221,11 @@ pub const Model = struct {
         const route_stats = std.posix.getenv("INFERNO_ROUTE_STATS");
         self.route_stats.enabled = route_stats != null and
             !std.mem.eql(u8, route_stats.?, "0");
+        // The readback attribution is the same kind of switch: two event
+        // records and one elapsed query per layer, on a decode step only.
+        const route_audit = std.posix.getenv("INFERNO_ROUTE_AUDIT");
+        self.route_audit.enabled = route_audit != null and
+            !std.mem.eql(u8, route_audit.?, "0");
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -2215,6 +2271,10 @@ pub const Model = struct {
         );
         self.gemv_groups_open = true;
         for (&self.gemv_group_events) |*slot| {
+            assert(slot.* == null);
+            slot.* = try cuda_context.Event.create();
+        }
+        for (&self.route_marks) |*slot| {
             assert(slot.* == null);
             slot.* = try cuda_context.Event.create();
         }
@@ -2289,6 +2349,11 @@ pub const Model = struct {
         const forward_ns = timer.read();
         self.timings.total_ns += forward_ns;
         kernel_audit.endStep(tokens, forward_ns);
+        if (self.route_audit.enabled and tokens == 1) {
+            self.printRouteAudit();
+        } else {
+            assert(!self.route_audit.enabled or tokens > 1);
+        }
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
     }
@@ -4055,12 +4120,28 @@ pub const Model = struct {
         );
         const count: usize = @as(usize, tokens) * top_k;
         assert(self.moe_selected.len >= count);
+        // The mark is queued on the compute stream ahead of the ids copy, so
+        // once the copy's synchronise returns the mark is complete and the
+        // span to the previous layer's mark is the device's own per-layer
+        // time. See `RouteAudit`.
+        const copy_before = self.state.copy_ns;
+        const wait_before = self.state.wait_ns;
+        if (self.route_audit.enabled and tokens == 1) {
+            try self.markRoute();
+        } else {
+            assert(!self.route_audit.enabled or tokens > 1);
+        }
         var route_timer = std.time.Timer.start() catch null;
         try self.state.downloadRaw(
             &self.state.moe_indices,
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
         );
         if (route_timer) |*timer| self.timings.route_ns += timer.read();
+        if (self.route_audit.enabled and tokens == 1) {
+            try self.noteRouteReadback(copy_before, wait_before);
+        } else {
+            assert(!self.route_audit.enabled or tokens > 1);
+        }
         // The route is now on the host, so it is both this layer's fetch plan
         // and the next layer's only available prediction. The call records the
         // prediction statistics when they are asked for and does nothing else.
@@ -4181,6 +4262,84 @@ pub const Model = struct {
             @memcpy(target, source);
         }
         @memcpy(stats.history[base..][0..top_k], current);
+    }
+
+    /// Queues this layer's route mark on the compute stream, ahead of the ids
+    /// copy: once that copy's synchronise returns, the mark is complete and
+    /// the elapsed time to the previous layer's mark is the device's own
+    /// per-layer span. See `RouteAudit`.
+    fn markRoute(self: *Model) !void {
+        assert(self.route_audit.enabled);
+        assert(self.route_mark_slot < 2);
+
+        const mark = self.route_marks[self.route_mark_slot] orelse
+            return error.RouteMarkMissing;
+        try mark.record(&self.ple.stream);
+    }
+
+    /// Prints the route readback attribution of the single-token forward that
+    /// just finished, then starts a fresh table: one line per decode step, so
+    /// the spread across steps is visible as well as across layers.
+    pub fn printRouteAudit(self: *Model) void {
+        assert(self.route_audit.enabled);
+        assert(self.plan.layer_count > 0);
+
+        const audit = &self.route_audit;
+        if (audit.layers == 0) return;
+        const layers: u64 = audit.layers;
+        std.debug.print(
+            "route audit: {d} readbacks, copy {d} us/layer, sync {d} us/layer " ++
+                "[min {d}, max {d}], device span {d} us/layer [min {d}, max {d}], " ++
+                "sync shorter than the span on {d} of {d} layers\n",
+            .{
+                audit.layers,
+                audit.copy_ns / 1000 / layers,
+                audit.wait_ns / 1000 / layers,
+                audit.wait_min_ns / 1000,
+                audit.wait_max_ns / 1000,
+                audit.span_ns / 1000 / layers,
+                audit.span_min_ns / 1000,
+                audit.span_max_ns / 1000,
+                audit.wait_short_layers,
+                audit.layers,
+            },
+        );
+        audit.restart();
+        self.route_mark_recorded = false;
+    }
+
+    fn noteRouteReadback(self: *Model, copy_before: u64, wait_before: u64) !void {
+        assert(self.route_audit.enabled);
+        assert(self.state.copy_ns >= copy_before);
+        assert(self.state.wait_ns >= wait_before);
+        assert(self.route_mark_slot < 2);
+
+        const audit = &self.route_audit;
+        const copy_ns = self.state.copy_ns - copy_before;
+        const wait_ns = self.state.wait_ns - wait_before;
+        const now = self.route_marks[self.route_mark_slot] orelse
+            return error.RouteMarkMissing;
+        const previous = if (self.route_mark_recorded)
+            self.route_marks[1 - self.route_mark_slot]
+        else
+            null;
+        self.route_mark_slot = 1 - self.route_mark_slot;
+        self.route_mark_recorded = true;
+        audit.layers += 1;
+        audit.copy_ns += copy_ns;
+        audit.wait_ns += wait_ns;
+        audit.wait_min_ns = @min(audit.wait_min_ns, wait_ns);
+        audit.wait_max_ns = @max(audit.wait_max_ns, wait_ns);
+        // The first mark of a walk has no predecessor, so a walk contributes
+        // `layers - 1` spans; the layer count and the span count differ by one
+        // by construction rather than by a missed record.
+        if (previous) |mark| {
+            const span_ns = try cuda_context.Event.elapsed_nanoseconds(&mark, &now);
+            audit.span_ns += span_ns;
+            audit.span_min_ns = @min(audit.span_min_ns, span_ns);
+            audit.span_max_ns = @max(audit.span_max_ns, span_ns);
+            if (wait_ns < span_ns) audit.wait_short_layers += 1;
+        }
     }
 
     /// Prints the route statistics of the walk that just finished. The lag and

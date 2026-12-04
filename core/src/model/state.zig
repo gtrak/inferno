@@ -238,6 +238,12 @@ pub const State = struct {
     carve: ?Carve,
     allocations: std.ArrayList(cuda_context.DeviceBuffer),
     staging: cuda_context.PinnedHostBuffer,
+    /// Host nanoseconds spent in the two halves of `downloadRaw` over this
+    /// state's lifetime: issuing the D2H copy, and then waiting for it. They
+    /// are split because the route readback's 540-630 us per layer is either a
+    /// transfer or a wait and the two have different fixes (I-098).
+    copy_ns: u64 = 0,
+    wait_ns: u64 = 0,
 
     // Per-forward activations, all `[tokens, ...]` for `tokens <= tokens_max`.
     /// f32 `[tokens, hyper]`: the multi-stream residual.
@@ -1203,8 +1209,11 @@ pub const State = struct {
         while (read < out.len) {
             const chunk: u64 = @min(self.staging.bytes, out.len - read);
             const source = view(buffer, read, chunk);
+            var timer = std.time.Timer.start() catch null;
             try self.stream().copy_d_to_h(&self.staging, &source, chunk);
+            if (timer) |*lap| self.copy_ns += lap.lap();
             try self.stream().synchronize();
+            if (timer) |*lap| self.wait_ns += lap.lap();
             @memcpy(
                 out[@intCast(read)..][0..@intCast(chunk)],
                 self.staging.slice()[0..@intCast(chunk)],
