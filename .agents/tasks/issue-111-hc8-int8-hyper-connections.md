@@ -41,3 +41,24 @@ If only Stage A fits in the window, that is a complete result.
 ## Rules
 One lane; runs start under load < 1.5; voided runs reported not quoted. Do not touch GDN, attention, the expert path, or the chunk. If HC8 turns out to cost more
 quality than the KL gate tolerates, **report the number and stop** — the user approved "minimal loss", not "any loss".
+
+## Stage B — implementation inventory (measured by lane CI, not estimated)
+Lane CI read the code before starting and found the acceptance bar does not fit 90 minutes. **Do not re-scope this without reading the following.** The work is
+**~2.5–3.5 h**:
+
+1. `weights/hc8.zig` — int8 payload + **fp16 scale per 32**, whitelist, provenance hash, report, round-trip bound.
+2. **A third extent mode** threaded through `shard.itemDeviceBytes` / `itemConverted` / `account` / `collectExtents` **and** the Rust load pipeline:
+   `host/src/load/pipeline.rs` (`compare_extent`, `cross_check_extent`), a new `inferno_hc8_quantise_rows` in `load_api.zig`, its `ffi.rs` declaration, and
+   `zig build abi -Dabi-write=true` artifact regeneration.
+3. `load_session.copyHc8`.
+4. **Both CUDA paths**: the fused `ew_hyper_mix` (used by **prefill**, i.e. the 66-id quality forward) *and* the decode split (`down` / `up`). **The conversion replaces
+   the BF16 arena extent, so a BF16 read of int8 bytes is garbage** — this is the sentence that prevents a half-converted path shipping.
+5. `exec.hyperMixLoaded` dtype dispatch.
+6. Kernel-vs-`ref/` tests with a dtype-derived tolerance.
+7. Then the runs: 52 GB/rank load, the KL/ids arm, a paired BF16 arm, and the full gate.
+
+**Ceiling, stated honestly:** Stage A proved the family is **launch-bound** — 1.02 ms of its 5.45 ms is per-launch floor across 97 sequential blocks — so halving the
+bytes (2.97 → 1.55 ms of floor) cannot realise the full −1.4 ms, and the wall will not show it while the **28.8 ms non-kernel term** stands. Measure, do not assume.
+
+**Reference-path wart:** the 2,048-position KL reference exists at `.agents/worktrees/slot-4/tools/ref-trace/.../wiki2_r0.f32` **inside a worktree**, which is why quality
+lanes keep reporting "rows absent". It needs a box-level home before the next quality lane.
