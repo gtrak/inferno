@@ -10,6 +10,14 @@
 A dtype trade changes **two** things at once: bytes moved, and the numerics. So an A/B result afterwards cannot be attributed — the speed delta could be engineering, or it could be
 that we stopped doing work. That is the same failure mode as a measurement whose id hash is unstated: the number stops being evidence.
 
+**But the objection is about *divergence*, not about dtype per se** (user correction, 2026-12-04: *"basalt uses hc8, so it wouldn't muddy that particular comparison"*).
+A trade that moves us **away** from the arm we compare against muddies it; a trade that **matches the competitor's own dtype** makes the comparison *more* like-for-like, because
+the difference that remains is engineering rather than numerics. So the rule is:
+
+- **matching the comparison arm's dtype = alignment** (HC8, since basalt runs it);
+- **diverging from it = noise** (e.g. FP8 activations, which nobody we compare to has approved, or dense→NVFP4 which the vendor excluded);
+- either way it is still measured as its own experiment, so the *result* stays attributable.
+
 **Therefore:**
 1. **Numerics-neutral levers come first** and are measured alone. They are bit-exact by construction and can be asserted (ids, logits, slab bytes).
 2. **A dtype trade is a separate, labelled experiment** with the same shape of evidence: its own KL gate at 2,048 positions, its own ids, its own chunk size, and **never bundled**

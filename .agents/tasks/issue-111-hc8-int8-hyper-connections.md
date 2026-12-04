@@ -62,3 +62,13 @@ bytes (2.97 → 1.55 ms of floor) cannot realise the full −1.4 ms, and the wal
 
 **Reference-path wart:** the 2,048-position KL reference exists at `.agents/worktrees/slot-4/tools/ref-trace/.../wiki2_r0.f32` **inside a worktree**, which is why quality
 lanes keep reporting "rows absent". It needs a box-level home before the next quality lane.
+
+## STATUS: **DEFERRED** (user decision 2026-12-04)
+> "basalt uses hc8, so it wouldn't muddy that particular comparison. I agree to defer it until we can actually measure the win."
+
+So HC8 is **approved and comparison-aligned** — it is the competitor's own dtype, which makes a speed difference attributable to engineering rather than numerics. It is deferred for
+one reason only: **the win is currently unmeasurable**, because Stage A proved the family is launch-bound (1.02 ms of 5.45 ms is per-launch floor over 97 sequential blocks) and the
+wall will not move while the 28.8 ms non-kernel term stands. The prerequisite is a step whose wall responds to kernel time; until then a HC8 lane could only report a family number.
+
+**Unblock conditions — any one of these makes it worth running:** (a) the non-kernel term is down (I-109/de-exposure lands), or (b) the family becomes compute/bandwidth-bound rather
+than launch-bound (fewer, fatter launches), or (c) a lane is budgeted 3–4 h and wants the family number on the record regardless of the wall.
