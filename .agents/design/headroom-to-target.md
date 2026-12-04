@@ -107,6 +107,12 @@ keeping a **hot expert cache** — and an EP implementation done properly for fo
 | replica (now) | 3,174 of **24,576** slabs = **12.9 %** | 268.2 MB | one link at 8.0 GB/s | **33.5 ms** |
 | **EP=4** | 3,174 of **6,144** per-rank slabs = **51.7 %** | **67.0 MB per rank** | **that card's own link** | **≈ 8.4 ms** |
 
+Scope of the two numbers, stated because a rate whose numerator and denominator come from different scopes is the recurring error in this project: the
+**268.2 MB/token is per rank** — in replica every rank holds the same weights, so every rank fetches its own copy of the same ~97 cold slabs, and 268.2 MB ÷
+8.0 GB/s = 33.5 ms is that rank's own span on its own link (the box is one x16 bifurcated four ways, so each card sees roughly a Gen4 x4 link — the figure
+`multi.zig` records as 7.2 GB/s). The EP row below is therefore a per-rank division of work already done four times over, and it is **conservative** because it
+assumes the hit rate stays at 80 % when a rank's pool would cover 51.7 % of its shard instead of 12.9 %.
+
 Two independent wins, neither of which needs more VRAM or a new quantisation:
 1. **Four times the coverage** per rank for the same pool bytes — 12.9 % → 51.7 % of the shard a rank actually serves.
 2. **Four links in parallel.** The PCIe aggregate is per-card here, so dividing the fetch across ranks divides the wall time by ~4.
