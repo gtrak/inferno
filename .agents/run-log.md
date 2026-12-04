@@ -1459,3 +1459,32 @@ ids exact.
 **My fifth error tonight, and the instructive one:** I read the build runner's glued stderr as the failing test's own output, then "verified" it by re-running with
 `INFERNO_DENSE_FP8=0` and seeing the same line — which was the guard test's expected refusal, not evidence about FP8. A verification that re-reads the same
 mis-attributed source inherits the mis-attribution. Attribution has to come from a per-test source, never from a build tool's summary.
+
+## Stage 71 — the vacuous pass, the ambient-env trap, and a wrong hypothesis corrected (I-102/I-103, lane BZ)
+
+**A test that passed in 0.00 s now refuses by name.** `real_quality` with its reference rows absent reported `2 passed … 0.00s`: it compared nothing and said so in
+the only way a passing test can — nowhere. Now the two inputs are *guards* (`requested_checkpoint`, `requested_rows`) built on a pure `trace_directory_at()` that
+names the directory, states "0 rows would be compared" and points at `tools/ref-trace/quality_rows.py`; a `COMPARED:` block asserts `compared > 0` and
+`forward_ns > 0` and prints rows × vocab, rows with a published next token, forward ms and test wall. With rows present it reports **15 reference rows (5 prefix +
+10 natural) × 248,320 logits = 3,724,800 values**, KL **9.0522e-3**, top-1 **9/10**, ΔPPL 1.034277 — identical to stage 63's FP8 numbers, so **FP8 quality is
+unchanged**.
+
+**The ambient-env trap is closed with a recurrence guard, not a longer ignore list.** `env_layer()` ignored 5 names; it now ignores **31** `(name, owner)` pairs —
+every `INFERNO_*` another reader owns — and `sources.environment` asks the layer itself instead of "any `INFERNO_` var is set". Four tests: the declared-key list
+against `Config::default()`'s own serialisation (12 keys, so the list cannot drift), **a source scan of `host/src` + `server/src` + `core/src` that fails for a
+variable neither declared nor registered**, the positive direction, and
+`a_realistic_exported_environment_leaves_the_layering_tests_green`, which spawns each layering test in a child process with 14 variables genuinely exported.
+Pristine main fails 4 of those under the same env; this tree passes them. `ignore` runs after `split`, so only bare names are filtered and `INFERNO_MODEL_DIR__X`
+still refuses.
+
+**A wrong hypothesis, corrected by a third source.** I filed I-103 on the theory that the Rust parse was sizing dense extents from BF16 sources (the I-101 bug class
+one layer over). It is not: `payload == totals.tensor_bytes` **passes** at 132,639,846,394 B. The failure is a **recorded device constant** — `CHECKPOINT_ON_DEVICE`
+= 23,808,182,016, written in `e4531f3` (I-017c stage I) **before I-089 made dense E4M3 the default**, against a live 21,168,331,008. The gap, **2,639,851,008**,
+is **exactly `convertedBytesFreed()` per rank** (8,148,218,880 source → 5,508,367,872 slots on the same manifest). `shard.zig` deliberately accumulates slot bytes
+and subtracts the freed amount, so the field is resident-sized by design and the constant is stale. `REPLICA_DENSE_EXTRA` is the same shape one level down:
+1,802,895,360 is 0.75 × (`lm_head` + 36 × `out_proj`) in BF16, against a live 902,469,120.
+
+**The pattern to sweep:** two of tonight's three blind spots (I-101's plan arithmetic, I-103's constants) are **tests that hard-coded BF16-era byte totals and went
+stale the moment the FP8 default landed**, both invisible because no gate step ran them. That is a sweep, not a coincidence.
+
+Verified: clean-env FULL gate **`tier FULL`, 471.37 s, exit 0**; ids exact.
