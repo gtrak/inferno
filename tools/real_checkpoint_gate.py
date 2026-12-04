@@ -60,11 +60,20 @@ BUILD_ZIG = CORE / "build.zig"
 
 #: Files this step runs against the checkpoint, in order.
 #:
+#: `load_conformance` is the file this step could not see until I-103: it gated
+#: itself on `INFERNO_MODEL_DIR` alone, so `discover()` — which looks for the
+#: load marker, because that is what makes a real-checkpoint test a *decision*
+#: rather than an accident of the environment — never listed it, and no gate step
+#: ran it. It had two stale device constants the whole time. It costs two plans
+#: (~38 s, dominated by the dense-E4M3 conversion preview), reads headers only,
+#: and is the only test that checks the plan the loader is handed extent by
+#: extent against the Rust parse of the same files.
+#:
 #: `real_layers` is the one that was invisible: it asserts the loaded layer's
 #: routed experts against `ref/`, so it is the only test that can disagree with
 #: the engine at *layer* granularity, and it was the one failing. It costs one
 #: 52 GB load (~25 s) and needs the four cards the probe step already requires.
-RUN = ["real_layers"]
+RUN = ["load_conformance", "real_layers"]
 
 #: Files nothing in the gate runs, with the reason and the issue that owns it.
 #:

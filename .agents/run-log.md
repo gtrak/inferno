@@ -1488,3 +1488,27 @@ and subtracts the freed amount, so the field is resident-sized by design and the
 stale the moment the FP8 default landed**, both invisible because no gate step ran them. That is a sweep, not a coincidence.
 
 Verified: clean-env FULL gate **`tier FULL`, 471.37 s, exit 0**; ids exact.
+
+## Stage 72 — the constants are derived, the file is registered, and the sweep found a second defect of the same class (I-103, lane CA)
+
+**Derived, not recorded.** Both stale literals are gone: `CHECKPOINT_ON_DEVICE` and `REPLICA_DENSE_EXTRA` are now computed from the extents the plan hands the
+loader — Σ`slot_bytes` for the device total (hot *and* cold slabs), the source total from Σ`byte_len`, and the replica delta at **slot** sizes. They reproduce
+21,168,331,008 / 22,070,800,128 and 902,469,120 and are asserted against `totals.device_bytes_checkpoint`. What legitimately stays constant is renamed to say so
+(`RANK_FIXED_SOURCE`, `REPLICA_DENSE_EXTRA_SOURCE`): those are the checkpoint's dtypes, which the dense default cannot move.
+
+**A third stale literal the determination had not named**, found by deriving the second: `RANK_FIXED` was a *source* total compared against a **device** field
+(`plan.fixed_bytes`). It only escaped because the assertion above it failed first — the classic "the first failure hid the second".
+
+**A second real defect of the same class**: `check_extent_placement` used `byte_len` as the **destination** range, so it invented a 158 MB overlap between
+`lm_head`'s consecutive extents. That is I-101's bug class a third time — *a source length used where a slot length is meant* — and it was invisible for the same
+reason: no gate step ran the file.
+
+**Registered, and provably red-capable.** The file now requires both markers and is in the gate's `RUN` table, so `tools/gate.sh` runs it: **`load_conformance: 4
+passed, 20.04 s`** inside the real-checkpoint step. Negative control: with the derivation reverted to the old literal the step goes red, which is the whole point of
+registering it.
+
+**The sweep** classified every byte literal ≥1e8 in the test tree: **3 stale (all removed or fixed)**, and the rest genuine source-byte or measured-VRAM
+invariants with the reason recorded for each. Notably `8,148,218,880` and `32,592,875,520` are **correct** — they are source bytes read, verified by running
+`load_real` (9 passed), not device bytes.
+
+Verified: clean-env FULL gate `tier FULL`, **exit 0**, with the newly-registered file green inside it.
