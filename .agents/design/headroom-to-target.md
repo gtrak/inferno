@@ -137,3 +137,27 @@ And the resident-set problem that made EP look expensive disappears: each rank o
 Cost is unchanged and it is the real work: the multi-rank execution path (dense TP collectives, EP dispatch/combine of the token activation, row-split
 `lm_head`), plus the `.expert` plan's `StateArenaFull` refusal is unfixed. The design doc's own budget says ~1 MiB/token of collectives — 50 µs of bandwidth
 but **1–1.5 ms of latency** if issued naively, which is why the two all-reduces must be batched into one per layer.
+
+## CEILING CHANGE (user decision, 2026-12-04): **HC8 — int8 hyper-connections — is approved**
+
+> "HC8 is a minimal quality loss, it can be on the table for us."
+
+**What it is**: the hyper-connection tensors (`input_mix_weight_up/down`, `block_inject_weight`, `hc_norm`) at int8 with one fp16 scale per 32 elements, instead of
+BF16. Measured against our own manifest: **1.320,796,160 B total**, and the family is read in full every token, so it is **≈1.27 GB/token** at BF16 — which matches the
+measured **6.32 ms at 47 % of the byte roofline** (floor 2.97 ms).
+
+**Why this is the best single kernel win on the board:**
+
+| | bytes/token | floor | at 47 % | after HC8 + roofline |
+|---|---:|---:|---:|---:|
+| hyper-connections now | ≈1.27 GB | 2.97 ms | **6.32 ms** | — |
+| with HC8 (half the bytes) | ≈0.66 GB | 1.55 ms | 3.30 ms | **≈1.7 ms** |
+
+So **≈−4.6 ms of the 42.27 ms kernel total**, which is larger than closing the router + shared expert to roofline (−6.1 ms is the family total, but router is also a
+shape problem), and it is a *pure dtype* lever with no arithmetic change beyond the dequant.
+
+**The ceiling is therefore: FP8 weights · FP8 KV · native 4-bit experts · int8 hyper-connections.** Still refused: **FP8 activations** (W8A8 — nobody has approved it),
+and **dense→NVFP4** (rejected earlier on quality). HC8 sits between them: it is a weight-only change on a family that is 1.5 % of the model, with a per-32 scale block.
+
+**The evidence bar stays the same**: dtype-derived tolerance stated with its reason, the KL gate at short context (`9.0522e-3` today, top-1 `9/10`), ids exact, and the
+chunk size carried on every quality number (§7i).
