@@ -15,11 +15,12 @@ layers) and MTP as a free multiplier (a draft pass is 867 MB, 73 % of it the sec
 | # | lane | target | why now | acceptance |
 |---|---|---|---|---|
 | **1** | **BW** | fix `INFERNO_KERNEL_AUDIT_HOST`, then cut the **13.4 ms tier assembly** | the 16 ms is currently **inferred** (`75.7 − 42.27 − 17.3`), and it is the largest exposed term graphs cannot touch | the 16 ms **measured directly**; the assembly term reduced with a **wall** number from a clean run; ids exact; gate |
-| 2 | BX | **the 17.3 ms exposed fetch** | second-largest exposed term, and I-097's EP=4 divides it four ways later — first make the single-card path overlap | exposed fetch down with wall evidence, or a measured reason it cannot be overlapped at batch 1 |
-| 3 | BY | **MTP §7 M2** (adjacent-token route union) | decides the break-even α for MTP *arithmetically*, one decode run, no new bindings | a measured union distribution → the break-even α, and a go/no-go against `M(α̂) × base ≥ 150` |
-| 4 | BZ | 262,144 (I-042 layer-sharded KV) | "make it big"; blocked on ~1.03 GB at 262k | a load at 262,144, or a named refusal with the byte shortfall |
+| 2 | **BX** | **CUDA graph capture of the inter-readback segment** | the skill ranks decode graphs **first** (2x c1 on three other engines) and we have **never captured one**. It was demoted to #4 earlier tonight on an *inference* — "launch issue is only a few ms" — which is the same unmeasured reasoning that produced the readback error. 2,382 launches/token at even 2 us each is ~5 ms of the 16 ms host term | a captured segment with a **wall** number from a clean run, **and** graph-vs-eager **bit-identical ids and logits** — a graph that changes an answer is worse than no graph |
+| 3 | BX2 | **the 17.3 ms exposed fetch** | third-largest now, and the single-card half of EP=4's win | exposed fetch down with wall evidence, or a measured reason it cannot be overlapped at batch 1 |
+| 4 | BY | **MTP §7 M2** (adjacent-token route union) | decides the break-even α for MTP *arithmetically*, one decode run, no new bindings | a measured union distribution → the break-even α, and a go/no-go against `M(α̂) × base ≥ 150` |
+| 5 | BZ | 262,144 (I-042 layer-sharded KV) | "make it big"; blocked on ~1.03 GB at 262k | a load at 262,144, or a named refusal with the byte shortfall |
 
-Rung 1 and 2 are the *fast* half; 4 is the *big* half. **Do not start 4 before 1 and 2 report** — it is the most expensive and the least measured.
+Rungs 1–3 are the *fast* half; 5 is the *big* half. **Do not start 5 before 1–3 report** — it is the most expensive and the least measured.
 
 ## Standing rules for every lane tonight (all earned, most of them the hard way)
 
