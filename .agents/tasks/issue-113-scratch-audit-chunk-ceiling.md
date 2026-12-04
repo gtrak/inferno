@@ -12,6 +12,24 @@ forward_scratch_base_per_token = 1,460,200 B        (93 % of the .slot per-token
 Stage 32 already did this once — it found **5.5 MiB/token of oracle-shaped buffers** (a `[512 experts][token][hidden]` combine at 5.00 MiB, a full-vocab f32 logits
 row at 0.95, a bf16 head row at 0.47) and cut **7.06 → 1.50 MiB/token**, moving the chunk **66 → 448**. The pattern did not run out; it stopped being anyone's job.
 
+## SCOPE CHANGE (user, 2026-12-04): **greenfield — break things**
+> "remember this is all greenfield. I literally do not care about breaking stuff."
+
+This is **not** an audit of legacy code to be preserved. Redesign the workspace:
+
+1. **Arena by phase and lifetime**, not a shaved-down sum. The forward is an ordered pipeline (norm → attention/GDN → router → gather → experts → combine → MLP → head);
+   non-overlapping phases **share bytes**. Size every region by its **live set** (routed-wide: 10 rows, never 512).
+2. **Delete the wrong shape, do not shrink it.** The `[num_experts]`-wide combine has no reason to exist; the `.expert` variant's 512-row buffer should go. If the combine
+   layout stops being a deployment-mode input, that is a simplification.
+3. **Replace the frozen budget with a load-time derivation**: compute the chunk from **measured free VRAM after the carve**, with a sane maximum. No more number typed in
+   December against a 66-token reservation.
+4. **Change the carve contract if it is the problem** — derive the reservation from the arena layout instead of asserting it against a parallel hand-maintained sum.
+5. **Target the PLE floor (~0.15 MB/token) and 16k directly**, not my earlier 0.3–0.5 / 4–6k, because compatibility is no longer a cost.
+
+**What still binds, and it is not preservation:** measure everything (number, scope, chunk size); check ids and KL **because they are our instrument** — an *unexplained*
+difference is the problem, a explained one is a result; keep guard bands on because read-before-write is what makes a phase-aliased arena **provable** rather than hopeful; and
+the `assemble_ns` per-slab-vs-per-token check still decides whether any of it pays.
+
 ## Target
 **0.3–0.5 MB/token**, from 1.56. At a budget raised to ~2 GB that yields **4,000–6,600 tokens per chunk**; the tier-stream cost per token falls **9–15×**. A true 16k
 needs the per-token cost near the PLE floor (~0.15) — second-order, not the first target.
