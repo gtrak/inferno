@@ -1577,3 +1577,43 @@ Verified: full gate green on the lane's tree (`tier FULL`, 656 s) and on mine af
 **Next, named by the lane:** wire the three EP hooks (`gather_experts`, `prepare_experts`, `expert_weights`) into `loaded.openForward`'s `Cluster` seam, keeping
 `gather_dense`/`gather_shared` refusing so dense stays replicated — the EP block path already loops over the rank's own expert range and calls `gather_experts` at
 `exec.zig:6280–6302`.
+
+## Stage 75 — expert parallelism runs four ranks and cuts the exposed fetch 73 %, but cannot be measured against FP8 yet (I-105, lane CD)
+
+**Stage 1: the missing deployment shape exists.** `DenseMode.expert_parallel` (ABI code 2, **additive**) — dense loads *identically* to replica
+(`componentBytesPerRank` = checkpoint, `effectiveSharding` = replica so the walk is untouched), combine layout `.expert`, tier `owners = experts_per_rank` with a
+global→local translation (`TierProvider.localExpert`, `SlabIndex.first_expert`), and `connect` accepts it. **The regenerated ABI diff is two added pin lines and
+nothing else** — `expert_parallel == 2` — which was the constraint: an additive variant must not move an existing offset. Tests compare the `expert_parallel` plan's
+extents **field by field against the replica plan on all four ranks** (identical, fixed bytes and hot count included).
+
+**The three hooks, as confirmed.** `gather_experts` real (two rendezvous, one P2P copy per peer, on the compute stream so the combine is ordered behind it);
+`prepare_experts` = the tier provider's `prepare` over the batch, called from the one fetch site in `moeRoutedSlab`; **`expert_weights` refuses by name**
+(`ExpertWeightsAreTierSlabs`) with the reason written down — I-075 closed "no repack" permanently, so an f32 `ExpertSlice` path is dead code or a second arithmetic
+path in the hot loop. `gather_dense`/`gather_shared` still refuse. A rank owning none of a layer's route gets an empty plan **and still runs the shared expert and
+still gathers**.
+
+**Stage 2: four-rank EP at 4,096, ids exact, `all_finite` on every rank, at chunk 59.**
+
+| | stage 73 (replica) | EP measured |
+|---|---:|---:|
+| bytes/rank/step | 268.2 MB | **66.4 MB median** (predicted 67.05 — exact) |
+| fetch span | 37.7 ms | **17.9 ms median** |
+| **exposed** | **17.3 ms** | **4.67 ms median** (−73 %) |
+| hidden | 15.6 ms | 13.8 ms median |
+
+So stage 73's identification was right: the exposed term is wire time, and dividing bytes per rank by four divides it by four. **But there is no wall to claim**:
+`connect` refuses a converted head by name (the head gather moves BF16 rows), so an EP run forces `INFERNO_DENSE_FP8=0` and every EP number above is BF16-dense
+(150–206 ms/token). Against a ~71 ms FP8 step, the exposed-fetch saving is a **~17 % ceiling** that is currently unmeasurable end to end.
+
+**The chunk penalty, quantified at identical dtype and chunk length** (the honest comparison, since the 448-token FP8 number is a cross-dtype ratio and is not
+quoted): replica BF16 at a 16-token chunk **116.12 ms/token**; EP BF16 at the same 16 tokens **158.4 ms/token** → **1.36×** at equal chunk length. EP's own maximum
+chunk is **59** (138.97 ms/token, MoE lap 8.08 s of 8.20 s), so the 7.6× chunk count sits **on top** of that 1.36×. **Blocking the combine was not attempted** — it is
+the missing measurement, not a finding. Recommendation: **opt-in — not default, not abandoned.**
+
+**A fourth blind spot, found incidentally:** `real_pool_split` printed `SKIP: set INFERNO_MODEL_DIR` during `cargo test --workspace` and the checkpoint harness did
+**not** list it as a named skip. Same class as I-101/I-102/I-103, now in the skip *accounting* rather than in a test.
+
+Verified: **full gate green, `tier FULL`, 630.61 s, exit 0** on my tree (`cpu` 100/100, `gpu-support` 117/120 with 3 named skips, `load_conformance` 4 passed,
+`real_layers` 1 passed); the lane's own gate was 626.01 s; `real_pool_split` green with the checkpoint in both dtype arms.
+
+**Next, and it is specific:** an **E4M3 head gather**, so EP can run with the FP8 default and its ~12.5 ms of exposed fetch becomes a measurable wall number.

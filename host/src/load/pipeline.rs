@@ -90,6 +90,19 @@ impl LoadOptions {
         options.dense_mode = DenseMode::Replica;
         options
     }
+
+    /// The same defaults in expert-parallel mode: the dense linears load
+    /// exactly as `replica` (no dense gather), and the routed experts are
+    /// computed only by the rank that owns them and exchanged by expert id.
+    ///
+    /// `I-105` made this reachable and it stays **opt-in**: its combine buffer
+    /// is `[num_experts][tokens][hidden]`, so the forward chunk is 59 tokens
+    /// against `replica`'s 448.
+    pub fn expert_parallel(context_tokens: u32) -> LoadOptions {
+        let mut options = LoadOptions::new(context_tokens);
+        options.dense_mode = DenseMode::ExpertParallel;
+        options
+    }
 }
 
 /// What one rank's load did.

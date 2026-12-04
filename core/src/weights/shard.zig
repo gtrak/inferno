@@ -332,22 +332,25 @@ fn shardRows(
 
 /// The placement row a role's tensors actually follow under `mode`.
 ///
-/// `shardingFor` names the design's TP=4 decision. Replica mode is the one
-/// legitimate departure: it makes every tensor-parallel tensor whole on every
-/// rank, which is exactly the two dense linears whose output rows are the
-/// hidden stream (`lm_head`, the GDN `out_proj`). The expert row is never
-/// touched: the tier is expert-parallel in both modes.
+/// `shardingFor` names the design's TP=4 decision. The two replica shapes are
+/// the one legitimate departure: they make every tensor-parallel tensor whole
+/// on every rank, which is exactly the two dense linears whose output rows are
+/// the hidden stream (`lm_head`, the GDN `out_proj`). They differ only in how
+/// the routed experts are computed, and the expert row is never touched: the
+/// tier is expert-parallel in every mode.
 fn effectiveSharding(
     role: manifest.Role,
     mode: placement.DenseMode,
 ) placement.Sharding {
     assert(manifest.all_roles.len == std.meta.fields(manifest.Role).len);
-    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.replica));
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.expert_parallel));
 
     const base = shardingFor(role);
     return switch (mode) {
         .tensor_parallel => base,
-        .replica => if (base == .tensor_parallel) .replicated else base,
+        .replica,
+        .expert_parallel,
+        => if (base == .tensor_parallel) .replicated else base,
     };
 }
 
@@ -1024,6 +1027,9 @@ pub const SlabMeta = struct {
 pub const SlabIndex = struct {
     /// Experts of one layer: the address space's row width.
     owners: u32,
+    /// The **global** expert id local expert 0 is: zero for a replica
+    /// deployment, `rank * experts_per_rank` for an expert-parallel one.
+    first_expert: u32,
     slabs: []const SlabMeta,
 
     /// One (layer, expert)'s metadata.
@@ -1138,6 +1144,7 @@ pub fn buildSlabIndex(
     allocator: std.mem.Allocator,
     loaded: *const manifest.Loaded,
     owners: u32,
+    first_expert: u32,
 ) !SlabIndex {
     assert(loaded.manifest.layers.len > 0);
     assert(loaded.files.len > 0);
@@ -1145,7 +1152,11 @@ pub fn buildSlabIndex(
     const subject = &loaded.manifest;
     // The address space is the tier's, layer-major over the experts this
     // deployment owns; the manifest has to agree per layer or the index would
-    // answer for an expert the tier cannot address.
+    // answer for an expert the tier cannot address. A replica deployment owns
+    // the whole layer (`first_expert == 0`, `owners == num_experts`); an
+    // expert-parallel one owns the `owners` consecutive experts starting at
+    // `first_expert` - its rank's shard - and the index is keyed by the
+    // **local** index, which is the tier's address space.
     if (owners == 0) {
         return ShardError.slab_layout_mismatch;
     } else {
@@ -1161,17 +1172,17 @@ pub fn buildSlabIndex(
     errdefer allocator.free(slabs);
     var records: [slab_record_max]SlabRecord = undefined;
     for (subject.layers, 0..) |layer, layer_index| {
-        if (layer.experts.len != owners) {
+        if (@as(u64, first_expert) + owners > layer.experts.len) {
             return ShardError.slab_layout_mismatch;
         } else {
-            assert(layer.experts.len == owners);
+            assert(@as(u64, first_expert) + owners <= layer.experts.len);
         }
         var layer_layout: SlabMeta = undefined;
         for (0..owners) |expert| {
             const count = try slabRecords(
                 subject,
                 @intCast(layer_index),
-                @intCast(expert),
+                first_expert + @as(u32, @intCast(expert)),
                 records[0..],
             );
             if (count != slab_record_max) {
@@ -1189,7 +1200,7 @@ pub fn buildSlabIndex(
         }
     }
     assert(slabs.len == total);
-    return .{ .owners = owners, .slabs = slabs };
+    return .{ .owners = owners, .first_expert = first_expert, .slabs = slabs };
 }
 
 /// Bytes every rank's share of the text path should total: the whole checkpoint
@@ -1220,7 +1231,7 @@ fn expectedRankBytes(
     if (mode == .tensor_parallel) {
         split_bytes += subject.total(.lm_head).bytes;
     } else {
-        assert(mode == .replica);
+        assert(mode.denseReplicated());
     }
     for (subject.layers) |*layer| {
         switch (layer.kind) {
@@ -1228,7 +1239,7 @@ fn expectedRankBytes(
                 if (mode == .tensor_parallel) {
                     split_bytes += layer.linear_attn.out_proj.byte_len;
                 } else {
-                    assert(mode == .replica);
+                    assert(mode.denseReplicated());
                 }
             },
             .full_attention => {
@@ -1536,7 +1547,7 @@ pub fn plan(
 ) !*Shards {
     assert(loaded.files.len > 0);
     assert(context_tokens > 0);
-    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.replica));
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.expert_parallel));
 
     const subject = &loaded.manifest;
     const hot_request = try hotSlabRequest();
@@ -2711,6 +2722,69 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
         );
     }
 
+    // --- expert-parallel mode: replica's bytes, the expert-id combine --------
+    //
+    // I-105's shape: the dense linears load exactly as replica loads them (so a
+    // four-rank forward needs no dense gather) and only the routed products are
+    // computed on their owner and exchanged by expert id. The claim is over the
+    // **walk**: every extent is the same tensor, rows and bytes as replica's, so
+    // the mode cannot have moved a dense row. The combine layout is the one
+    // thing it does change, and that is what the chunk penalty is about.
+    const expert_parallel = try plan(
+        allocator,
+        &loaded,
+        devices.free_bytes,
+        devices.module_bytes,
+        4_096,
+        .expert_parallel,
+    );
+    defer {
+        expert_parallel.free(allocator);
+        allocator.destroy(expert_parallel);
+    }
+    try verify(expert_parallel, true);
+    try std.testing.expectEqual(
+        placement.DenseMode.expert_parallel,
+        expert_parallel.mode,
+    );
+    try std.testing.expectEqual(
+        placement.CombineLayout.slot,
+        placement.CombineLayout.forMode(replica.mode),
+    );
+    try std.testing.expectEqual(
+        placement.CombineLayout.expert,
+        placement.CombineLayout.forMode(expert_parallel.mode),
+    );
+    try std.testing.expectEqual(
+        replica.device_bytes_checkpoint,
+        expert_parallel.device_bytes_checkpoint,
+    );
+    for (&expert_parallel.ranks, replica.ranks) |*rank, reference| {
+        try std.testing.expectEqual(
+            reference.accounting.fixed_bytes,
+            rank.accounting.fixed_bytes,
+        );
+        try std.testing.expectEqual(
+            reference.placement.hot_slab_count,
+            rank.placement.hot_slab_count,
+        );
+        try std.testing.expectEqual(
+            reference.extents.len,
+            rank.extents.len,
+        );
+        for (rank.extents, reference.extents) |left, right| {
+            try std.testing.expectEqual(right.role, left.role);
+            try std.testing.expectEqual(right.layer, left.layer);
+            try std.testing.expectEqual(right.first_row, left.first_row);
+            try std.testing.expectEqual(right.rows, left.rows);
+            try std.testing.expectEqual(right.slot, left.slot);
+            try std.testing.expectEqual(right.byte_len, left.byte_len);
+            try std.testing.expectEqual(right.slot_bytes, left.slot_bytes);
+            try std.testing.expectEqual(right.slab, left.slab);
+            try std.testing.expectEqual(right.mode, left.mode);
+        }
+    }
+
     const buffer = try allocator.alloc(u8, 64 * 1024);
     defer allocator.free(buffer);
     var stream = std.io.fixedBufferStream(buffer);
@@ -3126,7 +3200,7 @@ test "the slab index matches a freshly built record set, slab by slab" {
     );
     defer synthetic.deinit(allocator);
 
-    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
     defer index.deinit(allocator);
     try std.testing.expectEqual(
         @as(usize, placement.layer_count) * 2,
@@ -3188,7 +3262,7 @@ test "a manifest change that moves a slab is refused, not silently reused" {
         0.5,
     );
     defer synthetic.deinit(allocator);
-    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
     defer index.deinit(allocator);
 
     // A manifest change that resizes one expert's packed weights: the walk
@@ -3199,13 +3273,13 @@ test "a manifest change that moves a slab is refused, not silently reused" {
     moved.byte_len += 16;
     try std.testing.expectError(
         ShardError.slab_layout_mismatch,
-        buildSlabIndex(allocator, &synthetic.loaded, 2),
+        buildSlabIndex(allocator, &synthetic.loaded, 2, 0),
     );
     moved.byte_len -= 16;
 
     // The same slab rebuilt after the revert is the layout the open index
     // holds: the refusal above was the change, not a drift in the builder.
-    const again = try buildSlabIndex(allocator, &synthetic.loaded, 2);
+    const again = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
     defer again.deinit(allocator);
     for (index.slabs, again.slabs) |before, after| {
         try std.testing.expectEqual(before.imageBytes(), after.imageBytes());
@@ -3227,7 +3301,7 @@ test "a slab whose gate and up stop sharing a scale is refused" {
     defer synthetic.deinit(allocator);
     try std.testing.expectError(
         ShardError.bad_weight_scale,
-        buildSlabIndex(allocator, &synthetic.loaded, 2),
+        buildSlabIndex(allocator, &synthetic.loaded, 2, 0),
     );
 }
 
@@ -3245,7 +3319,7 @@ test "the real checkpoint's slab index is the walk's own record set" {
     defer manifest.unload(&loaded);
 
     var timer = std.time.Timer.start() catch unreachable;
-    const index = try buildSlabIndex(allocator, &loaded, placement.experts_total);
+    const index = try buildSlabIndex(allocator, &loaded, placement.experts_total, 0);
     defer index.deinit(allocator);
     const build_ns = timer.read();
     try std.testing.expectEqual(

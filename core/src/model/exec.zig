@@ -1302,6 +1302,17 @@ pub const Cluster = struct {
     }
 };
 
+/// The contiguous expert range one rank owns, as the routed pair plan needs it.
+///
+/// A plan built with one of these leaves every peer's pair out: the expert is
+/// not in this rank's tier, so neither a fetch nor a product can name it. The
+/// owner computes it and `Cluster.gather_experts` carries the product over by
+/// expert id. `null` is the single-rank deployment, where every expert is here.
+const ClusterShard = struct {
+    first: u32,
+    count: u32,
+};
+
 /// The whole text model on one device.
 pub const Model = struct {
     allocator: std.mem.Allocator,
@@ -4178,14 +4189,50 @@ pub const Model = struct {
         } else {
             assert(provider.capacity <= top_k);
         }
+        // Expert parallel: this rank owns a contiguous range of the experts and
+        // computes only those. `shard` is what makes `moeRoutedSlab`'s pair plan
+        // skip a peer's experts - they are not in this rank's tier, so a batch
+        // that named one would address another expert's slab.
+        //
+        // The gather runs on **every** rank, including a rank whose shard served
+        // no selected expert of this layer (its range still has to be copied),
+        // and the combine then reads the whole `[num_experts]` buffer by expert
+        // id. That is the `.expert` layout's whole purpose: one contiguous range
+        // per peer, one copy per peer per layer, no per-token routing on the
+        // receiving side.
+        //
+        // **Both** conditions, because a joined cluster is not enough: the
+        // replica deployment also joins one (for the vocabulary-band head
+        // gather, `forwardHeadBf16`) and still computes the whole route on every
+        // rank. It is the `.expert` layout that says the products are exchanged.
+        const expert_parallel =
+            self.cluster != null and self.state.combine_layout == .expert;
+        const shard: ?ClusterShard = if (expert_parallel)
+            .{
+                .first = self.cluster.?.expert_first,
+                .count = self.cluster.?.expert_count,
+            }
+        else
+            null;
         // The two purposes batch differently and cannot share an iteration
         // order: `.slab` groups the layer's pairs by expert (`moeRoutedSlab`,
         // one launch chain per expert) and `.staged` walks one token's route at
         // a time (`moeRoutedStaged`, one chain per pair, which is what its
         // per-pair oracle hook records).
         switch (provider.purpose) {
-            .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k),
+            .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k, shard),
             .staged => try self.moeRoutedStaged(layer, tokens, provider, top_k),
+        }
+        if (expert_parallel) {
+            const cluster = self.cluster.?;
+            try cluster.gather_experts(
+                cluster.user,
+                &self.state.moe_expert_out.raw,
+                tokens,
+                hidden,
+            );
+        } else {
+            assert(shard == null);
         }
         try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
         assert(self.state.stream_out.bytes >=
@@ -4641,13 +4688,27 @@ pub const Model = struct {
         tokens: u32,
         provider: ExpertProvider,
         top_k: u32,
+        shard: ?ClusterShard,
     ) !void {
         assert(provider.purpose == .slab);
         assert(layer.index < self.plan.layer_count);
         assert(top_k > 0);
 
-        const plan = try self.planRoutedPairs(tokens, top_k);
-        assert(plan.experts.len > 0);
+        const plan = try self.planRoutedPairs(tokens, top_k, shard);
+        // An expert-parallel rank can own **none** of a layer's selected
+        // experts; its plan is then empty, its shard still has to be gathered
+        // (it contributes no row), and the shared expert - replicated whole on
+        // every rank - still has to run, so it is launched here rather than
+        // skipped with the batch loop. A single-rank or replica plan is never
+        // empty: it names every selected expert.
+        assert(plan.experts.len > 0 or shard != null);
+        if (plan.experts.len == 0) {
+            assert(shard != null);
+            try self.loadedSharedExpert(layer, tokens);
+            return;
+        } else {
+            assert(plan.experts.len > 0);
+        }
         // A chunk takes the grouped block-scaled FP4 path when
         // `INFERNO_GROUPED_PREFILL=1`, a single token always takes the
         // row-batched GEMV the decode step has run since stage 30.
@@ -4663,7 +4724,8 @@ pub const Model = struct {
         // layers 0-46 finite. That is a finding about W4A4 in the engine, not
         // about the addresses, and it is the step-5 question. Until it is
         // answered the default is the path that has measured ids.
-        const grouped = tokens > 1 and groupedPrefillEnabled();
+        const grouped = tokens > 1 and plan.experts.len > 0 and
+            groupedPrefillEnabled();
         const schedule = if (grouped)
             try self.planGroupedSchedule(plan, tokens, top_k, provider.capacity)
         else
@@ -4681,7 +4743,21 @@ pub const Model = struct {
             const end = @min(first + provider.capacity, plan.experts.len);
             const batch = plan.experts[first..end];
             assert(batch.len <= provider.capacity);
-            try provider.prepare(provider.user, layer.index, batch);
+            // One call site for the fetch, so which slots are filled cannot
+            // depend on which path asked: an expert-parallel forward goes
+            // through the cluster hook (the same tier call, over this rank's own
+            // experts), every other forward straight to the provider. `shard` is
+            // the expert-parallel marker - the condition `moeBlockRouted` set,
+            // null exactly when the batch is already this rank's own.
+            if (shard != null) {
+                try self.cluster.?.prepare_experts(
+                    self.cluster.?.user,
+                    layer.index,
+                    batch,
+                );
+            } else {
+                try provider.prepare(provider.user, layer.index, batch);
+            }
             if (first == 0) {
                 try self.loadedSharedExpert(layer, tokens);
             } else {
@@ -4755,7 +4831,12 @@ pub const Model = struct {
     /// the gather half then the scatter half), because the alternative - an
     /// upload per expert - would put back a host call per expert, which is what
     /// the batching removed.
-    fn planRoutedPairs(self: *Model, tokens: u32, top_k: u32) !RoutePlan {
+    fn planRoutedPairs(
+        self: *Model,
+        tokens: u32,
+        top_k: u32,
+        shard: ?ClusterShard,
+    ) !RoutePlan {
         const experts: usize = self.config.num_experts;
         const pairs: usize = @as(usize, tokens) * top_k;
         assert(experts > 0);
@@ -4771,6 +4852,22 @@ pub const Model = struct {
         @memset(counts, 0);
         for (selected) |expert| {
             assert(expert < experts);
+            // A peer's expert is not in this rank's tier: its pair is left out
+            // of the plan entirely, so neither the fetch nor the product can
+            // name an address this rank does not hold. The peer computes it and
+            // `gather_experts` carries the product over.
+            if (shard) |owned| {
+                if (expert < owned.first or
+                    expert >= owned.first + owned.count)
+                {
+                    continue;
+                } else {
+                    assert(expert >= owned.first and
+                        expert < owned.first + owned.count);
+                }
+            } else {
+                assert(shard == null);
+            }
             counts[expert] += 1;
         }
         // Counting sort: `cursor[e]` is where e's span starts, and the span
@@ -4785,8 +4882,13 @@ pub const Model = struct {
                 distinct += 1;
             }
         }
-        assert(total == pairs);
-        assert(distinct > 0);
+        // A single-rank plan keeps every pair; an expert-parallel one keeps
+        // only its shard's, and the difference is the pairs its peers compute -
+        // including **all** of them for a layer whose route names no expert this
+        // rank owns, which is an empty plan and not a defect.
+        const owned_pairs: usize = if (shard != null) total else pairs;
+        assert(total == owned_pairs);
+        assert(owned_pairs > 0 or shard != null);
 
         const sources = self.route_pairs[0..pairs];
         const destinations = self.route_pairs[pairs..][0..pairs];
@@ -4799,6 +4901,20 @@ pub const Model = struct {
             const token: u32 = @intCast(token_index);
             const selection = self.moe_selected[token_index * top_k ..][0..top_k];
             for (selection, 0..) |expert, slot| {
+                // This rank does not own the expert, so it has no product and
+                // no row to place; the owner wrote it and the gather carries it.
+                if (shard) |owned| {
+                    if (expert < owned.first or
+                        expert >= owned.first + owned.count)
+                    {
+                        continue;
+                    } else {
+                        assert(expert >= owned.first and
+                            expert < owned.first + owned.count);
+                    }
+                } else {
+                    assert(shard == null);
+                }
                 // This pair's combine row, through the one mapping both forms
                 // share: a one-element batch makes `combineRow` return the slot
                 // (`.slot`) or the expert (`.expert`), which is exactly the row
@@ -4824,12 +4940,16 @@ pub const Model = struct {
             assert(self.route_counts[expert] > 0);
             listed += self.route_counts[expert];
         }
-        assert(listed == pairs);
+        assert(listed == owned_pairs);
 
         // One row per expert (decode) reads its rows as views, so the lists
         // are only needed when an expert serves more than one: no host copy and
         // no sync per layer on the step that can least afford them.
         if (tokens > 1) {
+            // Both halves at their full stride: the kernels address the scatter
+            // half at `pairs + first` (`routedExpertSlabRows`), so the upload
+            // is the whole `2 * pairs` table. Entries past `owned_pairs` hold a
+            // previous layer's values and no span names them.
             try self.state.uploadRaw(
                 &self.state.moe_route,
                 std.mem.sliceAsBytes(self.route_pairs[0 .. 2 * pairs]),

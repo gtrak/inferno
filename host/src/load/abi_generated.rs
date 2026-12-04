@@ -541,6 +541,7 @@ const _: () = assert!(crate::load::WITNESS_PRIME == 1099511628211);
 abi_enum!(crate::load::ffi::DenseMode, {
     TensorParallel = 0,
     Replica = 1,
+    ExpertParallel = 2,
 });
 
 // ---- exports -------------------------------------------------------------

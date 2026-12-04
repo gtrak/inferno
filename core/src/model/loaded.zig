@@ -1900,6 +1900,8 @@ pub const Model = struct {
     /// refuse by name rather than run a half-wired block.
     pub fn connect(self: *Model, peers: []const *Model) !void {
         assert(self.forward_ready);
+        const shape = self.plan.shards orelse return BindError.NotPlanned;
+        const mode = shape.mode;
         // The rendezvous is process-wide, so a full cluster is the one this
         // process has; a second join is refused before the per-model check so
         // a repeated cluster call is named for what it is. A re-join of a
@@ -2004,20 +2006,35 @@ pub const Model = struct {
         assert(head_cluster_joined <= placement.rank_count);
         const cluster = &self.head_cluster.?;
         const not_wired = struct {
-            fn refuse(
-                _: *anyopaque,
-                _: u32,
-                _: []const u32,
+            /// The fetch half of the expert-parallel seam on the **loaded** path
+            /// is the tier provider's own `prepare`: the rank's selected experts
+            /// of its shard are fetched into the provider's slots, and the
+            /// products then read those slots where they lie. There is no second
+            /// fetch mechanism to wire.
+            fn prepare(
+                user: *anyopaque,
+                layer: u32,
+                selected: []const u32,
             ) anyerror!void {
-                return error.ClusterHalfWired;
+                return prepareExperts(user, layer, selected);
             }
 
+            /// `expert_weights` has **no loaded counterpart, by construction**.
+            /// It returns `exec.ExpertSlice`, which is two f32 `load.Matrix`
+            /// weights; only the fixture's `routedExpertMatrices` multiplies
+            /// those. The loaded forward multiplies the tier's **packed NVFP4
+            /// slab where it lies** (I-075 closed "no repack" permanently), so an
+            /// f32 slice path here would be either dead code or a second
+            /// arithmetic path - and a second path in the hot loop is how a
+            /// bit-identity claim becomes untestable. The loaded analogue is
+            /// `TierProvider.slab`; the dequantised form that *does* exist is the
+            /// measurement provider's `.staged` purpose, which the fixture keeps.
             fn weights(
                 _: *anyopaque,
                 _: u32,
                 _: u32,
             ) anyerror!exec.ExpertSlice {
-                return error.ClusterHalfWired;
+                return error.ExpertWeightsAreTierSlabs;
             }
         };
         self.exec_model.cluster = .{
@@ -2029,8 +2046,20 @@ pub const Model = struct {
             .shared_gate_up = &.{},
             .head_first = first,
             .head_rows = per_rank,
-            .expert_first = 0,
-            .expert_count = 1,
+            // The routed shard this rank computes: the whole layer for a
+            // replica deployment (every rank computes the whole route, and the
+            // `.slot` combine addresses it by router slot), the rank's own 128
+            // consecutive experts for an expert-parallel one. `exec` reads this
+            // only when the combine layout is `.expert`; a replica cluster's
+            // cluster is for the head gather and never reaches it.
+            .expert_first = if (mode == .replica)
+                0
+            else
+                placement.experts_per_rank * self.rank,
+            .expert_count = if (mode == .replica)
+                placement.experts_total
+            else
+                placement.experts_per_rank,
             .dense_slice = self.exec_model.state.stream_bf16.raw,
             .shared_gate_up_slice = self.exec_model.state.stream_bf16.raw,
             .shared_act_slice = self.exec_model.state.stream_bf16.raw,
@@ -2056,18 +2085,9 @@ pub const Model = struct {
                 }
             }.refuse,
             .gather_head = gatherHead,
-            .prepare_experts = not_wired.refuse,
+            .prepare_experts = not_wired.prepare,
             .expert_weights = not_wired.weights,
-            .gather_experts = struct {
-                fn refuse(
-                    _: *anyopaque,
-                    _: *const cuda_context.DeviceBuffer,
-                    _: u32,
-                    _: u32,
-                ) anyerror!void {
-                    return error.ClusterHalfWired;
-                }
-            }.refuse,
+            .gather_experts = gatherExperts,
         };
         assert(cluster.peers[self.rank] == self);
         assert(self.exec_model.cluster.?.head_rows == per_rank);
@@ -2175,6 +2195,102 @@ pub const Model = struct {
             }
         }
         try self.session.stream.synchronize();
+        try cluster.barrier.wait();
+    }
+
+    /// Fetches the selected experts of this rank's shard into the tier's slots.
+    ///
+    /// The expert-parallel seam's fetch half. `selected` is a batch of **own**
+    /// experts that `exec.moeRoutedSlab` cut from the restricted pair plan, and
+    /// the call is the provider's own `prepare` - there is no second fetch
+    /// mechanism on the loaded path, only one call site that the cluster hook
+    /// makes visible to `exec`.
+    fn prepareExperts(
+        user: *anyopaque,
+        layer: u32,
+        selected: []const u32,
+    ) anyerror!void {
+        const self: *Model = @ptrCast(@alignCast(user));
+        assert(selected.len > 0);
+        assert(layer < placement.layer_count);
+        assert(self.exec_model.state.combine_layout == .expert);
+
+        const provider = self.exec_model.expert_provider orelse
+            return BindError.MissingTensor;
+        for (selected) |expert| {
+            if (expert < placement.experts_per_rank * self.rank or
+                expert >= placement.experts_per_rank * (self.rank + 1))
+            {
+                return BindError.OutOfRange;
+            } else {
+                assert(expert >= placement.experts_per_rank * self.rank);
+                assert(expert < placement.experts_per_rank * (self.rank + 1));
+            }
+        }
+        try provider.prepare(provider.user, layer, selected);
+    }
+
+    /// Completes the routed MoE's combine buffer from every rank's own expert
+    /// range.
+    ///
+    /// The rank computed only the experts it owns, each written at its **expert
+    /// id** row of `[num_experts][tokens][hidden]`. The ranges are consecutive,
+    /// so one copy per peer carries a whole shard, the receiving rank needs no
+    /// per-token routing, and the combine then reads any selected expert by id.
+    /// The `.slot` layout cannot be gathered this way - a slot is one token's
+    /// router position, not an expert - which is why an expert-parallel plan's
+    /// layout is `.expert` (`CombineLayout.forMode`).
+    ///
+    /// The copies are on the compute stream, so the combine that the forward
+    /// queues next is ordered behind them without a second fence, and the two
+    /// rendezvous are the head gather's: every rank's products are complete
+    /// before any peer copies its buffer (write before read), and every peer's
+    /// copy is complete before any rank starts the next layer into the same
+    /// buffer.
+    fn gatherExperts(
+        user: *anyopaque,
+        target: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        hidden: u32,
+    ) anyerror!void {
+        const self: *Model = @ptrCast(@alignCast(user));
+        const cluster = if (self.head_cluster) |*joined| joined else return BindError.MissingTensor;
+        assert(tokens > 0);
+        assert(hidden > 0);
+        assert(cluster.peers[self.rank] == self);
+        assert(self.exec_model.state.combine_layout == .expert);
+
+        const per_rank: u64 = placement.experts_per_rank;
+        const rank_count: u64 = placement.rank_count;
+        const shard_bytes = per_rank * tokens * hidden * @sizeOf(f32);
+        if (target.bytes < shard_bytes * rank_count) {
+            return BindError.OutOfRange;
+        } else {
+            assert(target.bytes >= shard_bytes * rank_count);
+        }
+        // The own shard is already here: the products wrote it. Only the peers'
+        // ranges move, and each is one contiguous copy.
+        try self.exec_model.ple.stream.synchronize();
+        try cluster.barrier.wait();
+        for (cluster.peers, 0..) |peer, peer_index| {
+            if (peer == self) continue;
+            assert(peer.rank == peer_index);
+            const offset = @as(u64, peer_index) * shard_bytes;
+            const source = bufferView(
+                &peer.exec_model.state.moe_expert_out.raw,
+                offset,
+                shard_bytes,
+            );
+            const destination = bufferView(target, offset, shard_bytes);
+            try self.exec_model.ple.stream.copy_peer(
+                &destination,
+                &self.session.context,
+                &source,
+                &peer.session.context,
+                shard_bytes,
+            );
+        }
+        try self.exec_model.ple.stream.synchronize();
         try cluster.barrier.wait();
     }
 
@@ -3149,12 +3265,14 @@ pub const Model = struct {
         }
         // Experts of one layer this deployment owns, from the plan's own
         // table: the replica shape holds every non-expert tensor whole and
-        // computes the whole route itself, so it owns every expert; the
-        // tensor-parallel shape owns its `experts_per_rank` shard and would
-        // gather the rest from its peers, which the loaded path does not wire.
+        // computes the whole route itself, so it owns every expert; the two
+        // expert-parallel shapes own their `experts_per_rank` shard and gather
+        // the peers' products (`.expert_parallel` through the loaded cluster,
+        // `tensor_parallel` would need the dense gathers this path does not
+        // have).
         const owners: u32 = switch (shards.mode) {
             .replica => placement.experts_total,
-            .tensor_parallel => placement.experts_per_rank,
+            .tensor_parallel, .expert_parallel => placement.experts_per_rank,
         };
         if (owners < placement.experts_per_rank) {
             return BindError.WrongShape;
@@ -3308,12 +3426,17 @@ pub const Model = struct {
         // slot `s`, and plan slab `s` is (layer = s / per_rank, local expert =
         // s % per_rank) of this rank's shard. The tier's address is layer-major
         // over the experts this deployment owns, so the translation is here and
-        // nowhere else. No copy: the slab is read where it lies.
+        // nowhere else: an expert-parallel tier's space **is** the shard, and a
+        // replica tier's is the whole layer with this rank's shard inside it.
+        // No copy: the slab is read where it lies.
         var arena_slot: u32 = 0;
         while (arena_slot < hot) : (arena_slot += 1) {
             const layer = arena_slot / placement.experts_per_rank;
             const local = arena_slot % placement.experts_per_rank;
-            const expert = placement.experts_per_rank * self.rank + local;
+            const expert = if (owners == placement.experts_total)
+                placement.experts_per_rank * self.rank + local
+            else
+                local;
             try tier.admitArena(tierAddress(layer, expert, owners), arena_slot);
         }
         tier.swap.verify() catch |err| {
@@ -3336,6 +3459,13 @@ pub const Model = struct {
             std.heap.page_allocator,
             &self.plan.loaded,
             owners,
+            // The index is keyed by the tier's address space, so an
+            // expert-parallel tier's local expert 0 is the rank's first global
+            // expert and a replica tier's is expert 0.
+            if (owners == placement.experts_total)
+                0
+            else
+                placement.experts_per_rank * self.rank,
         );
         errdefer {
             if (self.slab_index) |index| index.deinit(std.heap.page_allocator);
@@ -3794,6 +3924,11 @@ pub const Model = struct {
         /// Experts of one layer the tier addresses: the same number the tier
         /// was opened with, so the provider cannot invent a second space.
         owners: u32,
+        /// The **global** expert id the tier's local expert 0 is. Zero for a
+        /// replica plan, whose tier spans the whole layer; `rank *
+        /// experts_per_rank` for an expert-parallel one, whose tier is the
+        /// rank's own shard. `address` is the only reader.
+        first_expert: u32,
         /// The layer the oracle accounting was begun for.
         measured_layer: u32,
         tokens: u32,
@@ -3890,6 +4025,10 @@ pub const Model = struct {
                 .model = model,
                 .tier = tier,
                 .owners = owners,
+                .first_expert = if (owners == placement.experts_total)
+                    0
+                else
+                    placement.experts_per_rank * model.rank,
                 .measured_layer = 0,
                 .tokens = tokens,
                 .top_k = config.num_experts_per_tok,
@@ -4139,6 +4278,48 @@ pub const Model = struct {
             };
         }
 
+        /// The tier address of a **global** expert id on this rank.
+        ///
+        /// A replica plan's tier spans the whole layer (`owners ==
+        /// experts_total`), so the id is the address. An expert-parallel tier
+        /// spans only this rank's shard, so the id is translated to the local
+        /// index, and a peer's expert is refused here rather than read as
+        /// another expert's slab. One spelling: every fetch, product and read
+        /// marker goes through it.
+        fn tierAddressOf(
+            provider: *const TierProvider,
+            layer: u32,
+            expert: u32,
+        ) !u32 {
+            assert(layer < placement.layer_count);
+            assert(expert < layer_expert_count);
+
+            return tierAddress(layer, try provider.localExpert(expert), provider.owners);
+        }
+
+        /// The same translation for the slab index, which is keyed by the
+        /// tier's address space too: a peer's expert is refused here, never
+        /// looked up as another expert's twelve extents and three scales.
+        fn localExpert(provider: *const TierProvider, expert: u32) !u32 {
+            assert(expert < layer_expert_count);
+            assert(provider.owners > 0);
+
+            if (provider.owners == placement.experts_total) {
+                assert(provider.first_expert == 0);
+                return expert;
+            } else {
+                if (expert < provider.first_expert or
+                    expert >= provider.first_expert + provider.owners)
+                {
+                    return error.ExpertNotInShard;
+                } else {
+                    assert(expert >= provider.first_expert);
+                    assert(expert < provider.first_expert + provider.owners);
+                }
+                return expert - provider.first_expert;
+            }
+        }
+
         /// A `.slab` provider holds no dequantised matrices: asking it for one
         /// is a caller that wanted the reference path and named the fast one.
         fn refuseStagedFetch(
@@ -4197,7 +4378,7 @@ pub const Model = struct {
             assert(expert < layer_expert_count);
             assert(layer < placement.layer_count);
 
-            const address = tierAddress(layer, expert, self.owners);
+            const address = try self.tierAddressOf(layer, expert);
             // The slab may still be in flight: wait on the compute stream for
             // exactly this one before reading the slot it is being copied into.
             // A hot or already-resident slab has no pending entry and this is a
@@ -4216,7 +4397,7 @@ pub const Model = struct {
             // (top-1 13938 instead of 279).
             const index = self.model.slab_index orelse
                 return BindError.MissingTensor;
-            const meta = index.meta(layer, expert);
+            const meta = index.meta(layer, try self.localExpert(expert));
             const hidden: u32 = self.model.hidden;
             const inter: u32 = @intCast(self.oracle_config.moe_intermediate_size);
             // gate, up, down: the index refuses a slab whose gate/up pair stops
@@ -4242,7 +4423,7 @@ pub const Model = struct {
             var addresses: [batch_slot_max]u32 = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
-                addresses[index] = tierAddress(layer, expert, self.owners);
+                addresses[index] = try self.tierAddressOf(layer, expert);
                 // Hot is "the plan kept it in the arena", not "it happens to
                 // be resident": a slab fetched into the pool is still cold, and
                 // counting it as hot would hide the fetch cost.
@@ -4329,7 +4510,7 @@ pub const Model = struct {
             const stream = &self.model.exec_model.ple.stream;
             for (selected) |expert| {
                 assert(expert < layer_expert_count);
-                const address = tierAddress(layer, expert, self.owners);
+                const address = try self.tierAddressOf(layer, expert);
                 const slot = self.tier.residentSlot(address) orelse
                     return error.ExpertNotResident;
                 if (slot >= self.tier.hot_slot_count) {
@@ -4391,7 +4572,7 @@ pub const Model = struct {
             const self: *TierProvider = @ptrCast(@alignCast(user));
             assert(expert < layer_expert_count);
             assert(layer < placement.layer_count);
-            const address = tierAddress(layer, expert, self.owners);
+            const address = try self.tierAddressOf(layer, expert);
             const slot = self.tier.residentSlot(address) orelse
                 return error.ExpertNotResident;
             const source = self.tier.slotBuffer(slot);
@@ -4402,7 +4583,7 @@ pub const Model = struct {
             const image = self.image.slice()[0..@intCast(slab_bytes)];
             const index = self.model.slab_index orelse
                 return BindError.MissingTensor;
-            const meta = index.meta(layer, expert);
+            const meta = index.meta(layer, try self.localExpert(expert));
             const records = meta.extents;
             const hidden: u32 = self.model.hidden;
             const hidden_usize: usize = hidden;
@@ -8129,7 +8310,7 @@ const Binder = struct {
                     assert(item.rows == per_rank);
                 }
             },
-            .replica => {
+            .replica, .expert_parallel => {
                 if (item.rows != model.vocab or item.first_row != 0) {
                     return BindError.WrongShape;
                 } else {
@@ -10581,11 +10762,17 @@ const grid_contexts = [_]u32{
 };
 
 /// The deployment shapes the state grid is swept at: `replica` is the one this
-/// tree loads today (`loaded.openForward`) and `tensor_parallel` is the
-/// expert-parallel plan, whose state reservation is the larger of the two
-/// because its combine buffer holds a row per expert instead of a row per
+/// tree loads today (`loaded.openForward`); `expert_parallel` is the shape a
+/// four-rank loaded forward needs (dense replicated, experts computed by their
+/// owner and exchanged by expert id) and `tensor_parallel` is the design's TP=4
+/// plan. The two expert-id shapes' state reservations are the larger ones
+/// because their combine buffer holds a row per expert instead of a row per
 /// router slot.
-const grid_modes = [_]placement.DenseMode{ .replica, .tensor_parallel };
+const grid_modes = [_]placement.DenseMode{
+    .replica,
+    .expert_parallel,
+    .tensor_parallel,
+};
 
 test "the state grid holds at every context, not at two endpoints" {
     // I-084 checked the formula at 4,096 and 262,144 — both exact — and the
@@ -10641,7 +10828,9 @@ test "the state grid holds at every context, not at two endpoints" {
         // at that count, so the two are pinned together here.
         switch (mode) {
             .replica => try std.testing.expectEqual(@as(u32, 448), bound),
-            .tensor_parallel => try std.testing.expectEqual(@as(u32, 59), bound),
+            .expert_parallel,
+            .tensor_parallel,
+            => try std.testing.expectEqual(@as(u32, 59), bound),
         }
 
         for (grid_contexts) |tokens| {

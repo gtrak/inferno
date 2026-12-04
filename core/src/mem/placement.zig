@@ -162,30 +162,56 @@ pub fn expertsBytesTotal() u64 {
 /// non-expert tensor whole, so one rank computes the full hidden state and no
 /// peer exchange is needed. It costs three extra copies of the split dense
 /// tensors per rank.
+///
+/// `expert_parallel` is the one shape neither of those is: the **dense linears
+/// are replicated** exactly as `replica` loads them (so no `gather_dense` and no
+/// `gather_shared`), while the routed experts are computed only by the rank that
+/// owns them and exchanged by expert id (so the combine buffer is
+/// `[num_experts][tokens][hidden]`, `CombineLayout.expert`). It exists because
+/// the other two shapes cannot express it: `.expert` is what an expert-parallel
+/// gather can address (one contiguous range per peer), and no dense gather is
+/// wired, so a `tensor_parallel` plan — whose `out_proj`/`lm_head` are row
+/// slices — can neither join a cluster nor run a forward (I-105).
 pub const DenseMode = enum(u32) {
     tensor_parallel = 0,
     replica = 1,
+    expert_parallel = 2,
 
     /// The mode a C ABI code names, or null when the code is not one.
     pub fn fromCode(code: u32) ?DenseMode {
-        assert(std.meta.fields(DenseMode).len == 2);
+        assert(std.meta.fields(DenseMode).len == 3);
         assert(@intFromEnum(DenseMode.replica) == 1);
+        assert(@intFromEnum(DenseMode.expert_parallel) == 2);
 
         return switch (code) {
             0 => .tensor_parallel,
             1 => .replica,
+            2 => .expert_parallel,
             else => null,
         };
     }
 
     /// The mode, spelled how the report prints it.
     pub fn label(self: DenseMode) []const u8 {
-        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.replica));
+        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.expert_parallel));
         assert(@sizeOf(DenseMode) == @sizeOf(u32));
 
         return switch (self) {
             .tensor_parallel => "tp=4",
             .replica => "replica",
+            .expert_parallel => "replica+ep=4",
+        };
+    }
+
+    /// Whether the dense linears are whole on every rank. The two replica
+    /// shapes differ only in how the routed experts are computed and
+    /// exchanged, so every dense decision asks this and never the label.
+    pub fn denseReplicated(self: DenseMode) bool {
+        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.expert_parallel));
+
+        return switch (self) {
+            .tensor_parallel => false,
+            .replica, .expert_parallel => true,
         };
     }
 };
@@ -294,7 +320,7 @@ fn componentBytesPerRank(component: Component, mode: DenseMode) u64 {
     return switch (component.sharding) {
         .tensor_parallel => switch (mode) {
             .tensor_parallel => component.bytes_per_rank,
-            .replica => component.bytes_checkpoint,
+            .replica, .expert_parallel => component.bytes_checkpoint,
         },
         .expert_parallel,
         .replicated,
@@ -604,14 +630,15 @@ pub const CombineLayout = enum(u32) {
     /// `replica` puts every non-expert tensor whole on every rank, so one rank
     /// computes the full hidden state and no peer exchange is needed: the
     /// loaded forward addresses a selected expert by slot. `tensor_parallel`
-    /// is the expert-parallel deployment, where the routed products are
-    /// exchanged by expert id. An expert-parallel gather over a `.slot` state
-    /// is refused by name (`error.ClusterHalfWired`), never served wrong.
+    /// and `expert_parallel` compute the routed experts on their owner only
+    /// and exchange the products by expert id. An expert-parallel gather over
+    /// a `.slot` state is refused by name (`error.ClusterHalfWired`), never
+    /// served wrong.
     pub fn forMode(mode: DenseMode) CombineLayout {
-        assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.replica));
+        assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.expert_parallel));
 
         return switch (mode) {
-            .tensor_parallel => .expert,
+            .tensor_parallel, .expert_parallel => .expert,
             .replica => .slot,
         };
     }
@@ -1633,7 +1660,59 @@ test "replica mode moves the dense bytes onto every rank, nothing else" {
         "replica",
         DenseMode.replica.label(),
     );
-    try std.testing.expect(DenseMode.fromCode(2) == null);
+    try std.testing.expectEqualStrings(
+        "replica+ep=4",
+        DenseMode.expert_parallel.label(),
+    );
+    try std.testing.expectEqual(DenseMode.expert_parallel, DenseMode.fromCode(2).?);
+    try std.testing.expect(DenseMode.fromCode(3) == null);
+}
+
+test "expert_parallel is the replica dense layout with the expert-id combine" {
+    // The one shape neither existing mode could express (I-105): the dense
+    // linears are **whole on every rank** exactly as `replica` loads them, and
+    // the routed products are addressed by **expert id** exactly as
+    // `tensor_parallel` addresses them. If either half drifts, a four-rank
+    // forward either needs a dense gather it does not have or gathers into a
+    // `[top_k]` buffer that has no expert rows.
+    try std.testing.expect(DenseMode.expert_parallel.denseReplicated());
+    try std.testing.expect(DenseMode.replica.denseReplicated());
+    try std.testing.expect(!DenseMode.tensor_parallel.denseReplicated());
+    try std.testing.expectEqual(
+        weightsBytesPerRankFor(.replica),
+        weightsBytesPerRankFor(.expert_parallel),
+    );
+    try std.testing.expectEqual(
+        fixedWeightBytesPerRankFor(.replica),
+        fixedWeightBytesPerRankFor(.expert_parallel),
+    );
+    try std.testing.expectEqual(
+        CombineLayout.expert,
+        CombineLayout.forMode(.expert_parallel),
+    );
+    try std.testing.expectEqual(
+        CombineLayout.expert,
+        CombineLayout.forMode(.tensor_parallel),
+    );
+    try std.testing.expectEqual(
+        CombineLayout.slot,
+        CombineLayout.forMode(.replica),
+    );
+    // The combine buffer is the whole measured penalty: `[512]` rows against
+    // `[10]` is what takes the forward chunk from 448 tokens to 59.
+    try std.testing.expectEqual(
+        @as(u32, 448),
+        prefillChunkTokens(.slot),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 59),
+        prefillChunkTokens(.expert),
+    );
+    try std.testing.expectEqual(
+        forwardScratchPerToken(.slot) +
+            502 * expert_hidden * @sizeOf(f32),
+        forwardScratchPerToken(.expert),
+    );
 }
 
 test "every rank's shard is 128 consecutive experts" {

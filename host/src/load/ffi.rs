@@ -77,13 +77,22 @@ pub struct CoreLoadFile {
 /// `TensorParallel` is the design's TP=4: `lm_head` and the GDN `out_proj`
 /// are output-row slices. `Replica` holds every non-expert tensor whole on
 /// every rank, so one rank's residual is the full hidden stream. The expert
-/// tier is identical in both modes.
+/// tier is identical in both.
+///
+/// `ExpertParallel` is the shape neither of those is: the dense linears load
+/// exactly as `Replica` (whole on every rank, so no dense gather), and the
+/// routed experts are computed only by the rank that owns them and exchanged
+/// by expert id — which is what a four-rank loaded forward needs and what
+/// makes its combine buffer `[num_experts][tokens][hidden]` rather than
+/// `[top_k]`. **Opt-in**: the shipped path is `Replica`, whose prefill chunk
+/// is 448 tokens against this shape's 59 (I-105).
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DenseMode {
     #[default]
     TensorParallel = 0,
     Replica = 1,
+    ExpertParallel = 2,
 }
 
 /// One rank's placement decision, as data.
