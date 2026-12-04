@@ -1424,3 +1424,38 @@ a device-side dispatch, not a lever on top of it — the report says so instead 
 guard bands warn `read before write: kernel 'attention.apply_rope' reads 'rope_cos'` beforehand. Byte-identical on both trees, so no lane caused it. The default
 gate is green only because it **skips** the checkpoint suite without `INFERNO_MODEL_DIR` + `INFERNO_SHARD_LOAD=1` — the blind spot `real_checkpoint_gate.py`
 was built to close for skips, reopened for *refusals*. Filed as I-101 with the guard-band conjunction as the lead.
+
+## Stage 70 — there was no non-finite walk: the build runner glued passing tests' stderr onto the red one (I-101, lane BY)
+
+**The red herring, and why four of us chased it.** `std/Build/Step/Run.zig`'s `.test_results` branch prints `error: '<name>' failed: <msg>` where `<msg>` is **the
+whole process stderr since the last failure** — a passing test's stderr is only discarded when something fails. So the lines under the failing test's name were
+other, *passing* tests' own expected output:
+
+| line that looked like evidence | actually from |
+|---|---|
+| `forward: layer 2 is not finite` | `model.exec`'s guard test, which **poisons** `scope.first + 2` and `expectError`s that refusal |
+| `read before write … 'rope_cos' … (16384 bytes)` | `model.tiny_check`'s mRoPE-reset test, which **voids the table on purpose** |
+| `… 'attn_key' … (4096 bytes at 0x3000)` | `hw/epochs.zig`'s unit test, a fake 4 KiB buffer |
+
+Terminal-mode attribution (one process, per-test names) pins the real failure: 119/120 pass, and the single red test is
+`weights.load_api.test.the session view of the real checkpoint is the walk's own view` with `TestUnexpectedResult`. It is **plan-only and cannot reach a forward**.
+
+**The actual defect.** The plan test asked where an extent *ends* with `byte_len` — the **BF16 source** length — when the arena is packed and sized by
+`slot_bytes`. With the shipped FP8 default: **8,148,218,880 B read from files into 5,508,367,872 B of slots per rank**, so **301 of 301 converted extents
+"overlap" their successor**, while **0 overflow the arena** — the disjointness claim is what fired. It has been red since **I-089** made the conversion the
+default, and invisible because nothing in `tools/gate.sh` handed the core a checkpoint.
+
+**The gate now can't be green over it.** `real_checkpoint_gate.py` covers the core: discovery over `core/src/**/*.zig`, shard mapping read from `core/build.zig`,
+every shard run **with** the checkpoint, and a gated test that **skips or refuses** fails the step. It discovers the checkpoint at the box's default path, so no
+ambient env is needed — and `real_layers` is run alongside (26.37 s, green).
+
+**The guard band was never missing.** `attention.applyRope` declares both tables as reads and `try`s `epochs.check`, so it refuses **at the fault** and names the
+buffer; `tiny_check:413` proves the launch-level form. New test pins the **walk-level** form, with a negative control: band disabled → `expected
+error.read_before_write, found void` (the walk completes and rotates by zero).
+
+**Verified on a clean-env full gate: `tier FULL`, 484.08 s**, real suite 321.5 s (`cpu` 98/98, `gpu-support` 117/120 with 3 device-count skips, `real_layers` ok),
+ids exact.
+
+**My fifth error tonight, and the instructive one:** I read the build runner's glued stderr as the failing test's own output, then "verified" it by re-running with
+`INFERNO_DENSE_FP8=0` and seeing the same line — which was the guard test's expected refusal, not evidence about FP8. A verification that re-reads the same
+mis-attributed source inherits the mis-attribution. Attribution has to come from a per-test source, never from a build tool's summary.

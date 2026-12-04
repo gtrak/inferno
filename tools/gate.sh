@@ -182,15 +182,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 step "cargo test --workspace --release"
 cargo test --workspace --release
 
-# The real-checkpoint tests are behind `INFERNO_SHARD_LOAD=1`, so the workspace
-# run above skips them silently - which is how `real_layers` failed its
-# routed-expert assertion on main for a day while this gate stayed green
-# (I-066). This step runs the one real-checkpoint test that measures the loaded
-# layer against the oracle, names every other gated file it does not run, and
-# fails if the discovered set and the step's own tables disagree. With no
-# checkpoint on disk it prints a single named SKIP line rather than passing
-# quietly.
-step "real checkpoint suite (host/tests/real_*.rs, I-066)"
+# The real-checkpoint tests are behind `INFERNO_SHARD_LOAD=1` and
+# `INFERNO_MODEL_DIR`, so the workspace run and the core shards above skip them
+# silently - which is how `real_layers` failed its routed-expert assertion on
+# main for a day while this gate stayed green (I-066), and how the core's
+# `weights.load_api` plan test stayed red from the dense-FP8 default (I-089)
+# until something finally ran it with a checkpoint on disk (I-101). This step
+# runs the host file that measures the loaded layer against the oracle, runs
+# every core shard that holds a checkpoint-gated test, names every gated file it
+# does not run, and fails if a gated test skips or refuses. With no checkpoint on
+# disk it prints a single named SKIP line rather than passing quietly.
+step "real checkpoint suite (core shards + host/tests/real_*.rs, I-066/I-101)"
 python3 tools/real_checkpoint_gate.py
 
 step "$target_dir/release/inferno-server --probe (expect $expected_devices devices)"
@@ -222,7 +224,8 @@ elif [ "$fast" -eq 1 ]; then
     echo "   note: --fast builds, lints and tests no Rust and does not probe the server"
 else
     echo "== skipped: rust steps (--core-only)"
-    echo "   note: --core-only does not build or probe the server"
+    echo "   note: --core-only does not build or probe the server, and does not run the"
+    echo "   real-checkpoint suite from either side (core shards included) — that step needs the host"
 fi
 
 step "quant fixtures are regenerable (drift guard)"
@@ -278,7 +281,8 @@ if [ "$fast" -eq 1 ]; then
     done
     echo "== tier: FAST — fmt, core compile, ABI diff and the device-free core shard only"
     echo "   NOT the merge check. Not run here: cargo fmt/build/clippy/test, the real-checkpoint"
-    echo "   suite, the server probe, and every GPU shard — kernels.*, hw.*, model.{tiny_check,"
+    echo "   suite (core shards and host files alike, I-101), the server probe, and every GPU shard —"
+    echo "   kernels.*, hw.*, model.{tiny_check,"
     echo "   exec,glue,load,loaded,handles,runtime_check,state,snapshot}, weights.{shard,"
     echo "   load_api}, mem.module_reserve. The drift guard and tools/invariants.py did run."
     echo "   The merge check is the bare invocation: tools/gate.sh"

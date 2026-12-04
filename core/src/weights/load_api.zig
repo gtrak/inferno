@@ -812,6 +812,8 @@ fn sessionView(
         totals.files,
     );
     var copied: u64 = 0;
+    var in_arena: u64 = 0;
+    var converted_total: u32 = 0;
     for (0..shard.rank_count) |index| {
         const rank: u32 = @intCast(index);
         var record: inferno_rank_plan = undefined;
@@ -842,38 +844,60 @@ fn sessionView(
         // The extents arrive in the walk's order, which interleaves the fixed
         // region with the slabs, so the slots are not ascending. What must hold
         // is that every range lands inside the arena and no two share a byte.
-        var bytes: u64 = 0;
+        //
+        // The range a slot owns is `slot_bytes`, not `byte_len`: they are equal
+        // for a raw extent, and for a dense-E4M3 extent `byte_len` is the BF16
+        // source it replaces, which is *larger* than what the arena holds. The
+        // arena is packed and sized by `slot_bytes`, so a source length must
+        // never be used to ask where an extent ends — that arithmetic was wrong
+        // here, and it is only observable with a checkpoint on disk, because
+        // without one this test never runs (I-101).
+        var source: u64 = 0;
+        var slot_total: u64 = 0;
+        var converted: u32 = 0;
         for (extents) |extent| {
             try std.testing.expect(extent.byte_len > 0);
             try std.testing.expect(extent.file_index < totals.files);
+            try std.testing.expect(extent.slot_bytes > 0);
+            try std.testing.expect(extent.slot_bytes <= extent.byte_len);
             try std.testing.expect(
-                extent.slot + extent.byte_len <= record.arena_bytes,
+                extent.slot + extent.slot_bytes <= record.arena_bytes,
             );
             if (extent.rows == 0) {
                 return error.ExtentWithoutRows;
             } else {
                 assert(extent.rows > 0);
             }
-            bytes += extent.byte_len;
+            source += extent.byte_len;
+            slot_total += extent.slot_bytes;
+            if (extent.slot_bytes != extent.byte_len) {
+                converted += 1;
+            }
         }
         std.mem.sort(inferno_load_extent, extents, {}, slotAscending);
         for (extents[1..], 1..) |extent, position| {
             const previous = extents[position - 1];
             try std.testing.expect(
-                previous.slot + previous.byte_len <= extent.slot,
+                previous.slot + previous.slot_bytes <= extent.slot,
             );
         }
-        // The record's own total is the extents' total: the plan Rust reads and
-        // the ranges Rust copies cannot disagree.
-        try std.testing.expectEqual(record.resident_bytes, bytes);
+        // The record's total is the extents' *source* total: `resident_bytes`
+        // goes through the boundary as the bytes a rank reads out of the files
+        // (`host/tests/load_conformance.rs` pins that reading rank by rank), so
+        // a converted extent contributes its BF16 length, not its E4M3 slot.
+        try std.testing.expectEqual(record.resident_bytes, source);
         try std.testing.expectEqual(record.mapping_bytes, totals.mapping_bytes_checkpoint);
-        copied += bytes;
+        copied += source;
+        in_arena += slot_total;
+        converted_total += converted;
     }
     std.debug.print(
-        "plan api: {d} B copied, {d} slabs, {d} B mapping, slab {d} B, " ++
-            "{d} B deferred\n",
+        "plan api: {d} B copied into {d} B of arena ({d} converted extents), " ++
+            "{d} slabs, {d} B mapping, slab {d} B, {d} B deferred\n",
         .{
             copied,
+            in_arena,
+            converted_total,
             totals.slab_count,
             totals.mapping_bytes_checkpoint,
             totals.slab_bytes,

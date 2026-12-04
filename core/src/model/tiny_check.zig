@@ -23,6 +23,7 @@
 
 const std = @import("std");
 
+const epochs = @import("../hw/epochs.zig");
 const exec = @import("exec.zig");
 const fixtures = @import("../ref/fixtures.zig");
 const generate = @import("generate.zig");
@@ -455,6 +456,53 @@ test "a reset that forgets the mRoPE table is a read before write, not a silent 
         .rotary_dim = rotary,
     });
     try model.attention.stream.synchronize();
+}
+
+test "a walk over a void mRoPE table refuses at the rotation, not at the layer finiteness guard" {
+    // I-101's conjunction, and the reason the band has to refuse at the launch:
+    // a table left void by a half-finished reset is still *readable memory*, so
+    // the walk would rotate every query and key of the first
+    // `indexed_attention` layer — layer 2 on this fixture, which
+    // `ref/fixtures.zig` pins — by cos = 0, sin = 0. The only things that could
+    // then notice are a NaN in the residual (if the void happened to be
+    // non-finite garbage) or nothing at all. `apply_rope` reads `rope_cos`, so
+    // the refusal belongs there, naming the buffer.
+    //
+    // The test proves both halves of that: the walk succeeds while the tables
+    // hold what `build_rope_tables` wrote (so the refusal below is about the
+    // table and not about the walk), and the same walk over a voided table is
+    // refused with `read_before_write` rather than running to the guard.
+    const allocator = std.testing.allocator;
+    var model: exec.Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+    try model.reset();
+
+    const ids = [_]i64{ 5, 9, 13 };
+    try model.forward(ids[0..]);
+    try std.testing.expect(model.state.rope_cos.written() == .written);
+
+    // Exactly what `State.reset` does to the tables: zero them and declare the
+    // content void, because a zero fill carries no meaning.
+    try epochs.fillVoid(
+        model.state.rope_cos.device(),
+        &model.attention.stream,
+        &model.state.staging,
+    );
+    try epochs.fillVoid(
+        model.state.rope_sin.device(),
+        &model.attention.stream,
+        &model.state.staging,
+    );
+    try std.testing.expect(model.state.rope_cos.written() == .never);
+
+    try std.testing.expectError(
+        error.read_before_write,
+        model.forward(ids[0..]),
+    );
+    // Nothing on the refused walk wrote them, so the refusal did not consume
+    // the void: the next attempt is refused for the same reason.
+    try std.testing.expect(model.state.rope_cos.written() == .never);
 }
 
 /// One bf16 cache region's agreement between two runs: the largest difference

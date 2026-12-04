@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The real-checkpoint test suite's gate (I-066).
+"""The real-checkpoint test suite's gate (I-066, I-101).
 
 **Why this step exists.** `host/tests/real_*.rs` read the 132 GB checkpoint, so
 every one of them is behind `INFERNO_SHARD_LOAD=1` and a bare `cargo test`
@@ -8,21 +8,39 @@ test is indistinguishable from a passing one in the gate's summary, so
 `real_layers` failed its routed-expert assertion on main for a day while
 `tools/gate.sh` reported green. That is the blind spot this step closes.
 
-Three mechanisms, each of which fails rather than decorates:
+**The core has the same blind spot, and it had the same consequence.** Zig's
+real-checkpoint tests (`core/src/**/*.zig`) gate themselves on
+`INFERNO_MODEL_DIR` and return `error.SkipZigTest`, so `zig build test` — which
+the gate runs without a checkpoint — counts them as skipped. I-101 was filed
+against a "real-checkpoint walk" that was really the *plan* test
+`weights/load_api.zig` failing its own byte arithmetic; it had been red since
+the dense-E4M3 conversion became the shipped default (I-089), and nothing in
+the gate could see it because nothing in the gate handed the suite a
+checkpoint. So this step covers both languages now, with one vocabulary.
+
+Four mechanisms, each of which fails rather than decorates:
 
 1. **Discovery, not a wish list.** Every `host/tests/*.rs` that gates itself on
    the checkpoint (it names `INFERNO_SHARD_LOAD` and has a `shard_load_enabled`)
-   is found by scanning the directory. A new real-checkpoint test therefore
-   appears here on the day it is added; it cannot be skipped by being forgotten.
+   is found by scanning the directory; every `core/src/**/*.zig` that does the
+   same (it names `INFERNO_MODEL_DIR` and skips) is found by scanning the core.
+   A new real-checkpoint test therefore appears here on the day it is added; it
+   cannot be skipped by being forgotten.
 2. **Run or name, never ignore.** Every discovered file is in exactly one of
    `RUN` (this step runs it) or `NAMED_SKIP` (nothing in the gate runs it, and
    the reason names why). A file in neither, or a table entry whose file no
-   longer exists, fails the gate.
+   longer exists, fails the gate. A core file is *run* by the shard its tests
+   live in, read out of `core/build.zig` rather than restated here, so the
+   shard table stays the one statement of which tests run where.
 3. **A skip is loud.** With the checkpoint absent the step prints one
    `SKIP real checkpoint suite: ...` line naming every file that did NOT run.
    With it present the `RUN` files run, and a skip marker in their output is a
    failure: this step sets the flag itself, so a skip means something else
    broke.
+4. **A refusal is a failure, not a number.** A gated run that exits non-zero is
+   named with its own output. The old blind spot had two halves — never run,
+   and run-and-refused — and both look like "green" to a summary that only
+   counts.
 
 The checkpoint is not a build input, so a machine without weights still gates -
 it just says out loud what it did not run.
@@ -30,11 +48,15 @@ it just says out loud what it did not run.
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ROOT / "host" / "tests"
+CORE = ROOT / "core"
+CORE_SRC = CORE / "src"
+BUILD_ZIG = CORE / "build.zig"
 
 #: Files this step runs against the checkpoint, in order.
 #:
@@ -66,6 +88,42 @@ NAMED_SKIP = {
 #: What a real-checkpoint test prints when it does not run.
 SKIP_MARKER = "SKIP real-checkpoint"
 
+#: Core test names that gate themselves on the checkpoint and that the sharded
+#: suite still cannot run, with the reason. Named, not invisible — the same
+#: bargain `NAMED_SKIP` makes for the host. Every name here must appear in a
+#: gated core file or `check_core_tables` fails, so the table cannot rot.
+CORE_NAMED_SKIP = {
+    "the real checkpoint's shard plan is sized against measured VRAM":
+        "measures free VRAM on all four cards, and `weights.shard.` runs in "
+        "the single-device shard that I-088 pinned to one card; run it by "
+        "hand: (cd core && INFERNO_MODEL_DIR=... zig build test-whole)",
+    "the real shard plan loads into the four cards and reports headroom":
+        "needs all four cards in one process, and `weights.shard.` runs in the "
+        "single-device shard that I-088 pinned to one card; run it by hand: "
+        "(cd core && INFERNO_MODEL_DIR=... INFERNO_SHARD_LOAD=1 zig build "
+        "test-whole)",
+}
+
+#: What a core real-checkpoint test prints when *the checkpoint* was missing.
+#: Both spellings in the tree ("SKIP: set INFERNO_MODEL_DIR to ..." and "SKIP:
+#: no checkpoint (set INFERNO_MODEL_DIR)") name the variable, which is the
+#: marker: a line that says SKIP and names the checkpoint variable is this
+#: step's failure, and a device-count skip is not that line.
+CORE_SKIP_VARIABLE = "INFERNO_MODEL_DIR"
+
+#: One shard line of `core/build.zig`'s shard table, e.g.
+#:
+#:     .{ .name = "gpu-support", .device = "3", .filters = &.{ "hw." } },
+#:
+#: Read rather than restated here: which tests run in which shard is
+#: `core/build.zig`'s statement, and a second copy would drift.
+SHARD_PATTERN = re.compile(
+    r'\.\{\s*\.name\s*=\s*"([^"]+)"\s*,\s*\.device\s*=\s*[^,]+,\s*'
+    r'\.filters\s*=\s*&\.\{([^}]*)\}\s*\}'
+)
+
+SHARD_FILTER_PATTERN = re.compile(r'"([^"]+)"')
+
 
 def discover() -> list[str]:
     """Every test file that gates itself on the checkpoint."""
@@ -75,6 +133,139 @@ def discover() -> list[str]:
         if "INFERNO_SHARD_LOAD" in text and "shard_load_enabled" in text:
             found.append(path.stem)
     return found
+
+
+def discover_core() -> list[pathlib.Path]:
+    """Every core file whose tests gate themselves on the checkpoint."""
+    found = []
+    for path in sorted(CORE_SRC.rglob("*.zig")):
+        text = path.read_text(encoding="utf-8")
+        if CORE_SKIP_VARIABLE in text and "SkipZigTest" in text:
+            found.append(path)
+    return found
+
+
+def core_prefix(path: pathlib.Path) -> str:
+    """The shard filter a core file's tests are named under, e.g.
+    `weights/load_api.zig` -> `weights.load_api.`."""
+    relative = path.relative_to(CORE_SRC)
+    return relative.with_suffix("").as_posix().replace("/", ".") + "."
+
+
+def core_shards() -> dict[str, list[str]]:
+    """Shard name -> its filter prefixes, from `core/build.zig`."""
+    table: dict[str, list[str]] = {}
+    text = BUILD_ZIG.read_text(encoding="utf-8")
+    for match in SHARD_PATTERN.finditer(text):
+        name = match.group(1)
+        table[name] = SHARD_FILTER_PATTERN.findall(match.group(2))
+    return table
+
+
+def check_core_tables(found: list[pathlib.Path]) -> dict[str, list[str]]:
+    """Which gated core files run, which shard runs each, and which are named.
+
+    Returns the shard names that hold at least one gated file, in build order.
+    """
+    shards = core_shards()
+    if not shards:
+        print(
+            "FAIL real checkpoint coverage: no shard table found in "
+            "core/build.zig; the discovery below would run nothing",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    problems = []
+    owners: dict[str, str] = {}
+    for path in found:
+        prefix = core_prefix(path)
+        holders = [name for name, filters in shards.items() if prefix in filters]
+        if len(holders) != 1:
+            problems.append(
+                "%s is in %s shard(s); a gated file must be in exactly one, "
+                "or this step cannot run it"
+                % (prefix, "no" if not holders else len(holders))
+            )
+            continue
+        owners[prefix] = holders[0]
+        if CORE_SKIP_VARIABLE not in path.read_text(encoding="utf-8"):
+            problems.append(prefix + " lost its skip marker")
+    # Every named skip has to name a test that exists, or it is decoration.
+    gated_text = "\n".join(
+        path.read_text(encoding="utf-8") for path in found
+    )
+    for test_name in CORE_NAMED_SKIP:
+        if test_name not in gated_text:
+            problems.append(
+                "CORE_NAMED_SKIP names a test no gated core file contains: "
+                + test_name
+            )
+    if problems:
+        for problem in problems:
+            print("FAIL real checkpoint coverage: " + problem, file=sys.stderr)
+        sys.exit(1)
+    ordered = [name for name in shards if name in owners.values()]
+    for prefix, shard in sorted(owners.items()):
+        print("real checkpoint core: %s runs in shard '%s'" % (prefix, shard))
+    for test_name, reason in sorted(CORE_NAMED_SKIP.items()):
+        print("real checkpoint core: named skip %r (%s)" % (test_name, reason))
+    return ordered
+
+
+def run_core_shard(shard: str, directory: pathlib.Path) -> None:
+    """Runs one core shard against the checkpoint; a skip or a refusal fails.
+
+    `zig build test-<shard>` reuses the binaries the gate's own `zig build test`
+    just compiled, so this costs the run and not a rebuild.
+    """
+    command = ["zig", "build", "test-" + shard, "--summary", "all"]
+    environment = dict(os.environ)
+    environment["INFERNO_SHARD_LOAD"] = "1"
+    environment["INFERNO_MODEL_DIR"] = str(directory)
+    print("real checkpoint core: " + " ".join(command), flush=True)
+    completed = subprocess.run(
+        command,
+        cwd=CORE,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    output = completed.stdout
+    skipped = [
+        line
+        for line in output.splitlines()
+        if "SKIP" in line and CORE_SKIP_VARIABLE in line
+    ]
+    if skipped:
+        print(output, file=sys.stdout)
+        print(
+            "FAIL real checkpoint: shard '%s' skipped a gated test although "
+            "this step set INFERNO_SHARD_LOAD=1 and the checkpoint is at %s:\n"
+            "  %s" % (shard, directory, "\n  ".join(skipped)),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if completed.returncode != 0:
+        print(output, file=sys.stdout)
+        print(
+            "FAIL real checkpoint: core shard '%s' failed (exit %d)"
+            % (shard, completed.returncode),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    for line in output.splitlines():
+        # The evidence that the shard ran rather than exiting early: `zig build
+        # --summary all` states how many tests it counted.
+        if line.startswith("Build Summary:"):
+            print("real checkpoint core: %s: %s" % (shard, line.strip()))
+            return
+    print(
+        "real checkpoint core: %s: no build summary in the output; the run "
+        "cannot be quoted as evidence" % shard,
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def checkpoint_directory() -> pathlib.Path:
@@ -163,30 +354,54 @@ def main() -> int:
         )
         return 1
     check_tables(found)
+    # The core half is checked before anything runs: a gated file that belongs
+    # to no shard, or a shard this step cannot name, is a coverage hole whether
+    # or not a checkpoint is on disk.
+    core_found = discover_core()
+    if not core_found:
+        print(
+            "FAIL real checkpoint coverage: no gated test found under "
+            "core/src; discovery itself is broken",
+            file=sys.stderr,
+        )
+        return 1
+    core_ordered = check_core_tables(core_found)
     directory = checkpoint_directory()
     index = directory / "model.safetensors.index.json"
     if not index.is_file():
         print(
             "SKIP real checkpoint suite: no checkpoint at %s "
             "(INFERNO_MODEL_DIR unset or wrong); %d gated test file(s) NOT run: "
-            "%s. Named skips: %s"
+            "%s; core shards NOT run: %s. Named skips: %s / %s"
             % (
                 directory,
                 len(found),
                 ", ".join(found),
+                ", ".join(core_ordered),
                 "; ".join(
                     "%s (%s)" % (name, reason)
                     for name, reason in sorted(NAMED_SKIP.items())
                 ),
+                "; ".join(
+                    "%r (%s)" % (name, reason)
+                    for name, reason in sorted(CORE_NAMED_SKIP.items())
+                ),
             )
         )
         return 0
+    for shard in core_ordered:
+        run_core_shard(shard, directory)
     for name in RUN:
         run_one(name, directory)
     print(
-        "real checkpoint suite: ran %s; named-skipped %s (reasons in "
-        "tools/real_checkpoint_gate.py)"
-        % (", ".join(RUN), ", ".join(sorted(NAMED_SKIP)))
+        "real checkpoint suite: core shards %s and host %s ran; named-skipped "
+        "%s / %s (reasons in tools/real_checkpoint_gate.py)"
+        % (
+            ", ".join(core_ordered),
+            ", ".join(RUN),
+            ", ".join(sorted(NAMED_SKIP)),
+            ", ".join(sorted(CORE_NAMED_SKIP)),
+        )
     )
     return 0
 
