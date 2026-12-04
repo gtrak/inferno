@@ -12,7 +12,31 @@ Both fail on main, so no lane caused them.
 `host/tests/load_conformance.rs` is checkpoint-gated but names only `INFERNO_MODEL_DIR`, **not `shard_load_enabled`** — so `tools/real_checkpoint_gate.py`'s
 discovery does not see it and **no gate step runs it**. Same blind-spot class as I-101 (a red plan test) and I-102 (a vacuous pass), one step over.
 
-## The prime hypothesis
+## DETERMINATION (stage 71, lane BZ) — the hypothesis below was WRONG, and the real cause is better news
+**The Rust parse is right.** Its own check passes: `payload == totals.tensor_bytes` = **132,639,846,394 B** — Σ`byte_len` over the 11 headers against the manifest's
+own tensor total. What fails is a **recorded device constant**:
+
+| | value | when written |
+|---|---:|---|
+| `CHECKPOINT_ON_DEVICE` (the test's constant) | **23,808,182,016** | `e4531f3`, I-017c stage I — **before I-089 made dense E4M3 the default** |
+| `device_bytes_checkpoint` (live) | **21,168,331,008** | today |
+| gap | **2,639,851,008** | **exactly `convertedBytesFreed()` per rank** |
+
+The plan test on the same manifest prints `32,592,875,520 B copied into 22,033,471,488 B of arena (1,204 converted extents)`, i.e. per rank **8,148,218,880 source
+→ 5,508,367,872 slots, freed 2,639,851,008**. And `shard.zig` *deliberately* accumulates `itemDeviceBytes(...)` (slot bytes) and subtracts `convertedBytesFreed()`
+— the field is resident-sized by design now.
+
+The second failure is the same shape one level down: `REPLICA_DENSE_EXTRA` is **1,802,895,360** = 0.75 × (`lm_head` 1,271,398,400 + 36 × `out_proj` 31,457,280) in
+**BF16**; the live replica delta is **902,469,120**, the converted half.
+
+So it is **stale test constants from before I-089**, not a load-path defect. Fix: **derive both from `totals` + `convertedBytesFreed()`** instead of hardcoding, then
+register the file in the gate (it needs the `shard_load_enabled` marker that `discover()` requires — it names only `INFERNO_MODEL_DIR` today, which is why nothing
+ever ran it).
+
+**The pattern worth sweeping for:** two of the three blind spots found tonight (I-101's plan arithmetic, I-103's constants) are **tests that hard-coded BF16-era byte
+totals and went stale the moment I-089 flipped the dense default** — and both were invisible because no gate step ran them.
+
+## The prime hypothesis (refuted by the above, kept for the record)
 The gap is the same order as the dense E4M3 conversion saving, which points at the **I-101 bug class one layer over**: a *source* length (`byte_len`, the BF16
 tensor) used to ask where a *packed* extent ends (`slot_bytes`). If so it is a **real product bug in the Rust ownership layer**, not a stale test — the Rust load
 pipeline is the side that decides capacity, so an over-count invites spurious refusals and an under-count invites an OOM.

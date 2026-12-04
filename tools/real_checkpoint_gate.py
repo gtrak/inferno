@@ -82,7 +82,10 @@ NAMED_SKIP = {
     "real_logits": "I-017c: per-position logit dumps against the reference "
     "trace; superseded as a gate by real_quality",
     "real_quality": "I-031: the published-trace KL/dPPL rows; minutes per run, "
-    "run by hand for every quality claim",
+    "run by hand for every quality claim. I-102: once INFERNO_SHARD_LOAD=1 "
+    "asks for the comparison it FAILS - rather than skipping - when the "
+    "generated row set (tools/ref-trace/traces/.../quality/) is absent, "
+    "because a run that compares 0 rows must not report a pass",
 }
 
 #: What a real-checkpoint test prints when it does not run.

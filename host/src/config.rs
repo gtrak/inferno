@@ -14,45 +14,14 @@ use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
 /// Prefix of the environment overrides (`INFERNO_LOG__LEVEL=debug`).
+///
+/// The prefix is shared with the engine and the build, which read their own
+/// `INFERNO_*` variables (`INFERNO_MODEL_DIR`, `INFERNO_SHARD_LOAD`,
+/// `INFERNO_DENSE_FP8`, `INFERNO_GUARD_BANDS`, `INFERNO_KERNEL_AUDIT*`,
+/// `INFERNO_HOT_SLABS`, the `INFERNO_CORE_STAMP`/`INFERNO_ALLOW_STALE` pair,
+/// `INFERNO_LOG` as the log filter). The environment layer therefore accepts a
+/// variable only when it names a key [`Config`] declares: see [`env_layer`].
 const ENV_PREFIX: &str = "INFERNO_";
-
-/// The bare `INFERNO_LOG` name, which is *not* a `[log]` configuration key.
-///
-/// `telemetry::init` reads it as the log filter override it documents, so the
-/// config layer must not fold it onto the `log` struct: `INFERNO_LOG=debug`
-/// used to abort startup with "expected struct LogConfig". `INFERNO_LOG__LEVEL`
-/// and `INFERNO_LOG__FORMAT` are unaffected - only the exact bare name is dropped.
-const LOG_FILTER_VARIABLE: &str = "log";
-
-/// The bare `INFERNO_HOT_SLABS` name, also not a configuration key.
-///
-/// The engine reads it (`weights/shard.zig::hotSlabRequest`) as the hot/pool
-/// split's tuning input, the same way the core reads `INFERNO_GUARD_BANDS` and
-/// `INFERNO_MODEL_DIR`. `deny_unknown_fields` would otherwise abort startup on
-/// a variable no config field names, so the env layer drops this exact name
-/// instead of folding it onto a `hot_slabs` key. Nested keys (`INFERNO_HOT_SLABS__X`)
-/// are not documented and still refuse.
-const HOT_SLABS_VARIABLE: &str = "hot_slabs";
-
-/// The bare `INFERNO_DENSE_FP8` name, also not a configuration key.
-///
-/// `weights/dense_fp8.zig::enabled` reads it as the dense-weight dtype switch
-/// (I-071): unset means BF16, exactly as the checkpoint ships. It belongs to the
-/// engine's weight loading, not to the server's configuration, so the env layer
-/// drops this exact name rather than folding it onto a `dense_fp8` key that
-/// `deny_unknown_fields` would refuse.
-const DENSE_FP8_VARIABLE: &str = "dense_fp8";
-
-/// The bare `INFERNO_CORE_STAMP` and `INFERNO_ALLOW_STALE` names, also not
-/// configuration keys.
-///
-/// `build.rs` bakes the core stamp into every binary of this workspace and cargo
-/// exports it while the tests run, so the server would refuse startup on it as an
-/// unknown field. Both belong to I-086's staleness guard, not to configuration:
-/// the stamp is a build artifact and the escape hatch is a deliberate override,
-/// so the env layer drops these exact names rather than inventing keys for them.
-const CORE_STAMP_VARIABLE: &str = "core_stamp";
-const ALLOW_STALE_VARIABLE: &str = "allow_stale";
 
 /// Where a configuration value came from, for the startup log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,19 +137,113 @@ fn default_model_path() -> PathBuf {
     }
 }
 
-/// The `INFERNO_*` environment layer: `INFERNO_A__B` maps onto the `a.b` key.
+/// The key paths [`Config`] declares, e.g. `listen` and `log.level`, taken from
+/// the type's own serialisation so the list cannot drift from the fields.
 ///
-/// `ignore` runs after `split`, so it drops exactly the bare `log`, `hot_slabs`
-/// and `dense_fp8` names; every nested `log__*` key still reaches the `[log]`
-/// section, and nested `hot_slabs__*` keys still refuse as unknown fields.
+/// Test-only: the layer itself works from the fields' names, not from this walk,
+/// so the production build has no reason to compute it.
+#[cfg(test)]
+fn declared_keys() -> Vec<String> {
+    fn walk(value: &serde_json::Value, prefix: &str, keys: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (field, item) in fields {
+                    let path = match prefix.is_empty() {
+                        true => field.clone(),
+                        false => format!("{prefix}.{field}"),
+                    };
+                    walk(item, &path, keys);
+                }
+            }
+            _ => keys.push(prefix.to_owned()),
+        }
+    }
+
+    let mut keys = Vec::new();
+    let defaults = serde_json::to_value(Config::default()).expect("Config serialises");
+    walk(&defaults, "", &mut keys);
+    keys.sort();
+    keys
+}
+
+/// The `INFERNO_*` names that belong to another reader, with the code that
+/// reads each one, as (lower-case name, owner).
+///
+/// **Why this list has to exist.** The `INFERNO_` prefix is shared by four
+/// readers: this configuration, the Zig engine, `build.rs` and `telemetry`, and
+/// an operator's shell exports whichever of them the work needs
+/// (`INFERNO_MODEL_DIR=... bash tools/gate.sh`). The environment layer folds
+/// every `INFERNO_*` variable onto a key, and `deny_unknown_fields` then refuses
+/// the ones no field names, so an exported engine variable used to abort
+/// startup - and turned three `config::tests` red for a reason unrelated to what
+/// the gate was checking (I-102). The tempting fix in that moment is to unset
+/// the variable, which is how checkpoint coverage gets lost.
+///
+/// The list is exhaustive on purpose: a foreign name left out of it is a trap for
+/// the next operator, and
+/// `every_environment_variable_the_tree_reads_is_a_config_key_or_registered`
+/// below fails when the sources read a name that is neither a configuration key
+/// nor registered here. The other direction matters too: a name this list
+/// absorbs that is really a typo would be accepted silently, which is why
+/// `an_unknown_environment_key_is_still_refused` (server/tests/config_env.rs)
+/// still has to hold.
+const FOREIGN_VARIABLES: [(&str, &str); 31] = [
+    ("alloc_debug", "core/testing_alloc.zig"),
+    ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
+    ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
+    ("context_tokens", "host/tests/real_pool_split.rs input"),
+    ("core_stamp", "host/build.rs (I-086 stamp)"),
+    (
+        "dense_fp8",
+        "core/weights/dense_fp8.zig (I-071 dtype switch)",
+    ),
+    ("fetch_audit", "core/model/multi.zig"),
+    ("grouped_prefill", "core/model/exec.zig"),
+    ("guard_bands", "core/hw/buffer.zig, model/exec.zig (I-033)"),
+    ("hot_slabs", "core/mem/placement.zig, weights/shard.zig"),
+    ("kernel_audit", "core/hw/kernel_audit.zig"),
+    ("kernel_audit_host", "core/hw/kernel_audit.zig"),
+    ("kernel_audit_order", "core/hw/kernel_audit.zig"),
+    ("kernel_audit_skip", "core/hw/kernel_audit.zig"),
+    ("kernel_audit_stride", "core/hw/kernel_audit.zig"),
+    ("kernel_audit_tokens", "core/hw/kernel_audit.zig"),
+    ("live_device", "host/perf/efficiency.rs"),
+    ("live_reads", "host/perf/efficiency.rs"),
+    (
+        "log",
+        "host/telemetry.rs log filter (the documented INFERNO_LOG)",
+    ),
+    ("long_context", "host/tests/real_quality.rs input"),
+    (
+        "model_dir",
+        "core/weights/*, host/load/*: the checkpoint directory",
+    ),
+    ("natural_chunk", "host/tests/real_quality.rs input"),
+    ("pool_slabs", "host/tests/real_pool_split.rs input"),
+    ("pool_window", "core/model/multi.zig"),
+    ("prefill_union", "core/model/exec.zig"),
+    ("probe_repeats", "core/bench/main.zig"),
+    ("quality_trace", "host/tests/real_quality.rs input"),
+    ("route_audit", "core/model/exec.zig"),
+    ("route_stats", "core/model/{exec,loaded}.zig"),
+    (
+        "shard_load",
+        "core/weights/shard.zig, host/load/*: the opt-in load",
+    ),
+    ("tp4", "host/tests/real_decode.rs input"),
+];
+
+/// The `INFERNO_*` environment layer: `INFERNO_A__B` maps onto the `a.b` key,
+/// and the names in [`FOREIGN_VARIABLES`] are dropped rather than folded.
+///
+/// `ignore` runs after `split`, so the comparison is on the mapped key path
+/// (`INFERNO_LOG__LEVEL` is `log.level`, `INFERNO_MODEL_DIR` is `model_dir`),
+/// which is why only the bare foreign names are listed. Nested keys under a
+/// foreign name (`INFERNO_MODEL_DIR__X`) are not documented, are nobody's, and
+/// still refuse as unknown fields.
 fn env_layer() -> Env {
-    Env::prefixed(ENV_PREFIX).split("__").ignore(&[
-        LOG_FILTER_VARIABLE,
-        HOT_SLABS_VARIABLE,
-        DENSE_FP8_VARIABLE,
-        CORE_STAMP_VARIABLE,
-        ALLOW_STALE_VARIABLE,
-    ])
+    let foreign: Vec<&str> = FOREIGN_VARIABLES.iter().map(|(name, _)| *name).collect();
+    Env::prefixed(ENV_PREFIX).split("__").ignore(&foreign)
 }
 
 impl Default for Config {
@@ -328,10 +391,12 @@ impl Config {
             figment = figment.merge(Toml::file(path));
             sources.file = Some(path.display().to_string());
         }
-        figment = figment.merge(env_layer());
-        if std::env::vars().any(|(name, _)| name.starts_with(ENV_PREFIX)) {
-            sources.environment = true;
-        }
+        let environment = env_layer();
+        // Asked of the layer itself rather than of `std::env::vars`, so "the
+        // environment contributed" means a declared key is set: an exported
+        // `INFERNO_MODEL_DIR` is the engine's, not this configuration's.
+        sources.environment = environment.iter().next().is_some();
+        figment = figment.merge(environment);
         let overrides = overrides.into_layer();
         sources.command_line = overrides.has_values();
         figment = figment.merge(Serialized::defaults(overrides));
@@ -446,6 +511,7 @@ impl OverridesLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn write_temp(name: &str, contents: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("inferno-config-{}", std::process::id()));
@@ -492,6 +558,222 @@ mod tests {
         let (config, _) = Config::load(Some(&path), overrides).expect("loads");
         assert_eq!(config.log.level, "debug");
         assert_eq!(config.log.format, LogFormat::Json);
+    }
+
+    /// **The registry is the whole namespace.**
+    ///
+    /// Scans the three crates' sources (not the docs and not the tests: a doc
+    /// example or a test's own input is not a variable `Config` meets at
+    /// startup) for every `INFERNO_*` name, and fails for one that is neither a
+    /// configuration key nor registered in `FOREIGN_VARIABLES`. This is the
+    /// recurrence guard for I-102: a lane that adds an engine variable meets a
+    /// failure that names it and the table to register it in, instead of three
+    /// unrelated `config::tests` going red the next time an operator exports it.
+    #[test]
+    fn every_environment_variable_the_tree_reads_is_a_config_key_or_registered() {
+        const SOURCES: [&str; 3] = ["host/src", "server/src", "core/src"];
+        const PREFIX: &str = "INFERNO_";
+
+        fn sources_in(directory: &Path, found: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources_in(&path, found);
+                } else if matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("rs" | "zig")
+                ) {
+                    found.push(path);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("host is a workspace member")
+            .to_path_buf();
+        let declared: Vec<String> = declared_keys()
+            .iter()
+            .map(|key| key.to_ascii_uppercase().replace('.', "__"))
+            .collect();
+        let mut files = Vec::new();
+        for directory in SOURCES {
+            sources_in(&root.join(directory), &mut files);
+        }
+        assert!(files.len() > 100, "the scan found {} sources", files.len());
+        let mut unregistered = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("a source file reads");
+            for (number, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let mut rest = line;
+                while let Some(index) = rest.find(PREFIX) {
+                    let tail = &rest[index + PREFIX.len()..];
+                    rest = tail;
+                    let name: String = tail
+                        .chars()
+                        .take_while(|character| {
+                            character.is_ascii_uppercase()
+                                || character.is_ascii_digit()
+                                || *character == '_'
+                        })
+                        .collect();
+                    let name = name.trim_end_matches('_').to_owned();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let known = declared.contains(&name)
+                        || FOREIGN_VARIABLES
+                            .iter()
+                            .any(|(foreign, _)| foreign.to_ascii_uppercase() == name);
+                    if !known {
+                        unregistered.push(format!(
+                            "{}:{}: {PREFIX}{name}",
+                            path.strip_prefix(&root).unwrap_or(&path).display(),
+                            number + 1
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            unregistered.is_empty(),
+            "these variables are read by the tree but are neither a `Config` key nor registered \
+             in `FOREIGN_VARIABLES`, so an operator who exports one aborts startup for a reason \
+             unrelated to the configuration (I-102): {unregistered:#?}"
+        );
+    }
+
+    /// Every key path an `INFERNO_*` variable can set, and nothing else.
+    ///
+    /// Both directions are a defect: a `Config` field missing here is a
+    /// variable the operator exports and the server silently ignores, and an
+    /// entry here that no field declares is a key `deny_unknown_fields` then
+    /// refuses - which is the trap I-102 found.
+    #[test]
+    fn the_environment_layer_accepts_exactly_the_keys_config_declares() {
+        assert_eq!(
+            vec![
+                "drain_timeout_ms",
+                "engine",
+                "kv_bytes",
+                "listen",
+                "log.format",
+                "log.level",
+                "max_concurrent_requests",
+                "max_context",
+                "metrics.enabled",
+                "model_id",
+                "model_path",
+                "request_timeout_ms",
+            ],
+            declared_keys(),
+        );
+    }
+
+    /// The other half of the allowlist: a declared key still wins, and a
+    /// non-declared one changes nothing.
+    ///
+    /// Driven with variables exported by
+    /// `a_realistic_exported_environment_leaves_the_layering_tests_green`; run
+    /// on its own it asserts the default survives, which is the same statement
+    /// in the world where nothing is exported. Either way the assertion is
+    /// live - there is no branch here that compares nothing.
+    #[test]
+    fn a_declared_key_in_the_environment_wins_over_the_default() {
+        let named = std::env::var("INFERNO_MODEL_ID").ok();
+        let (config, sources) = Config::load(None, Overrides::default()).expect("loads");
+        let expected = named.clone().unwrap_or_else(|| Config::default().model_id);
+        assert_eq!(
+            expected, config.model_id,
+            "INFERNO_MODEL_ID is a declared key, so it must reach `model_id` (exported: {named:?})"
+        );
+        if named.is_some() {
+            assert!(
+                sources.environment,
+                "an exported declared key must be reported as an environment source"
+            );
+        }
+    }
+
+    /// **The trap I-102 found, run for real.**
+    ///
+    /// Every lane's shell exports `INFERNO_MODEL_DIR`, `INFERNO_SHARD_LOAD`,
+    /// `INFERNO_DENSE_FP8` and `INFERNO_KERNEL_AUDIT*` to run the
+    /// real-checkpoint tests. Those are the *engine's* variables, and the
+    /// environment layer used to fold them onto `model_dir`, `shard_load`, ...
+    /// where `deny_unknown_fields` refused them, so three layering tests went
+    /// red for a reason unrelated to what the gate was checking - and the
+    /// tempting fix was to unset the variable and lose checkpoint coverage with
+    /// it.
+    ///
+    /// The variables are exported to a **child** process rather than set here:
+    /// this binary's other tests read the environment through `Config::load` on
+    /// their own threads, so a `set_var` from this one would race them.
+    #[test]
+    fn a_realistic_exported_environment_leaves_the_layering_tests_green() {
+        // The three tests that went red, by the names the suite runs them under.
+        const DRIVEN: [&str; 3] = [
+            "config::tests::a_file_value_wins_over_the_default",
+            "config::tests::a_command_line_value_wins_over_the_file",
+            "config::tests::a_command_line_log_level_keeps_the_file_format",
+        ];
+        // What a lane exports to run the real-checkpoint tests on this box,
+        // plus the tuning and audit switches the engine reads from the same
+        // prefix. None of these but the last is a configuration key.
+        let model_directory = std::env::temp_dir().join("qwen38-flash-next-nvfp4");
+        let model_directory = model_directory.to_string_lossy().into_owned();
+        let ambient: Vec<(&str, &str)> = vec![
+            ("INFERNO_MODEL_DIR", model_directory.as_str()),
+            ("INFERNO_SHARD_LOAD", "1"),
+            ("INFERNO_DENSE_FP8", "1"),
+            ("INFERNO_KERNEL_AUDIT", "1"),
+            ("INFERNO_KERNEL_AUDIT_SKIP", "1"),
+            ("INFERNO_KERNEL_AUDIT_TOKENS", "8"),
+            ("INFERNO_KERNEL_AUDIT_STRIDE", "1"),
+            ("INFERNO_KERNEL_AUDIT_HOST", "1"),
+            ("INFERNO_KERNEL_AUDIT_ORDER", "row"),
+            ("INFERNO_GUARD_BANDS", "1"),
+            ("INFERNO_HOT_SLABS", "12"),
+            ("INFERNO_GROUPED_PREFILL", "1"),
+            ("INFERNO_LOG", "inferno_host=debug"),
+            ("INFERNO_MODEL_ID", "probe-from-the-environment"),
+        ];
+        let executable = std::env::current_exe().expect("the test binary names itself");
+        let mut ran = 0usize;
+        for name in DRIVEN
+            .iter()
+            .copied()
+            .chain(["config::tests::a_declared_key_in_the_environment_wins_over_the_default"])
+        {
+            let mut command = std::process::Command::new(&executable);
+            command.args(["--exact", "--test-threads", "1", name]);
+            for (variable, value) in &ambient {
+                command.env(variable, value);
+            }
+            let output = command
+                .output()
+                .unwrap_or_else(|error| panic!("the child test binary runs: {error}"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{name} went red with the realistic ambient environment exported:\n\
+                 {stdout}\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "{name} was selected by `--exact` but the child ran no test, so its green says \
+                 nothing:\n{stdout}\n{stderr}"
+            );
+            ran += 1;
+        }
+        assert_eq!(DRIVEN.len() + 1, ran);
     }
 
     #[test]

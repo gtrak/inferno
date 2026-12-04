@@ -67,8 +67,18 @@
 //!
 //! Every run maps 132 GB and copies 52 GB into four cards, so it is behind
 //! `INFERNO_SHARD_LOAD=1` like the load itself, and the checkpoint is named by
-//! `INFERNO_MODEL_DIR` only. The rows are gitignored; without them this test
-//! skips.
+//! `INFERNO_MODEL_DIR` only. The rows are gitignored.
+//!
+//! **
+//! What a run with no inputs does (I-102).** Without `INFERNO_SHARD_LOAD=1`
+//! this file compares nothing and says so in one `SKIP real-checkpoint` line
+//! that names the flag; `tools/real_checkpoint_gate.py` names this file as a
+//! skip with its reason, so the gate states it rather than counting it. With the
+//! flag set there is no skip left: a missing checkpoint or a missing row set
+//! **fails by name**, because a run that was asked for a comparison, compared
+//! zero rows, and reported `2 passed ... 0.00s` is indistinguishable from one
+//! that agreed on every row. A run that does happen prints **how many reference
+//! rows it compared** and the time the forwards took.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -98,32 +108,60 @@ fn shard_load_enabled() -> bool {
     std::env::var("INFERNO_SHARD_LOAD").is_ok_and(|value| value == "1")
 }
 
-/// The checkpoint's directory, or a skip.
-fn checkpoint(name: &str) -> Option<PathBuf> {
-    let directory = checkpoint_directory();
-    if directory.is_none() {
-        eprintln!("SKIP: set INFERNO_MODEL_DIR to the checkpoint ({name})");
-    }
-    directory
+/// The checkpoint a *requested* run needs, or the panic that names what is
+/// missing.
+///
+/// I-102: past `INFERNO_SHARD_LOAD=1` there is no skip left. This guard used to
+/// return with one `SKIP:` line, which `cargo test` reports as `2 passed ...
+/// 0.00s` - nothing loaded, nothing compared, and a summary no reader can tell
+/// from a run that compared every row.
+fn requested_checkpoint(name: &str) -> PathBuf {
+    checkpoint_directory().unwrap_or_else(|| {
+        panic!(
+            "I-102: INFERNO_SHARD_LOAD=1 asks for the real comparison ({name}), but \
+             INFERNO_MODEL_DIR names no directory holding model.safetensors.index.json, so 0 \
+             rows would be compared and a pass would be vacuous"
+        )
+    })
 }
 
-/// The provenance file `quality_rows.py` writes beside the rows.
-fn trace_directory() -> Option<PathBuf> {
-    let directory = std::env::var_os("INFERNO_QUALITY_TRACE").map_or_else(
+/// Where the reference rows live: `INFERNO_QUALITY_TRACE`, or this checkout's
+/// fetched copy under `tools/ref-trace/traces/published/logits/quality/wiki2_r0`.
+fn quality_trace_directory() -> PathBuf {
+    std::env::var_os("INFERNO_QUALITY_TRACE").map_or_else(
         || {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../tools/ref-trace/traces/published/logits/quality/wiki2_r0")
         },
         PathBuf::from,
-    );
-    if !directory.join("rows.f32").is_file() {
-        eprintln!(
-            "SKIP: no fetched reference rows at {} — run tools/ref-trace/quality_rows.py",
-            directory.display()
-        );
-        return None;
+    )
+}
+
+/// The row set at `directory`, or the refusal that names what is missing and
+/// how to fetch it.
+///
+/// `rows.f32` is the row set `quality_rows.py` writes beside its provenance
+/// file; its absence means the comparison cannot happen, and a run in that state
+/// must fail rather than pass with zero rows compared (I-102).
+fn trace_directory_at(directory: &Path) -> Result<PathBuf, String> {
+    if directory.join("rows.f32").is_file() {
+        return Ok(directory.to_path_buf());
     }
-    Some(directory)
+    Err(format!(
+        "I-102: no reference rows at {}: rows.f32 is absent, so 0 rows would be compared and a \
+         pass would be vacuous. The rows are generated and gitignored - fetch them with \
+         `tools/ref-trace/quality_rows.py`, or point INFERNO_QUALITY_TRACE at a directory that \
+         holds them",
+        directory.display()
+    ))
+}
+
+/// The rows a requested run needs, or the panic that names what is missing.
+fn requested_rows() -> PathBuf {
+    match trace_directory_at(&quality_trace_directory()) {
+        Ok(directory) => directory,
+        Err(reason) => panic!("{reason}"),
+    }
 }
 
 fn read_case(path: &Path) -> BTreeMap<String, String> {
@@ -569,15 +607,18 @@ fn prefix_gate_refusal(grade: &Grade, positions: usize) -> Option<String> {
 #[test]
 fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
     if !shard_load_enabled() {
-        eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to read the ~52 GB the 4 ranks copy");
+        eprintln!(
+            "SKIP real-checkpoint test real_quality: INFERNO_SHARD_LOAD is not 1, so 0 reference \
+             rows are compared. `tools/gate.sh` runs the real-checkpoint set through \
+             tools/real_checkpoint_gate.py, which names this file as a named skip with its \
+             reason (I-031); with the flag set, a missing checkpoint or a missing row set fails \
+             instead of skipping (I-102)."
+        );
         return;
     }
-    let Some(directory) = checkpoint("real quality") else {
-        return;
-    };
-    let Some(trace) = trace_directory() else {
-        return;
-    };
+    let started = std::time::Instant::now();
+    let directory = requested_checkpoint("real quality");
+    let trace = requested_rows();
     let fields = read_case(&trace.join("case.txt"));
     let ids: Vec<u32> = fields["ids"]
         .split(',')
@@ -843,6 +884,29 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
         natural_grade.delta_ppl,
     );
 
+    // ---- I-102: what this run actually compared ----------------------------
+    //
+    // The vacuous pass this closes reported `2 passed ... 0.00s` with its inputs
+    // absent. The two numbers that make that impossible are asserted here and
+    // printed: how many reference rows were compared, and that the forwards that
+    // produced the comparison took measurable time.
+    let compared = positions + natural_positions;
+    let scored = prefix_grade.scored + natural_grade.scored;
+    let forward_ns = report.elapsed_ns + natural_report.elapsed_ns;
+    assert!(
+        compared > 0 && forward_ns > 0,
+        "I-102: {compared} rows compared in {forward_ns} ns is a vacuous pass"
+    );
+    eprintln!(
+        "COMPARED: {compared} reference rows ({positions} prefix + {natural_positions} natural) \
+         x {VOCAB} logits = {} values; {scored} of those rows have a published next token; the \
+         two forwards took {:.1} ms ({} ms prefix, {} ms natural); this test has run {:.1} s",
+        compared * VOCAB,
+        forward_ns as f64 / 1e6,
+        report.elapsed_ns / 1_000_000,
+        natural_report.elapsed_ns / 1_000_000,
+        started.elapsed().as_secs_f64(),
+    );
     // Where stage R's token falls in the reference's row at the same position.
     // Row 1 of the reference is the row that predicts a token from two inputs;
     // it is not the same two inputs stage R used, so this is a rank, not a verdict.
@@ -1160,4 +1224,41 @@ fn the_quality_gate_refuses_the_measured_stale_head() {
         prefix_gate_refusal(&fixed, 5),
         "the fixed head's own measured numbers must pass the gate"
     );
+}
+
+/// **Non-vacuity of the inputs (I-102).** In a worktree whose reference rows are
+/// absent this file reported `2 passed ... 0.00s`: the comparison never happened
+/// and the summary said "passed", which is the same blind spot
+/// `tools/real_checkpoint_gate.py` closed one level up (I-101) - a guard whose
+/// absence is undetectable is not a guard.
+///
+/// So the guard that decides whether the rows are there is a test in its own
+/// right. Absence must refuse *by name*, and the refusal must count the rows it
+/// did not compare and say how to fetch them; presence must resolve, so the
+/// guard is about the input and not about the shape of the path.
+#[test]
+fn a_missing_reference_row_set_refuses_instead_of_passing() {
+    let directory =
+        std::env::temp_dir().join(format!("inferno-quality-absent-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("the scratch directory");
+    let refusal = trace_directory_at(&directory)
+        .expect_err("a directory with no rows.f32 must refuse, not compare nothing");
+    assert!(
+        refusal.contains("0 rows would be compared"),
+        "the refusal must count the rows it did not compare: {refusal}"
+    );
+    assert!(
+        refusal.contains("quality_rows.py"),
+        "the refusal must say how to fetch the rows: {refusal}"
+    );
+    assert!(
+        refusal.contains(&directory.display().to_string()),
+        "the refusal must name the directory it looked in: {refusal}"
+    );
+    // The other direction. The guard stats the row set, so an empty file
+    // resolves it; `read_rows` is what refuses a row set of the wrong length,
+    // and that refusal is exercised by every real run.
+    std::fs::write(directory.join("rows.f32"), []).expect("a placeholder row file");
+    assert_eq!(Ok(directory.clone()), trace_directory_at(&directory));
+    std::fs::remove_dir_all(&directory).expect("the scratch directory is removed");
 }
