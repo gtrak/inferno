@@ -95,3 +95,25 @@ multi-rank EP execution path, and the DRAM/CPU tier as a *residency* rung. What 
 
 So the ranked path to 150 is now: **device-side dispatch + graphs** (the skill's #2, and 26–30 ms of exposed host time) → **MTP** (#3, the multiplier
 past the byte floor) → **hit-rate/offload efficiency** (the 33.4 ms fetch). EP=4 residency is parked, not rejected.
+
+### Clarification from the user (2026-12-03): basalt is **pipeline-split**, not EP, with a hot expert cache
+Its expert-parallel path exists but is **not tuned for this hardware**. So the bar we are chasing was reached by splitting **layers** across cards and
+keeping a **hot expert cache** — and an EP implementation done properly for four 5060 Ti's is a place we can plausibly beat it rather than match it.
+
+**That re-opens EP as a fetch-scaling move, which is a different thing from residency:**
+
+| | pool coverage of the set it must serve | fetch per token | link | wall fetch |
+|---|---:|---:|---|---:|
+| replica (now) | 3,174 of **24,576** slabs = **12.9 %** | 268.2 MB | one link at 8.0 GB/s | **33.5 ms** |
+| **EP=4** | 3,174 of **6,144** per-rank slabs = **51.7 %** | **67.0 MB per rank** | **that card's own link** | **≈ 8.4 ms** |
+
+Two independent wins, neither of which needs more VRAM or a new quantisation:
+1. **Four times the coverage** per rank for the same pool bytes — 12.9 % → 51.7 % of the shard a rank actually serves.
+2. **Four links in parallel.** The PCIe aggregate is per-card here, so dividing the fetch across ranks divides the wall time by ~4.
+
+And the resident-set problem that made EP look expensive disappears: each rank only has to *hold or fetch* its own 6,144 slabs, not all 24,576. Residency
+(holding the lot) stays shelved; EP (serving a quarter of it per card) does not.
+
+Cost is unchanged and it is the real work: the multi-rank execution path (dense TP collectives, EP dispatch/combine of the token activation, row-split
+`lm_head`), plus the `.expert` plan's `StateArenaFull` refusal is unfixed. The design doc's own budget says ~1 MiB/token of collectives — 50 µs of bandwidth
+but **1–1.5 ms of latency** if issued naively, which is why the two all-reduces must be batched into one per layer.
