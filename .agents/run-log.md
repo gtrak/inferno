@@ -1617,3 +1617,38 @@ Verified: **full gate green, `tier FULL`, 630.61 s, exit 0** on my tree (`cpu` 1
 `real_layers` 1 passed); the lane's own gate was 626.01 s; `real_pool_split` green with the checkpoint in both dtype arms.
 
 **Next, and it is specific:** an **E4M3 head gather**, so EP can run with the FP8 default and its ~12.5 ms of exposed fetch becomes a measurable wall number.
+
+## Stage 76 — of the 2.23× kernel factor, ~70 % is our own kernel work, ~14 % a trade we refused, ~16 % structural (I-110, lane CG)
+
+**The decomposition, with arithmetic.** Our kernels are **42.27 ms/token** against an 18.94 ms T=1 comparison window — a **23.33 ms** gap. Four families sit far enough off
+their own roofline that the distance is attributable:
+
+| family | measured | % of its roofline | to roofline |
+|---|---:|---:|---:|
+| router + shared expert | 9.50 ms | **14.7 %** (byte roofline) | −6.1 |
+| routed-expert GEMV | 7.3946 ms | **42 %** | −4.3 |
+| hyper-connections | 6.32 ms | **47 %** | −3.0 |
+| GDN | 1.00 ms | **21 %** | −0.8 |
+
+Bringing those four to roofline is **−16.25 ms = 70 % of the gap**, leaving **1.62×**. Refused trades (Q6_K dense −1.9, int8 hyper −1.4) are **14 %**, leaving **1.14×**.
+The last **3.8 ms = 1.20×** is structural. So **2.23× = 1.62 × 1.14 × 1.20**.
+
+**And none of the 1.62× shows in the wall until the 28.8 ms non-kernel term moves** — which is already measured: I-096 removed **12.7 ms of kernel time** and the step did not
+move. That is the ordering constraint for everything that follows.
+
+**Prefill is the hopeful half.** At a 448-token chunk the expert family runs at **28.1 GB/s = 6.6 % of HBM** and **15× off the byte floor of the bytes it actually moves**
+(3.542 s against 233 ms for the measured 99.6 GB/chunk). That is tiling and occupancy in our own kernels — class (A) — with one conditional: the tile that helps most wants
+a chunk beyond 448, and the chunk is blocked by **scratch, not kernels** (class C).
+
+**Off-the-shelf, with the policy applied.** Two things survive as "close it by *using* something": **FP8 dense prefill** (our own 2× headroom, testable against a library in
+a day) and, conditionally, an **in-place NVFP4 MMA idea** for their engine. The no-repack answer: the codes are compatible in principle, but the **scale plane likely needs a
+repack — 6.25 % of blob bytes, ≈1.1 ms of the 17.3 ms exposed fetch** if it rides the fetch pipeline; a full code repack is a hard structural "no" (I-075).
+
+**The BF16-vs-FP8 crossover as an inequality, which finally explains stage 63's +2.0 %.** FP8 wins iff `R_FP8 > R_BF16/2`; the bar is **230 GB/s** and we sit at
+**≈213 GB/s** on big shapes and **≈186 GB/s** at 2560×6144 — **8 % and 24 % under**. So the FP8 dense prefill regression was not noise or a bad kernel: it is a measured
+bandwidth ratio landing just on the wrong side of a crossover, and moving `R_FP8` by 8 % would flip it.
+
+**A vs B, per capability.** Ours wins **format fidelity** (native slab read in place, **50.3 % of peak, bit-identical**, zero repack), **verification and its evidence** (27
+records / 265 offsets / 258 pins derived; KL 9.0522e-3), and at family level **dense decode (96 %), the head (110 %), hyper-connection read (47 % vs their 34 %)**. Theirs
+wins **execution scaffolding** (28.8 ms of 71.08 not kernels against 0.68 ms host), **expert placement**, and **prefill throughput**. Everything that would make B attractive
+is either their architecture — borrowable as a *broad-stroke idea*: side-channel refresh, device-side dispatch, graph capture — or a redesign we are not recommending.
