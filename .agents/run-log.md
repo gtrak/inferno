@@ -1880,3 +1880,35 @@ fetch's own bottleneck.
 it decay *before* the before-fingerprint, and the window is then fingerprint-stable. That is the mechanism any future prefill lane needs.
 
 **Not run:** `real_quality` — runnable (its chunk is 66) but the two-run budget went to the blocker. No KL number for the arena change yet.
+
+## Stage 84 — the chunk optimum is ~1,024, and 4,096 is 3.3 % *worse*: the fetch was already fully hidden (I-118, lane CN)
+
+**The blocker is fixed the right way: one authority for one number.** `token_bound_max` is now **`placement.chunk_tokens_max()`** (`kernels/ple.zig`'s `tokens_max` = 4,096) — the
+constant the PLE block already refuses a capacity above — so the stack array, the plan's chunk and `state.tokens_max` **cannot disagree**. The comment names the history (1,025 → exit 134)
+and I-113's 1,460,200 B base as the same drift.
+
+**Refuse, don't panic — and three more sites closed.** `runForwardIds` returned `assert(ids.len <= state.tokens_max)` and now returns **`BindError.OutOfRange`** (`code_out_of_range`)
+first, asserting only after, with an invariant `state.tokens_max <= token_bound_max` so a future carve cannot outrun the array. Two more reachable panics across the ABI in the same class
+were found and closed: `inferno_model_layer_total_loaded` and `inferno_model_run_moe_loaded` accepted any `count` then asserted `count <= routed_tokens_max` (8) — **9 ids aborted the
+process**; both now refuse by name. `inferno_model_mixer_loaded`'s ceiling moved to the state's own bound.
+
+**The measurement, and it is a clean optimum rather than a win:**
+
+| chunk | ms/token | tok/s | tier stream |
+|---:|---:|---:|---:|
+| 448 (stage 63) | 17.668 | 56.6 | 55.4 MB/token |
+| **1,024 (stage 83)** | **13.294** | **75.22** | 31.3 MB/token |
+| 4,096 (this lane) | 13.731 | **72.83** | **13.3 MB/token** (−57.5 %) |
+
+**4,096 does not help: it is 3.3 % worse per token than 1,024** (+0.437 ms/token), and 22.3 % better than 448. **Why:** the fetch was **already 100 % hidden at 1,024**, so shrinking it
+another 2.35× cannot shorten the critical path — the forward is **compute-bound**, with the **MoE lap 11.8 ms** of the chunk. And the stage-83 trade is confirmed and quantified: the arena
+takes pool slots, so a wider chunk buys fewer slabs per token *and* fewer pool slots, and past the point where fetch is hidden the second effect wins.
+
+**So the chunk lever is finished, and the answer is an optimum, not a maximum:** 448 → 1,024 is **+32.9 %**; 1,024 → 4,096 is **−3.3 %**. The loader should choose the *throughput* optimum,
+not the largest chunk that fits.
+
+**Also run: `real_quality` 3 passed** (87 s → 121.46 s), ids exact (`real_pool_split` passed, prefill next **279**, decode chain
+`[279, 2614, 10895, 11, 321, 3019, 25522, 1518]`). Full gate `tier FULL`, exit 0.
+
+**Where prefill now stands:** compute-bound at **~75 tok/s**, with the MoE lap 11.8 ms of the chunk and the grouped MMA still **opt-in** (`INFERNO_GROUPED_PREFILL=1`, 4.8 % of peak,
+weight-bytes-bound at ~160 GB/s). The next prefill levers are therefore *compute*: flip the grouped MMA on (it needs only a KL run), and take the 2.5 s of host route readback out of the chunk.

@@ -146,10 +146,24 @@ fn tokenBound(plan: *const load_api.Session, rank: u32) !u32 {
     return bound;
 }
 
-/// The compile-time ceiling on one forward's token bound: what a stack array
-/// sized for "any bound the plan can derive" has to hold. It is a bound, not
-/// the bound — `tokenBound` is that — and it is asserted against at every use.
-const token_bound_max: u32 = 1024;
+/// The ceiling on one forward's token bound: what a stack array sized for
+/// "any bound the plan can derive" has to hold. It is a bound, not the bound —
+/// `tokenBound` returns that for a rank — and it is asserted against at every
+/// use.
+///
+/// **Derived, never stated.** It *is* `placement.chunk_tokens_max()`: the one
+/// constant `kernels/ple.zig` refuses a PLE capacity above, which is also the
+/// ceiling `tokenBound` refuses a plan's chunk past, which is therefore the
+/// ceiling on the state's `tokens_max` — so the array, the plan's derived chunk
+/// and the state's own bound cannot disagree. The authority is that function;
+/// this name exists only so the array has a length.
+///
+/// It was a literal `1024` while the plan derived and printed **4,096**, so a
+/// forward of 1,025 ids passed the ABI's `tokens_max` check and then aborted on
+/// `assert(ids.len <= token_bound_max)` *inside the C ABI* (exit 134) — the same
+/// two-numbers-for-one-ceiling drift as I-113's 1,460,200 B scratch base
+/// (I-118).
+const token_bound_max: u32 = placement.chunk_tokens_max();
 
 /// Return codes, taken from the load boundary rather than restated: one
 /// boundary answers with one vocabulary.
@@ -5057,7 +5071,17 @@ pub const Model = struct {
         report: *ForwardReport,
     ) !void {
         assert(ids.len > 0);
-        assert(ids.len <= self.exec_model.state.tokens_max);
+        // A chunk wider than the state was carved for is a **refusal by name**,
+        // not an assertion: this body is reachable from the C ABI (`count` is
+        // checked at the entry, and this is the same check one level in), and a
+        // panic here aborts the Rust server instead of returning a code.
+        // `token_bound_max` is derived from the platform ceiling, so the
+        // conversion array below cannot be the thing that refuses (I-118).
+        if (ids.len > self.exec_model.state.tokens_max) {
+            return BindError.OutOfRange;
+        } else {
+            assert(ids.len <= self.exec_model.state.tokens_max);
+        }
         // Past the KV arena there is no row to append, and the forward's own
         // bound is an assertion: a chunked prefill that walked off the end of
         // the context must be refused here, as a code, before it can abort the
@@ -5084,8 +5108,10 @@ pub const Model = struct {
         }
         const tokens: u32 = @intCast(ids.len);
         // The step path runs here too, so the conversion buffer is on the
-        // stack: `token_bound_max` is the ceiling on the plan's derived bound
-        // and `ids.len` was asserted inside it above. No allocation after init.
+        // stack, and it is sized by the **platform** ceiling rather than by
+        // this state's bound: every state the loader carves has
+        // `tokens_max <= token_bound_max`, so the array holds any chunk the
+        // forward accepts. No allocation after init.
         assert(ids.len <= token_bound_max);
         assert(ids.len <= self.exec_model.state.tokens_max);
         var sequence: [token_bound_max]i64 = undefined;
@@ -10461,7 +10487,9 @@ pub export fn inferno_model_mixer_loaded(
     const self = model orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
-    if (count == 0 or count > token_bound_max) {
+    if (count == 0 or count > self.exec_model.state.tokens_max) {
+        // The state's bound, not the platform's: `measureMixer` runs the
+        // mixer's own buffers over the same tokens and asserts this bound.
         return code_invalid_argument;
     } else {
         assert(count > 0);
@@ -10490,8 +10518,11 @@ pub export fn inferno_model_layer_total_loaded(
     const self = model orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
-    if (count == 0) {
-        return code_invalid_argument;
+    if (count == 0 or count > routed_tokens_max) {
+        // `measureLayerTotal` reports one relative RMS per routed token and
+        // asserts the same bound; a wider list is refused here rather than
+        // asserted there (I-118).
+        return code_out_of_range;
     } else {
         assert(count > 0);
     }
@@ -10518,8 +10549,11 @@ pub export fn inferno_model_run_moe_loaded(
     const self = model orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
-    if (count == 0) {
-        return code_invalid_argument;
+    if (count == 0 or count > routed_tokens_max) {
+        // `runMoeRouted` reports one relative RMS per routed token and asserts
+        // the same bound; a wider list is refused here rather than asserted
+        // there (I-118).
+        return code_out_of_range;
     } else {
         assert(count > 0);
     }
@@ -10584,6 +10618,10 @@ pub export fn inferno_model_forward_loaded(
         return code_out_of_range;
     } else {
         assert(count > 0);
+        // The state's own bound cannot exceed the array the forward converts
+        // the ids into: `tokenBound` refuses a plan chunk above
+        // `placement.chunk_tokens_max()`, and `token_bound_max` *is* that.
+        assert(self.exec_model.state.tokens_max <= token_bound_max);
     }
     setCurrentFor(self) catch return code_device;
     self.runForwardLoaded(source[0..count], summary) catch |err| {
@@ -11208,4 +11246,60 @@ test "a model-level reset or forward is refused while a sequence owns the state"
         BindError.SequenceOpen,
         model.runForwardLoaded(ids[0..], &report),
     );
+}
+
+test "a forward one token past the state's bound is a refusal code, never a panic" {
+    // I-118. The measured failure was 1,025 ids against a state carved for
+    // 1,024: the ABI's own `count > tokens_max` check passed (the arena derived
+    // 4,096), the body's `assert(ids.len <= token_bound_max)` fired, and the
+    // process exited 134 **inside the C ABI** — the rule-1b violation.
+    //
+    // Both bounds are exercised here, and neither needs a device: the refusal
+    // is the first thing the entry point does.
+    var model: Model = undefined;
+    var report: ForwardReport = undefined;
+    var ids: [token_bound_max + 1]u32 = undefined;
+    for (&ids, 0..) |*id, index| id.* = @intCast(index % 7 + 1);
+
+    // (1) A state carved for 1,024 refuses 1,025 by name, with the code the ABI
+    // already answers for a count it cannot serve.
+    model.exec_model.state.tokens_max = 1024;
+    try std.testing.expectEqual(
+        code_out_of_range,
+        inferno_model_forward_loaded(
+            &model,
+            ids[0..1025].ptr,
+            1025,
+            &report,
+        ),
+    );
+    // (2) A state at the platform ceiling refuses one past it, so the ceiling
+    // is the plan's derived bound and not a second, smaller number.
+    model.exec_model.state.tokens_max = token_bound_max;
+    try std.testing.expectEqual(
+        code_out_of_range,
+        inferno_model_forward_loaded(
+            &model,
+            ids[0..].ptr,
+            @intCast(ids.len),
+            &report,
+        ),
+    );
+    // (3) The two probe entries whose bodies assert `routed_tokens_max` refuse
+    // a wider list the same way, rather than asserting a count the ABI accepted.
+    var layer_report: LayerTotalReport = undefined;
+    try std.testing.expectEqual(
+        code_out_of_range,
+        inferno_model_layer_total_loaded(&model, 0, ids[0..].ptr, 9, &layer_report),
+    );
+    var moe_report: MoeReport = undefined;
+    try std.testing.expectEqual(
+        code_out_of_range,
+        inferno_model_run_moe_loaded(&model, 0, ids[0..].ptr, 9, &moe_report),
+    );
+    // (4) The number the conversion array is sized by **is** the widest chunk
+    // the plan can derive. Two constants describing one ceiling is what made
+    // 1,025 panic; this is the assertion that keeps them one.
+    try std.testing.expectEqual(placement.chunk_tokens_max(), token_bound_max);
+    try std.testing.expect(token_bound_max >= 1024);
 }
