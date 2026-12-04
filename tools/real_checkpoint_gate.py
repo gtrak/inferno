@@ -95,6 +95,14 @@ NAMED_SKIP = {
     "asks for the comparison it FAILS - rather than skipping - when the "
     "generated row set (tools/ref-trace/traces/.../quality/) is absent, "
     "because a run that compares 0 rows must not report a pass",
+    "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
+    "four arenas and four 132 GB mappings in one process; 237 s measured on "
+    "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
+    "is the one that fails if `connect`'s converted-head refusal returns: run "
+    "it by hand with INFERNO_SHARD_LOAD=1 INFERNO_EP=1 before any head-gather "
+    "or expert-parallel change. I-106 found it invisible to `discover()` (it "
+    "named INFERNO_SHARD_LOAD without a `shard_load_enabled` marker, the same "
+    "class as the `real_pool_split` blind spot), so it was in no table at all",
 }
 
 #: What a real-checkpoint test prints when it does not run.

@@ -110,6 +110,14 @@ const assert = std.debug.assert;
 /// Bytes per BF16 element, the dtype of every tensor this stage binds.
 const bf16_bytes: u64 = 2;
 
+/// Audit switch for the head gather (I-106): one line per gather naming the
+/// bytes it moved and the wall time the collective cost, which is how the
+/// head exchange's own price is reported rather than derived. It is off unless
+/// the variable is exported, and it is registered in `host/src/config.rs`'s
+/// `FOREIGN_VARIABLES` so an operator can export it without the server
+/// refusing the name.
+const head_gather_audit_variable = "INFERNO_HEAD_GATHER_AUDIT";
+
 /// Tokens one forward of this model may cover.
 ///
 /// Derived, not chosen: `mem/placement.zig` divides the forward scratch's byte
@@ -1955,24 +1963,18 @@ pub const Model = struct {
             return BindError.WrongShape;
         }
         self.head_first = first;
-        // The head's cluster hooks move BF16 logits and BF16 weight rows
-        // (`multi.zig`'s `gatherHead` / `gatherSlices`). A converted head's band
-        // is E4M3 codes with their per-row scales, a layout no hook here moves,
-        // so the join is refused by name rather than gathering the wrong bytes
-        // into a logit row. Single-rank conversion is unaffected: `connect` is
-        // the cluster's entry, not the forward's.
+        // **The head's dtype is not this join's business.** The loaded gather
+        // below (`gatherHead`) moves each rank's **f32 logits band** out of
+        // `state.logits`, not weight rows: a converted head's E4M3 codes and
+        // their per-row scales never cross the link, so a band of either dtype
+        // is a band the hook can complete. `headBandData` is total over
+        // `exec.Weight` for exactly that reason - the fixture path writes a
+        // rank's f32 band through `head_slice`, and an E4M3 head names its
+        // codes buffer there instead of refusing the join. (A refusal here
+        // would make every expert-parallel run BF16-dense, and no EP number
+        // could then be compared against the FP8 default - I-106.)
         const whole = self.head orelse return BindError.MissingTensor;
-        const band: exec.Bf16Matrix = switch (whole) {
-            .bf16 => |matrix| matrix,
-            .fp8 => {
-                std.debug.print(
-                    "loaded: rank {d} head is converted; the head gather moves " ++
-                        "BF16 rows\n",
-                    .{self.rank},
-                );
-                return BindError.WrongDtype;
-            },
-        };
+        const band = headBandData(whole);
         const source = self.exec_model.loadedSourceMut() orelse
             return BindError.MissingTensor;
         source.head = self.head orelse return BindError.MissingTensor;
@@ -2063,7 +2065,7 @@ pub const Model = struct {
             .dense_slice = self.exec_model.state.stream_bf16.raw,
             .shared_gate_up_slice = self.exec_model.state.stream_bf16.raw,
             .shared_act_slice = self.exec_model.state.stream_bf16.raw,
-            .head_slice = band.data,
+            .head_slice = band,
             .gather_dense = struct {
                 fn refuse(
                     _: *anyopaque,
@@ -2140,6 +2142,13 @@ pub const Model = struct {
     /// in its own `state.logits`; this copies the peers' bands into the same
     /// offsets here. The row split makes the exchange a concat, not a sum, so the
     /// result is the single-device row's own bytes.
+    ///
+    /// **This exchange is not part of the tier's fetch term.** `fetch_span_ns` /
+    /// `fetch_exposed_ns` count the cold-slab pipeline only (their closure is
+    /// asserted in `mem`'s `printLayerTimeline`), so these copies - three peer
+    /// bands of `vocab/4` f32 words per token - are wall time the exposed figure
+    /// never sees. `INFERNO_HEAD_GATHER_AUDIT=1` prints them, which is how I-106
+    /// reported the gather's own cost rather than deriving it.
     fn gatherHead(
         user: *anyopaque,
         target: *const cuda_context.DeviceBuffer,
@@ -2159,6 +2168,11 @@ pub const Model = struct {
         } else {
             assert(target.bytes >= @as(u64, tokens) * row_bytes);
         }
+        const audit = std.posix.getenv(head_gather_audit_variable) != null;
+        var audit_timer: ?std.time.Timer = if (audit)
+            std.time.Timer.start() catch null
+        else
+            null;
 
         // Write before read: every rank's band is complete in its own buffer
         // before any rank reads it, and the second rendezvous keeps a peer from
@@ -2196,6 +2210,27 @@ pub const Model = struct {
         }
         try self.session.stream.synchronize();
         try cluster.barrier.wait();
+        if (audit) {
+            const moved: u64 = @as(u64, placement.rank_count - 1) *
+                @as(u64, tokens) * band_bytes;
+            const elapsed_ns: u64 = if (audit_timer) |*clock| clock.read() else 0;
+            const micros: u64 = @max(elapsed_ns / 1000, 1);
+            const gigabytes_per_second: f64 = @as(f64, @floatFromInt(moved)) /
+                (@as(f64, @floatFromInt(micros)) * 1000.0);
+            std.debug.print(
+                "head gather: rank {d}, {d} tokens, {d} B from {d} peers in {d} us " ++
+                    "({d:.2} GB/s), peers' share of one row {d} B\n",
+                .{
+                    self.rank,
+                    tokens,
+                    moved,
+                    placement.rank_count - 1,
+                    micros,
+                    gigabytes_per_second,
+                    row_bytes - band_bytes,
+                },
+            );
+        }
     }
 
     /// Fetches the selected experts of this rank's shard into the tier's slots.
@@ -9349,6 +9384,60 @@ test "a slot's mode is the only thing that decides how its bytes are read" {
     try std.testing.expectEqual(elements * bf16_bytes, words.weightBuffer().bytes);
 }
 
+test "a converted head names a band instead of refusing the cluster" {
+    // I-106. `connect` used to refuse a converted `lm_head` by name, which made
+    // every expert-parallel run BF16-dense and left its exposed-fetch saving
+    // unmeasurable against the FP8 default. `headBandData` answers the question
+    // `connect` actually asks - which buffer does this rank's band live in - and
+    // it answers it for both dtypes, so there is no dtype to refuse. The E4M3
+    // band is `rows * cols` codes followed by one f32 scale per row, which is
+    // the per-row payload-plus-scale geometry the band has to name; a band that
+    // named the scales instead of the codes would move the wrong bytes with the
+    // right size, which is why the offset is asserted and not just the tag.
+    //
+    // No device: `headBandData` copies two words out of the view, so invented
+    // pointers are enough here (same argument as the slot-mode test above).
+    const rows: u32 = 38_016;
+    const cols: u32 = 2_560;
+    const elements: u64 = @as(u64, rows) * cols;
+    const scales: u64 = @as(u64, rows) * @sizeOf(f32);
+    const codes_at: cuda_driver.DevicePtr = 0x1_0000_0000;
+    const bf16 = exec.Weight{ .bf16 = .{
+        .data = .{ .pointer = codes_at, .bytes = elements * bf16_bytes },
+        .rows = rows,
+        .cols = cols,
+    } };
+    const fp8 = exec.Weight{ .fp8 = .{
+        .codes = .{ .pointer = codes_at, .bytes = elements },
+        .scales = .{ .pointer = codes_at + elements, .bytes = scales },
+        .rows = rows,
+        .cols = cols,
+    } };
+
+    bf16.check();
+    const bf16_band = headBandData(bf16);
+    try std.testing.expectEqual(codes_at, bf16_band.pointer);
+    try std.testing.expectEqual(elements * bf16_bytes, bf16_band.bytes);
+
+    fp8.check();
+    const fp8_band = headBandData(fp8);
+    // The payload, not the scales: a gather that named the scale words would
+    // move `rows` f32 instead of `rows * cols` codes and still look plausible.
+    try std.testing.expectEqual(codes_at, fp8_band.pointer);
+    try std.testing.expectEqual(elements, fp8_band.bytes);
+    // The scales sit after the codes in the same slot, so a converted band is
+    // `rows * cols` codes followed by one f32 per row - the per-row geometry a
+    // tag-only gather would get wrong.
+    try std.testing.expectEqual(
+        fp8.slotBytes(),
+        fp8_band.bytes + scales,
+    );
+    try std.testing.expectEqual(
+        codes_at + elements,
+        fp8.fp8.scales.pointer,
+    );
+}
+
 /// True when one walk visit and one extent describe the same bytes.
 fn sameVisit(item: shard.Item, extent: shard.Extent) bool {
     assert(item.rows > 0);
@@ -9598,6 +9687,24 @@ fn weightViewOf(
     return switch (extent.mode) {
         .raw => .{ .bf16 = try bf16ViewOf(arena, extent, rows, cols) },
         .e4m3 => .{ .fp8 = try fp8ViewOf(arena, extent, rows, cols) },
+    };
+}
+
+/// The buffer a rank's head band lives in, **whatever the head's dtype**.
+///
+/// The loaded head gather moves f32 logits rows (`state.logits`), so this names
+/// the band only for `Cluster.head_slice`: the fixture path writes a rank's f32
+/// band into that buffer, and the loaded path never reads it. Total over
+/// `exec.Weight` on purpose - an E4M3 band is `rows * cols` codes followed by
+/// one f32 scale per row (`Fp8Matrix`), and a gather over it must have
+/// something to name rather than a dtype to refuse.
+fn headBandData(head: exec.Weight) cuda_context.DeviceBuffer {
+    assert(head.rows() > 0);
+    assert(head.cols() > 0);
+
+    return switch (head) {
+        .bf16 => |matrix| matrix.data,
+        .fp8 => |matrix| matrix.codes,
     };
 }
 

@@ -1652,3 +1652,37 @@ bandwidth ratio landing just on the wrong side of a crossover, and moving `R_FP8
 records / 265 offsets / 258 pins derived; KL 9.0522e-3), and at family level **dense decode (96 %), the head (110 %), hyper-connection read (47 % vs their 34 %)**. Theirs
 wins **execution scaffolding** (28.8 ms of 71.08 not kernels against 0.68 ms host), **expert placement**, and **prefill throughput**. Everything that would make B attractive
 is either their architecture — borrowable as a *broad-stroke idea*: side-channel refresh, device-side dispatch, graph capture — or a redesign we are not recommending.
+
+## Stage 77 — the "E4M3 head gather" did not need building: the refusal was stale, and the four-arm table shows EP wins only when the working set stays resident (I-106, lane CE)
+
+**The issue's premise was wrong, and the code said so before the measurement did.** `gatherHead` is a `copy_peer` of each rank's **f32 logits band** out of `state.logits`
+(`[tokens][vocab/4]` f32, three peers) — **the E4M3 codes and scales never cross the link**, because `sliceHead` already bands the converted head once at load and was
+dtype-generic. So nothing had to be built: a **stale refusal**, whose stated reason ("the head gather moves BF16 rows") is simply false for this path, had to be deleted.
+Also corrected: the shipped dense-FP8 layout uses **one FP32 scale per output row**, not per-16 — the issue's wording did not match `exec.Fp8Matrix.scales: rows`.
+
+**Four arms, one tree, 4,096 tokens, medians over 7 decode steps × 4 ranks, ids identical in all four (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`), `all_finite` everywhere:**
+
+| arm | wall ms/tok (cold tier) | B/rank/step | exposed ms | wall ms/tok (**warm** tier) | exposed |
+|---|---:|---:|---:|---:|---:|
+| replica / BF16 | 187.5 | 532.2 MB | 12.93 | 185.7 | 13.17 |
+| replica / E4M3 | 146.3 | 429.9 MB | 14.99 | **142.1** | 14.70 |
+| EP / BF16 | 159.1 | 66.4 MB | 4.80 | 127.6 | **0.00** |
+| **EP / E4M3** | 148.1 | **70.5 MB** | **5.89** | **116.3** | **0.00** |
+
+Warm reproduced twice (116.4 / 116.8). **What the ceiling actually was:** stage 75 predicted "~12.5 ms off a ~71 ms step", but the 71 ms is a **single-GPU** step and the
+four-rank FP8 replica step here is **142 ms** — that subtraction never existed. What exists is:
+
+- **Cold tier: EP is a null on the wall.** Exposed falls **14.99 → 5.89 ms** and bytes **429.9 → 70.5 MB**, but EP's MoE lap rises **131.8 → 141.3 ms** — the `.expert`
+  combine costs what the fetch saved.
+- **Warm/repeated route: the difference is residency, not EP.** EP's tier is a quarter the size, so the chain's working set stays **resident** and its fetch term is
+  **exactly zero**, while replica's 24,576-slab tier re-fetches 156 slabs / 430 MB per step. That is why EP/E4M3 is **116.3 vs replica/E4M3 142.1 (1.22×)**.
+- **At equal chunk 59, EP is still 1.11× slower** (108.5 vs 98.0 ms/token): the combine penalty is unchanged.
+
+**Gathered vs own row: bit-identical, no tolerance needed** — 3 rank pairs × 248,320 values per step, 3,973,120 at 16 tokens. **The gather costs 744,960 B/rank/token in
+773–1,107 µs**, outside the exposed term, with 11.8/19.3 ms tails from rank arrival skew.
+
+Verified: **full gate `tier FULL`, 494.49 s, exit 0** on the lane's tree and on mine after applying, with `real_ep` now named in the checkpoint suite. The new env var was
+**caught by I-102's registry test** — that guard working on the first thing it ever saw.
+
+**The lesson, which is the same one as I-107:** "EP divides the fetch by four" was true of *bytes* and false of *wall*, because the thing that actually helped was
+**residency**. Again a mechanism measured after the claim, not before it.
