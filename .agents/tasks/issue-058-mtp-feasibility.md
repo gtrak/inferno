@@ -35,3 +35,10 @@ byte floor. This lane answers "is it worth building" without touching the GPU.
 - Read-only on the checkpoint (header reads only). Write only the two documents above.
 - **Every byte number states whether it is resident or per token.** That distinction produced a wrong conclusion in this very analysis one minute ago.
 - Preserve as `/tmp/laneBV-mtp.patch`; do not commit.
+
+## OUTCOME (stage 67, lane BV) — superseded by the census, kept for the record
+The brief's **55.6 MB per token was wrong by 15.6x**: it was a per-rank figure with the head omitted. A real k=1 draft pass is **866,987,376 B per token**
+(23.2 % of the step), and **73.4 % of it is the second read of the shared FP8 `lm_head`**. k=1 multiplier 0.83/0.95/1.08/1.18 at 30/50/70/85 % acceptance,
+hard ceiling **1.27x**. A restricted 32k draft vocabulary cuts the pass to 314.3 MB.
+
+See `.agents/design/mtp-feasibility.md` and `.agents/tasks/issue-058-mtp.md`. Do not start implementation on this brief's arithmetic.
