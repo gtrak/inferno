@@ -77,3 +77,21 @@ overlapped and I-068's device-side dispatch was refuted on that basis. Kernels a
    wall has stopped responding, because what remains is a saturated link and a host round trip.
 4. **Router + shared f32 (14.7 % of roofline, ~9.5 ms)** — still worth doing for **energy** (the grouped change cut J/token 2.6 % with no wall change), but it
    is no longer a wall lever.
+
+## RESIDENCY: SHELVED (user decision, 2026-12-03)
+
+Recorded because it changes the path to 150 tok/s: **the competitor reaches its bar with a lot of CPU-offloaded experts**, so residency is not the
+mechanism that matters, and the 33.4 ms fetch term is something to make **cheap** rather than something to eliminate.
+
+What that retires: the requant ladder as a prerequisite (MXFP4 per-32 would have been an unapproved quality trade plus a ~66 GB artifact), the
+multi-rank EP execution path, and the DRAM/CPU tier as a *residency* rung. What it does **not** retire:
+
+- **The fetch term is now the target in its own right**: **268.2 MB/token** at 8.0 GB/s, **17.5 ms exposed**. For comparison the competitor is
+  described at ~130 MB/token (~90 % hits); we are at 80 % — so **hit rate is the first-order lever**, and tonight's FP8 change already moved the pool from
+  1,896 to 3,174 slots.
+- **Offload is a design choice to be measured, not assumed**: their cost model implies serving cold experts where they already are, which is our recorded
+  L5 idea (compute cold experts on the idle CPU: 14 invocations/token × 2.4 MB from DDR4 at ~40 GB/s) rather than PCIe→VRAM→GPU.
+- **Layer-sharded KV (I-042)** is still required for any 262,144 measurement, independent of residency.
+
+So the ranked path to 150 is now: **device-side dispatch + graphs** (the skill's #2, and 26–30 ms of exposed host time) → **MTP** (#3, the multiplier
+past the byte floor) → **hit-rate/offload efficiency** (the 33.4 ms fetch). EP=4 residency is parked, not rejected.
