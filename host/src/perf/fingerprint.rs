@@ -24,6 +24,18 @@
 //! exactly, with the clock values kept in the record for a reader. A run whose
 //! clocks genuinely moved under load still shows it in the sample spread
 //! (p10/p90) that every ledger line carries.
+//!
+//! **There are two hashes and they mean different things** (I-100).
+//! [`Fingerprint::hash`] is the *identity* of a capture: FNV over the whole
+//! struct, clocks and load included, so two captures of one machine at two
+//! moments are two different identities. [`Fingerprint::compared_hash`] is the
+//! digest of [`ComparedFingerprint`], the fields [`Fingerprint::diff`] compares
+//! *exactly*, and it is what the ledger's `fingerprint_before`/`_after` record:
+//! hashing the whole struct there made a correctly reported run print two
+//! different hashes whenever an idle clock decayed, which reads as a guard that
+//! failed to fire. One definition serves both — `diff` walks the same projection
+//! the hash is taken over — so a comparison and a hash cannot disagree about
+//! what is compared.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +129,51 @@ pub struct Fingerprint {
     pub devices: Vec<DeviceFingerprint>,
 }
 
+/// The fields [`Fingerprint::diff`] compares **exactly**, as a value.
+///
+/// One definition serves both sides: [`Fingerprint::compared_hash`] hashes this
+/// value and [`Fingerprint::diff`] walks it field by field, so a comparison and
+/// a hash cannot disagree about what is compared. What it deliberately leaves
+/// out, and why:
+///
+/// * `devices[].clock_khz` / `memory_clock_khz` are *recorded, not compared*
+///   (the module note on unlocked clocks), so a decaying idle clock cannot be a
+///   change here either.
+/// * `load_average` is compared against [`LOAD_AVERAGE_TOLERANCE`], and a
+///   tolerance is not an equivalence: a load move smaller than it leaves `diff`
+///   reporting nothing, so hashing the values would put two different hashes on
+///   a run that correctly reported — exactly the trap this projection closes.
+///   The load is still in the ledger, through the identity hash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparedFingerprint {
+    /// Source revisions, compared field by field.
+    pub git: GitFingerprint,
+    /// The linked core's version string.
+    pub engine_version: String,
+    /// Every visible GPU's compared state, sorted by index.
+    pub devices: Vec<ComparedDevice>,
+}
+
+/// One GPU's compared state: everything in [`DeviceFingerprint`] except the two
+/// clock values the module note says are recorded rather than compared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComparedDevice {
+    /// CUDA device index.
+    pub index: u32,
+    /// `GPU-...` UUID.
+    pub uuid: String,
+    /// Marketing name.
+    pub name: String,
+    /// `clocks_throttle_reasons.active`.
+    pub throttle_reasons: u64,
+    /// Used device memory, in bytes.
+    pub memory_used_bytes: u64,
+    /// Total device memory, in bytes.
+    pub memory_total_bytes: u64,
+    /// Foreign compute apps on this device.
+    pub tenants: Vec<TenantFingerprint>,
+}
+
 /// The first field that differs between two fingerprints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FingerprintChange {
@@ -139,19 +196,59 @@ impl std::fmt::Display for FingerprintChange {
 }
 
 impl Fingerprint {
-    /// A stable FNV-1a 64 over the fingerprint's canonical JSON.
+    /// A stable FNV-1a 64 over the **whole** fingerprint's canonical JSON: the
+    /// identity of one capture.
     ///
-    /// The ledger records this, not the full values, so a later reader can ask
-    /// whether two runs measured the same machine without parsing the
-    /// environment back out of every line.
+    /// Two captures of one machine at two moments have different identities by
+    /// construction, because the clock and load values they record are part of
+    /// them — so this is *not* the value a reported run's before/after pair is
+    /// expected to agree on. It is the ledger's `fingerprint_identity`: which
+    /// machine, and around when, a line was measured on.
     pub fn hash(&self) -> u64 {
         let bytes = serde_json::to_vec(self).expect("a fingerprint serialises");
         fnv1a64(&bytes)
     }
 
-    /// The hash as the ledger's 16-hex-digit string.
+    /// The identity hash as the ledger's 16-hex-digit string.
     pub fn hash_hex(&self) -> String {
         format!("{:016x}", self.hash())
+    }
+
+    /// The fields [`Fingerprint::diff`] compares exactly, as a value.
+    pub fn compared(&self) -> ComparedFingerprint {
+        ComparedFingerprint {
+            git: self.git.clone(),
+            engine_version: self.engine_version.clone(),
+            devices: self
+                .devices
+                .iter()
+                .map(|device| ComparedDevice {
+                    index: device.index,
+                    uuid: device.uuid.clone(),
+                    name: device.name.clone(),
+                    throttle_reasons: device.throttle_reasons,
+                    memory_used_bytes: device.memory_used_bytes,
+                    memory_total_bytes: device.memory_total_bytes,
+                    tenants: device.tenants.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A stable FNV-1a 64 over [`ComparedFingerprint`]: the digest a **reported**
+    /// run's `fingerprint_before` and `fingerprint_after` must agree on.
+    ///
+    /// Equal digests mean `diff` found nothing, because the digest is taken over
+    /// the same projection `diff` walks; a run that reported with two different
+    /// digests would be the guard contradicting itself.
+    pub fn compared_hash(&self) -> u64 {
+        let bytes = serde_json::to_vec(&self.compared()).expect("a fingerprint serialises");
+        fnv1a64(&bytes)
+    }
+
+    /// The compared hash as the ledger's 16-hex-digit string.
+    pub fn compared_hash_hex(&self) -> String {
+        format!("{:016x}", self.compared_hash())
     }
 
     /// The first foreign compute app, as a field path and its record.
@@ -172,21 +269,30 @@ impl Fingerprint {
     }
 
     /// The first difference from `after`, or `None` when the environment held.
+    ///
+    /// The exact comparisons walk [`ComparedFingerprint`], the same value
+    /// [`Fingerprint::compared_hash`] hashes, so what is compared and what is
+    /// hashed are one definition. `load_average` is the one field compared
+    /// within a tolerance and it is therefore not part of that projection: a
+    /// load move below [`LOAD_AVERAGE_TOLERANCE`] is not a change here and does
+    /// not move the compared hash.
     pub fn diff(&self, after: &Fingerprint) -> Option<FingerprintChange> {
+        let before = self.compared();
+        let later = after.compared();
         let mut change = None;
-        note(&mut change, "git.head", &self.git.head, &after.git.head);
+        note(&mut change, "git.head", &before.git.head, &later.git.head);
         note(
             &mut change,
             "git.engine",
-            &self.git.engine,
-            &after.git.engine,
+            &before.git.engine,
+            &later.git.engine,
         );
-        note(&mut change, "git.host", &self.git.host, &after.git.host);
+        note(&mut change, "git.host", &before.git.host, &later.git.host);
         note(
             &mut change,
             "engine_version",
-            &self.engine_version,
-            &after.engine_version,
+            &before.engine_version,
+            &later.engine_version,
         );
         note_load_average(
             &mut change,
@@ -206,16 +312,16 @@ impl Fingerprint {
             self.load_average.fifteen,
             after.load_average.fifteen,
         );
-        if self.devices.len() != after.devices.len() {
+        if before.devices.len() != later.devices.len() {
             note(
                 &mut change,
                 "devices",
-                &self.devices.len().to_string(),
-                &after.devices.len().to_string(),
+                &before.devices.len().to_string(),
+                &later.devices.len().to_string(),
             );
             return change;
         }
-        for (index, (before, later)) in self.devices.iter().zip(&after.devices).enumerate() {
+        for (index, (before, later)) in before.devices.iter().zip(&later.devices).enumerate() {
             let prefix = format!("devices[{index}]");
             note(
                 &mut change,
@@ -454,6 +560,136 @@ mod tests {
         assert_eq!(16, before.hash_hex().len());
         after.devices[3].memory_used_bytes += 4096;
         assert_ne!(before.hash(), after.hash());
+    }
+
+    /// The I-100 trap: `fingerprint_before`/`_after` are the *compared* hash, and
+    /// a reported run's two hashes are equal by construction. The two fields that
+    /// are recorded rather than compared — the clocks — move the identity hash
+    /// and must not move this one, because a run that voided on nothing else
+    /// would then print two different digests next to `outcome: reported`.
+    #[test]
+    fn a_recorded_clock_decay_moves_the_identity_hash_and_not_the_compared_one() {
+        let before = sample_fingerprint();
+        let mut after = before.clone();
+        after.devices[1].clock_khz = 495_000;
+        after.devices[1].memory_clock_khz = 405_000;
+        assert!(before.diff(&after).is_none());
+        assert_eq!(before.compared_hash_hex(), after.compared_hash_hex());
+        assert_ne!(before.hash_hex(), after.hash_hex());
+    }
+
+    /// Load average is compared against a tolerance, so it is not in the
+    /// compared projection: a move inside the tolerance is no change and no
+    /// digest change. A move past it is a change `diff` names — the digests may
+    /// then differ, and the run is void.
+    #[test]
+    fn a_load_move_inside_the_tolerance_does_not_move_the_compared_hash() {
+        let before = sample_fingerprint();
+        let mut after = before.clone();
+        after.load_average.one += LOAD_AVERAGE_TOLERANCE * 0.9;
+        assert!(before.diff(&after).is_none());
+        assert_eq!(before.compared_hash_hex(), after.compared_hash_hex());
+
+        after.load_average.one = before.load_average.one + LOAD_AVERAGE_TOLERANCE * 4.0;
+        assert_eq!(
+            "load_average.one",
+            before.diff(&after).expect("a real move is named").field
+        );
+    }
+
+    /// One compared field, its dotted path, and the edit that moves it. A named
+    /// type rather than a tuple because the tuple's type is complex enough that
+    /// `clippy::type_complexity` refuses it.
+    type Mutation<T> = (&'static str, fn(&mut T));
+
+    /// Every field `diff` compares exactly, one mutation at a time: the field is
+    /// named **and** the compared hash moves. This is the drift guard on the
+    /// projection — a field added to the hash without being compared (or the
+    /// reverse) fails here, because the two must agree on every one of them.
+    #[test]
+    fn every_compared_field_moves_the_compared_hash_and_is_named_by_diff() {
+        let before = sample_fingerprint();
+        let mutations: [Mutation<Fingerprint>; 12] = [
+            ("git.head", |f| f.git.head = "beef".to_owned()),
+            ("git.engine", |f| f.git.engine = "beef".to_owned()),
+            ("git.host", |f| f.git.host = "beef".to_owned()),
+            ("engine_version", |f| f.engine_version = "other".to_owned()),
+            ("devices[0].index", |f| f.devices[0].index = 9),
+            ("devices[0].uuid", |f| {
+                f.devices[0].uuid = "GPU-x".to_owned()
+            }),
+            ("devices[0].name", |f| {
+                f.devices[0].name = "other".to_owned()
+            }),
+            ("devices[0].throttle_reasons", |f| {
+                f.devices[0].throttle_reasons = 0x4
+            }),
+            ("devices[0].memory_used_bytes", |f| {
+                f.devices[0].memory_used_bytes += 1
+            }),
+            ("devices[0].memory_total_bytes", |f| {
+                f.devices[0].memory_total_bytes += 1
+            }),
+            // A tenant appearing is one extra entry, which the projection
+            // carries as data rather than as a count.
+            ("devices[2].tenants", |f| {
+                f.devices[2].tenants.push(TenantFingerprint {
+                    pid: 4242,
+                    process_name: "foreign".to_owned(),
+                    used_memory_bytes: 1 << 20,
+                })
+            }),
+            ("devices", |f| f.devices.pop().map(|_| ()).unwrap()),
+        ];
+        for (path, mutate) in mutations {
+            let mut after = before.clone();
+            mutate(&mut after);
+            let change = before
+                .diff(&after)
+                .unwrap_or_else(|| panic!("{path}: diff reported nothing"));
+            assert_eq!(path, change.field, "{path}: diff named another field");
+            assert_ne!(
+                before.compared_hash_hex(),
+                after.compared_hash_hex(),
+                "{path}: the compared hash did not move"
+            );
+        }
+    }
+
+    /// The three fields inside one tenant record, each named and hashed. They
+    /// need both sides populated: a tenant *appearing* is the count change the
+    /// test above covers, not this one.
+    #[test]
+    fn every_tenant_field_moves_the_compared_hash_and_is_named_by_diff() {
+        let tenant = TenantFingerprint {
+            pid: 7,
+            process_name: "other".to_owned(),
+            used_memory_bytes: 4096,
+        };
+        let mut before = sample_fingerprint();
+        before.devices[1].tenants = vec![tenant.clone()];
+        let mutations: [Mutation<TenantFingerprint>; 3] = [
+            ("devices[1].tenants[0].pid", |t| t.pid = 8),
+            ("devices[1].tenants[0].process_name", |t| {
+                t.process_name = "third".to_owned()
+            }),
+            ("devices[1].tenants[0].used_memory_bytes", |t| {
+                t.used_memory_bytes += 1
+            }),
+        ];
+        for (path, mutate) in mutations {
+            let mut after = before.clone();
+            mutate(&mut after.devices[1].tenants[0]);
+            let change = before
+                .diff(&after)
+                .unwrap_or_else(|| panic!("{path}: diff reported nothing"));
+            assert_eq!(path, change.field, "{path}: diff named another field");
+            assert_ne!(
+                before.compared_hash_hex(),
+                after.compared_hash_hex(),
+                "{path}: the compared hash did not move"
+            );
+        }
     }
 
     #[test]

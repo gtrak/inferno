@@ -5673,9 +5673,13 @@ pub const Model = struct {
     /// `[token][gate | up]` layout `moe_silu_mul` reads. One launch per
     /// projection per chunk: `moe_dense_f32_gemm_rows` writes its 640-column
     /// product `intermediate` elements into a `2 * intermediate`-wide row, so a
-    /// token's two halves land in the slot its consumer reads. The decode
-    /// shape stays on `denseF32Row` (one launch per projection either way, and
-    /// the fused kernel would multiply a 64-row tile for one token).
+    /// token's two halves land in the slot its consumer reads.
+    ///
+    /// The decode step's two products are **one launch**
+    /// (`launchGemvFp8PairF32x`): `gate` and `up` read the same activation row,
+    /// nothing orders them against each other, and `moe_silu_mul` is the only
+    /// consumer of either — so a pair of launches that was two host calls is one
+    /// row space with a parity. A BF16 pair keeps the two `denseF32Row` calls.
     fn sharedGateUp(
         self: *Model,
         gate: Weight,
@@ -5708,8 +5712,7 @@ pub const Model = struct {
                 @as(u64, rows) * 4,
                 @as(u64, rows) * 4,
             );
-            try self.denseF32Row(&row, gate, &gate_row, 1.0);
-            try self.denseF32Row(&row, up, &up_row, 1.0);
+            try self.denseF32RowPair(&row, gate, &gate_row, up, &up_row);
             return;
         }
         const stride: u32 = 2 * rows;
@@ -5877,6 +5880,60 @@ pub const Model = struct {
                 0,
             ),
         }
+    }
+
+    /// Two one-row products that nothing orders against each other, in **one**
+    /// launch: `gemv_fp8_pair_f32x`'s two halves.
+    ///
+    /// The pair has to be E4M3 on both sides and equal in shape, which is what
+    /// makes one grid's two `blockIdx.y` halves cover them; otherwise this is the
+    /// two calls it replaces, in the same order. Nothing else about the products
+    /// moves: both read `x` and write a contiguous `weight.rows()`-long row, and
+    /// each destination is the caller's view (the shared expert's `[gate | up]`
+    /// halves are two such views of one buffer).
+    fn denseF32RowPair(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        first: Weight,
+        first_out: *const cuda_context.DeviceBuffer,
+        second: Weight,
+        second_out: *const cuda_context.DeviceBuffer,
+    ) !void {
+        assert(first.cols() == second.cols());
+        assert(first.rows() > 0 and second.rows() > 0);
+        assert(x.bytes >= @as(u64, first.cols()) * 4);
+        assert(first_out.bytes >= @as(u64, first.rows()) * 4);
+        assert(second_out.bytes >= @as(u64, second.rows()) * 4);
+        first.check();
+        second.check();
+
+        if (first.rows() == second.rows()) {
+            switch (first) {
+                .fp8 => |left| switch (second) {
+                    .fp8 => |right| {
+                        assert(left.rows == right.rows);
+                        assert(left.cols == right.cols);
+                        try gemv.launchGemvFp8PairF32x(
+                            &self.gemv_kernels,
+                            &self.ple.stream,
+                            &left.codes,
+                            &left.scales,
+                            first_out,
+                            &right.codes,
+                            &right.scales,
+                            second_out,
+                            x,
+                            .{ .n = left.rows, .k = left.cols },
+                        );
+                        return;
+                    },
+                    .bf16 => {},
+                },
+                .bf16 => {},
+            }
+        }
+        try self.denseF32Row(x, first, first_out, 1.0);
+        try self.denseF32Row(x, second, second_out, 1.0);
     }
 
     /// One converted weight's f32-activation product: `gemv_fp8_rows_f32x`, the
@@ -6426,8 +6483,23 @@ pub const Model = struct {
             return error.LayerNotCached;
 
         try self.projectQHeads(q_weight, tokens);
-        try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
-        try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
+        // `k` and `v` are one launch on the decode step: same activation row,
+        // same destination width, nothing ordering one against the other before
+        // the norms read them (`launchGemvFp8PairF32x`). The multi-token and
+        // BF16 cases keep the two calls.
+        if (tokens == 1 and k_weight.rows() == v_weight.rows()) {
+            assert(k_weight.rows() == kv_dim);
+            try self.denseF32RowPair(
+                &self.state.stream_in.raw,
+                k_weight,
+                &self.state.attn_key,
+                v_weight,
+                &self.state.attn_value,
+            );
+        } else {
+            try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
+            try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
+        }
         try elementwise.launchRmsnorm(
             &self.elementwise_kernels,
             self.ple.stream.handle,
@@ -6495,8 +6567,17 @@ pub const Model = struct {
 
     /// The interleaved `q_proj` of the checkpoint, split per head into the
     /// buffers the norm and the rotation read: `(((query, gate) per head))`.
-    /// Two launches per head, each a row block of the one weight, so the
-    /// checkpoint's layout costs a launch and no copy.
+    ///
+    /// The decode step is **one launch for the whole matrix**: the 48 row blocks
+    /// of 24 heads are one kernel's row space with a parity to say which
+    /// destination half a block goes to (`launchGemvFp8QSplitF32x`), because
+    /// they are the same arithmetic over the same activation row and the host
+    /// was issuing one launch per block - 576 of a decode step's 756 launches in
+    /// the f32-activation family. Every row block still goes through
+    /// `projectBlock` when the weight is BF16 or the forward carries more than
+    /// one token: a multi-token block's destination rows are a `[tokens][width]`
+    /// accumulator's head block, which is what the stride and offset are for, and
+    /// the grouped launch covers the one-row shape only.
     fn projectQHeads(self: *Model, weight: Weight, tokens: u32) !void {
         assert(tokens > 0);
         assert(weight.rows() > 0);
@@ -6512,6 +6593,24 @@ pub const Model = struct {
         try self.checkQHeadBuffers(tokens);
         const query = &self.state.attn_query;
         const gate = &self.state.attn_gate;
+        switch (weight) {
+            .fp8 => |matrix| if (tokens == 1) {
+                assert(tokens == 1);
+                try gemv.launchGemvFp8QSplitF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &self.state.stream_in.raw,
+                    query,
+                    gate,
+                    .{ .n = matrix.rows, .k = matrix.cols },
+                    head_dim,
+                );
+                return;
+            },
+            .bf16 => {},
+        }
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
         // chunk - and re-read a 1.25 MB weight block per token. The product

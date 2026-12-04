@@ -265,7 +265,13 @@ impl Harness {
         let mut record = self.base_record(source.name());
         record.git = before.git.clone();
         record.engine_version = before.engine_version.clone();
-        record.fingerprint_before = Some(before.hash_hex());
+        // The ledger's before/after pair is the **compared** hash: the digest of
+        // the fields `diff` walks, so a run that reports carries two equal
+        // hashes by construction (I-100). The whole-struct hash is the run's
+        // identity and is recorded beside them, because the clock and load a
+        // capture sees are part of that identity and legitimately differ.
+        record.fingerprint_before = Some(before.compared_hash_hex());
+        record.fingerprint_identity = Some(before.hash_hex());
 
         if let Some(tenant) = before.foreign_tenant() {
             record.outcome = Outcome::Void;
@@ -392,7 +398,7 @@ impl Harness {
                 return self.finish_locked(source, lock, record, &ledger_path);
             }
         };
-        record.fingerprint_after = Some(after.hash_hex());
+        record.fingerprint_after = Some(after.compared_hash_hex());
         if let Some(change) = before.diff(&after) {
             record.outcome = Outcome::Void;
             record.code = Some("fingerprint-changed".to_owned());
@@ -496,6 +502,7 @@ impl Harness {
                 .unwrap_or_else(|_| GitFingerprint::unknown()),
             fingerprint_before: None,
             fingerprint_after: None,
+            fingerprint_identity: None,
             samples_requested: self.config.samples,
             warmup: self.config.warmup,
             samples_ms: Vec::new(),
@@ -809,6 +816,41 @@ mod tests {
         eprintln!("ledger sample: {line}");
     }
 
+    /// The I-100 acceptance: a run that **reported** carries two equal compared
+    /// hashes. The two captures differ only in the fields that are recorded
+    /// rather than compared — an idle GPU's decaying clock and a load move
+    /// inside the tolerance — which is the case that used to print two different
+    /// digests beside `outcome: reported`, reading as a guard that never fired.
+    /// The identity hash is recorded separately and does differ, by design.
+    #[test]
+    fn a_reported_run_records_equal_compared_hashes() {
+        let directory = TempDirectory::new("compared-hashes");
+        let before = sample_fingerprint();
+        let mut after = before.clone();
+        after.devices[1].clock_khz = 495_000;
+        after.devices[1].memory_clock_khz = 405_000;
+        after.load_average.one += crate::perf::fingerprint::LOAD_AVERAGE_TOLERANCE * 0.5;
+        assert!(before.diff(&after).is_none(), "the captures must agree");
+        let harness = harness(&directory, config(MIN_SAMPLES), before.clone(), after);
+        let mut source = FakeSource::new((1..=6).map(Duration::from_millis).collect());
+        let report = harness.run(&mut source).expect("the run is recorded");
+
+        assert_eq!(Outcome::Reported, report.record.outcome);
+        assert_eq!(
+            report.record.fingerprint_before, report.record.fingerprint_after,
+            "a reported run's before/after compared hashes must be equal"
+        );
+        assert_eq!(
+            Some(before.hash_hex()),
+            report.record.fingerprint_identity,
+            "the identity hash is the whole-struct hash of the before capture"
+        );
+        assert_ne!(
+            report.record.fingerprint_before, report.record.fingerprint_identity,
+            "compared and identity are different values over different fields"
+        );
+    }
+
     #[test]
     fn fewer_than_six_samples_never_reaches_the_device() {
         let directory = TempDirectory::new("too-few");
@@ -945,6 +987,7 @@ mod tests {
             git: GitFingerprint::unknown(),
             fingerprint_before: Some("1111111111111111".to_owned()),
             fingerprint_after: None,
+            fingerprint_identity: Some("2222222222222222".to_owned()),
             samples_requested: MIN_SAMPLES,
             warmup: 0,
             samples_ms: Vec::new(),

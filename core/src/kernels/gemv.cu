@@ -1277,17 +1277,33 @@ gemv_fp8_rows_tiled_f32(const uint8_t *__restrict__ w,
 // word (and `_f32` widens that word), which is a rounding this path does not
 // want - it feeds an f32 residual stream whose reference is the f32 matmul.
 
-// Body of both f32-activation entry points.
-__device__ __forceinline__ void gemv_fp8_block_f32x(
+// One output row's f32 accumulator, and whether the block's row exists at all.
+//
+// `live` is the single bounds test every f32-activation entry point shares: a
+// `row_slot` row past `n` is the last block's padding, and `row_slot` gives every
+// lane of one row group the same row, so skipping the group skips its butterfly
+// whole.
+struct RowAccF32x {
+    RowSlot slot;
+    float total;
+    bool live;
+};
+
+// **The body of the f32-activation w8a16 family**, and the reason its entry
+// points cannot drift apart: one accumulation, read by the single-row batched
+// form, the token-tiled form and the two grouped forms below. Every output word
+// is `fmaf(partial, scale, acc)` over the same ascending 16-E4M3 units, reduced
+// by the same `reduce_row_group` butterfly - so *where* a row's word is stored
+// is the only thing a variant may change.
+__device__ __forceinline__ RowAccF32x gemv_fp8_row_acc_f32x(
     const uint8_t *__restrict__ w,
     const float *__restrict__ w_scale,
     const float *__restrict__ x,
-    float *__restrict__ y,
     int n, int k,
     const DecodeTables &tables) {
     const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
-        return;
+        return RowAccF32x{slot, 0.0f, false};
     }
 
     const uint8_t *w_row =
@@ -1302,9 +1318,23 @@ __device__ __forceinline__ void gemv_fp8_block_f32x(
         acc = fmaf(partial, scale, acc);
     }
 
-    const float total = reduce_row_group(acc, slot.group_mask);
-    if (slot.chunk_lane == 0) {
-        y[slot.row] = total;
+    return RowAccF32x{slot, reduce_row_group(acc, slot.group_mask), true};
+}
+
+// Body of the single-matrix f32-activation entry points.
+__device__ __forceinline__ void gemv_fp8_block_f32x(
+    const uint8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k,
+    const DecodeTables &tables) {
+    const RowAccF32x row = gemv_fp8_row_acc_f32x(w, w_scale, x, n, k, tables);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane == 0) {
+        y[row.slot.row] = row.total;
     }
 }
 
@@ -1346,9 +1376,89 @@ gemv_fp8_rows_f32x(const uint8_t *__restrict__ w,
         y + destination, n, k, tables);
 }
 
-// Body of the token-tiled f32-activation entry point: the weight row set on the
-// grid and the token in the inner loop, so one decoded E4M3 weight serves
-// `gemv_tile_tokens` products instead of one.
+// The **interleaved-block** form: one launch for every row of a weight matrix
+// whose rows are `head_dim`-row blocks of two different destinations, in the
+// order `(((query, gate) per head))` - the checkpoint's own `q_proj` layout.
+//
+// Why it exists: `exec.zig`'s head split issued one launch per (head, half),
+// 48 per layer over 24 heads, each 128 rows of a 6144x2560 matrix. That is 576
+// of a decode step's 756 launches in the f32-activation family - the single
+// largest host-launch family - and every one of them is the *same* arithmetic
+// over a different row block of one matrix. The rows are contiguous, so no
+// descriptor table and no copy is needed: `block` is the row's block index,
+// even blocks go to `y_query` and odd ones to `y_gate`, and row `within` of a
+// block is row `within` of that head's slice of its destination.
+//
+// The arithmetic is `gemv_fp8_row_acc_f32x`'s unchanged, so every word is the
+// per-head launch's word for the same row (`the interleaved-block f32x gemv is
+// bit-identical to one launch per head and half`). Only the store's address is
+// the caller's.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_qsplit_f32x(const uint8_t *__restrict__ w,
+                     const float *__restrict__ w_scale,
+                     const float *__restrict__ x,
+                     float *__restrict__ y_query,
+                     float *__restrict__ y_gate,
+                     int n, int k, int head_dim) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+
+    const RowAccF32x row = gemv_fp8_row_acc_f32x(w, w_scale, x, n, k, tables);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane != 0) {
+        return;
+    }
+    // `n` is exactly `2 * heads * head_dim`, so the block index and the row
+    // within it are exact divisions and no row can land in a padding block.
+    const int block = row.slot.row / head_dim;
+    const int within = row.slot.row % head_dim;
+    float *target = ((block & 1) == 0) ? y_query : y_gate;
+    target[(block >> 1) * head_dim + within] = row.total;
+}
+
+// The **pair** form: two different weight matrices over one activation row in
+// one launch, each writing its own destination.
+//
+// The blocks the dense dispatcher issues in pairs with no ordering between
+// them: the shared expert's `gate` and `up` (both read the block's input row,
+// and `moe_silu_mul` combines them afterwards) and the attention block's `k`
+// and `v` projections. One launch carries both: `blockIdx.y` names the half, so
+// each half's grid is the single-matrix launch's own and `row_slot`'s row is
+// that matrix's row with no rebasing - which is what keeps the arithmetic
+// identical rather than merely equivalent.
+//
+// Both halves are `gemv_fp8_row_acc_f32x`'s, over the same row index arithmetic,
+// so a row's word is the single-matrix launch's word for that row (`the paired
+// f32x gemv is bit-identical to two single-matrix launches`).
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_fp8_pair_f32x(const uint8_t *__restrict__ w_first,
+                   const float *__restrict__ s_first,
+                   float *__restrict__ y_first,
+                   const uint8_t *__restrict__ w_second,
+                   const float *__restrict__ s_second,
+                   float *__restrict__ y_second,
+                   const float *__restrict__ x,
+                   int n, int k) {
+    __shared__ DecodeTables tables;
+    fill_decode_tables(&tables);
+    __syncthreads();
+
+    const bool second = blockIdx.y != 0;
+    const uint8_t *w = second ? w_second : w_first;
+    const float *w_scale = second ? s_second : s_first;
+    float *y = second ? y_second : y_first;
+    const RowAccF32x row = gemv_fp8_row_acc_f32x(w, w_scale, x, n, k, tables);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane == 0) {
+        y[row.slot.row] = row.total;
+    }
+}
+
 //
 // Every output value is `gemv_fp8_block_f32x`'s: the same eight lanes per row,
 // the same ascending unit order into the same f32 accumulator, the same four

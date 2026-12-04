@@ -151,10 +151,19 @@ pub struct LedgerRecord {
     pub host_version: String,
     /// Source revisions.
     pub git: GitFingerprint,
-    /// Fingerprint hash before the samples.
+    /// Fingerprint hash before the samples: [`super::Fingerprint::compared_hash`],
+    /// the digest of the fields `diff` compares, so a **reported** run carries
+    /// two equal strings here by construction (I-100).
     pub fingerprint_before: Option<String>,
-    /// Fingerprint hash after the samples.
+    /// Fingerprint hash after the samples, over the same compared fields.
     pub fingerprint_after: Option<String>,
+    /// The **identity** hash of the capture before the samples:
+    /// [`super::Fingerprint::hash`] over the whole struct, clock and load values
+    /// included. It is a different kind of value from the pair above on purpose:
+    /// an idle clock decay moves this one and not those, which is why it is not
+    /// compared. `default` so schema-1 lines still parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_identity: Option<String>,
     /// Timed samples requested.
     pub samples_requested: usize,
     /// Warm-up passes before the before-fingerprint.
@@ -370,6 +379,7 @@ mod tests {
             },
             fingerprint_before: Some("1111111111111111".to_owned()),
             fingerprint_after: Some("1111111111111111".to_owned()),
+            fingerprint_identity: Some("2222222222222222".to_owned()),
             samples_requested: 6,
             warmup: 1,
             samples_ms: vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0],

@@ -1389,3 +1389,38 @@ explicitly. **756 of the 2,382 launches are one family**, so batching `gemv_fp8_
 
 **A reporting trap found:** the ledger's `fingerprint_before`/`fingerprint_after` hashes are FNV over the *whole* struct while `diff()` compares a subset, so two
 hashes can differ in a run that correctly reported `reported`. Benign, but it reads as a guard that failed to fire — closing it by construction is queued.
+
+## Stage 69 — the row family batched 5.7x, and a pre-existing refusal at layer 2 (I-100, lane BX)
+
+**Fingerprint congruence, closed by construction.** `diff()` and the ledger hashes were two different field lists; now one `ComparedFingerprint` projection is
+both hashed and walked by `diff()`, so they cannot disagree. Ledger `fingerprint_before`/`_after` are the compared hash (equal by construction on a reported
+run) and `fingerprint_identity` is the whole-struct hash. Five tests, including one per compared field (12 mutations) and a harness-level
+`a_reported_run_records_equal_compared_hashes`. Live evidence: the pre-change binary wrote a `reported` line whose before/after hashes differed
+(`7b72a19a2ee71316` vs `27eb33f2190872d8`); every post-change line has them equal (`087a72b484a27018`).
+
+**The 756-launch family was 576 two-block launches, not launch overhead.** 12 indexed layers × (2 per head × 24 heads + k + v + o) + 48 × 3 shared projections.
+`projectQHeads` alone was 576 launches of a **2-block grid**, serialised on one stream. Two entry points (`gemv_fp8_qsplit_f32x` for the interleaved q_proj,
+`gemv_fp8_pair_f32x` for two independent matrices over one activation row) and a shared accumulation extracted from the existing kernel:
+
+| | before | after |
+|---|---:|---:|
+| step launches | 2,382 | **1,758** |
+| step host launch time | 3,849 us | **2,915 us** (−24 %) |
+| the family | 756 launches / 1,176 us | **132 / 254 us** (5.7x, 4.6x) |
+| device, 24 heads x 128 x k=2560 | 48 launches 369.74 us | **1 launch 38.20 us (9.68x)** |
+
+Host (−0.93 ms) + device (≈−3.97 ms) ≈ 4.9 ms of the **5.2 ms wall move**, which answers "1.2 ms of launch time cannot buy 5.2 ms": it was never host-only.
+Bit-identity tests at both shapes (24×128/k=2560 and 3×64/k=640 padding) and for the pair kernel at three shapes. Ids exact, prompt A `130d0de5c58edc70`.
+
+**Wall: 76.279 → 71.075 / 71.141 ms/token (−6.8 %), two clean runs agreeing to 0.07 ms** — below the 10 ms evidence bar and labelled as such; the load-bearing
+numbers are the paired launch and device measurements. Reportable runs need `--warmup 40`: the checkpoint's own FP8 conversion moves the 1-minute load average by
+>0.5 during sampling, which voided two runs (3.47→2.77, 4.79→3.49).
+
+**No graph captured, and the reason is structural, not budgetary.** No `cuGraph` bindings exist; expert slab addresses move with LRU slot ownership; the routed
+GEMV's group tables are rebuilt on the host per layer per token; and the route readback plus the tier refill sit *inside* the segment. A graph is the **reward** for
+a device-side dispatch, not a lever on top of it — the report says so instead of dressing a 10-minute kernel-timing probe as a capture.
+
+**A pre-existing refusal found: the real-checkpoint walk is non-finite at layer 2.** It reproduces on clean `main` with `INFERNO_DENSE_FP8` on *and* off, and the
+guard bands warn `read before write: kernel 'attention.apply_rope' reads 'rope_cos'` beforehand. Byte-identical on both trees, so no lane caused it. The default
+gate is green only because it **skips** the checkpoint suite without `INFERNO_MODEL_DIR` + `INFERNO_SHARD_LOAD=1` — the blind spot `real_checkpoint_gate.py`
+was built to close for skips, reopened for *refusals*. Filed as I-101 with the guard-band conjunction as the lead.

@@ -268,6 +268,8 @@ pub const Kernels = struct {
     fp8_rows_tiled: kernel.Function,
     fp8_rows_tiled_f32: kernel.Function,
     fp8_rows_tiled_f32x: kernel.Function,
+    fp8_qsplit_f32x: kernel.Function,
+    fp8_pair_f32x: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
     bf16_rows_tiled: kernel.Function,
@@ -299,6 +301,8 @@ pub const Kernels = struct {
             .fp8_rows_tiled = try module.function("gemv_fp8_rows_tiled"),
             .fp8_rows_tiled_f32 = try module.function("gemv_fp8_rows_tiled_f32"),
             .fp8_rows_tiled_f32x = try module.function("gemv_fp8_rows_tiled_f32x"),
+            .fp8_qsplit_f32x = try module.function("gemv_fp8_qsplit_f32x"),
+            .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
@@ -1351,6 +1355,126 @@ pub fn launchGemvFp8RowsTiledF32x(
 
     try kernels.fp8_rows_tiled_f32x.launch(
         .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_qsplit_f32x`: **one launch for every row block of an
+/// interleaved `q_proj`**, 48 blocks of 24 heads over a 6144x2560 matrix in the
+/// decode step's case, each block going to `query` or `gate` by its parity.
+///
+/// The arithmetic is the row-batched form's, row for row (`the interleaved-block
+/// f32x gemv is bit-identical to one launch per head and half`); what changes is
+/// only that one launch carries all 48 blocks instead of one carrying one.
+///
+/// `head_dim` is the block granularity: row `r` belongs to block `r / head_dim`,
+/// and block `b` is head `b / 2`'s `query` half when `b` is even and its `gate`
+/// half when it is odd. One token, because the interleave is the checkpoint's
+/// per-head layout and the destination row is the head's slice of a
+/// `[tokens][width]` accumulator - the multi-token block keeps the per-head loop.
+pub fn launchGemvFp8QSplitF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    query: *const cuda_context.DeviceBuffer,
+    gate: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    head_dim: u32,
+) kernel.KernelError!void {
+    checkFp8RowsF32xBuffers(weight, row_scale, x, shape, 1);
+    assert(head_dim > 0);
+    assert(shape.n % (2 * head_dim) == 0);
+    assert(query.pointer % vector_alignment == 0);
+    assert(gate.pointer % vector_alignment == 0);
+    assert(query.bytes >= @as(u64, shape.n / 2) * f32_bytes);
+    assert(gate.bytes >= @as(u64, shape.n / 2) * f32_bytes);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var query_arg = query.pointer;
+    var gate_arg = gate.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var head_arg: c_int = @intCast(head_dim);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&query_arg),
+        @ptrCast(&gate_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&head_arg),
+    };
+    assert(parameters.len == 8);
+
+    try kernels.fp8_qsplit_f32x.launch(
+        .{ gridRows(shape.n, rows_per_block), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_pair_f32x`: **one launch for two independent projections**
+/// over the same one-row activation - the shared expert's `gate` and `up`, or
+/// the attention block's `k` and `v`.
+///
+/// Both matrices must have the same extent, which is what makes `blockIdx.y` two
+/// halves of one row space rather than two grids; a pair that does not is a
+/// refusal (`SharedExpertNeedsGather`'s class of error, caught here instead).
+/// Each half's words are the single-matrix launch's for the same row (`the
+/// paired f32x gemv is bit-identical to two single-matrix launches`).
+pub fn launchGemvFp8PairF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    first_out: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    second_out: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+) kernel.KernelError!void {
+    checkFp8RowsF32xBuffers(first_weight, first_scale, x, shape, 1);
+    checkFp8RowsF32xBuffers(second_weight, second_scale, x, shape, 1);
+    assert(first_out.pointer % vector_alignment == 0);
+    assert(second_out.pointer % vector_alignment == 0);
+    assert(first_out.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(second_out.bytes >= @as(u64, shape.n) * f32_bytes);
+
+    var first_weight_arg = first_weight.pointer;
+    var first_scale_arg = first_scale.pointer;
+    var first_out_arg = first_out.pointer;
+    var second_weight_arg = second_weight.pointer;
+    var second_scale_arg = second_scale.pointer;
+    var second_out_arg = second_out.pointer;
+    var x_arg = x.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&first_weight_arg),
+        @ptrCast(&first_scale_arg),
+        @ptrCast(&first_out_arg),
+        @ptrCast(&second_weight_arg),
+        @ptrCast(&second_scale_arg),
+        @ptrCast(&second_out_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 9);
+
+    try kernels.fp8_pair_f32x.launch(
+        .{ gridRows(shape.n, rows_per_block), 2, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -4476,6 +4600,351 @@ test "the f32-activation w8a16 gemv matches the fp32 oracle" {
             activation_random.random(),
         );
     }
+}
+
+/// Byte-for-byte comparison of the **interleaved-block** form against one launch
+/// per head and half, over the model's own `q_proj` extents: the claim is that a
+/// row's word does not depend on which launch carried it, so the two paths must
+/// agree to the bit and not merely to a tolerance.
+fn checkQHeadsF32xSplit(harness: *Harness, heads: u32, head_dim: u32, k: u32) !void {
+    assert(heads > 0 and head_dim > 0 and k > 0);
+
+    const allocator = std.testing.allocator;
+    const width: u32 = heads * head_dim;
+    const shape = Shape{ .n = 2 * width, .k = k };
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3100 + shape.n + k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3101 + shape.n + k);
+    var prepared = try prepareFp8RowsF32x(
+        allocator,
+        shape,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const eager_query = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer eager_query.free();
+    const eager_gate = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer eager_gate.free();
+    const split_query = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer split_query.free();
+    const split_gate = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer split_gate.free();
+
+    // Eager: the two launches per head the forward used to issue, each a
+    // `head_dim`-row block of the same matrix, one where `projectBlock` puts it.
+    const block_shape = Shape{ .n = head_dim, .k = k };
+    for (0..heads) |head| {
+        const start: u64 = @as(u64, head) * 2 * head_dim;
+        const query_weight = viewAfter(weights, start * k);
+        const gate_weight = viewAfter(weights, (start + head_dim) * k);
+        try launchGemvFp8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &query_weight,
+            &viewAfter(scales, start * f32_bytes),
+            &x,
+            null,
+            &eager_query,
+            null,
+            width,
+            @intCast(head * head_dim),
+            block_shape,
+            1,
+        );
+        try launchGemvFp8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &gate_weight,
+            &viewAfter(scales, (start + head_dim) * f32_bytes),
+            &x,
+            null,
+            &eager_gate,
+            null,
+            width,
+            @intCast(head * head_dim),
+            block_shape,
+            1,
+        );
+    }
+    // Grouped: one launch for all `2 * heads` blocks.
+    try launchGemvFp8QSplitF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &split_query,
+        &split_gate,
+        shape,
+        head_dim,
+    );
+    try harness.stream.synchronize();
+
+    const expected_query = try allocator.alloc(f32, width);
+    defer allocator.free(expected_query);
+    const expected_gate = try allocator.alloc(f32, width);
+    defer allocator.free(expected_gate);
+    const measured_query = try allocator.alloc(f32, width);
+    defer allocator.free(measured_query);
+    const measured_gate = try allocator.alloc(f32, width);
+    defer allocator.free(measured_gate);
+    try download(&harness.stream, &eager_query, std.mem.sliceAsBytes(expected_query));
+    try download(&harness.stream, &eager_gate, std.mem.sliceAsBytes(expected_gate));
+    try download(&harness.stream, &split_query, std.mem.sliceAsBytes(measured_query));
+    try download(&harness.stream, &split_gate, std.mem.sliceAsBytes(measured_gate));
+
+    std.debug.print(
+        "    qsplit {d} heads x {d} dim, k {d}: query y[0]={e:.3}, gate y[0]={e:.3}\n",
+        .{ heads, head_dim, k, expected_query[0], expected_gate[0] },
+    );
+    // Not all zeros: an all-zero matrix would make every comparison vacuous.
+    var magnitude: f32 = 0;
+    for (expected_query) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_query), std.mem.sliceAsBytes(measured_query));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_gate), std.mem.sliceAsBytes(measured_gate));
+}
+
+test "the interleaved-block f32x gemv is bit-identical to one launch per head and half" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_qsplit_f32x",
+        std.mem.span(harness.kernels.fp8_qsplit_f32x.name),
+    );
+    // The model's own extents: 24 heads of 128 rows over a 2560-wide residual.
+    try checkQHeadsF32xSplit(&harness, 24, 128, 2560);
+    // A head count that does not fill a block and one whose blocks do not fill
+    // the last grid block, so the padding path is compared too.
+    try checkQHeadsF32xSplit(&harness, 3, 64, 640);
+}
+
+/// The device side of the same batching: 48 launches of a two-block grid against
+/// one launch that carries all 96 blocks, on the same buffers, timed with events
+/// on the same stream.
+///
+/// Why this is measured at all: the host audit says the family cost 1,176 us of
+/// *host* launch time and the clean wall moved 5.2 ms, so the host term cannot be
+/// the whole story. Consecutive kernels on one stream do not overlap, so 576
+/// two-block launches a token pay a launch's issue and tail each; the paired
+/// timing here is what says whether that is where the rest of the wall went. It
+/// is a kernel-level measurement, not a step measurement, and it is quoted as
+/// such.
+fn timeQHeadsF32x(harness: *Harness, heads: u32, head_dim: u32, k: u32) !void {
+    assert(heads > 0 and head_dim > 0 and k > 0);
+
+    const allocator = std.testing.allocator;
+    const width: u32 = heads * head_dim;
+    const shape = Shape{ .n = 2 * width, .k = k };
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3300 + shape.n + k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3301 + shape.n + k);
+    var prepared = try prepareFp8RowsF32x(allocator, shape, weights_random.random(), activation_random.random());
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const query = try cuda_context.DeviceBuffer.allocate(allocBytes(@as(u64, width) * f32_bytes));
+    defer query.free();
+    const gate = try cuda_context.DeviceBuffer.allocate(allocBytes(@as(u64, width) * f32_bytes));
+    defer gate.free();
+
+    const block_shape = Shape{ .n = head_dim, .k = k };
+    const rounds = 16;
+    var eager_ns: u64 = 0;
+    var grouped_ns: u64 = 0;
+    var round: usize = 0;
+    while (round < rounds) : (round += 1) {
+        var start = try cuda_context.Event.create();
+        defer start.destroy();
+        var end = try cuda_context.Event.create();
+        defer end.destroy();
+        try start.record(&harness.stream);
+        for (0..heads) |head| {
+            const begin: u64 = @as(u64, head) * 2 * head_dim;
+            try launchGemvFp8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &viewAfter(weights, begin * k),
+                &viewAfter(scales, begin * f32_bytes),
+                &x,
+                null,
+                &query,
+                null,
+                width,
+                @intCast(head * head_dim),
+                block_shape,
+                1,
+            );
+            try launchGemvFp8RowsF32x(
+                &harness.kernels,
+                &harness.stream,
+                &viewAfter(weights, (begin + head_dim) * k),
+                &viewAfter(scales, (begin + head_dim) * f32_bytes),
+                &x,
+                null,
+                &gate,
+                null,
+                width,
+                @intCast(head * head_dim),
+                block_shape,
+                1,
+            );
+        }
+        try end.record(&harness.stream);
+        try end.synchronize();
+        eager_ns += try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+
+        var grouped_start = try cuda_context.Event.create();
+        defer grouped_start.destroy();
+        var grouped_end = try cuda_context.Event.create();
+        defer grouped_end.destroy();
+        try grouped_start.record(&harness.stream);
+        try launchGemvFp8QSplitF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            &query,
+            &gate,
+            shape,
+            head_dim,
+        );
+        try grouped_end.record(&harness.stream);
+        try grouped_end.synchronize();
+        grouped_ns += try cuda_context.Event.elapsed_nanoseconds(&grouped_start, &grouped_end);
+    }
+
+    const eager_us = @as(f64, @floatFromInt(eager_ns)) / (@as(f64, @floatFromInt(rounds)) * 1e3);
+    const grouped_us = @as(f64, @floatFromInt(grouped_ns)) / (@as(f64, @floatFromInt(rounds)) * 1e3);
+    std.debug.print(
+        "    qsplit device time, {d} heads x {d} dim, k {d}: {d} launches {d:.2} us vs 1 launch {d:.2} us = {d:.2}x\n",
+        .{ heads, head_dim, k, 2 * heads, eager_us, grouped_us, eager_us / grouped_us },
+    );
+    try std.testing.expect(grouped_us > 0);
+    try std.testing.expect(grouped_us < eager_us);
+}
+
+test "the interleaved-block form costs less device time than one launch per head" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The model's own extents, which is the case the decode step runs.
+    try timeQHeadsF32x(&harness, 24, 128, 2560);
+}
+
+/// Byte-for-byte comparison of the **paired** form against two single-matrix
+/// launches: both halves must be the same words, from the same accumulation.
+fn checkPairF32x(harness: *Harness, shape: Shape) !void {
+    assert(shape.n > 0 and shape.k > 0);
+
+    const allocator = std.testing.allocator;
+    var first_random = std.Random.DefaultPrng.init(0x0092_3200 + shape.n + shape.k);
+    var second_random = std.Random.DefaultPrng.init(0x0092_3201 + shape.n + shape.k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3202 + shape.n + shape.k);
+    var first = try prepareFp8RowsF32x(allocator, shape, first_random.random(), activation_random.random());
+    defer first.deinit();
+    var second = try prepareFp8RowsF32x(allocator, shape, second_random.random(), activation_random.random());
+    defer second.deinit();
+
+    const first_weights = try upload(&harness.stream, first.blob);
+    defer first_weights.free();
+    const second_weights = try upload(&harness.stream, second.blob);
+    defer second_weights.free();
+    const first_scales = viewAfter(first_weights, first.codes_bytes);
+    const second_scales = viewAfter(second_weights, second.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(first.activation));
+    defer x.free();
+    const outputs = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer outputs.free();
+
+    // Eager: the two launches `denseF32RowPair` replaces.
+    try launchGemvFp8RowsF32x(&harness.kernels, &harness.stream, &first_weights, &first_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try harness.stream.synchronize();
+    const expected_first = try allocator.alloc(f32, shape.n);
+    defer allocator.free(expected_first);
+    try download(&harness.stream, &outputs, std.mem.sliceAsBytes(expected_first));
+    try launchGemvFp8RowsF32x(&harness.kernels, &harness.stream, &second_weights, &second_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try harness.stream.synchronize();
+    const expected_second = try allocator.alloc(f32, shape.n);
+    defer allocator.free(expected_second);
+    try download(&harness.stream, &outputs, std.mem.sliceAsBytes(expected_second));
+
+    // Paired: one launch, two destinations.
+    const paired_first = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer paired_first.free();
+    const paired_second = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer paired_second.free();
+    try launchGemvFp8PairF32x(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &paired_first,
+        &second_weights,
+        &second_scales,
+        &paired_second,
+        &x,
+        shape,
+    );
+    try harness.stream.synchronize();
+    const measured_first = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured_first);
+    const measured_second = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured_second);
+    try download(&harness.stream, &paired_first, std.mem.sliceAsBytes(measured_first));
+    try download(&harness.stream, &paired_second, std.mem.sliceAsBytes(measured_second));
+
+    std.debug.print(
+        "    pair {d}x{d}: first y[0]={e:.3}, second y[0]={e:.3}\n",
+        .{ shape.n, shape.k, expected_first[0], expected_second[0] },
+    );
+    var magnitude: f32 = 0;
+    for (expected_first) |value| magnitude = @max(magnitude, @abs(value));
+    for (expected_second) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_first), std.mem.sliceAsBytes(measured_first));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_second), std.mem.sliceAsBytes(measured_second));
+}
+
+test "the paired f32x gemv is bit-identical to two single-matrix launches" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_pair_f32x",
+        std.mem.span(harness.kernels.fp8_pair_f32x.name),
+    );
+    // The shared expert's gate/up extent and the attention block's k/v one.
+    try checkPairF32x(&harness, .{ .n = 640, .k = 2560 });
+    try checkPairF32x(&harness, .{ .n = 512, .k = 2560 });
+    // A shape whose rows do not fill the last grid block, so the padding path
+    // is compared as well.
+    try checkPairF32x(&harness, .{ .n = 200, .k = 128 });
 }
 
 /// Byte-for-byte comparison of the f32-activation family against the BF16 one
