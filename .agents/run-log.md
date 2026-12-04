@@ -1718,3 +1718,42 @@ exactly: 0.78 ms of kernel time left the family and 0.61 ms left the step.
 (one f32 scale per output row, I-106), so it needs describing as its own layout.
 
 Verified: full gate **`tier FULL`, exit 0**.
+
+## Stage 79 — prefill's 0.09 % is ONE family: an FFMA GEMV doing a GEMM's job, 84.4 % of kernel time at 0.35 % of peak (I-108 Stage 1, lane CI)
+
+**Measured on a 448-token chunk, 48 layers, 4,096 context, rank 0 driving device 0** (audit stride 256 over a 6,995.3 ms audit-on forward; 42,011 launches, 3,752.5 ms
+recorded as kernel time = 53.6 %).
+
+**1. The "1.7 TB per chunk" hypothesis is refuted — and replaced by something more specific.** `gemv_nvfp4_f32_split_rows` has grid `{n/8 × m}` with a **64-thread**
+block, so **`grid.y` is the activation row**: one block covers 8 output rows of *one* token row and re-reads that row-group's weights. Measured: **27,951 launches per
+chunk**, mean `grid.y` **19.04**, Σ rows = 3 projections × 4,480 top-10 assignments × 48 layers = **594.5 GB of weight reads per chunk** (floor if each touched expert
+were read once: **25.9 GB**; each touched expert is read **23.1×**, with 194 experts hit per layer). **But it is not HBM traffic:** mem util **4.5 % mean / 14.5 % max**
+against **SM util 100 %**, i.e. ~19 GB/s of DRAM — the 594 GB is largely **L2-served**, the same mechanism stage 53 recorded (a 0.92 MB slice hits L2 across its ~23
+rows), which is exactly why token-tiling *alone* made the family 2.3 % **slower**.
+
+**2. The 0.09 % of peak is one kernel family, and it is a GEMV:**
+
+| family | ms/chunk | % of kernel time | achieved | % of peak |
+|---|---:|---:|---|---|
+| **`gemv_nvfp4_f32_split_rows`** (routed experts) | **3,165.2** | **84.4 %** | 668 GFLOP/s | **0.35 % of 192.5 TF NVFP4**, 2.8 % of one card's ~23.7 TF fp32 FFMA |
+| `gemv_fp8_rows_tiled_f32x` (dense, tiled) | 326.7 | 8.7 % | 9.72 TFLOP/s | ~10 % of ~96 TF FP8 |
+| `moe_silu_mul` | 188.9 | 5.0 % | 8.7 GB/s | launch-bound: 9,365 launches × 20.1 µs |
+| `model_inject` | 45.1 | 1.2 % | — | — |
+| `attn_prefill_mma` | 10.0 | 0.27 % | — | — |
+
+The routed family is **45 % of the whole forward**. If it ran as a **tensor-core GEMM at 30 % of the FP4 peak** it would cost **36.6 ms instead of 3,165** — that single
+change is the 56 tok/s.
+
+**3. Launch shapes:** `gemv_nvfp4_f32_split_rows` `{n/8 × m}` / 64 threads — **1 token row per block**, 115 KB of weights per block; the dense tiled family is `{28 × 8}` /
+256 threads with **16 token rows per block**. So the dense path already knows how to do this and the expert path does not.
+
+**4. No fix attempted, correctly.** The window went on the inventory plus two `ncu` attempts; ncu **profiled zero kernels** on both (8.5 and ~6 min) under this
+embedded-cubin/module-load arrangement — a tooling gap recorded rather than worked around, since the audit-based numbers stand on their own.
+
+**5. Wall voided, reported not quoted:** three runs all voided on `load_average.one` drift (2.380→1.740, 2.170→1.600 — the lane's own builds decaying); each printed
+`whole forward 14.8 ms/token` at the audit's inflation, so **family shares are the load-bearing numbers and the wall is not quoted**.
+
+**The conclusion, which replaces my hypothesis:** prefill is not 50× off because it re-reads weights from HBM. It is 86× off on **one family because that family is a
+GEMV** — one token row per 64-thread block, FFMA accumulation — being asked to do a GEMM's work. Token-tiling alone does not fix it (stage 53 measured −2.3 %), because
+the weights were already L2-resident; **the tile has to arrive together with the block-scaled MMA in the block**, so the arithmetic becomes 4-bit tensor-core
+accumulation instead of FFMA.
