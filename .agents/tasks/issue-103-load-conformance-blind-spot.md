@@ -57,3 +57,15 @@ pipeline is the side that decides capacity, so an over-count invites spurious re
 - `load_conformance` visible to `real_checkpoint_gate.py` and run by `tools/gate.sh`.
 - Full gate green on a **clean env** and on a **realistic ambient env** (the ambient one is where it is red today).
 - Ids unchanged.
+
+## SCOPE NOW (after the determination) — small, ~45 min
+1. **Derive, don't hardcode**: replace `CHECKPOINT_ON_DEVICE = 23,808,182,016` and `REPLICA_DENSE_EXTRA = 1,802,895,360` with values computed from the live manifest
+   — `totals.tensor_bytes` minus `convertedBytesFreed()` per rank, and the converted replica delta — so the constants cannot go stale again. Keep a test that would
+   fail if the derivation silently degrades to a hard-coded literal.
+2. **Register the file**: it names `INFERNO_MODEL_DIR` but not `shard_load_enabled`, and `real_checkpoint_gate.py::discover()` requires both tokens, so no gate step
+   has ever run it. Add the marker and the table entry; the negative control is that the gate goes **red** if the derivation is reverted to the old constant.
+3. **Sweep for the pattern**, because two of tonight's three blind spots were the same shape — tests hard-coding **BF16-era byte totals** that went stale when
+   `I-089` flipped dense E4M3 to default. Grep every test for byte literals in the 1e9–1e11 range and for `141,769,216`-class per-layer constants, and say for each
+   whether it is (a) derived, (b) BF16-era and stale, or (c) a genuine invariant that must match the checkpoint byte for byte. Fix the (b)s; leave the (c)s alone
+   with the reason recorded.
+4. Ids unchanged; clean-env and ambient-env gates green.
