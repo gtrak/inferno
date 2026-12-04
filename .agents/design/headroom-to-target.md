@@ -93,8 +93,22 @@ multi-rank EP execution path, and the DRAM/CPU tier as a *residency* rung. What 
   L5 idea (compute cold experts on the idle CPU: 14 invocations/token × 2.4 MB from DDR4 at ~40 GB/s) rather than PCIe→VRAM→GPU.
 - **Layer-sharded KV (I-042)** is still required for any 262,144 measurement, independent of residency.
 
-So the ranked path to 150 is now: **device-side dispatch + graphs** (the skill's #2, and 26–30 ms of exposed host time) → **MTP** (#3, the multiplier
-past the byte floor) → **hit-rate/offload efficiency** (the 33.4 ms fetch). EP=4 residency is parked, not rejected.
+**CORRECTED BY MEASUREMENT (stage 67, I-098).** That paragraph was wrong about the readback. A route audit that splits the 540–630 µs into copy, sync and
+device span shows the **copy is 1 µs**; the rest is the host blocking in `cuStreamSynchronize` while the **device finishes its own layer**, with
+**sync < span on 47 of 48 layers** — the host is *ahead* of the device, not behind it. So the readback sits **inside** the 42–56 ms device span rather than on
+top of it, and removing it hands back nothing. That is stage 51's lesson re-measured (host-blocked time is not wall time), and it was repeated here anyway.
+
+Measured decomposition: **75.7 ms = 42.27 kernels + 17.3 fetch exposed + ~16 ms of per-layer host work the device does not cover**, of which **13.4 ms is the
+tier's host-side assembly alone**. Graphs attack launch issue, not that assembly.
+
+Also corrected: **MTP's draft pass is 867.0 MB per token, not 55.6 MB** (23.2 % of the step, not 1.5 %), because a draft needs its own read of the shared
+`lm_head`, which is **73.4 %** of the pass. k=1 is 1.08× at 70 % acceptance, hard ceiling **1.27×**; a restricted 32k draft vocabulary cuts the pass to
+314.3 MB. So MTP is a multiplier **conditional on pruning the draft head** — the skill's own recorded remedy, and the one thing this checkpoint does not
+ship.
+
+Ranked path to 150, revised: **fix the dead host-launch instrument** (the only thing that measures the 16 ms) → **the 13.4 ms tier assembly** (graph-proof) →
+**the 17.3 ms exposed fetch** (EP=4 divides it four ways; I-097, queued) → graphs for launch issue → **MTP with a pruned draft vocab**, gated on
+`mtp-feasibility.md` §7. EP=4 residency stays parked, not rejected.
 
 ### Clarification from the user (2026-12-03): basalt is **pipeline-split**, not EP, with a hot expert cache
 Its expert-parallel path exists but is **not tuned for this hardware**. So the bar we are chasing was reached by splitting **layers** across cards and
