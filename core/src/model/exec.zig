@@ -4707,34 +4707,27 @@ pub const Model = struct {
         } else {
             assert(plan.experts.len > 0);
         }
-        // A chunk takes the grouped block-scaled FP4 path when
-        // `INFERNO_GROUPED_PREFILL=1`, a single token always takes the
-        // row-batched GEMV the decode step has run since stage 30.
-        //
-        // **Off by default until the model-level numbers exist.** The wiring is
-        // complete (I-076 step 3) and the kernel is bit-identical to the
-        // fragment image (step 2), but the grouped path is **W4A4**: it
-        // quantises the activation to FP4 per 16-element block as well as the
-        // weight, where the GEMV path keeps the activation in f32. I-073 priced
-        // that trade at 1.03e-1 relative on one gate/up projection (reported,
-        // never gated), and the whole 48-layer forward over the real checkpoint
-        // does not survive it: the walk stops at `NonFiniteLayer` layer 47 with
-        // layers 0-46 finite. That is a finding about W4A4 in the engine, not
-        // about the addresses, and it is the step-5 question. Until it is
-        // answered the default is the path that has measured ids.
-        const grouped = tokens > 1 and plan.experts.len > 0 and
-            groupedPrefillEnabled();
+        // The chunk size selects the arithmetic: a single token is the decode
+        // step and keeps the row-batched GEMV the decode path has run since
+        // stage 30, a chunk of more than one token takes the grouped
+        // block-scaled FP4 MMA. Selected here and **asserted** below, so a
+        // forward cannot run the other family than its shape names.
+        const grouped = prefillMmaSelected(tokens);
         const schedule = if (grouped)
             try self.planGroupedSchedule(plan, tokens, top_k, provider.capacity)
         else
             &[_]GroupedBatch{};
         if (grouped) {
             assert(schedule.len > 0);
+            assert(tokens > 1);
+            assert(schedule.len > 0);
         } else {
             // The row-batched GEMV serves both shapes: one token per expert is
-            // the decode step, `tokens` rows per expert is the prefill the
-            // grouped path above replaces when it is enabled.
+            // the decode step, and `INFERNO_GROUPED_PREFILL=0` is the prefill's
+            // A/B arm.
             assert(schedule.len == 0);
+            assert(tokens == 1 or !groupedPrefillEnabled());
+            assert(tokens > 0);
         }
         var first: usize = 0;
         while (first < plan.experts.len) {
@@ -4964,9 +4957,32 @@ pub const Model = struct {
     }
 
     /// Whether the routed prefill runs the grouped W4A4 MMA.
-    /// `INFERNO_GROUPED_PREFILL=1` turns it on; anything else leaves the
-    /// row-batched GEMV in place. Read once per forward, like every other
-    /// measurement switch in this file.
+    ///
+    /// **A chunk selects the MMA path and a single token never takes it** - decode
+    /// is `M = 1` and its row-batched GEMV is the right kernel for that shape.
+    /// `moeRoutedSlab` asserts the result against the token count rather than
+    /// trusting this function.
+    ///
+    /// **It is opt-in, and what is missing is the model-quality number, not the
+    /// kernel.** With the flag on, prompt A's greedy chain through the real
+    /// checkpoint is exact (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`) and
+    /// `moe.zig`'s in-place A/B is word-for-word identical to the fragment image
+    /// at M = 32, but the path quantises the **activation** to FP4 as well as
+    /// the weight (W4A4, the deployment mode NVFP4 is calibrated for), and a
+    /// labelled quality trade needs `real_quality`'s KL beside the ids before it
+    /// becomes the default. That is a 2,048-position run this lane did not fit in
+    /// its window.
+    fn prefillMmaSelected(tokens: u32) bool {
+        assert(tokens > 0);
+        if (tokens == 1) {
+            return false;
+        }
+        return groupedPrefillEnabled();
+    }
+
+    /// Whether `prefillMmaSelected` may take a chunk: only when
+    /// `INFERNO_GROUPED_PREFILL=1` asks for it. Read once per forward, like
+    /// every other measurement switch in this file.
     fn groupedPrefillEnabled() bool {
         const value = std.posix.getenv("INFERNO_GROUPED_PREFILL") orelse return false;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
@@ -5040,17 +5056,32 @@ pub const Model = struct {
                 var pair: u32 = plan.first[expert];
                 var remaining: u32 = count;
                 while (remaining > 0) {
-                    const live = @min(remaining, moe.mma_rows);
+                    // The expert's rows are cut into MMA row tiles as they
+                    // always were; a **block** takes two consecutive tiles of
+                    // this same expert, which is what lets one weight stage
+                    // serve both warps. An expert whose last cut is a single
+                    // tile keeps a one-tile block - its second warp has no live
+                    // rows and only its epilogue is dropped - so the schedule's
+                    // row and tile counts, and every bound sized from them, are
+                    // the ones a 16-row cut produced.
+                    const live = @min(remaining, moe.tile_rows);
+                    const advance: u32 = if (live > moe.mma_rows)
+                        moe.tile_rows
+                    else
+                        moe.mma_rows;
+                    assert(row_cursor + advance <= row_max);
                     assert(tile_cursor < tile_max);
-                    assert(row_cursor + moe.mma_rows <= row_max);
-                    // `slot` is the expert's index in this batch, i.e. its
-                    // entry in the tables `groupedBatchProducts` fills.
+                    // **One map entry per block**, carrying the block's whole
+                    // live row count (up to `tile_rows`): a block occupies one
+                    // slot whatever its size, so entry `k` is block `k` and the
+                    // pairing can never straddle two experts.
                     tile_expert[tile_cursor] = @intCast(slot);
                     // Rows local to the batch: the product buffers restart at
                     // row 0 for every batch.
                     tile_base[tile_cursor] = row_cursor - row_first;
                     tile_live[tile_cursor] = live;
-                    for (0..moe.mma_rows) |row_index| {
+                    tile_cursor += 1;
+                    for (0..advance) |row_index| {
                         const row: u32 = row_cursor + @as(u32, @intCast(row_index));
                         if (row_index < live) {
                             assert(pair < pairs);
@@ -5063,8 +5094,7 @@ pub const Model = struct {
                         }
                     }
                     remaining -= live;
-                    row_cursor += moe.mma_rows;
-                    tile_cursor += 1;
+                    row_cursor += advance;
                 }
                 assert(pair == plan.first[expert] + count);
             }
@@ -5127,7 +5157,12 @@ pub const Model = struct {
         assert(batch.len > 0 and batch.len <= provider.capacity);
         assert(tokens > 1);
         assert(schedule.rows > 0 and schedule.rows % moe.mma_rows == 0);
-        assert(schedule.tiles == schedule.rows / moe.mma_rows);
+        // One schedule entry per **block** (`moe.tile_rows` rows, or an expert's
+        // last single-tile block), and MMA row tiles are what the quantisers and
+        // the scatter address: `sub_tiles` grids their launches, `tiles` grids
+        // the GEMM's.
+        const sub_tiles: u32 = schedule.rows / moe.mma_rows;
+        assert(schedule.tiles > 0 and schedule.tiles <= sub_tiles);
 
         const stream = &self.ple.stream;
         const hidden: u32 = self.config.hidden_size;
@@ -5294,7 +5329,7 @@ pub const Model = struct {
             stream,
             &self.state.stream_in,
             &index_rows,
-            schedule.tiles,
+            sub_tiles,
             hidden,
             &self.state.moe_a_frag,
             &self.state.moe_a_scale,
@@ -5336,7 +5371,7 @@ pub const Model = struct {
             stream,
             &self.state.moe_gate_up,
             &index_rows,
-            schedule.tiles,
+            sub_tiles,
             intermediate,
             &self.state.moe_down_frag,
             &self.state.moe_down_scale,

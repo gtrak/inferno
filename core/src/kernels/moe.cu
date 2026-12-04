@@ -65,6 +65,22 @@ constexpr int omma_n_tiles = tile_n / omma_n;
 constexpr int threads_per_block = warp_size;
 constexpr int stages = 3;
 
+// The **in-place** grouped GEMM's block: two MMA row tiles (32 gathered rows) of
+// one expert against one 64-column strip, two warps, and **one** weight stage
+// shared by both.
+//
+// The weight stage is what a block pays for and the row tile is what it earns
+// against it: at a 448-token chunk an expert serves ~23 rows, so a 16-row block
+// fetches its 64-column strip of the expert's packed slab for 16 rows' worth of
+// MMA and the second 16 rows fetch it again. Sharing the stage doubles the
+// arithmetic per byte fetched and puts two warps on the MMA pipe instead of one,
+// which is the difference between a GEMV's arithmetic intensity and a GEMM's.
+// The tile is 32 rather than 64 because the rows are what the *router* gives an
+// expert: padding 23 rows to 64 would spend 2.8x the MMA to save bytes the
+// stage already amortises.
+constexpr int inplace_m_tiles = 2;
+constexpr int inplace_threads = inplace_m_tiles * warp_size;
+
 // B fragment words one 64-column block consumes per 64-deep k step.
 constexpr int b_stage_words = omma_n_tiles * warp_size * omma_b_words;
 constexpr int b_scale_stage_words = omma_n_tiles * omma_n;
@@ -100,6 +116,10 @@ static_assert(b_chunks == threads_per_block * 4,
               "four 16 B chunks per thread per stage");
 static_assert(b_scale_stage_words == threads_per_block * 2,
               "two scale words per thread per stage");
+static_assert(b_chunks == inplace_threads * 2,
+              "two 16 B weight chunks per thread per in-place stage");
+static_assert(b_scale_stage_words == inplace_threads,
+              "one scale word per thread per in-place stage");
 static_assert(nvfp4_scale_bytes == 4, "one ue4m3 x4 scale word per lane");
 static_assert(router_warps * warp_size == router_threads, "router block size");
 static_assert(bf16_slab_chunks == 2 * router_threads,
@@ -843,25 +863,25 @@ __device__ __forceinline__ void prefetch_b(uint32_t *dst, uint32_t *dst_scale,
 // Requires `k_cols % 32 == 0` (16 B-aligned packed rows) and `k_cols % 64 == 0`
 // (4 B-aligned scale rows); `moe.zig`'s launcher asserts both.
 struct b_inplace_offsets {
-    // Packed byte offset of each of the lane's four 16 B chunks, and the shared
+    // Packed byte offset of each of the thread's two 16 B chunks, and the shared
     // memory word each lands in.
-    int64_t weight[4];
-    int32_t word[4];
-    // The same for the lane's two scale words, whose stage index is the
+    int64_t weight[2];
+    int32_t word[2];
+    // The same for the thread's one scale word, whose stage index is the
     // column's offset from the block's first column.
-    int64_t scale[2];
+    int64_t scale;
 };
 
-// The lane's addresses inside one 64-column block: the block geometry, not the
+// The thread's addresses inside one 64-column block: the block geometry, not the
 // k step, so they are computed once per block and the per-stage work is one
 // add. Nothing here depends on the k tile.
 __device__ __forceinline__ b_inplace_offsets
-b_inplace_lane_offsets(int n_tile0, int k_cols, int lane) {
+b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
     b_inplace_offsets offsets;
     const int n_first = n_tile0 * omma_n;
     const int64_t packed_row_bytes = k_cols / 2;
-    for (int index = 0; index < 4; ++index) {
-        const int chunk = lane + index * warp_size;
+    for (int index = 0; index < inplace_m_tiles; ++index) {
+        const int chunk = thread + index * inplace_threads;
         const int column = chunk / 2;
         const int half = chunk % 2;
         offsets.weight[index] =
@@ -870,34 +890,29 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int lane) {
         offsets.word[index] = half * (b_stage_words / 2) + column * 4;
     }
     const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
-    offsets.scale[0] =
-        static_cast<int64_t>(n_first + lane) * scale_row_bytes;
-    offsets.scale[1] =
-        static_cast<int64_t>(n_first + lane + warp_size) * scale_row_bytes;
+    offsets.scale = static_cast<int64_t>(n_first + thread) * scale_row_bytes;
     return offsets;
 }
 
-// One stage of the in-place B pipeline: the k tile moves each of the lane's
+// One stage of the in-place B pipeline: the k tile moves each of the thread's
 // addresses by 32 packed bytes (or four scale bytes), so a stage is one add per
 // chunk and nothing more.
 __device__ __forceinline__ void prefetch_b_inplace(
     uint32_t *dst, uint32_t *dst_scale, const char *weight_base,
     const char *scale_base, const b_inplace_offsets &offsets, int k_tile,
-    int lane) {
+    int thread) {
     const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
-    for (int index = 0; index < 4; ++index) {
+    for (int index = 0; index < inplace_m_tiles; ++index) {
         cp_async16(&dst[offsets.word[index]],
                    weight_base + offsets.weight[index] + k_byte);
     }
     // One scale word per column, in column order: the stage's index *is* the
     // column's offset from `n_first`, so no permutation applies here at all.
     const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
-    cp_async4(&dst_scale[lane], scale_base + offsets.scale[0] + scale_byte);
-    cp_async4(&dst_scale[lane + warp_size],
-              scale_base + offsets.scale[1] + scale_byte);
+    cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
 }
 
-extern "C" __global__ void __launch_bounds__(threads_per_block)
+extern "C" __global__ void __launch_bounds__(inplace_threads)
 moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ a_scale_frag,
                          const int64_t *__restrict__ expert_weight,
@@ -907,20 +922,33 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const int *__restrict__ tile_row_base,
                          const int *__restrict__ tile_rows_live,
                          float *__restrict__ c, int n_cols, int k_cols,
-                         int c_row_stride, int c_first) {
+                         int c_row_stride, int c_first, int tiles) {
     __shared__ uint32_t b_stage[stages][b_stage_words];
     __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
 
-    const int lane = threadIdx.x;
-    const int row_tile = blockIdx.y;
-    const int expert = tile_expert[row_tile];
+    const int thread = threadIdx.x;
+    const int lane = thread % warp_size;
+    const int warp = thread / warp_size;
+    // One tile-map entry per MMA row tile. The block's own outline is in the map
+    // rather than in an extra argument: an entry is **paired** with the next one
+    // exactly when that one names the same expert at the next tile row, which is
+    // how the schedule lays out an expert's run of tiles. A paired block serves
+    // both warps from one weight stage; an unpaired one is an expert's last odd
+    // tile, where the second warp has no rows and only its epilogue is dropped.
+    // `paired` is uniform across the block, so the `__syncthreads()` in the
+    // pipeline below is reached by every thread that has not returned.
+    const int expert = tile_expert[blockIdx.y];
     if (expert < 0) {
         return;
     }
-    const int row_base = tile_row_base[row_tile];
-    const int rows_live = tile_rows_live[row_tile];
+    // **One tile-map entry per block**, carrying the block's whole live row
+    // count: this warp's rows are its own 16-row half of it, and a block whose
+    // second half is padding still runs the pipeline - the weight stage and the
+    // copies are the block's - dropping only that warp's epilogue.
+    const int rows_here = tile_rows_live[blockIdx.y] - warp * omma_m;
+    const int rows_live = rows_here > 0 ? rows_here : 0;
+    const int row_base = tile_row_base[blockIdx.y] + warp * omma_m;
     const int k_tiles = k_cols / omma_k;
-    const int n_tiles = n_cols / omma_n;
     const int n_tile0 = blockIdx.x * omma_n_tiles;
 
     // The one indirection the packed slab needs: this block's expert base, in
@@ -936,7 +964,9 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
     // the two base pointers. It multiplies the epilogue and no product.
     const float scale2 = expert_scale2[expert];
     const b_inplace_offsets offsets =
-        b_inplace_lane_offsets(n_tile0, k_cols, lane);
+        b_inplace_lane_offsets(n_tile0, k_cols, thread);
+    // This warp's A-fragment row tile: `a_frag` holds one 16-row tile per
+    // `k_tiles` steps.
     const int64_t a_tile_index =
         static_cast<int64_t>(row_base / omma_m) * k_tiles;
     const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
@@ -944,7 +974,7 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
     for (int stage = 0; stage < stages - 1; ++stage) {
         if (stage < k_tiles) {
             prefetch_b_inplace(b_stage[stage], b_scale_stage[stage],
-                               weight_base, scale_base, offsets, stage, lane);
+                               weight_base, scale_base, offsets, stage, thread);
         }
         cp_async_commit();
     }
@@ -963,7 +993,7 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
         if (prefetch < k_tiles) {
             prefetch_b_inplace(b_stage[prefetch % stages],
                                b_scale_stage[prefetch % stages], weight_base,
-                               scale_base, offsets, prefetch, lane);
+                               scale_base, offsets, prefetch, thread);
         }
         cp_async_commit();
 
@@ -987,6 +1017,9 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
         }
     }
 
+    if (rows_live <= 0) {
+        return;
+    }
     const int row_low = row_base + lane / 4;
     const int column = blockIdx.x * tile_n + 2 * (lane % 4);
     for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {

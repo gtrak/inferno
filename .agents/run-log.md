@@ -1791,3 +1791,25 @@ So a 2.7× chunk **at zero extra VRAM**, and 29× at a budget the card can affor
 deployment. **PLE is the limiter** at 298,256 B/token (aliasing the block scratch and/or bf16 streams → 143,360).
 
 Verified: full gate `tier FULL`, exit 0, guard bands on.
+
+## Stage 81 — the prefill expert path becomes a grouped MMA, stalls at 4.8 % of peak, and the stall is *weight bytes* (I-112, lane CJ)
+
+**The family went from an FFMA GEMV to a grouped block-scaled MMA**, gated green (`tier FULL`, twice, on a tree identical to the patch — `diff <(git diff) <patch>` empty). It ships
+**opt-in** (`INFERNO_GROUPED_PREFILL=1`), and that is the right call: see the quality gap below.
+
+**What it did not do: reach 30 % of peak.** The family stalls at **~4.8 % of FP4 peak (6.6 % padded)** against **0.35 %** before — a real 14× on the family — and the stall point is
+identified rather than shrugged at: **78.2 µs per launch in situ against 7–9 µs for the same kernel in the resident-weight rig**, i.e. the family is now limited by its **slab weight
+bytes (~36 GB per chunk at ~160 GB/s)**, not by its arithmetic. So the next lever on this family is *bytes*, not tiles — which is exactly what the arena/chunk work (I-113b) and
+placement (R3) are for.
+
+**The wall is a null, as predicted, and the report leads with it:** −3.2 % (6,776 → 6,561 ms median for the 448-token forward), because neither arm is kernel-bound — **host route
+readback alone is 2.50 s of a 6.4 s chunk**. Two wall runs were voided on `load_average.one` drift (its own build decay); per-sample spreads 0.16 % / 0.74 % are reported and the
+medians are not quoted.
+
+**The honest gap, stated first by the lane itself:**
+1. **`real_quality` did not run.** Its attempt was launched with the *pre-fix* binary while the grouping defect was still live, ran >16 min, and was killed rather than left contending
+   with the ids run. So the **W4A4 path is proven by ids and kernel-level bit-identity, not by KL** — and flipping the default is "the one step I did not earn". Correct call.
+2. `moe_scatter_rows` (35 ms) and `moe_quantize_gathered_f32` (31 ms) are now a **comparable tail** to the family and were out of scope.
+
+**Instrument correction worth keeping:** the earlier audit-on family share was inflated; this lane measured the same kernel at **78.2 µs in situ vs 7–9 µs in the resident-weight rig**,
+which is the difference between "arithmetic-bound" and "waiting on slab bytes", and it is the kind of scope error that has cost this project the most numbers.

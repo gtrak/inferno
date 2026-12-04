@@ -87,8 +87,30 @@ pub const nvfp4_k: u32 = 64;
 /// Weights sharing one ue4m3 scale.
 pub const nvfp4_block: u32 = 16;
 
-/// Rows one MMA covers, i.e. the expert row-padding granularity.
+/// Rows one MMA covers: the A-fragment tile, the activation quantiser's grid
+/// granularity and `pack_nvfp4`'s fragment layout are all indexed by this.
 pub const mma_rows: u32 = 16;
+
+/// Rows one **in-place grouped GEMM block** covers: two MMA row tiles of one
+/// expert, against one 64-column strip, sharing one weight stage.
+///
+/// The weight stage is what a block fetches and the row tile is what it earns
+/// against it. At a 448-token chunk an expert serves ~23 gathered rows, so a
+/// 16-row block paid for the expert's packed slab and got one MMA row tile out
+/// of it; two row tiles per block doubles the arithmetic per byte fetched and
+/// puts two warps on the MMA pipe. It stays at 32 rather than 64 because the
+/// rows are what the **router** gives an expert: padding 23 rows to 64 spends
+/// 2.8x the MMA to save bytes the shared stage already amortises, while 32
+/// pads 23 to 32 (1.39x).
+pub const tile_rows: u32 = mma_rows * 2;
+
+/// Threads per in-place grouped GEMM block: one warp per MMA row tile.
+pub const tile_threads: u32 = grouped_threads * (tile_rows / mma_rows);
+
+/// MMA row tiles one in-place grouped GEMM block covers. The schedule writes
+/// **one tile-map entry per block** carrying all of them, so `tiles` in a launch
+/// is a block count and a block's map slot is `blockIdx.y`.
+pub const tiles_per_block: u32 = tile_rows / mma_rows;
 
 /// The gather's padding marker (`moe.cu`'s `row_invalid`): a gathered row no
 /// pair owns. `moe_quantize_gathered` and `moe_silu_quantize` write zeros for
@@ -307,9 +329,12 @@ pub fn paddedExperts(n_experts: u32) u32 {
 
 /// Row tiles the grouped GEMM may need for `tokens`, padded per hit expert.
 ///
-/// The true count is `sum ceil(count_e / 16)`; this bound adds one padding tile
-/// for every expert that can be hit, which is enough to size the buffers and the
-/// launch grid without a device-to-host round trip.
+/// The true count is `sum ceil(count_e / 16)`: an expert's gathered rows are cut
+/// into MMA row tiles, and a block takes **two consecutive tiles of the same
+/// expert** (one weight stage serves both), so a block is only half full at an
+/// expert's last odd tile. Pairing the tiles that already exist is what keeps
+/// this bound - and every buffer, chunk and reservation sized from it -
+/// unchanged: the block is a bound on concurrency, not a new padding rule.
 pub fn tilesUpper(tokens: u32, top_k: u32, n_experts: u32) u32 {
     assert(tokens > 0);
     assert(top_k > 0);
@@ -966,6 +991,7 @@ pub fn launchGroupedGemmInPlace(
     var contraction: i32 = @intCast(k_cols);
     var row_stride: i32 = @intCast(output_row_stride);
     var column_first: i32 = @intCast(output_first);
+    var tile_count: i32 = @intCast(tiles);
     var arguments = [_]?*anyopaque{
         &a_frag_pointer,
         &a_scale_pointer,
@@ -980,10 +1006,11 @@ pub fn launchGroupedGemmInPlace(
         &contraction,
         &row_stride,
         &column_first,
+        &tile_count,
     };
     try kernels.grouped_gemm_inplace.launch(
         .{ n_cols / dense_columns, tiles, 1 },
-        .{ grouped_threads, 1, 1 },
+        .{ tile_threads, 1, 1 },
         0,
         stream.handle,
         &arguments,
@@ -4679,8 +4706,10 @@ test "the MoE block matches the fp32 oracle at the real shape" {
 // ---------------------------------------------------------------------------
 
 /// Rows one grouped tile covers: the production per-expert M of a prefill
-/// chunk rounded to the MMA's row granularity.
-const ab_rows: u32 = 16;
+/// chunk rounded to the MMA's row granularity - two MMA row tiles, because one
+/// weight stage serves both and the A/B has to cover the shared stage.
+const ab_tiles: u32 = tiles_per_block;
+const ab_rows: u32 = ab_tiles * mma_rows;
 
 /// Timing samples per path, median reported.
 const ab_samples: u32 = 9;
@@ -4742,9 +4771,9 @@ const InPlaceAb = struct {
             .k = k,
             .x = try allocateElements(typed.Bf16, @as(u64, ab_rows) * k),
             .row_index = try allocate(@as(u64, ab_rows) * 4),
-            .tile_expert = try allocate(4),
-            .tile_row_base = try allocate(4),
-            .tile_rows_live = try allocate(4),
+            .tile_expert = try allocate(@as(u64, ab_tiles) * 4),
+            .tile_row_base = try allocate(@as(u64, ab_tiles) * 4),
+            .tile_rows_live = try allocate(@as(u64, ab_tiles) * 4),
             .a_frag = try allocateTypedBytes(
                 typed.Fp4Pair,
                 pack_nvfp4.activationFragmentWords(ab_rows, k) * 4,
@@ -4778,18 +4807,13 @@ const InPlaceAb = struct {
             row.* = @intCast(index);
         }
         try uploadAt(stream, &rig.row_index, 0, std.mem.sliceAsBytes(rows[0..]));
-        var expert: [1]u32 = .{0};
-        var row_base: [1]u32 = .{0};
-        var rows_live: [1]u32 = .{ab_rows};
-        try uploadAt(stream, &rig.tile_expert, 0, std.mem.sliceAsBytes(expert[0..]));
-        try uploadAt(stream, &rig.tile_row_base, 0, std.mem.sliceAsBytes(row_base[0..]));
-        try uploadAt(stream, &rig.tile_rows_live, 0, std.mem.sliceAsBytes(rows_live[0..]));
+        try rig.uploadMap(stream, .in_place);
         try launchQuantizeGathered(
             &harness.kernels,
             stream,
             &rig.x,
             &rig.row_index,
-            1,
+            ab_rows / mma_rows,
             k,
             &rig.a_frag,
             &rig.a_scale,
@@ -4839,8 +4863,46 @@ const InPlaceAb = struct {
         rig.x.raw.free();
     }
 
-    /// One launch of the grouped GEMM, reading `path`'s copy of the weights.
+    /// The tile map each path reads.
+    ///
+    /// The in-place block takes **one entry per block** - 32 rows, the shared
+    /// weight stage - while the fragment kernel takes one per 16-row tile, so the
+    /// two paths need different maps over the same rows and the same expert.
+    fn uploadMap(rig: *InPlaceAb, stream: *const cuda_context.Stream, path: OperandPath) !void {
+        assert(rig.n % dense_columns == 0);
+        switch (path) {
+            .in_place => {
+                const expert = [_]u32{0};
+                const row_base = [_]u32{0};
+                const rows_live = [_]u32{ab_rows};
+                try uploadAt(stream, &rig.tile_expert, 0, std.mem.sliceAsBytes(expert[0..]));
+                try uploadAt(stream, &rig.tile_row_base, 0, std.mem.sliceAsBytes(row_base[0..]));
+                try uploadAt(stream, &rig.tile_rows_live, 0, std.mem.sliceAsBytes(rows_live[0..]));
+            },
+            .fragment => {
+                const expert = [_]u32{ 0, 0 };
+                const row_base = [_]u32{ 0, mma_rows };
+                const rows_live = [_]u32{ mma_rows, mma_rows };
+                try uploadAt(stream, &rig.tile_expert, 0, std.mem.sliceAsBytes(expert[0..]));
+                try uploadAt(stream, &rig.tile_row_base, 0, std.mem.sliceAsBytes(row_base[0..]));
+                try uploadAt(stream, &rig.tile_rows_live, 0, std.mem.sliceAsBytes(rows_live[0..]));
+            },
+        }
+    }
+
+    /// `path`'s tile map, then its launch: the pair a correctness comparison
+    /// needs, because the two paths read different maps over the same rows.
     fn launch(rig: *InPlaceAb, harness: *Harness, path: OperandPath) !void {
+        assert(rig.n % dense_columns == 0);
+        assert(rig.k % nvfp4_k == 0);
+
+        try rig.uploadMap(&harness.stream, path);
+        try rig.dispatch(harness, path);
+    }
+
+    /// One launch of the grouped GEMM, reading `path`'s copy of the weights and
+    /// the map already on the device.
+    fn dispatch(rig: *InPlaceAb, harness: *Harness, path: OperandPath) !void {
         assert(rig.n % dense_columns == 0);
         assert(rig.k % nvfp4_k == 0);
 
@@ -4858,7 +4920,7 @@ const InPlaceAb = struct {
                 &rig.tile_rows_live,
                 weight_scale2,
                 &rig.out_fragment,
-                1,
+                ab_rows / mma_rows,
                 rig.n,
                 rig.k,
             ),
@@ -4890,7 +4952,11 @@ const InPlaceAb = struct {
         assert(ab_repeats >= 2);
         assert(rig.k % nvfp4_k == 0);
 
-        try rig.launch(harness, path);
+        // The map is per path, and it is *not* part of the timed work: a
+        // launch must be the kernel and nothing else, or the A/B times a host
+        // upload.
+        try rig.uploadMap(&harness.stream, path);
+        try rig.dispatch(harness, path);
         try harness.stream.synchronize();
         const start = try cuda_context.Event.create();
         defer start.destroy();
@@ -4901,7 +4967,7 @@ const InPlaceAb = struct {
         for (&samples) |*sample| {
             try start.record(&harness.stream);
             for (0..ab_repeats) |_| {
-                try rig.launch(harness, path);
+                try rig.dispatch(harness, path);
             }
             try end.record(&harness.stream);
             try end.synchronize();
@@ -5625,8 +5691,11 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     defer harness.close();
     const stream = &harness.stream;
 
-    const tokens: u32 = 2 * ab_rows;
-    const tiles: u32 = tokens / ab_rows;
+    // Two experts, one **block** each: `tile_rows` gathered rows per expert, cut
+    // into the two MMA row tiles the block shares a weight stage between.
+    const rows_per_expert: u32 = ab_rows;
+    const tokens: u32 = 2 * rows_per_expert;
+    const tiles: u32 = tokens / mma_rows;
     const width: u32 = 2 * expert_intermediate;
     const experts = [_]u32{ 3, 77 };
     const scales_2 = [_]f32{ weight_scale2, weight_scale2 * 3.0 };
@@ -5660,7 +5729,13 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     var gen = Generator.init(input_seed ^ 0x1_077);
     fillMatrix(&gen, scratch_rows, hidden_size, 0.02);
     roundToBf16(scratch_rows);
-    const gather = [_]u32{ 5, 0, 9, 3, 7, 1, 15, 12, 8, 2, 11, 4, 14, 6, 13, 10, 21, 17, 30, 19, 24, 16, 28, 18, 23, 22, 26, 20, 29, 25, 27, 31 };
+    const gather = blk: {
+        var values: [tokens]u32 = undefined;
+        for (&values, 0..) |*value, index| {
+            value.* = @intCast((index * 37 + 11) % tokens);
+        }
+        break :blk values;
+    };
     try std.testing.expectEqual(tokens, @as(u32, @intCast(gather.len)));
 
     // The engine's dtype: `state.stream_in` is f32 and the grouped quantiser is
@@ -5693,14 +5768,14 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     var row_index = try allocate(@as(u64, tokens) * 4);
     defer row_index.free();
     try uploadAt(stream, &row_index, 0, std.mem.sliceAsBytes(gather[0..]));
-    const tile_expert = [_]u32{ 0, 1 };
-    const tile_row_base = [_]u32{ 0, ab_rows };
-    const tile_live = [_]u32{ ab_rows, ab_rows };
-    var tile_expert_buffer = try allocate(2 * 4);
+    const tile_expert = [_]u32{ 0, 0, 1, 1 };
+    const tile_row_base = [_]u32{ 0, mma_rows, rows_per_expert, rows_per_expert + mma_rows };
+    const tile_live = [_]u32{ mma_rows, mma_rows, mma_rows, mma_rows };
+    var tile_expert_buffer = try allocate(tiles * 4);
     defer tile_expert_buffer.free();
-    var tile_row_base_buffer = try allocate(2 * 4);
+    var tile_row_base_buffer = try allocate(tiles * 4);
     defer tile_row_base_buffer.free();
-    var tile_live_buffer = try allocate(2 * 4);
+    var tile_live_buffer = try allocate(tiles * 4);
     defer tile_live_buffer.free();
     try uploadAt(stream, &tile_expert_buffer, 0, std.mem.sliceAsBytes(tile_expert[0..]));
     try uploadAt(stream, &tile_row_base_buffer, 0, std.mem.sliceAsBytes(tile_row_base[0..]));
@@ -5794,8 +5869,8 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
     var gemv_out = try allocate(@as(u64, tokens) * width * 4);
     defer gemv_out.free();
     for (0..capacity) |slot| {
-        const first = @as(u32, @intCast(slot)) * ab_rows;
-        const row_view = view(&row_index, first * 4, ab_rows * 4);
+        const first = @as(u32, @intCast(slot)) * rows_per_expert;
+        const row_view = view(&row_index, first * 4, rows_per_expert * 4);
         for (0..2) |half| {
             const offset = (@as(u64, first) * width + half * expert_intermediate) * 4;
             const y_view = view(&gemv_out, offset, gemv_out.bytes - offset);
@@ -5814,7 +5889,7 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
                 width / expert_intermediate,
                 expert_intermediate,
                 hidden_size,
-                ab_rows,
+                rows_per_expert,
             );
         }
     }
@@ -5900,8 +5975,10 @@ fn reportPrefillAb(
 // rows.
 // ---------------------------------------------------------------------------
 
-/// Gathered rows this test runs: two 16-row tiles, one per expert.
-const down_tokens: u32 = 2 * ab_rows;
+/// Gathered rows this test runs: one 32-row block, i.e. two MMA row tiles, per
+/// expert - the block the shared weight stage belongs to.
+const down_rows_per_expert: u32 = ab_rows;
+const down_tokens: u32 = 2 * down_rows_per_expert;
 
 /// Rows of the buffer the scatter writes into: twice the gathered count, with
 /// the destinations occupying the upper half in reverse, so neither the base nor
@@ -6002,14 +6079,20 @@ test "the grouped down stage writes every gathered row" {
     defer harness.close();
     const stream = &harness.stream;
 
-    const tiles: u32 = down_tokens / ab_rows;
+    const tiles: u32 = down_tokens / mma_rows;
     const width: u32 = 2 * expert_intermediate;
     const capacity: usize = 2;
     const experts = [_]u32{ 3, 77 };
     // Two experts, two different per-tensor scales: the epilogue reads the
     // expert's own, so a table indexed wrongly changes the product's scale.
     const scales_2 = [_]f32{ weight_scale2, weight_scale2 * 3.0 };
-    const gather = [_]u32{ 5, 0, 9, 3, 7, 1, 15, 12, 8, 2, 11, 4, 14, 6, 13, 10, 21, 17, 30, 19, 24, 16, 28, 18, 23, 22, 26, 20, 29, 25, 27, 31 };
+    const gather = blk: {
+        var values: [down_tokens]u32 = undefined;
+        for (&values, 0..) |*value, index| {
+            value.* = @intCast((index * 37 + 11) % down_tokens);
+        }
+        break :blk values;
+    };
     try std.testing.expectEqual(down_tokens, @as(u32, @intCast(gather.len)));
 
     // Both experts' weights in the checkpoint layout - the bytes the slab tier
@@ -6084,14 +6167,14 @@ test "the grouped down stage writes every gathered row" {
     var row_index = try allocate(@as(u64, down_tokens) * 4);
     defer row_index.free();
     try uploadAt(stream, &row_index, 0, std.mem.sliceAsBytes(gather[0..]));
-    const tile_expert = [_]u32{ 0, 1 };
-    const tile_row_base = [_]u32{ 0, ab_rows };
-    const tile_live = [_]u32{ ab_rows, ab_rows };
-    var tile_expert_buffer = try allocate(2 * 4);
+    const tile_expert = [_]u32{ 0, 0, 1, 1 };
+    const tile_row_base = [_]u32{ 0, mma_rows, down_rows_per_expert, down_rows_per_expert + mma_rows };
+    const tile_live = [_]u32{ mma_rows, mma_rows, mma_rows, mma_rows };
+    var tile_expert_buffer = try allocate(tiles * 4);
     defer tile_expert_buffer.free();
-    var tile_row_base_buffer = try allocate(2 * 4);
+    var tile_row_base_buffer = try allocate(tiles * 4);
     defer tile_row_base_buffer.free();
-    var tile_live_buffer = try allocate(2 * 4);
+    var tile_live_buffer = try allocate(tiles * 4);
     defer tile_live_buffer.free();
     try uploadAt(stream, &tile_expert_buffer, 0, std.mem.sliceAsBytes(tile_expert[0..]));
     try uploadAt(stream, &tile_row_base_buffer, 0, std.mem.sliceAsBytes(tile_row_base[0..]));
