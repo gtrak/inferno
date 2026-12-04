@@ -4281,6 +4281,7 @@ pub const Model = struct {
                 try self.tier.prefetch(
                     moves[0..planned],
                     &self.model.exec_model.ple.stream,
+                    layer,
                 );
                 for (moves[0..planned], 0..) |move, index| {
                     self.pending[index] = .{
@@ -5255,7 +5256,11 @@ pub const Model = struct {
             // The synchronous form: this probe wants the bytes, not a
             // pipeline, so its fence is the load session's own stream and it
             // waits for every lane afterwards.
-            try tier.prefetch(moves[0..planned], &self.session.stream);
+            try tier.prefetch(
+                moves[0..planned],
+                &self.session.stream,
+                multi.no_layer,
+            );
             try tier.waitReady();
             fetch_ns = timer.read();
             slot = tier.residentSlot(address);

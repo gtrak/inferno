@@ -21,7 +21,7 @@
 //! its shard does not hold. The call order is the one the plumbing was built
 //! for: `Ranks.bringUp(options)` -> `Ranks.announcePlacement` -> per layer
 //! `ExpertTier.planLayer(selected, moves)` on the router result ->
-//! `ExpertTier.prefetch(moves)` on the rank's `prefetch` stream ->
+//! `ExpertTier.prefetch(moves, ..., layer)` on the rank's `prefetch` stream ->
 //! `ExpertTier.waitReady()` before the expert products.
 //!
 //! What is split is `mem/placement.zig`'s decision, not a new one: attention,
@@ -1112,6 +1112,93 @@ pub const no_lane: u8 = 0xff;
 /// The bounce a move that `prefetch` has not carried yet reports.
 pub const no_bounce: u8 = 0xff;
 
+/// `prefetch`'s `layer` for a caller that is not a layer walk - the
+/// synchronous probe and the tier's own tests. Such a batch is timed into the
+/// forward's totals and into no layer's row, because there is no layer.
+pub const no_layer: u32 = std.math.maxInt(u32);
+
+/// One layer's fetch during one forward: the timeline of the chain that decides
+/// how much of it the device could not hide.
+///
+/// The five points the chain is made of, in the order they happen:
+///
+/// 1. **the ids are known** - `prefetch` is entered, which on the forward's path
+///    is the host the moment after the router's readback returned (the
+///    provider's LRU planning pass, at most one route wide, is inside the
+///    offset);
+/// 2. **assembly** - `assemble_ns`, the host memcpy of the slab images
+///    (`SlabSource.fill` for a mapping-backed tier);
+/// 3. **the first copy is issued** - `first_copy_ns`, measured from (1);
+/// 4. **the first copy lands** - the lane's `landed` event;
+/// 5. **the consuming kernel starts** - the compute stream's `need` event.
+///
+/// `span_ns = precopy_ns + copy_ns` and `exposed_ns = host_exposed_ns +
+/// copy_exposed_ns` both close by construction: `precopy` is the bounding
+/// lane's `[begin, its first copy]` and `copy` its `[first copy, end]`, while
+/// `host_exposed` is the part of `exposed` the compute stream spent waiting for
+/// a lane that had **no copy queued yet** and `copy_exposed` the part it spent
+/// waiting inside a copy that was already on the wire. That split is the whole
+/// question this table exists to answer: host time in the exposed term is
+/// removable by moving the host out of the loop, transport time is not.
+pub const LayerFetch = struct {
+    /// `prefetch` calls this layer's fetch took, and slabs it fetched.
+    requests: u32 = 0,
+    moves: u32 = 0,
+    /// Host ns from the ids being known to this layer's first copy being
+    /// queued. The first request's, not the last's: it is the one the device
+    /// waits for.
+    first_copy_ns: u64 = 0,
+    /// Host ns spent assembling and queueing this layer's moves.
+    assemble_ns: u64 = 0,
+    issue_ns: u64 = 0,
+    /// Device ns, on the lane that bounded each batch: its span and the span's
+    /// two halves.
+    span_ns: u64 = 0,
+    precopy_ns: u64 = 0,
+    copy_ns: u64 = 0,
+    /// Device ns the compute stream spent waiting for this layer's fetch, and
+    /// the split of that wait into "the lane had nothing queued" and "the
+    /// lane was copying".
+    exposed_ns: u64 = 0,
+    host_exposed_ns: u64 = 0,
+    copy_exposed_ns: u64 = 0,
+};
+
+/// Layers a per-forward fetch timeline covers: the model's own count, added to
+/// at `beginFetchAttribution`.
+pub const layer_fetch_rows: usize = placement.layer_count;
+
+/// Layers `printLayerTimeline` prints: enough to name the tail of a 48-layer
+/// walk without burying the two lines that matter.
+const layers_timeline_printed: u64 = 8;
+
+/// One layer's row of the fetch timeline, as `printLayerTimeline` prints it.
+/// Free of the tier so the director stays inside the project's 70-line rule.
+fn printLayerFetchRow(layer: u32, row: LayerFetch) void {
+    assert(layer < layer_fetch_rows);
+    assert(row.requests > 0);
+
+    std.debug.print(
+        "  layer {d}: {d} moves in {d} batches, host {d} us to the first copy " ++
+            "(of which assembly {d}, issue {d}); span {d} us = precopy {d} + copy {d}; " ++
+            "exposed {d} = host {d} + copy {d}\n",
+        .{
+            layer,
+            row.moves,
+            row.requests,
+            row.first_copy_ns / 1000,
+            row.assemble_ns / 1000,
+            row.issue_ns / 1000,
+            row.span_ns / 1000,
+            row.precopy_ns / 1000,
+            row.copy_ns / 1000,
+            row.exposed_ns / 1000,
+            row.host_exposed_ns / 1000,
+            row.copy_exposed_ns / 1000,
+        },
+    );
+}
+
 /// One lane's pinned bounces, copy stream and completion events.
 ///
 /// The events have two readers and one meaning: `landed[slot]` is recorded on
@@ -1198,6 +1285,12 @@ const FetchTiming = struct {
     /// batch uses are not necessarily `0 .. n` (`prefetch` hands out lanes
     /// round-robin across batches, not from zero each time).
     lanes_used: u8,
+    /// The layer this batch's route belonged to (`no_layer` off a layer walk),
+    /// so the batch's span can be added to that layer's row of the timeline.
+    layer: u32,
+    /// Host ns from `prefetch` being entered to this batch's first copy being
+    /// queued: the assembly that has to happen before the link can start.
+    first_copy_ns: u64,
 };
 
 /// The route window's widest allowed `k`. The pool's own working set bounds
@@ -1357,6 +1450,11 @@ pub const ExpertTier = struct {
     lane_moves: [lane_count]u64,
     lane_batches: [lane_count]u64,
     lane_span_ns: [lane_count]u64,
+    /// Per layer, this forward's fetch timeline; see `LayerFetch`. Reset by
+    /// `beginFetchAttribution` and printed by `printLayerTimeline`, which is
+    /// the only reader: it exists to answer *which* layer's chain is exposed,
+    /// which the forward's totals cannot say.
+    layers: [layer_fetch_rows]LayerFetch,
     /// `assemble_ns` at the last `beginFetchAttribution`, so the printed
     /// assembly term is one forward's and not the process's.
     attribution_mark: u64,
@@ -1589,6 +1687,7 @@ pub const ExpertTier = struct {
         tier.fetch_timings_dropped = 0;
         tier.fetch_precopy_ns = 0;
         tier.fetch_copy_ns = 0;
+        tier.layers = [_]LayerFetch{.{}} ** layer_fetch_rows;
         tier.lane_moves = @splat(0);
         tier.lane_batches = @splat(0);
         tier.lane_span_ns = @splat(0);
@@ -2121,14 +2220,21 @@ pub const ExpertTier = struct {
     /// A move whose `lane` or `slot` is already set is refused: both are the
     /// pipeline's to assign, and a caller that pre-set one would make the
     /// ledger lie.
+    ///
+    /// `layer` names the layer the route belongs to so the batch's span can be
+    /// added to that layer's row of the per-forward timeline (`LayerFetch`).
+    /// `no_layer` is a caller outside a layer walk; its batches are timed into
+    /// the forward's totals and into no row.
     pub fn prefetch(
         tier: *ExpertTier,
         moves: []Move,
         compute: *const cuda_context.Stream,
+        layer: u32,
     ) TierError!void {
         assert(moves.len > 0);
         assert(tier.geometry.slab_bytes > 0);
         assert(@intFromPtr(compute.handle) != 0);
+        assert(layer == no_layer or layer < layer_fetch_rows);
 
         // The fallback fence, for a displaced slot whose read marker is not
         // armed (see `RefillOrder.compute_fence`): everything the compute
@@ -2136,9 +2242,24 @@ pub const ExpertTier = struct {
         // forward's per-slot waits below use their own markers, so this record
         // costs one event and orders nothing in the common path.
         try tier.compute_fence.record(compute);
-        const timing = tier.beginTiming();
+        // The timeline's first point: the ids are already on the host here, so
+        // this is the instant the fetch became plannable. Everything the layer
+        // pays from it to its first copy is host work the link cannot start
+        // under.
+        const requested = std.time.nanoTimestamp();
+        const row: ?*LayerFetch = if (layer == no_layer)
+            null
+        else
+            &tier.layers[layer];
+        const timing = tier.beginTiming(layer);
         if (timing != null) {
             tier.timed_moves += moves.len;
+        }
+        if (row) |layer_row| {
+            layer_row.requests += 1;
+            layer_row.moves += @intCast(moves.len);
+        } else {
+            assert(layer == no_layer);
         }
         for (moves, 0..) |*move, index| {
             const lane_index: usize = index % lane_count;
@@ -2201,7 +2322,9 @@ pub const ExpertTier = struct {
                     return SwapError.bookkeeping_inconsistent;
                 source.fill(source.user, move.fetch_slab, image) catch
                     return SwapError.slab_not_loaded;
-                tier.assemble_ns += timer.read();
+                const assembled = timer.read();
+                tier.assemble_ns += assembled;
+                if (row) |layer_row| layer_row.assemble_ns += assembled;
                 tier.assembled_fetches += 1;
                 assert(tier.assembled_fetches > 0);
             } else {
@@ -2248,11 +2371,37 @@ pub const ExpertTier = struct {
                 &bounce,
                 tier.geometry.slab_bytes,
             );
+            // The timeline's third point: this batch's first copy is now on the
+            // wire. Everything between `requested` and here - the bounce wait,
+            // the slot's reader, the assembly, the queueing - is host work the
+            // fetch paid before the link could carry a byte.
+            if (index == 0) {
+                if (timing) |entry| {
+                    entry.first_copy_ns = @as(
+                        u64,
+                        @intCast(std.time.nanoTimestamp() - requested),
+                    );
+                }
+                if (row) |layer_row| {
+                    if (layer_row.first_copy_ns == 0) {
+                        layer_row.first_copy_ns = @as(
+                            u64,
+                            @intCast(std.time.nanoTimestamp() - requested),
+                        );
+                    } else {
+                        assert(layer_row.first_copy_ns > 0);
+                    }
+                }
+            } else {
+                assert(index > 0);
+            }
             // Recorded on the lane's own stream, after the copy that read the
             // bounce: the host may refill it and the compute stream may read
             // the slot once this completes.
             try lane.landed[slot_index].record(&lane.stream);
-            tier.issue_ns += host.lap();
+            const issued = host.lap();
+            tier.issue_ns += issued;
+            if (row) |layer_row| layer_row.issue_ns += issued;
             tier.fetch_bytes += tier.geometry.slab_bytes;
         }
         if (timing) |entry| {
@@ -2340,7 +2489,7 @@ pub const ExpertTier = struct {
         assert(moves.len > 0);
         assert(tier.geometry.slab_bytes > 0);
 
-        try tier.prefetch(moves, &tier.lanes[0].stream);
+        try tier.prefetch(moves, &tier.lanes[0].stream, no_layer);
         try tier.waitReady();
     }
 
@@ -2389,8 +2538,9 @@ pub const ExpertTier = struct {
     /// ring first. Returns null when every entry is still in flight: the batch
     /// is fetched anyway and counted as unmeasured, because a dropped
     /// measurement must not become a dropped fetch.
-    fn beginTiming(tier: *ExpertTier) ?*FetchTiming {
+    fn beginTiming(tier: *ExpertTier, layer: u32) ?*FetchTiming {
         assert(tier.fetch_timings.len == fetch_timing_slots);
+        assert(layer == no_layer or layer < layer_fetch_rows);
 
         tier.drainTimings() catch |err| {
             std.log.warn("tier: fetch timing drain: {s}", .{@errorName(err)});
@@ -2400,6 +2550,8 @@ pub const ExpertTier = struct {
                 timing.live = true;
                 timing.need_set = false;
                 timing.lanes_used = 0;
+                timing.layer = layer;
+                timing.first_copy_ns = 0;
                 tier.open_timing = @intCast(index);
                 return timing;
             } else {
@@ -2504,6 +2656,14 @@ pub const ExpertTier = struct {
         }
         tier.fetch_copy_ns += copy_ns;
         var exposed_ns: u64 = end_ns;
+        // The exposure's own split, in the same device clock: the compute
+        // stream arrives at the batch's first product at `need`, and from there
+        // the wait is either on a lane that has **no copy queued yet** (the
+        // host, and everything the lane is waiting for behind it) or on a copy
+        // already on the wire (the transport). Both are fractions of `end_ns`
+        // measured from `lane_begin`, so the two add to `exposed_ns` by
+        // construction rather than by estimate.
+        var host_exposed_ns: u64 = 0;
         if (timing.need_set) {
             // `need` is on the compute stream and the lane begin on a fetch
             // lane; with the refill narrowed, either may come first, so the
@@ -2517,6 +2677,13 @@ pub const ExpertTier = struct {
             if (need_from_begin > 0) {
                 const need_ns: u64 = @intCast(need_from_begin);
                 exposed_ns = if (end_ns > need_ns) end_ns - need_ns else 0;
+                if (copy_ns == 0) {
+                    // No copy was queued at all: the whole wait is the host's.
+                    host_exposed_ns = exposed_ns;
+                } else {
+                    const queued = end_ns - copy_ns;
+                    host_exposed_ns = if (queued > need_ns) queued - need_ns else 0;
+                }
             } else {
                 assert(need_from_begin <= 0);
             }
@@ -2524,11 +2691,25 @@ pub const ExpertTier = struct {
             // No product was ever marked (the synchronous `waitReady` path):
             // the whole span was exposed.
             assert(!timing.need_set);
+            host_exposed_ns = exposed_ns;
         }
+        assert(host_exposed_ns <= exposed_ns);
         tier.fetch_span_ns += end_ns;
         tier.fetch_exposed_ns += exposed_ns;
         tier.fetch_overlapped_ns += end_ns - exposed_ns;
         tier.fetch_batches_timed += 1;
+        if (timing.layer != no_layer) {
+            assert(timing.layer < layer_fetch_rows);
+            const row = &tier.layers[timing.layer];
+            row.span_ns += end_ns;
+            row.precopy_ns += end_ns - copy_ns;
+            row.copy_ns += copy_ns;
+            row.exposed_ns += exposed_ns;
+            row.host_exposed_ns += host_exposed_ns;
+            row.copy_exposed_ns += exposed_ns - host_exposed_ns;
+        } else {
+            assert(timing.layer == no_layer);
+        }
         timing.live = false;
         if (tier.open_timing < fetch_timing_slots and
             &tier.fetch_timings[tier.open_timing] == timing)
@@ -2568,6 +2749,7 @@ pub const ExpertTier = struct {
 
         tier.fetch_precopy_ns = 0;
         tier.fetch_copy_ns = 0;
+        tier.layers = [_]LayerFetch{.{}} ** layer_fetch_rows;
         tier.lane_moves = @splat(0);
         tier.lane_batches = @splat(0);
         tier.lane_span_ns = @splat(0);
@@ -2719,6 +2901,93 @@ pub const ExpertTier = struct {
                 window.probes,
             },
         );
+        tier.printLayerTimeline();
+    }
+
+    /// Prints this forward's per-layer fetch timeline: the layers whose fetch
+    /// the device could least hide, largest exposure first, then the split of
+    /// the exposed term into host and transport.
+    ///
+    /// Both closures are arithmetic on measured intervals, not estimates:
+    /// `span = precopy + copy` per batch and `exposed = host + copy` per batch
+    /// (see `LayerFetch`), so the totals below add up by construction. It costs
+    /// nothing unless `INFERNO_FETCH_AUDIT` asked for it, and it prints nothing
+    /// for a forward whose every batch went to `no_layer`.
+    pub fn printLayerTimeline(tier: *const ExpertTier) void {
+        assert(tier.layers.len == layer_fetch_rows);
+        assert(layer_fetch_rows > 0);
+
+        var total = LayerFetch{};
+        var rows: u32 = 0;
+        var min_first: u64 = std.math.maxInt(u64);
+        var max_first: u64 = 0;
+        for (tier.layers) |row| {
+            if (row.requests == 0) continue;
+            rows += 1;
+            total.requests += row.requests;
+            total.moves += row.moves;
+            total.first_copy_ns += row.first_copy_ns;
+            total.assemble_ns += row.assemble_ns;
+            total.issue_ns += row.issue_ns;
+            total.span_ns += row.span_ns;
+            total.precopy_ns += row.precopy_ns;
+            total.copy_ns += row.copy_ns;
+            total.exposed_ns += row.exposed_ns;
+            total.host_exposed_ns += row.host_exposed_ns;
+            total.copy_exposed_ns += row.copy_exposed_ns;
+            min_first = @min(min_first, row.first_copy_ns);
+            max_first = @max(max_first, row.first_copy_ns);
+        }
+        if (rows == 0) return;
+        std.debug.print(
+            "layer fetch timeline: {d} layers, {d} moves, exposed first:\n",
+            .{ rows, total.moves },
+        );
+        // Selection over the layers printed, one pass per row: the table is
+        // read by a person deciding where the exposure is, so it is ordered by
+        // the quantity the decision is about and not by layer index. `shown` is
+        // one bit per layer because the model's count fits a word.
+        assert(layer_fetch_rows <= 64);
+        const layers: u32 = @intCast(layer_fetch_rows);
+        var shown: u64 = 0;
+        var printed: u64 = 0;
+        while (printed < layers_timeline_printed) : (printed += 1) {
+            var best: u32 = layers;
+            var best_ns: u64 = 0;
+            var layer: u32 = 0;
+            while (layer < layers) : (layer += 1) {
+                if (shown & (@as(u64, 1) << @intCast(layer)) != 0) continue;
+                const row = tier.layers[layer];
+                if (row.requests == 0 or row.exposed_ns == 0) continue;
+                if (best != layers and row.exposed_ns <= best_ns) continue;
+                best = layer;
+                best_ns = row.exposed_ns;
+            }
+            if (best == layers) break;
+            shown |= @as(u64, 1) << @intCast(best);
+            printLayerFetchRow(best, tier.layers[best]);
+        }
+        std.debug.print(
+            "layer fetch total: span {d} us = precopy {d} + copy {d}; exposed {d} = " ++
+                "host {d} (no copy queued) + copy {d} (on the wire); assembly {d} us, " ++
+                "issue {d} us; first copy {d} us after the ids [min {d}, max {d}]\n",
+            .{
+                total.span_ns / 1000,
+                total.precopy_ns / 1000,
+                total.copy_ns / 1000,
+                total.exposed_ns / 1000,
+                total.host_exposed_ns / 1000,
+                total.copy_exposed_ns / 1000,
+                total.assemble_ns / 1000,
+                total.issue_ns / 1000,
+                total.first_copy_ns / rows / 1000,
+                min_first / 1000,
+                max_first / 1000,
+            },
+        );
+        assert(total.exposed_ns ==
+            total.host_exposed_ns + total.copy_exposed_ns);
+        assert(total.span_ns == total.precopy_ns + total.copy_ns);
     }
 };
 
@@ -4920,7 +5189,7 @@ test "the fetch attribution reports one forward, not the process" {
     tier.beginFetchAttribution();
     const first_planned = try tier.planLayer(&.{ 2, 3 }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), first_planned);
-    try tier.prefetch(moves[0..first_planned], &compute);
+    try tier.prefetch(moves[0..first_planned], &compute, no_layer);
     try tier.waitReady();
     try tier.settleFetchTimings();
     const first = tier.forwardFetchAttribution();
@@ -4940,7 +5209,7 @@ test "the fetch attribution reports one forward, not the process" {
     tier.beginFetchAttribution();
     const second_planned = try tier.planLayer(&.{ 4, 5 }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), second_planned);
-    try tier.prefetch(moves[0..second_planned], &compute);
+    try tier.prefetch(moves[0..second_planned], &compute, no_layer);
     try tier.waitReady();
     try tier.settleFetchTimings();
     const second = tier.forwardFetchAttribution();

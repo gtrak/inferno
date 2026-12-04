@@ -119,6 +119,24 @@ pub const RouteStats = struct {
     union_slabs: [route_windows.len]u32 = @splat(0),
 };
 
+/// One layer's row of the readback timeline (`INFERNO_ROUTE_AUDIT=1`): what the
+/// ids cost on the host and what the device then spent before the next layer's
+/// router.
+pub const RouteLayerRow = struct {
+    /// Host time issuing the D2H copy of the ids, and blocked in the
+    /// synchronise that waits it.
+    copy_ns: u64 = 0,
+    wait_ns: u64 = 0,
+    /// Device time from this layer's router mark to the next layer's: the
+    /// layer's own span, which counts its kernels **and** any stall waiting a
+    /// fetch. It is the row stage 67 left open (`568-3,005 us` across layers,
+    /// with nobody able to say which layers carry the tail).
+    span_ns: u64 = 0,
+};
+
+/// Layers `printRouteLayerSpans` names as the step's tail.
+const route_tail_printed: u32 = 4;
+
 /// What the per-layer route readback waits on, per layer (`INFERNO_ROUTE_AUDIT=1`).
 ///
 /// The readback is `downloadRaw` of 10 top-k ids - 40 bytes - and it measures
@@ -146,10 +164,13 @@ pub const RouteAudit = struct {
     /// Layers whose synchronise was shorter than the device span between the
     /// marks: the host never caught the GPU, so the GPU was not waiting on it.
     wait_short_layers: u32 = 0,
+    /// The same three numbers per layer, indexed by layer; see `RouteLayerRow`.
+    rows: [fixtures.layers_max]RouteLayerRow = @splat(.{}),
 
     /// Forgets the accumulated layers, keeping `enabled`.
     pub fn restart(self: *RouteAudit) void {
         assert(self.enabled or self.layers == 0);
+        assert(self.span_min_ns > 0 or self.layers == 0);
         self.* = .{ .enabled = self.enabled };
     }
 };
@@ -1422,6 +1443,11 @@ pub const Model = struct {
     /// recorded is an invalid handle — so the first readback of a walk has no
     /// predecessor rather than a null one.
     route_mark_recorded: bool = false,
+    /// The layer whose router the last recorded mark belongs to. The span
+    /// between two marks is the work *after* that layer's router, so it is
+    /// that layer's row of `RouteAudit.rows` it lands in. `layers_max` means
+    /// "no predecessor yet".
+    route_prev_layer: u32 = fixtures.layers_max,
 
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
     /// weight code from it is a bug in the forward, and it says so instead of
@@ -4138,7 +4164,7 @@ pub const Model = struct {
         );
         if (route_timer) |*timer| self.timings.route_ns += timer.read();
         if (self.route_audit.enabled and tokens == 1) {
-            try self.noteRouteReadback(copy_before, wait_before);
+            try self.noteRouteReadback(layer.index, copy_before, wait_before);
         } else {
             assert(!self.route_audit.enabled or tokens > 1);
         }
@@ -4304,15 +4330,67 @@ pub const Model = struct {
                 audit.layers,
             },
         );
+        self.printRouteLayerSpans();
         audit.restart();
         self.route_mark_recorded = false;
+        self.route_prev_layer = fixtures.layers_max;
     }
 
-    fn noteRouteReadback(self: *Model, copy_before: u64, wait_before: u64) !void {
+    /// Prints the device span of every layer of the step that just finished,
+    /// and names the layers that carry the tail. Stage 67 recorded the spread
+    /// (`568-3,005 us`) and could not say *which* layers, which is the one fact
+    /// a fetch-attribution lane needs from it: a layer whose span is three
+    /// times its neighbours' is a layer whose fetch the device waited for.
+    ///
+    /// Two lines and no accumulation: `rows` is one step's, printed before
+    /// `printRouteAudit` restarts it.
+    fn printRouteLayerSpans(self: *const Model) void {
+        assert(self.route_audit.enabled);
+        assert(self.route_audit.layers > 0);
+
+        const rows = &self.route_audit.rows;
+        std.debug.print("route spans by layer (us):", .{});
+        var layer: u32 = 0;
+        while (layer < self.plan.layer_count) : (layer += 1) {
+            std.debug.print(" {d}:{d}", .{ layer, rows[layer].span_ns / 1000 });
+        }
+        std.debug.print("\nroute tail by span:", .{});
+        // The four largest spans, named. A step is 48 layers, so the tail a
+        // reader wants is the handful that dominate it, not a sort.
+        var shown: u64 = 0;
+        var printed: u32 = 0;
+        while (printed < route_tail_printed) : (printed += 1) {
+            var best: u32 = self.plan.layer_count;
+            var best_ns: u64 = 0;
+            layer = 0;
+            while (layer < self.plan.layer_count) : (layer += 1) {
+                if (shown & (@as(u64, 1) << @intCast(layer)) != 0) continue;
+                if (rows[layer].span_ns <= best_ns) continue;
+                best = layer;
+                best_ns = rows[layer].span_ns;
+            }
+            if (best == self.plan.layer_count or best_ns == 0) break;
+            shown |= @as(u64, 1) << @intCast(best);
+            std.debug.print(
+                " {d}:{d}",
+                .{ best, rows[best].span_ns / 1000 },
+            );
+        }
+        std.debug.print("\n", .{});
+        assert(printed <= route_tail_printed);
+    }
+
+    fn noteRouteReadback(
+        self: *Model,
+        layer: u32,
+        copy_before: u64,
+        wait_before: u64,
+    ) !void {
         assert(self.route_audit.enabled);
         assert(self.state.copy_ns >= copy_before);
         assert(self.state.wait_ns >= wait_before);
         assert(self.route_mark_slot < 2);
+        assert(layer < fixtures.layers_max);
 
         const audit = &self.route_audit;
         const copy_ns = self.state.copy_ns - copy_before;
@@ -4330,6 +4408,8 @@ pub const Model = struct {
         audit.wait_ns += wait_ns;
         audit.wait_min_ns = @min(audit.wait_min_ns, wait_ns);
         audit.wait_max_ns = @max(audit.wait_max_ns, wait_ns);
+        audit.rows[layer].copy_ns = copy_ns;
+        audit.rows[layer].wait_ns = wait_ns;
         // The first mark of a walk has no predecessor, so a walk contributes
         // `layers - 1` spans; the layer count and the span count differ by one
         // by construction rather than by a missed record.
@@ -4339,7 +4419,20 @@ pub const Model = struct {
             audit.span_min_ns = @min(audit.span_min_ns, span_ns);
             audit.span_max_ns = @max(audit.span_max_ns, span_ns);
             if (wait_ns < span_ns) audit.wait_short_layers += 1;
+            // The span is the work between the two routers, which is the
+            // *previous* layer's: its row is where a reader looking for "the
+            // layers that carry the tail" has to find it.
+            if (self.route_prev_layer < fixtures.layers_max) {
+                audit.rows[self.route_prev_layer].span_ns += span_ns;
+            } else {
+                assert(self.route_prev_layer == fixtures.layers_max);
+            }
+        } else {
+            // The first readback of a walk: no predecessor, so no span.
+            assert(previous == null);
         }
+        self.route_prev_layer = layer;
+        assert(self.route_prev_layer < fixtures.layers_max);
     }
 
     /// Prints the route statistics of the walk that just finished. The lag and

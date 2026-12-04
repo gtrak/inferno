@@ -1512,3 +1512,34 @@ invariants with the reason recorded for each. Notably `8,148,218,880` and `32,59
 `load_real` (9 passed), not device bytes.
 
 Verified: clean-env FULL gate `tier FULL`, **exit 0**, with the newly-registered file green inside it.
+
+## Stage 73 — the exposed fetch is 95.9 % wire time, and the single-card lever on it is closed (I-104, lane CB)
+
+**The question was "which 17.3 ms refuses to hide". The answer is almost all of it, and none of the three suspects I named.**
+
+| cause | measurement | verdict |
+|---|---|---|
+| assembly serialisation | first copy queued **99 µs after the ids** (median; min 87, max 220), assembly 10.9 ms/step of host work | **4.1 %** of exposure is the compute stream waiting on a lane with **no copy queued** — not the cause |
+| issue timing | 99 µs is the earliest legal instant: the MoE input is post-attention, so the router cannot run earlier, and the cross-layer route predictor is 3.8 % (I-068) | not the cause |
+| **bandwidth** | **95.9 %** of the exposed term is copies **already on the wire** | **the cause** |
+
+And the link arithmetic closes it: one 2.77 MB slab takes **389.2 µs on one stream = 7.11 GB/s**, and **386 µs each on four concurrent streams = 28.69 GB/s
+aggregate**. So the box is four independent ×4 slices under one ×16 — one stream gets its 7.11 GB/s, all four saturate together, and **no scheduling change can make a
+saturated slice faster**. 268.2 MB per rank at 7.11 GB/s is 37.7 ms of wall that must either be hidden behind compute (15.6 ms of it is) or removed.
+
+**So the single-card fetch lever is closed, by measurement.** The only remaining ways are fewer bytes per rank:
+- **EP=4 (I-097)**: 67.05 MB per rank on its own link = **9.4 ms** instead of 37.7, and aggregate traffic drops from 4 × 268 MB to 268 MB.
+- a pool-policy change (window k=8 was 80 % coverage, I-068) — **a quality-signal decision, deliberately not taken in a performance lane**.
+
+**Timeline detail worth keeping**: misses are **structured by layer, not scattered** — layer 44 averages **25.3 cold slabs** in the 11 steps of 256 where it fetches,
+layer 42 24.8 (17 steps), layer 20 23.8 (26 steps). A layer either is entirely resident or misses whole. Largest-exposure layers by index: **20** 6,272 µs, **42**
+6,074, **44** 5,803, **37** 3,752, **28** 3,345. Stage 67's span tail is now named too (564–4,298 µs, max/median 1.65×), and it is *not* the exposure tail —
+the tail is fetch volume, not device stretch.
+
+**Shipped: instrumentation only, and the wall is a null.** Clean run (host audit off, load 0.29, `--warmup 40`): **70.95 ms/token** (p10 2,268.765, p90 2,273.140)
+against 71.08 — inside noise, reported as a null. Instrumentation is `INFERNO_FETCH_AUDIT=1` (+ `INFERNO_ROUTE_AUDIT=1` for the span column), **off by default, no
+new env names**; the two closures `span = precopy + copy` and `exposed = host_exposed + copy_exposed` are asserted, and `host_exposed` is specifically the wait on a
+lane with no copy queued, which is what makes the 4.1 % number mean something.
+
+Verified: full gate **`tier FULL`, exit 0** (607.78 s on the lane's tree); `check_tier_resolution` asserts `equal == 1` on **layer 40 expert 3** (a fetched,
+mapping-assembled slot) so slab images are bit-identical; `real_quality` KL **9.0522e-3**, top-1 **9/10**; ids exact.
