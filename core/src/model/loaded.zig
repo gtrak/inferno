@@ -3455,7 +3455,7 @@ pub const Model = struct {
         } else {
             assert(meta.imageBytes() <= image.len);
         }
-        @memset(image, 0);
+        try zeroUncovered(shard.SlabExtent, image, meta.extents[0..]);
         for (meta.extents, 0..) |extent, at| {
             if (extent.offset + extent.bytes > image.len) {
                 return BindError.OutOfRange;
@@ -3472,6 +3472,43 @@ pub const Model = struct {
             assert(at < slab_record_max);
         }
         return slab_record_max;
+    }
+
+    /// Zeroes the bytes of `image` that no record covers: the 16-byte
+    /// alignment padding between records and the page-rounded tail of the slot
+    /// stride.
+    ///
+    /// One spelling for the fetch path and the test scaffolding, and it exists
+    /// because the full-image `@memset` it replaces wrote **2,768,384 B per
+    /// fetched slab to define 3,560 B**: the twelve records cover all but 72 B
+    /// of padding and the slot's ~3.5 KB tail (I-099). At 97 cold slabs a token
+    /// that is 268 MB of host writes on the fetch's critical path, for bytes the
+    /// device never reads, and it was half of the tier's 13.4 ms assembly.
+    ///
+    /// A record that starts before the previous one ended would leave a byte of
+    /// its neighbour's image behind, so it is refused rather than partly zeroed.
+    fn zeroUncovered(
+        comptime Record: type,
+        image: []u8,
+        records: []const Record,
+    ) !void {
+        assert(image.len > 0);
+        assert(records.len > 0);
+
+        var filled: u64 = 0;
+        for (records) |record| {
+            if (record.offset < filled or record.offset + record.bytes > image.len) {
+                return BindError.OutOfRange;
+            } else {
+                assert(record.offset >= filled);
+                assert(record.offset + record.bytes <= image.len);
+            }
+            if (record.offset > filled) {
+                @memset(image[@intCast(filled)..@intCast(record.offset)], 0);
+            }
+            filled = record.offset + record.bytes;
+        }
+        if (filled < image.len) @memset(image[@intCast(filled)..], 0);
     }
 
     /// Assembles one (layer, expert) slab image from the checkpoint mapping in
@@ -3517,7 +3554,7 @@ pub const Model = struct {
         assert(records.len > 0);
         assert(image.len > 0);
 
-        @memset(image, 0);
+        try zeroUncovered(shard.SlabRecord, image, records);
         var covered: u64 = 0;
         for (records) |record| {
             const bytes = self.plan.loaded.tensorBytes(record.ref);

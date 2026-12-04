@@ -1360,3 +1360,32 @@ Two test consequences, both handled rather than silenced:
 
 `zig build test`: 32/32 steps, 350 passed, 11 skipped. **The full gate is owed** — it was not run because a measurement lane held all four cards, and running
 it beside one voids the measurement (the mistake that produced a false revert earlier in this campaign).
+
+## Stage 68 — the 16 ms split, and the assembly's full-image memset (I-099, lane BW)
+
+**The instrument was gated, not dead.** `endStep` printed the host tally only when `tokens == dump_tokens` (`INFERNO_KERNEL_AUDIT_TOKENS`, default 1) — so every
+multi-token forward issued ~2,400 launches and printed nothing, for four stages. Now the tally reports on the first forward past `INFERNO_KERNEL_AUDIT_SKIP`
+whatever its token count (and names it), `readSettings` prints an on-switch banner so a switch that never crossed the C ABI is visible before any forward, and
+three tests drive the real entry points and fail on the old gate. **A silent instrument is a defect, not a nuisance** — it cost four stages of "the audit is
+dead".
+
+**The measured split** (audit on, attribution only): launch issue **3.85 ms** over **2,382** launches (~1.6 µs each, instrument-inflated ≈0.2 ms), tier assembly
+**13.4 ms**, and ~11.8 ms of other host work. Top three by launch count and time: `gemv_fp8_rows_f32x` **756 launches / 1,179 µs**, `gemv_nvfp4_f32_split_grouped`
+144/235, `gemv_fp8_rows` 108/167. So the step is 75.7 ≈ 42.27 kernels + 17.3 fetch (13.4 of it assembly) + 3.85 launch + ~11.8 other, and assembly sits **inside**
+the exposed-fetch term because it blocks the fetch pipeline.
+
+**The assembly cut: a full-image memset.** `assembleSlabFromIndex` zeroed all **2,768,384 B** of the bounce to define **3,560 B** — twelve records cover all but
+72 B of alignment padding plus the slot's page-rounded tail — i.e. **268 MB of host writes per token for bytes the device never reads**. `zeroUncovered` zeroes
+only the uncovered ranges and refuses an out-of-order record set; the fetch path and the test scaffolding share one spelling. Host traffic 804 → 536 MB, assembly
+**13.4 → 9.5 ms (−29 %)**, wall **77.411 → 76.279 ms/token**.
+
+**The wall delta is below the evidence bar and is quoted as such.** −1.13 ms against a 10 ms bar; the load-bearing evidence is the assembly term, a clean run's
+median of 2,440.939 ms / 32 steps with p10–p90 spread of 0.05 ms, `outcome: reported`. Ids exact (16-id prompt A, FNV-1a-64 `130d0de5c58edc70`;
+`real_pool_split` → `279, 2614, 10895, 11, 321, 3019, 25522, 1518`). Full gate passed, tier FULL, banded.
+
+**Graphs priced, not captured: 3.85 ms = 5 % of the step.** The ≥2 ms trigger fired, so the lever is real — the earlier "graphs are worth nothing" was an
+inference and this is the number that refutes it. The capture did not happen (the window went to the instrument and the assembly) and the report says so
+explicitly. **756 of the 2,382 launches are one family**, so batching `gemv_fp8_rows_f32x` host-side is a cheaper lever for the same ~1.2 ms.
+
+**A reporting trap found:** the ledger's `fingerprint_before`/`fingerprint_after` hashes are FNV over the *whole* struct while `diff()` compares a subset, so two
+hashes can differ in a run that correctly reported `reported`. Benign, but it reads as a guard that failed to fire — closing it by construction is queued.

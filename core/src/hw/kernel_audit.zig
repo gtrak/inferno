@@ -22,7 +22,10 @@
 //! * `INFERNO_KERNEL_AUDIT_HOST=1` counts launches and accumulates the **host**
 //!   time inside the driver's launch call, with no device events at all. That
 //!   is the term a host-paced forward is paced by, and it can be measured on
-//!   the full forward.
+//!   the full forward. It reports on the first forward past
+//!   `INFERNO_KERNEL_AUDIT_SKIP` **whatever its token count**: gating it on the
+//!   event dump's `_TOKENS` is what made it print nothing on a 448-token
+//!   prefill and left the step's host term inferred for four stages (I-099).
 //!
 //! `INFERNO_KERNEL_AUDIT_SKIP=N` lets the first N forwards that match
 //! `dump_tokens` pass unrecorded. A decode step is cold for its first
@@ -97,6 +100,8 @@ var mismatch_reported = false;
 var switch_reported = false;
 /// Whether the note about the recorder stopping itself has been printed.
 var abandon_reported = false;
+/// Whether the one-line "the host tally is on" note has been printed.
+var host_announced = false;
 
 /// Reads the environment once: how long a forward the dump is for, the event
 /// stride, and whether the host side is on. Both entry points call it, because
@@ -118,7 +123,26 @@ fn readSettings() void {
         skip_forwards = std.fmt.parseInt(u32, text, 10) catch 0;
     }
     host_status = if (std.posix.getenv(host_variable) != null) 2 else 1;
+    reportHostOn();
     reportSwitchesWithoutMaster();
+}
+
+/// Says, once, that the host tally is on and which forward will report it. An
+/// instrument asked for and silent is indistinguishable from one whose switch
+/// never crossed the C ABI into this library, which is how the host tally went
+/// four stages without a number (I-099); one line makes the switch's arrival
+/// visible before any forward runs.
+fn reportHostOn() void {
+    assert(status != 0);
+    assert(!host_announced);
+
+    if (host_status != 2) return;
+    host_announced = true;
+    std.debug.print(
+        "kernel audit host: on; forward {d} (past INFERNO_KERNEL_AUDIT_SKIP) " ++
+            "reports its launch tally, and those numbers are attribution only\n",
+        .{skip_forwards + 1},
+    );
 }
 
 /// The three widening switches are read whether or not the master switch is on,
@@ -174,6 +198,14 @@ var host_status: u8 = 0;
 var host_launches: u64 = 0;
 var host_ns: u64 = 0;
 var host_reported = false;
+/// Forwards seen while the host tally was on, whatever their token count: it is
+/// what `INFERNO_KERNEL_AUDIT_SKIP` counts for the host side.
+var host_matched: u32 = 0;
+/// Whether the forward in flight is the one that prints the tally.
+var host_due = false;
+/// The token count of the forward in flight, printed with the tally so a
+/// prefill and a decode step cannot be read as each other.
+var host_tokens: u32 = 0;
 
 /// One entry of the per-kernel host tally: launches and host time under that
 /// `extern "C"` name, so the totals above can be read as *which* projections
@@ -233,22 +265,35 @@ pub fn noteHostLaunch(name: [*:0]const u8, nanoseconds: u64) void {
 /// a decode scenario's prompt prefill (16 tokens) cannot be mistaken for its
 /// decode step (1 token) and `INFERNO_KERNEL_AUDIT_SKIP` can pass the cold
 /// forwards at the start of a burst.
+///
+/// The host tally is reset and aimed here on **every** forward, whatever its
+/// token count. Gating it on the dump's token count was the I-099 defect: a
+/// 448-token prefill, or any run whose `_TOKENS` did not match, issued ~4,100
+/// launches and printed nothing, so the term a graph could ever buy stayed
+/// inferred for four stages. The event dump keeps that gate because recording
+/// costs GPU time; the tally does not, and `INFERNO_KERNEL_AUDIT_SKIP` is what
+/// passes the cold forwards on the host side.
 pub fn beginStep(tokens: u32) void {
     assert(tokens > 0);
 
-    if (hostActive()) {
+    const host_on = hostActive();
+    host_due = false;
+    if (host_on) {
         host_launches = 0;
         host_ns = 0;
         host_name_count = 0;
         host_other_launches = 0;
         host_other_ns = 0;
+        host_tokens = tokens;
+        host_due = hostReportDue(true, host_reported, host_matched, skip_forwards);
+        host_matched += 1;
     } else {
-        assert(!hostActive());
+        assert(!host_on);
     }
-    if (!active() and !hostActive()) return;
+    if (!active() and !host_on) return;
     in_target = false;
     if (tokens != dump_tokens) {
-        reportMismatch(tokens);
+        reportMismatch(tokens, host_on);
         return;
     }
     if (!active()) return;
@@ -261,10 +306,23 @@ pub fn beginStep(tokens: u32) void {
     open_record = false;
 }
 
+/// Whether the forward that just began is the one that prints the host tally.
+///
+/// Deliberately not a function of the dump's token count, and kept separate
+/// from `hostActive()` so the rule is testable without an environment: this is
+/// the exact condition that was wrong (it used to be `tokens == dump_tokens`).
+fn hostReportDue(host_on: bool, reported: bool, matched: u32, skip: u32) bool {
+    if (!host_on) return false;
+    if (reported) return false;
+    return matched >= skip;
+}
+
 /// Names the forward the audit waited for against the one that arrived, once.
 /// The dump is gated on an exact token count, so a wrong `_TOKENS` produces a
-/// run with no audit in it and no error; this is the line that says which.
-fn reportMismatch(tokens: u32) void {
+/// run with no audit in it and no error; this is the line that says which. The
+/// host tally is not gated that way and says so, because "no event dump" is not
+/// the same claim as "no numbers at all".
+fn reportMismatch(tokens: u32, host_on: bool) void {
     assert(tokens > 0);
     assert(dump_tokens > 0);
 
@@ -272,8 +330,12 @@ fn reportMismatch(tokens: u32) void {
     mismatch_reported = true;
     std.debug.print(
         "kernel audit: this forward is {d} tokens, not the {d} " ++
-            "INFERNO_KERNEL_AUDIT_TOKENS names; no event dump yet\n",
-        .{ tokens, dump_tokens },
+            "INFERNO_KERNEL_AUDIT_TOKENS names; no event dump yet{s}\n",
+        .{
+            tokens,
+            dump_tokens,
+            if (host_on) "; the host tally reports this forward" else "",
+        },
     );
 }
 
@@ -338,14 +400,22 @@ pub fn end(stream: context.Stream) void {
 /// wall, and a sampled extrapolation that does is a broken sample (the test
 /// that invalidated the stride-200 sampler).
 pub fn endStep(tokens: u32, forward_ns: u64) void {
-    if (hostActive() and tokens == dump_tokens and !host_reported) {
+    // The host tally comes first and is not gated on the dump's token count:
+    // it is one timer pair per launch on a forward that ran anyway, and the
+    // gate is what made it silent (I-099).
+    if (host_due) {
+        host_due = false;
         host_reported = true;
+        assert(host_tokens == tokens);
         std.debug.print(
-            "kernel audit host: {d} launches issued, host launch time {d} us ({d} ns each)\n",
+            "kernel audit host: {d}-token forward, {d} launches issued, " ++
+                "host launch time {d} us ({d} ns each), forward {d:.4} ms\n",
             .{
+                tokens,
                 host_launches,
                 host_ns / 1000,
                 if (host_launches == 0) 0 else host_ns / host_launches,
+                @as(f64, @floatFromInt(forward_ns)) / 1e6,
             },
         );
         // Rank the names by launch count: the batching target is whichever
@@ -599,4 +669,98 @@ fn destroyAll() void {
         entry.start = null;
         entry.end = null;
     }
+}
+
+/// Every global `beginStep`/`endStep` touch on the host side, so a test can put
+/// them where it wants and restore them: the switch's own status cannot be set
+/// from an environment a test controls once the process has read it.
+const HostState = struct {
+    status: u8,
+    dump_tokens: u32,
+    skip_forwards: u32,
+    matched: u32,
+    reported: bool,
+    due: bool,
+    tokens: u32,
+
+    fn capture() HostState {
+        return .{
+            .status = host_status,
+            .dump_tokens = dump_tokens,
+            .skip_forwards = skip_forwards,
+            .matched = host_matched,
+            .reported = host_reported,
+            .due = host_due,
+            .tokens = host_tokens,
+        };
+    }
+
+    fn restore(self: HostState) void {
+        host_status = self.status;
+        dump_tokens = self.dump_tokens;
+        skip_forwards = self.skip_forwards;
+        host_matched = self.matched;
+        host_reported = self.reported;
+        host_due = self.due;
+        host_tokens = self.tokens;
+    }
+};
+
+// The I-099 regression: the host tally used to be gated on `tokens ==
+// dump_tokens`, so a forward the event dump was not aimed at printed nothing.
+// This test drives the real entry points with the tally on and a dump aimed at
+// a one-token decode step; on the old gate `host_due` stays false and it fails.
+test "the host tally reports a forward the event dump is not aimed at" {
+    const saved = HostState.capture();
+    defer saved.restore();
+
+    host_status = 2;
+    dump_tokens = 1;
+    skip_forwards = 0;
+    host_matched = 0;
+    host_reported = false;
+    assert(!host_due);
+
+    beginStep(448);
+    try std.testing.expect(host_due);
+    try std.testing.expect(host_tokens == 448);
+    endStep(448, 1_000_000);
+    try std.testing.expect(host_reported);
+    try std.testing.expect(!host_due);
+
+    // Once, not once per forward: the tally is a diagnostic whose cost is a
+    // timer pair per launch, and a line per forward would be a flood.
+    beginStep(1);
+    try std.testing.expect(!host_due);
+    endStep(1, 1_000_000);
+    try std.testing.expect(!host_due);
+}
+
+test "the host tally honours the skip count on forwards of any length" {
+    const saved = HostState.capture();
+    defer saved.restore();
+
+    host_status = 2;
+    dump_tokens = 1;
+    skip_forwards = 2;
+    host_matched = 0;
+    host_reported = false;
+
+    beginStep(8);
+    try std.testing.expect(!host_due);
+    endStep(8, 1_000_000);
+    beginStep(8);
+    try std.testing.expect(!host_due);
+    endStep(8, 1_000_000);
+    beginStep(1);
+    try std.testing.expect(host_due);
+    endStep(1, 1_000_000);
+    try std.testing.expect(host_reported);
+}
+
+test "hostReportDue is off when the tally is off or has already reported" {
+    try std.testing.expect(!hostReportDue(false, false, 0, 0));
+    try std.testing.expect(!hostReportDue(true, true, 0, 0));
+    try std.testing.expect(hostReportDue(true, false, 0, 0));
+    try std.testing.expect(!hostReportDue(true, false, 1, 2));
 }
