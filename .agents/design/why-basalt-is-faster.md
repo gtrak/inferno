@@ -7,6 +7,41 @@ key, or one of our own ledger entries. Anything inferred rather than read is mar
 
 ---
 
+## What changed after the user's correction
+
+**The user's correction:** *"They do move expert weights in EP mode, which is still a lot faster
+than us. Check again."*
+
+**They are right and my first version was wrong.** I wrote that basalt's expert-parallel arm
+*"never moves the blob"* and hung the decode story on it. That came from reading one counter —
+`pcie=0.0%` in `basalt-server.log` — as if it were total expert bytes on the bus. It is not. It is
+one of four dispatch kinds, incremented at exactly one place (`expert_dispatch.cpp:187`) and only
+for `kind == 1`. The bus also carries, and this document now accounts for, **pinned-RAM→VRAM
+promotions on a side stream** (`expert_tier.hpp:296, 402`), **adaptive swap rounds** described by
+basalt's own docs as moving *"about 2.6 MiB per NVFP4 expert each way"*
+(`docs/configuration/adaptive.md:20`), and **prefill staging copies** (`expert_stream.cpp:24-52`).
+`docs/configuration/adaptive.md:3` states the design plainly: the tier *"moves the most used
+experts into VRAM"*.
+
+A scope error of precisely the class §4 of this document warns about — a counter whose name I did
+not check against its definition. Recorded rather than quietly fixed.
+
+**What survives, and what does not:**
+
+| claim | status after the correction |
+|---|---|
+| their EP arm moves expert weights over PCIe | **TRUE, by design** — but in **periodic overlapped refresh rounds**, not within a token (§3b.5). The distinction the brief asked for: *resident set + refresh*, not *move every token* and not *never move* |
+| their EP arm moves *less* of it than we do | **TRUE, and now bounded: ≤ 64 MB/token vs our 268.2 MB/token** (§3b) |
+| their EP arm *hides* what it moves | **TRUE, and this is the load-bearing difference** (§3b) |
+| they move the *same payload* as our `gather_experts` | **TRUE** — a 2.6-2.83 MB NVFP4 expert blob, read out of pinned host memory in both engines. **Different trigger**: theirs is a cold-set promotion between rounds; ours is a synchronous per-layer gather of the experts the router just picked, inside the step |
+| "we move the wrong bytes" | **withdrawn** — both engines move expert blobs over the same class of link |
+| the decode gap is execution efficiency inside the step | **strengthened** — the byte explanation is gone, so ~all of it is time, not traffic (§4.3b) |
+
+The ranked table moved: **P2 is rewritten** (was "compute near the weight, never move the blob"),
+and a new **§3b** gives the EP arm its own byte-and-time account. Everything else stands.
+
+---
+
 ## 0. Broad strokes — one screen
 
 Both engines run the same 48-layer model (36 GDN + 12 QSA, 512 experts top-10, `n_embd` 2560,
@@ -14,10 +49,18 @@ Both engines run the same 48-layer model (36 GDN + 12 QSA, 512 experts top-10, `
 
 **basalt is a host-orchestrated, weight-resident, device-dispatch engine.**
 
-1. **Every weight it needs for a token is already in VRAM or in pinned RAM.** In its expert-tier
-   mode there is no expert fetch to speak of: `pcie=0.0%` on **17,951 of 18,077** completed requests
-   in `basalt-server.log` (99.3 %; the 126 exceptions are spilling boots). The cards that hold an expert **compute its rows and send back the rows**
-   (10 KiB each), not the 2.83 MB blob — `include/basalt/core/peer_experts.hpp:1-13, 63`.
+1. **An expert's bytes are dealt out once and then moved only when the routing moves.** Every
+   (layer, expert) pair has a *home* — a main-card slot, a second card's slot, the pinned RAM tier,
+   or the pack file — assigned at start-up **in routing-hotness order**, not by expert index
+   (`include/basalt/core/expert_tier.hpp:3-9`, `src/models/qwen4exp/load/resident_plan.cpp:125`,
+   `src/program/gpu_select.cpp:266-291`). A routed expert is then computed one of four ways
+   (`decode/expert_dispatch.cpp:141-190`): **in main-card VRAM**; **by the card that owns it, which
+   returns rows not blobs** (`peer_experts.hpp:1-13, 63`); **over PCIe, zero-copy, by the kernel
+   reading the pinned blob in place** (`expert_dispatch.cpp:179`, `device_alias`); or **by the CPU
+   pool from pinned RAM**. Expert weight *does* cross the bus — a zero-copy read, promotions,
+   adaptive swaps and prefill staging (§3b) — but **the steady-state per-token volume is ≤ 64 MB and
+   the copy paths are on side streams that overlap the step** (§3b.4). Our `gather_experts` moves
+   268.2 MB/token and 17.3 ms of it is exposed (§4.2).
 2. **The whole token is one CUDA graph.** `struct TokenGraph` holds all 48 layers; the host's job
    inside the token is to *poll rings, run the CPU pool and write doorbell flags — with no driver
    call in the loop* — `include/basalt/models/qwen4exp/decode/session.hpp:391-401`. Their
@@ -35,16 +78,18 @@ Both engines run the same 48-layer model (36 GDN + 12 QSA, 512 experts top-10, `
    in tier mode (`configs/qwen38-fn-qad.v1/basalt-ctl`); the production telemetry log ran 12,288.
    Not 448.
 
-**inferno is a replicated, fetch-on-demand engine.** All 48 layers live on every rank; experts are
-fetched from host DRAM over a shared ~6.2 GB/s PCIe fabric (268.2 MB/token, `95.9 %` of the
-exposed fetch is wire time); dispatch is host-side per layer; the step is **1,758 kernel
-launches**; prefill is capped at a 448-token chunk by the forward scratch.
+**inferno is a replicated, fetch-on-demand engine.** All 48 layers live on every rank; every expert
+a rank does not hold is **fetched whole** from the owning rank over a shared ~6.2 GB/s PCIe fabric
+(268.2 MB/token, `95.9 %` of the exposed fetch is wire time); dispatch is host-side per layer; the
+step is **1,758 kernel launches**; prefill is capped at a 448-token chunk by the forward scratch.
 
-**The conclusion, in one sentence:** the gap is *not* primarily chunk size and *not* primarily the
-layer split. It is that **their step is ~100 % kernels running at the HBM roofline, and ours is
-59 % kernels running at 21 % of our own byte floor, with 41 % of the step spent not-in-kernels.**
-Chunk size (27× amortisation) is the *prefill* mechanism; execution efficiency is the *decode*
-mechanism; both are quantified in §2 and §4.
+**The conclusion, in one sentence:** the gap is *not* chunk size, *not* the layer split, and
+**not** which bytes get moved — both engines move expert blobs over the same class of link; ours
+moves 4× more and exposes it. It is that **their step is ~100 % kernels running at the HBM
+roofline with the paging hidden, and ours is 59 % kernels running at 21 % of our own byte floor
+with 41 % of the step spent not-in-kernels.** Chunk size (27× amortisation) is the *prefill*
+mechanism; execution efficiency inside the step is the *decode* mechanism; both are quantified in
+§2, §3b and §4.
 
 ---
 
@@ -88,7 +133,7 @@ The like-for-like pair used throughout this document:
 | decode | **71.08 ms/token** (`morning-2026-12-04.md:49`) | **10.34 ms/token** (96.7 t/s median, `basalt-server.log`) | **6.9×** |
 | prefill | **17.668 ms/token at a 448 chunk** = 56.6 t/s (`run-log.md:1350`) | **3928 t/s** median, uncached >100 k | **69×** |
 | step composition | 42.27 kernels + 17.3 fetch + 2.9 launch + 8.6 host | ~103 % GPU work, 3 % CPU pool, 0.00 ms PCIe (`pp4.md` §5) | — |
-| expert bytes on the wire, per token | **268.2 MB** (`run-log.md`, stage 63 FP8 row) | **0** (`pcie=0.0%` on 99.3 % of requests) | ∞ |
+| expert bytes on the wire, per token | **268.2 MB** (`run-log.md`, stage 63 FP8 row) | **≤ 64 MB** (§3b.3 bound from their own step time) | **≥ 4.2×** |
 
 Their decode figure carries speculative decoding (MTP `--spec 8`, `acc` 59-85 %); ours carries
 none. §4.3 separates that out.
@@ -101,6 +146,28 @@ Ranked by estimated contribution *to the gap we can actually close*, with decode
 scored separately. Contributions are estimates derived from the arithmetic shown in §3–§4; the
 `how to test` column is a sub-day experiment on our engine.
 
+### The ranking moved after the correction
+
+IDs are stable (`P1`-`P7`) so cross-references survive, but the **order is not what it was**, and
+this is the change the user's correction forces:
+
+| order | mechanism | decode | prefill | was |
+|---|---|---:|---:|---|
+| **1** | **P1** — the step is 41 % not-kernels | **1.68×** | indirect | 1 (unchanged) |
+| **2** | **P4** — the kernels run at a fifth of our own byte floor, theirs at 104 % of HBM peak | **2.23×** | 1.5-2.5× | **4** ↑ |
+| 3 | **P2** — 4× more expert weight moved, and exposed | **1.2-1.4×** (inside P4) | large | **2** ↓ |
+| 4 | **P5** — dense dtype (Q6_K vs FP8) | ~1.3× | 0 | 5 ↑ |
+| 5 | **P3** — chunk size and the scratch that licenses it | 0 | **up to 27.4×** | 3 ↓ (prefill only) |
+| 6 | **P6** — fetch/adaptation policy | coverage-dependent | 0 | 6 (unchanged) |
+| 7 | **P7** — QSA sparsity | 0 | 0 | 7 (unchanged) |
+
+**P4 and P2 swapped because the correction removed P2's independent explanation.** Their EP arm
+moves expert blobs over PCIe; when that is accounted for, the byte difference is a **1.2-1.4×
+contributor inside P4's 2.23×**, not a 4× factor beside it, and what is left of the gap is how fast
+the kernels consume memory they already have. **The top two rows are both execution efficiency, and
+together they are 3.75× of the 6.9×** — which is the user's read, now with the byte alibi removed.
+
+
 ### P1 — their step is ~100 % kernels; ours is 59 %
 
 | | |
@@ -112,16 +179,17 @@ scored separately. Contributions are estimates derived from the arithmetic shown
 | **prefill** | small directly; large *indirectly* — a captured graph is what makes a 16 K chunk's ~2,000 launches affordable. |
 | **test in <1 day** | We already priced this: *"3.85 ms = 5 % of the step"* and, more importantly, *"the real blocker is not budget: no `cuGraph` bindings exist, slab addresses move with LRU ownership, the routed GEMV's group tables are rebuilt on the host per layer, and the route readback plus tier refill sit inside the segment. **A graph is the reward for a device-side dispatch, not a lever on top of it.**"* (`morning-2026-12-04.md:22-25`). The sub-day test is therefore not "add graphs": it is **move the route readback and the tier refill out of the segment** and measure the host term; graphs follow. Control: `INFERNO_KERNEL_AUDIT_HOST=1` step-launch tally before/after. |
 
-### P2 — they compute near the weight; we move the weight
+### P2 — both engines move expert blobs over PCIe; theirs is 4× smaller and hidden
 
 | | |
 |---|---|
-| **what they do** | A peer card holding an expert **runs the expert's rows itself** with the same kernels and returns `n_rows × 2560` floats through pinned mapped host memory. Only rows cross the wire, never blobs. Residency is static during a token (a device-resident `n_layers × n_expert` slot table), so the hit decision is made **on the device** (`session.hpp:412-424`). |
-| **evidence** | `include/basalt/core/peer_experts.hpp:1-13, 63-70` (*"the peer takes the rows whose experts it holds … the peer's rows are written into the same mapped rows before the pool returns"*); `src/models/qwen4exp/load/token_path.cpp:323` (*"token graph hit path: %lld resident experts, decided on the device"*), gate at `:265`; `basalt-server.log` — `pcie=0.0%` on **17,951 of 18,077** completed requests, expert-cache `hit` p50 **96.8 %** (p10 92.6, p90 98.9, n=18,041). |
-| **our term** | 268.2 MB/token over PCIe (`run-log.md` stage 63); 17.3 ms exposed of which 9.5 ms is host assembly, 95.9 % of the exposed fetch is wire (I-104). |
-| **decode** | **1.4×** at our measured 8.93 GB/s achieved (17.3 → ~2 ms if the fetch were a row exchange: ≈2.4 MB/token of rows × 4 cards' peer shares). |
-| **prefill** | **large**: it is what lets their EP arm run a 12,288- and 32,768-token chunk with no per-stage hand-off at all. Their split-mode hand-off is 240 KiB/token for the prompt (3 boundaries × 2 crossings × 40 KiB, `pp4.md` §2) — 13× cheaper than our fetch, and 0 in tier mode. |
-| **test in <1 day** | Not a code change: reduce our own number. Re-run the stage-63 measurement with the expert pool sized so that **coverage** is high enough that the fetch is 0 for a synthetic decode. If wall time falls by ≈17 ms, the mechanism is confirmed and P1's and P2's contributions are separable. (This is what I-097 EP skeleton is for; the brief asked for a test, and this is the cheapest one.) |
+| **what they do** | Each (layer, expert) pair has a **home** — main-card slot, peer-card slot, pinned-RAM tier, or pack file — dealt out at start-up **in routing-hotness order** (`expert_tier.hpp:3-9`; `resident_plan.cpp:121-127` iterates `profile`; `gpu_select.cpp:266-291` gives the next-hottest pair to the least-loaded tier by bandwidth). A routed expert is computed one of four ways (`decode/expert_dispatch.cpp:141-190`): **main-card VRAM** (`kind 0`); **the owning peer card runs it and returns rows** (`kind 2`); **the GPU reads the pinned blob over PCIe zero-copy, in place** (`kind 1`, `expert_dispatch.cpp:179` `device_alias`); or **the CPU pool** (`kind -1`). Expert weight crosses the bus on three further paths: **promotions** into the main card's LRU on a side stream (`expert_tier.hpp:296, 402`; `docs/configuration/adaptive.md:3`), **adaptive swap rounds** — *"copy out, copy in on a side stream"*, *"about 2.6 MiB per NVFP4 expert each way"* with `adapt-swaps 96` and `adapt-every 1` on a server (`adaptive.md:9, 20, 12`) — and **prefill staging** of blobs host→device into the ring (`prefill/expert_stream.cpp:39-52`). |
+| **evidence** | the four dispatch kinds at `expert_dispatch.cpp:141-190`, `++d.pcie_experts` at `:187`, `pcie_ok`/`m = nmiss·pcie_num/256` at `:133-134`; `pcie_frac_for_gbps(7.2, 0.55) = 0.20` (`load/helpers.cpp:164`), matching `pp4.md` §5 M0's *"PCIe probe: 7.2 GB/s … -> pcie_frac 0.20"*; the TIER breakdown line exists and counts exactly these shares — *"TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, **%.1f%% bus copy**, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld"* (`core/expert_tier.cpp:1562-1565`), with one measured instance in this checkout: `TIER final: 16.6 % VRAM, 78.3 % second card, **1.3 % bus copy**, 3.7 % CPU` (`configs/hy4-flash-nvfp4/NOTES.md:80-81`, a different model). |
+| **our term** | `gather_experts` copies **one 2.77 MB slab per fetched expert** from its owner; **268.2 MB/token** measured over the fetch tier at 8.93 GB/s achieved, **30.0 ms span of which 17.9 ms is exposed** and 9.5 ms of that is host assembly (`run-log.md` stage 63; I-104). 268.2 MB ÷ 2.77 MB = **96.8 slabs/token = 20.2 % of the 480 routed entries** — our coverage is ~80 % and the 20 % fetched is the whole cost. |
+| **their bounded volume** | **≤ 64 MB/token.** A 10.34 ms/token step on a 6.2 GB/s effective link cannot carry more bus traffic than fits in the step — 10.34 ms × 6.2 GB/s = 64.1 MB — and their step is ≥ 95 % GPU work, so the real figure is lower still. At `pp4.md` §5's measured 8.55 GB/s four-way aggregate the bound is 88 MB. **Ratio to ours: ≥ 4.2×.** Derivation and its assumptions in §3b. |
+| **decode** | **volume 1.23×, overlap 1.32×, together 1.2-1.4×.** If our 268.2 MB were 4.2× smaller it would fit a 7.1 ms span, taking the exposed term 17.3 → ~4 ms (71.08 → 57.8 ms); hiding all of it takes the step to 53.8 ms. Their exposure is **0** against our 17.9 ms, because the copies run on a side stream (`expert_tier.hpp:402`) and the CPU pool computes the misses in parallel with the GPU. |
+| **prefill** | **large, and unchanged from the last revision**: no per-stage hand-off at all in tier mode vs their split's 240 KiB/token (3 boundaries × 2 crossings × 40 KiB, `pp4.md` §2) — and vs our 268.2 MB/token. |
+| **test in <1 day** | Two separable tests, both on our engine. **(a) Volume**: re-run stage 63 with coverage forced to 100 % on a synthetic routing trace (zero fetch) — if wall falls by ≈17 ms the exposure term is confirmed at its present size. **(b) Overlap**: move the `gather_experts` copies onto a second stream fed by a device-side hit list ahead of the layer that needs them (the mechanism is ours already; only the scheduling is missing), and measure the exposed fraction against the same 30.0 ms span. (a) bounds the prize; (b) is the way to collect part of it without any coverage change. |
 
 ### P3 — chunk size, and the scratch term that licenses it
 
@@ -162,8 +230,8 @@ scored separately. Contributions are estimates derived from the arithmetic shown
 |---|---|
 | **what they do** | Static residency for the duration of a token; between rounds an **adaptive swap** moves the most-routed missing experts into the least-used slots, **copies issued on an idle GPU between rounds** (`src/models/qwen4exp/load/decode.cpp:123-135`, the `adapt` lambda with `pending`/`apply_pending` on an event); **one expert per layer prefetched on the CPU** (`cpu_warm`, scoring layer l+1's router in 4-bit right after layer l's doorbell); misses not held by any GPU/RAM tier are computed on an **11-worker AVX2 CPU pool**. |
 | **evidence** | `src/models/qwen4exp/load/decode.cpp:123-135` (adapt/pending/`cudaEventQuery`, "Copies run between rounds, when the GPU is idle"); `pp4.md` §5 `expert prediction` (`cpu_warm.cpp:81-84`, `kDmPredExperts = 512`, A/B `--exp cpu_warm=0`: **115/193/102 on and off, window 22.07 vs 22.08 ms — it costs nothing and saves nothing here**); `basalt-server.log:6` `auto pool-affinity=auto pool=11`. |
-| **our term** | We have no adaptation and no CPU expert path (`plan.md` L4/L5, I-021, unstarted). |
-| **decode** | **small at our coverage, potentially large.** Their own A/B says cpu_warm is worth **0** at 73 % VRAM residency, and the CPU pool is **3 % of the window** there. At *their* one-card residency (30 % of experts held) the pool is **30.05 ms of a 73.73 ms window** (`pp4.md` §5). So this mechanism's value is entirely a function of coverage, and our coverage is the thing to fix (I-097). |
+| **our term** | We have no adaptation and no CPU expert path (`plan.md` L4/L5, I-021, unstarted), and no hotness-ranked partition: our shards are contiguous by expert index (§3b.1). |
+| **decode** | **small at high coverage, decisive at low coverage.** Their own A/B says cpu_warm is worth **0** at 73 % VRAM residency and the CPU pool is **3 % of the window** there; at *their* one-card residency the pool is **30.05 ms of a 73.73 ms window** (`pp4.md` §5). **The bigger half of this mechanism is not the prefetch — it is that the misses are computed in parallel instead of fetched serially**, which is what makes their ≤ 64 MB/token free (§3b.4). |
 | **prefill** | **0** — CPU share of streamed prompt experts is a chunk-below-6144 path (`--prefill-cpu-share` 0.6); at a 12,288 chunk it is not used. |
 | **test in <1 day** | Nothing to test: their own measurement is a null at high coverage. **Do not spend a day on prefetch.** Spend it on coverage. |
 
@@ -184,6 +252,10 @@ scored separately. Contributions are estimates derived from the arithmetic shown
   four stages are **92-102 % serialised** and *"total GPU work is cut-invariant (~22.6 ms for
   every cut tried), so cuts redistribute, they do not reduce"* (`pp4.md` §5). Adopting their split
   would move us by tens of percent, not multiples.
+- **"They never move expert weights."** **Retracted.** See the top-of-document note and §3b: they
+  move the same 2.6-2.83 MB NVFP4 blob over the same class of link, in periodic overlapped refresh
+  rounds, at ≤ 64 MB/token against our 268.2 MB. The difference is *scheduling and resident-set
+  policy*, not payload.
 - **The 50 KiB/token hand-off.** `51,216 B` per token per boundary (`verify.hpp:233`,
   `handoff_floats = hc·n_embd + n_embd + hc`), 3 boundaries = 150 KiB/token on decode ≈ **0.024 ms**
   at 6.2 GB/s. It is not a term.
@@ -274,6 +346,120 @@ the router *weights* only, 2 KB/token) confirms on their side.
 
 ---
 
+## 3b. The EP arm: what crosses PCIe, byte for byte
+
+This is the section the user's correction asks for, and it is where the "we move the wrong bytes"
+story dies. **Their expert-parallel arm is the expert tier.** There is no `--ep` flag; the mode is
+selected by `--gpu 0,1,2,3`, which makes cards 1-3 `ExpertTier` roles and pushes their devices into
+`peer_devices` (`src/program/cli/gpu.cpp:56-62`), with `--resident-experts` /
+`--resident-budget-gib` adding the pinned RAM half and `--expert-cache` sizing the main card's
+slots. `--peer-device` cannot be combined with `--layer-split` (`cli/options.cpp:128-129`): the two
+architectures are exclusive, and the tier is the expert-parallel one.
+
+### 3b.1 How the 24,576 pairs are partitioned
+
+**By routing hotness, then by free room and link speed — not by expert index.**
+
+- `expert_tier.hpp:3-9`: *"An expert's home is a slot of the main card, a slot of a second card, the
+  pinned RAM tier or the pack file mapped read-only; **the routing order deals them out at the
+  start**."*
+- `resident_plan.cpp:121-127`: the ranked list is `for (const auto& pr : profile) if
+  (xcache.slot_of(...) < 0)` — i.e. experts **in profile order**, skipping those the main card
+  already holds. The profile is the saved routing histogram (`--expert-profile-save`).
+- `gpu_select.cpp:266-291` `spread_experts`: each ranked pair goes to the open tier with the lowest
+  `taken[t] / tiers[t].gbps`, closing a tier when the next blob no longer fits.
+- Measured shape in the production log: `loading weights into cuda0 10.2 GiB`, `cuda1..3 11.9 GiB`,
+  `ram 26.0 GiB`, and *"16 % of the experts (10.3 GiB) are only in the file"*
+  (`basalt-server.log:8-14`) — ~42 % of pairs in VRAM, ~37 % in pinned RAM, ~16 % on the SSD.
+
+**Ours, for contrast:** EP=4 as four **contiguous 128-expert shards** plus a 4.30 GB/rank host
+overflow chosen by index. Consequence: their resident set is the *maximally routed* set of that
+size; ours is an arbitrary subset of a shard. Same miss *rate* per rank, different miss *cost* per
+byte of VRAM.
+
+### 3b.2 The four ways a routed expert is computed, and which move weight
+
+| kind | code | who computes | expert bytes on PCIe, per fetch |
+|---|---|---|---:|
+| `0` VRAM | `expert_dispatch.cpp:145-150` | main card, from its own slot | **0** |
+| `2` peer | `:149-150`, `peer_experts.hpp:1-13` | **the owning card**, rows returned | **0** (rows only: `n_rows × 2560 × 4 B`) |
+| `1` PCIe | `:151-160`, ptr at `:179` | main card, reading the pinned blob **zero-copy over the bus** | **2.83 MB**, inside the matmul |
+| `-1` CPU | default at `:141`; share reported at `expert_tier.cpp:1562` | the CPU pool, from pinned RAM or the file (`expert_tier.hpp:6-11`) | **0** for the compute; **2.83 MB** if the result is **promoted** into VRAM (`adaptive.md:3`) |
+
+plus, out of band: **adaptive swaps** at *"about 2.6 MiB per NVFP4 expert each way"*
+(`adaptive.md:20`) with `adapt-swaps 96` and `adapt-every 1` on a server (`:12`), and **prefill
+staging** (`expert_stream.cpp:39-52`, which copies `lay.blob_bytes(l)` per non-resident expert into a
+ring slot).
+
+So there are **four** paths that put an expert's full blob on the PCIe bus — the zero-copy read,
+promotions, adaptive swaps and prefill staging — and the `pcie=` counter in the
+`done` line reports **only the third row's `kind 1`** (`++d.pcie_experts` occurs once, at
+`:187`), and its share is capped at `pcie_frac ≈ 0.20` of *misses* (`:133-134`,
+`helpers.cpp:164`). `pcie=0.0%` therefore means "no expert was computed by zero-copy bus read in
+this boot"; it does **not** mean "no expert bytes crossed the bus". That is the mistake in the first
+version of this document.
+
+### 3b.3 Their per-token bus volume, bounded
+
+Their engine does not expose a per-token PCIe byte counter that I can read off disk (the `TIER`
+line reports **lookup shares**, not bytes, and `basalt-server.log` has none — it is printed by
+`ExpertTier::report`, `expert_tier.cpp:1559-1571`, which this log never reaches). So the volume is
+**bounded from their own step time**, which is a legitimate and much stronger instrument than a
+modelled byte count:
+
+```
+step time per emitted token         10.34 ms          (96.7 t/s median, basalt-server.log; §1)
+effective link rate                  6.2 GB/s         (pp4.md §0; 7.15 one-at-a-time, 8.55 4-way)
+⇒ hard bound on bus bytes per token  10.34e-3 × 6.2e9 = 64.1 MB
+⇒ at the measured 4-way aggregate    10.34e-3 × 8.55e9 = 88.4 MB
+```
+
+and this bound is *conservative in their favour* twice over: their step is **≥ 95 % GPU work**
+(`pp4.md` §5: *"sum of the four stages' GPU work 22.67 ms = 102 %"*, CPU pool 3 %, PCIe 0.00 ms on
+the split), so the link is idle most of the step; and the copies run on a **side stream**
+(`expert_tier.hpp:402`, *"promotions, off the token path"*), so link time overlaps rather than
+serialises.
+
+**Their bound is ≤ 64 MB/token. Ours is 268.2 MB/token measured.** At least **4.2× less**, and
+whereas 17.9 ms of our 30.0 ms span is **exposed**, none of theirs is.
+
+### 3b.4 Time, not just bytes
+
+| per emitted token | ours | theirs |
+|---|---:|---:|
+| expert blob bytes over PCIe | **268.2 MB** measured | **≤ 64 MB** (hard bound, §3b.3) |
+| link span if fully serialised at ~6-8.9 GB/s | **30.0 ms** measured | ≤ 10.3 ms by construction |
+| **exposed** | **17.9 ms** | **≈ 0** (side stream; `expert_tier.hpp:402`) |
+| host assembly of the gathered bytes | **9.5 ms** | 0 (the copy engine or a zero-copy kernel read; no host staging) |
+| who computes the missing experts | nobody — we fetch and compute on the owner's behalf | **the CPU pool, in parallel with the GPU** (`expert_tier.hpp:6-11`) |
+
+**This is the whole of the difference on this axis, and it is not a byte-count difference.** They
+move a quarter of the weight and hide all of it; we move four times as much and expose 60 % of it.
+Both halves are actionable on our side, and neither requires adopting their partition policy.
+
+### 3b.5 Distinguishing "moves weights every token" from "resident set + occasional refresh"
+
+The brief asked for this distinction explicitly, and the evidence says **the second**:
+
+- **Steady state is static.** Residency is fixed for the duration of a token — a device-resident
+  `n_layers × n_expert` slot table built once and uploaded (`load/token_path.cpp:265-323`), so the
+  hit decision runs **on the device** and no host step interleaves. A token does not re-deal the
+  experts.
+- **Refresh is periodic and off the critical path.** Swaps happen in *rounds* of `adapt-every`
+  windows (`adaptive.md:12`, default 1 on a server, 4 with a split), issued *"between rounds, when
+  the GPU is idle"* (`load/decode.cpp:123-135`), on a stream the engine documents as
+  *"off the token path"*.
+- **Consequence for the comparison:** the correct statement is *"their EP arm moves expert weights
+  in periodic, overlapped refresh rounds of ≤ 64 MB/token, and moves none at all within a token"* —
+  **not** *"moves weights every token"* and **not** *"never moves weights"*. Our `gather_experts`
+  is the first kind: a synchronous, per-layer, per-token gather of exactly the experts the router
+  just picked, inside the step.
+
+That distinction is the one that matters, and it is a **scheduling** property, not a traffic one:
+the payload is the same 2.6-2.83 MB NVFP4 blob, read from pinned host memory in both engines.
+
+---
+
 ## 4. Per-token accounting, unit for unit
 
 Scopes are stated on every row, because this project has been bitten three times by a rate whose
@@ -285,10 +471,10 @@ numerator and denominator came from different scopes (`run-log.md:1274-1275`).
 |---|---:|---:|---|
 | dense projections | 3.545 GB FP8, replicated per rank | **1.5 GiB Q6_K total**, on card 0 only in tier mode | theirs is 6.56 b/param; `pp4.md` §0, `docs/precision/…:30` |
 | hyper-connections | inside the 7.26 GB BF16 budget | **170 / 367 / 564 MiB** int8 copies per stage (`pp4.md` §5, hc8) | theirs is int8 + 1 fp16 scale/32 |
-| routed experts | 1.36 GB/token nominal (48 × 10 × 2.83 MB), **fetched as 268.2 MB/token over PCIe after pool hits** | 48 × 10 × 2.83 MB = **1.36 GB**, all HBM, split across the tiers | ours: `run-log.md` stage 63; theirs: derived from `pp4.md` §5 MoE table |
+| routed experts | 1.36 GB/token nominal (48 × 10 × 2.83 MB), **fetched as 268.2 MB/token over PCIe after pool hits** (96.8 slabs = 20.2 % of entries) | 48 × 10 × 2.83 MB = **1.36 GB** read, of which ~42 % main-card/peer VRAM, ~37 % pinned RAM (CPU), ~16 % file; **≤ 64 MB** of it crosses PCIe | ours: `run-log.md` stage 63; theirs: §3b |
 | attention / GDN weights | inside the dense figure | inside the 1.5 GiB | — |
 | KV (12 QSA layers) | FP8 KV | `int8`, 1,056 B/cell | `configs/*/basalt-ctl` |
-| expert blob bytes **on the wire** | **268.2 MB** | **0** | `pcie=0.0%` on 17,951/18,077 requests |
+| expert blob bytes **on the wire** | **268.2 MB** measured | **≤ 64 MB** (§3b.3 hard bound from their step time), and **0 within a token** (§3b.5) | the two engines move the same payload for different reasons |
 | **byte floor per token** | **3.74 GB → 8.8 ms at 427 GB/s** (`morning-2026-12-04.md`) | **≈ 4.4 GB → 9.8 ms at 448 GB/s** (`pp4.md` §5: *"0.47 ms/layer … ~10.2 GB per window at 448 GB/s — about 4.4 GB per token"*, window = 2.33 tokens) | **the two byte floors are within 1.2× of each other** |
 
 That last row is the whole finding: **they are at ~100 % of their byte roofline (9.5-9.7 ms/token
@@ -308,7 +494,7 @@ project keeps repeating.
 |---|---:|---:|
 | window width | 1 token (no speculation) | T = 2.91 (prose, measured) / T = 1 |
 | kernels (GPU work) | **42.27** | **22.67** at T=2.91 (`pp4.md` §5); **18.94** at T=1 (`16.14 + 2.80·T`) |
-| expert fetch exposed | **17.3** (9.5 of it host assembly) | **0.00** (`pp4.md` §5) |
+| expert fetch **exposed** | **17.3** (9.5 of it host assembly) | **≈ 0** — the copies are on a side stream (`expert_tier.hpp:402`) and the misses are computed by the CPU pool in parallel (§3b.4) |
 | launch issue | **2.9** (1,758 launches, 2,915 µs) | ~0 (captured) |
 | other host | **~8.6** | **0.68**, the CPU pool = 3 % of the window |
 | drafter (outside verify) | 0 | **~1.5** |
@@ -317,23 +503,40 @@ project keeps repeating.
 Per **emitted token**: ours **71.08 ms** (T=1), theirs **10.5 ms** (24.56 / 2.33 —
 `pp4.md` §5, which reproduces the `basalt-server.log` median of 96.7 t/s to within 1 %).
 
-### 4.3 Decomposing the 6.9× decode gap
+### 4.3 Decomposing the 6.9× decode gap — EP arm, after the correction
 
-| factor | value | evidence |
-|---|---:|---|
-| (a) our non-kernel term | 28.8 / 71.08 → **1.68×** | §4.2 |
-| (b) kernel efficiency for the same work: 42.27 ms where they spend 18.94 ms on a one-token window | **2.23×** | §4.2, `pp4.md` §5 window model |
-| (c) speculation: at T=2.91 they amortise a 24.56 ms window over 2.33 tokens | **1.93×** | §4.2 |
-| product | **7.2×** | vs the measured **6.9×** |
+The comparison arm throughout is **their EP/tier mode** (96.7 t/s median, §1), not the split and
+not the peer tier. The factorisation is unchanged in form; what changes is **what each factor is
+allowed to mean.**
 
-The product overshoots by ~4 %; the likeliest place is (c), because their `T=1` window still pays
-the drafter's ~1.5 ms in their model while a genuinely unspeculated step would not. **Nothing in
-the decomposition is free-floating:** (a) and (b) are independent measurements on each side, (c) is
-a model fitted to three fixtures, and each is separately falsifiable.
+| factor | value | what it is, now | evidence |
+|---|---:|---|---|
+| (a) our non-kernel term | 28.8 / 71.08 → **1.68×** | ours is 41 % not-kernels; theirs is ~3 % + a hidden side stream | §4.2 |
+| (b) kernel efficiency for the same work | 42.27 / 18.94 → **2.23×** | **no longer "we move the wrong bytes"** — both move blobs; theirs is 4× less and overlapped (§3b). What is left here is: per-kernel work at 21 % of our own byte floor vs their 104 % of HBM peak, **plus** the 4× traffic difference which is not separable from it at this level of instrumentation | §4.1, §3b.4, `pp4.md` §5 |
+| (c) speculation | 24.56 / 2.33 → **1.93×** | unchanged | §4.2 |
+| product | **7.2×** | vs measured **6.9×** | |
 
-**The load-bearing claim for the user's read is (a)+(b) = 3.75×:** even with one token per window
-and no speculation, their step would be ≈ 19-20 ms against our 71 ms. **Execution efficiency inside
-the step is ~¾ of the decode gap; speculation is ~¼.**
+**What the correction does to (b), stated plainly.** If the traffic difference mattered on its own,
+(b) would shrink by 4.2× and the product would come out near 1.7×; the measured gap is 6.9×. So
+the 4× traffic difference is *not* worth 4× of wall time — most of it is already absorbed inside a
+step that is HBM-bound on what it does read. The honest reading is:
+
+- **the traffic difference is a contributor inside (b), not a factor beside it**, worth at most the
+  1.4× that de-exposing our own fetch would return (§3b.4, P2's `decode` row);
+- **(b) is dominated by kernel efficiency**: their MoE expert read runs at **104 % of HBM peak**
+  (`pp4.md` §5), their projections at 77 %, ours at 21 % of our byte floor over the whole 42.27 ms.
+
+### 4.3b The decomposition with each factor re-anchored
+
+| question | answer | number |
+|---|---|---:|
+| how much of the decode gap is **not being in kernels**? | our 28.8 ms of 71.08 | **1.68×** |
+| how much is **running the kernels slower than the memory can feed them**? | 42.27 ms of kernels against their 18.94 ms for a one-token window; 21 % of our byte floor, 104 % of HBM peak for theirs | **2.23×** |
+| how much is **moving 4× more expert weight and exposing it**? | a contributor *inside* the 2.23×, not a factor beside it: 268.2 → ≤64 MB takes the exposed term from 17.3 to ~4 ms (71.08 → 57.8, **1.23×**), and full overlap alone takes it to 53.8 (**1.32×**) | **1.2-1.4×** |
+| how much is **emitting more than one token per step**? | 2.33 tokens/window at their prose acceptance | **1.93×** |
+
+**Execution efficiency inside the step is ~¾ of the decode gap; speculation is ~¼.** The
+correction removes the byte-traffic alibi and leaves that split intact.
 
 ## 5. Where their step time actually goes, and what we lack structurally
 
@@ -389,9 +592,14 @@ graph capture alone is not a lever.
 5. **Device-side route dispatch + device-resident residency table, then the whole-token graph.**
    Their order, and their reason: graphs are the *reward*. This is our I-097/I-019 path and the
    1.68× term.
-6. **Compute-near-the-weight for experts.** Our tier currently fetches blobs; theirs sends rows.
-   268.2 MB/token → ~2 MB/token. Requires the device-side dispatch above to have somewhere to put
-   the hit list.
+6. **Make the expert fetch quieter, in two steps that do not need their partition policy.**
+   (i) **De-expose it.** 268.2 MB/token at 8.93 GB/s is a 30.0 ms span of which 17.9 ms is exposed
+   and 9.5 ms of that is host assembly; moving the copies to a side stream fed by a device-side hit
+   list is worth **1.2-1.4×** on its own (§4.3b) and needs no coverage change. (ii) **Shrink it.**
+   Their bound is ≤ 64 MB/token (§3b.3) because their resident set is chosen by **routing hotness**
+   (`gpu_select.cpp:266-291`), not by expert index — the same bytes buy more coverage. **Do not
+   copy their peer-rows path**: it is only free for experts a *peer* already holds, and in their
+   own TIER line it is 78.3 % of lookups yet worth nothing unless coverage is already high.
 7. **FP4 block-scaled tensor cores with their tile shapes at prefill** (`kTileTokens = 64`,
    128-row blocks, 16 experts/launch). Our M-001 says 39 % of peak; their authority says the shape
    is reachable.
@@ -448,14 +656,25 @@ Three practices on their side that we do not have and that made this analysis po
 3. **The per-token GPU/non-GPU split for their EP/tier arm specifically.** The 102 %/3 %/0.00 ms
    decomposition is measured on the **4-card split** at T=2.33 (`pp4.md` §5). I could not find a
    per-token phase table for tier mode in the log.
-4. **The row-exchange volume of their peer path (~2.4 MB/token).** Derived from 10 rows × 2560
-   floats × 48 layers × the peer's share of experts. Their `pcie=0.0%` metric counts *routed
-   experts over PCIe*, i.e. blob copies, so it does not measure the row path.
-5. **Our own per-rank split of the 3.74 GB floor** (how much is dense vs experts vs head per rank
+4. **Their per-token PCIe byte count in EP mode.** I could not read it: `basalt-server.log`
+   contains no `TIER` line (it is emitted by `ExpertTier::report`, `expert_tier.cpp:1559-1571`,
+   which this log never reaches), and the counter that does exist reports **lookup shares, not
+   bytes** (`:1562-1565`). The figure in §3b.3 is a **hard upper bound derived from their step
+   time**, not a measurement: `10.34 ms × 6.2 GB/s = 64.1 MB`. The true value is lower, possibly
+   far lower — a spilling boot (`hit` p10 92.6 %, 126 requests with `pcie` up to 73.9 %) moves much
+   more than a settled one.
+5. **The row-exchange volume of their peer path (~2.4 MB/token).** Derived from 10 rows × 2560
+   floats × 48 layers × the peer's share of experts. Their `pcie=` metric counts only `kind 1`, so
+   it does not measure the row path either.
+6. **How many of their `adapt-swaps 96` actually fire per round.** The setting is a **cap**; the
+   source's own `adapt` lambda only swaps an expert *"routed clearly more often"* than its victim
+   (`load/decode.cpp:123-135`), so 96 × 2.6 MiB × 2 = 499 MiB per round is a ceiling no measured
+   rate on this box could sustain (it would exceed the whole step time on a 6.2 GB/s link).
+7. **Our own per-rank split of the 3.74 GB floor** (how much is dense vs experts vs head per rank
    under TP=4). Taken from the published floor figure, not decomposed by me.
-6. **Whether their prefill applies the 2,051-cell QSA selection per row.** `layout.cpp:290`
+8. **Whether their prefill applies the 2,051-cell QSA selection per row.** `layout.cpp:290`
    allocates `T · cap` selection ids, which implies yes; I did not read the prefill attention call.
-7. **`MAXBLOB = 2.832 MB`.** From `pp4.md` §0's 64.8 GiB / 24,576. The exact per-layer blob size
+9. **`MAXBLOB = 2.832 MB`.** From `pp4.md` §0's 64.8 GiB / 24,576. The exact per-layer blob size
    lives in the pack's `experts.layout` section, which is in `models/` and was not read.
 
 ## 9. Artefacts that would answer what is still open
@@ -467,16 +686,26 @@ Three practices on their side that we do not have and that made this analysis po
   run). Would settle §8.2 and therefore how much of the 6.9× is speculation.
 - **The pack's `experts.layout` header** (text, a few KB, not the weights). Would settle
   `MAXBLOB` exactly and make §3.1's ring term exact.
+- **A `TIER final:` line from a Qwen tier-mode session.** This one artefact would replace §3b.3's
+  bound with a measurement, because it reports the VRAM / second card / **bus copy** / CPU split of
+  lookups **and** the `promoted`/`dropped` counts (`expert_tier.cpp:1562-1565`). It is printed by
+  `ExpertTier::report` and is absent from `basalt-server.log` only because that log never reaches
+  the call. One clean `SIGTERM` of a tier-mode server, or any run with `--stats`, would produce it.
 
 ---
 
 ## 10. One-paragraph answer to the question that was asked
 
-Basalt is faster because **its step is a captured graph over weights that are already where the
-compute is, run by cuBLAS and FP4 tensor cores at the HBM roofline, emitting 2-3 tokens per step**,
-while our step is 1,758 host-issued launches over weights fetched across a shared 6.2 GB/s link,
-emitting one token, running at a fifth of our own byte floor. The prefill gap is mostly chunk
-(27× available, of which some is blocked by a `[512][token][hidden]` combine and a full-vocab
-logits row that their design simply does not allocate); the decode gap is mostly *not* chunk at
-all — it is 1.68× of host term, 2.23× of kernel efficiency, and 1.93× of speculation. The layer
-split, the 50 KiB hand-off and the expert-tier prefetch policy are all real and all second-order.
+Basalt is faster because **its step is a captured graph whose kernels run at the HBM roofline and
+whose paging happens on a side stream, emitting 2-3 tokens per step** — not because it avoids
+moving expert weights. It moves them: promotions, adaptive swap rounds and prefill staging all put
+2.6-2.83 MB NVFP4 blobs on the bus, and their own docs say so. What it does do is move **≤ 64 MB
+per token** against our **268.2 MB**, keep the resident set chosen by **routing hotness** rather
+than by expert index, and **hide all of it** — while our `gather_experts` is a synchronous
+per-layer gather with a 30.0 ms link span, 17.9 ms exposed, inside a 71.08 ms step that is 41 %
+not-kernels and whose kernels run at a fifth of our own byte floor. The prefill gap is mostly chunk
+(27× available, of which some is blocked by a `[512][token][hidden]` combine and a full-vocab logits
+row their design simply does not allocate); the decode gap is 1.68× of host term, 2.23× of kernel
+efficiency and 1.93× of speculation, with the expert-traffic difference a 1.2-1.4× contributor
+inside the second. The layer split, the 50 KiB hand-off and the prefetch policy are all real and
+all second-order.
