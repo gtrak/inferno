@@ -3012,7 +3012,7 @@ pub const Model = struct {
             const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
             const lowrank: u64 = self.config.hc_lowrank;
             assert(self.hc_scratch.bytes >=
-                (2 * hyper + lowrank) * @sizeOf(f32));
+                (hyper + lowrank) * @sizeOf(f32));
             try elementwise.launchHyperMixDecode(
                 &self.elementwise_kernels,
                 self.ple.stream.handle,
@@ -3022,8 +3022,6 @@ pub const Model = struct {
                 .{
                     .normed = self.hc_scratch.pointer,
                     .lowrank = self.hc_scratch.pointer + hyper * @sizeOf(f32),
-                    .mix_weight = self.hc_scratch.pointer +
-                        (hyper + lowrank) * @sizeOf(f32),
                 },
             );
         } else {

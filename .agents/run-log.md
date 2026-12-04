@@ -1686,3 +1686,35 @@ Verified: **full gate `tier FULL`, 494.49 s, exit 0** on the lane's tree and on 
 
 **The lesson, which is the same one as I-107:** "EP divides the fetch by four" was true of *bytes* and false of *wall*, because the thing that actually helped was
 **residency**. Again a mechanism measured after the claim, not before it.
+
+## Stage 78 — hyper-connections vectorised to 16-byte reads, bit-exact, 6.222 → 5.447 ms (I-111 Stage A, lane CH)
+
+**The bit-exact half of the hyper work shipped, and it is smaller than the roofline distance suggested — for a reason worth recording.**
+
+| kernel | before | after |
+|---|---:|---:|
+| `ew_hyper_down_bf16` | 2.2954 ms | **2.0585** |
+| `ew_hyper_up_bf16` | 1.9909 | 3.0172 (now carries combine + injection) |
+| `ew_hyper_combine_bf16` | 1.5775 | folded into `up` |
+| `ew_hyper_norm_bf16` | 0.3592 | 0.3716 |
+| **family** | **6.2220 ms** | **5.4473 ms (−12.4 %)** |
+| launches/token | 388 | **291** |
+
+Bytes/token unchanged at **1,320,796,160 B** — no dtype change — so the family moves from **47.7 % to 54.5 %** of its 2.97 ms byte roofline.
+
+**Where the missing 2.5 ms is, measured:** the 2.97 ms floor has no launch cost in it, and the family is **97 sequential hyper blocks per token** — so **~1.02 ms is the
+per-launch floor** (291 × ~3.5 µs; `norm` is 3.8 µs for a 4-block read). The family cannot reach its byte roofline by tiling alone: it is **launch-bound**, which is the
+non-kernel term's problem wearing a kernel's clothes.
+
+**Bit-identity, with the gate falsified:** `the split decode block is bit-identical to the fused hyper-connection` compares the family's whole output — `mixed` 2,560 f32
+**and** `injection` 4 f32 — **byte for byte** against the untouched fused kernel at production shape. Reversing the helper's accumulation order gives **40/41 passed, 1 failed**
+naming exactly that test, then it was restored. Downstream is untouched, so logits and ids are identical by construction.
+
+**Wall is labelled, not claimed:** 91.73 → 91.12 ms/token (−0.61 ms), both from **audit-on** runs, so not comparable to the 71.08 baseline — and it is the I-096 shape
+exactly: 0.78 ms of kernel time left the family and 0.61 ms left the step.
+
+**Two findings that unblock Stage B (HC8):** the 2,048-position KL reference **is already on disk** — `tools/ref-trace/traces/published/logits/reference/wiki2_r0.f32`,
+2,088,867,840 B = 2,103 rows × 993,280 B — so the ">2 GB download needs approval" blocker was wrong; and **HC8's per-32 fp16 scale is not the shipped dense-FP8 format**
+(one f32 scale per output row, I-106), so it needs describing as its own layout.
+
+Verified: full gate **`tier FULL`, exit 0**.

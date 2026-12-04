@@ -111,6 +111,50 @@ __device__ __forceinline__ unsigned int ew_rotate_left(unsigned int value,
     return (value << shift) | (value >> (32 - shift));
 }
 
+// Weights one warp stages per step of `ew_chain_dot_bf16`: thirty-two per
+// lane, which is four 16-byte loads issued back to back. A warp therefore holds
+// 2 KiB per step in flight instead of the 64 bytes the element-at-a-time form
+// leaves a lane waiting on, which is what the mix matrices needed: one warp per
+// output row is forced by the accumulation order, so the only way to raise
+// memory-level parallelism is per-warp depth.
+static constexpr int ew_chain_tile = 32 * ew_warp;
+
+// Vectors one lane reads per staging step: 32 bf16 is four `uint4`.
+static constexpr int ew_chain_vectors = 4;
+
+// Floats of the per-warp staging buffer `ew_chain_dot_bf16` needs.
+static constexpr int ew_chain_tile_floats = ew_chain_tile;
+
+// The 32 weights lane `lane` stages at step `base`: four 16-byte reads.
+__device__ __forceinline__ void ew_chain_load(
+    const __nv_bfloat16 *__restrict__ b, int base, int lane,
+    uint4 *raw) {
+    assert(b != nullptr);
+    assert(base >= 0);
+    for (int v = 0; v < ew_chain_vectors; ++v) {
+        raw[v] = *reinterpret_cast<const uint4 *>(
+            b + base + 8 * lane + ew_chain_tile / ew_chain_vectors * v);
+    }
+}
+
+// Widens one staged step into shared memory, still in the layout the global
+// read produced: lane `lane` fills 32 consecutive floats.
+__device__ __forceinline__ void ew_chain_stage(const uint4 *raw, int lane,
+                                               float *tile) {
+    assert(raw != nullptr);
+    assert(tile != nullptr);
+    for (int v = 0; v < ew_chain_vectors; ++v) {
+        const __nv_bfloat162 *pairs =
+            reinterpret_cast<const __nv_bfloat162 *>(&raw[v]);
+        const int at = 8 * lane + ew_chain_tile / ew_chain_vectors * v;
+        for (int j = 0; j < 4; ++j) {
+            const float2 pair = __bfloat1622float2(pairs[j]);
+            tile[at + 2 * j] = pair.x;
+            tile[at + 2 * j + 1] = pair.y;
+        }
+    }
+}
+
 // Sum held by the 32 lanes of one warp.
 __device__ __forceinline__ float ew_warp_sum(float value) {
     for (int offset = ew_warp / 2; offset > 0; offset /= 2) {
@@ -428,6 +472,63 @@ ew_rope_apply_q(float *__restrict__ q, const float *__restrict__ cos,
     ew_rope_apply_tensor(q, cos, sin, tokens, heads, head_dim, rotated);
 }
 
+// The dot `a . b` in exactly the order `ew_hyper_mix_body` accumulates it: lane
+// `l` adds `a[l] * b[l]`, `a[l + 32] * b[l + 32]`, ... in increasing index, and
+// the caller reduces the lanes with `ew_warp_sum`.
+//
+// Written the obvious way, the loop hands the warp 64 bytes of weights per step
+// — one 2-byte load per lane — so a lane has one pair of loads in flight and the
+// two mix matrices ran at 76-90 % of the byte roofline. Here a lane loads 32
+// consecutive weights as four 16-byte reads, stages the step through shared
+// memory and has the next step's reads already in flight, and the accumulation
+// order is unchanged: the products are the same products over the same weights
+// and `sum` receives them in the same sequence, so the result is bit-identical.
+// `tile` is `ew_chain_tile_floats` floats of this warp's own.
+//
+// `count` below one tile falls back to the element-at-a-time form in the same
+// order, which is what `up`'s 320-wide low rank uses.
+__device__ __forceinline__ float ew_chain_dot_bf16(
+    const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
+    float *tile, int count) {
+    assert(a != nullptr);
+    assert(b != nullptr);
+    assert(count > 0);
+
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    float sum = 0.0f;
+    int base = 0;
+    uint4 raw[ew_chain_vectors];
+    uint4 ahead[ew_chain_vectors];
+    const bool staged = base + ew_chain_tile <= count;
+    if (staged) {
+        ew_chain_load(b, base, lane, raw);
+    }
+    while (base + ew_chain_tile <= count) {
+        const int next = base + ew_chain_tile;
+        const bool more = next + ew_chain_tile <= count;
+        if (more) {
+            ew_chain_load(b, next, lane, ahead);
+        }
+        ew_chain_stage(raw, lane, tile);
+        __syncwarp();
+        for (int j = 0; j < ew_chain_tile / ew_warp; ++j) {
+            const int offset = lane + ew_warp * j;
+            sum += a[base + offset] * tile[offset];
+        }
+        __syncwarp();
+        if (more) {
+            for (int v = 0; v < ew_chain_vectors; ++v) {
+                raw[v] = ahead[v];
+            }
+        }
+        base = next;
+    }
+    for (int index = base + lane; index < count; index += ew_warp) {
+        sum += a[index] * __bfloat162float(b[index]);
+    }
+    return sum;
+}
+
 // Weight element of the hyper-connection kernel: the fixture uploads f32, the
 // real checkpoint stores bf16 and the mix reads it where it lies. One body for
 // both dtypes, so the arithmetic has one spelling.
@@ -582,6 +683,11 @@ ew_hyper_mix_bf16(const float *__restrict__ hyper_input,
 // changes. `normed` is `[hyper]` f32, `lowrank_values` `[lowrank]` f32 and
 // `mix_weight` `[hyper]` f32, caller-owned; `tokens` is one.
 //
+// The three dot phases read their weights through `ew_chain_dot_bf16`, so each
+// warp holds eight weight elements per lane in flight instead of one pair and
+// stages them in `ew_chain_tile_floats` floats of dynamic shared memory per
+// warp.
+//
 // One block per stream: the fused block runs the four stream reductions one
 // after another, and they are independent. A block still owns the same 256
 // threads over the same strided indices and the same `ew_block_sum` tree for
@@ -617,17 +723,16 @@ ew_hyper_down_bf16(const float *__restrict__ normed,
                    const __nv_bfloat16 *__restrict__ mix_down,
                    float *__restrict__ lowrank_values, int hyper, int lowrank,
                    int streams) {
+    extern __shared__ float shared[];
     const int lane = static_cast<int>(threadIdx.x) % ew_warp;
     const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    float *tile = shared + warp * ew_chain_tile_floats;
     const float divisor = static_cast<float>(streams);
     for (int output = static_cast<int>(blockIdx.x) * ew_warps + warp;
          output < lowrank; output += static_cast<int>(gridDim.x) * ew_warps) {
-        float sum = 0.0f;
-        for (int i = lane; i < hyper; i += ew_warp) {
-            sum += normed[i] *
-                   ew_hc_weight(
-                       mix_down[static_cast<long>(output) * hyper + i]);
-        }
+        float sum = ew_chain_dot_bf16(normed,
+                                      mix_down + static_cast<long>(output) * hyper,
+                                      tile, hyper);
         sum = ew_warp_sum(sum);
         if (lane == 0) {
             lowrank_values[output] =
@@ -639,68 +744,95 @@ ew_hyper_down_bf16(const float *__restrict__ normed,
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
                  const __nv_bfloat16 *__restrict__ mix_up,
-                 float *__restrict__ mix_weight, int hyper, int lowrank) {
+                 const float *__restrict__ normed,
+                 const __nv_bfloat16 *__restrict__ inject_weight,
+                 float *__restrict__ mixed, float *__restrict__ injection,
+                 int hyper, int lowrank, int hidden, int streams) {
+    extern __shared__ float shared[];
+    assert(hidden > 0);
+    assert(streams > 0);
+    assert(streams <= ew_warps);
+    assert(ew_warps % streams == 0);
+
     const int lane = static_cast<int>(threadIdx.x) % ew_warp;
     const int warp = static_cast<int>(threadIdx.x) / ew_warp;
-    for (int output = static_cast<int>(blockIdx.x) * ew_warps + warp;
-         output < hyper; output += static_cast<int>(gridDim.x) * ew_warps) {
-        float sum = 0.0f;
-        for (int i = lane; i < lowrank; i += ew_warp) {
-            sum += lowrank_values[i] *
-                   ew_hc_weight(
-                       mix_up[static_cast<long>(output) * lowrank + i]);
-        }
-        sum = ew_warp_sum(sum);
-        if (lane == 0) {
-            mix_weight[output] = ew_sigmoid(sum);
-        }
-    }
-}
-
-// The mixed mean is one independent `h`, so any partition of `h` over blocks
-// computes the same arithmetic; each block starts at its own thread and strides
-// by the whole grid. The injection is one warp-strided dot order per stream, so
-// the only order-preserving split is one stream per block: block `b` gives
-// stream `b` to warp 0, whose lanes walk the same `l, l+32, ...` indices and
-// the same `ew_warp_sum` tree as the fused block's warp `b`.
-extern "C" __global__ void __launch_bounds__(ew_threads)
-ew_hyper_combine_bf16(const float *__restrict__ normed,
-                      const float *__restrict__ mix_weight,
-                      const __nv_bfloat16 *__restrict__ inject_weight,
-                      float *__restrict__ mixed, float *__restrict__ injection,
-                      int hidden, int streams) {
-    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
-    const int hyper = streams * hidden;
+    // This kernel's rows are 320 wide, so its own dots take the staged form's
+    // tail path and need no tile; only the injection stages, one warp on one
+    // block. `up` therefore asks for one tile where `down` asks for eight, and
+    // the eight tiles `down` needs would cost it two thirds of its occupancy.
+    float *mix_row = shared;
+    float *inject_tile = shared + ew_warps;
+    const int per_block = ew_warps / streams;
+    const int block = static_cast<int>(blockIdx.x);
     const float divisor = static_cast<float>(streams);
-    for (int h = static_cast<int>(blockIdx.x) * ew_threads +
-                     static_cast<int>(threadIdx.x);
-         h < hidden; h += static_cast<int>(gridDim.x) * ew_threads) {
-        float total = 0.0f;
-        for (int c = 0; c < streams; ++c) {
-            const long index = static_cast<long>(c) * hidden + h;
-            total += mix_weight[index] * normed[index];
-        }
-        mixed[h] = total / divisor;
-    }
-    if (inject_weight != nullptr) {
+
+    // The injection rides in the first blocks, one stream per block. Its two
+    // operands — the normalised stream and one row of the inject weight — are
+    // readable as soon as `up` runs, so the fourth launch bought a launch and
+    // nothing else; one stream per block was already one warp of real work.
+    // First, not last: a one-warp chain of ten staged steps is pure latency, and
+    // behind 1280 blocks it would be the launch's tail rather than its body.
+    const int inject_blocks = inject_weight != nullptr ? streams : 0;
+    if (block < inject_blocks) {
         assert(injection != nullptr);
-        const int c = static_cast<int>(blockIdx.x);
-        const int warp = static_cast<int>(threadIdx.x) / ew_warp;
-        if (c < streams && warp == 0) {
-            float sum = 0.0f;
-            for (int i = lane; i < hyper; i += ew_warp) {
-                sum += normed[i] *
-                       ew_hc_weight(
-                           inject_weight[static_cast<long>(c) * hyper + i]);
-            }
+        if (warp == 0) {
+            float sum = ew_chain_dot_bf16(
+                normed, inject_weight + static_cast<long>(block) * hyper,
+                inject_tile, hyper);
             sum = ew_warp_sum(sum);
             if (lane == 0) {
-                injection[c] = 2.0f * ew_sigmoid(sum / divisor);
+                injection[block] = 2.0f * ew_sigmoid(sum / divisor);
             }
+        }
+        return;
+    }
+
+    // One warp per output row, and a block covers `per_block` columns of
+    // `hidden` across every stream — which is what lets it compute the mixed
+    // mean without a second launch.
+    const int row_block = block - inject_blocks;
+    const int local = warp / streams;
+    const int c = warp % streams;
+    const int column = row_block * per_block + local;
+    if (column < hidden) {
+        const float sum = ew_chain_dot_bf16(
+            lowrank_values,
+            mix_up + static_cast<long>(c) * hidden * lowrank +
+                static_cast<long>(column) * lowrank,
+            inject_tile, lowrank);
+        const float reduced = ew_warp_sum(sum);
+        if (lane == 0) {
+            mix_row[warp] = ew_sigmoid(reduced);
+        }
+    } else {
+        if (lane == 0) {
+            mix_row[warp] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < per_block) {
+        const int target = row_block * per_block + lane;
+        if (target < hidden) {
+            float total = 0.0f;
+            for (int s = 0; s < streams; ++s) {
+                const long index = static_cast<long>(s) * hidden + target;
+                total += mix_row[lane * streams + s] * normed[index];
+            }
+            mixed[target] = total / divisor;
         }
     }
 }
 
+// The mixed mean used to be a fourth launch — the sigmoid mix weights `up`
+// produces on `hyper` output rows, reduced four streams at a time on the
+// `hidden` columns they share. `ew_hyper_up_bf16` now owns both halves: its
+// blocks are laid out by column across streams, so the four sigmoid weights one
+// `mixed` column needs are in one block's shared memory. The injection's
+// per-stream dot moved there for the same reason. Nothing else changed hands,
+// and the two expressions are the fused kernel's own, so the results are
+// bit-identical.
+//
 // `out = silu(a) * b`, the MLP's elementwise product.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_silu_mul(const float *__restrict__ a, const float *__restrict__ b,

@@ -53,7 +53,6 @@ const name_hyper_mix_bf16 = "ew_hyper_mix_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
-const name_hyper_combine_bf16 = "ew_hyper_combine_bf16";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -239,6 +238,11 @@ pub const HyperShape = struct {
         assert(self.lowrank > 0);
         assert(self.lowrank <= hyper_lowrank_max);
         assert(self.streams * self.hidden <= norm_columns_max);
+        // The decode split gives one block `hyper_warps / streams` columns of
+        // `hidden` across every stream and one warp per (column, stream), so a
+        // stream count that does not divide the block's warps has no layout.
+        assert(self.streams <= hyper_warps);
+        assert(hyper_warps % self.streams == 0);
     }
 
     /// Width of the stream: `hc_count * hidden_size`.
@@ -348,7 +352,6 @@ pub const Kernels = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
-    hyper_combine_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -379,7 +382,6 @@ pub const Kernels = struct {
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
-            .hyper_combine_bf16 = entry.hyper_combine_bf16,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -415,7 +417,6 @@ const EntryPoints = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
-    hyper_combine_bf16: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -440,7 +441,6 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
-        .hyper_combine_bf16 = try module.function(name_hyper_combine_bf16),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
         .softmax = try module.function(name_softmax),
@@ -463,6 +463,36 @@ fn cubinImage() ?[]const u8 {
         }
     }
     return null;
+}
+
+/// Floats of dynamic shared memory one warp of a split hyper-connection dot
+/// kernel needs: `ew_chain_tile_floats` in `elementwise.cu`, the thirty-two
+/// weights per lane it stages to keep four 16-byte loads per lane in flight.
+const hyper_chain_tile_floats: u32 = 1024;
+
+/// Bytes of dynamic shared memory one `ew_hyper_down_bf16` block needs: every
+/// warp stages its own tile, because a 10240-wide row is all tiles.
+fn hyperDownSharedBytes() u32 {
+    assert(hyper_chain_tile_floats == 32 * 32);
+    assert(@sizeOf(f32) == 4);
+
+    const bytes = hyper_warps * hyper_chain_tile_floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Bytes of dynamic shared memory one `ew_hyper_up_bf16` block needs: the eight
+/// sigmoid mix weights of its own combine half and one staging tile, which is
+/// all the injection's single warp stages. A 320-wide row takes the staged
+/// form's tail path, so eight tiles here would be reserved and never touched.
+fn hyperUpSharedBytes() u32 {
+    assert(hyper_chain_tile_floats == 32 * 32);
+    assert(@sizeOf(f32) == 4);
+
+    const floats = hyper_warps + hyper_chain_tile_floats;
+    const bytes = floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
 }
 
 /// Bytes of dynamic shared memory one norm block needs.
@@ -850,17 +880,17 @@ pub fn launchHyperMixBf16(
 const hyper_warps: u32 = norm_threads / 32;
 
 /// Caller-owned f32 scratch of the split hyper-connection launch, one token:
-/// `[hyper]` normalised stream, `[lowrank]` the mix vector, `[hyper]` the
-/// sigmoid weights. Sized by `hyperScratchBytes`.
+/// `[hyper]` normalised stream and `[lowrank]` the mix vector. The sigmoid mix
+/// weights stay in the block's shared memory, because the `up` block that
+/// computes a column's four of them is the block that reduces them into
+/// `mixed`. Sized by `hyperScratchBytes`.
 pub const HyperScratch = struct {
     normed: cuda_driver.DevicePtr,
     lowrank: cuda_driver.DevicePtr,
-    mix_weight: cuda_driver.DevicePtr,
 
     fn check(self: HyperScratch) void {
         assert(self.normed != 0);
         assert(self.lowrank != 0);
-        assert(self.mix_weight != 0);
     }
 };
 
@@ -870,20 +900,21 @@ pub fn hyperScratchBytes(hidden: u32, streams: u32, lowrank: u32) u64 {
     assert(streams > 0);
     assert(lowrank > 0);
 
-    return @as(u64, 2 * streams * hidden + lowrank) * @sizeOf(f32);
+    return @as(u64, streams * hidden + lowrank) * @sizeOf(f32);
 }
 
-/// Launches the four-phase decode split of `ew_hyper_mix_bf16` over one token.
+/// Launches the three-phase decode split of `ew_hyper_mix_bf16` over one token.
 ///
 /// The fused kernel is one block per token; at decode that one block streams
 /// two 6.55 MB mix matrices through one SM. The split runs the same phase
 /// expressions with the same per-output dot order across `lowrank` and
-/// `hyper` output rows, so the result is bit-identical to the fused kernel
-/// (the two are tested against each other) and only the block that computes
-/// an output changes. The norm gives each stream its own block, because the
-/// four stream reductions the fused block runs in series are independent; the
-/// combine spreads the independent `hidden` outputs over the grid and gives
-/// each injection stream its own block, because one stream is one warp.
+/// `hidden * streams` output rows, so the result is bit-identical to the fused
+/// kernel (the two are tested against each other) and only the block that
+/// computes an output changes. The norm gives each stream its own block,
+/// because the four stream reductions the fused block runs in series are
+/// independent; `up` gives each output row a warp and lays its blocks out by
+/// column across streams, so the mixed mean and the per-stream injection are
+/// its own work rather than a fourth launch.
 pub fn launchHyperMixDecode(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -903,15 +934,16 @@ pub fn launchHyperMixDecode(
     assert(hyper > 0);
     const down_blocks = std.math.divCeil(u32, shape.lowrank, hyper_warps) catch
         unreachable;
-    const up_blocks = std.math.divCeil(u32, hyper, hyper_warps) catch
+    // One block of `up` owns `hyper_warps / streams` columns of `hidden` across
+    // every stream, so its own combine half needs no second launch; the
+    // injection takes one tail block per stream.
+    const columns_per_block = hyper_warps / shape.streams;
+    const up_blocks = std.math.divCeil(u32, shape.hidden, columns_per_block) catch
         unreachable;
-    const mixed_blocks = std.math.divCeil(u32, shape.hidden, norm_threads) catch
-        unreachable;
-    const combine_blocks = @max(shape.streams, mixed_blocks);
+    const inject_blocks = if (tensors.inject_weight != 0) shape.streams else 0;
     assert(down_blocks > 0);
     assert(up_blocks > 0);
-    assert(mixed_blocks > 0);
-    assert(combine_blocks >= shape.streams);
+    assert(columns_per_block > 0);
 
     {
         var input = tensors.input;
@@ -956,7 +988,7 @@ pub fn launchHyperMixDecode(
         try kernels.hyper_down_bf16.launch(
             .{ down_blocks, 1, 1 },
             .{ norm_threads, 1, 1 },
-            0,
+            hyperDownSharedBytes(),
             stream,
             parameters[0..],
         );
@@ -964,47 +996,31 @@ pub fn launchHyperMixDecode(
     {
         var lowrank_values = scratch.lowrank;
         var mix_up = tensors.mix_up;
-        var mix_weight = scratch.mix_weight;
-        var hyper_arg: i32 = @intCast(hyper);
-        var lowrank_arg: i32 = @intCast(shape.lowrank);
-        var parameters = [_]?*anyopaque{
-            @ptrCast(&lowrank_values),
-            @ptrCast(&mix_up),
-            @ptrCast(&mix_weight),
-            @ptrCast(&hyper_arg),
-            @ptrCast(&lowrank_arg),
-        };
-        assert(parameters.len == 5);
-        try kernels.hyper_up_bf16.launch(
-            .{ up_blocks, 1, 1 },
-            .{ norm_threads, 1, 1 },
-            0,
-            stream,
-            parameters[0..],
-        );
-    }
-    {
         var normed = scratch.normed;
-        var mix_weight = scratch.mix_weight;
         var inject_weight = tensors.inject_weight;
         var mixed = tensors.mixed;
         var injection = tensors.injection;
+        var hyper_arg: i32 = @intCast(hyper);
+        var lowrank_arg: i32 = @intCast(shape.lowrank);
         var hidden: i32 = @intCast(shape.hidden);
         var streams: i32 = @intCast(shape.streams);
         var parameters = [_]?*anyopaque{
+            @ptrCast(&lowrank_values),
+            @ptrCast(&mix_up),
             @ptrCast(&normed),
-            @ptrCast(&mix_weight),
             @ptrCast(&inject_weight),
             @ptrCast(&mixed),
             @ptrCast(&injection),
+            @ptrCast(&hyper_arg),
+            @ptrCast(&lowrank_arg),
             @ptrCast(&hidden),
             @ptrCast(&streams),
         };
-        assert(parameters.len == 7);
-        try kernels.hyper_combine_bf16.launch(
-            .{ combine_blocks, 1, 1 },
+        assert(parameters.len == 10);
+        try kernels.hyper_up_bf16.launch(
+            .{ up_blocks + inject_blocks, 1, 1 },
             .{ norm_threads, 1, 1 },
-            0,
+            hyperUpSharedBytes(),
             stream,
             parameters[0..],
         );
@@ -2781,7 +2797,6 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .{
             .normed = scratch,
             .lowrank = scratch + hyper * @sizeOf(f32),
-            .mix_weight = scratch + (hyper + shape.lowrank) * @sizeOf(f32),
         },
     );
     try harness.download(f32, split.mixed, split_mixed);
