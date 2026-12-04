@@ -11,6 +11,16 @@ Measured against our own manifest and today's audit:
 **≈−4.6 ms of the 42.27 ms kernel total**, from a pure dtype change on 1.5 % of the model's bytes. User decision 2026-12-04: *"HC8 is a minimal quality loss, it can
 be on the table for us."* The ceiling is now FP8 weights · FP8 KV · native 4-bit experts · **int8 hyper-connections**.
 
+## Scope — **two stages, each measured separately** (lever policy `lever-policy.md`)
+The tiling fix is **bit-exact** and must be measured **before** any dtype change rides along, so the wall result stays attributable:
+
+- **Stage A (bit-exact):** bring the hyper-connection read from **47 % of its byte roofline** to near roofline — vector width, tile, occupancy, and whether the
+  `input_mix_weight_up/down` pair can be one pass. Target **6.32 → ≈3.0 ms**, asserted bit-identical (ids + logits) because the arithmetic does not change.
+- **Stage B (dtype trade, separate run):** then HC8 halves the bytes — **≈3.0 → ≈1.7 ms** — with its **own** measurement, its **own** KL gate, and its own ids, reported
+  as a dtype trade and never merged with Stage A's number.
+
+If only Stage A fits in the window, that is a complete result.
+
 ## Scope
 1. **The conversion**: int8 payload with one **fp16 scale per 32 elements**, applied to `input_mix_weight_up/down`, `block_inject_weight` (and `hc_norm` only if it
    measures positive — it is 2 MB and may not be worth a separate path). Follow the shape of the FP8 dense path (`dense_fp8.zig`): a whitelist, a content hash, an
