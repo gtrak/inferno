@@ -1,0 +1,709 @@
+//! The forward's scratch arena, laid out **by phase and lifetime** rather than
+//! as a sum of per-token terms (I-113).
+//!
+//! **What was wrong with a sum.** The old region was every per-token activation
+//! added together, times the token bound: 1,460,200 B/token of which one
+//! full-vocabulary f32 logits row was 993,280 (68 %), plus a 102,400 B/token
+//! routed combine, so a chunk of 448 tokens cost 741,761,024 B and any larger
+//! chunk died. Almost none of those bytes are live at the same time. The
+//! forward is a strictly ordered pipeline — embed, the PLE block, hyperMix
+//! (attn), the GDN or attention block, its inject, hyperMix (mlp), the router,
+//! the grouped gather, the combine, its inject, the mixer, the head — and a
+//! buffer that is written and read inside one phase can share bytes with a
+//! buffer that is dead by then.
+//!
+//! **What this module is.** One ordered phase list, one claim per forward
+//! buffer (`Buffer`), each with the phase interval it is live across, and a
+//! packer that places each claim at the lowest offset no *overlapping-lifetime*
+//! claim already occupies. The region is then the high-water mark over phases,
+//! not the sum over buffers, and — the part that matters for the contract —
+//! **the reservation and the placement come from the same plan**, so there is
+//! no parallel hand-maintained sum to drift from the carve.
+//!
+//! **The two rules that make an aliased arena safe here.**
+//!
+//! 1. **Guard bands ON.** `hw/epochs.zig` refuses a read of a buffer whose
+//!    content is void since allocation or reset, naming the kernel and the
+//!    buffer. An alias that breaks liveness shows up as `read_before_write` on
+//!    the first forward, not as a plausible wrong number.
+//! 2. **No two claims share a base address.** The epoch registry is keyed by
+//!    (context, address); two names at one address would share one epoch and
+//!    the refusal above would go blind at exactly the point it is needed. So
+//!    the packer bumps a claim that would land on a base already taken, by
+//!    `base_tie_break` bytes, and the cost is bounded by the claim count.
+//!
+//! **What it does not do.** The PLE block's device buffers are allocated by
+//! `kernels/ple.zig` outside this region, so they are *not* claims; they are
+//! `pleBlockBytes` and they are charged beside the arena in the chunk search.
+//! That is the remaining per-token limiter and it is named in the open-time
+//! print rather than hidden here.
+//!
+//! **No dynamic allocation, no recursion.** The claim table is a comptime
+//! constant; `plan` fills a caller-provided `Plan` with a stack array of placed
+//! claims.
+
+const std = @import("std");
+
+const assert = std.debug.assert;
+
+/// The phases of one forward, in execution order.
+///
+/// Order is the contract: a claim's interval is `[first, last]`, and two claims
+/// may share bytes only if their intervals do not intersect. A phase added out
+/// of order silently widens or narrows every interval after it, which is why
+/// this is a closed enum and `checkClaims` asserts the order it assumes.
+pub const Phase = enum(u8) {
+    /// The embedding gather: writes `stream_bf16` and the initial `hyper`.
+    embed,
+    /// The PLE block, one layer of the forty-eight.
+    ple,
+    /// `hyperMix(.attn)`: reads `hyper`, writes `stream_in` and `injection`.
+    mix_attn,
+    /// The block's input projection: `gdn_qkv`, or `attn_query`/`index_query`.
+    qkv,
+    /// The causal conv, or RoPE plus the KV append.
+    conv,
+    /// The indexer's selection.
+    index,
+    /// The block's core: the GDN scan, or the sparse attention.
+    core,
+    /// The block's output projection into `stream_out`.
+    out,
+    /// `inject(.attn)` writes `hyper` back.
+    inject_attn,
+    /// `hyperMix(.mlp)` reads `hyper`, writes `stream_in`.
+    mix_mlp,
+    /// The router and the shared expert.
+    router,
+    /// The grouped gather: one batch of gathered rows through the experts.
+    gather,
+    /// The combine, and the shared expert's gate.
+    combine,
+    /// `inject(.mlp)` writes `hyper` back.
+    inject_mlp,
+    /// The final mixer, into `mixed` and then `stream_bf16`.
+    mixer,
+    /// The head, into its own buffer and the argmax cells.
+    head,
+};
+
+/// One forward buffer the arena holds.
+///
+/// The declaration order is the claim table's order and the order the carve
+/// takes offsets in; `state.allocateForwardBuffers` names each entry, so a
+/// buffer cannot be allocated without a lifetime.
+pub const Buffer = enum(u8) {
+    hyper,
+    injection,
+    stream_in,
+    stream_out,
+    stream_bf16,
+    mixed,
+    positions,
+    argmax_index,
+    argmax_value,
+    violations,
+    head_bf16,
+    gdn_qkv,
+    gdn_z,
+    gdn_a,
+    gdn_b,
+    gdn_beta,
+    gdn_decay,
+    gdn_conv_in,
+    gdn_conv_out,
+    gdn_query,
+    gdn_key,
+    gdn_value,
+    gdn_core,
+    gdn_gate,
+    gdn_normed,
+    gdn_normed_f32,
+    gdn_stage_bf16,
+    attn_query,
+    attn_gate,
+    attn_key,
+    attn_value,
+    attn_query_bf16,
+    attn_key_bf16,
+    attn_value_bf16,
+    index_query,
+    index_projected,
+    index_scores,
+    index_partial,
+    index_selected,
+    gather_index,
+    gathered_key,
+    gathered_value,
+    selection_mask,
+    attn_out,
+    attn_out_f32,
+    attn_gated,
+    moe_logits,
+    moe_indices,
+    moe_weights,
+    moe_slots,
+    moe_route,
+    moe_gate_up,
+    moe_act,
+    moe_down_out,
+    moe_a_frag,
+    moe_a_scale,
+    moe_down_frag,
+    moe_down_scale,
+    moe_grouped_schedule,
+    moe_grouped_tables,
+    moe_gemv_groups,
+    moe_expert_out,
+    moe_shared_gate_up,
+    moe_shared_act,
+    moe_shared_out,
+    moe_shared_gated,
+};
+
+pub const buffer_count: u8 = @intFromEnum(Buffer.moe_shared_gated) + 1;
+
+/// The lifetimes, one per `Buffer`, in the same order.
+///
+/// Every interval here is read off the phase that writes the buffer and the
+/// last phase that reads it. Where a buffer is written once per layer and read
+/// in a later layer's phase (the residual `hyper`), the interval is the whole
+/// forward — that is class (a) in the audit and it is not aliasable, so it is
+/// the one part of the region no packing can shrink.
+pub const claims: [buffer_count]Lifetime = .{
+    .{ .first = .embed, .last = .head }, // hyper
+    .{ .first = .mix_attn, .last = .inject_attn }, // injection
+    .{ .first = .mix_attn, .last = .gather }, // stream_in
+    .{ .first = .out, .last = .inject_mlp }, // stream_out
+    .{ .first = .embed, .last = .head }, // stream_bf16
+    .{ .first = .mixer, .last = .head }, // mixed
+    .{ .first = .embed, .last = .head }, // positions
+    .{ .first = .head, .last = .head }, // argmax_index
+    .{ .first = .head, .last = .head }, // argmax_value
+    .{ .first = .core, .last = .core }, // violations
+    .{ .first = .head, .last = .head }, // head_bf16
+    .{ .first = .qkv, .last = .conv }, // gdn_qkv
+    .{ .first = .qkv, .last = .out }, // gdn_z
+    .{ .first = .qkv, .last = .core }, // gdn_a
+    .{ .first = .qkv, .last = .core }, // gdn_b
+    .{ .first = .qkv, .last = .core }, // gdn_beta
+    .{ .first = .qkv, .last = .core }, // gdn_decay
+    .{ .first = .conv, .last = .core }, // gdn_conv_in
+    .{ .first = .conv, .last = .core }, // gdn_conv_out
+    .{ .first = .conv, .last = .core }, // gdn_query
+    .{ .first = .conv, .last = .core }, // gdn_key
+    .{ .first = .conv, .last = .out }, // gdn_value
+    .{ .first = .core, .last = .out }, // gdn_core
+    .{ .first = .core, .last = .out }, // gdn_gate
+    .{ .first = .core, .last = .out }, // gdn_normed
+    .{ .first = .core, .last = .out }, // gdn_normed_f32
+    .{ .first = .out, .last = .out }, // gdn_stage_bf16
+    .{ .first = .qkv, .last = .core }, // attn_query
+    .{ .first = .qkv, .last = .core }, // attn_gate
+    .{ .first = .conv, .last = .core }, // attn_key
+    .{ .first = .conv, .last = .core }, // attn_value
+    .{ .first = .conv, .last = .core }, // attn_query_bf16
+    .{ .first = .conv, .last = .core }, // attn_key_bf16
+    .{ .first = .conv, .last = .core }, // attn_value_bf16
+    .{ .first = .qkv, .last = .index }, // index_query
+    .{ .first = .qkv, .last = .index }, // index_projected
+    .{ .first = .index, .last = .core }, // index_scores
+    .{ .first = .index, .last = .index }, // index_partial
+    .{ .first = .index, .last = .core }, // index_selected
+    .{ .first = .core, .last = .core }, // gather_index
+    .{ .first = .core, .last = .core }, // gathered_key
+    .{ .first = .core, .last = .core }, // gathered_value
+    .{ .first = .core, .last = .core }, // selection_mask
+    .{ .first = .core, .last = .out }, // attn_out
+    .{ .first = .out, .last = .out }, // attn_out_f32
+    .{ .first = .out, .last = .out }, // attn_gated
+    .{ .first = .router, .last = .router }, // moe_logits
+    .{ .first = .router, .last = .combine }, // moe_indices
+    .{ .first = .router, .last = .combine }, // moe_weights
+    .{ .first = .combine, .last = .combine }, // moe_slots
+    .{ .first = .router, .last = .gather }, // moe_route
+    .{ .first = .gather, .last = .gather }, // moe_gate_up
+    .{ .first = .gather, .last = .gather }, // moe_act
+    .{ .first = .gather, .last = .gather }, // moe_down_out
+    .{ .first = .gather, .last = .gather }, // moe_a_frag
+    .{ .first = .gather, .last = .gather }, // moe_a_scale
+    .{ .first = .gather, .last = .gather }, // moe_down_frag
+    .{ .first = .gather, .last = .gather }, // moe_down_scale
+    .{ .first = .router, .last = .gather }, // moe_grouped_schedule
+    .{ .first = .router, .last = .gather }, // moe_grouped_tables
+    .{ .first = .router, .last = .gather }, // moe_gemv_groups
+    .{ .first = .gather, .last = .combine }, // moe_expert_out
+    .{ .first = .router, .last = .router }, // moe_shared_gate_up
+    .{ .first = .router, .last = .router }, // moe_shared_act
+    .{ .first = .combine, .last = .combine }, // moe_shared_out
+    .{ .first = .combine, .last = .combine }, // moe_shared_gated
+};
+
+/// The phase interval one buffer is live across, inclusive.
+pub const Lifetime = struct {
+    first: Phase,
+    last: Phase,
+
+    pub fn overlaps(self: Lifetime, other: Lifetime) bool {
+        assert(@intFromEnum(self.first) <= @intFromEnum(self.last));
+        assert(@intFromEnum(other.first) <= @intFromEnum(other.last));
+
+        return @intFromEnum(self.first) <= @intFromEnum(other.last) and
+            @intFromEnum(other.first) <= @intFromEnum(self.last);
+    }
+};
+
+/// The checkpoint's text dimensions, as the arena needs them.
+///
+/// Derived from the config rather than restated: `fromConfig` is the only
+/// constructor the forward uses, and the tiny fixture's geometry comes out of
+/// the same fields, so a small test model gets a small arena.
+pub const Geometry = struct {
+    hidden: u64,
+    hyper: u64,
+    hc_count: u64,
+    heads: u64,
+    head_dim: u64,
+    kv_dim: u64,
+    index_heads: u64,
+    index_dim: u64,
+    index_kv_heads: u64,
+    slots: u64,
+    block_topk: u64,
+    experts: u64,
+    top_k: u64,
+    intermediate: u64,
+    shared: u64,
+    conv_dim: u64,
+    value_dim: u64,
+    key_dim: u64,
+    gdn_heads: u64,
+    vocab: u64,
+    arena_length: u64,
+    compress_ratio: u64,
+    union_slots: u64,
+
+    /// The widths the forward's blocks read out of the config.
+    pub fn fromConfig(config: anytype) Geometry {
+        assert(config.hidden_size > 0);
+        assert(config.num_attention_heads > 0);
+
+        const attention = @import("../kernels/attention.zig");
+        const shapes = attention.shapesOf(config);
+        return .{
+            .hidden = config.hidden_size,
+            .hyper = config.hyper_size(),
+            .hc_count = config.hc_count,
+            .heads = config.num_attention_heads,
+            .head_dim = config.head_dim,
+            .kv_dim = @as(u64, config.num_key_value_heads) * config.head_dim,
+            .index_heads = config.indexer_n_heads,
+            .index_dim = config.indexer_head_dim,
+            .index_kv_heads = config.indexer_kv_heads,
+            .slots = config.indexer_selected_slots(),
+            .block_topk = config.indexer_block_topk(),
+            .experts = config.num_experts,
+            .top_k = config.num_experts_per_tok,
+            .intermediate = config.moe_intermediate_size,
+            .shared = config.shared_expert_intermediate_size,
+            .conv_dim = config.conv_dim(),
+            .value_dim = config.value_dim(),
+            .key_dim = config.key_dim(),
+            .gdn_heads = config.linear_num_value_heads,
+            .vocab = config.vocab_size,
+            .arena_length = config.max_position_embeddings,
+            .compress_ratio = config.indexer_compress_ratio,
+            .union_slots = attention.unionSlotsOf(shapes),
+        };
+    }
+
+    /// The width of one attention row: `heads * head_dim`.
+    fn width(self: Geometry) u64 {
+        assert(self.heads > 0 and self.head_dim > 0);
+
+        return self.heads * self.head_dim;
+    }
+
+    /// Query, key and value heads the indexer's projection writes.
+    fn index_projected(self: Geometry) u64 {
+        assert(self.index_heads > 0);
+
+        return self.index_heads + self.index_kv_heads;
+    }
+};
+
+/// Bytes one buffer occupies, given the token bound.
+///
+/// Every expression here is the one the buffer was allocated with before the
+/// arena existed, moved, not changed: `checkAgainstSizes` in `mem/placement.zig`
+/// would have no meaning if a size moved with the layout.
+pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64 {
+    assert(tokens > 0);
+    assert(geo.hidden > 0);
+
+    const t: u64 = tokens;
+    const f32_bytes: u64 = @sizeOf(f32);
+    return switch (which) {
+        .hyper => t * geo.hyper * f32_bytes,
+        .injection => t * geo.hc_count * f32_bytes,
+        .stream_in => t * geo.hidden * f32_bytes,
+        .stream_out => t * geo.hidden * f32_bytes,
+        .stream_bf16 => t * geo.hidden * 2,
+        .mixed => t * geo.hidden * f32_bytes,
+        .positions => t * f32_bytes,
+        .argmax_index => f32_bytes,
+        .argmax_value => f32_bytes,
+        .violations => f32_bytes,
+        .head_bf16 => geo.vocab * 2,
+        .gdn_qkv => t * geo.conv_dim * f32_bytes,
+        .gdn_z => t * geo.value_dim * f32_bytes,
+        .gdn_a => t * geo.gdn_heads * f32_bytes,
+        .gdn_b => t * geo.gdn_heads * f32_bytes,
+        .gdn_beta => t * geo.gdn_heads * f32_bytes,
+        .gdn_decay => t * geo.gdn_heads * f32_bytes,
+        .gdn_conv_in => t * geo.conv_dim * 2,
+        .gdn_conv_out => t * geo.conv_dim * 2,
+        .gdn_query => t * geo.key_dim * f32_bytes,
+        .gdn_key => t * geo.key_dim * f32_bytes,
+        .gdn_value => t * geo.value_dim * f32_bytes,
+        .gdn_core => t * geo.value_dim * 2,
+        .gdn_gate => t * geo.value_dim * 2,
+        .gdn_normed => t * geo.value_dim * 2,
+        .gdn_normed_f32 => t * geo.value_dim * f32_bytes,
+        .gdn_stage_bf16 => t * geo.hidden * 2,
+        .attn_query => t * geo.width() * f32_bytes,
+        .attn_gate => t * geo.width() * f32_bytes,
+        .attn_key => t * geo.kv_dim * f32_bytes,
+        .attn_value => t * geo.kv_dim * f32_bytes,
+        .attn_query_bf16 => t * geo.width() * 2,
+        .attn_key_bf16 => t * geo.kv_dim * 2,
+        .attn_value_bf16 => t * geo.kv_dim * 2,
+        .index_query => t * geo.index_heads * geo.index_dim * 2,
+        .index_projected => t * geo.index_projected() * geo.index_dim * f32_bytes,
+        .index_scores => @min(t, score_rows_max) * score_row_bytes(geo),
+        .index_partial => t * geo.block_topk * @sizeOf(u64),
+        .index_selected => t * geo.slots * f32_bytes,
+        .gather_index => geo.union_slots * f32_bytes,
+        .gathered_key => geo.union_slots * geo.kv_dim * 2,
+        .gathered_value => geo.union_slots * geo.kv_dim * 2,
+        .selection_mask => selectionMaskBytes(geo),
+        .attn_out => t * geo.width() * 2,
+        .attn_out_f32 => t * geo.width() * f32_bytes,
+        .attn_gated => t * geo.width() * f32_bytes,
+        .moe_logits => t * geo.experts * f32_bytes,
+        .moe_indices => t * geo.top_k * f32_bytes,
+        .moe_weights => t * geo.top_k * f32_bytes,
+        .moe_slots => t * geo.top_k * f32_bytes,
+        .moe_route => 2 * t * geo.top_k * f32_bytes,
+        .moe_gate_up => groupedRows(geo, tokens) * 2 * geo.intermediate * f32_bytes,
+        .moe_act => groupedRows(geo, tokens) * geo.intermediate * f32_bytes,
+        .moe_down_out => groupedRows(geo, tokens) * geo.hidden * f32_bytes,
+        .moe_a_frag => groupedFragmentBytes(groupedRows(geo, tokens), @intCast(geo.hidden)),
+        .moe_a_scale => groupedScaleBytes(groupedRows(geo, tokens), @intCast(geo.hidden)),
+        .moe_down_frag => groupedFragmentBytes(
+            groupedRows(geo, tokens),
+            @intCast(geo.intermediate),
+        ),
+        .moe_down_scale => groupedScaleBytes(
+            groupedRows(geo, tokens),
+            @intCast(geo.intermediate),
+        ),
+        .moe_grouped_schedule => groupedScheduleBytes(geo, tokens),
+        .moe_grouped_tables => groupedTableBytes(geo),
+        .moe_gemv_groups => 3 * geo.top_k * @import("../kernels/gemv.zig").f32_group_bytes,
+        .moe_expert_out => @as(u64, combine_rows) * t * geo.hidden * f32_bytes,
+        .moe_shared_gate_up => t * 2 * geo.shared * f32_bytes,
+        .moe_shared_act => t * geo.shared * f32_bytes,
+        .moe_shared_out => t * geo.hidden * f32_bytes,
+        .moe_shared_gated => t * geo.hidden * f32_bytes,
+    };
+}
+
+/// Rows the indexer's streaming score band keeps: one per token, capped.
+pub const score_rows_max: u64 = 256;
+
+/// Bytes one row of the indexer's score band occupies: one streaming group of
+/// block scores, `kernels/attention.zig`'s `score_group_blocks`.
+fn score_row_bytes(geo: Geometry) u64 {
+    assert(geo.compress_ratio > 0);
+
+    const attention = @import("../kernels/attention.zig");
+    return @as(u64, attention.score_group_blocks) * @sizeOf(f32);
+}
+
+/// Bytes the per-row selection bitmap occupies: one bit per union slot, rounded
+/// to 32-bit words, for every row a prefill tile holds.
+fn selectionMaskBytes(geo: Geometry) u64 {
+    assert(geo.union_slots > 0);
+
+    const words = (geo.union_slots + 31) / 32;
+    return @import("../kernels/attention.zig").prefill_mma_rows * words * @sizeOf(u32);
+}
+
+/// Gathered rows one batch of the grouped MMA covers: the routed path's own
+/// bound, because the slab tier holds `top_k` experts at a time.
+pub fn groupedRows(geo: Geometry, tokens: u32) u32 {
+    assert(tokens > 0);
+    assert(geo.top_k > 0);
+
+    return @import("../kernels/moe.zig").batchRowsUpper(
+        tokens,
+        @intCast(geo.top_k),
+        @intCast(geo.top_k),
+    );
+}
+
+/// Gathered rows one layer's grouped schedule spans at `tokens`.
+fn groupedScheduleRows(geo: Geometry, tokens: u32) u32 {
+    assert(tokens > 0);
+
+    return @import("../kernels/moe.zig").rowsUpper(
+        tokens,
+        @intCast(geo.top_k),
+        @intCast(geo.experts),
+    );
+}
+
+/// Bytes `rows` gathered rows' FP4 activation fragments occupy for `width`.
+pub fn groupedFragmentBytes(rows: u32, width: u32) u64 {
+    assert(rows > 0);
+    assert(width > 0);
+
+    const moe = @import("../kernels/moe.zig");
+    const pack = @import("../weights/pack_nvfp4.zig");
+    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
+    return pack.activationFragmentWords(rows, padded) * @sizeOf(u32);
+}
+
+/// Bytes the same rows' FP4 block scales occupy.
+pub fn groupedScaleBytes(rows: u32, width: u32) u64 {
+    assert(rows > 0);
+    assert(width > 0);
+
+    const moe = @import("../kernels/moe.zig");
+    const pack = @import("../weights/pack_nvfp4.zig");
+    const padded = std.mem.alignForward(u32, width, moe.nvfp4_k);
+    return pack.activationScaleWords(rows, padded) * @sizeOf(u32);
+}
+
+/// Bytes one layer's grouped schedule occupies: the gather and the combine
+/// destination per gathered row, and three words per row tile.
+fn groupedScheduleBytes(geo: Geometry, tokens: u32) u64 {
+    const rows = groupedScheduleRows(geo, tokens);
+    const moe = @import("../kernels/moe.zig");
+    assert(rows % moe.mma_rows == 0);
+
+    return (@as(u64, rows) * 2 + @as(u64, rows / moe.mma_rows) * 3) * @sizeOf(u32);
+}
+
+/// Bytes one batch's weight tables occupy, over every batch width the pool can
+/// present.
+fn groupedTableBytes(geo: Geometry) u64 {
+    assert(geo.experts > 0);
+
+    var bytes: u64 = 0;
+    var capacity: u32 = 1;
+    while (capacity <= geo.top_k) : (capacity += 1) {
+        const batches = (geo.experts + capacity - 1) / capacity;
+        const bases = @as(u64, capacity) * 6 * @sizeOf(u64);
+        const scales = @as(u64, capacity) * 3 * @sizeOf(f32);
+        const stride = std.mem.alignForward(u64, bases + scales, @sizeOf(u64));
+        bytes = @max(bytes, @as(u64, batches) * stride);
+    }
+    assert(bytes > 0);
+    return bytes;
+}
+
+/// Bytes `push` rounds every claim to, inside the region.
+///
+/// Coarser than an element and finer than a page: a 4096-byte round per buffer
+/// was the old `forwardScratchAlignment` term, 28,924 B of hand-measured
+/// padding, and it exists only because each buffer was its own allocation.
+pub const claim_align: u64 = 256;
+
+/// Bytes an aliased claim is nudged by when it would share a base with another,
+/// which the epoch registry needs (see this file's header).
+pub const base_tie_break: u64 = 256;
+
+/// One placed claim: the bytes `Buffer` occupies and where.
+pub const Placement = struct {
+    offset: u64,
+    bytes: u64,
+};
+
+/// The region one chunk's forward scratch occupies, and where each buffer sits.
+pub const Plan = struct {
+    total: u64,
+    offsets: [buffer_count]u64 = [_]u64{0} ** buffer_count,
+
+    pub fn at(self: *const Plan, which: Buffer) u64 {
+        return self.offsets[@intFromEnum(which)];
+    }
+};
+
+/// Places every claim at the lowest offset no live-at-the-same-time claim
+/// occupies.
+///
+/// `occupants` is a stack array of the claims placed so far. The packing rule
+/// is one line of statement: two buffers may share bytes **iff** their phase
+/// intervals do not intersect — everything else is arithmetic. Complexity is
+/// quadratic in the buffer count (64), which is the price of not carrying an
+/// interval tree for a table that is fixed at comptime.
+pub fn plan(geo: Geometry, tokens: u32, combine_rows: u32) Plan {
+    assert(tokens > 0);
+    assert(buffer_count > 0);
+
+    var placed: [buffer_count]struct { offset: u64, bytes: u64, span: Lifetime } =
+        undefined;
+    var count: usize = 0;
+    var result = Plan{ .total = 0 };
+
+    for (0..buffer_count) |index| {
+        const which: Buffer = @enumFromInt(@as(u8, @intCast(index)));
+        const span = claims[index];
+        const raw = bytesOf(geo, which, tokens, combine_rows);
+        assert(raw > 0);
+        const bytes = std.mem.alignForward(u64, raw, claim_align);
+
+        // The lowest offset whose bytes do not intersect a claim that is live
+        // at the same time, and whose base is not already taken.
+        var offset: u64 = 0;
+        while (true) {
+            var bumped: ?u64 = null;
+            for (placed[0..count]) |other| {
+                const hits = offset < other.offset + other.bytes and
+                    other.offset < offset + bytes;
+                if (!hits) {
+                    continue;
+                }
+                if (span.overlaps(other.span)) {
+                    bumped = other.offset + other.bytes;
+                    break;
+                }
+                // Disjoint lifetimes may share bytes, but not a base address.
+                if (offset == other.offset) {
+                    bumped = offset + base_tie_break;
+                    break;
+                }
+            }
+            const next = bumped orelse break;
+            offset = next;
+        }
+        assert(offset % claim_align == 0);
+        placed[count] = .{ .offset = offset, .bytes = bytes, .span = span };
+        count += 1;
+        result.offsets[index] = offset;
+        result.total = @max(result.total, offset + bytes);
+    }
+    assert(count == buffer_count);
+    assert(result.total > 0);
+    result.total = std.mem.alignForward(u64, result.total, page_bytes);
+    return result;
+}
+
+/// Bytes one more token costs at `tokens`, from the plan itself: the slope
+/// between two bounds. The old region had one such number because every buffer
+/// scaled with the bound; here only some do, and the peak moves between phases,
+/// so the slope is measured rather than restated.
+pub fn perToken(geo: Geometry, combine_rows: u32, tokens: u32) u64 {
+    assert(tokens > 1);
+
+    const high = plan(geo, tokens, combine_rows).total;
+    const low = plan(geo, tokens - 1, combine_rows).total;
+    if (high <= low) {
+        return 0;
+    }
+    return high - low;
+}
+
+/// Bytes a device allocation is rounded to.
+pub const page_bytes: u64 = 4096;
+
+test "the arena's region is the high-water mark over phases, not the sum" {
+    const geo = testGeometry();
+    const tokens: u32 = 448;
+    const planned = plan(geo, tokens, test_combine_rows);
+
+    var sum: u64 = 0;
+    for (0..buffer_count) |index| {
+        const which: Buffer = @enumFromInt(@as(u8, @intCast(index)));
+        sum += std.mem.alignForward(u64, bytesOf(geo, which, tokens, test_combine_rows), claim_align);
+    }
+    // The packing has to be a real saving: the old region was the sum.
+    try std.testing.expect(planned.total < sum);
+    const slope = perToken(geo, test_combine_rows, tokens);
+    try std.testing.expect(slope > 0);
+    try std.testing.expect(slope < sum / tokens);
+}
+
+test "no two live-at-once claims share bytes, and no two share a base" {
+    const geo = testGeometry();
+    const planned = plan(geo, 448, test_combine_rows);
+
+    for (0..buffer_count) |left| {
+        const left_span = claims[left];
+        const left_off = planned.offsets[left];
+        const left_end = left_off +
+            std.mem.alignForward(u64, bytesOf(geo, @as(Buffer, @enumFromInt(@as(u8, @intCast(left)))), 448, test_combine_rows), claim_align);
+        for (left + 1..buffer_count) |right| {
+            const right_span = claims[right];
+            const right_off = planned.offsets[right];
+            const right_end = right_off + std.mem.alignForward(
+                u64,
+                bytesOf(geo, @as(Buffer, @enumFromInt(@as(u8, @intCast(right)))), 448, test_combine_rows),
+                claim_align,
+            );
+            try std.testing.expect(left_off != right_off);
+            if (left_span.overlaps(right_span)) {
+                const disjoint = left_end <= right_off or right_end <= left_off;
+                try std.testing.expect(disjoint);
+            }
+        }
+    }
+}
+
+test "the plan grows monotonically with the token bound" {
+    const geo = testGeometry();
+    var previous: u64 = 0;
+    var tokens: u32 = 1;
+    while (tokens <= 1024) : (tokens += 1) {
+        const planned = plan(geo, tokens, test_combine_rows);
+        try std.testing.expect(planned.total >= previous);
+        previous = planned.total;
+    }
+}
+
+/// Combine rows the single-rank deployment addresses its routed product by:
+/// the router's `top_k`.
+pub const test_combine_rows: u32 = 10;
+
+/// The checkpoint's own text dimensions, for the tests here: the same numbers
+/// `weights/config.zig` pins against the shipped config. Stated directly rather
+/// than parsed, so a test does not need the JSON.
+pub fn testGeometry() Geometry {
+    return .{
+        .hidden = 2560,
+        .hyper = 10240,
+        .hc_count = 4,
+        .heads = 24,
+        .head_dim = 256,
+        .kv_dim = 512,
+        .index_heads = 4,
+        .index_dim = 128,
+        .index_kv_heads = 1,
+        .slots = 2051,
+        .block_topk = 512,
+        .experts = 512,
+        .top_k = 10,
+        .intermediate = 640,
+        .shared = 640,
+        .conv_dim = 10240,
+        .value_dim = 6144,
+        .key_dim = 2048,
+        .gdn_heads = 48,
+        .vocab = 248320,
+        .arena_length = 262144,
+        .compress_ratio = 4,
+        .union_slots = 32816,
+    };
+}

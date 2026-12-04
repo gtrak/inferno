@@ -18,6 +18,7 @@
 
 const std = @import("std");
 
+const forward_arena_module = @import("forward_arena.zig");
 const moe = @import("../kernels/moe.zig");
 const gemv = @import("../kernels/gemv.zig");
 const pack_nvfp4 = @import("../weights/pack_nvfp4.zig");
@@ -2335,4 +2336,104 @@ test "each layout's forward region is a whole number of pages" {
             stateBytesPerRank(max_context_tokens, layout);
         try std.testing.expectEqual(@as(u64, 0), reserved % page_bytes);
     }
+}
+
+/// Re-exported so a reader of this file finds the forward's region layout in one
+/// hop: the per-token terms this module used to add up are `arena.claims' rows
+/// now (I-113).
+pub const forward_arena = forward_arena_module;
+
+test "the float arena's bytes are the terms this module used to add (I-113)" {
+    const geo = forward_arena_module.testGeometry();
+    const tokens: u32 = 448;
+
+    // Each row is one buffer's size against the per-token term it used to
+    // contribute, so a size that moves fails here rather than under-reserving a
+    // region nobody re-measures. `forward_scratch_base_per_token` was these
+    // rows' sum plus the 993,280 B/token f32 logits row, which the arena no
+    // longer holds at all: the head keeps `logits_rows' (1 by default).
+    const expected = [_]struct { which: forward_arena_module.Buffer, per_token: u64 }{
+        .{ .which = .hyper, .per_token = 40_960 },
+        .{ .which = .injection, .per_token = 16 },
+        .{ .which = .stream_in, .per_token = 10_240 },
+        .{ .which = .stream_out, .per_token = 10_240 },
+        .{ .which = .stream_bf16, .per_token = 5_120 },
+        .{ .which = .mixed, .per_token = 10_240 },
+        .{ .which = .positions, .per_token = 4 },
+        .{ .which = .gdn_qkv, .per_token = 40_960 },
+        .{ .which = .gdn_z, .per_token = 24_576 },
+        .{ .which = .gdn_a, .per_token = 192 },
+        .{ .which = .gdn_b, .per_token = 192 },
+        .{ .which = .gdn_beta, .per_token = 192 },
+        .{ .which = .gdn_decay, .per_token = 192 },
+        .{ .which = .gdn_conv_in, .per_token = 20_480 },
+        .{ .which = .gdn_conv_out, .per_token = 20_480 },
+        .{ .which = .gdn_query, .per_token = 8_192 },
+        .{ .which = .gdn_key, .per_token = 8_192 },
+        .{ .which = .gdn_value, .per_token = 24_576 },
+        .{ .which = .gdn_core, .per_token = 12_288 },
+        .{ .which = .gdn_gate, .per_token = 12_288 },
+        .{ .which = .gdn_normed, .per_token = 12_288 },
+        .{ .which = .gdn_normed_f32, .per_token = 24_576 },
+        .{ .which = .gdn_stage_bf16, .per_token = 5_120 },
+        .{ .which = .attn_query, .per_token = 24_576 },
+        .{ .which = .attn_gate, .per_token = 24_576 },
+        .{ .which = .attn_key, .per_token = 2_048 },
+        .{ .which = .attn_value, .per_token = 2_048 },
+        .{ .which = .attn_query_bf16, .per_token = 12_288 },
+        .{ .which = .attn_key_bf16, .per_token = 1_024 },
+        .{ .which = .attn_value_bf16, .per_token = 1_024 },
+        .{ .which = .index_query, .per_token = 1_024 },
+        .{ .which = .index_projected, .per_token = 2_560 },
+        .{ .which = .index_partial, .per_token = 4_096 },
+        .{ .which = .index_selected, .per_token = 8_204 },
+        .{ .which = .attn_out, .per_token = 12_288 },
+        .{ .which = .attn_out_f32, .per_token = 24_576 },
+        .{ .which = .attn_gated, .per_token = 24_576 },
+        .{ .which = .moe_logits, .per_token = 2_048 },
+        .{ .which = .moe_indices, .per_token = 40 },
+        .{ .which = .moe_weights, .per_token = 40 },
+        .{ .which = .moe_slots, .per_token = 40 },
+        .{ .which = .moe_route, .per_token = 80 },
+        .{ .which = .moe_shared_gate_up, .per_token = 5_120 },
+        .{ .which = .moe_shared_act, .per_token = 2_560 },
+        .{ .which = .moe_shared_out, .per_token = 10_240 },
+        .{ .which = .moe_shared_gated, .per_token = 10_240 },
+    };
+    var sum: u64 = 0;
+    for (expected) |row| {
+        const whole = forward_arena_module.bytesOf(geo, row.which, tokens, 10);
+        const one = forward_arena_module.bytesOf(geo, row.which, 1, 10);
+        try std.testing.expectEqual(row.per_token, (whole - one) / (tokens - 1));
+        sum += row.per_token;
+    }
+    // The one term left out is the logits row, which is no longer the arena's.
+    try std.testing.expectEqual(@as(u64, 1_460_200), sum + 993_280);
+}
+
+test "the phase arena packs the forward region below its own sum (I-113)" {
+    const geo = forward_arena_module.testGeometry();
+    const tokens: u32 = 448;
+    const planned = forward_arena_module.plan(geo, tokens, 10);
+
+    var sum: u64 = 0;
+    for (0..forward_arena_module.buffer_count) |index| {
+        const which: forward_arena_module.Buffer = @enumFromInt(@as(u8, @intCast(index)));
+        sum += std.mem.alignForward(u64, forward_arena_module.bytesOf(geo, which, tokens, 10), 256);
+    }
+    try std.testing.expect(planned.total < sum);
+
+    // The numbers this lane reports, printed so the report can be checked
+    // against the plan rather than against a remembered sum.
+    std.debug.print(
+        "forward arena: {d} B at {d} tokens (the same buffers summed: {d} B), " ++
+            "{d} B/token, {d} B once\n",
+        .{
+            planned.total,
+            tokens,
+            sum,
+            forward_arena_module.perToken(geo, 10, tokens),
+            planned.total - forward_arena_module.perToken(geo, 10, tokens) * tokens,
+        },
+    );
 }

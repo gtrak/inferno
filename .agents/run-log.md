@@ -1757,3 +1757,37 @@ embedded-cubin/module-load arrangement — a tooling gap recorded rather than wo
 GEMV** — one token row per 64-thread block, FFMA accumulation — being asked to do a GEMM's work. Token-tiling alone does not fix it (stage 53 measured −2.3 %), because
 the weights were already L2-resident; **the tile has to arrive together with the block-scaled MMA in the block**, so the arithmetic becomes 4-bit tensor-core
 accumulation instead of FFMA.
+
+## Stage 80 — the arena packs to 3.0× per token and the gating check passes: assembly is per slab (I-113, lane CK)
+
+**The check that gated the whole chunk lever passes.** `assemble_ns` is **per slab**, not per token: `source.fill(..., image)` copies one `slab_bytes` (layer,
+expert) image **per move** (`multi.zig:2310-2326`), and moves are the tier's residency-bounded cold-fetch count. So `assemble_ns/chunk` is ~constant and
+`assemble_ns/token` falls as `1/chunk` — the amortisation projection holds. (That was the one unverified assumption in the prefill projection; it is now verified.)
+
+**The audit table is byte-exact and names the culprit.** `forward_scratch_base_per_token = 1,460,200` reproduces exactly from the carve's own expressions. Inside
+it: **`logits` f32 `[tokens][248,320]` = 993,280 B/token — 68 % — class (c), the wrong shape** (a full vocabulary row per token, where only the last row is needed for
+generation); routed combine 102,400; `hyper` 40,960 (the only true class-(a) cross-layer residual). Outside the arena: `pleBlockPerToken()` = **298,256 B/token**, of
+which **286,720 is seven 10,240-wide f32 hyper-stream buffers** — class (b), phase-local to **one layer of forty-eight**.
+
+**`core/src/mem/forward_arena.zig`: a lifetime packer, not a shaved sum.** 16 ordered phases, **66 named buffers** each with a `{first,last}` interval read off the
+code, `bytesOf` **moved** (not changed) out of `state.allocateForwardBuffers`, and `plan()` returning **both offsets and the region total** so the reservation cannot
+drift from a parallel hand-maintained sum. Two rules enforced: guard bands stay on (read-before-write names the buffer), and **no two claims share a base address** —
+the epoch registry is keyed by address, so a shared base would blind exactly the check that makes aliasing provable.
+
+**The numbers, from the arena's own plan at guard bands on:**
+```
+forward arena: 242,991,104 B at 448 tokens   (the same 66 buffers summed: 449,085,440 B)
+               319,488 B/token + 99,860,480 B once
+per-token      1,860,856 -> 617,744   (3.0×)
+chunk at the UNCHANGED 488,628,224 B reservation:  448 -> 1,216
+chunk at 4 GiB:                                    13,130   (tier stream 55.4 -> ~1.9 MB/token)
+```
+
+So a 2.7× chunk **at zero extra VRAM**, and 29× at a budget the card can afford — from packing lifetimes, not from asking for memory.
+
+**Not wired into the runtime carve, and the report says so first.** The remaining work is mechanical but real: `state`'s 66 pushes → one region + `plan.at`,
+`placement`'s per-token/chunk functions → `plan`/`perToken`, `logits` split out behind a `logits_rows` window, and config threading. `CombineLayout.expert` was
+**not** deleted: the 4-rank deployment addresses its peer gather by expert id, so removing it without I-059's variable-extent exchange would break the target
+deployment. **PLE is the limiter** at 298,256 B/token (aliasing the block scratch and/or bf16 streams → 143,360).
+
+Verified: full gate `tier FULL`, exit 0, guard bands on.
