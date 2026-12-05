@@ -59,11 +59,28 @@
 //! perturbation flips NVFP4 router experts, so the logits move by the amount
 //! the engine already disagrees with the reference by on these rows.
 //!
-//! `INFERNO_LONG_CONTEXT=2103` is the M3 run: the whole published case, scored
-//! on `sample.txt`'s strided rows because a full 2,048-position reference is
-//! 2.0 GB against a 64 MiB fetch cap. It is opt-in: one 66-token forward
-//! measured 314 s on this box (22,872 cold slabs off disk), so 2,103 ids is
-//! ~2.8 h, which is a lane of its own rather than a gate step.
+//! **M3 — the whole published case, and the arm that can see a 64-token tile
+//! (I-134).** 2,103 ids = the 55-token template prefix plus 2,048 scored
+//! positions, scored on `sample.txt`'s 60 strided rows because a full
+//! 2,048-position reference is 2.0 GB against a 64 MiB fetch cap. It is a
+//! **gated arm**, not a report; `INFERNO_LONG_CONTEXT` only overrides its size
+//! (`=0` switches it off, and says so).
+//!
+//! **Why it is a gate.** Stage 96 shipped a 4.9x dense prefill kernel behind
+//! this file and the only arithmetic arm it **gated** was the **5-token**
+//! prefix: `gemv_fp8_rows_hmma` needs a **64-token** tile, `exec.zig` takes it
+//! only when `tokens >= gemv.hmma_tokens`, so a 5-token forward runs the FFMA
+//! path under both settings and the reported 9.0522e-3 could not move. That is
+//! the I-102 defect one level in — a gate that cannot see the code under test.
+//! So every gated arm now asserts that the forward which produced its rows was
+//! **longer than one tile** (`tile_coverage_refusal`), and the 66-id natural arm
+//! plus this one (32 chunks of 66) are the arms that straddle it.
+//!
+//! The arm also settles what a KL difference means: three runs of one arm on one
+//! tree are **bit-identical** (I-134), so the same-arm spread is zero and any
+//! between-arm difference is arithmetic, not noise. The floor a mean KL is read
+//! against therefore comes from the reference's disagreement with *itself*
+//! (`REFERENCE_SELF_KL_FLOOR`), not from repetition.
 //!
 //! Every run maps 132 GB and copies 52 GB into four cards, so it is behind
 //! `INFERNO_SHARD_LOAD=1` like the load itself, and the checkpoint is named by
@@ -99,6 +116,35 @@ const VOCAB: usize = 248_320;
 /// The WikiText-2 chat-template prefix: rows 0..54 are template, row 55 is the
 /// first position whose context contains natural text.
 const PREFIX_TOKENS: usize = 55;
+
+/// The dense prefill tile this gate has to straddle: `hmma_tokens` in
+/// `core/src/kernels/gemv.zig`, the token extent of `gemv_fp8_rows_hmma`.
+///
+/// **Named and asserted rather than assumed.** `exec.zig` takes the tensor-core
+/// tile only when `tokens >= gemv.hmma_tokens`, so an arm shorter than this runs
+/// the FFMA path under either setting and its KL is identical by construction.
+/// I-134: stage 96 gated a 4.9x kernel behind a 5-token arm and reported the
+/// unchanged number as if it were evidence.
+const TILE_TOKENS: u32 = 64;
+
+/// The reference's disagreement with **itself** on identical inputs: the worst
+/// row of `crosscheck.f32`, the second case's logits over the same 55-token
+/// prefix (row 4, 0.149192 nats — `case.txt`'s `crosscheck_rows`).
+///
+/// It is the only noise floor this instrument has, and it is what a tile-long
+/// arm's mean KL is held to: three runs of one arm on one tree are
+/// **bit-identical** (I-134 measured zero spread on all three metrics on both
+/// arms), so a floor taken from repetition would be zero-width and would fire
+/// on any legitimate reassociation (`plan.md` 7i, 7f).
+const REFERENCE_SELF_KL_FLOOR: f64 = 1.49192e-1;
+
+/// The shipped arm's measured mean KL over the ten natural-text rows: three
+/// identical runs on `d4b15c6` (I-134).
+const NATURAL_KL_BASELINE: f64 = 1.4686e-1;
+
+/// The shipped arm's measured mean KL over the 60 sampled rows of the 2,103-id
+/// case: three identical runs on `d4b15c6` (I-134).
+const LONG_KL_BASELINE: f64 = 2.9998e-1;
 
 /// The vocabulary row that made stage R's one token, so its rank is reported
 /// rather than left to the reader.
@@ -176,22 +222,88 @@ fn read_case(path: &Path) -> BTreeMap<String, String> {
     fields
 }
 
-/// The long-context run's opt-in size, in ids, or `None` when this run is not
-/// the long one.
+/// The published case's length: the 55 template ids plus 2,048 scored positions.
+const LONG_CONTEXT: &str = "2103";
+
+/// The long-context arm's size in ids: the whole published case by default.
 ///
-/// `INFERNO_LONG_CONTEXT=2103` prefills the whole published case (2,103 ids =
-/// the 55-token template prefix plus 2,048 scored positions). Off by default:
-/// it is ~13 minutes of GPU, and the weekly gate is not the place to spend it.
+/// **On by default, because it is the arm that can see a 64-token tile**
+/// (I-134). `INFERNO_LONG_CONTEXT=0` is the only way to switch it off, and it
+/// says so: an arm silenced by a variable nobody sets is the blind spot this
+/// file already closed for its row set.
 fn long_context_tokens() -> Option<usize> {
-    let value = std::env::var("INFERNO_LONG_CONTEXT").ok()?;
+    let value = std::env::var("INFERNO_LONG_CONTEXT").unwrap_or_else(|_| LONG_CONTEXT.to_owned());
     let context: usize = value
         .parse()
         .expect("INFERNO_LONG_CONTEXT is a number of ids");
-    if context <= PREFIX_TOKENS {
-        eprintln!("SKIP: INFERNO_LONG_CONTEXT={context} is inside the template prefix");
+    if context == 0 {
+        eprintln!(
+            "SKIP long arm: INFERNO_LONG_CONTEXT=0, so the 60-row 2,103-id arm that straddles the \
+             {TILE_TOKENS}-token tile did not run; only the 66-id natural arm still sees the \
+             kernel"
+        );
         return None;
     }
+    assert!(context > PREFIX_TOKENS);
+    assert!(context > TILE_TOKENS as usize);
     Some(context)
+}
+
+/// The refusal when a gated arm's forward cannot reach the dense tile.
+///
+/// The kernel's own condition is `tokens >= gemv.hmma_tokens`, so a forward of
+/// exactly `TILE_TOKENS` does take the tensor core and is covered; anything
+/// shorter takes the FFMA path whatever `INFERNO_DENSE_HMMA` says, its KL cannot
+/// move, and gating on it says nothing about the kernel. Returns the refusal, or
+/// `None` when the forward is long enough to reach the tile.
+fn tile_coverage_refusal(label: &str, tokens: u32) -> Option<String> {
+    assert!(!label.is_empty());
+    assert!(tokens > 0);
+    const { assert!(TILE_TOKENS > 1) };
+    if tokens >= TILE_TOKENS {
+        return None;
+    }
+    Some(format!(
+        "{label} forward is {tokens} tokens, shorter than the {TILE_TOKENS}-token dense tile: \
+         it takes the FFMA path under either setting, so its logits cannot move and a pass here \
+         is not evidence about the tensor-core kernel (I-134)"
+    ))
+}
+
+/// The refusal when a tile-long arm's mean KL has moved past what the
+/// reference's own reproduction can explain, or `None` when it has not.
+///
+/// **The bound is `baseline + REFERENCE_SELF_KL_FLOOR`, and neither term is a
+/// taste.** `baseline` is the arm's measured mean over three runs on the shipped
+/// tree; those runs are bit-identical, so a floor taken from repetition would be
+/// zero-width. The floor is the reference's own worst row of self-disagreement
+/// (0.149 nats at row 4, `plan.md` 7i) — an engine that moved less than that has
+/// not moved more than the instrument can see — and the bound is still 6.7x
+/// tighter than the 1.0-nat M1 gate.
+fn mean_kl_refusal(label: &str, mean_kl: f64, baseline: f64) -> Option<String> {
+    assert!(baseline > 0.0);
+    assert!(mean_kl.is_finite());
+    const { assert!(REFERENCE_SELF_KL_FLOOR > 0.0) };
+    let bound = baseline + REFERENCE_SELF_KL_FLOOR;
+    if mean_kl <= bound {
+        return None;
+    }
+    Some(format!(
+        "{label}: mean KL is {mean_kl:.4e} nats, past the {bound:.4e}-nat bound (baseline \
+         {baseline:.4e} + the reference's own {REFERENCE_SELF_KL_FLOOR:.4e} self-disagreement at \
+         row 4): the forward is no longer the reference's distribution"
+    ))
+}
+
+/// The refusal when a tile-long arm's forward has been silenced (I-134).
+fn tile_coverage_missing(label: &str) -> Option<String> {
+    assert!(!label.is_empty());
+    assert!(label.chars().all(|value| !value.is_control()));
+    const { assert!(TILE_TOKENS > 1) };
+    Some(format!(
+        "{label} did not run, so no gated arm forwarded more than the {TILE_TOKENS}-token dense \
+         tile and this run says nothing about the tensor-core kernel (I-134)"
+    ))
 }
 
 /// A fetched sample of the long case's reference rows.
@@ -210,16 +322,22 @@ struct Sample {
 }
 
 /// The sampled reference rows `tools/ref-trace/quality_rows.py --sample-count`
-/// wrote beside the case, or a skip when they were never fetched.
-fn read_sample(trace: &Path) -> Option<Sample> {
+/// wrote beside the case, or the refusal that names what is missing.
+///
+/// **A refusal, not a skip (I-134).** The long arm is the gated arm that
+/// straddles the dense tile across 32 chunked forwards, so a missing fetch used
+/// to demote the only arm that can see the kernel to one printed line — the same
+/// shape as the `2 passed ... 0.00s` this file's row-set guard already closed.
+fn read_sample(trace: &Path) -> Result<Sample, String> {
     let provenance = trace.join("sample.txt");
     if !provenance.is_file() {
-        eprintln!(
-            "SKIP: no sampled long-context rows at {} - run quality_rows.py \
-             --sample-count 60 --sample-first 55 --sample-last 2102",
+        return Err(format!(
+            "I-134: no sampled long-context rows at {}: sample.txt is absent, so the 2,103-id \
+             arm that straddles the {TILE_TOKENS}-token dense tile cannot run. Fetch them with \
+             `python3 tools/ref-trace/quality_rows.py --sample-count 60 --sample-first 55 \
+             --sample-last 2102`, or set INFERNO_LONG_CONTEXT=0 to run the short arms only",
             trace.display()
-        );
-        return None;
+        ));
     }
     let fields = read_case(&provenance);
     let positions: Vec<u32> = fields["positions"]
@@ -266,7 +384,7 @@ fn read_sample(trace: &Path) -> Option<Sample> {
         positions[positions.len() - 1],
         fields["bytes_fetched"],
     );
-    Some(Sample {
+    Ok(Sample {
         positions,
         ids,
         reference,
@@ -863,8 +981,6 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
         crosscheck: None,
     });
     // The scale guard is the stale-head detector and applies to any position.
-    // Top-1 and KL are reported, not gated: natural text is where route flips
-    // live, and I-031's job here is to produce the number, not to make it pass.
     assert!(
         natural_grade.min_scale >= 0.5 && natural_grade.max_scale <= 2.0,
         "natural logit scale is {:.4}x at row {} to {:.4}x at row {}, outside [0.5, 2.0]: this is \
@@ -874,6 +990,19 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
         natural_grade.max_scale,
         natural_grade.max_scale_position,
     );
+    // **I-134: this arm is gated, and it is gated only because it is long
+    // enough to reach the dense tile.** 66 ids is two tiles of 64 and 2, so the
+    // forward takes `gemv_fp8_rows_hmma` when the kernel is on; the coverage
+    // assertion below is what makes that a property of the gate rather than a
+    // coincidence of the case's length.
+    if let Some(reason) = tile_coverage_refusal("natural-text", natural_report.tokens) {
+        panic!("{reason}");
+    }
+    if let Some(reason) =
+        mean_kl_refusal("natural-text", natural_grade.mean_kl, NATURAL_KL_BASELINE)
+    {
+        panic!("{reason}");
+    }
     eprintln!(
         "NATURAL TEXT (short context, 10 positions): top-1 {}/{natural_positions}; mean KL \
          {:.4e} nats; worst row {} at {:.4e}; ΔPPL {:.6}",
@@ -882,6 +1011,19 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
         natural_grade.worst_position,
         natural_grade.worst_kl,
         natural_grade.delta_ppl,
+    );
+    eprintln!(
+        "NATURAL GATE: forward {} tokens in {} chunk(s) of {} vs the {TILE_TOKENS}-token dense \
+         tile (straddles it); mean KL {:.4e} <= {:.4e} nats; top-1 {}/{natural_positions} reported, \
+         not gated (a {natural_positions}-row count moves by ±{:.1} rows inside one sigma of its \
+         own binomial spread)",
+        natural_report.tokens,
+        natural_report.chunks,
+        natural_report.chunk_tokens,
+        natural_grade.mean_kl,
+        NATURAL_KL_BASELINE + REFERENCE_SELF_KL_FLOOR,
+        natural_grade.agreement,
+        (natural_positions as f64 * 0.78 * 0.22).sqrt(),
     );
 
     // ---- I-102: what this run actually compared ----------------------------
@@ -1056,13 +1198,21 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
     //
     // 2,103 ids is 32 forwards of 66: the case `plan.md` §7i calls the short
     // -context quality reference, scored on a sample of rows because a whole
-    // row is 993,280 B and the fetch cap is 64 MiB. Opt-in, because the run is
-    // ~13 minutes of GPU against the 25 s a 66-token forward costs.
+    // row is 993,280 B and the fetch cap is 64 MiB. **Gated, not reported
+    // (I-134)**: every one of its 32 chunks is a 66-token forward, which is the
+    // only arm that reaches the 64-token dense tile repeatedly.
     let Some(context) = long_context_tokens() else {
+        // The arm was switched off, which is a reportable state of the gate and
+        // not a pass: name it so a run that skipped the only tile-straddling arm
+        // cannot read as evidence about the kernel.
+        if let Some(reason) = tile_coverage_missing("the 2,103-id sampled arm") {
+            eprintln!("TILE COVERAGE WARNING: {reason}");
+        }
         return;
     };
-    let Some(sample) = read_sample(&trace) else {
-        return;
+    let sample = match read_sample(&trace) {
+        Ok(sample) => sample,
+        Err(reason) => panic!("{reason}"),
     };
     assert!(
         sample.ids.len() >= context,
@@ -1160,14 +1310,68 @@ fn the_engine_reproduces_the_published_bf16_reference_on_its_own_ids() {
         worst.1,
         sample.bytes,
     );
-    // Reported, not gated - except the stale-head signature, which applies at
-    // any position (`plan.md` §7i: a 2,048-position number is a short-context
-    // number and stands for nothing at 262,144).
+    // Gated on the stale-head signature (applies at any position: `plan.md` §7i
+    // — a 2,048-position number stands for nothing at 262,144) **and** on the
+    // I-134 pair: the forward must straddle the dense tile, and its mean KL must
+    // stay inside the reference's own self-disagreement of the shipped baseline.
     assert!(
         min_scale >= 0.5 && max_scale <= 2.0,
         "long-context logit scale is {min_scale:.4}x (row {min_at}) to {max_scale:.4}x (row \
          {max_at}), outside [0.5, 2.0]: the stale-head signature"
     );
+    if let Some(reason) = tile_coverage_refusal("long-context chunk", long.chunk_tokens) {
+        panic!("{reason}");
+    }
+    if let Some(reason) = mean_kl_refusal("long-context", mean_kl, LONG_KL_BASELINE) {
+        panic!("{reason}");
+    }
+    eprintln!(
+        "LONG GATE: every chunk is {} tokens vs the {TILE_TOKENS}-token dense tile (straddles \
+         it); mean KL {mean_kl:.4e} <= {:.4e} nats; top-1 {agreements}/{sampled_count} reported, \
+         not gated (a +2-row shift is inside one sigma, {:.1} rows)",
+        long.chunk_tokens,
+        LONG_KL_BASELINE + REFERENCE_SELF_KL_FLOOR,
+        (sampled_count as f64 * 0.78 * 0.22).sqrt(),
+    );
+}
+
+/// **Non-vacuity of the I-134 tile-long arms.** The blind spot being closed was
+/// a gate whose only arithmetic arm was 5 tokens long, so the fix has to be
+/// shown to fire: a 5-token forward must be refused by name, a 66-token one must
+/// pass, a mean KL past `baseline + floor` must be refused, and both arms'
+/// measured numbers on both kernels must pass (the bound is an A/B instrument,
+/// not a verdict on the tensor-core kernel — I-134 measured HMMA at 1.7446e-1
+/// on the natural rows and 2.2198e-1 on the 60 sampled rows, inside it).
+#[test]
+fn the_tile_long_arms_refuse_a_forward_that_cannot_see_the_kernel() {
+    let refusal = tile_coverage_refusal("prefix", 5).expect("5 tokens must be refused");
+    assert!(
+        refusal.contains("5 tokens") && refusal.contains("shorter than the 64-token dense tile"),
+        "the coverage refusal must name both the forward and the tile: {refusal}"
+    );
+    assert_eq!(None, tile_coverage_refusal("natural-text", 66));
+    assert_eq!(None, tile_coverage_refusal("long-context chunk", 66));
+    // 64 is the tile itself: `tokens >= hmma_tokens` takes the tensor core, so
+    // exactly 64 does reach the kernel and must not be refused.
+    assert_eq!(None, tile_coverage_refusal("tile", TILE_TOKENS));
+    assert!(tile_coverage_missing("nothing").is_some());
+
+    for (label, baseline) in [
+        ("natural-text", NATURAL_KL_BASELINE),
+        ("long-context", LONG_KL_BASELINE),
+    ] {
+        assert_eq!(None, mean_kl_refusal(label, baseline, baseline));
+        // The four numbers I-134 measured, on both kernels.
+        assert_eq!(None, mean_kl_refusal(label, baseline * 1.19, baseline));
+        let refusal = mean_kl_refusal(label, baseline * 2.5, baseline)
+            .expect("2.5x the baseline must be refused");
+        assert!(
+            refusal.contains(label) && refusal.contains("past the"),
+            "the KL refusal must name the arm and the bound: {refusal}"
+        );
+        // Stage 22's stale head is 9.58 nats: the arm bound still catches it.
+        assert!(mean_kl_refusal(label, 9.58, baseline).is_some());
+    }
 }
 /// **Non-vacuity of the M1 gate.** The bounds must be shown to fire. Stage 22
 /// measured the stale head at top-1 1/5, scale 0.04-0.17x and mean KL 9.58

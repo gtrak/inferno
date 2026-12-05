@@ -2262,3 +2262,33 @@ there. **The gate is blind to this kernel by construction.** That is a gap in ou
 
 **Still FFMA and now the largest dense family:** `gemv_fp8_rows_tiled_f32x` — **4,518.2 ms, 25.4 % of device, 756 launches** (attention q is 576 of them at 3.3 % of FP8 peak). Same trick
 available, blocked on the same f32→bf16 round question.
+
+## Stage 97 — the measurement is deterministic (spread 0), the gate was blind, and the gate now refuses a forward that cannot see the kernel (I-134, lane DB)
+
+**Zero spread, established before any verdict.** Three runs per arm on chunk 66, same tree, same ids:
+
+| arm | 5-id prefix | 66-id natural / top-1 | 2,103-id / top-1 |
+|---|---|---|---|
+| FFMA ×3 | 9.0522e-3 | 1.4686e-1, 9/10 | 2.9998e-1, 47/60 |
+| HMMA ×3 | 9.0522e-3 | 1.7446e-1, 9/10 | 2.2198e-1, 49/60 |
+
+**Spread = 0 exactly on all three metrics, both arms.** The forward is deterministic, so **every between-arm difference is arithmetic** — a noise floor would be zero-width, and "is it noise?" was
+never the question.
+
+**And the earlier apparent run-to-run gap was a lane confound worth recording:** pinning `INFERNO_DEQUANT_PREFILL=1` moved **the same FFMA arm** to 1.7180e-1 / 2.1201e-1 / 50-60. **So the
+expert-prefill kernel we shipped opt-in in stage 90 *also* changes quality measurably** — it is not neutral, it is opt-in. **KL arms must not pin it.**
+
+**Verdicts, against a zero spread:**
+- **5-token prefix: indistinguishable by construction — blind, not neutral.** 5 < 64 tokens ⇒ FFMA under either setting.
+- **66-id: worse, real** — +18.8 %, but **row 55 alone is 88.7 % of the mean increase** (3.5607→6.0100e-1); excluding it, **+2.8 %**.
+- **2,103-id: better, real** — −26.0 %, **43 of 60 rows better**.
+
+**So HMMA trades short-context fidelity for long-context fidelity, and it does so decisively at long context** — which is the regime our 262,144 target cares about. It stays **off** only because the
+"worse" verdict rests on a 10-row arm where one row carries 89 % of the mean; the recommended decider is a **third tile-long arm at ≥128 ids**.
+
+**The gate is now unblindable.** `real_quality`'s 2,103-id arm (32 chunks of 66, 60 sampled rows) is promoted from report-only to a **gated first-class arm, on by default**, with a criterion derived from
+the instrument's measured floor (**+1.49192e-1**, because a zero spread gives a zero-width repetition floor and would fire on any legitimate reassociation). And a new test,
+**`the_tile_long_arms_refuse_a_forward_that_cannot_see_the_kernel`**, refuses a 5-token forward **by name**, accepts 64/66, refuses 2.5× baseline and the 9.58-nat stale head — **four executed negatives.**
+Executed on the real checkpoint: **4 passed in 237.17 s**, printing `NATURAL GATE: forward 66 tokens in 1 chunk(s) of 66 vs the 64-token dense tile (straddles it)`.
+
+Gate `tier FULL`, exit 0 (`--core-only` and `--rust-only` both run by the lane; 140.9 s zig, 353.4 s real-checkpoint).

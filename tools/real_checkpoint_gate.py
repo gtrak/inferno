@@ -90,11 +90,16 @@ NAMED_SKIP = {
     "minutes per run",
     "real_logits": "I-017c: per-position logit dumps against the reference "
     "trace; superseded as a gate by real_quality",
-    "real_quality": "I-031: the published-trace KL/dPPL rows; minutes per run, "
-    "run by hand for every quality claim. I-102: once INFERNO_SHARD_LOAD=1 "
-    "asks for the comparison it FAILS - rather than skipping - when the "
-    "generated row set (tools/ref-trace/traces/.../quality/) is absent, "
-    "because a run that compares 0 rows must not report a pass",
+    "real_quality": "I-031: the published-trace KL/dPPL rows; minutes per run "
+    "(I-134 measured 226-236 s with the 2,103-id arm on), run by hand for every "
+    "quality claim. I-102: once INFERNO_SHARD_LOAD=1 asks for the comparison it "
+    "FAILS - rather than skipping - when the generated row set "
+    "(tools/ref-trace/traces/.../quality/) is absent, because a run that "
+    "compares 0 rows must not report a pass. I-134: the same rule now covers "
+    "sample.txt/sampled.f32, because the 2,103-id arm is the one that forwards "
+    "longer than the 64-token dense prefill tile and therefore the one that can "
+    "see a tensor-core kernel; INFERNO_LONG_CONTEXT=0 is the documented way to "
+    "run the short arms only.",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
