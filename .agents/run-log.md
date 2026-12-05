@@ -2043,3 +2043,42 @@ holds 128 KB at 256 B/lane. Deeper pipelining bought **1.2× and then stopped**.
 idle rides on the shared pair.
 
 **So the family is now 10.6 % of the step, not the largest single term** — and the next lane on it is launcher folding (the shared silu into the down GEMV), not tiling.
+
+## Stage 89 — prefill priced: a BF16 GEMM at the expert shape runs at **84.5 % of peak** against today's GEMV at **0.35 %** (I-122, lane CS)
+
+**The hardware verdict, now a gated probe rather than a claim.** Mixed-width `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0`
+compiles under `-arch=sm_120a` and emits **`QMMA.SF.16832.F32.E4M3.E2M1.E8`** — now **row 6 of `bench/fp4-mma-probe.txt`**, so a toolchain update that drops it **fails the build**.
+CUTLASS spells the same atom at `.agents/reference/cutlass/mma_sm120.hpp:2604`. **But it cannot read our slab in place**: that instruction asserts **`scale_vec::32` with `ue8m0`**, and our slab is
+**per-16 `e4m3`** — neither a permutation of the other, so it needs a load-time requantisation to MXFP4 plus FP8 activations. That is **W4A8, not W4A4**; the refused route stays closed.
+
+**Instruction ceilings** (register-resident, best of 12): fp8 `e4m3×e4m3` **109.50 TF**, mixed `e4m3×e2m1` **218.48 TF**, `mxf4nvf4` **435.90 TF**. Mixed width issues at **2× the FP8 rate**.
+
+**The microbenchmark at the expert shape (M=1024 N=640 K=2560), peaks measured in the same run (bf16 32.9 / fp8 45.9 / nvfp4 192.4):**
+
+| route | TFLOP/s | % of peak |
+|---|---:|---:|
+| **bf16** | **27.77 / 27.43** | **84.5 / 83.0 %** |
+| fp8 | 37.30 / 37.30 | 81.2 / 81.4 % |
+| nvfp4 → bf16 **staged** | 18.94 / 18.81 | 64.6 / 65.5 % |
+| nvfp4 MMA (W4A4, refused) | 128.35 | 66.7 % |
+
+**A BF16 GEMM at this shape runs at 84.5 % of peak. Today's GEMV runs at 0.35 %.** That ratio — **240× on the compute side** — is the entire prefill gap, and it was never a byte problem: the byte floor at chunk 1,024 is **159 ms** (425 ms at the 160 GB/s in-situ slab rate) against **0.8–1.2 s of arithmetic**.
+
+**The priced table (chunk 1,024, ~20 rows/expert → one 64-row tile, 24,576 expert-launches/chunk):**
+
+| route | total/chunk | vs today | tok/s | VRAM |
+|---|---:|---:|---:|---|
+| NVFP4 + FFMA GEMV (**today**) | 12.1 s | 1.0× | **75.2** | 0 |
+| BF16 staging + BF16 GEMM | 2.78 s | 4.4× | ~240 | 629 MB |
+| FP8 staging + FP8 GEMM | 1.76 s | 6.9× | ~313 | 315 MB |
+| **dequantise into shared → HMMA** | **~1.35 s** | **9.0×** | **~359** | **0** |
+| mixed MXFP4 × FP8 MMA | ~0.8 s | ~15× | ~445 | 0 + requant |
+| NVFP4 W4A4 — refused | 0.49 s | 13.4× | 427 | 0 |
+
+**Two findings that re-price the next lanes:**
+- **The chunk optimum moves.** Padding waste is **3.2× at 1,024, 1.6× at 4,096, 1.00× at 16,384**. Stage 84's "4,096 is 3.3 % worse" was measured on a GEMV with no tile granularity — **it is not transferable to a GEMM path**.
+- **N=640 starves the grid**: 10 blocks over 36 SMs = **20.3 % of peak**; fusing gate+up to N=1,280 doubles it (40.6 %), two expert-rows again (48.4 %). **Any new kernel must be grouped**, and `moe.zig` already has the grouping.
+
+**Nothing wired, and that is the recommendation**: the quality-neutral winner is **dequantise-NVFP4-into-shared + HMMA**, which needs a new *grouped* kernel and no staging buffer — **zero VRAM cost** — at ~**359 tok/s, 9× today**.
+
+Verified: `zig build test-gemm-gemv` green twice; `zig build test-whole` 349/359 with the **same single pre-existing failure as clean main** (348/359); full gate `tier FULL`, exit 0.

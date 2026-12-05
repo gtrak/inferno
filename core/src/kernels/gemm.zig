@@ -2766,3 +2766,85 @@ fn gaussianDraw(random: std.Random) f32 {
     const second = random.float(f32);
     return std.math.sqrt(-2.0 * @log(first)) * @cos(2.0 * std.math.pi * second);
 }
+
+// ---------------------------------------------------------------------------
+// I-122: the expert projections at a 1,024-token chunk, in TFLOPS.
+//
+// The routed expert family runs `gemv_nvfp4_f32_split_rows` - one activation row
+// per 64-thread block, FFMA accumulation - at **0.35 % of the NVFP4 peak**
+// (stage 79), which is 84.4 % of prefill's kernel time and ~12 s of a 13.6 s
+// chunk at chunk 1,024. The question this test prices is not "can the tensor
+// core do this" (it cannot, W4A4 is refused, stage 85) but *how much faster the
+// three admissible arithmetic routes are at the shape one expert actually sees*.
+//
+// Two row counts, because the answer differs and the difference is the finding:
+//
+//   * `chunk_rows` = 1,024: the whole chunk against one expert's slab. This is
+//     the shape the lane's brief names, and it is the GEMM's best case.
+//   * `slab_rows` = 64: what one expert of ONE layer actually receives at a
+//     1,024-token chunk - 10,240 assignments over 512 experts is ~20 rows, and
+//     `Shape.paddedRows` rounds that up to one 64-row tile. So the 64-row number
+//     is the per-expert-launch cost including the padding waste, and it is the
+//     one that multiplies by 48 layers x 512 experts x 3 projections.
+//
+// `gemm_nvfp4_bf16` is priced as its own route rather than as a reference: it
+// dequantises the checkpoint's NVFP4 slab to BF16 in a separate kernel and then
+// runs `gemm_bf16`, which is exactly "BF16 staging" with the staging buffer
+// measured instead of assumed. `gemm_nvfp4_mma` is included as the refused
+// route's number only - it is W4A4 and stays off.
+// ---------------------------------------------------------------------------
+
+/// Rows in the chunk these prices are for.
+const lane_122_chunk_rows: u32 = 1024;
+
+/// Rows one expert of one layer receives at that chunk, rounded up by
+/// `gemm.Shape.paddedRows` to a whole block tile.
+const lane_122_slab_rows: u32 = 64;
+
+test "I-122 the expert projections at a 1,024-token chunk, priced per route" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // Measured in this run, on this box: a peak borrowed from another moment is
+    // the mistake stage 81 recorded, so the % column below is always against
+    // 4096-squared measured here.
+    const peaks = try gemm_peak.measure(allocator, &harness.kernels, &harness.stream);
+    std.debug.print(
+        "-- I-122 peaks measured in this run (M=N=K=4096): bf16 {d:.2}, fp8 {d:.2}, " ++
+            "nvfp4 {d:.2}, dequant->bf16 {d:.2} TFLOPS\n",
+        .{ peaks.bf16, peaks.fp8, peaks.nvfp4_mma, peaks.nvfp4_dequant_bf16 },
+    );
+
+    // N = 640 leaves the 64x64 tiling only ten blocks for a whole expert launch
+    // over 36 SMs, so the gate and up projections are also priced **fused** at
+    // N = 1,280 - which is how `kernels/moe.zig` already groups them - and at
+    // two block rows, the row count one launch would carry if two experts were
+    // grouped behind it. Those two are what a grouped expert kernel would fill
+    // the grid with, and the difference is the launch geometry, not arithmetic.
+    const shapes = [_]struct { m: u32, n: u32, k: u32, name: []const u8 }{
+        .{ .m = lane_122_chunk_rows, .n = expert_intermediate, .k = expert_hidden, .name = "gate/up chunk" },
+        .{ .m = lane_122_chunk_rows, .n = expert_hidden, .k = expert_intermediate, .name = "down chunk   " },
+        .{ .m = lane_122_slab_rows, .n = expert_intermediate, .k = expert_hidden, .name = "gate/up slab " },
+        .{ .m = lane_122_slab_rows, .n = expert_hidden, .k = expert_intermediate, .name = "down slab    " },
+        .{ .m = lane_122_slab_rows, .n = 2 * expert_intermediate, .k = expert_hidden, .name = "gate+up slab " },
+        .{ .m = 2 * lane_122_slab_rows, .n = 2 * expert_intermediate, .k = expert_hidden, .name = "gate+up 2x   " },
+    };
+    for (shapes) |entry| {
+        const shape = gemm.Shape{ .m = entry.m, .n = entry.n, .k = entry.k };
+        try shape.validate();
+        var weights = try Weights.init(allocator, &harness, shape.n, shape.k, .realistic);
+        defer weights.deinit(allocator);
+        std.debug.print(
+            "-- I-122 {s} M={d} N={d} K={d} ({d:.2} GFLOP)\n",
+            .{
+                entry.name,
+                shape.m,
+                shape.n,
+                shape.k,
+                gemm_peak.flops(shape) / 1e9,
+            },
+        );
+        try runShape(allocator, &harness, &weights, &peaks, shape);
+    }
+}

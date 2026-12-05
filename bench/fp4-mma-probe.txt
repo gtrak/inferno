@@ -14,6 +14,7 @@ embedded cubin with `cuobjdump -sass`.
 | `mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e2m1.e2m1.f32` | `QMMA.16832.F32.E2M1.E2M1` | ACCEPTED |
 | `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3` | `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X` | ACCEPTED |
 | `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0` | `OMMA.SF.16864.F32.E2M1.E2M1.E8` | ACCEPTED |
+| `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0` | `QMMA.SF.16832.F32.E4M3.E2M1.E8` | ACCEPTED |
 
 | same instructions, `-arch=sm_120` (no `a`) | — | REJECTED |
 
@@ -27,6 +28,7 @@ Consequences for the engine
 - fp4_probe_mma_f8f6f4_m16n8k32: unscaled FP4 MMA (no block scales)
 - fp4_probe_mma_mxf4nvf4_4x_ue4m3_m16n8k64: native NVFP4: per-16 E4M3 scales, exactly the checkpoint format
 - fp4_probe_mma_mxf4nvf4_2x_ue8m0_m16n8k64: MXFP4: per-32 power-of-two scales, the lever-L3 requantisation
+- fp4_probe_mma_mxf8f6f4_1x_ue8m0_m16n8k32: mixed-width W4A8: 8-bit activations x 4-bit weights, one ue8m0 scale per 32 on each side (not the checkpoint's per-16 e4m3)
 
 - `tcgen05.mma` (5th generation tensor core) does not exist on SM120;
   the block-scaled path here is `OMMA.SF` at m16n8k64.

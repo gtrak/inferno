@@ -99,3 +99,43 @@ Notes that follow directly from these:
    decode (M ≥ 16).
 5. **Prefill throughput ceiling** (THEORY.md §3) must be restated in terms of FP4
    tensor throughput, not BF16; measure it (I-02 extension) rather than guessing.
+
+## 6. Mixed-width MMA (`mxf8f6f4`): it exists, and it cannot read our slab in place
+
+The one MMA on this part whose two operand widths differ is
+`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.
+f32.e4m3.e2m1.f32.ue8m0` — A 8-bit, B 4-bit. It is the only native W4A8 route on
+the card, so it is the only alternative to the refused W4A4 on the 4-bit expert
+weights.
+
+**It exists (measured, not read).** `kernels/fp4_mma_probe.cu` now issues it and
+`bench/fp4-mma-probe.txt` records `QMMA.SF.16832.F32.E4M3.E2M1.E8` ACCEPTED, so
+the build fails if a toolchain update drops it. The CUTLASS reference spells the
+same instruction at `.agents/reference/cutlass/mma_sm120.hpp:2604`
+(`SM120_16x8x32_TN_VS<float_e4m3_t, float_e2m1_t, float, float_ue8m0_t, VS>`),
+with A `uint32_t[4]` (16 e4m3), B `uint32_t[2]` (16 e2m1 nibbles), and
+`CUTE_STATIC_ASSERT(VS == 32, "Scaling factor vector size has to be 32 for
+MXF8F6F4 MMA.")` — **one scale per 32 elements, type `ue8m0`.**
+
+**The checkpoint's slab is per-16 E4M3.** So its B operand cannot be the
+NVFP4 slab *in place*: the scale-vector length (16 vs 32) and the scale dtype
+(arbitrary e4m3 vs power-of-two `ue8m0`) both differ, and neither is a
+permutation. Reaching this instruction means a **load-time requantisation to
+MXFP4** (lever L3 / I-020) plus FP8 activations carrying per-32 `ue8m0` scales.
+Load-time is allowed (I-116); the hot path is not, so this route is a weight
+format change with its own quality gate, not a repack.
+
+**Measured instruction rate** (register-resident: no operand loads, 1,024 blocks
+x 256 threads over 36 SMs, 8 independent accumulator chains, best of 12
+launches, source `tools/mma-peak-probe.cu`):
+
+| MMA | FLOP per warp-instruction | TFLOP/s |
+|---|---:|---:|
+| `mma...f32.e4m3.e4m3.f32` (m16n8k32) | 8,192 | **109.50** |
+| `kind::mxf8f6f4...e4m3.e2m1...ue8m0` (m16n8k32) | 8,192 | **218.48** |
+| `kind::mxf4nvf4...scale_vec::4X...e2m1.e2m1...ue4m3` (m16n8k64) | 16,384 | **435.90** |
+
+The mixed-width instruction issues **twice the FP8 rate for the same FLOP per
+instruction**, and the NVFP4 path is twice that again. These are instruction
+ceilings, not GEMM rates — they are 2.3x the GEMM-measured 192.5 TFLOPS figure
+in THEORY.md §3 — and must only be used to rank routes, never as a peak.

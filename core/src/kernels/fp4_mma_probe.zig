@@ -71,6 +71,14 @@ const verdicts = [_]Verdict{
         .sass = "OMMA.SF.16864.F32.E2M1.E2M1.E8",
         .meaning = "MXFP4: per-32 power-of-two scales, the lever-L3 requantisation",
     },
+    .{
+        .kernel = "fp4_probe_mma_mxf8f6f4_1x_ue8m0_m16n8k32",
+        .instruction = "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X." ++
+            "m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0",
+        .sass = "QMMA.SF.16832.F32.E4M3.E2M1.E8",
+        .meaning = "mixed-width W4A8: 8-bit activations x 4-bit weights, " ++
+            "one ue8m0 scale per 32 on each side (not the checkpoint's per-16 e4m3)",
+    },
 };
 
 /// Path of the probe kernel source, relative to the build root (`core/`).

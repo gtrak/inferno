@@ -240,3 +240,62 @@ fp4_probe_mma_mxf4nvf4_2x_ue8m0_m16n8k64(float *out) {
     out[base + 2] = d2;
     out[base + 3] = d3;
 }
+
+// Mixed-width block-scaled MMA: **A is 8-bit** (e4m3) and **B is 4-bit**
+// (e2m1), with one `ue8m0` scale per 32 elements on each side.
+//
+// This is the instruction I-122's pricing rests on: it is the only MMA on this
+// part whose two operand widths differ, so it is the only way to multiply
+// 4-bit expert weights by 8-bit activations natively (W4A8) instead of the
+// refused W4A4. The verdict here is existence and the SASS class; whether its
+// B operand can be the checkpoint's NVFP4 slab **in place** is a separate and
+// negative answer, and it follows from the scale format rather than the
+// instruction: `.scale_vec::1X` with `ue8m0` is one power-of-two scale per 32
+// weights, where the slab carries one e4m3 scale per 16
+// (`.agents/design/mma-sm120-nvfp4.md` §6).
+extern "C" __global__ void __launch_bounds__(probe_lanes)
+fp4_probe_mma_mxf8f6f4_1x_ue8m0_m16n8k32(float *out) {
+    const int lane = static_cast<int>(threadIdx.x);
+
+    const uint16_t byte_id = 0;
+    const uint16_t thread_id = 0;
+
+    // A: 16 e4m3 values per lane (4 x u32); B: 16 e2m1 nibbles (2 x u32).
+    const uint32_t a0 = probe_pattern(lane, 0);
+    const uint32_t a1 = probe_pattern(lane, 1);
+    const uint32_t a2 = probe_pattern(lane, 2);
+    const uint32_t a3 = probe_pattern(lane, 3);
+    const uint32_t b0 = probe_pattern(lane, 4);
+    const uint32_t b1 = probe_pattern(lane, 5);
+    const uint32_t scale_a = 0x7f007f00u;
+    const uint32_t scale_b = 0x7f007f00u;
+
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    float d2 = 0.0f;
+    float d3 = 0.0f;
+
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+        "m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
+        "{%0, %1, %2, %3},"
+        "{%4, %5, %6, %7},"
+        "{%8, %9},"
+        "{%10, %11, %12, %13},"
+        "{%14},"
+        "{%15, %16},"
+        "{%17},"
+        "{%18, %19};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f),
+          "r"(scale_a), "h"(byte_id), "h"(thread_id),
+          "r"(scale_b), "h"(byte_id), "h"(thread_id));
+
+    const int base = lane * probe_outputs_per_lane;
+    out[base + 0] = d0;
+    out[base + 1] = d1;
+    out[base + 2] = d2;
+    out[base + 3] = d3;
+}
