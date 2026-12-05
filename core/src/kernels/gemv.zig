@@ -85,6 +85,23 @@ comptime {
 /// than the reuse saves.
 pub const tile_tokens: u32 = 16;
 
+/// Output rows and activation rows one block of the dequantising HMMA covers
+/// (`fp8_hmma_rows` / `fp8_hmma_tokens` in `kernels/gemv.cu`), and the
+/// contraction depth of its shared-memory stage (`fp8_hmma_stage_k`).
+///
+/// The activation rows are the tile the tensor core needs before it is worth
+/// running: one warp owns 16 of them, four warps fill the 64x64 tile, and the
+/// weight tile is staged once for all 64. `hmma_tokens` is therefore the row
+/// count at which the dispatcher switches to it; below it the FFMA tile is
+/// cheaper because a partially filled HMMA tile still runs every MMA.
+pub const hmma_rows: u32 = 64;
+pub const hmma_tokens: u32 = 64;
+pub const hmma_stage_k: u32 = 32;
+
+/// Threads per block of the HMMA tile (`fp8_hmma_threads` in `kernels/gemv.cu`):
+/// four warps, one per 16-row strip of the tile.
+const hmma_threads: u32 = 128;
+
 /// Largest decode batch the batched kernel specialises for.
 const max_decode_batch: u32 = 32;
 
@@ -268,6 +285,7 @@ pub const Kernels = struct {
     fp8_rows_tiled: kernel.Function,
     fp8_rows_tiled_f32: kernel.Function,
     fp8_rows_tiled_f32x: kernel.Function,
+    fp8_rows_hmma: kernel.Function,
     fp8_qsplit_f32x: kernel.Function,
     fp8_pair_f32x: kernel.Function,
     bf16: kernel.Function,
@@ -301,6 +319,7 @@ pub const Kernels = struct {
             .fp8_rows_tiled = try module.function("gemv_fp8_rows_tiled"),
             .fp8_rows_tiled_f32 = try module.function("gemv_fp8_rows_tiled_f32"),
             .fp8_rows_tiled_f32x = try module.function("gemv_fp8_rows_tiled_f32x"),
+            .fp8_rows_hmma = try module.function("gemv_fp8_rows_hmma"),
             .fp8_qsplit_f32x = try module.function("gemv_fp8_qsplit_f32x"),
             .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
             .bf16 = try module.function("gemv_bf16"),
@@ -1133,6 +1152,74 @@ pub fn launchGemvFp8RowsTiled(
     try kernels.fp8_rows_tiled.launch(
         .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_hmma`: `gemv_fp8_rows_tiled`'s product with the FP8
+/// weight tile dequantised into shared memory as BF16 and the products issued on
+/// the tensor-core pipe (I-133).
+///
+/// Same arguments, same per-row scale, same output words as the FFMA tile - the
+/// operands are identical (E4M3 is a subset of BF16) and only the accumulation
+/// order differs. A caller reaches it when `rows` fills an HMMA tile
+/// (`hmma_tokens`) and `shape.k` is a whole number of stages; both are asserted
+/// here, so a shape the kernel cannot tile has to name the FFMA launch instead.
+pub fn launchGemvFp8RowsHmma(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsBuffers(weight, row_scale, x, shape, rows);
+    assert(rows >= hmma_tokens);
+    assert(shape.k % hmma_stage_k == 0);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride > 0);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * bf16_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + shape.n) * bf16_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.fp8_rows_hmma.launch(
+        .{ gridRows(shape.n, hmma_rows), gridRows(rows, hmma_tokens), 1 },
+        .{ hmma_threads, 1, 1 },
         0,
         stream.handle,
         parameters[0..],
@@ -4289,6 +4376,441 @@ test "the w8a16 row-batched and tiled forms are bit-identical to one launch per 
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens);
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, tile_tokens + 7);
     try checkFp8RowsAgree(&harness, .{ .n = 6144, .k = 2560 }, 448);
+}
+
+/// Bound on the dequantising HMMA tile against the BF16 word of the f32 oracle
+/// over its **own** operands.
+///
+/// **One BF16 step, not half of one, and the reason is the reordering.** The
+/// FFMA family is held to half a step (`ulp_error_max`) because its rounding of
+/// the same sum is the same sum: the output word is the nearest BF16 to a value
+/// whose f32 error is ~2e-7. This tile sums the same products in a different
+/// order - 16-deep MMA trees instead of eight-lane FFMA strides - and applies the
+/// per-row scale once to the total instead of once per unit, so its f32 value
+/// can land on the other side of a rounding boundary and the output word can move
+/// by one step. That is the whole budget: `|ours - oracle_word| <= 1 step`.
+const hmma_ulp_error_max: f64 = 1.0 + 1e-3;
+
+/// What one w8a16 prefill kernel's words cost against the oracle and against the
+/// other kernel's, over the same operands.
+const HmmaAgreement = struct {
+    /// Largest |measured - oracle| over the largest |oracle|.
+    oracle_ratio: f64,
+    /// Largest |measured - oracle| in BF16 steps of the oracle's own word.
+    oracle_ulp: f64,
+    /// Largest |hmma - ffma| over the largest |oracle|: the reordering
+    /// diagnostic, reported rather than gated.
+    cross_ratio: f64,
+    /// Words the two kernels disagree on at all.
+    cross_differing: usize,
+    /// Words compared, so `cross_differing` has a denominator.
+    compared: usize,
+    /// Largest |oracle|, the divisor of both ratios.
+    magnitude: f32,
+};
+
+/// Distance between two BF16 words in steps of `magnitude` - the largest output
+/// magnitude of the shape, not the value's own.
+///
+/// The divisor is the largest magnitude for the reason `fp32xAgreement` gives: a
+/// cancelling output near zero would make a per-element step measure the
+/// cancellation instead of the kernel. One BF16 step of the largest output is
+/// `2^-8` of it (7 explicit mantissa bits plus the implicit one).
+fn bf16UlpDistance(measured: u16, expected: u16, magnitude: f32) f64 {
+    const got: f32 = quant.bf16_to_f32(measured);
+    const want: f32 = quant.bf16_to_f32(expected);
+    const step: f64 = @as(f64, @max(magnitude, 1e-30)) * (1.0 / 128.0);
+    return @abs(@as(f64, got) - @as(f64, want)) / step;
+}
+
+/// Runs one w8a16 prefill shape through the FFMA tile **and** the dequantising
+/// HMMA tile, holds both to the f32 oracle over the dequantised weights, and
+/// reports what separates them (I-133).
+fn checkFp8RowsHmmaAgree(harness: *Harness, shape: Shape, tokens: u32) !void {
+    assert(tokens >= hmma_tokens);
+    assert(shape.k % hmma_stage_k == 0);
+
+    const allocator = std.testing.allocator;
+    var random_state = std.Random.DefaultPrng.init(0x0133_0000 + shape.n + tokens);
+    const random = random_state.random();
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const weights_host = try allocator.alloc(u8, elements * bf16_bytes);
+    defer allocator.free(weights_host);
+    {
+        const samples = try allocator.alloc(f32, elements);
+        defer allocator.free(samples);
+        fillNormal(random, samples, weight_scale);
+        const bits = std.mem.bytesAsSlice(u16, weights_host);
+        for (samples, bits) |value, *word| word.* = quant.f32_to_bf16(value);
+    }
+    var converted = dense_fp8.Converted{};
+    try dense_fp8.quantise(allocator, weights_host, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    defer allocator.free(blob);
+    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    @memcpy(blob[converted.weights.len..], scale_bytes);
+
+    const activations = try allocator.alloc(f32, @as(usize, tokens) * shape.k);
+    defer allocator.free(activations);
+    fillNormal(random, activations, activation_scale);
+    const x_bits = try allocator.alloc(u16, activations.len);
+    defer allocator.free(x_bits);
+    for (activations, x_bits) |value, *bits| bits.* = quant.f32_to_bf16(value);
+
+    const weights = try upload(&harness.stream, blob);
+    defer weights.free();
+    const scales = viewAfter(weights, converted.weights.len);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(x_bits));
+    defer x.free();
+    const out_bytes = allocBytes(@as(u64, tokens) * shape.n * bf16_bytes);
+    const ffma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer ffma.free();
+    const hmma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer hmma.free();
+
+    try launchGemvFp8RowsTiled(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        null,
+        &ffma,
+        null,
+        shape.n,
+        shape,
+        tokens,
+    );
+    try launchGemvFp8RowsHmma(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        null,
+        &hmma,
+        null,
+        shape.n,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    const ffma_host = try allocator.alloc(u16, @as(usize, tokens) * shape.n);
+    defer allocator.free(ffma_host);
+    const hmma_host = try allocator.alloc(u16, @as(usize, tokens) * shape.n);
+    defer allocator.free(hmma_host);
+    try download(&harness.stream, &ffma, std.mem.sliceAsBytes(ffma_host));
+    try download(&harness.stream, &hmma, std.mem.sliceAsBytes(hmma_host));
+
+    // The oracle: the f32 product of the dequantised weight row and the BF16
+    // activation row, which is what both kernels' operands are. Built in full
+    // before any comparison, because the step every figure is measured in is one
+    // BF16 step of the largest output and that is not known until the end.
+    const row_values = try allocator.alloc(f32, shape.k);
+    defer allocator.free(row_values);
+    const one: ops.MatmulShape = .{
+        .rows = 1,
+        .in_features = shape.k,
+        .out_features = 1,
+    };
+    const oracle = try allocator.alloc(u16, @as(usize, tokens) * shape.n);
+    defer allocator.free(oracle);
+    var oracle_row = [_]f32{0.0};
+    var magnitude: f32 = 0.0;
+    for (0..tokens) |token| {
+        const activation: []const f32 = activations[token * shape.k ..][0..shape.k];
+        for (0..shape.n) |row| {
+            const scale = converted.scales[row];
+            for (0..shape.k) |column| {
+                const index = row * @as(usize, shape.k) + column;
+                row_values[column] = quant.f8_e4m3_to_f32(converted.weights[index]) * scale;
+            }
+            ops.matmul(activation, row_values, &oracle_row, one);
+            const word = quant.f32_to_bf16(oracle_row[0]);
+            oracle[token * shape.n + row] = word;
+            magnitude = @max(magnitude, @abs(quant.bf16_to_f32(word)));
+        }
+    }
+    try std.testing.expect(magnitude > 0.0);
+
+    var agreement = HmmaAgreement{
+        .oracle_ratio = 0.0,
+        .oracle_ulp = 0.0,
+        .cross_ratio = 0.0,
+        .cross_differing = 0,
+        .compared = 0,
+        .magnitude = magnitude,
+    };
+    var ffma_ulp: f64 = 0.0;
+    const divisor: f64 = @max(@as(f64, magnitude), 1e-30);
+    for (oracle, 0..) |expected, at| {
+        const want = quant.bf16_to_f32(expected);
+        agreement.oracle_ulp = @max(
+            agreement.oracle_ulp,
+            bf16UlpDistance(hmma_host[at], expected, magnitude),
+        );
+        ffma_ulp = @max(ffma_ulp, bf16UlpDistance(ffma_host[at], expected, magnitude));
+        agreement.oracle_ratio = @max(
+            agreement.oracle_ratio,
+            @abs(@as(f64, quant.bf16_to_f32(hmma_host[at])) - @as(f64, want)) / divisor,
+        );
+        const delta = @abs(
+            @as(f64, quant.bf16_to_f32(hmma_host[at])) -
+                @as(f64, quant.bf16_to_f32(ffma_host[at])),
+        );
+        agreement.cross_ratio = @max(agreement.cross_ratio, delta / divisor);
+        if (hmma_host[at] != ffma_host[at]) agreement.cross_differing += 1;
+        agreement.compared += 1;
+    }
+
+    std.debug.print(
+        "  hmma w8a16 {d}x{d} m={d}: |y|max={e:.3}; hmma vs oracle {e:.3} ({d:.3} bf16 " ++
+            "steps), ffma vs oracle {d:.3} steps; hmma vs ffma {e:.3} on {d}/{d} words\n",
+        .{
+            shape.n,
+            shape.k,
+            tokens,
+            agreement.magnitude,
+            agreement.oracle_ratio,
+            agreement.oracle_ulp,
+            ffma_ulp,
+            agreement.cross_ratio,
+            agreement.cross_differing,
+            agreement.compared,
+        },
+    );
+
+    // Non-vacuous: an all-zero product would make every ratio above free.
+    try std.testing.expect(agreement.magnitude > 0.0);
+    try std.testing.expect(agreement.compared == @as(usize, tokens) * shape.n);
+    // The gate: the tensor-core tile reproduces the oracle's BF16 word within one
+    // step, which is the strongest statement a reordered accumulation can make.
+    try std.testing.expect(agreement.oracle_ulp <= hmma_ulp_error_max);
+    try std.testing.expect(agreement.oracle_ratio <= dequantised_ratio_max);
+    // The FFMA sibling on the same operands, so a low HMMA number cannot be an
+    // artefact of this harness.
+    try std.testing.expect(ffma_ulp <= hmma_ulp_error_max);
+}
+
+test "the dequantising HMMA tile reproduces the f32 oracle" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows_hmma",
+        std.mem.span(harness.kernels.fp8_rows_hmma.name),
+    );
+    try std.testing.expect(harness.kernels.fp8_rows_hmma.handle !=
+        harness.kernels.fp8_rows_tiled.handle);
+
+    // Attention q's row block, one whole 64-output-row tile (640 = 10 tiles), a
+    // last tile that is not full (40 rows of 64), exactly one token tile, a
+    // partial one, and the GDN out projection's shape.
+    try checkFp8RowsHmmaAgree(&harness, .{ .n = 256, .k = 2560 }, hmma_tokens);
+    try checkFp8RowsHmmaAgree(&harness, .{ .n = 640, .k = 2560 }, hmma_tokens);
+    try checkFp8RowsHmmaAgree(&harness, .{ .n = 40, .k = 2560 }, hmma_tokens + 7);
+    try checkFp8RowsHmmaAgree(&harness, .{ .n = 2560, .k = 6144 }, hmma_tokens);
+    if (benchMode()) {
+        // The production shape this lane attacks: GDN's `in_proj_qkv`, 10240
+        // rows by 2560 deep. Its oracle is 3.4 GFLOP of scalar f32, which is why
+        // it is behind the bench switch rather than in the default suite.
+        try checkFp8RowsHmmaAgree(&harness, .{ .n = 10240, .k = 2560 }, hmma_tokens);
+        try checkFp8RowsHmmaAgree(&harness, .{ .n = 6144, .k = 2560 }, hmma_tokens + 3);
+    }
+}
+
+/// Median nanoseconds of one launch of one w8a16 prefill kernel, one device
+/// event pair per launch so the number is the kernel's own time.
+fn medianW8a16LaunchNanos(
+    harness: *Harness,
+    launch: enum { tiled, hmma },
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+) !u64 {
+    assert(rows >= hmma_tokens);
+    assert(timing_samples > 1);
+
+    // Warm up: loads the cubin and faults the buffers in before the samples.
+    switch (launch) {
+        .tiled => try launchGemvFp8RowsTiled(
+            &harness.kernels,
+            &harness.stream,
+            weights,
+            scales,
+            x,
+            null,
+            y,
+            null,
+            shape.n,
+            shape,
+            rows,
+        ),
+        .hmma => try launchGemvFp8RowsHmma(
+            &harness.kernels,
+            &harness.stream,
+            weights,
+            scales,
+            x,
+            null,
+            y,
+            null,
+            shape.n,
+            shape,
+            rows,
+        ),
+    }
+    try harness.stream.synchronize();
+
+    var samples: [timing_samples]u64 = undefined;
+    for (&samples) |*sample| {
+        const start = try cuda_context.Event.create();
+        defer start.destroy();
+        const end = try cuda_context.Event.create();
+        defer end.destroy();
+
+        try start.record(&harness.stream);
+        switch (launch) {
+            .tiled => try launchGemvFp8RowsTiled(
+                &harness.kernels,
+                &harness.stream,
+                weights,
+                scales,
+                x,
+                null,
+                y,
+                null,
+                shape.n,
+                shape,
+                rows,
+            ),
+            .hmma => try launchGemvFp8RowsHmma(
+                &harness.kernels,
+                &harness.stream,
+                weights,
+                scales,
+                x,
+                null,
+                y,
+                null,
+                shape.n,
+                shape,
+                rows,
+            ),
+        }
+        try end.record(&harness.stream);
+        try end.synchronize();
+        sample.* = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+    }
+    return median(samples[0..]);
+}
+
+/// Flops one w8a16 launch performs: two per product, `rows` tokens by `n` rows by
+/// `k` deep. The useful count, i.e. no padding is charged to either kernel.
+fn w8a16Flops(shape: Shape, rows: u32) f64 {
+    assert(shape.n > 0);
+    assert(rows > 0);
+    return 2.0 * @as(f64, @floatFromInt(rows)) *
+        @as(f64, @floatFromInt(shape.n)) * @as(f64, @floatFromInt(shape.k));
+}
+
+test "the dequantising HMMA tile's throughput against the FFMA tile" {
+    if (!benchMode()) return error.SkipZigTest;
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The three shapes the GDN block launches on the w8a16 family at a 4,096-token
+    // chunk, at that chunk: `in_proj_qkv`, `in_proj_z` and `out_proj`.
+    const cases = [_]struct { shape: Shape, tokens: u32 }{
+        .{ .shape = .{ .n = 10240, .k = 2560 }, .tokens = 4096 },
+        .{ .shape = .{ .n = 6144, .k = 2560 }, .tokens = 4096 },
+        .{ .shape = .{ .n = 2560, .k = 6144 }, .tokens = 4096 },
+    };
+    for (cases) |point| {
+        const shape = point.shape;
+        const elements: usize = @as(usize, shape.n) * shape.k;
+        const weights_host = try std.testing.allocator.alloc(u8, elements * bf16_bytes);
+        defer std.testing.allocator.free(weights_host);
+        {
+            const samples = try std.testing.allocator.alloc(f32, elements);
+            defer std.testing.allocator.free(samples);
+            var random_state = std.Random.DefaultPrng.init(0x0133_1000 + shape.n);
+            fillNormal(random_state.random(), samples, weight_scale);
+            const bits = std.mem.bytesAsSlice(u16, weights_host);
+            for (samples, bits) |value, *word| word.* = quant.f32_to_bf16(value);
+        }
+        var converted = dense_fp8.Converted{};
+        try dense_fp8.quantise(std.testing.allocator, weights_host, shape.n, shape.k, &converted);
+        defer converted.deinit(std.testing.allocator);
+        const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+        const blob = try std.testing.allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+        defer std.testing.allocator.free(blob);
+        @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+        @memcpy(blob[converted.weights.len..], scale_bytes);
+
+        const weights = try upload(&harness.stream, blob);
+        defer weights.free();
+        const scales = viewAfter(weights, converted.weights.len);
+        const activation_bytes = allocBytes(@as(u64, point.tokens) * shape.k * bf16_bytes);
+        const x = try cuda_context.DeviceBuffer.allocate(activation_bytes);
+        defer x.free();
+        const out_bytes = allocBytes(@as(u64, point.tokens) * shape.n * bf16_bytes);
+        const ffma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+        defer ffma.free();
+        const hmma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+        defer hmma.free();
+
+        const ffma_nanos = try medianW8a16LaunchNanos(
+            &harness,
+            .tiled,
+            &weights,
+            &scales,
+            &x,
+            &ffma,
+            shape,
+            point.tokens,
+        );
+        const hmma_nanos = try medianW8a16LaunchNanos(
+            &harness,
+            .hmma,
+            &weights,
+            &scales,
+            &x,
+            &hmma,
+            shape,
+            point.tokens,
+        );
+        const flops = w8a16Flops(shape, point.tokens);
+        // One flop per nanosecond is one GFLOP/s.
+        const ffma_tflops = flops / @as(f64, @floatFromInt(ffma_nanos)) / 1000.0;
+        const hmma_tflops = flops / @as(f64, @floatFromInt(hmma_nanos)) / 1000.0;
+        std.debug.print(
+            "w8a16 {d}x{d} m={d}: ffma {d:.3} ms {d:.3} TFLOP/s ({d:.1} % of 32.9 bf16); " ++
+                "hmma {d:.3} ms {d:.3} TFLOP/s ({d:.1} %), {d:.2}x\n",
+            .{
+                shape.n,
+                shape.k,
+                point.tokens,
+                @as(f64, @floatFromInt(ffma_nanos)) / 1e6,
+                ffma_tflops,
+                ffma_tflops / 32.9 * 100.0,
+                @as(f64, @floatFromInt(hmma_nanos)) / 1e6,
+                hmma_tflops,
+                hmma_tflops / 32.9 * 100.0,
+                @as(f64, @floatFromInt(ffma_nanos)) / @as(f64, @floatFromInt(hmma_nanos)),
+            },
+        );
+        try std.testing.expect(ffma_nanos > 0);
+        try std.testing.expect(hmma_nanos > 0);
+    }
 }
 
 /// One f32-activation w8a16 case: the converted blob the kernel reads, the f32

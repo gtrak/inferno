@@ -2226,3 +2226,39 @@ dispatched.
 **A pattern worth naming, third instance tonight:** I read a grid or a launch count as a mechanism three times, and each time the lane's diagnosis found the real mechanism elsewhere
 (hyper: genuinely one-token-per-block; dense: already tiled, occupancy-bound; `_f32x`: same kernel, different activation dtype). **The audit table names families; it does not name
 causes.**
+
+## Stage 96 — the dense FFMA kernel replaced by dequant-in-shared HMMA: **4.9× on the family, wall 164.1 → 188.2 t/s** — and the quality result is *ambiguous*, so it ships off (I-133, lane DA)
+
+**The pick and why it is numerically clean.** GDN `in_proj_qkv [10240×2560]`, **45.5 % of the bf16-activation dense family's FLOPs** (7.73 of 17.01 TFLOP/chunk), chosen over attention q
+(`_f32x`, 39 % of the other family) for a numerics reason rather than a size one: **qkv's activation is already BF16 and E4M3 ⊂ BF16**, so the shared tile holds the checkpoint's weight
+**bit-for-bit** and the only change is accumulation order. `_f32x`'s operand is the **f32 residual stream**, which would need a bf16 round — the 1.38e-3 that failed I-123's
+routed-exactness gate — or a two-term split.
+
+| | FFMA `gemv_fp8_rows_tiled` | **dequant-in-shared `gemv_fp8_rows_hmma`** |
+|---|---:|---:|
+| ms/launch (qkv 10240×2560) | 41.87 | **10.17 (4.12×)** |
+| tile | 16 tokens × 32 rows, 256 thr | **64 × 64, 128 thr** |
+| TFLOP/s | 5.13 (15.6 %) | **21.11 (64.2 %)** |
+| **% of the 84.5 % bf16 roofline** | **18.5 %** | **75.9 %** |
+| registers → blocks/SM | 84 → 3 | 106 → **4** |
+| siblings | `in_proj_z` 25.08 | **6.15 (4.08×)**; `out_proj` 42.40 → **6.06 (7.00×)** |
+| **family** | **3,953.9 ms** | **809.7 ms (4.9×)** |
+| **wall @4,096** | 24,960.5 ms = 164.07 t/s | **21,6xx ms = 188.2 t/s (+14.7 %)** |
+
+**Occupancy moved 3 → 4 and that is not what moved the number** — the FFMA kernel was register-limited at 84×256, and the new tile is limited equally by 106×128 and shared memory. The
+gain is the tensor cores. **The dequant cost is 24.0 % of kernel time and does not eat the win**; stage 89's staging risk does not apply because **no decoded tile ever reaches global
+memory** — that risk priced a whole-tensor pass at 4.4× cost, and this is a per-block shared tile.
+
+**The quality result is genuinely mixed, which is why the kernel ships off:**
+| arm | 66-id natural | 2,103 ids in 32 chunks of 66, 60 rows |
+|---|---|---|
+| off (FFMA) | 1.4686e-1, 9/10 | **2.9998e-1, top-1 47/60** |
+| on (HMMA) | **1.7446e-1**, 9/10 | **2.2198e-1, top-1 49/60** |
+
+**Worse at 66 ids, better at 2,103** — and the named gate number `9.0522e-3` **did not move because it cannot**: a 5-token forward is shorter than the 64-token tile, so both arms take FFMA
+there. **The gate is blind to this kernel by construction.** That is a gap in our quality instrument, not in the kernel.
+
+**So: `INFERNO_DENSE_HMMA` defaults off, the lane asks for a noise floor before anyone flips it, and that is the next lane.** Gate `tier FULL`, exit 0; four oracle-gated HMMA shapes green.
+
+**Still FFMA and now the largest dense family:** `gemv_fp8_rows_tiled_f32x` — **4,518.2 ms, 25.4 % of device, 756 launches** (attention q is 576 of them at 3.3 % of FP8 peak). Same trick
+available, blocked on the same f32→bf16 round question.

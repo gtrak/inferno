@@ -1247,6 +1247,308 @@ gemv_fp8_rows_tiled_f32(const uint8_t *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
+// The **dequantising HMMA** form of the w8a16 prefill family (I-133).
+//
+// The FFMA forms above decode a 16-E4M3 unit and multiply it into one output per
+// eight-lane group: at the GDN `in_proj_qkv` shape (n = 10240, k = 2560) that is
+// **3.71 TFLOP/s = 8.1 % of the FP8 peak from 3 blocks/SM**, because every
+// product is a scalar FMA on the FFMA pipe. `moe_grouped_dequant_hmma` (I-123)
+// is the route that already works on this tree: keep the weight bytes exactly as
+// the checkpoint ships them and **dequantise them into shared memory**, then run
+// the tensor-core MMA against a tile of activation rows instead of doing the
+// products one output at a time.
+//
+// **The conversion is exact, and that is why this is the w8a16 family's route
+// rather than a dtype trade.** An E4M3 value carries four significant bits and
+// BF16 carries eight, so every E4M3 code *is* a BF16 value to the bit: the
+// shared tile holds the checkpoint's own weight, not a rounded copy of it. The
+// activation is already BF16 - it is this family's operand - so neither MMA
+// operand is rounded and the only residual against the FFMA form is
+// accumulation order.
+//
+// The per-row scale stays on the product: it is applied once to the f32
+// accumulator in the epilogue (`acc * w_scale[row]`) instead of once per
+// 16-element unit. That is one rounding of the scale product instead of `k/16`
+// of them, so it is a tighter rounding of the same sum, not a wider one.
+//
+// **Tile.** 64 output rows (the weight side) x 64 activation rows (the token
+// side), four warps, one warp per 16-row strip of the output tile - the shape
+// `gemm.cu` and `moe.cu` measured at 84.5 % of the bf16 peak on this hardware.
+// The weight tile is staged as **the FP8 bytes the checkpoint ships** and decoded
+// to BF16 through a 256-entry shared table at fragment-build time, so no decoded
+// weight tile is ever written to global memory and no staging buffer is needed.
+// ---------------------------------------------------------------------------
+
+// MMA shapes. Properties of the ISA, not tuning knobs.
+static constexpr int hmma_m = 16;
+static constexpr int hmma_n = 8;
+static constexpr int hmma_k = 16;
+
+// Block tiling: a 64x64 output tile, 64 activation rows per block.
+static constexpr int fp8_hmma_rows = 64;      // output rows (weight rows)
+static constexpr int fp8_hmma_tokens = 64;    // activation rows (tokens)
+static constexpr int fp8_hmma_warp_threads = 32;
+static constexpr int fp8_hmma_warps = fp8_hmma_tokens / hmma_m;
+static constexpr int fp8_hmma_threads = fp8_hmma_warps * fp8_hmma_warp_threads;
+static constexpr int fp8_hmma_n_tiles = fp8_hmma_rows / hmma_n;
+
+// Contraction depth one stage covers, and the shared row strides: a BF16
+// activation row is padded from 32 to 40 elements (80 B) and an E4M3 weight row
+// from 32 to 48 bytes, so a 16 B `cp.async` stays aligned and the per-lane
+// fragment reads land on distinct banks.
+static constexpr int fp8_hmma_stage_k = 32;
+static constexpr int fp8_hmma_a_row = fp8_hmma_stage_k + 8;
+static constexpr int fp8_hmma_b_row = fp8_hmma_stage_k + 16;
+
+// Pipeline depth: the copy for stage i+2 runs while stage i is consumed.
+static constexpr int fp8_hmma_stages = 3;
+
+// 16 B chunks one stage copy moves: two per thread for the activation slab, one
+// for the weight slab.
+static constexpr int fp8_hmma_a_row_chunks = fp8_hmma_stage_k * 2 / 16;
+static constexpr int fp8_hmma_b_row_chunks = fp8_hmma_stage_k / 16;
+static constexpr int fp8_hmma_a_chunks =
+    fp8_hmma_tokens * fp8_hmma_a_row_chunks;
+static constexpr int fp8_hmma_b_chunks = fp8_hmma_rows * fp8_hmma_b_row_chunks;
+
+static_assert(fp8_hmma_tokens % hmma_m == 0, "one warp per 16 activation rows");
+static_assert(fp8_hmma_rows % hmma_n == 0, "the output tile is 8-row tiles");
+static_assert(fp8_hmma_stage_k % hmma_k == 0, "whole MMA steps per stage");
+static_assert(fp8_hmma_a_row % 8 == 0, "16 B alignment of a bf16 row");
+static_assert(fp8_hmma_b_row % 16 == 0, "16 B alignment of an e4m3 row");
+static_assert(fp8_hmma_a_chunks == 2 * fp8_hmma_threads,
+              "two 16 B activation chunks per thread per stage");
+static_assert(fp8_hmma_b_chunks == fp8_hmma_threads,
+              "one 16 B weight chunk per thread per stage");
+static_assert(fp8_hmma_stages >= 3,
+              "a two-stage pipeline would not overlap copy and MMA");
+
+// cp.async (the protocol `gemm.cu` and `moe.cu` use).
+__device__ __forceinline__ void hmma_cp_async16_pred(void *smem, const void *gmem,
+                                                    bool live) {
+    const uint32_t address =
+        static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    const int bytes = live ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(address),
+                 "l"(gmem), "r"(bytes));
+}
+
+__device__ __forceinline__ void hmma_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n");
+}
+
+template <int pending>
+__device__ __forceinline__ void hmma_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(pending));
+}
+
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`: bf16 x bf16 with an
+// f32 accumulator, the same instruction `moe.cu` runs the shared expert on.
+__device__ __forceinline__ void hmma_bf16(float d[4], const uint32_t a[4],
+                                         uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(d[0]),
+          "f"(d[1]), "f"(d[2]), "f"(d[3]));
+}
+
+// Two adjacent BF16 activations as one fragment word, low half first.
+__device__ __forceinline__ uint32_t hmma_bf16_pair(const __nv_bfloat16 *row,
+                                                  int k) {
+    const uint32_t low = __bfloat16_as_ushort(row[k]);
+    const uint32_t high = __bfloat16_as_ushort(row[k + 1]);
+    return low | (high << 16);
+}
+
+// Two adjacent E4M3 weights as one BF16 fragment word. The table is the whole
+// dequantisation: `e4m3_bf16[code]` is the checkpoint's weight, exactly.
+__device__ __forceinline__ uint32_t hmma_e4m3_pair(const uint8_t *row, int k,
+                                                   const __nv_bfloat16 *table) {
+    const uint32_t low = __bfloat16_as_ushort(table[row[k]]);
+    const uint32_t high = __bfloat16_as_ushort(table[row[k + 1]]);
+    return low | (high << 16);
+}
+
+/// Copies `fp8_hmma_tokens` activation rows' 32-element slice into one stage.
+__device__ __forceinline__ void hmma_copy_activation(
+    __nv_bfloat16 *tile, const __nv_bfloat16 *x, const int *rows, int rows_live,
+    int column_base, int k) {
+    for (int index = 0; index < 2; ++index) {
+        const int chunk = static_cast<int>(threadIdx.x) + index * fp8_hmma_threads;
+        const int row = chunk / fp8_hmma_a_row_chunks;
+        const int element = (chunk % fp8_hmma_a_row_chunks) * 8;
+        const int64_t offset = static_cast<int64_t>(rows[row]) * k + column_base + element;
+        hmma_cp_async16_pred(tile + row * fp8_hmma_a_row + element, x + offset,
+                             row < rows_live);
+    }
+}
+
+/// Copies `fp8_hmma_rows` weight rows' 32-byte slice into one stage, as the FP8
+/// bytes the checkpoint ships. A row past `n` is zero-filled rather than read.
+__device__ __forceinline__ void hmma_copy_weights(
+    uint8_t *tile, const uint8_t *w, int row_base, int n, int column_base,
+    int k) {
+    const int chunk = static_cast<int>(threadIdx.x);
+    const int row = chunk / fp8_hmma_b_row_chunks;
+    const int element = (chunk % fp8_hmma_b_row_chunks) * 16;
+    const int output_row = row_base + row;
+    const int live_row = output_row < n ? output_row : n - 1;
+    const int64_t offset = static_cast<int64_t>(live_row) * k + column_base + element;
+    hmma_cp_async16_pred(tile + row * fp8_hmma_b_row + element, w + offset,
+                         output_row < n);
+}
+
+/// One 64x64 tile of the dequantising HMMA: `fp8_hmma_tokens` activation rows
+/// against `fp8_hmma_rows` output rows, every output word `gemv_fp8_rows_tiled`'s
+/// (f32 accumulation of the same products, rounded to BF16 once) up to the order
+/// the accumulation happens in.
+__device__ __forceinline__ void gemv_fp8_rows_hmma_tile(
+    const uint8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const __nv_bfloat16 *__restrict__ x,
+    __nv_bfloat16 *__restrict__ y,
+    int n, int k, int m,
+    const int *x_rows,
+    const int *__restrict__ y_rows,
+    int y_row_stride) {
+    __shared__ __nv_bfloat16 a_stage[fp8_hmma_stages][fp8_hmma_tokens * fp8_hmma_a_row];
+    __shared__ uint8_t b_stage[fp8_hmma_stages][fp8_hmma_rows * fp8_hmma_b_row];
+    __shared__ __nv_bfloat16 e4m3_bf16[e4m3_table_entries];
+    __shared__ int a_rows[fp8_hmma_tokens];
+
+    const int lane = static_cast<int>(threadIdx.x) % fp8_hmma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / fp8_hmma_warp_threads;
+    const int group = lane / 4;
+    const int quad = lane % 4;
+    const int k_steps = k / fp8_hmma_stage_k;
+    const int m0 = static_cast<int>(blockIdx.y) * fp8_hmma_tokens;
+    const int n0 = static_cast<int>(blockIdx.x) * fp8_hmma_rows;
+    const int rows_live = m - m0 < fp8_hmma_tokens ? m - m0 : fp8_hmma_tokens;
+
+    // The dequantisation table: E4M3 -> float -> BF16 is exact, because every
+    // E4M3 value has four significant bits and BF16 has eight.
+    const int thread = static_cast<int>(threadIdx.x);
+    for (int code = thread; code < e4m3_table_entries;
+         code += fp8_hmma_threads) {
+        const __half decoded = __nv_cvt_fp8_to_halfraw(
+            static_cast<__nv_fp8_storage_t>(code), __NV_E4M3);
+        e4m3_bf16[code] = __float2bfloat16(__half2float(decoded));
+    }
+    if (thread < fp8_hmma_tokens) {
+        int token = m0 + thread;
+        if (token >= m) {
+            token = m - 1;
+        }
+        a_rows[thread] = (x_rows != nullptr) ? x_rows[token] : token;
+    }
+    __syncthreads();
+
+    for (int stage = 0; stage < fp8_hmma_stages - 1; ++stage) {
+        if (stage < k_steps) {
+            hmma_copy_activation(&a_stage[stage][0], x, a_rows, rows_live,
+                                 stage * fp8_hmma_stage_k, k);
+            hmma_copy_weights(&b_stage[stage][0], w, n0, n,
+                              stage * fp8_hmma_stage_k, k);
+        }
+        hmma_cp_async_commit();
+    }
+
+    float acc[fp8_hmma_n_tiles][4];
+    for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+        for (int value = 0; value < 4; ++value) {
+            acc[n_tile][value] = 0.0f;
+        }
+    }
+
+    const int row_low = warp * hmma_m + group;
+    const int row_high = row_low + 8;
+    for (int k_step = 0; k_step < k_steps; ++k_step) {
+        hmma_cp_async_wait<fp8_hmma_stages - 2>();
+        __syncthreads();
+        const int prefetch = k_step + fp8_hmma_stages - 1;
+        if (prefetch < k_steps) {
+            hmma_copy_activation(&a_stage[prefetch % fp8_hmma_stages][0], x, a_rows,
+                                 rows_live, prefetch * fp8_hmma_stage_k, k);
+            hmma_copy_weights(&b_stage[prefetch % fp8_hmma_stages][0], w, n0, n,
+                              prefetch * fp8_hmma_stage_k, k);
+        }
+        hmma_cp_async_commit();
+
+        const __nv_bfloat16 *a_tile = &a_stage[k_step % fp8_hmma_stages][0];
+        const uint8_t *b_tile = &b_stage[k_step % fp8_hmma_stages][0];
+        const __nv_bfloat16 *a_low = a_tile + row_low * fp8_hmma_a_row;
+        const __nv_bfloat16 *a_high = a_tile + row_high * fp8_hmma_a_row;
+        for (int half = 0; half < fp8_hmma_stage_k / hmma_k; ++half) {
+            const int k_low = half * hmma_k + 2 * quad;
+            const uint32_t a_words[4] = {
+                hmma_bf16_pair(a_low, k_low),
+                hmma_bf16_pair(a_high, k_low),
+                hmma_bf16_pair(a_low, k_low + 8),
+                hmma_bf16_pair(a_high, k_low + 8),
+            };
+            for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+                const uint8_t *b_row =
+                    b_tile + (n_tile * hmma_n + group) * fp8_hmma_b_row;
+                hmma_bf16(acc[n_tile], a_words,
+                          hmma_e4m3_pair(b_row, k_low, e4m3_bf16),
+                          hmma_e4m3_pair(b_row, k_low + 8, e4m3_bf16));
+            }
+        }
+    }
+
+    // The epilogue: `acc * w_scale[row]` in f32, rounded to BF16 once - the same
+    // one rounding the FFMA form's `store_bf16_row` makes of its own total.
+    const int m_low = m0 + row_low;
+    const int m_high = m0 + row_high;
+    const int column = n0 + 2 * quad;
+    const int token_low = m_low < m ? m_low : m - 1;
+    const int token_high = m_high < m ? m_high : m - 1;
+    const size_t destination_low =
+        (y_rows != nullptr) ? static_cast<size_t>(y_rows[token_low]) * static_cast<size_t>(n)
+                            : static_cast<size_t>(token_low) * static_cast<size_t>(y_row_stride);
+    const size_t destination_high =
+        (y_rows != nullptr) ? static_cast<size_t>(y_rows[token_high]) * static_cast<size_t>(n)
+                            : static_cast<size_t>(token_high) * static_cast<size_t>(y_row_stride);
+    for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+        const int row = column + n_tile * hmma_n;
+        if (row + 1 >= n) {
+            // `n` is a multiple of 8, so the tile's last row pair is whole or
+            // absent: a pair that does not fit writes neither word.
+            continue;
+        }
+        const float scale_low = w_scale[row];
+        const float scale_high = w_scale[row + 1];
+        if (m_low < m) {
+            __nv_bfloat16 *destination = y + destination_low + row;
+            destination[0] = __float2bfloat16(acc[n_tile][0] * scale_low);
+            destination[1] = __float2bfloat16(acc[n_tile][1] * scale_high);
+        }
+        if (m_high < m) {
+            __nv_bfloat16 *destination = y + destination_high + row;
+            destination[0] = __float2bfloat16(acc[n_tile][2] * scale_low);
+            destination[1] = __float2bfloat16(acc[n_tile][3] * scale_high);
+        }
+    }
+}
+
+// The prefill form over a whole matrix: `ceil(m / 64)` token tiles by
+// `ceil(n / 64)` output tiles, four warps each.
+extern "C" __global__ void __launch_bounds__(fp8_hmma_threads)
+gemv_fp8_rows_hmma(const uint8_t *__restrict__ w,
+                   const float *__restrict__ w_scale,
+                   const __nv_bfloat16 *__restrict__ x,
+                   __nv_bfloat16 *__restrict__ y,
+                   int n, int k, int m,
+                   const int *__restrict__ x_rows,
+                   const int *__restrict__ y_rows,
+                   int y_row_stride) {
+    gemv_fp8_rows_hmma_tile(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                            y_row_stride);
+}
+
+// ---------------------------------------------------------------------------
 // The **f32-activation** forms of the w8a16 family.
 //
 // The suffix names the *activation* dtype here, because the family above

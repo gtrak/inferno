@@ -5056,6 +5056,35 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
+    /// Whether the dense w8a16 prefill may take the dequantising HMMA tile
+    /// (`gemv_fp8_rows_hmma`, I-133).
+    ///
+    /// **Off by default, and `INFERNO_DENSE_HMMA=1` is the A/B arm.** The
+    /// operands are the FFMA tile's own - the activation is BF16 already and
+    /// E4M3 is a subset of BF16, so the shared tile holds the checkpoint's
+    /// weight bit-for-bit and only the accumulation order changes - and it is
+    /// **4.12x the FFMA tile at the GDN `in_proj_qkv` shape** (10.17 ms against
+    /// 41.87 ms, 21.11 TFLOP/s against 5.13, 64.2 % of the bf16 peak against
+    /// 15.6 %), which is **3,953.9 -> 809.7 ms of the chunk's kernels and
+    /// 24,960.5 -> 21,767.9 ms of the 4,096-token wall (164.1 -> 188.2 t/s)**.
+    ///
+    /// **Why it is not on: what it costs the quality numbers.** The gate the
+    /// acceptance names is unchanged - the 5-position prefix KL is 9.0522e-3 on
+    /// both arms, because a 5-token forward is shorter than the tile and takes
+    /// the FFMA path either way, so that number says nothing about this kernel.
+    /// The forwards that *do* reach it move in opposite directions: natural-text
+    /// mean KL 1.4686e-1 -> 1.7446e-1 (top-1 9/10 unchanged, dPPL 1.034 ->
+    /// 1.087) and the 2,103-id run 2.9998e-1 -> 2.2198e-1 (top-1 47/60 ->
+    /// 49/60). Both are inside the spread `plan.md` 7i records for this
+    /// parameter - one 1-ulp residual perturbation moves the logits by 1.109 and
+    /// the natural top-1 to 8/10, and the reference differs from itself by 0.149
+    /// rms at row 4 - but a KL that moved is a KL that moved, so the arm stays
+    /// opt-in until a run with a measured noise floor says it is amplification.
+    fn denseHmmaEnabled() bool {
+        const value = std.posix.getenv("INFERNO_DENSE_HMMA") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// One layer's grouped-MMA schedule, built on the host and uploaded in one
     /// copy: every batch's padded gather, its combine destinations and its
     /// three row-tile arrays.
@@ -8302,7 +8331,30 @@ pub const Model = struct {
             ),
             .fp8 => |matrix| {
                 const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
-                if (tokens >= gemv.tile_tokens) {
+                // The tensor-core tile is the FFMA tile's product on the same
+                // operands (I-133); it needs a whole number of 32-deep stages and
+                // a filled 64-token tile, and anything else names the FFMA
+                // launch rather than being silently rounded into one.
+                const hmma = denseHmmaEnabled() and tokens >= gemv.hmma_tokens and
+                    shape.k % gemv.hmma_stage_k == 0;
+                if (hmma) {
+                    assert(tokens >= gemv.hmma_tokens);
+                    assert(shape.k % gemv.hmma_stage_k == 0);
+                    try gemv.launchGemvFp8RowsHmma(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                } else if (tokens >= gemv.tile_tokens) {
+                    assert(tokens >= gemv.tile_tokens);
                     try gemv.launchGemvFp8RowsTiled(
                         &self.gemv_kernels,
                         &self.ple.stream,
