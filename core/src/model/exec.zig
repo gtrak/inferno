@@ -5085,6 +5085,36 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
+    /// Whether the f32-activation dense blocks may take the dequantising HMMA
+    /// tile with a two-term activation split (`gemv_fp8_rows_hmma_f32x`,
+    /// I-135).
+    ///
+    /// **Off by default, and `INFERNO_DENSE_F32X_HMMA=1` is the A/B arm.** This is
+    /// the family that reads the **f32 residual stream** - attention `q_proj`'s 48
+    /// head blocks, `o_proj`, and the shared expert's three projections - and its
+    /// operand is why I-133 skipped it: a single BF16 round costs 1.38e-3
+    /// relative, which is the number that failed I-123's routed-exactness gate.
+    /// The kernel therefore stages `round_bf16(x)` **and** `round_bf16(x - hi)`
+    /// and accumulates both, so the operand keeps ~2^-17 of `x` at two passes of
+    /// tensor-core work.
+    ///
+    /// **It is inert on the BF16 dense arm, and that is not a refusal it owes.**
+    /// `INFERNO_DENSE_FP8=0` leaves the whitelist tensors BF16, so their `Weight`
+    /// carries the `.bf16` tag and `projectBlock` / `denseF32` take the BF16
+    /// branch (`ple.projectRows`, `moe.launchDenseF32*`); `launchFp8F32x` is
+    /// reachable only from the `.fp8` tag, so on that arm no call reaches this
+    /// flag and no weight tile is ever staged as E4M3. There is nothing to
+    /// refuse: the arm's arithmetic is unchanged, which is what
+    /// `real_layers`' BF16 probe requires. What the arm *does* need is the
+    /// memory a plan sized for BF16 dense weights asks for - 8.74 GB/rank when
+    /// another process holds the cards, against 16.5 GB/rank on a quiet box -
+    /// and that shortfall is the load's own `vram_below_resident_set` refusal,
+    /// not this kernel's.
+    fn denseF32xHmmaEnabled() bool {
+        const value = std.posix.getenv("INFERNO_DENSE_F32X_HMMA") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// One layer's grouped-MMA schedule, built on the host and uploaded in one
     /// copy: every batch's padded gather, its combine destinations and its
     /// three row-tile arrays.
@@ -6467,12 +6497,68 @@ pub const Model = struct {
         }
 
         const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
+        try self.launchFp8F32x(
+            x,
+            &matrix.codes,
+            &matrix.scales,
+            out,
+            shape,
+            tokens,
+            row_stride,
+            first,
+        );
+    }
+
+    /// One converted weight's f32-activation product, whichever kernel this shape
+    /// and `INFERNO_DENSE_F32X_HMMA` pick: the tensor-core tile (`gemv_fp8_rows_
+    /// hmma_f32x`, I-135), the token-tiled FFMA kernel, or below a tile of tokens
+    /// the row-batched one. Each product row is placed `first` elements into a
+    /// `row_stride`-wide row.
+    ///
+    /// The three are the same arithmetic up to accumulation order, so this is a
+    /// choice of pipe and nothing else. A shape the tensor-core tile cannot cover
+    /// - fewer than `hmma_tokens` rows, or an `n` that is not a whole number of
+    /// output tiles - stays on FFMA, which is why the condition is spelled here
+    /// rather than left to the launcher's assertions.
+    fn launchFp8F32x(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        codes: *const cuda_context.DeviceBuffer,
+        scales: *const cuda_context.DeviceBuffer,
+        out: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + shape.n);
+        assert(shape.n > 0 and shape.k > 0);
+        if (denseF32xHmmaEnabled() and tokens >= gemv.hmma_tokens and
+            shape.n % gemv.hmma_rows == 0 and shape.k % gemv.hmma_stage_k == 0)
+        {
+            try gemv.launchGemvFp8RowsHmmaF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                codes,
+                scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+            return;
+        }
         if (tokens >= gemv.tile_tokens) {
             try gemv.launchGemvFp8RowsTiledF32x(
                 &self.gemv_kernels,
                 &self.ple.stream,
-                &matrix.codes,
-                &matrix.scales,
+                codes,
+                scales,
                 x,
                 null,
                 out,
@@ -6487,8 +6573,8 @@ pub const Model = struct {
             try gemv.launchGemvFp8RowsF32x(
                 &self.gemv_kernels,
                 &self.ple.stream,
-                &matrix.codes,
-                &matrix.scales,
+                codes,
+                scales,
                 x,
                 null,
                 out,
@@ -7265,39 +7351,16 @@ pub const Model = struct {
         if (block.fp8) {
             const weight = block.weightBuffer();
             const row_scale = block.scaleBuffer();
-            const shape = gemv.Shape{ .n = block.rows, .k = block.cols };
-            if (tokens >= gemv.tile_tokens) {
-                try gemv.launchGemvFp8RowsTiledF32x(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &weight,
-                    &row_scale,
-                    x,
-                    null,
-                    destination,
-                    null,
-                    row_width,
-                    first_row,
-                    shape,
-                    tokens,
-                );
-            } else {
-                assert(tokens < gemv.tile_tokens);
-                try gemv.launchGemvFp8RowsF32x(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &weight,
-                    &row_scale,
-                    x,
-                    null,
-                    destination,
-                    null,
-                    row_width,
-                    first_row,
-                    shape,
-                    tokens,
-                );
-            }
+            try self.launchFp8F32x(
+                x,
+                &weight,
+                &row_scale,
+                destination,
+                .{ .n = block.rows, .k = block.cols },
+                tokens,
+                row_width,
+                first_row,
+            );
         } else {
             assert(!block.fp8);
             try self.ple.projectRows(.{

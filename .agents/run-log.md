@@ -2292,3 +2292,43 @@ the instrument's measured floor (**+1.49192e-1**, because a zero spread gives a 
 Executed on the real checkpoint: **4 passed in 237.17 s**, printing `NATURAL GATE: forward 66 tokens in 1 chunk(s) of 66 vs the 64-token dense tile (straddles it)`.
 
 Gate `tier FULL`, exit 0 (`--core-only` and `--rust-only` both run by the lane; 140.9 s zig, 353.4 s real-checkpoint).
+
+## Stage 98 — `_f32x` to two-term HMMA: **4.28× on the family, prefill 164.09 → 190.55 t/s**, both gated KL arms pass (I-135, lane DC)
+
+**The conversion.** `gemv_fp8_rows_hmma_f32x` stages `hi = round_bf16(x)` and `lo = round_bf16(x − hi)` into the **same** shared-memory stage and runs the contraction twice into one f32
+accumulator. Weight operand unchanged and exact (`e4m3_bf16[code]`), so the only change against the FFMA tile is the activation's staging and the accumulation order.
+
+| shape | before ms | after ms | ratio |
+|---|---:|---:|---:|
+| attention q head-half (576 launches) | 2,075.11 | **514.87** | **4.03×** |
+| shared gate/up (96) | 851.30 | **188.06** | 4.53× |
+| shared down + o_proj (60) | 1,431.10 | **314.94** | 4.54× |
+| attention k/v (24) | 171.15 | **39.27** | 4.36× |
+| **family** | **4,528.66** | **1,057.15** | **4.28×** |
+| achieved | 1.309 TFLOP/s = 4.72 % of f32 peak | **5.607 = 20.2 % of f32**, **34.1 % of the split's own 16.45 ceiling** | |
+
+**Wall, chunk 4,096, ids `925e9008f57ca325`, two runs:** **24,961.7 ms = 164.09 t/s → 21,495.4 ms = 5.2479 ms/token = 190.55 t/s (+16.1 %).**
+
+**Quality: both gated arms pass, and the 66-id arm *improves*.**
+| arm | off (FFMA) | on (two-term) | criterion |
+|---|---|---|---|
+| 66-id natural | 1.4686e-1 | **1.4328e-1 (−2.4 %)** | ≤ 2.9605e-1 ✓ |
+| 2,103 ids, 60 rows | 2.9998e-1, 47/60 | **3.2295e-1, 49/60 (+7.7 %)** | ≤ 4.4917e-1 ✓ (28 % margin) |
+
+And the split's own error is **2.8–8.3e-6** at the family's extents (oracle-gated, new test), **100× inside** the FFMA path's 9.77e-4 ceiling — which is why the two-term split cut stage 96's
+**+18.8 %** short-context penalty to **−2.4 %**. **This is the only one of the three tensor-core conversions that does not cost short-context fidelity.**
+
+**My false regression, and its cause — the same error as I-079, which is already in the rules.** I reported this patch as breaking the BF16-dense arm because my gate logged
+`real_layers` failing with `Core(Refused)`. The gate log names the real cause:
+
+```
+rank 0..2: vram 8,743,485,440 B    ← 8.14 GiB free
+rank 3:    vram 16,349,855,744 B
+load: the checkpoint does not fit: vram_below_resident_set
+```
+**Lane DD's `real_quality` was holding 15,888 MiB on GPU 0 and 7,416 MiB on 1–3 across my gate window.** The load refused **correctly** — a resource refusal, not a code defect. On a quiet
+box the same command is green (**703.01 s, `tier FULL`, exit 0**) and `real_layers` passes in 31.79 s.
+
+**Two things recorded to stop a third occurrence:** (a) **never run `tools/gate.sh` while another lane holds GPU memory** — the free-VRAM refusal is correct and looks exactly like a
+regression; (b) **the `_f32x` kernel is unreachable on the BF16-dense arm by construction** — `launchFp8F32x` is the only caller and it sits inside the `.fp8` branch of `projectBlock`, so
+on that arm no call reaches the flag and no weight tile is staged. There was never anything to refuse.

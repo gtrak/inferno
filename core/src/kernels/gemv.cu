@@ -1549,6 +1549,200 @@ gemv_fp8_rows_hmma(const uint8_t *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
+// The **f32-activation** form of that tile.
+//
+// The obstacle is the operand, not the shape: one BF16 round of an f32
+// activation costs 1.38e-3 relative (design 7c), which is the number that failed
+// I-123's routed-exactness gate. So the activation is decomposed into two BF16
+// terms as it is staged - `hi = round_bf16(x)`, `lo = round_bf16(x - hi)` - and
+// the contraction runs twice, accumulating both into the one f32 accumulator.
+// What survives the split is `x - hi - lo` at ~2^-17 of `x`, i.e. f32 enough for
+// every gate this tree has, at two passes of tensor-core work instead of one.
+//
+// The weight operand is unchanged and still exact: `e4m3_bf16[code]` is the
+// checkpoint's weight, E4M3 being a subset of BF16. The two passes re-read the
+// weight tile (the shared stage holds one contraction depth at a time), which is
+// 2x the weight bytes for a tile whose reuse is already 64 tokens wide.
+static constexpr int fp8_hmma_f32x_terms = 2;
+
+/// Stages one 32-element slice of `fp8_hmma_tokens` activation rows as term
+/// `term` of the f32 activation: BF16 high part at 0, BF16 residual at 1.
+__device__ __forceinline__ void hmma_copy_activation_f32(
+    __nv_bfloat16 *tile, const float *x, const int *rows, int rows_live,
+    int column_base, int k, int term) {
+    for (int index = 0; index < 2; ++index) {
+        const int chunk = static_cast<int>(threadIdx.x) + index * fp8_hmma_threads;
+        const int row = chunk / fp8_hmma_a_row_chunks;
+        const int element = (chunk % fp8_hmma_a_row_chunks) * 8;
+        const int64_t offset = static_cast<int64_t>(rows[row]) * k + column_base + element;
+        const bool live = row < rows_live;
+        __nv_bfloat16 *destination = tile + row * fp8_hmma_a_row + element;
+        for (int value = 0; value < 8; ++value) {
+            const float source = live ? x[offset + value] : 0.0f;
+            const __nv_bfloat16 high = __float2bfloat16(source);
+            destination[value] =
+                (term == 0) ? high
+                            : __float2bfloat16(source - __bfloat162float(high));
+        }
+    }
+}
+
+/// One 64x64 tile of the f32-activation HMMA: `fp8_hmma_tokens` f32 activation
+/// rows against `fp8_hmma_rows` output rows, `fp8_hmma_f32x_terms` passes deep,
+/// each output word the FFMA tile's product up to accumulation order, written as
+/// the f32 this family's consumer reads.
+__device__ __forceinline__ void gemv_fp8_rows_hmma_f32x_tile(
+    const uint8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k, int m,
+    const int *x_rows,
+    const int *__restrict__ y_rows,
+    int y_row_stride, int y_first) {
+    __shared__ __nv_bfloat16 a_stage[fp8_hmma_stages][fp8_hmma_tokens * fp8_hmma_a_row];
+    __shared__ uint8_t b_stage[fp8_hmma_stages][fp8_hmma_rows * fp8_hmma_b_row];
+    __shared__ __nv_bfloat16 e4m3_bf16[e4m3_table_entries];
+    __shared__ int a_rows[fp8_hmma_tokens];
+
+    const int lane = static_cast<int>(threadIdx.x) % fp8_hmma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / fp8_hmma_warp_threads;
+    const int group = lane / 4;
+    const int quad = lane % 4;
+    const int k_steps = k / fp8_hmma_stage_k;
+    const int m0 = static_cast<int>(blockIdx.y) * fp8_hmma_tokens;
+    const int n0 = static_cast<int>(blockIdx.x) * fp8_hmma_rows;
+    const int rows_live = m - m0 < fp8_hmma_tokens ? m - m0 : fp8_hmma_tokens;
+
+    const int thread = static_cast<int>(threadIdx.x);
+    for (int code = thread; code < e4m3_table_entries;
+         code += fp8_hmma_threads) {
+        const __half decoded = __nv_cvt_fp8_to_halfraw(
+            static_cast<__nv_fp8_storage_t>(code), __NV_E4M3);
+        e4m3_bf16[code] = __float2bfloat16(__half2float(decoded));
+    }
+    if (thread < fp8_hmma_tokens) {
+        int token = m0 + thread;
+        if (token >= m) {
+            token = m - 1;
+        }
+        a_rows[thread] = (x_rows != nullptr) ? x_rows[token] : token;
+    }
+    __syncthreads();
+
+    float acc[fp8_hmma_n_tiles][4];
+    for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+        for (int value = 0; value < 4; ++value) {
+            acc[n_tile][value] = 0.0f;
+        }
+    }
+
+    const int row_low = warp * hmma_m + group;
+    const int row_high = row_low + 8;
+    for (int term = 0; term < fp8_hmma_f32x_terms; ++term) {
+        for (int stage = 0; stage < fp8_hmma_stages - 1; ++stage) {
+            if (stage < k_steps) {
+                hmma_copy_activation_f32(&a_stage[stage][0], x, a_rows, rows_live,
+                                         stage * fp8_hmma_stage_k, k, term);
+                hmma_copy_weights(&b_stage[stage][0], w, n0, n,
+                                  stage * fp8_hmma_stage_k, k);
+            }
+            hmma_cp_async_commit();
+        }
+
+        for (int k_step = 0; k_step < k_steps; ++k_step) {
+            hmma_cp_async_wait<fp8_hmma_stages - 2>();
+            __syncthreads();
+            const int prefetch = k_step + fp8_hmma_stages - 1;
+            if (prefetch < k_steps) {
+                hmma_copy_activation_f32(&a_stage[prefetch % fp8_hmma_stages][0], x,
+                                         a_rows, rows_live,
+                                         prefetch * fp8_hmma_stage_k, k, term);
+                hmma_copy_weights(&b_stage[prefetch % fp8_hmma_stages][0], w, n0, n,
+                                  prefetch * fp8_hmma_stage_k, k);
+            }
+            hmma_cp_async_commit();
+
+            const __nv_bfloat16 *a_tile = &a_stage[k_step % fp8_hmma_stages][0];
+            const uint8_t *b_tile = &b_stage[k_step % fp8_hmma_stages][0];
+            const __nv_bfloat16 *a_low = a_tile + row_low * fp8_hmma_a_row;
+            const __nv_bfloat16 *a_high = a_tile + row_high * fp8_hmma_a_row;
+            for (int half = 0; half < fp8_hmma_stage_k / hmma_k; ++half) {
+                const int k_low = half * hmma_k + 2 * quad;
+                const uint32_t a_words[4] = {
+                    hmma_bf16_pair(a_low, k_low),
+                    hmma_bf16_pair(a_high, k_low),
+                    hmma_bf16_pair(a_low, k_low + 8),
+                    hmma_bf16_pair(a_high, k_low + 8),
+                };
+                for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+                    const uint8_t *b_row =
+                        b_tile + (n_tile * hmma_n + group) * fp8_hmma_b_row;
+                    hmma_bf16(acc[n_tile], a_words,
+                              hmma_e4m3_pair(b_row, k_low, e4m3_bf16),
+                              hmma_e4m3_pair(b_row, k_low + 8, e4m3_bf16));
+                }
+            }
+        }
+        // The term's last prefetch may still be in flight and every stage is
+        // about to be rewritten: drain the group and the block before it starts.
+        hmma_cp_async_wait<0>();
+        __syncthreads();
+    }
+
+    // The epilogue: `acc * w_scale[row]` in f32, one rounding-free store - the
+    // FFMA tile's own word, at this family's destination.
+    const int m_low = m0 + row_low;
+    const int m_high = m0 + row_high;
+    const int column = n0 + 2 * quad;
+    const int token_low = m_low < m ? m_low : m - 1;
+    const int token_high = m_high < m ? m_high : m - 1;
+    const size_t destination_low =
+        (y_rows != nullptr)
+            ? static_cast<size_t>(y_rows[token_low]) * static_cast<size_t>(n)
+            : static_cast<size_t>(token_low) * static_cast<size_t>(y_row_stride) +
+                  static_cast<size_t>(y_first);
+    const size_t destination_high =
+        (y_rows != nullptr)
+            ? static_cast<size_t>(y_rows[token_high]) * static_cast<size_t>(n)
+            : static_cast<size_t>(token_high) * static_cast<size_t>(y_row_stride) +
+                  static_cast<size_t>(y_first);
+    for (int n_tile = 0; n_tile < fp8_hmma_n_tiles; ++n_tile) {
+        const int row = column + n_tile * hmma_n;
+        if (row + 1 >= n) {
+            continue;
+        }
+        const float scale_low = w_scale[row];
+        const float scale_high = w_scale[row + 1];
+        if (m_low < m) {
+            float *destination = y + destination_low + row;
+            destination[0] = acc[n_tile][0] * scale_low;
+            destination[1] = acc[n_tile][1] * scale_high;
+        }
+        if (m_high < m) {
+            float *destination = y + destination_high + row;
+            destination[0] = acc[n_tile][2] * scale_low;
+            destination[1] = acc[n_tile][3] * scale_high;
+        }
+    }
+}
+
+// The prefill form of the f32-activation tile: `ceil(m / 64)` token tiles by
+// `ceil(n / 64)` output tiles, four warps each.
+extern "C" __global__ void __launch_bounds__(fp8_hmma_threads)
+gemv_fp8_rows_hmma_f32x(const uint8_t *__restrict__ w,
+                        const float *__restrict__ w_scale,
+                        const float *__restrict__ x,
+                        float *__restrict__ y,
+                        int n, int k, int m,
+                        const int *__restrict__ x_rows,
+                        const int *__restrict__ y_rows,
+                        int y_row_stride, int y_first) {
+    gemv_fp8_rows_hmma_f32x_tile(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                                 y_row_stride, y_first);
+}
+
+// ---------------------------------------------------------------------------
 // The **f32-activation** forms of the w8a16 family.
 //
 // The suffix names the *activation* dtype here, because the family above

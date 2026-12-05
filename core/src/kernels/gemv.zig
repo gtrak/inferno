@@ -286,6 +286,7 @@ pub const Kernels = struct {
     fp8_rows_tiled_f32: kernel.Function,
     fp8_rows_tiled_f32x: kernel.Function,
     fp8_rows_hmma: kernel.Function,
+    fp8_rows_hmma_f32x: kernel.Function,
     fp8_qsplit_f32x: kernel.Function,
     fp8_pair_f32x: kernel.Function,
     bf16: kernel.Function,
@@ -320,6 +321,7 @@ pub const Kernels = struct {
             .fp8_rows_tiled_f32 = try module.function("gemv_fp8_rows_tiled_f32"),
             .fp8_rows_tiled_f32x = try module.function("gemv_fp8_rows_tiled_f32x"),
             .fp8_rows_hmma = try module.function("gemv_fp8_rows_hmma"),
+            .fp8_rows_hmma_f32x = try module.function("gemv_fp8_rows_hmma_f32x"),
             .fp8_qsplit_f32x = try module.function("gemv_fp8_qsplit_f32x"),
             .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
             .bf16 = try module.function("gemv_bf16"),
@@ -1218,6 +1220,82 @@ pub fn launchGemvFp8RowsHmma(
     assert(parameters.len == 10);
 
     try kernels.fp8_rows_hmma.launch(
+        .{ gridRows(shape.n, hmma_rows), gridRows(rows, hmma_tokens), 1 },
+        .{ hmma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_fp8_rows_hmma_f32x`: the f32-activation product with the FP8
+/// weight tile dequantised into shared memory as BF16 and the products issued on
+/// the tensor-core pipe, the activation split into two BF16 terms (I-135).
+///
+/// Same arguments as `launchGemvFp8RowsTiledF32x` - the FFMA tile's own shape,
+/// destination stride and offset - and same product up to accumulation order.
+/// The activation is staged as `round_bf16(x)` and `round_bf16(x - hi)` and the
+/// contraction runs twice, so the operand keeps ~2^-17 of `x` instead of the
+/// 1.38e-3 a single BF16 round costs. A caller reaches it when `rows` fills an
+/// HMMA tile (`hmma_tokens`), `shape.k` is a whole number of stages and
+/// `shape.n` is a whole number of output tiles; each is asserted here, so a shape
+/// the kernel cannot tile has to name the FFMA launch instead.
+pub fn launchGemvFp8RowsHmmaF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkFp8RowsF32xBuffers(weight, row_scale, x, shape, rows);
+    assert(rows >= hmma_tokens);
+    assert(shape.n % hmma_rows == 0);
+    assert(shape.k % hmma_stage_k == 0);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.fp8_rows_hmma_f32x.launch(
         .{ gridRows(shape.n, hmma_rows), gridRows(rows, hmma_tokens), 1 },
         .{ hmma_threads, 1, 1 },
         0,
@@ -5085,6 +5163,173 @@ fn checkFp8RowsF32xOracle(
     try std.testing.expect(agreement.source_rms > 0.0);
     try std.testing.expect(agreement.source_rms <=
         @as(f64, dense_fp8.rounding_relative));
+}
+
+/// Bound on `gemv_fp8_rows_hmma_f32x` against the FFMA tile's product over the
+/// same operands, relative RMS. The two-term split leaves `|x - hi - lo| <=
+/// 2^-9 * 2^-9 * |x|` = 2^-18, and the two f32 accumulation orders spend a few
+/// more ulp on top of it; 2^-16 is that bound with four bits of headroom, and it
+/// is six orders of magnitude below the 9.03e-2 a wrong activation dtype or a
+/// mis-staged term costs.
+const hmma_f32x_split_rms_max: f64 = 1.0 / 65536.0;
+
+/// `gemv_fp8_rows_hmma_f32x` against the **fp32 oracle** over one full 64-row
+/// HMMA tile's operands, and against the FFMA tile's product of the same operands.
+fn checkFp8RowsHmmaF32xOracle(
+    harness: *Harness,
+    shape: Shape,
+    weights_random: std.Random,
+    activation_random: std.Random,
+) !void {
+    assert(shape.n > 0);
+    assert(shape.n % hmma_rows == 0 or shape.n >= 64);
+    assert(shape.k % hmma_stage_k == 0);
+
+    const allocator = std.testing.allocator;
+    const rows: u32 = hmma_tokens;
+    var prepared = try prepareFp8RowsF32x(
+        allocator,
+        shape,
+        weights_random,
+        activation_random,
+    );
+    defer prepared.deinit();
+
+    // The dequantised matrix the kernel's bytes name, rebuilt from the same blob
+    // the upload carries, so the oracle and the kernel read one set of weights.
+    const codes = prepared.blob[0..@intCast(prepared.codes_bytes)];
+    const scales = std.mem.bytesAsSlice(f32, prepared.blob[prepared.codes_bytes..]);
+    const dequantised = try allocator.alloc(f32, @as(usize, shape.n) * shape.k);
+    defer allocator.free(dequantised);
+    for (0..shape.n) |row| {
+        for (0..shape.k) |column| {
+            const index = row * @as(usize, shape.k) + column;
+            dequantised[index] = quant.f8_e4m3_to_f32(@enumFromInt(codes[index])) * scales[row];
+        }
+    }
+
+    const activation = try allocator.alloc(f32, @as(usize, rows) * shape.k);
+    defer allocator.free(activation);
+    fillNormal(activation_random, activation, activation_scale);
+    const expected = try allocator.alloc(f32, @as(usize, rows) * shape.n);
+    defer allocator.free(expected);
+    ops.matmul(activation, dequantised, expected, .{
+        .rows = rows,
+        .in_features = shape.k,
+        .out_features = shape.n,
+    });
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const row_scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation));
+    defer x.free();
+    const product_bytes = @as(u64, rows) * shape.n * f32_bytes;
+
+    const y_hmma = try cuda_context.DeviceBuffer.allocate(allocBytes(product_bytes));
+    defer y_hmma.free();
+    try launchGemvFp8RowsHmmaF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &row_scales,
+        &x,
+        null,
+        &y_hmma,
+        null,
+        shape.n,
+        0,
+        shape,
+        rows,
+    );
+    const y_ffma = try cuda_context.DeviceBuffer.allocate(allocBytes(product_bytes));
+    defer y_ffma.free();
+    try launchGemvFp8RowsTiledF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &row_scales,
+        &x,
+        null,
+        &y_ffma,
+        null,
+        shape.n,
+        0,
+        shape,
+        rows,
+    );
+    try harness.stream.synchronize();
+
+    const measured = try allocator.alloc(f32, @as(usize, rows) * shape.n);
+    defer allocator.free(measured);
+    const ffma = try allocator.alloc(f32, @as(usize, rows) * shape.n);
+    defer allocator.free(ffma);
+    try download(&harness.stream, &y_hmma, std.mem.sliceAsBytes(measured));
+    try download(&harness.stream, &y_ffma, std.mem.sliceAsBytes(ffma));
+
+    const agreement = fp32xAgreement(measured, expected, expected);
+    var magnitude: f32 = 0.0;
+    var absolute: f32 = 0.0;
+    var squares: f64 = 0.0;
+    for (measured, ffma) |value, reference| {
+        magnitude = @max(magnitude, @abs(reference));
+        absolute = @max(absolute, @abs(value - reference));
+        const difference = @as(f64, value) - @as(f64, reference);
+        squares += difference * difference;
+    }
+    const divisor: f64 = @as(f64, @max(magnitude, 1e-30));
+    const count: f64 = @floatFromInt(measured.len);
+    const split_rms: f64 = @sqrt(squares / count) / divisor;
+    const split_ratio: f64 = @as(f64, absolute) / divisor;
+    std.debug.print(
+        "    hmma f32x {d}x{d} x {d} rows: vs the f32 oracle rel={e:.3} " ++ "(max {e:.3}), vs the FFMA tile RMS {e:.3} max {e:.3}\n",
+        .{
+            shape.n,
+            shape.k,
+            rows,
+            agreement.dequantised_ratio,
+            agreement.magnitude,
+            split_rms,
+            split_ratio,
+        },
+    );
+    try std.testing.expect(agreement.magnitude > 0.0);
+    try std.testing.expect(agreement.dequantised_ratio <=
+        fp32x_dequantised_ratio_max);
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expect(split_rms > 0.0);
+    try std.testing.expect(split_rms <= hmma_f32x_split_rms_max);
+}
+
+test "the f32-activation HMMA tile matches the fp32 oracle over a token tile" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_fp8_rows_hmma_f32x",
+        std.mem.span(harness.kernels.fp8_rows_hmma_f32x.name),
+    );
+    try std.testing.expect(harness.kernels.fp8_rows_hmma_f32x.handle !=
+        harness.kernels.fp8_rows_tiled_f32x.handle);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0135_0001);
+    var activation_random = std.Random.DefaultPrng.init(0x0135_0002);
+    // The family's extents, at the widths the oracle can afford in a test: the
+    // attention head half (`q_proj`, 576 of the family's 756 launches), the
+    // shared expert's gate/up and down, and `o_proj`'s 2560 x 2560.
+    const shapes = [_]Shape{
+        .{ .n = 128, .k = 2560 }, // attention q head half
+        .{ .n = 640, .k = 2560 }, // shared expert gate/up tile
+        .{ .n = 2560, .k = 640 }, // shared expert down
+    };
+    for (shapes) |shape| {
+        try checkFp8RowsHmmaF32xOracle(
+            &harness,
+            shape,
+            weights_random.random(),
+            activation_random.random(),
+        );
+    }
 }
 
 test "the f32-activation w8a16 gemv matches the fp32 oracle" {
