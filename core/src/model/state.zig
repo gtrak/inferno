@@ -113,9 +113,19 @@ pub const copy_site_count: usize = @typeInfo(CopySite).@"enum".fields.len;
 /// A copy is one staged transfer. It is **not** one barrier: `uploadRawPairAt`
 /// issues two copies under one synchronise, so the copies a table reports can
 /// exceed the barriers beside it and the two are printed separately.
+///
+/// `waits` and `wait_ns` are what the site **cost the host**: every copy here
+/// is followed by one `cuStreamSynchronize`, and the time inside that call is
+/// the host blocked behind whatever the device still had queued (I-130). A
+/// site's copies can be small and its wait enormous, and that gap is exactly
+/// the difference between host work and device work the host is waiting for.
 pub const CopySiteTally = struct {
     copies: u64 = 0,
     bytes: u64 = 0,
+    /// Barriers this site synchronised on (one per copy chunk).
+    waits: u64 = 0,
+    /// Host nanoseconds spent inside those synchronises.
+    wait_ns: u64 = 0,
 };
 
 /// One attention layer's caches.
@@ -1380,8 +1390,7 @@ pub const State = struct {
             var whole = self.bulk_staging;
             whole.bytes = bytes.len;
             try self.stream().copy_h_to_d(buffer, &whole, bytes.len);
-            try self.stream().synchronize();
-            self.host_copy_barriers += 1;
+            try self.synchronizeAt(site);
             self.noteCopy(site, bytes.len);
             return;
         } else {
@@ -1399,8 +1408,7 @@ pub const State = struct {
             try self.stream().copy_h_to_d(&destination, &self.staging, chunk);
             written += chunk;
         }
-        try self.stream().synchronize();
-        self.host_copy_barriers += 1;
+        try self.synchronizeAt(site);
         self.noteCopy(site, bytes.len);
         assert(written == bytes.len);
     }
@@ -1442,8 +1450,7 @@ pub const State = struct {
         second_window.bytes = second_bytes.len;
         try self.stream().copy_h_to_d(first_buffer, &first_window, first_bytes.len);
         try self.stream().copy_h_to_d(second_buffer, &second_window, second_bytes.len);
-        try self.stream().synchronize();
-        self.host_copy_barriers += 1;
+        try self.synchronizeAt(first_site);
         self.noteCopy(first_site, first_bytes.len);
         self.noteCopy(second_site, second_bytes.len);
         assert(second_window.bytes == second_bytes.len);
@@ -1462,6 +1469,33 @@ pub const State = struct {
 
         self.copy_sites[@intFromEnum(site)].copies += 1;
         self.copy_sites[@intFromEnum(site)].bytes += bytes;
+    }
+
+    /// Records one synchronise against `site`: the barrier count and the host
+    /// nanoseconds it blocked for (I-130).
+    fn noteWait(self: *State, site: CopySite, nanoseconds: u64) void {
+        assert(@intFromEnum(site) < copy_site_count);
+        assert(nanoseconds > 0 or nanoseconds == 0);
+
+        self.copy_sites[@intFromEnum(site)].waits += 1;
+        self.copy_sites[@intFromEnum(site)].wait_ns += nanoseconds;
+    }
+
+    /// Synchronises the copy stream, counting the barrier and its host-blocked
+    /// time against `site`.
+    ///
+    /// The barrier is counted here rather than at each call site so the count
+    /// and the wait cannot disagree: every `cuStreamSynchronize` in this file
+    /// goes through either this or `downloadRawAt`, which times its own copy
+    /// and wait because it reports them separately.
+    fn synchronizeAt(self: *State, site: CopySite) !void {
+        assert(@intFromEnum(site) < copy_site_count);
+        assert(self.host_copy_barriers >= 0);
+
+        var timer = std.time.Timer.start() catch null;
+        try self.stream().synchronize();
+        self.host_copy_barriers += 1;
+        if (timer) |*lap| self.noteWait(site, lap.lap());
     }
 
     /// Downloads `out.len` f32 values from `buffer`.
@@ -1501,8 +1535,7 @@ pub const State = struct {
             var whole = self.bulk_staging;
             whole.bytes = out.len;
             try self.stream().copy_d_to_h(&whole, buffer, out.len);
-            try self.stream().synchronize();
-            self.host_copy_barriers += 1;
+            try self.synchronizeAt(site);
             self.noteCopy(site, out.len);
             @memcpy(out, self.bulk_staging.slice()[0..out.len]);
             return;
@@ -1517,10 +1550,15 @@ pub const State = struct {
             var timer = std.time.Timer.start() catch null;
             try self.stream().copy_d_to_h(&self.staging, &source, chunk);
             if (timer) |*lap| self.copy_ns += lap.lap();
+            var wait = std.time.Timer.start() catch null;
             try self.stream().synchronize();
             self.host_copy_barriers += 1;
             self.noteCopy(site, chunk);
-            if (timer) |*lap| self.wait_ns += lap.lap();
+            if (wait) |*lap| {
+                const nanoseconds = lap.lap();
+                self.wait_ns += nanoseconds;
+                self.noteWait(site, nanoseconds);
+            }
             @memcpy(
                 out[@intCast(read)..][0..@intCast(chunk)],
                 self.staging.slice()[0..@intCast(chunk)],
@@ -1546,6 +1584,8 @@ pub const State = struct {
         assert(before.len == copy_site_count);
 
         var total: u64 = 0;
+        var total_waits: u64 = 0;
+        var total_wait_ns: u64 = 0;
         inline for (std.meta.fields(CopySite)) |field| {
             const site: CopySite = @enumFromInt(field.value);
             const copies = self.copy_sites[field.value].copies -
@@ -1553,24 +1593,36 @@ pub const State = struct {
             if (copies > 0) {
                 const bytes = self.copy_sites[field.value].bytes -
                     before[field.value].bytes;
+                const waits = self.copy_sites[field.value].waits -
+                    before[field.value].waits;
+                const wait_ns = self.copy_sites[field.value].wait_ns -
+                    before[field.value].wait_ns;
                 std.debug.print(
                     "    copy site {s}: {d} copies, {d} KiB, " ++
-                        "{d} per 1000 tokens\n",
+                        "{d} per 1000 tokens, {d} barriers, host blocked " ++
+                        "{d} us ({d} us each, {d} us per 1000 tokens)\n",
                     .{
                         @tagName(site),
                         copies,
                         bytes / 1024,
                         copies * 1000 / tokens,
+                        waits,
+                        wait_ns / 1000,
+                        if (waits == 0) 0 else wait_ns / 1000 / waits,
+                        wait_ns / 1000 * 1000 / tokens,
                     },
                 );
                 total += copies;
+                total_waits += waits;
+                total_wait_ns += wait_ns;
             } else {
                 assert(copies == 0);
             }
         }
         std.debug.print(
-            "    copy sites total {d} copies for {d} tokens\n",
-            .{ total, tokens },
+            "    copy sites total {d} copies, {d} barriers, host blocked {d} us " ++
+                "for {d} tokens\n",
+            .{ total, total_waits, total_wait_ns / 1000, tokens },
         );
     }
 

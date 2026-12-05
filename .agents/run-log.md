@@ -2146,3 +2146,31 @@ selection lists to the host, builds the union bitmap, and uploads index + mask �
 **Kept, because identity checks pass:** `real_pool_split` ids exact on the real checkpoint, gate `tier FULL` exit 0 (597.9 s). **Not kept as evidence:** KL at 2,048 — it needs `INFERNO_LONG_CONTEXT=2103` plus sampled reference rows this checkout lacks, and the union batching's bit-identity is *argued* (12 `selection_lists` copies prove the tail was taken; ReleaseSafe asserts the disjoint halves) rather than measured. **That gap is recorded, not glossed.**
 
 **The lesson, third time tonight:** a sync count is not a cost. Barriers fell 64 % for a flat wall because the time was device work observed *through* them.
+
+## Stage 93 — 100 % launch coverage: prefill is four badly-tiled kernels, and the expert path is 5 % of it (I-130, lane CX)
+
+**The audit's coverage was a prefix, not a share.** `35,527 launches recorded of 35,527 issued (100.0 %), 0 dropped, stride 1` — the old "10 %" was the 8,192-entry cap plus a stride. The coverage line now prints `recorded of issued` so
+that cannot be misread again. **Σ kernels 28,151.1 ms of a 32,063.2 ms forward (87.8 %), residual outside every launch window 3,912.2 ms (12.2 %).**
+
+| family | ms | % device | % wall | launches | ms each | grid |
+|---|---:|---:|---:|---:|---:|---|
+| **`ew_hyper_mix_bf16`** | **12,466.6** | **44.28** | **38.88** | 97 | 128.52 | **4096×1** |
+| `gemv_fp8_rows_tiled_f32x` | 4,517.2 | 16.05 | 14.09 | 756 | 5.98 | 256×8…80 |
+| `gemv_fp8_rows_tiled` | 3,953.9 | 14.05 | 12.33 | 108 | 36.61 | 256×80…320 |
+| **`gdn_prefill`** | 3,384.1 | 12.02 | 10.55 | 36 | **94.00** | **48×1** |
+| `moe_grouped_dequant_hmma` (the two-lane expert kernel) | 1,506.2 | **5.35** | 4.70 | 4,488 | 0.336 | — |
+| `attn_prefill_mma` | 581.1 | 2.06 | 1.81 | 3,072 | 0.189 | 24×1 |
+| `ple_project_bf16` | 491.2 | 1.74 | 1.53 | 2 | 245.59 | **4096×5** |
+| `indexer_project` | 398.8 | 1.42 | 1.24 | 12 | 33.23 | **4096×5** |
+| … 20 more families … | | | | | | |
+
+**The top four families are 86.4 % of device time, and three of them are GEMV-shaped with the token dimension in the GRID**: `ew_hyper_mix_bf16` at **4096×1** (one block per token, 128.52 ms per launch), `gdn_prefill` at **48×1** (36 launches,
+94 ms each), `ple_project_bf16` and `indexer_project` at **4096×5**. That is stage 52's `grid.y = 448` pathology, still present in the prefill path for every family except the expert one.
+
+**And the expert kernel we spent two lanes on is 5.35 % of the chunk.** The hyper-connection mix alone is **8× the expert family** and **39 % of the wall**.
+
+**The arithmetic of the fix:** hyper at prefill is ~5.4 TFLOP of bf16 work per chunk; at bf16's 32.9 TFLOP/s that is **~164 ms at roofline** against **12,467 ms measured — 76× off**. Tiling M inside the block for these four families is the
+single change that addresses 86 % of prefill's device time.
+
+**A measurement trap recorded:** CX's first attempt used a different 4,096-id list and measured 45 s/chunk instead of 32 s — the *fetch* moved 61 GB at 3.05 GB/s instead of 40.7 GB at 6.7 GB/s. **Same tree, different routes.** It discarded the run and
+re-ran on the matching ids (its run 1 reproduces CW's 32,143.5 ms to +0.04 %). **The id list is part of the arm.**

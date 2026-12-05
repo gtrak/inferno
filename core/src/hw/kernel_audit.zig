@@ -48,11 +48,17 @@ const context = @import("cuda_context.zig");
 
 const assert = std.debug.assert;
 
-/// Launches one step may record before the rest are dropped. A 48-layer decode
-/// step is ~4,100 launches (measured, I-070); the bound covers it with room and
-/// the drop count is printed so a truncated audit cannot be mistaken for a
-/// complete one.
-pub const entry_max: usize = 8192;
+/// Launches one forward may record before the rest are dropped.
+///
+/// A 48-layer decode step is ~4,100 launches (measured, I-070), and a
+/// 4,096-token prefill chunk is far more because the attention path launches
+/// per m-tile. The bound was 8,192, which is why every prefill attribution so
+/// far was a stride **sample** of the first launches rather than the chunk
+/// (I-130); the dump now prints the launches it issued against the launches it
+/// recorded, so a truncated table is a stated fraction and not a silent one.
+/// The entries are 72 bytes each, so this bound costs 18 MiB of BSS and no
+/// device memory until an event is created.
+pub const entry_max: usize = 1 << 18;
 
 const Entry = struct {
     name: [*:0]const u8,
@@ -91,6 +97,11 @@ var dumped = false;
 var entries: [entry_max]Entry = undefined;
 var count: usize = 0;
 var dropped: usize = 0;
+/// Launches the recorded forward issued, including the ones the recorder could
+/// not take an event pair for. `count` against this is the audit's coverage,
+/// and it is what makes "sampled 10 %" impossible to mistake for "attributed
+/// 10 %": the sample is a fraction of the launches, not of the time.
+var issued: u64 = 0;
 /// Whether the one-line "this is not the forward you named" note has been
 /// printed. The instrument used to answer a mismatched `_TOKENS` with silence,
 /// which is indistinguishable from an audit that found nothing to say.
@@ -302,6 +313,7 @@ pub fn beginStep(tokens: u32) void {
     in_target = true;
     count = 0;
     dropped = 0;
+    issued = 0;
     since_record = 0;
     open_record = false;
 }
@@ -347,6 +359,13 @@ pub fn begin(
     stream: context.Stream,
 ) void {
     open_record = false;
+    // The issued count runs whatever state the recorder is in, so a recorder
+    // that abandoned mid-forward still reports the launches it never took an
+    // event pair for and its coverage cannot read 100 %.
+    if (in_target) {
+        readSettings();
+        issued += 1;
+    }
     if (!active()) return;
     if (!in_target) return;
     since_record += 1;
@@ -475,7 +494,9 @@ fn readElapsed() void {
 
 /// The step's recorded total and what it extrapolates to. A stride is a sample
 /// of the whole forward, so the product is an estimate and the sampled sum is
-/// the number a reader can check against the run's own wall time.
+/// the number a reader can check against the run's own wall time. The launches
+/// issued beside it are the coverage: at stride 1 with `count == issued` every
+/// launch in the forward is in the family table below.
 fn printTotal(forward_ns: u64) void {
     assert(count <= entry_max);
 
@@ -483,9 +504,12 @@ fn printTotal(forward_ns: u64) void {
     for (entries[0..count]) |entry| sampled_ns += entry.ns;
     const stride: u64 = @intCast(sample_stride);
     std.debug.print(
-        "kernel audit total: {d} launches recorded, {d} dropped, sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
+        "kernel audit total: {d} launches recorded of {d} issued ({d:.1} % coverage), {d} dropped, sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
         .{
             count,
+            issued,
+            if (issued == 0) 0 else @as(f64, @floatFromInt(count)) /
+                @as(f64, @floatFromInt(issued)) * 100.0,
             dropped,
             @as(f64, @floatFromInt(sampled_ns)) / 1e6,
             sample_stride,
@@ -578,36 +602,39 @@ fn greaterFamily(_: void, a: Family, b: Family) bool {
     return a.ns > b.ns;
 }
 
+/// One row of the shape table: one distinct (entry point, grid, block).
+const ShapeRow = struct {
+    name: [*:0]const u8,
+    grid: [3]u32,
+    block: [3]u32,
+    launches: u32 = 0,
+    ns: u64 = 0,
+};
+
+/// Distinct launch shapes one forward may print, **including** the closing
+/// `other` row. A 4,096-token chunk has hundreds of distinct grids (every
+/// per-tile launch over a chunk-sized grid is its own shape), so the table is
+/// capped and the remainder is summed into `other` with its launch count: a
+/// capped table that says how much it left out beats a flood that hides the
+/// family table above it.
+const shape_rows_max: usize = 64;
+
 /// One line per distinct launch shape: the same family can appear twice when a
 /// tensor size changes the grid, and that is what the per-launch time is
 /// computed over.
+///
+/// The recorded entries are **sorted in place** by shape instead of being
+/// indexed by three side tables of `entry_max` elements (I-130). Those tables
+/// are why the recorder could not hold a whole prefill chunk: they were sized
+/// by the entry bound and lived on the stack, so raising the bound for full
+/// coverage would have overflowed it. Sorting costs nothing but time at dump
+/// time and adds no memory at all.
 fn printShapes() void {
     assert(count <= entry_max);
+    assert(shape_rows_max > 0);
 
-    // Aggregate by (name, grid, block): one line per distinct launch shape.
-    var groups = [_]usize{0} ** entry_max;
-    var totals = [_]u64{0} ** entry_max;
-    var launches = [_]u32{0} ** entry_max;
-    var group_count: usize = 0;
-    for (entries[0..count], 0..) |entry, i| {
-        var found: ?usize = null;
-        for (groups[0..group_count]) |g| {
-            const other = entries[g];
-            if (!std.mem.eql(u8, std.mem.span(entry.name), std.mem.span(other.name))) continue;
-            if (!std.meta.eql(entry.grid, other.grid)) continue;
-            if (!std.meta.eql(entry.block, other.block)) continue;
-            found = g;
-            break;
-        }
-        const g = found orelse blk: {
-            groups[group_count] = i;
-            group_count += 1;
-            break :blk i;
-        };
-        totals[g] += entries[i].ns;
-        launches[g] += 1;
-    }
-
+    // Printed before the sort, because the order *is* the previous section's
+    // subject: it is the sequence the launches ran in.
     if (std.posix.getenv("INFERNO_KERNEL_AUDIT_ORDER")) |limit_text| {
         const limit = std.fmt.parseInt(usize, limit_text, 10) catch 120;
         std.debug.print("kernel audit order (first {d}):\n", .{limit});
@@ -626,35 +653,89 @@ fn printShapes() void {
         }
     }
     std.debug.print(
-        "kernel audit: {d} launches recorded, {d} dropped\n",
-        .{ count, dropped },
+        "kernel audit: {d} launches recorded of {d} issued, {d} dropped\n",
+        .{ count, issued, dropped },
     );
-    const totals_slice: []const u64 = totals[0..];
-    std.sort.insertion(usize, groups[0..group_count], totals_slice, greaterTotal);
-    for (groups[0..group_count]) |g| {
-        const entry = entries[g];
+    std.sort.pdq(Entry, entries[0..count], {}, lessShape);
+    var rows = [_]ShapeRow{.{ .name = undefined, .grid = .{ 0, 0, 0 }, .block = .{ 0, 0, 0 } }} ** shape_rows_max;
+    var row_count: usize = 0;
+    var other = ShapeRow{ .name = "other", .grid = .{ 0, 0, 0 }, .block = .{ 0, 0, 0 } };
+    var start: usize = 0;
+    while (start < count) {
+        var stop = start + 1;
+        while (stop < count and sameShape(entries[start], entries[stop])) stop += 1;
+        if (row_count == shape_rows_max - 1) {
+            other.launches += @intCast(stop - start);
+            for (entries[start..stop]) |entry| other.ns += entry.ns;
+        } else {
+            rows[row_count] = .{
+                .name = entries[start].name,
+                .grid = entries[start].grid,
+                .block = entries[start].block,
+                .launches = @intCast(stop - start),
+                .ns = 0,
+            };
+            for (entries[start..stop]) |entry| rows[row_count].ns += entry.ns;
+            row_count += 1;
+        }
+        start = stop;
+    }
+    if (other.launches > 0) {
+        assert(row_count < shape_rows_max);
+        rows[row_count] = other;
+        row_count += 1;
+    }
+    std.sort.insertion(ShapeRow, rows[0..row_count], {}, greaterShapeRow);
+    for (rows[0..row_count]) |row| {
+        assert(row.launches > 0);
         std.debug.print(
-            "{s:<30} grid {d:>5}x{d}x{d} block {d:>3}x{d}x{d} n={d:>3} total={d:>9.3}ms each={d:>8.4}ms\n",
+            "{s:<30} grid {d:>5}x{d}x{d} block {d:>3}x{d}x{d} n={d:>6} total={d:>9.3}ms each={d:>8.4}ms\n",
             .{
-                std.mem.span(entry.name),
-                entry.grid[0],
-                entry.grid[1],
-                entry.grid[2],
-                entry.block[0],
-                entry.block[1],
-                entry.block[2],
-                launches[g],
-                @as(f64, @floatFromInt(totals[g])) / 1e6,
-                @as(f64, @floatFromInt(totals[g])) /
-                    (@as(f64, @floatFromInt(launches[g])) * 1e6),
+                std.mem.span(row.name),
+                row.grid[0],
+                row.grid[1],
+                row.grid[2],
+                row.block[0],
+                row.block[1],
+                row.block[2],
+                row.launches,
+                @as(f64, @floatFromInt(row.ns)) / 1e6,
+                @as(f64, @floatFromInt(row.ns)) /
+                    (@as(f64, @floatFromInt(row.launches)) * 1e6),
             },
         );
     }
 }
 
-/// Descending total order for the dump's selection sort.
-fn greaterTotal(totals: []const u64, a: usize, b: usize) bool {
-    return totals[a] > totals[b];
+/// Whether two recorded launches have the same printed row: entry point, grid
+/// and block.
+fn sameShape(a: Entry, b: Entry) bool {
+    assert(a.name[0] != 0);
+    assert(b.name[0] != 0);
+
+    if (!std.mem.eql(u8, std.mem.span(a.name), std.mem.span(b.name))) return false;
+    if (!std.meta.eql(a.grid, b.grid)) return false;
+    return std.meta.eql(a.block, b.block);
+}
+
+/// Ascending shape order for the dump's in-place sort, so equal shapes are
+/// adjacent and one walk groups them.
+fn lessShape(_: void, a: Entry, b: Entry) bool {
+    const order = std.mem.order(u8, std.mem.span(a.name), std.mem.span(b.name));
+    if (order != .eq) return order == .lt;
+    if (!std.meta.eql(a.grid, b.grid)) {
+        if (a.grid[0] != b.grid[0]) return a.grid[0] < b.grid[0];
+        if (a.grid[1] != b.grid[1]) return a.grid[1] < b.grid[1];
+        return a.grid[2] < b.grid[2];
+    }
+    if (a.block[0] != b.block[0]) return a.block[0] < b.block[0];
+    if (a.block[1] != b.block[1]) return a.block[1] < b.block[1];
+    return a.block[2] < b.block[2];
+}
+
+/// Descending device-time order for the shape table's insertion sort.
+fn greaterShapeRow(_: void, a: ShapeRow, b: ShapeRow) bool {
+    return a.ns > b.ns;
 }
 
 /// Descending launch order for the host tally's insertion sort.
