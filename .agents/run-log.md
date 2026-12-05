@@ -2200,3 +2200,29 @@ roofline — 8 tokens per block where the roofline wants 32–64, and FFMA where
 **The I-102 registry guard earned its fourth catch**: `INFERNO_HYPER_TILE` was read by the tree and registered nowhere, so the gate failed with
 `every_environment_variable_the_tree_reads_is_a_config_key_or_registered` and I registered it as the 35th foreign name (owner: `elementwise.zig`, I-131). That guard has now
 caught four real omissions, and it has never produced a false positive.
+
+## Stage 95 — the dense families were already tiled; they are FFMA at 8.1 % of peak with 3 blocks/SM (I-132, lane CZ — null, both changes reverted)
+
+**Two changes implemented, measured, and both reverted because both lost — and the diagnosis is the result.**
+
+**The dense families were already token-tiled at 16.** Stage 93's grid (`256×80…320`) is the *tile*, not a token-in-grid pathology — the exact opposite of the hyper family, which was
+genuinely one token per block. Tiling 16 → 32 gave **−2.3 % family overall**, but **+10.6 % on `n=10240`, −22.8 % on `n=2560`, +10.5 % on `n=6144`** — shape-dependent, no win.
+
+| | `gemv_fp8_rows_tiled` | `gemv_fp8_rows_tiled_f32x` |
+|---|---|---|
+| activation → output | BF16 → BF16 | **f32 residual stream** → f32 |
+| launched by | GDN `in_proj_qkv [10240×2560]`, `in_proj_z`, `out_proj` — 36 each | attention q **576** (`[256×2560]` per head-half), k/v 24, shared gate/up 96, shared down 48, o_proj 12 |
+| useful FLOPs / chunk | 14.69 TFLOP → **3.71 TFLOP/s = 13.4 % of f32-FFMA, 8.1 % of FP8** | 6.83 TFLOP → **1.51 TFLOP/s = 5.5 % FFMA / 3.3 % FP8** |
+| registers → blocks/SM | 84 → **3** | 80 → **3** |
+
+**And `_f32x` is not a q-split or pair kernel** — those exist (`gemv_fp8_qsplit_f32x`, `gemv_fp8_pair_f32x`) and are **unused on the multi-token path**. It is the f32-activation
+spelling of the same w8a16 GEMV. My "756 launches means a different shape" reading was wrong for the third time tonight; the launch count is a *consequence* of one launch per
+(head, half) with a token-major accumulator.
+
+**So the 30 % of device time is FFMA with 3 blocks/SM of occupancy — not tiling and not launch count.** The route that already works in this tree is I-123's
+**dequantise-into-shared → HMMA** (expert family at 19–22 % of peak useful), against stage 89's measured **84.5 % of peak for a plain bf16 GEMM** at these shapes. Filed as I-133 and
+dispatched.
+
+**A pattern worth naming, third instance tonight:** I read a grid or a launch count as a mechanism three times, and each time the lane's diagnosis found the real mechanism elsewhere
+(hyper: genuinely one-token-per-block; dense: already tiled, occupancy-bound; `_f32x`: same kernel, different activation dtype). **The audit table names families; it does not name
+causes.**
