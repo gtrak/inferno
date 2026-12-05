@@ -1394,6 +1394,27 @@ moe_dense_f32_gemm_row(const float *__restrict__ a,
     // row starts 16-byte aligned; every matrix of this model does, and the
     // scalar tail is the fallback rather than a rounding-up assumption.
     if (k_cols % 8 == 0) {
+        // **Sixteen chunks of loads are issued before the first of them is
+        // consumed.** A column's work is 2560 dependent `acc +=` steps and the
+        // launch is `n_cols / 32` single-warp blocks - 16 warps for the router
+        // on 36 SMs - so the only occupancy this shape can have is loads in
+        // flight per lane. One chunk at a time is 64 B per lane, which measured
+        // 59 GB/s against a 427 GB/s floor (I-121); sixteen is 256 B per lane
+        // and 64 words of registers, which the 32-thread block can afford. Both
+        // loops accumulate in the same ascending order over the same operands,
+        // so every output column stays bit-identical to the one-chunk form.
+        for (; k + 128 <= k_cols; k += 128) {
+            uint4 chunks[16];
+            #pragma unroll
+            for (int index = 0; index < 16; ++index) {
+                chunks[index] =
+                    *reinterpret_cast<const uint4 *>(row + k + 8 * index);
+            }
+            #pragma unroll
+            for (int index = 0; index < 16; ++index) {
+                acc = dense_row_accumulate(acc, chunks[index], a + k + 8 * index);
+            }
+        }
         for (; k + 32 <= k_cols; k += 32) {
             const uint4 chunk0 = *reinterpret_cast<const uint4 *>(row + k);
             const uint4 chunk1 = *reinterpret_cast<const uint4 *>(row + k + 8);

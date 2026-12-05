@@ -2010,3 +2010,36 @@ the window by **~135 µs per miss-carrying layer** (est. −2 to −4 ms of 19.2
 
 **Where the step now stands, measured:** kernels **42.27 ms**, fetch exposed **~19 ms and closed as structural**, host overlapped (the host is *ahead*), graphs 0.83 ms. The remaining
 levers are **kernel efficiency** and **fewer bytes per rank** (residency, R3) — nothing else.
+
+## Stage 88 — the router+shared family: the quoted 14.7 % was stale *and* mis-split, and the family is now 10.6 % of the step (I-121, lane CR)
+
+**Three corrections before the fix, each measured.**
+
+1. **The 9.50 ms was stale and the family splits differently.** Real composition per token, 48 layers, audit-on with `_SKIP=12`:
+
+| member | each | ×48 | shape |
+|---|---:|---:|---|
+| `moe_dense_f32_gemm_row` **router** (bf16 512×2560) | 43.2 → **35.9 µs** | 2.076 → **1.721 ms** | grid 16×1, block 32, 1 thread/column |
+| `gemv_fp8_pair_f32x` **shared gate+up** | 41.0 → 42.0 µs | 1.670 → 1.708 | grid 20×2, block 256, 8 lanes/row |
+| `gemv_fp8_rows_f32x` **shared down** | 34.7 → 33.8 µs | 1.668 → 1.622 | grid 80×1, block 256 |
+| `moe_silu_mul` **shared silu** | 26.1 → 26.7 µs | 1.25 → 1.28 | grid 3×1, block 256 |
+| topk + combine | — | 0.86 | — |
+| **family** | 6 launches/layer, **288/token** | **7.52 → 7.19 ms** | 37.7 → 39.5 GB/s |
+
+**The shared expert carries 61 %} of it, not the router (28 %).** And the *roofline* was wrong too: the shared projections are **FP8** on this path, so family bytes are **283.7 MB/token**, not
+597 MB BF16, and the byte roofline is **0.664 ms** — which makes the family **8.8 % of its own roofline**, *worse* than the 14.7 % I quoted, with **−6.9 ms** to roofline rather than −6.1.
+
+2. **A measurement artefact proven with a same-shape control**: `gemv_fp8_pair_f32x` measures **41.0 µs for 3.28 MB = 80 GB/s** at grid 20×2 (shared gate/up) but a 512-row pair at grid 16×2
+measures differently *for the same kernel body* — i.e. the audit's attribution is shape-sensitive, which is the third time tonight a family number has needed a control before it could be trusted.
+
+3. **What shipped, bit-identically**: a load-pipelining change to the router's GEMV — 43.2 → **35.9 µs**, **60 → 72 GB/s** — with loads reordered only and the `acc +=` chain untouched. Ids
+exact, **KL `9.0522e-3` unchanged to the digit**.
+
+**Wall, clean run: 70.726 ms/token** (2,263.223 / 32, p10 70.704 / p90 70.825, 32-step burst), against 71.03. **Family −0.33 ms → wall −0.30 ms, ≈1:1** — the same coupling stage 78 saw, and the
+reason a family win is *worth* committing here.
+
+**Why it cannot be closed further by tiling, measured**: the router's 512 output columns are 16 warps on 36 SMs; at 427 GB/s you need ~256 KB in flight and one accumulator per column
+holds 128 KB at 256 B/lane. Deeper pipelining bought **1.2× and then stopped**. **The remaining lever on this family is dispatch** — 2.09 ms across 288 launches moves 22 KB, and ~25 µs of
+idle rides on the shared pair.
+
+**So the family is now 10.6 % of the step, not the largest single term** — and the next lane on it is launcher folding (the shared silu into the down GEMV), not tiling.
