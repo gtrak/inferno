@@ -2174,3 +2174,29 @@ single change that addresses 86 % of prefill's device time.
 
 **A measurement trap recorded:** CX's first attempt used a different 4,096-id list and measured 45 s/chunk instead of 32 s — the *fetch* moved 61 GB at 3.05 GB/s instead of 40.7 GB at 6.7 GB/s. **Same tree, different routes.** It discarded the run and
 re-ran on the matching ids (its run 1 reproduces CW's 32,143.5 ms to +0.04 %). **The id list is part of the arm.**
+
+## Stage 94 — prefill's biggest kernel tiled: hyper 12,467 → 5,414 ms, wall **127.4 → 164.1 t/s** (I-131 item 1, lane CY)
+
+**The tiling is 0-ulp bit-identical, and that is measured rather than assumed** — which is the interesting part: tiling *can* be bit-identical when each output's FMA sequence is
+preserved. Lane `l` still accumulates `i = l, l+32, l+64, …` in increasing order and the lanes reduce through the same `ew_warp_sum`, so the per-output sequence is the fused
+kernel's own. Two tests compare `mixed` **and** `injection` **byte for byte** against `launchHyperMixFusedBf16` at the production shape, deliberately including the block-boundary
+edge cases: **17 tokens** (two full blocks + a 1-token tail) and **8 tokens** (exactly one block, null injection).
+
+| | before | after |
+|---|---:|---:|
+| family ms | 12,466.6 | **5,414.3** |
+| grid | **4096×1×1** | **512×1×1** |
+| tokens / block | 1 | **8** |
+| ms / launch (97) | 128.52 | **55.82** |
+| % of audited device time | 44.28 | **25.70** |
+| TFLOP/s (5.256 TFLOP of f32 FFMA) | 0.422 | **0.971 = 3.50 % of the 27.71 f32 peak** |
+| **wall at chunk 4,096** | 32,063.2 ms = 127.4 t/s | **24,960.9 ms = 6.094 ms/token = 164.1 t/s** |
+
+Two independent runs of the arm agreed to **0.056 %** (25,107.2 / 25,093.2 ms) before a final scheduling hint took it to 24,960.9. **1.29× the bar, 1.28× on the wall.**
+
+**What is left in it, stated:** the kernel is **f32 FFMA at 3.50 % of f32 peak**, so 25.7 % of device time is still the biggest single family and it is nowhere near its own
+roofline — 8 tokens per block where the roofline wants 32–64, and FFMA where tensor cores would do. Both are further work, not this lane's.
+
+**The I-102 registry guard earned its fourth catch**: `INFERNO_HYPER_TILE` was read by the tree and registered nowhere, so the gate failed with
+`every_environment_variable_the_tree_reads_is_a_config_key_or_registered` and I registered it as the 35th foreign name (owner: `elementwise.zig`, I-131). That guard has now
+caught four real omissions, and it has never produced a false positive.

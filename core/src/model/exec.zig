@@ -3027,14 +3027,41 @@ pub const Model = struct {
                 },
             );
         } else {
-            try elementwise.launchHyperMixBf16(
-                &self.elementwise_kernels,
-                self.ple.stream.handle,
-                tensors,
-                shape,
-                self.config.rms_norm_eps,
-            );
+            // Two block forms, one arithmetic. The tiled form owns eight
+            // tokens per block and is what makes a prefill chunk a GEMM
+            // rather than 4,096 GEMV blocks; the fused form is one block per
+            // token and is the arm this change is measured against
+            // (`INFERNO_HYPER_TILE=0`), exactly as `INFERNO_DEQUANT_PREFILL`
+            // keeps the expert path's A/B arm. `launchHyperMixBf16` picks the
+            // tiled form whenever `shape` has its geometry, and both evaluate
+            // the same products in the same order, so the switch changes no
+            // output — the bit-identity tests beside `launchHyperMixTiled`
+            // compare the two byte for byte.
+            if (hyperTiledEnabled()) {
+                try elementwise.launchHyperMixBf16(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    tensors,
+                    shape,
+                    self.config.rms_norm_eps,
+                );
+            } else {
+                try elementwise.launchHyperMixFusedBf16(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    tensors,
+                    shape,
+                    self.config.rms_norm_eps,
+                );
+            }
         }
+    }
+
+    /// Whether the tiled prefill form of the hyper-connection block is used.
+    /// On unless `INFERNO_HYPER_TILE=0`, which is the fused form's A/B arm.
+    fn hyperTiledEnabled() bool {
+        const value = std.posix.getenv("INFERNO_HYPER_TILE") orelse return true;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
     /// Adds the block output back into every residual stream.
