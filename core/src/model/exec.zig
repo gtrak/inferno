@@ -1355,9 +1355,6 @@ pub const Model = struct {
     /// Host scratch: the real path's gathered BF16 embedding rows, uploaded as
     /// one block.
     embed_bf16: []u8,
-    /// Host scratch: the real path's BF16 head product, downloaded before it is
-    /// widened to f32.
-    head_host: []u8,
     hyper_host: []f32,
     /// Host scratch: the n-gram ids of one forward.
     ngram_ids: []i64,
@@ -1587,7 +1584,6 @@ pub const Model = struct {
             .rope_grid = undefined,
             .embed_host = &[_]f32{},
             .embed_bf16 = &[_]u8{},
-            .head_host = &[_]u8{},
             .hyper_host = &[_]f32{},
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
@@ -1736,7 +1732,6 @@ pub const Model = struct {
             .rope_grid = undefined,
             .embed_host = &[_]f32{},
             .embed_bf16 = &[_]u8{},
-            .head_host = &[_]u8{},
             .hyper_host = &[_]f32{},
             .ngram_ids = &[_]i64{},
             .positions_host = &[_]i32{},
@@ -1831,10 +1826,6 @@ pub const Model = struct {
     fn release(self: *Model) void {
         assert(self.allocator.vtable != undefined);
 
-        if (self.head_host.len > 0) {
-            self.allocator.free(self.head_host);
-            self.head_host = &[_]u8{};
-        }
         if (self.embed_bf16.len > 0) {
             self.allocator.free(self.embed_bf16);
             self.embed_bf16 = &[_]u8{};
@@ -2321,10 +2312,6 @@ pub const Model = struct {
             tokens * self.config.hidden_size * bf16_bytes_int,
         );
         errdefer self.allocator.free(self.embed_bf16);
-        self.head_host = try self.allocator.alloc(
-            u8,
-            tokens * self.config.vocab_size * bf16_bytes_int,
-        );
         assert(self.sequence.len >= tokens);
     }
 
@@ -3221,93 +3208,125 @@ pub const Model = struct {
         assert(last.bytes == vocab * 4);
     }
 
-    /// One token's head product: `stream_bf16[token]` through this rank's
-    /// `lm_head` slice, widened into window row `row` of `logits` at the
-    /// slice's vocabulary offset.
+    /// The head over one **band** of `stream_bf16`: `band` rows from `first`
+    /// through this rank's `lm_head` slice, each row's f32 product written at
+    /// `row * y_stride + y_first` elements into `logits`.
     ///
-    /// `row` is the **window row**, not the token index: `state.logits` holds
-    /// `forward_arena.logits_rows` rows for a chunk of any size, so the caller
-    /// names where in the window this token's row lands (`runHeadOnly` rolls
-    /// the window and reads `head_bf16`, never logits; `forwardHeadBf16` writes
-    /// the chunk's last rows at window rows `0..`).
+    /// **One launch for the band, not one per row** (I-125). The head reads the
+    /// same `lm_head` slice for every row, so a per-row launch paid that 1.27 GB
+    /// stream once per row, and `runHeadOnly` (the head-only ABI) paid a full
+    /// stream barrier per row on top of it. `gemv_bf16_rows_f32` writes each
+    /// row's logits where the per-token `gemv_bf16` + `moe_convert_f32` pair put
+    /// them (same bf16 rounding, then the exact widen - `checkBf16RowsAgree`
+    /// holds the two byte-identical), and the tiled form re-reads the slice once
+    /// per `gemv.tile_tokens` rows. An E4M3 slice takes the w8a16 f32-logits
+    /// form of the same two shapes.
     ///
-    /// **The bf16 product is one row of staging, not `[tokens, rows].** It is
-    /// written and widened immediately, so a row per token would be scratch
-    /// nothing reads: at a 297-token bound that was 294 MB of the reservation.
-    /// Splitting it out is also what lets `runHeadOnly` download a row per token
-    /// instead of holding every row at once.
-    ///
-    /// The head's dtype is the tag's: an E4M3 `lm_head` writes the same BF16
-    /// row through `gemv_fp8_rows`, so the widen below and every reader of
-    /// `head_bf16` are unchanged.
-    fn forwardHeadRow(
+    /// `band` is at most `forward_arena.logits_rows`, so `band * y_stride`
+    /// elements stay inside the logits window whatever `y_stride` the caller
+    /// names: the forward's own head writes at the vocabulary stride and the
+    /// head-only path writes a compact band at the slice's row count.
+    fn forwardHeadBand(
         self: *Model,
         loaded: Loaded,
-        token: u32,
-        tokens: u32,
-        row: u32,
+        first: u32,
+        band: u32,
+        y_stride: u32,
+        y_first: u32,
     ) !void {
-        assert(token < tokens);
-        assert(row < forward_arena.logits_rows);
+        assert(band > 0);
+        assert(band <= forward_arena.logits_rows);
+        assert(first + band <= self.state.tokens_max);
         assert(loaded.head.cols() == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
+        assert(y_stride >= y_first + loaded.head.rows());
 
-        const rows: u32 = loaded.head.rows();
         const hidden: u64 = self.config.hidden_size;
-        const x = state_module.view(
+        const rows: u32 = loaded.head.rows();
+        const cols: u32 = loaded.head.cols();
+        const activations = state_module.view(
             &self.state.stream_bf16.raw,
-            @as(u64, token) * hidden * bf16_bytes,
-            hidden * bf16_bytes,
+            @as(u64, first) * hidden * bf16_bytes,
+            @as(u64, band) * hidden * bf16_bytes,
         );
-        const y = state_module.view(
-            &self.state.head_bf16,
-            0,
-            @as(u64, rows) * bf16_bytes,
-        );
-        assert(self.state.head_bf16.bytes >= @as(u64, rows) * bf16_bytes);
-        loaded.head.check();
-        switch (loaded.head) {
-            .bf16 => |matrix| try gemv.launchGemvBf16(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &matrix.data,
-                &x,
-                &y,
-                rows,
-                @intCast(hidden),
-            ),
-            .fp8 => |matrix| try gemv.launchGemvFp8Rows(
-                &self.gemv_kernels,
-                &self.ple.stream,
-                &matrix.codes,
-                &matrix.scales,
-                &x,
-                null,
-                &y,
-                null,
-                rows,
-                .{ .n = rows, .k = @intCast(hidden) },
-                1,
-            ),
-        }
         const target = state_module.view(
             &self.state.logits,
-            @as(u64, row) * self.config.vocab_size * 4 +
-                @as(u64, loaded.head_first) * 4,
-            @as(u64, rows) * 4,
+            0,
+            @as(u64, band) * y_stride * @sizeOf(f32),
         );
-        try moe.launchConvertF32(
-            &self.moe_kernels,
-            &self.ple.stream,
-            &y,
-            rows,
-            &target,
-        );
+        assert(target.bytes <= self.state.logits.bytes);
+        loaded.head.check();
+        switch (loaded.head) {
+            .bf16 => |matrix| if (band >= gemv.tile_tokens) {
+                try gemv.launchGemvBf16RowsF32Tiled(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.data,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    rows,
+                    cols,
+                    band,
+                );
+            } else {
+                assert(band < gemv.tile_tokens);
+                try gemv.launchGemvBf16RowsF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.data,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    rows,
+                    cols,
+                    band,
+                );
+            },
+            .fp8 => |matrix| if (band >= gemv.tile_tokens) {
+                try gemv.launchGemvFp8RowsTiledF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    .{ .n = rows, .k = cols },
+                    band,
+                );
+            } else {
+                assert(band < gemv.tile_tokens);
+                try gemv.launchGemvFp8RowsF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    .{ .n = rows, .k = cols },
+                    band,
+                );
+            },
+        }
     }
 
     /// The BF16 head over the chunk's **last** rows of `stream_bf16`: one
-    /// `gemv_bf16` per row against this rank's `lm_head` slice, widened into
-    /// `logits` at the slice's vocabulary offset.
+    /// `forwardHeadBand` launch against this rank's `lm_head` slice, widened
+    /// into `logits` at the slice's vocabulary offset.
     ///
     /// **The logits window.** `state.logits` holds `forward_arena.logits_rows`
     /// rows for a chunk of any size, so this writes the last `window =
@@ -3333,100 +3352,20 @@ pub const Model = struct {
         assert(loaded.head.cols() == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
 
-        // One launch for the whole band, not one per token: the head reads the
-        // same `lm_head` slice for every row, so a per-token launch paid that
-        // 1.27 GB stream once per token. `gemv_bf16_rows_f32` writes each row's
-        // logits where the per-token `gemv_bf16` + `moe_convert_f32` pair put
-        // them (same bf16 rounding, then the exact widen), and the tiled form
-        // re-reads the slice once per `gemv.tile_tokens` rows. An E4M3 slice
-        // takes the w8a16 f32-logits form of the same two shapes.
         const vocab: u32 = @intCast(self.config.vocab_size);
         const rows: u32 = loaded.head.rows();
-        const cols: u32 = loaded.head.cols();
         const first: u32 = @intCast(loaded.head_first);
-        const hidden: u64 = self.config.hidden_size;
         const window: u32 = @min(tokens, forward_arena.logits_rows);
         assert(window > 0);
         assert(window <= forward_arena.logits_rows);
         const band: u32 = tokens - window;
-        const activations = state_module.view(
-            &self.state.stream_bf16.raw,
-            @as(u64, band) * hidden * bf16_bytes,
-            @as(u64, window) * hidden * bf16_bytes,
-        );
+        try self.forwardHeadBand(loaded, band, window, vocab, first);
         const target = state_module.view(
             &self.state.logits,
             0,
             @as(u64, window) * vocab * 4,
         );
         assert(target.bytes <= self.state.logits.bytes);
-        loaded.head.check();
-        switch (loaded.head) {
-            .bf16 => |matrix| if (window >= gemv.tile_tokens) {
-                try gemv.launchGemvBf16RowsF32Tiled(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &matrix.data,
-                    &activations,
-                    null,
-                    &target,
-                    null,
-                    vocab,
-                    first,
-                    rows,
-                    cols,
-                    window,
-                );
-            } else {
-                assert(window < gemv.tile_tokens);
-                try gemv.launchGemvBf16RowsF32(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &matrix.data,
-                    &activations,
-                    null,
-                    &target,
-                    null,
-                    vocab,
-                    first,
-                    rows,
-                    cols,
-                    window,
-                );
-            },
-            .fp8 => |matrix| if (window >= gemv.tile_tokens) {
-                try gemv.launchGemvFp8RowsTiledF32(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &matrix.codes,
-                    &matrix.scales,
-                    &activations,
-                    null,
-                    &target,
-                    null,
-                    vocab,
-                    first,
-                    .{ .n = rows, .k = cols },
-                    window,
-                );
-            } else {
-                assert(window < gemv.tile_tokens);
-                try gemv.launchGemvFp8RowsF32(
-                    &self.gemv_kernels,
-                    &self.ple.stream,
-                    &matrix.codes,
-                    &matrix.scales,
-                    &activations,
-                    null,
-                    &target,
-                    null,
-                    vocab,
-                    first,
-                    .{ .n = rows, .k = cols },
-                    window,
-                );
-            },
-        }
         if (gather) {
             const cluster = self.cluster orelse return error.ClusterAbsent;
             // Every rank wrote its own vocabulary band above; the gather
@@ -6513,11 +6452,23 @@ pub const Model = struct {
     /// buffers are carved out of the placement's reserved region, and that
     /// reservation is what decides how many tokens one forward covers (see
     /// `token_bound` in `model/loaded.zig`: five at context 4,096). The head is
-    /// per-token arithmetic — one gather, one `gemv_bf16`, one widen per row —
-    /// so the chunk size changes the loop, not the numbers, and `stats` sums
-    /// what the chunks did rather than reporting the last chunk. The chunk size
-    /// is the state's (`tokens_max`), so there is one sizing source: raising it
-    /// is a plan change, not an argument here.
+    /// banded arithmetic — one gather, one `forwardHeadBand`, one copy per
+    /// `forward_arena.logits_rows` rows — so the chunk size changes the loop,
+    /// not the numbers, and `stats` sums what the chunks did rather than
+    /// reporting the last chunk. The chunk size is the state's (`tokens_max`),
+    /// so there is one sizing source: raising it is a plan change, not an
+    /// argument here.
+    ///
+    /// **Two barriers per band, not two per token (I-125).** This path used to
+    /// run `forwardHeadRow` and then a one-row `downloadRaw` per token: a launch
+    /// and a full stream synchronise per row, 4,096 of each for a 4,096-token
+    /// call. It now runs one batched launch per `logits_rows` band and one
+    /// `downloadRaw` of that band, which the state's bulk window serves as one
+    /// copy and one synchronise. The rows the caller gets are the same rows the
+    /// per-token form wrote, bit for bit: `gemv_bf16_rows_f32` is
+    /// byte-identical to `gemv_bf16` followed by the widen
+    /// (`gemv.zig`'s `checkBf16RowsAgree`), which is why every row of the chunk
+    /// is kept for a teacher-forced caller rather than only the last one.
     ///
     /// `out` is `[ids.len][loaded.head.rows]` f32 row-major.
     pub fn runHeadOnly(
@@ -6537,7 +6488,7 @@ pub const Model = struct {
 
         var timer = try std.time.Timer.start();
         const rows: usize = loaded.head.rows();
-        const row_bytes: usize = rows * bf16_bytes_int;
+        const barriers_before = self.state.host_copy_barriers;
         stats.* = .{};
         var done: usize = 0;
         while (done < ids.len) {
@@ -6545,31 +6496,36 @@ pub const Model = struct {
             assert(chunk > 0);
             assert(chunk <= self.state.tokens_max);
             try self.loadEmbeddingBf16(loaded, ids[done..][0..chunk]);
-            assert(self.head_host.len >= row_bytes);
-            for (0..chunk) |token| {
-                // One row of staging whatever the chunk is: the head writes a
-                // token's bf16 product and this reads it back before the next
-                // token overwrites it.
-                // The window is a **landing zone** here: this path reads
-                // `head_bf16` back, never `logits`, so the row is the token's
-                // index rolled through the window. Without the modulo a chunk
-                // wider than `logits_rows` would write past the window's end.
-                try self.forwardHeadRow(
+            var first: usize = 0;
+            while (first < chunk) {
+                const band: u32 = @intCast(@min(
+                    chunk - first,
+                    forward_arena.logits_rows,
+                ));
+                // A compact band: the caller's `out` is `[rows]` per token, so
+                // the stride is the slice's row count and the offset zero.
+                try self.forwardHeadBand(
                     loaded,
-                    @intCast(token),
-                    @intCast(chunk),
-                    @as(u32, @intCast(token)) % forward_arena.logits_rows,
+                    @intCast(first),
+                    band,
+                    @intCast(rows),
+                    0,
                 );
-                assert(self.state.head_bf16.bytes >= row_bytes);
+                const values: usize = @as(usize, band) * rows;
+                const source = state_module.view(
+                    &self.state.logits,
+                    0,
+                    @as(u64, values) * @sizeOf(f32),
+                );
                 try self.state.downloadRaw(
-                    &self.state.head_bf16,
-                    self.head_host[0..row_bytes],
+                    &source,
+                    std.mem.sliceAsBytes(
+                        out[(done + first) * rows ..][0..values],
+                    ),
                 );
-                toF32(
-                    out[(done + token) * rows ..][0..rows],
-                    self.head_host[0..row_bytes],
-                );
+                first += band;
             }
+            assert(first == chunk);
             stats.embed_bytes += @as(u64, @intCast(chunk)) *
                 loaded.hidden * bf16_bytes;
             stats.head_bytes += loaded.head.slotBytes() * @as(u64, @intCast(chunk));
@@ -6579,6 +6535,17 @@ pub const Model = struct {
         assert(stats.embed_bytes >= ids.len * loaded.hidden * bf16_bytes);
         stats.elapsed_ns = timer.read();
         assert(stats.elapsed_ns > 0);
+        std.debug.print(
+            "head thread: {d} host copy barriers for {d} tokens ({d} per 1000 tokens); " ++
+                "one launch and one copy per {d}-row band\n",
+            .{
+                self.state.host_copy_barriers - barriers_before,
+                ids.len,
+                (self.state.host_copy_barriers - barriers_before) * 1000 /
+                    ids.len,
+                forward_arena.logits_rows,
+            },
+        );
     }
 
     /// The gather's row width and the id bound come from `config`; the table and

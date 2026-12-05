@@ -31,6 +31,24 @@ pub const tokens_max: u32 = 64;
 /// Bytes of pinned host staging every upload and download goes through.
 const staging_bytes: u64 = 1 << 20;
 
+/// Bytes of pinned host staging one **bulk** copy goes through, when the
+/// request is larger than `staging_bytes`.
+///
+/// The 1 MiB window costs one `cuStreamSynchronize` per MiB, which is a
+/// per-**row** barrier for the head: a token's logits row is 496,640 B of bf16
+/// and a 66-row band is 65.5 MB of f32, so a teacher-forced readback of a band
+/// was 63 copies and 63 barriers. A bulk request is one copy and one barrier.
+/// The size is the logits window - the largest single transfer the head asks
+/// for - so a request that does not fit it keeps the staging loop rather than
+/// failing.
+fn bulkStagingBytes(config: fixtures.RefConfig) u64 {
+    assert(config.vocab_size > 0);
+    assert(forward_arena.logits_rows > 0);
+
+    return allocationBytes(@as(u64, forward_arena.logits_rows) *
+        config.vocab_size * @sizeOf(f32));
+}
+
 /// Rounds a byte count up to a whole device allocation.
 pub fn allocationBytes(bytes: u64) u64 {
     assert(bytes > 0);
@@ -248,12 +266,20 @@ pub const State = struct {
     forward_region: ?cuda_context.DeviceBuffer,
     allocations: std.ArrayList(cuda_context.DeviceBuffer),
     staging: cuda_context.PinnedHostBuffer,
+    /// The window `downloadRaw`/`uploadRaw` use when the request is larger than
+    /// `staging`. It is sized by `bulkStagingBytes`.
+    bulk_staging: cuda_context.PinnedHostBuffer,
     /// Host nanoseconds spent in the two halves of `downloadRaw` over this
     /// state's lifetime: issuing the D2H copy, and then waiting for it. They
     /// are split because the route readback's 540-630 us per layer is either a
     /// transfer or a wait and the two have different fixes (I-098).
     copy_ns: u64 = 0,
     wait_ns: u64 = 0,
+    /// Host stream barriers this state has issued: one per
+    /// `cuStreamSynchronize` inside `uploadRaw`/`downloadRaw`. It is the count
+    /// I-125 asks for, because a barrier is what stops the host running ahead
+    /// of the device: a per-token copy is a per-token barrier.
+    host_copy_barriers: u64 = 0,
 
     // Per-forward activations, all `[tokens, ...]` for `tokens <= tokens_max`.
     /// f32 `[tokens, hyper]`: the multi-stream residual.
@@ -526,7 +552,15 @@ pub const State = struct {
         // one pinned allocation is a double `cuMemFreeHost`, which logged
         // `driver_invalid_value` on this function's failure path and made
         // I-085's carve overrun look like a second driver defect. The struct
-        // literal in between cannot fail.
+        // literal in between cannot fail — so the one fallible step after the
+        // window, the bulk window's own allocation, frees it by hand: with the
+        // struct built, `release` owns both.
+        const bulk_staging = cuda_context.PinnedHostBuffer.allocate(
+            bulkStagingBytes(config),
+        ) catch |err| {
+            staging.free();
+            return err;
+        };
         var state = State{
             .allocator = allocator,
             .stream_handle = queue,
@@ -542,6 +576,7 @@ pub const State = struct {
             .forward_region = null,
             .allocations = std.ArrayList(cuda_context.DeviceBuffer).init(allocator),
             .staging = staging,
+            .bulk_staging = bulk_staging,
             .hyper = undefined,
             .injection = undefined,
             .stream_in = undefined,
@@ -817,6 +852,7 @@ pub const State = struct {
         }
         self.allocations.deinit();
         self.staging.free();
+        self.bulk_staging.free();
     }
 
     /// Allocates the per-forward activation buffers: **one region**, placed by
@@ -1251,6 +1287,22 @@ pub const State = struct {
         assert(bytes.len > 0);
         assert(bytes.len <= buffer.bytes);
 
+        // A request larger than the 1 MiB staging window is one copy and one
+        // barrier when it fits the bulk window; otherwise the staging loop
+        // below keeps the old behaviour, one barrier per MiB.
+        if (bytes.len > self.staging.bytes and bytes.len <= self.bulk_staging.bytes) {
+            assert(self.bulk_staging.bytes >= bytes.len);
+            @memcpy(self.bulk_staging.slice()[0..bytes.len], bytes);
+            var whole = self.bulk_staging;
+            whole.bytes = bytes.len;
+            try self.stream().copy_h_to_d(buffer, &whole, bytes.len);
+            try self.stream().synchronize();
+            self.host_copy_barriers += 1;
+            return;
+        } else {
+            assert(bytes.len <= self.staging.bytes or
+                bytes.len > self.bulk_staging.bytes);
+        }
         var written: u64 = 0;
         while (written < bytes.len) {
             const chunk: u64 = @min(self.staging.bytes, bytes.len - written);
@@ -1263,6 +1315,7 @@ pub const State = struct {
             written += chunk;
         }
         try self.stream().synchronize();
+        self.host_copy_barriers += 1;
         assert(written == bytes.len);
     }
 
@@ -1275,10 +1328,29 @@ pub const State = struct {
     }
 
     /// Downloads `bytes.len` raw bytes from `buffer`.
+    ///
+    /// The 1 MiB staging window costs a copy **and a barrier** per MiB, so a
+    /// request that fits the bulk window takes one of each. That is what makes
+    /// a head band - 66 rows of f32 logits, 65.5 MB at this vocabulary - one
+    /// barrier instead of 63, and one per-token row one barrier rather than the
+    /// same. `host_copy_barriers` counts them.
     pub fn downloadRaw(self: *State, buffer: *const cuda_context.DeviceBuffer, out: []u8) !void {
         assert(out.len > 0);
         assert(out.len <= buffer.bytes);
 
+        if (out.len > self.staging.bytes and out.len <= self.bulk_staging.bytes) {
+            assert(self.bulk_staging.bytes >= out.len);
+            var whole = self.bulk_staging;
+            whole.bytes = out.len;
+            try self.stream().copy_d_to_h(&whole, buffer, out.len);
+            try self.stream().synchronize();
+            self.host_copy_barriers += 1;
+            @memcpy(out, self.bulk_staging.slice()[0..out.len]);
+            return;
+        } else {
+            assert(out.len <= self.staging.bytes or
+                out.len > self.bulk_staging.bytes);
+        }
         var read: u64 = 0;
         while (read < out.len) {
             const chunk: u64 = @min(self.staging.bytes, out.len - read);
@@ -1287,6 +1359,7 @@ pub const State = struct {
             try self.stream().copy_d_to_h(&self.staging, &source, chunk);
             if (timer) |*lap| self.copy_ns += lap.lap();
             try self.stream().synchronize();
+            self.host_copy_barriers += 1;
             if (timer) |*lap| self.wait_ns += lap.lap();
             @memcpy(
                 out[@intCast(read)..][0..@intCast(chunk)],

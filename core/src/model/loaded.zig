@@ -5148,6 +5148,7 @@ pub const Model = struct {
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
         const route_before = self.exec_model.timings.route_ns;
+        const barriers_before = self.exec_model.state.host_copy_barriers;
         if (self.tier) |*tier| tier.beginFetchAttribution();
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
@@ -5199,14 +5200,23 @@ pub const Model = struct {
             multi.ExpertTier.printFetchAttribution(tier);
             // The route readback is one synchronous D2H per layer, so it is
             // counted with the fetch table rather than inside a kernel's lap.
+            //
+            // The barrier count beside it is every `cuStreamSynchronize`
+            // `State`'s host copies issued for this forward (I-125). It is the
+            // number that says whether a prefill is barrier-per-token or
+            // barrier-per-layer: one per layer is 48 a chunk at any token count,
+            // one per token would be the chunk itself.
             std.debug.print(
                 "host thread: route readback {d} us per forward ({d} us/layer), " ++
-                    "moe lap {d} us\n",
+                    "moe lap {d} us, {d} host copy barriers ({d} per 1000 tokens)\n",
                 .{
                     (self.exec_model.timings.route_ns - route_before) / 1000,
                     (self.exec_model.timings.route_ns - route_before) /
                         1000 / placement.layer_count,
                     (self.exec_model.timings.moe_ns - moe_before) / 1000,
+                    self.exec_model.state.host_copy_barriers - barriers_before,
+                    (self.exec_model.state.host_copy_barriers - barriers_before) *
+                        1000 / tokens,
                 },
             );
         } else {
