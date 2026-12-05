@@ -42,3 +42,21 @@ A structural win that exploits *this* topology is available to us and is not som
 ## 4. How a lever enters the record
 Name its class (structural / kernel / dtype) · its measured mechanism · its wall or family number with the id hash · for a dtype trade, the KL and ids **in the same run** · and
 state whether any other change rode along. **One change per experiment** (skill ground rule 1), and a bundled change is reported as bundled, never as a clean win.
+
+## Correction (user, 2026-12-05): **KL is the standard. Bit-identity is a diagnostic, not a gate.**
+> "bit identical wasn't the standard. kld is the standard"
+
+I had been gating tiling work on bit-identity, which is our strictest check and only meaningful where the **arithmetic order is unchanged**. A tiling change *necessarily* changes
+the summation order — that is what tiling is — so demanding bit-identity of it is asking the rewrite to prove something a rewrite cannot. It also stalled a 2.3× kernel on a test that
+was never the bar.
+
+**The gate for a numerics-affecting change:**
+1. **KL at 2,048 positions** against `9.0522e-3`, with the **chunk size stated**;
+2. **ids exact** (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`);
+3. a **dtype-derived or reordering-derived tolerance against `core/src/ref/`**, with the reason written down.
+
+**Bit-identity stays as a diagnostic, and a useful one**: if a tiled kernel reports a max relative difference of ~1e-7 the change is reordering; if it reports ~1e-2 the change is a
+logic error. **Report the magnitude**, and use it to classify the failure rather than to block the work. Bit-identity remains the *gate* only where the order is provably unchanged
+(scale application, bias, a pure copy).
+
+This is decision audit item 4 applied to myself: I wrote "bit-identity is claimed only where it is genuinely available" and then demanded it where it is not.
