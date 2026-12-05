@@ -1948,3 +1948,37 @@ bar**; the measurement now says why rather than leaving it as an open option.
 lesson is the one I keep writing into briefs — *confirm which arm a log belongs to before quoting it* — and I applied it to the lane while failing to apply it to myself.
 
 **Where prefill now stands:** **~75 tok/s**, fetch fully hidden, compute-bound, with the **GEMV expert path at ~160 GB/s of weight bytes** and the MMA route closed at our quality bar.
+
+## Stage 86 — the graph lever is 0.83 ms, not 28.8: **the host is ahead of the device**, so the step is device-paced (I-114 / R2, lane CP)
+
+**The CUDA graph driver surface now exists** (`core/src/hw/graph.zig`, 635 lines, tested and gated) — which stage 77 established did **not** exist anywhere in the tree. It came with a
+measurement that **re-prices the whole rung my decision audit had ranked #1**.
+
+| measurement | value |
+|---|---:|
+| wall, this tree | **71.03 ms/token** (2,272.8815 / 32), p10 2271.9 / p90 2277.1, `reported` |
+| launches per decode token | **1,661** (down from 1,758), host issue **2,802 µs** (1,687 ns each) |
+| branch 1 — route readback | 48/token, copy **1–2 µs**, sync **713–1,163 µs**, device span **1.5–2.5 ms**, **sync < span on 47 of 48** |
+| branch 2 — fetch | span 30.9 ms, **exposed 18.4**, overlapped 12.5, assembly 10.1, 272.3 MB/token ≈ 98 slabs |
+| graph, 1,661 **kernel** nodes | capture **411 µs**, instantiate **1,008–1,042 µs**, first launch 144 µs, replay **3.4 µs**; one capture + one replay **1,564–1,600 µs vs 2,423–2,435 eager** |
+| graph, 1,661 **copy** nodes | **2.18–2.65 ms at *every* launch** (addresses resolve per launch) |
+
+**Three findings that change the rung:**
+
+1. **The readback is not removable wall.** It is 48 waits that end **before** the device finishes that layer in **47 of 48** cases — the host is ahead by ~1.2 ms/layer. **The step is
+   paced by the device**, which agrees with stage 51's original finding and with stage 67's `sync < span`; I had re-ranked R2 to #1 on the assumption that "28.8 ms not kernels" was removable, and
+   that assumption was wrong.
+2. **A per-token capture is worth ~0.83 ms, not 2.8 ms** — capture + instantiate is **1.45 ms**, 60 % of the host issue term. The full 2.8 ms needs **one capture replayed across tokens**,
+   which needs **parameter-invariant decode kernels** (positions/`past` in device buffers).
+3. **A graph must not carry the tier's copies**: copy nodes cost 2.18–2.65 ms at *every* launch, so the fetch would absorb nothing even if it could be captured — and it cannot, because the
+   addresses resolve per launch.
+
+**Also recorded:** 16-step bursts are ~27 % slower than 32-step ones on this tree (each sample resets the tier: 419.9 MB/token at 16 vs 272.3 at 32), so **burst length must always be
+stated** — two of its runs voided for exactly this. Non-launch driver calls (48 D2H + 48 syncs + ~98 fetch moves) are counted from the tier's accounting, not instrumented; the audit counts
+launches only.
+
+**Not done, and not claimed:** no graph is wired into the token, so graph-vs-eager ids/logits does not exist and acceptance item 3 is unmet. The file is a driver surface plus a priced
+measurement.
+
+**Re-ranking consequence:** R2 splits — **R2a** parameter-invariant decode kernels (for the full 2.8 ms) and **R2b** the device-side hit list — and neither outranks **the fetch's 18.4 ms exposed**
+or **the kernel time of 42.27 ms**. The decision audit's item 1 is corrected in place.

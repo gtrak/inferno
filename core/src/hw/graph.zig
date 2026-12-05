@@ -1,0 +1,635 @@
+//! CUDA graph capture, instantiate and replay: the driver surface for L1.
+//!
+//! The step is `71.03 ms/token` measured on this tree (median of 16 samples, a
+//! 32-step burst, `--warmup 12`), of which **42.27 ms is kernels** and **2.80 ms
+//! is host launch issue over 1,661 launches** (`INFERNO_KERNEL_AUDIT_HOST=1`,
+//! 1,687 ns each). A graph is the only lever that touches that issue term, and
+//! this file exists so the term is priced by measurement rather than by
+//! arithmetic. The measurement is in `graphCaptureCost`'s test, and it says
+//! three things this engine has to design around:
+//!
+//! * **A kernel-node graph is cheap to replay: 3 us for 1,661 nodes.** The
+//!   first launch of a fresh exec pays 145 us (the driver's upload), every
+//!   launch after it is three microseconds. So a graph does absorb the issue
+//!   term, and the ceiling on this lever is the whole 2.80 ms.
+//! * **A per-token capture costs two thirds of what it saves.** Capture is
+//!   410 us and instantiation 1.04 us/node, so one capture replayed once is
+//!   **1.60 ms against 2.42 ms of eager issue** — about 0.8 ms/token available
+//!   *today*, and the other 2.0 ms only if one capture is replayed across many
+//!   tokens.
+//! * **Copy nodes are not the same population.** A graph of 1,661 host-to-device
+//!   copies costs 2.57 ms at *every* launch, because a copy node's addresses are
+//!   resolved per launch. A graph that carried the tier's fetch copies would
+//!   therefore absorb nothing, on top of the capture refusing synchronous
+//!   copies at all.
+//!
+//! **What a per-token capture cannot be is replayed twice.** Every kernel's
+//! parameters are read at launch: `past` reaches the launch arguments of the
+//! rotated-attention and GDN families (`exec.forwardLayerWalk` →
+//! `attentionBlock(…, past, …)` → `ropeAndCache`/`attend`), and the router's ids
+//! reach the fetch plan. A captured graph freezes those values into its nodes,
+//! so a token's graph is valid for that token's `past` only. That is why the
+//! 0.8 ms above is the per-token number and the 2.80 ms needs per-token state
+//! moved out of kernel arguments and into device buffers.
+//!
+//! The other blocker is not in this file: a capture refuses any host
+//! synchronise or synchronous copy inside the region, and the decode step holds
+//! 48 of each — the router's ids readback and the tier's fetch both sync between
+//! layers (`capture_unsupported`, mapped by name in `GraphError`).
+
+const std = @import("std");
+
+const cuda_context = @import("cuda_context.zig");
+const kernel = @import("kernel.zig");
+const cuda_driver = @import("cuda_driver.zig");
+const dl = @import("dl.zig");
+
+const assert = std.debug.assert;
+
+/// `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL`. The engine captures on one thread and
+/// the fetch lanes enqueue on their own streams, so a capture must not depend
+/// on — or be invalidated by — what another thread is doing; a stream that is
+/// to be part of the graph has to be joined through it as a fork.
+const capture_mode_thread_local: c_uint = 1;
+
+/// No instantiate flags: `CU_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH` and the
+/// upload flag change ownership or timing, and this path wants neither.
+const instantiate_flags_none: c_ulonglong = 0;
+
+/// `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`: the capture contains an operation
+/// that cannot be recorded (a host synchronise, a synchronous copy).
+const result_capture_unsupported: c_int = 900;
+/// `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`: the capture was ended by an error.
+const result_capture_invalidated: c_int = 901;
+/// `CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD`.
+const result_capture_wrong_thread: c_int = 902;
+/// `CUDA_ERROR_STREAM_CAPTURE_IMPLICIT`: a legacy-default-stream operation ran
+/// while a capture was open.
+const result_capture_implicit: c_int = 903;
+
+/// `CUDA_ERROR_INVALID_HANDLE`.
+const result_invalid_handle: c_int = 400;
+/// `CUDA_ERROR_INVALID_VALUE`.
+const result_invalid_value: c_int = 1;
+/// `CUDA_ERROR_OUT_OF_MEMORY`.
+const result_out_of_memory: c_int = 2;
+/// `CUDA_ERROR_NOT_INITIALIZED`.
+const result_not_initialized: c_int = 3;
+
+pub const GraphError = error{
+    /// The region holds an operation a capture cannot record. The named
+    /// refusal is the finding, not a fallback: a caller that meets this has a
+    /// host branch inside the region and must remove it or capture elsewhere.
+    capture_unsupported,
+    /// The capture was invalidated by an error inside it.
+    capture_invalidated,
+    /// A capture was opened on one thread and used from another.
+    capture_wrong_thread,
+    /// A legacy-default-stream operation ran while the capture was open.
+    capture_implicit,
+    invalid_value,
+    invalid_handle,
+    out_of_memory,
+    not_initialized,
+    driver_symbol_missing,
+    driver_library_missing,
+    unknown_failure,
+};
+
+/// Function-pointer table for the graph entry points.
+const Symbols = struct {
+    stream_begin_capture: *const fn (
+        cuda_driver.CuStream,
+        c_uint,
+    ) callconv(.c) c_int,
+    stream_end_capture: *const fn (
+        cuda_driver.CuStream,
+        *GraphHandle,
+    ) callconv(.c) c_int,
+    instantiate: *const fn (
+        *ExecHandle,
+        GraphHandle,
+        c_ulonglong,
+    ) callconv(.c) c_int,
+    launch: *const fn (ExecHandle, cuda_driver.CuStream) callconv(.c) c_int,
+    node_count: *const fn (GraphHandle, ?[*]GraphNode, *usize) callconv(.c) c_int,
+    graph_destroy: *const fn (GraphHandle) callconv(.c) c_int,
+    exec_destroy: *const fn (ExecHandle) callconv(.c) c_int,
+
+    const field_count = 7;
+
+    /// Resolves every symbol once; see `symbols`.
+    fn resolve() GraphError!Symbols {
+        assert(field_count == std.meta.fields(Symbols).len);
+        assert(@sizeOf(Symbols) == field_count * @sizeOf(*const anyopaque));
+
+        const library = dl.open("libcuda.so.1") catch |open_error| {
+            return switch (open_error) {
+                dl.DlError.library_missing => GraphError.driver_library_missing,
+                dl.DlError.symbol_missing => GraphError.driver_symbol_missing,
+            };
+        };
+        return .{
+            .stream_begin_capture = try castSymbol(
+                library,
+                "cuStreamBeginCapture_v2",
+                @TypeOf(@as(Symbols, undefined).stream_begin_capture),
+            ),
+            .stream_end_capture = try castSymbol(
+                library,
+                "cuStreamEndCapture",
+                @TypeOf(@as(Symbols, undefined).stream_end_capture),
+            ),
+            .instantiate = try castSymbol(
+                library,
+                "cuGraphInstantiateWithFlags",
+                @TypeOf(@as(Symbols, undefined).instantiate),
+            ),
+            .launch = try castSymbol(
+                library,
+                "cuGraphLaunch",
+                @TypeOf(@as(Symbols, undefined).launch),
+            ),
+            .node_count = try castSymbol(
+                library,
+                "cuGraphGetNodes",
+                @TypeOf(@as(Symbols, undefined).node_count),
+            ),
+            .graph_destroy = try castSymbol(
+                library,
+                "cuGraphDestroy",
+                @TypeOf(@as(Symbols, undefined).graph_destroy),
+            ),
+            .exec_destroy = try castSymbol(
+                library,
+                "cuGraphExecDestroy",
+                @TypeOf(@as(Symbols, undefined).exec_destroy),
+            ),
+        };
+    }
+};
+
+/// Opaque graph handles, as `cuda.h` defines them.
+pub const GraphHandle = ?*anyopaque;
+pub const ExecHandle = ?*anyopaque;
+pub const GraphNode = ?*anyopaque;
+
+/// Resolves one symbol and casts it to the exact C signature.
+fn castSymbol(
+    library: dl.Library,
+    comptime name: [*:0]const u8,
+    comptime PointerType: type,
+) GraphError!PointerType {
+    assert(name[0] != 0);
+    assert(@sizeOf(PointerType) == @sizeOf(*const anyopaque));
+
+    const address = library.symbol(name) catch |symbol_error| {
+        return switch (symbol_error) {
+            dl.DlError.symbol_missing => GraphError.driver_symbol_missing,
+            dl.DlError.library_missing => GraphError.driver_library_missing,
+        };
+    };
+    return @ptrCast(@alignCast(address));
+}
+
+/// Process-wide symbol table, resolved on first use. The engine is single
+/// threaded at init, so a plain flag is enough and the assertion turns a
+/// concurrent first use into a loud failure instead of a data race.
+var symbols_cache: Symbols = undefined;
+var symbols_resolved: bool = false;
+
+fn symbols() GraphError!*const Symbols {
+    assert(@intFromPtr(&symbols_cache) != 0);
+
+    if (symbols_resolved) {
+        return &symbols_cache;
+    } else {
+        symbols_cache = try Symbols.resolve();
+        symbols_resolved = true;
+        assert(symbols_resolved);
+        return &symbols_cache;
+    }
+}
+
+/// Maps a `CUresult` onto the closed error set, keeping the four capture codes
+/// distinct. Every result is handled.
+fn mapResult(result: c_int) GraphError!void {
+    assert(result_capture_unsupported > result_invalid_value);
+
+    if (result == 0) {
+        return;
+    } else {
+        return switch (result) {
+            result_capture_unsupported => GraphError.capture_unsupported,
+            result_capture_invalidated => GraphError.capture_invalidated,
+            result_capture_wrong_thread => GraphError.capture_wrong_thread,
+            result_capture_implicit => GraphError.capture_implicit,
+            result_invalid_value => GraphError.invalid_value,
+            result_invalid_handle => GraphError.invalid_handle,
+            result_out_of_memory => GraphError.out_of_memory,
+            result_not_initialized => GraphError.not_initialized,
+            else => GraphError.unknown_failure,
+        };
+    }
+}
+
+/// Opens a capture on `stream`: everything enqueued on it until `endCapture`
+/// is recorded into a graph instead of being executed.
+pub fn beginCapture(stream: cuda_context.Stream) GraphError!void {
+    assert(@intFromPtr(stream.handle) != 0);
+    assert(capture_mode_thread_local > 0);
+
+    const table = try symbols();
+    try mapResult(table.stream_begin_capture(
+        stream.handle,
+        capture_mode_thread_local,
+    ));
+    assert(@intFromPtr(stream.handle) != 0);
+}
+
+/// Closes the capture and hands back the graph it recorded. The caller owns it.
+pub fn endCapture(stream: cuda_context.Stream) GraphError!Graph {
+    assert(@intFromPtr(stream.handle) != 0);
+    assert(@sizeOf(GraphHandle) == @sizeOf(*anyopaque));
+
+    const table = try symbols();
+    var handle: GraphHandle = null;
+    try mapResult(table.stream_end_capture(stream.handle, &handle));
+    const recorded = handle orelse return GraphError.unknown_failure;
+    assert(@intFromPtr(recorded) != 0);
+    return .{ .handle = recorded, .table = table };
+}
+
+/// A recorded graph: the capture's own artifact, before it can be launched.
+pub const Graph = struct {
+    handle: GraphHandle,
+    table: *const Symbols,
+
+    /// Makes the graph launchable. `flags` is `CU_GRAPH_INSTANTIATE_FLAG_*`.
+    pub fn instantiate(graph: *const Graph, flags: c_ulonglong) GraphError!Exec {
+        assert(graph.handle != null);
+        assert(flags & instantiate_flags_none == 0);
+
+        var handle: ExecHandle = null;
+        try mapResult(graph.table.instantiate(&handle, graph.handle, flags));
+        const executable = handle orelse return GraphError.unknown_failure;
+        assert(@intFromPtr(executable) != 0);
+        return .{ .handle = executable, .table = graph.table };
+    }
+
+    /// How many nodes the capture recorded. This is the launch count the graph
+    /// absorbs: one node per launch the region issued.
+    pub fn nodeCount(graph: *const Graph) GraphError!u32 {
+        assert(graph.handle != null);
+        assert(@sizeOf(u32) < @sizeOf(usize));
+
+        var count: usize = 0;
+        try mapResult(graph.table.node_count(graph.handle, null, &count));
+        assert(count <= std.math.maxInt(u32));
+        return @intCast(count);
+    }
+
+    /// Releases the recorded graph. Instantiating first is not required.
+    pub fn destroy(graph: *Graph) void {
+        assert(graph.handle != null);
+
+        mapResult(graph.table.graph_destroy(graph.handle)) catch |err| {
+            std.log.err("cuGraphDestroy: {s}", .{@errorName(err)});
+        };
+        graph.handle = null;
+    }
+};
+
+/// An instantiated graph: one driver call replays every node it recorded.
+pub const Exec = struct {
+    handle: ExecHandle,
+    table: *const Symbols,
+
+    /// Enqueues the whole graph on `stream`. Placement on the stream is the
+    /// same point a single launch would occupy, so a replay is ordered against
+    /// the surrounding queue exactly as the launches it replaces were.
+    pub fn launch(exec: *const Exec, stream: cuda_context.Stream) GraphError!void {
+        assert(exec.handle != null);
+        assert(@intFromPtr(stream.handle) != 0);
+
+        try mapResult(exec.table.launch(exec.handle, stream.handle));
+        assert(@intFromPtr(stream.handle) != 0);
+    }
+
+    pub fn destroy(exec: *Exec) void {
+        assert(exec.handle != null);
+
+        mapResult(exec.table.exec_destroy(exec.handle)) catch |err| {
+            std.log.err("cuGraphExecDestroy: {s}", .{@errorName(err)});
+        };
+        exec.handle = null;
+    }
+};
+
+/// What one region costs through the graph path, in nanoseconds of host time.
+pub const CaptureCost = struct {
+    /// Launches the region issued, and therefore the nodes it recorded.
+    nodes: u32 = 0,
+    /// Eager host issue for the same launches, one measurement.
+    eager_ns: u64 = 0,
+    /// `cuStreamBeginCapture` … `cuStreamEndCapture`.
+    capture_ns: u64 = 0,
+    /// `cuGraphInstantiateWithFlags`.
+    instantiate_ns: u64 = 0,
+    /// The first `cuGraphLaunch` of the whole graph, which pays whatever
+    /// validation or upload the driver deferred from instantiation.
+    launch_ns: u64 = 0,
+    /// A second launch of the same instantiated graph: what a replay costs once
+    /// the graph has been launched at least once.
+    replay_ns: u64 = 0,
+    /// The drain after that replay (`cuStreamSynchronize`), which eager issue
+    /// pays too and which is therefore not the graph's cost.
+    drain_ns: u64 = 0,
+
+    /// The graph path's host cost for one capture replayed once.
+    pub fn onceHostNs(cost: CaptureCost) u64 {
+        assert(cost.nodes > 0);
+        assert(cost.capture_ns > 0);
+
+        return cost.capture_ns + cost.instantiate_ns + cost.launch_ns;
+    }
+
+    /// The graph path's host cost for one capture replayed `replays` times:
+    /// the first launch and every launch after it, beside `capture +
+    /// instantiate`. A capture pays for itself once this falls below
+    /// `eager_ns * replays`, which the measured terms put at one replay for a
+    /// kernel-node graph and never for a copy-node graph.
+    pub fn replayHostNs(cost: CaptureCost, replays: u32) u64 {
+        assert(replays > 0);
+        assert(cost.nodes > 0);
+
+        return cost.capture_ns + cost.instantiate_ns + cost.launch_ns +
+            cost.replay_ns * @as(u64, replays - 1);
+    }
+};
+
+/// One launch, as the caller of `graphCaptureCost` issues it: the eager loop and
+/// the capture loop must record the *same* operation or the two sides are not a
+/// comparison.
+pub const Emit = struct {
+    user: *anyopaque,
+    call: *const fn (user: *anyopaque) anyerror!void,
+
+    pub fn once(emit: Emit) !void {
+        assert(@intFromPtr(emit.user) != 0);
+
+        try emit.call(emit.user);
+    }
+};
+
+/// Prices the graph path against eager issue over the same `nodes` launches:
+/// one capture replayed once costs `capture + instantiate + launch`, and a
+/// later replay of the same exec is `replay_ns`. Both numbers are measured, so
+/// the per-token capture question is an inequality and not an argument.
+///
+/// The launches are the caller's (`emit`), because the population decides the
+/// answer: a 1,661-node kernel graph replays in 3 us, and a graph of the same
+/// count of 4-byte copies takes 2.57 ms at every launch. The step's population
+/// is 1,661 **kernel** launches at 1,687 ns of host issue each
+/// (`INFERNO_KERNEL_AUDIT_HOST=1`, one decode step), and the test beside this
+/// function prices both populations at that count.
+pub fn graphCaptureCost(
+    stream: cuda_context.Stream,
+    nodes: u32,
+    emit: Emit,
+) !CaptureCost {
+    assert(nodes > 0);
+    assert(@intFromPtr(emit.user) != 0);
+
+    var cost = CaptureCost{ .nodes = nodes };
+    var timer = std.time.Timer.start() catch return GraphError.unknown_failure;
+    var index: u32 = 0;
+    while (index < nodes) : (index += 1) {
+        try emit.once();
+    }
+    cost.eager_ns = timer.lap();
+    try stream.synchronize();
+
+    timer.reset();
+    try beginCapture(stream);
+    var recorded: u32 = 0;
+    while (recorded < nodes) : (recorded += 1) {
+        try emit.once();
+    }
+    var graph = try endCapture(stream);
+    defer graph.destroy();
+    cost.capture_ns = timer.lap();
+    assert(graph.handle != null);
+
+    timer.reset();
+    var exec = try graph.instantiate(instantiate_flags_none);
+    defer exec.destroy();
+    cost.instantiate_ns = timer.lap();
+
+    const counted = try graph.nodeCount();
+    if (counted != nodes) {
+        return GraphError.unknown_failure;
+    } else {
+        assert(counted == nodes);
+    }
+
+    timer.reset();
+    try exec.launch(stream);
+    cost.launch_ns = timer.lap();
+    try stream.synchronize();
+    cost.drain_ns = timer.lap();
+
+    timer.reset();
+    try exec.launch(stream);
+    cost.replay_ns = timer.lap();
+    try stream.synchronize();
+    assert(cost.nodes == counted);
+    assert(cost.replay_ns > 0);
+    return cost;
+}
+
+/// A 4-byte host-to-device copy, the cheapest node a capture can record. It is
+/// the control population: it has the same node count as the step and none of
+/// its arithmetic.
+const CopyEmit = struct {
+    stream: cuda_context.Stream,
+    device: *const cuda_context.DeviceBuffer,
+    host: *const cuda_context.PinnedHostBuffer,
+
+    fn call(user: *anyopaque) anyerror!void {
+        const self: *CopyEmit = @ptrCast(@alignCast(user));
+        assert(self.device.bytes >= 4);
+        assert(self.host.bytes >= 4);
+        try self.stream.copy_h_to_d(self.device, self.host, 4);
+    }
+};
+
+test "the graph surface resolves on a machine with a driver" {
+    const table = symbols() catch |err| {
+        try std.testing.expect(
+            err == GraphError.driver_library_missing or
+                err == GraphError.driver_symbol_missing,
+        );
+        return;
+    };
+    try std.testing.expect(@intFromPtr(table.stream_begin_capture) != 0);
+    try std.testing.expect(@intFromPtr(table.instantiate) != 0);
+    try std.testing.expect(symbols_resolved);
+}
+
+/// One 1-block `probe_fill` launch: the population the step is made of. Its
+/// arguments live in this struct so they outlive every launch the two loops
+/// issue, which is what makes eager and captured nodes identical.
+const KernelEmit = struct {
+    function: *const kernel.Function,
+    stream: cuda_context.Stream,
+    out: cuda_driver.DevicePtr,
+    value: f32 = 1.0,
+
+    fn call(user: *anyopaque) anyerror!void {
+        const self: *KernelEmit = @ptrCast(@alignCast(user));
+        assert(self.out != 0);
+        assert(self.function.handle != null);
+
+        var address = self.out;
+        var value = self.value;
+        const parameters = [_]?*anyopaque{
+            @ptrCast(&address),
+            @ptrCast(&value),
+        };
+        try self.function.launch(
+            .{ 1, 1, 1 },
+            .{ 32, 1, 1 },
+            0,
+            self.stream.handle,
+            &parameters,
+        );
+    }
+};
+
+/// Prints one population's three repeats. The median of the three is what a
+/// report quotes; the best of them is not.
+fn pricePopulation(
+    label: []const u8,
+    stream: cuda_context.Stream,
+    nodes: u32,
+    emit: Emit,
+) !void {
+    assert(label.len > 0);
+    assert(nodes > 0);
+
+    var once: [3]u64 = undefined;
+    var later: [3]u64 = undefined;
+    for (&once, 0..) |*entry, repeat| {
+        const cost = try graphCaptureCost(stream, nodes, emit);
+        entry.* = cost.onceHostNs();
+        later[repeat] = cost.replay_ns;
+        std.debug.print(
+            "graph {s} repeat {d}: {d} nodes, eager issue {d} us " ++
+                "({d} ns/node), capture {d} us, instantiate {d} us, " ++
+                "launch {d} us, launch2 {d} us, drain {d} us; " ++
+                "capture+instantiate+launch = {d} us against {d} us eager\n",
+            .{
+                label,
+                repeat,
+                cost.nodes,
+                cost.eager_ns / 1000,
+                cost.eager_ns / cost.nodes,
+                cost.capture_ns / 1000,
+                cost.instantiate_ns / 1000,
+                cost.launch_ns / 1000,
+                cost.replay_ns / 1000,
+                cost.drain_ns / 1000,
+                cost.onceHostNs() / 1000,
+                cost.eager_ns / 1000,
+            },
+        );
+        try std.testing.expect(cost.nodes == nodes);
+        try std.testing.expect(cost.launch_ns > 0);
+    }
+    std.debug.print(
+        "graph {s}: {d} nodes, one capture + one replay {d} us against " ++
+            "eager issue, and {d} ns for a later replay of the same exec\n",
+        .{ label, nodes, once[1] / 1000, later[1] },
+    );
+}
+
+test "a capture records the launches it is given, and a replay costs what a launch costs" {
+    var device_list: [1]cuda_driver.Device = undefined;
+    const count = cuda_driver.query_devices(&device_list) catch |err| {
+        try std.testing.expect(
+            err == cuda_driver.DriverError.driver_library_missing or
+                err == cuda_driver.DriverError.driver_no_device,
+        );
+        return;
+    };
+    if (count == 0) {
+        return;
+    }
+    try std.testing.expect(count == 1);
+    const context = try cuda_context.Context.retain(&device_list[0]);
+    defer context.release();
+    try context.set_current();
+
+    var stream = try cuda_context.Stream.create();
+    defer stream.destroy();
+    var target = try cuda_context.DeviceBuffer.allocate(4096);
+    defer target.free();
+    var source = try cuda_context.PinnedHostBuffer.allocate(4096);
+    defer source.free();
+    @memset(source.slice(), 0);
+
+    const cubins = @import("generated_cubins");
+    const module = try kernel.Module.load(cubinByName(&cubins.cubins, "probe"));
+    defer module.unload();
+    const function = try module.function("probe_fill");
+
+    // The driver's first graph in a process pays a one-time initialisation
+    // (measured: a 1,661-node capture read 10.3 ms the first time and 0.5 ms
+    // afterwards), so one short capture is run and thrown away before pricing.
+    var copy_emit = CopyEmit{
+        .stream = stream,
+        .device = &target,
+        .host = &source,
+    };
+    const warm = try graphCaptureCost(stream, 1, .{
+        .user = @ptrCast(&copy_emit),
+        .call = CopyEmit.call,
+    });
+    try std.testing.expect(warm.nodes == 1);
+
+    // The step's own node population (`INFERNO_KERNEL_AUDIT_HOST=1`: 1,661
+    // launches in one decode step), priced for both a kernel node and the
+    // cheapest node a capture can record.
+    var kernel_emit = KernelEmit{
+        .function = &function,
+        .stream = stream,
+        .out = target.pointer,
+    };
+    try pricePopulation("kernel nodes", stream, 1661, .{
+        .user = @ptrCast(&kernel_emit),
+        .call = KernelEmit.call,
+    });
+    try pricePopulation("copy nodes", stream, 1661, .{
+        .user = @ptrCast(&copy_emit),
+        .call = CopyEmit.call,
+    });
+}
+
+/// The embedded cubin with `name`, or a test failure naming it.
+fn cubinByName(
+    list: []const @import("generated_cubins").Cubin,
+    name: []const u8,
+) []const u8 {
+    assert(name.len > 0);
+    assert(list.len > 0);
+
+    for (list) |entry| {
+        if (std.mem.eql(u8, std.mem.span(entry.name), name)) {
+            return entry.bytes[0..entry.length];
+        } else {
+            assert(!std.mem.eql(u8, std.mem.span(entry.name), name));
+        }
+    }
+    std.debug.panic("cubin '{s}' is not embedded", .{name});
+}

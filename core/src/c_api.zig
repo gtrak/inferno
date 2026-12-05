@@ -473,6 +473,7 @@ test {
     _ = @import("hw/api.zig").cuda_context;
     _ = @import("hw/api.zig").cuda_driver;
     _ = @import("hw/dl.zig");
+    _ = @import("hw/graph.zig");
     _ = @import("hw/kernel.zig");
     _ = @import("hw/load_session.zig");
     _ = @import("hw/pcie_link.zig");

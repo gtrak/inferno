@@ -6,7 +6,15 @@ The pattern in every item below is the same: **we kept the simple correct thing 
 
 ---
 
-## 1. Host-side per-layer dispatch, no CUDA graph — **40 % of the step**
+## 1. Host-side per-layer dispatch, no CUDA graph — **CORRECTED BY MEASUREMENT (stage 86): worth ~0.83 ms, not 28.8 ms**
+> **The original claim was wrong.** A route audit shows the 48 per-layer waits end **before** the device finishes that layer in **47 of 48** cases — **the host is already ahead by
+> ~1.2 ms/layer, and the step is paced by the device.** The 28.8 ms "not kernels" is overlapped host time, not removable wall. With the graph driver surface built, a per-token capture
+> measures **capture+instantiate 1.45 ms** against **replay 3.4 µs**, so a per-token graph is worth **~0.83 ms**; the full 2.8 ms needs **parameter-invariant kernels** so one capture
+> replays across tokens. And copy nodes cost **2.18–2.65 ms at every launch**, so the tier's fetch must stay outside any graph.
+>
+> **What this leaves:** the step is device-bound, so the real levers are the **fetch's 18.4 ms exposed** and the **42.27 ms of kernels** — R3/I-109 and the kernel families, in that order.
+
+### Original entry (kept for the record)
 - **Cost:** the step is `42.27 kernels + 17.3 fetch exposed + 2.9 launch + ~8.6 other host` = 71.08 ms; **28.8 ms is not kernels**. Every kernel win fails to reach the wall: I-096 removed 12.7 ms of kernel time with the step flat; stage 78 removed 0.78 ms of hyper time and 0.61 ms reached the step.
 - **Change to:** device-side dispatch (route + hit list on the device) and **one captured graph per token**. Numerics-neutral.
 - **Unblocks:** every kernel investment on the board, plus the graph lever priced at 3.85 ms.
