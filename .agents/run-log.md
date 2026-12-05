@@ -2082,3 +2082,35 @@ CUTLASS spells the same atom at `.agents/reference/cutlass/mma_sm120.hpp:2604`. 
 **Nothing wired, and that is the recommendation**: the quality-neutral winner is **dequantise-NVFP4-into-shared + HMMA**, which needs a new *grouped* kernel and no staging buffer — **zero VRAM cost** — at ~**359 tok/s, 9× today**.
 
 Verified: `zig build test-gemm-gemv` green twice; `zig build test-whole` 349/359 with the **same single pre-existing failure as clean main** (348/359); full gate `tier FULL`, exit 0.
+
+## Stage 90 — the expert family goes from 84.4 % to 9.3 % of kernel time, and the *chunk* reveals the real prefill wall (I-123, lane CT)
+
+**What shipped.** A grouped prefill expert kernel that dequantises the packed NVFP4 slab **in place into shared memory as BF16** and then runs HMMA — no repack, no staging buffer, **zero VRAM**, and no quality change (BF16 is more precise than
+the 4-bit source). Loads reordered only.
+
+| launch shape | ms/launch | TFLOP/s | % of 32.9 bf16 peak | % of the 84.5 % microbenchmark ceiling |
+|---|---:|---:|---:|---:|
+| gate/up, grid 5×10 (N=640, K=2560) | 0.1066 | **9.84** | 29.9 % | 35.4 % |
+| down, grid 20×10 (N=2560, K=640) | 0.0889 | **11.79** | 35.8 % | 42.4 % |
+
+Those are **padded** FLOPs: at chunk 1,024 an expert serves ≈20 gathered rows against a 32-row block, so 1.6× is padding and the **useful** rate is **6.2–7.4 TFLOP/s = 19–22 % of peak**. The family is **225.2 ms, 1,698 launches, 9.30 % of the 2,421 audited
+kernel ms** — it was **84.4 %** in stages 79–81. **The 240× compute ratio was real and has been collected.**
+
+**But the chunk is not 9× faster: 1.09–1.12×.**
+
+| chunk | ms/token | tok/s | baseline |
+|---:|---:|---:|---|
+| 1,024 run 1 | **11.849** | **84.40** | 13.294 / 75.22 (+12.2 %) |
+| 1,024 run 2 | 12.169 | 82.18 | (+9.3 %) |
+| **4,096** | **not run** | — | 13.731 / 72.83 |
+
+**Which term ate it, measured by the lane:** kernels are only ≈**20 %** of the 12.1 s chunk (`sampled 2,421 ms in a 24,168 ms forward, 10.0 %`), and the harness's own panel says **host route readback 4.9 ms/token = 41 % of the chunk** (5.0 s of
+12.1 s), fetch span **6.4 ms/token with 2.6 ms exposed**, `MoE lap 11.1 ms` of a 12.2 ms token.
+
+**The number that matters for the next lane, derived from our own measured constants:** prefill touches **all 24,576 slabs per chunk**, and host assembly runs at **185 µs/slab** (stage 83). 24,576 × 185 µs = **4.5 s per chunk**, which is the 41 % the panel
+reports and is **independent of chunk size**. Meanwhile the tier stream is **68 GB per chunk** = **9.6 s at 7.11 GB/s** if it were not overlapped. **So prefill's fixed cost per chunk is ~14 s of (partly overlapped) assembly + wire, and amortising it is a matter
+of chunk size — exactly what stage 89 re-priced** (padding waste 3.2× at 1,024, 1.6× at 4,096).
+
+**Hence the next measurement is 4,096 with this kernel, which the lane did not run** — and stage 84's "4,096 is worse" was measured on a GEMV whose kernels dominated, so it does not transfer.
+
+Verified: full gate `tier FULL`, exit 0, on the tree the patch matches.

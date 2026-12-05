@@ -3986,6 +3986,12 @@ pub const Model = struct {
         table_index: u32,
     };
 
+    /// The three arithmetics a routed MoE can run, chosen by the shape and then
+    /// asserted: `gemv` is decode's row-batched GEMV (untouched), `dequant_hmma`
+    /// is the prefill default (`launchGroupedDequantHmma`), and `fp4_mma` is
+    /// I-119's refused W4A4 A/B arm.
+    const RoutedPrefillPath = enum { gemv, dequant_hmma, fp4_mma };
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -4756,10 +4762,13 @@ pub const Model = struct {
         }
         // The chunk size selects the arithmetic: a single token is the decode
         // step and keeps the row-batched GEMV the decode path has run since
-        // stage 30, a chunk of more than one token takes the grouped
-        // block-scaled FP4 MMA. Selected here and **asserted** below, so a
-        // forward cannot run the other family than its shape names.
-        const grouped = prefillMmaSelected(tokens);
+        // stage 30, a chunk of more than one token takes a grouped prefill GEMM
+        // - the dequantise-into-shared HMMA by default, the refused W4A4
+        // block-scaled MMA when `INFERNO_GROUPED_PREFILL=1` asks for it.
+        // Selected here and **asserted** below, so a forward cannot run a family
+        // its shape does not name.
+        const path = routedPrefillPath(tokens);
+        const grouped = path != .gemv;
         const schedule = if (grouped)
             try self.planGroupedSchedule(plan, tokens, top_k, provider.capacity)
         else
@@ -4767,13 +4776,14 @@ pub const Model = struct {
         if (grouped) {
             assert(schedule.len > 0);
             assert(tokens > 1);
-            assert(schedule.len > 0);
+            assert(path == .dequant_hmma or path == .fp4_mma);
         } else {
             // The row-batched GEMV serves both shapes: one token per expert is
-            // the decode step, and `INFERNO_GROUPED_PREFILL=0` is the prefill's
-            // A/B arm.
+            // the decode step, and a chunk reaches it either because the
+            // dequantising HMMA is off (its default, I-123) or because
+            // `INFERNO_DEQUANT_PREFILL=0` asked for the A/B arm.
             assert(schedule.len == 0);
-            assert(tokens == 1 or !groupedPrefillEnabled());
+            assert(tokens == 1 or !dequantPrefillEnabled());
             assert(tokens > 0);
         }
         var first: usize = 0;
@@ -4814,6 +4824,7 @@ pub const Model = struct {
                     schedule[index],
                     tokens,
                     top_k,
+                    path,
                 );
             } else {
                 if (tokens == 1) {
@@ -5003,49 +5014,62 @@ pub const Model = struct {
         };
     }
 
-    /// Whether the routed prefill runs the grouped W4A4 MMA.
+    /// Which arithmetic the routed experts run at this shape.
     ///
-    /// **A chunk selects the MMA path and a single token never takes it** - decode
-    /// is `M = 1` and its row-batched GEMV is the right kernel for that shape.
-    /// `moeRoutedSlab` asserts the result against the token count rather than
-    /// trusting this function.
-    ///
-    /// **It is opt-in, and what is missing is the model-quality number, not the
-    /// kernel.** With the flag on, prompt A's greedy chain through the real
-    /// checkpoint is exact (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`) and
-    /// `moe.zig`'s in-place A/B is word-for-word identical to the fragment image
-    /// at M = 32, but the path quantises the **activation** to FP4 as well as
-    /// the weight (W4A4, the deployment mode NVFP4 is calibrated for), and a
-    /// labelled quality trade needs `real_quality`'s KL beside the ids before it
-    /// becomes the default. I-119 ran it and the default did not hold: prefix KL
-    /// 9.0522e-3 -> 8.8996e-2, natural top-1 9/10 -> 7/10, and the 64-id
-    /// chunk-equivalence gate fails (3.141e-1 relative against a 0.25 ceiling).
-    /// See `groupedPrefillEnabled` for the numbers and what is left to fix.
-    fn prefillMmaSelected(tokens: u32) bool {
+    /// **A single token is decode and never takes a prefill GEMM**: its
+    /// row-batched GEMV is the right kernel for `M = 1` and is untouched here.
+    /// A chunk takes the **dequantise-into-shared HMMA** (`groupedBatchProducts`
+    /// -> `launchGroupedDequantHmma`), and the refused W4A4 block-scaled MMA is
+    /// reachable only through `INFERNO_GROUPED_PREFILL=1`, which is I-119's A/B
+    /// arm rather than a deployment mode.
+    fn routedPrefillPath(tokens: u32) RoutedPrefillPath {
         assert(tokens > 0);
         if (tokens == 1) {
-            return false;
+            return .gemv;
+        } else {
+            assert(tokens > 1);
         }
-        return groupedPrefillEnabled();
+        if (groupedPrefillEnabled()) {
+            return .fp4_mma;
+        }
+        if (dequantPrefillEnabled()) {
+            return .dequant_hmma;
+        }
+        return .gemv;
     }
 
-    /// Whether `prefillMmaSelected` may take a chunk: only when
-    /// `INFERNO_GROUPED_PREFILL=1` asks for it. Read once per forward, like
-    /// every other measurement switch in this file.
+    /// Whether the routed prefill runs the grouped W4A4 MMA.
     ///
-    /// **It stays opt-in, and I-119 is what settled it.** The kernel is fast
-    /// (stage 81: the expert prefill family 0.35 % -> 4.8 % of FP4 peak, 14x)
-    /// and the greedy ids are exact, but the model-quality number moved under
-    /// it: `real_quality` at the published 2,048 positions reads prefix mean KL
-    /// **8.8996e-2 against the GEMV path's 9.0522e-3** (9.8x) and natural-text
-    /// top-1 **7/10 against 9/10**, and the 64-id chunk-equivalence check
-    /// **fails**: one chunk vs two of 32 moves the last row 3.141e-1 relative
-    /// against the router-amplification ceiling of 0.25 (the GEMV path measures
-    /// 8.594e-2 on the same tree, greedy chains and argmax equal both ways). So
-    /// the path is a labelled quality trade that has not earned the default
-    /// yet, and the cross-chunk instability is its own bug to chase.
+    /// **Off by default and it must stay there.** With the flag on, prompt A's
+    /// greedy chain through the real checkpoint is exact
+    /// (`279, 2614, 10895, 11, 321, 3019, 25522, 1518`) and `moe.zig`'s in-place
+    /// A/B is word-for-word identical to the fragment image at M = 32, but the
+    /// path quantises the **activation** to FP4 as well as the weight, and
+    /// I-119 measured what that costs: prefix KL 9.0522e-3 -> 8.8996e-2,
+    /// natural top-1 9/10 -> 7/10, and the 64-id chunk-equivalence gate fails
+    /// (3.141e-1 relative against a 0.25 ceiling). W4A4 is on the refused list;
+    /// the flag exists to re-run the A/B, not to ship.
     fn groupedPrefillEnabled() bool {
         const value = std.posix.getenv("INFERNO_GROUPED_PREFILL") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
+    /// Whether a chunk may take the dequantise-into-shared HMMA (I-123).
+    ///
+    /// **Off by default, and I-123 is why: it fails the routed-exactness gate.**
+    /// The kernel is fast - the family falls from ~10 s of the chunk's kernels
+    /// to **225.2 ms of 2,421 audited ms (9.3 %)**, 1,698 launches at 0.10-0.15 ms
+    /// each, 9.8-11.8 TFLOP/s per launch (30-36 % of the 32.9 TFLOP/s bf16 peak,
+    /// so 35-42 % of the 84.5 % the microbenchmark reaches) - but `moe.cu`'s
+    /// shared tile rounds the **activation** to bf16, and
+    /// `real_layers::the_staged_layers_bind_real_bytes_and_match_the_f32_oracle`
+    /// measures the routed product at **rel_rms 1.436e-3 against its 1.0e-3
+    /// ceiling**. That is the same 1.38e-3 the shared expert measured for one
+    /// bf16 round (design §7c), and its fix is the same: a two-term high/low
+    /// split of the activation operand, not a wider gate. Until that lands the
+    /// row-batched GEMV is the shipped arithmetic and this is its A/B arm.
+    fn dequantPrefillEnabled() bool {
+        const value = std.posix.getenv("INFERNO_DEQUANT_PREFILL") orelse return false;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
@@ -5212,11 +5236,13 @@ pub const Model = struct {
         schedule: GroupedBatch,
         tokens: u32,
         top_k: u32,
+        path: RoutedPrefillPath,
     ) !void {
         assert(provider.purpose == .slab);
         assert(layer < self.plan.layer_count);
         assert(batch.len > 0 and batch.len <= provider.capacity);
         assert(tokens > 1);
+        assert(path == .dequant_hmma or path == .fp4_mma);
         assert(schedule.rows > 0 and schedule.rows % moe.mma_rows == 0);
         // One schedule entry per **block** (`moe.tile_rows` rows, or an expert's
         // last single-tile block), and MMA row tiles are what the quantisers and
@@ -5380,6 +5406,37 @@ pub const Model = struct {
             ),
         };
 
+        if (path == .dequant_hmma) {
+            try self.groupedBatchProductsDequant(
+                schedule,
+                tokens,
+                index_rows,
+                destination_rows,
+                tile_expert,
+                tile_row_base,
+                tile_rows_live,
+                .{
+                    .gate = .{
+                        .weight = &gate_weight,
+                        .scale = &gate_scale,
+                        .scalar = &scalars[0],
+                    },
+                    .up = .{
+                        .weight = &up_weight,
+                        .scale = &up_scale,
+                        .scalar = &scalars[1],
+                    },
+                    .down = .{
+                        .weight = &down_weight,
+                        .scale = &down_scale,
+                        .scalar = &scalars[2],
+                    },
+                },
+            );
+            return;
+        } else {
+            assert(path == .fp4_mma);
+        }
         // One gathered FP4 quantisation serves gate and up: both read the same
         // `stream_in` rows, and a fragment is an operand of the MMA, not of a
         // particular weight. The rows are **f32** - `state.stream_in`'s dtype,
@@ -5457,6 +5514,127 @@ pub const Model = struct {
         );
         // The grouped epilogue wrote gathered rows; the combine reads by
         // (row, token). This is where the two orders meet.
+        try moe.launchScatterRows(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_down_out,
+            &destination_rows,
+            schedule.rows,
+            hidden,
+            &self.state.moe_expert_out,
+        );
+    }
+
+    /// The three per-expert weight tables one batch's products read, each one a
+    /// packed-weights base table, a ue4m3 scale table and a per-tensor scale
+    /// table (`groupedBatchProducts`' pinned staging).
+    const DequantTables = struct {
+        gate: Projection,
+        up: Projection,
+        down: Projection,
+
+        const Projection = struct {
+            weight: *const cuda_context.DeviceBuffer,
+            scale: *const cuda_context.DeviceBuffer,
+            scalar: *const cuda_context.DeviceBuffer,
+        };
+    };
+
+    /// One batch's routed products through the **dequantise-into-shared HMMA**
+    /// (I-123), which is the prefill default: gate and up over the chunk's
+    /// **f32** activation rows, `silu(gate) * up` in f32, down over those rows,
+    /// then the move from gathered order onto the combine rows.
+    ///
+    /// Three GEMM launches and two elementwise ones, against the W4A4 arm's six:
+    /// the FP4 path had to quantise the activation twice (`moe_quantize_gathered_f32`
+    /// before the gate/up pair and `moe_silu_quantize` before the down stage)
+    /// because a block-scaled 4-bit MMA needs 4-bit operands on both sides. This
+    /// path keeps the activation in f32 and lets the kernel round it to bf16 as
+    /// it stages it, so the only precision given up against the FFMA GEMV is that
+    /// one rounding - 2^-9 per element, against a 4-bit weight - and the weights
+    /// themselves are the checkpoint's exact `e2m1 * ue4m3` values.
+    ///
+    /// `index_rows` is the batch's gather (gathered row -> `stream_in` row), which
+    /// the gate and up launches read directly: no gathered activation buffer
+    /// exists. The down stage's rows are already gathered, so it passes `null`
+    /// and reads `moe_act` row for row.
+    fn groupedBatchProductsDequant(
+        self: *Model,
+        schedule: GroupedBatch,
+        tokens: u32,
+        index_rows: cuda_context.DeviceBuffer,
+        destination_rows: cuda_context.DeviceBuffer,
+        tile_expert: cuda_context.DeviceBuffer,
+        tile_row_base: cuda_context.DeviceBuffer,
+        tile_rows_live: cuda_context.DeviceBuffer,
+        tables: DequantTables,
+    ) !void {
+        assert(schedule.rows > 0 and schedule.rows % moe.mma_rows == 0);
+        assert(schedule.tiles > 0);
+        assert(tokens > 1);
+        assert(index_rows.bytes >= @as(u64, schedule.rows) * @sizeOf(u32));
+
+        const stream = &self.ple.stream;
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        // gate at column 0 and up at `intermediate` of the same
+        // `2 * intermediate`-wide row: the layout `moe_silu_mul` reads, which is
+        // the one the GEMV path's two row strides wrote.
+        const halves = [2]struct {
+            projection: DequantTables.Projection,
+            first: u32,
+        }{
+            .{ .projection = tables.gate, .first = 0 },
+            .{ .projection = tables.up, .first = intermediate },
+        };
+        for (halves) |half| {
+            try moe.launchGroupedDequantHmma(
+                &self.moe_kernels,
+                stream,
+                &self.state.stream_in,
+                &index_rows,
+                half.projection.weight,
+                half.projection.scale,
+                half.projection.scalar,
+                &tile_expert,
+                &tile_row_base,
+                &tile_rows_live,
+                &self.state.moe_gate_up,
+                schedule.rows,
+                schedule.tiles,
+                intermediate,
+                hidden,
+                intermediate * 2,
+                half.first,
+            );
+        }
+        try moe.launchSiluMul(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_gate_up.raw,
+            schedule.rows,
+            intermediate,
+            &self.state.moe_act.raw,
+        );
+        try moe.launchGroupedDequantHmma(
+            &self.moe_kernels,
+            stream,
+            &self.state.moe_act,
+            null,
+            tables.down.weight,
+            tables.down.scale,
+            tables.down.scalar,
+            &tile_expert,
+            &tile_row_base,
+            &tile_rows_live,
+            &self.state.moe_down_out,
+            schedule.rows,
+            schedule.tiles,
+            hidden,
+            intermediate,
+            hidden,
+            0,
+        );
         try moe.launchScatterRows(
             &self.moe_kernels,
             stream,

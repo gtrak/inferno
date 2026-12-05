@@ -1544,4 +1544,323 @@ moe_silu_split_bf16(const float *__restrict__ gate_up, int rows,
     }
 }
 
+// ---------------------------------------------------------------------------
+// 11. The grouped prefill expert kernel: dequantise the packed slab into
+// shared memory as bf16, then HMMA over the chunk's gathered rows (I-123).
+//
+// The route this replaces (`moe_grouped_gemm_inplace`) runs `OMMA.SF`, which
+// needs 4-bit operands on **both** sides: the activation is quantised to FP4 as
+// well as the weight, and that W4A4 trade is refused (I-119: prefix KL 9.0522e-3
+// -> 8.8996e-2). A 4-bit weight beside a bf16 activation has no block-scaled MMA
+// on this ISA, so the weight is materialised instead: the checkpoint's packed
+// bytes are copied **in place** into shared memory and expanded to bf16 there,
+// where one e2m1 nibble times one ue4m3 scale needs six mantissa bits and bf16's
+// eight hold it exactly. Nothing is rewritten on the device and no staging tensor
+// is allocated, so the route costs **zero VRAM** and its product is the same
+// numbers the FFMA GEMV forms, rounded once to bf16.
+//
+// The dequantisation rate is the whole question for this route, so the schedule
+// is chosen around it: a weight element dequantised once is amortised by the
+// **rows of the block** (32), and the 64-column strip is what one block's shared
+// memory can hold at two stages. `dq_n_block` is 128 columns, so a row tile's
+// weight strip is fetched 5 times for a 640-column projection rather than once
+// per 64-column MMA tile - and the block's `dq_cols_per_warp` strip is what two
+// warps share.
+// ---------------------------------------------------------------------------
+
+// One block: 32 gathered rows (two MMA row tiles) x 128 output columns.
+constexpr int dq_n_block = 128;
+constexpr int dq_rows = 2 * omma_m;
+constexpr int dq_threads = 128;
+constexpr int dq_warps = dq_threads / warp_size;
+constexpr int dq_warps_per_row_tile = 2;
+constexpr int dq_cols_per_warp = dq_n_block / dq_warps_per_row_tile;
+constexpr int dq_n_tiles = dq_cols_per_warp / hmma_n;
+// One stage is one 64-deep contraction: four ue4m3 scale bytes per column,
+// 16 B-aligned packed rows and 8 B-aligned shared reads.
+constexpr int dq_k_stage = omma_k;
+constexpr int dq_k_steps = dq_k_stage / hmma_k;
+constexpr int dq_row_elements = dq_k_stage + 8;
+// 4-float (16 B) apart: a 16 B cp.async into this tile needs the row
+// base itself 16-byte aligned, so the stride is a multiple of four floats.
+constexpr int dq_a_row_elements = dq_k_stage + 4;
+constexpr int dq_stages = 2;
+constexpr int dq_scale_blocks = dq_k_stage / nvfp4_block_k;
+constexpr int dq_a_chunks = dq_rows * (dq_k_stage * 4 / 16);
+
+static_assert(dq_threads == dq_warps * warp_size, "one warp per (row, column) pair");
+static_assert(dq_n_block == dq_warps_per_row_tile * dq_cols_per_warp);
+static_assert(dq_cols_per_warp % hmma_n == 0, "a warp's columns are whole MMA tiles");
+static_assert(dq_row_elements % 8 == 0, "16 B alignment of a bf16 weight row");
+static_assert(dq_k_stage == dq_k_steps * hmma_k);
+static_assert(dq_scale_blocks == 4, "one ue4m3 scale word per column per stage");
+static_assert(dq_a_chunks == 4 * dq_threads, "four 16 B activation chunks per thread");
+static_assert(dq_rows == inplace_m_tiles * omma_m,
+              "the block's rows are the in-place grouped GEMM's two MMA row tiles");
+
+// The e2m1 grid, both signs, as a 16-entry float table in **shared memory**
+// (code & 7 is the magnitude, bit 3 the sign). A `constexpr` table indexed by a
+// runtime code lands in local memory - the first build of this kernel carried
+// 192 STL/LDL and a 32 B stack frame - and a shared table is conflict-free here
+// because every entry is a distinct bank and two lanes at the same entry are a
+// broadcast.
+__device__ __forceinline__ void dq_build_magnitude(float *table, int thread) {
+    constexpr float signed_magnitude[16] = {0.f,   0.5f, 1.f,  1.5f, 2.f,  3.f,
+                                            4.f,   6.f,  -0.f, -0.5f, -1.f, -1.5f,
+                                            -2.f,  -3.f, -4.f, -6.f};
+    if (thread < 16) {
+        table[thread] = signed_magnitude[thread];
+    }
+}
+
+// Two adjacent bf16 (k, k+1) of an f32 activation row, rounded once.
+__device__ __forceinline__ uint32_t dq_f32_pair(const float *row, int k) {
+    const float2 pair = *reinterpret_cast<const float2 *>(row + k);
+    const __nv_bfloat162 value = __floats2bfloat162_rn(pair.x, pair.y);
+    return *reinterpret_cast<const uint32_t *>(&value);
+}
+
+// Two nibbles of one byte of the packed stream as one bf16 pair, scaled. The
+// product of an e2m1 magnitude with a ue4m3 scale needs six mantissa bits, so
+// the bf16 pair is the exact value: no rounding is introduced here.
+__device__ __forceinline__ uint32_t dq_bf16_pair(uint32_t byte,
+                                                 const float *magnitude,
+                                                 float scale) {
+    const float low = magnitude[byte & 0xfu] * scale;
+    const float high = magnitude[(byte >> 4) & 0xfu] * scale;
+    const __nv_bfloat162 value = __floats2bfloat162_rn(low, high);
+    return *reinterpret_cast<const uint32_t *>(&value);
+}
+
+// Four bf16 pair words straight into shared memory. The explicit store keeps
+// the dequantised words in registers: a `uint4` store of a value built here
+// otherwise goes through a local-memory staging slot.
+__device__ __forceinline__ void dq_store_u32x4(__nv_bfloat16 *destination,
+                                               uint32_t w0, uint32_t w1,
+                                               uint32_t w2, uint32_t w3) {
+    const uint32_t address =
+        static_cast<uint32_t>(__cvta_generic_to_shared(destination));
+    asm volatile(
+        "st.shared.v4.b32 [%0], {%1, %2, %3, %4};\n" ::"r"(address), "r"(w0),
+        "r"(w1), "r"(w2), "r"(w3));
+}
+
+// One column's 64 weights: 32 packed bytes and four ue4m3 scale bytes, expanded
+// to 64 bf16 in the shared tile. The nibble at byte `b`, bits 0..3 is k = 2b and
+// the high nibble k = 2b + 1, which is `pack_nvfp4.zig`'s packing order. One
+// scale block is 16 weights: two packed words, eight bf16 pairs, 32 B - two
+// 16 B stores.
+__device__ __forceinline__ void dq_expand_column(const uint4 *packed,
+                                                uint32_t scale_word,
+                                                const float *magnitude,
+                                                __nv_bfloat16 *destination) {
+    const uint32_t *words = reinterpret_cast<const uint32_t *>(packed);
+#pragma unroll
+    for (int block = 0; block < dq_scale_blocks; ++block) {
+        const float scale = e4m3_decode((scale_word >> (8 * block)) & 0xffu);
+#pragma unroll
+        for (int word = 0; word < 2; ++word) {
+            const uint32_t nibbles = words[2 * block + word];
+            dq_store_u32x4(destination + (2 * block + word) * 8,
+                           dq_bf16_pair(nibbles, magnitude, scale),
+                           dq_bf16_pair(nibbles >> 8, magnitude, scale),
+                           dq_bf16_pair(nibbles >> 16, magnitude, scale),
+                           dq_bf16_pair(nibbles >> 24, magnitude, scale));
+        }
+    }
+}
+
+// The block's shared memory: two bf16 weight stages, two packed stages (a stage
+// of packed bytes is 16x smaller than the tile it expands to, so copying one and
+// expanding it is the whole pipeline), and two f32 activation stages.
+struct DqShared {
+    float magnitude[16];
+    __nv_bfloat16 b_tile[dq_stages][dq_n_block * dq_row_elements];
+    uint4 b_packed[dq_stages][dq_n_block * 2];
+    uint32_t b_scale[dq_stages][dq_n_block];
+    float a_tile[dq_stages][dq_rows * dq_a_row_elements];
+};
+
+// The byte count `moe.zig` passes as dynamic shared memory. The two are written
+// out arithmetically on the Zig side, so the sum is spelled here as well and
+// checked against the layout: a struct that grew a member must fail the build
+// rather than silently overrun the allocation.
+constexpr int dq_stage_bytes = dq_n_block * dq_row_elements * 2 +
+                              dq_n_block * 2 * 16 + dq_n_block * 4 +
+                              dq_rows * dq_a_row_elements * 4;
+constexpr int dq_magnitude_bytes = 16 * 4;
+constexpr int dq_shared_bytes =
+    dq_stages * dq_stage_bytes + dq_magnitude_bytes;
+static_assert(sizeof(DqShared) == dq_shared_bytes,
+              "the shared layout is two stages of the arithmetic sum, plus the"
+              " 16-entry magnitude table");
+static_assert(dq_shared_bytes <= 100 * 1024,
+              "the block's shared tile must fit the SM's default carve");
+
+extern "C" __global__ void __launch_bounds__(dq_threads)
+moe_grouped_dequant_hmma(const float *__restrict__ x,
+                         const uint32_t *__restrict__ row_index,
+                         const int64_t *__restrict__ expert_weight,
+                         const int64_t *__restrict__ expert_scale,
+                         const float *__restrict__ expert_scale2,
+                         const int *__restrict__ tile_expert,
+                         const int *__restrict__ tile_row_base,
+                         const int *__restrict__ tile_rows_live,
+                         float *__restrict__ c, int n_cols, int k_cols,
+                         int c_row_stride, int c_first) {
+    extern __shared__ __align__(16) char dq_smem[];
+    DqShared &smem = *reinterpret_cast<DqShared *>(dq_smem);
+
+    const int thread = threadIdx.x;
+    const int lane = thread % warp_size;
+    const int warp = thread / warp_size;
+    const int expert = tile_expert[blockIdx.y];
+    if (expert < 0) {
+        return;
+    }
+    const int rows_live = tile_rows_live[blockIdx.y];
+    const int row_base = tile_row_base[blockIdx.y];
+    const int n_first = blockIdx.x * dq_n_block;
+    const int k_stages = k_cols / dq_k_stage;
+    dq_build_magnitude(smem.magnitude, thread);
+
+    const char *weight_base = reinterpret_cast<const char *>(
+        static_cast<uintptr_t>(expert_weight[expert]));
+    const char *scale_base = reinterpret_cast<const char *>(
+        static_cast<uintptr_t>(expert_scale[expert]));
+    const float scale2 = expert_scale2[expert];
+    const int64_t packed_row_bytes = k_cols / 2;
+    const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
+    // This thread's column, and the eight 16 B activation chunks the block
+    // copies per stage (four per thread over 32 rows).
+    const int64_t weight_column = n_first + thread;
+    const int a_row_stride = dq_a_row_elements;
+
+    // One stage's copies: this thread's 32 packed bytes and four scale bytes,
+    // then its four activation chunks.
+    auto prefetch = [&](int stage) {
+        const int slot = stage % dq_stages;
+        const int64_t k_byte = static_cast<int64_t>(stage) * (dq_k_stage / 2);
+        const int64_t source = weight_column * packed_row_bytes + k_byte;
+        uint4 *packed = &smem.b_packed[slot][thread * 2];
+        cp_async16(packed, weight_base + source);
+        cp_async16(packed + 1, weight_base + source + 16);
+        cp_async4(&smem.b_scale[slot][thread],
+                  scale_base + weight_column * scale_row_bytes +
+                      static_cast<int64_t>(stage) * dq_scale_blocks);
+        const int64_t column_base = static_cast<int64_t>(stage) * dq_k_stage;
+#pragma unroll
+        for (int index = 0; index < 4; ++index) {
+            const int chunk = thread + index * dq_threads;
+            const int row = chunk / 16;
+            const int element = (chunk % 16) * 4;
+            const uint32_t gathered = static_cast<uint32_t>(row_base + row);
+            const uint32_t token =
+                row_index == nullptr ? gathered : row_index[gathered];
+            const bool live = row < rows_live && token != row_invalid;
+            cp_async16_pred(&smem.a_tile[slot][row * a_row_stride + element],
+                            x + static_cast<int64_t>(token) * k_cols +
+                                column_base + element,
+                            live);
+        }
+    };
+
+    float acc[dq_n_tiles][4];
+#pragma unroll
+    for (int n_tile = 0; n_tile < dq_n_tiles; ++n_tile) {
+#pragma unroll
+        for (int value = 0; value < 4; ++value) {
+            acc[n_tile][value] = 0.f;
+        }
+    }
+
+    if (k_stages > 0) {
+        prefetch(0);
+    }
+    cp_async_commit();
+    if (k_stages > 1) {
+        prefetch(1);
+    }
+    cp_async_commit();
+
+    const int row_tile = warp / dq_warps_per_row_tile;
+    const int column_half = warp % dq_warps_per_row_tile;
+    const int row_low = row_tile * hmma_m + lane / 4;
+    const int row_high = row_low + hmma_m / 2;
+    const int column_quad = 2 * (lane % 4);
+    const int warp_column = column_half * dq_cols_per_warp;
+
+    for (int stage = 0; stage < k_stages; ++stage) {
+        const int slot = stage % dq_stages;
+        // One group in flight is the next stage's copies; this one is complete.
+        cp_async_wait<1>();
+        __syncthreads();
+        // The previous stage's MMA is done with `slot` (every warp reached this
+        // barrier after it), so the packed bytes expand into it now.
+        dq_expand_column(&smem.b_packed[slot][thread * 2],
+                         smem.b_scale[slot][thread], smem.magnitude,
+                         smem.b_tile[slot] + thread * dq_row_elements);
+        __syncthreads();
+
+        const __nv_bfloat16 *b_tile = &smem.b_tile[slot][0];
+        const float *a_tile = &smem.a_tile[slot][0];
+        const float *a_low = a_tile + row_low * a_row_stride;
+        const float *a_high = a_tile + row_high * a_row_stride;
+#pragma unroll
+        for (int step = 0; step < dq_k_steps; ++step) {
+            const int k_low = step * hmma_k + column_quad;
+            const uint32_t a_words[4] = {
+                dq_f32_pair(a_low, k_low),
+                dq_f32_pair(a_high, k_low),
+                dq_f32_pair(a_low, k_low + 8),
+                dq_f32_pair(a_high, k_low + 8),
+            };
+#pragma unroll
+            for (int n_tile = 0; n_tile < dq_n_tiles; ++n_tile) {
+                const __nv_bfloat16 *b_row =
+                    b_tile + (warp_column + n_tile * hmma_n + lane / 4) *
+                                 dq_row_elements;
+                hmma_bf16(acc[n_tile], a_words, bf16_pair(b_row, k_low),
+                          bf16_pair(b_row, k_low + 8));
+            }
+        }
+        // **After** the MMA, never before: a stage's packed bytes and activation
+        // tile are reused by the copy two stages later, and every warp reads the
+        // whole activation tile, so issuing that copy earlier overwrote bytes
+        // this stage was still multiplying (the first build of this kernel did
+        // exactly that and read ~1.0 relative against its own oracle). The copy
+        // still has a whole stage - the next dequantisation and MMA - to land.
+        __syncthreads();
+        if (stage + 2 < k_stages) {
+            prefetch(stage + 2);
+        }
+        // Unconditional, so the wait above always refers to the same offset in
+        // the tail where nothing is prefetched.
+        cp_async_commit();
+    }
+
+    // Epilogue: the per-tensor weight scale, the caller's row stride and column
+    // offset (the routed gate/up pair writes both halves of one `[gate | up]`
+    // row), and the gathered rows this block's tiles own.
+    const int row_low_gathered = row_base + row_low;
+    const int row_high_gathered = row_base + row_high;
+    const int column = n_first + warp_column + column_quad;
+#pragma unroll
+    for (int n_tile = 0; n_tile < dq_n_tiles; ++n_tile) {
+        const int n = column + n_tile * hmma_n;
+        if (row_low < rows_live) {
+            float *destination = c +
+                static_cast<int64_t>(row_low_gathered) * c_row_stride + c_first + n;
+            destination[0] = acc[n_tile][0] * scale2;
+            destination[1] = acc[n_tile][1] * scale2;
+        }
+        if (row_high < rows_live) {
+            float *destination = c +
+                static_cast<int64_t>(row_high_gathered) * c_row_stride + c_first + n;
+            destination[0] = acc[n_tile][2] * scale2;
+            destination[1] = acc[n_tile][3] * scale2;
+        }
+    }
+}
+
 } // namespace
