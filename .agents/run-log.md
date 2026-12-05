@@ -1912,3 +1912,39 @@ not the largest chunk that fits.
 
 **Where prefill now stands:** compute-bound at **~75 tok/s**, with the MoE lap 11.8 ms of the chunk and the grouped MMA still **opt-in** (`INFERNO_GROUPED_PREFILL=1`, 4.8 % of peak,
 weight-bytes-bound at ~160 GB/s). The next prefill levers are therefore *compute*: flip the grouped MMA on (it needs only a KL run), and take the 2.5 s of host route readback out of the chunk.
+
+## Stage 85 — the chunk optimum ships; the grouped MMA is **not** adoptable, and it is a W4A4 trade we refused (I-119, lane CO)
+
+**Chunk policy shipped: the loader chooses the optimum, not the ceiling.**
+```
+shard plan: the chunk is derived from each rank's room, capped at the 1024-token measured optimum (ceiling 4096); INFERNO_CHUNK_TOKENS=N pins it
+loaded: forward arena: 957362176 B at 1024 tokens (the measured throughput optimum, not the ceiling; ceiling 4096), 888832 B/token,
+        saturating: 47198208 B once, of the 1193537536 B state carve
+```
+Measured at the loader-derived 1,024: **13.3999 ms/token = 74.63 tok/s** (p10 13.3670 / p90 13.4330), **0.80 % off the pinned optimum** and inside the same run's spread — the
+structural conclusion reproduces: fetch fully hidden, forward compute-bound, MoE lap 11.8 ms.
+
+**The grouped MMA default does NOT flip, and the reason is bigger than a missing KL run.** Same tree, same box, `real_quality` at 2,048, chunk 66, arms differing only by
+`INFERNO_GROUPED_PREFILL` (the **off** arm reproducing `9.0522e-3` exactly is what identifies the arms):
+
+| measurement | grouped **on** | grouped **off** (shipped) |
+|---|---:|---:|
+| prefix mean KL | **8.8996e-2** | **9.0522e-3** |
+| prefix logit scale | 0.8157–1.0176× | 0.9266–0.9984× |
+| natural top-1 | **7/10** | **9/10** |
+| natural mean KL | 2.1354e-1 | 1.4686e-1 |
+| 64-id chunk equivalence, relative RMS (gate ≤ 0.25) | **3.141e-1 → GATE FAILS** | 8.594e-2 |
+| same forward at 66 tokens | 11,055.5 ms | 3,856.9 ms |
+
+**9.8× worse prefix KL, two natural rows lost, and the chunk-equivalence gate fails.** Greedy chains and argmax are equal both ways — so it is amplification, not breakage — but it
+is a gate, and the lane **did not widen it**. The patch carries docs only; the default stays off and the cross-chunk instability is named as the thing to fix first.
+
+**And the structural reason it can never be a free win: the grouped MMA is a W4A4 path.** Its schedule quantises the gathered activations to FP4 fragments
+(`moe_quantize_gathered_f32` → `pack_nvfp4.activationFragmentWords`), because a block-scaled 4-bit MMA needs **4-bit operands on both sides**. **W4A4 is on our refused list** — the
+ceiling is FP8 weights, FP8 KV, 4-bit experts, int8 hyper-connections, and *no 4-bit activations*. Stage 81's 14× family win is therefore real and **unpurchasable at our quality
+bar**; the measurement now says why rather than leaving it as an open option.
+
+**My own error, caught by the lane's arm attribution:** I read `laneCO-quality-on.log`, saw `9.0522e-3`, and told the user the flip was earned. That log was the **off** arm. The
+lesson is the one I keep writing into briefs — *confirm which arm a log belongs to before quoting it* — and I applied it to the lane while failing to apply it to myself.
+
+**Where prefill now stands:** **~75 tok/s**, fetch fully hidden, compute-bound, with the **GEMV expert path at ~160 GB/s of weight bytes** and the MMA route closed at our quality bar.

@@ -1541,6 +1541,23 @@ pub fn plan(
 
     const subject = &loaded.manifest;
     const hot_request = try hotSlabRequest();
+    const chunk_request = try chunkRequest();
+    // The width is printed at load whether it was derived or pinned: the arena
+    // bytes, the chunk and the reason are one statement, so a number in a
+    // report can always be traced to the arm that produced it.
+    if (chunk_request == 0) {
+        std.debug.print(
+            "shard plan: the chunk is derived from each rank's room, capped " ++
+                "at the {d}-token measured optimum (ceiling {d}); " ++
+                "INFERNO_CHUNK_TOKENS=N pins it\n",
+            .{ placement.chunk_tokens_optimum, placement.chunk_tokens_max() },
+        );
+    } else {
+        std.debug.print(
+            "shard plan: INFERNO_CHUNK_TOKENS={d} pins the chunk (ceiling {d})\n",
+            .{ chunk_request, placement.chunk_tokens_max() },
+        );
+    }
     const hot_split = switch (hot_request) {
         .auto => false,
         .preferred, .exact => true,
@@ -1600,6 +1617,7 @@ pub fn plan(
             self.slab_bytes,
             mode,
             hot_request,
+            chunk_request,
         );
         ready += 1;
     }
@@ -1652,6 +1670,23 @@ fn hotSlabRequest() !HotRequest {
     return .{ .exact = value };
 }
 
+/// `INFERNO_CHUNK_TOKENS`: the forward's width, when a measurement needs to pin
+/// it.
+///
+/// Unset (or `0`) is the load path's own derivation — the room the card affords,
+/// capped at `placement.chunk_tokens_optimum`, which is the shipped default —
+/// and `N` is that chunk exactly, refused above `placement.chunk_tokens_max()`.
+/// It exists because the chunk curve (`448, 1,024, 4,096`) is what the optimum
+/// rests on: re-testing it must not need an edit to the planner, and the
+/// control arm has to be one variable away. A malformed value is a refusal,
+/// never a silent default.
+fn chunkRequest() !u32 {
+    const text = std.posix.getenv("INFERNO_CHUNK_TOKENS") orelse return 0;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.ChunkOverrideInvalid;
+    return value;
+}
+
 /// Sizes one rank: account, then let the placement decide hot against cold.
 fn planRank(
     allocator: std.mem.Allocator,
@@ -1663,6 +1698,7 @@ fn planRank(
     slab_bytes_total: u64,
     mode: placement.DenseMode,
     hot_request: HotRequest,
+    chunk_request: u32,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
@@ -1710,6 +1746,10 @@ fn planRank(
             .preferred => placement.hot_slab_preferred,
             .exact, .auto => 0,
         },
+        // A pinned chunk is a measurement arm, so it is taken as given (only
+        // the PLE block's capacity ceiling can refuse it); 0 is the derivation
+        // capped at the measured optimum.
+        .chunk_tokens = chunk_request,
     });
     const extents = try collectExtents(
         allocator,
@@ -1869,10 +1909,24 @@ fn renderRank(
             record.state_bytes,
         },
     );
+    // **Both numbers, because either of two decided the width.** The load runs
+    // `placement.chunk_tokens_optimum` when the card can afford it and what the
+    // card affords when it cannot, so `chunk` below `fitting` is a measured
+    // choice and `chunk` equal to `fitting` is the card's limit. A single
+    // number here reads as the ceiling, which is exactly the assumption stage
+    // 84 retired (4,096 is 3.3 % worse per token than 1,024).
+    const width_reason: []const u8 = if (record.chunk_tokens < record.chunk_tokens_fitting)
+        "the measured throughput optimum, not the ceiling"
+    else
+        "room-limited, below the optimum";
     try writer.print(
-        "    chunk: {d} tokens, scratch {d} B, free {d} B\n",
+        "    chunk: {d} of {d} tokens the card affords ({s}; ceiling {d}), " ++
+            "scratch {d} B, free {d} B\n",
         .{
             record.chunk_tokens,
+            record.chunk_tokens_fitting,
+            width_reason,
+            placement.chunk_tokens_max(),
             placement.forwardBufferBytesAt(
                 placement.CombineLayout.forMode(subject.mode),
                 record.chunk_tokens,
@@ -2887,7 +2941,7 @@ fn hotSlabs(
     return record;
 }
 
-test "the hot set is the policy, and the chunk is what the card's room decides" {
+test "the hot set is the policy, and the chunk is the optimum the room allows" {
     // I-017a's measured free VRAM, so every figure below is reproducible.
     const vram: u64 = 16_514_613_248;
     // The shipped artifact, as `plan` reads it from the checkpoint (the test
@@ -2959,32 +3013,44 @@ test "the hot set is the policy, and the chunk is what the card's room decides" 
             record.hot_slab_count,
         );
         try std.testing.expect(record.chunk_tokens >= 1);
-        try std.testing.expect(record.chunk_tokens <=
+        try std.testing.expect(record.chunk_tokens <= record.chunk_tokens_fitting);
+        try std.testing.expect(record.chunk_tokens_fitting <=
             placement.chunk_tokens_max());
+        try std.testing.expectEqual(
+            @min(record.chunk_tokens_fitting, placement.chunk_tokens_optimum),
+            record.chunk_tokens,
+        );
         try std.testing.expect(record.device_bytes + record.workspace_bytes +
             record.modules_bytes <= record.vram_bytes);
     }
     // What the terms cost shows up in the two numbers that move: the target
     // context's 6.34 GB of extra KV narrows the forward, and the shipped
-    // checkpoint's 5.17 GB fixed set narrows it further.
+    // checkpoint's 5.17 GB fixed set narrows it further. Asserted on the room's
+    // answer (`chunk_tokens_fitting`), because the *chosen* chunk is capped at
+    // the measured optimum and would otherwise read the same at every shape.
     try std.testing.expect(
-        shipped_long.chunk_tokens < shipped_short.chunk_tokens,
+        shipped_long.chunk_tokens_fitting < shipped_short.chunk_tokens_fitting,
     );
     try std.testing.expect(
-        planned_long.chunk_tokens < planned_short.chunk_tokens,
+        planned_long.chunk_tokens_fitting < planned_short.chunk_tokens_fitting,
     );
     try std.testing.expect(
-        shipped_short.chunk_tokens < planned_short.chunk_tokens,
+        shipped_short.chunk_tokens_fitting <
+            planned_short.chunk_tokens_fitting,
     );
     std.debug.print(
-        "hot set: {d} slabs at every shape | chunk: shipped {d} at 4,096 and " ++
-            "{d} at 262,144; planned {d} and {d}; shipped tier {d} B at 256 K\n",
+        "hot set: {d} slabs at every shape | chunk the load runs: shipped {d} " ++
+            "at 4,096 and {d} at 262,144; planned {d} and {d} | room affords: " ++
+            "{d} / {d} / {d} | shipped tier {d} B at 256 K\n",
         .{
             placement.hot_slab_preferred,
             shipped_short.chunk_tokens,
             shipped_long.chunk_tokens,
             planned_short.chunk_tokens,
             planned_long.chunk_tokens,
+            shipped_short.chunk_tokens_fitting,
+            shipped_long.chunk_tokens_fitting,
+            planned_short.chunk_tokens_fitting,
             shipped_long.tier_bytes,
         },
     );

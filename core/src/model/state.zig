@@ -634,19 +634,34 @@ pub const State = struct {
             }
             // The arena the carve spends, from the plan that placed it: the
             // slope, the fixed part and the reservation it came out of. The
-            // chunk itself is derived at load from the rank's free VRAM
+            // chunk itself is derived at load from the rank's free VRAM and
+            // capped at the measured throughput optimum
             // (`placement.placeMeasured`), and `weights/shard.zig`'s rank
             // report prints it beside the same numbers.
             const slope: u64 = if (token_bound > 1)
                 placement.forwardPerToken(combine_layout, token_bound)
             else
                 0;
+            // The thread's own bound, not the ceiling: `token_bound` is the
+            // chunk the load chose, and it is the measured throughput optimum
+            // (`placement.chunk_tokens_optimum`) whenever the card could afford
+            // it — so state it with the reason here. A 1,024-token arena read as
+            // "the card ran out" is the assumption stage 84 retired (4,096 is
+            // 3.3 % *worse* per token than 1,024).
+            const width_reason: []const u8 = if (token_bound == placement.chunk_tokens_optimum)
+                "the measured throughput optimum, not the ceiling"
+            else if (token_bound < placement.chunk_tokens_optimum)
+                "narrower than the measured optimum"
+            else
+                "a pinned chunk above the measured optimum";
             std.debug.print(
-                "loaded: forward arena: {d} B at {d} tokens ({d} B/token, " ++
-                    "saturating: {d} B once), of the {d} B state carve\n",
+                "loaded: forward arena: {d} B at {d} tokens ({s}; ceiling {d}), " ++
+                    "{d} B/token, saturating: {d} B once, of the {d} B state carve\n",
                 .{
                     state.forward.total,
                     token_bound,
+                    width_reason,
+                    placement.chunk_tokens_max(),
                     slope,
                     // Saturating, because a slope read between two adjacent
                     // bounds can exceed the average: a claim that crosses its

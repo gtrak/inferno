@@ -123,11 +123,13 @@ const head_gather_audit_variable = "INFERNO_HEAD_GATHER_AUDIT";
 ///
 /// **Derived at load from this rank's measured free VRAM**, not chosen here:
 /// `placement.placeMeasured` searches for the widest chunk the card's room
-/// carries and carries it on the rank's record, so the state's token bound, the
-/// reservation the arena was carved out of and the chunk the forward runs are
-/// one number. It was a 66-token constant while the per-token term was 7.06 MiB,
-/// then 448 from the old scratch budget; both were constants because the
-/// reservation could not ask the card.
+/// carries and then caps it at the measured throughput optimum
+/// (`placement.chunk_tokens_optimum`, stage 84), and carries the result on the
+/// rank's record, so the state's token bound, the reservation the arena was
+/// carved out of and the chunk the forward runs are one number. It was a
+/// 66-token constant while the per-token term was 7.06 MiB, then 448 from the
+/// old scratch budget; both were constants because the reservation could not
+/// ask the card.
 ///
 /// The head pass chunks by this number rather than by the caller's id count,
 /// and its logits are bit-identical either way (pinned in

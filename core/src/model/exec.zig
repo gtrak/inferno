@@ -5017,8 +5017,10 @@ pub const Model = struct {
     /// at M = 32, but the path quantises the **activation** to FP4 as well as
     /// the weight (W4A4, the deployment mode NVFP4 is calibrated for), and a
     /// labelled quality trade needs `real_quality`'s KL beside the ids before it
-    /// becomes the default. That is a 2,048-position run this lane did not fit in
-    /// its window.
+    /// becomes the default. I-119 ran it and the default did not hold: prefix KL
+    /// 9.0522e-3 -> 8.8996e-2, natural top-1 9/10 -> 7/10, and the 64-id
+    /// chunk-equivalence gate fails (3.141e-1 relative against a 0.25 ceiling).
+    /// See `groupedPrefillEnabled` for the numbers and what is left to fix.
     fn prefillMmaSelected(tokens: u32) bool {
         assert(tokens > 0);
         if (tokens == 1) {
@@ -5030,6 +5032,18 @@ pub const Model = struct {
     /// Whether `prefillMmaSelected` may take a chunk: only when
     /// `INFERNO_GROUPED_PREFILL=1` asks for it. Read once per forward, like
     /// every other measurement switch in this file.
+    ///
+    /// **It stays opt-in, and I-119 is what settled it.** The kernel is fast
+    /// (stage 81: the expert prefill family 0.35 % -> 4.8 % of FP4 peak, 14x)
+    /// and the greedy ids are exact, but the model-quality number moved under
+    /// it: `real_quality` at the published 2,048 positions reads prefix mean KL
+    /// **8.8996e-2 against the GEMV path's 9.0522e-3** (9.8x) and natural-text
+    /// top-1 **7/10 against 9/10**, and the 64-id chunk-equivalence check
+    /// **fails**: one chunk vs two of 32 moves the last row 3.141e-1 relative
+    /// against the router-amplification ceiling of 0.25 (the GEMV path measures
+    /// 8.594e-2 on the same tree, greedy chains and argmax equal both ways). So
+    /// the path is a labelled quality trade that has not earned the default
+    /// yet, and the cross-chunk instability is its own bug to chase.
     fn groupedPrefillEnabled() bool {
         const value = std.posix.getenv("INFERNO_GROUPED_PREFILL") orelse return false;
         return !std.mem.eql(u8, value, "0") and value.len > 0;

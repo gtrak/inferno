@@ -187,10 +187,11 @@ fn declared_keys() -> Vec<String> {
 /// absorbs that is really a typo would be accepted silently, which is why
 /// `an_unknown_environment_key_is_still_refused` (server/tests/config_env.rs)
 /// still has to hold.
-const FOREIGN_VARIABLES: [(&str, &str); 32] = [
+const FOREIGN_VARIABLES: [(&str, &str); 33] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
+    ("chunk_tokens", "core/weights/shard.zig (I-119 chunk arm)"),
     ("context_tokens", "host/tests/real_pool_split.rs input"),
     ("core_stamp", "host/build.rs (I-086 stamp)"),
     (
@@ -742,6 +743,7 @@ mod tests {
             ("INFERNO_GUARD_BANDS", "1"),
             ("INFERNO_HOT_SLABS", "12"),
             ("INFERNO_GROUPED_PREFILL", "1"),
+            ("INFERNO_CHUNK_TOKENS", "1024"),
             ("INFERNO_LOG", "inferno_host=debug"),
             ("INFERNO_MODEL_ID", "probe-from-the-environment"),
         ];

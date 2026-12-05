@@ -745,6 +745,26 @@ pub fn chunk_tokens_max() u32 {
     return bound;
 }
 
+/// The chunk the load path runs when the card can afford it: a **measured
+/// throughput optimum**, not the widest chunk that fits.
+///
+/// The curve (stage 84, one id list extended, 6 samples each, `--warmup 12`,
+/// one GPU, EP=1, grouped prefill off):
+///
+/// | chunk | ms/token | tok/s | tier stream |
+/// |---:|---:|---:|---:|
+/// | 448 | 17.668 | 56.6 | 55.4 MB/token |
+/// | **1,024** | **13.294** | **75.22** | 31.3 MB/token |
+/// | 4,096 | 13.731 | 72.83 | 13.3 MB/token |
+///
+/// So 448 -> 1,024 is +32.9 % and 1,024 -> 4,096 is **-3.3 %**: past ~1,024 the
+/// tier fetch is already 100 % hidden (31.3 MB/token, 0.0 ms exposed) and the
+/// forward is compute-bound, so a wider chunk cannot shorten the critical path
+/// — and the arena it needs takes fetch-pool slabs instead (3,174 -> 1,947 at
+/// 1,024, fewer still at 4,096). A change to this number has to beat
+/// 13.294 ms/token on that id list; it is not a knob to turn up.
+pub const chunk_tokens_optimum: u32 = 1_024;
+
 /// The chunk the forward can afford out of `room_bytes` of free VRAM.
 ///
 /// A search, not a division: the arena's total is monotone in the token bound
@@ -753,6 +773,12 @@ pub fn chunk_tokens_max() u32 {
 /// with the bound as well. So: step by `chunk_search_step` while the pair fits,
 /// then by one, and never return less than one token (a card that cannot hold
 /// one token is `vram_below_resident_set`'s finding, not a silent clamp).
+///
+/// **This is the room's ceiling, not the load path's choice**: what the forward
+/// runs is `min(this, chunk_tokens_optimum)`, because a wider chunk than the
+/// optimum measures *worse* (see that constant). `placeMeasured` keeps both
+/// numbers on the rank's record so the report can say which one decided the
+/// width.
 pub fn chunkForRoom(room_bytes: u64, layout: CombineLayout) u32 {
     assert(combineRows(layout) > 0);
 
@@ -998,9 +1024,16 @@ pub const RankPlacement = struct {
     /// Pinned host bytes the cold slabs need.
     tier_bytes: u64,
     /// Tokens one forward covers, derived from this rank's free VRAM (`0`
-    /// input means `chunkForRoom`). The state reservation is sized by it and
-    /// the forward runs at it, so the two are one number.
+    /// input means `chunkForRoom` capped by `chunk_tokens_optimum`). The state
+    /// reservation is sized by it and the forward runs at it, so the two are
+    /// one number.
     chunk_tokens: u32,
+    /// What this rank's room could afford before the throughput optimum capped
+    /// it (`chunkForRoom`'s answer). Equal to `chunk_tokens` when the card is
+    /// the limit; larger when the card could run a wider forward and the
+    /// measured optimum said not to. Kept so the report can say which of the
+    /// two decided the width instead of implying the ceiling did.
+    chunk_tokens_fitting: u32,
     /// Bytes beside the arena the forward's workspace needs at that chunk: the
     /// measured base plus the PLE block's growth over its 66-token baseline.
     workspace_bytes: u64,
@@ -1097,8 +1130,9 @@ pub const MeasuredSet = struct {
     /// says nothing reserves the shape that serves both.
     layout: CombineLayout = .expert,
     /// Chunk to size the forward for; 0 derives it from `vram_bytes` with
-    /// `chunkForRoom`, which is what the load path does. A non-zero value is a
-    /// measurement input, and it is refused above `chunk_tokens_max()`.
+    /// `chunkForRoom` and caps it at `chunk_tokens_optimum`, which is what the
+    /// load path does. A non-zero value is a measurement input and is taken as
+    /// given, so an arm can pin any width up to `chunk_tokens_max()`.
     chunk_tokens: u32 = 0,
 };
 
@@ -1138,12 +1172,24 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         ropeStateBytes(query.context_tokens) +
         query.workspace_bytes + query.modules_bytes +
         @as(u64, preferred) * stride;
-    const chunk = if (query.chunk_tokens > 0)
+    const fitting = if (query.chunk_tokens > 0)
         query.chunk_tokens
     else if (query.vram_bytes > immovable)
         chunkForRoom(query.vram_bytes - immovable, query.layout)
     else
         1;
+    // **The room is a ceiling, not a target.** Past the measured optimum a
+    // wider chunk is slower, not faster (`chunk_tokens_optimum`'s curve: 4,096
+    // is 3.3 % worse per token than 1,024), because the tier fetch is already
+    // hidden and the arena a wide chunk needs takes pool slabs. So the load
+    // path takes what fits *up to* the optimum, and a caller-pinned chunk is
+    // honoured as given so a measurement can still ask for the ceiling.
+    const chunk = if (query.chunk_tokens > 0)
+        fitting
+    else
+        @min(fitting, chunk_tokens_optimum);
+    assert(chunk >= 1);
+    assert(chunk <= fitting);
     if (chunk == 0 or chunk > chunk_tokens_max()) {
         return PlacementError.chunk_tokens_out_of_range;
     } else {
@@ -1208,6 +1254,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         .cold_slab_count = cold,
         .tier_bytes = @as(u64, cold) * stride,
         .chunk_tokens = chunk,
+        .chunk_tokens_fitting = fitting,
         .workspace_bytes = workspace,
         .layout = query.layout,
     };
@@ -1396,11 +1443,21 @@ fn renderRank(
     );
     // The forward's width is a result of the numbers above, not an input: the
     // report states it so a reader can see what the card bought and what the
-    // workspace beside it costs.
+    // workspace beside it costs — and **which of the two decided it**, the
+    // card's room or the measured throughput optimum, so a narrower forward is
+    // never read as a card that ran out.
+    const width_reason: []const u8 = if (rank.chunk_tokens < rank.chunk_tokens_fitting)
+        "the measured throughput optimum, not the ceiling"
+    else
+        "room-limited, below the optimum";
     try writer.print(
-        "    forward chunk {d} tokens | arena {d} B | workspace {d} B\n",
+        "    forward chunk {d} of {d} tokens the card affords ({s}; " ++
+            "ceiling {d}) | arena {d} B | workspace {d} B\n",
         .{
             rank.chunk_tokens,
+            rank.chunk_tokens_fitting,
+            width_reason,
+            chunk_tokens_max(),
             forwardBufferBytesAt(rank.layout, rank.chunk_tokens),
             rank.workspace_bytes,
         },
@@ -1787,8 +1844,11 @@ test "a larger context moves more experts to host, never past VRAM" {
     // 6.24 GB of extra KV on the chunk: the same slabs stay hot and the forward
     // falls from ~2,300 tokens to ~1,000. That is the trade the chunk
     // derivation exists to make, and it used to be invisible because the chunk
-    // was a constant.
-    try std.testing.expect(short.chunk_tokens > long.chunk_tokens);
+    // was a constant. Asserted on what the **room** affords, because that is the
+    // rule under test; the chosen width adds the optimum's cap (the test below).
+    try std.testing.expect(
+        short.chunk_tokens_fitting > long.chunk_tokens_fitting,
+    );
     try std.testing.expectEqual(short.cold_slab_count, long.cold_slab_count);
     try std.testing.expectEqual(short.tier_bytes, long.tier_bytes);
     try std.testing.expect(short.device_bytes <= card_bytes);
@@ -1803,7 +1863,61 @@ test "a larger context moves more experts to host, never past VRAM" {
     // context must not quietly buy a wider forward.
     // A shorter context leaves more room, so the chunk it derives is never
     // narrower — the KV term is what the forward's width trades against.
-    try std.testing.expect(short.chunk_tokens >= long.chunk_tokens);
+    try std.testing.expect(
+        short.chunk_tokens_fitting >= long.chunk_tokens_fitting,
+    );
+}
+
+test "the chunk the load runs is the measured optimum, not the widest that fits" {
+    // `chunk_tokens_optimum` is a measured throughput optimum (stage 84: 1,024
+    // is 13.294 ms/token, 4,096 is 13.731), so a card with room for a wider
+    // forward must still run 1,024 — while the room it did not spend stays
+    // visible as `chunk_tokens_fitting`, which is what a pinned measurement arm
+    // asks for and what the report prints.
+    try std.testing.expect(chunk_tokens_optimum <= chunk_tokens_max());
+    const card_bytes: u64 = 16_660_430_848;
+    const short = try place(.{
+        .vram_bytes = card_bytes,
+        .context_tokens = 8_192,
+    });
+    try std.testing.expect(short.chunk_tokens_fitting > chunk_tokens_optimum);
+    try std.testing.expectEqual(chunk_tokens_optimum, short.chunk_tokens);
+    // The room's own ceiling is still `chunk_tokens_max`, not the optimum: the
+    // search is unchanged, which is what keeps the PLE block's capacity bound
+    // the one authority on the widest forward.
+    try std.testing.expectEqual(
+        chunk_tokens_max(),
+        chunkForRoom(1 << 40, CombineLayout.expert),
+    );
+    // A card too small for the optimum runs what it affords, and the two
+    // numbers are one: the card, not the optimum, decided that width.
+    const layout = CombineLayout.forMode(.tensor_parallel);
+    const fixed = fixedWeightBytesPerRank() +
+        kvBytesPerRank(max_context_tokens) +
+        stateBytesPerRank(max_context_tokens, layout, dense_chunk);
+    const narrow = try place(.{
+        .vram_bytes = fixed,
+        .context_tokens = max_context_tokens,
+        .layout = layout,
+    });
+    try std.testing.expect(narrow.chunk_tokens < chunk_tokens_optimum);
+    try std.testing.expectEqual(
+        narrow.chunk_tokens,
+        narrow.chunk_tokens_fitting,
+    );
+    // A pinned chunk is a measurement arm, so the cap does not apply to it: the
+    // ceiling arm (4,096) has to stay askable or the optimum could never have
+    // been measured.
+    const pinned = try place(.{
+        .vram_bytes = card_bytes,
+        .context_tokens = 8_192,
+        // The ceiling is only affordable in the slot combine layout: the
+        // expert layout's row per expert is 5 MiB/token, which is why the
+        // shipped replica path is the one that reaches 4,096.
+        .layout = CombineLayout.slot,
+        .chunk_tokens = chunk_tokens_max(),
+    });
+    try std.testing.expectEqual(chunk_tokens_max(), pinned.chunk_tokens);
 }
 
 test "a rank another tenant loaded gets a smaller forward, and never more slabs" {
@@ -1824,7 +1938,9 @@ test "a rank another tenant loaded gets a smaller forward, and never more slabs"
         .vram_bytes = loaded,
         .context_tokens = max_context_tokens,
     });
-    try std.testing.expect(loaded_rank.chunk_tokens < free_rank.chunk_tokens);
+    try std.testing.expect(
+        loaded_rank.chunk_tokens_fitting < free_rank.chunk_tokens_fitting,
+    );
     try std.testing.expect(
         loaded_rank.hot_slab_count <= free_rank.hot_slab_count,
     );
@@ -2043,12 +2159,8 @@ test "the report names every rank and states the bytes it was sized from" {
     try std.testing.expect(std.mem.indexOf(u8, text, sized) != null);
     const forward = try std.fmt.bufPrint(
         line[0..],
-        "forward chunk {d} tokens | arena {d} B | workspace {d} B",
-        .{
-            first.chunk_tokens,
-            forwardBufferBytesAt(first.layout, first.chunk_tokens),
-            first.workspace_bytes,
-        },
+        "forward chunk {d} of {d} tokens the card affords",
+        .{ first.chunk_tokens, first.chunk_tokens_fitting },
     );
     try std.testing.expect(std.mem.indexOf(u8, text, forward) != null);
     const tier = try std.fmt.bufPrint(
