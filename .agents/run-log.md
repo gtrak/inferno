@@ -2114,3 +2114,35 @@ of chunk size — exactly what stage 89 re-priced** (padding waste 3.2× at 1,02
 **Hence the next measurement is 4,096 with this kernel, which the lane did not run** — and stage 84's "4,096 is worse" was measured on a GEMV whose kernels dominated, so it does not transfer.
 
 Verified: full gate `tier FULL`, exit 0, on the tree the patch matches.
+
+## Stage 92 — the per-token barrier is named (`attendUnion`) and batching it changes the wall by **+0.07 %** (I-129, lane CW)
+
+**The attribution is exact and complete.** `State.host_copy_barriers` now carries a per-call-site table (15 named `CopySite`s + `other`), and **`other` was 0 on every forward** — the table explains the whole count rather than sampling it. At chunk 4,096:
+
+| site | copies | bytes | per 1000 tok |
+|---|---:|---:|---:|
+| route_ids / route_pairs / grouped_schedule (per layer) | 48 / 48 / 48 | 7,680 / 15,360 / 20,160 KiB | 11 each |
+| **selection_lists** | **1,536** | 196,896 KiB | **375** |
+| **selection_index** | **1,536** | 17,180 KiB | **375** |
+| **selection_mask** | **1,536** | 8,628 KiB | **375** |
+| embedding / positions / argmax / finite-mask (per forward) | 5 | — | 0 |
+| **total** | **4,758** | | **1,161** |
+
+**Named term: `attendUnion` — 3 copies per 16-row m-tile × 12 indexed layers × 128 m-tiles = 4,608 of 4,758 (96.9 %), 1.125/token**, exactly the observed slope. It is **not** the PLE n-gram gather (one copy per PLE layer, on the PLE stream, never counted here) and **not** the embedding gather (one copy for the whole chunk). The union gather reads each m-tile's per-row
+selection lists to the host, builds the union bitmap, and uploads index + mask — **three synchronises per launch**. It engages only for the chunk's *tail*, because `selectionsNest` holds while visible ≤ 2,048.
+
+**Batched as far as VRAM allows** (`selection_lists` 1,536 → 12, and index+mask staged into disjoint halves of the pinned window under one synchronise: 3,072 → 1,536 barriers), giving **4,758 → 1,698 barriers (−64.3 %)** — and:
+
+| chunk | barriers | copies | ms/token | t/s |
+|---|---:|---:|---:|---:|
+| 4,096 before | 4,758 | 4,758 | 7.842 | 127.5 |
+| **4,096 after** | **1,698** | 3,234 | **7.847** | **127.4** |
+| 1,024 after | 150 | 150 | 10.713 | 93.3 (union never engages below 2,048) |
+
+**Wall +0.07 %, flat inside the run's own p10–p90 (±0.06 %).** And the reason is measured: **the forward is device-paced at the per-layer router readback in both runs — `route readback 20,038 µs` before against `20,039 µs` after.** The removed barriers were *waits*, not work: each simply waited longer once there were fewer of them (4.21 ms → 11.8 ms per barrier).
+
+**What remains and why:** 1,536 union H2D pair barriers (per m-tile) plus 156 per-layer plus 6 per-forward. The pair is **irreducible in place** — batching it across m-tiles needs chunk-sized `gather_index`/`selection_mask` device buffers, i.e. VRAM.
+
+**Kept, because identity checks pass:** `real_pool_split` ids exact on the real checkpoint, gate `tier FULL` exit 0 (597.9 s). **Not kept as evidence:** KL at 2,048 — it needs `INFERNO_LONG_CONTEXT=2103` plus sampled reference rows this checkout lacks, and the union batching's bit-identity is *argued* (12 `selection_lists` copies prove the tail was taken; ReleaseSafe asserts the disjoint halves) rather than measured. **That gap is recorded, not glossed.**
+
+**The lesson, third time tonight:** a sync count is not a cost. Barriers fell 64 % for a flat wall because the time was device work observed *through* them.

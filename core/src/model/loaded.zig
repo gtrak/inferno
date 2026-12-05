@@ -5149,6 +5149,7 @@ pub const Model = struct {
         const head_before = self.exec_model.timings.head_ns;
         const route_before = self.exec_model.timings.route_ns;
         const barriers_before = self.exec_model.state.host_copy_barriers;
+        const copy_sites_before = self.exec_model.state.copy_sites;
         if (self.tier) |*tier| tier.beginFetchAttribution();
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
@@ -5174,14 +5175,16 @@ pub const Model = struct {
             assert(bound.headIsWhole() or self.head_cluster != null);
         }
         var next_token: u32 = 0;
-        try self.exec_model.state.downloadRaw(
+        try self.exec_model.state.downloadRawAt(
             &self.exec_model.state.argmax_index,
             std.mem.asBytes(&next_token),
+            .argmax_index,
         );
         var next_value: f32 = 0;
-        try self.exec_model.state.downloadRaw(
+        try self.exec_model.state.downloadRawAt(
             &self.exec_model.state.argmax_value,
             std.mem.asBytes(&next_value),
+            .argmax_value,
         );
         if (next_token >= self.vocab) {
             return BindError.OutOfRange;
@@ -5219,6 +5222,11 @@ pub const Model = struct {
                         1000 / tokens,
                 },
             );
+            // The same count split by the site that issued each barrier
+            // (I-129): a per-layer copy is amortised by the chunk, a per-token
+            // one serialises the host behind the device, and the two are one
+            // number until they are separated.
+            self.exec_model.state.printCopySites(copy_sites_before, tokens);
         } else {
             assert(self.tier == null);
         }

@@ -57,6 +57,67 @@ pub fn allocationBytes(bytes: u64) u64 {
     return (bytes + 4095) / 4096 * 4096;
 }
 
+/// The host-copy call sites `host_copy_barriers` is attributed by (I-129).
+///
+/// A barrier is one `cuStreamSynchronize` inside `uploadRaw`/`downloadRaw`, and
+/// what it costs depends entirely on which copy issued it: a per-layer copy is
+/// amortised by the chunk, a per-token one serialises the host behind the
+/// device and shows up as dead time in every term after it. So the count is
+/// only useful split by site, and this enum is that split.
+///
+/// `other` is every site that has not been given a name, counted rather than
+/// assumed away: a prefill report whose `other` is zero has attributed its
+/// whole barrier count, and one where it is not says so.
+pub const CopySite = enum(u8) {
+    /// `loadEmbeddingBf16`: the chunk's gathered embedding rows, one copy.
+    embedding_rows,
+    /// `uploadPositions`: the chunk's absolute positions, one copy.
+    positions,
+    /// `beginFiniteness`: the 8-byte guard mask, one copy per forward.
+    finite_mask_seed,
+    /// `finishFiniteness`: the same mask, read back once per forward.
+    finite_mask_read,
+    /// The per-layer router top-k readback (`moe_indices`, `tokens * top_k`).
+    route_ids,
+    /// `moeRoutedSlab`'s pair table: one upload per layer, chunk-wide.
+    route_pairs,
+    /// The grouped prefill schedule: one upload per layer, chunk-wide.
+    grouped_schedule,
+    /// `attendUnion`'s readback of the batch's per-row selection lists.
+    selection_lists,
+    /// `attendUnion`'s gather index upload, one per union batch.
+    selection_index,
+    /// `attendUnion`'s selection bitmap upload, one per union batch.
+    selection_mask,
+    /// `selectedExperts`: the cluster path's per-layer id readback.
+    selected_experts,
+    /// `runHeadOnly`'s one logits-band readback per `logits_rows` band.
+    head_band,
+    /// The head's device argmax index, one 4-byte readback per forward.
+    argmax_index,
+    /// The head's device argmax value, one 4-byte readback per forward.
+    argmax_value,
+    /// Copies no named site issued.
+    other,
+};
+
+/// How many sites the attribution table holds.
+pub const copy_site_count: usize = @typeInfo(CopySite).@"enum".fields.len;
+
+/// The host-copy counters for one site: copies issued and bytes moved.
+///
+/// Bytes are what separates two sites that differ only in count: a per-token
+/// 2.5 KiB gather and a per-token logits row are indistinguishable by copy
+/// count alone and are different problems.
+///
+/// A copy is one staged transfer. It is **not** one barrier: `uploadRawPairAt`
+/// issues two copies under one synchronise, so the copies a table reports can
+/// exceed the barriers beside it and the two are printed separately.
+pub const CopySiteTally = struct {
+    copies: u64 = 0,
+    bytes: u64 = 0,
+};
+
 /// One attention layer's caches.
 pub const AttentionCache = struct {
     /// bf16 `[arena, kv_heads * head_dim]`, post-RoPE keys.
@@ -280,6 +341,11 @@ pub const State = struct {
     /// I-125 asks for, because a barrier is what stops the host running ahead
     /// of the device: a per-token copy is a per-token barrier.
     host_copy_barriers: u64 = 0,
+    /// `host_copy_barriers` split by the site that issued it (I-129). The total
+    /// above stays the sum of these, so a table that does not add up to the
+    /// count it explains is a bug in the table, not an unlisted site.
+    copy_sites: [copy_site_count]CopySiteTally =
+        [_]CopySiteTally{.{}} ** copy_site_count,
 
     // Per-forward activations, all `[tokens, ...]` for `tokens <= tokens_max`.
     /// f32 `[tokens, hyper]`: the multi-stream residual.
@@ -1283,7 +1349,25 @@ pub const State = struct {
     }
 
     /// Uploads raw bytes into `buffer`.
+    ///
+    /// The site is `other`: a caller that wants its barrier attributed to a
+    /// name (`uploadRawAt`) passes one, and the named sites on the timed prefill
+    /// path all do. This form is for the rest of the tree, so that attributing
+    /// a barrier is an opt-in tag rather than a signature every caller pays for.
     pub fn uploadRaw(self: *State, buffer: *const cuda_context.DeviceBuffer, bytes: []const u8) !void {
+        assert(bytes.len > 0);
+        assert(bytes.len <= buffer.bytes);
+
+        try self.uploadRawAt(buffer, bytes, .other);
+    }
+
+    /// Uploads raw bytes into `buffer`, counting the barriers at `site`.
+    pub fn uploadRawAt(
+        self: *State,
+        buffer: *const cuda_context.DeviceBuffer,
+        bytes: []const u8,
+        site: CopySite,
+    ) !void {
         assert(bytes.len > 0);
         assert(bytes.len <= buffer.bytes);
 
@@ -1298,6 +1382,7 @@ pub const State = struct {
             try self.stream().copy_h_to_d(buffer, &whole, bytes.len);
             try self.stream().synchronize();
             self.host_copy_barriers += 1;
+            self.noteCopy(site, bytes.len);
             return;
         } else {
             assert(bytes.len <= self.staging.bytes or
@@ -1316,7 +1401,67 @@ pub const State = struct {
         }
         try self.stream().synchronize();
         self.host_copy_barriers += 1;
+        self.noteCopy(site, bytes.len);
         assert(written == bytes.len);
+    }
+
+    /// Uploads two requests into two buffers with **one** barrier (I-129).
+    ///
+    /// `uploadRawAt` synchronises so its pinned window is reusable when it
+    /// returns, which is one barrier per request. Two requests that one launch
+    /// reads - the union gather's index and its selection bitmap - pay two
+    /// barriers for one launch that way. Here both are staged into disjoint
+    /// halves of the window, both copies are issued back to back, and one
+    /// synchronise makes the window reusable: the device sees the same two
+    /// copies in the same order, so the bytes that land are identical.
+    ///
+    /// Both requests must fit the window together; a caller whose requests do
+    /// not keeps the separate uploads (the window is 1 MiB and these are 11 KiB
+    /// and 6 KiB at chunk 4,096).
+    pub fn uploadRawPairAt(
+        self: *State,
+        first_buffer: *const cuda_context.DeviceBuffer,
+        first_bytes: []const u8,
+        first_site: CopySite,
+        second_buffer: *const cuda_context.DeviceBuffer,
+        second_bytes: []const u8,
+        second_site: CopySite,
+    ) !void {
+        assert(first_bytes.len > 0 and second_bytes.len > 0);
+        assert(first_bytes.len <= first_buffer.bytes);
+        assert(second_bytes.len <= second_buffer.bytes);
+        assert(first_bytes.len + second_bytes.len <= self.staging.bytes);
+
+        const window = self.staging.slice();
+        @memcpy(window[0..first_bytes.len], first_bytes);
+        @memcpy(window[first_bytes.len..][0..second_bytes.len], second_bytes);
+        var first_window = self.staging;
+        first_window.bytes = first_bytes.len;
+        var second_window = self.staging;
+        second_window.pointer = self.staging.pointer + first_bytes.len;
+        second_window.bytes = second_bytes.len;
+        try self.stream().copy_h_to_d(first_buffer, &first_window, first_bytes.len);
+        try self.stream().copy_h_to_d(second_buffer, &second_window, second_bytes.len);
+        try self.stream().synchronize();
+        self.host_copy_barriers += 1;
+        self.noteCopy(first_site, first_bytes.len);
+        self.noteCopy(second_site, second_bytes.len);
+        assert(second_window.bytes == second_bytes.len);
+    }
+
+    /// Records one copy against `site`: its count and its bytes.
+    ///
+    /// The staging loop issues a copy and a barrier per MiB, so the bytes
+    /// recorded are the chunk's and the count is the loop's; the two are
+    /// counted separately on purpose, because a 40 MB request through the 1 MiB
+    /// window is 40 copies and 40 barriers and that is the shape a per-token
+    /// site has.
+    fn noteCopy(self: *State, site: CopySite, bytes: u64) void {
+        assert(bytes > 0);
+        assert(@intFromEnum(site) < copy_site_count);
+
+        self.copy_sites[@intFromEnum(site)].copies += 1;
+        self.copy_sites[@intFromEnum(site)].bytes += bytes;
     }
 
     /// Downloads `out.len` f32 values from `buffer`.
@@ -1338,6 +1483,19 @@ pub const State = struct {
         assert(out.len > 0);
         assert(out.len <= buffer.bytes);
 
+        try self.downloadRawAt(buffer, out, .other);
+    }
+
+    /// Downloads raw bytes from `buffer`, counting the barriers at `site`.
+    pub fn downloadRawAt(
+        self: *State,
+        buffer: *const cuda_context.DeviceBuffer,
+        out: []u8,
+        site: CopySite,
+    ) !void {
+        assert(out.len > 0);
+        assert(out.len <= buffer.bytes);
+
         if (out.len > self.staging.bytes and out.len <= self.bulk_staging.bytes) {
             assert(self.bulk_staging.bytes >= out.len);
             var whole = self.bulk_staging;
@@ -1345,6 +1503,7 @@ pub const State = struct {
             try self.stream().copy_d_to_h(&whole, buffer, out.len);
             try self.stream().synchronize();
             self.host_copy_barriers += 1;
+            self.noteCopy(site, out.len);
             @memcpy(out, self.bulk_staging.slice()[0..out.len]);
             return;
         } else {
@@ -1360,6 +1519,7 @@ pub const State = struct {
             if (timer) |*lap| self.copy_ns += lap.lap();
             try self.stream().synchronize();
             self.host_copy_barriers += 1;
+            self.noteCopy(site, chunk);
             if (timer) |*lap| self.wait_ns += lap.lap();
             @memcpy(
                 out[@intCast(read)..][0..@intCast(chunk)],
@@ -1368,6 +1528,50 @@ pub const State = struct {
             read += chunk;
         }
         assert(read == out.len);
+    }
+
+    /// Prints the per-site copy table over the window `before` opened, one
+    /// line per site that issued a copy, with its share of `tokens`.
+    ///
+    /// Copies are what a site asks for; barriers are what they cost, and the
+    /// two are equal until a site pairs its copies under one synchronise. The
+    /// caller prints the barrier count beside this table, so a table whose
+    /// copies exceed it is saying "these were paired", not disagreeing.
+    pub fn printCopySites(
+        self: *const State,
+        before: [copy_site_count]CopySiteTally,
+        tokens: u32,
+    ) void {
+        assert(tokens > 0);
+        assert(before.len == copy_site_count);
+
+        var total: u64 = 0;
+        inline for (std.meta.fields(CopySite)) |field| {
+            const site: CopySite = @enumFromInt(field.value);
+            const copies = self.copy_sites[field.value].copies -
+                before[field.value].copies;
+            if (copies > 0) {
+                const bytes = self.copy_sites[field.value].bytes -
+                    before[field.value].bytes;
+                std.debug.print(
+                    "    copy site {s}: {d} copies, {d} KiB, " ++
+                        "{d} per 1000 tokens\n",
+                    .{
+                        @tagName(site),
+                        copies,
+                        bytes / 1024,
+                        copies * 1000 / tokens,
+                    },
+                );
+                total += copies;
+            } else {
+                assert(copies == 0);
+            }
+        }
+        std.debug.print(
+            "    copy sites total {d} copies for {d} tokens\n",
+            .{ total, tokens },
+        );
     }
 
     /// The queue every host copy is issued on.

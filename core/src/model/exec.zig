@@ -1360,10 +1360,15 @@ pub const Model = struct {
     ngram_ids: []i64,
     /// Host scratch: the absolute positions of one forward.
     positions_host: []i32,
-    /// Host scratch: one prefill batch's selection lists, downloaded from
-    /// `state.index_selected` so the union can be built past 2,051 visible
-    /// tokens (I-083). `prefill_mma_rows * slots` i32 words.
+    /// Host scratch: the selection lists the union gather reads, downloaded
+    /// from `state.index_selected` so the union can be built past 2,051 visible
+    /// tokens (I-083). `tokens_max * slots` i32 words: **one row of lists per
+    /// row of the chunk**, because the download is one copy per layer rather
+    /// than one per m-tile (I-129).
     union_selected: []i32,
+    /// The first row `union_selected` holds a list for: the row its first
+    /// batch starts at. `attendUnion` indexes the host array from here.
+    union_lists_first: u32 = 0,
     /// Host scratch: the union those lists produce - `slots + (rows - 1) * ratio`
     /// ascending token positions, then the `rows` bitmaps over them.
     union_index: []i32,
@@ -2210,7 +2215,7 @@ pub const Model = struct {
         );
         self.union_selected = try self.allocator.alloc(
             i32,
-            @as(usize, attention.prefill_mma_rows) * slots,
+            @as(usize, tokens) * slots,
         );
         errdefer self.allocator.free(self.union_selected);
         self.union_index = try self.allocator.alloc(i32, union_slots);
@@ -2514,7 +2519,11 @@ pub const Model = struct {
         assert(self.finite_mask.bytes >= @sizeOf(u64));
 
         const mask: u64 = self.scopeMask();
-        try self.state.uploadRaw(&self.finite_mask, std.mem.asBytes(&mask)[0..8]);
+        try self.state.uploadRawAt(
+            &self.finite_mask,
+            std.mem.asBytes(&mask)[0..8],
+            .finite_mask_seed,
+        );
     }
 
     /// Launches one layer's finiteness reduction over `source`: one kernel, no
@@ -2560,7 +2569,11 @@ pub const Model = struct {
         assert(self.finite_mask.bytes >= @sizeOf(u64));
 
         var mask: u64 = 0;
-        try self.state.downloadRaw(&self.finite_mask, std.mem.asBytes(&mask)[0..8]);
+        try self.state.downloadRawAt(
+            &self.finite_mask,
+            std.mem.asBytes(&mask)[0..8],
+            .finite_mask_read,
+        );
         self.layer_finite = mask & self.scopeMask();
         if (self.firstNonFiniteLayer()) |layer| {
             std.debug.print(
@@ -2679,9 +2692,10 @@ pub const Model = struct {
         for (self.positions_host[0..tokens], 0..) |*slot, index| {
             slot.* = @intCast(past + @as(u32, @intCast(index)));
         }
-        try self.state.uploadI32(
+        try self.state.uploadRawAt(
             &self.state.positions,
-            self.positions_host[0..tokens],
+            std.mem.sliceAsBytes(self.positions_host[0..tokens]),
+            .positions,
         );
         assert(self.state.positions.bytes >= @as(u64, tokens) * 4);
     }
@@ -3423,9 +3437,10 @@ pub const Model = struct {
             };
             @memcpy(self.embed_bf16[token * row_bytes ..][0..row_bytes], row);
         }
-        try self.state.uploadRaw(
+        try self.state.uploadRawAt(
             &self.state.stream_bf16.raw,
             self.embed_bf16[0 .. ids.len * row_bytes],
+            .embedding_rows,
         );
     }
 
@@ -4159,9 +4174,10 @@ pub const Model = struct {
             assert(!self.route_audit.enabled or tokens > 1);
         }
         var route_timer = std.time.Timer.start() catch null;
-        try self.state.downloadRaw(
+        try self.state.downloadRawAt(
             &self.state.moe_indices,
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
+            .route_ids,
         );
         if (route_timer) |*timer| self.timings.route_ns += timer.read();
         if (self.route_audit.enabled and tokens == 1) {
@@ -4938,9 +4954,10 @@ pub const Model = struct {
             // half at `pairs + first` (`routedExpertSlabRows`), so the upload
             // is the whole `2 * pairs` table. Entries past `owned_pairs` hold a
             // previous layer's values and no span names them.
-            try self.state.uploadRaw(
+            try self.state.uploadRawAt(
                 &self.state.moe_route,
                 std.mem.sliceAsBytes(self.route_pairs[0 .. 2 * pairs]),
+                .route_pairs,
             );
         } else {
             assert(tokens == 1);
@@ -5141,9 +5158,10 @@ pub const Model = struct {
         // One copy for the whole layer, the shape the pair list already uses:
         // an upload per batch would be a host call and a stream wait per batch,
         // and the wait would drain the compute queue the fetch overlaps.
-        try self.state.uploadRaw(
+        try self.state.uploadRawAt(
             &self.state.moe_grouped_schedule,
             std.mem.sliceAsBytes(self.grouped_schedule_host[0..words]),
+            .grouped_schedule,
         );
         return self.grouped_batches[0..batches];
     }
@@ -6517,11 +6535,12 @@ pub const Model = struct {
                     0,
                     @as(u64, values) * @sizeOf(f32),
                 );
-                try self.state.downloadRaw(
+                try self.state.downloadRawAt(
                     &source,
                     std.mem.sliceAsBytes(
                         out[(done + first) * rows ..][0..values],
                     ),
+                    .head_band,
                 );
                 first += band;
             }
@@ -6784,9 +6803,10 @@ pub const Model = struct {
         const count: usize = @as(usize, tokens) *
             self.config.num_experts_per_tok;
         assert(self.moe_selected.len >= count);
-        try self.state.downloadRaw(
+        try self.state.downloadRawAt(
             &self.state.moe_indices,
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
+            .selected_experts,
         );
         for (self.moe_selected[0..count]) |expert| {
             assert(expert < self.config.num_experts);
@@ -7510,6 +7530,22 @@ pub const Model = struct {
             self.config.num_key_value_heads * self.config.head_dim;
         // The KV rows this loop gathers were appended on the executor's queue.
         try self.ple.stream.synchronize();
+        // The union gather reads its batch's selection lists on the host, so it
+        // is a host round trip per m-tile unless the chunk's tail is read once.
+        // `unionFirstRow` names the first row whose batch takes the union, and
+        // the lists from there to the end of the chunk are **one** download and
+        // one barrier for the layer instead of 127 at chunk 4,096 (I-129).
+        self.union_lists_first = unionFirstRow(
+            tokens,
+            past,
+            ratio,
+            block_topk,
+        );
+        if (self.union_lists_first < tokens) {
+            try self.downloadUnionLists(self.union_lists_first, tokens);
+        } else {
+            assert(self.union_lists_first == tokens);
+        }
         var first: u32 = 0;
         while (first < tokens) {
             const batch: u32 = @min(
@@ -7547,6 +7583,62 @@ pub const Model = struct {
         );
         assert(self.state.gathered_key.bytes >= @as(u64, union_slots) * kv_dim * 2);
         assert(self.state.gather_index.bytes >= @as(u64, union_slots) * 4);
+    }
+
+    /// The first row whose batch takes the union gather, or `tokens` when every
+    /// batch of the chunk shares one selection.
+    ///
+    /// `selectionsNest` is monotone in the visible count, so the batches split
+    /// into a nesting prefix and a union tail with one boundary; naming it up
+    /// front is what lets the tail's selection lists be read in one copy. The
+    /// loop still decides each batch, because a tail batch too short for a full
+    /// m-tile keeps the per-row launch.
+    fn unionFirstRow(
+        tokens: u32,
+        past: u32,
+        ratio: u32,
+        block_topk: u32,
+    ) u32 {
+        assert(tokens > 0);
+        assert(ratio > 0);
+
+        if (!unionPrefillEnabled()) return tokens;
+        var first: u32 = 0;
+        while (first < tokens) {
+            const batch: u32 = @min(tokens - first, attention.prefill_mma_rows);
+            if (batch > 1 and selectionsNest(past + first + batch, ratio, block_topk)) {
+                first += batch;
+                continue;
+            }
+            return first;
+        }
+        assert(first == tokens);
+        return tokens;
+    }
+
+    /// Downloads rows `[first, tokens)` of `index_selected` - every selection
+    /// list this layer's union gather reads - into `union_selected`.
+    fn downloadUnionLists(self: *Model, first: u32, tokens: u32) !void {
+        assert(first < tokens);
+        assert(tokens <= self.state.tokens_max);
+
+        const slots: usize = self.config.indexer_selected_slots();
+        const rows: usize = tokens - first;
+        assert(self.union_selected.len >= rows * slots);
+        assert(self.state.index_selected.bytes >= @as(u64, tokens) * slots * 4);
+
+        const lists = state_module.view(
+            &self.state.index_selected,
+            @as(u64, first) * slots * 4,
+            @as(u64, rows) * slots * 4,
+        );
+        try self.state.downloadRawAt(
+            &lists,
+            std.mem.sliceAsBytes(self.union_selected[0 .. rows * slots]),
+            .selection_lists,
+        );
+        self.union_lists_first = first;
+        assert(self.union_lists_first < tokens);
     }
 
     /// One batched prefill launch over rows `[first, first + rows)`.
@@ -7667,18 +7759,16 @@ pub const Model = struct {
                 block_topk,
             );
         }
+        // The lists were read once for the layer, ahead of the first union
+        // batch (`downloadUnionLists`), so this batch's rows are a slice of
+        // what is already on the host: no copy and no barrier per m-tile.
         const words: usize = @as(usize, rows) * slots;
-        const lists = state_module.view(
-            &self.state.index_selected,
-            @as(u64, first) * slots * 4,
-            @as(u64, rows) * slots * 4,
-        );
-        try self.state.downloadRaw(
-            &lists,
-            std.mem.sliceAsBytes(self.union_selected[0..words]),
-        );
+        assert(first >= self.union_lists_first);
+        assert(self.union_selected.len >=
+            (@as(usize, first - self.union_lists_first) + rows) * slots);
+        const lists = self.union_selected[@as(usize, first - self.union_lists_first) * slots ..][0..words];
         const gathered = selection_union.build(
-            self.union_selected[0..words],
+            lists,
             counts[0..rows],
             rows,
             slots,
@@ -7701,18 +7791,27 @@ pub const Model = struct {
             0,
             @as(u64, gathered.count) * 4,
         );
-        try self.state.uploadRaw(
-            &index,
-            std.mem.sliceAsBytes(self.union_index[0..gathered.count]),
-        );
         const mask = state_module.view(
             &self.state.selection_mask,
             0,
             @as(u64, rows) * gathered.stride * 4,
         );
-        try self.state.uploadRaw(
+        // Both uploads under one barrier: the launch below reads both, so one
+        // synchronise serves the pair and the bytes that land are the same two
+        // copies in the same order (I-129).
+        const index_bytes = std.mem.sliceAsBytes(
+            self.union_index[0..gathered.count],
+        );
+        const mask_bytes = std.mem.sliceAsBytes(
+            self.union_mask[0 .. @as(usize, rows) * gathered.stride],
+        );
+        try self.state.uploadRawPairAt(
+            &index,
+            index_bytes,
+            .selection_index,
             &mask,
-            std.mem.sliceAsBytes(self.union_mask[0 .. @as(usize, rows) * gathered.stride]),
+            mask_bytes,
+            .selection_mask,
         );
         try self.gatherRow(cache, index, gathered.count, kv_dim);
         try self.attention.prefill(.{
