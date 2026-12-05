@@ -1982,3 +1982,31 @@ measurement.
 
 **Re-ranking consequence:** R2 splits — **R2a** parameter-invariant decode kernels (for the full 2.8 ms) and **R2b** the device-side hit list — and neither outranks **the fetch's 18.4 ms exposed**
 or **the kernel time of 42.27 ms**. The decision audit's item 1 is corrected in place.
+
+## Stage 87 — the fetch lever is **closed**: the schedule was already optimal, and a miss costs 244 µs of wall by construction (I-109, lane CQ)
+
+**I-109's premise was false in the tree, and the lane checked before building.** The side-stream design shipped long ago: `multi.zig:1098` `lane_count = 4`, each lane owning its own
+copy stream (**lane 0 is the load session's, never the compute stream**, `:1730-1745`) and its own `landed[]` completion events; `loaded.zig:4471` calls `prefetch` which only
+**issues**; the compute stream waits a **per-slab** event exactly at the point of use (`loaded.zig:4590` → `wait_event(lanes[lane].landed[bounce])`). Stage 45's ownership is intact
+and **per-slot** (`RefillOrder` `:1235`, `refillOrder` `:1970`), with **`fence fallbacks 0`** measured on every forward.
+
+**The residual is structural, with a formula:**
+```
+exposure ≈ Σ_misses × 388 µs − Σ_layers × 145 µs ≈ 19 ms
+  388 µs = one 2.77 MB slab on the wire at 7.11 GB/s (a 5-slab batch = 5 × 388 µs)
+  145 µs = the only device work between the router's ids and the first product launch = the shared expert
+```
+**A miss costs ~244 µs of wall however it is scheduled**, because layer *N*'s route cannot exist before layer *N*'s attention; the device has 145 µs of cover for a 388 µs transfer.
+
+**Two more things closed permanently:**
+- **One slab saturates that rank's ×4 slice** (2.77 MB in 388 µs = 7.11 GB/s; five slabs took 5 × 388 µs), so the four lanes overlap *different* slabs and buy **no bandwidth** — the
+  "use more streams" family is finished.
+- **§2's device-side hit list has almost nothing to give**: the first copy lands **99 µs** after the ids, of which **90 µs is the host assembling 12 scattered records out of the
+  page-cache-backed checkpoint mapping into a pinned bounce at 31 GB/s**. A device cannot do that memcpy, and 132 GB of page-cache mapping cannot be made device-readable — so a
+  device-side list would remove a ~9 µs launch path and nothing else.
+
+**Filed I-120** for the lane's own next idea, with the mechanism verbatim: launch the batch's **resident**-expert products first so their device time precedes the misses', widening
+the window by **~135 µs per miss-carrying layer** (est. −2 to −4 ms of 19.2).
+
+**Where the step now stands, measured:** kernels **42.27 ms**, fetch exposed **~19 ms and closed as structural**, host overlapped (the host is *ahead*), graphs 0.83 ms. The remaining
+levers are **kernel efficiency** and **fewer bytes per rank** (residency, R3) — nothing else.
