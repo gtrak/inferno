@@ -61,3 +61,20 @@ Basalt's **2,298 t/s** needs **1.78 s** per chunk: **22.8 GB/s** with FP4 weight
 
 So the order is: single-card structure and kernels first (it is where correctness and the per-token cost live), and **the four-card bandwidth structure is the prefill target's
 prerequisite, not an optimisation on top of it.** "Single-GPU first" was right for structure and wrong as a statement about where the prefill number comes from.
+
+## Decision 3 — the bandwidth answer, and two lanes that had to be stopped
+**Four slices aggregate.** Measured on a quiet box, concurrency proven by comparison rather than assumed: **7.110 GB/s serialised vs 28.094 GB/s concurrent = 3.95×** (2,770 KiB slab, wall 0.511 s → 0.129 s); at 64 MiB, 7.214 vs 28.786 = **3.99×**. Per-slice at four: 7.018–7.198 GB/s. No contention.
+
+**The arithmetic closes with 19 % of slack:**
+| weights | need for 2,298 t/s | ceiling | verdict |
+|---|---:|---:|---|
+| **FP4 (4-bit)** | **22.83 GB/s** | 28.07 | **81 % utilisation — reachable** |
+| int8 in memory | 45.67 GB/s | 28.07 | **163 % — impossible** |
+
+**The requant is lossless on real weights** (`core/src/weights/expert_int8.zig`, committed `ed9b56c`): 14,745,600 weights, **0 non-zero mismatches**; products **0 differing bits**; integer dot **0 mismatches over 4,096 blocks** across four summation orders. The block scale folds **once per 16 elements after the int32 accumulator** (worst 8.0e-8; per-element folding 1.762e-4, 2,190× worse).
+
+## The orchestration failures, recorded because they cost the only GPU
+1. **Lane DN was briefed with two coupled deliverables** (price the MMA *and* measure the dequant), so it built the kernel and debugged `prmt`/nibble-unpacking for an hour instead of pricing. **One number per lane.**
+2. **My briefs said "gate to `tier FULL` before done",** so DN ran **three full gates** (~30 min of a one-GPU machine) while the box sat idle and the decisive measurement went untaken. Gates are for shipping; a lane whose deliverable is a *measurement* must be told not to gate at all.
+3. **Killing a subagent's children is whack-a-mole.** Its queued command re-spawns the tree; only interrupting the *run* stops it. And a killed gate leaves a `real_checkpoint_gate.py` survivor holding the lock fd, so the box reads idle while the lock says held.
+**Rule: a lane gets one deliverable, no gates, and an explicit prohibition on test suites.** Lane DM — briefed that way — produced the lossless proof, the dequant spec and the bandwidth table in one pass.
