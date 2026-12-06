@@ -296,3 +296,15 @@ The int8 **expert** arm was 0.07019 on e4m3 dense. This gain is −0.01358, so *
 **Ship: `INFERNO_DENSE_INT8` on (clearly inside the bar), `INFERNO_INT8_PREFILL` off (outside it).** That is the honest default.
 
 **The remaining question is not a measurement, it is a trade the user owns**: 2.03× prefill (95.03 → 193.6 t/s) for **+0.00036 KLD and −0.07 pp top-1** — 0.65 % outside a bar whose own clip floor is 0.02017. Under the standing rule ("I wouldn't want to quantize further than basalt without a coherent case") a coherent case exists and is quantified; whether it is enough is a judgement about tolerance, not about data. **Options if it is not enough: an activation block of 16 instead of 32 on the expert path (finer grid, same bytes), or accept 193.6 t/s as an A/B arm and take the speed from hyper/dense/GDN instead — those are still worth ~2.5× and cost no quality at all.**
+
+## The wall instrument is down, and it outranks every perf question (reproduced by the orchestrator)
+```
+ids 512 (8 greedy cycled 64×), INFERNO_MODEL_DIR + INFERNO_SHARD_LOAD=1
+perfbench --scenario forward --context 4096 --samples 6 --warmup 12
+-> exit 139, SIGSEGV, core dumped
+```
+**Localisation:** **all 18 forwards complete** (18 `copy sites total` blocks = 12 warm-up + 6 samples), and **no `forward: median` line appears**. The print is `perfbench.rs:254` from `report.timing()` at `:250`, fed by `harness.run(&mut source)` at `:244`. So the window is **inside `harness.run` after the sample loop, or in the drop of `Harness`/`CheckpointScenario`/`environment`** — and `perfbench.rs:236-242` hands the harness `Box::new(environment.clone())` **and** `Arc::new(environment)`, two owned handles to one environment, which is exactly the shape that survives until teardown.
+
+Not DR's change (reproduces on pristine `c39a3bf` with it stashed), not a stale binary (core rebuilt ReleaseSafe + host), not a Rust panic (139, no panic message).
+
+**Consequence: 43,074.954 and 21,167.479 are not reproducible today.** Every wall figure in this document is now *historical* until the instrument returns. Lane DS owns the fix, with the reproduction above, a bisect fallback at `c104c1d` (last known-good wall) vs `a3dda75`, and an explicit ban on leaking to dodge the crash.
