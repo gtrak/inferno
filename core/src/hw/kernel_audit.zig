@@ -565,12 +565,19 @@ fn printFamilies() void {
         seen += 1;
     }
     std.sort.insertion(Family, families[0..seen], {}, greaterFamily);
-    const stride: u64 = @intCast(sample_stride);
     for (families[0..seen]) |family| {
         assert(family.launches > 0);
-        const total = @as(f64, @floatFromInt(family.ns * stride)) / 1e6;
+        // NOT extrapolated. `* stride` was applied per family on the assumption
+        // that each family's launches are interleaved through the sample, and a
+        // family that launches **once per forward** has nothing to extrapolate
+        // from: `gdn_prefill` (one launch, 94.22 ms) printed as 12,060 ms and
+        // 25.61 % of the device (stage 101d). A percentage taken from the sampled
+        // sums is still proportional; an absolute total is not, so this column
+        // reports what was recorded and the header states the coverage. For
+        // absolute per-family totals, run a small chunk with the stride at 1.
+        const total = @as(f64, @floatFromInt(family.ns)) / 1e6;
         std.debug.print(
-            "kernel audit family: {s:<30} {d:>6} launches {d:>9.4} ms {d:>8.4} ms each {d:>6.2} %\n",
+            "kernel audit family: {s:<30} {d:>6} launches {d:>9.4} ms recorded {d:>8.4} ms each {d:>6.2} %\n",
             .{
                 std.mem.span(family.name),
                 family.launches,
