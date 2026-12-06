@@ -319,3 +319,23 @@ Canonical ids `925e9008f57ca325`, chunk pinned 4,096, warm-up 12, 6 samples. **B
 The teardown segfault is fixed at its cause: `ExpertTier` was `var tier = undefined` with field-by-field assignment in both constructors, so `transport`/`fetch_kernels` (added by `cea7dae`, **committed by me without a gate**) were never written, and `deinit` called `cuModuleUnload(0xaaaaaaaaaaaaaaaa)` from an uninitialised `?Kernels` tag.
 
 **Outstanding and unchanged: `INFERNO_DENSE_INT8=1` does not run on `perfbench`.** It has now failed two ways — `LoadError::OutOfRange` (`an index was past the end`) and, after the teardown fix, a **Zig `assert` (`reached unreachable code`, exit 134) right after the tier opens and before the first sample**. `qualitygate` runs the same arm to completion at 0.05457, so the fault is on a `perfbench`-only path. **The quality win is real and measured; the shipping path for it is not yet proved, and the default stays e4m3 until it is.**
+
+## The q8 arm runs, and the quality bar is bought for 7.6 % of the wall (lane DT)
+**The bug** (`core/src/kernels/gemv.zig`, `launchQ8`, landed in `1e8a2ae`): six q8 entry points share one launch body whose `y`-extent assert
+multiplied unconditionally by `f32_bytes`, but **two of the six (`gemv_q8_rows`, `gemv_q8_rows_tiled`) write BF16**. So the *check* demanded twice the buffer they write.
+**Nothing was mis-sized** — the destination is bf16-wide and the kernel writes bf16; the assertion was wrong. The E4M3 family never had this because it has six separate launchers,
+each with its own width. Instrumented evidence from lane DS's log: `y short rows=4096 n=10240 k=2560 bytes=83886080 need=167772160` — exactly ×2 against ×4.
+
+**Why `qualitygate` passed and `perfbench` was refused**: the forward arena's buffers are sized at `tokens_max`, so a forward with `tokens < tokens_max` satisfies a doubled extent.
+Unpinned, the chunk derives to 1,024, and `qualitygate`'s 512-token forward sits **exactly on the boundary** (512×10240×4 == 1024×10240×2); a pinned 4,096 chunk sets `tokens == tokens_max`
+and trips it. **A bug only findable by running two configurations — which is the argument for keeping both.**
+
+**The wall, the first time this arm has existed:**
+| arm | median | ms/token | t/s | MoE lap | KLD | vs bar |
+|---|---:|---:|---:|---:|---:|---|
+| e4m3 dense (was default) | 43,085.280 ms | 10.519 | **95.06** | 8.0 | 0.06815 | 22 % outside |
+| **int8 dense (now default)** | **46,357.701 ms** | **11.318** | **88.35** | 8.8 | **0.05457** | **inside** |
+
+**+7.59 % wall for being inside the quality bar.** The whole delta is inside the MoE lap (+0.8 ms/token), and it is there because **the shared expert's three dense projections take the
+HMMA tile under e4m3 and the FFMA tile under int8 — `exec.zig`: "There is no tensor-core arm yet."** So the 7.6 % is a **missing kernel, not the format**, and it is recoverable: the expert
+path already runs int8 tensor cores at 27.64 TFLOP/s for the same arithmetic at a different shape.
