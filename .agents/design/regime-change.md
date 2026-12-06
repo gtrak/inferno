@@ -135,3 +135,23 @@ The route mailbox was built and measured against the download path, same arm, bo
 4. **`slab_fetch` is exonerated** — it was never on the critical path, so its 7 % is irrelevant until the MMA frees the SMs.
 
 **Consequence: the critical path is the int8 MMA, and nothing else.** Only after the MMA replaces the GEMV does the host term expose, and then the removals are (A) route-independent address-ordered fetch at prefill (1.63× the bytes, and the fetch has the headroom) or a device-side fetch. **The mailbox is the control that proves the term survives a transport swap** — keep it as such and do not ship it as a win.
+
+## The expert kernel — measured, and the 76 % term is 58× cheaper (lane DQ)
+`core/src/kernels/expert_int8_mma.cu`: 4-bit weights read as packed NVFP4, widened to int8 **in shared** through a 256-entry pair table, `m8n8k16...s8.s8.s32`, one scale multiply per 16-element
+block after the int32 accumulator, **device-resident expert list**. Plus `expert_int8_silu_mul_quantize`. **3 launches per layer, 144 per chunk, against 1,152.**
+
+| arm | TFLOP/s | ms/token | × priced 78.1 µs | × today 8.00 ms |
+|---|---:|---:|---:|---:|
+| price, no widening/epilogue (DP) | 48.33 | 0.0781 | 1.00 | 102× |
+| **this kernel, real** | **27.64** | **0.1366** | **1.75×** | **58.6×** |
+| epilogue dropped (control) | 31.40 | 0.1202 | 1.54× | 66.5× |
+| balanced grouping 512×64 | 22.35 | 0.1689 | 2.16× | 47.4× |
+
+**Arithmetic on measured parts, not a projection:** today is 10.52 = expert **8.00** + other **2.52**. Substitute the measured kernel: **2.52 + 0.137 = 2.66 ms/token = 376 t/s**, from 95.
+**This is composition of two measurements, not a wall measurement — it must be confirmed by wiring the kernel into the forward.**
+
+**And it says where the next 8× is:** to reach 2,298 t/s (0.435 ms/token) the **non-expert term must fall from 2.52 to 0.30 — 8.4×**. The largest single piece of that is now
+**`ew_hyper_mix_bf16_tiled` at 17.45 % of the old wall = 1.84 ms/token**, which becomes the dominant term the moment the expert kernel lands.
+
+**Note the grouping result:** balanced 512×64 grouping is *worse* (22.35 vs 27.64 TFLOP/s) — padding costs more than load balance gains at this shape. And 3 launches/layer is not 1:
+`down` consumes `silu(gate)·up`, so a single launch per layer needs a device-wide barrier (persistent cooperative kernel), which is the next structural step.
