@@ -242,3 +242,24 @@ It also re-reads its 6.55 MB mix matrices **once per block** — 512 blocks → 
 **So the fix is not tuning an elementwise kernel — it is calling a GEMM**, and the repo already has one measured at 18.1 TFLOP/s. Worth **~5.0 s of a 21.17 s wall** (→ ~16.2 s ≈ 253 t/s), and it is the largest contained win left after the route wait.
 
 **Also landed from lane DO** (`246 lines`, applies clean on `a3dda75`): `slab_fetch_one` with `MappedHostBuffer` bounces, `ExpertTier.transport` (`.copy_engine` default, `.sm_kernel` behind `INFERNO_FETCH_TRANSPORT=kernel`), one `switch` at the single copy site, and — worth having on its own — **`tier.fetch_kernels.?` converted from an `unreachable` in ReleaseSafe into a named `bookkeeping_inconsistent` refusal**. The transport arm itself is **unmeasured** (its run voided; DO's own assessment is that it can only win when the copy engines are contended and the SMs are idle).
+
+## The quality verdict — int8 costs 3 %, and the bar was already missed by 22 % (lane DQ)
+`qualitygate`, 100 chunks, basalt's base, 25,500 rows, exit 0:
+
+| arm | KLD mean | same top-1 | ln(PPL/base) |
+|---|---:|---:|---:|
+| **int8 prefill** | **0.07019** | **91.18 %** | **+0.01522** |
+| pre-int8 (lane DL, same tool/base/params) | 0.06815 | 91.33 % | +0.01500 |
+| basalt's bar | 0.05568 | 92.26 % | +0.0049 |
+| **base against itself (`--self`)** | **0.02017** | 100 % | +0.02018 |
+
+**Three conclusions, in order of importance:**
+1. **The default stays off** — above the bar. But **int8 costs only +0.00204 KLD (+3.0 %), −0.15 pp top-1.** The int8 arm is *not* the quality problem.
+2. **The bar was missed by 0.0125 (22 %) before int8 existed.** So the quality gap is in the base engine, and every hour spent worrying about the expert kernel's activation was aimed at 3 % of a 22 % gap.
+3. **The `--self` floor is 0.02017** — llama.cpp clips stored log-probs at −16, so **37 % of the bar is a floor every arm pays**. Excess over that floor: ours **0.0500** against the bar's **0.0355** — **41 % above**, which is the number to close.
+
+**Where the 22 % most likely lives**: basalt's own pack table prices dense precision directly — **Q8_0 dense 0.0557 against NVFP4 dense 0.0883**. Our dense is **FP8 e4m3**, whose 3-bit mantissa sits between those, and we measure 0.068. **That is the gap, and dense → int8 is the lever the user has already approved.**
+
+## The grouped launch has a topology bound (lane DQ, spec'd not wired)
+`loaded.zig:4179`: `batch_slots = min(pool_slots, num_experts_per_tok)` and `moeBlockRouted` refuses `capacity > top_k` → **capacity is 10**. A layer's 326 distinct experts arrive in ~33 batches, so **a launch cannot span a layer** and the microbenchmark's 20,480-block launch is unreachable in a forward at any chunk size. The reachable form is **one launch per batch of ~10 (~400 blocks), 52 launches/layer/phase against 326.** My 0.55 ms/token stands as a bound; the achievable figure is most of it. Spec written as `.agents/tasks/issue-146-int8-grouped-launch.md` rather than a half-wired second arm — the right call on the day the arm was proved outside the bar.
+Real correction found on the way: **`moe_down_frag` (13.2 MB) is too small for a batch's down plane (26 MB worst case)** — it must be `moe_down_out`.
