@@ -2389,3 +2389,19 @@ Consequences:
 - **`real_alias::the_packed_scratch_reproduces_the_unpacked_ids_and_logits`** forwarded `context_tokens()` = 8,192 ids through a plan whose bound is the derived
   chunk (1,024) and was refused `code_out_of_range`. The arm's width now comes **from the plan** (`limits.chunk_tokens`), which is what the test always meant.
   **Compiles and passes; the run skipped on a missing checkpoint, so a real-checkpoint verification is still owed on a quiet box.**
+
+## Stage 101c — the context lane produced nothing quotable, and the reason is worth recording (lane DI, timed out)
+DI spent its full two hours and returned **no report and no quotable number**. Its single completed run voided:
+```
+forward: outcome=Void code=fingerprint-changed: load_average.five changed: 2.630 -> 1.870
+```
+The guard did its job — but the lane was **the most expensive in the queue** (a context sweep at ~14 min per point, times three contexts), it ran
+**last in priority**, and it was contending with two other lanes for a box whose interference mechanism (host-bound copies, 46–60 % of the wall) is
+exactly what it was trying to measure. **A lane that measures host-bound scaling cannot share the host.**
+
+What survives: its void run's copy-site total, **26,879,674 µs of host-blocked time for 4,096 tokens**, matching DF's 26.899 s independently — two
+runs, both consistent, which is the closest thing to a replicate we have for that figure even though neither is quotable as a wall.
+
+**Rule for the next context sweep:** it needs an exclusive box (not merely the lock), a priority above any kernel measurement, and a **smaller id count per point** —
+scaling can be established at 1,024 ids per context point with the wall normalised, which costs a quarter of the GPU time. The 4,096-id arm is for quoting, not for
+exploring.
