@@ -478,6 +478,7 @@ test {
     _ = @import("hw/load_session.zig");
     _ = @import("hw/pcie_link.zig");
     _ = @import("weights/config.zig");
+    _ = @import("weights/expert_int8.zig");
     _ = @import("weights/load_api.zig");
     _ = @import("weights/manifest.zig");
     _ = @import("weights/quant.zig");
