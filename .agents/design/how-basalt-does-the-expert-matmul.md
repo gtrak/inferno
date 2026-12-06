@@ -33,14 +33,22 @@ KLD mean **0.05568**, top-1 agreement **92.26 %**, PPL 3.2894 against a BF16 bas
    dot product at roughly 4× that per lane, on the same 4-bit weights, with the activation's precision traded away — and their quality gate says KLD 0.0557.
    **The "W8A8 refused" position is the single biggest performance decision in this project, and the competitor takes the other side of it.** Whether the bar
    is met is a *measurement* question we have not asked in their units.
-2. **They are resident; we stream.** Their speed conclusion is fit. Our engine's fetch pool moves **9.9 MB/token** at chunk 4,096; theirs moves **zero expert
-   bytes during decode**. We have **66.6 GB of VRAM** and a **68 GB** expert tier — **~1.4 GB short of full residency**, which is the wedged door.
-3. **Their prefill number on this box is 2,298 t/s at 16 k, ours is 88.48 at 4 k** — 26×, and the gap is not one kernel.
+2. **Their residency conclusion does NOT transfer to us yet, and I should not have written it as a lever.** Their served config is **layer-split pipeline
+   residency** (`--layer-split 9,21,35 --resident-experts`), which is a *different structure* from ours: our expert-parallel single-GPU path **streams by
+   design**, and streaming is the correct shape for a structure that is still being made fast. **We are not at the maturity where a pipeline-split residency
+   comparison means anything** — their 102 t/s decode and 2,298 t/s pp16k are production-placement numbers against our development structure. Compare
+   structures only when ours is at a perf level where the comparison would be about placement rather than about our kernels.
+   **The transferable finding is the one at the kernel level, not the placement level: at M=1 they use integer arithmetic over int8 activations with two rows
+   per warp, and we use FFMA over dequantised weights.** That applies to a streaming engine exactly as much as a resident one.
+3. **Their prefill number on this box is 2,298 t/s at 16 k, ours is 88.48 at 4 k.** That gap is the reason single-GPU structure comes first; it is not an
+   argument for adopting their placement.
 
 ## The comparisons that need to be made before any of this is acted on
+- **The three activation strategies for the expert GEMV, in our own harness**, all at the same kernel shape and the same weights:
+  **(a)** today's FFMA over dequantised weights; **(b)** **int8 activation quantisation + integer dot** (basalt's, dp4a-class, ~4× per lane);
+  **(c)** the hi/lo bf16 split with tensor cores (`_f32x`'s construction). Speed from a stated roofline at M=1, quality from our own gated arms.
+  **(b) is the cheapest to evaluate and the most likely to win at M=1**, because it needs no tensor cores, no residency change and no library — just a
+  different inner product on the kernel we already own.
 - **Put our KL on their scale.** Ours is a natural-text mean KL (`1.4686e-1` on the 66-id arm, `2.9998e-1` on 2,103 ids); theirs is a KLD mean over 100
   wikitext-2 chunks at T 3 against a BF16 base. **These are not obviously the same quantity** and I will not claim our quality is better or worse until one
-  arm is measured in their units. A wrong comparison here would be the same error class as tonight's "84 % of the wall".
-- **Ask the residency question with their arithmetic**: 66.6 GB VRAM − (dense 3.55 + KV at the target context + arena) against a 68 GB expert tier, with host
-  RAM as the second tier the way they do it. If a layer-split residency layout fits where expert-parallel streaming does not, that is a larger lever than any
-  kernel on the board.
+  arm is measured in their units.
