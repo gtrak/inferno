@@ -205,3 +205,22 @@ int8 prefill GEMM wired            21,167.479 ms   5.168 ms/token  193.6 t/s   (
 ### Outstanding, and it gates the ship decision
 **The KLD arm has not been run.** The gain ships default-on and the quality claim is unmeasured — the activation is now `Q8_1`, so this cannot be bit-identical to the path it replaces, and the
 W4A8 error we have (rel RMS 9.3e-3) was measured on **drawn** activations. **The bar is KLD ≤ 0.05568 and it has not been taken.**
+
+## Decision 6 — (A) is dead: the blind fetch set does not fit in RAM (lane DO)
+The three `(A)` failures were **perfbench's RSS watchdog**, not the engine and not the tier's bookkeeping:
+`host/src/perf/watchdog.rs:141` + `exit_on_breach: true` (`perfbench.rs:203`) → `outcome: killed, code=memory-cap, rss_bytes = 61,629,837,312 B exceeds cap 60,129,542,144 B`.
+The forward completes and the harness kills the process at the first sample boundary.
+
+**Why it cannot be raised away:** route-independent iteration fetches **24,096 slabs × 2.77 MB = 66.8 GB** of checkpoint pages, and that is **independent of chunk size** (48 layers × 512 owners)
+because the threshold that admits the arm still takes every owner. The routed set is **14,639 slabs = 40.6 GB**, which fits. **66.8 GB exceeds both the 56 GiB cap and the box's 60 GB of RAM**,
+so no cap setting makes it honest.
+
+**So (A) is rejected on memory, not on merit** — it did what it promised (host-blocked 10.83 s → 1.4–1.6 s, −87 %) and the box cannot hold its working set. Two things came out of it anyway:
+1. **A real I-044 ordering hole, found and fixed**: the arm arms one `pending` entry per fetched slab whose only consumer is `awaitPending` inside `slab()`, so owners the route never named were never
+   drained and `noteReads` marked a slot read at a stream position *before* its copy landed. An unread owner now drains its copy explicitly.
+2. **`driver_unknown_failure` at reset was the same kill seen from the other side** — not a separate defect. Worth recording because three attempts were spent treating it as one.
+
+**What is left for the route wait (10.68 s = 50 % of the wall): device-initiated fetch (C)**, which is different in kind from the mailbox: the device both selects and fetches, so the host never sees
+the route at all. It costs SM cycles (6.64 GB/s per slice against the copy engine's 7.16) — and now that the int8 kernel has freed the SMs, that cost is affordable in a way it was not an hour ago.
+**The mailbox experiment warns that this may still not move the wall** (it relocated the wait and gained nothing when the device was saturated), but the device is no longer saturated, so it is worth
+exactly one clean measurement.
