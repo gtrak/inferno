@@ -625,7 +625,7 @@ fn compare_converted_extent(
     let scales_per_row = if extent.mode == EXTENT_MODE_Q8 {
         let blocks = usize::try_from(cols / Q8_BLOCK_ELEMENTS as u64)
             .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-        if blocks == 0 || cols % Q8_BLOCK_ELEMENTS as u64 != 0 {
+        if blocks == 0 || !cols.is_multiple_of(Q8_BLOCK_ELEMENTS as u64) {
             return Err(LoadPipelineError::LayoutMismatch {
                 name: String::from("extent"),
                 what: String::from("an int8 extent's row is not a whole number of 32-blocks"),

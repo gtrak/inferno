@@ -74,6 +74,17 @@
 //! The engine arm refuses to run without `INFERNO_GPU_LOCKED=1`, the same
 //! discipline `tools/gate.sh` uses: a lane's co-tenant turns a resource refusal
 //! into a "regression" (`.agents/runbook-gate.md`).
+//! Measurement harness for basalt-compatible KLD. The scoring rule is
+//! explicit index arithmetic over fixed 512-token chunks and 32-element
+//! quantisation blocks; that spelling is deliberate, and the file opts out of
+//! the style lints that would obscure it (`needless_range_loop`,
+//! `chunks_exact_to_as_chunks`) and of two conversions clippy prefers spelled
+//! differently (`manual_div_ceil`, `unnecessary_cast`) in code whose integer
+//! widths are the point.
+#![allow(clippy::needless_range_loop)]
+#![allow(clippy::chunks_exact_to_as_chunks)]
+#![allow(clippy::manual_div_ceil)]
+#![allow(clippy::unnecessary_cast)]
 
 use std::fs::File;
 use std::io::Write;
@@ -314,10 +325,10 @@ impl Base {
             return Err(format!("chunk {chunk} is past the base's {}", self.n_chunk));
         }
         let bytes = u64::from(self.rows) * self.row_bytes;
-        let bytes = usize::try_from(bytes).map_err(|_| "a chunk does not fit a usize".to_owned())?;
+        let bytes =
+            usize::try_from(bytes).map_err(|_| "a chunk does not fit a usize".to_owned())?;
         let mut block = vec![0u8; bytes];
-        let offset =
-            self.logits_offset + u64::from(chunk) * u64::from(self.rows) * self.row_bytes;
+        let offset = self.logits_offset + u64::from(chunk) * u64::from(self.rows) * self.row_bytes;
         read_exact_at(&self.file, offset, &mut block)?;
         Ok(block)
     }
@@ -405,7 +416,9 @@ fn score_position(ours: &[f32], row: &StoredRow<'_>, target: u32) -> Result<Scor
     }
     let target = target as usize;
     if target >= vocab {
-        return Err(format!("the target {target} is past the {vocab} vocabularies"));
+        return Err(format!(
+            "the target {target} is past the {vocab} vocabularies"
+        ));
     }
     let mut top = 0usize;
     for i in 1..vocab {
@@ -637,7 +650,8 @@ fn fixture_check() -> Result<(), String> {
     const N_VOCAB: u32 = 4_096;
     const N_CHUNK: u32 = 2;
     const ROWS: u32 = N_CTX - 1 - N_CTX / 2;
-    let directory = std::env::temp_dir().join(format!("inferno-qualitygate-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("inferno-qualitygate-{}", std::process::id()));
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("cannot make {}: {error}", directory.display()))?;
     let path = directory.join("fixture.kld");
@@ -728,7 +742,10 @@ fn fixture_check() -> Result<(), String> {
          {worst_identity:.3e}. This is the exact-zero arm: the rows are normalised, so the \
          scorer's own lse is zero and the KLD cancels."
     );
-    println!("{}", summarize(&rows).lines().collect::<Vec<_>>().join("\n  "));
+    println!(
+        "{}",
+        summarize(&rows).lines().collect::<Vec<_>>().join("\n  ")
+    );
     std::fs::remove_dir_all(&directory).ok();
     Ok(())
 }
@@ -842,9 +859,9 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
     // held lock is a false negative that reads as a refusal to measure. Neither
     // name is a way around the lock: the wrapper holds the flock and the child
     // inherits it, so this is a cheap assertion that the wrapper was used.
-    let held = ["GPU_LOCK_HELD", "INFERNO_GPU_LOCKED"].iter().any(|name| {
-        std::env::var(name).as_deref() == Ok("1")
-    });
+    let held = ["GPU_LOCK_HELD", "INFERNO_GPU_LOCKED"]
+        .iter()
+        .any(|name| std::env::var(name).as_deref() == Ok("1"));
     if !held {
         return Err(
             "no lock held — run this as: tools/gpu-lock.sh <path>/qualitygate ... (tools/gate.sh \
@@ -1014,7 +1031,8 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
         let lines = score_rows(base, &block, &ids, &ours, vocab, chunk, threads)?;
         score_ns += score_started.elapsed().as_nanos();
         for text in &lines {
-            writeln!(file, "{text}").map_err(|error| format!("writing rows.tsv failed: {error}"))?;
+            writeln!(file, "{text}")
+                .map_err(|error| format!("writing rows.tsv failed: {error}"))?;
         }
         scored_rows += lines.len() as u64;
         println!(
@@ -1057,7 +1075,11 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
         "{}: KLD mean {:.5} against basalt's {BASALT_KLD_MEAN} ({:.5} {}), same top-1 {:.2}% \
          against {BASALT_SAME_TOP1}%, ln(PPL/base) {:.5} against their {basalt_ln_ppl:.5} \
          (PPL {:.4} over base {:.4}, {chunks} chunks at T {per_forward})",
-        if above { "AT OR ABOVE THE BAR" } else { "BELOW THE BAR" },
+        if above {
+            "AT OR ABOVE THE BAR"
+        } else {
+            "BELOW THE BAR"
+        },
         verdict.kld_mean,
         (verdict.kld_mean - BASALT_KLD_MEAN).abs(),
         if above { "inside" } else { "outside" },
@@ -1087,9 +1109,9 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
 }
 
 fn reset(model: &mut LoadedModel) -> Result<(), String> {
-    model
-        .reset()
-        .map_err(|error| format!("the model did not return to its start-of-sequence state: {error}"))
+    model.reset().map_err(|error| {
+        format!("the model did not return to its start-of-sequence state: {error}")
+    })
 }
 
 /// Scores one chunk's rows, splitting them across threads.
@@ -1125,17 +1147,16 @@ fn score_rows(
             let failure = &failure;
             handles.push(scope.spawn(move || {
                 for r in start..end {
-                    let scored = base
-                        .row(block, r as u32)
-                        .and_then(|row| {
-                            let position = first + r as u32;
-                            let target = ids[(position + 1) as usize];
-                            score_position(&ours[r * vocab..][..vocab], &row, target)
-                        });
+                    let scored = base.row(block, r as u32).and_then(|row| {
+                        let position = first + r as u32;
+                        let target = ids[(position + 1) as usize];
+                        score_position(&ours[r * vocab..][..vocab], &row, target)
+                    });
                     match scored {
                         Ok(scored) => {
                             let position = first + r as u32;
-                            share[r - start] = line(chunk, position, ids[(position + 1) as usize], &scored);
+                            share[r - start] =
+                                line(chunk, position, ids[(position + 1) as usize], &scored);
                         }
                         Err(error) => {
                             if let Ok(mut locked) = failure.lock() {
@@ -1152,7 +1173,10 @@ fn score_rows(
             handle.join().ok();
         }
     });
-    if let Some(error) = failure.into_inner().map_err(|_| "the failure slot poisoned".to_owned())? {
+    if let Some(error) = failure
+        .into_inner()
+        .map_err(|_| "the failure slot poisoned".to_owned())?
+    {
         return Err(error);
     }
     Ok(lines)

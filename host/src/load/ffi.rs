@@ -1416,7 +1416,7 @@ pub fn quantise_rows_q8(
         return Err(LoadError::InvalidArgument);
     }
     let cols = span / 2;
-    if cols % Q8_BLOCK_ELEMENTS != 0 {
+    if !cols.is_multiple_of(Q8_BLOCK_ELEMENTS) {
         return Err(LoadError::InvalidArgument);
     }
     let blocks = cols / Q8_BLOCK_ELEMENTS;
