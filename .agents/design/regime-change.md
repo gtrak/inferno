@@ -78,3 +78,23 @@ prerequisite, not an optimisation on top of it.** "Single-GPU first" was right f
 2. **My briefs said "gate to `tier FULL` before done",** so DN ran **three full gates** (~30 min of a one-GPU machine) while the box sat idle and the decisive measurement went untaken. Gates are for shipping; a lane whose deliverable is a *measurement* must be told not to gate at all.
 3. **Killing a subagent's children is whack-a-mole.** Its queued command re-spawns the tree; only interrupting the *run* stops it. And a killed gate leaves a `real_checkpoint_gate.py` survivor holding the lock fd, so the box reads idle while the lock says held.
 **Rule: a lane gets one deliverable, no gates, and an explicit prohibition on test suites.** Lane DM — briefed that way — produced the lossless proof, the dequant spec and the bandwidth table in one pass.
+
+## The price — measured, and it clears the bar (lane DP)
+`mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32` on `sm_120a`, plain 64×64×32 tile, no TMA, no warp specialisation, single-buffered shared.
+Shape: `C[4096×640] = A[4096×2560] int8 @ W[640×2560]ᵀ`. Instrument: `tools/bench/mma_price.cu`.
+
+| M | ms | TFLOP/s | expert family ms/token | serialised with the fetch |
+|---:|---:|---:|---:|---:|
+| 1024 | 0.0840 | 39.95 | 0.0945 | — |
+| 2048 | 0.1437 | 46.72 | 0.0808 | — |
+| **4096** | **0.2777** | **48.33** | **0.0781** | **1.43 + 0.32 = 1.75 s/chunk = 2,340 t/s** |
+
+**Against the bar of 2,298 t/s, the MMA is 22 % of the fetch it must hide under — and that is with zero overlap.** A pipeline that overlaps fetch and compute lands near **1.5 s/chunk
+≈ 2,700 t/s**. Today's expert family is **8.00 ms/token; this is 0.078 — about 100× cheaper**, and the arithmetic of the whole forward changes with it.
+
+**Two qualifiers that must travel with the number:**
+1. **48.33 TFLOP/s is a plain tile.** The plan's FP4 peak (192.5 TF) implies an int8 class rate several times higher, so this is a floor and it can only fall in time. The decision does not
+   depend on it falling — it already clears.
+2. **These M are chunk sizes. Nothing here prices M = 1 decode**, which is a latency/GEMV question and a different kernel. The decode number is not implied by this table and must not be read
+   from it.
+3. Widening measured separately: **1.384 µs per expert per projection** (upper bound; the arms were VRAM-read-bound at 452.7 GB/s so the true cost is bracketed 0.12–1.38 µs).
