@@ -279,7 +279,7 @@ pub fn build(b: *std.Build) !void {
         // left whole behind the others.
         .{ .name = "moe", .device = "0", .filters = &.{"kernels.moe."} },
         .{ .name = "attn-ew", .device = "1", .filters = &.{ "kernels.attention.", "kernels.elementwise." } },
-        .{ .name = "gemm-gemv", .device = "2", .filters = &.{ "kernels.gemm.", "kernels.gemv." } },
+        .{ .name = "gemm-gemv", .device = "2", .filters = &.{ "kernels.gemm.", "kernels.gemv.", "kernels.fetch." } },
         // Device-free: the fp32 oracle, placement/sizing/carve/policy math, the weight
         // parsers and the allocator test surface. This is what the sizing, carve and plan
         // lanes iterate on, and none of it needs a card — `zig build test-cpu` is that whole

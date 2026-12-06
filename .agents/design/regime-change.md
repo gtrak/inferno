@@ -98,3 +98,23 @@ Shape: `C[4096×640] = A[4096×2560] int8 @ W[640×2560]ᵀ`. Instrument: `tools
 2. **These M are chunk sizes. Nothing here prices M = 1 decode**, which is a latency/GEMV question and a different kernel. The decode number is not implied by this table and must not be read
    from it.
 3. Widening measured separately: **1.384 µs per expert per projection** (upper bound; the arms were VRAM-read-bound at 452.7 GB/s so the true cost is bracketed 0.12–1.38 µs).
+
+## Decision 4 — the transport stays on the copy engine; the device decides (lane DO's measurement)
+`slab_fetch` works: a kernel reading device-mapped pinned host memory into VRAM with per-block fences and arrival counters, correctness-verified (`expectEqualSlices`, zero timeouts), gated
+to `tier FULL` (516 s). **And it measures 6.643 / 6.661 GB/s against the copy engine's 7.157 / 7.171 — 92.8 %, twice independently.**
+
+That 7 % matters less than what it implies: **a kernel fetch spends SMs, and the SMs are where the int8 MMA lives.** The two candidate pipelines, priced with the measured MMA (0.32 s/chunk)
+and fetch (1.43 s/chunk):
+
+| transport | overlap | s/chunk | t/s |
+|---|---|---:|---:|
+| **DMA, copy engine** | free — SM untouched | **1.43** | **2,864** |
+| kernel fetch | none — SM busy copying | 1.75 | 2,341 |
+
+**So the transport should stay `cuMemcpyAsync` on the copy engines, and the *decision* should be device-side.** Concretely: the device writes the slab list and an arrival counter to mapped
+host memory (DO's machinery, reused), the host issues `cuMemcpyAsync` per slab **without blocking on the compute stream**, and the device consumes when the arrival counter says it landed. That
+is device-decided and host-issued, which beats device-fetched by **523 t/s** because the copy engine is free hardware that a kernel would replace with SM cycles.
+
+This revises Decision 1: **(C)'s mechanism is kept as the fallback, not the shipped transport.** (B) — which I rejected earlier as "a re-spelling" — turns out to be the correct engineering
+once the transport is priced, because the thing to eliminate was the *blocking sync*, not the *copy engine*. The rejection was right about the sync and wrong about the transport, and the
+measurement is what separates them. **Both stay available; the end-to-end number chooses.**

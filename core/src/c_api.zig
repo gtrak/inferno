@@ -489,6 +489,7 @@ test {
     _ = @import("kernels/gdn.zig");
     _ = @import("kernels/gemm.zig");
     _ = @import("kernels/gemv.zig");
+    _ = @import("kernels/fetch.zig");
     _ = @import("kernels/moe.zig");
     _ = @import("kernels/ple.zig");
     _ = @import("model/handles.zig");

@@ -22,6 +22,7 @@ pub const cuda_context = struct {
     pub const Context = raw_context.Context;
     pub const DeviceBuffer = raw_context.DeviceBuffer;
     pub const PinnedHostBuffer = raw_context.PinnedHostBuffer;
+    pub const MappedHostBuffer = raw_context.MappedHostBuffer;
     pub const Stream = raw_context.Stream;
     pub const Event = raw_context.Event;
     pub const DriverError = raw_context.DriverError;

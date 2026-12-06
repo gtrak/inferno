@@ -194,6 +194,14 @@ pub const MemoryFunctions = struct {
         c_uint,
     ) callconv(.c) CuResult,
     host_free: *const fn (*anyopaque) callconv(.c) CuResult,
+    /// `cuMemHostGetDevicePointer_v2`: the device-side address of a host
+    /// allocation made with `CU_MEMHOSTALLOC_DEVICEMAP`. It is what makes a
+    /// fetch item's `src` a pointer a kernel may read.
+    host_get_device_pointer: *const fn (
+        *DevicePtr,
+        *anyopaque,
+        c_uint,
+    ) callconv(.c) CuResult,
     copy_h_to_d_async: *const fn (
         DevicePtr,
         *const anyopaque,
@@ -503,6 +511,9 @@ fn resolve_memory_symbols(
         .info = @ptrCast(try library.symbol("cuMemGetInfo_v2")),
         .host_alloc = @ptrCast(try library.symbol("cuMemHostAlloc")),
         .host_free = @ptrCast(try library.symbol("cuMemFreeHost")),
+        .host_get_device_pointer = @ptrCast(
+            try library.symbol("cuMemHostGetDevicePointer_v2"),
+        ),
         .copy_h_to_d_async = @ptrCast(
             try library.symbol("cuMemcpyHtoDAsync_v2"),
         ),

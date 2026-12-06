@@ -21,6 +21,10 @@ const stream_flags_non_blocking: c_uint = 1;
 /// `CU_MEMHOSTALLOC_PORTABLE`: the pinned host mapping is usable from every
 /// context in the process, not just the one that allocated it.
 const memhostalloc_portable: c_uint = 0x01;
+/// `CU_MEMHOSTALLOC_DEVICEMAP`: the allocation can be mapped into the device's
+/// address space, so a **kernel** can read it over PCIe. Without this the host
+/// memory is reachable only by the copy engine.
+const memhostalloc_devicemap: c_uint = 0x02;
 
 /// `CU_EVENT_DEFAULT`: timing is enabled, which `cuEventElapsedTime` needs.
 const event_flags_default: c_uint = 0;
@@ -216,6 +220,91 @@ pub const PinnedHostBuffer = struct {
         assert(@intFromPtr(buffer.pointer) != 0);
         assert(buffer.bytes > 0);
         return buffer.pointer[0..buffer.bytes];
+    }
+};
+
+/// A page-locked host buffer a **kernel** can read, as well as the copy engine.
+///
+/// The difference from `PinnedHostBuffer` is the `CU_MEMHOSTALLOC_DEVICEMAP`
+/// flag and the `device_pointer` it makes meaningful: on a unified-addressing
+/// device the pointer a kernel dereferences for this allocation is obtained
+/// from the driver rather than assumed, so the two are kept side by side and
+/// neither is spelled by casting the other.
+///
+/// This is what device-initiated expert streaming needs: the fetch is a work
+/// item whose source is host memory, and a host memory the device cannot address
+/// is a fetch the host has to issue.
+pub const MappedHostBuffer = struct {
+    /// The host's own view, for filling and comparing.
+    pointer: [*]u8,
+    /// The pointer a kernel must use. Equal to `pointer` under unified
+    /// addressing, but read from the driver so that stays a property of the
+    /// device rather than an assumption here.
+    device_pointer: [*]const u8,
+    bytes: u64,
+
+    pub fn allocate(bytes: u64) DriverError!MappedHostBuffer {
+        assert(bytes > 0);
+        assert(bytes % 4096 == 0);
+
+        const table = try cuda_driver.functions();
+        var pointer: ?*anyopaque = null;
+        try cuda_driver.check_result(table.memory.host_alloc(
+            &pointer,
+            @intCast(bytes),
+            memhostalloc_portable | memhostalloc_devicemap,
+        ));
+        const handle = pointer orelse return DriverError.driver_out_of_memory;
+        assert(@intFromPtr(handle) != 0);
+        var mapped: cuda_driver.DevicePtr = 0;
+        try cuda_driver.check_result(table.memory.host_get_device_pointer(
+            &mapped,
+            handle,
+            0,
+        ));
+        if (mapped == 0) {
+            return DriverError.driver_invalid_value;
+        } else {
+            assert(mapped != 0);
+        }
+        return .{
+            .pointer = @ptrCast(handle),
+            .device_pointer = @ptrFromInt(mapped),
+            .bytes = bytes,
+        };
+    }
+
+    pub fn free(buffer: *const MappedHostBuffer) void {
+        assert(@intFromPtr(buffer.pointer) != 0);
+        assert(buffer.bytes > 0);
+
+        const table = cuda_driver.functions() catch |err| {
+            std.log.err(
+                "cannot free a mapped buffer: {s}",
+                .{@errorName(err)},
+            );
+            return;
+        };
+        cuda_driver.check_result(
+            table.memory.host_free(@ptrCast(buffer.pointer)),
+        ) catch |err| {
+            std.log.err("cuMemFreeHost: {s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    pub fn slice(buffer: *const MappedHostBuffer) []u8 {
+        assert(@intFromPtr(buffer.pointer) != 0);
+        assert(buffer.bytes > 0);
+        return buffer.pointer[0..buffer.bytes];
+    }
+
+    /// The copy engine's view of the same bytes, for the measurement that
+    /// compares the two mechanisms on one link and one destination.
+    pub fn pinned(buffer: *const MappedHostBuffer) PinnedHostBuffer {
+        assert(@intFromPtr(buffer.pointer) != 0);
+        assert(buffer.bytes > 0);
+        return .{ .pointer = buffer.pointer, .bytes = buffer.bytes };
     }
 };
 
