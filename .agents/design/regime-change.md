@@ -170,3 +170,38 @@ fetch targets, which is why it is measuring that right now.
 **Honest note on the composition arithmetic I published earlier:** I said 2.66 ms/token (376 t/s) by substituting the measured kernel into the measured non-expert term. **The measured wall is
 4.51 (222 t/s).** The reason is visible in the laps: the MoE lap fell **2.3×**, not 58×, because the lap still contains the silu·quantise pass, the combine and the per-layer wait. **A component
 measured at 58× does not make its container 58× faster** — the same error class as tonight's "4.9× family win becomes 8 % of the wall", in the opposite direction.
+
+## The int8 prefill kernel wired and measured — 2.03× (lane DQ)
+```
+baseline (DO, same arm, quiet box)  43,074.954 ms  10.516 ms/token   95.03 t/s
+int8 prefill GEMM wired            21,167.479 ms   5.168 ms/token  193.6 t/s   (p10 20,894.8 / p90 21,527.2)
+```
+`INFERNO_INT8_PREFILL` default on, `=0` restores the GEMV. Bit-identical where the integer arithmetic allows: **0 of 161,280 gate/up and 0 of 322,560 down elements** differ from
+`expert_int8.dotInt8Row` on real layer-0 weights.
+
+### The board, after the expert family dies (19,221 ms device in a 21,387 ms forward, 100 % coverage)
+| family | ms | % device |
+|---|---:|---:|
+| **`ew_hyper_mix_bf16_tiled`** | **5,266** | **27.4** |
+| **`gemv_fp8_rows_tiled_f32x`** | **4,527** | **23.6** |
+| **`gdn_prefill`** | **3,375** | **17.6** |
+| `expert_int8_mma_gate_up` | 1,911 | 9.9 |
+| `gemv_fp8_rows_hmma` | 810 | 4.2 |
+| `expert_int8_mma_down` | 809 | 4.2 |
+| `attn_prefill_mma` | 589 | 3.1 |
+| `ple_project_bf16` | 491 | 2.6 |
+| `indexer_project` | 399 | 2.1 |
+| `expert_int8_silu_mul_quantize` | 373 | 1.9 |
+
+### Three findings
+1. **The expert family went 8.05 → 0.757 ms/token (10.6×) — but that is 3.7× worse than the microbenchmark's 0.207, and the cause is launch granularity.** 15,665 launches = **326 per layer**,
+   each ~30 blocks on 36 SMs, **4.1 µs/block against the grouped launch's 0.55 µs**. The grouped form — one launch per expert set, needing a device pointer table, mechanism already present as
+   `moe_grouped_tables` — is worth **0.55 ms/token** (2.3 s/chunk). This is a contained, known fix.
+2. **The fetch did not become exposed. The other three families did** — hyper (1.29 ms/token), dense f32x (1.11), GDN (0.82). The tier moved 10.4 MB/token with fetch exposed 0.4 ms: **this is a
+   warm-cache arm exactly like the baseline's**, so the comparison is like-for-like but does not price a cold tier.
+3. **The route readback is now half the wall: 10.68 s of 21.17 s, 222 µs a layer.** It was 26.2 s of the 43.07 s baseline — it did not shrink with the kernel, so the kernel simply exposed it.
+   That is lane DO's `(A)` arm.
+
+### Outstanding, and it gates the ship decision
+**The KLD arm has not been run.** The gain ships default-on and the quality claim is unmeasured — the activation is now `Q8_1`, so this cannot be bit-identical to the path it replaces, and the
+W4A8 error we have (rel RMS 9.3e-3) was measured on **drawn** activations. **The bar is KLD ≤ 0.05568 and it has not been taken.**
