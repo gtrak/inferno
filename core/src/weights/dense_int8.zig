@@ -48,10 +48,11 @@
 //!   block's maximum — most of a weight row — the requant moves a value 8x less
 //!   than the E4M3 grid already had. That is the arithmetic behind the KLD arm.
 //!
-//! `INFERNO_DENSE_INT8` is the switch, and it is **off unless set to something
-//! other than `0`**: `INFERNO_DENSE_FP8` is on by default and the two claim the
-//! same tensors, so one of them has to be the default and it is the measured
-//! one. The A/B is `INFERNO_DENSE_INT8=1` against the default.
+//! `INFERNO_DENSE_INT8` is the switch, and it is **on unless set to `0`** since
+//! 2026-12-06: `INFERNO_DENSE_FP8` claims the same tensors, and this is the
+//! layout that is inside basalt's quality bar — see `enabled` for the two
+//! numbers that chose it and the wall it costs. The A/B is now
+//! `INFERNO_DENSE_INT8=0` against the default.
 
 const std = @import("std");
 
@@ -92,25 +93,43 @@ pub const bound_slack: f32 = 1.0e-4;
 /// Test override; `null` means "follow `enable_variable`".
 var override_enabled: ?bool = null;
 
-/// Whether the int8 dense set is asked for. Off unless the variable says
-/// otherwise: absent, empty or `0` is off, which is the reading
-/// `INFERNO_GUARD_BANDS` and `INFERNO_DENSE_FP8` already use.
+/// Whether the int8 dense set is asked for.
+///
+/// **ON by default since 2026-12-06, with `INFERNO_DENSE_INT8=0` as the
+/// opt-out**, which is the reading `INFERNO_DENSE_FP8` already uses. The default
+/// is the quality bar's: Q8_0 dense measures **KLD 0.05457 against basalt's
+/// 0.05568**, where the E4M3 dense default measures **0.06815 — 22 % outside
+/// it** (`qualitygate`, 100 chunks of basalt's base, 25,500 rows; reproduced by
+/// basalt's own `ppl_gate.py`).
+///
+/// **The price is measured and it is not nothing**: at a pinned 4,096-token
+/// chunk this arm is **46,357.701 ms against the E4M3 default's 43,085.280**,
+/// i.e. **11.318 against 10.519 ms/token, 88.35 against 95.06 t/s (+7.59 %)**, on
+/// one card, warm tier, canonical ids `925e9008f57ca325`, `--warmup 12
+/// --samples 6`. The whole of that delta is inside the MoE lap, on the shared
+/// expert's three dense projections — the only dense-whitelisted tensors that
+/// lap contains — and it is a kernel gap rather than a property of the format:
+/// `issue-147-int8-dense-kernel.md` has the arm pair, the call sites and the one
+/// audit that names the kernel.
 pub fn enabled() bool {
     if (override_enabled) |value| {
         return value;
     } else {
         assert(override_enabled == null);
     }
-    const value = std.posix.getenv(enable_variable) orelse return false;
-    return enabledByEnvironment(value);
+    return switchTextDefaultOn(std.posix.getenv(enable_variable));
 }
 
-/// The variable's own reading, factored out so `enabled` and its test spell the
-/// four cases (`absent` is the caller's `orelse`) in one place.
-fn enabledByEnvironment(value: []const u8) bool {
-    assert(value.len <= 64);
+/// The switch's own reading, factored out so `enabled` and its test spell the
+/// four cases in one place: absent or empty is **on** (an empty value is how a
+/// shell passes a switch through without giving it a meaning), an explicit `0` is
+/// off, and any other value is on.
+fn switchTextDefaultOn(text: ?[]const u8) bool {
+    assert(enable_variable.len > 0);
+    assert(@sizeOf(?[]const u8) == 2 * @sizeOf(usize));
 
-    if (value.len == 0) return false;
+    const value = text orelse return true;
+    if (value.len == 0) return true;
     return !std.mem.eql(u8, value, "0");
 }
 
@@ -683,14 +702,16 @@ test "the resident bytes are the codes plus one scale per 32 elements" {
     }
 }
 
-test "the switch is off unless the variable names a value other than zero" {
+test "the switch is on unless the variable says zero" {
     setEnabledForTest(null);
     defer setEnabledForTest(null);
 
     // The environment is the reading `enabled()` implements; the override is the
-    // test's, and both are asserted so a default flip cannot pass unnoticed.
-    try std.testing.expectEqual(false, enabledByEnvironment(""));
-    try std.testing.expectEqual(false, enabledByEnvironment("0"));
-    try std.testing.expectEqual(true, enabledByEnvironment("1"));
-    try std.testing.expectEqual(true, enabledByEnvironment("yes"));
+    // test's. `null` is the absent variable, which is the default, so a silent
+    // flip of the default fails here rather than in a checkpoint run.
+    try std.testing.expectEqual(true, switchTextDefaultOn(null));
+    try std.testing.expectEqual(true, switchTextDefaultOn(""));
+    try std.testing.expectEqual(false, switchTextDefaultOn("0"));
+    try std.testing.expectEqual(true, switchTextDefaultOn("1"));
+    try std.testing.expectEqual(true, switchTextDefaultOn("yes"));
 }

@@ -1705,9 +1705,73 @@ fn checkQ8RowsBuffers(
     assert(x.bytes >= @as(u64, rows) * shape.k * activation_bytes);
 }
 
+/// The output word a q8 kernel writes, as the kernel itself declares it:
+/// `gemv_q8_rows` and `gemv_q8_rows_tiled` write **BF16** words, and the `_f32`
+/// and `_f32x` forms write f32. One tag rather than a byte count, so a launch
+/// cannot ask for a width no kernel of this family has.
+const Q8Out = enum {
+    bf16,
+    f32,
+
+    /// Bytes one output element occupies.
+    fn bytes(self: Q8Out) u64 {
+        return switch (self) {
+            .bf16 => bf16_bytes,
+            .f32 => f32_bytes,
+        };
+    }
+};
+
+/// Elements of `y` a q8 launch writes when its rows are addressed by stride:
+/// `rows` products of `shape.n`, the last row starting at
+/// `(rows - 1) * y_row_stride + y_first`.
+fn q8OutElements(rows: u32, y_row_stride: u32, y_first: u32, n: u32) u64 {
+    assert(rows > 0);
+    assert(n > 0);
+    assert(y_row_stride >= y_first + n);
+
+    const last: u64 = @as(u64, rows - 1) * y_row_stride + y_first + n;
+    assert(last >= n);
+    return last;
+}
+
+/// The `y` side of a q8 launch: alignment, the row arithmetic, and the extent
+/// **the kernel's own output width** implies.
+///
+/// The width is the caller's tag and never an assumption, because the six entry
+/// points split four-to-two between f32 and BF16 outputs. One body that took f32
+/// for both demanded twice the buffer the two BF16 forms write, which refused
+/// every forward whose token count reached the arena's — the `INFERNO_DENSE_INT8`
+/// arm on `perfbench` at a pinned 4,096-token chunk — while `qualitygate`'s
+/// half-full chunk passed it by exactly the factor of two.
+fn checkQ8OutExtent(
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+    out: Q8Out,
+) void {
+    assert(shape.n > 0);
+    assert(rows > 0);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * out.bytes());
+    } else {
+        assert(y.bytes >= q8OutElements(rows, y_row_stride, y_first, shape.n) *
+            out.bytes());
+    }
+}
+
 /// The launch every q8 entry point shares: the six differ only in which
 /// `blockIdx` axis strides the tokens and in the dtypes their arguments name, so
-/// one body is what keeps their argument lists from drifting apart.
+/// one body is what keeps their argument lists from drifting apart. `out` is the
+/// kernel's output width and travels with `rows`, because it is what `y`'s extent
+/// is measured in.
 fn launchQ8(
     function: *const kernel.Function,
     stream: *const cuda_context.Stream,
@@ -1721,22 +1785,15 @@ fn launchQ8(
     y_first: u32,
     shape: Shape,
     rows: u32,
+    out: Q8Out,
     tiled: bool,
 ) kernel.KernelError!void {
     assert(shape.n > 0);
     assert(shape.k > 0);
     assert(rows > 0);
-    assert(y.pointer % vector_alignment == 0);
-    assert(y_row_stride >= y_first + shape.n);
 
     if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
-    if (y_rows) |table| {
-        assert(table.bytes >= @as(u64, rows) * 4);
-        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
-    } else {
-        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
-            shape.n) * f32_bytes);
-    }
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, out);
 
     var weight_arg = weight.pointer;
     var scale_arg = block_scale.pointer;
@@ -1795,7 +1852,7 @@ pub fn launchGemvQ8Rows(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, false);
+    try launchQ8(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, false);
 }
 
 /// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
@@ -1814,7 +1871,7 @@ pub fn launchGemvQ8RowsF32(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, false);
+    try launchQ8(&kernels.q8_rows_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
 }
 
 /// Launches `gemv_q8_rows_tiled`: the BF16-activation product with the weight
@@ -1833,7 +1890,7 @@ pub fn launchGemvQ8RowsTiled(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_tiled, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, true);
+    try launchQ8(&kernels.q8_rows_tiled, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, true);
 }
 
 /// Launches `gemv_q8_rows_tiled_f32`: the head's f32 product, tiled.
@@ -1852,7 +1909,7 @@ pub fn launchGemvQ8RowsTiledF32(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8(&kernels.q8_rows_tiled_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, true);
+    try launchQ8(&kernels.q8_rows_tiled_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
 }
 
 /// Launches `gemv_q8_rows_f32x`: `m` **f32** activation rows through one int8
@@ -1872,7 +1929,7 @@ pub fn launchGemvQ8RowsF32x(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, false);
+    try launchQ8(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
 }
 
 /// Launches `gemv_q8_rows_tiled_f32x`: the f32-activation product with the weight
@@ -1892,7 +1949,7 @@ pub fn launchGemvQ8RowsTiledF32x(
     rows: u32,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8(&kernels.q8_rows_tiled_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, true);
+    try launchQ8(&kernels.q8_rows_tiled_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
 }
 
 /// Launches `gemv_bf16`: the router, the lm_head fallback and the tests.
@@ -3980,6 +4037,35 @@ test "the q8 launch contract is the int8 block layout's, and its byte price" {
     // And it is still under two thirds of the BF16 read it replaces, which is
     // why the format can be considered at all.
     try std.testing.expect(shape.q8RowsBytes() * 2 < shape.bf16Bytes() * 2);
+}
+
+test "a q8 launch's output extent is the width its own kernel writes" {
+    // GDN `in_proj_qkv` (`n` 10240) at an arena's token bound: the two BF16 forms
+    // of this family write `rows * n` BF16 words and the four f32 forms twice
+    // that. One fused body took f32 for all six, so a forward whose token count
+    // reached the arena's - `INFERNO_DENSE_INT8` on `perfbench`, chunk pinned at
+    // 4,096 - was refused an extent the buffer half already satisfied, while
+    // `qualitygate`'s 512-token forward into a 1,024-token arena passed by
+    // exactly `tokens_max / tokens`.
+    const shape: Shape = .{ .n = 10240, .k = 2560 };
+    const tokens: u32 = 4096;
+    const bf16_span = q8OutElements(tokens, shape.n, 0, shape.n) * Q8Out.bf16.bytes();
+    const f32_span = q8OutElements(tokens, shape.n, 0, shape.n) * Q8Out.f32.bytes();
+    try std.testing.expectEqual(
+        @as(u64, tokens) * shape.n * bf16_bytes,
+        bf16_span,
+    );
+    try std.testing.expectEqual(bf16_span * 2, f32_span);
+    // The four f32 forms are the head's and the f32-activation family's, and
+    // their buffers are f32-wide: the tag is the kernel's, so the extent cannot
+    // be the other family's.
+    try std.testing.expectEqual(f32_bytes, Q8Out.f32.bytes());
+    try std.testing.expectEqual(bf16_bytes, Q8Out.bf16.bytes());
+    // A row placed `first` into a wider row ends at the last element's offset.
+    try std.testing.expectEqual(
+        (@as(u64, tokens - 1) * 4096 + 512 + 2560) * bf16_bytes,
+        q8OutElements(tokens, 4096, 512, 2560) * Q8Out.bf16.bytes(),
+    );
 }
 
 test "the w8a16 launch contract is the converted layout's" {
