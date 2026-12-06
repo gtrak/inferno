@@ -35,3 +35,18 @@ that layout **as-is**; if it needs a repack, that is a hard structural finding t
 ## 4. How a claim enters the record
 Every off-the-shelf adoption carries: the component and version, the shape, the measured rate and the roofline it is divided by, the validation (id list + hash, or
 tolerance + reason), and the commit. **A rate whose scope is unstated is not evidence** — per rank vs aggregate, per token vs per window, resident vs per-token.
+
+## Candidate ranking, from the user's own measurement (2026-12-05)
+> "try cuDNN, that's the fastest for qwen 27b tp4 sglang vs flashinfer, cutlass, and triton"
+
+So for **this model family at TP4**, the measured order is **cuDNN > FlashInfer > CUTLASS > Triton**. Start from that rather than from a guess, and use the
+others as controls so the ranking is confirmed on *our* shapes rather than inherited.
+
+Two consequences that the policy's own tests impose:
+- **A ranking is per-shape.** A kernel tuned at `N=10240` may lose at `N=2560` (dense TP=4 splits N four ways). Price at least one `[2560×2560]`-class shape as a TP4
+  proxy and say whether the order holds there.
+- **cuDNN's fused scaled-dot-product attention is in scope**, not just GEMMs. Our attention path is hand-written MMA too, and it is the same "GEMV heritage"
+  argument — `attn_prefill_mma` is 581 ms and has never been priced against a fused kernel.
+
+And the G1 question is unchanged: quote `tools/invariants.py` on whether linking `libcudnn`/`libcublas` from `hw/` keeps "core is dependency-free" true, rather than
+asserting that a link is not a source dependency.
