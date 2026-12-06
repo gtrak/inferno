@@ -25,6 +25,7 @@ const fixtures = @import("../ref/fixtures.zig");
 const forward_arena = @import("../mem/forward_arena.zig");
 const gdn = @import("../kernels/gdn.zig");
 const gemv = @import("../kernels/gemv.zig");
+const int8_mma = @import("../kernels/int8_mma.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
 const kernel_audit = @import("../hw/kernel_audit.zig");
@@ -1332,6 +1333,9 @@ pub const Model = struct {
     elementwise_kernels: elementwise.Kernels,
     gdn_kernels: gdn.Kernels,
     moe_kernels: moe.Kernels,
+    /// The int8 prefill expert GEMM: the routed family's arithmetic on a
+    /// chunk, `kernels/expert_int8_mma.cu`.
+    int8_kernels: int8_mma.Kernels,
     attention: attention.Attention,
     ple: ple.Ple,
     table: ple.Table,
@@ -1576,6 +1580,7 @@ pub const Model = struct {
             .elementwise_kernels = undefined,
             .gdn_kernels = undefined,
             .moe_kernels = undefined,
+            .int8_kernels = undefined,
             .attention = undefined,
             .ple = undefined,
             .table = undefined,
@@ -1639,6 +1644,8 @@ pub const Model = struct {
         errdefer self.gdn_kernels.deinit();
         self.moe_kernels = try moe.Kernels.init(try moe.cubinBytes());
         errdefer self.moe_kernels.deinit();
+        self.int8_kernels = try int8_mma.Kernels.load();
+        errdefer int8_mma.Kernels.unload(&self.int8_kernels);
         self.gemv_kernels = try gemv.Kernels.load();
         errdefer gemv.Kernels.unload(&self.gemv_kernels);
         self.attention = try attention.Attention.init();
@@ -1724,6 +1731,7 @@ pub const Model = struct {
             .elementwise_kernels = undefined,
             .gdn_kernels = undefined,
             .moe_kernels = undefined,
+            .int8_kernels = undefined,
             .attention = undefined,
             .ple = undefined,
             .table = undefined,
@@ -1783,6 +1791,8 @@ pub const Model = struct {
         errdefer self.gdn_kernels.deinit();
         self.moe_kernels = try moe.Kernels.init(try moe.cubinBytes());
         errdefer self.moe_kernels.deinit();
+        self.int8_kernels = try int8_mma.Kernels.load();
+        errdefer int8_mma.Kernels.unload(&self.int8_kernels);
         self.gemv_kernels = try gemv.Kernels.load();
         errdefer gemv.Kernels.unload(&self.gemv_kernels);
         self.attention = try attention.Attention.init();
@@ -1954,6 +1964,7 @@ pub const Model = struct {
         }
         self.attention.deinit();
         self.moe_kernels.deinit();
+        int8_mma.Kernels.unload(&self.int8_kernels);
         gemv.Kernels.unload(&self.gemv_kernels);
         self.gdn_kernels.deinit();
         self.elementwise_kernels.deinit();
@@ -3987,10 +3998,11 @@ pub const Model = struct {
     };
 
     /// The three arithmetics a routed MoE can run, chosen by the shape and then
-    /// asserted: `gemv` is decode's row-batched GEMV (untouched), `dequant_hmma`
-    /// is the prefill default (`launchGroupedDequantHmma`), and `fp4_mma` is
-    /// I-119's refused W4A4 A/B arm.
-    const RoutedPrefillPath = enum { gemv, dequant_hmma, fp4_mma };
+    /// asserted: `gemv` is decode's row-batched GEMV (untouched) and the A/B arm
+    /// for a chunk, `int8_mma` is the prefill default (`routedExpertSlabInt8`),
+    /// `dequant_hmma` is I-123's refused-bf16-activation arm and `fp4_mma` is
+    /// I-119's refused W4A4 arm.
+    const RoutedPrefillPath = enum { gemv, int8_mma, dequant_hmma, fp4_mma };
 
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
@@ -4763,13 +4775,16 @@ pub const Model = struct {
         }
         // The chunk size selects the arithmetic: a single token is the decode
         // step and keeps the row-batched GEMV the decode path has run since
-        // stage 30, a chunk of more than one token takes a grouped prefill GEMM
-        // - the dequantise-into-shared HMMA by default, the refused W4A4
-        // block-scaled MMA when `INFERNO_GROUPED_PREFILL=1` asks for it.
+        // stage 30, a chunk of more than one token takes the int8 prefill GEMM
+        // by default (`int8PrefillEnabled`), the dequantise-into-shared HMMA or
+        // the refused W4A4 block-scaled MMA when a flag asks for the A/B arm.
         // Selected here and **asserted** below, so a forward cannot run a family
         // its shape does not name.
         const path = routedPrefillPath(tokens);
-        const grouped = path != .gemv;
+        // The two block-scheduled MMA paths carry a per-layer tile map; the int8
+        // GEMM is driven one expert at a time by the batch loop below, so it
+        // needs no schedule and no grouped row space.
+        const grouped = path == .dequant_hmma or path == .fp4_mma;
         const schedule = if (grouped)
             try self.planGroupedSchedule(plan, tokens, top_k, provider.capacity)
         else
@@ -4780,12 +4795,23 @@ pub const Model = struct {
             assert(path == .dequant_hmma or path == .fp4_mma);
         } else {
             // The row-batched GEMV serves both shapes: one token per expert is
-            // the decode step, and a chunk reaches it either because the
-            // dequantising HMMA is off (its default, I-123) or because
-            // `INFERNO_DEQUANT_PREFILL=0` asked for the A/B arm.
+            // the decode step, and a chunk reaches it either because every
+            // prefill GEMM is off (`INFERNO_INT8_PREFILL=0` and the others) or
+            // because a flag asked for an A/B arm.
+            // The int8 GEMM takes this branch too - it needs no schedule - so
+            // the flag it asserts is the one that would have *taken* the branch
+            // away, not the one that selects it.
             assert(schedule.len == 0);
             assert(tokens == 1 or !dequantPrefillEnabled());
             assert(tokens > 0);
+        }
+        // One `Q8_1` plane per layer serves every expert: the GEMM gathers its
+        // rows through `activation_rows`, so quantising the chunk's token rows
+        // once is enough and a per-expert gather would do it ten times over.
+        if (path == .int8_mma) {
+            try self.prepareInt8Activations(tokens);
+        } else {
+            assert(path != .int8_mma);
         }
         var first: usize = 0;
         while (first < plan.experts.len) {
@@ -4827,6 +4853,16 @@ pub const Model = struct {
                     top_k,
                     path,
                 );
+            } else if (path == .int8_mma) {
+                for (batch) |expert| {
+                    try self.routedExpertSlabInt8(
+                        provider,
+                        layer.index,
+                        expert,
+                        plan,
+                        tokens,
+                    );
+                }
             } else {
                 if (tokens == 1) {
                     // Decode: one activation row per expert, so every expert of
@@ -5031,6 +5067,9 @@ pub const Model = struct {
         } else {
             assert(tokens > 1);
         }
+        if (int8PrefillEnabled()) {
+            return .int8_mma;
+        }
         if (groupedPrefillEnabled()) {
             return .fp4_mma;
         }
@@ -5038,6 +5077,54 @@ pub const Model = struct {
             return .dequant_hmma;
         }
         return .gemv;
+    }
+
+    /// Whether a chunk's routed experts run the **int8 prefill GEMM**
+    /// (`kernels/expert_int8_mma.cu`), which is the shipped arithmetic from
+    /// stage 102 on.
+    ///
+    /// **The arithmetic is `expert_int8.zig`'s, not the GEMV's.** The weight
+    /// requant is exact - an E2M1 magnitude doubled is an integer and the block
+    /// scale absorbs the factor of two - so the only lossy step is the
+    /// activation: `Q8_1`, one `amax/127` scale per 32 elements, which is the
+    /// competitor's own step and the one the KLD arms owe a number for. The
+    /// kernel's integer path is bit-identical to `expert_int8.dotInt8Row` on
+    /// the same `Q8_1` input - measured, `tools/bench/expert_int8_grouped.cu`,
+    /// 0 of 460,800 sampled output elements differ - and it is **not**
+    /// bit-identical to the f32 GEMV it replaces, because a different
+    /// arithmetic that quantises the activation cannot be.
+    ///
+    /// What it measures. On real layer-0 weights, one grouped launch per
+    /// expert-set: **0.2071 ms/token** for the family at the grouped shape of a
+    /// 4,096-token chunk (512 experts, ~64 rows each) against the GEMV's
+    /// **8.00**, at 26.8 TFLOP/s on the padded FLOP. **In the forward it is
+    /// 0.757 ms/token**, because this path launches once per expert - the tier's
+    /// slabs are pool slots, so there is no device pointer table to group over -
+    /// and a 30-block launch on 36 SMs is latency-bound: 4.1 us per block
+    /// against the grouped launch's 0.55. That gap is the next step, not a
+    /// mystery (`INFERNO_KERNEL_AUDIT=1` prints the family at 0.122 ms a
+    /// launch).
+    ///
+    /// The wall it buys, one card, chunk/context 4,096, ids
+    /// `925e9008f57ca325`, 12 warm-ups, 6 samples: **21,167.5 ms = 5.168
+    /// ms/token = 193.6 t/s** against the row-batched GEMV's **43,075.0 ms =
+    /// 10.516 ms/token = 95.03 t/s** - 2.03x. The expert family is then 14.5 %
+    /// of the wall; hyper-connections (27.4 %), the dense f32 GEMVs (23.6 %) and
+    /// GDN prefill (17.6 %) are what is left.
+    ///
+    /// `INFERNO_INT8_PREFILL=0` restores the row-batched GEMV, which is the A/B
+    /// arm and the 43.07 s/chunk baseline.
+    fn int8PrefillEnabled() bool {
+        // **Off until the KLD arm is measured.** The kernel is 2.03x on the wall and
+        // bit-identical to `expert_int8.dotInt8Row` (0 of 161,280 gate/up and 0 of
+        // 322,560 down elements), but its activation is Q8_1, so it cannot be
+        // bit-identical to the f32 GEMV it replaces, and the W4A8 error we hold
+        // (rel RMS 9.3e-3) was measured on *drawn* activations. The bar is KLD
+        // <= 0.05568 and it has not been taken; a fast arm that ships without its
+        // quality measurement is how this project accumulated numbers nobody could
+        // stand behind. `INFERNO_INT8_PREFILL=1` is the A/B arm.
+        const value = std.posix.getenv("INFERNO_INT8_PREFILL") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
     /// Whether the routed prefill runs the grouped W4A4 MMA.
@@ -5858,6 +5945,169 @@ pub const Model = struct {
             &down,
             destination_rows,
             1,
+            rows,
+        );
+    }
+
+    /// The layer's `Q8_1` activation plane, quantised once: token rows in
+    /// token order, which the GEMM gathers through `activation_rows`.
+    ///
+    /// Quantising per expert instead would write the same rows ten times over -
+    /// a chunk routes 4,096 tokens to 40,960 (token, expert) pairs - so the
+    /// plane is the chunk's own rows and the gather is an index the kernel
+    /// already reads.
+    ///
+    /// **The planes are borrowed.** `moe_a_frag` and `moe_a_scale` are the FP4
+    /// MMA path's fragment staging; that path and this one never run in the same
+    /// forward (`routedPrefillPath` names exactly one), and the staging is sized
+    /// for a *batch's gathered rows* at a 16-byte fragment granularity, which is
+    /// larger than `tokens * hidden` int8 at every chunk the plan admits. The
+    /// two assertions are the whole of that claim, so a plan that ever outgrows
+    /// it fails here rather than scribbling on a neighbour.
+    fn prepareInt8Activations(self: *Model, tokens: u32) !void {
+        assert(tokens > 1);
+        assert(self.config.hidden_size > 0);
+        assert(self.config.hidden_size % int8_mma.activation_block == 0);
+
+        const hidden: u32 = self.config.hidden_size;
+        const plane_bytes: u64 = @as(u64, tokens) * hidden;
+        const scale_bytes: u64 = @as(u64, tokens) *
+            (hidden / int8_mma.activation_block) * @sizeOf(f32);
+        assert(plane_bytes <= self.state.moe_a_frag.raw.bytes);
+        assert(scale_bytes <= self.state.moe_a_scale.raw.bytes);
+        assert(self.state.stream_in.raw.bytes >= plane_bytes * @sizeOf(f32));
+
+        const values = state_module.view(&self.state.moe_a_frag.raw, 0, plane_bytes);
+        const scales = state_module.view(&self.state.moe_a_scale.raw, 0, scale_bytes);
+        try int8_mma.launchQuantizeRows(
+            &self.int8_kernels,
+            &self.ple.stream,
+            &self.state.stream_in.raw,
+            &values,
+            &scales,
+            hidden,
+            tokens,
+        );
+    }
+
+    /// One expert's three projections through the int8 prefill GEMM.
+    ///
+    /// The same row space the row-batched GEMV read, so the products land where
+    /// the combine already looks for them: `activation_rows` is the expert's
+    /// span of `moe_route`'s source half (a token per row), gate and up write the
+    /// interleaved `[row][gate | up]` row `moe_silu_mul` reads, and the down
+    /// launch scatters through the destination half straight into
+    /// `moe_expert_out`'s combine layout. Nothing here allocates, gathers or
+    /// copies: the only per-expert work is three launches.
+    fn routedExpertSlabInt8(
+        self: *Model,
+        provider: ExpertProvider,
+        layer: u32,
+        expert: u32,
+        plan: RoutePlan,
+        tokens: u32,
+    ) !void {
+        assert(layer < self.plan.layer_count);
+        assert(expert < self.config.num_experts);
+        assert(tokens > 1);
+        assert(expert < plan.first.len and expert < plan.count.len);
+        assert(provider.purpose == .slab);
+
+        const rows: u32 = plan.count[expert];
+        const first: u32 = plan.first[expert];
+        assert(rows > 0 and rows <= tokens);
+        const pairs: u64 = @as(u64, tokens) * self.config.num_experts_per_tok;
+        assert(@as(u64, first) + rows <= pairs);
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const slab = try provider.slab(provider.user, layer, expert);
+        slab.gate.check();
+        slab.up.check();
+        slab.down.check();
+        if (slab.gate.rows != intermediate or slab.gate.cols != hidden or
+            slab.up.rows != intermediate or slab.up.cols != hidden or
+            slab.down.rows != hidden or slab.down.cols != intermediate)
+        {
+            return error.LayerNotBound;
+        } else {
+            assert(slab.down.rows == hidden);
+        }
+        assert(intermediate % int8_mma.columns_per_tile == 0);
+        assert(hidden % int8_mma.columns_per_tile == 0);
+
+        const word: u64 = @sizeOf(u32);
+        const activation_rows = state_module.view(
+            &self.state.moe_route,
+            @as(u64, first) * word,
+            @as(u64, rows) * word,
+        );
+        const destination_rows = state_module.view(
+            &self.state.moe_route,
+            (pairs + first) * word,
+            @as(u64, rows) * word,
+        );
+        const gate_up = self.state.moe_gate_up.view(
+            0,
+            @as(u64, rows) * 2 * intermediate * @sizeOf(f32),
+        );
+        // The down projection's `Q8_1` activation is this expert's rows only, so
+        // it is a slice of the FP4 down staging and not the whole of it.
+        const act_bytes: u64 = @as(u64, rows) * intermediate;
+        const act_scale_bytes: u64 = @as(u64, rows) *
+            (intermediate / int8_mma.activation_block) * @sizeOf(f32);
+        assert(act_bytes <= self.state.moe_down_frag.raw.bytes);
+        assert(act_scale_bytes <= self.state.moe_down_scale.raw.bytes);
+        const act = state_module.view(&self.state.moe_down_frag.raw, 0, act_bytes);
+        const act_scales = state_module.view(
+            &self.state.moe_down_scale.raw,
+            0,
+            act_scale_bytes,
+        );
+        const plane_bytes: u64 = @as(u64, tokens) * hidden;
+        const plane_scales: u64 = @as(u64, tokens) *
+            (hidden / int8_mma.activation_block) * @sizeOf(f32);
+        const values = state_module.view(&self.state.moe_a_frag.raw, 0, plane_bytes);
+        const scales = state_module.view(&self.state.moe_a_scale.raw, 0, plane_scales);
+
+        try int8_mma.launchGateUp(
+            &self.int8_kernels,
+            &self.ple.stream,
+            &values,
+            &scales,
+            activation_rows,
+            &slab.gate.packed_weights,
+            &slab.gate.scales,
+            slab.gate.scale_2,
+            &slab.up.packed_weights,
+            &slab.up.scales,
+            slab.up.scale_2,
+            &gate_up.raw,
+            hidden,
+            intermediate,
+            rows,
+        );
+        try int8_mma.launchSiluMulQuantize(
+            &self.int8_kernels,
+            &self.ple.stream,
+            &gate_up.raw,
+            &act,
+            &act_scales,
+            intermediate,
+            rows,
+        );
+        try int8_mma.launchDown(
+            &self.int8_kernels,
+            &self.ple.stream,
+            &act,
+            &act_scales,
+            null,
+            &slab.down.packed_weights,
+            &slab.down.scales,
+            slab.down.scale_2,
+            &self.state.moe_expert_out.raw,
+            destination_rows,
+            intermediate,
+            hidden,
             rows,
         );
     }
