@@ -155,3 +155,18 @@ block after the int32 accumulator, **device-resident expert list**. Plus `expert
 
 **Note the grouping result:** balanced 512×64 grouping is *worse* (22.35 vs 27.64 TFLOP/s) — padding costs more than load balance gains at this shape. And 3 launches/layer is not 1:
 `down` consumes `silu(gate)·up`, so a single launch per layer needs a device-wide barrier (persistent cooperative kernel), which is the next structural step.
+
+## The int8 expert kernel in the real forward — measured wall (lane DQ, log `arm-int8-4096.log`)
+```
+forward: median 18,474.021 ms   p10 18,421.936   p90 18,516.371   over 6 samples
+4,096 tokens = 4.510 ms/token = 221.7 t/s      (was 10.516 ms/token = 95.03 t/s)  -> 2.33x
+```
+**Decomposition of the new wall:** MoE lap **3.46 ms/token**, of which the **per-layer route readback wait is 2.61 ms/token (58 % of the wall)**; non-MoE **1.05 ms/token**; actual MoE
+work about **0.85**.
+
+**So the expert matmul is no longer the lever, and the route wait now is — at 2.61 ms/token it is the single largest term.** That is precisely what lane DO's (A) address-ordered route-independent
+fetch targets, which is why it is measuring that right now.
+
+**Honest note on the composition arithmetic I published earlier:** I said 2.66 ms/token (376 t/s) by substituting the measured kernel into the measured non-expert term. **The measured wall is
+4.51 (222 t/s).** The reason is visible in the laps: the MoE lap fell **2.3×**, not 58×, because the lap still contains the silu·quantise pass, the combine and the per-layer wait. **A component
+measured at 58× does not make its container 58× faster** — the same error class as tonight's "4.9× family win becomes 8 % of the wall", in the opposite direction.
