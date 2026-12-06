@@ -283,3 +283,16 @@ Requant is **toleranced, not bit-identical**, and DR said so rather than hoping:
 
 ## The ship decision this creates
 The int8 **expert** arm was 0.07019 on e4m3 dense. This gain is −0.01358, so **int8 experts + int8 dense should land near 0.05661 — 0.00093 above the bar.** They are not additive by right, and that is the one measurement that decides whether **193.6 t/s ships at the bar** or the expert arm stays an A/B. **`INFERNO_DENSE_INT8` is off by default until that pair is measured** — dense alone already beats the bar, so there is no reason to ship a combination whose quality is unmeasured.
+
+## The pair — 0.00036 outside the bar, and it is a product decision (lane DR)
+| arm | KLD mean | same top-1 | verdict |
+|---|---:|---:|---|
+| **int8 dense alone** | **0.05457** | **92.31 %** | **inside the bar** |
+| **int8 dense + int8 experts** | **0.05604** | 92.19 % | **0.00036 outside (0.65 %)** |
+| basalt's bar | 0.05568 | 92.26 % | — |
+
+**So the quality win ships and the speed arm sits a hair outside.** The expert arm costs **0.00147 KLD** on top of the dense change, and the bar falls between the two arms.
+
+**Ship: `INFERNO_DENSE_INT8` on (clearly inside the bar), `INFERNO_INT8_PREFILL` off (outside it).** That is the honest default.
+
+**The remaining question is not a measurement, it is a trade the user owns**: 2.03× prefill (95.03 → 193.6 t/s) for **+0.00036 KLD and −0.07 pp top-1** — 0.65 % outside a bar whose own clip floor is 0.02017. Under the standing rule ("I wouldn't want to quantize further than basalt without a coherent case") a coherent case exists and is quantified; whether it is enough is a judgement about tolerance, not about data. **Options if it is not enough: an activation block of 16 instead of 32 on the expert path (finer grid, same bytes), or accept 193.6 t/s as an A/B arm and take the speed from hyper/dense/GDN instead — those are still worth ~2.5× and cost no quality at all.**
