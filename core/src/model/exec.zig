@@ -17,6 +17,7 @@ const std = @import("std");
 const attention = @import("../kernels/attention.zig");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const dense_int8 = @import("../weights/dense_int8.zig");
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
 const elementwise = @import("../kernels/elementwise.zig");
@@ -265,6 +266,42 @@ pub const Fp8Matrix = struct {
     }
 };
 
+/// One **int8 block-scaled** weight matrix as the loader left it at its slot:
+/// `rows * cols` signed bytes, then one FP32 scale per 32 contracted elements.
+///
+/// This is `weights/dense_int8.zig`'s Q8_0 layout (`INFERNO_DENSE_INT8`), and
+/// the two ranges are `dense_int8.Resident`'s: codes first, then the block
+/// scales, `cols / 32` per output row, in the order `hw/load_session.zig`'s
+/// `copyConvertedQ8` writes them. The kernel applies each block's scale at
+/// accumulation, once per 32 contracted elements, so a view whose scale count is
+/// not `rows * cols / 32` is not this layout and `check` refuses it.
+pub const Q8Matrix = struct {
+    /// int8 codes, one per element, row-major: `rows * cols` bytes.
+    codes: cuda_context.DeviceBuffer,
+    /// f32 scale of each 32-element block of each output row.
+    scales: cuda_context.DeviceBuffer,
+    rows: u32,
+    cols: u32,
+
+    /// Whether the view is exactly its matrix, in the layout the copy writes.
+    pub fn check(self: Q8Matrix) void {
+        assert(self.rows > 0);
+        assert(self.cols > 0);
+        assert(self.cols % dense_int8.block_elements == 0);
+
+        const per_row: u64 = self.blocks();
+        assert(self.codes.bytes == @as(u64, self.rows) * self.cols);
+        assert(self.scales.bytes == @as(u64, self.rows) * per_row * f32_bytes);
+    }
+
+    /// FP32 scales one output row carries.
+    pub fn blocks(self: Q8Matrix) u32 {
+        assert(self.cols > 0);
+
+        return self.cols / dense_int8.block_elements;
+    }
+};
+
 /// One bound weight matrix, in the dtype the loader left at its slot.
 ///
 /// The tag is the **only** thing that decides which kernel family reads a bound
@@ -276,12 +313,14 @@ pub const Fp8Matrix = struct {
 pub const Weight = union(enum) {
     bf16: Bf16Matrix,
     fp8: Fp8Matrix,
+    q8: Q8Matrix,
 
     /// Output rows of the product.
     pub fn rows(self: Weight) u32 {
         return switch (self) {
             .bf16 => |matrix| matrix.rows,
             .fp8 => |matrix| matrix.rows,
+            .q8 => |matrix| matrix.rows,
         };
     }
 
@@ -290,6 +329,7 @@ pub const Weight = union(enum) {
         return switch (self) {
             .bf16 => |matrix| matrix.cols,
             .fp8 => |matrix| matrix.cols,
+            .q8 => |matrix| matrix.cols,
         };
     }
 
@@ -301,6 +341,8 @@ pub const Weight = union(enum) {
         return switch (self) {
             .bf16 => out_rows * width * bf16_bytes,
             .fp8 => out_rows * width + out_rows * f32_bytes,
+            .q8 => out_rows * width +
+                out_rows * (width / dense_int8.block_elements) * f32_bytes,
         };
     }
 
@@ -320,14 +362,23 @@ pub const Weight = union(enum) {
                 .cols = matrix.cols,
                 .first = matrix.data.pointer + at * width * bf16_bytes,
                 .scales = 0,
-                .fp8 = false,
+                .kind = .bf16,
             },
             .fp8 => |matrix| .{
                 .rows = count,
                 .cols = matrix.cols,
                 .first = matrix.codes.pointer + at * width,
                 .scales = matrix.scales.pointer + at * f32_bytes,
-                .fp8 = true,
+                .kind = .e4m3,
+            },
+            .q8 => |matrix| .{
+                .rows = count,
+                .cols = matrix.cols,
+                .first = matrix.codes.pointer + at * width,
+                // One scale per **32** contracted elements, so a row block's
+                // scale offset is its row index times the blocks per row.
+                .scales = matrix.scales.pointer + at * matrix.blocks() * f32_bytes,
+                .kind = .q8,
             },
         };
     }
@@ -365,6 +416,24 @@ pub const Weight = union(enum) {
                 }
                 matrix.check();
             },
+            .q8 => |matrix| {
+                if (matrix.codes.bytes != out_rows * width or
+                    matrix.scales.bytes != out_rows *
+                        (width / dense_int8.block_elements) * f32_bytes)
+                {
+                    std.debug.print(
+                        "loaded: q8 view {d} x {d} in {d} B codes + {d} B " ++
+                            "block scales\n",
+                        .{
+                            matrix.rows,
+                            matrix.cols,
+                            matrix.codes.bytes,
+                            matrix.scales.bytes,
+                        },
+                    );
+                }
+                matrix.check();
+            },
         }
     }
 };
@@ -378,7 +447,11 @@ const WeightBlock = struct {
     cols: u32,
     first: cuda_driver.DevicePtr,
     scales: cuda_driver.DevicePtr,
-    fp8: bool,
+    /// Which family reads this block. One tag rather than a flag per dtype, so a
+    /// block cannot claim to be two things: a BF16 block has no scales, and an
+    /// E4M3 block's scales are one per row while an int8 block's are one per 32
+    /// contracted elements.
+    kind: BlockKind,
 
     /// The codes (or BF16 words) of the block as the kernel's weight argument.
     pub fn weightBuffer(self: WeightBlock) cuda_context.DeviceBuffer {
@@ -389,20 +462,36 @@ const WeightBlock = struct {
         const words: u64 = @as(u64, self.rows) * self.cols;
         return .{
             .pointer = self.first,
-            .bytes = if (self.fp8) words else words * bf16_bytes,
+            .bytes = switch (self.kind) {
+                .bf16 => words * bf16_bytes,
+                .e4m3, .q8 => words,
+            },
         };
     }
 
-    /// The block's per-row scales. Only an E4M3 block has them.
+    /// The block's scales, in the count its own layout implies.
     pub fn scaleBuffer(self: WeightBlock) cuda_context.DeviceBuffer {
-        assert(self.fp8);
+        assert(self.kind != .bf16);
         assert(self.scales != 0);
+        assert(self.cols > 0);
 
+        const per_row: u64 = switch (self.kind) {
+            .bf16 => 0,
+            .e4m3 => 1,
+            .q8 => self.cols / dense_int8.block_elements,
+        };
         return .{
             .pointer = self.scales,
-            .bytes = @as(u64, self.rows) * f32_bytes,
+            .bytes = @as(u64, self.rows) * per_row * f32_bytes,
         };
     }
+};
+
+/// Which kernel family a weight block belongs to.
+pub const BlockKind = enum {
+    bf16,
+    e4m3,
+    q8,
 };
 
 /// One hyper-connection block's three mix tensors, bf16 as the checkpoint
@@ -1126,7 +1215,7 @@ fn launchBf16Rows(
 fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
     return switch (weight) {
         .bf16 => |matrix| matrix,
-        .fp8 => error.WeightConverted,
+        .fp8, .q8 => error.WeightConverted,
     };
 }
 
@@ -3378,6 +3467,38 @@ pub const Model = struct {
             } else {
                 assert(band < gemv.tile_tokens);
                 try gemv.launchGemvFp8RowsF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    .{ .n = rows, .k = cols },
+                    band,
+                );
+            },
+            .q8 => |matrix| if (band >= gemv.tile_tokens) {
+                try gemv.launchGemvQ8RowsTiledF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &activations,
+                    null,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    .{ .n = rows, .k = cols },
+                    band,
+                );
+            } else {
+                assert(band < gemv.tile_tokens);
+                try gemv.launchGemvQ8RowsF32(
                     &self.gemv_kernels,
                     &self.ple.stream,
                     &matrix.codes,
@@ -6590,6 +6711,15 @@ pub const Model = struct {
                 matrix.rows,
                 0,
             ),
+            .q8 => |matrix| try self.denseQ8F32x(
+                x,
+                matrix,
+                out,
+                tokens,
+                scale,
+                matrix.rows,
+                0,
+            ),
         }
     }
 
@@ -6628,6 +6758,15 @@ pub const Model = struct {
                 first,
             ),
             .fp8 => |matrix| try self.denseFp8F32x(
+                x,
+                matrix,
+                out,
+                tokens,
+                scale,
+                row_stride,
+                first,
+            ),
+            .q8 => |matrix| try self.denseQ8F32x(
                 x,
                 matrix,
                 out,
@@ -6684,6 +6823,15 @@ pub const Model = struct {
                 matrix.rows,
                 0,
             ),
+            .q8 => |matrix| try self.denseQ8F32x(
+                x,
+                matrix,
+                out,
+                1,
+                scale,
+                matrix.rows,
+                0,
+            ),
         }
     }
 
@@ -6732,9 +6880,9 @@ pub const Model = struct {
                         );
                         return;
                     },
-                    .bf16 => {},
+                    .bf16, .q8 => {},
                 },
-                .bf16 => {},
+                .bf16, .q8 => {},
             }
         }
         try self.denseF32Row(x, first, first_out, 1.0);
@@ -6784,6 +6932,103 @@ pub const Model = struct {
             row_stride,
             first,
         );
+    }
+
+    /// One **int8 block-scaled** weight's f32-activation product: the row-batched
+    /// `gemv_q8_rows_f32x` below a tile of tokens and the tiled
+    /// `gemv_q8_rows_tiled_f32x` at or above it, each product row placed `first`
+    /// elements into a `row_stride`-wide row.
+    ///
+    /// `scale` is the caller's per-tensor multiplier, and the int8 family has
+    /// none either: the block scales `dense_int8` chose *are* the quantiser's, so
+    /// a converted weight asked for a second factor is a refusal, never a
+    /// product — the same rule `denseFp8F32x` applies and for the same reason.
+    fn denseQ8F32x(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        matrix: Q8Matrix,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        scale: f32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + matrix.rows);
+        assert(x.bytes >= @as(u64, tokens) * matrix.cols * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+        matrix.check();
+        if (scale != 1.0) {
+            std.debug.print(
+                "exec: an int8 weight with a per-tensor scale {d}\n",
+                .{scale},
+            );
+            return error.Q8WeightScale;
+        } else {
+            assert(scale == 1.0);
+        }
+
+        try self.launchQ8F32x(
+            x,
+            &matrix.codes,
+            &matrix.scales,
+            out,
+            gemv.Shape{ .n = matrix.rows, .k = matrix.cols },
+            tokens,
+            row_stride,
+            first,
+        );
+    }
+
+    /// One int8 weight's f32-activation product, whichever of the two FFMA forms
+    /// this shape picks. There is no tensor-core arm yet, so the choice is the
+    /// token count's alone.
+    fn launchQ8F32x(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        codes: *const cuda_context.DeviceBuffer,
+        scales: *const cuda_context.DeviceBuffer,
+        out: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + shape.n);
+        assert(shape.n > 0 and shape.k > 0);
+        if (tokens >= gemv.tile_tokens) {
+            try gemv.launchGemvQ8RowsTiledF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                codes,
+                scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+        } else {
+            assert(tokens < gemv.tile_tokens);
+            try gemv.launchGemvQ8RowsF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                codes,
+                scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+        }
     }
 
     /// One converted weight's f32-activation product, whichever kernel this shape
@@ -7450,7 +7695,7 @@ pub const Model = struct {
         // it is refused rather than read as BF16 words.
         const index_view = switch (index_weight) {
             .bf16 => |matrix| matrix.data,
-            .fp8 => return error.IndexerWeightConverted,
+            .fp8, .q8 => return error.IndexerWeightConverted,
         };
         try self.indexer(
             tokens,
@@ -7509,7 +7754,7 @@ pub const Model = struct {
                 );
                 return;
             },
-            .bf16 => {},
+            .bf16, .q8 => {},
         }
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
@@ -7625,22 +7870,8 @@ pub const Model = struct {
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
         assert(x.bytes >= @as(u64, tokens) * block.cols * 4);
 
-        if (block.fp8) {
-            const weight = block.weightBuffer();
-            const row_scale = block.scaleBuffer();
-            try self.launchFp8F32x(
-                x,
-                &weight,
-                &row_scale,
-                destination,
-                .{ .n = block.rows, .k = block.cols },
-                tokens,
-                row_width,
-                first_row,
-            );
-        } else {
-            assert(!block.fp8);
-            try self.ple.projectRows(.{
+        switch (block.kind) {
+            .bf16 => try self.ple.projectRows(.{
                 .x = x.pointer,
                 .weight = block.first,
                 .out = destination.pointer,
@@ -7649,7 +7880,35 @@ pub const Model = struct {
                 .out_features = block.rows,
                 .out_row_stride = row_width,
                 .out_first = first_row,
-            });
+            }),
+            .e4m3 => {
+                const weight = block.weightBuffer();
+                const row_scale = block.scaleBuffer();
+                try self.launchFp8F32x(
+                    x,
+                    &weight,
+                    &row_scale,
+                    destination,
+                    .{ .n = block.rows, .k = block.cols },
+                    tokens,
+                    row_width,
+                    first_row,
+                );
+            },
+            .q8 => {
+                const weight = block.weightBuffer();
+                const block_scale = block.scaleBuffer();
+                try self.launchQ8F32x(
+                    x,
+                    &weight,
+                    &block_scale,
+                    destination,
+                    .{ .n = block.rows, .k = block.cols },
+                    tokens,
+                    row_width,
+                    first_row,
+                );
+            },
         }
     }
 
@@ -8711,6 +8970,43 @@ pub const Model = struct {
                 } else {
                     assert(tokens < gemv.tile_tokens);
                     try gemv.launchGemvFp8Rows(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                }
+            },
+            // The int8 block-scaled family makes the same row-count choice and
+            // has no tensor-core arm yet (see `kernels/gemv.cu`): the FFMA tile is
+            // the one the arm's numbers are measured on.
+            .q8 => |matrix| {
+                const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
+                if (tokens >= gemv.tile_tokens) {
+                    assert(tokens >= gemv.tile_tokens);
+                    try gemv.launchGemvQ8RowsTiled(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                } else {
+                    assert(tokens < gemv.tile_tokens);
+                    try gemv.launchGemvQ8Rows(
                         &self.gemv_kernels,
                         &self.ple.stream,
                         &matrix.codes,

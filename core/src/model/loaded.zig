@@ -83,6 +83,7 @@ const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const dense_int8 = @import("../weights/dense_int8.zig");
 const device = @import("../hw/api.zig").load_session;
 const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
@@ -2917,6 +2918,28 @@ pub const Model = struct {
                 // of f32s, and this states it rather than assuming it.
                 assert(codes % @sizeOf(f32) == 0);
                 break :blk .{ .fp8 = .{
+                    .codes = .{
+                        .pointer = tensor.view.pointer,
+                        .bytes = codes,
+                    },
+                    .scales = .{
+                        .pointer = tensor.view.pointer + codes,
+                        .bytes = scales,
+                    },
+                    .rows = tensor.rows,
+                    .cols = tensor.cols,
+                } };
+            },
+            .q8 => blk: {
+                const blocks = rows * (tensor.cols / dense_int8.block_elements);
+                const scales = blocks * @sizeOf(f32);
+                if (tensor.view.bytes != codes + scales) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(tensor.view.bytes == codes + scales);
+                }
+                assert(codes % @sizeOf(f32) == 0);
+                break :blk .{ .q8 = .{
                     .codes = .{
                         .pointer = tensor.view.pointer,
                         .bytes = codes,
@@ -9543,10 +9566,10 @@ test "a slot's mode is the only thing that decides how its bytes are read" {
     // And the tag, not a second lookup, is what a launch reads: the BF16 block
     // of a BF16 weight carries no scales, and the E4M3 one does.
     const words = bf16.block(0, 16);
-    try std.testing.expect(!words.fp8);
+    try std.testing.expectEqual(exec.BlockKind.bf16, words.kind);
     try std.testing.expectEqual(@as(cuda_driver.DevicePtr, 0), words.scales);
     const codes = fp8.block(0, 16);
-    try std.testing.expect(codes.fp8);
+    try std.testing.expectEqual(exec.BlockKind.e4m3, codes.kind);
     try std.testing.expectEqual(fp8.fp8.scales.pointer, codes.scales);
     try std.testing.expectEqual(elements, codes.weightBuffer().bytes);
     try std.testing.expectEqual(elements * bf16_bytes, words.weightBuffer().bytes);
@@ -9841,6 +9864,67 @@ fn fp8ViewOf(
     };
 }
 
+/// The int8 block-scaled view of one **converted** extent: `rows * cols` codes
+/// at the slot, then one FP32 scale per 32 contracted elements, which is the
+/// order `copyConvertedQ8` writes and the byte count the placement sized the
+/// slot from.
+///
+/// The layout is distinguishable from E4M3's by its scale count alone (`cols/32`
+/// per row against one), and `fp8ViewOf` refuses a `.q8` extent and vice versa, so
+/// neither reads the other's bytes.
+fn q8ViewOf(
+    arena: cuda_context.DeviceBuffer,
+    extent: shard.Extent,
+    rows: u64,
+    cols: u32,
+) !exec.Q8Matrix {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(extent.rows == rows);
+
+    if (extent.mode != .q8) {
+        std.debug.print(
+            "loaded: extent at slot {d} is not int8 block-scaled; role {s} has " ++
+                "no such view\n",
+            .{ extent.slot, @tagName(extent.role) },
+        );
+        return BindError.WrongDtype;
+    } else {
+        assert(extent.mode == .q8);
+    }
+    if (rows > std.math.maxInt(u32)) {
+        return BindError.WrongShape;
+    } else {
+        assert(rows <= std.math.maxInt(u32));
+    }
+    const blocks: u64 = cols / dense_int8.block_elements;
+    const codes = rows * cols;
+    const scales = rows * blocks * @sizeOf(f32);
+    if (extent.slot_bytes != codes + scales) {
+        std.debug.print(
+            "loaded: int8 extent at slot {d} holds {d} B; role {s} is {d} codes " ++
+                "+ {d} scales = {d} B\n",
+            .{
+                extent.slot,
+                extent.slot_bytes,
+                @tagName(extent.role),
+                codes,
+                scales,
+                codes + scales,
+            },
+        );
+        return BindError.WrongShape;
+    } else {
+        assert(extent.slot_bytes == codes + scales);
+    }
+    return .{
+        .codes = viewOf(arena, extent.slot, codes),
+        .scales = viewOf(arena, extent.slot + codes, scales),
+        .rows = @intCast(rows),
+        .cols = cols,
+    };
+}
+
 /// The typed view of one extent: which dtype a slot holds is the mode the
 /// loader filled it in, so the tag and the bytes cannot disagree.
 fn weightViewOf(
@@ -9855,6 +9939,7 @@ fn weightViewOf(
     return switch (extent.mode) {
         .raw => .{ .bf16 = try bf16ViewOf(arena, extent, rows, cols) },
         .e4m3 => .{ .fp8 = try fp8ViewOf(arena, extent, rows, cols) },
+        .q8 => .{ .q8 = try q8ViewOf(arena, extent, rows, cols) },
     };
 }
 
@@ -9873,6 +9958,7 @@ fn headBandData(head: exec.Weight) cuda_context.DeviceBuffer {
     return switch (head) {
         .bf16 => |matrix| matrix.data,
         .fp8 => |matrix| matrix.codes,
+        .q8 => |matrix| matrix.codes,
     };
 }
 
@@ -9906,6 +9992,20 @@ fn sliceHead(head: exec.Weight, first: u32, count: u32) exec.Weight {
             .rows = count,
             .cols = matrix.cols,
         } },
+        .q8 => |matrix| .{
+            .q8 = .{
+                .codes = viewOf(matrix.codes, at * cols, words * cols),
+                // One scale per 32 contracted elements: a row slice's scale offset
+                // is its first row times the blocks per row, not its first row.
+                .scales = viewOf(
+                    matrix.scales,
+                    at * matrix.blocks() * @sizeOf(f32),
+                    words * matrix.blocks() * @sizeOf(f32),
+                ),
+                .rows = count,
+                .cols = matrix.cols,
+            },
+        },
     };
 }
 

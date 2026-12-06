@@ -578,6 +578,10 @@ const _: unsafe extern "C" fn(*const crate::load::ffi::inferno_load_session, u32
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*const u8, u32, u32, *mut u8, *mut f32) -> i32 = crate::load::ffi::inferno_dense_fp8_quantise_rows;
 
+// load_api.inferno_dense_int8_quantise_rows.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*const u8, u32, u32, *mut i8, *mut f32) -> i32 = crate::load::ffi::inferno_dense_int8_quantise_rows;
+
 // load_api.inferno_plan_totals.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*const crate::load::ffi::inferno_load_session, *mut crate::load::ffi::CoreLoadTotal) -> i32 = crate::load::ffi::inferno_plan_totals;

@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// The prefix is shared with the engine and the build, which read their own
 /// `INFERNO_*` variables (`INFERNO_MODEL_DIR`, `INFERNO_SHARD_LOAD`,
-/// `INFERNO_DENSE_FP8`, `INFERNO_GUARD_BANDS`, `INFERNO_KERNEL_AUDIT*`,
+/// `INFERNO_DENSE_FP8`, `INFERNO_DENSE_INT8`, `INFERNO_GUARD_BANDS`,
+/// `INFERNO_KERNEL_AUDIT*`,
 /// `INFERNO_HOT_SLABS`, the `INFERNO_CORE_STAMP`/`INFERNO_ALLOW_STALE` pair,
 /// `INFERNO_LOG` as the log filter). The environment layer therefore accepts a
 /// variable only when it names a key [`Config`] declares: see [`env_layer`].

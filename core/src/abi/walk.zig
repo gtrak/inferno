@@ -119,6 +119,7 @@ fn rustSpelling(comptime T: type) []const u8 {
     assert(T != void);
     assert(T != noreturn);
     if (T == u8) return "u8";
+    if (T == i8) return "i8";
     if (T == u16) return "u16";
     if (T == u32) return "u32";
     if (T == u64) return "u64";

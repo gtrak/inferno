@@ -284,7 +284,7 @@ pub fn build(b: *std.Build) !void {
         // parsers and the allocator test surface. This is what the sizing, carve and plan
         // lanes iterate on, and none of it needs a card — `zig build test-cpu` is that whole
         // loop, and it is green only because nothing here opens a device.
-        .{ .name = "cpu", .device = no_devices, .filters = &.{ "ref.", "mem.placement.", "mem.forward_arena.", "weights.safetensors.", "weights.config.", "weights.quant.", "weights.expert_int8.", "weights.pack_nvfp4.", "weights.dense_fp8.", "model.config_bridge.", "model.plan.", "model.mod.", "testing_alloc." } },
+        .{ .name = "cpu", .device = no_devices, .filters = &.{ "ref.", "mem.placement.", "mem.forward_arena.", "weights.safetensors.", "weights.config.", "weights.quant.", "weights.expert_int8.", "weights.pack_nvfp4.", "weights.dense_fp8.", "weights.dense_int8.", "model.config_bridge.", "model.plan.", "model.mod.", "testing_alloc." } },
         // Everything that loads a cubin, opens a context, or asserts what a device handle
         // means. The union of `cpu` and `gpu-support` is exactly the old `support` filter
         // set, family for family, so no test moved out of the suite: it moved to a shard

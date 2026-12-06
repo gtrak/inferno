@@ -34,6 +34,7 @@ const std = @import("std");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const dense_fp8 = @import("dense_fp8.zig");
+const dense_int8 = @import("dense_int8.zig");
 const device = @import("../hw/api.zig").load_session;
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
@@ -586,7 +587,46 @@ pub export fn inferno_dense_fp8_quantise_rows(
     return code_ok;
 }
 
-/// Writes the checkpoint totals into `out`.
+/// Fills `codes` (`rows * cols` bytes) and `scales` (`rows * cols / 32` f32) with
+/// what the int8 quantiser produces for `rows` BF16 rows of `row_bytes` source
+/// bytes.
+///
+/// The **reference producer** for the `.q8` extents, the sibling of
+/// `inferno_dense_fp8_quantise_rows`: the copy applies `dense_int8.quantiseRows`,
+/// and a comparison that reimplemented the arithmetic on the Rust side would be a
+/// second quantiser agreeing with itself.
+pub export fn inferno_dense_int8_quantise_rows(
+    source: ?[*]const u8,
+    row_bytes: u32,
+    rows: u32,
+    codes: ?[*]i8,
+    scales: ?[*]f32,
+) i32 {
+    const from = source orelse return code_invalid_argument;
+    const to_codes = codes orelse return code_invalid_argument;
+    const to_scales = scales orelse return code_invalid_argument;
+    if (row_bytes == 0 or rows == 0 or row_bytes % 2 != 0) {
+        return code_invalid_argument;
+    } else {
+        assert(row_bytes > 0 and rows > 0);
+    }
+    const cols: u32 = row_bytes / 2;
+    if (cols == 0 or cols % dense_int8.block_elements != 0) {
+        return code_invalid_argument;
+    } else {
+        assert(cols % dense_int8.block_elements == 0);
+    }
+    dense_int8.quantiseRows(
+        to_codes[0 .. @as(usize, rows) * cols],
+        to_scales[0 .. @as(usize, rows) * dense_int8.blockCount(cols)],
+        from[0 .. @as(usize, rows) * row_bytes],
+        cols,
+        rows,
+    ) catch return code_tensor;
+    return code_ok;
+}
+
+/// Writes the checkpoint totals into `out`./// Writes the checkpoint totals into `out`.
 pub export fn inferno_plan_totals(
     session: ?*const Session,
     out: ?*inferno_load_total,

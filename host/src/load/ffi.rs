@@ -610,6 +610,9 @@ pub struct CopyExtent {
 /// The copy's two fill modes, mirroring `hw/load_session.zig`'s tags.
 pub const EXTENT_MODE_RAW: u32 = 0;
 pub const EXTENT_MODE_E4M3: u32 = 1;
+/// int8 codes with one FP32 scale per 32 contracted elements
+/// (`dense_int8.Resident`, `INFERNO_DENSE_INT8`).
+pub const EXTENT_MODE_Q8: u32 = 2;
 
 /// One dense-E4M3 class's share of a converted-set verification.
 ///
@@ -761,6 +764,13 @@ unsafe extern "C" {
         row_bytes: u32,
         rows: u32,
         codes: *mut u8,
+        scales: *mut f32,
+    ) -> i32;
+    fn inferno_dense_int8_quantise_rows(
+        source: *const u8,
+        row_bytes: u32,
+        rows: u32,
+        codes: *mut i8,
         scales: *mut f32,
     ) -> i32;
     fn inferno_load_verify_fp8(
@@ -1384,6 +1394,50 @@ pub fn quantise_rows(
     })?;
     Ok((codes, scales))
 }
+
+/// The int8 codes and FP32 block scales the quantiser produces for `rows` BF16
+/// rows of `source`, i.e. one f32 per 32 contracted elements.
+///
+/// The arithmetic is `dense_int8.quantiseRows`'s — the function the copy applies
+/// to fill a q8 slot — so a comparison against this is a comparison against the
+/// producer, exactly as `quantise_rows` is for the E4M3 layout.
+pub fn quantise_rows_q8(
+    source: &[u8],
+    row_bytes: u32,
+    rows: u32,
+) -> Result<(Vec<u8>, Vec<f32>), LoadError> {
+    if row_bytes == 0 || rows == 0 || !row_bytes.is_multiple_of(2) {
+        return Err(LoadError::InvalidArgument);
+    }
+    let span = usize::try_from(row_bytes).map_err(|_| LoadError::OutOfRange)?;
+    let count = usize::try_from(rows).map_err(|_| LoadError::OutOfRange)?;
+    let expected = span.checked_mul(count).ok_or(LoadError::OutOfRange)?;
+    if source.len() < expected {
+        return Err(LoadError::InvalidArgument);
+    }
+    let cols = span / 2;
+    if cols % Q8_BLOCK_ELEMENTS != 0 {
+        return Err(LoadError::InvalidArgument);
+    }
+    let blocks = cols / Q8_BLOCK_ELEMENTS;
+    let mut codes = vec![0u8; cols * count];
+    let mut scales = vec![0f32; blocks * count];
+    // SAFETY: `source` holds `rows * row_bytes` bytes and both output buffers are
+    // sized from the same two numbers, which the core writes exactly.
+    check(unsafe {
+        inferno_dense_int8_quantise_rows(
+            source.as_ptr(),
+            row_bytes,
+            rows,
+            codes.as_mut_ptr().cast(),
+            scales.as_mut_ptr(),
+        )
+    })?;
+    Ok((codes, scales))
+}
+
+/// Contracted elements sharing one int8 block scale (`dense_int8.block_elements`).
+pub const Q8_BLOCK_ELEMENTS: usize = 32;
 
 /// Verifies a loaded converted set against the quantiser, off the device.
 ///

@@ -39,8 +39,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::load::ffi::{
-    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_RAW, Extent, LoadError,
-    Session, quantise_rows, witness_fold,
+    CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_Q8, EXTENT_MODE_RAW,
+    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, quantise_rows, quantise_rows_q8, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -549,7 +549,7 @@ pub fn compare_extent(
     index: usize,
     options: &LoadOptions,
 ) -> Result<(), LoadPipelineError> {
-    if extent.mode == EXTENT_MODE_E4M3 {
+    if extent.mode == EXTENT_MODE_E4M3 || extent.mode == EXTENT_MODE_Q8 {
         return compare_converted_extent(shards, device, extent, index, options);
     }
     if extent.mode != EXTENT_MODE_RAW {
@@ -619,6 +619,22 @@ fn compare_converted_extent(
     }
     let cols = row_bytes / 2;
     let codes_bytes = extent.rows * cols;
+    // One scale per output row for E4M3, one per 32 contracted elements for int8:
+    // the layout is the mode's, and the offset arithmetic below reads it rather
+    // than assuming the per-row spelling.
+    let scales_per_row = if extent.mode == EXTENT_MODE_Q8 {
+        let blocks = usize::try_from(cols / Q8_BLOCK_ELEMENTS as u64)
+            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        if blocks == 0 || cols % Q8_BLOCK_ELEMENTS as u64 != 0 {
+            return Err(LoadPipelineError::LayoutMismatch {
+                name: String::from("extent"),
+                what: String::from("an int8 extent's row is not a whole number of 32-blocks"),
+            });
+        }
+        blocks
+    } else {
+        1
+    };
     let scales_at = extent.slot + codes_bytes;
     // At least one row, so the check is never vacuous, and at most every row.
     let window_rows = (options.verify_window / row_bytes).clamp(1, extent.rows);
@@ -640,11 +656,13 @@ fn compare_converted_extent(
             .ok_or(LoadPipelineError::Map(MapError::OutOfRange))?;
         let rows =
             u32::try_from(window_rows).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-        let (codes, scales) = quantise_rows(
-            source,
-            u32::try_from(row_bytes).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?,
-            rows,
-        )?;
+        let row_width =
+            u32::try_from(row_bytes).map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+        let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
+            quantise_rows_q8(source, row_width, rows)?
+        } else {
+            quantise_rows(source, row_width, rows)?
+        };
         let codes_at = extent.slot + first_row * cols;
         require_equal(device, index, codes_at, &codes)?;
         // A scale is compared as four little-endian bytes, not as an `f32`:
@@ -653,7 +671,7 @@ fn compare_converted_extent(
             .iter()
             .flat_map(|scale| scale.to_bits().to_le_bytes())
             .collect();
-        let scale_at = scales_at + first_row * 4;
+        let scale_at = scales_at + first_row * scales_per_row as u64 * 4;
         require_equal(device, index, scale_at, &scale_bytes)?;
     }
     Ok(())
@@ -779,7 +797,7 @@ fn cross_check_extent(
             }
             Ok(())
         }
-        EXTENT_MODE_E4M3 => {
+        EXTENT_MODE_E4M3 | EXTENT_MODE_Q8 => {
             if extent.rows == 0 || !extent.byte_len.is_multiple_of(extent.rows) {
                 return Err(LoadPipelineError::LayoutMismatch {
                     name: String::from("extent"),
@@ -795,12 +813,13 @@ fn cross_check_extent(
             pread_exact(&shard.path, extent.file_offset, &mut source)?;
             let rows = u32::try_from(window_rows)
                 .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-            let (codes, scales) = quantise_rows(
-                &source,
-                u32::try_from(row_bytes)
-                    .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?,
-                rows,
-            )?;
+            let row_width = u32::try_from(row_bytes)
+                .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
+            let (codes, scales) = if extent.mode == EXTENT_MODE_Q8 {
+                quantise_rows_q8(&source, row_width, rows)?
+            } else {
+                quantise_rows(&source, row_width, rows)?
+            };
             // The head rows: their codes open the codes region, their scales
             // open the scale region.
             require_equal(device, index, extent.slot, &codes)?;

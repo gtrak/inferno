@@ -57,6 +57,7 @@ const std = @import("std");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const dense_fp8 = @import("dense_fp8.zig");
+const dense_int8 = @import("dense_int8.zig");
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
@@ -714,6 +715,17 @@ pub fn itemDeviceBytes(
     const list = members orelse return itemBytes(item);
     if (list.len == 0) return itemBytes(item);
     if (item.storage != .device_fixed) return itemBytes(item);
+    // One whitelist, two formats: `INFERNO_DENSE_INT8` picks which layout claims
+    // the dense tensors, and `itemConverted` reads the same answer so the arena
+    // cannot be sized from one format and filled in the other.
+    if (dense_int8.enabled()) {
+        if (dense_int8.residentFor(list, item.ref, item.rows)) |resident| {
+            return resident.total();
+        } else {
+            assert(dense_int8.residentFor(list, item.ref, item.rows) == null);
+            return itemBytes(item);
+        }
+    }
     if (dense_fp8.residentFor(list, item.ref, item.rows)) |resident| {
         return resident.total();
     } else {
@@ -732,7 +744,25 @@ pub fn itemConverted(
     const list = members orelse return false;
     if (list.len == 0) return false;
     if (item.storage != .device_fixed) return false;
-    return dense_fp8.residentFor(list, item.ref, item.rows) != null;
+    return convertedMode(list, item.ref, item.rows) != null;
+}
+
+/// Which conversion claims the row slice `rows` of `ref`, or null when neither
+/// does: the one function the size and the extent's fill mode both read.
+pub fn convertedMode(
+    members: []const dense_fp8.Member,
+    ref: manifest.TensorRef,
+    rows: u64,
+) ?ExtentMode {
+    assert(members.len > 0);
+    assert(rows > 0);
+
+    if (dense_int8.enabled()) {
+        if (dense_int8.residentFor(members, ref, rows) != null) return .q8;
+        return null;
+    }
+    if (dense_fp8.residentFor(members, ref, rows) != null) return .e4m3;
+    return null;
 }
 
 const CountSink = struct {
@@ -1287,6 +1317,9 @@ pub const ExtentMode = enum(u32) {
     /// Quantise each E4M3 row of the source into `slot_bytes - scales`, then
     /// write the per-row FP32 scales after them.
     e4m3 = 1,
+    /// Quantise each row of the source into int8 codes and one FP32 scale per
+    /// 32 contracted elements, codes first (`dense_int8.Resident`).
+    q8 = 2,
 };
 
 /// One byte range this rank copies into its arena.
@@ -1397,6 +1430,11 @@ const ExtentSink = struct {
 
         const converted = itemConverted(item, self.members);
         const slot_bytes = itemDeviceBytes(item, self.members);
+        const mode = if (converted) mode: {
+            const list = self.members orelse return ShardError.slab_layout_mismatch;
+            break :mode convertedMode(list, item.ref, item.rows) orelse
+                return ShardError.slab_layout_mismatch;
+        } else ExtentMode.raw;
         try self.extents.append(.{
             .ref = item.ref,
             .role = item.role,
@@ -1407,7 +1445,7 @@ const ExtentSink = struct {
             .byte_len = itemBytes(item),
             .slot_bytes = slot_bytes,
             .slab = slab,
-            .mode = if (converted) .e4m3 else .raw,
+            .mode = mode,
         });
     }
 };

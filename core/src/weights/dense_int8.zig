@@ -1,0 +1,696 @@
+//! Load-time int8 block-scaled quantisation of the dense BF16 weights, i.e.
+//! **Q8_0 for the dense path** (lane DR).
+//!
+//! `weights/dense_fp8.zig` converts the same 301-tensor whitelist to E4M3 with
+//! one FP32 scale per output row. That grid carries 3 mantissa bits, so an
+//! element is within `2^-4` of where the checkpoint had it, and the bar this
+//! project is measured against prices exactly that:
+//! `/home/gary/opt/basalt/models/PACK-COMPARISON.md` has a Q8_0-dense pack at
+//! **KLD 0.05568** and the same engine's NVFP4-dense pack at **0.08825**, so the
+//! dense half's precision is worth 0.033 of KLD by itself. Our shipped E4M3
+//! dense measures 0.06815, which is where a 3-bit mantissa belongs.
+//!
+//! **What this format is.** One signed byte per weight, plus one FP32 scale per
+//! **32** contracted elements:
+//!
+//! ```text
+//! codes[row][column]           i8,  |code| <= 127
+//! scales[row][column / 32]     f32, = block max magnitude / 127
+//! weight = code * scales[row][column / 32]
+//! ```
+//!
+//! The int8 grid inside one block is uniform at `scale`, so an element is within
+//! **`scale / 2`** of where it was, and `scale = block_max / 127` puts the
+//! block's largest magnitude on the top of the grid. That is at most
+//! `row_max / 254` absolute, against E4M3-per-row's `|value| / 16 <= row_max / 16`
+//! — **15.9x finer at the top of the row**, which is the whole of the trade.
+//!
+//! **What the requant does *not* do: round twice.** The shipped path quantises
+//! from the checkpoint's BF16, exactly as `dense_fp8` does, so the model's dense
+//! weights carry one rounding instead of two. Requantising the E4M3 codes into
+//! int8 is possible and `requantFromE4m3` does it for the proof below, but it
+//! keeps the 3-bit error and adds a second grid on top — the opposite of the
+//! lever (`requant.md` §2 states the same rule for the experts: quantise from
+//! the dequantised float, never from the previous format's codes).
+//!
+//! **The proof, and what it is a specification for.** Two claims, and they are
+//! not the same claim:
+//!
+//! * **The int8 grid does not resolve every E4M3 value bit for bit.** A block's
+//!   grid is `127` uniform steps over `[0, block_max]`, and an E4M3 value is not
+//!   on it: the step is `block_max / 127` and 127 is prime. So the round trip is
+//!   **toleranced, not exact**, and the bound is the one above:
+//!   `|dequantised - source| <= scale / 2`, i.e. `block_max / 254`. `requantFromE4m3`'s
+//!   test walks the whole E4M3 magnitude grid and asserts that bound with a
+//!   truncating control that violates it, so the bound is not vacuous.
+//! * **Within that bound the int8 grid is finer than the E4M3 one it replaces**,
+//!   which is the measurement the test reports: for values within 2x of their
+//!   block's maximum — most of a weight row — the requant moves a value 8x less
+//!   than the E4M3 grid already had. That is the arithmetic behind the KLD arm.
+//!
+//! `INFERNO_DENSE_INT8` is the switch, and it is **off unless set to something
+//! other than `0`**: `INFERNO_DENSE_FP8` is on by default and the two claim the
+//! same tensors, so one of them has to be the default and it is the measured
+//! one. The A/B is `INFERNO_DENSE_INT8=1` against the default.
+
+const std = @import("std");
+
+const dense_fp8 = @import("dense_fp8.zig");
+const manifest = @import("manifest.zig");
+const quant = @import("quant.zig");
+
+const assert = std.debug.assert;
+
+/// Environment variable that selects this format for the dense whitelist.
+pub const enable_variable = "INFERNO_DENSE_INT8";
+
+/// Contracted elements sharing one int8 block scale: Q8_0's granularity, and
+/// the width one `mma`-shaped k-step must respect if this ever grows a
+/// tensor-core path.
+pub const block_elements: u32 = 32;
+
+/// Largest magnitude the code grid holds, in both directions.
+pub const max_magnitude: f32 = 127.0;
+
+/// Bytes of one code, i.e. one signed byte.
+const code_bytes: u32 = 1;
+
+/// Bytes of one block scale.
+const f32_bytes: u32 = 4;
+
+/// Slack on `scale / 2`, as a fraction of it, and it is arithmetic rather than
+/// grid. Three roundings sit inside the measurement and none of them is the
+/// quantiser's choice: `scale = widest / 127` is one f32 division, so `127 *
+/// scale` misses `widest` by up to half an ulp; `code * scale` is one f32
+/// product, and the quantiser's own `value * (1 / scale)` can land one ulp past
+/// a midpoint. The largest of those, relative to `widest / 254`, is `254 * 2^-24
+/// = 1.5e-5`. `1e-4` is 6.5x that and four orders of magnitude below the 1.33
+/// the truncation control reaches, so it cannot hide a wrong quantiser - and it
+/// is not a number chosen to make an arm pass.
+pub const bound_slack: f32 = 1.0e-4;
+
+/// Test override; `null` means "follow `enable_variable`".
+var override_enabled: ?bool = null;
+
+/// Whether the int8 dense set is asked for. Off unless the variable says
+/// otherwise: absent, empty or `0` is off, which is the reading
+/// `INFERNO_GUARD_BANDS` and `INFERNO_DENSE_FP8` already use.
+pub fn enabled() bool {
+    if (override_enabled) |value| {
+        return value;
+    } else {
+        assert(override_enabled == null);
+    }
+    const value = std.posix.getenv(enable_variable) orelse return false;
+    return enabledByEnvironment(value);
+}
+
+/// The variable's own reading, factored out so `enabled` and its test spell the
+/// four cases (`absent` is the caller's `orelse`) in one place.
+fn enabledByEnvironment(value: []const u8) bool {
+    assert(value.len <= 64);
+
+    if (value.len == 0) return false;
+    return !std.mem.eql(u8, value, "0");
+}
+
+/// Overrides `enabled` for tests; pass `null` to return to the environment.
+pub fn setEnabledForTest(value: ?bool) void {
+    override_enabled = value;
+}
+
+/// Block scales one row of `cols` elements carries.
+pub fn blockCount(cols: u32) u32 {
+    assert(cols > 0);
+    assert(cols % block_elements == 0);
+
+    const blocks = cols / block_elements;
+    assert(blocks > 0);
+    return blocks;
+}
+
+/// Device bytes a converted matrix occupies: one code per element, then
+/// `cols / 32` FP32 scales per output row, adjacent with no padding. This is the
+/// number the arena is sized from, so it is what makes the int8 bytes **replace**
+/// the BF16 ones rather than accompany them.
+pub const Resident = struct {
+    /// int8 codes, one per element.
+    codes: u64,
+    /// FP32 scales, `cols / 32` per output row.
+    scales: u64,
+
+    /// Both regions, in the order the load writes them.
+    pub fn total(self: Resident) u64 {
+        assert(self.codes > 0);
+        assert(self.scales > 0);
+
+        return self.codes + self.scales;
+    }
+};
+
+/// The resident bytes of one converted row slice.
+pub fn residentSlice(rows: u64, cols: u32) Resident {
+    assert(rows > 0);
+    assert(cols > 0);
+
+    const blocks: u64 = blockCount(cols);
+    return .{
+        .codes = rows * cols * code_bytes,
+        .scales = rows * blocks * f32_bytes,
+    };
+}
+
+/// The resident bytes of the row slice `rows` of `ref`, or null when the tensor
+/// is not in the dense whitelist. Membership is `dense_fp8`'s list — one
+/// whitelist, one spelling of it — so the two formats claim exactly the same
+/// tensors and a whitelist change moves both.
+pub fn residentFor(
+    members: []const dense_fp8.Member,
+    ref: manifest.TensorRef,
+    rows: u64,
+) ?Resident {
+    assert(members.len > 0);
+    assert(rows > 0);
+
+    for (members) |member| {
+        if (!dense_fp8.sameTensor(member.ref, ref)) continue;
+        if (rows > member.rows) return null;
+        return residentSlice(rows, member.cols);
+    }
+    return null;
+}
+
+/// Per-block scale: the block's largest magnitude divided by the grid's largest
+/// magnitude, so its widest element lands on the top of the grid.
+pub fn blockScale(widest: f32) f32 {
+    assert(widest >= 0.0);
+    assert(std.math.isFinite(widest));
+
+    if (!(widest > 0.0)) {
+        // An all-zero block: any positive scale represents it exactly, and one
+        // keeps the dequantised block at +0 rather than at 0 * 0.
+        return 1.0;
+    } else {
+        assert(widest > 0.0);
+    }
+    const scale = widest / max_magnitude;
+    assert(scale > 0.0);
+    assert(std.math.isFinite(scale));
+    return scale;
+}
+
+/// The absolute error one element of a block is allowed, from that block's
+/// scale: the int8 grid is uniform at `scale`, so nearest rounding moves a value
+/// by at most half a step.
+pub fn elementBound(scale: f32) f32 {
+    assert(scale > 0.0);
+    assert(std.math.isFinite(scale));
+
+    const bound = scale / 2.0;
+    assert(bound > 0.0);
+    return bound;
+}
+
+/// One int8 code for a value already divided by its block's scale: nearest,
+/// ties away from zero, saturating at `+-127`.
+///
+/// No hardware conversion consumes these codes — the kernels dequantise them —
+/// so there is no external tie rule to match, and half-away is `@round`'s own.
+pub fn encodeQuotient(quotient: f32) i8 {
+    assert(std.math.isFinite(quotient));
+    assert(@abs(quotient) < 1.0e30);
+
+    const rounded = @round(quotient);
+    const saturated = @max(-max_magnitude, @min(max_magnitude, rounded));
+    const code: i8 = @intFromFloat(saturated);
+    assert(code >= -127 and code <= 127);
+    return code;
+}
+
+/// One int8 code for one value on a block whose scale is `scale`.
+pub fn encodeValue(value: f32, scale: f32) i8 {
+    assert(scale > 0.0);
+    assert(std.math.isFinite(value));
+
+    return encodeQuotient(value / scale);
+}
+
+/// The f32 value one code stores on its block's grid.
+pub fn decodeValue(code: i8, scale: f32) f32 {
+    assert(scale > 0.0);
+    assert(code >= -127 and code <= 127);
+
+    return @as(f32, @floatFromInt(code)) * scale;
+}
+
+/// Reads one BF16 weight from the mapping, by element index.
+fn bf16At(row_bytes: []const u8, index: usize) f32 {
+    assert(row_bytes.len >= 2);
+    assert(index * 2 + 2 <= row_bytes.len);
+
+    const raw = std.mem.readInt(u16, row_bytes[index * 2 ..][0..2], .little);
+    return quant.bf16_to_f32(raw);
+}
+
+/// Quantises one BF16 row into `codes` and its block scales, in one pass.
+///
+/// A non-finite weight is a checkpoint defect and is refused rather than
+/// clamped, for the reason `dense_fp8` refuses one: mapping a NaN onto 127 turns
+/// a broken row into a plausible one.
+pub fn quantiseRow(
+    codes: []i8,
+    scales: []f32,
+    source_row: []const u8,
+    cols: u32,
+) !void {
+    assert(cols > 0);
+    assert(codes.len == cols);
+    assert(scales.len == blockCount(cols));
+    assert(source_row.len == @as(usize, cols) * 2);
+
+    var start: u32 = 0;
+    while (start < cols) : (start += block_elements) {
+        var widest: f32 = 0.0;
+        for (start..start + block_elements) |column| {
+            const value = bf16At(source_row, column);
+            if (!std.math.isFinite(value)) return error.not_finite;
+            widest = @max(widest, @abs(value));
+        }
+        const scale = blockScale(widest);
+        // One reciprocal per block instead of a division per element; a tie is
+        // half a step from both neighbours, so the extra ulp this can add at an
+        // exact tie stays inside `bound_slack`.
+        const inverse = 1.0 / scale;
+        scales[start / block_elements] = scale;
+        for (start..start + block_elements) |column| {
+            codes[column] = encodeQuotient(bf16At(source_row, column) * inverse);
+        }
+    }
+    assert(scales.len == blockCount(cols));
+}
+
+/// Quantises `rows` BF16 rows: the serial body every other form here reduces to.
+pub fn quantiseRows(
+    codes: []i8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(codes.len == @as(usize, rows) * cols);
+    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(source.len == @as(usize, rows) * cols * 2);
+
+    const row_bytes: usize = @as(usize, cols) * 2;
+    const blocks: usize = blockCount(cols);
+    for (0..rows) |row| {
+        try quantiseRow(
+            codes[row * cols ..][0..cols],
+            scales[row * blocks ..][0..blocks],
+            source[row * row_bytes ..][0..row_bytes],
+            cols,
+        );
+    }
+    assert(scales.len == @as(usize, rows) * blockCount(cols));
+}
+
+/// Rows per worker below which a split is not worth a thread: one thread's share
+/// is then under a millisecond of work, and the spawn would cost more than it
+/// saves. The same threshold `dense_fp8` uses, for the same reason.
+const rows_per_worker: u64 = 1_024;
+
+/// Largest number of workers one quantisation starts (the copy's DMA is on the
+/// calling thread, so the box keeps a core for it).
+pub const worker_count_max: u32 = 12;
+
+/// The row-parallel form of `quantiseRows`: same arithmetic, same bytes out.
+///
+/// Every worker owns a contiguous row range and calls `quantiseRows` on exactly
+/// the input bytes it would have had serially, so the output is bit-identical
+/// whatever the thread count — which is what lets the load's device comparison
+/// keep meaning the same thing.
+pub fn quantiseRowsParallel(
+    codes: []i8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(codes.len == @as(usize, rows) * cols);
+    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(source.len == @as(usize, rows) * cols * 2);
+
+    const cores = std.Thread.getCpuCount() catch 1;
+    const by_rows: u64 = @max(@as(u64, 1), @as(u64, rows) / rows_per_worker);
+    const workers: u32 = @intCast(@min(
+        @min(@as(u64, cores), @as(u64, worker_count_max)),
+        @min(by_rows, @as(u64, rows)),
+    ));
+    assert(workers > 0);
+    if (workers == 1) {
+        return quantiseRows(codes, scales, source, cols, rows);
+    }
+
+    const row_bytes: u64 = @as(u64, cols) * 2;
+    const blocks: u64 = blockCount(cols);
+    var threads: [worker_count_max]std.Thread = undefined;
+    var spawned: u32 = 0;
+    var failure = std.atomic.Value(bool).init(false);
+    var index: u32 = 0;
+    while (index < workers) : (index += 1) {
+        const first: u64 = @as(u64, rows) * index / workers;
+        const count: u64 = @as(u64, rows) * (index + 1) / workers - first;
+        if (count == 0) {
+            continue;
+        } else {
+            assert(count > 0);
+        }
+        const work = RowBatch{
+            .codes = codes[@intCast(first * cols)..][0..@intCast(count * cols)],
+            .scales = scales[@intCast(first * blocks)..][0..@intCast(count * blocks)],
+            .source = source[@intCast(first * row_bytes)..][0..@intCast(count * row_bytes)],
+            .cols = cols,
+            .failed = &failure,
+        };
+        threads[spawned] = std.Thread.spawn(.{}, RowBatch.run, .{work}) catch {
+            // A machine that will not give a thread still gets the bytes: the
+            // range runs here, and the output is the same bytes either way.
+            work.run();
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |thread| {
+        thread.join();
+    }
+    if (failure.load(.monotonic)) {
+        return error.not_finite;
+    } else {
+        assert(!failure.load(.monotonic));
+    }
+    assert(scales.len == @as(usize, rows) * blockCount(cols));
+}
+
+/// One worker's contiguous row range.
+const RowBatch = struct {
+    codes: []i8,
+    scales: []f32,
+    source: []const u8,
+    cols: u32,
+    failed: *std.atomic.Value(bool),
+
+    fn run(self: RowBatch) void {
+        assert(self.cols > 0);
+        assert(self.scales.len > 0);
+
+        quantiseRows(
+            self.codes,
+            self.scales,
+            self.source,
+            self.cols,
+            @intCast(self.codes.len / self.cols),
+        ) catch {
+            self.failed.store(true, .monotonic);
+        };
+    }
+};
+
+/// A converted matrix: int8 codes in row-major order plus its block scales.
+pub const Converted = struct {
+    weights: []i8 = &.{},
+    scales: []f32 = &.{},
+    /// Block scales per row, so the scales slice's row stride is self-describing.
+    blocks: u32 = 0,
+
+    /// Bytes the converted matrix occupies, codes plus scales.
+    pub fn bytes(self: Converted) u64 {
+        assert(self.scales.len > 0);
+        assert(self.weights.len >= self.scales.len);
+
+        return @as(u64, self.weights.len) * code_bytes +
+            @as(u64, self.scales.len) * f32_bytes;
+    }
+
+    /// Releases both buffers; `allocator` must be the one that made them.
+    pub fn deinit(self: *Converted, allocator: std.mem.Allocator) void {
+        assert(self.scales.len > 0);
+        assert(self.weights.len >= self.scales.len);
+
+        allocator.free(self.weights);
+        allocator.free(self.scales);
+        self.weights = &.{};
+        self.scales = &.{};
+        self.blocks = 0;
+    }
+};
+
+/// Quantises one BF16 matrix out of the mapping into codes plus block scales.
+pub fn quantise(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    rows: u32,
+    cols: u32,
+    out: *Converted,
+) !void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(source.len == @as(usize, rows) * cols * 2);
+
+    const blocks = blockCount(cols);
+    const weights = try allocator.alloc(i8, @as(usize, rows) * cols);
+    errdefer allocator.free(weights);
+    const scales = try allocator.alloc(f32, @as(usize, rows) * blocks);
+    errdefer allocator.free(scales);
+
+    try quantiseRows(weights, scales, source, cols, rows);
+    out.* = .{ .weights = weights, .scales = scales, .blocks = blocks };
+    assert(out.weights.len == @as(usize, rows) * cols);
+}
+
+/// Dequantises a converted matrix back to f32: `code * block scale`.
+pub fn dequantise(converted: Converted, rows: u32, cols: u32, out: []f32) void {
+    assert(rows > 0);
+    assert(cols > 0);
+    assert(out.len == @as(usize, rows) * cols);
+    assert(converted.blocks == blockCount(cols));
+
+    const blocks: usize = converted.blocks;
+    for (0..rows) |row| {
+        for (0..cols) |column| {
+            const index = row * cols + column;
+            const scale = converted.scales[row * blocks + column / block_elements];
+            out[index] = decodeValue(converted.weights[index], scale);
+        }
+    }
+    assert(out.len == @as(usize, rows) * cols);
+}
+
+/// Requantises one **E4M3** value onto an int8 block grid: the chained form,
+/// spelled out because the arm's premise is a question about it.
+///
+/// `widest` is the block's largest E4M3 magnitude laid out in f32 terms, i.e.
+/// what `blockScale` divides. The answer is `encodeValue`'s: there is no second
+/// rule here, and the E4M3 value enters as the f32 it dequantises to.
+pub fn requantFromE4m3(value: f32, widest: f32) struct { code: i8, scale: f32 } {
+    assert(std.math.isFinite(value));
+    assert(widest >= 0.0);
+
+    const scale = blockScale(widest);
+    return .{ .code = encodeValue(value, scale), .scale = scale };
+}
+
+test "a block's grid holds its widest element and stays inside scale/2" {
+    const allocator = std.testing.allocator;
+    // The adversarial block: a maximum, an E4M3-typical interior value, a small
+    // one, a sign flip and a zero, so the block covers both ends of the grid.
+    const row = [_]f32{ 0.75, -0.5, 0.25, 1.0e-3, -0.75, 0.0, 0.125 };
+    const cols: u32 = block_elements;
+    const source = try allocator.alloc(u8, cols * 2);
+    defer allocator.free(source);
+    const bits = std.mem.bytesAsSlice(u16, source);
+    for (bits, 0..) |*word, index| {
+        const value = if (index < row.len) row[index] else row[index % row.len];
+        word.* = quant.f32_to_bf16(value);
+    }
+
+    const codes = try allocator.alloc(i8, cols);
+    defer allocator.free(codes);
+    const scales = try allocator.alloc(f32, blockCount(cols));
+    defer allocator.free(scales);
+    try quantiseRow(codes, scales, source, cols);
+
+    const blocks: usize = blockCount(cols);
+    assert(blocks == 1);
+    const scale = scales[0];
+    const bound = elementBound(scale);
+    var widest_ratio: f32 = 0.0;
+    for (0..cols) |column| {
+        const restored = decodeValue(codes[column], scale);
+        const original = bf16At(source, column);
+        const error_absolute = @abs(restored - original);
+        if (error_absolute == 0.0) {
+            assert(codes[column] == 0 or restored == original);
+            continue;
+        } else {
+            assert(error_absolute > 0.0);
+        }
+        widest_ratio = @max(widest_ratio, error_absolute / bound);
+    }
+    // The widest element lands on the top of the grid, so its own error is the
+    // one-ulp slack and nothing more.
+    try std.testing.expect(widest_ratio <= 1.0 + bound_slack);
+    try std.testing.expect(widest_ratio > 0.0);
+    // A control: truncation towards zero is a different quantiser, and on this
+    // block's `-0.5` element it lands 0.67 of a step from the value - past the
+    // half-step bound - so the check above is not passing on a bound no
+    // quantiser could miss.
+    const quotient: f32 = -0.5 / scale;
+    const truncated: i8 = @intFromFloat(@trunc(quotient));
+    const truncated_error = @abs(decodeValue(truncated, scale) - -0.5);
+    try std.testing.expect(truncated_error > elementBound(scale));
+}
+
+/// Every finite E4M3 magnitude, ascending: codes `0x00..0x7e`, which is the whole
+/// positive grid (the sign bit is the only thing the negative half adds).
+fn e4m3Magnitudes(out: []f32) []const f32 {
+    assert(out.len >= 127);
+
+    var count: usize = 0;
+    for (0..0x7f) |code| {
+        const magnitude = quant.f8_e4m3_to_f32(@enumFromInt(code));
+        assert(std.math.isFinite(magnitude));
+        if (magnitude == 0.0) continue;
+        out[count] = magnitude;
+        count += 1;
+    }
+    assert(count > 0);
+    return out[0..count];
+}
+
+test "the int8 requant of an E4M3 value is toleranced, and its grid is finer" {
+    // The chained requant the lane's premise asks about: every finite E4M3
+    // magnitude, laid out block by block against every E4M3 magnitude that could
+    // be that block's maximum. This is what the load path deliberately does
+    // *not* do, because it keeps the 3-bit error and adds a second grid.
+    var storage: [127]f32 = undefined;
+    const magnitudes = e4m3Magnitudes(&storage);
+    assert(magnitudes.len > 100);
+
+    var exact: u64 = 0;
+    var total: u64 = 0;
+    var worst_chain_ratio: f32 = 0.0;
+    var worst_chain_error: f32 = 0.0;
+    var worst_e4m3_bound: f32 = 0.0;
+    var near_max_int8_error: f32 = 0.0;
+    var near_max_e4m3_bound: f32 = 0.0;
+    for (magnitudes) |widest| {
+        for (magnitudes) |value| {
+            if (value > widest) continue;
+            const requant = requantFromE4m3(value, widest);
+            const restored = decodeValue(requant.code, requant.scale);
+            const error_absolute = @abs(restored - value);
+            total += 1;
+            if (error_absolute == 0.0) exact += 1;
+            worst_chain_ratio = @max(
+                worst_chain_ratio,
+                error_absolute / elementBound(requant.scale),
+            );
+            worst_chain_error = @max(worst_chain_error, error_absolute);
+            // The bound the E4M3 grid itself pays for a value of this magnitude:
+            // half a step, `2^-3` of the value is the step, so `2^-4` is the half.
+            const e4m3_bound = dense_fp8.rounding_relative * value;
+            worst_e4m3_bound = @max(worst_e4m3_bound, e4m3_bound);
+            if (value >= widest / 2.0) {
+                near_max_int8_error = @max(near_max_int8_error, error_absolute);
+                near_max_e4m3_bound = @max(near_max_e4m3_bound, e4m3_bound);
+            }
+        }
+    }
+    try std.testing.expect(total > 0);
+    // **Not exact, and that is the claim the brief asks to be stated.** The int8
+    // grid is `widest / 127` steps, and 127 is prime, so an E4M3 value lands on
+    // it only by coincidence: `scale / 2` is a tolerance, not an identity.
+    try std.testing.expect(exact < total);
+    try std.testing.expect(total - exact > total / 2);
+    try std.testing.expect(worst_chain_ratio <= 1.0 + bound_slack);
+    try std.testing.expect(worst_chain_error > 0.0);
+    // The lever, as arithmetic: for a value within 2x of its block's maximum, the
+    // int8 grid resolves it at least 4x more finely than the E4M3 grid it would
+    // replace - which is why the arm is worth measuring at all.
+    try std.testing.expect(near_max_e4m3_bound > near_max_int8_error * 4.0);
+    try std.testing.expect(worst_e4m3_bound > 0.0);
+}
+
+test "the quantiser is exact on a block whose values sit on its grid" {
+    const allocator = std.testing.allocator;
+    // `widest = 127 * 2^-7 = 0.9921875`, so one int8 step is exactly `2^-7` and
+    // every multiple below is on the grid by construction: the round trip must
+    // be bit-identical, which is the property a tolerance would hide.
+    const scale: f32 = std.math.pow(f32, 2.0, -7.0);
+    const widest = max_magnitude * scale;
+    const cols: u32 = block_elements;
+    const source = try allocator.alloc(u8, cols * 2);
+    defer allocator.free(source);
+    const bits = std.mem.bytesAsSlice(u16, source);
+    for (bits, 0..) |*word, index| {
+        const steps: f32 = @floatFromInt(@as(u32, @intCast(index)) * 4);
+        const value = if (index % 2 == 0) steps * scale else -steps * scale;
+        assert(@abs(value) <= widest);
+        word.* = quant.f32_to_bf16(value);
+    }
+    bits[0] = quant.f32_to_bf16(widest);
+
+    const codes = try allocator.alloc(i8, cols);
+    defer allocator.free(codes);
+    const scales = try allocator.alloc(f32, blockCount(cols));
+    defer allocator.free(scales);
+    try quantiseRow(codes, scales, source, cols);
+
+    assert(scales[0] == scale);
+    for (0..cols) |column| {
+        const restored = decodeValue(codes[column], scales[0]);
+        try std.testing.expectEqual(bf16At(source, column), restored);
+    }
+}
+
+test "the resident bytes are the codes plus one scale per 32 elements" {
+    // The shipped GDN `in_proj_qkv` shape and the head's own slice: the two
+    // numbers the arena is sized from, against the E4M3 layout's.
+    const cases = [_]struct { rows: u64, cols: u32 }{
+        .{ .rows = 10_240, .cols = 2_560 },
+        .{ .rows = 95_000, .cols = 2_560 },
+    };
+    for (cases) |case| {
+        const int8 = residentSlice(case.rows, case.cols);
+        const fp8 = dense_fp8.residentSlice(case.rows, case.cols);
+        const blocks: u64 = case.cols / block_elements;
+        try std.testing.expectEqual(case.rows * case.cols, int8.codes);
+        try std.testing.expectEqual(case.rows * blocks * f32_bytes, int8.scales);
+        try std.testing.expectEqual(
+            case.rows * case.cols + case.rows * blocks * f32_bytes,
+            int8.total(),
+        );
+        // The int8 grid costs 1.125 B/element against E4M3's 1 B plus one scale
+        // per row: 12.5 % more, and that fraction is the whole VRAM price.
+        try std.testing.expect(int8.total() > fp8.total());
+        const ratio: f64 = @as(f64, @floatFromInt(int8.total())) /
+            @as(f64, @floatFromInt(fp8.total()));
+        try std.testing.expect(ratio > 1.0 and ratio < 1.13);
+    }
+}
+
+test "the switch is off unless the variable names a value other than zero" {
+    setEnabledForTest(null);
+    defer setEnabledForTest(null);
+
+    // The environment is the reading `enabled()` implements; the override is the
+    // test's, and both are asserted so a default flip cannot pass unnoticed.
+    try std.testing.expectEqual(false, enabledByEnvironment(""));
+    try std.testing.expectEqual(false, enabledByEnvironment("0"));
+    try std.testing.expectEqual(true, enabledByEnvironment("1"));
+    try std.testing.expectEqual(true, enabledByEnvironment("yes"));
+}

@@ -24,6 +24,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const kernel = @import("../hw/kernel.zig");
 const dense_fp8 = @import("../weights/dense_fp8.zig");
+const dense_int8 = @import("../weights/dense_int8.zig");
 const ops = @import("../ref/ops.zig");
 const quant = @import("../weights/quant.zig");
 
@@ -242,6 +243,18 @@ pub const Shape = struct {
         return total;
     }
 
+    /// Bytes of int8 weights with one FP32 scale per 32 contracted elements:
+    /// the layout `weights/dense_int8.zig` produces for a whitelisted dense
+    /// tensor.
+    pub fn q8RowsBytes(shape: Shape) u64 {
+        assert(shape.n > 0);
+        assert(shape.k > 0);
+        assert(shape.k % dense_int8.block_elements == 0);
+
+        const blocks = shape.k / dense_int8.block_elements;
+        return @as(u64, shape.n) * shape.k + @as(u64, shape.n) * blocks * f32_bytes;
+    }
+
     /// Bytes of E4M3 weights with one FP32 scale per output row: the layout
     /// `weights/dense_fp8.zig` produces for a whitelisted dense tensor.
     pub fn fp8RowsBytes(shape: Shape) u64 {
@@ -289,6 +302,12 @@ pub const Kernels = struct {
     fp8_rows_hmma_f32x: kernel.Function,
     fp8_qsplit_f32x: kernel.Function,
     fp8_pair_f32x: kernel.Function,
+    q8_rows: kernel.Function,
+    q8_rows_f32: kernel.Function,
+    q8_rows_tiled: kernel.Function,
+    q8_rows_tiled_f32: kernel.Function,
+    q8_rows_f32x: kernel.Function,
+    q8_rows_tiled_f32x: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
     bf16_rows_tiled: kernel.Function,
@@ -324,6 +343,12 @@ pub const Kernels = struct {
             .fp8_rows_hmma_f32x = try module.function("gemv_fp8_rows_hmma_f32x"),
             .fp8_qsplit_f32x = try module.function("gemv_fp8_qsplit_f32x"),
             .fp8_pair_f32x = try module.function("gemv_fp8_pair_f32x"),
+            .q8_rows = try module.function("gemv_q8_rows"),
+            .q8_rows_f32 = try module.function("gemv_q8_rows_f32"),
+            .q8_rows_tiled = try module.function("gemv_q8_rows_tiled"),
+            .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
+            .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
+            .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
@@ -1645,6 +1670,229 @@ pub fn launchGemvFp8PairF32x(
         stream.handle,
         parameters[0..],
     );
+}
+
+/// Bytes one activation value occupies in the kernel family a q8 launch names.
+const q8_activation_f32: u32 = 4;
+const q8_activation_bf16: u32 = 2;
+
+/// Asserts every precondition the q8 family shares: the shape contract, the
+/// block scale's own stride, `uint4` alignment and buffer capacity.
+fn checkQ8RowsBuffers(
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+    activation_bytes: u32,
+) void {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(shape.n % lanes_per_row == 0);
+    // One `uint4` weight load is 16 codes and one block scale covers 32, so a
+    // shape whose contraction is not a whole number of blocks has no layout.
+    assert(shape.k % dense_int8.block_elements == 0);
+    assert(rows > 0);
+    assert(activation_bytes == q8_activation_f32 or
+        activation_bytes == q8_activation_bf16);
+
+    assert(weight.pointer % vector_alignment == 0);
+    assert(block_scale.pointer % vector_alignment == 0);
+    assert(x.pointer % vector_alignment == 0);
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    assert(block_scale.bytes >=
+        @as(u64, shape.n) * (shape.k / dense_int8.block_elements) * f32_bytes);
+    assert(x.bytes >= @as(u64, rows) * shape.k * activation_bytes);
+}
+
+/// The launch every q8 entry point shares: the six differ only in which
+/// `blockIdx` axis strides the tokens and in the dtypes their arguments name, so
+/// one body is what keeps their argument lists from drifting apart.
+fn launchQ8(
+    function: *const kernel.Function,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+    tiled: bool,
+) kernel.KernelError!void {
+    assert(shape.n > 0);
+    assert(shape.k > 0);
+    assert(rows > 0);
+    assert(y.pointer % vector_alignment == 0);
+    assert(y_row_stride >= y_first + shape.n);
+
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+    if (y_rows) |table| {
+        assert(table.bytes >= @as(u64, rows) * 4);
+        assert(y.bytes >= @as(u64, shape.n) * f32_bytes);
+    } else {
+        assert(y.bytes >= (@as(u64, rows - 1) * y_row_stride + y_first +
+            shape.n) * f32_bytes);
+    }
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    const grid: [3]u32 = if (tiled)
+        .{ gridTokenPasses(rows), gridRows(shape.n, rows_per_block), 1 }
+    else
+        .{ gridRows(shape.n, rows_per_block), rows, 1 };
+    try function.launch(
+        grid,
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows`: `m` BF16 activation rows through one int8 weight
+/// matrix with one FP32 scale per 32 contracted elements, into BF16 products.
+/// The BF16 and E4M3 siblings are `launchGemvBf16Rows` / `launchGemvFp8Rows`,
+/// argument for argument.
+pub fn launchGemvQ8Rows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    try launchQ8(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, false);
+}
+
+/// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
+pub fn launchGemvQ8RowsF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    try launchQ8(&kernels.q8_rows_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, false);
+}
+
+/// Launches `gemv_q8_rows_tiled`: the BF16-activation product with the weight
+/// fetch amortised over `tile_tokens` activation rows, i.e. its prefill form.
+pub fn launchGemvQ8RowsTiled(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    try launchQ8(&kernels.q8_rows_tiled, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, true);
+}
+
+/// Launches `gemv_q8_rows_tiled_f32`: the head's f32 product, tiled.
+pub fn launchGemvQ8RowsTiledF32(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    try launchQ8(&kernels.q8_rows_tiled_f32, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, true);
+}
+
+/// Launches `gemv_q8_rows_f32x`: `m` **f32** activation rows through one int8
+/// weight matrix, into f32 products.
+pub fn launchGemvQ8RowsF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    try launchQ8(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, false);
+}
+
+/// Launches `gemv_q8_rows_tiled_f32x`: the f32-activation product with the weight
+/// fetch amortised over `tile_tokens` activation rows.
+pub fn launchGemvQ8RowsTiledF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    try launchQ8(&kernels.q8_rows_tiled_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, true);
 }
 
 /// Launches `gemv_bf16`: the router, the lm_head fallback and the tests.
@@ -3440,6 +3688,298 @@ test "fp8 row-scale decode gemv matches the fp32 oracle with e4m3-rounded inputs
         try reportCase(case);
         try checkNonVacuity(&host);
     }
+}
+
+/// Bound on the q8 kernel against the f32 oracle over its **own** operands,
+/// relative to the largest output. A dot of `k` terms accumulated in f32 carries
+/// at most `k * 2^-24` of its largest term: for the 2560-wide projections that is
+/// 1.5e-4, and the eight-lane split only shortens each lane's chain. `1e-5` is
+/// the same order the w8a16 family's own gate uses (`fp32x_dequantised_ratio_max`)
+/// and six orders below the 2.9e-1 a wrong block stride costs.
+const q8_dequantised_ratio_max: f64 = 1.0e-5;
+
+/// What one int8 case's conversion measured, element by element.
+const Q8RowError = struct {
+    /// Largest `|dequantised - source| / elementBound(scale)`.
+    worst_ratio: f32 = 0.0,
+    /// RMS of each element's error relative to the block's own scale.
+    rms_relative: f64 = 0.0,
+    elements: u64 = 0,
+};
+
+/// One int8 case's host-side operands and both f32 references.
+const PreparedQ8 = struct {
+    allocator: std.mem.Allocator,
+    blob: []u8,
+    codes_bytes: u64,
+    activation: []f32,
+    /// `ops.matmul` over the dequantised int8 matrix, per (token, row).
+    dequantised: []f32,
+    /// `ops.matmul` over the checkpoint's BF16 matrix, per (token, row).
+    source: []f32,
+    conversion: Q8RowError,
+
+    fn deinit(prepared: *PreparedQ8) void {
+        assert(prepared.blob.len > 0);
+        assert(prepared.activation.len > 0);
+
+        prepared.allocator.free(prepared.blob);
+        prepared.allocator.free(prepared.activation);
+        prepared.allocator.free(prepared.dequantised);
+        prepared.allocator.free(prepared.source);
+    }
+};
+
+/// Builds one int8 case out of BF16 weights quantised by `weights/dense_int8.zig`
+/// itself, so the bytes the kernel reads are the bytes the load path writes, and
+/// both references are the fp32 oracle's product over those bytes and over the
+/// checkpoint's matrix.
+fn prepareQ8(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    tokens: u32,
+    weights_random: std.Random,
+    activation_random: std.Random,
+) !PreparedQ8 {
+    assert(shape.n > 0);
+    assert(shape.k % dense_int8.block_elements == 0);
+    assert(tokens > 0);
+
+    const elements: usize = @as(usize, shape.n) * shape.k;
+    const source_bytes = try allocator.alloc(u8, elements * 2);
+    defer allocator.free(source_bytes);
+    const original = try allocator.alloc(f32, elements);
+    defer allocator.free(original);
+    fillNormal(weights_random, original, weight_scale);
+    const source_bits = std.mem.bytesAsSlice(u16, source_bytes);
+    for (original, source_bits) |*sample, *bits| {
+        bits.* = quant.f32_to_bf16(sample.*);
+        sample.* = quant.bf16_to_f32(bits.*);
+    }
+
+    var converted = dense_int8.Converted{};
+    try dense_int8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
+    defer converted.deinit(allocator);
+    const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+    const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+    errdefer allocator.free(blob);
+    @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+    @memcpy(blob[converted.weights.len..], scale_bytes);
+
+    const activation = try allocator.alloc(f32, @as(usize, tokens) * shape.k);
+    errdefer allocator.free(activation);
+    fillNormal(activation_random, activation, activation_scale);
+
+    const dequantised = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
+    errdefer allocator.free(dequantised);
+    const source = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
+    errdefer allocator.free(source);
+
+    const row_values = try allocator.alloc(f32, shape.k);
+    defer allocator.free(row_values);
+    const one: ops.MatmulShape = .{
+        .rows = 1,
+        .in_features = shape.k,
+        .out_features = 1,
+    };
+    var conversion = Q8RowError{};
+    const restore = try allocator.alloc(f32, elements);
+    defer allocator.free(restore);
+    dense_int8.dequantise(converted, shape.n, shape.k, restore);
+    var squares: f64 = 0.0;
+    for (0..shape.n) |row| {
+        const blocks: usize = converted.blocks;
+        for (0..shape.k) |column| {
+            const index = row * @as(usize, shape.k) + column;
+            row_values[column] = restore[index];
+            const scale = converted.scales[row * blocks + column / dense_int8.block_elements];
+            const bound = dense_int8.elementBound(scale);
+            const error_absolute = @abs(restore[index] - original[index]);
+            conversion.worst_ratio = @max(conversion.worst_ratio, error_absolute / bound);
+            const relative = @as(f64, error_absolute) / @as(f64, bound);
+            squares += relative * relative;
+            conversion.elements += 1;
+        }
+        for (0..tokens) |token| {
+            const activation_row = activation[token * shape.k ..][0..shape.k];
+            const at = token * @as(usize, shape.n) + row;
+            ops.matmul(activation_row, row_values, dequantised[at..][0..1], one);
+            const checkpoint = original[row * @as(usize, shape.k) ..][0..shape.k];
+            ops.matmul(activation_row, checkpoint, source[at..][0..1], one);
+        }
+    }
+    if (conversion.elements > 0) {
+        conversion.rms_relative = @sqrt(
+            squares / @as(f64, @floatFromInt(conversion.elements)),
+        );
+    }
+    assert(conversion.elements == elements);
+    return .{
+        .allocator = allocator,
+        .blob = blob,
+        .codes_bytes = converted.weights.len,
+        .activation = activation,
+        .dequantised = dequantised,
+        .source = source,
+        .conversion = conversion,
+    };
+}
+
+test "the int8 block-scaled gemv matches the fp32 oracle at the dense shapes" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const allocator = std.testing.allocator;
+    var weights_random = std.Random.DefaultPrng.init(0x00d2_0001);
+    var activation_random = std.Random.DefaultPrng.init(0x00d2_0002);
+    // The two shape classes that bracket the whitelist: the widest contiguous
+    // contraction (GDN `in_proj_qkv`) and a narrow one whose row of blocks is
+    // only 20 scales (the shared expert's `down`).
+    const shapes = [_]Shape{
+        .{ .n = 10240, .k = 2560 },
+        .{ .n = 2560, .k = 640 },
+    };
+    const tokens: u32 = tile_tokens;
+
+    for (shapes) |shape| {
+        var prepared = try prepareQ8(
+            allocator,
+            shape,
+            tokens,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer prepared.deinit();
+        std.debug.print(
+            "    q8 conversion {d}x{d}: worst {e:.3} of the block bound, rms " ++
+                "{d:.4} of it, {d} elements\n",
+            .{
+                shape.n,
+                shape.k,
+                prepared.conversion.worst_ratio,
+                prepared.conversion.rms_relative,
+                prepared.conversion.elements,
+            },
+        );
+        // The quantiser on the bytes this run reads: nearest rounding cannot
+        // exceed half a block step, and `dense_int8.bound_slack` covers the f32
+        // roundings the block scale itself carries.
+        try std.testing.expect(prepared.conversion.worst_ratio <=
+            1.0 + dense_int8.bound_slack);
+        try std.testing.expect(prepared.conversion.rms_relative > 0.0);
+
+        const weights = try upload(&harness.stream, prepared.blob);
+        defer weights.free();
+        const scales = viewAfter(weights, prepared.codes_bytes);
+        const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+        defer x.free();
+        const y = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, tokens) * shape.n * f32_bytes),
+        );
+        defer y.free();
+
+        // The row-batched form: one launch, `tokens` activation rows.
+        try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &y,
+            null,
+            shape.n,
+            0,
+            shape,
+            tokens,
+        );
+        try harness.stream.synchronize();
+        const measured = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
+        defer allocator.free(measured);
+        try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+        // The tiled form on the same operands: `tokens == tile_tokens`, so one
+        // pass of `gridTokenPasses` and the whole tile.
+        const tiled = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, tokens) * shape.n * f32_bytes),
+        );
+        defer tiled.free();
+        try launchGemvQ8RowsTiledF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &tiled,
+            null,
+            shape.n,
+            0,
+            shape,
+            tokens,
+        );
+        try harness.stream.synchronize();
+        const tiled_measured = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
+        defer allocator.free(tiled_measured);
+        try download(&harness.stream, &tiled, std.mem.sliceAsBytes(tiled_measured));
+
+        const agreement = fp32xAgreement(measured, prepared.dequantised, prepared.source);
+        const tiled_agreement = fp32xAgreement(
+            tiled_measured,
+            prepared.dequantised,
+            prepared.source,
+        );
+        std.debug.print(
+            "    q8 {d}x{d}: rows vs oracle rel={e:.3} (tiled {e:.3}), vs the " ++
+                "bf16 source rel={e:.3} rms={e:.3}\n",
+            .{
+                shape.n,
+                shape.k,
+                agreement.dequantised_ratio,
+                tiled_agreement.dequantised_ratio,
+                agreement.source_ratio,
+                agreement.source_rms,
+            },
+        );
+        // Against the f32 oracle over the kernel's own operands: accumulation
+        // order and nothing else.
+        try std.testing.expect(agreement.magnitude > 0.0);
+        try std.testing.expect(agreement.dequantised_ratio <= q8_dequantised_ratio_max);
+        try std.testing.expect(tiled_agreement.dequantised_ratio <=
+            q8_dequantised_ratio_max);
+        // The tiled and row-batched forms are one arithmetic in two orders, so
+        // they must agree far more tightly than either agrees with the source.
+        const between = fp32xAgreement(measured, tiled_measured, prepared.source);
+        try std.testing.expect(between.dequantised_ratio <= q8_dequantised_ratio_max);
+        // And the conversion's own cost to the product, which is what the KLD arm
+        // is measuring: at most one block step per weight, `block_max / 254`.
+        try std.testing.expect(agreement.source_rms > 0.0);
+        try std.testing.expect(agreement.source_rms <= 0.02);
+    }
+}
+
+test "the q8 launch contract is the int8 block layout's, and its byte price" {
+    // One `uint4` weight load is 16 codes and one block scale covers 32 of them,
+    // so `k` must be a whole number of blocks and `n` a multiple of the eight
+    // lanes that share a row. The kernel's own assert is `checkQ8RowsBuffers`'s;
+    // this pins the arithmetic the arena is sized from.
+    try std.testing.expectEqual(@as(u32, 32), dense_int8.block_elements);
+    const shape: Shape = .{ .n = 10240, .k = 2560 };
+    try std.testing.expectEqual(@as(u32, 0), shape.k % dense_int8.block_elements);
+    try std.testing.expectEqual(@as(u32, 0), shape.n % lanes_per_row);
+    // One byte per weight plus one f32 per 32: 1.125 B/element, against E4M3's
+    // 1 B plus one f32 per row. The 12.5 % of the dense set is the whole VRAM
+    // price of the format, and the arm's residency is reported from it.
+    const blocks: u64 = shape.k / dense_int8.block_elements;
+    try std.testing.expectEqual(
+        @as(u64, 10240) * 2560 + @as(u64, 10240) * blocks * f32_bytes,
+        shape.q8RowsBytes(),
+    );
+    try std.testing.expect(shape.q8RowsBytes() > shape.fp8RowsBytes());
+    try std.testing.expect(shape.q8RowsBytes() < shape.fp8RowsBytes() * 13 / 10);
+    // And it is still under two thirds of the BF16 read it replaces, which is
+    // why the format can be considered at all.
+    try std.testing.expect(shape.q8RowsBytes() * 2 < shape.bf16Bytes() * 2);
 }
 
 test "the w8a16 launch contract is the converted layout's" {

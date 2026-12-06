@@ -829,6 +829,16 @@ pub fn verify() void {
     assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 3, "?[*]u8"));
     assert(paramIs(load_api.inferno_dense_fp8_quantise_rows, 4, "?[*]f32"));
 
+    // load_api.inferno_dense_int8_quantise_rows: 5 parameters, i32.
+    assert(isC(load_api.inferno_dense_int8_quantise_rows));
+    assert(arity(load_api.inferno_dense_int8_quantise_rows) == 5);
+    assert(returns(load_api.inferno_dense_int8_quantise_rows, i32));
+    assert(paramIs(load_api.inferno_dense_int8_quantise_rows, 0, "?[*]const u8"));
+    assert(paramIs(load_api.inferno_dense_int8_quantise_rows, 1, "u32"));
+    assert(paramIs(load_api.inferno_dense_int8_quantise_rows, 2, "u32"));
+    assert(paramIs(load_api.inferno_dense_int8_quantise_rows, 3, "?[*]i8"));
+    assert(paramIs(load_api.inferno_dense_int8_quantise_rows, 4, "?[*]f32"));
+
     // load_api.inferno_plan_totals: 2 parameters, i32.
     assert(isC(load_api.inferno_plan_totals));
     assert(arity(load_api.inferno_plan_totals) == 2);

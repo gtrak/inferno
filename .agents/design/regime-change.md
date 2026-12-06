@@ -263,3 +263,23 @@ It also re-reads its 6.55 MB mix matrices **once per block** — 512 blocks → 
 ## The grouped launch has a topology bound (lane DQ, spec'd not wired)
 `loaded.zig:4179`: `batch_slots = min(pool_slots, num_experts_per_tok)` and `moeBlockRouted` refuses `capacity > top_k` → **capacity is 10**. A layer's 326 distinct experts arrive in ~33 batches, so **a launch cannot span a layer** and the microbenchmark's 20,480-block launch is unreachable in a forward at any chunk size. The reachable form is **one launch per batch of ~10 (~400 blocks), 52 launches/layer/phase against 326.** My 0.55 ms/token stands as a bound; the achievable figure is most of it. Spec written as `.agents/tasks/issue-146-int8-grouped-launch.md` rather than a half-wired second arm — the right call on the day the arm was proved outside the bar.
 Real correction found on the way: **`moe_down_frag` (13.2 MB) is too small for a batch's down plane (26 MB worst case)** — it must be `moe_down_out`.
+
+## WE ARE INSIDE BASALT'S QUALITY BAR — dense precision was the whole 20 % (lane DR)
+`qualitygate`, 100 chunks, basalt's base and scoring rule, 25,500 rows. **Basalt's own `ppl_gate.py --report` on our `rows.tsv` reproduces these exactly.**
+
+| arm | KLD mean | same top-1 | ln(PPL/base) |
+|---|---:|---:|---:|
+| **int8 (Q8_0) dense** | **0.05457** | **92.31 %** | **+0.00347** |
+| FP8 e4m3 dense (shipped) | 0.06815 | 91.33 % | +0.01500 |
+| **basalt's bar** | **0.05568** | **92.26 %** | **+0.0049** |
+| base vs itself (floor) | 0.02017 | 100 % | — |
+
+**Raw −19.9 %, +0.98 pp top-1, ln(PPL) −0.01153. We are 2.0 % inside the bar raw and at 96.9 % of the bar's excess-over-floor.** Excess 0.03440 against the bar's 0.03551.
+**It was not attention and not the selector. It was dense precision, exactly as basalt's own pack table priced it.**
+
+Requant is **toleranced, not bit-identical**, and DR said so rather than hoping: a block's grid is `widest/127` steps and 127 is prime, so **126 of 8,001** e4m3-magnitude × block-max pairs round-trip exactly; the error is bounded by `scale/2` and the worst measured ratio to that bound is 1.000. Within 2× of a block's maximum, **int8 is 15.9× finer than e4m3** (1.764 absolute against 28.0). The shipped path quantises **from the checkpoint's BF16** — one rounding, not a chained grid on a 3-bit mantissa.
+
+**VRAM measured (context 4,096, per rank): arena 7,606,329,344 → 8,044,298,240 B = +437,968,896 (+5.8 %).** My "+222 MB" assumed f16 block scales; they are f32. That is the cost and it is affordable.
+
+## The ship decision this creates
+The int8 **expert** arm was 0.07019 on e4m3 dense. This gain is −0.01358, so **int8 experts + int8 dense should land near 0.05661 — 0.00093 above the bar.** They are not additive by right, and that is the one measurement that decides whether **193.6 t/s ships at the bar** or the expert arm stays an A/B. **`INFERNO_DENSE_INT8` is off by default until that pair is measured** — dense alone already beats the bar, so there is no reason to ship a combination whose quality is unmeasured.
