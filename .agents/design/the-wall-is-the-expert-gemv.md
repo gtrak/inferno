@@ -36,3 +36,26 @@ structural lever left on the board**, and it is worth 63.2 % of the wall.
 
 **Consequence for method: a launch-sum audit cannot produce a wall decomposition while uncounted syncs exist.** Any future "X % of the wall" claim has to come from the
 one lap timer that brackets the whole block, not from summing launches.
+
+## Quiet-box confirmation, and the capstone (lanes DJ/DH, 2026-12-06 05:33–06:2x)
+Both runs acquired the lock with `busiest card 2 MiB` — a genuinely quiet box.
+
+**Shipped defaults**, 4,096-token chunk:
+```
+gemv_nvfp4_f32_split_rows   347 launches  29,757.30 ms  63.20 %   ← the expert GEMV, 34.8 s of a 46.3 s wall
+gdn_prefill                   1 launch    12,060.33 ms  25.61 %   ← 94.22 ms each: THE ROW IS WRONG
+copy sites total 3,186 copies, 1,650 barriers, host blocked 26.85 s
+```
+**`gdn_prefill` is one launch of 94.22 ms whose row reads 12,060 ms.** The audit multiplies by a stride for families it assumes repeat, so a
+single-launch family is inflated ×128. **That is the artifact that put GDN on the board as a 25.61 % item**, and it means the family percentages cannot be
+summed or compared while a single-launch family sits in the table.
+
+**Both dense flags on** (the combined arm), same chunk:
+```
+gemv_nvfp4_f32_split_rows        76.05 %    ← unchanged: no flag touches it
+ew_hyper_mix_bf16_tiled          17.45 %
+gemv_fp8_rows_hmma_f32x           2.67 %    ← was 8.3 % shipped: the flags work, on 8 % of the wall
+attn_prefill_mma                  1.36 %
+```
+**The dense family drops 8.3 % → 2.67 % and the wall moves ~8 %, because the expert GEMV is 76 % of it.** That is the whole explanation of why a 4.9×
+family win became an 8 % wall win, and it is why the next nine tenths of the work is the expert inner product rather than any dense kernel.
