@@ -12,6 +12,14 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader
 
 **Printing the number is not checking it.** The check is *acting* on it.
 
+## Before any measurement: no pollers, no leftovers
+Three `nvidia-smi --query-gpu=utilization.gpu -lms 250` loops were found running for **three days** out of a stale worktree on 2026-12-05. A 250 Hz GPU poll is
+background load on the very device being timed, and it silently weakens any "quiet box" claim.
+```bash
+ps -eo pid,etime,args | grep -E "nvidia-smi.*-lms|perfbench|zig build" | grep -v grep
+```
+Anything older than the current session is a leftover: kill it by PID (never `pkill -f`).
+
 ## Before blaming a red test
 1. **Read which assertion fired**, not which test failed. `load_conformance` red is not proof that the extents disagree; `real_layers` red is not proof of a regression (stage 99: both were `assert` panics with no Zig symbols, and one was the pre-existing intermittent, 5/5 green standalone).
 2. **Rerun once** to separate a flake from a defect — `I-041` aborts ~1 run in 3.
