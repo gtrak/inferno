@@ -118,3 +118,20 @@ is device-decided and host-issued, which beats device-fetched by **523 t/s** bec
 This revises Decision 1: **(C)'s mechanism is kept as the fallback, not the shipped transport.** (B) — which I rejected earlier as "a re-spelling" — turns out to be the correct engineering
 once the transport is priced, because the thing to eliminate was the *blocking sync*, not the *copy engine*. The rejection was right about the sync and wrong about the transport, and the
 measurement is what separates them. **Both stay available; the end-to-end number chooses.**
+
+## Decision 5 — the host wait is the device backlog, and the copy table proves nothing (lane DO, measured)
+The route mailbox was built and measured against the download path, same arm, both real:
+| arm | wall | ms/token | host-blocked | barriers |
+|---|---:|---:|---:|---:|
+| download (today) | 43,074.954 ms | 10.516 | **23.68 s** | 1,650 |
+| mailbox (device publishes) | 43,084.847 ms | 10.518 | **0.49 s** | 1,602 |
+
+**Wall delta +0.023 %, with disjoint p10–p90 bands — a real 10 ms regression.** And the host term: **480,252 µs/layer draining vs 479,983 µs/layer spinning.** The wait did not shrink; it moved.
+
+**What that settles:**
+1. **The 23 s of "host blocked" is not a sync cost — it is the compute stream's queue depth.** The publish kernel is queued after the router, and the router is behind every earlier layer's MoE, so both the drain and the spin wait on the *same backlog*. **A reader of the copy table would score this as a 23.7 s win (−97.9 % host blocked, barriers 1,650 → 1,602) and the wall would not move at all.** That is the third time a copy-table figure has been read as a wall figure, and this is the cleanest demonstration of it in the project.
+2. **The device is at 99.912 % SM utilisation**, MoE lap 32.95 s of a 43.08 s chunk, fetch fully overlapped (span 0.8 ms/token, exposed 0.0 ms, host assembly 0.5 ms). **Nothing on the fetch or handoff path is exposed while the GEMV zoo owns the SMs.** The premise "the fetch and the host turnaround are now the entire problem" is **true only after the int8 MMA lands** — the ordering matters, and I had it backwards.
+3. **The mailbox costs 10 ms and the cause is quantified**: 1,536 uncoalesced 4-byte kernel stores into mapped host memory per layer ≈ 0.2 ms/layer ≈ 29 MB/s. **A kernel writing u32s to host memory is the wrong instrument**; a device-published list must be vectorised or issued by the copy engine.
+4. **`slab_fetch` is exonerated** — it was never on the critical path, so its 7 % is irrelevant until the MMA frees the SMs.
+
+**Consequence: the critical path is the int8 MMA, and nothing else.** Only after the MMA replaces the GEMV does the host term expose, and then the removals are (A) route-independent address-ordered fetch at prefill (1.63× the bytes, and the fetch has the headroom) or a device-side fetch. **The mailbox is the control that proves the term survives a transport swap** — keep it as such and do not ship it as a win.
