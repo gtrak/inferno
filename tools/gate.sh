@@ -9,7 +9,7 @@ set -euo pipefail
 # A gate is a measurement: five `kernels.moe.*` oracle tests failed beside a
 # co-tenant in stage 100 and read as the dense-HMMA flip breaking MoE. Refuse
 # before spending anything rather than after producing an unattributable red.
-if [ "${INFERNO_GPU_LOCKED:-0}" != "1" ]; then
+if [ "${GPU_LOCK_HELD:-0}" != "1" ]; then
   echo "gate: no lock held — run this as: tools/gpu-lock.sh bash tools/gate.sh" >&2
   exit 67
 fi

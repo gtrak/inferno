@@ -68,7 +68,7 @@ fi
 # gate.sh refuses to run without this, so a gate can only ever be reached from
 # inside the lock. That is the point: the check has to be at the entry point,
 # not in the discipline of whoever is running it.
-export INFERNO_GPU_LOCKED=1
+export GPU_LOCK_HELD=1
 "$@"
 status=$?
 echo "gpu-lock: released (status ${status})"

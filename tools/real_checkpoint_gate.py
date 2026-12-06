@@ -380,6 +380,13 @@ def _lock_held_by_another() -> bool:
     The holder is read from /proc/locks, NOT from `fuser`: every lane waiting in
     flock also has the file open, so an fd scan mistakes the queue for a crowd.
     """
+    # Inside the lock, `tools/gpu-lock.sh` sets GPU_LOCK_HELD=1. That marker is
+    # the authority, because /proc/locks names the `flock` *child* that took it,
+    # which has already exited and is nobody's ancestor — the ancestry walk alone
+    # refused a gate that legitimately held the box (2026-12-06, exit 67 with
+    # `busiest card 2 MiB`).
+    if os.environ.get("GPU_LOCK_HELD") == "1":
+        return False
     holder = subprocess.run(
         ["tools/lock-holder.sh"], capture_output=True, text=True, check=False
     ).stdout.strip()
