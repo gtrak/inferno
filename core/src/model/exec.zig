@@ -2655,6 +2655,19 @@ pub const Model = struct {
     /// `forwardLayer` makes.
     pub fn runPleBlock(self: *Model, ids: []const i64) !void {
         assert(ids.len > 0);
+        try self.runPleBlockCaptured(ids, null);
+    }
+
+    /// `runPleBlock`, with the block's phases copied out as they are produced
+    /// (`kernels/ple.zig`'s `Capture`). The block's scratch is lifetime-packed,
+    /// so a phase-by-phase comparison cannot download after the run: this is the
+    /// hook `model/loaded.zig`'s `measurePle` uses instead.
+    pub fn runPleBlockCaptured(
+        self: *Model,
+        ids: []const i64,
+        snapshots: ?*const ple.Capture,
+    ) !void {
+        assert(ids.len > 0);
         assert(ids.len <= self.state.tokens_max);
 
         const loaded = switch (self.weights) {
@@ -2664,7 +2677,7 @@ pub const Model = struct {
         self.checkConfigAgrees(loaded);
         const tokens: u32 = @intCast(ids.len);
         try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
-        try self.runPle(ids, tokens);
+        try self.runPle(ids, tokens, snapshots);
         assert(self.id_stream.count >= tokens);
     }
 
@@ -2719,7 +2732,7 @@ pub const Model = struct {
         }
         const layer_plan = self.plan.layer(index);
         if (layer_plan.has_ple) {
-            try self.runPle(ids, tokens);
+            try self.runPle(ids, tokens, null);
         } else {
             switch (self.weights) {
                 .fixture => assert(self.fixture().layers[index].ple == null),
@@ -2819,7 +2832,12 @@ pub const Model = struct {
     /// shards, the real one reads the mapped e4m3 table and bf16 projections,
     /// and neither changes a line of this. A model with no block open refuses
     /// by name.
-    fn runPle(self: *Model, ids: []const i64, tokens: u32) !void {
+    fn runPle(
+        self: *Model,
+        ids: []const i64,
+        tokens: u32,
+        snapshots: ?*const ple.Capture,
+    ) !void {
         assert(tokens > 0);
         if (!self.ple_open) {
             return error.PleNotOpen;
@@ -2835,11 +2853,12 @@ pub const Model = struct {
             ids,
             self.ngram_ids[0 .. tokens * heads],
         );
-        try self.ple_block.run(
+        try self.ple_block.runCaptured(
             self.ngram_ids[0 .. tokens * heads],
             tokens,
             self.state.hyper.pointer,
             self.state.hyper.pointer,
+            snapshots,
         );
         assert(self.id_stream.count >= tokens);
     }

@@ -1227,6 +1227,105 @@ const PleArena = struct {
     }
 };
 
+/// The device side of the PLE phase capture: one buffer per phase the
+/// measurement compares, because the block's own scratch is lifetime-packed and
+/// a phase's bytes are gone by the end of the run.
+///
+/// The names are `ple.Capture`'s, and the sizes are the arena's host slices, so
+/// a captured phase is exactly what the run wrote.
+const PleCapture = struct {
+    embeddings: cuda_context.DeviceBuffer,
+    key: cuda_context.DeviceBuffer,
+    key_normed: cuda_context.DeviceBuffer,
+    query_normed: cuda_context.DeviceBuffer,
+    value: cuda_context.DeviceBuffer,
+    gates: cuda_context.DeviceBuffer,
+    gated_value: cuda_context.DeviceBuffer,
+    gated_value_normed: cuda_context.DeviceBuffer,
+    out: cuda_context.DeviceBuffer,
+
+    /// Allocates one buffer per name, sized from the arena's own slices.
+    ///
+    /// The two normed streams are captured but not compared here — the golden
+    /// comparison in `kernels/ple.zig` is what reads them — so they take
+    /// `key`'s size, which is the same width (`hyper` per token).
+    fn init(arena: *const PleArena) !PleCapture {
+        assert(arena.embeddings.len > 0);
+        assert(arena.conv_out.len > 0);
+
+        var capture = PleCapture{
+            .embeddings = try allocateCapture(arena.embeddings),
+            .key = undefined,
+            .key_normed = undefined,
+            .query_normed = undefined,
+            .value = undefined,
+            .gates = undefined,
+            .gated_value = undefined,
+            .gated_value_normed = undefined,
+            .out = undefined,
+        };
+        errdefer capture.embeddings.free();
+        capture.key = try allocateCapture(arena.key);
+        errdefer capture.key.free();
+        capture.key_normed = try allocateCapture(arena.key);
+        errdefer capture.key_normed.free();
+        capture.query_normed = try allocateCapture(arena.key);
+        errdefer capture.query_normed.free();
+        capture.value = try allocateCapture(arena.value);
+        errdefer capture.value.free();
+        capture.gates = try allocateCapture(arena.gate);
+        errdefer capture.gates.free();
+        capture.gated_value = try allocateCapture(arena.gated_value);
+        errdefer capture.gated_value.free();
+        capture.gated_value_normed = try allocateCapture(arena.gated_value_normed);
+        errdefer capture.gated_value_normed.free();
+        capture.out = try allocateCapture(arena.conv_out);
+        assert(capture.out.bytes > 0);
+        return capture;
+    }
+
+    fn deinit(self: *PleCapture) void {
+        inline for (std.meta.fields(PleCapture)) |field| {
+            @field(self, field.name).free();
+        }
+    }
+
+    /// The block's own view of the same buffer set, which `runCaptured` fills.
+    fn blockView(self: *const PleCapture) ple.Capture {
+        return .{
+            .embeddings = self.embeddings,
+            .key = self.key,
+            .key_normed = self.key_normed,
+            .query_normed = self.query_normed,
+            .value = self.value,
+            .gates = self.gates,
+            .gated_value = self.gated_value,
+            .gated_value_normed = self.gated_value_normed,
+            .out = self.out,
+        };
+    }
+};
+
+/// One f32 slice's bytes, as a fresh device buffer.
+///
+/// **Rounded up to the driver's allocation granularity**, because
+/// `DeviceBuffer.allocate` refuses a size that is not a page multiple and a
+/// capture is as wide as the *phase*, not as wide as the allocation it came
+/// from: the gate weights are `tokens * hc_count` f32, which is 80 B at five
+/// tokens.
+fn allocateCapture(values: []const f32) !cuda_context.DeviceBuffer {
+    assert(values.len > 0);
+
+    const granularity: u64 = 4096;
+    const bytes = values.len * @sizeOf(f32);
+    const buffer = try cuda_context.DeviceBuffer.allocate(
+        std.mem.alignForward(u64, bytes, granularity),
+    );
+    assert(buffer.bytes >= bytes);
+    assert(buffer.pointer != 0);
+    return buffer;
+}
+
 /// The reference's side of the PLE comparison: `ref/ple.zig`'s weights widened
 /// out of the checkpoint's own bytes, plus its `State` and `Scratch`.
 ///
@@ -6134,14 +6233,19 @@ pub const Model = struct {
         try self.exec_model.runLoadedEmbed(ids);
         try self.download(&self.exec_model.state.hyper, arena.hyper_before);
         self.exec_model.probe = null;
+        // The phase snapshots, because the block's scratch is packed: a download
+        // after the run would read whichever phase last owned those bytes.
+        var capture = try PleCapture.init(&arena);
+        defer capture.deinit();
+        const view = capture.blockView();
         var timer = try std.time.Timer.start();
-        self.exec_model.runPleBlock(ids_i64) catch |err| {
+        self.exec_model.runPleBlockCaptured(ids_i64, &view) catch |err| {
             std.debug.print("loaded: PLE block: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
         };
         const elapsed = timer.read();
         try self.download(&self.exec_model.state.hyper, arena.hyper_after);
-        try self.downloadPlePhases(&arena);
+        try self.downloadPlePhases(&capture, &arena);
         try self.measurePlePhases(layer, ids_i64, shapes, &arena, &oracle, report);
         report.layer = layer;
         report.tokens = tokens;
@@ -6155,19 +6259,24 @@ pub const Model = struct {
     }
 
     /// Every buffer the forward's PLE block wrote, downloaded once.
-    fn downloadPlePhases(self: *Model, arena: *const PleArena) !void {
+    fn downloadPlePhases(
+        self: *Model,
+        capture: *const PleCapture,
+        arena: *const PleArena,
+    ) !void {
         assert(arena.flat.len > 0);
         assert(arena.embeddings.len > 0);
 
-        const block = &self.exec_model.ple_block.buffers;
-        try self.download(&block.embeddings, arena.embeddings);
-        try self.download(&block.key, arena.key);
-        try self.download(&block.value, arena.value);
-        try self.download(&block.gates, arena.gate);
-        try self.download(&block.gated_value, arena.gated_value);
-        try self.download(&block.gated_value_normed, arena.gated_value_normed);
-        try self.download(&block.out, arena.conv_out);
-        try self.download(&block.conv_state, arena.conv_state);
+        try self.download(&capture.embeddings, arena.embeddings);
+        try self.download(&capture.key, arena.key);
+        try self.download(&capture.value, arena.value);
+        try self.download(&capture.gates, arena.gate);
+        try self.download(&capture.gated_value, arena.gated_value);
+        try self.download(&capture.gated_value_normed, arena.gated_value_normed);
+        try self.download(&capture.out, arena.conv_out);
+        // The conv ring is the block's one buffer that is not packed, so it is
+        // read where it lives.
+        try self.download(&self.exec_model.ple_block.buffers.conv_state, arena.conv_state);
         assert(arena.conv_state.len > 0);
     }
 

@@ -211,7 +211,11 @@ pub const logits_rows: u32 = 66;
 /// shrank from 1,460,200 B/token to the number `plan()` prints.
 pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .embed, .last = .head }, // hyper
-    .{ .first = .mix_attn, .last = .inject_attn }, // injection
+    // **Written twice and read twice.** `hyperMix(.attn)` writes it, `inject(.attn)
+    // reads it, `hyperMix(.mlp)` writes it again and `inject(.mlp)` reads it again
+    // (`inject` passes `state.injection` on its `which`-independent path), so the
+    // last read is `.inject_mlp`, not `.inject_attn` (I-126).
+    .{ .first = .mix_attn, .last = .inject_mlp }, // injection
     // Read by the combine as well: `combineLoaded` passes `stream_in` as the
     // residual input and writes `stream_out`, so its last read is `.combine`,
     // not `.gather` (I-113b: claimed `.gather`, aliased a combine-phase claim,
@@ -266,7 +270,11 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .qkv, .last = .out }, // attn_out
     .{ .first = .qkv, .last = .out }, // attn_out_f32
     .{ .first = .qkv, .last = .out }, // attn_gated
-    .{ .first = .qkv, .last = .out }, // moe_logits
+    // **`.router`, not the block's span.** The router's logits are written by
+    // `loadedRouter` and read by `launchRouterTopk`, both in `.router`; claiming
+    // the block's `[.qkv, .out]` put them a phase earlier than their use, so the
+    // packer was free to hand their bytes to a `.router`-phase claim (I-126).
+    .{ .first = .router, .last = .router }, // moe_logits
     .{ .first = .router, .last = .combine }, // moe_indices
     .{ .first = .router, .last = .combine }, // moe_weights
     // **The whole forward, not `.combine`.** `moe_slots` is the one buffer
@@ -291,10 +299,18 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .router, .last = .gather }, // moe_grouped_tables
     .{ .first = .router, .last = .gather }, // moe_gemv_groups
     .{ .first = .gather, .last = .combine }, // moe_expert_out
-    .{ .first = .router, .last = .router }, // moe_shared_gate_up
-    .{ .first = .router, .last = .router }, // moe_shared_act
-    // Written in `.router` by the shared expert's down projection and read in
-    // `.combine` by the combine (`moeBlockLoaded` runs both phases). Claimed
+    // **`.router` through `.combine`, because the shared expert moves.** The
+    // fixture path and `moeBlockLoaded` run it after the router, but the shipped
+    // loaded path (`moeBlockRouted` -> `moeRoutedSlab`) launches
+    // `loadedSharedExpert` **inside the fetch batch loop**, i.e. in `.gather`,
+    // and an expert-parallel rank that owns no selected expert runs it there and
+    // returns. Claimed `.router` only, the packer could share these bytes with a
+    // `.gather` claim (`moe_gate_up` first) while the shared expert was still
+    // writing them (I-126).
+    .{ .first = .router, .last = .combine }, // moe_shared_gate_up
+    .{ .first = .router, .last = .combine }, // moe_shared_act
+    // Written by the shared expert's down projection (`.router` or `.gather`,
+    // see the pair above) and read in `.combine` by the combine. Claimed
     // `.combine` only, so it aliased the routed gate/up scratch and the shared
     // product was another buffer's bytes (I-113b).
     .{ .first = .router, .last = .combine }, // moe_shared_out
@@ -592,26 +608,29 @@ pub const base_tie_break: u64 = 256;
 /// Whether the packer may give two buffers with disjoint phase lifetimes the
 /// same bytes.
 ///
-/// **`false`, deliberately, and this is the honest state of the work.** With it
-/// on, the region at 448 tokens is 242,991,104 B (319,488 B/token) — the number
-/// stage 80 measured — and this lane reproduced that byte for byte. But the
-/// first real-checkpoint run found **five** claims whose declared interval is
-/// narrower than the code's real use: `moe_slots` (a host-written constant read
-/// by every combine), `stream_in` (read by the combine as its residual input),
-/// `moe_shared_out` (written in `.router`, read in `.combine`),
-/// `gdn_stage_bf16` (two phases: `.qkv` and `.out`) and the attention block's
-/// own scratch. Each produced a plausible wrong number or a device fault, and
-/// **the epoch guard cannot see this class**: it refuses a read of a buffer
-/// nothing has written, not a read of bytes an alias overwrote. So the table
-/// below is the set of intervals this lane could prove from the launch order in
-/// `model/exec.zig`, and the packer is told not to alias until the rest are
-/// audited against that order (I-113c).
+/// **`false`, and I-126 is why it is still false.** The table beside this flag
+/// is now the audited one: I-113b's five wrong intervals are fixed, and I-126
+/// found **three more** by walking every claim against `model/exec.zig`'s launch
+/// order — `moe_logits` (claimed over the block's `[.qkv, .out]`, actually
+/// `.router`), `injection` (ended at `.inject_attn`, but `inject(.mlp)` reads it
+/// too) and the shared expert's `gate_up`/`act` pair (claimed `.router`, but the
+/// shipped loaded path launches `loadedSharedExpert` inside the fetch batch
+/// loop, i.e. in `.gather`).
 ///
-/// What is still gained with it off: the region is one allocation sized by the
-/// plan (not 68 page-rounded ones), the logits row-per-token is gone
-/// (`logits_rows`), and the chunk is derived from the card instead of frozen —
-/// so the per-token term is 884,736 B against 1,860,856 B, a 2.1x, and the
-/// chunk grows with the card rather than with a constant.
+/// **The epoch guard cannot see this class**: it refuses a read of a buffer
+/// nothing has written, not a read of bytes an alias overwrote. So the only
+/// proof is behavioural, and I-126 ran one arm of it: at 4,096 tokens on the
+/// canonical id list, the aliased build and the un-aliased build produced the
+/// same next id (279) and the same argmax logit bits (`0x41ba0000`), byte for
+/// byte, from the real checkpoint. **The second chunk width (8,192) was not run
+/// on the aliased build**, so the two-chunk claim I-126 asked for is half met,
+/// and a half-proven alias is not shipping. Turning this on needs that arm plus
+/// the gated KL arms; the intervals are already in the shape it needs.
+///
+/// What the audit buys with the flag off is the table itself: with aliasing off
+/// the packer never shares bytes, so the region is the sum either way and these
+/// intervals cost nothing — but the next lane gets intervals read off the
+/// launches rather than off intuition, which is the part I-113b could not do.
 pub const alias_lifetimes: bool = false;
 
 /// One placed claim: the bytes `Buffer` occupies and where.
@@ -718,8 +737,17 @@ test "the arena's region is the high-water mark over phases, not the sum" {
         const which: Buffer = @enumFromInt(@as(u8, @intCast(index)));
         sum += std.mem.alignForward(u64, bytesOf(geo, which, tokens, test_combine_rows), claim_align);
     }
-    // The packing has to be a real saving: the old region was the sum.
-    try std.testing.expect(planned.total < sum);
+    // The packing has to be a real saving when it is on, and exactly the sum
+    // when it is off — both directions, because the flag is a policy and a
+    // region larger than the sum would be a packer defect either way.
+    if (alias_lifetimes) {
+        try std.testing.expect(planned.total < sum);
+    } else {
+        try std.testing.expectEqual(
+            std.mem.alignForward(u64, sum, page_bytes),
+            planned.total,
+        );
+    }
     const slope = perToken(geo, test_combine_rows, tokens);
     try std.testing.expect(slope > 0);
     try std.testing.expect(slope < sum / tokens);
@@ -743,7 +771,7 @@ test "no two live-at-once claims share bytes, and no two share a base" {
                 claim_align,
             );
             try std.testing.expect(left_off != right_off);
-            if (left_span.overlaps(right_span)) {
+            if (left_span.overlaps(right_span) or !alias_lifetimes) {
                 const disjoint = left_end <= right_off or right_end <= left_off;
                 try std.testing.expect(disjoint);
             }

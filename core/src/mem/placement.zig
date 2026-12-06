@@ -851,52 +851,64 @@ pub fn forwardGroupedTableStride(capacity: u32) u64 {
 
 /// Bytes the PLE block's per-token device buffers occupy.
 ///
-/// `kernels/ple.zig`'s `Block.init` allocates these **outside** the arena, so
-/// the forward's workspace is what pays for them rather than the state
-/// reservation. They scale with the token bound like every other per-token
-/// activation — one gathered n-gram row per head, the f32 embedding gather, and
-/// seven 10,240-wide hyper-stream buffers — so a bound raised here needs the
-/// difference in workspace. At the 66-token bound they were 19.7 MB of the
-/// workspace's 88 MB; a chunk that ignored this term died as
-/// `openPle: driver_out_of_memory` on the first 286-token load.
+/// `kernels/ple.zig`'s `Block.init` allocates these **outside** the forward
+/// arena, so the forward's workspace is what pays for them rather than the state
+/// reservation. **The number is the block's own plan**, not a sum restated here
+/// (I-126): the block packs its per-token scratch by phase lifetime exactly as
+/// `mem/forward_arena.zig` packs the forward's, so the peak is the gate phase
+/// (four hyper-wide streams, one hidden-wide value, the gate weights) rather
+/// than every stream added together. `pleBlockPerToken` is the plan's own slope
+/// between two bounds, and it is not a constant: the peak moves.
+///
+/// **The four bugs the old hand-written sum carried, because they are the
+/// reusable part of this change.** The block's term was `298,256 B/token`,
+/// stated here as `rows + embeddings + 7 hyper streams + gates` from four
+/// constants. Every one of those constants was wrong, and each was wrong in a
+/// direction the other hid:
+///
+/// | term | what the formula said | what `kernels/ple.zig` does | error |
+/// |---|---|---|---:|
+/// | n-gram rows | `8` heads x `160` B | gathers `(ngram_size - 1) * heads_per_ngram = **16**` rows per token | **-1,280 B/token** (under) |
+/// | `value` | one of the seven 10,240-wide hyper streams | `value_proj` writes `hidden_size = **2,560**` wide | **+30,720** (over) |
+/// | hyper streams | **7** co-resident (`key`, `value`, `key_normed`, `query_normed`, `gated_value`, `gated_value_normed`, `out`) | the gate phase holds **four** at once; `gated_value_normed` and `out` are produced and consumed later, and `value` is not hyper-wide at all | **+122,880** (over) |
+/// | row width | `head_dim` as if it were bytes | a table row is `head_dim x format.elementBytes()`: 160 B for the checkpoint's E4M3, **640 B for an f32 table** (the tiny fixture) | **4x under** on an f32 table |
+///
+/// Net: **298,256 -> 184,320 B/token** at 4,096 tokens, and `184,320` is the
+/// floor for this phase order, not a tuning result — the gate kernel reads
+/// `key` and `value` and writes three hyper-wide streams in one launch, so four
+/// of them must exist at once.
+///
+/// The fourth row is the one that broke: the reservation was quoted from
+/// `head_dim` while the *allocation* came from the table's own `rowBytes`, so
+/// the two agreed on the checkpoint (one byte per column) and the tiny fixture
+/// (four) was sized at a quarter of its need. That is why
+/// `planScratch`/`scratchBytes` now take the row width as an argument instead of
+/// assuming the head's column count is its byte count.
 pub fn pleBlockPerToken() u64 {
-    assert(ple_ngram_heads > 0);
-    assert(ple_embed_dim > 0);
-    assert(ple_hyper > 0);
-
-    const rows = @as(u64, ple_ngram_heads) * ple_table_row_bytes;
-    const embeddings = @as(u64, ple_embed_dim) * @sizeOf(f32);
-    const hyper_streams = ple_hyper_streams * @as(u64, ple_hyper) * @sizeOf(f32);
-    const gates = @as(u64, ple_hc_count) * @sizeOf(f32);
-    return rows + embeddings + hyper_streams + gates;
+    const block = @import("../kernels/ple.zig");
+    const slope = block.scratchPerToken(
+        block.real_shapes,
+        block.real_table_row_bytes,
+        ple_workspace_tokens + 1,
+    );
+    assert(slope > 0);
+    return slope;
 }
 
 /// The same term at `tokens`, plus the block's one token-independent buffer
 /// (the causal conv's history ring).
 pub fn pleBlockBytes(tokens: u32) u64 {
     assert(tokens > 0);
-    assert(pleBlockPerToken() > 0);
 
-    return @as(u64, tokens) * pleBlockPerToken() +
-        @as(u64, ple_hyper) * ple_conv_state_len * @sizeOf(f32);
+    const block = @import("../kernels/ple.zig");
+    const bytes = block.planScratch(
+        block.real_shapes,
+        block.real_table_row_bytes,
+        tokens,
+    ).total + block.convStateBytes(block.real_shapes);
+    assert(bytes > 0);
+    return bytes;
 }
-
-/// N-gram heads per token the PLE gathers a row for.
-const ple_ngram_heads: u32 = 8;
-/// Hyper-connection streams: one gate value per stream, per token.
-const ple_hc_count: u32 = 4;
-/// Width of the checkpoint's n-gram table rows: one F8_E4M3 byte per column.
-const ple_table_row_bytes: u64 = 160;
-/// The PLE embedding's width.
-const ple_embed_dim: u32 = 2_560;
-/// The hyper-stream width every other PLE buffer is: `hc_count x hidden`.
-const ple_hyper: u32 = 10_240;
-/// PLE buffers that are one hyper-stream wide: key, value, key_normed,
-/// query_normed, gated_value, gated_value_normed and out.
-const ple_hyper_streams: u64 = 7;
-/// Taps the PLE's depthwise conv keeps of its history:
-/// `(ple_conv_kernel_size - 1) * dilation`, the checkpoint shipping 4 and 1.
-const ple_conv_state_len: u64 = 3;
 
 /// Rotary width of a position's key: `head_dim * partial_rotary_factor`.
 pub const rotary_dim: u32 = 64;
@@ -1680,10 +1692,19 @@ test "expert_parallel is the replica dense layout with the expert-id combine" {
     const slot = forwardBufferBytesAt(.slot, tokens);
     const expert = forwardBufferBytesAt(.expert, tokens);
     try std.testing.expect(expert > slot);
+    // The penalty is the **claim's** difference, not the region's: since I-126
+    // the region is lifetime-packed, so `moe_expert_out` can grow into slack
+    // another phase left rather than by exactly its own bytes. What must hold is
+    // that the buffer is 502 rows wider and that the region is wider because of
+    // it.
+    const geo = checkpointGeometry();
+    const wide = forward_arena_module.bytesOf(geo, .moe_expert_out, tokens, 512);
+    const narrow = forward_arena_module.bytesOf(geo, .moe_expert_out, tokens, 10);
     try std.testing.expectEqual(
         @as(u64, 502) * expert_hidden * @sizeOf(f32) * tokens,
-        expert - slot,
+        wide - narrow,
     );
+    try std.testing.expect(expert - slot >= 502 * expert_hidden * @sizeOf(f32) * tokens);
 }
 
 test "every rank's shard is 128 consecutive experts" {
@@ -1905,19 +1926,24 @@ test "the chunk the load runs is the measured optimum, not the widest that fits"
         narrow.chunk_tokens,
         narrow.chunk_tokens_fitting,
     );
-    // A pinned chunk is a measurement arm, so the cap does not apply to it: the
-    // ceiling arm (4,096) has to stay askable or the optimum could never have
-    // been measured.
+    // A pinned chunk is a measurement arm, so the cap does not apply to it: a
+    // width **above the optimum** has to stay askable or the optimum could never
+    // have been measured. It is 4,096 rather than `chunk_tokens_max()` because
+    // since I-126 the ceiling (16,384) is no longer a width this card affords —
+    // 16,384 x ~432 KB of arena plus a 3 MB PLE block is ~10 GB of forward
+    // scratch against a 16.66 GB card's ~4.6 GB of room — so asking for the
+    // ceiling here would be asking the placement to refuse, which is a
+    // different test ("a rank cannot hold the forward it was told to run").
     const pinned = try place(.{
         .vram_bytes = card_bytes,
         .context_tokens = 8_192,
-        // The ceiling is only affordable in the slot combine layout: the
-        // expert layout's row per expert is 5 MiB/token, which is why the
-        // shipped replica path is the one that reaches 4,096.
+        // 4,096 is only affordable in the slot combine layout: the expert
+        // layout's row per expert is 5 MiB/token, which is why the shipped
+        // replica path is the one that reaches it.
         .layout = CombineLayout.slot,
-        .chunk_tokens = chunk_tokens_max(),
+        .chunk_tokens = chunk_tokens_optimum * 4,
     });
-    try std.testing.expectEqual(chunk_tokens_max(), pinned.chunk_tokens);
+    try std.testing.expectEqual(chunk_tokens_optimum * 4, pinned.chunk_tokens);
 }
 
 test "a rank another tenant loaded gets a smaller forward, and never more slabs" {

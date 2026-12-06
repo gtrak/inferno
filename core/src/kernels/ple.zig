@@ -62,7 +62,14 @@ pub const conv_kernel_max: u32 = 8;
 pub const state_len_max: u32 = 64;
 
 /// Tokens one `Block` can be sized for.
-pub const tokens_max: u32 = 4096;
+///
+/// **4,096 was the chunk's cap and it was this constant** (I-126): the block
+/// allocates its scratch for this capacity, so `chunk_tokens_max` could not
+/// exceed it and no chunk beyond 4,096 was askable however much VRAM was free.
+/// The block's scratch is now one lifetime-packed region (`planScratch`), whose
+/// peak is the gate phase rather than seven summed hyper streams, so the same
+/// per-token budget reaches four times as far.
+pub const tokens_max: u32 = 16384;
 
 /// Threads per block the kernels launch; mirrors `ple_threads` in the device
 /// file.
@@ -851,6 +858,17 @@ pub const real_shapes: Shapes = .{
     .eps = 1e-6,
 };
 
+/// Bytes one row of the real checkpoint's n-gram table occupies: `head_dim`
+/// columns of E4M3, one byte each.
+///
+/// The block's row scratch is sized from this, and from a table's own
+/// `rowBytes` at `Block.init`; a caller that sizes a reservation without a table
+/// in hand (`mem/placement.zig`) uses this number and is exact for the shipped
+/// checkpoint. It is **not** `head_dim` as a coincidence to rely on: an f32
+/// table is four times wider (`scratchBytes`).
+pub const real_table_row_bytes: u64 =
+    @as(u64, real_shapes.head_dim) * RowFormat.e4m3.elementBytes();
+
 /// Every entry point of the `ple` cubin.
 pub const Kernels = struct {
     module: kernel.Module,
@@ -1311,9 +1329,288 @@ pub const Weights = struct {
     proj_dtype: WeightDtype = .f32,
 };
 
+// ---------------------------------------------------------------------------
+// The block's per-token scratch: one region, placed by phase lifetime.
+// ---------------------------------------------------------------------------
+
+/// The phases of one `Block.run`, in launch order.
+///
+/// Order is the contract: a buffer's live interval is `[first, last]`, and two
+/// buffers may share bytes only if their intervals do not intersect.
+pub const Phase = enum(u8) {
+    /// The gathered rows land (one H2D) and are cast into `embeddings`.
+    staged,
+    /// `key_proj` and `value_proj` over the cast embeddings.
+    project,
+    /// The signed-sqrt gate: both norms, the value product, the gate weights.
+    gate,
+    /// `norm_conv` over the gated value.
+    norm_conv,
+    /// The dilated conv, `silu` and the residual add into the hyper stream.
+    conv,
+    /// The conv ring's state is advanced from the normed value.
+    save_state,
+};
+
+/// One per-token buffer the block allocates.
+///
+/// **Seven of these used to be a hyper-wide f32 stream each** — 286,720 B/token
+/// of the block's 298,256, and the largest term beside the forward arena. They
+/// are not live together: the projections fill `key`/`value`, the gate consumes
+/// them into `gated_value`, and the conv consumes that into `out`, so the peak
+/// is the gate phase (four hyper-wide streams, one hidden-wide `value` and the
+/// gate weights) and every other pair can share bytes. See `lifetimes`.
+pub const Scratch = enum(u8) {
+    /// Raw staged table rows: `tokens * ngram_heads * <the table's row bytes>`.
+    rows,
+    /// f32 `[tokens, ple_embed_dim]`.
+    embeddings,
+    /// f32 `[tokens, hyper]`.
+    key,
+    /// f32 `[tokens, hidden_size]`.
+    value,
+    key_normed,
+    query_normed,
+    gated_value,
+    gated_value_normed,
+    /// f32 `[tokens, hc_count]`.
+    gates,
+    /// f32 `[tokens, hyper]`: the block output, before the residual add.
+    out,
+};
+
+pub const scratch_count: u8 = @intFromEnum(Scratch.out) + 1;
+
+/// The phase interval one scratch buffer is live across, inclusive.
+pub const Lifetime = struct {
+    first: Phase,
+    last: Phase,
+
+    pub fn overlaps(self: Lifetime, other: Lifetime) bool {
+        assert(@intFromEnum(self.first) <= @intFromEnum(self.last));
+        assert(@intFromEnum(other.first) <= @intFromEnum(other.last));
+
+        return @intFromEnum(self.first) <= @intFromEnum(other.last) and
+            @intFromEnum(other.first) <= @intFromEnum(self.last);
+    }
+};
+
+/// The lifetimes, one per `Scratch`, in the same order, read off `launch`.
+///
+/// `rows` is dead the moment it is cast, `embeddings` when the second projection
+/// has read it, `key`/`value` at the end of the gate, `gated_value` after the
+/// conv's `apply`, `gated_value_normed` after the state save, and `out` is
+/// written and consumed in the conv phase alone. **The epoch registry does not
+/// cover this region** (the block allocates its own device memory), so these
+/// intervals are the whole protection and they are read from the launches, not
+/// from intuition: `launch` is `castRows`, `project`, `project`, `gate`,
+/// then `convolve`'s `normConv`, `applyConv`, `saveConvState`.
+pub const lifetimes: [scratch_count]Lifetime = .{
+    .{ .first = .staged, .last = .staged }, // rows
+    .{ .first = .staged, .last = .project }, // embeddings
+    .{ .first = .project, .last = .gate }, // key
+    .{ .first = .project, .last = .gate }, // value
+    .{ .first = .gate, .last = .gate }, // key_normed
+    .{ .first = .gate, .last = .gate }, // query_normed
+    .{ .first = .gate, .last = .conv }, // gated_value
+    .{ .first = .norm_conv, .last = .save_state }, // gated_value_normed
+    .{ .first = .gate, .last = .gate }, // gates
+    .{ .first = .conv, .last = .conv }, // out
+};
+
+/// Bytes one scratch buffer occupies at `tokens`.
+///
+/// **`row_bytes` is the table's row width in bytes, not the head's column
+/// count.** `Scratch.rows` is a staging copy of the n-gram table's own rows, so
+/// its size is the *table's*: an E4M3 table is one byte per column and the two
+/// numbers coincide, while an f32 table is four and they do not. Taking
+/// `head_dim` as bytes sized the row scratch at a quarter of the f32 case and
+/// is exactly the drift that made the tiny fixture's `Block.init` refuse
+/// (I-126: `assert(staging.bytes >= ...)` inside `init`, which the real
+/// checkpoint's 1-byte table could never have exposed).
+pub fn scratchBytes(shapes: Shapes, row_bytes: u64, which: Scratch, tokens: u32) u64 {
+    assert(tokens > 0);
+    assert(shapes.hidden_size > 0);
+    assert(row_bytes >= shapes.head_dim);
+
+    const t: u64 = tokens;
+    const hyper: u64 = shapes.hyperSize();
+    return switch (which) {
+        .rows => t * shapes.ngram_heads * row_bytes,
+        .embeddings => t * shapes.ple_embed_dim * @sizeOf(f32),
+        .key => t * hyper * @sizeOf(f32),
+        .value => t * shapes.hidden_size * @sizeOf(f32),
+        .key_normed => t * hyper * @sizeOf(f32),
+        .query_normed => t * hyper * @sizeOf(f32),
+        .gated_value => t * hyper * @sizeOf(f32),
+        .gated_value_normed => t * hyper * @sizeOf(f32),
+        .gates => t * shapes.hc_count * @sizeOf(f32),
+        .out => t * hyper * @sizeOf(f32),
+    };
+}
+
+/// Bytes a scratch claim is rounded to inside the region.
+pub const scratch_align: u64 = 256;
+
+/// Where each scratch buffer sits, and the region they share.
+pub const ScratchPlan = struct {
+    total: u64,
+    offsets: [scratch_count]u64 = [_]u64{0} ** scratch_count,
+
+    pub fn at(self: *const ScratchPlan, which: Scratch) u64 {
+        return self.offsets[@intFromEnum(which)];
+    }
+};
+
+/// Places every scratch buffer at the lowest offset no live-at-the-same-time
+/// buffer occupies, exactly as `mem/forward_arena.zig` does for the forward.
+pub fn planScratch(shapes: Shapes, row_bytes: u64, tokens: u32) ScratchPlan {
+    assert(tokens > 0);
+    assert(scratch_count > 0);
+    assert(row_bytes >= shapes.head_dim);
+
+    var placed: [scratch_count]struct { offset: u64, bytes: u64, span: Lifetime } =
+        undefined;
+    var count: usize = 0;
+    var result = ScratchPlan{ .total = 0 };
+
+    for (0..scratch_count) |index| {
+        const which: Scratch = @enumFromInt(@as(u8, @intCast(index)));
+        const span = lifetimes[index];
+        const raw = scratchBytes(shapes, row_bytes, which, tokens);
+        assert(raw > 0);
+        const bytes = std.mem.alignForward(u64, raw, scratch_align);
+
+        var offset: u64 = 0;
+        while (true) {
+            var bumped: ?u64 = null;
+            for (placed[0..count]) |other| {
+                const hits = offset < other.offset + other.bytes and
+                    other.offset < offset + bytes;
+                if (hits and span.overlaps(other.span)) {
+                    bumped = other.offset + other.bytes;
+                    break;
+                }
+            }
+            const next = bumped orelse break;
+            offset = next;
+        }
+        assert(offset % scratch_align == 0);
+        placed[count] = .{ .offset = offset, .bytes = bytes, .span = span };
+        count += 1;
+        result.offsets[index] = offset;
+        result.total = @max(result.total, offset + bytes);
+    }
+    assert(count == scratch_count);
+    assert(result.total > 0);
+    result.total = std.mem.alignForward(u64, result.total, allocation_granularity);
+    return result;
+}
+
+/// Bytes one more token costs at `tokens`, from the plan itself: the peak moves
+/// between phases, so the slope is measured between two bounds rather than
+/// stated as a sum.
+pub fn scratchPerToken(shapes: Shapes, row_bytes: u64, tokens: u32) u64 {
+    assert(tokens > 1);
+    assert(row_bytes >= shapes.head_dim);
+
+    const high = planScratch(shapes, row_bytes, tokens).total;
+    const low = planScratch(shapes, row_bytes, tokens - 1).total;
+    if (high <= low) {
+        return 0;
+    }
+    return high - low;
+}
+
+test "every claim fits the region and the staging window covers the rows" {
+    // **The drift this pins (I-126).** `Scratch.rows` is a staging copy of the
+    // n-gram table's own rows, so its width is the table's row format, not the
+    // head's column count. Sizing it from `head_dim` is invisible on the
+    // checkpoint (E4M3: one byte per column, the numbers coincide) and is a
+    // **quarter** of the need for an f32 table — which is the tiny fixture, and
+    // it made `Block.init` refuse on the handle-ABI test at a 64-token capacity.
+    // So the assertion is over both widths and every capacity, not one sample.
+    const tiny = Shapes{
+        .ple_embed_dim = 32,
+        .hidden_size = 32,
+        .hc_count = 2,
+        .ngram_heads = 4,
+        .head_dim = 8,
+        .conv_kernel = 4,
+        .conv_dilation = 3,
+        .eps = 1e-6,
+    };
+    try tiny.validate();
+    const e4m3_row: u64 = @as(u64, tiny.head_dim) * RowFormat.e4m3.elementBytes();
+    const f32_row: u64 = @as(u64, tiny.head_dim) * RowFormat.f32.elementBytes();
+    try std.testing.expectEqual(@as(u64, 8), e4m3_row);
+    try std.testing.expectEqual(@as(u64, 32), f32_row);
+
+    for ([_]u64{ e4m3_row, f32_row }) |row_bytes| {
+        var capacity: u32 = 1;
+        while (capacity <= 128) : (capacity += 1) {
+            const rows = scratchBytes(tiny, row_bytes, .rows, capacity);
+            try std.testing.expectEqual(
+                @as(u64, capacity) * tiny.ngram_heads * row_bytes,
+                rows,
+            );
+            // The window the rows are gathered through: rounded up, never
+            // down, and a size the pinned allocator accepts.
+            const window = roundToAllocation(rows);
+            try std.testing.expect(window >= rows);
+            try std.testing.expect(window % allocation_granularity == 0);
+            // Every claim sits inside the region it was placed in.
+            const planned = planScratch(tiny, row_bytes, capacity);
+            for (0..scratch_count) |index| {
+                const which: Scratch = @enumFromInt(@as(u8, @intCast(index)));
+                try std.testing.expect(
+                    planned.at(which) +
+                        scratchBytes(tiny, row_bytes, which, capacity) <= planned.total,
+                );
+            }
+        }
+    }
+    // The same, at the shipped geometry and the ceiling capacity, with the
+    // checkpoint's own E4M3 row width: the region a 16,384-token forward would
+    // ask for, claim by claim.
+    const shipped = planScratch(real_shapes, real_table_row_bytes, tokens_max);
+    for (0..scratch_count) |index| {
+        const which: Scratch = @enumFromInt(@as(u8, @intCast(index)));
+        try std.testing.expect(
+            shipped.at(which) +
+                scratchBytes(real_shapes, real_table_row_bytes, which, tokens_max) <= shipped.total,
+        );
+    }
+    // The ratio that was missing: the f32 table's row scratch is four times the
+    // E4M3 one at the same capacity.
+    try std.testing.expectEqual(
+        4 * scratchBytes(tiny, e4m3_row, .rows, 64),
+        scratchBytes(tiny, f32_row, .rows, 64),
+    );
+}
+
+/// Bytes the conv ring occupies: `hyper * state_len` f32, and it does not grow
+/// with the token bound, so it is the block's one fixed buffer.
+pub fn convStateBytes(shapes: Shapes) u64 {
+    assert(shapes.stateLen() > 0);
+
+    return @as(u64, shapes.hyperSize()) * shapes.stateLen() * @sizeOf(f32);
+}
+
+/// One slice of the region: `bytes` at `offset`, as the kernels take it.
+fn scratchView(region: cuda_context.DeviceBuffer, offset: u64, bytes: u64) cuda_context.DeviceBuffer {
+    assert(offset % scratch_align == 0);
+    assert(bytes > 0);
+    assert(offset + bytes <= region.bytes);
+
+    return .{ .pointer = region.pointer + offset, .bytes = bytes };
+}
+
 /// The device buffers one `Block` runs on.
 pub const Buffers = struct {
-    /// Raw staged table rows: `capacity * ngram_heads * head_dim` elements.
+    /// Raw staged table rows: `capacity * ngram_heads * <the table's row
+    /// bytes>`. Bytes, not elements — an f32 table's row is four times the
+    /// head's column count (`scratchBytes`).
     rows: cuda_context.DeviceBuffer,
     /// f32 `[capacity, ple_embed_dim]`.
     embeddings: cuda_context.DeviceBuffer,
@@ -1354,6 +1651,32 @@ fn allocateBuffer(bytes: u64) !cuda_context.DeviceBuffer {
     return buffer;
 }
 
+/// The phase snapshots a **measuring** caller asks for.
+///
+/// **Packing removes the snapshots, which is why this exists.** The scratch
+/// buffers now share bytes by lifetime, so a download after `run` returns the
+/// last writer's values rather than each phase's: `embeddings` and
+/// `gated_value_normed` can be the same bytes. A caller that compares the block
+/// phase by phase against the reference (`model/loaded.zig`'s `measurePle`)
+/// allocates these and passes them to `runCaptured`, which copies each phase
+/// into its own bytes as it is produced, on the same stream and with no
+/// synchronise, so the reported timing is still the block's.
+///
+/// The field names are `Scratch`'s names: `capturePhase` matches them by name,
+/// so a phase added to the block without a place here is a compile error at the
+/// first capture rather than a silent zero in a report.
+pub const Capture = struct {
+    embeddings: cuda_context.DeviceBuffer,
+    key: cuda_context.DeviceBuffer,
+    key_normed: cuda_context.DeviceBuffer,
+    query_normed: cuda_context.DeviceBuffer,
+    value: cuda_context.DeviceBuffer,
+    gates: cuda_context.DeviceBuffer,
+    gated_value: cuda_context.DeviceBuffer,
+    gated_value_normed: cuda_context.DeviceBuffer,
+    out: cuda_context.DeviceBuffer,
+};
+
 /// The whole PLE block of one layer: gather, cast, project, gate, conv, inject.
 ///
 /// One instance owns the device buffers and the one pinned staging window, so a
@@ -1365,6 +1688,11 @@ pub const Block = struct {
     table: *const Table,
     pool: *GatherPool,
     staging: cuda_context.PinnedHostBuffer,
+    /// The one device allocation the per-token scratch is carved out of.
+    region: cuda_context.DeviceBuffer,
+    /// `Buffers.conv_state`'s own allocation: the conv ring does not grow with
+    /// the token bound, and it must outlive a `run` (it is the sequence state).
+    conv_region: cuda_context.DeviceBuffer,
     buffers: Buffers,
     weights: Weights,
     shapes: Shapes,
@@ -1388,34 +1716,48 @@ pub const Block = struct {
         if (table.head_dim != shapes.head_dim) return error.TableHeadDimMismatch;
         if (table.format != weights.table_format) return error.TableFormatMismatch;
 
-        const tokens: u64 = capacity_tokens;
-        const hyper: u64 = shapes.hyperSize();
-        const hidden: u64 = shapes.hidden_size;
-        const rows_bytes = @as(u64, capacity_tokens) * shapes.ngram_heads *
-            table.rowBytes();
-        // Zeroed first so a partial allocation is freed by the errdefer below.
-        var buffers = std.mem.zeroes(Buffers);
-        errdefer freeBuffers(&buffers);
-        buffers.rows = try allocateBuffer(rows_bytes);
-        buffers.embeddings = try allocateBuffer(tokens * shapes.ple_embed_dim * 4);
-        buffers.key = try allocateBuffer(tokens * hyper * 4);
-        buffers.value = try allocateBuffer(tokens * hidden * 4);
-        buffers.key_normed = try allocateBuffer(tokens * hyper * 4);
-        buffers.query_normed = try allocateBuffer(tokens * hyper * 4);
-        buffers.gated_value = try allocateBuffer(tokens * hyper * 4);
-        buffers.gated_value_normed = try allocateBuffer(tokens * hyper * 4);
-        buffers.gates = try allocateBuffer(tokens * shapes.hc_count * 4);
-        buffers.out = try allocateBuffer(tokens * hyper * 4);
-        buffers.conv_state = try allocateBuffer(hyper * shapes.stateLen() * 4);
+        // **The table's row width, not the head's column count.** They coincide
+        // for the checkpoint's E4M3 table and differ by 4x for the fixture's
+        // f32 one, which is the case a real-checkpoint load can never show
+        // (`scratchBytes` has the whole story).
+        const row_bytes: u64 = table.rowBytes();
+        assert(row_bytes >= shapes.head_dim);
+
+        const plan = planScratch(shapes, row_bytes, capacity_tokens);
+        const region = try allocateBuffer(plan.total);
+        errdefer region.free();
+        const conv_region = try allocateBuffer(convStateBytes(shapes));
+        errdefer conv_region.free();
+        // The pinned window the rows are gathered through is one capacity's
+        // worth of them, rounded up to the driver's host-allocation granularity:
+        // `roundToAllocation` rounds up and `PinnedHostBuffer.allocate` refuses a
+        // size that is not a page multiple, so the window is never short of the
+        // scratch it stages. The test below pins that for every capacity.
+        const rows_bytes: u64 = scratchBytes(shapes, row_bytes, .rows, capacity_tokens);
         const staging = try cuda_context.PinnedHostBuffer.allocate(
             roundToAllocation(rows_bytes),
         );
         assert(staging.bytes >= rows_bytes);
+
+        var buffers: Buffers = undefined;
+        inline for (std.meta.fields(Scratch)) |field| {
+            const which: Scratch = @enumFromInt(field.value);
+            @field(buffers, field.name) = scratchView(
+                region,
+                plan.at(which),
+                scratchBytes(shapes, row_bytes, which, capacity_tokens),
+            );
+        }
+        buffers.conv_state = conv_region;
+        assert(buffers.rows.bytes == rows_bytes);
+        assert(staging.bytes >= buffers.rows.bytes);
         return .{
             .ple = ple,
             .table = table,
             .pool = pool,
             .staging = staging,
+            .region = region,
+            .conv_region = conv_region,
             .buffers = buffers,
             .weights = weights,
             .shapes = shapes,
@@ -1427,9 +1769,11 @@ pub const Block = struct {
     pub fn deinit(self: *Block) void {
         assert(self.capacity_tokens > 0);
         assert(self.staging.bytes > 0);
+        assert(self.region.bytes > 0);
 
         self.staging.free();
-        freeBuffers(&self.buffers);
+        self.conv_region.free();
+        self.region.free();
         self.capacity_tokens = 0;
     }
 
@@ -1478,6 +1822,20 @@ pub const Block = struct {
         hidden: cuda_driver.DevicePtr,
         hyper: cuda_driver.DevicePtr,
     ) !void {
+        assert(tokens > 0);
+        try self.runCaptured(ids, tokens, hidden, hyper, null);
+    }
+
+    /// `run`, with the phases copied into `capture` as they are produced. See
+    /// `Capture` for why a measuring caller needs it.
+    pub fn runCaptured(
+        self: *Block,
+        ids: []const i64,
+        tokens: u32,
+        hidden: cuda_driver.DevicePtr,
+        hyper: cuda_driver.DevicePtr,
+        capture: ?*const Capture,
+    ) !void {
         if (tokens == 0 or tokens > self.capacity_tokens) {
             return error.BadTokenCount;
         }
@@ -1485,8 +1843,35 @@ pub const Block = struct {
         assert(hidden != 0 and hyper != 0);
 
         try self.uploadRows(ids);
-        try self.launch(ids.len, tokens, hidden, hyper);
+        try self.launch(ids.len, tokens, hidden, hyper, capture);
         assert(ids.len > 0);
+    }
+
+    /// Copies one scratch buffer into `capture`'s own bytes, if the caller asked
+    /// for that phase. Matched by name so the two structs cannot drift.
+    ///
+    /// **The copy is the run's rows, not the buffer's.** A block's scratch is
+    /// sized for its *capacity*; a run fills the first `tokens`. Sizing the copy
+    /// from the buffer would ask a capture sized for the run to hold the whole
+    /// capacity, which is how this first failed at a 1,024-token capacity with a
+    /// five-token capture (`assert(destination.bytes >= source.bytes)`).
+    fn capturePhase(
+        self: *Block,
+        capture: ?*const Capture,
+        comptime which: Scratch,
+        tokens: u32,
+    ) !void {
+        const sink = capture orelse return;
+        if (!@hasField(Capture, @tagName(which))) return;
+
+        const bytes = scratchBytes(self.shapes, self.table.rowBytes(), which, tokens);
+        assert(bytes > 0);
+        assert(tokens <= self.capacity_tokens);
+        const source = @field(self.buffers, @tagName(which));
+        const destination = @field(sink.*, @tagName(which));
+        assert(source.bytes >= bytes);
+        assert(destination.bytes >= bytes);
+        try self.ple.stream.copy_d_to_d(&destination, &source, bytes);
     }
 
     /// Gathers the token's rows and copies them to the device as one transfer.
@@ -1520,6 +1905,7 @@ pub const Block = struct {
         tokens: u32,
         hidden: cuda_driver.DevicePtr,
         hyper: cuda_driver.DevicePtr,
+        capture: ?*const Capture,
     ) !void {
         assert(tokens > 0);
         assert(rows == tokens * self.shapes.ngram_heads);
@@ -1532,6 +1918,7 @@ pub const Block = struct {
             .format = self.weights.table_format,
             .scale = self.weights.table_scale,
         });
+        try self.capturePhase(capture, .embeddings, tokens);
         try self.ple.project(.{
             .x = self.buffers.embeddings.pointer,
             .weight = self.weights.key_proj,
@@ -1541,6 +1928,7 @@ pub const Block = struct {
             .out_features = self.shapes.hyperSize(),
             .weights = self.weights.proj_dtype,
         });
+        try self.capturePhase(capture, .key, tokens);
         try self.ple.project(.{
             .x = self.buffers.embeddings.pointer,
             .weight = self.weights.value_proj,
@@ -1550,6 +1938,7 @@ pub const Block = struct {
             .out_features = self.shapes.hidden_size,
             .weights = self.weights.proj_dtype,
         });
+        try self.capturePhase(capture, .value, tokens);
         try self.ple.gate(.{
             .key = self.buffers.key.pointer,
             .hidden = hidden,
@@ -1563,7 +1952,11 @@ pub const Block = struct {
             .tokens = tokens,
             .shapes = self.shapes,
         });
-        try self.convolve(tokens, hyper);
+        try self.capturePhase(capture, .gates, tokens);
+        try self.capturePhase(capture, .key_normed, tokens);
+        try self.capturePhase(capture, .query_normed, tokens);
+        try self.capturePhase(capture, .gated_value, tokens);
+        try self.convolve(tokens, hyper, capture);
         assert(hyper != 0);
     }
 
@@ -1572,6 +1965,7 @@ pub const Block = struct {
         self: *Block,
         tokens: u32,
         hyper: cuda_driver.DevicePtr,
+        capture: ?*const Capture,
     ) !void {
         assert(tokens > 0);
         assert(hyper != 0);
@@ -1583,6 +1977,7 @@ pub const Block = struct {
             .tokens = tokens,
             .shapes = self.shapes,
         });
+        try self.capturePhase(capture, .gated_value_normed, tokens);
         try self.ple.applyConv(.{
             .gated_value = self.buffers.gated_value.pointer,
             .normed = self.buffers.gated_value_normed.pointer,
@@ -1593,6 +1988,7 @@ pub const Block = struct {
             .tokens = tokens,
             .shapes = self.shapes,
         });
+        try self.capturePhase(capture, .out, tokens);
         try self.ple.saveConvState(.{
             .normed = self.buffers.gated_value_normed.pointer,
             .state = self.buffers.conv_state.pointer,
@@ -1602,20 +1998,6 @@ pub const Block = struct {
         assert(tokens > 0);
     }
 };
-
-/// Frees every buffer of `buffers`, skipping the ones a failed `init` never
-/// allocated (they are all-zero then).
-fn freeBuffers(buffers: *const Buffers) void {
-    assert(@sizeOf(Buffers) > 0);
-    assert(@sizeOf(cuda_context.DeviceBuffer) > 0);
-
-    inline for (std.meta.fields(Buffers)) |field| {
-        const buffer = @field(buffers, field.name);
-        if (buffer.pointer != 0) {
-            buffer.free();
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // The harness: one context, one queue, the cubin, and buffer copies.
@@ -2585,11 +2967,90 @@ test "the e4m3 cast decodes every code like the quant decoder" {
 
 /// Downloads every stage buffer of `block` and compares it against the oracle's
 /// intermediates of the same forward and against the golden trace section.
+/// The phase buffers a golden comparison downloads, in bytes of their own.
+///
+/// **Packing is why this exists.** The block's scratch is lifetime-packed, so
+/// `block.buffers.<phase>` holds that phase's content only at the launch that
+/// wrote it: a download after `run` returns whichever phase last owned those
+/// bytes (`embeddings` and `gated_value_normed` can be the same bytes). A test
+/// that compares phase by phase therefore runs `runCaptured` and reads these,
+/// which is also what makes the comparison cover the shipped packed layout
+/// rather than an unpacked stand-in.
+const PhaseCapture = struct {
+    embeddings: cuda_context.DeviceBuffer,
+    key: cuda_context.DeviceBuffer,
+    key_normed: cuda_context.DeviceBuffer,
+    query_normed: cuda_context.DeviceBuffer,
+    value: cuda_context.DeviceBuffer,
+    gates: cuda_context.DeviceBuffer,
+    gated_value: cuda_context.DeviceBuffer,
+    gated_value_normed: cuda_context.DeviceBuffer,
+    out: cuda_context.DeviceBuffer,
+
+    /// `Scratch` members this capture holds: all of them but `rows`, which is
+    /// the staged table input rather than a phase the comparison reads.
+    const captured_fields: usize = blk: {
+        var fields: usize = 0;
+        for (std.meta.fields(Scratch)) |field| {
+            if (@hasField(PhaseCapture, field.name)) fields += 1;
+        }
+        assert(fields > 0);
+        assert(fields < scratch_count);
+        break :blk fields;
+    };
+
+    /// One allocation per `Scratch` buffer, sized by the block's own arithmetic.
+    fn init(shapes: Shapes, row_bytes: u64, capacity: u32) !PhaseCapture {
+        assert(capacity > 0);
+        try shapes.validate();
+        assert(row_bytes >= shapes.head_dim);
+
+        var capture: PhaseCapture = undefined;
+        var allocated: [scratch_count]cuda_context.DeviceBuffer = undefined;
+        var count: usize = 0;
+        errdefer for (allocated[0..count]) |buffer| buffer.free();
+        inline for (std.meta.fields(Scratch)) |field| {
+            // `rows` is the staged table input, not a phase the comparison
+            // reads, so it has no capture: matched by name, like
+            // `Block.capturePhase`.
+            if (!@hasField(PhaseCapture, field.name)) continue;
+            const which: Scratch = @enumFromInt(field.value);
+            const buffer = try allocateBuffer(scratchBytes(shapes, row_bytes, which, capacity));
+            allocated[count] = buffer;
+            count += 1;
+            @field(capture, field.name) = buffer;
+        }
+        assert(count == captured_fields);
+        return capture;
+    }
+
+    fn deinit(self: *PhaseCapture) void {
+        inline for (std.meta.fields(PhaseCapture)) |field| {
+            @field(self, field.name).free();
+        }
+    }
+
+    /// The subset the block fills, as the block's own type.
+    fn view(self: *const PhaseCapture) Capture {
+        return .{
+            .embeddings = self.embeddings,
+            .key = self.key,
+            .key_normed = self.key_normed,
+            .query_normed = self.query_normed,
+            .value = self.value,
+            .gates = self.gates,
+            .gated_value = self.gated_value,
+            .gated_value_normed = self.gated_value_normed,
+            .out = self.out,
+        };
+    }
+};
+
 fn checkStages(
     allocator: std.mem.Allocator,
     harness: *Harness,
     oracle: *Oracle,
-    block: *const Block,
+    capture: *const PhaseCapture,
     tokens: u32,
     section: []const u8,
 ) !void {
@@ -2601,14 +3062,14 @@ fn checkStages(
     const downloaded = try allocator.alloc(f32, tokens * hyper);
     defer allocator.free(downloaded);
     inline for (.{
-        .{ "embeddings", block.buffers.embeddings.pointer },
-        .{ "key_normed", block.buffers.key_normed.pointer },
-        .{ "query_normed", block.buffers.query_normed.pointer },
-        .{ "value", block.buffers.value.pointer },
-        .{ "gate", block.buffers.gates.pointer },
-        .{ "gated_value", block.buffers.gated_value.pointer },
-        .{ "gated_value_normed", block.buffers.gated_value_normed.pointer },
-        .{ "out", block.buffers.out.pointer },
+        .{ "embeddings", capture.embeddings.pointer },
+        .{ "key_normed", capture.key_normed.pointer },
+        .{ "query_normed", capture.query_normed.pointer },
+        .{ "value", capture.value.pointer },
+        .{ "gate", capture.gates.pointer },
+        .{ "gated_value", capture.gated_value.pointer },
+        .{ "gated_value_normed", capture.gated_value_normed.pointer },
+        .{ "out", capture.out.pointer },
     }) |entry| {
         const name = entry[0];
         const expected = oracle.stage(name, tokens);
@@ -2636,7 +3097,7 @@ fn checkConvOutput(
     allocator: std.mem.Allocator,
     harness: *Harness,
     oracle: *Oracle,
-    block: *const Block,
+    capture: *const PhaseCapture,
     tokens: u32,
     section: []const u8,
 ) !void {
@@ -2649,7 +3110,7 @@ fn checkConvOutput(
     defer allocator.free(out_values);
     const reconstructed = try allocator.alloc(f32, tokens * hyper);
     defer allocator.free(reconstructed);
-    try harness.downloadF32(block.buffers.out.pointer, out_values);
+    try harness.downloadF32(capture.out.pointer, out_values);
     const gated = oracle.stage("gated_value", tokens);
     for (0..tokens) |token| {
         for (0..hyper) |channel| {
@@ -2678,7 +3139,7 @@ fn checkConvOutput(
 fn checkResidual(
     allocator: std.mem.Allocator,
     harness: *Harness,
-    block: *const Block,
+    capture: *const PhaseCapture,
     residual: cuda_driver.DevicePtr,
     input: []const f32,
     tokens: u32,
@@ -2692,7 +3153,7 @@ fn checkResidual(
     const added = try allocator.alloc(f32, tokens * hyper);
     defer allocator.free(added);
     try harness.downloadF32(residual, values);
-    try harness.downloadF32(block.buffers.out.pointer, added);
+    try harness.downloadF32(capture.out.pointer, added);
     for (values, input, added) |got, before, out| {
         try std.testing.expectEqual(before + out, got);
     }
@@ -2954,13 +3415,22 @@ test "the PLE block matches the HF golden layer1/ple/out" {
     const expected = try oracle.pleForward(&golden_prefill_ids, tokens);
     const hidden_device = try harness.uploadF32(residual);
     const residual_device = try harness.uploadF32(residual);
-    try block.run(ids[0 .. tokens * heads], tokens, hidden_device, residual_device);
-    try checkStages(allocator, &harness, &oracle, &block, tokens, "layer1");
-    try checkConvOutput(allocator, &harness, &oracle, &block, tokens, "layer1");
+    var capture = try PhaseCapture.init(shapes, table.rowBytes(), 32);
+    defer capture.deinit();
+    const view = capture.view();
+    try block.runCaptured(
+        ids[0 .. tokens * heads],
+        tokens,
+        hidden_device,
+        residual_device,
+        &view,
+    );
+    try checkStages(allocator, &harness, &oracle, &capture, tokens, "layer1");
+    try checkConvOutput(allocator, &harness, &oracle, &capture, tokens, "layer1");
     try checkResidual(
         allocator,
         &harness,
-        &block,
+        &capture,
         residual_device,
         residual,
         tokens,
@@ -2969,7 +3439,7 @@ test "the PLE block matches the HF golden layer1/ple/out" {
     {
         var downloaded: [12 * 256]f32 = undefined;
         try std.testing.expectEqual(tokens * hyper, downloaded.len);
-        try harness.downloadF32(block.buffers.out.pointer, &downloaded);
+        try harness.downloadF32(view.out.pointer, &downloaded);
         const deviation = printDeviation(
             "layer1/ple/out vs oracle",
             &downloaded,
@@ -2995,19 +3465,25 @@ test "the PLE block matches the HF golden layer1/ple/out" {
     const expected_decode = try oracle.pleForward(&golden_decode_id, 1);
     const hidden_decode = try harness.uploadF32(residual_decode);
     const residual_decode_device = try harness.uploadF32(residual_decode);
-    try block.run(ids[0..heads], 1, hidden_decode, residual_decode_device);
+    try block.runCaptured(
+        ids[0..heads],
+        1,
+        hidden_decode,
+        residual_decode_device,
+        &view,
+    );
     try checkStages(
         allocator,
         &harness,
         &oracle,
-        &block,
+        &capture,
         1,
         "decode/layer1",
     );
-    try checkConvOutput(allocator, &harness, &oracle, &block, 1, "decode/layer1");
+    try checkConvOutput(allocator, &harness, &oracle, &capture, 1, "decode/layer1");
     {
         var downloaded: [256]f32 = undefined;
-        try harness.downloadF32(block.buffers.out.pointer, &downloaded);
+        try harness.downloadF32(view.out.pointer, &downloaded);
         const deviation = printDeviation(
             "decode/layer1/ple/out vs oracle",
             &downloaded,
@@ -3030,7 +3506,7 @@ test "the PLE block matches the HF golden layer1/ple/out" {
     ));
     var gate_values: [32 * 2]f32 = undefined;
     try harness.downloadF32(
-        block.buffers.gates.pointer,
+        capture.gates.pointer,
         gate_values[0 .. 13 * shapes.hc_count],
     );
     var lowest: f32 = gate_values[0];

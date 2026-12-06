@@ -767,7 +767,8 @@ pub const State = struct {
                 "a pinned chunk above the measured optimum";
             std.debug.print(
                 "loaded: forward arena: {d} B at {d} tokens ({s}; ceiling {d}), " ++
-                    "{d} B/token, saturating: {d} B once, of the {d} B state carve\n",
+                    "{d} B/token, saturating: {d} B once; PLE block +{d} B/token " ++
+                    "-> {d} B/token of forward scratch, of the {d} B state carve\n",
                 .{
                     state.forward.total,
                     token_bound,
@@ -778,6 +779,8 @@ pub const State = struct {
                     // bounds can exceed the average: a claim that crosses its
                     // own page rounding moves more than its per-token share.
                     state.forward.total -| slope * @as(u64, token_bound),
+                    placement.pleBlockPerToken(),
+                    slope + placement.pleBlockPerToken(),
                     carved.cursor,
                 },
             );

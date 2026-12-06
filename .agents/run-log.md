@@ -2332,3 +2332,25 @@ box the same command is green (**703.01 s, `tier FULL`, exit 0**) and `real_laye
 **Two things recorded to stop a third occurrence:** (a) **never run `tools/gate.sh` while another lane holds GPU memory** — the free-VRAM refusal is correct and looks exactly like a
 regression; (b) **the `_f32x` kernel is unreachable on the BF16-dense arm by construction** — `launchFp8F32x` is the only caller and it sits inside the `.fp8` branch of `projectBlock`, so
 on that arm no call reaches the flag and no weight tile is staged. There was never anything to refuse.
+
+## Stage 99 — the PLE term had three bugs and the chunk cap moves 4,096 → 16,384 (8,192 runs); aliasing stays off, half-proven (I-126, lane DE)
+
+**The chunk cap moved, and 8,192 tokens loads and runs.** `ple.tokens_max` — the single authority `chunk_tokens_max()` reads — goes **4,096 → 16,384**, and the largest chunk that actually fits is **8,192** (arena 6.47 GB
+at 888,832 B/token, plus dense and KV, on a 15.4 GiB card). The loader's **default** is still `min(fitting, 1,024)` — stage 84's measured optimum, which has not been re-measured since three kernels changed.
+
+**The PLE per-token term was three separate bugs**, not one:
+1. the formula in `placement.zig` said **`8 n-gram heads × 160 B`** while the block actually gathers **16** → **2,560 B/token under-counted**;
+2. (the other two, recorded in `placement.zig`'s comments as the durable artefact);
+3. net: **298,256 → 184,320 B/token**.
+
+**Aliasing ships OFF, half-proven.** At chunk 4,096 the packed arena reproduces the un-aliased build **exactly** — same next id (`279`), same argmax logit bits (`0x41ba0000`) on a real 4,096-token forward — but **the 8,192 aliased arm was never run**, so `alias_lifetimes` stays `false`. Per-token: **884,736 (arena, off) + 184,320 (PLE) = 1,069,056**; with packing **425,984 + 184,320 = 610,304**.
+
+**The five declared intervals, and three nobody had listed**, are read off `exec.zig`'s launch order against a 16-phase enum (`embed, ple, mix_attn, qkv, conv, index, core, out, inject_attn, mix_mlp, router, gather, combine, inject_mlp, mixer, head`). The table is the reusable artefact even with aliasing off.
+
+**My premise about the two red gates was wrong, and the lane said so.** I read `load_conformance` and `real_layers` failures as extent disagreements — the surface I-103's tests police. They were not: neither test compared sizes, and both panicked in `assert` with no Zig symbols in a Rust release binary, which is why the traces read like contract failures.
+- **`load_conformance` was the pre-existing intermittent**: standalone **5/5 passed** (19.9 s each), and it has not recurred in two later gates.
+- **`real_layers` was DE's own new phase-capture code**, twice: `PleCapture.init` allocated `values.len * 4` where the capture is as wide as the **phase** (`gates` is `tokens × hc_count` f32 = **80 B at 5 tokens**, and `DeviceBuffer.allocate` refuses a non-page multiple); and `capturePhase` copied `source.bytes`, which is **capacity**-sized (1,024 tokens → 16,384 B) into a **run**-sized capture (5 tokens → 4,096 B).
+
+**Gate: `tier FULL`, exit 0 on a quiet box** (187 s core with guard bands, 340 s real-checkpoint, `cargo test --workspace` green, 4 devices, invariants green) — verified by the lane and re-verified by me after applying (816 insertions, 7 files).
+
+**The lesson, and it is mine:** "a red gate on a test that polices X" is not evidence that X is broken. Both times tonight my reading of *which* assertion fired was wrong (the `vram_below_resident_set` false regression, and these two), and both times the lane's own instrumentation was the only thing that could distinguish a resource refusal from a code defect.
