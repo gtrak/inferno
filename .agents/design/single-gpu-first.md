@@ -80,3 +80,21 @@ other lane touched the cards. **Screening may propose; only Tier C disposes.**
 3. **Two-term split generalised** to the expert path (63.2 % of the wall) so tensor cores are available without W4A4.
 4. **Dispatch consolidation** — 87,179 launches per forward down to O(1); the copies point at it.
 5. **Decode** — 70.73 ms/token against a ~18 µs byte floor.
+
+## Staging, as instructed (user, 2026-12-05)
+> "if we achieve basalt single-gpu speeds, see if we can take it further for a bit, then double-back to tp4 ep4"
+
+**Stage 1 — reach basalt-class speed on ONE card.** Target to be pinned with a *measured* single-GPU basalt number, not an inferred one. Their served config on this box is a
+**4-card layer-split** (`--layer-split 9,21,35`) at decode **102 t/s** / pp16k **2,298 t/s**, so that is an upper reference and **not** the single-card target; the single-card
+figure has to come from their own single-GPU measurement or none of it is comparable. **Open item: find basalt's one-card number before declaring stage 1 met.**
+
+**Stage 2 — push past it for a while.** Only after stage 1 is measured and met: the levers already identified and priced (int8/integer expert inner product, the hi/lo split,
+dispatch consolidation, decode's 70.73 ms/token against an ~18 µs byte floor).
+
+**Stage 3 — double back to TP4/EP4.** The foundation is being laid now, deliberately: lane DK is making `rank_count` a **build option with the default unchanged at 4**, so
+reintroducing TP4/EP4 becomes *a dimension of the same code* rather than a fork. Layer-sharded KV (I-042) and EP residency return in stage 3, and only then does the
+residency/pipeline comparison with basalt's production placement become meaningful — because by then we would be comparing placements at comparable per-card speed rather than
+comparing our development structure against their shipped one.
+
+**What must not happen in stages 1–2:** no multi-rank work, no library GEMM wiring, no placement changes. Those are stage 3, and starting them early is how this campaign ended up
+with four-card numbers quoted as if they described one GPU.
