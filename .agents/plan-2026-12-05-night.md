@@ -50,3 +50,28 @@ Flip the chunk default once DF's curve is in and its gate is green, via `tools/g
 
 ## Morning report
 One page: the copy census, the cuDNN table, the 29 % verdict, the context sweep, and what shipped. Every wall number with its id count, FNV-1a-64 hash, chunk and context.
+
+## Leg A verdict (DG, landed): the hammer is blocked by our own policy, not by our kernels
+**Priced refutation, in three sentences.** cuBLASLt reaches **194.8–205.8 TFLOP/s FP8** and **54.1–56.5 BF16** on our exact shapes (in-place `[N,K]`, no repack) —
+so **stage 89's 45.9/32.9 "peaks" were 3–4× too generous and every "% of peak" in the run-log is now re-based downward** (our FFMA tile is **2.6 %**, not 11 %; **38×** behind,
+not 10×). But those rates need **matched dtype pairs**, and ours is FP8 weight × BF16 activation: **`CUBLAS_STATUS_NOT_SUPPORTED` for `MIXED_AB=1` at all seven shapes.** The
+fast path therefore requires either **W8A8** (refused on quality) or **widening dense weights to bf16** (+3.55 GB, a repack I-075 forbids). **The hammer is real and our
+quantisation policy is what blocks it.**
+
+**Bonus findings that are decision-ready now:**
+- **cuDNN fused SDPA: 7.3917 ms/layer at seq 4,096 vs `attn_prefill_mma` 581.1 ms per chunk → 6.55×, 492 ms saved.** Gated on a ruling: our attention is **sparse**
+  (indexer budget 2,048 + partial rotary), cuDNN takes dense causal Q/K/V, so the selector must become an unpriced gather or be dropped. **6.55× is an upper bound and 0 until
+  someone rules.**
+- **cuDNN's GEMM numbers are fake** — every execution leaves the destination buffer untouched (a `0x7e` prefill survives). DG refused to quote them. Do not inherit them.
+- **FP8 GEMM is provably bit-identical to `ref/`** — an E4M3×E4M3 product has ≤8 significant bits and is exact in f32, so no accumulation order can change a bit
+  (0/655,360 mismatches). **BF16 needs a tolerance**: 2.325e-6 against the f32-accumulation bound 1.148e-4.
+- **G1: tested, not argued** — adding `library.linkSystemLibrary("cudnn")` to the core static lib still prints `invariants ok` (exit 0), then reverted. "Dependency-free" as the
+  gate defines it is about **Zig package dependencies only**. Loophole worth knowing: `cudnn…`/`cublasLt…` do not match the `cu[A-Z]` regex, so only the docstring confines them.
+
+## Three decisions waiting on the user (not mine to take)
+1. **The link** — `libcublasLt` from `hw/`. G1-clean per the gate's own check, but it is a new dependency.
+2. **The dtype arm** — W8A8 (refused on quality) **or** dense weights widened to bf16 (+3.55 GB, repack I-075 forbids). **Without one of these, no library can serve the dense
+   family at all**, and the 38× stays.
+3. **The selector** — dense SDPA + gather (unpriced memory pass, 6.55× before it) vs sparse attention kept as-is.
+
+**None of the three blocks tonight's work.** Copies need no policy decision, which is why that lane is the right one to be running.
