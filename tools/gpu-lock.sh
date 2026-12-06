@@ -18,6 +18,7 @@ if [ "$#" -lt 1 ]; then
   exit 64
 fi
 
+
 exec 9>"$lock" || { echo "gpu-lock: cannot open $lock" >&2; exit 65; }
 if ! flock -w "$limit" 9; then
   echo "gpu-lock: another lane held the GPU for ${limit}s; refusing to start" >&2

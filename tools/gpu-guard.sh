@@ -10,18 +10,22 @@
 # lock is held by someone else. Cheap enough to call before every load.
 set -u -o pipefail
 lock=/tmp/inferno-gpu.lock
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ ! -e "$lock" ]; then
+holder="$("$here/lock-holder.sh" "$lock" 2>/dev/null || true)"
+if [ -z "$holder" ]; then
   exit 0
 fi
-holders="$(fuser "$lock" 2>/dev/null | tr -s ' ' '\n' | grep -c '[0-9]' || true)"
-if [ "${holders:-0}" -eq 0 ]; then
-  exit 0
-fi
-me=$PPID
-if fuser "$lock" 2>/dev/null | tr -s ' ' '\n' | grep -qx "$me"; then
-  exit 0
-fi
-echo "gpu-guard: the measuring lock is held by another lane; refusing to load the GPU." >&2
+# Walk up our own ancestry: if the holder is us or one of our parents, we are
+# the lane that took the lock and there is nothing to refuse.
+pid=$$
+while [ "$pid" -gt 1 ]; do
+  if [ "$pid" = "$holder" ]; then
+    exit 0
+  fi
+  pid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || echo 0)"
+  [ -n "$pid" ] || exit 0
+done
+echo "gpu-guard: the measuring lock is held by pid $holder; refusing to load the GPU." >&2
 echo "gpu-guard: wait for it to clear, or wrap your run in tools/gpu-lock.sh." >&2
 exit 67

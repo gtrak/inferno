@@ -370,32 +370,20 @@ def run_one(name: str, directory: pathlib.Path) -> None:
 
 
 def _lock_held_by_another() -> bool:
-    """True when a lane other than our own ancestry holds /tmp/inferno-gpu.lock.
+    """True when a lane other than our own ancestry holds the measuring lock.
 
     A gate is a measurement. Stage 100's five `kernels.moe.*` failures were a
     co-tenant's 15.9 GB resident set, not a defect; I-079 produced a false
     revert the same way. The lock is the only signal that the box is ours, and
     an ignored lock is worse than none, so this refuses rather than measures.
+
+    The holder is read from /proc/locks, NOT from `fuser`: every lane waiting in
+    flock also has the file open, so an fd scan mistakes the queue for a crowd.
     """
-    lock = pathlib.Path("/tmp/inferno-gpu.lock")
-    if not lock.exists():
-        return False
-    holders: list[int] = []
-    for entry in pathlib.Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            fds = (entry / "fd").iterdir()
-            for fd in fds:
-                try:
-                    if fd.resolve() == lock.resolve().parent / lock.name:
-                        holders.append(int(entry.name))
-                        break
-                except OSError:
-                    continue
-        except OSError:
-            continue
-    if not holders:
+    holder = subprocess.run(
+        ["tools/lock-holder.sh"], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    if not holder.isdigit():
         return False
     mine, pid = set(), os.getpid()
     while pid > 1:
@@ -405,7 +393,7 @@ def _lock_held_by_another() -> bool:
             pid = int(stat.rsplit(")", 1)[1].split()[1])
         except (OSError, IndexError, ValueError):
             break
-    return all(holder not in mine for holder in holders)
+    return int(holder) not in mine
 
 
 def main() -> int:
