@@ -2359,3 +2359,33 @@ at 888,832 B/token, plus dense and KV, on a 15.4 GiB card). The loader's **defau
 > BF16 32.9). cuBLASLt on this box reaches **194.8–205.8 TFLOP/s FP8** and **54.1–56.5 BF16** on our own shapes, so the probes were not ceilings and
 > the true fractions are **3–4× lower** than stated (our FFMA tile is 2.6 % of the FP8 library rate, not 11 %; 38× behind, not 10×). See
 > `.agents/design/peak-rebase-2026-12-05.md`. Read every earlier percentage with that divisor.
+
+## Stage 101 — one card is the same speed as four, and it is the harness's fault (lane DK)
+`-Dranks=N` build option (default 4) makes the one-card structure exist; `inferno_plan_rank_count` disassembles to `mov $0x1` in the binary that ran, while the
+default archive's is `mov $0x4`.
+
+**Measured, one card, canonical arm, chunk/context 4,096, 12 warm-ups, 6 samples, ids `925e9008f57ca325`, `outcome=reported`:**
+
+| | one card | four cards |
+|---|---:|---:|
+| wall | **46,284.7386 ms = 11.2999 ms/token = 88.50 t/s** | 46,295.56 ms = 11.3026 = 88.48 t/s |
+| MoE lap | 8.80 ms/token | 8.81 |
+
+**One card is 0.02 % faster — the same.** And the reason is not subtle: **`host/src/bin/perfbench.rs:664` loads `LoadOptions::replica`**, so the four-rank harness
+replicates the work rather than splitting it. **The four-card structure has never been exercised by any prefill number this project has quoted.** The EP arm
+(`DenseMode.expert_parallel`, I-105) exists and is unmeasured here.
+
+Consequences:
+1. **Every "four-card" prefill/decode headline is a single-card number with three idle cards.** That includes 88.48 t/s prefine and the decode figures. It makes the
+   single-GPU pivot strictly easier: we have been measuring what the user asked for all along, and the TP4/EP4 double-back is a *new* measurement, not a comparison.
+2. **The one-card VRAM budget fits 262,144 with 640 KiB to spare** (peak 16,659,775,488 B against 16,660,430,848 B) at 196 hot slabs — but the cold expert tier is
+   58.65 GiB on a 60 GB box already holding 45 GiB, so **it does not fit in host memory at any context**. KV is the largest card term at 6.44 GB (38.7 %), replicated
+   by construction.
+3. The wall is still the same two single-card items: **the per-layer route readback waits 26.2 s of the 46.3 s**, and the MoE lap is 78 % of the 11.30 ms/token.
+
+## Stage 101b — main's gate had two pre-existing reds; one was mine
+- **`config::tests::every_environment_variable_the_tree_reads_is_a_config_key_or_registered` failed on `INFERNO_GEMM_FIXTURE`** — introduced by landing I-138's
+  `ref/` oracle test. Registered, with `INFERNO_RANKS` (the new build option), now 11/11 green.
+- **`real_alias::the_packed_scratch_reproduces_the_unpacked_ids_and_logits`** forwarded `context_tokens()` = 8,192 ids through a plan whose bound is the derived
+  chunk (1,024) and was refused `code_out_of_range`. The arm's width now comes **from the plan** (`limits.chunk_tokens`), which is what the test always meant.
+  **Compiles and passes; the run skipped on a missing checkpoint, so a real-checkpoint verification is still owed on a quiet box.**

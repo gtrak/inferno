@@ -39,10 +39,20 @@ fn context_tokens() -> u32 {
 
 /// How many ids the arm runs: the whole context by default, so the forward is
 /// one chunk of that width.
-fn id_count() -> u32 {
+fn id_count(chunk_tokens: u32) -> u32 {
+    // The plan carves a forward no wider than its chunk bound, so an id count
+    // above that is refused by name (`code_out_of_range`), not answered. This
+    // test used to forward the whole context and went red the moment the chunk
+    // optimum stopped matching the context: the arm it records must be a width
+    // the engine will actually run, so the bound comes from the plan.
+    assert!(chunk_tokens > 0, "the plan's chunk bound is positive");
     match std::env::var("INFERNO_ALIAS_IDS") {
-        Ok(text) => text.parse().expect("INFERNO_ALIAS_IDS is a u32"),
-        Err(_) => context_tokens(),
+        Ok(text) => {
+            let asked: u32 = text.parse().expect("INFERNO_ALIAS_IDS is a u32");
+            assert!(asked > 0, "an explicit INFERNO_ALIAS_IDS is positive");
+            asked
+        }
+        Err(_) => chunk_tokens.min(context_tokens()),
     }
 }
 
@@ -70,10 +80,6 @@ fn the_packed_scratch_reproduces_the_unpacked_ids_and_logits() {
     let Some(directory) = checkpoint() else {
         return;
     };
-    let count = id_count();
-    let ids: Vec<u32> = (0..count)
-        .map(|index| CYCLE[index as usize % CYCLE.len()])
-        .collect();
     let context = context_tokens();
     let mut plan = Session::open(&directory, context).expect("the checkpoint opens");
     let mut devices: Vec<DeviceSession> = (0..plan.rank_count())
@@ -91,6 +97,11 @@ fn the_packed_scratch_reproduces_the_unpacked_ids_and_logits() {
         .expect("the walk and the arena agree");
 
     let limits = model.prefill_limits().expect("the plan's limits");
+    // Now that the plan's bound is known, build the arm the engine will run.
+    let count = id_count(limits.chunk_tokens);
+    let ids: Vec<u32> = (0..count)
+        .map(|index| CYCLE[index as usize % CYCLE.len()])
+        .collect();
     model.reset().expect("the model returns to its start");
     let report = model
         .forward_ids(&ids)

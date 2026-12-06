@@ -187,11 +187,15 @@ fn declared_keys() -> Vec<String> {
 /// absorbs that is really a typo would be accepted silently, which is why
 /// `an_unknown_environment_key_is_still_refused` (server/tests/config_env.rs)
 /// still has to hold.
-const FOREIGN_VARIABLES: [(&str, &str); 37] = [
+const FOREIGN_VARIABLES: [(&str, &str); 39] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
     ("chunk_tokens", "core/weights/shard.zig (I-119 chunk arm)"),
+    (
+        "gemm_fixture",
+        "core/src/ref/tests.zig: the off-the-shelf GEMM oracle fixture (I-138)",
+    ),
     ("context_tokens", "host/tests/real_pool_split.rs input"),
     (
         "dequant_prefill",
@@ -237,6 +241,10 @@ const FOREIGN_VARIABLES: [(&str, &str); 37] = [
         "core/weights/*, host/load/*: the checkpoint directory",
     ),
     ("natural_chunk", "host/tests/real_quality.rs input"),
+    (
+        "ranks",
+        "core/src/mem/placement.zig: the one-card build option (-Dranks)",
+    ),
     ("pool_slabs", "host/tests/real_pool_split.rs input"),
     ("pool_window", "core/model/multi.zig"),
     ("prefill_union", "core/model/exec.zig"),
