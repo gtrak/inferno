@@ -308,3 +308,14 @@ perfbench --scenario forward --context 4096 --samples 6 --warmup 12
 Not DR's change (reproduces on pristine `c39a3bf` with it stashed), not a stale binary (core rebuilt ReleaseSafe + host), not a Rust panic (139, no panic message).
 
 **Consequence: 43,074.954 and 21,167.479 are not reproducible today.** Every wall figure in this document is now *historical* until the instrument returns. Lane DS owns the fix, with the reproduction above, a bisect fallback at `c104c1d` (last known-good wall) vs `a3dda75`, and an explicit ban on leaking to dodge the crash.
+
+## The instrument is repaired and the 2.03× reproduces on it (lane DS)
+```
+e4m3 dense (tree default)   43,085.280 ms   10.519 ms/token   95.06 t/s   vs recorded 43,074.954 / 95.03   (+0.02 %)
+INFERNO_INT8_PREFILL=1      21,104.395 ms    5.152 ms/token  194.1 t/s    vs recorded 21,167.479 / 193.6   (-0.30 %)
+```
+Canonical ids `925e9008f57ca325`, chunk pinned 4,096, warm-up 12, 6 samples. **Both arms reproduce inside 0.3 %, so the wall figures in this document stop being historical and become quotable again.**
+
+The teardown segfault is fixed at its cause: `ExpertTier` was `var tier = undefined` with field-by-field assignment in both constructors, so `transport`/`fetch_kernels` (added by `cea7dae`, **committed by me without a gate**) were never written, and `deinit` called `cuModuleUnload(0xaaaaaaaaaaaaaaaa)` from an uninitialised `?Kernels` tag.
+
+**Outstanding and unchanged: `INFERNO_DENSE_INT8=1` does not run on `perfbench`.** It has now failed two ways — `LoadError::OutOfRange` (`an index was past the end`) and, after the teardown fix, a **Zig `assert` (`reached unreachable code`, exit 134) right after the tier opens and before the first sample**. `qualitygate` runs the same arm to completion at 0.05457, so the fault is on a `perfbench`-only path. **The quality win is real and measured; the shipping path for it is not yet proved, and the default stays e4m3 until it is.**
