@@ -1,0 +1,91 @@
+diff --git a/core/src/mem/placement.zig b/core/src/mem/placement.zig
+index 68cf1a3..29253a7 100644
+--- a/core/src/mem/placement.zig
++++ b/core/src/mem/placement.zig
+@@ -748,22 +748,55 @@ pub fn chunk_tokens_max() u32 {
+ /// The chunk the load path runs when the card can afford it: a **measured
+ /// throughput optimum**, not the widest chunk that fits.
+ ///
+-/// The curve (stage 84, one id list extended, 6 samples each, `--warmup 12`,
+-/// one GPU, EP=1, grouped prefill off):
++/// **Re-derived 2026-12-06 (I-137)**, because the curve stage 84 measured was
++/// taken when the expert path was an FFMA GEMV that dominated the chunk; since
++/// then the expert family became a grouped dequant-in-shared MMA (stage 90),
++/// hyper was tiled (stage 94), `_f32x`/dense got HMMA conversions (stages
++/// 96/98) and the cap doubled twice (stage 99, ceiling 4,096 -> 16,384).
+ ///
+-/// | chunk | ms/token | tok/s | tier stream |
+-/// |---:|---:|---:|---:|
+-/// | 448 | 17.668 | 56.6 | 55.4 MB/token |
+-/// | **1,024** | **13.294** | **75.22** | 31.3 MB/token |
+-/// | 4,096 | 13.731 | 72.83 | 13.3 MB/token |
++/// The curve (one id list, `.agents/perf/ids-4096-canonical.txt`'s 8 greedy
++/// ids `279, 2614, 10895, 11, 321, 3019, 25522, 1518` cycled and truncated so
++/// each arm's FNV-1a-64 over LE `u32` is in `.agents/perf/ledger.jsonl`; 6
++/// samples each, `--warmup 12`, one GPU, EP=1, **shipped defaults** — every
++/// tensor-core conversion in `exec.zig` is opt-in and off, so the routed
++/// prefill is the row-batched GEMV):
+ ///
+-/// So 448 -> 1,024 is +32.9 % and 1,024 -> 4,096 is **-3.3 %**: past ~1,024 the
+-/// tier fetch is already 100 % hidden (31.3 MB/token, 0.0 ms exposed) and the
+-/// forward is compute-bound, so a wider chunk cannot shorten the critical path
+-/// — and the arena it needs takes fetch-pool slabs instead (3,174 -> 1,947 at
+-/// 1,024, fewer still at 4,096). A change to this number has to beat
+-/// 13.294 ms/token on that id list; it is not a knob to turn up.
+-pub const chunk_tokens_optimum: u32 = 1_024;
++/// | chunk | ms/token | tok/s | p10-p90 ms/token | tier stream | MoE lap | fetch exposed |
++/// |---:|---:|---:|---:|---:|---:|---:|
++/// | 1,024 | 11.419 | 87.57 | 11.414-11.424 | 31.8 MB/token | 9.54 ms | 0.0 ms |
++/// | **2,048** | **11.180** | **89.44** | 11.180-11.183 | 17.9 MB/token | 8.85 ms | 0.0 ms |
++/// | 4,096 | 11.303 | 88.47 | 11.301-11.307 | 9.9 MB/token | 8.81 ms | 0.0 ms |
++/// | 8,192 | 11.3 (flagged) | — | — | — | 9.20 ms | — |
++///
++/// **The curve is flat, and the flatness is the finding.** 1,024 -> 8,192 moves
++/// the wall by 2 % either way because one term does not amortise: the routed
++/// expert GEMV is 63 % of the audited kernel time at 4,096 (`kernel audit`,
++/// stride 128) and the MoE lap is 78 % of the forward, at **8.8-9.5 ms per
++/// token at every chunk** — it is FFMA compute, so its cost is per token and
++/// not per byte read. The tier fetch is 100 % hidden at every point (`exposed
++/// 0.0 ms`; span 4.5 -> 0.8 ms/token), so a wider chunk has nothing to buy
++/// back. Stage 84's 13.294 (1,024) and 13.731 (4,096) became 11.419 and 11.303:
++/// three kernel rewrites took 1.9 ms/token off the wall and left its shape.
++///
++/// 2,048 is the measured minimum: **+2.1 %** over 1,024 (0.24 ms/token against
++/// a p10-p90 spread of 0.01 ms) and 1.1 % better than 4,096, which pays a step
++/// the narrower chunks do not — **1,650 host copy barriers per forward against
++/// 102** (stage 92's per-row `selection_*` copies, 402 per 1,000 tokens, the
++/// indexed-attention union path's per-row-block serialisation). Its arena is
++/// 1.74 GB against 1,024's 0.96 GB, taken from a fetch pool whose fetches are
++/// already fully overlapped.
++///
++/// 8,192 **runs** but needs the plan's context at least as wide as the chunk
++/// (at `--context 4096` the forward is refused by name, `OutOfRange`, because
++/// it is wider than the KV arena); its sample series was cut by the lane's own
++/// timeout, and its MoE lap per token (9.20 ms) is the same term as 4,096's.
++///
++/// **A change here has to beat 11.180 ms/token on that id list, and should say
++/// which of the two walls it moved**: the expert prefill arithmetic (the
++/// dequant-in-shared HMMA takes that family from ~7.3 to ~0.2 ms/token, I-123's
++/// quality row permitting) or the per-row union serialisation above 2,048.
++/// Chunk width is not a knob to turn up.
++pub const chunk_tokens_optimum: u32 = 2_048;
+ 
+ /// The chunk the forward can afford out of `room_bytes` of free VRAM.
+ ///
+@@ -1890,11 +1923,11 @@ test "a larger context moves more experts to host, never past VRAM" {
+ }
+ 
+ test "the chunk the load runs is the measured optimum, not the widest that fits" {
+-    // `chunk_tokens_optimum` is a measured throughput optimum (stage 84: 1,024
+-    // is 13.294 ms/token, 4,096 is 13.731), so a card with room for a wider
+-    // forward must still run 1,024 — while the room it did not spend stays
+-    // visible as `chunk_tokens_fitting`, which is what a pinned measurement arm
+-    // asks for and what the report prints.
++    // `chunk_tokens_optimum` is a measured throughput optimum (2026-12-06:
++    // 2,048 is 11.180 ms/token, 1,024 11.419 and 4,096 11.303), so a card with
++    // room for a wider forward must still run 2,048 — while the room it did not
++    // spend stays visible as `chunk_tokens_fitting`, which is what a pinned
++    // measurement arm asks for and what the report prints.
+     try std.testing.expect(chunk_tokens_optimum <= chunk_tokens_max());
+     const card_bytes: u64 = 16_660_430_848;
+     const short = try place(.{
