@@ -28,3 +28,13 @@ Anything older than the current session is a leftover: kill it by PID (never `pk
 
 ## The full gate is the merge proof
 `bash tools/gate.sh` with no flags, checkpoint discoverable, quiet box → must print `gate passed (tier FULL)`. Anything else is a candidate, not a result.
+
+## A patch that adds a field to a struct with `undefined` initialisation needs a gate, not a review
+`ExpertTier` is built as `var tier = undefined` plus field-by-field assignment in **both** constructors, so a struct's field defaults never apply. A commit that added
+`transport` and `fetch_kernels` (`cea7dae`, lane DO's kernel-transport patch) therefore left both uninitialised; `deinit` read the `?Kernels` tag as `Some` and called
+`cuModuleUnload(0xaaaaaaaaaaaaaaaa)`. It did not crash where the bug was — it crashed **after 18 completed forwards, in teardown, before the report**, which is why the wall
+instrument looked like it worked and silently produced nothing.
+
+**I committed that patch without a `tier FULL` gate** — the exact rule this document exists to enforce. The gate would not have caught it either unless something ran a full
+forward and deinitialised: **so the rule is two-part: a gate for anything that changes a struct's fields or its teardown, and a run that exercises construction → forward →
+deinit before any patch is trusted.**

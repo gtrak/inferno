@@ -293,7 +293,7 @@ The int8 **expert** arm was 0.07019 on e4m3 dense. This gain is −0.01358, so *
 
 **So the quality win ships and the speed arm sits a hair outside.** The expert arm costs **0.00147 KLD** on top of the dense change, and the bar falls between the two arms.
 
-**Ship: `INFERNO_DENSE_INT8` on (clearly inside the bar), `INFERNO_INT8_PREFILL` off (outside it).** That is the honest default.
+**Decision: `INFERNO_DENSE_INT8` should ship on (clearly inside the bar), `INFERNO_INT8_PREFILL` off (outside it).** ⚠ **CORRECTION (2026-12-06 evening): this is a DECISION, not a landed default.** The tree still defaults to e4m3 (`dense_int8.zig:51`), and **the q8 forward path fails on `perfbench`** — first warm-up forward, `an index was past the end` (`LoadError::OutOfRange`), zero samples. `qualitygate` runs the same arm fine, so the fault is on a path `perfbench` takes and `qualitygate` does not. **The flip waits for a wall and a running arm; a quality win with a crashing forward path is not shippable.**
 
 **The remaining question is not a measurement, it is a trade the user owns**: 2.03× prefill (95.03 → 193.6 t/s) for **+0.00036 KLD and −0.07 pp top-1** — 0.65 % outside a bar whose own clip floor is 0.02017. Under the standing rule ("I wouldn't want to quantize further than basalt without a coherent case") a coherent case exists and is quantified; whether it is enough is a judgement about tolerance, not about data. **Options if it is not enough: an activation block of 16 instead of 32 on the expert path (finer grid, same bytes), or accept 193.6 t/s as an A/B arm and take the speed from hyper/dense/GDN instead — those are still worth ~2.5× and cost no quality at all.**
 
