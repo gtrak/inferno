@@ -75,18 +75,18 @@ pub const Kernels = struct {
     module: kernel.Module,
     slab_fetch: kernel.Function,
     slab_fetch_wait: kernel.Function,
+    slab_fetch_one: kernel.Function,
 
     pub fn init(image: []const u8) KernelError!Kernels {
         assert(image.len > 0);
         assert(image.len % 4 == 0);
 
         const module = try kernel.Module.load(image);
-        const first = try module.function("slab_fetch");
-        const second = try module.function("slab_fetch_wait");
         return .{
             .module = module,
-            .slab_fetch = first,
-            .slab_fetch_wait = second,
+            .slab_fetch = try module.function("slab_fetch"),
+            .slab_fetch_wait = try module.function("slab_fetch_wait"),
+            .slab_fetch_one = try module.function("slab_fetch_one"),
         };
     }
 
@@ -142,6 +142,40 @@ pub fn launchSlabFetch(
     };
     try kernels.slab_fetch.launch(
         .{ blocks, items, 1 },
+        .{ fetch_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Copies **one** slab from a device-mapped pinned bounce into its VRAM slot,
+/// on `stream`.
+///
+/// The tier calls this where it would otherwise call `cuMemcpyHtoDAsync`: same
+/// stream, same bytes, same `landed` event recorded afterwards. What differs is
+/// who moves them - the SMs instead of the copy engine - which is why it is an
+/// arm and not a default: it measured 6.64 GB/s against the engine's 7.16 on the
+/// same link, so it wins only if the copy engine is the contended resource.
+pub fn launchSlabFetchOne(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    source: u64,
+    destination: u64,
+    bytes: u64,
+    blocks: u32,
+) KernelError!void {
+    assert(bytes > 0);
+    assert(bytes % 16 == 0);
+    assert(blocks > 0);
+    assert(source != 0 and destination != 0);
+
+    var src: u64 = source;
+    var dst: u64 = destination;
+    var length: u64 = bytes;
+    var arguments = [_]?*anyopaque{ &src, &dst, &length };
+    try kernels.slab_fetch_one.launch(
+        .{ blocks, 1, 1 },
         .{ fetch_threads, 1, 1 },
         0,
         stream.handle,

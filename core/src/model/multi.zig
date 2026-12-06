@@ -73,6 +73,7 @@ const kernel = @import("../hw/kernel.zig");
 const load = @import("load.zig");
 const placement = @import("../mem/placement.zig");
 const tiny_check = @import("tiny_check.zig");
+const fetch = @import("../kernels/fetch.zig");
 const generated_cubins = @import("generated_cubins");
 
 const assert = std.debug.assert;
@@ -1085,6 +1086,15 @@ pub const TierError = SwapError || cuda_context.DriverError;
 /// The comms bench has to leave a readable report behind.
 pub const ReportError = error{report_not_written};
 
+/// Who moves a fetched slab's bytes into VRAM. See `ExpertTier.transport`.
+pub const Transport = enum {
+    /// `cuMemcpyHtoDAsync` per move, on the lane's copy stream.
+    copy_engine,
+    /// `slab_fetch_one`, on the lane's compute stream: same bytes, same
+    /// ordering event, moved by the SMs instead of the copy engine.
+    sm_kernel,
+};
+
 /// Fetch lanes: independent pinned bounces, each with its own copy stream and
 /// its own completion event. A swap writes the displaced slab into the host
 /// slot the fetched slab is leaving, so the fetched bytes have to be read out
@@ -1211,7 +1221,13 @@ fn printLayerFetchRow(layer: u32, row: LayerFetch) void {
 /// why the compute stream waits for *its* slab and not for a later copy on the
 /// same lane.
 const FetchLane = struct {
-    bounces: [bounces_per_lane]cuda_context.PinnedHostBuffer,
+    /// **Device-mapped**, not merely pinned: the host assembles a slab into a
+    /// bounce and then either the copy engine or a kernel moves it, and a
+    /// kernel can only read host memory the driver has mapped for it
+    /// (`cuda_context.MappedHostBuffer`). The copy engine reads the same bytes
+    /// through `.pinned()`, so one allocation serves both transports and the
+    /// arm cannot change the assembly.
+    bounces: [bounces_per_lane]cuda_context.MappedHostBuffer,
     stream: cuda_context.Stream,
     /// Whether `deinit` destroys `stream`: lane 0 may be the caller's queue
     /// (`initOn`/`initOnArena` take one), the rest are the tier's.
@@ -1368,6 +1384,17 @@ pub const PoolWindow = struct {
 /// quantity.
 pub const ExpertTier = struct {
     geometry: SlabGeometry,
+    /// Who moves a slab from its bounce into its VRAM slot. `copy_engine` is a
+    /// `cuMemcpyHtoDAsync` per move; `sm_kernel` is `slab_fetch_one`, the same
+    /// bytes on the same stream by the same event but moved by the SMs.
+    ///
+    /// **A measurement arm, not a preference.** The kernel measured 6.64 GB/s
+    /// against the engine's 7.16 on this link, so on a free card it loses 7 %;
+    /// it can only win if the copy engines are the contended resource and the
+    /// SMs are idle. `INFERNO_FETCH_TRANSPORT=kernel` selects it.
+    transport: Transport = .copy_engine,
+    /// The `fetch` cubin, loaded only for the `sm_kernel` transport.
+    fetch_kernels: ?fetch.Kernels = null,
     device_slot_count: u32,
     host_slot_count: u32,
     hot_slot_count: u32,
@@ -1751,10 +1778,31 @@ pub const ExpertTier = struct {
                 }
             }
             while (bounce_ready < bounces_per_lane) : (bounce_ready += 1) {
-                lane.bounces[bounce_ready] = try cuda_context.PinnedHostBuffer.allocate(
+                lane.bounces[bounce_ready] = try cuda_context.MappedHostBuffer.allocate(
                     tier.geometry.slab_stride_bytes,
                 );
             }
+        }
+        // The transport arm: the fallback is the copy engine, which is what
+        // every number before this was measured on.
+        const transport_env = std.posix.getenv("INFERNO_FETCH_TRANSPORT");
+        if (transport_env) |value| {
+            if (std.mem.eql(u8, value, "kernel")) {
+                tier.transport = .sm_kernel;
+                const image = fetch.cubinBytes() catch
+                    return SwapError.slab_not_loaded;
+                tier.fetch_kernels = fetch.Kernels.init(image) catch
+                    return SwapError.bookkeeping_inconsistent;
+                std.debug.print(
+                    "fetch transport: kernel (slab_fetch_one, {d} blocks of {d} " ++
+                        "threads per slab), copy engine unused\n",
+                    .{ fetch.blocks_per_item, fetch.fetch_threads },
+                );
+            } else {
+                assert(tier.transport == .copy_engine);
+            }
+        } else {
+            assert(tier.transport == .copy_engine);
         }
         var timing_ready: usize = 0;
         errdefer tier.deinitTimings(timing_ready);
@@ -1895,6 +1943,12 @@ pub const ExpertTier = struct {
 
         tier.swap.deinit(allocator);
         tier.deinitPipeline();
+        if (tier.fetch_kernels) |*kernels| {
+            kernels.deinit();
+            tier.fetch_kernels = null;
+        } else {
+            assert(tier.transport == .copy_engine);
+        }
         if (tier.host.bytes > 0) {
             tier.host.free();
         } else {
@@ -2366,11 +2420,26 @@ pub const ExpertTier = struct {
                 tier.writeback_bytes += tier.geometry.slab_bytes;
             }
             const destination = tier.deviceSlot(move.device_slot);
-            try lane.stream.copy_h_to_d(
-                &destination,
-                &bounce,
-                tier.geometry.slab_bytes,
-            );
+            // **The one place the transport is chosen.** Both arms copy the same
+            // bytes from the same bounce into the same slot on the same lane
+            // stream and are ordered by the same `landed` event below, so the
+            // comparison is of the mover and of nothing else.
+            switch (tier.transport) {
+                .copy_engine => try lane.stream.copy_h_to_d(
+                    &destination,
+                    &bounce,
+                    tier.geometry.slab_bytes,
+                ),
+                .sm_kernel => fetch.launchSlabFetchOne(
+                    &(tier.fetch_kernels orelse
+                        return SwapError.bookkeeping_inconsistent),
+                    &lane.stream,
+                    @intFromPtr(lane.bounces[slot_index].device_pointer),
+                    destination.pointer,
+                    tier.geometry.slab_bytes,
+                    fetch.blocks_per_item,
+                ) catch return SwapError.bookkeeping_inconsistent,
+            }
             // The timeline's third point: this batch's first copy is now on the
             // wire. Everything between `requested` and here - the bounce wait,
             // the slot's reader, the assembly, the queueing - is host work the

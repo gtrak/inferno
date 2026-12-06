@@ -129,3 +129,33 @@ slab_fetch_wait(const unsigned int *__restrict__ arrived,
     }
     __threadfence();
 }
+
+// One slab, from a device-mapped pinned bounce into its VRAM slot, with the
+// operands as kernel **arguments** rather than as a work item.
+//
+// `slab_fetch` above is the work-queue form: a device buffer of items, so a
+// routing kernel can build the list and the host never reads it. This is the
+// same copy for a caller that already holds the two addresses - the tier's
+// `prefetch`, which assembles each slab into a lane's bounce and knows exactly
+// which slot it is going to. There is no work list and therefore no upload: the
+// only thing that changes relative to `cuMemcpyHtoDAsync` is *who* performs the
+// bytes.
+//
+// **No arrival counter, deliberately.** The tier already records a `landed`
+// event on the lane stream after the copy, and the compute stream waits that
+// event (`awaitPending`). A kernel launched on the same stream is ordered by
+// exactly the same event, so adding a counter here would be a second, weaker
+// spelling of a protocol the tier already has.
+extern "C" __global__ void __launch_bounds__(fetch_threads)
+slab_fetch_one(unsigned long long src, unsigned long long dst,
+               unsigned long long bytes) {
+    const size_t words = static_cast<size_t>(bytes) >> 4;
+    const uint4 *__restrict__ source = reinterpret_cast<const uint4 *>(src);
+    uint4 *__restrict__ target = reinterpret_cast<uint4 *>(dst);
+    const size_t stride =
+        static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    for (size_t word = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+         word < words; word += stride) {
+        target[word] = source[word];
+    }
+}

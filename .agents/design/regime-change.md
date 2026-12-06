@@ -224,3 +224,21 @@ so no cap setting makes it honest.
 the route at all. It costs SM cycles (6.64 GB/s per slice against the copy engine's 7.16) — and now that the int8 kernel has freed the SMs, that cost is affordable in a way it was not an hour ago.
 **The mailbox experiment warns that this may still not move the wall** (it relocated the wait and gained nothing when the device was saturated), but the device is no longer saturated, so it is worth
 exactly one clean measurement.
+
+## Hyper-connections are a matmul at 1.00 TFLOP/s — an 18× term (lane DO, analysis)
+`ew_hyper_mix_bf16_tiled` is **27.4 % of device time**: 97 launches, 54.29 ms each, 5,266 ms a chunk. It is **not** an elementwise mix:
+`hidden` 2,560, 4 streams, `hc_lowrank` 320 → per launch it computes **54.11 GFLOP** (`mix_down` 13.42 G MACs + `mix_up` 13.42 G MACs + inject + stream-mix) at **1.00 TFLOP/s**.
+
+It also re-reads its 6.55 MB mix matrices **once per block** — 512 blocks → **6.76 GB of logical weight traffic** for a 13.2 MB working set — plus 1.35 GB of activation staging: **8.15 GB logical in 54.29 ms = 150 GB/s**.
+
+| bound | ms/launch | ms/chunk | vs measured |
+|---|---:|---:|---:|
+| measured | **54.29** | **5,266** | 1× |
+| bandwidth at its own logical volume (8.15 GB @ 452 GB/s) | 18.0 | 1,749 | 3.0× |
+| **repo's own `gemm_bf16` at 18.1 TFLOP/s** | **2.99** | **290** | **18×** |
+| FP32 FFMA ceiling (23.7 TFLOPS) | 2.28 | 221 | 24× |
+| DRAM floor (weights deduplicated through L2, 223 MB) | 0.49 | 48 | **110×** |
+
+**So the fix is not tuning an elementwise kernel — it is calling a GEMM**, and the repo already has one measured at 18.1 TFLOP/s. Worth **~5.0 s of a 21.17 s wall** (→ ~16.2 s ≈ 253 t/s), and it is the largest contained win left after the route wait.
+
+**Also landed from lane DO** (`246 lines`, applies clean on `a3dda75`): `slab_fetch_one` with `MappedHostBuffer` bounces, `ExpertTier.transport` (`.copy_engine` default, `.sm_kernel` behind `INFERNO_FETCH_TRANSPORT=kernel`), one `switch` at the single copy site, and — worth having on its own — **`tier.fetch_kernels.?` converted from an `unreachable` in ReleaseSafe into a named `bookkeeping_inconsistent` refusal**. The transport arm itself is **unmeasured** (its run voided; DO's own assessment is that it can only win when the copy engines are contended and the SMs are idle).
