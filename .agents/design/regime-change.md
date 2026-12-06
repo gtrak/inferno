@@ -39,3 +39,25 @@ chosen with that in mind.
 
 **Broken instrument on main:** `perfbench --scenario moe --layer 0` → `MoE block failed: an index was past the end`, at 4,096 and 448 ids, both `warmup-failed`. Acceptance for the host term comes from
 `kernel_audit.zig:428`'s `host launch time N us`, which reports the term positively rather than by subtraction.
+
+## Decision 2 — the bandwidth arithmetic forbids materialised int8 weights, and it decides the card count
+Measured inputs: **40.7 GB** of expert fetch per 4,096-token chunk (lane DK), **7.11 GB/s** per PCIe slice (measured), four slices. Nothing below is a projection; it is
+division.
+
+| weights as stored | cards | aggregate BW | fetch time/chunk | fetch-bound prefill |
+|---|---:|---:|---:|---:|
+| **FP4 (4-bit)** | 1 | 7.11 GB/s | 5.72 s | **716 t/s** |
+| **FP4 (4-bit)** | 4 | 28.44 GB/s | 1.43 s | **2,862 t/s** |
+| int8 (requant in memory) | 1 | 7.11 GB/s | 11.45 s | 358 t/s |
+| int8 (requant in memory) | 4 | 28.44 GB/s | 2.86 s | **1,431 t/s** |
+
+Basalt's **2,298 t/s** needs **1.78 s** per chunk: **22.8 GB/s** with FP4 weights (3.2 slices), **45.7 GB/s** with int8 weights (**6.4 slices — we have four**).
+
+**Two conclusions, both forced:**
+1. **Weights stay 4-bit in memory.** The requant to int8 must happen **inside the kernel**, per tile, in registers or shared — never materialised. Materialising doubles the bytes and
+   makes the target arithmetically unreachable on this machine, no matter how good the kernel is.
+2. **Beating 2,298 t/s needs all four PCIe slices.** One card's fetch floor is **716 t/s** — real (7.5× today's 95) but not basalt. The four cards are needed as **aggregate
+   bandwidth**, not as compute parallelism: every slice must serve expert fetches.
+
+So the order is: single-card structure and kernels first (it is where correctness and the per-token cost live), and **the four-card bandwidth structure is the prefill target's
+prerequisite, not an optimisation on top of it.** "Single-GPU first" was right for structure and wrong as a statement about where the prefill number comes from.
