@@ -12,6 +12,14 @@
 set -u -o pipefail
 lock=/tmp/inferno-gpu.lock
 limit="${INFERNO_GPU_WAIT:-1800}"
+
+# A *probe* must not block for half an hour. Passing `true` (or any no-op) as the
+# command, or asking explicitly, gets a short wait so a lane can decide "not now"
+# and go and do work that does not need the box. DK lost four minutes of a
+# two-hour budget parked in `gpu-lock.sh true` before this existed.
+if [ "${1:-}" = "true" ] || [ "${1:-}" = ":" ]; then
+  limit="${INFERNO_GPU_WAIT:-5}"
+fi
 card=""
 
 # `--card N` claims ONE card instead of the whole box, so four independent lanes
