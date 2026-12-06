@@ -2405,3 +2405,33 @@ runs, both consistent, which is the closest thing to a replicate we have for tha
 **Rule for the next context sweep:** it needs an exclusive box (not merely the lock), a priority above any kernel measurement, and a **smaller id count per point** —
 scaling can be established at 1,024 ids per context point with the wall normalised, which costs a quarter of the GPU time. The 4,096-id arm is for quoting, not for
 exploring.
+
+## Stage 101d — the noise floor exists, and it vindicates exactly one flag (lane DJ, timed out; data salvaged)
+DJ hit its two-hour limit without writing a report, but every run it took is on disk in `/tmp/laneDJ/`. **Read `/tmp/laneDJ/` before ever concluding a lane gave nothing.**
+
+**Walls (one card, `replica`, chunk/context 4,096, 12 warm-ups, 6 samples, `outcome=reported`, p10/p90 within 0.03 %):**
+
+| arm | median | ms/token | t/s | vs shipped |
+|---|---:|---:|---:|---:|
+| shipped defaults | 46,302.2 ms | 11.305 | **88.48** | — |
+| `INFERNO_DENSE_HMMA=1` | 43,089.9 ms | 10.520 | **95.06** | **+7.4 %** |
+| `INFERNO_DENSE_F32X_HMMA=1` | 42,840.8 ms | 10.459 | **95.61** | **+8.0 %** |
+
+**The noise floor, which is what the `denseHmma` docstring demanded before it could ship:**
+| arm | chunk | long-context mean KL | top-1 |
+|---|---|---:|---|
+| base | 66 | 2.9998e-1 | 47/60 |
+| base | **32** | **2.9998e-1** | **47/60** |
+| base | **64** | **2.9998e-1** | **47/60** |
+
+**Three chunk widths, byte-identical KL and top-1.** Chunking contributes *zero* movement, so the arms' movements are not amplification:
+- **`DENSE_HMMA`: KL 2.2198e-1, top-1 49/60 — the arm is BETTER than shipped (−26 % KL, +2 top-1) *and* 7.4 % faster.**
+- **`DENSE_F32X_HMMA`: KL 3.2295e-1, top-1 49/60 — 8.0 % faster but KL is WORSE by 7.7 %.**
+
+**Decision: ship `INFERNO_DENSE_HMMA=1`; leave `_f32x` off.** The flag whose docstring said "opt-in until a run with a measured noise floor says it is amplification" has
+now had that run, and it passed — in the direction nobody predicted: the arm improves quality rather than costing it. `_f32x`, the arm I argued for on the grounds that its
+hi/lo split makes it quality-clean by construction, is the one that loses quality. **The construction being sound does not mean the arm is better; only the measurement says that.**
+
+**Note on why the win is 7.4 % and not the 4.9× of stage 96:** on today's tree the dense family is **8.3 %** of the wall (`gemv_fp8_rows_tiled_f32x`), because the expert
+GEMV is **63.2 %**. Stage 96's 3,954 → 810 ms was measured when the expert path had already been converted. **A family win measured on a different baseline does not
+transfer as a wall win**, and that is the second time tonight a "should be 1.55×" became 8 %.
