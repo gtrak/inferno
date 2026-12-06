@@ -5097,10 +5097,18 @@ pub const Model = struct {
     /// 49/60). Both are inside the spread `plan.md` 7i records for this
     /// parameter - one 1-ulp residual perturbation moves the logits by 1.109 and
     /// the natural top-1 to 8/10, and the reference differs from itself by 0.149
-    /// rms at row 4 - but a KL that moved is a KL that moved, so the arm stays
-    /// opt-in until a run with a measured noise floor says it is amplification.
+    /// rms at row 4 - but a KL that moved is a KL that moved, so the arm stayed
+    /// opt-in until a run with a measured noise floor said it was amplification.
+    /// **That run happened (stage 101d) and it came back the other way.** Three
+    /// chunk widths on the unchanged arm - 66, 32 and 64 tokens - give
+    /// byte-identical long-context KL 2.9998e-1 and top-1 47/60, so chunking
+    /// contributes no movement at all; the arm itself measures KL 2.2198e-1 and
+    /// top-1 49/60, i.e. **better than shipped**, and 7.4 % faster (46,302 ->
+    /// 43,090 ms at chunk 4,096 on one card). It ships on. Its sibling
+    /// `denseF32xHmmaEnabled` is 8.0 % faster but measures KL 3.2295e-1, worse
+    /// by 7.7 %, and stays off.
     fn denseHmmaEnabled() bool {
-        const value = std.posix.getenv("INFERNO_DENSE_HMMA") orelse return false;
+        const value = std.posix.getenv("INFERNO_DENSE_HMMA") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
