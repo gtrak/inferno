@@ -2354,3 +2354,8 @@ at 888,832 B/token, plus dense and KV, on a 15.4 GiB card). The loader's **defau
 **Gate: `tier FULL`, exit 0 on a quiet box** (187 s core with guard bands, 340 s real-checkpoint, `cargo test --workspace` green, 4 devices, invariants green) — verified by the lane and re-verified by me after applying (816 insertions, 7 files).
 
 **The lesson, and it is mine:** "a red gate on a test that polices X" is not evidence that X is broken. Both times tonight my reading of *which* assertion fired was wrong (the `vram_below_resident_set` false regression, and these two), and both times the lane's own instrumentation was the only thing that could distinguish a resource refusal from a code defect.
+
+> **PEAK CORRECTION (2026-12-05, lane DG).** Every "% of peak" below is derived from stage 89's register-resident probes (FP8 45.9 TFLOP/s,
+> BF16 32.9). cuBLASLt on this box reaches **194.8–205.8 TFLOP/s FP8** and **54.1–56.5 BF16** on our own shapes, so the probes were not ceilings and
+> the true fractions are **3–4× lower** than stated (our FFMA tile is 2.6 % of the FP8 library rate, not 11 %; 38× behind, not 10×). See
+> `.agents/design/peak-rebase-2026-12-05.md`. Read every earlier percentage with that divisor.

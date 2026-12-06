@@ -1369,3 +1369,129 @@ fn load_greedy_ids(allocator: std.mem.Allocator) !GreedyIds {
 
 /// Directory of the golden fixtures, injected by `core/build.zig`.
 const fixtures_directory: []const u8 = @import("fixtures_dir").path;
+
+// ---------------------------------------------------------------------------
+// Off-the-shelf GEMM validation (I-138)
+//
+// The policy (`.agents/design/off-the-shelf-policy.md` §2.4) refuses a library
+// component without "bit-exactness or a dtype-derived tolerance against
+// `core/src/ref/`, with the tolerance's reason - never a blanket 1e-6, never
+// `it's a library`". This is that check for a cuBLASLt FP8/BF16 GEMM whose
+// operands are the checkpoint's own bytes and whose per-output-row f32 scales
+// are applied afterwards.
+//
+// The fixture can only be produced by the library call itself, which has no
+// place inside the Zig core, so `bench.cu` in the I-138 lane writes it and the
+// test skips when `INFERNO_GEMM_FIXTURE` is unset. Files: `act_in.f32` and
+// `weight_in.f32` (the operands as the checkpoint stores them, widened exactly
+// to f32 - an E4M3 code and a bf16 word are both exactly representable),
+// `row_scale.f32`, `cublas_out.f32` (the library's f32 product with the row
+// scale applied) and `meta.txt` (`rows cols in_features dtype`).
+
+/// Reads one little-endian `f32` array of `count` elements from `directory`.
+fn readF32Fixture(allocator: std.mem.Allocator, directory: []const u8, name: []const u8, count: usize) ![]f32 {
+    var path_buffer: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ directory, name });
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    const bytes = try allocator.alloc(f32, count);
+    errdefer allocator.free(bytes);
+    const raw = std.mem.sliceAsBytes(bytes);
+    const read = try file.readAll(raw);
+    if (read != raw.len) return error.ShortFixture;
+    return bytes;
+}
+
+// The library's product of the checkpoint's bytes against this reference.
+//
+// Two arms, because the two dtypes have different exactness:
+//
+// * **E4M3 in, f32 out is bit-exact and that is provable, not lucky.** An
+//   E4M3 value has a 4-bit significand, so the product of two E4M3 values has
+//   at most 8 significant bits and is exact in f32; every partial sum of such
+//   products over these magnitudes also stays inside f32's 24-bit significand,
+//   so **no accumulation order can change a bit** - tensor-core split-k, our
+//   lane-strided FFMA tile and this reference's eight-lane `dot` all land on
+//   the same value. The test therefore asserts equality, which is strictly
+//   stronger than a tolerance.
+// * **bf16 in, f32 out is toleranced**, because a bf16 product has 16
+//   significant bits and a sum of 2,560 of them may round. The bound is
+//   `gamma_k = k * 2^-24` times `sum_i |a_i * w_i|` - the standard f32
+//   accumulation bound, order-independent and derived from the dtype of the
+//   *accumulator*, not from a magic constant. It is deliberately loose
+//   (~1e-4 here); the measured error is two orders tighter.
+test "an off-the-shelf GEMM matches the reference at the checkpoint's bytes" {
+    const allocator = std.testing.allocator;
+    const directory = std.posix.getenv("INFERNO_GEMM_FIXTURE") orelse return error.SkipZigTest;
+
+    var meta_buffer: [128]u8 = undefined;
+    const meta_path = try std.fmt.bufPrint(&meta_buffer, "{s}/meta.txt", .{directory});
+    const meta_file = try std.fs.cwd().openFile(meta_path, .{});
+    defer meta_file.close();
+    const meta_len = try meta_file.readAll(&meta_buffer);
+    var fields = std.mem.tokenizeAny(u8, meta_buffer[0..meta_len], " \n");
+    const rows = try std.fmt.parseInt(u32, fields.next().?, 10);
+    const out_features = try std.fmt.parseInt(u32, fields.next().?, 10);
+    const in_features = try std.fmt.parseInt(u32, fields.next().?, 10);
+    const dtype = fields.next().?;
+    assert(rows > 0 and out_features > 0 and in_features > 0);
+
+    const shape = ops.MatmulShape{
+        .rows = rows,
+        .in_features = in_features,
+        .out_features = out_features,
+    };
+    const act = try readF32Fixture(allocator, directory, "act_in.f32", @as(usize, rows) * in_features);
+    defer allocator.free(act);
+    const weight = try readF32Fixture(allocator, directory, "weight_in.f32", @as(usize, out_features) * in_features);
+    defer allocator.free(weight);
+    const scale = try readF32Fixture(allocator, directory, "row_scale.f32", out_features);
+    defer allocator.free(scale);
+    const library = try readF32Fixture(allocator, directory, "cublas_out.f32", @as(usize, rows) * out_features);
+    defer allocator.free(library);
+
+    const reference = try allocator.alloc(f32, library.len);
+    defer allocator.free(reference);
+    ops.matmul(act, weight, reference, shape);
+
+    // Largest |error|, and the accumulation bound the tolerance comes from.
+    var worst: f64 = 0.0;
+    var sum_abs_worst: f64 = 0.0;
+    var mismatches: usize = 0;
+    for (0..rows) |row| {
+        for (0..out_features) |column| {
+            const index = row * out_features + column;
+            const expected = reference[index] * scale[column];
+            const got = library[index];
+            const difference = @abs(@as(f64, got) - @as(f64, expected));
+            if (difference > worst) worst = difference;
+            if (@as(u32, @bitCast(got)) != @as(u32, @bitCast(expected))) mismatches += 1;
+
+            var sum_abs: f64 = 0.0;
+            const act_row = act[row * in_features ..][0..in_features];
+            const weight_row = weight[column * in_features ..][0..in_features];
+            for (act_row, weight_row) |a, w| sum_abs += @abs(@as(f64, a) * @as(f64, w));
+            sum_abs *= @abs(@as(f64, scale[column]));
+            if (sum_abs > sum_abs_worst) sum_abs_worst = sum_abs;
+        }
+    }
+
+    std.debug.print(
+        "off-the-shelf GEMM {s} {d}x{d}x{d}: worst |err| {e:.3}, bit mismatches {d}/{d}\n",
+        .{ dtype, rows, out_features, in_features, worst, mismatches, library.len },
+    );
+
+    if (std.mem.eql(u8, dtype, "fp8")) {
+        try std.testing.expectEqual(@as(usize, 0), mismatches);
+        try std.testing.expectEqual(@as(f64, 0.0), worst);
+    } else {
+        try std.testing.expect(!std.mem.eql(u8, dtype, "fp8"));
+        const gamma_k: f64 = @as(f64, @floatFromInt(in_features)) * 0x1p-24;
+        const bound = gamma_k * sum_abs_worst;
+        std.debug.print(
+            "  bound (k * 2^-24) * max sum|a*w| = {e:.3} at k = {d}: worst |err| = {e:.3} ({d:.1}% of the bound)\n",
+            .{ bound, in_features, worst, 100.0 * worst / bound },
+        );
+        try std.testing.expect(worst <= bound);
+    }
+}
