@@ -1703,6 +1703,19 @@ pub const ExpertTier = struct {
         assert(tier.geometry.slab_bytes > 0);
         assert(lane_count > 1);
 
+        // The transport and its kernels start unset, and **these cannot come
+        // from the field defaults on the struct**: both constructors build a
+        // tier as `var tier: ExpertTier = undefined` and then assign field by
+        // field, and a default belongs to a struct literal, not to that. Left
+        // unset, the `?fetch.Kernels` tag reads as `Some` out of the poison
+        // pattern and `deinit` unloads module handle `0xaaaaaaaaaaaaaaaa`,
+        // which is a SIGSEGV inside `cuModuleUnload` after the last sample and
+        // before the report — the `perfbench` teardown crash.
+        tier.transport = .copy_engine;
+        tier.fetch_kernels = null;
+        assert(tier.transport == .copy_engine);
+        assert(tier.fetch_kernels == null);
+
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
         tier.assembled_fetches = 0;
@@ -1940,6 +1953,12 @@ pub const ExpertTier = struct {
 
     pub fn deinit(tier: *ExpertTier, allocator: std.mem.Allocator) void {
         assert(tier.pool.bytes >= tier.geometry.slab_stride_bytes);
+        // The kernels and the transport are set together, in `initPipeline`,
+        // and this is the assertion that makes an unwritten pair loud: a
+        // `?Kernels` tag read out of the poison pattern used to reach
+        // `cuModuleUnload` with `0xaaaaaaaaaaaaaaaa` and take the process down
+        // inside the driver, after the measurement and before its report.
+        assert((tier.transport == .sm_kernel) == (tier.fetch_kernels != null));
 
         tier.swap.deinit(allocator);
         tier.deinitPipeline();
