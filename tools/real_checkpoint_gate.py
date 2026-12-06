@@ -369,6 +369,45 @@ def run_one(name: str, directory: pathlib.Path) -> None:
             print("real checkpoint: %s: %s" % (name, line), flush=True)
 
 
+def _lock_held_by_another() -> bool:
+    """True when a lane other than our own ancestry holds /tmp/inferno-gpu.lock.
+
+    A gate is a measurement. Stage 100's five `kernels.moe.*` failures were a
+    co-tenant's 15.9 GB resident set, not a defect; I-079 produced a false
+    revert the same way. The lock is the only signal that the box is ours, and
+    an ignored lock is worse than none, so this refuses rather than measures.
+    """
+    lock = pathlib.Path("/tmp/inferno-gpu.lock")
+    if not lock.exists():
+        return False
+    holders: list[int] = []
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fds = (entry / "fd").iterdir()
+            for fd in fds:
+                try:
+                    if fd.resolve() == lock.resolve().parent / lock.name:
+                        holders.append(int(entry.name))
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    if not holders:
+        return False
+    mine, pid = set(), os.getpid()
+    while pid > 1:
+        mine.add(pid)
+        try:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return all(holder not in mine for holder in holders)
+
+
 def main() -> int:
     found = discover()
     if not found:
@@ -432,4 +471,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if _lock_held_by_another():
+        print(
+            "real_checkpoint_gate: the measuring lock is held by another lane; "
+            "refusing to measure beside it. Wrap this in tools/gpu-lock.sh.",
+            file=sys.stderr,
+        )
+        sys.exit(67)
     sys.exit(main())
