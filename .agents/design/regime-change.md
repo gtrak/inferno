@@ -1,0 +1,26 @@
+# Regime change: a device-paced int8 engine. The old structure is not a base to improve.
+
+User, 2026-12-06: *"I'm after regime change. I literally don't care about what's already been written."*
+
+## What is thrown away
+- **The host-paced forward.** 87,179 launches per 4,096-token chunk, 48 synchronous per-layer round trips, a routing decision that leaves and re-enters the device.
+- **The per-family GEMV zoo.** `gemv_nvfp4_f32_split_rows`, `gemv_fp8_rows_tiled`, `_f32x`, `gemv_fp8_rows_hmma*` — eight shapes, each capped by its own shape, 76 % of the wall in the largest one.
+- **The four-rank scaffolding** wrapped around a path that measures as a replica (`11.2999` one card against `11.3026` four).
+- **The env-var default dance.** A structure where the shipped configuration is a footnote to the measured one.
+
+## What survives, because it is measurement rather than structure
+`core/src/ref/` (the fp32 oracle), the KLD gate in basalt's units, `real_quality`'s gated arms, the ledger with ids/hash/chunk provenance, `tools/gpu-lock.sh`, the checkpoint layout knowledge, `tools/invariants.py`.
+
+## The new engine
+1. **One dispatch authority, on the device.** One launch (or one captured graph) per forward. The expert work queue, the routing decision and the slab prefetch all live on the device; the host issues work and collects a result. A per-forward wall must not depend on the token count through the *host*.
+2. **One matmul family, quantisation-parameterised.** int8 × int8 → int32 with a per-block float scale applied after — the same kernel serves decode (M=1, integer dot) and prefill (M batched, `mma.sync.aligned.m16n8k32...s8.s8.s32`). Shapes differ by tile, not by kernel identity.
+3. **Weights: NVFP4 → int8 at load, losslessly** (an e2m1 magnitude ×2 is an integer), scale factored out. **Activations: int8 per 32-block** — the only lossy step, and the competitor's own.
+4. **Expert streaming as a device pipeline.** A prefetch ring the device drives, so the 7.11 GB/s slice stays saturated without the host in the loop. Streaming is the physical constraint (63.3 GiB of experts against a 16.6 GB card) and the engine is built around it rather than on top of a residency story.
+5. **KV int8 with per-block scales**, measured against bf16 on the KLD gate before it ships.
+6. **Targets are measured, not projected.** Success is: prefill ≥ 4× the current 10.52 ms/token, decode ≥ 4× the current 70.73 ms/token, KLD at or below basalt's 0.05568, all on one card. Anything less is not a regime change.
+
+## Non-negotiables
+- Every number carries ids, hash, chunk, context and `warmup 12`; voids are reported as voids.
+- `ref/` is the oracle; integer paths must be bit-identical where the arithmetic makes that possible.
+- A gate to `tier FULL` before anything is called done.
+- **No projection is quoted as a result.** This document exists because six projections in one night were wrong in the optimistic direction; the new engine is measured step by step or not claimed at all.
