@@ -24,3 +24,18 @@ User, 2026-12-06: *"I'm after regime change. I literally don't care about what's
 - `ref/` is the oracle; integer paths must be bit-identical where the arithmetic makes that possible.
 - A gate to `tier FULL` before anything is called done.
 - **No projection is quoted as a result.** This document exists because six projections in one night were wrong in the optimistic direction; the new engine is measured step by step or not claimed at all.
+
+## Decision 1 — how the fetch stops needing the route (lane DO, 2026-12-06)
+**Shipped: device-initiated fetch (C).** A fetch kernel reads pinned host slabs into VRAM off a device work queue, so the host is not the fetch engine and `route_ids` loses its last shipped
+consumer. Approved as the structure; (B) — a device-written request ring the host consumes without a sync — is **rejected** because deleting the synchronise while still consuming the value is a
+re-spelling, not a deletion.
+
+**Interim: address-ordered iteration (A), prefill only**, gated on a *measured* fetch-set comparison (the estimate and the measurement disagree: 14,695 slabs ≈ 40 GB measured at chunk 4,096 against
+512 owners × 48 layers × 2.7 MB ≈ 66 GB by arithmetic) and **never at decode**, where it is 51× the fetch. The policy threshold is encoded, not assumed.
+
+**The finding that matters more than the choice:** the fetch pool is **10 slabs** because `loaded.zig:3496` sizes it as `min(free/stride, top_k)` and the arena leaves ~40 MB free after load. A
+streaming engine must **reserve its pool deliberately** and state the number; what is left over after the arena claims the card is not a policy. Int8 weights double the slab bytes, so the reserve is
+chosen with that in mind.
+
+**Broken instrument on main:** `perfbench --scenario moe --layer 0` → `MoE block failed: an index was past the end`, at 4,096 and 448 ids, both `warmup-failed`. Acceptance for the host term comes from
+`kernel_audit.zig:428`'s `host launch time N us`, which reports the term positively rather than by subtraction.
