@@ -8,39 +8,48 @@ Neither aim needs FP4. Every number below is a saving in the *device* board meas
 `INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_TOKENS=4096` at chunk 4,096 — 6,392 ms of
 sampled device time in a 12,935 ms instrumented forward, **36,421 launches per chunk**.
 
-## The board at 4,096 tokens, per token (corrected — the 512-token board over-stated expert headroom ~2x)
+## CORRECTION (2026-12-07): the wall is kernel-bound, not host-bound
 
-Audit measured on `c013f0d`; device ms scaled from the instrumented forward (12,935 ms) to the clean
-wall (10,406.027 ms), so these are device time, not wall.
+R1 measured the seam before writing the change and refuted the premise behind it. Three
+independent numbers, same tree, chunk 4,096:
 
-| family | µs/token | ceiling already measured on this card |
-|---|---:|---|
-| `moe_grouped_dequant_hmma` | **294** | 10.4 TF/s = **57 %** of the 18.1 bf16 tile (only ~1.7x left) |
-| `ew_hyper_mma_bf16` | **241** | 5.8 TF/s of `mma` = 32 % of 18.1 (2-3x left) |
-| `gdn_prefill` | **214** | 0.93 TF/s = **3.9 %** of the 23.7 FFMA peak; 88 % contraction (3-4x left) |
-| `attn_prefill_mma` | 115 | 3,072 launches at 0.19 ms |
-| `gemv_q8_rows_mma_staged` | 110 | 5.2 ms/launch, 10.4 TF at the pure shape |
-| `gemv_q8_rows_mma_staged_f32x` | 50 | — |
-| `ple_project_bf16_tiled` | 27 | 10x off its 1.42 ms roofline |
-| scatter / quantize / gather / inject / indexer / dense-f32 / silu / convert / combine / scores | ~143 | mostly launch-shaped |
-| **device total** | **1,210** | |
-| **non-device (wall − device)** | **1,331** | of which **`route_ids` = 814 µs/token** |
+1. **`copy 2-3 us/layer`** - the D2H *issue* is free. The 69.6 ms is entirely
+   `cuStreamSynchronize`.
+2. **`sync 69.6 ms < device span 213.4 ms` on 47 of 48 layers** - the host never catches the GPU
+   at that readback; the wait happens *inside* device execution.
+3. **NVML: SM residency 99.4 % [98.9, 99.6], gpu busy 10.378 s of a 10.444 s wall** - total device
+   idle over the forward is **<= ~0.1 s (1.1 %)**.
 
-**So the wall is 48 % non-device, and one copy site is 61 % of that.** That is the plan's real
-shape: R1 and R2 are scheduling, R3 and R4 are kernels, and only R5 is amortisation.
+So the 3,334.6 ms of host block is **fully overlapped**, and the "48 % non-device" figure in the
+previous revision of this file is **withdrawn**: it came from counting only *recorded kernel time*
+(6,392 ms) against the wall, which is not the same as device busy time.
 
-## Ladder (revised against the corrected board)
+**And the "63.5 % SM-busy" reading was mine, and it was wrong.** `utilization.gpu` / issue-slot
+occupancy at 63.5 % with **99.4 % residency** means the kernels are **memory- and latency-bound**,
+not host-starved: the SM has a kernel resident but is not issuing every cycle. That is a different
+disease with a different cure - bytes per FLOP, tile reuse, warps per block - and no amount of host
+reordering touches it.
 
-| rung | target | from | what lands | judge |
-|---|---|---|---|---|
-| **R1** | 394 → **579** | 2,541 | route readback off the critical path (−814) | wall `< 1.73 ms/token` |
-| **R2** | 579 → **800** | 1,727 | the rest of the non-device term (−517: fetch exposure, launch gaps) + `moe_convert_f32` folding (16,396 launches) | wall `< 1.25 ms/token` |
-| **R3** | 800 → **~980** | 1,250 | hyper to 12+ TF (−124), gdn FFMA → HMMA (−106) | wall `< 1.02 ms/token` |
-| **R4** | 980 → **~1,330** | 1,020 | expert to 80 % of ceiling (−84), attention grouped (−60), dense to price (−40), small families (−80) | wall `< 0.75 ms/token` |
-| **R5** | 1,330 → **2,000** | 750 | occupancy (card 0 63.5 % → 90 %), chunk 16,384 amortisation, fill floor | wall `< 0.50 ms/token` |
+### So the board stands as measured, and the levers are the kernels
 
-Each rung: one work item, one card, patch → gate → **foreground wall against the rung's number** →
-commit or reject. Quality gate unchanged: **KLD ≤ 0.05568**, we sit at 0.05462.
+| family | us/token | measured rate | ceiling | headroom |
+|---|---:|---|---|---|
+| `moe_grouped_dequant_hmma` | 294 | 10.4 TF | 18.1 bf16 | 1.7x |
+| `ew_hyper_mma_bf16` | 241 | 5.8 TF of `mma` | 18.1 | 2-3x |
+| **`gdn_prefill`** | **214** | **0.93 TF = 3.9 % of FFMA** | 23.7 (or HMMA) | **3-6x** |
+| `attn_prefill_mma` | 115 | 3,072 launches | - | 1.5-2x |
+| `gemv_q8_rows_mma_staged` | 110 | 10.4 TF at the pure shape | 18.1 | 1.7x |
+| 11 smaller families | ~176 | mixed | - | 1.5-3x |
+
+### Ladder (revised, kernel-bound)
+
+| rung | target | what lands |
+|---|---|---|
+| **R1** | ~~394 -> 579~~ **closed** | route readback: measured fully overlapped, nothing to recover |
+| **R2** | 394 -> **~460** | gdn FFMA -> HMMA (-214 -> ~80) and hyper to 12+ TF (-241 -> ~120) |
+| **R3** | 460 -> **~600** | expert to 80 % of ceiling (-84), attention grouped (-60), dense to price (-40) |
+| **R4** | 600 -> **~800** | the 11 small families + `moe_convert_f32`'s 16,396 launches |
+| **R5** | 800 -> **2,000** | memory traffic per FLOP: tile reuse, chunk 16,384, occupancy 63.5 % -> 90 % |
 
 ## What would falsify this plan
 
