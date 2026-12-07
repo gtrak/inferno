@@ -128,6 +128,24 @@ Two idiom traps worth keeping: **`cp.async.wait_group 1` does not wait when exac
 outstanding** (the last k chunk was read before it landed, 5.7e-2 wrong), and a prologue that
 issues the next slab before the first `wait_group` reads uninitialised shared.
 
+
+### The expert tile is neither dequantisation- nor occupancy-bound (measured 2026-12-07)
+
+| hypothesis | test | result |
+|---|---|---|
+| dequantisation (weight bytes re-expanded per tile) | block 32 -> 64 rows, halving re-expansion 4.1 -> 2.3 | **neutral**, +0.11 % (inside p10/p90) |
+| occupancy (4 warps/SM, one block per SM at 63,552 B) | 128 -> 256 threads, same tile | **neutral**, -0.10 % (inside p10/p90) |
+| launch latency | already known: 0.61 us/block against the grouped form's 0.55 | ruled out earlier |
+
+So `moe_grouped_dequant_hmma` sits at **10.4 TFLOP/s** with both cheap explanations excluded, and
+the remaining suspects are the widening ALU in the inner loop (one table lookup and two shifts per
+weight byte, competing with MMA issue) and the 40 barrier stages of a 2,560-deep contraction across
+4-8 warps. Tickled, not measured. **294 us/token stands, and it is 57 % of the ceiling.**
+
+Two slots spent on it tonight for two negatives - worth recording as the shape of the remaining
+work: the expert tile is a *kernel rewrite* question (fuse the widen into a producer, or stage the
+whole 2,560-deep strip once per expert), not a knob.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
