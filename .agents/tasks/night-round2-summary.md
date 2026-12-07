@@ -74,6 +74,36 @@ the dispatch prefers it only from two token tiles up.
 - **The int8 `Q8_1` expert arm** cannot meet the bar at any grid: `m8n8k16` sums 16
   products into one int32 accumulator, so a per-8 scale is inexpressible.
 
+
+## The structural measurement (2026-12-07, for later — single-card first)
+
+Per-card utilisation sampled at 200 ms across a full 6-sample wall at chunk 4,096,
+`main` = `c013f0d`, 394 t/s:
+
+| card | SM util mean | max | samples > 5 % | mean power |
+|---|---:|---:|---:|---:|
+| **0** | **63.5 %** | 100 % | 642 / 842 | 55 W |
+| 1 | 1.3 % | 100 % | 55 / 842 | 6 W |
+| 2 | 0.7 % | 70 % | 54 / 842 | 14 W |
+| 3 | 1.0 % | 98 % | 54 / 842 | 16 W |
+
+**Compute is single-card.** All four cards hold ~16.5 GiB of sharded weights, but
+cards 1-3 are idle apart from fetch bursts. So **394 t/s IS the single-card
+number**, and the three idle cards are a ~4x structural lever that is deliberately
+*after* single-card parity.
+
+Two consequences worth remembering:
+
+1. **Per card, we are not 6x behind basalt — we are 1.45x.** Basalt's pp16k 2,298 t/s
+   over 4 devices is **574 t/s/card** (and 3,882 over 232k is 970/card). We are at
+   **394, i.e. 69 % of basalt's per-card rate**, on one card.
+2. **Card 0's SM util is 63.5 %, not 95 %+.** A single-card wall of 2.541 ms/token
+   with the only compute device at 63.5 % means ~1.5x is available from latency and
+   dispatch bubbles *before* any kernel reaches its tile ceiling.
+
+So the path is: single card to >= 574 t/s (the near-term list lands ~580), then
+expert-parallel across the three idle cards for the structural win.
+
 ## What I would do next, in order
 
 1. **Flip the dense arm** if its KLD arm lands at or under 0.05568 — it is 14.5 % of the wall and
