@@ -51,6 +51,8 @@ const name_rope_apply_q = "ew_rope_apply_q";
 const name_hyper_mix = "ew_hyper_mix";
 const name_hyper_mix_bf16 = "ew_hyper_mix_bf16";
 const name_hyper_mix_bf16_tiled = "ew_hyper_mix_bf16_tiled";
+const name_hyper_gemm_bf16 = "ew_hyper_gemm_bf16";
+const name_hyper_mma_bf16 = "ew_hyper_mma_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
@@ -351,6 +353,8 @@ pub const Kernels = struct {
     hyper_mix: kernel.Function,
     hyper_mix_bf16: kernel.Function,
     hyper_mix_bf16_tiled: kernel.Function,
+    hyper_gemm_bf16: kernel.Function,
+    hyper_mma_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -382,6 +386,8 @@ pub const Kernels = struct {
             .hyper_mix = entry.hyper_mix,
             .hyper_mix_bf16 = entry.hyper_mix_bf16,
             .hyper_mix_bf16_tiled = entry.hyper_mix_bf16_tiled,
+            .hyper_gemm_bf16 = entry.hyper_gemm_bf16,
+            .hyper_mma_bf16 = entry.hyper_mma_bf16,
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
@@ -395,6 +401,12 @@ pub const Kernels = struct {
         try kernels.hyper_mix_bf16.setDynamicSharedBytes(maxHyperSharedBytes());
         try kernels.hyper_mix_bf16_tiled.setDynamicSharedBytes(
             maxHyperTiledSharedBytes(),
+        );
+        try kernels.hyper_gemm_bf16.setDynamicSharedBytes(
+            maxHyperGemmSharedBytes(),
+        );
+        try kernels.hyper_mma_bf16.setDynamicSharedBytes(
+            maxHyperMmaSharedBytes(),
         );
         assert(kernels.module.handle != null);
         return kernels;
@@ -421,6 +433,8 @@ const EntryPoints = struct {
     hyper_mix: kernel.Function,
     hyper_mix_bf16: kernel.Function,
     hyper_mix_bf16_tiled: kernel.Function,
+    hyper_gemm_bf16: kernel.Function,
+    hyper_mma_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -446,6 +460,8 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_mix = try module.function(name_hyper_mix),
         .hyper_mix_bf16 = try module.function(name_hyper_mix_bf16),
         .hyper_mix_bf16_tiled = try module.function(name_hyper_mix_bf16_tiled),
+        .hyper_gemm_bf16 = try module.function(name_hyper_gemm_bf16),
+        .hyper_mma_bf16 = try module.function(name_hyper_mma_bf16),
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
@@ -607,6 +623,212 @@ fn maxHyperTiledSharedBytes() u32 {
         .tokens = hyper_tile_tokens,
         .hidden = 2560,
         .streams = 4,
+        .lowrank = 320,
+    });
+}
+
+/// Tokens one `ew_hyper_gemm_bf16` block owns, mirrored from `elementwise.cu`:
+/// `hg_token_warps * hg_tokens_per_warp`, which is the reuse one fetched weight
+/// row gets. It is twice the tiled block's, on the same 256 threads.
+const hyper_gemm_tokens: u32 = 16;
+
+/// Output rows one GEMM block covers per `down` pass, from the same kernel:
+/// `hg_row_warps * hg_rows_per_warp`.
+const hyper_gemm_rows: u32 = 32;
+
+/// Columns of `hidden` one row group owns in the GEMM block's `up` phase, from
+/// the same kernel: `hg_up_window`.
+const hyper_gemm_up_window: u32 = 8;
+
+/// Row groups the GEMM block has, which the `up` phase lays out one per stream.
+const hyper_gemm_row_warps: u32 = 4;
+
+/// Contraction depth of one shared-memory stage, from the same kernel.
+///
+/// It divides both `hidden` and `lowrank` at the checkpoint's shape, and it
+/// must: a stage is a whole tile of a weight row, so a straddling tail would
+/// read past the end of the row and accumulate products of whatever follows it.
+/// `hg_tile_k` 128 does not divide 320, which is why this is 64.
+const hyper_gemm_tile_k: u32 = 64;
+
+/// Whether `shape` has the geometry `ew_hyper_gemm_bf16` is built for.
+///
+/// Every condition here is an `assert` in the kernel: the block owns
+/// `hyper_gemm_tokens` tokens with no tail, a stage divides both contraction
+/// lengths, one row group covers `hyper_gemm_up_window` columns of `hidden`,
+/// and the `up` phase gives one row group to each of `hyper_gemm_row_warps`
+/// streams.
+pub fn hyperGemmFits(shape: HyperShape) bool {
+    shape.check();
+    if (shape.streams != hyper_gemm_row_warps) {
+        return false;
+    } else {
+        assert(shape.streams == hyper_gemm_row_warps);
+    }
+    if (shape.tokens % hyper_gemm_tokens != 0) {
+        return false;
+    } else {
+        assert(shape.tokens >= hyper_gemm_tokens);
+    }
+    if (shape.hidden % hyper_gemm_tile_k != 0) {
+        return false;
+    } else {
+        assert(shape.hidden >= hyper_gemm_tile_k);
+    }
+    if (shape.hidden % hyper_gemm_up_window != 0) {
+        return false;
+    } else {
+        assert(shape.hidden >= hyper_gemm_up_window);
+    }
+    if (shape.lowrank % hyper_gemm_tile_k != 0) {
+        return false;
+    } else {
+        assert(shape.lowrank >= hyper_gemm_tile_k);
+    }
+    return shape.lowrank % hyper_gemm_rows == 0;
+}
+
+/// Floats of dynamic shared memory `ew_hyper_gemm_bf16` needs: the staged
+/// weight rows, the staged normalised tile, the low-rank vector of the block's
+/// tokens, the sigmoid mix weights of one h-window, the per-token scales and
+/// the reduction scratch.
+fn hyperGemmSharedBytes(shape: HyperShape) u32 {
+    shape.check();
+    const floats = hyper_gemm_rows * hyper_gemm_tile_k +
+        hyper_gemm_tokens * hyper_gemm_tile_k +
+        hyper_gemm_tokens * shape.lowrank +
+        shape.streams * hyper_gemm_tokens * hyper_gemm_up_window +
+        hyper_gemm_tokens * shape.streams +
+        reduction_scratch;
+    const bytes = floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Largest `ew_hyper_gemm_bf16` shared request, for the production shape.
+fn maxHyperGemmSharedBytes() u32 {
+    assert(hyper_gemm_tokens > 0);
+    return hyperGemmSharedBytes(.{
+        .tokens = hyper_gemm_tokens,
+        .hidden = 2560,
+        .streams = hyper_gemm_row_warps,
+        .lowrank = 320,
+    });
+}
+
+/// Tokens one `ew_hyper_mma_bf16` block owns: the M of one `m16n8k16`, mirrored
+/// from `elementwise.cu`. The block's warps divide the N side, not M.
+const hyper_mma_tokens: u32 = 16;
+
+/// Contraction depth of one staged chunk, from the same kernel.
+const hyper_mma_tile_k: u32 = 64;
+
+/// Output rows one `down` pass covers, from the same kernel: eight warps x five
+/// n8 tiles x 8 rows, i.e. the whole production low-rank width.
+const hyper_mma_down_rows: u32 = 320;
+
+/// bf16 of bank pad on each staged row and on each row of the low-rank matrix,
+/// from the same kernel: an unpadded row is a whole number of 128 B periods, so
+/// the eight `group` rows of a fragment read land on one shared bank.
+const hyper_mma_pad: u32 = 8;
+
+/// bf16 a staged row occupies: `hyper_mma_tile_k` of data plus the pad.
+const hyper_mma_row: u32 = hyper_mma_tile_k + hyper_mma_pad;
+
+/// Columns of `hidden` one `up` iteration covers across every stream, from the
+/// same kernel, and the warps that share one stream's window.
+const hyper_mma_up_columns: u32 = 64;
+const hyper_mma_groups: u32 = 2;
+
+/// n8 tiles of `mix_up` one warp accumulates: two warps per stream over a
+/// 64-column window is four each.
+const hyper_mma_tiles: u32 = hyper_mma_up_columns / (hyper_mma_groups * 8);
+
+/// Streams the `up` phase is laid out for: one stream per group of warps.
+const hyper_mma_streams: u32 = hyper_warps / hyper_mma_groups;
+
+/// Columns of the contraction the injection stages as f32, from the same
+/// kernel: it reuses the buffer `down`'s weight slab occupied.
+const hyper_mma_inject_k: u32 = 320;
+
+/// Whether `shape` has the geometry `ew_hyper_mma_bf16` is built for.
+///
+/// Every condition is an `assert` in the kernel: the four streams map one per
+/// warp group, a staged chunk divides both contraction lengths, a `down` pass is
+/// a whole multiple of the production low-rank slab, the `up` window divides
+/// `hidden`, and the injection's f32 staging divides the stream width. A shape
+/// that fails any of them keeps a f32 form.
+///
+/// The token count is **not** a condition: the block masks a partial tile, so a
+/// chunk of any length is one grid of `ceil(tokens / hyper_mma_tokens)` blocks
+/// and the tail of a prompt is not handed back to the tiled kernel.
+/// Whether the *dispatch* should prefer the tensor-core form over the FFMA and
+/// tiled ones.
+///
+/// **Two token tiles, not one.** `real_decode` asserts chunk-vs-incremental
+/// invariance at 16 tokens against 8+8 steps, and the tensor-core form's
+/// 8.5e-7 drift is enough to move a top-1 whose margin sits below that
+/// comparison's own noise floor (prompt B). A 4,096-token forward - the arm
+/// every wall is measured on - is unaffected, and a prompt's last chunk keeps
+/// the tiled form until there is an invariance argument for the one-tile case.
+/// This is a policy question, so it lives here rather than in `hyperMmaFits`,
+/// which stays a statement about geometry and stays true for a direct launch.
+pub fn hyperMmaPreferred(shape: HyperShape) bool {
+    shape.check();
+    return shape.tokens >= 2 * hyper_mma_tokens;
+}
+
+pub fn hyperMmaFits(shape: HyperShape) bool {
+    shape.check();
+    if (shape.streams != hyper_mma_streams) {
+        return false;
+    } else {
+        assert(shape.streams == hyper_mma_streams);
+    }
+    if (shape.hidden % hyper_mma_tile_k != 0 or
+        shape.hidden % hyper_mma_up_columns != 0)
+    {
+        return false;
+    } else {
+        assert(shape.hidden >= hyper_mma_up_columns);
+    }
+    if (shape.lowrank % hyper_mma_tile_k != 0 or
+        shape.lowrank % hyper_mma_down_rows != 0)
+    {
+        return false;
+    } else {
+        assert(shape.lowrank >= hyper_mma_down_rows);
+    }
+    return shape.hyper() % hyper_mma_inject_k == 0;
+}
+
+/// Bytes of dynamic shared memory `ew_hyper_mma_bf16` needs, in the order the
+/// kernel lays them out: the staged weight slab (or, for the injection, the same
+/// bytes as f32 activations), the sigmoid mix window, the per-token scales, the
+/// reduction scratch, the staged activation's two bf16 terms, and the low-rank
+/// vector's two bf16 terms.
+fn hyperMmaSharedBytes(shape: HyperShape) u32 {
+    shape.check();
+    const weights = hyper_mma_down_rows * hyper_mma_row * @sizeOf(u16);
+    const window = shape.streams * hyper_mma_tokens * hyper_mma_up_columns *
+        @sizeOf(f32);
+    const scales = hyper_mma_tokens * shape.streams * @sizeOf(f32);
+    const scratch = reduction_scratch * @sizeOf(f32);
+    const activation = 2 * hyper_mma_tokens * hyper_mma_row * @sizeOf(u16);
+    const mixv = 2 * hyper_mma_tokens * (shape.lowrank + hyper_mma_pad) *
+        @sizeOf(u16);
+    const bytes = weights + window + scales + scratch + activation + mixv;
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Largest `ew_hyper_mma_bf16` shared request, for the production shape.
+fn maxHyperMmaSharedBytes() u32 {
+    assert(hyper_mma_tokens > 0);
+    return hyperMmaSharedBytes(.{
+        .tokens = hyper_mma_tokens,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
         .lowrank = 320,
     });
 }
@@ -1062,6 +1284,81 @@ pub fn launchHyperMixTiled(
     );
 }
 
+/// Launches `ew_hyper_gemm_bf16`: `hyper_gemm_tokens` tokens per block and a
+/// register tile of `hyper_gemm_rows` output rows, so one staged weight tile is
+/// multiplied against sixteen tokens instead of eight, and both mix matrices
+/// are read out of shared memory in the inner loop rather than from global.
+///
+/// It is the tiled block's own arithmetic — the same products, in the same
+/// ascending order, reduced by the same warp sum — with a different thread
+/// holding each partial sum, so its output is bit-identical to the fused block
+/// and the tests beside it assert that byte for byte. A chunk of 4,096 tokens
+/// is 256 blocks rather than 512.
+pub fn launchHyperMixGemm(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(tensors.weights == .bf16);
+    assert(hyperGemmFits(shape));
+
+    var parameters = hyperParameters(tensors, shape, epsilon);
+    const arguments = parameters.arguments();
+    assert(arguments.len == 12);
+    const blocks = shape.tokens / hyper_gemm_tokens;
+    assert(blocks > 0);
+    assert(blocks * hyper_gemm_tokens == shape.tokens);
+    try kernels.hyper_gemm_bf16.launch(
+        .{ blocks, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        hyperGemmSharedBytes(shape),
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `ew_hyper_mma_bf16`: the same block on bf16 tensor cores, sixteen
+/// tokens per block, `m16n8k16` with f32 accumulate.
+///
+/// The weights are bf16 where they lie and are used unsplit; both f32 operands
+/// are split into a rounded and a residual bf16 term and accumulated by two
+/// MMAs into the same f32 accumulator, which is the precision the block's 1e-5
+/// gate needs (one bf16 round alone is ~1.4e-3). Its arithmetic is therefore the
+/// same products in a different summation order — its output tracks the f32
+/// forms to the split's ~2e-6 and is not bit-identical, which is what the test
+/// beside it measures rather than asserts.
+pub fn launchHyperMixMma(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(tensors.weights == .bf16);
+    assert(hyperMmaFits(shape));
+
+    var parameters = hyperParameters(tensors, shape, epsilon);
+    const arguments = parameters.arguments();
+    assert(arguments.len == 12);
+    const blocks = std.math.divCeil(u32, shape.tokens, hyper_mma_tokens) catch
+        unreachable;
+    assert(blocks > 0);
+    assert(blocks * hyper_mma_tokens >= shape.tokens);
+    try kernels.hyper_mma_bf16.launch(
+        .{ blocks, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        hyperMmaSharedBytes(shape),
+        stream,
+        arguments[0..],
+    );
+}
+
 /// Warps a 256-thread block carries; the hyper-connection kernels give one
 /// warp one output row, and the split launcher grids `lowrank`/`hyper` rows
 /// across `hyper_warps` per block.
@@ -1444,6 +1741,15 @@ const bf16_tolerance: f64 = 4.0e-3;
 /// Correct rounding: a bf16 store must land within half a bf16 step of the f32
 /// oracle.
 const ulp_tolerance: f64 = 0.5;
+
+/// The bound the tensor-core form is held to, relative to the tensor's largest
+/// magnitude. Its arithmetic is the same products with an extra operand split:
+/// `hi + lo` leaves 2^-18 per element, so the dot's relative error is ~2e-6 and
+/// this is fifty times that — loose enough not to be decided by the constant,
+/// and a thousand times below what a wrong tile, a wrong stride or a
+/// transposed operand scores (1e-1 and worse). The number it prints is what a
+/// default flip is decided on; the f32 forms keep `value_tolerance`.
+const mma_tolerance: f64 = 1.0e-4;
 
 /// xorshift64* stream for the fixtures; the kernels never see the generator.
 const Random = struct {
@@ -2786,8 +3092,67 @@ fn reportRms(label: []const u8, actual: []const f32, expected: []const f32) void
     );
 }
 
+/// Which launcher of the hyper-connection block a check drives.
+///
+/// `dispatched` is `launchHyperMixBf16`, which picks a block form from `shape`;
+/// the other three name a form directly, so a check can pin one form whatever
+/// the dispatch would choose.
+const BlockForm = enum { dispatched, fused, tiled, gemm, mma };
+
+/// Launches one form of the block over one uploaded fixture.
+fn launchBlockForm(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    form: BlockForm,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(epsilon > 0.0);
+
+    switch (form) {
+        .dispatched => try launchHyperMixBf16(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+        .fused => try launchHyperMixFusedBf16(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+        .tiled => try launchHyperMixTiled(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+        .gemm => try launchHyperMixGemm(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+        .mma => try launchHyperMixMma(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+    }
+}
+
 /// One bf16 hyper-connection case: `ref/hc.forward` over the widened bf16
-/// values, `ew_hyper_mix_bf16` over the same bytes as bf16, both outputs
+/// values, one launcher of the block over the same bytes as bf16, both outputs
 /// compared. `inject` selects the block's two forms: the four-weight block and
 /// the final mixer, which has neither an inject weight nor an inject buffer.
 fn checkHyperConnectionBf16(
@@ -2797,9 +3162,12 @@ fn checkHyperConnectionBf16(
     seed: u64,
     inject: bool,
     label: []const u8,
+    form: BlockForm,
+    tolerance: f64,
 ) !void {
     shape.check();
     assert(label.len > 0);
+    assert(tolerance > 0.0);
 
     const mixed_elements: u32 = shape.tokens * shape.hidden;
     const injection_elements: u32 = shape.tokens * shape.streams;
@@ -2851,22 +3219,23 @@ fn checkHyperConnectionBf16(
             @as(cuda_driver.DevicePtr, 0),
         .weights = .bf16,
     };
-    try launchHyperMixBf16(
+    try launchBlockForm(
         &harness.kernels,
         harness.stream.handle,
         tensors,
         shape,
         config.rms_norm_eps,
+        form,
     );
     try harness.download(f32, tensors.mixed, actual_mixed);
-    try expectWithin(label, compare(expected_mixed, actual_mixed), value_tolerance);
+    try expectWithin(label, compare(expected_mixed, actual_mixed), tolerance);
     reportRms(label, actual_mixed, expected_mixed);
     if (inject) {
         try harness.download(f32, tensors.injection, actual_injection);
         try expectWithin(
             "hc bf16 inject",
             compare(expected_injection, actual_injection),
-            value_tolerance,
+            tolerance,
         );
         reportRms("hc bf16 inject", actual_injection, expected_injection);
     } else {
@@ -2883,6 +3252,9 @@ test "the hyper-connection block matches the oracle on bf16 weights" {
     // The tiny fixture's shape, then the checkpoint's own: four 2560-dim
     // streams over a 320-wide low rank, both with the injection weight and as
     // the final mixer, because the checkpoint reads bf16 in all four tensors.
+    // Then the GEMM form at a whole number of its sixteen-token blocks, which
+    // is the only shape it has: that case is the oracle's own number for the
+    // form the prefill runs, not just for the dispatch's choice.
     try checkHyperConnectionBf16(
         &harness,
         allocator,
@@ -2890,6 +3262,8 @@ test "the hyper-connection block matches the oracle on bf16 weights" {
         0x4b_1,
         true,
         "hc bf16 tiny",
+        .dispatched,
+        value_tolerance,
     );
     try checkHyperConnectionBf16(
         &harness,
@@ -2898,6 +3272,8 @@ test "the hyper-connection block matches the oracle on bf16 weights" {
         0x4b_2,
         true,
         "hc bf16 production",
+        .dispatched,
+        value_tolerance,
     );
     try checkHyperConnectionBf16(
         &harness,
@@ -2906,11 +3282,47 @@ test "the hyper-connection block matches the oracle on bf16 weights" {
         0x4b_3,
         false,
         "hc bf16 mixer",
+        .dispatched,
+        value_tolerance,
+    );
+    try checkHyperConnectionBf16(
+        &harness,
+        allocator,
+        .{
+            .tokens = hyper_gemm_tokens,
+            .hidden = 2560,
+            .streams = 4,
+            .lowrank = 320,
+        },
+        0x4b_4,
+        true,
+        "hc bf16 gemm",
+        .gemm,
+        value_tolerance,
+    );
+    // The tensor-core form against the same fp32 oracle, at its own token unit
+    // and its own bound: this is the number that decides whether it can take
+    // over the prefill.
+    try checkHyperConnectionBf16(
+        &harness,
+        allocator,
+        .{
+            .tokens = hyper_mma_tokens,
+            .hidden = 2560,
+            .streams = hyper_mma_streams,
+            .lowrank = 320,
+        },
+        0x4b_5,
+        true,
+        "hc bf16 mma",
+        .mma,
+        mma_tolerance,
     );
 }
 
-/// Launches the fused block and the tiled block over one fixture, downloading
-/// both forms' `mixed` and `injection` into the caller's slices.
+/// Launches two forms of the block over one fixture, downloading both forms'
+/// `mixed` and `injection` into the caller's slices. `baseline` and
+/// `candidate` name the two launchers the caller then compares.
 fn runBothBlockForms(
     harness: *Harness,
     weights: *const Bf16Weights,
@@ -2918,13 +3330,15 @@ fn runBothBlockForms(
     input: []const f32,
     inject: bool,
     epsilon: f32,
-    fused: [2][]f32,
-    tiled: [2][]f32,
+    baseline: [2][]f32,
+    candidate: [2][]f32,
+    kinds: [2]BlockForm,
 ) !void {
     shape.check();
     assert(input.len == shape.tokens * shape.hyper());
-    assert(fused[0].len == tiled[0].len);
-    assert(fused[1].len == tiled[1].len);
+    assert(baseline[0].len == candidate[0].len);
+    assert(baseline[1].len == candidate[1].len);
+    assert(kinds[0] != kinds[1]);
 
     const inject_weight = if (inject)
         try harness.upload(u16, weights.bits[3])
@@ -2937,9 +3351,9 @@ fn runBothBlockForms(
             .mix_down = try harness.upload(u16, weights.bits[1]),
             .mix_up = try harness.upload(u16, weights.bits[2]),
             .inject_weight = inject_weight,
-            .mixed = try harness.reserve(f32, @intCast(fused[0].len)),
+            .mixed = try harness.reserve(f32, @intCast(baseline[0].len)),
             .injection = if (inject)
-                try harness.reserve(f32, @intCast(fused[1].len))
+                try harness.reserve(f32, @intCast(baseline[1].len))
             else
                 @as(cuda_driver.DevicePtr, 0),
             .weights = .bf16,
@@ -2950,9 +3364,9 @@ fn runBothBlockForms(
             .mix_down = 0,
             .mix_up = 0,
             .inject_weight = inject_weight,
-            .mixed = try harness.reserve(f32, @intCast(tiled[0].len)),
+            .mixed = try harness.reserve(f32, @intCast(candidate[0].len)),
             .injection = if (inject)
-                try harness.reserve(f32, @intCast(tiled[1].len))
+                try harness.reserve(f32, @intCast(candidate[1].len))
             else
                 @as(cuda_driver.DevicePtr, 0),
             .weights = .bf16,
@@ -2963,25 +3377,27 @@ fn runBothBlockForms(
     forms[1].norm_weight = forms[0].norm_weight;
     forms[1].mix_down = forms[0].mix_down;
     forms[1].mix_up = forms[0].mix_up;
-    try launchHyperMixFusedBf16(
+    try launchBlockForm(
         &harness.kernels,
         harness.stream.handle,
         forms[0],
         shape,
         epsilon,
+        kinds[0],
     );
-    try launchHyperMixTiled(
+    try launchBlockForm(
         &harness.kernels,
         harness.stream.handle,
         forms[1],
         shape,
         epsilon,
+        kinds[1],
     );
-    try harness.download(f32, forms[0].mixed, fused[0]);
-    try harness.download(f32, forms[1].mixed, tiled[0]);
+    try harness.download(f32, forms[0].mixed, baseline[0]);
+    try harness.download(f32, forms[1].mixed, candidate[0]);
     if (inject) {
-        try harness.download(f32, forms[0].injection, fused[1]);
-        try harness.download(f32, forms[1].injection, tiled[1]);
+        try harness.download(f32, forms[0].injection, baseline[1]);
+        try harness.download(f32, forms[1].injection, candidate[1]);
     }
     try harness.reset();
 }
@@ -3028,6 +3444,7 @@ test "the tiled prefill block is bit-identical to the fused hyper-connection" {
         config.rms_norm_eps,
         .{ fused_mixed, fused_injection },
         .{ tiled_mixed, tiled_injection },
+        .{ .fused, .tiled },
     );
     // Bit-identity, not a tolerance: the tiled block evaluates the fused
     // block's own products in the fused block's own order.
@@ -3081,11 +3498,229 @@ test "the tiled block's final mixer is bit-identical to the fused mixer" {
         config.rms_norm_eps,
         .{ fused_mixed, empty },
         .{ tiled_mixed, empty },
+        .{ .fused, .tiled },
     );
     try std.testing.expectEqualSlices(
         u8,
         std.mem.sliceAsBytes(fused_mixed),
         std.mem.sliceAsBytes(tiled_mixed),
+    );
+}
+
+test "the GEMM prefill block is bit-identical to the fused hyper-connection" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // Two whole GEMM blocks at the checkpoint's shape: the block has no tail
+    // path, so the token count is the form's own unit, and 32 tokens is the
+    // smallest launch that puts two blocks in the grid.
+    const shape = HyperShape{
+        .tokens = 2 * hyper_gemm_tokens,
+        .hidden = 2560,
+        .streams = 4,
+        .lowrank = 320,
+    };
+    try std.testing.expect(hyperGemmFits(shape));
+    // A chunk the GEMM block has no geometry for keeps another form, so the
+    // dispatch cannot send it a token count the kernel asserts against.
+    try std.testing.expect(!hyperGemmFits(.{
+        .tokens = hyper_gemm_tokens + 1,
+        .hidden = shape.hidden,
+        .streams = shape.streams,
+        .lowrank = shape.lowrank,
+    }));
+    try std.testing.expect(!hyperGemmFits(.{
+        .tokens = shape.tokens,
+        .hidden = shape.hidden,
+        .streams = 2,
+        .lowrank = shape.lowrank,
+    }));
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, 0x5a_2, 1.0);
+    const fused_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(fused_mixed);
+    const fused_injection = try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(fused_injection);
+    const gemm_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(gemm_mixed);
+    const gemm_injection = try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(gemm_injection);
+
+    var weights = try Bf16Weights.init(allocator, shape, 0x5a_1);
+    defer weights.deinit(allocator);
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    try runBothBlockForms(
+        &harness,
+        &weights,
+        shape,
+        input,
+        true,
+        config.rms_norm_eps,
+        .{ fused_mixed, fused_injection },
+        .{ gemm_mixed, gemm_injection },
+        .{ .fused, .gemm },
+    );
+    // Bit-identity, not a tolerance: the GEMM block evaluates the fused
+    // block's own products in the fused block's own order, so the staging, the
+    // register tile and the warp that reduces a partial sum change nothing.
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(fused_mixed),
+        std.mem.sliceAsBytes(gemm_mixed),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(fused_injection),
+        std.mem.sliceAsBytes(gemm_injection),
+    );
+}
+
+test "the MMA prefill block tracks the fused hyper-connection to the split bound" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // Two whole MMA blocks at the checkpoint's shape: the form's unit is
+    // sixteen tokens, and 32 is the smallest launch that puts two blocks in the
+    // grid. The comparison is the fused f32 block, whose own arithmetic is
+    // exact by construction, so every difference here is the operand split.
+    const shape = HyperShape{
+        .tokens = 2 * hyper_mma_tokens,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    };
+    try std.testing.expect(hyperMmaFits(shape));
+    // A token count that is not a whole tile *is* a fits case: the block masks
+    // the dead rows, which is what keeps a prompt's last chunk on this form.
+    try std.testing.expect(hyperMmaFits(.{
+        .tokens = hyper_mma_tokens + 1,
+        .hidden = shape.hidden,
+        .streams = shape.streams,
+        .lowrank = shape.lowrank,
+    }));
+    try std.testing.expect(hyperMmaFits(.{
+        .tokens = 1,
+        .hidden = shape.hidden,
+        .streams = shape.streams,
+        .lowrank = shape.lowrank,
+    }));
+    // What the kernel asserts against is still refused.
+    try std.testing.expect(!hyperMmaFits(.{
+        .tokens = shape.tokens,
+        .hidden = shape.hidden,
+        .streams = shape.streams,
+        .lowrank = shape.lowrank + 8,
+    }));
+    try std.testing.expect(!hyperMmaFits(.{
+        .tokens = shape.tokens,
+        .hidden = shape.hidden,
+        .streams = 2,
+        .lowrank = shape.lowrank,
+    }));
+    try std.testing.expect(!hyperMmaFits(.{
+        .tokens = shape.tokens,
+        .hidden = shape.hidden,
+        .streams = shape.streams,
+        .lowrank = hyper_mma_tile_k,
+    }));
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, 0x5b_2, 1.0);
+    const fused_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(fused_mixed);
+    const fused_injection = try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(fused_injection);
+    const mma_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(mma_mixed);
+    const mma_injection = try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(mma_injection);
+
+    var weights = try Bf16Weights.init(allocator, shape, 0x5b_1);
+    defer weights.deinit(allocator);
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    try runBothBlockForms(
+        &harness,
+        &weights,
+        shape,
+        input,
+        true,
+        config.rms_norm_eps,
+        .{ fused_mixed, fused_injection },
+        .{ mma_mixed, mma_injection },
+        .{ .fused, .mma },
+    );
+    // Not bit-identity: the split reorders each output's sum, so this is the
+    // bound `mma_tolerance` states, printed as the observed number.
+    try expectWithin(
+        "hc mma mixed",
+        compare(fused_mixed, mma_mixed),
+        mma_tolerance,
+    );
+    try expectWithin(
+        "hc mma inject",
+        compare(fused_injection, mma_injection),
+        mma_tolerance,
+    );
+
+    // A masked tail: 17 tokens is one whole tile and one of one live row, which
+    // is a prompt's last chunk. The fused form handles any token count, so it is
+    // the reference for the rows the mask has to produce and the rows it has to
+    // leave alone.
+    const tail = HyperShape{
+        .tokens = hyper_mma_tokens + 1,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    };
+    try std.testing.expect(hyperMmaFits(tail));
+    const tail_input = try allocator.alloc(f32, tail.tokens * tail.hyper());
+    defer allocator.free(tail_input);
+    fillRandom(tail_input, 0x5c_2, 1.0);
+    const tail_fused = try allocator.alloc(f32, tail.tokens * tail.hidden);
+    defer allocator.free(tail_fused);
+    const tail_fused_injection =
+        try allocator.alloc(f32, tail.tokens * tail.streams);
+    defer allocator.free(tail_fused_injection);
+    const tail_mma = try allocator.alloc(f32, tail.tokens * tail.hidden);
+    defer allocator.free(tail_mma);
+    const tail_mma_injection =
+        try allocator.alloc(f32, tail.tokens * tail.streams);
+    defer allocator.free(tail_mma_injection);
+    var tail_weights = try Bf16Weights.init(allocator, tail, 0x5c_1);
+    defer tail_weights.deinit(allocator);
+    var tail_config = try fixtures.load_config(allocator);
+    tail_config.hidden_size = tail.hidden;
+    tail_config.hc_count = tail.streams;
+    tail_config.hc_lowrank = tail.lowrank;
+    try runBothBlockForms(
+        &harness,
+        &tail_weights,
+        tail,
+        tail_input,
+        true,
+        tail_config.rms_norm_eps,
+        .{ tail_fused, tail_fused_injection },
+        .{ tail_mma, tail_mma_injection },
+        .{ .fused, .mma },
+    );
+    try expectWithin(
+        "hc mma tail",
+        compare(tail_fused, tail_mma),
+        mma_tolerance,
+    );
+    try expectWithin(
+        "hc mma tail inject",
+        compare(tail_fused_injection, tail_mma_injection),
+        mma_tolerance,
     );
 }
 

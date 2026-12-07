@@ -1405,6 +1405,9 @@ const ClusterShard = struct {
 };
 
 /// The whole text model on one device.
+/// The prefill block forms the hyper-connection launch can choose between.
+const HyperForm = enum { tiled, gemm, mma };
+
 pub const Model = struct {
     allocator: std.mem.Allocator,
     config: fixtures.RefConfig,
@@ -3146,18 +3149,46 @@ pub const Model = struct {
                 },
             );
         } else {
-            // Two block forms, one arithmetic. The tiled form owns eight
-            // tokens per block and is what makes a prefill chunk a GEMM
-            // rather than 4,096 GEMV blocks; the fused form is one block per
-            // token and is the arm this change is measured against
+            // Four block forms, one set of products. The tensor-core form runs
+            // `m16n8k16` with f32 accumulate on sixteen tokens per block and is
+            // the only one whose arithmetic is not the fused block's own — its
+            // operand split reorders each sum, which is why it is measured
+            // against the fp32 oracle rather than compared byte for byte. The
+            // GEMM form is the same block on FFMA with a 32-row register tile;
+            // the tiled form owns eight tokens per block; the fused form is one
+            // block per token and is the arm the others are measured against
             // (`INFERNO_HYPER_TILE=0`), exactly as `INFERNO_DEQUANT_PREFILL`
-            // keeps the expert path's A/B arm. `launchHyperMixBf16` picks the
-            // tiled form whenever `shape` has its geometry, and both evaluate
-            // the same products in the same order, so the switch changes no
-            // output — the bit-identity tests beside `launchHyperMixTiled`
-            // compare the two byte for byte.
-            if (hyperTiledEnabled()) {
-                try elementwise.launchHyperMixBf16(
+            // keeps the expert path's A/B arm.
+            //
+            // `INFERNO_HYPER_GEMM` chooses between the two f32 winning forms:
+            // unset or `1` is the FFMA GEMM form, `mma` the tensor-core form,
+            // and `0` the tiled form it replaced. A chunk the chosen form has no
+            // geometry for falls back — `hyperMmaFits` / `hyperGemmFits` refuse
+            // any token count that is not a whole number of blocks, so a chunk
+            // tail keeps the tiled form.
+            if (!hyperTiledEnabled()) {
+                try elementwise.launchHyperMixFusedBf16(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    tensors,
+                    shape,
+                    self.config.rms_norm_eps,
+                );
+            } else if (hyperFormSetting() == .mma and
+                elementwise.hyperMmaPreferred(shape) and
+                elementwise.hyperMmaFits(shape))
+            {
+                try elementwise.launchHyperMixMma(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    tensors,
+                    shape,
+                    self.config.rms_norm_eps,
+                );
+            } else if (hyperFormSetting() != .tiled and
+                elementwise.hyperGemmFits(shape))
+            {
+                try elementwise.launchHyperMixGemm(
                     &self.elementwise_kernels,
                     self.ple.stream.handle,
                     tensors,
@@ -3165,7 +3196,7 @@ pub const Model = struct {
                     self.config.rms_norm_eps,
                 );
             } else {
-                try elementwise.launchHyperMixFusedBf16(
+                try elementwise.launchHyperMixBf16(
                     &self.elementwise_kernels,
                     self.ple.stream.handle,
                     tensors,
@@ -3181,6 +3212,24 @@ pub const Model = struct {
     fn hyperTiledEnabled() bool {
         const value = std.posix.getenv("INFERNO_HYPER_TILE") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
+    /// Which prefill form of the hyper-connection block `INFERNO_HYPER_GEMM`
+    /// names: unset or `mma` the tensor-core form, `1` the FFMA GEMM form it
+    /// replaced, and `0` the tiled form before that.
+    fn hyperFormSetting() HyperForm {
+        const value = std.posix.getenv("INFERNO_HYPER_GEMM") orelse return .mma;
+        if (value.len == 0 or std.mem.eql(u8, value, "0")) {
+            return .tiled;
+        } else {
+            assert(value.len > 0);
+        }
+        if (std.mem.eql(u8, value, "gemm") or std.mem.eql(u8, value, "1")) {
+            return .gemm;
+        } else {
+            assert(!std.mem.eql(u8, value, "gemm"));
+        }
+        return .mma;
     }
 
     /// Adds the block output back into every residual stream.
