@@ -11,7 +11,8 @@ Read this first; the transcript is 6 hours long.
 | + int8 dense tensor-core arm (committed `94c3370`) | 36,215.460 | 8.842 | 113.10 | −21.88 % |
 | + gdn_prefill 3.10× (committed `c517dd1`) | 34,004.760 | 8.302 | 120.45 | −26.64 % |
 | **+ dequant expert tile (committed `8b18eb1`)** | **12,588.611** | **3.073** | **325.00** | **−72.84 %** |
-| **+ PLE/indexer M-tiling (committed `05d153b`)** | **11,914.788** | **2.909** | **344.00** | **−74.30 %** |
+| + PLE/indexer M-tiling (committed `05d153b`) | 11,914.788 | 2.909 | 344.00 | −74.30 % |
+| **+ staged dense Q8_1 plane (committed `66b5210`)** | **10,412.365** | **2.542** | **393.00** | **−77.54 %** |
 
 All three are `perfbench --scenario forward --context 4096 --samples 6 --warmup 12`,
 `INFERNO_CHUNK_TOKENS=4096`, ids `925e9008f57ca325`, one box, p10/p90 inside ±0.03 %.
