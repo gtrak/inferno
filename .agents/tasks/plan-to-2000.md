@@ -77,6 +77,43 @@ Each rung: one work item at a time, one card, patch → gate → **foreground wa
 rung's number** → commit or reject. Quality gate unchanged: **KLD ≤ 0.05568**, we sit at
 0.05462, and anything that changes an activation operand owes its own 100-chunk arm.
 
+## R1 REVISED, before any kernel: the route readback is 32 % of the wall (measured 2026-12-07)
+
+Copy census at chunk 4,096 on `c013f0d` (10,406.027 ms per forward):
+
+| site | copies | barriers | host blocked |
+|---|---:|---:|---:|
+| **`route_ids`** | 48 | 48 | **3,334.6 ms** (69.5 ms each) |
+| `argmax_index` | 1 | 1 | 31.6 ms |
+| `selection_lists` | 12 | 12 | 28.3 ms |
+| `selection_index` | 1,536 | 1,536 | 9.0 ms |
+| rest | 1,637 | 101 | ~14 ms |
+
+3,334.6 ms = **32 % of the wall**, and each layer is `[first half] -> sync -> route -> [second
+half]`: `downloadRawAt` issues its D2H on the *compute* stream and calls `cuStreamSynchronize`,
+so the host waits for everything queued ahead — the whole layer's work — before it can plan the
+fetch and dispatch. It is not hidden: card 0 is 63.5 % SM-busy.
+
+    readback off the critical path:      10,406 -> ~7,071 ms  = 579 t/s
+    half of it overlapped:                                 = 469 t/s
+
+**Mechanism, cheapest first:** (1) **pipeline the readback one layer ahead** — double-buffered
+route buffers plus an event, so the host consumes layer L's route while the GPU executes layer L,
+falling back to today's ordering when the seam is not available; (2) device-side dispatch, only if
+(1) cannot recover most of it. Neither changes arithmetic.
+
+**Correction to an earlier judgement, recorded so it is not repeated:** device-side dispatch was
+deprioritised on lane B's finding that the wait "is a drain of device time, not a cost". That was
+measured on a *saturated* device (90.8 % busy, int8 arm). Today's device is 63.5 % busy, so the
+same wait is largely idle. The constant changed; the conclusion did not survive it.
+
+## Also closed: expert block 32 -> 64 is neutral (measured)
+10,417.974 ms vs 10,406.027 (**+0.11 %**, inside its own p10/p90 of 10,401.8-10,425.3). Halving
+the weight re-expansion (4.1 -> 2.3 tiles per expert) bought nothing, so that tile is **not
+dequantisation-bound** - and at 365 us/token it is already at **10.4 TFLOP/s = 57 % of the 18.1
+bf16 ceiling**, not the 3-6 % a 512-token board implies. The 512-token audit over-stated expert
+headroom by ~2x; **quote the 4,096 board**.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
