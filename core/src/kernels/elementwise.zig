@@ -718,7 +718,7 @@ fn maxHyperGemmSharedBytes() u32 {
 
 /// Tokens one `ew_hyper_mma_bf16` block owns: the M of one `m16n8k16`, mirrored
 /// from `elementwise.cu`. The block's warps divide the N side, not M.
-const hyper_mma_tokens: u32 = 16;
+const hyper_mma_tokens: u32 = 32;
 
 /// Contraction depth of one staged chunk, from the same kernel.
 const hyper_mma_tile_k: u32 = 64;
@@ -726,14 +726,6 @@ const hyper_mma_tile_k: u32 = 64;
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
 const hyper_mma_down_rows: u32 = 320;
-
-/// bf16 of bank pad on each staged row and on each row of the low-rank matrix,
-/// from the same kernel: an unpadded row is a whole number of 128 B periods, so
-/// the eight `group` rows of a fragment read land on one shared bank.
-const hyper_mma_pad: u32 = 8;
-
-/// bf16 a staged row occupies: `hyper_mma_tile_k` of data plus the pad.
-const hyper_mma_row: u32 = hyper_mma_tile_k + hyper_mma_pad;
 
 /// Columns of `hidden` one `up` iteration covers across every stream, from the
 /// same kernel, and the warps that share one stream's window.
@@ -804,20 +796,18 @@ pub fn hyperMmaFits(shape: HyperShape) bool {
 
 /// Bytes of dynamic shared memory `ew_hyper_mma_bf16` needs, in the order the
 /// kernel lays them out: the staged weight slab (or, for the injection, the same
-/// bytes as f32 activations), the sigmoid mix window, the per-token scales, the
-/// reduction scratch, the staged activation's two bf16 terms, and the low-rank
-/// vector's two bf16 terms.
+/// bytes as f32 activations), the per-token scales, the reduction scratch, the
+/// staged activation's two bf16 terms, and the low-rank vector's two bf16 terms.
+/// There is no sigmoid window: a warp owns every stream of its own columns, so
+/// the mean over the streams is an in-lane reduction.
 fn hyperMmaSharedBytes(shape: HyperShape) u32 {
     shape.check();
-    const weights = hyper_mma_down_rows * hyper_mma_row * @sizeOf(u16);
-    const window = shape.streams * hyper_mma_tokens * hyper_mma_up_columns *
-        @sizeOf(f32);
+    const weights = hyper_mma_down_rows * hyper_mma_tile_k * @sizeOf(u16);
     const scales = hyper_mma_tokens * shape.streams * @sizeOf(f32);
     const scratch = reduction_scratch * @sizeOf(f32);
-    const activation = 2 * hyper_mma_tokens * hyper_mma_row * @sizeOf(u16);
-    const mixv = 2 * hyper_mma_tokens * (shape.lowrank + hyper_mma_pad) *
-        @sizeOf(u16);
-    const bytes = weights + window + scales + scratch + activation + mixv;
+    const activation = 2 * hyper_mma_tokens * hyper_mma_tile_k * @sizeOf(u16);
+    const mixv = 2 * hyper_mma_tokens * shape.lowrank * @sizeOf(u16);
+    const bytes = weights + scales + scratch + activation + mixv;
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
 }

@@ -154,7 +154,6 @@ void launch_gemm() {
 // `elementwise.zig`'s `hyperMmaSharedBytes` term for term.
 constexpr size_t kMmaShared =
     static_cast<size_t>(hm_down_rows) * hm_tile_k * sizeof(uint16_t) +
-    static_cast<size_t>(kStreams) * hm_tokens * hm_up_columns * sizeof(float) +
     hm_tokens * kStreams * sizeof(float) +
     ew_scratch * sizeof(float) +
     2 * hm_tokens * hm_tile_k * sizeof(uint16_t) +
@@ -564,15 +563,27 @@ int main(int argc, char **argv) {
             ++mma_outside;
         }
     }
+    // The injection is compared with the same bound as `mixed`, not byte for
+    // byte: the tensor-core form reduces each (token, stream) norm with one warp
+    // where the f32 forms use the block-wide tree, so the two agree to the
+    // scale's last bits and not beyond. A structural fault is still 1e-1.
+    double inject_scale = 0.0;
+    for (size_t i = 0; i < inject_count; ++i) {
+        inject_scale = std::max(inject_scale,
+                                std::fabs(static_cast<double>(inject_tiled[i])));
+    }
+    inject_scale = std::max(inject_scale, 1e-6);
     size_t inject_outside = 0;
     for (size_t i = 0; i < inject_count; ++i) {
-        if (std::memcmp(&inject_tiled[i], &inject_mma[i], sizeof(float)) != 0) {
+        const double delta = std::fabs(static_cast<double>(inject_tiled[i]) -
+                                       static_cast<double>(inject_mma[i]));
+        if (delta / inject_scale > 1.0e-4) {
             ++inject_outside;
         }
     }
     std::printf(
         "mma: worst |diff| %.3e, scaled %.3e (gate 1e-4); %zu of %zu outside, "
-        "%zu of %zu injection bytes differ\n",
+        "%zu of %zu injection values outside 1e-4\n",
         mma_widest, mma_widest / scale, mma_outside, mixed_count, inject_outside,
         inject_count);
     // Where the worst differences sit, so a wrong tile shows its shape.
