@@ -106,6 +106,13 @@ fn requested_checkpoint(name: &str) -> PathBuf {
 
 #[test]
 fn one_forward_at_the_shipped_chunk_matches_the_arm_it_replaces() {
+    // **The rungs above the unpinned chunk bound only exist at 4,096.** The
+    // engine derives its chunk from `state.tokens_max` when the variable is
+    // absent, and a 3,072-token case would then silently be refused (or, worse,
+    // become the control). Pinning here rather than requiring the caller to
+    // makes the test self-contained: `tools/gate.sh` runs it with an empty
+    // environment, which is exactly where it used to fail.
+    unsafe { std::env::set_var("INFERNO_CHUNK_TOKENS", "4096") };
     if !shard_load_enabled() {
         eprintln!(
             "SKIP real-checkpoint test real_int8_tiles: INFERNO_SHARD_LOAD is not 1, so no \
