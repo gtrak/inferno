@@ -411,6 +411,8 @@ pub const State = struct {
     /// bf16 `[tokens, conv_dim]`: conv input and output.
     gdn_conv_in: cuda_context.DeviceBuffer,
     gdn_conv_out: cuda_context.DeviceBuffer,
+    /// The staged int8 dense arm's `Q8_1` plane (`mem/forward_arena.zig`).
+    dense_q8_plane: cuda_context.DeviceBuffer,
     /// f32 `[tokens, key_dim]` each.
     gdn_query: cuda_context.DeviceBuffer,
     gdn_key: cuda_context.DeviceBuffer,
@@ -675,6 +677,7 @@ pub const State = struct {
             .gdn_decay = undefined,
             .gdn_conv_in = undefined,
             .gdn_conv_out = undefined,
+            .dense_q8_plane = undefined,
             .gdn_query = undefined,
             .gdn_key = undefined,
             .gdn_value = undefined,
@@ -1000,6 +1003,7 @@ pub const State = struct {
         self.gdn_decay = try self.claim(.gdn_decay);
         self.gdn_conv_in = try self.claim(.gdn_conv_in);
         self.gdn_conv_out = try self.claim(.gdn_conv_out);
+        self.dense_q8_plane = try self.claim(.dense_q8_plane);
         self.gdn_query = try self.claim(.gdn_query);
         self.gdn_key = try self.claim(.gdn_key);
         self.gdn_value = try self.claim(.gdn_value);

@@ -5439,6 +5439,25 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
+    /// Whether the int8 dense arm takes its **staged** tile
+    /// (`gemv_q8_rows_mma_staged_f32x` / `gemv_q8_rows_mma_staged`, I-147b): the
+    /// same arithmetic as `INFERNO_DENSE_INT8_MMA`'s tile, over a `Q8_1` plane
+    /// quantised once per call instead of once per output tile.
+    ///
+    /// **It is not a numerics arm.** The staged and inline tiles read the same
+    /// quantiser's codes for the same rows, so the gate asserts they are
+    /// bit-identical and the KLD either one carries is the activation
+    /// quantisation's, identical between them. It is a *speed* switch: the inline
+    /// tile re-quantises every activation row once per output tile, which is the
+    /// whole of the gap between its 10.2-10.5 TFLOP/s and the 34.9 the same tile
+    /// reaches with its activation reads removed.
+    ///
+    /// Off by default, its own variable, and independent of the inline arm's.
+    fn denseInt8MmaStagedEnabled() bool {
+        const value = std.posix.getenv("INFERNO_DENSE_INT8_MMA_STAGED") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// One layer's grouped-MMA schedule, built on the host and uploaded in one
     /// copy: every batch's padded gather, its combine destinations and its
     /// three row-tile arrays.
@@ -7069,6 +7088,137 @@ pub const Model = struct {
         );
     }
 
+    /// Whether the arena's `Q8_1` plane reaches a `shape.k`-deep matrix at
+    /// `tokens` rows.
+    ///
+    /// The claim is sized at the **deepest** dense contraction (`max(hidden,
+    /// value_dim)`, the GDN `out_proj`'s 6,144), so every whitelisted projection
+    /// fits and this is a checked assertion rather than a menu: a matrix deeper
+    /// than the claim - a new tensor class, or a config whose `value_dim` exceeds
+    /// what the arena was built for - falls back to the inline tile instead of
+    /// scribbling past the claim.
+    fn q8PlaneFits(self: *const Model, shape: gemv.Shape, tokens: u32) bool {
+        assert(tokens > 0);
+        assert(shape.k > 0);
+
+        const needed = gemv.q8PlaneCodesBytes(shape, tokens) +
+            gemv.q8PlaneScaleBytes(shape, tokens);
+        return needed <= self.state.dense_q8_plane.bytes;
+    }
+
+    /// The **staged** int8 tile: `Q8_1`-quantise this call's activation rows into
+    /// the arena's plane once (`int8_mma.launchQuantizeRows`), then run the tile
+    /// over it.
+    ///
+    /// **Once per call, and the call is the invalidator.** The plane belongs to
+    /// this launch pair and nothing else: it is written immediately before the
+    /// tile reads it, on the same stream, and the next call - the next
+    /// projection, the next token tile, the next layer - overwrites it before
+    /// reading. There is no plane state to invalidate because there is no plane
+    /// state kept: a caller that reordered these two launches would be reading
+    /// another projection's codes, so they are one function.
+    fn launchQ8F32xStaged(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        codes: *const cuda_context.DeviceBuffer,
+        scales: *const cuda_context.DeviceBuffer,
+        out: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(shape.k > 0);
+        assert(shape.k % gemv.q8_mma_stage_k == 0);
+        assert(self.q8PlaneFits(shape, tokens));
+
+        const codes_bytes = gemv.q8PlaneCodesBytes(shape, tokens);
+        const scale_bytes = gemv.q8PlaneScaleBytes(shape, tokens);
+        const plane = state_module.view(&self.state.dense_q8_plane, 0, codes_bytes);
+        const plane_scales = state_module.view(
+            &self.state.dense_q8_plane,
+            codes_bytes,
+            scale_bytes,
+        );
+        try gemv.launchQ8QuantizeRowsF32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            x,
+            &plane,
+            &plane_scales,
+            shape.k,
+            tokens,
+        );
+        try gemv.launchGemvQ8RowsMmaStagedF32x(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            codes,
+            scales,
+            &plane,
+            &plane_scales,
+            out,
+            null,
+            row_stride,
+            first,
+            shape,
+            tokens,
+        );
+    }
+
+    /// The staged tile over a **BF16** activation plane: the GDN projections'
+    /// half of the dense int8 family (`gemv_q8_rows_mma`), quantised once per
+    /// call by `gemv_q8_quantize_rows_bf16`.
+    ///
+    /// Same contract as `launchQ8F32xStaged`: the plane is written immediately
+    /// before the tile reads it, on the same stream, and the next call overwrites
+    /// it - which is why the two launches are one function.
+    fn launchQ8Bf16Staged(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        codes: *const cuda_context.DeviceBuffer,
+        scales: *const cuda_context.DeviceBuffer,
+        out: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+        row_stride: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(shape.k % (gemv.q8_mma_stage_k * 4) == 0);
+        assert(self.q8PlaneFits(shape, tokens));
+
+        const codes_bytes = gemv.q8PlaneCodesBytes(shape, tokens);
+        const scale_bytes = gemv.q8PlaneScaleBytes(shape, tokens);
+        const plane = state_module.view(&self.state.dense_q8_plane, 0, codes_bytes);
+        const plane_scales = state_module.view(
+            &self.state.dense_q8_plane,
+            codes_bytes,
+            scale_bytes,
+        );
+        try gemv.launchQ8QuantizeRowsBf16(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            x,
+            &plane,
+            &plane_scales,
+            shape.k,
+            tokens,
+        );
+        try gemv.launchGemvQ8RowsMmaStaged(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            codes,
+            scales,
+            &plane,
+            &plane_scales,
+            out,
+            null,
+            row_stride,
+            shape,
+            tokens,
+        );
+    }
+
     /// One int8 weight's f32-activation product, whichever form this shape
     /// picks: the int8 tensor-core tile (`gemv_q8_rows_mma_f32x`, I-147) when
     /// `INFERNO_DENSE_INT8_MMA` is on and the shape is a whole number of its
@@ -7095,6 +7245,23 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(row_stride >= first + shape.n);
         assert(shape.n > 0 and shape.k > 0);
+        if (denseInt8MmaStagedEnabled() and tokens >= gemv.q8_mma_tokens and
+            shape.n % gemv.q8_mma_rows == 0 and
+            shape.k % gemv.q8_mma_stage_k == 0 and
+            self.q8PlaneFits(shape, tokens))
+        {
+            try self.launchQ8F32xStaged(
+                x,
+                codes,
+                scales,
+                out,
+                shape,
+                tokens,
+                row_stride,
+                first,
+            );
+            return;
+        }
         if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
             shape.n % gemv.q8_mma_rows == 0 and
             shape.k % gemv.q8_mma_stage_k == 0)
@@ -9110,7 +9277,26 @@ pub const Model = struct {
             // FFMA tile, which is what the arm's numbers were measured on.
             .q8 => |matrix| {
                 const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
-                if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
+                // The **staged** arm first, and only where the arena's plane
+                // reaches this matrix's contraction (`q8PlaneFits`). The claim is
+                // sized at the deepest dense contraction, so every whitelisted
+                // projection takes it; a deeper matrix keeps the inline tile
+                // rather than overrunning the claim.
+                if (denseInt8MmaStagedEnabled() and tokens >= gemv.q8_mma_tokens and
+                    shape.n % gemv.q8_mma_rows == 0 and
+                    shape.k % gemv.q8_mma_stage_k == 0 and
+                    self.q8PlaneFits(shape, tokens))
+                {
+                    try self.launchQ8Bf16Staged(
+                        x,
+                        &matrix.codes,
+                        &matrix.scales,
+                        destination,
+                        shape,
+                        tokens,
+                        row_width,
+                    );
+                } else if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
                     shape.n % gemv.q8_mma_rows == 0 and
                     shape.k % gemv.q8_mma_stage_k == 0)
                 {

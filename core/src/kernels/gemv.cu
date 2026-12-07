@@ -29,6 +29,7 @@
 #endif
 
 #include <cstdint>
+#include <type_traits>
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -2661,6 +2662,15 @@ struct Q8MmaTiles {
     float weight_scales[q8_mma_rows];
 };
 
+/// One `Q8_1` activation plane, already quantised: `codes` is `[rows][k]` int8
+/// and `scales` is `[rows][k / 32]` f32, `int8_mma.launchQuantizeRows`'s layout.
+/// The tile reads it instead of quantising on the fly, which is the whole of the
+/// difference between the two arms (I-147b).
+struct Q8MmaPlane {
+    const int8_t *codes;
+    const float *scales;
+};
+
 /// One `mma.sync.aligned.m8n8k16` int8 step, accumulating in place. Fragment
 /// layout, the same one `expert_int8_mma.cu` confirmed against the CPU
 /// reference (`tools/bench/mma_price.cu`): with `group = lane >> 2` and
@@ -2784,6 +2794,76 @@ __device__ __forceinline__ void q8_mma_stage(Q8MmaTiles &tiles,
     }
 }
 
+/// Stages one 32-element block out of a **pre-quantised** plane: a 16-byte copy
+/// per thread for the codes and one scale read per row, which is what the
+/// expert GEMM's own staging costs.
+///
+/// The quantiser ran once over every row before this launch, so the work the
+/// inline form repeats for each output tile is paid once per token tile. The
+/// ablated measurement that priced it: with the activation reads removed and
+/// this arithmetic untouched, the same tile runs at 34.9 TFLOP/s - 72 % of the
+/// 48.33 the instruction is priced at - against 10.2-10.5 with them in.
+///
+/// The weight side is the inline path's, unchanged and in the same order, so the
+/// two arms differ in exactly one operand's provenance and nothing else. A row
+/// past `rows_live` is staged as zeros with a zero scale, as there.
+__device__ __forceinline__ void q8_mma_plane_stage(
+    Q8MmaTiles &tiles, const Q8MmaPlane *__restrict__ plane, const int *rows,
+    int rows_live, const int8_t *__restrict__ w, const float *__restrict__ w_scale,
+    int n, int n0, int k, int block) {
+    const int thread = static_cast<int>(threadIdx.x);
+    const int tile_row = thread / 2;
+    const int half = thread % 2;
+    const int column_base = block * q8_mma_stage_k + half * q8_mma_elements_per_thread;
+
+    const bool live = tile_row < rows_live;
+    const long source_row = static_cast<long>(live ? rows[tile_row] : 0);
+    const uint4 loaded =
+        live ? *reinterpret_cast<const uint4 *>(
+                   plane->codes + source_row * static_cast<long>(k) + column_base)
+             : make_uint4(0u, 0u, 0u, 0u);
+    int *codes = reinterpret_cast<int *>(
+        &tiles.activations[tile_row * q8_mma_row +
+                           half * q8_mma_elements_per_thread]);
+    codes[0] = static_cast<int>(loaded.x);
+    codes[1] = static_cast<int>(loaded.y);
+    codes[2] = static_cast<int>(loaded.z);
+    codes[3] = static_cast<int>(loaded.w);
+    if (half == 0) {
+        tiles.activation_scales[tile_row] =
+            live ? plane->scales[source_row *
+                                     static_cast<long>(k / q8_block_elems) +
+                                 block]
+                 : 0.0f;
+    }
+
+    const int output_row = n0 + tile_row;
+    int *weight_codes = reinterpret_cast<int *>(
+        &tiles.weights[tile_row * q8_mma_row +
+                       half * q8_mma_elements_per_thread]);
+    if (output_row < n) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(
+            w + static_cast<long>(output_row) * static_cast<long>(k) +
+            column_base);
+        weight_codes[0] = static_cast<int>(packed.x);
+        weight_codes[1] = static_cast<int>(packed.y);
+        weight_codes[2] = static_cast<int>(packed.z);
+        weight_codes[3] = static_cast<int>(packed.w);
+    } else {
+        weight_codes[0] = 0;
+        weight_codes[1] = 0;
+        weight_codes[2] = 0;
+        weight_codes[3] = 0;
+    }
+    if (half == 0) {
+        tiles.weight_scales[tile_row] =
+            output_row < n ? w_scale[static_cast<long>(output_row) *
+                                         static_cast<long>(k / q8_block_elems) +
+                                     block]
+                           : 0.0f;
+    }
+}
+
 /// One 64x64 tile of the int8 tensor-core product: `q8_mma_tokens` activation
 /// rows against `q8_mma_rows` output rows, every output word the FFMA tile's
 /// product of the **quantised** activation up to summation order.
@@ -2841,8 +2921,13 @@ __device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
 
     const int blocks = k / q8_mma_stage_k;
     for (int block = 0; block < blocks; ++block) {
-        q8_mma_stage<Source>(tiles, x, activation_rows, rows_live, w, w_scale, n,
-                             n0, k, block);
+        if constexpr (std::is_same<Source, Q8MmaPlane>::value) {
+            q8_mma_plane_stage(tiles, x, activation_rows, rows_live, w, w_scale, n,
+                               n0, k, block);
+        } else {
+            q8_mma_stage<Source>(tiles, x, activation_rows, rows_live, w, w_scale,
+                                 n, n0, k, block);
+        }
         __syncthreads();
 
         int32_t block_sums[q8_mma_tiles][q8_mma_tiles][2] = {};
@@ -2943,6 +3028,117 @@ gemv_q8_rows_mma_f32x(const int8_t *__restrict__ w,
                               y_row_stride, y_first);
 }
 
+/// Warps in the quantiser's block, and the threads that implies. One warp owns one
+/// 32-element block, so the amax is a shuffle and the division is the reference's.
+static constexpr int q8_quantize_warps = 4;
+static constexpr int q8_quantize_threads = q8_quantize_warps * q8_mma_warp_threads;
+
+/// `Q8_1`-quantises an **f32** activation plane row by row, one scale per
+/// `q8_block_elems` (32) - `dense_int8.block_elements`, which is what the tile's
+/// epilogue folds once per block.
+///
+/// **This is deliberately the dense arm's own quantiser and not
+/// `int8_mma.launchQuantizeRows`.** That one belongs to the expert path, whose
+/// activation grid is 16 (`int8_mma.activation_block`, one scale per
+/// `m8n8k16` step); borrowing it wrote twice the scales this plane holds and
+/// tripped its own size assert on the first real forward. The two arm's block
+/// widths are free to move independently, so the dense plane carries its own -
+/// the same arithmetic (`scale = amax / 127`, `round(x / scale)` half away from
+/// zero, a zero block getting `scale = 1`), at this family's width.
+extern "C" __global__ void __launch_bounds__(q8_quantize_threads)
+gemv_q8_quantize_rows_f32(const float *__restrict__ source,
+                          int8_t *__restrict__ values_out,
+                          float *__restrict__ scales_out, int columns,
+                          int rows) {
+    const int lane = static_cast<int>(threadIdx.x) % q8_mma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / q8_mma_warp_threads;
+    const int blocks_per_row = columns / q8_block_elems;
+    const int groups_per_row = blocks_per_row / q8_quantize_warps;
+    const int row = static_cast<int>(blockIdx.x) / groups_per_row;
+    if (row >= rows) {
+        return;
+    }
+    const int block = (static_cast<int>(blockIdx.x) % groups_per_row) *
+                          q8_quantize_warps +
+                      warp;
+    const int start = block * q8_block_elems;
+    const float value =
+        source[static_cast<long>(row) * static_cast<long>(columns) + start + lane];
+    float largest = fabsf(value);
+    for (int offset = 16; offset > 0; offset /= 2) {
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    }
+    const float scale = largest > 0.0f ? largest / 127.0f : 1.0f;
+    const float scaled = value / scale;
+    const float clamped = fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
+    values_out[static_cast<long>(row) * static_cast<long>(columns) + start + lane] =
+        static_cast<int8_t>(clamped);
+    if (lane == 0) {
+        scales_out[static_cast<long>(row) * blocks_per_row + block] = scale;
+    }
+}
+
+/// `Q8_1`-quantises a **BF16** activation plane row by row: `expert_int8_mma.cu`'s
+/// `expert_int8_quantize_rows` schedule, over the dtype the GDN projections'
+/// activations are already in.
+///
+/// It is the same arithmetic as the inline tile's `q8_mma_stage`, op for op -
+/// `scale = amax / 127`, `round(x / scale)` half away from zero, a zero block
+/// getting `scale = 1` - and the gate asserts the staged tile reproduces the
+/// inline tile word for word, which is that claim made executable.
+extern "C" __global__ void __launch_bounds__(q8_quantize_threads)
+gemv_q8_quantize_rows_bf16(const __nv_bfloat16 *__restrict__ source,
+                           int8_t *__restrict__ values_out,
+                           float *__restrict__ scales_out, int columns,
+                           int rows) {
+    const int lane = static_cast<int>(threadIdx.x) % q8_mma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / q8_mma_warp_threads;
+    const int blocks_per_row = columns / q8_block_elems;
+    const int groups_per_row = blocks_per_row / q8_quantize_warps;
+    const int row = static_cast<int>(blockIdx.x) / groups_per_row;
+    if (row >= rows) {
+        return;
+    }
+    const int block = (static_cast<int>(blockIdx.x) % groups_per_row) *
+                          q8_quantize_warps +
+                      warp;
+    const int start = block * q8_block_elems;
+    const float value = __bfloat162float(
+        source[static_cast<long>(row) * static_cast<long>(columns) + start + lane]);
+    float largest = fabsf(value);
+    for (int offset = 16; offset > 0; offset /= 2) {
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    }
+    const float scale = largest > 0.0f ? largest / 127.0f : 1.0f;
+    const float scaled = value / scale;
+    const float clamped = fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
+    values_out[static_cast<long>(row) * static_cast<long>(columns) + start + lane] =
+        static_cast<int8_t>(clamped);
+    if (lane == 0) {
+        scales_out[static_cast<long>(row) * blocks_per_row + block] = scale;
+    }
+}
+
+// The **staged** f32-activation entry point: the same tile, the same arithmetic
+// and the same destination, with its activation operand a `Q8_1` plane the
+// caller quantised once (`int8_mma.launchQuantizeRows`). It is bit-identical to
+// `gemv_q8_rows_mma_f32x` on the same rows - the gate asserts that, not a bound -
+// and it exists because the inline form re-quantises every row once per output
+// tile, which is 3.3x of the tile's own cost.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_staged_f32x(const int8_t *__restrict__ w,
+                             const float *__restrict__ w_scale,
+                             const int8_t *__restrict__ plane,
+                             const float *__restrict__ plane_scale,
+                             float *__restrict__ y, int n, int k, int m,
+                             const int *__restrict__ x_rows,
+                             const int *__restrict__ y_rows, int y_row_stride,
+                             int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, float>(w, w_scale, &source, y, n, k, m, x_rows,
+                                   y_rows, y_row_stride, y_first);
+}
+
 // The BF16-activation entry point: `gemv_q8_rows_tiled`'s product.
 extern "C" __global__ void __launch_bounds__(q8_mma_threads)
 gemv_q8_rows_mma(const int8_t *__restrict__ w,
@@ -2952,6 +3148,22 @@ gemv_q8_rows_mma(const int8_t *__restrict__ w,
                  const int *__restrict__ y_rows, int y_row_stride) {
     q8_mma_tile<__nv_bfloat16, __nv_bfloat16>(w, w_scale, x, y, n, k, m, x_rows,
                                               y_rows, y_row_stride, 0);
+}
+
+// The **staged** BF16-activation entry point: `gemv_q8_rows_mma`'s product out of a
+// `Q8_1` plane the caller quantised once (`gemv_q8_quantize_rows_bf16`). Bit-identical
+// to the inline tile by construction and asserted so by the gate.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_staged(const int8_t *__restrict__ w,
+                        const float *__restrict__ w_scale,
+                        const int8_t *__restrict__ plane,
+                        const float *__restrict__ plane_scale,
+                        __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                        const int *__restrict__ x_rows,
+                        const int *__restrict__ y_rows, int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16>(w, w_scale, &source, y, n, k, m, x_rows,
+                                           y_rows, y_row_stride, 0);
 }
 
 // Control run for the bandwidth harness: streams `bytes` of `src` with the same

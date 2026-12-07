@@ -166,6 +166,23 @@ pub const Buffer = enum(u8) {
     moe_shared_act,
     moe_shared_out,
     moe_shared_gated,
+    /// The **staged** int8 dense arm's `Q8_1` activation plane (I-147b):
+    /// `tokens x widest` int8 codes followed by `tokens x widest / 32` f32 block
+    /// scales, one claim carved into two views, where `widest` is the deepest
+    /// contraction any dense int8 projection has.
+    ///
+    /// **`widest` is the GDN `out_proj`, not `hidden`** (approved 2026-12-07):
+    /// `out_proj` is `hidden x value_dim`, so its contraction is `value_dim` =
+    /// 6,144 while every other whitelisted projection is `hidden_size` (2,560) or
+    /// narrower (`down` is 640). Sizing at `hidden` would have left the family's
+    /// largest single launch - 1.853 ms in one launch, 8.69 TFLOP/s - on the
+    /// inline tile, so the plane is `max(hidden, value_dim)` deep.
+    ///
+    /// **The price is 6,912 B/token against 2,880**: `6,144 x (1 + 4/32)` instead
+    /// of `2,560 x (1 + 4/32)`, i.e. 4,032 B/token more, which is 28 MB at a
+    /// 4,096-token chunk and 113 MB at 16,384 against a multi-gigabyte forward
+    /// arena. It buys the 40 % of the dense-int8 line that was still inline.
+    dense_q8_plane,
     logits,
 };
 
@@ -315,6 +332,14 @@ pub const claims: [buffer_count]Lifetime = .{
     // product was another buffer's bytes (I-113b).
     .{ .first = .router, .last = .combine }, // moe_shared_out
     .{ .first = .combine, .last = .combine }, // moe_shared_gated
+    // **`.qkv` through `.combine`.** The staged int8 dense arm launches from
+    // `exec.launchQ8F32x`, which is the block's `projectBlock` (`.qkv`) and the
+    // shared expert's three projections (`.router` through `.combine`, including
+    // the `.gather` the expert-parallel rank with no selected expert runs it in
+    // - see `moe_shared_gate_up` above). The plane is written and read inside one
+    // call, so a wider claim costs nothing here: it is the interval the code
+    // proves, and the packer may still give these bytes to a `.head` claim.
+    .{ .first = .qkv, .last = .combine }, // dense_q8_plane
     .{ .first = .head, .last = .head }, // logits
 };
 
@@ -495,6 +520,14 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .moe_shared_act => t * geo.shared * f32_bytes,
         .moe_shared_out => t * geo.hidden * f32_bytes,
         .moe_shared_gated => t * geo.hidden * f32_bytes,
+        // `t * widest` int8 codes plus `t * (widest / 32)` f32 scales, the two
+        // views `exec`'s staged arm carves out of this one claim. `widest` is the
+        // deepest dense contraction, i.e. the GDN `out_proj`'s `value_dim` - see
+        // this buffer's declaration for why it is not `hidden`.
+        .dense_q8_plane => blk: {
+            const wide = @max(geo.hidden, geo.value_dim);
+            break :blk t * wide + t * (wide / 32) * f32_bytes;
+        },
         .logits => @as(u64, logits_rows) * geo.vocab * f32_bytes,
     };
 }

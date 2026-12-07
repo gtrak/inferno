@@ -188,7 +188,7 @@ fn declared_keys() -> Vec<String> {
 /// absorbs that is really a typo would be accepted silently, which is why
 /// `an_unknown_environment_key_is_still_refused` (server/tests/config_env.rs)
 /// still has to hold.
-const FOREIGN_VARIABLES: [(&str, &str); 45] = [
+const FOREIGN_VARIABLES: [(&str, &str); 46] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -234,6 +234,10 @@ const FOREIGN_VARIABLES: [(&str, &str); 45] = [
     (
         "dense_int8_mma",
         "core/model/exec.zig (I-147 int8 dense tensor-core arm)",
+    ),
+    (
+        "dense_int8_mma_staged",
+        "core/model/exec.zig (I-147b staged Q8_1 plane arm)",
     ),
     ("fetch_audit", "core/model/multi.zig"),
     ("grouped_prefill", "core/model/exec.zig"),
