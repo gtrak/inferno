@@ -146,6 +146,28 @@ Two slots spent on it tonight for two negatives - worth recording as the shape o
 work: the expert tile is a *kernel rewrite* question (fuse the widen into a producer, or stage the
 whole 2,560-deep strip once per expert), not a knob.
 
+
+### Attention's 3,072 launches are ramp, not work (measured 2026-12-07)
+
+The 64 launches a layer are **one per 16-row m-tile** (`attention.zig:1032` launches
+`grid(heads, ceil(rows/16))`, and `exec.zig:8567` passes 16 rows per call because
+`selectionsNest` fails at chunk 4,096, so every 16-row batch needs its own union gather). A launch
+is `grid(24, 1)` - **24 blocks of 128 threads, 8.3 % occupancy** - and **0.118 of its 0.1966 ms is
+ramp**:
+
+| rows in one launch | blocks | ms | us per 16-row batch | |
+|---:|---:|---:|---:|---|
+| 16 (shipped) | 24 | 0.1966 | 0.1966 | - |
+| 32 | 48 | 0.2416 | 0.1208 | **1.63x** |
+| 128 | 192 | 0.7069 | 0.0884 | 2.22x |
+| 256 | 384 | 1.2509 | 0.0782 | 2.51x |
+
+So batching to 32 rows is worth **115 -> ~71 us/token**. It was tried and **the engine goes
+non-finite at layer 2** (the first indexed layer): `prefill_mma_rows` 16 -> 32 builds and the
+sizing formulas resize themselves, so **16 is wired into the union/mask/gather geometry beyond the
+two formulas** - a structural fix, not a constant. That is the next task, and `selectionsNest`
+succeeding at the shipped chunk is the other route to the same 2.2-2.5x.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
