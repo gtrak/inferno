@@ -107,12 +107,33 @@ __device__ __forceinline__ float ple_proj_weight(__nv_bfloat16 value) {
     return __bfloat162float(value);
 }
 
+// Rows one warp owns in `ple_project_body`.
+//
+// **Why this is a tile and not one row.** The body used to be one warp per
+// (token row, output column), which reads the whole weight matrix once per
+// token: at the shipping chunk of 512 tokens and the PLE layer's two
+// projections (`[10240][2560]` and `[2560][2560]`, 65.5 MB of bf16) that is
+// **33.6 GB of DRAM traffic per call**, 78.6 ms at the measured 427 GB/s, for
+// 33.55 GFLOP whose roofline is 1.42 ms. Measured 61.3 ms in two launches =
+// 547 GFLOP/s = 2.3 % of the FFMA peak: the launch was re-reading its own
+// weights, not doing arithmetic (I-149).
+//
+// A warp now reads each weight element once and applies it to `ple_row_tile`
+// token rows, so the weight traffic falls by that factor and the arithmetic
+// becomes a register-blocked FFMA loop. Every output's sum is still
+// `i = lane, lane + 32, ...` in increasing order followed by the same
+// `__shfl_down` tree, so the product is **bit-identical** to the untiled form -
+// the tile changes which rows a warp holds, never the order of a sum.
+constexpr int ple_row_tile = 4;
+
 // `out[row][col] = sum_i x[row][i] * weight[col][i]`, the `nn.Linear` layout
 // (weight is `[out_features, in_features]`).
 //
-// One warp per output column: the weight row is read 32 lanes at a time, so it
-// is fully coalesced, and the activation row is re-read by every warp of the
-// block but stays in L1 for the whole block (2560 f32 = 10 KB).
+// One warp per output column and `ple_row_tile` token rows
+// (`blockIdx.y` selects the tile). The weight row is read 32 lanes at a time so
+// it is fully coalesced, and each weight element is reused across the tile's
+// rows; the activation tile is re-read by every warp of the block but stays in
+// L1 for the whole block (2560 f32 = 10 KB).
 //
 // `out_row_stride`/`out_first` describe the product row's place in a wider
 // caller buffer: every real destination here is a slice of a `[tokens][width]`
@@ -145,6 +166,79 @@ __device__ __forceinline__ void ple_project_body(
     }
 }
 
+// The row-tiled body: one warp per output column and `ple_row_tile` token rows.
+//
+// **Why the tile exists.** The untiled body reads the whole weight matrix once
+// per token row. At the shipping chunk of 512 tokens the PLE layer's two
+// projections (`[10240][2560]` and `[2560][2560]`, 65.5 MB of bf16) therefore
+// pull **33.6 GB of DRAM traffic per call** - 78.6 ms at the measured 427 GB/s -
+// for 33.55 GFLOP whose roofline is 1.42 ms. Measured 61.3 ms in two launches =
+// 547 GFLOP/s = 2.3 % of the FFMA peak: the launch was re-reading its own
+// weights, not doing arithmetic (I-149).
+//
+// Here a warp reads each weight element once and applies it to `ple_row_tile`
+// rows, so the weight traffic falls by that factor and the arithmetic becomes a
+// register-blocked FFMA loop. Every output's sum is still `i = lane,
+// lane + 32, ...` in increasing order followed by the same `__shfl_down` tree,
+// so the product is **bit-identical** to the untiled form - the tile changes
+// which rows a warp holds, never the order of a sum.
+//
+// `ple_row_tile` is 4 because that is where the activation tile fits L1: 4 rows
+// x 2560 f32 = 40 KB. Measured at the shipping shapes, the layer's two
+// projections go 57.24 -> 14.82 ms and 3.88 -> 2.46 ms at 4; at 8 rows the
+// activation tile is 80 KB, L1 thrashes, and the pair lands at 16.72 / 3.76 ms;
+// at 16 rows it is 30.15 / 6.42 ms, the second one *slower* than the form it
+// replaces.
+//
+// **A caller must not use it when `rows` is smaller than the tile**: the slot
+// loop is unrolled and predicated, so a one-row launch pays `ple_row_tile`
+// times the instructions for one row's arithmetic. `ple.zig` dispatches on
+// exactly that, and both arms are bit-identical so the choice is purely cost.
+template <typename Weight>
+__device__ __forceinline__ void ple_project_tiled_body(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
+    const int lane = static_cast<int>(threadIdx.x) % ple_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ple_warp;
+    const int column = static_cast<int>(blockIdx.x) * ple_warps + warp;
+    const int row_first = static_cast<int>(blockIdx.y) * ple_row_tile;
+    if (column >= out_features) {
+        return;
+    }
+    const Weight *w_row = weight + static_cast<size_t>(column) * in_features;
+    float sum[ple_row_tile];
+    #pragma unroll
+    for (int slot = 0; slot < ple_row_tile; ++slot) {
+        sum[slot] = 0.0f;
+    }
+    for (int i = lane; i < in_features; i += ple_warp) {
+        // One weight element, `ple_row_tile` rows: this reuse is the whole
+        // point of the tile.
+        const float w = ple_proj_weight(w_row[i]);
+        #pragma unroll
+        for (int slot = 0; slot < ple_row_tile; ++slot) {
+            const int row = row_first + slot;
+            if (row < rows) {
+                sum[slot] = fmaf(x[static_cast<size_t>(row) * in_features + i],
+                                 w, sum[slot]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int slot = 0; slot < ple_row_tile; ++slot) {
+        float total = sum[slot];
+        for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+            total += __shfl_down_sync(0xffffffffu, total, offset);
+        }
+        const int row = row_first + slot;
+        if (lane == 0 && row < rows) {
+            out[static_cast<size_t>(row) * out_row_stride + out_first + column] =
+                total;
+        }
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(ple_threads)
 ple_project(const float *__restrict__ x, const float *__restrict__ weight,
             float *__restrict__ out, int rows, int in_features,
@@ -165,6 +259,23 @@ ple_project_bf16(const float *__restrict__ x,
                      out_features, 0);
 }
 
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_tiled(const float *__restrict__ x, const float *__restrict__ weight,
+                  float *__restrict__ out, int rows, int in_features,
+                  int out_features) {
+    ple_project_tiled_body(x, weight, out, rows, in_features, out_features,
+                           out_features, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_bf16_tiled(const float *__restrict__ x,
+                       const __nv_bfloat16 *__restrict__ weight,
+                       float *__restrict__ out, int rows, int in_features,
+                       int out_features) {
+    ple_project_tiled_body(x, weight, out, rows, in_features, out_features,
+                           out_features, 0);
+}
+
 // The row-batched BF16 projection with the product rows placed in a wider
 // caller buffer: `rows` is a chunk of activation rows and one launch covers
 // them all. `blockIdx.y` is the row, exactly as in the contiguous form, so a
@@ -179,6 +290,15 @@ ple_project_bf16_rows(const float *__restrict__ x,
                       int out_features, int out_row_stride, int out_first) {
     ple_project_body(x, weight, out, rows, in_features, out_features,
                      out_row_stride, out_first);
+}
+
+extern "C" __global__ void __launch_bounds__(ple_threads)
+ple_project_bf16_rows_tiled(const float *__restrict__ x,
+                            const __nv_bfloat16 *__restrict__ weight,
+                            float *__restrict__ out, int rows, int in_features,
+                            int out_features, int out_row_stride, int out_first) {
+    ple_project_tiled_body(x, weight, out, rows, in_features, out_features,
+                           out_row_stride, out_first);
 }
 
 // Per-stream RMSNorm of the projected key and of the hidden state, the

@@ -493,8 +493,10 @@ extern "C" __global__ void rope_apply_rotary(
 /// `out = hidden @ weight^T`, bf16 operands with fp32 accumulation.
 ///
 /// `weight` is `[out_features, in_features]`. One block per (row, 128 output
-/// columns); the indexer's projection is small enough that this is not the
-/// hot path, and I-006a owns the real GEMM.
+/// columns): the decode shape, where `rows` is one and a row tile would only be
+/// predicated off. `indexer_project_tiled` is the same product with the token
+/// dimension tiled inside the thread, and `attention.zig` dispatches on
+/// whether `rows` fills that tile; the two are bit-identical.
 extern "C" __global__ void indexer_project(
     const __nv_bfloat16* hidden,
     const __nv_bfloat16* weight,
@@ -522,6 +524,82 @@ extern "C" __global__ void indexer_project(
             __bfloat162float(row_weight[base]);
     }
     out[static_cast<long long>(row) * out_features + column] = total;
+}
+
+/// Token rows one `indexer_project` thread owns.
+///
+/// **Why a tile.** The kernel used to hold one output element per thread, so a
+/// thread walked all `in_features` (2,560) with a single dependent accumulator
+/// and two bf16 loads per step: 1.68 GFLOP in 4.2 ms = 399 GFLOP/s = 1.7 % of
+/// the FFMA peak, and 12 launches a chunk at 50.3 ms (I-149). The weight matrix
+/// is 3.3 MB, so it fits in L2 and the cost was never DRAM - it was 2,560
+/// serially dependent steps per thread with no second operand to overlap and
+/// nothing to amortise the loads against.
+///
+/// A thread now owns `index_row_tile` token rows of one output column, so each
+/// weight value is loaded once and reused across the tile and the tile's
+/// accumulators are independent (the ILP the single accumulator lacked). Every
+/// output's sum is still `total += a.x * b.x + a.y * b.y` over `base` in
+/// increasing order followed by the same tail, so the product is
+/// **bit-identical** to the untiled form.
+constexpr int index_row_tile = 16;
+
+/// `out = hidden @ weight^T`, bf16 operands with fp32 accumulation.
+///
+/// `weight` is `[out_features, in_features]`. One block per
+/// (`index_row_tile` rows, `blockDim.x` output columns).
+extern "C" __global__ void indexer_project_tiled(
+    const __nv_bfloat16* hidden,
+    const __nv_bfloat16* weight,
+    float* out,
+    int rows,
+    int in_features,
+    int out_features) {
+    const int row_first = blockIdx.x * index_row_tile;
+    const int column = blockIdx.y * blockDim.x + threadIdx.x;
+    if (column >= out_features) {
+        return;
+    }
+    const __nv_bfloat16* row_weight =
+        weight + static_cast<long long>(column) * in_features;
+    float total[index_row_tile];
+    #pragma unroll
+    for (int slot = 0; slot < index_row_tile; ++slot) {
+        total[slot] = 0.0f;
+    }
+    int base = 0;
+    for (; base + 1 < in_features; base += pair_width) {
+        // One weight pair, `index_row_tile` rows.
+        const float2 b = load_bf16_pair(row_weight, base);
+        #pragma unroll
+        for (int slot = 0; slot < index_row_tile; ++slot) {
+            const int row = row_first + slot;
+            if (row < rows) {
+                const float2 a = load_bf16_pair(
+                    hidden + static_cast<long long>(row) * in_features, base);
+                total[slot] += a.x * b.x + a.y * b.y;
+            }
+        }
+    }
+    if (base < in_features) {
+        #pragma unroll
+        for (int slot = 0; slot < index_row_tile; ++slot) {
+            const int row = row_first + slot;
+            if (row < rows) {
+                const __nv_bfloat16* source =
+                    hidden + static_cast<long long>(row) * in_features;
+                total[slot] += __bfloat162float(source[base]) *
+                    __bfloat162float(row_weight[base]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int slot = 0; slot < index_row_tile; ++slot) {
+        const int row = row_first + slot;
+        if (row < rows) {
+            out[static_cast<long long>(row) * out_features + column] = total[slot];
+        }
+    }
 }
 
 /// Per-head RMSNorm plus partial RoPE on the indexer queries.

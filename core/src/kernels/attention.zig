@@ -77,6 +77,12 @@ pub const prefill_mma_min_rows: u32 = 8;
 /// Threads per norm, pool and score block.
 const index_threads: u32 = 128;
 
+/// Token rows one `indexer_project` thread owns (`attention.cu`'s
+/// `index_row_tile`): the weight matrix is read once per tile instead of once
+/// per row, and the tile gives the contraction the independent accumulators a
+/// single dependent chain lacked.
+const index_row_tile: u32 = 16;
+
 /// Blocks one CTA scores in the per-block score stage; it mirrors
 /// `scores_per_cta` in `attention.cu`.
 const scores_per_cta: u32 = 16;
@@ -287,6 +293,7 @@ pub const Kernels = struct {
     rope_table_build: kernel.Function,
     rope_apply_rotary: kernel.Function,
     indexer_project: kernel.Function,
+    indexer_project_tiled: kernel.Function,
     indexer_norm_rope_q: kernel.Function,
     indexer_append_key: kernel.Function,
     indexer_pool_blocks: kernel.Function,
@@ -312,6 +319,7 @@ pub const Kernels = struct {
             .rope_table_build = try module.function("rope_table_build"),
             .rope_apply_rotary = try module.function("rope_apply_rotary"),
             .indexer_project = try module.function("indexer_project"),
+            .indexer_project_tiled = try module.function("indexer_project_tiled"),
             .indexer_norm_rope_q = try module.function("indexer_norm_rope_q"),
             .indexer_append_key = try module.function("indexer_append_key"),
             .indexer_pool_blocks = try module.function("indexer_pool_blocks"),
@@ -696,11 +704,17 @@ pub const Attention = struct {
         var in_features: u32 = args.in_features;
         var out_features: u32 = width;
         const columns = (width + index_threads - 1) / index_threads;
+        const row_tiles = (args.rows + index_row_tile - 1) / index_row_tile;
+        assert(row_tiles > 0);
         const arguments = [_]?*anyopaque{
             @ptrCast(&hidden), @ptrCast(&weight), @ptrCast(&projected), @ptrCast(&rows), @ptrCast(&in_features), @ptrCast(&out_features),
         };
-        try self.kernels.indexer_project.launch(
-            .{ args.rows, columns, 1 },
+        // The tile pays only when `rows` fills it: at decode `rows` is one and the
+        // unrolled, predicated slot loop would cost `index_row_tile` times the
+        // instructions for one row. Both arms are bit-identical.
+        const tiled = args.rows >= index_row_tile;
+        try (if (tiled) &self.kernels.indexer_project_tiled else &self.kernels.indexer_project).launch(
+            .{ if (tiled) row_tiles else args.rows, columns, 1 },
             .{ index_threads, 1, 1 },
             0,
             self.stream.handle,

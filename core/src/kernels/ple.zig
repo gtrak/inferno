@@ -73,6 +73,12 @@ pub const tokens_max: u32 = 16384;
 
 /// Threads per block the kernels launch; mirrors `ple_threads` in the device
 /// file.
+/// Token rows one `ple_project_body` warp owns (`ple.cu`'s
+/// `ple_row_tile`). The weight matrix is read once per tile instead of once
+/// per row, which is what took the PLE layer's two projections off their own
+/// weight traffic (I-149).
+const project_row_tile: u32 = 4;
+
 const conv_threads: u32 = 256;
 
 /// Bytes one device allocation rounds up to (`cuMemAlloc` granularity).
@@ -874,7 +880,10 @@ pub const Kernels = struct {
     module: kernel.Module,
     cast_rows: kernel.Function,
     project: kernel.Function,
+    project_tiled: kernel.Function,
     project_bf16: kernel.Function,
+    project_bf16_tiled: kernel.Function,
+    project_bf16_rows_tiled: kernel.Function,
     project_bf16_rows: kernel.Function,
     gate: kernel.Function,
     norm_conv: kernel.Function,
@@ -895,6 +904,9 @@ pub const Kernels = struct {
             .cast_rows = try module.function("ple_cast_rows"),
             .project = try module.function("ple_project"),
             .project_bf16 = try module.function("ple_project_bf16"),
+            .project_tiled = try module.function("ple_project_tiled"),
+            .project_bf16_tiled = try module.function("ple_project_bf16_tiled"),
+            .project_bf16_rows_tiled = try module.function("ple_project_bf16_rows_tiled"),
             .project_bf16_rows = try module.function("ple_project_bf16_rows"),
             .gate = try module.function("ple_gate"),
             .norm_conv = try module.function("ple_norm_conv"),
@@ -1127,16 +1139,28 @@ pub const Ple = struct {
             args.out_features,
             8,
         ) catch unreachable);
+        const row_tiles: u32 = @intCast(std.math.divCeil(
+            u64,
+            args.rows,
+            project_row_tile,
+        ) catch unreachable);
+        assert(row_tiles > 0);
         const arguments = [_]?*anyopaque{
             @ptrCast(&x),    @ptrCast(&weight),      @ptrCast(&out),
             @ptrCast(&rows), @ptrCast(&in_features), @ptrCast(&out_features),
         };
+        // A row tile is only worth paying for when `rows` fills one: the slot
+        // loop is unrolled and predicated, so a one-row launch would pay
+        // `project_row_tile` times the instructions for one row's arithmetic.
+        // Both arms are bit-identical, so this is a cost dispatch and not a
+        // numerics one.
+        const tiled = args.rows >= project_row_tile;
         const function = switch (args.weights) {
-            .f32 => &self.kernels.project,
-            .bf16 => &self.kernels.project_bf16,
+            .f32 => if (tiled) &self.kernels.project_tiled else &self.kernels.project,
+            .bf16 => if (tiled) &self.kernels.project_bf16_tiled else &self.kernels.project_bf16,
         };
         try function.launch(
-            .{ columns, args.rows, 1 },
+            .{ columns, if (tiled) row_tiles else args.rows, 1 },
             .{ conv_threads, 1, 1 },
             0,
             self.stream.handle,
@@ -1167,14 +1191,21 @@ pub const Ple = struct {
             args.out_features,
             8,
         ) catch unreachable);
+        const row_tiles: u32 = @intCast(std.math.divCeil(
+            u64,
+            args.rows,
+            project_row_tile,
+        ) catch unreachable);
+        assert(row_tiles > 0);
         const arguments = [_]?*anyopaque{
             @ptrCast(&x),              @ptrCast(&weight),
             @ptrCast(&out),            @ptrCast(&rows),
             @ptrCast(&in_features),    @ptrCast(&out_features),
             @ptrCast(&out_row_stride), @ptrCast(&out_first),
         };
-        try self.kernels.project_bf16_rows.launch(
-            .{ columns, args.rows, 1 },
+        const tiled = args.rows >= project_row_tile;
+        try (if (tiled) &self.kernels.project_bf16_rows_tiled else &self.kernels.project_bf16_rows).launch(
+            .{ columns, if (tiled) row_tiles else args.rows, 1 },
             .{ conv_threads, 1, 1 },
             0,
             self.stream.handle,
