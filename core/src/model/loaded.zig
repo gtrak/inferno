@@ -1730,6 +1730,10 @@ pub const Stats = extern struct {
     embed_bytes: u64,
     /// Bytes of `lm_head` the kernels read.
     head_bytes: u64,
+    /// Stored bytes per head row - the packed layout the checkpoint ships, not
+    /// `hidden * 2`. Callers check coverage with this rather than deriving it
+    /// from `hidden`, which is the assumption `real_logits` had to drop.
+    head_row_bytes: u64,
     elapsed_ns: u64,
 };
 
@@ -3016,6 +3020,7 @@ pub const Model = struct {
             .padding = 0,
             .embed_bytes = measured.embed_bytes,
             .head_bytes = measured.head_bytes,
+            .head_row_bytes = measured.head_row_bytes,
             .elapsed_ns = measured.elapsed_ns,
         };
         assert(stats.tokens == ids.len);

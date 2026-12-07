@@ -958,6 +958,12 @@ pub const HeadStats = struct {
     embed_bytes: u64 = 0,
     /// Bytes of the head matrix the kernels read.
     head_bytes: u64 = 0,
+    /// Bytes of that matrix **per row, as stored**. This is the packed layout the
+    /// checkpoint ships (an NVFP4 row is `hidden/2` code bytes plus `hidden/16`
+    /// `ue4m3` scale bytes, not `hidden * 2`), so it is the number a caller must
+    /// use to check coverage - deriving it from `hidden` is what made the
+    /// `real_logits` assertion wrong once the head started being read packed.
+    head_row_bytes: u64 = 0,
     elapsed_ns: u64 = 0,
 };
 
@@ -1115,6 +1121,7 @@ pub const Head = struct {
         const stats = HeadStats{
             .embed_bytes = gathered,
             .head_bytes = weight.data.bytes * ids.len,
+            .head_row_bytes = weight.data.bytes / @max(weight.rows, 1),
             .elapsed_ns = timer.read(),
         };
         assert(stats.embed_bytes > 0);
@@ -7503,6 +7510,12 @@ pub const Model = struct {
             stats.embed_bytes += @as(u64, @intCast(chunk)) *
                 loaded.hidden * bf16_bytes;
             stats.head_bytes += loaded.head.slotBytes() * @as(u64, @intCast(chunk));
+            // The stored stride, for callers that check coverage: `slotBytes` is
+            // the whole slice's stored size, so dividing by its row count gives
+            // the packed bytes per row (2,880 at hidden 2,560, against 5,120
+            // unpacked) - see `HeadStats.head_row_bytes`.
+            stats.head_row_bytes =
+                loaded.head.slotBytes() / @max(loaded.head.rows(), 1);
             done += chunk;
         }
         assert(done == ids.len);

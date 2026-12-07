@@ -208,6 +208,7 @@ pub struct LogitsStats {
     pub padding: u32,
     pub embed_bytes: u64,
     pub head_bytes: u64,
+    pub head_row_bytes: u64,
     pub elapsed_ns: u64,
 }
 

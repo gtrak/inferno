@@ -185,9 +185,9 @@ abi_record!(crate::engine::handles::HandleCounts, 24, 4, {
 
 // handles.Cell is not mirrored in Rust: its address is the handle; Rust holds the pointer and never reads a field.
 
-// loaded.Stats: 56 bytes, align 8.
+// loaded.Stats: 64 bytes, align 8.
 #[rustfmt::skip]
-abi_record!(crate::load::ffi::LogitsStats, 56, 8, {
+abi_record!(crate::load::ffi::LogitsStats, 64, 8, {
     rank: u32 = 0,
     device_index: u32 = 4,
     tokens: u32 = 8,
@@ -198,7 +198,8 @@ abi_record!(crate::load::ffi::LogitsStats, 56, 8, {
     padding: u32 = 28,
     embed_bytes: u64 = 32,
     head_bytes: u64 = 40,
-    elapsed_ns: u64 = 48,
+    head_row_bytes: u64 = 48,
+    elapsed_ns: u64 = 56,
 });
 
 // loaded.TensorReport: 48 bytes, align 8.

@@ -280,8 +280,8 @@ pub fn verify() void {
     assert(@offsetOf(handles.Cell, "generation") == 4);
     assert(fieldIs(handles.Cell, "generation", "u32"));
 
-    // loaded.Stats: 56 bytes, align 8.
-    assert(@sizeOf(loaded.Stats) == 56);
+    // loaded.Stats: 64 bytes, align 8.
+    assert(@sizeOf(loaded.Stats) == 64);
     assert(@alignOf(loaded.Stats) == 8);
     assert(@offsetOf(loaded.Stats, "rank") == 0);
     assert(fieldIs(loaded.Stats, "rank", "u32"));
@@ -303,7 +303,9 @@ pub fn verify() void {
     assert(fieldIs(loaded.Stats, "embed_bytes", "u64"));
     assert(@offsetOf(loaded.Stats, "head_bytes") == 40);
     assert(fieldIs(loaded.Stats, "head_bytes", "u64"));
-    assert(@offsetOf(loaded.Stats, "elapsed_ns") == 48);
+    assert(@offsetOf(loaded.Stats, "head_row_bytes") == 48);
+    assert(fieldIs(loaded.Stats, "head_row_bytes", "u64"));
+    assert(@offsetOf(loaded.Stats, "elapsed_ns") == 56);
     assert(fieldIs(loaded.Stats, "elapsed_ns", "u64"));
 
     // loaded.TensorReport: 48 bytes, align 8.

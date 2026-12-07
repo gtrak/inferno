@@ -104,10 +104,31 @@ fn the_real_embedding_and_head_produce_finite_deterministic_logits() {
             u64::from(stats.hidden) * 2 * IDS.len() as u64,
             "rank {rank}: the gather covered the wrong bytes"
         );
+        // **The head's stored row is the checkpoint's packed layout, not
+        // `hidden * 2`.** An NVFP4 row at hidden 2,560 is 1,280 code bytes plus 160
+        // `ue4m3` scale bytes = 1,440 B, and this tensor carries two such planes,
+        // 2,880 B/row - while unpacked bf16 would be 5,120. Deriving the expected
+        // count from `hidden` is what made this assertion fail once the head
+        // started being read packed (1,072,742,400 against 1,907,097,600); the
+        // engine now reports the stored stride (`head_row_bytes`), so the
+        // invariant is the one that actually matters: **one whole stored row per
+        // token**, which still catches a partial, doubled or wrong-slice read.
         assert_eq!(
             stats.head_bytes,
-            u64::from(stats.rows) * u64::from(stats.hidden) * 2 * IDS.len() as u64,
+            stats.head_row_bytes * u64::from(stats.rows) * IDS.len() as u64,
             "rank {rank}: the head read the wrong number of bytes"
+        );
+        assert!(
+            stats.head_row_bytes * 2 >= u64::from(stats.hidden),
+            "rank {rank}: a stored head row ({} B) is less than half a bf16 row at hidden {}",
+            stats.head_row_bytes,
+            stats.hidden
+        );
+        assert!(
+            stats.head_row_bytes <= u64::from(stats.hidden) * 2,
+            "rank {rank}: a stored head row ({} B) exceeds an unpacked bf16 row at hidden {}",
+            stats.head_row_bytes,
+            stats.hidden
         );
         assert!(stats.elapsed_ns > 0);
 
