@@ -104,6 +104,22 @@ Two consequences worth remembering:
 So the path is: single card to >= 574 t/s (the near-term list lands ~580), then
 expert-parallel across the three idle cards for the structural win.
 
+### The single-card ladder, with the ceiling computed from measured rates
+Expert work is **3.78 GFLOP/token**. At the rates measured on this card:
+
+| expert arithmetic | expert-only floor | + 0.30 ms/token non-expert | + 0.15 ms/token |
+|---|---:|---:|---:|
+| bf16 tile, 18.1 TFLOP/s (measured) | 209 µs/token (4,788 t/s) | **1,965 t/s** | 2,787 t/s |
+| int8/FP4 priced, 48.33 | 78 µs/token (12,786 t/s) | 2,633 t/s | 4,180 t/s |
+
+**2,000 t/s is a single-card target, not a four-card one** — it is the bf16 tile at
+its measured rate plus 0.30 ms/token of everything else. Card 0 currently runs at
+**63.5 % SM util**, so ~1.5x of it is idle bubbles, before any kernel improves.
+
+Rungs, each gated on a measured wall with an empty environment: **394** (now) ->
+**574** (basalt per card) -> **1,000** -> **1,500** -> **2,000**. Everything on this
+ladder is bought once and paid four times when the idle cards are put to work.
+
 ## What I would do next, in order
 
 1. **Flip the dense arm** if its KLD arm lands at or under 0.05568 — it is 14.5 % of the wall and
