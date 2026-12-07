@@ -2567,6 +2567,393 @@ gemv_q8_rows_tiled_f32x(const int8_t *__restrict__ w,
                                   y_row_stride, y_first);
 }
 
+// ---------------------------------------------------------------------------
+// The **int8 tensor-core** form of the q8 family (I-147).
+//
+// The FFMA forms above decode a `uint4` of 16 codes into a `float weight[16]`
+// and run four four-term FFMA chains per unit, so every product is a scalar FMA
+// on the FFMA pipe. That is what the int8 dense arm's **7.59 % wall** against
+// the e4m3 arm costs at the shared expert's three shapes: e4m3 has had a
+// tensor-core tile since I-133/I-135 and `.q8` had none, which is the whole of
+// the gap (`issue-147-int8-dense-kernel.md`).
+//
+// The arithmetic below is `kernels/expert_int8_mma.cu`'s, at a dense shape:
+//
+// * `mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32`, whose k is 16
+//   exactly, so one MMA never straddles a weight block. The int32 accumulation
+//   is exact - a 32-element block of |code| <= 127 sums to at most 516,128,
+//   seven orders inside int32 - so `satfinite` cannot clamp anything.
+// * One scale multiply per **32**-element block, *after* the int32
+//   accumulator: `dense_int8.block_elements` for the weight and `Q8_1`'s block
+//   for the activation, and the two coincide, so one shared stage is one block
+//   and the inner loop flushes its int32 accumulators once per stage.
+// * The activation quantiser is `expert_int8.quantizeActivationRow`'s:
+//   `scale = amax / 127`, `round(x / scale)` half away from zero, and a block
+//   of zeros gets `scale = 1` so a zero stays zero.
+//
+// **It is not bit-identical to `gemv_q8_rows_tiled_f32x`, and it cannot be.**
+// That kernel's activation operand is the **f32 itself** (w8a16); this one's is
+// the Q8_1 code. int8 x int8 -> int32 is exact, so every rounding here is the
+// activation's: `|x - quantise(x)| <= a_scale / 2 = amax / 254`, and the
+// product's relative error is `a_scale / (2 * sqrt(3) * rms(x))`, i.e. of order
+// 5e-3 for a 32-element block whose amax is ~2.5 rms. The weight operand is
+// exact (an int8 code is an int8, and its block scale is folded after the
+// accumulator in f32 exactly as the FFMA tile folds it) and the accumulation is
+// integer, so nothing else contributes.
+//
+// Tile: 64 output rows x 64 activation rows, four warps in a 2x2 arrangement,
+// each owning 32x32 = 4x4 MMA tiles - the tile the expert kernel measures at
+// 26.8 TFLOP/s, minus its 4-bit widening and with one accumulator flush per 32
+// instead of two per 16.
+// ---------------------------------------------------------------------------
+
+// MMA shapes. Properties of the ISA, not tuning knobs.
+static constexpr int q8_mma_m = 8;
+static constexpr int q8_mma_n = 8;
+static constexpr int q8_mma_k = 16;
+
+/// Output rows and activation rows one block owns.
+static constexpr int q8_mma_rows = 64;
+static constexpr int q8_mma_tokens = 64;
+
+/// Contracted elements one shared stage holds: **one weight block and one
+/// activation block**, which is why the stage can flush once.
+static constexpr int q8_mma_stage_k = q8_block_elems;
+
+/// The shared row stride: the stage depth plus four bytes, which puts the eight
+/// rows a warp builds a fragment from on disjoint banks (the expert tile's
+/// stride, measured there).
+static constexpr int q8_mma_row = q8_mma_stage_k + 4;
+
+/// Four warps in a 2x2 arrangement, each owning 32x32 of the tile.
+static constexpr int q8_mma_warp_threads = 32;
+static constexpr int q8_mma_warps = 4;
+static constexpr int q8_mma_threads = q8_mma_warps * q8_mma_warp_threads;
+static constexpr int q8_mma_rows_per_warp = 32;
+static constexpr int q8_mma_columns_per_warp = 32;
+static constexpr int q8_mma_tiles = q8_mma_rows_per_warp / q8_mma_m;
+
+/// Activation rows one stage copy covers per row: a stage is 32 elements, and
+/// 128 threads x 16 elements is 64 rows x 32 exactly.
+static constexpr int q8_mma_elements_per_thread = 16;
+
+static_assert(q8_mma_stage_k == 32, "one stage is one activation block");
+static_assert(q8_mma_tokens * q8_mma_stage_k ==
+                  q8_mma_threads * q8_mma_elements_per_thread,
+              "one 16-element slice of every row per thread");
+static_assert(q8_mma_rows * q8_mma_stage_k == q8_mma_threads * 16,
+              "one 16-byte weight load per thread");
+static_assert(q8_mma_stage_k == 2 * q8_mma_k,
+              "two whole MMA steps per block");
+static_assert(q8_mma_rows_per_warp % q8_mma_m == 0,
+              "the warp's rows are whole MMA tiles");
+static_assert(q8_mma_columns_per_warp % q8_mma_n == 0,
+              "the warp's columns are whole MMA tiles");
+static_assert(q8_mma_row % 4 == 0, "4 B alignment of a shared row");
+
+/// The shared state one block needs: the two operand tiles of the stage in
+/// flight, and one scale per row of each tile - one per 32-element block, which
+/// is the whole stage.
+struct Q8MmaTiles {
+    int8_t activations[q8_mma_tokens * q8_mma_row];
+    int8_t weights[q8_mma_rows * q8_mma_row];
+    float activation_scales[q8_mma_tokens];
+    float weight_scales[q8_mma_rows];
+};
+
+/// One `mma.sync.aligned.m8n8k16` int8 step, accumulating in place. Fragment
+/// layout, the same one `expert_int8_mma.cu` confirmed against the CPU
+/// reference (`tools/bench/mma_price.cu`): with `group = lane >> 2` and
+/// `quad = lane & 3`,
+///   A: one .b32 = 4 int8 at row `group`, contracted `quad*4 + {0..3}`
+///   B: one .b32 = 4 int8 at column `group`, contracted `quad*4 + {0..3}`
+///   C: two .s32 at row `group`, columns `quad*2 + {0,1}`
+__device__ __forceinline__ void q8_mma_step(int32_t (&accumulator)[2],
+                                            uint32_t a, uint32_t b) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 "
+        "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
+        : "+r"(accumulator[0]), "+r"(accumulator[1])
+        : "r"(a), "r"(b));
+}
+
+/// One activation value as the f32 the quantiser reads: the f32 itself, or a
+/// BF16 widened exactly (a left shift of the bit pattern).
+__device__ __forceinline__ float q8_mma_source(const float *row, int index) {
+    return row[index];
+}
+
+__device__ __forceinline__ float q8_mma_source(const __nv_bfloat16 *row,
+                                               int index) {
+    return __bfloat162float(row[index]);
+}
+
+/// One product word at this family's destination: the f32 accumulator, or the
+/// one BF16 rounding `gemv_q8_rows` writes.
+__device__ __forceinline__ void q8_mma_store(float *destination, int index,
+                                             float value) {
+    destination[index] = value;
+}
+
+__device__ __forceinline__ void q8_mma_store(__nv_bfloat16 *destination,
+                                             int index, float value) {
+    destination[index] = __float2bfloat16(value);
+}
+
+/// Stages one 32-element contraction block: `q8_mma_tokens` activation rows
+/// quantised to Q8_1, and `q8_mma_rows` weight rows copied as the int8 codes
+/// they already are.
+///
+/// A thread owns 16 elements of one row - half a block - so the block's amax is
+/// a two-lane shuffle and the two lanes that share a row are adjacent inside one
+/// warp. A row past `rows_live` is staged as zeros with a zero scale, and its
+/// product is never written.
+template <typename Source>
+__device__ __forceinline__ void q8_mma_stage(Q8MmaTiles &tiles,
+                                             const Source *__restrict__ x,
+                                             const int *rows, int rows_live,
+                                             const int8_t *__restrict__ w,
+                                             const float *__restrict__ w_scale,
+                                             int n, int n0, int k, int block) {
+    const int thread = static_cast<int>(threadIdx.x);
+    const int tile_row = thread / 2;
+    const int half = thread % 2;
+    const int column_base = block * q8_mma_stage_k + half * q8_mma_elements_per_thread;
+
+    const bool live = tile_row < rows_live;
+    const Source *row = x + static_cast<long>(live ? rows[tile_row] : 0) *
+                                static_cast<long>(k) + column_base;
+    // The block's amax first, then the codes: the sixteen values are re-read so
+    // that no scratch array of them is live across the reduction (that array is
+    // 16 registers of a kernel already at the occupancy boundary), and the two
+    // passes read the same 64 B of L1.
+    float largest = 0.0f;
+#pragma unroll
+    for (int value = 0; value < q8_mma_elements_per_thread; ++value) {
+        largest = fmaxf(largest, fabsf(live ? q8_mma_source(row, value) : 0.0f));
+    }
+    largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, 1u));
+    const float scale = largest > 0.0f ? largest / 127.0f : 1.0f;
+
+    int *codes = reinterpret_cast<int *>(
+        &tiles.activations[tile_row * q8_mma_row +
+                           half * q8_mma_elements_per_thread]);
+#pragma unroll
+    for (int word = 0; word < 4; ++word) {
+        uint32_t packed = 0u;
+#pragma unroll
+        for (int byte = 0; byte < 4; ++byte) {
+            const float read =
+                live ? q8_mma_source(row, word * 4 + byte) : 0.0f;
+            const float scaled = read / scale;
+            const float clamped = fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
+            packed |= (static_cast<uint32_t>(static_cast<int32_t>(clamped)) &
+                       0xffu)
+                      << (byte * 8);
+        }
+        codes[word] = static_cast<int>(packed);
+    }
+    if (half == 0) {
+        tiles.activation_scales[tile_row] = live ? scale : 0.0f;
+    }
+
+    const int output_row = n0 + tile_row;
+    int *weight_codes = reinterpret_cast<int *>(
+        &tiles.weights[tile_row * q8_mma_row +
+                       half * q8_mma_elements_per_thread]);
+    if (output_row < n) {
+        const uint4 loaded = *reinterpret_cast<const uint4 *>(
+            w + static_cast<long>(output_row) * static_cast<long>(k) +
+            column_base);
+        weight_codes[0] = static_cast<int>(loaded.x);
+        weight_codes[1] = static_cast<int>(loaded.y);
+        weight_codes[2] = static_cast<int>(loaded.z);
+        weight_codes[3] = static_cast<int>(loaded.w);
+    } else {
+        weight_codes[0] = 0;
+        weight_codes[1] = 0;
+        weight_codes[2] = 0;
+        weight_codes[3] = 0;
+    }
+    if (half == 0) {
+        tiles.weight_scales[tile_row] =
+            output_row < n ? w_scale[static_cast<long>(output_row) *
+                                         static_cast<long>(k / q8_block_elems) +
+                                     block]
+                           : 0.0f;
+    }
+}
+
+/// One 64x64 tile of the int8 tensor-core product: `q8_mma_tokens` activation
+/// rows against `q8_mma_rows` output rows, every output word the FFMA tile's
+/// product of the **quantised** activation up to summation order.
+///
+/// The accumulation order is the reference's: k-tiles in increasing order, the
+/// low 16 contracted elements of a block before the high 16, and the block's
+/// scaled term added once after both - `expert_int8.dotInt8Row`'s order.
+/// `__fadd_rn`/`__fmul_rn` are used where a contractible `a * b + c` would let
+/// nvcc fuse the epilogue into an FFMA and change the bits.
+template <typename Source, typename Out>
+__device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
+                                            const float *__restrict__ w_scale,
+                                            const Source *__restrict__ x,
+                                            Out *__restrict__ y, int n, int k,
+                                            int m, const int *x_rows,
+                                            const int *__restrict__ y_rows,
+                                            int y_row_stride, int y_first) {
+    __shared__ Q8MmaTiles tiles;
+    __shared__ int activation_rows[q8_mma_tokens];
+
+    const int lane = static_cast<int>(threadIdx.x) % q8_mma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / q8_mma_warp_threads;
+    const int group = lane >> 2;
+    const int quad = lane & 3;
+    const int warp_row = (warp / 2) * q8_mma_rows_per_warp;
+    const int warp_column = (warp % 2) * q8_mma_columns_per_warp;
+    const int m0 = static_cast<int>(blockIdx.y) * q8_mma_tokens;
+    const int n0 = static_cast<int>(blockIdx.x) * q8_mma_rows;
+    const int rows_live =
+        m - m0 < q8_mma_tokens ? m - m0 : q8_mma_tokens;
+    if (rows_live <= 0) {
+        return;
+    }
+
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread < q8_mma_tokens) {
+        int token = m0 + thread;
+        if (token >= m) {
+            token = m - 1;
+        }
+        activation_rows[thread] =
+            (x_rows != nullptr) ? x_rows[token] : token;
+    }
+    __syncthreads();
+
+    float sums[q8_mma_tiles][q8_mma_tiles][2];
+#pragma unroll
+    for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+            sums[mi][ni][0] = 0.0f;
+            sums[mi][ni][1] = 0.0f;
+        }
+    }
+
+    const int blocks = k / q8_mma_stage_k;
+    for (int block = 0; block < blocks; ++block) {
+        q8_mma_stage<Source>(tiles, x, activation_rows, rows_live, w, w_scale, n,
+                             n0, k, block);
+        __syncthreads();
+
+        int32_t block_sums[q8_mma_tiles][q8_mma_tiles][2] = {};
+#pragma unroll
+        for (int step = 0; step < q8_mma_stage_k / q8_mma_k; ++step) {
+            const int step_start = step * q8_mma_k;
+            uint32_t a_fragments[q8_mma_tiles];
+            uint32_t b_fragments[q8_mma_tiles];
+#pragma unroll
+            for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+                a_fragments[mi] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.activations[(warp_row + mi * q8_mma_m + group) *
+                                           q8_mma_row +
+                                       step_start + quad * 4]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                b_fragments[ni] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.weights[(warp_column + ni * q8_mma_n + group) *
+                                       q8_mma_row +
+                                   step_start + quad * 4]);
+            }
+#pragma unroll
+            for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                    q8_mma_step(block_sums[mi][ni], a_fragments[mi],
+                                b_fragments[ni]);
+                }
+            }
+        }
+
+        // The one scale multiply per block, after the int32 accumulator, in the
+        // reference's order: `sums += q * (weight_scale * activation_scale)`.
+#pragma unroll
+        for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+            const int column = warp_column + ni * q8_mma_n + quad * 2;
+            const float first = tiles.weight_scales[column];
+            const float second = tiles.weight_scales[column + 1];
+#pragma unroll
+            for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+                const float activation_scale =
+                    tiles.activation_scales[warp_row + mi * q8_mma_m + group];
+                sums[mi][ni][0] = __fadd_rn(
+                    sums[mi][ni][0],
+                    __fmul_rn(__int2float_rn(block_sums[mi][ni][0]),
+                              __fmul_rn(first, activation_scale)));
+                sums[mi][ni][1] = __fadd_rn(
+                    sums[mi][ni][1],
+                    __fmul_rn(__int2float_rn(block_sums[mi][ni][1]),
+                              __fmul_rn(second, activation_scale)));
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+        const int token = m0 + warp_row + mi * q8_mma_m + group;
+        if (token < m) {
+            // `n0` is the tile's output-column base and `warp_column` the
+            // warp's 32 within it: without the first, every block on the grid
+            // writes the same 64 columns and the tile degenerates to a single
+            // output tile whatever `blockIdx.x` says.
+            //
+            // The row map is the family's too: a destination row a caller names
+            // is `n` wide, so `y_row_stride` and `y_first` belong to the strided
+            // form alone - `gemv_q8_rows_f32x` and `gemv_fp8_rows_hmma_f32x`
+            // place their rows the same way, and `checkQ8OutExtent` measures
+            // `y` in that same `n`.
+            Out *destination =
+                (y_rows != nullptr)
+                    ? y + static_cast<long>(y_rows[token]) * static_cast<long>(n) +
+                          n0 + warp_column
+                    : y + static_cast<long>(token) *
+                              static_cast<long>(y_row_stride) +
+                          y_first + n0 + warp_column;
+#pragma unroll
+            for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                const int column = ni * q8_mma_n + quad * 2;
+                q8_mma_store(destination, column, sums[mi][ni][0]);
+                q8_mma_store(destination, column + 1, sums[mi][ni][1]);
+            }
+        }
+    }
+}
+
+// The f32-activation entry point: the dense projections and the shared expert,
+// i.e. `gemv_q8_rows_tiled_f32x`'s product with the tensor-core pipe.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma_f32x(const int8_t *__restrict__ w,
+                      const float *__restrict__ w_scale,
+                      const float *__restrict__ x, float *__restrict__ y, int n,
+                      int k, int m, const int *__restrict__ x_rows,
+                      const int *__restrict__ y_rows, int y_row_stride,
+                      int y_first) {
+    q8_mma_tile<float, float>(w, w_scale, x, y, n, k, m, x_rows, y_rows,
+                              y_row_stride, y_first);
+}
+
+// The BF16-activation entry point: `gemv_q8_rows_tiled`'s product.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma(const int8_t *__restrict__ w,
+                 const float *__restrict__ w_scale,
+                 const __nv_bfloat16 *__restrict__ x, __nv_bfloat16 *__restrict__ y,
+                 int n, int k, int m, const int *__restrict__ x_rows,
+                 const int *__restrict__ y_rows, int y_row_stride) {
+    q8_mma_tile<__nv_bfloat16, __nv_bfloat16>(w, w_scale, x, y, n, k, m, x_rows,
+                                              y_rows, y_row_stride, 0);
+}
+
 // Control run for the bandwidth harness: streams `bytes` of `src` with the same
 // 16-byte granularity as the GEMV weight loop and no arithmetic or stores, so
 // the measured figure is the achievable read bandwidth for that buffer size.

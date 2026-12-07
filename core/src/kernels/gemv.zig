@@ -25,6 +25,7 @@ const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const kernel = @import("../hw/kernel.zig");
 const dense_fp8 = @import("../weights/dense_fp8.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
+const expert_int8 = @import("../weights/expert_int8.zig");
 const ops = @import("../ref/ops.zig");
 const quant = @import("../weights/quant.zig");
 
@@ -98,6 +99,17 @@ pub const tile_tokens: u32 = 16;
 pub const hmma_rows: u32 = 64;
 pub const hmma_tokens: u32 = 64;
 pub const hmma_stage_k: u32 = 32;
+
+/// The **int8** tensor-core tile's own numbers (`q8_mma_rows` /
+/// `q8_mma_tokens` / `q8_mma_stage_k` / `q8_mma_threads` in `kernels/gemv.cu`).
+/// Same 64x64 output tile and same 128 threads as `fp8_hmma_*`, but the stage is
+/// **one `dense_int8.block_elements` block** rather than two, because the int8
+/// family's weight scale and its `Q8_1` activation scale are both per 32 and
+/// the int32 accumulator is flushed once per block.
+pub const q8_mma_rows: u32 = 64;
+pub const q8_mma_tokens: u32 = 64;
+pub const q8_mma_stage_k: u32 = dense_int8.block_elements;
+const q8_mma_threads: u32 = 128;
 
 /// Threads per block of the HMMA tile (`fp8_hmma_threads` in `kernels/gemv.cu`):
 /// four warps, one per 16-row strip of the tile.
@@ -308,6 +320,8 @@ pub const Kernels = struct {
     q8_rows_tiled_f32: kernel.Function,
     q8_rows_f32x: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
+    q8_rows_mma: kernel.Function,
+    q8_rows_mma_f32x: kernel.Function,
     bf16: kernel.Function,
     bf16_rows: kernel.Function,
     bf16_rows_tiled: kernel.Function,
@@ -349,6 +363,8 @@ pub const Kernels = struct {
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
+            .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
+            .q8_rows_mma_f32x = try module.function("gemv_q8_rows_mma_f32x"),
             .bf16 = try module.function("gemv_bf16"),
             .bf16_rows = try module.function("gemv_bf16_rows"),
             .bf16_rows_tiled = try module.function("gemv_bf16_rows_tiled"),
@@ -1950,6 +1966,130 @@ pub fn launchGemvQ8RowsTiledF32x(
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
     try launchQ8(&kernels.q8_rows_tiled_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, true);
+}
+
+/// Launches `gemv_q8_rows_mma_f32x`: the f32-activation int8 product on the
+/// tensor-core pipe (I-147), i.e. `gemv_q8_rows_tiled_f32x`'s shape and
+/// destination with the products issued as int8 MMAs against a `Q8_1`
+/// activation instead of scalar FMAs against the f32 one.
+///
+/// **The activation operand is quantised here and is not on the FFMA tile**: the
+/// product is exact in the weights and in the integer accumulation, and its only
+/// rounding is `|x - Q8_1(x)| <= block_amax / 254` per element. A caller reaches
+/// this when `rows` fills an MMA tile (`q8_mma_tokens`), `shape.n` is a whole
+/// number of output tiles and `shape.k` is a whole number of blocks; each is
+/// asserted here, so a shape the tile cannot cover has to name the FFMA launch.
+pub fn launchGemvQ8RowsMmaF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    assert(rows >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, .f32);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.q8_rows_mma_f32x.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_mma`: the same tile over **BF16** activations and into
+/// BF16 products, i.e. `gemv_q8_rows_tiled`'s argument list and output words.
+/// The activation is widened to f32, quantised to `Q8_1` and the product
+/// written as the one BF16 rounding the FFMA tile writes.
+pub fn launchGemvQ8RowsMma(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    x_rows: ?cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
+    assert(rows >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    checkQ8OutExtent(y, y_rows, y_row_stride, 0, shape, rows, .bf16);
+    if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = if (x_rows) |table| table.pointer else 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.q8_rows_mma.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
 }
 
 /// Launches `gemv_bf16`: the router, the lm_head fallback and the tests.
@@ -3769,6 +3909,9 @@ const PreparedQ8 = struct {
     allocator: std.mem.Allocator,
     blob: []u8,
     codes_bytes: u64,
+    /// The block scales the blob carries, `shape.n * (shape.k / 32)` of them,
+    /// copied out for the references that weigh a block rather than a product.
+    scales: []f32,
     activation: []f32,
     /// `ops.matmul` over the dequantised int8 matrix, per (token, row).
     dequantised: []f32,
@@ -3781,6 +3924,7 @@ const PreparedQ8 = struct {
         assert(prepared.activation.len > 0);
 
         prepared.allocator.free(prepared.blob);
+        prepared.allocator.free(prepared.scales);
         prepared.allocator.free(prepared.activation);
         prepared.allocator.free(prepared.dequantised);
         prepared.allocator.free(prepared.source);
@@ -3826,6 +3970,10 @@ fn prepareQ8(
     const activation = try allocator.alloc(f32, @as(usize, tokens) * shape.k);
     errdefer allocator.free(activation);
     fillNormal(activation_random, activation, activation_scale);
+
+    const scales = try allocator.alloc(f32, converted.scales.len);
+    errdefer allocator.free(scales);
+    @memcpy(scales, converted.scales);
 
     const dequantised = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
     errdefer allocator.free(dequantised);
@@ -3875,6 +4023,7 @@ fn prepareQ8(
         .allocator = allocator,
         .blob = blob,
         .codes_bytes = converted.weights.len,
+        .scales = scales,
         .activation = activation,
         .dequantised = dequantised,
         .source = source,
@@ -4012,6 +4161,692 @@ test "the int8 block-scaled gemv matches the fp32 oracle at the dense shapes" {
         // is measuring: at most one block step per weight, `block_max / 254`.
         try std.testing.expect(agreement.source_rms > 0.0);
         try std.testing.expect(agreement.source_rms <= 0.02);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The int8 tensor-core tile (I-147)
+// ---------------------------------------------------------------------------
+
+/// The int8 reference the tensor-core tile's arithmetic is:
+/// `expert_int8.dotInt8Row`'s shape at `dense_int8`'s block size - one **exact**
+/// integer inner product per 32-element block, that block's weight scale and the
+/// activation's `Q8_1` scale multiplied together *after* it, and the f32 block
+/// terms added in increasing block order.
+///
+/// Both operands are integers, so the inner product cannot round in any order
+/// (`32 * 127 * 127 = 516,128`, seven orders inside int32) and every rounding
+/// left is the epilogue's: `q` widened to f32 (exact, since `|q| < 2^24`), the
+/// combined scale, the block term and the running sum. Zig does not fuse a `*`
+/// into an `+`, and the kernel spells `__fmul_rn`/`__fadd_rn` for the same
+/// reason, so this is the tile's product bit for bit rather than an
+/// approximation of it.
+fn dotQ8MmaRow(
+    activation_codes: []const i8,
+    activation_scales: []const f32,
+    codes: []const i8,
+    scales: []const f32,
+) f32 {
+    const width: usize = dense_int8.block_elements;
+    assert(codes.len == activation_codes.len);
+    assert(scales.len * width == codes.len);
+    assert(activation_scales.len == scales.len);
+
+    var total: f32 = 0.0;
+    for (scales, 0..) |scale, block| {
+        var partial: i32 = 0;
+        for (codes[block * width ..][0..width], activation_codes[block * width ..][0..width]) |code, activation| {
+            partial += @as(i32, code) * @as(i32, activation);
+        }
+        const combined = scale * activation_scales[block];
+        total += @as(f32, @floatFromInt(partial)) * combined;
+    }
+    assert(total == total);
+    return total;
+}
+
+/// Largest error the activation's `Q8_1` rounding can cause in one output
+/// element: per 32-element block, `sum |w| * amax / 254`, which is
+/// `expert_int8.activationErrorBound`'s expression at this weight layout and
+/// this block size.
+fn fillQ8QuantisationBounds(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    tokens: u32,
+    codes: []const i8,
+    scales: []const f32,
+    activation: []const f32,
+    bounds: []f32,
+) !void {
+    const width: usize = dense_int8.block_elements;
+    const columns: usize = shape.k;
+    const rows: usize = shape.n;
+    const blocks: usize = columns / width;
+    assert(bounds.len == @as(usize, tokens) * rows);
+    assert(scales.len == rows * blocks);
+
+    // The weight magnitude of each block, once per row, and the activation's
+    // block amax, once per token: the bound's two factors, so the per-element
+    // pass below is `blocks` terms and not `blocks * width`.
+    const magnitudes = try allocator.alloc(f32, rows * blocks);
+    defer allocator.free(magnitudes);
+    const amaxes = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(amaxes);
+    for (0..rows) |row| {
+        for (0..blocks) |block| {
+            var magnitude: f64 = 0.0;
+            for (codes[row * columns + block * width ..][0..width]) |code| {
+                magnitude += @abs(@as(f64, @floatFromInt(code)));
+            }
+            const scale = scales[row * blocks + block];
+            magnitudes[row * blocks + block] = scale * @as(f32, @floatCast(magnitude));
+        }
+    }
+    for (0..tokens) |token| {
+        for (0..blocks) |block| {
+            var largest: f32 = 0.0;
+            for (activation[token * columns + block * width ..][0..width]) |value| {
+                largest = @max(largest, @abs(value));
+            }
+            amaxes[token * blocks + block] = largest;
+        }
+    }
+
+    const step: f64 = 2.0 * @as(f64, expert_int8.activation_max_magnitude);
+    for (0..tokens) |token| {
+        for (0..rows) |row| {
+            var bound: f64 = 0.0;
+            for (0..blocks) |block| {
+                bound += @as(f64, magnitudes[row * blocks + block]) *
+                    @as(f64, amaxes[token * blocks + block]) / step;
+            }
+            bounds[token * rows + row] = @floatCast(bound);
+        }
+    }
+    assert(bounds.len == @as(usize, tokens) * rows);
+}
+
+/// Bound on the tile's deviation from the f32 oracle over **its own operands**,
+/// in units of each element's own activation-quantisation bound.
+///
+/// The quantisation is inside 1 by construction; the `1e-3` of headroom is the
+/// f32 accumulation the bound does not charge for - `blocks * 2^-24` of the block
+/// terms, i.e. **2.5e-5 of the bound** at the widest contraction here (80 blocks)
+/// when the reference arithmetic is run in float64 and compared with its own f32
+/// form. The measured worst element sits at **0.06** of its bound (640x2560) and
+/// **0.13** (2560x640), because the bound is the all-signs-aligned case - so the
+/// gate is 8x inside its own threshold and still orders away from a wrong kernel:
+/// a permuted fragment or a mis-folded block scale lands far outside it.
+const q8_mma_quantisation_ratio_max: f64 = 1.001;
+
+/// What one int8 tensor-core case's product cost, against the three references
+/// that matter: the int8 arithmetic itself, the f32 oracle over the kernel's own
+/// operands, and the FFMA tile on identical operands.
+const Q8MmaAgreement = struct {
+    /// Elements whose f32 bits differ from `dotQ8MmaRow`'s product.
+    differing: u64 = 0,
+    compared: u64 = 0,
+    /// Largest |measured - the int8 reference| over every element.
+    worst_deviation: f64 = 0.0,
+    /// Largest |measured - the f32 oracle| absolute, and that gap over the
+    /// element's own bound.
+    worst_oracle_deviation: f64 = 0.0,
+    worst_quantisation_ratio: f64 = 0.0,
+    /// The same gap for the FFMA tile of the same operands, over the bound.
+    ffma_quantisation_ratio: f64 = 0.0,
+    /// Elements where the two products differ, and their largest difference: if
+    /// this were zero, the bit-identity above would be the FFMA tile's and the
+    /// case would prove nothing about the tensor-core arm.
+    cross_differing: u64 = 0,
+    cross_deviation: f64 = 0.0,
+    /// Largest |oracle|: an all-zero product would make every ratio free.
+    magnitude: f32 = 0.0,
+
+    /// One output element's three comparisons.
+    fn record(
+        self: *Q8MmaAgreement,
+        expected: f32,
+        measured: f32,
+        ffma: f32,
+        oracle: f32,
+        bound: f32,
+    ) void {
+        assert(bound >= 0.0);
+        assert(expected == expected);
+
+        self.compared += 1;
+        self.magnitude = @max(self.magnitude, @abs(oracle));
+        if (@as(u32, @bitCast(measured)) != @as(u32, @bitCast(expected))) {
+            self.differing += 1;
+        }
+        if (@as(u32, @bitCast(measured)) != @as(u32, @bitCast(ffma))) {
+            self.cross_differing += 1;
+        }
+        self.worst_deviation = @max(self.worst_deviation, q8Gap(measured, expected));
+        self.worst_oracle_deviation = @max(
+            self.worst_oracle_deviation,
+            q8Gap(measured, oracle),
+        );
+        self.cross_deviation = @max(self.cross_deviation, q8Gap(measured, ffma));
+        const step: f64 = @floatCast(@max(bound, 1e-30));
+        self.worst_quantisation_ratio = @max(
+            self.worst_quantisation_ratio,
+            q8Gap(measured, oracle) / step,
+        );
+        self.ffma_quantisation_ratio = @max(
+            self.ffma_quantisation_ratio,
+            q8Gap(ffma, oracle) / step,
+        );
+    }
+};
+
+/// |left - right| in f64, so a sum of f32s does not lose the difference.
+fn q8Gap(left: f32, right: f32) f64 {
+    assert(left == left);
+    assert(right == right);
+
+    const gap = @abs(@as(f64, left) - @as(f64, right));
+    assert(gap >= 0.0);
+    return gap;
+}
+
+/// Runs one shape through both int8 dense tiles and holds the tensor-core one to
+/// the int8 reference, bit for bit, and to its own activation-quantisation
+/// bound against the f32 oracle.
+fn checkQ8MmaAgree(harness: *Harness, shape: Shape, tokens: u32) !void {
+    const allocator = std.testing.allocator;
+    assert(tokens >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0147_0000 + shape.n);
+    var activation_random = std.Random.DefaultPrng.init(0x0147_4000 + shape.n);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const codes = std.mem.bytesAsSlice(i8, prepared.blob[0..prepared.codes_bytes]);
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const out_bytes = allocBytes(@as(u64, tokens) * shape.n * f32_bytes);
+    const mma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer mma.free();
+    const ffma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer ffma.free();
+
+    try launchGemvQ8RowsMmaF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        null,
+        &mma,
+        null,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try launchGemvQ8RowsTiledF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        null,
+        &ffma,
+        null,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    const elements: usize = @as(usize, tokens) * shape.n;
+    const measured = try allocator.alloc(f32, elements);
+    defer allocator.free(measured);
+    try download(&harness.stream, &mma, std.mem.sliceAsBytes(measured));
+    const sibling = try allocator.alloc(f32, elements);
+    defer allocator.free(sibling);
+    try download(&harness.stream, &ffma, std.mem.sliceAsBytes(sibling));
+
+    var agreement = Q8MmaAgreement{};
+    try q8MmaCompare(
+        allocator,
+        shape,
+        tokens,
+        codes,
+        prepared.scales,
+        prepared.activation,
+        measured,
+        sibling,
+        prepared.dequantised,
+        &agreement,
+    );
+    std.debug.print(
+        "  int8 mma {d}x{d} m={d}: {d}/{d} words differ from the int8 reference " ++
+            "(max {e:.3}); vs the f32 oracle {e:.3}, i.e. {d:.3} of that element's " ++
+            "activation bound (ffma {d:.3} of it); mma vs ffma {d}/{d} words, " ++
+            "{e:.3} apart\n",
+        .{
+            shape.n,
+            shape.k,
+            tokens,
+            agreement.differing,
+            agreement.compared,
+            agreement.worst_deviation,
+            agreement.worst_oracle_deviation,
+            agreement.worst_quantisation_ratio,
+            agreement.ffma_quantisation_ratio,
+            agreement.cross_differing,
+            agreement.compared,
+            agreement.cross_deviation,
+        },
+    );
+    // Non-vacuous first: an all-zero product would make every figure above free.
+    try std.testing.expect(agreement.magnitude > 0.0);
+    try std.testing.expect(agreement.compared == elements);
+    // The gate: int8 x int8 into s32 is exact, so every rounding left is the
+    // epilogue's and the tile reproduces the reference's f32 word exactly. The
+    // precedent is the expert arm's (0 of 161,280 and 0 of 322,560).
+    try std.testing.expectEqual(@as(u64, 0), agreement.differing);
+    try std.testing.expectEqual(@as(f64, 0.0), agreement.worst_deviation);
+    // And the one lossy step the tile has, bounded per element: the activation
+    // is `Q8_1` here and the f32 itself on the FFMA tile, so the two differ - by
+    // orders inside the bound the quantiser implies and not one element outside.
+    try std.testing.expect(agreement.cross_differing > 0);
+    try std.testing.expect(agreement.worst_quantisation_ratio > 0.0);
+    try std.testing.expect(agreement.worst_quantisation_ratio <=
+        q8_mma_quantisation_ratio_max);
+    try std.testing.expect(agreement.ffma_quantisation_ratio <=
+        q8_mma_quantisation_ratio_max);
+}
+
+/// The per-element comparison `checkQ8MmaAgree` prints and asserts: the int8
+/// reference for every (token, row), and the two bounds the products are held to.
+fn q8MmaCompare(
+    allocator: std.mem.Allocator,
+    shape: Shape,
+    tokens: u32,
+    codes: []const i8,
+    scales: []const f32,
+    activation: []const f32,
+    measured: []const f32,
+    ffma: []const f32,
+    oracle: []const f32,
+    agreement: *Q8MmaAgreement,
+) !void {
+    const width: usize = dense_int8.block_elements;
+    const columns: usize = shape.k;
+    const rows: usize = shape.n;
+    const blocks: usize = columns / width;
+    const elements: usize = @as(usize, tokens) * rows;
+    assert(measured.len == elements);
+    assert(ffma.len == elements and oracle.len == elements);
+
+    const activation_codes = try allocator.alloc(i8, @as(usize, tokens) * columns);
+    defer allocator.free(activation_codes);
+    const activation_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(activation_scales);
+    const bounds = try allocator.alloc(f32, elements);
+    defer allocator.free(bounds);
+
+    for (0..tokens) |token| {
+        expert_int8.quantizeActivationRow(
+            activation[token * columns ..][0..columns],
+            activation_codes[token * columns ..][0..columns],
+            activation_scales[token * blocks ..][0..blocks],
+        );
+    }
+    try fillQ8QuantisationBounds(
+        allocator,
+        shape,
+        tokens,
+        codes,
+        scales,
+        activation,
+        bounds,
+    );
+    for (0..tokens) |token| {
+        for (0..rows) |row| {
+            const at = token * rows + row;
+            const expected = dotQ8MmaRow(
+                activation_codes[token * columns ..][0..columns],
+                activation_scales[token * blocks ..][0..blocks],
+                codes[row * columns ..][0..columns],
+                scales[row * blocks ..][0..blocks],
+            );
+            agreement.record(expected, measured[at], ffma[at], oracle[at], bounds[at]);
+        }
+    }
+    assert(agreement.compared == elements);
+}
+
+/// The **BF16** entry point on the same reference: the activation is rounded to
+/// BF16 once (that is the word the kernel reads), the product is `dotQ8MmaRow`'s
+/// and the destination is the one BF16 rounding `gemv_q8_rows_tiled` writes.
+fn checkQ8MmaBf16Agree(harness: *Harness, shape: Shape, tokens: u32) !void {
+    const allocator = std.testing.allocator;
+    assert(tokens >= q8_mma_tokens);
+    assert(shape.k % dense_int8.block_elements == 0);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0147_8000 + shape.n);
+    var activation_random = std.Random.DefaultPrng.init(0x0147_c000 + shape.n);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    // The activation the kernel reads: the f32 row rounded to BF16, which is
+    // both its operand and the reference's.
+    const elements: usize = @as(usize, tokens) * shape.k;
+    const activation_words = try allocator.alloc(u16, elements);
+    defer allocator.free(activation_words);
+    const widened = try allocator.alloc(f32, elements);
+    defer allocator.free(widened);
+    for (prepared.activation, activation_words, widened) |value, *word, *restored| {
+        word.* = quant.f32_to_bf16(value);
+        restored.* = quant.bf16_to_f32(word.*);
+    }
+
+    const codes = std.mem.bytesAsSlice(i8, prepared.blob[0..prepared.codes_bytes]);
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const block_scale = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation_words));
+    defer x.free();
+    const out_elements: usize = @as(usize, tokens) * shape.n;
+    const y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, out_elements) * bf16_bytes),
+    );
+    defer y.free();
+
+    try launchGemvQ8RowsMma(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &block_scale,
+        &x,
+        null,
+        &y,
+        null,
+        shape.n,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+    const measured = try allocator.alloc(u16, out_elements);
+    defer allocator.free(measured);
+    try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+    const width: usize = dense_int8.block_elements;
+    const columns: usize = shape.k;
+    const rows: usize = shape.n;
+    const blocks: usize = columns / width;
+    const activation_codes = try allocator.alloc(i8, elements);
+    defer allocator.free(activation_codes);
+    const activation_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(activation_scales);
+    for (0..tokens) |token| {
+        expert_int8.quantizeActivationRow(
+            widened[token * columns ..][0..columns],
+            activation_codes[token * columns ..][0..columns],
+            activation_scales[token * blocks ..][0..blocks],
+        );
+    }
+
+    var differing: u64 = 0;
+    var magnitude: f32 = 0.0;
+    for (0..tokens) |token| {
+        for (0..rows) |row| {
+            const expected = dotQ8MmaRow(
+                activation_codes[token * columns ..][0..columns],
+                activation_scales[token * blocks ..][0..blocks],
+                codes[row * columns ..][0..columns],
+                prepared.scales[row * blocks ..][0..blocks],
+            );
+            const word = quant.f32_to_bf16(expected);
+            magnitude = @max(magnitude, @abs(quant.bf16_to_f32(word)));
+            if (measured[token * rows + row] != word) differing += 1;
+        }
+    }
+    std.debug.print(
+        "  int8 mma bf16 {d}x{d} m={d}: {d}/{d} words differ from the int8 " ++
+            "reference\n",
+        .{ shape.n, shape.k, tokens, differing, out_elements },
+    );
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expectEqual(@as(u64, 0), differing);
+}
+
+test "the int8 tensor-core tile is bit-identical to the int8 reference" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // Both entry points loaded, and neither is one of the FFMA tiles: a cubin
+    // whose exports were missed would otherwise fall through to a name the
+    // harness already had.
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma_f32x",
+        std.mem.span(harness.kernels.q8_rows_mma_f32x.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma",
+        std.mem.span(harness.kernels.q8_rows_mma.name),
+    );
+    try std.testing.expect(harness.kernels.q8_rows_mma_f32x.handle !=
+        harness.kernels.q8_rows_tiled_f32x.handle);
+    try std.testing.expect(harness.kernels.q8_rows_mma.handle !=
+        harness.kernels.q8_rows_tiled.handle);
+
+    // The shared expert's three projections: `gate`/`up` (640x2560, ten output
+    // tiles and eighty k-blocks) at a whole token tile, and `down` (2560x640) at
+    // a partial one, so the last tile's dead rows are covered too.
+    try checkQ8MmaAgree(&harness, .{ .n = 640, .k = 2560 }, q8_mma_tokens);
+    try checkQ8MmaAgree(&harness, .{ .n = 2560, .k = 640 }, q8_mma_tokens + 7);
+    // The BF16 entry point is a word-wide change - a widen in, one rounding out -
+    // so it is gated at a shape whose reference is cheap rather than at a second
+    // production shape: the f32 case above already carries the tile's arithmetic.
+    try checkQ8MmaBf16Agree(&harness, .{ .n = 256, .k = 640 }, q8_mma_tokens + 5);
+}
+
+/// The two int8 dense tiles a throughput comparison runs on one operand set.
+const Int8DenseLaunch = enum { tiled, mma };
+
+/// Median nanoseconds of one launch of one int8 dense tile, one device event
+/// pair per launch so the figure is the kernel's own time.
+fn medianInt8LaunchNanos(
+    harness: *Harness,
+    launch: Int8DenseLaunch,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+) !u64 {
+    assert(rows >= q8_mma_tokens);
+    assert(timing_samples > 1);
+
+    // Warm up: loads the cubin and faults the buffers in before the samples.
+    try launchInt8Dense(harness, launch, weights, scales, x, y, shape, rows);
+    try harness.stream.synchronize();
+
+    var samples: [timing_samples]u64 = undefined;
+    for (&samples) |*sample| {
+        const start = try cuda_context.Event.create();
+        defer start.destroy();
+        const end = try cuda_context.Event.create();
+        defer end.destroy();
+
+        try start.record(&harness.stream);
+        try launchInt8Dense(harness, launch, weights, scales, x, y, shape, rows);
+        try end.record(&harness.stream);
+        try end.synchronize();
+        sample.* = try cuda_context.Event.elapsed_nanoseconds(&start, &end);
+    }
+    return median(samples[0..]);
+}
+
+/// One int8 dense launch of `launch`'s form on the operands both are timed on.
+fn launchInt8Dense(
+    harness: *Harness,
+    launch: Int8DenseLaunch,
+    weights: *const cuda_context.DeviceBuffer,
+    scales: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    rows: u32,
+) !void {
+    assert(rows > 0);
+    assert(shape.n > 0);
+
+    switch (launch) {
+        .tiled => try launchGemvQ8RowsTiledF32x(
+            &harness.kernels,
+            &harness.stream,
+            weights,
+            scales,
+            x,
+            null,
+            y,
+            null,
+            shape.n,
+            0,
+            shape,
+            rows,
+        ),
+        .mma => try launchGemvQ8RowsMmaF32x(
+            &harness.kernels,
+            &harness.stream,
+            weights,
+            scales,
+            x,
+            null,
+            y,
+            null,
+            shape.n,
+            0,
+            shape,
+            rows,
+        ),
+    }
+}
+
+test "the int8 tensor-core tile's throughput against the FFMA tile" {
+    if (!benchMode()) return error.SkipZigTest;
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The shared expert's three projections at a 4,096-token chunk - the lap the
+    // int8 dense arm's whole wall delta is inside - plus the GDN `in_proj_qkv`
+    // shape the dense E4M3 HMMA tile is reported at, so the two tensor-core
+    // numbers are one measurement apart rather than one document apart.
+    const cases = [_]struct { shape: Shape, tokens: u32 }{
+        .{ .shape = .{ .n = 640, .k = 2560 }, .tokens = 4096 },
+        .{ .shape = .{ .n = 2560, .k = 640 }, .tokens = 4096 },
+        .{ .shape = .{ .n = 10240, .k = 2560 }, .tokens = 4096 },
+    };
+    const allocator = std.testing.allocator;
+    for (cases) |point| {
+        const shape = point.shape;
+        const elements: usize = @as(usize, shape.n) * shape.k;
+        const source_bytes = try allocator.alloc(u8, elements * bf16_bytes);
+        defer allocator.free(source_bytes);
+        {
+            const samples = try allocator.alloc(f32, elements);
+            defer allocator.free(samples);
+            var random_state = std.Random.DefaultPrng.init(0x0147_1000 + shape.n);
+            fillNormal(random_state.random(), samples, weight_scale);
+            const bits = std.mem.bytesAsSlice(u16, source_bytes);
+            for (samples, bits) |value, *word| word.* = quant.f32_to_bf16(value);
+        }
+        var converted = dense_int8.Converted{};
+        try dense_int8.quantise(allocator, source_bytes, shape.n, shape.k, &converted);
+        defer converted.deinit(allocator);
+        const scale_bytes = std.mem.sliceAsBytes(converted.scales);
+        const blob = try allocator.alloc(u8, converted.weights.len + scale_bytes.len);
+        defer allocator.free(blob);
+        @memcpy(blob[0..converted.weights.len], std.mem.sliceAsBytes(converted.weights));
+        @memcpy(blob[converted.weights.len..], scale_bytes);
+
+        // A real activation, so nothing is timed on a denormal or a NaN plateau.
+        const activation_elements: usize = @as(usize, point.tokens) * shape.k;
+        const activation = try allocator.alloc(f32, activation_elements);
+        defer allocator.free(activation);
+        var activation_state = std.Random.DefaultPrng.init(0x0147_2000 + shape.n);
+        fillNormal(activation_state.random(), activation, activation_scale);
+
+        const weights = try upload(&harness.stream, blob);
+        defer weights.free();
+        const scales = viewAfter(weights, converted.weights.len);
+        const x = try upload(&harness.stream, std.mem.sliceAsBytes(activation));
+        defer x.free();
+        const out_bytes = allocBytes(@as(u64, point.tokens) * shape.n * f32_bytes);
+        const ffma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+        defer ffma.free();
+        const mma = try cuda_context.DeviceBuffer.allocate(out_bytes);
+        defer mma.free();
+
+        const ffma_nanos = try medianInt8LaunchNanos(
+            &harness,
+            .tiled,
+            &weights,
+            &scales,
+            &x,
+            &ffma,
+            shape,
+            point.tokens,
+        );
+        const mma_nanos = try medianInt8LaunchNanos(
+            &harness,
+            .mma,
+            &weights,
+            &scales,
+            &x,
+            &mma,
+            shape,
+            point.tokens,
+        );
+        const flops = 2.0 * @as(f64, @floatFromInt(point.tokens)) *
+            @as(f64, @floatFromInt(shape.n)) * @as(f64, @floatFromInt(shape.k));
+        // One flop per nanosecond is one GFLOP/s.
+        const ffma_tflops = flops / @as(f64, @floatFromInt(ffma_nanos)) / 1000.0;
+        const mma_tflops = flops / @as(f64, @floatFromInt(mma_nanos)) / 1000.0;
+        std.debug.print(
+            "int8 {d}x{d} m={d}: ffma {d:.3} ms {d:.2} TFLOP/s; mma {d:.3} ms " ++
+                "{d:.2} TFLOP/s ({d:.1} % of the 48.33 priced s8 MMA, {d:.1} % of " ++
+                "the expert path's 27.64), {d:.2}x\n",
+            .{
+                shape.n,
+                shape.k,
+                point.tokens,
+                @as(f64, @floatFromInt(ffma_nanos)) / 1e6,
+                ffma_tflops,
+                @as(f64, @floatFromInt(mma_nanos)) / 1e6,
+                mma_tflops,
+                mma_tflops / 48.33 * 100.0,
+                mma_tflops / 27.64 * 100.0,
+                @as(f64, @floatFromInt(ffma_nanos)) / @as(f64, @floatFromInt(mma_nanos)),
+            },
+        );
+        try std.testing.expect(ffma_nanos > 0);
+        try std.testing.expect(mma_nanos > 0);
     }
 }
 

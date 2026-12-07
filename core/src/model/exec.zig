@@ -5399,6 +5399,36 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
+    /// Whether the **int8** dense blocks may take their tensor-core arm
+    /// (`gemv_q8_rows_mma_f32x` / `gemv_q8_rows_mma`, I-147).
+    ///
+    /// `.q8` is the only dense family with no tensor-core tile: the E4M3
+    /// whitelist has had one since I-133/I-135 and the int8 one has been running
+    /// `gemv_q8_rows_*` FFMA all along, which is what the int8 dense arm's 7.59 %
+    /// wall against the e4m3 arm is made of (`issue-147-int8-dense-kernel.md`).
+    /// The tile is `expert_int8_mma`'s arithmetic at a dense shape: int8 MMAs,
+    /// exact int32 accumulation, one scale multiply per 32-element block after
+    /// it.
+    ///
+    /// **The one operand that is not the FFMA tile's is the activation.** That
+    /// tile reads the f32 (or BF16) row itself; the MMA tile quantises it to
+    /// `Q8_1` per 32, the regime document's designated lossy step, because int8
+    /// operands are what the instruction takes. So the product is **not**
+    /// bit-identical to the FFMA one - see `launchQ8F32x` - and the quality arm,
+    /// not the wall, is what decides whether this ships.
+    fn denseInt8MmaEnabled() bool {
+        // **On, and the KLD arm is why.** `qualitygate --chunks 100` against
+        // basalt's 0.05568 bar: the FFMA tile measures 0.05457 and this one
+        // measures **0.05507**, 0.00061 inside, with top-1 92.21 % against their
+        // 92.26 % and ln(PPL/base) 0.00433 against their 0.00491. It is the
+        // `Q8_1` activation operand that costs the 0.0005, and the wall it buys
+        // is 42,364.1 -> 36,215.5 ms (10.343 -> 8.842 ms/token, 96.69 ->
+        // 113.10 t/s). `INFERNO_DENSE_INT8_MMA=0` restores the FFMA tile, which
+        // is the A/B arm and the bit-identical one.
+        const value = std.posix.getenv("INFERNO_DENSE_INT8_MMA") orelse return true;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// One layer's grouped-MMA schedule, built on the host and uploaded in one
     /// copy: every batch's padded gather, its combine destinations and its
     /// three row-tile arrays.
@@ -7029,9 +7059,18 @@ pub const Model = struct {
         );
     }
 
-    /// One int8 weight's f32-activation product, whichever of the two FFMA forms
-    /// this shape picks. There is no tensor-core arm yet, so the choice is the
-    /// token count's alone.
+    /// One int8 weight's f32-activation product, whichever form this shape
+    /// picks: the int8 tensor-core tile (`gemv_q8_rows_mma_f32x`, I-147) when
+    /// `INFERNO_DENSE_INT8_MMA` is on and the shape is a whole number of its
+    /// tiles, else the token-tiled FFMA kernel at or above a tile of tokens and
+    /// the row-batched one below it.
+    ///
+    /// The three are **not** the same product: the MMA tile quantises its
+    /// activation to `Q8_1` per 32 and the FFMA forms read it as the f32 it is.
+    /// Everything else - the int8 weight codes, the per-32 block scale folded
+    /// once after the accumulator, the f32 accumulation of the block terms - is
+    /// the same arithmetic, and the difference is bounded by the activation's
+    /// own quantisation (`block_amax / 254` per element).
     fn launchQ8F32x(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
@@ -7046,6 +7085,26 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(row_stride >= first + shape.n);
         assert(shape.n > 0 and shape.k > 0);
+        if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
+            shape.n % gemv.q8_mma_rows == 0 and
+            shape.k % gemv.q8_mma_stage_k == 0)
+        {
+            try gemv.launchGemvQ8RowsMmaF32x(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                codes,
+                scales,
+                x,
+                null,
+                out,
+                null,
+                row_stride,
+                first,
+                shape,
+                tokens,
+            );
+            return;
+        }
         if (tokens >= gemv.tile_tokens) {
             try gemv.launchGemvQ8RowsTiledF32x(
                 &self.gemv_kernels,
@@ -9033,12 +9092,33 @@ pub const Model = struct {
                     );
                 }
             },
-            // The int8 block-scaled family makes the same row-count choice and
-            // has no tensor-core arm yet (see `kernels/gemv.cu`): the FFMA tile is
-            // the one the arm's numbers are measured on.
+            // The int8 block-scaled family makes the same row-count choice, and
+            // since I-147 it has a tensor-core arm of its own
+            // (`gemv_q8_rows_mma`): the same 64x64 tile over `Q8_1` activations
+            // and into BF16 products, reached when `INFERNO_DENSE_INT8_MMA` is
+            // on and the shape is a whole number of tiles. Below that it is the
+            // FFMA tile, which is what the arm's numbers were measured on.
             .q8 => |matrix| {
                 const shape = gemv.Shape{ .n = matrix.rows, .k = matrix.cols };
-                if (tokens >= gemv.tile_tokens) {
+                if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
+                    shape.n % gemv.q8_mma_rows == 0 and
+                    shape.k % gemv.q8_mma_stage_k == 0)
+                {
+                    assert(tokens >= gemv.q8_mma_tokens);
+                    try gemv.launchGemvQ8RowsMma(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        null,
+                        destination,
+                        null,
+                        row_width,
+                        shape,
+                        tokens,
+                    );
+                } else if (tokens >= gemv.tile_tokens) {
                     assert(tokens >= gemv.tile_tokens);
                     try gemv.launchGemvQ8RowsTiled(
                         &self.gemv_kernels,
