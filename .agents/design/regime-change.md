@@ -339,3 +339,17 @@ and trips it. **A bug only findable by running two configurations — which is t
 **+7.59 % wall for being inside the quality bar.** The whole delta is inside the MoE lap (+0.8 ms/token), and it is there because **the shared expert's three dense projections take the
 HMMA tile under e4m3 and the FFMA tile under int8 — `exec.zig`: "There is no tensor-core arm yet."** So the 7.6 % is a **missing kernel, not the format**, and it is recoverable: the expert
 path already runs int8 tensor cores at 27.64 TFLOP/s for the same arithmetic at a different shape.
+
+## Base optimisation, round 2 — two lanes, both zero quality cost
+Baseline is now the **shipped default** (int8 dense): **46,357.701 ms / 11.318 ms/token / 88.35 t/s, KLD 0.05457**. The e4m3 tree (43,085.280 / 95.06) is
+*not* the baseline any more — comparing against it would measure a config we no longer ship.
+
+| lane | target | measured scope | mechanism |
+|---|---|---|---|
+| **DU** | hyper mix → real GEMM | **27.4 % of device, 1.00 TFLOP/s, 18× available** | `mix_down`/`mix_up` are matmuls; the repo has `gemm_bf16` at 18.1 TFLOP/s. Exact arithmetic, **no quality trade** |
+| **DV** | int8 dense tensor-core arm (`issue-147`) | **+7.59 % wall / −6.7 t/s vs e4m3**, all inside the MoE lap | shared expert projections are FFMA under int8 because there is no tensor-core arm; expert path already does this at **27.64 TFLOP/s** |
+
+**Success for DV is the combination we do not have yet: inside the bar *and* not slower than the e4m3 default** — 95 t/s or better at KLD 0.05457.
+**Success for DU is the hyper term at 290 ms/chunk (the `gemm_bf16` bound) instead of 5,266**, worth ~5.0 s of the wall.
+
+Both are arithmetic fixes, not precision trades: DU is exact by construction, DV is exact int8×int8→int32 modulo summation order. **Neither may move KLD**, and each lane must prove that rather than assert it.
