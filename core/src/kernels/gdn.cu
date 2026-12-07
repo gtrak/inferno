@@ -26,14 +26,15 @@
 // Launch geometry (checked by the Zig wrappers):
 //   gdn_conv       grid (ceil(conv_dim / 32), 1, 1)   block (32, tile, 1)
 //                  `tile` is 8 for a prefill and 1 for a decode step
-//   gdn_prefill    grid (num_v_heads, 1, 1)           block (256, 1, 1)
+//   gdn_prefill    grid (num_v_heads * v_splits, 1, 1)  block (256, 1, 1)
 //   gdn_decode     grid (num_v_heads, 1, 1)           block (1024, 1, 1)
 //   gdn_gate_norm  grid (rows, 1, 1)                  block (128, 1, 1)
 //
 // Shared memory: `gdn_conv` uses a fixed static tile, the other three take a
 // dynamic allocation that `gdn.zig` sizes exactly (the formulas are repeated
 // there, which is why the layouts are spelled out in the kernels):
-//   gdn_prefill     (k_head * v_head + chunk * v_head + 4 * chunk + k_head) f32
+//   gdn_prefill     (k_head * (v_cols + 1) + chunk * (k_head + 4) +
+//                     chunk * (v_cols + 1) + 4 * chunk) f32, v_cols <= 64
 //   gdn_decode      (k_head * v_head + 2 * k_head + v_head + 32) f32
 //   gdn_gate_norm   (width + 32) f32
 
@@ -49,9 +50,22 @@ constexpr int gdn_chunk = 64;
 // the thread mapping and the register budget are sized for.
 constexpr int head_dim_max = 128;
 
-// Threads of `gdn_conv` that reduce one dot product (a power of two, so the
-// butterfly shuffle below needs no mask arithmetic).
-constexpr int dot_threads = 4;
+// `gdn_prefill` geometry. One block owns `prefill_v_cols_max` value columns of
+// one value head, so the production 48 x 128 value dimension becomes 96 blocks
+// instead of 48 and a block's state slice is 128 x 64 fp32 = 32 KiB instead of
+// 64 KiB. `prefill_lanes` threads cooperate on one output column's reduction over
+// the key dimension.
+constexpr int prefill_threads = 512;
+constexpr int prefill_v_cols_max = 64;
+constexpr int prefill_lanes = 8;
+
+// Output rows and key dimensions one thread holds while a chunk is in flight:
+// `chunk / lanes` rows of output, and `head_dim_max / lanes` key dimensions of
+// the state update. Both are sized for the compile-time bound, and the state
+// update skips the dimensions past the runtime `k_head`.
+constexpr int prefill_register_rows = gdn_chunk / prefill_lanes;
+constexpr int prefill_register_dims = head_dim_max / prefill_lanes;
+
 
 // `gdn_conv` geometry: the model's `linear_conv_kernel_dim` is 4, and a block
 // owns 32 channels for the whole sequence so the history update is race free.
@@ -67,6 +81,18 @@ constexpr int conv_token_tile_max = 8;
 // `core/src/ref/ops.zig`.
 constexpr int activation_silu = 1;
 constexpr int activation_sigmoid = 2;
+
+// Sum of `value` across the `prefill_lanes` threads that share one output
+// column. Those threads are `threadIdx.x`'s low bits, so they sit in one warp
+// and the butterfly needs no shared memory and no barrier. Every one of them
+// ends up holding the full sum.
+__device__ __forceinline__ float gdn_sum_lanes(float value) {
+    #pragma unroll
+    for (int offset = 1; offset < prefill_lanes; offset <<= 1) {
+        value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
 
 // `x * sigmoid(x)`, spelled as the reference does.
 __device__ __forceinline__ float gdn_silu(float value) {
@@ -389,9 +415,10 @@ extern "C" __global__ void gdn_decode(
 
 // Chunked gated delta rule: the UT-transform form of the same recurrence.
 //
-// One block per value head walks the sequence in chunks of 64, keeping the
-// 128x128 fp32 recurrent state in shared memory. Per chunk, exactly as the
-// reference does:
+// One block walks the sequence in chunks of 64 for **one value head and one
+// pair of its value-column groups**, keeping that block's slice of the 128x128
+// fp32 recurrent state in shared memory. Per chunk, exactly as the reference
+// does:
 //
 //   1. cumulative decay inside the chunk, `cum[i] = sum_{m<=i} g[m]`;
 //   2. the inter-chunk read `out[i] = q[i] * exp(cum[i]) . S_prev`, before the
@@ -401,21 +428,50 @@ extern "C" __global__ void gdn_decode(
 //      cum_m)` and the column of the intra-chunk attention
 //      `intra[i][j] = (q_i . k_j) exp(cum_i - cum_j)`, both taken from the same
 //      `k_j` so every `(i, j)` pair is dotted exactly once;
-//   4. the two unit-lower-triangular systems solved by forward substitution,
-//      `new_values = solve(ut, v * beta)` and `k_cumdecay = solve(ut, k * beta *
-//      exp(cum))`, one thread per right-hand-side column. This is the only
-//      inherently sequential part of the chunk;
-//   5. `v_new = new_values - k_cumdecay . S_prev`, the intra-chunk output
-//      `out[i] += intra[i][j] v_new[j]` for `i >= j`, and, after the last row,
+//   4. the unit-lower-triangular system solved by forward substitution. This is
+//      the only inherently sequential part of the chunk, and it is solved for
+//      the *reduced* right-hand side
+//
+//          v_new = solve(ut, v * beta - (k * beta * exp(cum)) . S_prev)
+//
+//      rather than the reference's two systems. `solve(ut, .)` is linear and
+//      `ut . k_cumdecay = k * beta * exp(cum)` by construction, so
+//      `k_cumdecay . S_prev = solve(ut, (k * beta * exp(cum)) . S_prev)` and the
+//      two forms are the same number. One solve replaces two, and the 128-wide
+//      key-side right-hand side - which is what the second system cost - never
+//      has to be stored. The *rounding* differs, because one contraction moves
+//      ahead of the solve; `gdn.zig` bounds that difference against the fp32
+//      oracle;
+//   5. the intra-chunk output `out[i] += intra[i][j] v_new[j]` for `i >= j`, and
 //      `S = S * exp(cum[63]) + k_decayed^T v_new` with
 //      `k_decayed[j] = k_j exp(cum[63] - cum[j])`.
 //
-// Rows past `tokens` inside the final chunk behave as the reference's padding:
-// zero query, key, value and beta, and zero decay, so they leave the state
-// untouched and their output is discarded. Those rows are never read from the
-// sequence tensors either: every load of `query`, `key` and `value` in the
-// chunk is behind a `row_valid` / `other_valid` test, so no element at index
-// `tokens` or beyond is addressed.
+// # Why the launch is shaped this way (I-148)
+//
+// The kernel this replaces held a whole 128-wide value head per block: 48
+// blocks on 36 SMs, 256 threads, and 99.8 KiB of dynamic shared memory (64 KiB
+// of state plus 32 KiB of chunk output), i.e. one block per SM at 12.5 % thread
+// occupancy. Measured at the production shape it ran 94.00 ms a launch at
+// 291 GFLOP/s - 1.2 % of this box's 23.7 TFLOP/s f32 FFMA peak - and `ptxas`
+// said why: 87 registers **and a 512-byte stack frame per thread**, from
+// `float substitution_rhs[64]` and `float new_value[64]`. Those arrays are
+// indexed by the substitution row, so every element lived in local memory and
+// every access was an uncoalesced local-memory load: O(chunk^2) of them per
+// chunk per thread. The whole launch's input is 33 MB; the spill traffic was
+// two orders of magnitude more.
+//
+// So: the value columns are split across blocks (`prefill_v_cols_max` per
+// block, two blocks per head at the production shape), the substitution history
+// lives in shared memory, the chunk's keys are staged in shared so 64 `k_j`
+// dot products are not re-read from L2, and the chunk's output is held in
+// registers instead of a 32 KiB shared tile. Every reduction is four lanes wide
+// (`prefill_lanes`); the reference's own order is kept where it is free and the
+// four-lane partial sums are the difference the oracle bounds.
+//
+// Padding: rows past `tokens` inside the final chunk behave as the reference's
+// padding - zero query, key, value and beta, and zero decay - so they leave the
+// state untouched and their output is discarded. A padding row is written into
+// the staged key tile as zeros and is never read from `query` or `value`.
 extern "C" __global__ void gdn_prefill(
     const float *__restrict__ query,
     const float *__restrict__ key,
@@ -430,34 +486,52 @@ extern "C" __global__ void gdn_prefill(
     int k_head,
     int v_head) {
     extern __shared__ float shared[];
-    float *state_shared = shared;                          // [k_head][v_head]
-    float *out_shared = state_shared + k_head * v_head;    // [chunk][v_head]
-    float *cum_shared = out_shared + gdn_chunk * v_head;   // [chunk]
-    float *beta_shared = cum_shared + gdn_chunk;           // [chunk]
-    float *ut_row = beta_shared + gdn_chunk;               // [chunk]
-    float *intra_column = ut_row + gdn_chunk;              // [chunk]
-    float *cumdecay_row = intra_column + gdn_chunk;        // [k_head]
 
-    const int head = blockIdx.x;
-    const int group = (int)gridDim.x / num_k_heads;
+    // Value columns this block owns, and where they start inside the head.
+    const int splits = (v_head + prefill_v_cols_max - 1) / prefill_v_cols_max;
+    const int head = (int)blockIdx.x / splits;
+    const int split = (int)blockIdx.x - head * splits;
+    const int column_base = split * prefill_v_cols_max;
+    const int v_cols = min(prefill_v_cols_max, v_head - column_base);
+
+    // Shared rows are padded so the four lanes of one column reach four banks:
+    // a 64-float stride is 0 mod 32 and would put all four on one.
+    const int state_stride = v_cols + 1;
+    const int key_stride = k_head + prefill_lanes;
+    const int vnew_stride = v_cols + 1;
+
+    float *state_shared = shared;                                 // [k_head][v_cols]
+    float *key_shared = state_shared + k_head * state_stride;     // [chunk][k_head]
+    float *vnew_shared = key_shared + gdn_chunk * key_stride;     // [chunk][v_cols]
+    float *cum_shared = vnew_shared + gdn_chunk * vnew_stride;    // [chunk]
+    float *beta_shared = cum_shared + gdn_chunk;                  // [chunk]
+    float *ut_row = beta_shared + gdn_chunk;                      // [chunk]
+    float *intra_column = ut_row + gdn_chunk;                     // [chunk]
+
+    const int group = num_v_heads / num_k_heads;
     const int key_head = head / group;
-    const int value_column = threadIdx.x;
-    const int key_dimension = threadIdx.x - head_dim_max;
-    const bool value_active = value_column < v_head;
-    const bool key_active = key_dimension >= 0 && key_dimension < k_head;
-    const long state_base = (long)head * k_head * v_head;
+    const long state_base = (long)head * k_head * v_head + column_base;
 
-    // The solved right-hand side of this thread's triangular system and the
-    // `v_new` rows it produces. Every thread owns exactly one system, a value
-    // column (threads 0..127) or a key dimension (threads 128..255), so one
-    // array serves both roles. Both are indexed by the substitution row, which
-    // is why the compiler places them in local memory: the substitution is the
-    // one step of the chunk that cannot be parallelised across rows.
-    float substitution_rhs[gdn_chunk];
-    float new_value[gdn_chunk];
+    // One thread per (value column, lane). The four lanes of a column are
+    // `threadIdx.x`'s low two bits, so they sit in one warp and a butterfly
+    // shuffle reduces them without a block barrier.
+    const int column = (int)threadIdx.x / prefill_lanes;
+    const int lane = (int)threadIdx.x % prefill_lanes;
+    const int dot = column;
+    const int part = lane;
+    const bool column_valid = column < v_cols;
+    // Threads past the last value column still take part in every warp-wide
+    // reduction - a `__shfl_xor_sync` under a divergent branch is undefined - so
+    // they read the last real column and their results are simply never stored.
+    const int safe_column = column_valid ? column : v_cols - 1;
 
-    for (int index = threadIdx.x; index < k_head * v_head; index += blockDim.x) {
-        state_shared[index] = state[state_base + index];
+    // This thread's share of the chunk's output: row `i == lane + 4 * slot`.
+    float row_out[prefill_register_rows];
+
+    for (int index = (int)threadIdx.x; index < k_head * v_cols; index += prefill_threads) {
+        const int dim = index / v_cols;
+        const int col = index - dim * v_cols;
+        state_shared[dim * state_stride + col] = state[state_base + (long)dim * v_head + col];
     }
     __syncthreads();
 
@@ -467,7 +541,6 @@ extern "C" __global__ void gdn_prefill(
 
         if (threadIdx.x == 0) {
             float running = 0.0f;
-            #pragma unroll
             for (int row = 0; row < gdn_chunk; ++row) {
                 const int token = start + row;
                 running += (token < tokens) ? decay[(long)token * num_v_heads + head] : 0.0f;
@@ -475,145 +548,167 @@ extern "C" __global__ void gdn_prefill(
                 beta_shared[row] = (token < tokens) ? beta[(long)token * num_v_heads + head] : 0.0f;
             }
         }
+        // Stage the chunk's keys, one token a row, zeros past the sequence: the
+        // 64 dot products of a row each read `k_j[d]` for a different `j`, which
+        // is 64 sectors of L2 apiece if they are not served from here.
+        for (int index = (int)threadIdx.x; index < gdn_chunk * k_head; index += prefill_threads) {
+            const int row = index / k_head;
+            const int dim = index - row * k_head;
+            const int token = start + row;
+            float staged = 0.0f;
+            if (token < tokens) {
+                staged = key[((long)token * num_k_heads + key_head) * k_head + dim];
+            }
+            key_shared[row * key_stride + dim] = staged;
+        }
         __syncthreads();
 
         const float chunk_decay = expf(cum_shared[gdn_chunk - 1]);
 
-        for (int index = threadIdx.x; index < gdn_chunk * v_head; index += blockDim.x) {
-            const int row = index / v_head;
-            const int column = index % v_head;
+        // The inter-chunk read and the reduced right-hand side of the solve:
+        //   row_out[i] = q[i] * exp(cum[i]) . S_prev
+        //   vnew[i]    = v[i] * beta[i] - (k[i] * beta[i] * exp(cum[i])) . S_prev
+        // Both contract over the key dimension. A thread owns whole rows here -
+        // its four lanes never share one - so each contracts the full width and
+        // keeps the result in a register instead of a chunk-wide shared tile.
+        #pragma unroll
+        for (int slot = 0; slot < prefill_register_rows; ++slot) {
+            const int row = lane + prefill_lanes * slot;
             const int token = start + row;
-            float total = 0.0f;
+            float read = 0.0f;
+            float fresh = 0.0f;
             if (token < tokens) {
                 const float row_decay = expf(cum_shared[row]);
+                const float row_beta = beta_shared[row] * row_decay;
                 const long source = ((long)token * num_k_heads + key_head) * k_head;
                 for (int dim = 0; dim < k_head; ++dim) {
-                    const float query_decayed = query[source + dim] * row_decay;
-                    total += query_decayed * state_shared[dim * v_head + column];
+                    const float against = state_shared[dim * state_stride + safe_column];
+                    read += query[source + dim] * row_decay * against;
+                    fresh += key_shared[row * key_stride + dim] * row_beta * against;
                 }
             }
-            out_shared[index] = total;
+            row_out[slot] = read;
+            // Every lane owns rows `lane + 4 * slot` of this column and must store
+            // its own right-hand side. Gating this on `lane == 0` leaves three of
+            // every four rows holding the previous chunk's value, which is what the
+            // first attempt at this kernel shipped: `ut` and `intra` matched the
+            // oracle to 3e-7 and the solved `v_new` was 0 on 75 % of its rows.
+            if (column_valid) {
+                float scaled = 0.0f;
+                if (token < tokens) {
+                    const long target = ((long)token * num_v_heads + head) * v_head +
+                        column_base + column;
+                    scaled = value[target] * beta_shared[row];
+                }
+                vnew_shared[row * vnew_stride + column] = scaled - fresh;
+            }
         }
         __syncthreads();
 
         for (int row = 0; row < gdn_chunk; ++row) {
-            const int dot_index = threadIdx.x / dot_threads;
-            const int part = threadIdx.x % dot_threads;
-            // A dot product needs both of its operands inside the sequence: the
-            // row's own key is padding once the chunk has run past `tokens`, and
-            // so is the row it is dotted against. `other_valid` is nested inside
-            // `row_valid` so neither operand is ever addressed past the tensors.
-            const bool row_valid = start + row < tokens;
-            const bool other_valid = row_valid && start + dot_index < tokens;
-
+            const int token = start + row;
+            // One dot product per `(j, row)` pair, four lanes wide: the strictly
+            // lower part of the UT system, or the intra-chunk attention column.
+            // A row past the sequence contributes zeros rather than a stale row.
             float partial = 0.0f;
-            if (other_valid) {
-                const long key_row = ((long)(start + row) * num_k_heads + key_head) * k_head;
-                const long other = ((long)(start + dot_index) * num_k_heads + key_head) * k_head;
-                for (int dim = part; dim < k_head; dim += dot_threads) {
-                    const float against = key[key_row + dim];
-                    if (dot_index < row) {
-                        partial += against * key[other + dim];
+            if (token < tokens && start + dot < tokens) {
+                for (int dim = part; dim < k_head; dim += prefill_lanes) {
+                    const float against = key_shared[row * key_stride + dim];
+                    if (dot < row) {
+                        partial += against * key_shared[dot * key_stride + dim];
                     } else {
+                        const long other = ((long)(start + dot) * num_k_heads + key_head) * k_head;
                         partial += against * query[other + dim];
                     }
                 }
             }
-            // The `dot_threads` lanes of one dot product sit in adjacent lanes,
-            // so the butterfly needs no mask arithmetic.
-            partial += __shfl_xor_sync(0xffffffffu, partial, 1);
-            partial += __shfl_xor_sync(0xffffffffu, partial, 2);
+            partial = gdn_sum_lanes(partial);
 
             if (part == 0) {
-                if (dot_index < row) {
-                    ut_row[dot_index] = beta_shared[row] * partial *
-                        expf(cum_shared[row] - cum_shared[dot_index]);
+                if (dot < row) {
+                    ut_row[dot] = beta_shared[row] * partial *
+                        expf(cum_shared[row] - cum_shared[dot]);
                 } else {
-                    intra_column[dot_index] = partial *
-                        expf(cum_shared[dot_index] - cum_shared[row]);
+                    intra_column[dot] = partial *
+                        expf(cum_shared[dot] - cum_shared[row]);
                 }
             }
             __syncthreads();
 
-            if (value_active) {
-                float total = 0.0f;
-                if (row_valid) {
-                    const long source = ((long)(start + row) * num_v_heads + head) * v_head +
-                        value_column;
-                    total = value[source] * beta_shared[row];
-                }
-                #pragma unroll
-                for (int inner = 0; inner < gdn_chunk; ++inner) {
-                    if (inner < row) {
-                        total -= ut_row[inner] * substitution_rhs[inner];
-                    }
-                }
-                substitution_rhs[row] = total;
+            // Forward substitution, one column per four lanes: every `inner` row
+            // is already final, and the four lanes of a column are in one warp,
+            // so advancing a row costs a warp sync and not a block one.
+            float total = (lane == 0) ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
+            for (int inner = lane; inner < row; inner += prefill_lanes) {
+                total -= ut_row[inner] * vnew_shared[inner * vnew_stride + safe_column];
             }
-            if (key_active) {
-                float total = 0.0f;
-                if (row_valid) {
-                    const long key_row = ((long)(start + row) * num_k_heads + key_head) * k_head;
-                    total = key[key_row + key_dimension] *
-                        beta_shared[row] * expf(cum_shared[row]);
-                }
-                #pragma unroll
-                for (int inner = 0; inner < gdn_chunk; ++inner) {
-                    if (inner < row) {
-                        total -= ut_row[inner] * substitution_rhs[inner];
-                    }
-                }
-                substitution_rhs[row] = total;
-                cumdecay_row[key_dimension] = total;
+            total = gdn_sum_lanes(total);
+            if (lane == 0 && column_valid) {
+                vnew_shared[row * vnew_stride + column] = total;
             }
-            __syncthreads();
+            __syncwarp(0xffffffffu);
 
-            if (value_active) {
-                float predicted = 0.0f;
-                for (int dim = 0; dim < k_head; ++dim) {
-                    predicted += cumdecay_row[dim] * state_shared[dim * v_head + value_column];
-                }
-                const float fresh = substitution_rhs[row] - predicted;
-                new_value[row] = fresh;
-                #pragma unroll
-                for (int ahead = 0; ahead < gdn_chunk; ++ahead) {
-                    if (ahead >= row) {
-                        out_shared[ahead * v_head + value_column] +=
-                            intra_column[ahead] * fresh;
-                    }
+            const float fresh = vnew_shared[row * vnew_stride + safe_column];
+            #pragma unroll
+            for (int slot = 0; slot < prefill_register_rows; ++slot) {
+                const int ahead = lane + prefill_lanes * slot;
+                if (ahead >= row) {
+                    row_out[slot] += intra_column[ahead] * fresh;
                 }
             }
-            __syncthreads();
         }
 
-        if (value_active) {
-            for (int dim = 0; dim < k_head; ++dim) {
-                state_shared[dim * v_head + value_column] *= chunk_decay;
+        #pragma unroll
+        for (int slot = 0; slot < prefill_register_rows; ++slot) {
+            const int row = lane + prefill_lanes * slot;
+            const int token = start + row;
+            if (token < tokens && column_valid) {
+                out[((long)token * num_v_heads + head) * v_head + column_base + column] =
+                    __float2bfloat16_rn(row_out[slot]);
+            }
+        }
+
+        // `S = S * chunk_decay + k_decayed^T v_new`, one column per four lanes and
+        // `chunk / lanes` key dimensions each, held in registers across the rows.
+        {
+            float total[prefill_register_dims];
+            #pragma unroll
+            for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                const int dim = lane + prefill_lanes * slot;
+                total[slot] = 0.0f;
+                if (dim < k_head) {
+                    total[slot] = state_shared[dim * state_stride + safe_column] * chunk_decay;
+                }
             }
             const float last_decay = cum_shared[gdn_chunk - 1];
             for (int row = 0; row < gdn_chunk; ++row) {
-                if (start + row < tokens) {
-                    const long source = ((long)(start + row) * num_k_heads + key_head) * k_head;
-                    const float decayed = expf(last_decay - cum_shared[row]);
-                    for (int dim = 0; dim < k_head; ++dim) {
-                        const float key_decayed = key[source + dim] * decayed;
-                        state_shared[dim * v_head + value_column] +=
-                            key_decayed * new_value[row];
+                const int token = start + row;
+                if (token < tokens) {
+                    const float fresh = vnew_shared[row * vnew_stride + safe_column];
+                    const float decayed = expf(last_decay - cum_shared[row]) * fresh;
+                    #pragma unroll
+                    for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                        const int dim = lane + prefill_lanes * slot;
+                        if (dim < k_head) {
+                            total[slot] += key_shared[row * key_stride + dim] * decayed;
+                        }
                     }
                 }
             }
-            for (int row = 0; row < gdn_chunk; ++row) {
-                const int token = start + row;
-                if (token < tokens) {
-                    out[((long)token * num_v_heads + head) * v_head + value_column] =
-                        __float2bfloat16_rn(out_shared[row * v_head + value_column]);
+            #pragma unroll
+            for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                const int dim = lane + prefill_lanes * slot;
+                if (dim < k_head && column_valid) {
+                    state_shared[dim * state_stride + column] = total[slot];
                 }
             }
         }
         __syncthreads();
     }
 
-    for (int index = threadIdx.x; index < k_head * v_head; index += blockDim.x) {
-        state[state_base + index] = state_shared[index];
+    for (int index = (int)threadIdx.x; index < k_head * v_cols; index += prefill_threads) {
+        const int dim = index / v_cols;
+        const int col = index - dim * v_cols;
+        state[state_base + (long)dim * v_head + col] = state_shared[dim * state_stride + col];
     }
 }

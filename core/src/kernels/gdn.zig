@@ -35,7 +35,9 @@
 //! `gdn_gate_norm`) and two for decode: `gdn_conv` with one token, then
 //! `gdn_decode`, which applies the gated norm inside the block that owns the
 //! value head. Decode is the hot path (36 layers per emitted token), so the
-//! norm is fused there rather than launched again.
+//! norm is fused there rather than launched again. `gdn_prefill` is the one of
+//! the four that is split across blocks by value column (`prefill_v_cols_max`),
+//! because it is the only one whose state does not fit a block twice over.
 
 const std = @import("std");
 
@@ -67,8 +69,20 @@ const reduction_scratch_floats: u32 = 32;
 const dynamic_shared_bytes_max: u32 = 99 * 1024;
 
 /// Block widths, mirrored from `gdn.cu`.
-const prefill_threads: u32 = 2 * head_dim_max;
+const prefill_threads: u32 = 4 * head_dim_max;
 const gate_norm_threads: u32 = head_dim_max;
+
+/// Value columns one `gdn_prefill` block owns (`gdn.cu`'s
+/// `prefill_v_cols_max`). The production 128-wide value head is split across two
+/// blocks, which turns 48 heads on 36 SMs into 96 blocks and halves the fp32
+/// state a block has to hold in shared memory (64 KiB -> 32 KiB). That is what
+/// makes room for the substitution history, which used to be a per-thread local
+/// array of 512 bytes - the measured dominant cost of the old kernel (I-148).
+const prefill_v_cols_max: u32 = 64;
+
+/// Threads of a `gdn_prefill` block cooperating on one output column's
+/// reduction over the key dimension (`gdn.cu`'s `prefill_lanes`).
+const prefill_lanes: u32 = 8;
 
 /// Block width of `gdn_decode`.
 ///
@@ -260,18 +274,43 @@ fn cubinImage() ?[]const u8 {
     return null;
 }
 
-/// Dynamic shared bytes `gdn_prefill` needs for `shape`: the state tile, one
-/// chunk of output, the four chunk vectors (`cum`, `beta`, the UT row and the
-/// intra-chunk attention column) and the solved `k_cumdecay` row.
+/// Blocks `gdn_prefill` launches for `shape`: one per (value head, group of
+/// `prefill_v_cols_max` value columns).
+fn prefillGrid(shape: DeltaShape) u32 {
+    shape.check();
+    assert(shape.v_head > 0);
+    assert(prefill_v_cols_max > 0);
+
+    const splits = (shape.v_head + prefill_v_cols_max - 1) / prefill_v_cols_max;
+    assert(splits > 0);
+    return shape.num_v_heads * splits;
+}
+
+/// Value columns of the widest block `gdn_prefill` launches for `shape`, which
+/// is the one the shared-memory request has to fit.
+fn prefillWidestVCols(shape: DeltaShape) u32 {
+    shape.check();
+    assert(shape.v_head > 0);
+
+    return @min(shape.v_head, prefill_v_cols_max);
+}
+
+/// Dynamic shared bytes `gdn_prefill` needs for `shape`: this block's slice of
+/// the recurrent state, the chunk's staged keys, the substitution history (the
+/// solved `v_new`) and the four chunk vectors (`cum`, `beta`, the UT row and the
+/// intra-chunk attention column). Every row is padded by one element, or by
+/// `prefill_lanes` for the key tile, so that the lanes of one column reach
+/// different shared banks; `gdn.cu`'s layout comment is the same arithmetic.
 fn prefillSharedBytes(shape: DeltaShape) u32 {
     shape.check();
     assert(shape.num_k_heads > 0);
     assert(chunk_size > 0);
 
-    const floats = shape.k_head * shape.v_head +
-        chunk_size * shape.v_head +
-        4 * chunk_size +
-        shape.k_head;
+    const v_cols = prefillWidestVCols(shape);
+    const floats = shape.k_head * (v_cols + 1) +
+        chunk_size * (shape.k_head + prefill_lanes) +
+        chunk_size * (v_cols + 1) +
+        4 * chunk_size;
     const bytes = floats * @sizeOf(f32);
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
@@ -376,7 +415,8 @@ pub fn launchConv(
     );
 }
 
-/// Launches `gdn_prefill` over the whole sequence, one block per value head.
+/// Launches `gdn_prefill` over the whole sequence, one block per (value head,
+/// group of `prefill_v_cols_max` value columns).
 pub fn launchPrefill(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -417,7 +457,7 @@ pub fn launchPrefill(
     assert(parameters.len == 12);
 
     try kernels.prefill.launch(
-        .{ shape.num_v_heads, 1, 1 },
+        .{ prefillGrid(shape), 1, 1 },
         .{ prefill_threads, 1, 1 },
         prefillSharedBytes(shape),
         stream,
