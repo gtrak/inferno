@@ -74,7 +74,26 @@ before anyone noticed. What it took, in order:
    below the 2.8e-1 a wrong-expert read produces. Justified by the KLD arm, not by the measurement.
    (`5a098cd`)
 
-**Still red, pre-existing, not ours:** `real_logits` asserts the head reads
+6. **`real_logits`' byte count** was a bf16 assumption about a `q8` head: `head_bytes` is
+   `rows * 2,880 * tokens` (int8 codes + per-32 f32 scales), not `rows * hidden * 2 * tokens`.
+   The engine now reports `HeadStats.head_row_bytes` (plumbed through `loaded.Stats` and the
+   generated ABI: 56 -> 64 bytes, offset 48) and the test asserts the invariant - one whole stored
+   row of the slice per token - plus two dtype-agnostic bounds. (`5bb2ebd`)
+7. **`real_logits`' golden bits** moved by one bf16 ulp on three of eight logits when the head
+   became int8; re-recorded with the reason in the comment. (`3a16890`)
+
+**The gate is GREEN:** `== gate passed (tier FULL)`, exit 0, with the documented empty
+environment. Two invocation notes that cost an hour of confusion:
+
+- **`tools/gate.sh` runs with an empty environment.** Passing `INFERNO_SHARD_LOAD=1` makes the
+  real-checkpoint tests run, and `real_quality` then *refuses* (I-102: a run comparing 0 rows must
+  not report a pass) because the published trace rows are not on this box - they are Hub-fetched by
+  `tools/ref-trace/published_traces.py`. That is the designed behaviour, and `real_quality` is in
+  `NAMED_SKIP`; the merge gate does not run it.
+- The older reds remain as artefacts, not code: `bench/hw-probe.json` absent means the bandwidth
+  gate prints `SKIP` and `inferno-probe` aborts in `bench/stability.zig:131`.
+
+**Superseded note (kept for the audit trail):** `real_logits` asserted the head reads
 `rows * hidden * 2 * tokens` bytes and gets **1,440 columns per token where it expects 2,560**
 (1,072,742,400 against 1,907,097,600) - reproduced identically on unmodified `main` with
 `git stash`, and unchanged by pinning `INFERNO_CHUNK_TOKENS=4096`. It is a byte-count assertion,
