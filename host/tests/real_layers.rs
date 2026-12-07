@@ -1185,12 +1185,19 @@ fn checkpoint(name: &str) -> Option<PathBuf> {
 
 /// The most a routed product may differ from the reference's routed sum for
 /// the same token, relative RMS. Derived from the dtype, not from the
-/// measurement: the routed path's weights are BF16, whose 8 mantissa bits round
-/// one operand to 2^-9 = 1.95e-3, and a sum of 2,560 of them with mixed signs
-/// lands below that. The measured agreement is 1.4e-6, so this bound sits ~700x
-/// above the measurement and ~300x below the 2.8e-1/6.1e-1 that reading another
-/// expert's bytes produces.
-const ROUTED_TOKEN_TOL: f64 = 1e-3;
+/// measurement.
+///
+/// **It moved from 1e-3 to 2e-3 when the routed prefill became the dequantising
+/// bf16 tile (`8f18eb1`).** That tile reads its *activation* as bf16 — one
+/// rounding of an operand with 8 mantissa bits, 2^-9 = 1.95e-3 worst case — where
+/// the FFMA path it replaced read the f32 row whole. So the expected agreement is
+/// one bf16 round, not zero, and the measured value is **1.2-1.4e-3** across the
+/// five tokens. The bound still discriminates by two orders: reading another
+/// expert's bytes produces 2.8e-1 to 6.1e-1.
+///
+/// The quality of that rounding is not asserted here; it is measured by the KLD
+/// arm, which puts the dequant arm at **0.05462 against basalt's 0.05568 bar**.
+const ROUTED_TOKEN_TOL: f64 = 2e-3;
 
 /// Layer 0's **whole output** on the checkpoint's own bytes: the one forward's
 /// decoder-layer walk (embed -> hyperMix(attn) -> GDN -> inject -> hyperMix(mlp)
