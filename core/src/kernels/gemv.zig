@@ -4724,6 +4724,26 @@ fn checkQ8MmaAgree(harness: *Harness, shape: Shape, tokens: u32) !void {
 
 /// The per-element comparison `checkQ8MmaAgree` prints and asserts: the int8
 /// reference for every (token, row), and the two bounds the products are held to.
+/// `Q8_1` for one f32 row at the *dense* arm's block width, mirroring
+/// `gemv_q8_quantize_rows_f32` in `gemv.cu` instruction for instruction so the
+/// host plane and the device plane are the same codes.
+fn quantiseRowF32(codes: []i8, scales: []f32, row: []const f32) void {
+    assert(codes.len == row.len);
+    const block = dense_int8.block_elements;
+    assert(scales.len == row.len / block);
+    for (scales, 0..) |*scale_out, index| {
+        const start = index * block;
+        var largest: f32 = 0;
+        for (row[start .. start + block]) |value| largest = @max(largest, @abs(value));
+        const scale = if (largest > 0) largest / 127.0 else 1.0;
+        scale_out.* = scale;
+        for (row[start .. start + block], codes[start .. start + block]) |value, *code| {
+            const clamped = @min(127.0, @max(-127.0, @round(value / scale)));
+            code.* = @intFromFloat(clamped);
+        }
+    }
+}
+
 fn q8MmaCompare(
     allocator: std.mem.Allocator,
     shape: Shape,
@@ -4752,10 +4772,20 @@ fn q8MmaCompare(
     defer allocator.free(bounds);
 
     for (0..tokens) |token| {
-        expert_int8.quantizeActivationRow(
-            activation[token * columns ..][0..columns],
+        // **The dense arm's quantiser, not the expert path's.** The two grids are
+        // independent (I-148: the expert path moved to one scale per 16 elements,
+        // the dense arm is `dense_int8.block_elements` = 32), and borrowing the
+        // expert one here is what broke this test when that grid changed: it
+        // asserts `scales.len * activation_block_size ~= activation.len`, so 20
+        // scales for 640 columns tripped it. This mirrors
+        // `gemv_q8_quantize_rows_f32` exactly - `amax / 127`, one reciprocal-free
+        // division per element, `roundf`, clamped to +-127 - because the staged
+        // arm's plane is built by that kernel and the inline tile is what this
+        // compares against.
+        quantiseRowF32(
             activation_codes[token * columns ..][0..columns],
             activation_scales[token * blocks ..][0..blocks],
+            activation[token * columns ..][0..columns],
         );
     }
     try fillQ8QuantisationBounds(
@@ -4852,10 +4882,13 @@ fn checkQ8MmaBf16Agree(harness: *Harness, shape: Shape, tokens: u32) !void {
     const activation_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
     defer allocator.free(activation_scales);
     for (0..tokens) |token| {
-        expert_int8.quantizeActivationRow(
-            widened[token * columns ..][0..columns],
+        // The dense arm's grid, as above: this is the bf16 entry point of the
+        // same tile, so it reads the same per-32 plane the device quantiser
+        // builds - not the expert path's per-16 grid.
+        quantiseRowF32(
             activation_codes[token * columns ..][0..columns],
             activation_scales[token * blocks ..][0..blocks],
+            widened[token * columns ..][0..columns],
         );
     }
 
@@ -4971,8 +5004,8 @@ test "the int8 tensor-core tile is bit-identical to the int8 reference" {
 
 /// `Q8_1`-quantises every activation row of one case on the **host**, into the
 /// plane layout the staged tile reads: `[rows][k]` int8 then `[rows][k / 32]`
-/// f32. `expert_int8.quantizeActivationRow` is the shipped quantiser, which is
-/// what the expert path's device kernel implements, so the staged tile read
+/// f32. `quantiseRowF32` mirrors the dense arm's device quantiser
+/// (`gemv_q8_quantize_rows_f32`), which is what the staged plane is built by, so the staged tile read
 /// against a hand-built plane and the inline tile quantising on the device are
 /// held to the *same* codes by the bit-identity assertion below - one assertion
 /// covering the tile and the quantiser both.
@@ -4989,10 +5022,10 @@ fn fillQ8Plane(
     assert(scales.len == @as(usize, tokens) * blocks);
 
     for (0..tokens) |token| {
-        expert_int8.quantizeActivationRow(
-            activation[token * columns ..][0..columns],
+        quantiseRowF32(
             codes[token * columns ..][0..columns],
             scales[token * blocks ..][0..blocks],
+            activation[token * columns ..][0..columns],
         );
     }
     assert(scales.len * dense_int8.block_elements == codes.len);
