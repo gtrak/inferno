@@ -65,7 +65,7 @@
 
 use std::path::PathBuf;
 
-use inferno_host::load::pipeline::{checkpoint_directory, load_with, LoadOptions};
+use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DeviceSession, LoadedModel, Session};
 
 /// Context the plan is made for.
