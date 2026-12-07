@@ -101,6 +101,33 @@ not a correctness one, and it needs its own issue. `bench/hw-probe.json` is also
 bandwidth gate prints `SKIP: bandwidth gate not graded` and `inferno-probe` aborts in
 `bench/stability.zig:131`.
 
+
+### hyper's pipeline: measured, and the price is in shared memory (closed 2026-12-07)
+
+Both named candidates were built and measured separately at chunk 4,096, 20 iterations each,
+every configuration correct (1.008e-6 scaled, 0 of 10,485,760 outside 1e-4):
+
+| configuration | ms/launch | block TF | `mma` TF | vs shipped |
+|---|---:|---:|---:|---:|
+| shipped (`tile_k` 64, register prefetch) | **10.284** | 5.25 | 10.5 | - |
+| `tile_k` 32, no pipeline (the pair's reference) | 11.478 | 4.70 | 9.4 | -11.6 % |
+| + `down` pipelined | 11.104 | 4.87 | 9.7 | +3.3 % |
+| + `up` pipelined | 10.712 | 5.04 | 10.1 | +3.4 % |
+
+**Each half earns ~3.3 %, 6.7 % together - and the `tile_k = 32` substrate they need costs
+11.6 %, so the pair is 4.2 % slower than shipped.** The budget is the whole story: a two-deep
+pipeline needs the slab twice (down 2 x 40,960 B, up 2 x 32,768 B) against 101,376 B of shared
+that already spends 40,960 on the slab, 40,960 on `mixv` and 8,192 on the split activation.
+
+**The enabler is `mixv` leaving shared memory, not a smaller `tile_k`**: with `mixv` in global
+scratch the 64-deep pipelined form fits at 90,660 B and the 6.7 % is reachable without the
+11.6 % penalty. Recorded as a known lever, not taken: at hyper's current ~215 us/token it is
+~14 us/token, against 120 us/token available on the expert tile for the same slot.
+
+Two idiom traps worth keeping: **`cp.async.wait_group 1` does not wait when exactly one group is
+outstanding** (the last k chunk was read before it landed, 5.7e-2 wrong), and a prologue that
+issues the next slab before the first `wait_group` reads uninitialised shared.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
