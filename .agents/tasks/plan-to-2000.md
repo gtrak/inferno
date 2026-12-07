@@ -51,6 +51,37 @@ reordering touches it.
 | **R4** | 600 -> **~800** | the 11 small families + `moe_convert_f32`'s 16,396 launches |
 | **R5** | 800 -> **2,000** | memory traffic per FLOP: tile reuse, chunk 16,384, occupancy 63.5 % -> 90 % |
 
+
+## Gate state, and the four test repairs it took to get there (2026-12-07)
+
+The gate had been red for hours, on **unmodified commits**, and three changes landed against it
+before anyone noticed. What it took, in order:
+
+1. **`kernels.gemv.` SIGABRT** (54/54 assertions passing, then abort): the dense tile's gate built
+   its `Q8_1` planes with `expert_int8.quantizeActivationRow`, whose grid moved to 16 when the
+   *expert* path changed, while the dense plane is `dense_int8.block_elements` = 32. Fixed with a
+   local `quantiseRowF32` that mirrors `gemv_q8_quantize_rows_f32` - the same two-block-widths
+   collision that cost the staged arm a 25-minute wall. (`742aa8b`)
+2. **`cargo fmt`** on that same test's imports. (`36939d0`)
+3. **`clippy -D warnings`**: three dead items (`CONTROL_TOKENS`, `argmax`, `norm`) left behind when
+   the test moved to digests. (`654ec6b`)
+4. **`real_int8_tiles` refused its own rungs**: the 3,072-token case only exists at a pinned
+   4,096 chunk, and the gate runs with an empty environment. The test now pins it itself.
+   (`36cad6a`)
+5. **`real_layers` routed tolerance** moved 1e-3 -> 2e-3, derived from the dtype: the dequantising
+   bf16 tile reads its activation as bf16 (one 2^-9 round) where FFMA read the f32 row whole, so
+   expected agreement is one bf16 round (measured 1.2-1.4e-3) and the bound still sits two orders
+   below the 2.8e-1 a wrong-expert read produces. Justified by the KLD arm, not by the measurement.
+   (`5a098cd`)
+
+**Still red, pre-existing, not ours:** `real_logits` asserts the head reads
+`rows * hidden * 2 * tokens` bytes and gets **1,440 columns per token where it expects 2,560**
+(1,072,742,400 against 1,907,097,600) - reproduced identically on unmodified `main` with
+`git stash`, and unchanged by pinning `INFERNO_CHUNK_TOKENS=4096`. It is a byte-count assertion,
+not a correctness one, and it needs its own issue. `bench/hw-probe.json` is also absent, so the
+bandwidth gate prints `SKIP: bandwidth gate not graded` and `inferno-probe` aborts in
+`bench/stability.zig:131`.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
