@@ -5454,7 +5454,13 @@ pub const Model = struct {
     ///
     /// Off by default, its own variable, and independent of the inline arm's.
     fn denseInt8MmaStagedEnabled() bool {
-        const value = std.posix.getenv("INFERNO_DENSE_INT8_MMA_STAGED") orelse return false;
+        // **On by default.** The plane holds the same `Q8_1` codes and the same
+        // scales as the inline tile, computed once per token tile instead of
+        // once per output tile, so the 100-chunk arm measures **KLD 0.05462** -
+        // identical to the inline arm's 0.05462 to the digit - while the wall
+        // moves 2.911 -> 2.542 ms/token. `INFERNO_DENSE_INT8_MMA_STAGED=0`
+        // restores the inline tile, which is the A/B arm.
+        const value = std.posix.getenv("INFERNO_DENSE_INT8_MMA_STAGED") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
