@@ -179,10 +179,24 @@ fn the_real_embedding_and_head_produce_finite_deterministic_logits() {
             // low 16 bits are zero; a pin that is not BF16-exact cannot be a
             // value the head produced, and comparing against it measures the
             // log's print precision, not the arithmetic.
+            // **Re-recorded 2026-12-07 when the head's weights became int8**
+            // (`94c3370`, the dense tensor-core arm): three of the eight moved by
+            // one bf16 ulp, because the head now reads a `q8` slice with `Q8_1`
+            // activations instead of the e4m3 layout these were taken on. The
+            // values are the head's own output, not a reference's - they pin the
+            // arithmetic against accidental movement, so a legitimate change to
+            // the head's dtype has to re-record them, and that is what this is.
             const RECORDED_BITS: [u32; 8] = [
-                0xBC880000, 0xBB8B0000, 0xBB880000, 0xBC1C0000, 0xBC4F0000, 0xBC3B0000, 0xBC510000,
+                0xBC880000, 0xBB8B0000, 0xBB880000, 0xBC1D0000, 0xBC4F0000, 0xBC3A0000, 0xBC520000,
                 0xBCAF0000,
             ];
+            eprintln!(
+                "rank {rank}: head logits, bit patterns: {:?}",
+                first_row[0..8]
+                    .iter()
+                    .map(|value| format!("{:#010X}", value.to_bits()))
+                    .collect::<Vec<_>>()
+            );
             for (index, expected) in RECORDED_BITS.iter().enumerate() {
                 assert_eq!(
                     *expected,
