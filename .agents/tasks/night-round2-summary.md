@@ -9,7 +9,9 @@ Read this first; the transcript is 6 hours long.
 | start of night (`bc6b874`) | 46,357.701 | 11.318 | 88.36 | — |
 | **+ hyper-connection GEMM (committed `477a382`)** | **42,364.104** | **10.343** | **96.69** | **−8.61 %** |
 | + int8 dense tensor-core arm (committed `94c3370`) | 36,215.460 | 8.842 | 113.10 | −21.88 % |
-| **+ gdn_prefill 3.10× (committed `c517dd1`)** | **34,004.760** | **8.302** | **120.45** | **−26.64 %** |
+| + gdn_prefill 3.10× (committed `c517dd1`) | 34,004.760 | 8.302 | 120.45 | −26.64 % |
+| **+ dequant expert tile (committed `8b18eb1`)** | **12,588.611** | **3.073** | **325.00** | **−72.84 %** |
+| **+ PLE/indexer M-tiling (committed `05d153b`)** | **11,914.788** | **2.909** | **344.00** | **−74.30 %** |
 
 All three are `perfbench --scenario forward --context 4096 --samples 6 --warmup 12`,
 `INFERNO_CHUNK_TOKENS=4096`, ids `925e9008f57ca325`, one box, p10/p90 inside ±0.03 %.
