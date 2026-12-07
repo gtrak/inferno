@@ -59,6 +59,21 @@ the dispatch prefers it only from two token tiles up.
    web estimate was ~2.25 s a chunk and lane B itself flags that the recorded 326 launches/layer
    cannot be reconciled with 40,960 pairs, so the number needs a histogram first.
 
+### Closed tonight with a "cannot", not a "did not"
+
+- **The MoE epilogue's 4,208 launches are structural.** Hoisting `moe_scatter_rows`
+  (1,050 → 48 launches) is *not* possible: `moe_down_out` is a **per-batch reused**
+  buffer (`groupedRows` = one batch's padded bound), and the down matmul and the
+  scatter both pass it with no row offset, so each batch's product lands at rows
+  `[0, rows)` and is consumed before the next batch overwrites it. A single
+  post-loop launch would scatter only the last batch — the extent assert
+  (`moe.zig:1388`) was the smaller half of the problem. 2.9 % of device, and
+  unreachable by that route.
+- **A persistent MoE kernel** buys ~0.5 µs/token (one launch a layer against a
+  4.1 µs/block regime) — two orders below the 546 µs/token fill problem. Not built.
+- **The int8 `Q8_1` expert arm** cannot meet the bar at any grid: `m8n8k16` sums 16
+  products into one int32 accumulator, so a per-8 scale is inexpressible.
+
 ## What I would do next, in order
 
 1. **Flip the dense arm** if its KLD arm lands at or under 0.05568 — it is 14.5 % of the wall and
