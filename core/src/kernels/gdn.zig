@@ -84,6 +84,9 @@ const prefill_v_cols_max: u32 = 64;
 /// reduction over the key dimension (`gdn.cu`'s `prefill_lanes`).
 const prefill_lanes: u32 = 8;
 
+/// Bank pad on the staged key tile (`gdn.cu`'s `prefill_key_pad`).
+const prefill_key_pad: u32 = 4;
+
 /// Block width of `gdn_decode`.
 ///
 /// One thread per value column does the delta rule, but the kernel's traffic is
@@ -308,8 +311,9 @@ fn prefillSharedBytes(shape: DeltaShape) u32 {
 
     const v_cols = prefillWidestVCols(shape);
     const floats = shape.k_head * (v_cols + 1) +
-        chunk_size * (shape.k_head + prefill_lanes) +
+        chunk_size * (shape.k_head + prefill_key_pad) +
         chunk_size * (v_cols + 1) +
+        chunk_size * v_cols +
         4 * chunk_size;
     const bytes = floats * @sizeOf(f32);
     assert(bytes <= dynamic_shared_bytes_max);
