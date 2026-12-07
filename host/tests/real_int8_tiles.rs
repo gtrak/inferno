@@ -75,9 +75,6 @@ const CONTEXT_TOKENS: u32 = 8_192;
 /// against a 64-row tile.
 const CASE_TOKENS: u32 = 4_096;
 
-/// Tokens in the control forward: ~20 rows per expert, below the tile.
-const CONTROL_TOKENS: u32 = 1_024;
-
 /// The checkpoint's routed width: 512 experts, top-10 (`plan.md` §1, §7g).
 const EXPERTS: u32 = 512;
 const TOP_K: u32 = 10;
@@ -105,26 +102,6 @@ fn requested_checkpoint(name: &str) -> PathBuf {
              rows would be compared and a pass would be vacuous"
         )
     })
-}
-
-fn argmax(row: &[f32]) -> (usize, f32) {
-    let mut best = 0usize;
-    let mut value = f32::NEG_INFINITY;
-    for (index, candidate) in row.iter().enumerate() {
-        if *candidate > value {
-            best = index;
-            value = *candidate;
-        }
-    }
-    (best, value)
-}
-
-/// `||row||` in f64, so the digest is a stable number a script can difference.
-fn norm(row: &[f32]) -> f64 {
-    row.iter()
-        .map(|value| f64::from(*value) * f64::from(*value))
-        .sum::<f64>()
-        .sqrt()
 }
 
 #[test]
