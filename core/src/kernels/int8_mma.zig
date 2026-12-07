@@ -32,16 +32,26 @@ pub const columns_per_tile: u32 = 64;
 /// Threads per block (`kThreadsPerBlock` in the kernel).
 pub const threads_per_block: u32 = 128;
 
-/// Activation elements sharing one `Q8_1` scale
+/// Activation elements sharing one activation scale
 /// (`expert_int8.activation_block_size`).
-pub const activation_block: u32 = 32;
+///
+/// **One per weight block**, so the activation grid is as fine as the weight
+/// grid it multiplies. At 32 the arm measured KLD 0.05604 against basalt's
+/// 0.05568 bar (lane DR); the activation scale is the one lossy step in the
+/// arithmetic, and its grid is `amax/254` wide per block, so an outlier in a
+/// block coarsens the step its neighbours round to.
+pub const activation_block: u32 = 16;
+
+/// Activation elements one quantiser warp covers: two activation blocks, and a
+/// 128-thread block covers four warps, i.e. 128 elements.
+pub const activation_cluster: u32 = 2 * activation_block;
 
 /// Contracted elements sharing one weight block scale
 /// (`expert_int8.block_size`).
 pub const weight_block: u32 = 16;
 
-/// Blocks of 32 activations one `Q8_1` block covers: the quantiser's warp
-/// count per handler, i.e. four activation blocks per 128-thread block.
+/// `Q8_1` clusters one quantiser block covers: one warp per cluster, four
+/// warps (and so four clusters) per 128-thread block.
 const blocks_per_thread_block: u32 = 4;
 
 const f32_bytes: u32 = 4;
@@ -117,13 +127,13 @@ fn rowTiles(rows: u32) u32 {
 }
 
 /// Blocks a `Q8_1` quantiser launch over `rows` rows of `columns` needs: one
-/// warp per 32-element block, four blocks per 128-thread block, flattened.
+/// warp per cluster, four clusters per 128-thread block, flattened.
 fn quantizeBlocks(rows: u32, columns: u32) u32 {
     assert(rows > 0);
     assert(columns > 0);
-    assert(columns % (activation_block * blocks_per_thread_block) == 0);
+    assert(columns % (activation_cluster * blocks_per_thread_block) == 0);
 
-    const groups = columns / activation_block / blocks_per_thread_block;
+    const groups = columns / activation_cluster / blocks_per_thread_block;
     assert(groups > 0);
     const blocks = rows * groups;
     assert(blocks > 0);
@@ -135,7 +145,8 @@ fn quantizeBlocks(rows: u32, columns: u32) u32 {
 pub const Path = enum { int8_mma };
 
 /// `Q8_1`-quantises one f32 activation plane row by row: `values` is
-/// `[rows][columns]` int8 and `scales` is `[rows][columns / 32]` f32.
+/// `[rows][columns]` int8 and `scales` is `[rows][columns / activation_block]`
+/// f32.
 ///
 /// This is `expert_int8.quantizeActivationRow` on the device, block for block
 /// and op for op; the GEMM reads it through a row map, so a chunk quantises its
@@ -150,7 +161,7 @@ pub fn launchQuantizeRows(
     rows: u32,
 ) kernel.KernelError!void {
     assert(columns > 0 and rows > 0);
-    assert(columns % 32 == 0);
+    assert(columns % activation_cluster == 0);
     assert(source.pointer != 0);
     assert(values.pointer != 0);
     assert(scales.pointer != 0);
@@ -340,7 +351,7 @@ pub fn launchSiluMulQuantize(
     rows: u32,
 ) kernel.KernelError!void {
     assert(columns > 0 and rows > 0);
-    assert(columns % (activation_block * blocks_per_thread_block) == 0);
+    assert(columns % (activation_cluster * blocks_per_thread_block) == 0);
     assert(gate_up.bytes >= @as(u64, rows) * 2 * columns * f32_bytes);
     assert(values.bytes >= @as(u64, rows) * columns * i8_bytes);
     assert(scales.bytes >=

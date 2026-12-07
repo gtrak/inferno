@@ -1,6 +1,7 @@
 // The prefill expert GEMM: NVFP4 weights widened to int8 **inside the kernel**,
 // int8 by `Q8_1` activations, an int32 accumulator per 16-element weight block,
-// and the block scale applied once after it.
+// and the block scale applied once after it. The activation's scale is also one
+// per 16 elements, so the activation grid is as fine as the weight grid.
 //
 // The contract this implements is measured, not invented, and every part of it
 // has a source:
@@ -75,8 +76,18 @@ constexpr int kThreadsPerBlock = 128;
 // Contracted elements per weight block (`expert_int8.block_size`).
 constexpr int kWeightBlock = 16;
 
-// Activation elements per `Q8_1` scale (`expert_int8.activation_block_size`).
-constexpr int kActivationBlock = 32;
+// Activation elements per activation scale
+// (`expert_int8.activation_block_size`): **16, one per weight block**, so the
+// activation grid is as fine as the weight grid it multiplies. At 32 the arm
+// measured 0.05604 KLD against basalt's 0.05568 bar (lane DR) and the scale was
+// the one lossy step left; one scale per 32 activated elements is a grid
+// `amax/254` coarse, which an outlier in a block widens for its 31 neighbours.
+constexpr int kActivationBlock = 16;
+
+// Activation elements one quantiser warp covers: two activation blocks, so the
+// block a lane's value belongs to is `lane / kActivationBlock` and the amax
+// reduction is a half-warp shuffle.
+constexpr int kActivationCluster = 2 * kActivationBlock;
 
 // The shared state one block needs: two operand tiles, the block scales for the
 // current shared tile, and the two decode tables.
@@ -86,7 +97,9 @@ struct BlockTiles {
   // `weight_scales[half][column]`: the E4M3 byte times `scale_2 / 2`, formed
   // once per shared tile - two weight blocks per tile, so two rows.
   float weight_scales[2][kColsPerTile];
-  float activation_scales[kRowsPerTile];
+  // `activation_scales[step][row]`: one per activation block, and a shared tile
+  // is two weight blocks deep - the same two steps the weight scales use.
+  float activation_scales[2][kRowsPerTile];
   // One packed byte to its two int8 values, low nibble first.
   uint16_t pair_by_byte[256];
   float scale_by_byte[256];
@@ -173,7 +186,8 @@ __device__ __forceinline__ void multiplyTile(
     int contracted,
     int out_ld,
     int row_count,
-    int out_column) {
+    int out_column,
+    long row_origin) {
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
   const int group = lane >> 2;
@@ -209,9 +223,14 @@ __device__ __forceinline__ void multiplyTile(
       const int tile_row = load_row;
       uint4 loaded = make_uint4(0u, 0u, 0u, 0u);
       if (tile_row < row_count) {
-        const long row = activation_rows == nullptr
-                             ? static_cast<long>(tile_row)
-                             : static_cast<long>(activation_rows[tile_row]);
+        // The row map when the caller has one, and `row_origin + tile_row` when
+        // it does not: the contiguous form passes an unoffset plane, so a
+        // tile-local index would read the first tile's activations for every
+        // tile - the load half of the same origin defect the store had (I-148).
+        const long row =
+            activation_rows == nullptr
+                ? row_origin + static_cast<long>(tile_row)
+                : static_cast<long>(activation_rows[tile_row]);
         loaded = *reinterpret_cast<const uint4*>(
             activations + row * contracted + tile_start + load_half * 16);
       }
@@ -252,16 +271,18 @@ __device__ __forceinline__ void multiplyTile(
       tiles.weight_scales[block][tile_column] =
           __fmul_rn(tiles.scale_by_byte[byte], half_scale);
     }
-    // One activation scale per row, shared by the tile's two weight blocks.
-    if (threadIdx.x < kRowsPerTile) {
-      const int tile_row = threadIdx.x;
-      tiles.activation_scales[tile_row] =
+    // One activation scale per row per activation block: the shared tile spans
+    // two of them, so 128 threads carry the 2 x 64 words the tile needs.
+    if (threadIdx.x < 2 * kRowsPerTile) {
+      const int tile_row = threadIdx.x / 2;
+      const int step = threadIdx.x % 2;
+      const int block = (tile_start / kContractedTile) * 2 + step;
+      tiles.activation_scales[step][tile_row] =
           tile_row < row_count
               ? activation_scales[static_cast<long>(activation_rows == nullptr
-                                                        ? tile_row
+                                                        ? row_origin + tile_row
                                                         : activation_rows[tile_row]) *
-                                      activation_scale_ld +
-                                  tile_start / kActivationBlock]
+                                      activation_scale_ld + block]
               : 0.0f;
     }
     __syncthreads();
@@ -299,10 +320,12 @@ __device__ __forceinline__ void multiplyTile(
         const int column = warp_col + ni * 8 + quad * 2;
         const float first = tiles.weight_scales[step][column];
         const float second = tiles.weight_scales[step][column + 1];
+        // The step's own activation block: block `step` of the shared tile is
+        // activation block `2 * tile + step`, which is what was staged above.
 #pragma unroll
         for (int mi = 0; mi < kMmaTiles; ++mi) {
           const float activation_scale =
-              tiles.activation_scales[warp_row + mi * 8 + group];
+              tiles.activation_scales[step][warp_row + mi * 8 + group];
           sums[mi][ni][0] = __fadd_rn(
               sums[mi][ni][0],
               __fmul_rn(__int2float_rn(block_sums[mi][ni][0]),
@@ -322,7 +345,7 @@ __device__ __forceinline__ void multiplyTile(
     const int row = warp_row + mi * 8 + group;
     if (row < row_count) {
       const long destination_row =
-          destination_rows == nullptr ? static_cast<long>(row)
+          destination_rows == nullptr ? row_origin + static_cast<long>(row)
                                       : static_cast<long>(destination_rows[row]);
       float* destination =
           out + destination_row * out_ld + out_column;
@@ -336,27 +359,31 @@ __device__ __forceinline__ void multiplyTile(
   }
 }
 
-/// `Q8_1`-quantises one 32-element block of one row and writes it.
+/// `Q8_1`-quantises one warp's 32 elements of one row - **two** activation
+/// blocks - and writes both.
 ///
 /// The quantiser is `expert_int8.quantizeActivationRow`: `scale = amax / 127`,
 /// `round(x / scale)` half away from zero, and a block of zeros gets `scale = 1`
-/// so a zero survives as zero. One warp per block, so the amax is a shuffle
-/// reduction and the division is the reference's own (correctly rounded).
-__device__ __forceinline__ void quantizeBlock(float value, int lane,
-                                             int8_t* values, float* scales,
-                                             long row, int start,
-                                             int quantized_columns,
-                                             int blocks_per_row, int block) {
+/// so a zero survives as zero. The amax reduction is a shuffle over offsets
+/// 8..1, which never crosses the half-warp boundary, so lanes 0-15 reduce their
+/// own block and lanes 16-31 theirs: one warp, two scales, and the division is
+/// the reference's own (correctly rounded).
+__device__ __forceinline__ void quantizeCluster(float value, int lane,
+                                               int8_t* values, float* scales,
+                                               long row, int start,
+                                               int quantized_columns,
+                                               int blocks_per_row,
+                                               int block) {
   float largest = fabsf(value);
-  for (int offset = 16; offset > 0; offset /= 2) {
+  for (int offset = kActivationBlock / 2; offset > 0; offset /= 2) {
     largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
   }
   const float scale = largest > 0.0f ? largest / 127.0f : 1.0f;
   const float scaled = value / scale;
   const float clamped = fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
   values[row * quantized_columns + start + lane] = static_cast<int8_t>(clamped);
-  if (lane == 0) {
-    scales[row * blocks_per_row + block] = scale;
+  if (lane % kActivationBlock == 0) {
+    scales[row * blocks_per_row + block + lane / kActivationBlock] = scale;
   }
 }
 
@@ -374,19 +401,20 @@ expert_int8_quantize_rows(const float* __restrict__ source,
                           int8_t* __restrict__ values_out,
                           float* __restrict__ scales_out, int columns,
                           int rows) {
-  const int blocks_per_row = columns / kActivationBlock;
-  const int groups_per_row = blocks_per_row / 4;
+  const int clusters_per_row = columns / kActivationCluster;
+  const int groups_per_row = clusters_per_row / 4;
   const int row = static_cast<int>(blockIdx.x) / groups_per_row;
   if (row >= rows) {
     return;
   }
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
-  const int block = (static_cast<int>(blockIdx.x) % groups_per_row) * 4 + warp;
-  const int start = block * kActivationBlock;
+  const int cluster =
+      (static_cast<int>(blockIdx.x) % groups_per_row) * 4 + warp;
+  const int start = cluster * kActivationCluster;
   const float value = source[static_cast<long>(row) * columns + start + lane];
-  quantizeBlock(value, lane, values_out, scales_out, row, start, columns,
-                blocks_per_row, block);
+  quantizeCluster(value, lane, values_out, scales_out, row, start, columns,
+                  columns / kActivationBlock, cluster * 2);
 }
 
 /// Gate and up for one expert, in one launch: both projections read the same
@@ -427,7 +455,8 @@ expert_int8_mma_gate_up(const int8_t* __restrict__ activations,
                scales + static_cast<long>(column_tile) * (contracted / kWeightBlock),
                projection == 0 ? gate_scale_2 : up_scale_2, out, nullptr,
                contracted, columns_per_projection * 2, row_count,
-               projection * columns_per_projection + column_tile);
+               projection * columns_per_projection + column_tile,
+               static_cast<long>(row_base));
 }
 
 /// The down projection for one expert.
@@ -462,7 +491,7 @@ expert_int8_mma_down(const int8_t* __restrict__ activations,
                tensor_scale, out,
                destination_rows == nullptr ? nullptr : destination_rows + row_base,
                contracted, columns, min(kRowsPerTile, rows - row_base),
-               column_tile);
+               column_tile, static_cast<long>(row_base));
 }
 
 /// `silu(gate) * up` quantised to `Q8_1`: the down projection's activation.
@@ -478,20 +507,132 @@ expert_int8_silu_mul_quantize(const float* __restrict__ gate_up,
                               int columns,
                               int quantized_columns,
                               int row_count) {
-  const int blocks_per_row = quantized_columns / kActivationBlock;
-  const int groups_per_row = blocks_per_row / 4;
+  const int clusters_per_row = quantized_columns / kActivationCluster;
+  const int groups_per_row = clusters_per_row / 4;
   const int row = static_cast<int>(blockIdx.x) / groups_per_row;
   if (row >= row_count) {
     return;
   }
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
-  const int block = (static_cast<int>(blockIdx.x) % groups_per_row) * 4 + warp;
-  const int start = block * kActivationBlock;
+  const int cluster =
+      (static_cast<int>(blockIdx.x) % groups_per_row) * 4 + warp;
+  const int start = cluster * kActivationCluster;
 
   const float* gate = gate_up + static_cast<long>(row) * columns * 2 + start;
   const float gated = gate[lane] / (1.0f + expf(-gate[lane]));
   const float value = gated * gate[columns + lane];
-  quantizeBlock(value, lane, values_out, scales_out, row, start,
-                quantized_columns, blocks_per_row, block);
+  quantizeCluster(value, lane, values_out, scales_out, row, start,
+                  quantized_columns, quantized_columns / kActivationBlock,
+                  cluster * 2);
+}
+
+// ---------------------------------------------------------------------------
+// The **grouped** forms: one launch per batch of experts instead of one per
+// expert, which is the launch granularity the forward pays for.
+//
+// The obstacle is that a slab is a tier pool slot resolved by pointer, so a
+// grouped launch cannot name its weights in the parameter list. It reads them
+// from a device table instead, in the layout `forward_arena.groupedTableBytes`
+// already sizes: per batch, `capacity` slot-major six-word base groups
+// (`gate_packed, gate_scales, up_packed, up_scales, down_packed, down_scales`),
+// then `capacity` three-float tensor scales (`gate_2, up_2, down_2`).
+//
+// The grid is **flat over the batch's 64-row tiles**, so a batch covers exactly
+// `sum(ceil(rows_e / 64))` tiles and no block is launched for a row that does
+// not exist. `tile_slot`, `tile_first` and `tile_live` are that map: which table
+// slot a tile belongs to, the gathered row it starts at, and how many of its 64
+// rows are live. The arithmetic is `multiplyTile`'s unchanged, so a grouped
+// product is the per-expert product bit for bit.
+
+/// One batch's gate and up: `grid = (tile_count, 2 * columns / 64)`.
+extern "C" __global__ void __launch_bounds__(kThreadsPerBlock)
+expert_int8_mma_gate_up_batch(const int8_t* __restrict__ activations,
+                              const float* __restrict__ activation_scales,
+                              const int32_t* __restrict__ activation_rows,
+                              const uint64_t* __restrict__ bases,
+                              const float* __restrict__ tensor_scales,
+                              const int32_t* __restrict__ tile_slot,
+                              const int32_t* __restrict__ tile_first,
+                              const int32_t* __restrict__ tile_live,
+                              float* __restrict__ out, int contracted,
+                              int columns_per_projection, int capacity,
+                              int tile_count) {
+  const int index = static_cast<int>(blockIdx.x);
+  if (index >= tile_count) {
+    return;
+  }
+  const int slot = tile_slot[index];
+  const int row_base = tile_first[index];
+  const int row_count = tile_live[index];
+  const int tiles_per_projection = columns_per_projection / kColsPerTile;
+  const int projection = blockIdx.y / tiles_per_projection;
+  const int column_tile =
+      static_cast<int>(blockIdx.y % tiles_per_projection) * kColsPerTile;
+  // `groupedBatchProducts`' layout: six `capacity`-wide base planes, then three
+  // `capacity`-wide scale planes, so the plane index is the base's ordinal.
+  const uint8_t* packed = reinterpret_cast<const uint8_t*>(
+      bases[(projection == 0 ? 0 : 2) * capacity + slot]);
+  const uint8_t* scales = reinterpret_cast<const uint8_t*>(
+      bases[(projection == 0 ? 1 : 3) * capacity + slot]);
+
+  __shared__ BlockTiles tiles;
+  buildTables(tiles);
+  __syncthreads();
+
+  multiplyTile(tiles, activations, activation_scales,
+               activation_rows == nullptr ? nullptr : activation_rows + row_base,
+               packed + static_cast<long>(column_tile) * (contracted / 2),
+               scales + static_cast<long>(column_tile) * (contracted / kWeightBlock),
+               tensor_scales[projection * capacity + slot], out, nullptr,
+               contracted,
+               columns_per_projection * 2, row_count,
+               projection * columns_per_projection + column_tile,
+               static_cast<long>(row_base));
+}
+
+/// One batch's down projection: `grid = (tile_count, columns / 64)`. The
+/// product scatters through `destination_rows`, which is already absolute, so
+/// this form needs no row origin.
+extern "C" __global__ void __launch_bounds__(kThreadsPerBlock)
+expert_int8_mma_down_batch(const int8_t* __restrict__ activations,
+                           const float* __restrict__ activation_scales,
+                           const uint64_t* __restrict__ bases,
+                           const float* __restrict__ tensor_scales,
+                           const int32_t* __restrict__ tile_slot,
+                           const int32_t* __restrict__ tile_first,
+                           const int32_t* __restrict__ tile_live,
+                           float* __restrict__ out,
+                           const int32_t* __restrict__ destination_rows,
+                           int contracted, int columns, int capacity,
+                           int tile_count) {
+  const int index = static_cast<int>(blockIdx.x);
+  if (index >= tile_count) {
+    return;
+  }
+  const int slot = tile_slot[index];
+  const int row_base = tile_first[index];
+  const int row_count = tile_live[index];
+  const int column_tile = static_cast<int>(blockIdx.y) * kColsPerTile;
+  // The down activation is the batch's flat `[row][intermediate]` plane, so the
+  // slot's rows are a row offset and not a map.
+  const long row_offset = static_cast<long>(row_base);
+
+  __shared__ BlockTiles tiles;
+  buildTables(tiles);
+  __syncthreads();
+
+  multiplyTile(tiles, activations + row_offset * contracted,
+               activation_scales +
+                   row_offset * (contracted / kActivationBlock),
+               nullptr,
+               reinterpret_cast<const uint8_t*>(bases[4 * capacity + slot]) +
+                   static_cast<long>(column_tile) * (contracted / 2),
+               reinterpret_cast<const uint8_t*>(bases[5 * capacity + slot]) +
+                   static_cast<long>(column_tile) * (contracted / kWeightBlock),
+               tensor_scales[2 * capacity + slot], out,
+               destination_rows == nullptr ? nullptr
+                                           : destination_rows + row_base,
+               contracted, columns, row_count, column_tile,
+               static_cast<long>(row_base));
 }

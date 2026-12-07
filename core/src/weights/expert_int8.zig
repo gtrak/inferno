@@ -42,10 +42,10 @@
 //! **What the requant does not buy is f32 activations.** The reason to want
 //! int8 at all is an integer inner product - `dp4a` at M=1,
 //! `mma.sync.aligned.m8n8k16...s8.s8.s32` at prefill - and that needs the
-//! activation on an integer grid: int8 with one float scale per 32 elements
+//! activation on an integer grid: int8 with one float scale per activation block
 //! (`Q8_1`), which is the competitor's own step and **the only lossy one**.
 //! Within a block the integer dot cannot round (a sum of `12 * 127` products
-//! over 32 elements is far inside f32's exact integer range), so a tensor
+//! over 16 elements is far inside f32's exact integer range), so a tensor
 //! core's accumulation order is free; across blocks the f32 scale-multiply-add
 //! rounds exactly as the FP4 path's does. `three arms at the real expert
 //! shape` measures what the activation step costs.
@@ -75,7 +75,14 @@ pub const block_size: u32 = quant.nvfp4_block_size;
 
 /// Activation elements sharing one int8 activation scale: `Q8_1`'s
 /// granularity, and the competitor's (`q8_1_store` in their decode kernels).
-pub const activation_block_size: usize = 32;
+///
+/// **16, one per weight block** (`.agents/design/regime-change.md`, the int8
+/// prefill arm's localisation): the activation scale is the only lossy step in
+/// the arithmetic, its grid is `amax/254` wide within a block, and at 32 the
+/// arm measured KLD 0.05604 against basalt's 0.05568 bar on the int8 dense
+/// default. Halving the block halves the amax a block's neighbours round to and
+/// doubles the scale words per row: `2560 / 16` f32 against `2560 / 32`.
+pub const activation_block_size: usize = 16;
 
 /// The doubling that moves an E2M1 magnitude onto the integers. Its
 /// reciprocal is paid by `blockScale`, once per 16-element block.
@@ -207,10 +214,10 @@ pub fn dequantRow(
     assert(out.len % block_size == 0);
 }
 
-/// Quantises one activation row to `Q8_1`: one f32 scale per 32 elements,
-/// `scale = amax / 127`, `value = round(x / scale)` (round half away from
-/// zero). A block of zeros gets `scale = 1` and all-zero values, so a zero
-/// survives as exactly zero instead of as a division by zero.
+/// Quantises one activation row to `Q8_1`: one f32 scale per activation block
+/// (16 elements), `scale = amax / 127`, `value = round(x / scale)` (round half
+/// away from zero). A block of zeros gets `scale = 1` and all-zero values, so a
+/// zero survives as exactly zero instead of as a division by zero.
 ///
 /// This is the one lossy step in the whole design, and its bound is the grid
 /// step: `|error| <= amax / 254` per element, which `three arms at the real
@@ -891,7 +898,7 @@ const expert_prefix = "model.language_model.layers.0.mlp.experts";
 // engine's MoE input is a GPU run this lane does not own, and the bound above
 // is a property of the grid, so the draw decides the *size* of the number and
 // not whether the claim holds. The shape of the draw is the one that matters:
-// a Gaussian with a per-32-block outlier, which is what makes a block's amax
+// a Gaussian with a per-block outlier, which is what makes a block's amax
 // much larger than its rms and is the worst case for the quantiser.
 
 /// One expert matrix in both layouts, dequantised on the host once.
@@ -1011,7 +1018,7 @@ fn dotF32(activation: []const f32, weight: []const f32) f32 {
 }
 
 /// The int8 path's product of one row: an integer dot per 16-element weight
-/// block, the block's weight scale and the activation's 32-block scale applied
+/// block, the block's weight scale and the activation's own block scale applied
 /// after it, accumulated in f32. This is the arithmetic the kernel performs.
 fn dotInt8Row(
     activation: []const i8,
@@ -1146,7 +1153,7 @@ fn record(
     arm.compared += 1;
 }
 
-/// Fills one activation row: a Gaussian with one large value per 32-block, the
+/// Fills one activation row: a Gaussian with one large value per block, the
 /// shape that makes a block's amax dominate its rms.
 fn fillActivation(row: []f32, random: std.Random) void {
     assert(row.len > 0);

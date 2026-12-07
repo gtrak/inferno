@@ -77,7 +77,10 @@ constexpr int kHidden = 2560;
 // Contracted elements per weight block and per activation scale, from
 // `expert_int8.block_size` and `expert_int8.activation_block_size`.
 constexpr int kWeightScaleBlock = 16;
-constexpr int kActivationScaleBlock = 32;
+constexpr int kActivationScaleBlock = 16;
+// Activation elements one quantiser warp covers: two scales per warp, because
+// the half-warp shuffle in `quantizeCluster` reduces one block per half.
+constexpr int kWarpActivationElements = 2 * kActivationScaleBlock;
 
 // The routed experts per token the price was measured at.
 constexpr int kTopK = 8;
@@ -172,7 +175,7 @@ float fp4Value(uint32_t code) {
 }
 
 /// `expert_int8.dotInt8Row`: an integer dot per 16-element weight block, the
-/// block's scale and the activation's 32-block scale applied after it, summed
+/// block's scale and the activation's own block scale applied after it, summed
 /// in f32 in increasing block order. This is the arithmetic the kernel must
 /// reproduce bit for bit.
 float dotInt8Row(const int8_t* activation, const float* activation_scales,
@@ -215,7 +218,7 @@ float oracleDot(const float* left, const float* right, int length) {
   return total;
 }
 
-/// `expert_int8.quantizeActivationRow`: one f32 scale per 32 elements,
+/// `expert_int8.quantizeActivationRow`: one f32 scale per activation block,
 /// `amax / 127`, `round(x / scale)` half away from zero, a zero block gets 1.
 void quantizeActivationRow(const float* activation, int8_t* values,
                            float* scales, int length) {
@@ -697,7 +700,7 @@ int main(int argc, char** argv) {
     }
   };
   auto launch_silu = [&]() {
-    const int blocks = (kIntermediate / kActivationScaleBlock) / 4;
+    const int blocks = (kIntermediate / kWarpActivationElements) / 4;
     expert_int8_silu_mul_quantize<<<gathered_rows * blocks, 128>>>(
         device_gate_up, device_down_activations, device_down_activation_scales,
         kIntermediate, kIntermediate, gathered_rows);
@@ -750,6 +753,11 @@ int main(int argc, char** argv) {
   double scale_compared = 0.0;
   uint64_t scale_mismatch = 0;
 
+  // I-148's non-vacuity counter: how many compared slots had more than one row
+  // tile. Declared before the block because the exit code reads it too, and a
+  // gate that compared only the easy shape must not exit zero.
+  int sampled_rows_beyond_one_tile = 0;
+
   if (options.reference) {
     // The down projection's activation as the device produced it: the integer
     // path is checked on the bytes the kernel actually consumed, so silu's
@@ -801,19 +809,46 @@ int main(int argc, char** argv) {
     }
 
     // The bit-identical claim, on real weights: every output element of the
-    // first `sampled_slots` slots, for both launches. The accuracy arm rides in
-    // the same loop over a small window of rows and columns, because the FP4
-    // reference it needs is the expensive part and its size is not the claim.
+    // sampled slots, for both launches. The accuracy arm rides in the same loop
+    // over a small window of rows and columns, because the FP4 reference it
+    // needs is the expensive part and its size is not the claim.
+    //
+    // **The sample is the widest slot, not the first two, and every row of it.**
+    // I-148: this loop used to cap each compared slot at `kRowsPerTile` rows, so
+    // no compared slot could ever hold a second row tile - and a store that
+    // wrote tile-local rows into an unoffset pointer was green here for hours
+    // while it corrupted every expert with more than 64 rows. A gate that
+    // samples the easy case is worse than no gate, so the slot with the most
+    // rows is always one of the compared slots and all of its rows are compared.
+    std::vector<int> sampled_slots;
+    int widest_slot = 0;
+    for (int slot = 1; slot < slot_count; ++slot) {
+      if (slot_rows[static_cast<size_t>(slot)] >
+          slot_rows[static_cast<size_t>(widest_slot)]) {
+        widest_slot = slot;
+      }
+    }
+    sampled_slots.push_back(widest_slot);
+    for (int slot = 0;
+         slot < slot_count &&
+         static_cast<int>(sampled_slots.size()) < options.sampled_slots;
+         ++slot) {
+      if (slot != widest_slot) {
+        sampled_slots.push_back(slot);
+      }
+    }
     std::vector<int8_t> weight_values(static_cast<size_t>(kHidden));
     std::vector<uint8_t> weight_scales(static_cast<size_t>(kHidden / kWeightScaleBlock));
     std::vector<float> weight_oracle(static_cast<size_t>(kHidden));
     std::vector<float> activation_floats(static_cast<size_t>(kHidden));
-    for (int slot = 0; slot < std::min(options.sampled_slots, slot_count); ++slot) {
+    for (const int slot : sampled_slots) {
       const int expert = slot_experts[static_cast<size_t>(slot)];
-      // At most one tile's worth of rows per slot: the priced control has 4,096
-      // rows in every slot and the reference is the expensive arm, so the sample
-      // is the first tile and the claim is the same one.
-      const int rows = std::min(slot_rows[static_cast<size_t>(slot)], kRowsPerTile);
+      // Every row the slot has: the second tile is the case under test, so
+      // capping this at one tile is exactly the blindness I-148 found.
+      const int rows = slot_rows[static_cast<size_t>(slot)];
+      if (rows > kRowsPerTile) {
+        sampled_rows_beyond_one_tile += 1;
+      }
       const int first_row = slot_offsets[static_cast<size_t>(slot)];
       for (int projection = 0; projection < 3; ++projection) {
         const int contracted = contracted_columns[projection];
@@ -1006,6 +1041,15 @@ int main(int argc, char** argv) {
                 "|error|/bound %.1f %%\n",
                 std::sqrt(error_squares / oracle_squares),
                 100.0 * worst_error_over_bound);
+    // I-148's non-vacuity guard: a comparison in which no slot had a second row
+    // tile cannot see a per-tile store origin, which is the class it is here
+    // for. Refuse rather than report a pass over the easy shape.
+    if (sampled_rows_beyond_one_tile == 0) {
+      std::printf(
+          "  VACUOUS SAMPLE: no compared slot had more than %d rows, so the "
+          "second row tile was never compared (I-148)\n",
+          kRowsPerTile);
+    }
   }
 
   std::printf(
@@ -1025,5 +1069,11 @@ int main(int argc, char** argv) {
   CHECK(cudaFree(device_down));
   CHECK(cudaFree(device_expert_ids));
   CHECK(cudaFree(device_slot_offsets));
+  if (options.reference && sampled_rows_beyond_one_tile == 0) {
+    std::printf("expert-int8-grouped: the correctness sample compared no row "
+                "beyond the first tile, so it cannot see a per-tile store "
+                "origin; exiting non-zero (I-148)\n");
+    return 3;
+  }
   return 0;
 }

@@ -5327,8 +5327,18 @@ pub const Model = struct {
     /// bf16 round (design §7c), and its fix is the same: a two-term high/low
     /// split of the activation operand, not a wider gate. Until that lands the
     /// row-batched GEMV is the shipped arithmetic and this is its A/B arm.
+    /// **On by default, and the KLD arm is why.** With the activation left in
+    /// bf16 (never quantised) the expert arithmetic is the GEMV's own at every
+    /// operand, so this path is the one that meets the bar: `qualitygate
+    /// --chunks 100` against basalt's 0.05568 measures **0.05462** (0.00106 inside, top-1 92.26 % against their 92.26 %), while the
+    /// `Q8_1` activation of the `int8_mma` path measures 0.05577 and is
+    /// rejected (`issue-148-int8-expert-prefill-arm`). The wall it buys is
+    /// 8.302 -> 3.073 ms/token (120.45 -> 325 t/s). `INFERNO_DEQUANT_PREFILL=0`
+    /// restores the row-batched GEMV, which is the bit-exact A/B arm;
+    /// `INFERNO_INT8_PREFILL=1` still selects the int8 tile, which is checked
+    /// first.
     fn dequantPrefillEnabled() bool {
-        const value = std.posix.getenv("INFERNO_DEQUANT_PREFILL") orelse return false;
+        const value = std.posix.getenv("INFERNO_DEQUANT_PREFILL") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 

@@ -100,6 +100,13 @@ NAMED_SKIP = {
     "longer than the 64-token dense prefill tile and therefore the one that can "
     "see a tensor-core kernel; INFERNO_LONG_CONTEXT=0 is the documented way to "
     "run the short arms only.",
+    "real_int8_tiles": "I-148: the int8 prefill arm's per-tile row store, "
+    "measured as chunk-size invariance at the shipped 4,096-token chunk (every "
+    "expert ~80 rows, so its rows 64.. cross the kernel's 64-row tile) against "
+    "4 x 1,024 (~20 rows, the safe side). One load plus three forwards, ~2 min, "
+    "and it has to be run once per arm (INFERNO_INT8_PREFILL=1 and =0) with "
+    "INFERNO_CHUNK_TOKENS=4096; run by hand for any int8 prefill claim, the "
+    "same bargain as real_quality",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
