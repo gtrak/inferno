@@ -8,7 +8,8 @@ Read this first; the transcript is 6 hours long.
 |---|---:|---:|---:|---:|
 | start of night (`bc6b874`) | 46,357.701 | 11.318 | 88.36 | — |
 | **+ hyper-connection GEMM (committed `477a382`)** | **42,364.104** | **10.343** | **96.69** | **−8.61 %** |
-| **+ int8 dense tensor-core arm (committed `94c3370`)** | **36,215.460** | **8.842** | **113.10** | **−21.88 %** |
+| + int8 dense tensor-core arm (committed `94c3370`) | 36,215.460 | 8.842 | 113.10 | −21.88 % |
+| **+ gdn_prefill 3.10× (committed `c517dd1`)** | **34,004.760** | **8.302** | **120.45** | **−26.64 %** |
 
 All three are `perfbench --scenario forward --context 4096 --samples 6 --warmup 12`,
 `INFERNO_CHUNK_TOKENS=4096`, ids `925e9008f57ca325`, one box, p10/p90 inside ±0.03 %.
@@ -48,9 +49,8 @@ the dispatch prefers it only from two token tiles up.
    **I did not flip it.** Bar missed is bar missed, and `regime-change.md` says this trade is yours.
    It is one `git apply /tmp/laneA-flip.patch` plus a rebuild away; the exception is written into
    the docstring as a deliberate one.
-4. **gdn_prefill: 90.78 → 29.31 ms a launch (3.10×)**, oracle 3.221e-3 against a 4e-3 gate, final
-   state 5.5e-7, `zig build test` green. 3,384 ms of device a chunk at the pre-flip wall. Patch
-   `/tmp/laneC-gdn-prefill.patch`; **wall not measured**.
+4. **LANDED (`c517dd1`) — gdn_prefill 90.78 → 29.31 ms a launch (3.10×)**, oracle 3.221e-3 against
+   a 4e-3 gate, final state 5.5e-7. Wall 36,215.5 → **34,004.8 ms** (113.10 → **120.45 t/s**).
 5. **Grouped expert launch: kernel + call site + switch written** (`/tmp/laneB-grouped-callsite.patch`),
    launches per layer `N` → `3·ceil(N/10)` (10× by construction, `capacity = 10`). **No wall**; its
    web estimate was ~2.25 s a chunk and lane B itself flags that the recorded 326 launches/layer
