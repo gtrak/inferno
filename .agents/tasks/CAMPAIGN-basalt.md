@@ -166,3 +166,31 @@ final basalt-comparability verification. If it moves materially, T stays at 66 a
 **The gate itself needs no change**: `zig build test` is 259.85 s of a 261.65 s run, everything else is
 sub-second, and `--core-only`/`--rust-only` already exist for scoped runs. The 42-minute item was the
 KLD, not the gate.
+
+### Phase 1's KLD: a pass that halved the margin — and it needs a bisect
+
+`/tmp/qg-final.log`, 100 chunks, T=66, on the Phase 1 tree:
+
+| tree | KLD mean | inside the 0.05568 bar by | top-1 |
+|---|---:|---:|---:|
+| `1a91c80` (pre-campaign) | 0.05462 | 0.00106 | 92.26 % |
+| **Phase 1 (`5d9869e`+)** | **0.05515** | **0.00053** | 92.28 % |
+
+Top-1 is slightly *better* (92.28 vs 92.26) and ln(PPL/base) is 0.00507 against their 0.00491, so
+this is not a broken model — but **the KLD margin halved for changes that were billed as scheduling**:
+the gather tiling (`8de6752`) and, in `5d9869e`, "the shared expert joins the tiles and the PLE block's
+tile is halved".
+
+A halved tile is a **numerics** change, not a scheduling one: it splits a reduction differently. That
+is the prime suspect, and it must be bisected before anything else is built on this tree:
+
+1. Re-run 25-chunk KLD at `8de6752` (tiling only) — expect 0.05462 if the tiling is clean.
+2. Re-run 25-chunk KLD at `5d9869e` (PLE tile halved) — if it lands near 0.05515, the PLE tile is the
+   cause.
+3. If it is: keep the arena bookkeeping win and restore the PLE tile's width, or accept the cost with
+   the reason recorded.
+
+**Consequence for the campaign**: with only 0.00053 of margin, a cheap short-KLD tripwire cannot
+resolve a regression — the T-sweep's stability threshold must be << 0.00053, not << 0.00106, and any
+phase that touches activation numerics (Phase 2's bf16 combine, Phase 3's bf16 products) now has half
+the room it thought it had.
