@@ -1027,3 +1027,27 @@ page cache (or measure `buff/cache` alongside the wall) before quoting a number.
 read from the mapping), so pinning does not add a level — it steals one. A small pinned staging buffer
 (three DDR4 touches -> one) is still defensible; a large one is not. **The real lever remains VRAM
 residency, i.e. fewer copies**, which is the arena's job.
+
+## THE RULE (operator): chase a winning architecture; backpedal only on surprise
+
+Corrected from my own mis-statement tonight. The rule is **not** "land only measured improvements":
+
+- **Architecture work is judged by whether the complete thing wins**, not by its intermediate walls.
+  Components (micro-batching, layer-split walk, handoff, collectives) land behind flags with the
+  default untouched, gated on **bit-identity and unit tests**, never on a single-card wall.
+- **Backpedal only when surprised** — i.e. when a measurement contradicts what the architecture
+  predicts. Not when an intermediate state is merely slower, which it nearly always will be.
+
+Applying it honestly to tonight's reversals:
+
+| reversal | surprise? | verdict |
+|---|---|---|
+| in-place expert reads (0.19 GB/s vs the 6.68 predicted) | **yes, 35x** | correct backpedal |
+| 49.8 GB pin -> 407 t/s (cold page cache) | **yes** | correct backpedal, and a rule was added |
+| TP4 at a 16k chunk, 1.65x slower | **yes** — the prediction was a speedup; the cause (every rank pays the whole route) explains it | correct: TP4 is a **decode** architecture, not a prefill one |
+| micro-batching at m=2, +19 % on one card | **no** — `DESIGN-layer-split.md` §6 already prices the m-fold wire (m=4 -> 20 GB/rank, 194 us/token) | **not a backpedal**: keep it, it is a layer-split component |
+| expert-parallel | no — P2P at 0.61x local was measured before the build | correctly rejected by arithmetic, not by a lane |
+
+**What this means for the rest of the night**: the next work is the layer-split walk and handoff —
+the piece that makes the four-card machine complete — measured as a whole, with the flag flipped. Its
+intermediate walls are not evidence.
