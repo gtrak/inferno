@@ -458,3 +458,149 @@ Family at 16k: **5,031.3 -> 3,199.3 ms (307 -> 195 us/token, 0.922 -> 0.5925 ms/
 That makes expert-parallel the only remaining lever on the dominant phase, and it makes the combine's
 price worth re-measuring with today's numbers rather than the spike's (which were taken when the batch
 was fetch-dominated at 4,120 us).
+
+## Re-pricing expert-parallel at the new tile: the combine is now **1.07x the batch's compute**, and expert-parallel no longer pays
+
+**Lane report, and the first honest line is what it is not: the three arms were not re-run on the current
+tree.** The operator escalated mid-lane and the box went to the TP4 lane, so this section is a
+re-pricing built out of measurements that already exist on this box — the previous spike's copies and
+combine, and the tile lane's current-tree arithmetic — with every derivation shown so a reader can
+reject one line without rejecting the rest. It contains **no all-multi-rank measurement**.
+
+Provenance, because a re-pricing lives or dies on it:
+
+| input | value | measured where |
+|---|---:|---|
+| P2P copy rate / latency | **7.14 GB/s**, 5 us | previous spike (`/tmp/laneSpike/FINDINGS.md`), 10-slab payload, both directions agree to 0.1 % |
+| combine, 3 owners -> 1 consumer, 80x2,560 f32 (2,457,600 B) | **348 us/batch**, 7.07 GB/s | previous spike — **a copy, so tile-independent** |
+| combine, 640-wide f32 (the plan's unit) | 89.8 us/batch | previous spike |
+| host->device (today's tier read) | 6.3 GB/s | 16k fetch audit |
+| expert tile | **28.98 TFLOP/s** isolated = 88 % of the 32.9 TF bf16 peak; family **307 -> 195 us/token** at 16k | tile lane, current tree (`0ef9bb0`, `7db3144`) |
+| 16,384-token wall | **24,896.6 ms = 1,519.4 us/token = 658 t/s** | tile lane |
+| fetch at 16k | **3.0 MB/token**, span 476 us/token, **exposed 100**, 76 % overlapped | 16k fetch audit |
+| kernels at 16k | 21,049.8 ms = **1,284.6 us/token**, of which the expert family is 195 | 16k kernel audit less the tile lane's delta |
+
+### 1. The batch, three ways, at today's tile
+
+The batch is unchanged from the earlier pricing (10 experts, 80 rows each, 800 gathered row-experts,
+30 tiles of 32 = 960 padded row-experts, one row-expert = 2 x (1280x2560 + 2560x640) = **9.8304 MFLOP**).
+
+The compute term at the current tile is **326 us/batch**: 960 padded row-experts x 9.8304 MFLOP =
+9.437 GFLOP at the measured 28.98 TF. Two independent measured inputs agree: the whole forward's
+195 us/token family divided by the 0.6 batches a token costs (480 row-experts/token / 800 a batch) is
+**325 us**. The unpadded arithmetic is 7.864 GFLOP, so 24.1 TF is what a forward actually sees — the
+80/96 tile padding, which is also why 28.98 TF isolated shows up as 24.2 TF in the audit.
+
+| per batch (10 experts, 800 rows) | at the old tile (measured) | **at today's tile** | how |
+|---|---:|---:|---|
+| **(a) today** — fetch 10 slabs (27.65 MB) + compute | 4,120 us (fetch 3,872 + compute 562) | **4,198 us** (fetch 3,872 + compute 326) | fetch is 7.14 GB/s measured; compute from 28.98 TF |
+| **(b) dispatch in + compute + product out** — 8.19 MB in, 8.19 MB out (2,560 f32) | 2,525 us | **2,627 us** (in 1,151 + compute 326 + out 1,150) | same wire, new compute |
+| **(c) weights resident on the owning rank** | 217 us (production FP4 route, 43.5 TF) / 562 (shipped dequant-HMMA) | **326 us** | shipped route at 28.98 TF |
+| **combine, 2,560-wide f32, 3 owners** | **348 us** | **348 us** | measured copy, unchanged by the tile |
+| combine, 2,560-wide bf16 | — | ~174-190 us (by the measured rate; **not separately measured**) | halves the bytes |
+| combine, 640-wide f32 (the plan's unit) | 89.8 us | 89.8 us | measured |
+
+**The number the decision turns on: combine / compute = 348 / 326 = 1.07x.** It was 348 / 562 = 0.62x
+when the batch's compute was fetch-starved at 16.8 TF. The old verdict ("(c) beats (a) 19x, (b) is never
+worse than (a)") is still true **per batch** and is now irrelevant: the batch framing stops being a
+forward model at a 16k chunk, for the reason in §4.
+
+**(a):(b) = 1.60x** (4,198 / 2,627) against 1.63x before — the tile speedup barely moves that ratio
+because both arms are wire-dominated.
+
+### 2. The wire ledger for a 16,384-token forward
+
+Rates measured; byte counts derived from the audit's own slab count and from the checkpoint's shapes.
+
+| per 16,384-token forward | GB | MB/token | at the measured rate |
+|---|---:|---:|---|
+| **today, one link**: 17,837 slabs x 2.7648 MB | 49.32 | **3.01** | 476 us/token of span, **100 exposed** (measured) |
+| EP fetch, tier sharded 4 ways, nothing resident | 12.33 **per rank** | 0.75/rank | **119 us/rank** if four links aggregate |
+| EP dispatch in: a row once per **destination rank** (3.77 = 4(1-(3/4)^10)) | 15.18 | 0.93 | 33 us (four links) / 131 (one) |
+| EP combine out: **2,560-wide f32** per owner (2.77 other owners) | 22.29 | **1.36** | 48 us (four links) / **192** (converging on one consumer) |
+| the same combine in bf16 | 11.15 | 0.68 | 24 / 96 |
+
+Three honest facts the ledger must carry:
+
+1. **A row is sent once per destination rank**, not once per expert — 3.77 ranks, not 10 sends.
+2. **A down projection returns 2,560-wide f32.** The plan's 640-wide combine unit does not exist in this
+   model; the only narrowing available is bf16 (2x), and it changes activation numerics, so it owes its
+   own KLD arm (810 s, bar 0.05546 at T=512).
+3. **The shard does not fit.** 68.1 GB of experts / 4 = **17.0 GB per rank against a 16.4 GB card**,
+   before the dense path and KV. The 0.75 MB/token above is therefore a *floor*: a hot/cold set or a
+   per-rank overflow read is still owed on top of it.
+4. **Four links' worth of aggregate bandwidth is UNMEASURED.** Every EP row above is conditional on it.
+   The one converge measurement the spike took (3 owners -> one consumer, 2.46 MB at 7.07 GB/s) is
+   consistent with a **per-link** cap, and says nothing about four disjoint flows.
+
+### 3. The decision arithmetic
+
+Per token, using the measured 16k composition: non-expert kernels **1,089.6** + expert compute **195** +
+exposed fetch **100** + host/assembly **134.8** = 1,519.4 us/token today. EP's arithmetic changes exactly
+three of those terms: expert compute 195 -> 48.8, exposed fetch 100 -> 25 (span 476 -> 119), and it adds
+a dispatch and a combine that are **not overlappable** (they sit between the down stage and the next
+layer's residual).
+
+| arm | kernels | wire on the critical path | wall us/token | t/s | vs today |
+|---|---|---|---:|---:|---:|
+| **(i) no change** | 1,284.6 | exposed fetch 100 + host 134.8 | **1,519.4** | **658** | — (measured) |
+| (ii) EP, 2,560 f32 combine, **four independent links** | 1,138.4 | dispatch 33 + fetch 25 + combine 48 + host 134.8 | 1,379 | 725 | **1.10x** |
+| (ii) EP, 2,560 f32 combine, **wire converging on one consumer** (the convention the spike measured) | 1,138.4 | dispatch 33 + fetch 25 + **combine 192** + host 134.8 | 1,523 | 657 | **0.999x** |
+| (iii) EP, 2,560 **bf16** combine, four links (**owes a KLD arm**) | 1,138.4 | 33 + 25 + 24 + 134.8 | 1,355 | 738 | 1.12x |
+| (iii) EP, bf16 combine, converging | 1,138.4 | 33 + 25 + 96 + 134.8 | 1,427 | 700 | 1.06x |
+
+Per batch the same arithmetic reads: four-way spread saves 147 us/token of compute and the combine as it
+must be built spends **209** (0.6 batches x 348 us). The win only appears if the partials ship in bf16 —
+a protocol choice that owes a quality arm — and even then it is 1.12x.
+
+### 4. Recommendation: **do not build expert-parallel for the expert phase**
+
+**Expert-parallel no longer pays, and the reason is arithmetic, not wire luck.** Its whole plausible
+range is **657-738 t/s against today's measured 658** — between a wash and a 12 % gain — for a
+multi-day multi-rank rewrite that also owes a combine KLD arm and a hot/cold set to make 17.0 GB fit a
+16.4 GB card. Three measured causes:
+
+- **the tile lane shrank the prize 3x.** The expert family is 195 of 1,519 us/token — **13 % of the
+  wall**. Four-way spread can reach 13 % of it.
+- **the wire it removes was never the exposed wall.** 476 us/token of span, 100 exposed, 76 % already
+  overlapped; sharding it to a quarter saves ~75 us/token.
+- **the wire it adds is on the critical path and is 45 % of today's entire fetch.** 1.36 MB/token of
+  2,560-wide f32 partials, un-overlappable, against 3.01 MB/token of overlappable fetch.
+
+The multi-rank budget belongs on **TP4 dense**, which asks the *same* combine-shaped question about the
+same fabric but against **1,089.6 us/token of single-card kernels (72 % of the wall)** instead of 195.
+A 4x on those, with a bf16 all-reduce of 368 KB/token, lands near **533 us/token = 1,876 t/s** — a
+projection, and labelled one, but it is where basalt's number is and EP's ceiling is 738.
+
+**Risk of that recommendation, stated:** TP4 inherits the one thing nobody has measured — whether this
+bifurcated x16 gives four links' worth of aggregate bandwidth. If it does not, TP4's all-reduce is
+priced at the same 6.3-7.1 GB/s and its wire doubles to ~139 us/token: still the better lever by 7x,
+but not the 1,876 figure.
+
+**Correction to the earlier ledger:** its per-batch framing over-charges the fetch by **5.5x** at a 16k
+chunk (80 rows per fetched slab in the batch framing against **441** rows/slab measured: 17,837 slabs
+serving 7,864,320 row-experts), so no per-batch ratio there may be multiplied by a batch count to model
+a forward. And its "(b) is never worse than (a), so dispatch passes" verdict was priced against a 562 us
+batch compute; at 326 us the combine is 1.07x the compute and the verdict flips on the same numbers.
+
+### 5. The measurement this section owes, and where it now lives
+
+`/tmp/laneSpike/spike.zig` has been extended with exactly the arms this re-pricing could not take:
+
+- `runFabric` — four concurrent **disjoint** peer flows (a ring, so every card sends and receives) and
+  four concurrent **host-to-device** transfers, each against the same transfer run alone, at a 10-slab
+  fetch and at one batch's 2,560-wide partial. This is the four-links question, and it is the one number
+  that decides both EP and TP4.
+- the combine extended with a **2,560-wide bf16** unit (so arm (iii) stops being a derivation).
+- the fetch arm switched to **host-to-device**, which is what today's tier read is (the old arm used a
+  peer copy, i.e. the pre-pinned-cache world).
+
+It passes `zig ast-check` but was **never compiled or run**: the box was released to the TP4 lane. Two
+seconds of box time, one engine process, nobody else on the cards:
+
+```
+/tmp/laneSpike/build.sh && /tmp/laneSpike/spike     # 4 GPUs, ~2 s, no tracked file touched
+```
+
+Run it before either multi-rank lane commits, and quote its fabric line as the assumption both of them
+rest on.
