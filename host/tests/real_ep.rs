@@ -98,6 +98,9 @@ impl Arm {
             DenseMode::TensorParallel => {
                 panic!("{}: the dense gather is not wired", self.label)
             }
+            DenseMode::LayerSplit => {
+                panic!("{}: the layer split's forward is step 2", self.label)
+            }
         }
     }
 }

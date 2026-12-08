@@ -93,6 +93,12 @@ pub enum DenseMode {
     TensorParallel = 0,
     Replica = 1,
     ExpertParallel = 2,
+    /// Rank `r` owns layers `[a_r, b_r)` whole: every dense tensor of those
+    /// layers, all 512 of their experts, their state and their router. Nothing
+    /// is exchanged per expert and nothing is all-reduced per layer; the only
+    /// cross-rank traffic is the residual handoff at each stage boundary
+    /// (`.agents/tasks/DESIGN-layer-split.md`).
+    LayerSplit = 3,
 }
 
 /// One rank's placement decision, as data.

@@ -245,6 +245,12 @@ pub const BindError = error{
     /// different rank set must be refused rather than wait on a barrier it
     /// does not own.
     ClusterInUse,
+    /// The plan is a layer split and this build can size and load it but not
+    /// run its forward: the residual handoff and the scoped layer loop are
+    /// `DESIGN-layer-split.md`'s step 2. Refused by name so a run that would
+    /// walk all 48 layers over an arena holding 12 dies here instead of
+    /// reading unbound weights.
+    LayerSplitForwardUnwired,
 };
 
 /// Twelve tensors make one shipped expert slab; the walk owns the number.
@@ -1949,6 +1955,21 @@ pub const Model = struct {
         assert(session.arena != null);
 
         const shards = plan.shards orelse return BindError.NotPlanned;
+        // **Step 1 of the layer split sizes and loads the plan; it does not run
+        // the forward.** The residual handoff between stages and the scoped
+        // layer loop are step 2, and a model that opened here would walk all 48
+        // layers over an arena that holds twelve - reading unbound weights and
+        // reporting a plausible number. Refused by name, with the range, so a
+        // reader knows the plan is right and the forward is missing.
+        if (shards.mode == .layer_split) {
+            const range = placement.layersOf(rank);
+            std.debug.print(
+                "loaded: rank {d} owns layers [{d}, {d}) of {d} and the layer " ++
+                    "split's forward is not wired yet (step 2)\n",
+                .{ rank, range.first, range.last(), placement.layer_count },
+            );
+            return BindError.LayerSplitForwardUnwired;
+        }
         const arena = session.arena orelse return BindError.NoArena;
         if (arena.bytes == 0) {
             return BindError.NoArena;
@@ -3516,6 +3537,16 @@ pub const Model = struct {
 
         const shards = self.plan.shards orelse return BindError.NotPlanned;
         const rank = &shards.ranks[self.rank];
+        // The layers this rank's slab index covers: **the whole model for every
+        // mode but the layer split**, whose tier is addressed by a local layer
+        // number inside its own range. Getting this wrong is silent and fatal -
+        // a 12-layer index answering for layer 47 trips the index's own bound
+        // assert in a replica run that has nothing to do with layer splits,
+        // which is how it was found.
+        const range = if (shards.mode == .layer_split)
+            placement.layersOf(self.rank)
+        else
+            placement.whole_range;
         const hot = rank.placement.hot_slab_count;
         if (hot == 0) {
             std.debug.print("loaded: the plan kept no slab on the device\n", .{});
@@ -3546,6 +3577,13 @@ pub const Model = struct {
         const owners: u32 = switch (shards.mode) {
             .replica, .tensor_parallel => placement.experts_total,
             .expert_parallel => placement.experts_per_rank,
+            // A layer split owns **all 512** experts of the layers it holds, so
+            // its address space is `local_layer * 512 + expert` and the tier
+            // covers only its own range. The translation from that local layer
+            // to the global one is step 2's (`DESIGN-layer-split.md` §2.2 item
+            // 4); `open` refuses the mode until it exists, so this arm is
+            // unreachable rather than half-served.
+            .layer_split => placement.experts_total,
         };
         if (owners < placement.experts_per_rank) {
             return BindError.WrongShape;
@@ -3739,6 +3777,11 @@ pub const Model = struct {
                 0
             else
                 placement.experts_per_rank * self.rank,
+            // The layers this index covers: the whole model for every mode but
+            // the layer split, whose tier is addressed by a local layer number
+            // inside its own range (`DESIGN-layer-split.md` §2.2 item 4).
+            range.first,
+            range.count,
         );
         errdefer {
             if (self.slab_index) |index| index.deinit(std.heap.page_allocator);
@@ -8629,7 +8672,13 @@ const Binder = struct {
                     assert(item.rows == per_rank);
                 }
             },
-            .replica, .expert_parallel => {
+            // The head is whole on the rank that holds it: every replica
+            // shape holds it on every rank, and a layer split holds it on the
+            // **last stage only** (it consumes the residual the last stage
+            // produces), whole, because its compute is a 66-row window and
+            // splitting it four ways would buy 950 MB of VRAM on three ranks
+            // for an extra exchange.
+            .replica, .expert_parallel, .layer_split => {
                 if (item.rows != model.vocab or item.first_row != 0) {
                     return BindError.WrongShape;
                 } else {

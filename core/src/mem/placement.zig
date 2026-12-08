@@ -178,30 +178,44 @@ pub const DenseMode = enum(u32) {
     tensor_parallel = 0,
     replica = 1,
     expert_parallel = 2,
+    /// Rank `r` owns layers `[a_r, b_r)` **whole**: every dense tensor of those
+    /// layers, all 512 of their experts, their KV/GDN/indexer state and their
+    /// router. Nothing is exchanged per expert and nothing is all-reduced per
+    /// layer; the only cross-rank traffic is the residual handoff at each
+    /// boundary (`.agents/tasks/DESIGN-layer-split.md`).
+    ///
+    /// It is the only split whose expert reads are **local** to the rank that
+    /// needs them, which is what the measured 26.7 GB/s four-way aggregate
+    /// makes worth having and what a per-token exchange is not (P2P gives
+    /// 16.2 GB/s aggregate, 0.61x local).
+    layer_split = 3,
 
     /// The mode a C ABI code names, or null when the code is not one.
     pub fn fromCode(code: u32) ?DenseMode {
-        assert(std.meta.fields(DenseMode).len == 3);
+        assert(std.meta.fields(DenseMode).len == 4);
         assert(@intFromEnum(DenseMode.replica) == 1);
         assert(@intFromEnum(DenseMode.expert_parallel) == 2);
+        assert(@intFromEnum(DenseMode.layer_split) == 3);
 
         return switch (code) {
             0 => .tensor_parallel,
             1 => .replica,
             2 => .expert_parallel,
+            3 => .layer_split,
             else => null,
         };
     }
 
     /// The mode, spelled how the report prints it.
     pub fn label(self: DenseMode) []const u8 {
-        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.expert_parallel));
+        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.layer_split));
         assert(@sizeOf(DenseMode) == @sizeOf(u32));
 
         return switch (self) {
             .tensor_parallel => "tp=4",
             .replica => "replica",
             .expert_parallel => "replica+ep=4",
+            .layer_split => "layer-split=4",
         };
     }
 
@@ -209,10 +223,10 @@ pub const DenseMode = enum(u32) {
     /// shapes differ only in how the routed experts are computed and
     /// exchanged, so every dense decision asks this and never the label.
     pub fn denseReplicated(self: DenseMode) bool {
-        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.expert_parallel));
+        assert(@intFromEnum(self) <= @intFromEnum(DenseMode.layer_split));
 
         return switch (self) {
-            .tensor_parallel => false,
+            .tensor_parallel, .layer_split => false,
             .replica, .expert_parallel => true,
         };
     }
@@ -228,6 +242,10 @@ pub const Sharding = enum {
     /// Identical bytes on every rank: cheaper than a reduction (attention,
     /// indexer, router) or unsplittable (the two GQA key/value heads).
     replicated,
+    /// Whole on the rank that **owns the layer**, absent on the others: the
+    /// layer-split's row. Not `.replicated` (which means every rank holds it)
+    /// and not `.tensor_parallel` (which means a row slice on every rank).
+    layer_local,
     /// No rank holds it; gathered from the host once per token.
     host_resident,
 };
@@ -322,12 +340,18 @@ fn componentBytesPerRank(component: Component, mode: DenseMode) u64 {
     return switch (component.sharding) {
         .tensor_parallel => switch (mode) {
             .tensor_parallel => component.bytes_per_rank,
-            .replica, .expert_parallel => component.bytes_checkpoint,
+            .replica, .expert_parallel, .layer_split => component.bytes_checkpoint,
         },
         .expert_parallel,
         .replicated,
         .host_resident,
         => component.bytes_per_rank,
+        // The planned table is whole-model: it has no per-rank layer range, so
+        // a layer-split row cannot be derived from it. Every consumer of this
+        // function is a whole-model budget, and the layer-split's per-rank
+        // bytes come from the checkpoint walk (`weights/shard.zig`), which is
+        // the authority for a scoped plan.
+        .layer_local => component.bytes_per_rank,
     };
 }
 
@@ -647,11 +671,15 @@ pub const CombineLayout = enum(u32) {
     /// parallelisms are independent knobs and this is the row that keeps them
     /// independent (`DenseMode.expert_parallel` is the one that moves experts).
     pub fn forMode(mode: DenseMode) CombineLayout {
-        assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.expert_parallel));
+        assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.layer_split));
 
         return switch (mode) {
             .expert_parallel => .expert,
-            .tensor_parallel, .replica => .slot,
+            // The layer split computes whole layers, so its router runs over
+            // the full 512-expert space on the owner and its products are
+            // addressed by router slot: no `[512]`-row combine buffer, no
+            // exchange, no combine at all.
+            .tensor_parallel, .replica, .layer_split => .slot,
         };
     }
 };
@@ -1016,6 +1044,111 @@ pub fn layerStateBytes(context_tokens: u32) u64 {
     return indexer + recurrent;
 }
 
+// --- the layer split's ranges ----------------------------------------------
+
+/// The half-open layer range one rank owns under `DenseMode.layer_split`.
+///
+/// `[first, first + count)`, and the four ranks' ranges **tile** `[0,
+/// layer_count)` exactly: `first` of rank 0 is 0, `first + count` of rank 3 is
+/// `layer_count`, and each rank's end is the next rank's start. Everything the
+/// layer split divides is a sum over this range, so the range is the one
+/// spelling every sizing function and the weight walk read.
+pub const LayerRange = struct {
+    first: u32,
+    count: u32,
+
+    /// One past the last owned layer.
+    pub fn last(self: LayerRange) u32 {
+        assert(self.count > 0);
+        assert(self.first + self.count <= layer_count);
+        return self.first + self.count;
+    }
+
+    /// Whether this range holds `layer`.
+    pub fn contains(self: LayerRange, layer: u32) bool {
+        assert(self.count > 0);
+        return layer >= self.first and layer < self.last();
+    }
+
+    /// Layers of one kind inside the range, counting from the checkpoint's
+    /// first layer.
+    pub fn countOf(self: LayerRange, kind: LayerKind) u32 {
+        assert(self.count > 0);
+        assert(self.count <= layer_count);
+
+        var found: u32 = 0;
+        for (self.first..self.last()) |index| {
+            if (layerKindAt(@intCast(index)) == kind) found += 1;
+        }
+        assert(found <= self.count);
+        return found;
+    }
+};
+
+/// What one layer's attention slot runs: the checkpoint's `layer_types`, whose
+/// only two values this engine implements.
+pub const LayerKind = enum { linear_attention, indexed_attention };
+
+/// Indexed attention every `full_attention_interval`th layer, counting from the
+/// checkpoint's **first** layer: layers 3, 7, ... 47 of 48, which is the shape
+/// `nvidia/Qwen3.8-Flash-Next-NVFP4`'s `config.json` declares
+/// (`layer_types[3] == "full_attention"`, interval 4) and the twelve the
+/// placement's `full_attention_layers` counts.
+pub const full_attention_interval: u32 = layer_count / full_attention_layers;
+
+/// Which block one layer's attention slot runs.
+pub fn layerKindAt(layer: u32) LayerKind {
+    assert(layer < layer_count);
+    assert(full_attention_interval > 0);
+
+    return if ((layer + 1) % full_attention_interval == 0)
+        .indexed_attention
+    else
+        .linear_attention;
+}
+
+/// The one spelling of "which layers rank `r` owns": an even split, with the
+/// remainder given to the earliest ranks so the ranges tile with no gap. For
+/// this checkpoint's 48 layers over 4 ranks that is 12/12/12/12.
+pub fn layersOf(rank: u32) LayerRange {
+    assert(rank < rank_count);
+    assert(layer_count >= rank_count);
+
+    const base = layer_count / rank_count;
+    const extra = layer_count % rank_count;
+    const first = base * rank + @min(rank, extra);
+    const count = base + (if (rank < extra) @as(u32, 1) else 0);
+    assert(count > 0);
+    assert(first + count <= layer_count);
+    return .{ .first = first, .count = count };
+}
+
+/// KV bytes one rank holds at `context_tokens` **for the layers it owns**: the
+/// indexed layers inside `range`, each holding its own key and value caches.
+pub fn kvBytesPerRankFor(context_tokens: u32, range: LayerRange) u64 {
+    assert(context_tokens > 0);
+    assert(range.count > 0);
+
+    const indexed = range.countOf(.indexed_attention);
+    if (indexed == 0) return 0;
+    return @as(u64, indexed) * attentionLayerKvBytes(context_tokens);
+}
+
+/// `layerStateBytes` for the layers one rank owns: the indexer's keys of the
+/// indexed layers in the range and the recurrent state of its linear layers.
+pub fn layerStateBytesFor(context_tokens: u32, range: LayerRange) u64 {
+    assert(context_tokens > 0);
+    assert(range.count > 0);
+    assert(range.count <= layer_count);
+
+    const indexed = range.countOf(.indexed_attention);
+    const linear = range.count - indexed;
+    assert(indexed + linear == range.count);
+    const indexer = @as(u64, indexed) * attentionLayerIndexerBytes(context_tokens);
+    const recurrent = @as(u64, linear) * gdnLayerStateBytes();
+    return indexer + recurrent;
+}
+
 /// Bytes of mRoPE state one rank holds at `context_tokens`: the cos/sin tables
 /// and the position grid, both arena-scaled.
 pub fn ropeStateBytes(context_tokens: u32) u64 {
@@ -1054,6 +1187,51 @@ pub fn stateBytesPerRank(
     assert(terms > 0);
     assert(terms % page_bytes == 0);
     return terms;
+}
+
+/// `stateBytesPerRank` for a rank that owns only `range` of the layers.
+///
+/// The mRoPE tables do **not** divide: every rank needs the whole cos/sin table
+/// at the sequence's positions, because every rank is handed the residual at
+/// those positions. The forward arena does not divide either — it is the
+/// scratch for the tokens in flight on this rank, and it divides only by
+/// micro-batching. What divides is the layer schedule's state: 3 indexed layers
+/// and 9 linear ones per a 12-layer range, instead of 12 and 36.
+pub fn stateBytesPerRankFor(
+    context_tokens: u32,
+    layout: CombineLayout,
+    chunk_tokens: u32,
+    range: LayerRange,
+) u64 {
+    assert(context_tokens > 0);
+    assert(chunk_tokens > 0);
+    assert(range.count > 0);
+
+    const terms = layerStateBytesFor(context_tokens, range) +
+        ropeStateBytes(context_tokens) +
+        forwardBufferBytesAt(layout, chunk_tokens);
+    assert(terms > 0);
+    assert(terms % page_bytes == 0);
+    return terms;
+}
+
+/// Slabs one rank owns under `mode`.
+///
+/// A layer split owns every expert of the layers it holds, and the count is the
+/// same as the shard's by coincidence worth leaning on: `12 x 512` and
+/// `48 x 128` are both 6,144, so the tier's slab count, and therefore every
+/// expression sized from it, is unchanged.
+pub fn expertSlabsPerRankFor(mode: DenseMode, range: LayerRange) u32 {
+    assert(range.count > 0);
+    assert(range.last() <= layer_count);
+
+    const slabs = switch (mode) {
+        .layer_split => range.count * experts_total,
+        .tensor_parallel, .replica, .expert_parallel => expert_slabs_per_rank,
+    };
+    assert(slabs > 0);
+    assert(slabs <= layer_count * experts_total);
+    return slabs;
 }
 
 /// What the planner is told about one rank.
@@ -1235,7 +1413,15 @@ pub const MeasuredSet = struct {
     /// load path does. A non-zero value is a measurement input and is taken as
     /// given, so an arm can pin any width up to `chunk_tokens_max()`.
     chunk_tokens: u32 = 0,
+    /// The layers this rank owns. The whole model for every mode but
+    /// `layer_split`, so a caller that says nothing gets today's arithmetic
+    /// byte for byte.
+    range: LayerRange = whole_range,
 };
+
+/// Every layer: the range `placeMeasured` assumes unless a layer split says
+/// otherwise.
+pub const whole_range = LayerRange{ .first = 0, .count = layer_count };
 
 /// Sizes one rank: everything that cannot move, then as many expert slabs as
 /// the measured VRAM leaves room for, and the rest in the host tier.
@@ -1248,7 +1434,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     } else {
         assert(query.context_tokens > 0);
     }
-    const kv_bytes = kvBytesPerRank(query.context_tokens);
+    const kv_bytes = kvBytesPerRankFor(query.context_tokens, query.range);
     const stride = slabStrideBytes(query.slab_bytes);
     // **The chunk comes from the card, not from a constant.** What is left of
     // this rank's measured free VRAM after everything that does not move with
@@ -1269,7 +1455,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         query.preferred_hot_slab_count;
     const preferred = @min(quota, query.slab_count);
     const immovable = query.fixed_bytes + kv_bytes +
-        layerStateBytes(query.context_tokens) +
+        layerStateBytesFor(query.context_tokens, query.range) +
         ropeStateBytes(query.context_tokens) +
         query.workspace_bytes + query.modules_bytes +
         @as(u64, preferred) * stride;
@@ -1297,10 +1483,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         assert(chunk >= 1 and chunk <= chunk_tokens_max());
     }
     const workspace = query.workspace_bytes + pleBlockGrowth(chunk);
-    const state_bytes = stateBytesPerRank(
+    const state_bytes = stateBytesPerRankFor(
         query.context_tokens,
         query.layout,
         chunk,
+        query.range,
     );
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
@@ -1331,7 +1518,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
                     resident_bytes,
                     query.fixed_bytes,
                     kv_bytes,
-                    layerStateBytes(query.context_tokens),
+                    layerStateBytesFor(query.context_tokens, query.range),
                     query.context_tokens,
                     ropeStateBytes(query.context_tokens),
                     forwardBufferBytesAt(query.layout, chunk),
@@ -1768,7 +1955,106 @@ test "replica mode moves the dense bytes onto every rank, nothing else" {
         DenseMode.expert_parallel.label(),
     );
     try std.testing.expectEqual(DenseMode.expert_parallel, DenseMode.fromCode(2).?);
-    try std.testing.expect(DenseMode.fromCode(3) == null);
+    // Code 3 is the layer split (2026-12-08); an unknown code is still refused
+    // rather than defaulted, because an old client must not be served a
+    // placement it did not ask for.
+    try std.testing.expectEqual(DenseMode.layer_split, DenseMode.fromCode(3).?);
+    try std.testing.expectEqualStrings("layer-split=4", DenseMode.layer_split.label());
+    try std.testing.expect(DenseMode.fromCode(4) == null);
+}
+
+test "the layer split's four ranges tile every layer and every expert" {
+    // Step 1 of the layer split is ownership; this is the property the rest of
+    // it rests on. The ranges must **tile** `[0, 48)` - rank r's end is rank
+    // r+1's start, and the last is the checkpoint's last layer - or the walk
+    // loads a layer on two ranks (double VRAM) or on none (a forward that
+    // reads unbound bytes).
+    var next: u32 = 0;
+    var indexed_total: u32 = 0;
+    var linear_total: u32 = 0;
+    for (0..rank_count) |index| {
+        const range = layersOf(@intCast(index));
+        try std.testing.expectEqual(next, range.first);
+        try std.testing.expectEqual(layer_count / rank_count, range.count);
+        next = range.last();
+        indexed_total += range.countOf(.indexed_attention);
+        linear_total += range.countOf(.linear_attention);
+        // Each rank owns every expert of its own layers, and the count is the
+        // shard's 6,144 by `12 x 512 == 48 x 128`. Nothing sized from the slab
+        // count moves, which is why the tier arithmetic is untouched.
+        try std.testing.expectEqual(
+            expert_slabs_per_rank,
+            expertSlabsPerRankFor(.layer_split, range),
+        );
+        try std.testing.expectEqual(
+            range.count * experts_total,
+            expertSlabsPerRankFor(.layer_split, range),
+        );
+    }
+    try std.testing.expectEqual(layer_count, next);
+    try std.testing.expectEqual(full_attention_layers, indexed_total);
+    try std.testing.expectEqual(gdn_layers, linear_total);
+    // The two kinds are distributed evenly across the ranges (the interval 4
+    // divides a 12-layer range), which is what makes the four ranks' state and
+    // KV equal as well as their layer counts.
+    for (0..rank_count) |index| {
+        const range = layersOf(@intCast(index));
+        try std.testing.expectEqual(
+            full_attention_layers / rank_count,
+            range.countOf(.indexed_attention),
+        );
+        try std.testing.expectEqual(
+            gdn_layers / rank_count,
+            range.countOf(.linear_attention),
+        );
+    }
+}
+
+test "a layer split's per-rank state is its own layers, and the four sum to the whole" {
+    // `state.zig`'s carve asserts that a reservation equals the sum of the
+    // allocations it takes. Under a layer split the reservation is a **range**,
+    // so the range-aware spellings must be exactly the whole-model ones divided
+    // by ownership - and the mRoPE tables, which every rank needs at every
+    // position, must not be divided at all.
+    const context: u32 = 16_384;
+    var kv_sum: u64 = 0;
+    var state_sum: u64 = 0;
+    for (0..rank_count) |index| {
+        const range = layersOf(@intCast(index));
+        kv_sum += kvBytesPerRankFor(context, range);
+        state_sum += layerStateBytesFor(context, range);
+        // Three indexed layers of twelve keep a third of the KV and a third of
+        // the indexer state, and nine linear ones keep three quarters of the
+        // recurrent state: the range is what divides them, not the mode.
+        try std.testing.expectEqual(
+            kvBytesPerRank(context) / rank_count,
+            kvBytesPerRankFor(context, range),
+        );
+        try std.testing.expect(
+            layerStateBytesFor(context, range) < layerStateBytes(context),
+        );
+    }
+    try std.testing.expectEqual(kvBytesPerRank(context), kv_sum);
+    try std.testing.expectEqual(layerStateBytes(context), state_sum);
+
+    // The whole range is today's arithmetic, byte for byte: every mode but
+    // `layer_split` takes this path, so this is the no-op proof for them.
+    try std.testing.expectEqual(
+        kvBytesPerRank(context),
+        kvBytesPerRankFor(context, whole_range),
+    );
+    try std.testing.expectEqual(
+        stateBytesPerRank(context, .slot, 1_024),
+        stateBytesPerRankFor(context, .slot, 1_024, whole_range),
+    );
+    // And a quarter range costs less than the whole: the layer schedule's
+    // state divides, while the mRoPE tables and the forward arena do not.
+    const quarter = stateBytesPerRankFor(context, .slot, 1_024, layersOf(0));
+    try std.testing.expect(quarter < stateBytesPerRank(context, .slot, 1_024));
+    try std.testing.expect(
+        stateBytesPerRank(context, .slot, 1_024) - quarter ==
+            layerStateBytes(context) - layerStateBytesFor(context, layersOf(0)),
+    );
 }
 
 test "expert_parallel is the replica dense layout with the expert-id combine" {
@@ -1877,6 +2163,12 @@ test "replicated rows cost every rank a full copy, TP and EP rows a quarter" {
                 );
                 host_checkpoint_bytes += component.bytes_checkpoint;
             },
+            // Every row of the planned table is whole-model, so none of them
+            // can name a per-rank layer range. A layer split's bytes come from
+            // the checkpoint walk (`weights/shard.zig`), which is the authority
+            // for a scoped plan; this table must not grow a row that pretends
+            // otherwise.
+            .layer_local => return error.PlannedTableIsWholeModel,
         }
     }
     // 0.62 attention + 0.13 router per copy: 0.75 GB, paid on every rank.

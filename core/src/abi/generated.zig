@@ -767,6 +767,8 @@ pub fn verify() void {
     assert(@intFromEnum(placement.DenseMode.replica) == 1);
     // placement.DenseMode.expert_parallel
     assert(@intFromEnum(placement.DenseMode.expert_parallel) == 2);
+    // placement.DenseMode.layer_split
+    assert(@intFromEnum(placement.DenseMode.layer_split) == 3);
 
     // ---- exports -----------------------------------------------------------
     // load_api.inferno_plan_rank_count: 0 parameters, u32.

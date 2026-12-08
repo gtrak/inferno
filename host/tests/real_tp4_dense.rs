@@ -178,6 +178,9 @@ impl Deployment {
             DenseMode::ExpertParallel => {
                 panic!("{label}: the expert-parallel arm is real_ep.rs's")
             }
+            DenseMode::LayerSplit => {
+                panic!("{label}: the layer split's forward is step 2 of its own design")
+            }
         };
         let mut plan = Session::open(directory, CONTEXT_TOKENS).expect("the checkpoint opens");
         let mut devices: Vec<DeviceSession> = (0..4)
@@ -213,7 +216,7 @@ impl Deployment {
         // claim about a flag rather than about the bytes the walk emits.
         let expected_rows = match mode {
             DenseMode::TensorParallel => OUT_PROJ_ROWS / u64::from(plan.rank_count()),
-            DenseMode::Replica | DenseMode::ExpertParallel => OUT_PROJ_ROWS,
+            DenseMode::Replica | DenseMode::ExpertParallel | DenseMode::LayerSplit => OUT_PROJ_ROWS,
         };
         let mut out_proj_rows: Vec<(u64, u64)> = Vec::new();
         for extent in plan.extents(0).expect("rank 0 answers its extents") {

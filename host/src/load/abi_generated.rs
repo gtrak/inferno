@@ -543,6 +543,7 @@ abi_enum!(crate::load::ffi::DenseMode, {
     TensorParallel = 0,
     Replica = 1,
     ExpertParallel = 2,
+    LayerSplit = 3,
 });
 
 // ---- exports -------------------------------------------------------------

@@ -91,6 +91,20 @@ impl LoadOptions {
         options
     }
 
+    /// The same defaults in **layer-split** mode: rank `r` owns layers
+    /// `[a_r, b_r)` whole, so each rank's expert reads are local to the card
+    /// that needs them and the only cross-rank traffic is the residual handoff.
+    ///
+    /// Step 1 (`DESIGN-layer-split.md` §8) sizes and loads this plan; the
+    /// forward is step 2, so a model opened over it refuses by name
+    /// (`LayerSplitForwardUnwired`) rather than walking 48 layers over an arena
+    /// that holds twelve.
+    pub fn layer_split(context_tokens: u32) -> LoadOptions {
+        let mut options = LoadOptions::new(context_tokens);
+        options.dense_mode = DenseMode::LayerSplit;
+        options
+    }
+
     /// The same defaults in expert-parallel mode: the dense linears load
     /// exactly as `replica` (no dense gather), and the routed experts are
     /// computed only by the rank that owns them and exchanged by expert id.

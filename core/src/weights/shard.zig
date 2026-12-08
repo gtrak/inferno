@@ -311,6 +311,9 @@ fn shardRows(
         // tensor is the opposite case: the mapping is opened once and every
         // rank reads all of it, so the rank's slice is the whole tensor and no
         // rank copies it.
+        // The owner holds the tensor whole; every other rank holds none of it,
+        // and `walkRank` is what decides which ranks visit which layers.
+        .layer_local => return .{ .first = 0, .rows = rows },
         .expert_parallel => return null,
         .host_resident => {
             assert(rows > 0);
@@ -334,7 +337,7 @@ fn effectiveSharding(
     mode: placement.DenseMode,
 ) placement.Sharding {
     assert(manifest.all_roles.len == std.meta.fields(manifest.Role).len);
-    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.expert_parallel));
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
 
     const base = shardingFor(role);
     return switch (mode) {
@@ -342,6 +345,12 @@ fn effectiveSharding(
         .replica,
         .expert_parallel,
         => if (base == .tensor_parallel) .replicated else base,
+        // A layer split makes **every device-resident tensor of an owned
+        // layer** whole on that layer's owner: there is no row split to gather
+        // and no replication to pay for, because no two ranks hold the same
+        // layer. The gather-only roles stay gathered, on every rank, since
+        // `embed_tokens` is one row per token out of the mapping.
+        .layer_split => if (base == .host_resident) base else .layer_local,
     };
 }
 
@@ -362,8 +371,15 @@ pub fn walkRank(
     assert(subject.layers.len == subject.text.config.num_hidden_layers);
 
     try walkGlobal(subject, rank, mode, sink);
+    const owned = placement.layersOf(rank);
     for (subject.layers) |*layer| {
         assert(layer.index < subject.layers.len);
+        // A layer split emits **only the layers this rank owns**: the tensors of
+        // an owned layer are whole here (`.layer_local`), and a layer another
+        // rank owns must cost this rank nothing at all. Everything else - every
+        // replicated, tensor-parallel and expert-parallel row - walks every
+        // layer on every rank.
+        if (mode == .layer_split and !owned.contains(@intCast(layer.index))) continue;
         try walkHyper(
             &layer.attn_hyper_connection,
             .attn_hyper_connection,
@@ -377,7 +393,7 @@ pub fn walkRank(
             sink,
         );
         try walkAttention(subject, layer, rank, mode, sink);
-        try walkMoe(subject, layer, rank, sink);
+        try walkMoe(subject, layer, rank, mode, sink);
         if (layer.ple) |*ple| {
             try walkPle(subject, ple, layer.index, sink);
         } else {
@@ -398,11 +414,23 @@ fn walkGlobal(
     assert(rank < rank_count);
 
     try emit(subject.embed_tokens, .embed_tokens, null, rank, mode, sink);
-    try emit(subject.lm_head, .lm_head, null, rank, mode, sink);
-    const mixer = &subject.final_mixer;
-    try emitFull(mixer.norm, .hyper_connection_mixer, null, sink);
-    try emitFull(mixer.mix_down, .hyper_connection_mixer, null, sink);
-    try emitFull(mixer.mix_up, .hyper_connection_mixer, null, sink);
+    // **The head and the final mixer belong to the last stage under a layer
+    // split.** The head consumes the mixer's output, and the mixer consumes the
+    // residual the last stage produces, so both are the last rank's: it holds
+    // them whole (a 66-row window of compute, so splitting the vocabulary four
+    // ways would buy 950 MB of VRAM on three ranks for an extra exchange on
+    // every chunk). The gather-only embedding row stays on every rank, because
+    // it is one row per token out of the mapping and costs no VRAM.
+    const last_stage = !(mode == .layer_split and rank != rank_count - 1);
+    if (last_stage) {
+        try emit(subject.lm_head, .lm_head, null, rank, mode, sink);
+        const mixer = &subject.final_mixer;
+        try emitFull(mixer.norm, .hyper_connection_mixer, null, sink);
+        try emitFull(mixer.mix_down, .hyper_connection_mixer, null, sink);
+        try emitFull(mixer.mix_up, .hyper_connection_mixer, null, sink);
+    } else {
+        assert(mode == .layer_split);
+    }
 }
 
 /// One hyper-connection block: four replicated tensors, tagged with the role
@@ -486,6 +514,7 @@ fn walkMoe(
     subject: *const manifest.Manifest,
     layer: *const manifest.Layer,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(layer.index < subject.layers.len);
@@ -506,14 +535,22 @@ fn walkMoe(
     );
     try emitFull(layer.shared_expert.down_proj, .shared_expert, layer.index, sink);
     try emitFull(layer.shared_expert_gate, .shared_expert_gate, layer.index, sink);
-    try walkExperts(subject, layer, rank, sink);
+    try walkExperts(subject, layer, rank, mode, sink);
 }
 
-/// This rank's consecutive expert shard: `experts_per_rank` of them.
+/// This rank's experts of one layer.
+///
+/// Every mode but the layer split takes a **consecutive shard of every layer**
+/// (`experts_per_rank` = 128). A layer split takes **all 512 of the layers it
+/// owns** and none of the others, so its slab address is layer-major over its
+/// own range: `local_layer * 512 + expert`, where `local_layer = layer.index -
+/// range.first`. The slab *count* is unchanged (`12 x 512 == 48 x 128`), which
+/// is why nothing sized from it moves.
 fn walkExperts(
     subject: *const manifest.Manifest,
     layer: *const manifest.Layer,
     rank: u32,
+    mode: placement.DenseMode,
     sink: Sink,
 ) !void {
     assert(subject.layers.len > 0);
@@ -524,13 +561,30 @@ fn walkExperts(
     } else {
         assert(layer.experts.len % rank_count == 0);
     }
-    const per_rank: u32 = @intCast(layer.experts.len / rank_count);
-    assert(per_rank == placement.experts_per_rank);
-    const first: u32 = per_rank * rank;
+    const range = placement.layersOf(rank);
+    const layer_split = mode == .layer_split;
+    const per_rank: u32 = if (layer_split)
+        @intCast(layer.experts.len)
+    else
+        @intCast(layer.experts.len / rank_count);
+    if (!layer_split) {
+        assert(per_rank == placement.experts_per_rank);
+    } else {
+        assert(per_rank == placement.experts_total);
+        assert(range.contains(@intCast(layer.index)));
+    }
+    const first: u32 = if (layer_split) 0 else per_rank * rank;
+    // The slab address is the plan's, and the plan's is layer-major within what
+    // this rank holds: a shard is `layer * 128 + local`, a layer split is
+    // `(layer - range.first) * 512 + expert`.
+    const slab_base: u32 = if (layer_split)
+        (@as(u32, @intCast(layer.index)) - range.first) * per_rank
+    else
+        @as(u32, @intCast(layer.index)) * per_rank;
     for (0..per_rank) |offset| {
         const local: u32 = @intCast(offset);
         const expert = &layer.experts[first + local];
-        const slab = layer.index * per_rank + local;
+        const slab = slab_base + local;
         try emitSlab(expert.gate_proj, layer.index, slab, sink);
         try emitSlab(expert.up_proj, layer.index, slab, sink);
         try emitSlab(expert.down_proj, layer.index, slab, sink);
@@ -851,7 +905,7 @@ pub fn account(
         assert(counter.accounting.device_bytes_all ==
             counter.accounting.fixed_bytes + slab_total);
     }
-    try checkCompleteness(&counter.accounting, subject, mode);
+    try checkCompleteness(&counter.accounting, subject, mode, rank);
     return counter.accounting;
 }
 
@@ -1050,19 +1104,36 @@ pub const SlabIndex = struct {
     /// The **global** expert id local expert 0 is: zero for a replica
     /// deployment, `rank * experts_per_rank` for an expert-parallel one.
     first_expert: u32,
+    /// The first **global** layer this index covers, and how many consecutive
+    /// layers it covers. A shard index covers the whole model (`0`, 48) and is
+    /// addressed by the global layer number; a layer split's covers this rank's
+    /// own range (`range.first`, `range.count`) and is addressed by the layer's
+    /// offset **inside** that range, which is the tier's address space.
+    first_layer: u32 = 0,
+    layers: u32 = placement.layer_count,
     slabs: []const SlabMeta,
 
-    /// One (layer, expert)'s metadata.
+    /// One (layer, expert)'s metadata, `layer` being an offset inside this
+    /// index's own layer range.
     pub fn meta(self: SlabIndex, layer: u32, expert: u32) *const SlabMeta {
         assert(self.owners > 0);
-        assert(layer < placement.layer_count);
+        assert(self.layers > 0);
+        assert(self.first_layer + self.layers <= placement.layer_count);
+        assert(layer < self.layers);
         assert(expert < self.owners);
-        assert(self.slabs.len ==
-            @as(usize, placement.layer_count) * self.owners);
+        assert(self.slabs.len == @as(usize, self.layers) * self.owners);
 
         const address: usize = @as(usize, layer) * self.owners + expert;
         assert(address < self.slabs.len);
         return &self.slabs[address];
+    }
+
+    /// The global layer a local index entry belongs to.
+    pub fn globalLayer(self: SlabIndex, layer: u32) u32 {
+        assert(self.layers > 0);
+        assert(layer < self.layers);
+
+        return self.first_layer + layer;
     }
 
     pub fn deinit(self: SlabIndex, allocator: std.mem.Allocator) void {
@@ -1165,6 +1236,8 @@ pub fn buildSlabIndex(
     loaded: *const manifest.Loaded,
     owners: u32,
     first_expert: u32,
+    first_layer: u32,
+    layers: u32,
 ) !SlabIndex {
     assert(loaded.manifest.layers.len > 0);
     assert(loaded.files.len > 0);
@@ -1187,11 +1260,18 @@ pub fn buildSlabIndex(
     } else {
         assert(subject.layers.len == placement.layer_count);
     }
-    const total: usize = @as(usize, subject.layers.len) * owners;
+    if (layers == 0 or first_layer + layers > subject.layers.len) {
+        return ShardError.slab_layout_mismatch;
+    } else {
+        assert(layers > 0);
+        assert(first_layer + layers <= subject.layers.len);
+    }
+    const total: usize = @as(usize, layers) * owners;
     const slabs = try allocator.alloc(SlabMeta, total);
     errdefer allocator.free(slabs);
     var records: [slab_record_max]SlabRecord = undefined;
-    for (subject.layers, 0..) |layer, layer_index| {
+    for (subject.layers[first_layer .. first_layer + layers], 0..) |layer, local_index| {
+        const layer_index = @as(u32, first_layer) + @as(u32, @intCast(local_index));
         if (@as(u64, first_expert) + owners > layer.experts.len) {
             return ShardError.slab_layout_mismatch;
         } else {
@@ -1210,7 +1290,11 @@ pub fn buildSlabIndex(
             } else {
                 assert(count == slab_record_max);
             }
-            const address: usize = @as(usize, layer_index) * owners + expert;
+            // **The local index is the address.** The slab address space is
+            // layer-major over the layers this index covers, so a shard index
+            // (which covers all 48) is addressed by the global layer and a
+            // layer split's is addressed by the offset inside its own range.
+            const address: usize = @as(usize, local_index) * owners + expert;
             slabs[address] = try metaOf(loaded, records[0..count]);
             if (expert == 0) {
                 layer_layout = slabs[address];
@@ -1220,7 +1304,13 @@ pub fn buildSlabIndex(
         }
     }
     assert(slabs.len == total);
-    return .{ .owners = owners, .first_expert = first_expert, .slabs = slabs };
+    return .{
+        .owners = owners,
+        .first_expert = first_expert,
+        .first_layer = first_layer,
+        .layers = layers,
+        .slabs = slabs,
+    };
 }
 
 /// Bytes every rank's share of the text path should total: the whole checkpoint
@@ -1277,22 +1367,163 @@ fn expectedRankBytes(
     return kept + @divExact(split_bytes, rank_count);
 }
 
+/// Bytes one layer's own tensors occupy, whatever their placement row.
+///
+/// The layer split's per-rank expectation needs a **per-layer** total, which the
+/// role totals cannot give: the two attention kinds hold different tensors
+/// (`linear_attn`'s nine against `self_attn`'s nine), and the PLE layer's
+/// tensors exist on one layer only. Every field of `manifest.Layer` is summed
+/// here, so a tensor the walk emits and this function forgets makes the
+/// per-rank byte check fail loudly rather than quietly weaken it.
+fn layerTensorBytes(layer: *const manifest.Layer) u64 {
+    assert(layer.index < placement.layer_count);
+
+    var total: u64 = 0;
+    for ([_]manifest.TensorRef{
+        layer.attn_hyper_connection.block_inject,
+        layer.attn_hyper_connection.norm,
+        layer.attn_hyper_connection.mix_down,
+        layer.attn_hyper_connection.mix_up,
+        layer.mlp_hyper_connection.block_inject,
+        layer.mlp_hyper_connection.norm,
+        layer.mlp_hyper_connection.mix_down,
+        layer.mlp_hyper_connection.mix_up,
+        layer.router_gate,
+        layer.shared_expert.gate_proj,
+        layer.shared_expert.up_proj,
+        layer.shared_expert.down_proj,
+        layer.shared_expert_gate,
+        layer.linear_attn.in_proj_qkv,
+        layer.linear_attn.in_proj_z,
+        layer.linear_attn.in_proj_a,
+        layer.linear_attn.in_proj_b,
+        layer.linear_attn.out_proj,
+        layer.linear_attn.conv1d,
+        layer.linear_attn.a_log,
+        layer.linear_attn.dt_bias,
+        layer.linear_attn.norm,
+        layer.self_attn.q_proj,
+        layer.self_attn.k_proj,
+        layer.self_attn.v_proj,
+        layer.self_attn.o_proj,
+        layer.self_attn.q_norm,
+        layer.self_attn.k_norm,
+        layer.self_attn.indexer_qk_proj,
+        layer.self_attn.indexer_q_norm,
+        layer.self_attn.indexer_k_norm,
+    }) |ref| {
+        if (!ref.isEmpty()) total += ref.byte_len;
+    }
+    for (layer.experts) |expert| {
+        for ([_]manifest.QuantizedProjection{
+            expert.gate_proj,
+            expert.up_proj,
+            expert.down_proj,
+        }) |projection| {
+            for ([_]manifest.TensorRef{
+                projection.weight,
+                projection.weight_scale,
+                projection.weight_scale_2,
+                projection.input_scale,
+            }) |ref| {
+                if (!ref.isEmpty()) total += ref.byte_len;
+            }
+        }
+    }
+    if (layer.ple) |*ple| {
+        for (ple.embedding_shards) |ref| {
+            if (!ref.isEmpty()) total += ref.byte_len;
+        }
+        for ([_]manifest.TensorRef{
+            ple.embedding_scale,   ple.heads_offsets, ple.heads_vocab_sizes,
+            ple.layer_multipliers, ple.key_proj,      ple.value_proj,
+            ple.conv1d,            ple.norm_key,      ple.norm_query,
+            ple.norm_conv,
+        }) |ref| {
+            if (!ref.isEmpty()) total += ref.byte_len;
+        }
+    }
+    assert(total > 0);
+    return total;
+}
+
+/// The bytes one rank's walk must account for under a **layer split**: its own
+/// layers' tensors, the embedding row it gathers, and - on the last rank only -
+/// the head and the final mixer.
+///
+/// This is the per-rank expectation the "all four ranks are equal" assumption
+/// becomes once the ranks hold different layers. The deployment-level version
+/// (every text tensor exactly once across the four, the embedding row on each)
+/// is checked in `plan`, so a *pair* of ranks that swapped a layer between them
+/// cannot pass both checks.
+fn expectedRankBytesScoped(
+    subject: *const manifest.Manifest,
+    rank: u32,
+) u64 {
+    assert(rank < rank_count);
+    assert(subject.layers.len == placement.layer_count);
+
+    const range = placement.layersOf(rank);
+    var total: u64 = 0;
+    // Gather-only, one row per token, so every rank reads it out of the same
+    // mapping and no rank holds it on a device.
+    total += subject.embed_tokens.byte_len;
+    if (rank == rank_count - 1) {
+        total += subject.lm_head.byte_len;
+        const mixer = &subject.final_mixer;
+        total += mixer.norm.byte_len + mixer.mix_down.byte_len +
+            mixer.mix_up.byte_len;
+    } else {
+        assert(rank + 1 < rank_count);
+    }
+    for (subject.layers[range.first..range.last()]) |*layer| {
+        total += layerTensorBytes(layer);
+    }
+    assert(total > 0);
+    return total;
+}
+
+/// The whole deployment's bytes under a layer split: every text tensor once,
+/// plus the embedding row on each of the four ranks.
+fn expectedDeploymentBytesScoped(subject: *const manifest.Manifest) u64 {
+    assert(subject.layers.len == placement.layer_count);
+
+    var layers: u64 = 0;
+    for (subject.layers) |*layer| {
+        layers += layerTensorBytes(layer);
+    }
+    const mixer = &subject.final_mixer;
+    const deployment = @as(u64, rank_count) * subject.embed_tokens.byte_len +
+        subject.lm_head.byte_len +
+        mixer.norm.byte_len + mixer.mix_down.byte_len + mixer.mix_up.byte_len +
+        layers;
+    assert(deployment > 0);
+    return deployment;
+}
+
 /// Every text tensor is on the device or in the mapping, exactly once, and the
 /// split ones are a quarter on this rank.
 fn checkCompleteness(
     accounting: *const Accounting,
     subject: *const manifest.Manifest,
     mode: placement.DenseMode,
+    rank: u32,
 ) !void {
     assert(accounting.tensors > 0);
     assert(accounting.device_bytes_all > 0);
+    assert(rank < rank_count);
 
     // The manifest's totals are the checkpoint's dtypes. A converted rank holds
     // less, and how much less is exactly what the walk measured, so the
     // control is applied to the difference rather than dropped: an accounting
     // pass that converted a tensor but sized it as BF16 still fails here.
-    const expected = try expectedRankBytes(subject, mode) -
-        accounting.convertedBytesFreed();
+    // **Not both.** `expectedRankBytes` is the whole-model, equal-ranks rule and
+    // it asserts the mode replicates its dense set; a layer split's expectation
+    // is its own range's, so the whole-model form is never asked for one.
+    const expected = (if (mode == .layer_split)
+        expectedRankBytesScoped(subject, rank)
+    else
+        try expectedRankBytes(subject, mode)) - accounting.convertedBytesFreed();
     const actual = accounting.device_bytes_all + accounting.mapping_bytes;
     if (actual != expected) {
         std.debug.print(
@@ -1575,7 +1806,7 @@ pub fn plan(
 ) !*Shards {
     assert(loaded.files.len > 0);
     assert(context_tokens > 0);
-    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.expert_parallel));
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
 
     const subject = &loaded.manifest;
     const hot_request = try hotSlabRequest();
@@ -1666,24 +1897,65 @@ pub fn plan(
         ready += 1;
     }
     assert(ready == rank_count);
-    // The four shards are shaped symmetrically, so the totals must be equal.
-    const first = self.ranks[0].accounting;
-    for (&self.ranks, 0..) |*rank, index| {
-        if (rank.accounting.device_bytes_all != first.device_bytes_all or
-            rank.accounting.mapping_bytes != first.mapping_bytes)
-        {
+    if (mode == .layer_split) {
+        // **The equal-ranks assumption is false by construction here**, so the
+        // check moves rather than disappears: each rank was held to its own
+        // range's expectation in `account`, and the deployment is held to the
+        // whole model - every text tensor accounted for **exactly once across
+        // the four ranks**, with the gather-only embedding row on each. A pair of
+        // ranks that swapped a layer between them fails both.
+        var total: u64 = 0;
+        var slabs: u64 = 0;
+        for (&self.ranks) |*rank| {
+            total += rank.accounting.device_bytes_all +
+                rank.accounting.mapping_bytes +
+                rank.accounting.convertedBytesFreed();
+            slabs += rank.accounting.slab_count;
+            try checkCompleteness(
+                &rank.accounting,
+                subject,
+                mode,
+                rank.rank,
+            );
+        }
+        const expected = expectedDeploymentBytesScoped(subject);
+        if (total != expected) {
             std.debug.print(
-                "shard: rank {d} accounts for a different checkpoint total\n",
-                .{index},
+                "shard: the four ranks account for {d} B against {d} B of " ++
+                    "text in the checkpoint\n",
+                .{ total, expected },
             );
             return ShardError.rank_bytes_disagree;
         } else {
-            assert(rank.accounting.slab_count == first.slab_count);
+            assert(total == expected);
         }
+        // The slab addresses are this rank's own layers, so the count is the
+        // shard's `12 x 512 == 48 x 128` and nothing sized from it moves.
+        assert(slabs == @as(u64, rank_count) * placement.expert_slabs_per_rank);
+        // No single rank is a checkpoint total; the report says so by printing
+        // the range instead.
+        self.device_bytes_checkpoint = self.ranks[0].accounting.device_bytes_all;
+        self.mapping_bytes_checkpoint = self.ranks[0].accounting.mapping_bytes;
+        self.slab_count = @intCast(slabs / rank_count);
+    } else {
+        const first = self.ranks[0].accounting;
+        for (&self.ranks, 0..) |*rank, index| {
+            if (rank.accounting.device_bytes_all != first.device_bytes_all or
+                rank.accounting.mapping_bytes != first.mapping_bytes)
+            {
+                std.debug.print(
+                    "shard: rank {d} accounts for a different checkpoint total\n",
+                    .{index},
+                );
+                return ShardError.rank_bytes_disagree;
+            } else {
+                assert(rank.accounting.slab_count == first.slab_count);
+            }
+        }
+        self.device_bytes_checkpoint = first.device_bytes_all;
+        self.mapping_bytes_checkpoint = first.mapping_bytes;
+        self.slab_count = first.slab_count;
     }
-    self.device_bytes_checkpoint = first.device_bytes_all;
-    self.mapping_bytes_checkpoint = first.mapping_bytes;
-    self.slab_count = first.slab_count;
     self.slab_stride_bytes = placement.slabStrideBytes(self.slab_bytes);
     return self;
 }
@@ -1794,6 +2066,15 @@ fn planRank(
         // the PLE block's capacity ceiling can refuse it); 0 is the derivation
         // capped at the measured optimum.
         .chunk_tokens = chunk_request,
+        // **The range is what a layer split divides.** Every other mode sizes
+        // itself for the whole model (the same arithmetic as before, byte for
+        // byte), and a layer split sizes itself for the layers it owns: its KV
+        // and its layer schedule's state are a quarter, while the mRoPE tables
+        // and the forward arena are not divided at all.
+        .range = if (mode == .layer_split)
+            placement.layersOf(rank)
+        else
+            placement.whole_range,
     });
     const extents = try collectExtents(
         allocator,
@@ -1939,6 +2220,27 @@ fn renderRank(
             rank.resident_bytes,
         },
     );
+    if (subject.mode == .layer_split) {
+        // **The range is the one number a layer split must print.** The failure
+        // mode this design is most exposed to is a plan that loads twelve
+        // layers and a forward that walks forty-eight, so the owner's range and
+        // the slabs it addresses say what the rank really holds.
+        const range = placement.layersOf(rank.rank);
+        try writer.print(
+            "    owns layers [{d}, {d}) of {d} | slab address space {d} = " ++
+                "{d} layers x {d} experts ({d} indexed, {d} linear)\n",
+            .{
+                range.first,
+                range.last(),
+                placement.layer_count,
+                @as(u32, range.count) * placement.experts_total,
+                range.count,
+                placement.experts_total,
+                range.countOf(.indexed_attention),
+                range.countOf(.linear_attention),
+            },
+        );
+    }
     try writer.print(
         "    fixed {d} B | hot {d} of {d} slabs ({d} B) | cold {d} slabs " ++
             "-> tier {d} B | kv bf16 {d} B | state {d} B\n",
@@ -2497,6 +2799,10 @@ test "the policy maps every role onto the placement's sharding" {
         switch (shardingFor(role)) {
             .replicated => replicated += 1,
             .tensor_parallel, .expert_parallel => parallel += 1,
+            // No role is layer-local in the design's policy: the layer split
+            // rewrites the row per mode (`effectiveSharding`), it does not add
+            // a role.
+            .layer_local => return error.PlannedTableIsWholeModel,
             .host_resident => {
                 if (role == .deferred) {
                     // Counted, never loaded.
@@ -3352,6 +3658,145 @@ fn writeF32(bytes: []u8, offset: u64, value: f32) void {
     std.mem.writeInt(u32, bytes[at..][0..4], @bitCast(value), .little);
 }
 
+test "a scoped slab index addresses local layers and knows their global index" {
+    const allocator = std.testing.allocator;
+    // The layer split's tier is addressed `local_layer * 512 + expert` inside
+    // the rank's own range, so the index must cover the range and only the
+    // range. The global layer is recoverable from the local one, which is what
+    // the slab assembler needs to read the mapping.
+    var synthetic = try SyntheticCheckpoint.build(
+        allocator,
+        placement.layer_count,
+        2,
+        0.5,
+        0.5,
+    );
+    defer synthetic.deinit(allocator);
+
+    const range = placement.layersOf(2);
+    try std.testing.expectEqual(@as(u32, 24), range.first);
+    try std.testing.expectEqual(@as(u32, 12), range.count);
+    var index = try buildSlabIndex(
+        allocator,
+        &synthetic.loaded,
+        2,
+        0,
+        range.first,
+        range.count,
+    );
+    defer index.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 12) * 2, index.slabs.len);
+    try std.testing.expectEqual(range.first, index.first_layer);
+    try std.testing.expectEqual(range.count, index.layers);
+
+    // Local row 0 is the range's first global layer, and the last local row is
+    // the range's last: the two ends are what a phase-by-one error moves.
+    try std.testing.expectEqual(range.first, index.globalLayer(0));
+    try std.testing.expectEqual(range.last() - 1, index.globalLayer(range.count - 1));
+    // Every entry is the walk's answer for its own (global layer, expert), not
+    // the first layer's repeated - which is what a missed `first_layer` would
+    // produce.
+    for (0..range.count) |local| {
+        for (0..2) |expert| {
+            const meta = index.meta(@intCast(local), @intCast(expert));
+            var records: [slab_record_max]SlabRecord = undefined;
+            const count = try slabRecords(
+                &synthetic.loaded.manifest,
+                range.first + @as(u32, @intCast(local)),
+                @intCast(expert),
+                records[0..],
+            );
+            try std.testing.expectEqual(slab_record_max, count);
+            for (0..count) |record| {
+                // The extent's mapping read is what a wrong `first_layer` would
+                // point at another layer's weights.
+                try std.testing.expectEqual(
+                    records[record].offset,
+                    meta.extent(@intCast(record)).offset,
+                );
+            }
+        }
+    }
+}
+
+test "the real checkpoint's layer-split plan gives each rank its own twelve layers" {
+    // The assumption this mode changes: the four ranks were equal by
+    // construction. Under a layer split each rank sizes itself for its own
+    // twelve layers, and the last rank carries the head and the mixer.
+    //
+    // **No device**: the two inputs a plan needs from the machine are the
+    // measured free VRAM and the measured modules term, and both are passed as
+    // the figures this box reported (`shard plan: rank 0 vram 16514613248 B,
+    // modules 25165824 B`), so the arithmetic is checkable without a card and
+    // the test runs wherever the checkpoint's headers are.
+    // The manifest build is a bulk path (I-035), so the test borrows an arena
+    // the way the two plan tests above do.
+    var arena = testing_alloc.arena();
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const maybe_directory = try checkpointDirectory(allocator);
+    if (maybe_directory == null) {
+        std.debug.print("SKIP: no checkpoint (set INFERNO_MODEL_DIR)\n", .{});
+        return error.SkipZigTest;
+    }
+    const directory = maybe_directory.?;
+    defer allocator.free(directory);
+    var loaded = try manifest.build(allocator, directory);
+    defer manifest.unload(&loaded);
+    const vrams = [_]u64{16_514_613_248} ** rank_count;
+    const modules = [_]u64{25_165_824} ** rank_count;
+
+    const plan_shards = try plan(
+        allocator,
+        &loaded,
+        vrams,
+        modules,
+        16_384,
+        .layer_split,
+    );
+    defer {
+        plan_shards.free(allocator);
+        allocator.destroy(plan_shards);
+    }
+    var fixed: [rank_count]u64 = undefined;
+    for (&plan_shards.ranks) |*rank| {
+        const range = placement.layersOf(rank.rank);
+        // The KV is this rank's indexed layers only: three of its twelve.
+        try std.testing.expectEqual(
+            placement.kvBytesPerRankFor(16_384, range),
+            rank.kv_bytes,
+        );
+        // The tier addresses this rank's own layers, 512 experts each, and the
+        // count is the shard's by the `12 x 512 == 48 x 128` coincidence.
+        try std.testing.expectEqual(
+            placement.expert_slabs_per_rank,
+            rank.accounting.slab_count,
+        );
+        fixed[rank.rank] = rank.accounting.fixed_bytes;
+        std.debug.print(
+            "layer split: rank {d} layers [{d}, {d}) | fixed {d} B | arena {d} B | " ++
+                "hot {d} slabs | kv {d} B | mapping {d} B\n",
+            .{
+                rank.rank,
+                range.first,
+                range.last(),
+                rank.accounting.fixed_bytes,
+                rank.arena_bytes,
+                rank.placement.hot_slab_count,
+                rank.kv_bytes,
+                rank.accounting.mapping_bytes,
+            },
+        );
+    }
+    // The last rank holds the head and the mixer and the others hold neither,
+    // so the fixed sets are **not** equal: equality would mean the last-stage
+    // rule never reached the walk.
+    try std.testing.expect(fixed[rank_count - 1] > fixed[0]);
+    // The three quarters of the model the other ranks do not hold are the
+    // difference: each rank's fixed set is about a quarter of the shard's.
+    try std.testing.expect(fixed[rank_count - 1] > fixed[1]);
+}
+
 test "the slab index matches a freshly built record set, slab by slab" {
     const allocator = std.testing.allocator;
     // The tier's address space is `placement.layer_count` rows, so the
@@ -3365,7 +3810,7 @@ test "the slab index matches a freshly built record set, slab by slab" {
     );
     defer synthetic.deinit(allocator);
 
-    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0, 0, placement.layer_count);
     defer index.deinit(allocator);
     try std.testing.expectEqual(
         @as(usize, placement.layer_count) * 2,
@@ -3427,7 +3872,7 @@ test "a manifest change that moves a slab is refused, not silently reused" {
         0.5,
     );
     defer synthetic.deinit(allocator);
-    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
+    var index = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0, 0, placement.layer_count);
     defer index.deinit(allocator);
 
     // A manifest change that resizes one expert's packed weights: the walk
@@ -3438,13 +3883,13 @@ test "a manifest change that moves a slab is refused, not silently reused" {
     moved.byte_len += 16;
     try std.testing.expectError(
         ShardError.slab_layout_mismatch,
-        buildSlabIndex(allocator, &synthetic.loaded, 2, 0),
+        buildSlabIndex(allocator, &synthetic.loaded, 2, 0, 0, placement.layer_count),
     );
     moved.byte_len -= 16;
 
     // The same slab rebuilt after the revert is the layout the open index
     // holds: the refusal above was the change, not a drift in the builder.
-    const again = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0);
+    const again = try buildSlabIndex(allocator, &synthetic.loaded, 2, 0, 0, placement.layer_count);
     defer again.deinit(allocator);
     for (index.slabs, again.slabs) |before, after| {
         try std.testing.expectEqual(before.imageBytes(), after.imageBytes());
@@ -3466,7 +3911,7 @@ test "a slab whose gate and up stop sharing a scale is refused" {
     defer synthetic.deinit(allocator);
     try std.testing.expectError(
         ShardError.bad_weight_scale,
-        buildSlabIndex(allocator, &synthetic.loaded, 2, 0),
+        buildSlabIndex(allocator, &synthetic.loaded, 2, 0, 0, placement.layer_count),
     );
 }
 
@@ -3484,7 +3929,7 @@ test "the real checkpoint's slab index is the walk's own record set" {
     defer manifest.unload(&loaded);
 
     var timer = std.time.Timer.start() catch unreachable;
-    const index = try buildSlabIndex(allocator, &loaded, placement.experts_total, 0);
+    const index = try buildSlabIndex(allocator, &loaded, placement.experts_total, 0, 0, placement.layer_count);
     defer index.deinit(allocator);
     const build_ns = timer.read();
     try std.testing.expectEqual(
