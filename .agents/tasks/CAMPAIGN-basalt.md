@@ -394,3 +394,33 @@ the host out of the route round-trip**, because 631 us/token is 41 % of the wall
 multi-rank machinery. The 4x compute spread (1,337 us/token of kernels) is still the bigger prize
 overall, but this one is contained, already half-built (the grouped pointer tables exist), and its
 old falsification is out of date.
+
+### The 16k kernel audit, and a correction to my own reading of it
+
+`/tmp/wall-p3-kaudit16k.log`, chunk 16,384, `INFERNO_KERNEL_AUDIT=1` (wall 25,194.3 ms = 1,537 us/token
+= 650 t/s, so the audit is free):
+
+**Kernels are 22,881.8 ms of the 25,194.3 ms wall — 91 %.** The route readback's 10,343 ms of host
+block is the host *waiting on device work already counted in that 22.9 s*, not idle GPU. I briefly
+read it as 41 % idle time; the sum corrects me, and the correct statement is that the wall is
+kernel-bound and always was.
+
+| family | ms/forward | us/token | share | known ceiling |
+|---|---:|---:|---:|---|
+| `moe_grouped_dequant_hmma` | 5,031.3 | **307** | 22 % | 10.4 TF of 18.1 bf16 |
+| `ew_hyper_mma_bf16` | 3,984.4 | **243** | 16 % | 5.8 TF of 18.1 |
+| `attn_prefill_mma` | 2,979.5 | 182 | 12 % | 6,144 launches |
+| `gdn_prefill` | 2,767.2 | 169 | 11 % | 0.93 TF = 3.9 % of FFMA |
+| `gemv_q8_rows_mma_staged` | 2,200.2 | 134 | 9 % | 10.4 TF of 18.1 |
+| `gemv_q8_rows_mma_staged_f32x` | 996.1 | 61 | 4 % | |
+| `indexer_block_scores` | 886.3 | 54 | 4 % | |
+| `gemv_q8_quantize_rows_f32` | 457.6 | 28 | 2 % | |
+| `indexer_project_tiled` | 307.8 | 19 | 1 % | |
+| everything else | ~5,900 | ~360 | 23 % | |
+
+Host launch cost is 141 ms/forward for 35,027 launches (4.0 us each) — not a lever.
+
+**The top four families are 79 % of the wall and all single-card.** The 4x compute spread (phases 3/4)
+remains the only route to basalt's 3.5x, but it needs the operator's decision on the combine; kernel
+efficiency on these four is what can be done tonight without that decision, and the expert tile alone
+is 307 us/token at 57 % of its measured ceiling.
