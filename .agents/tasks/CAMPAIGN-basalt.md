@@ -824,3 +824,40 @@ the campaign's Phase 2 (pinned cache read in place, two of the three touches rem
 (a) is why TP4 cannot pay and (b) is why it looked worse than the arithmetic predicted. A four-card
 deployment still needs each rank to read a quarter of the experts, i.e. the layer-split (whole layers,
 local experts) or an EP combine — and the layer-split is the one whose reads are local.
+
+## M1 ANSWERED (`405c690`): the four links are INDEPENDENT, and the 2.35 GB/s was the assemble path
+
+`tools/bench/link_aggregate.cu`, 20 samples per row, medians, box idle and locked:
+
+| pattern (4 ranks concurrent unless marked) | 2.77 MB/rank | 64 MiB/rank |
+|---|---:|---:|
+| one rank, own DRAM in place | 6.64 GB/s | 6.71 GB/s |
+| **4 × own DRAM in place** | **26.43 agg** | **26.72 agg** |
+| 4 × own pinned -> device, DMA | 27.05 agg | 28.77 agg |
+| 4 × peer device memory, P2P ring | 16.46 agg | 16.22 agg |
+
+**The aggregate is 4× one link at both sizes: the bifurcated x16 is four independent x4s.** So the
+target's arithmetic is decided:
+
+| route | rate | 4.30 MB/token | ceiling |
+|---|---:|---:|---:|
+| **local reads, layer-split** | **26.43 GB/s** | **163 us/token** | **6,146 t/s** |
+| P2P exchange, expert-parallel | 16.46 GB/s | 261 us/token | 3,827 t/s |
+
+**And a correction that matters more than either**: TP4's 2.35 GB/s/rank was **not a shared uplink** —
+it was the tier's **assemble path** (page-cache read, pinned-bounce write, DMA read: three DDR4 touches
+per byte) on four host threads. So the tiered pinned in-place cache is not mainly about removing 200
+us/token of assembly overhead — **it is a 2.8x rate fix on the wire itself** (2.35 -> 6.68 GB/s per
+rank), which is the difference between 397 and 658+ t/s with four ranks active.
+
+**P2P is 0.61x of a local read per rank (4.05 vs 6.68 GB/s), so any expert exchange costs 2.5x reading
+the same bytes locally.** That is the number that kills expert-parallel for good, independent of the
+combine: EP's ceiling is 3,827 t/s *before* the combine's 209 us/token, and it pays 2.5x on every byte
+it moves.
+
+### Revised priority, all of it now measured
+
+1. **Tiered pinned in-place cache** — a 2.8x wire-rate fix, and it is the gating term for four ranks.
+2. **Layer-split** — keeps expert reads local (163 us/token at 4 links), only activations cross.
+3. **Hyper (5.8 TF of 18.1) and GDN (0.93 TF of 24)** — the compute terms, ~180 us/token required.
+4. TP4 stays landed, `.replica` default, used for decode where its collective is 10 KB at batch 1.
