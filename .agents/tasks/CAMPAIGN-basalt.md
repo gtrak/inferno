@@ -604,3 +604,35 @@ seconds of box time, one engine process, nobody else on the cards:
 
 Run it before either multi-rank lane commits, and quote its fabric line as the assumption both of them
 rest on.
+
+## The layer-split design, priced (`0e9d52b`) — and it corrects my arithmetic twice
+
+`.agents/tasks/DESIGN-layer-split.md`, 625 lines, read-only lane. It **departs from my brief in two
+places, both in the direction I needed**:
+
+1. **The handoff is not 42 MB.** A hidden-wide bf16 plane at 16,384 tokens is 80 MiB, and the real
+   boundary payload is the **4-stream hyper residual, 640 MiB f32** — but at three boundaries and 12
+   hop events it is **16.5 us/token (1.2 % of the wall)**. The handoff is not the problem.
+2. **Layer-split is not 4x by itself.** With one chunk in flight there is nothing to overlap, so the
+   split is *serial*: 736 t/s (+12 %), because it is a memory-placement win, not a compute win. The 4x
+   only arrives with **micro-batching (m)**:
+
+| arm | micro-batch | arena | hot slabs | cold GB/rank | kernels (work + bubble) | wall | t/s | pipelined |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `m=1` serial split | 16,384 | 9.93 GB | 1,812 | 12.0 | 1,284.6 + 0 | 1,358 us | **736** | 36 % |
+| **`m=4` recommended** | 4,096 | 2.93 GB | 4,339 | 20.0 | 321 + **241** | **674 us** | **1,483** | 60 % |
+| `m=6` | 2,730 | 2.16 GB | 4,620 | 25.3 | 321 + 161 | 619 us | **1,614** | 76 % |
+| pessimistic | — | — | — | — | — | — | **1,108** | — |
+
+**The bubble is the term that decides it**: 241 us/token at m=4, 161 at m=6, against 321 us/token of
+real work. And the wire multiplies — 20-25 GB cold per rank, because each rank now serves its own
+layers over its own link, and the current cold path costs **three DDR4 touches per byte** (page-cache
+read, bounce write, DMA read), which is what a pinned in-place tier removes.
+
+**Also recorded, because it bounds the ambition**: the design marks basalt's 435 us/token as **NOT
+VERIFIED for our box** — we have not reproduced it, and our projection at m=6 is 1,614 t/s against
+their 2,298. Their implementation is better than our projection by ~1.4x, and closing that needs the
+split *and* kernel efficiency on hyper (5.8 TF of 18.1) and GDN (0.93 TF of 24) *and* the pinned tier.
+
+**The realistic ladder**: TP4 ~1,100 (building) -> layer-split m=4 1,483 -> m=6 1,614 -> + kernel
+efficiency on hyper/GDN ~2,000 -> basalt's 2,298 needs all of it plus the pinned DRAM tier.
