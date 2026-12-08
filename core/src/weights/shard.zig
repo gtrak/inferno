@@ -1607,9 +1607,15 @@ pub fn plan(
                 .{hot},
             ),
             .preferred => std.debug.print(
-                "shard plan: the default split keeps {d} slabs hot (one token's " ++
-                    "route) and gives the rest to the fetch pool\n",
-                .{placement.hot_slab_preferred},
+                "shard plan: the split reserves one token's route ({d} slabs) for " ++
+                    "the fetch pool first and then up to one route ({d}) hot; a " ++
+                    "card that holds less than both keeps a {d}th hot and the " ++
+                    "pool the rest\n",
+                .{
+                    placement.hot_slab_preferred,
+                    placement.hot_slab_preferred,
+                    placement.hot_share_divisor,
+                },
             ),
             .auto => unreachable,
         }
@@ -2942,11 +2948,12 @@ test "the real checkpoint's shard plan is sized against measured VRAM" {
 ///
 /// **This probe answers the capacity question, not the policy one (lane Q).**
 /// The plan's default now keeps `placement.hot_slab_preferred` slabs warm (one
-/// token's route) and clamps to the capacity below, because the hot prefix the
-/// walk order produces is a *layer* prefix and the sweep measured the LRU pool
-/// serving the router better; the numbers here remain the clamp's upper bound
-/// and the record of what the pre-split shape took. `INFERNO_HOT_SLABS=N`
-/// reproduces any row exactly.
+/// token's route) where a quarter of the card is that large, and clamps to the
+/// capacity below that (`placement.hot_share_divisor`, lane R), because the hot
+/// prefix the walk order produces is a *layer* prefix and the sweep measured the
+/// LRU pool serving the router better; the numbers here remain the capacity's
+/// upper bound and the record of what the pre-split shape took.
+/// `INFERNO_HOT_SLABS=N` reproduces any row exactly.
 fn hotSlabs(
     fixed_bytes: u64,
     slab_bytes: u64,
@@ -3001,9 +3008,9 @@ test "the hot set is the policy, and the chunk is the optimum the room allows" {
     // moved: the hot set was the *residual* of the card after the forward had
     // taken its share, so a bigger context, a bigger fixed set or a bigger slab
     // each removed slabs. The arena made the forward's share a **derived
-    // chunk**, so the residual is now the chunk: every one of these five shapes
-    // still keeps the policy's 480 slabs hot and the difference lands in
-    // `chunk_tokens` and `tier_bytes` instead.
+    // chunk**, so the residual is now the chunk, and the hot set is the policy's
+    // share of what is left (lane R): two routes of room keep one hot, and a
+    // card that fits 480 slabs keeps a quarter.
     const shipped_short = try hotSlabs(
         shipped_fixed,
         shipped_slab,
@@ -3046,10 +3053,6 @@ test "the hot set is the policy, and the chunk is the optimum the room allows" {
         planned_long,
         planned_requant,
     }) |record| {
-        try std.testing.expectEqual(
-            placement.hot_slab_preferred,
-            record.hot_slab_count,
-        );
         try std.testing.expect(record.chunk_tokens >= 1);
         try std.testing.expect(record.chunk_tokens <= record.chunk_tokens_fitting);
         try std.testing.expect(record.chunk_tokens_fitting <=
@@ -3076,12 +3079,36 @@ test "the hot set is the policy, and the chunk is the optimum the room allows" {
         shipped_short.chunk_tokens_fitting <
             planned_short.chunk_tokens_fitting,
     );
+    // **A card with room for two routes keeps one hot; a full one keeps a
+    // quarter.** Every 4,096-token shape has 1,056 slabs of room or more and
+    // keeps all 480; both 262,144-token contexts leave room for 480 slabs in
+    // total, so the hot set is 120 and the fetch pool takes the other 360.
+    // Lane Q measured the direction for that pool: more pool than one route cut
+    // prefill cold fetches 28-30 % and decode cold fetches 45-57 %.
+    for ([_]placement.RankPlacement{
+        shipped_short,
+        planned_short,
+        planned_requant,
+    }) |roomy| {
+        try std.testing.expectEqual(
+            placement.hot_slab_preferred,
+            roomy.hot_slab_count,
+        );
+    }
+    for ([_]placement.RankPlacement{ shipped_long, planned_long }) |wide| {
+        try std.testing.expectEqual(
+            placement.hot_slab_preferred / placement.hot_share_divisor,
+            wide.hot_slab_count,
+        );
+    }
     std.debug.print(
-        "hot set: {d} slabs at every shape | chunk the load runs: shipped {d} " ++
-            "at 4,096 and {d} at 262,144; planned {d} and {d} | room affords: " ++
-            "{d} / {d} / {d} | shipped tier {d} B at 256 K\n",
+        "hot set: {d} slabs on a roomy card, {d} on one that fits 480 | chunk " ++
+            "the load runs: shipped {d} at 4,096 and {d} at 262,144; planned " ++
+            "{d} and {d} | room affords: {d} / {d} / {d} | shipped tier {d} B " ++
+            "at 256 K\n",
         .{
             placement.hot_slab_preferred,
+            shipped_long.hot_slab_count,
             shipped_short.chunk_tokens,
             shipped_long.chunk_tokens,
             planned_short.chunk_tokens,

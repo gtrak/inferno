@@ -664,7 +664,48 @@ pub const num_experts_per_tok: u32 = 10;
 /// route's worth for the hot side — where a *statistics-driven* hot set
 /// (I-021) would live — and hands the rest to the pool. `INFERNO_HOT_SLABS`
 /// overrides the split for a measurement.
+///
+/// **This is the count a roomy card keeps, not a promise on a full one** (lane
+/// R): a route is what a *decode* step reads, and a prefill chunk whose arena
+/// has eaten the card reads ~17,791 slabs in one forward, so on such a card the
+/// hot set holds only its share (`policyHotSlabs`). See `hot_share_divisor` for
+/// the sweep.
 pub const hot_slab_preferred: u32 = num_experts_per_tok * layer_count;
+
+/// One slab in this many of what the card fits: the **floor** a tight card's hot
+/// region may not fall below. `hot_slab_preferred` is the ceiling,
+/// `policyHotSlabs` is the rule, and this is the fourth of the card a hot region
+/// keeps when the card cannot hold two routes.
+///
+/// **Measured at a 16,384-token chunk** (`perfbench --scenario forward`,
+/// `WALL_CHUNK=16384`, 6 samples over 12 warm-up, same tree) — where the arena
+/// leaves the whole card ~80 slabs, so the split is the only variable and the
+/// pool is the tier that decides the wall:
+///
+/// | hot set | pool | median | us/token | t/s |
+/// |---:|---:|---:|---:|---:|
+/// | `INFERNO_HOT_SLABS=8` | 71 | 25,226.216 ms | 1,539.7 | 649 |
+/// | `INFERNO_HOT_SLABS=16` | 63 | 25,222.209 ms | 1,539.4 | 650 |
+/// | `INFERNO_HOT_SLABS=32` | 47 | 25,322.093 ms | 1,545.5 | 647 |
+/// | policy before this rule (63) | 16 | 27,300.978 ms | 1,666.3 | 600 |
+/// | **this rule, no env** (15) | 64 | **25,176.556 / 25,226.429 / 25,224.902 ms** | **1,536.7 / 1,539.7 / 1,539.6** | **651 / 649 / 650** |
+///
+/// The last row is three runs of the same shape, which is what the spread at
+/// this size looks like (0.2 %, inside each run's own p10/p90). The curve is flat
+/// from 8 to 16 and 0.4 % up at 32, then falls off a cliff at 16 pool slabs:
+/// below a quarter of the card the hot set costs the pool more miss than the
+/// residency it buys, and above a quarter the pool has enough slabs that the two
+/// trade evenly. The rule is a share rather than a slab count because the count
+/// is the *chunk's* doing — the same card holds 480 hot and 2,258 pool slabs at a
+/// 4,096-token chunk and 63 plus 16 at 16,384 — and because the same constant
+/// then reads correctly on a card of any size. The 4,096-token arm is **unchanged
+/// residency, not merely neutral**: a route of room is left for the pool first and
+/// that card has 2,258 slabs of it, so the policy keeps exactly what it kept
+/// before the rule — 480 hot, 2,258 pool, byte for byte the same plan — and the
+/// wall reproduced at 9,583.144 / 9,571.766 / 9,581.334 ms against the 9,579.893
+/// ms that shape measured before the rule (p10/p90 inside [9,535, 9,595] against
+/// [9,552, 9,596]). `INFERNO_HOT_SLABS` still fixes an exact count.
+pub const hot_share_divisor: u32 = 4;
 
 /// The chunk the arithmetic tests pin.
 ///
@@ -1087,6 +1128,36 @@ fn expertSlabCapacity(room_bytes: u64, stride: u64, owned: u32) u32 {
     }
 }
 
+/// The hot set the policy's preference actually holds on a card that fits
+/// `capacity` slabs. **The fetch pool is served first with one route's worth;
+/// the hot set takes what is left, up to one route, and never less than a
+/// `hot_share_divisor`-th of the card.**
+///
+/// The three clauses are three different jobs. The pool's floor is the 16k
+/// sweep above: a pool of 16 slabs is what made the old policy cost 8 % of the
+/// wall, so a route is reserved for it before the hot set is served at all. The
+/// route ceiling is the decode policy (`hot_slab_preferred`) — one token's route
+/// across the layers is exactly what a decode step reads. The share floor keeps
+/// a hot region on a card too small for two routes, where the pool-first clause
+/// would otherwise leave one slab hot.
+///
+/// So a card with room for two routes keeps one hot and gives the other to the
+/// pool (a 4,096-token chunk's 2,738 slabs, and the 1,056 a 1,024-token chunk
+/// on the shipped fixed set leaves: both keep all 480), and a card with room for
+/// 63 keeps 15 (measured: 25,176.556 ms against 25,226.216 for the best arm).
+/// Never more than the preference, never more than the capacity, never zero on a
+/// card that holds a slab — a tier with no hot region cannot be opened
+/// (`openTier` refuses it).
+fn policyHotSlabs(preferred: u32, capacity: u32) u32 {
+    assert(preferred > 0);
+    assert(hot_share_divisor > 1);
+
+    const pool_floor = capacity -| preferred;
+    const hot_floor = capacity / hot_share_divisor;
+    const share = @max(pool_floor, @max(hot_floor, @min(capacity, 1)));
+    return @min(preferred, share);
+}
+
 /// The operator's slab count, or every slab that fits; never zero.
 fn chosenHotSlabs(requested: u32, capacity: u32) PlacementError!u32 {
     assert(expert_slabs_per_rank > 0);
@@ -1127,10 +1198,12 @@ pub const MeasuredSet = struct {
     context_tokens: u32,
     /// Slabs to keep on the device; 0 uses every slab the measured VRAM leaves.
     hot_slab_count: u32 = 0,
-    /// Slabs the plan would like hot when `hot_slab_count` is 0: clamped to
-    /// what the measured VRAM holds, never refused. This is the policy count
-    /// (`hot_slab_preferred`); an exact `hot_slab_count` above capacity is a
-    /// refusal, a preference above capacity is a clamp.
+    /// Slabs the plan would like hot when `hot_slab_count` is 0: never refused.
+    /// This is the policy count (`hot_slab_preferred`) and it is a **ceiling**:
+    /// `policyHotSlabs` takes the smaller of it and what the card can spare once
+    /// the fetch pool has a route's worth, so a chunk that has eaten the card
+    /// hands its slabs to the pool. An exact `hot_slab_count` above capacity is a
+    /// refusal instead.
     preferred_hot_slab_count: u32 = 0,
     /// Free VRAM that must remain after weights + KV + state: the forward's
     /// own workspace and the page rounding between the fixed region and the
@@ -1272,9 +1345,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     const hot = if (query.hot_slab_count > 0)
         try chosenHotSlabs(query.hot_slab_count, capacity)
     else if (query.preferred_hot_slab_count > 0)
-        // A preference is a policy, not a promise: a plan too small for one
-        // route's worth keeps what fits instead of refusing the load.
-        @min(query.preferred_hot_slab_count, capacity)
+        // A preference is a policy, not a promise: the fetch pool is served
+        // with a route's worth first and the hot set takes what is left, up to a
+        // route and down to its share of the card (`policyHotSlabs`). Never a
+        // refusal, either way.
+        policyHotSlabs(query.preferred_hot_slab_count, capacity)
     else
         try chosenHotSlabs(0, capacity);
     const cold = query.slab_count - hot;
@@ -1894,16 +1969,24 @@ test "a larger context moves more experts to host, never past VRAM" {
     });
     // **The forward narrows, it does not displace the tier.** The hot set is a
     // policy (one route's worth), so a context thirty-two times wider spends its
-    // 6.24 GB of extra KV on the chunk: the same slabs stay hot and the forward
-    // falls from ~2,300 tokens to ~1,000. That is the trade the chunk
-    // derivation exists to make, and it used to be invisible because the chunk
-    // was a constant. Asserted on what the **room** affords, because that is the
-    // rule under test; the chosen width adds the optimum's cap (the test below).
+    // 6.24 GB of extra KV on the chunk: the forward falls from ~2,300 tokens to
+    // ~1,000. That is the trade the chunk derivation exists to make, and it used
+    // to be invisible because the chunk was a constant. Asserted on what the
+    // **room** affords, because that is the rule under test; the chosen width
+    // adds the optimum's cap (the test below).
     try std.testing.expect(
         short.chunk_tokens_fitting > long.chunk_tokens_fitting,
     );
-    try std.testing.expectEqual(short.cold_slab_count, long.cold_slab_count);
-    try std.testing.expectEqual(short.tier_bytes, long.tier_bytes);
+    // **The hot set is a share of the card, so the wide context moves slabs as
+    // well** (lane R). At 8,192 tokens the room holds one route many times over
+    // and all 480 slabs stay hot; at 262,144 the KV arena leaves room for 480
+    // slabs in total, so the hot set keeps a quarter of them (120) and the pool
+    // takes the other 360. The chunk is at the measured optimum there, so the
+    // returned slabs cannot buy width — the pool is the only tier that can
+    // spend them, and lane Q measured the same direction for decode fetches.
+    try std.testing.expectEqual(@as(u32, 480), short.hot_slab_count);
+    try std.testing.expectEqual(@as(u32, 120), long.hot_slab_count);
+    try std.testing.expect(long.tier_bytes > short.tier_bytes);
     try std.testing.expect(short.device_bytes <= card_bytes);
     try std.testing.expect(long.device_bytes <= card_bytes);
     // At 8 K the KV arena costs 192 MiB per rank (bf16), so the tier shrinks to
@@ -2067,12 +2150,13 @@ test "asking for more hot slabs than the measured VRAM allows is refused" {
         card_bytes);
 }
 
-test "the policy's hot preference is clamped to what fits, never refused" {
-    // The plan's default split asks for one token's route hot. Where that
-    // fits, it is what the rank keeps; where it does not, the preference
-    // clamps to the capacity (an exact count in the same place is refused by
-    // the test above). The two shapes must not be the same branch. The chunk is
-    // pinned here so the hot set is the only thing the room decides.
+test "the policy's hot preference is clamped to a quarter of what fits, never refused" {
+    // The plan's default split asks for one token's route hot. Where a quarter
+    // of the card is that large, it is what the rank keeps; where it is not,
+    // the preference holds a quarter of the capacity (an exact count in the
+    // same place is refused by the test above). The two shapes must not be the
+    // same branch. The chunk is pinned here so the hot set is the only thing
+    // the room decides.
     const slab = expertSlabBytes();
     const stride = slabStrideBytes(slab);
     const context: u32 = 4_096;
@@ -2080,7 +2164,7 @@ test "the policy's hot preference is clamped to what fits, never refused" {
     const resident = fixed + kvBytesPerRank(context) +
         stateBytesPerRank(context, .expert, dense_chunk) +
         pleBlockGrowth(dense_chunk);
-    // Room for exactly 100 slabs, which is less than one route's worth.
+    // Room for exactly 100 slabs, which is less than a quarter of a route.
     const tight_vram = resident + 100 * stride + 1;
     const tight = try placeMeasured(.{
         .vram_bytes = tight_vram,
@@ -2091,7 +2175,8 @@ test "the policy's hot preference is clamped to what fits, never refused" {
         .preferred_hot_slab_count = hot_slab_preferred,
         .chunk_tokens = dense_chunk,
     });
-    try std.testing.expectEqual(@as(u32, 100), tight.hot_slab_count);
+    try std.testing.expectEqual(@as(u32, 100 / hot_share_divisor), tight.hot_slab_count);
+    try std.testing.expect(tight.hot_slab_count < tight.cold_slab_count);
     try std.testing.expect(hot_slab_preferred > tight.hot_slab_count);
     try std.testing.expectError(
         PlacementError.hot_slab_count_too_large,
@@ -2117,6 +2202,55 @@ test "the policy's hot preference is clamped to what fits, never refused" {
     });
     try std.testing.expectEqual(hot_slab_preferred, roomy.hot_slab_count);
     try std.testing.expect(roomy.cold_slab_count > 0);
+}
+
+test "the hot split is a share of the card, and the chunk is what decides it" {
+    // **The sweep the rule reads** (`hot_share_divisor`): at a 16,384-token
+    // chunk the load's own room is ~80 slabs and the pool is the tier that
+    // decides the wall, so the hot set takes a quarter of it and no more; at
+    // the chunk a roomy card derives it takes all of one route. Both are the
+    // same rule with a different capacity, which is why the rule is a share and
+    // not a slab count.
+    const slab = expertSlabBytes();
+    const stride = slabStrideBytes(slab);
+    const context: u32 = 4_096;
+    const chunk: u32 = chunk_tokens_max();
+    const fixed = fixedWeightBytesPerRank();
+    const resident = fixed + kvBytesPerRank(context) +
+        stateBytesPerRank(context, .expert, chunk) +
+        pleBlockGrowth(chunk);
+    // The 16,384-token chunk's own capacity is 63 slabs; 63 / 4 is the 15 the
+    // policy keeps there (measured, `hot_share_divisor`). A card with room for
+    // two routes keeps one of them hot, and the pool-first clause is what makes
+    // the shipped 1,024-token load (1,056 slabs of room) keep all 480 instead of
+    // a quarter.
+    const cases = [_]struct { room: u32, hot: u32 }{
+        .{ .room = 1, .hot = 1 },
+        .{ .room = 2, .hot = 1 },
+        .{ .room = 63, .hot = 15 },
+        .{ .room = 64, .hot = 16 },
+        .{ .room = 480, .hot = 120 },
+        .{ .room = 700, .hot = 220 },
+        .{ .room = 959, .hot = 479 },
+        .{ .room = 960, .hot = 480 },
+        .{ .room = 1_056, .hot = 480 },
+        .{ .room = 2_700, .hot = 480 },
+    };
+    for (cases) |case| {
+        const record = try placeMeasured(.{
+            .vram_bytes = resident + @as(u64, case.room) * stride + 1,
+            .fixed_bytes = fixed,
+            .slab_bytes = slab,
+            .slab_count = expert_slabs_per_rank,
+            .context_tokens = context,
+            .preferred_hot_slab_count = hot_slab_preferred,
+            .chunk_tokens = chunk,
+        });
+        try std.testing.expectEqual(case.hot, record.hot_slab_count);
+        // Never more than the card holds, never more than one token's route.
+        try std.testing.expect(record.hot_slab_count <= case.room);
+        try std.testing.expect(record.hot_slab_count <= hot_slab_preferred);
+    }
 }
 
 test "a zero context is refused instead of sizing a zero arena" {
