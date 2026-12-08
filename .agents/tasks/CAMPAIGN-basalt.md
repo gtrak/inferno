@@ -424,3 +424,37 @@ Host launch cost is 141 ms/forward for 35,027 launches (4.0 us each) — not a l
 remains the only route to basalt's 3.5x, but it needs the operator's decision on the combine; kernel
 efficiency on these four is what can be done tonight without that decision, and the expert tile alone
 is 307 us/token at 57 % of its measured ceiling.
+
+## The expert tile is at 88 % of peak — and it bought only 1.2 % of wall (`tile lane`)
+
+**The bound was occupancy, not dequantisation and not the `tile_k` substrate.** 128 threads with
+63,552 B of shared memory is one resident block per SM: four warps, one per scheduler, nothing behind
+them to cover a stall. The isolated harness (`tools/bench/moe_dequant_tile.cu`) priced it: 568 issued
+instructions per warp per k-stage of which only **32 are HMMA**, 2.9 clocks/instruction plus 0.53
+us/stage that no instruction count explains. Two bit-identical fixes attack both leaves:
+
+| arm | TFLOP/s |
+|---|---:|
+| before | 16.05 |
+| `cvt.rn.bf16x2.e2m1x2` + `mul.bf16x2` replace a 16-entry shared magnitude table (166 instructions/stage) | 19.35 |
+| expanded bf16 tile collapses two barrier-fenced stages into one -> 45,056 B -> **two blocks/SM** | 23.40 |
+| **both** | **28.98 = 88 % of this box's measured 32.9 TF bf16 peak** |
+
+**Output byte-identical** (3,440,640 words compared across every arm, 0 differ), so no KLD arm was owed.
+Family at 16k: **5,031.3 -> 3,199.3 ms (307 -> 195 us/token, 0.922 -> 0.5925 ms/launch)**. Gate
+`tier FULL`, 576 s. Walls with a stash-controlled pair: 16k **25,199.8 -> 24,896.6 ms (650 -> 658 t/s,
+-1.20 %, p10/p90 disjoint)**, 4k **9,572.3 -> 9,556.5 ms (-0.17 %, inside the window)**.
+
+### The consequence, which matters more than the win
+
+**The tile saved 112 us/token; the wall gained 16.** The fetch absorbed the rest: its overlap fell
+**88 % -> 76 %** in the same audit, because the compute it was hiding under shrank. So:
+
+- the MoE phase is now **wire-bound**: 3.0 MB/token at 6.3 GB/s = **476 us/token of span**;
+- **no further tile work can reach the wall** — 28.98 TF is 88 % of peak and it is no longer the limit;
+- the wire can only move by **spreading it across four links** (expert-parallel) or by a bigger chunk,
+  which the arena cannot hold.
+
+That makes expert-parallel the only remaining lever on the dominant phase, and it makes the combine's
+price worth re-measuring with today's numbers rather than the spike's (which were taken when the batch
+was fetch-dominated at 4,120 us).
