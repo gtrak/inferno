@@ -310,3 +310,27 @@ own, but it is the number that resolves a regression the mean-shift cannot.
 
 **Gate**: `== gate passed (tier FULL)`, 685.5 s (the real-checkpoint suite is now 445 s of it; 85 s is
 the new band test).
+
+## The 42-minute quality check is now 810 s (`97636e1`)
+
+`66` was never the base's condition — it was `forward_arena.logits_rows`, the engine's logits window,
+and `inferno_model_forward_logits_loaded` refused more than 66 tokens because `forwardHeadBf16` wrote
+only the last 66 rows. So the head now **bands**: `rerunHeadBand` is the single head launch, one
+window of `[first, first+band)`, and the window path and a band are literally the same call.
+
+| arm | wall | KLD mean | top-1 | ln(PPL/base) |
+|---|---:|---:|---:|---:|
+| T=66 (reference, same tree) | 2,583 s | 0.05515 | 92.28 % | 0.00507 |
+| **T=512 (new)** | **810 s** | **0.05493** | 92.20 % | 0.00679 |
+
+**Δ = 0.00022 against a 0.0005 threshold. 3.19x cheaper.** Byte identity is a gate test
+(`real_head_bands`, 85 s): window vs re-headed window byte-identical, bands `[16,66)` vs `[0,66)`
+row-for-row, a 6-row band (below `gemv.tile_tokens` 16, i.e. the non-tiled kernel) agreeing with the
+66-row tiled window, and a 512-token forward's band loop reproducing its own last window.
+`--kld-t 0` still means T=66, so no existing arm moved; `chunk_tokens` still answers 66.
+
+**Also confirmed by the reference run**: the hot/pool rule is KLD-neutral (0.05515, identical to
+before it landed) — residency-neutrality proven, not assumed.
+
+**What this buys**: a quality check now costs 13.5 minutes, so the PLE-tile bisect (below) costs ~30
+minutes instead of ~90, and every future bf16 experiment can afford its own 100-chunk arm.
