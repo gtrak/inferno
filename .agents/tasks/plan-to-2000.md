@@ -168,6 +168,24 @@ sizing formulas resize themselves, so **16 is wired into the union/mask/gather g
 two formulas** - a structural fix, not a constant. That is the next task, and `selectionsNest`
 succeeding at the shipped chunk is the other route to the same 2.2-2.5x.
 
+
+### Attention batch landed (`865860f`): 9,821.9 -> 9,584.8 ms (417 -> 427 t/s)
+
+`prefill_mma_rows` was **three constants in one**: the device m-tile (16), the union reservation's
+worst case (16) and the batch (16). Raising it went non-finite because `row_blocks` divided by the
+batch while the block advanced `row_base` by `mma_tile_rows`, so the grid collapsed and rows 16..31
+were never written; and because doubling the reservation costs **134 MB** of gathered K/V
+(`[union_slots, kv_dim]` bf16) that the fixed forward scratch cannot hold (`StateArenaFull` at a
+1,024-token context). The fix separates the three, and a batch wider than the reservation is
+admitted at runtime (`selection_union.build` refuses, `attendUnion` returns false, the caller falls
+back to one row per launch) so no scratch moves.
+
+  wall  9,821.874 -> 9,584.805 ms   2.398 -> 2.340 ms/token   417 -> 427 t/s   (-2.41 %)
+
+Route 2 from the brief is **not available**, and the reason is a model statement rather than a
+geometry one: `selectionsNest` is `visible / ratio <= block_topk`, i.e. whether rows genuinely
+share a selection list. Making it succeed past the window would change which keys rows attend to.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
