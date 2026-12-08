@@ -79,3 +79,27 @@ Expect some of this gain to soften on real distinct prompts; the direction and t
 **The expert fetch is no longer the bottleneck — compute is.** Spreading compute across four cards
 (334 us/token) plus the 100 us of exposed fetch plus ~70 us of other work is **~504 us/token =
 ~1,984 t/s**, i.e. basalt's number. That is what phases 3 and 4 exist to collect.
+
+### The 16k arm, its hash, and the caveat stated properly
+
+`.agents/perf/README-ids.md` records that the canonical 4,096-token arm is **the 8 recorded greedy
+ids cycled 512 times** — so it has **8 distinct tokens**, and every wall this project has ever quoted
+is measured on a cycled 8-token prompt. The 16k arm in the table above is that same file four times
+over, i.e. 8 distinct tokens again. **The 4k-vs-16k comparison is therefore fair within its own
+synthetic family, and the 1.52x is a real engineering result about chunk size — but neither number
+predicts real-text prefill throughput.** No wall in this project has ever been measured on real text.
+
+Hashes, computed with the README's own recipe (u32 LE bytes, FNV-1a-64; the canonical file
+reproduces `925e9008f57ca325`, which validates the implementation):
+
+| arm | ids | distinct | fnv1a64 |
+|---|---:|---:|---|
+| `ids-4096-canonical.txt` | 4,096 | 8 | `925e9008f57ca325` |
+| `ids-16384.txt` | 16,384 | 8 | `2f8bad55498c2325` |
+| `ids-16384-varied.txt` | 16,384 | **9,389** | `59aefae7d6cfcd30` |
+
+**Next arms to land, in order**: (1) re-wall 16k on `ids-16384-varied.txt`
+(`WALL_IDS=.agents/perf/ids-16384-varied.txt WALL_CHUNK=16384 /tmp/wallrun.sh p1-16k-varied`) to price
+the synthesis, before 649 t/s is quoted as a product number; (2) tokenise a real text corpus with the
+model's own tokenizer and store it beside its hash — that is the arm this project still lacks, and the
+one basalt's 2,298 was measured on.
