@@ -664,3 +664,40 @@ serialised behind a copy path and no longer pins the placement.
 weights — they become rival layouts of the *compute*, chosen per workload: TP4 for an agentic mix
 (parallelises the decode step, ~4× per-layer latency, all-reduce negligible at batch 1), PP4 for pure
 prefill throughput (1,483-1,614 us/token projected).
+
+## THE REAL TARGET (operator, 2026-12-08): 5,500 t/s on large prompts
+
+2,298 t/s at pp16k was never the whole story. Basalt reaches **5,500 t/s on large prompts**, i.e.
+**182 us/token**. Against tonight's 658 t/s that is **8.4x**, not 3.5x — and the shape of the work
+changes, because 182 us/token is only reachable at a LARGE CHUNK.
+
+The floor, per token, at four links:
+
+| chunk | wire | over one link | over four |
+|---:|---:|---:|---:|
+| 16,384 | 4.16 MB | 660 us | **165 us** |
+| 65,536 | 1.04 MB | 165 us | **41 us** |
+| 262,144 | 0.26 MB | 41 us | **10 us** |
+
+Compute is 66 us/token at four cards. So **182 us/token = 66 compute + ~41 wire (65k chunk, four
+links) + ~75 of everything else** — it is inside the floor *only* with all of: a large chunk, four-card
+spread, and a resident tier.
+
+**The consequence for the plan, which is not optional:** our chunk ceiling is 16,384 because the
+forward arena is chunk-sized (569,344 B/token = 9.3 GB at 16k, 37 GB at 65k). A large-prompt number
+requires **micro-batching** — a 4,096-token arena (2.9 GB) with many micro-batches per chunk — which is
+exactly the PP4 design's m parameter. **Without micro-batching we cannot even attempt 5,500**, because
+the arena grows with the chunk and the experts get evicted.
+
+Revised ladder to 5,500 t/s (182 us/token):
+
+| step | wall | t/s | note |
+|---|---:|---:|---|
+| today (16k chunk, one card) | 1,520 us | 658 | measured |
+| four-card spread (TP4 or PP4) | ~400 us | ~2,500 | TP4 building; PP4 designed |
+| + kernel efficiency (hyper 5.8->12 TF, GDN 0.93->4 TF) | ~300 us | ~3,300 | not started |
+| + micro-batched large chunk (65k, wire 41 us) | ~240 us | ~4,200 | needs the arena work |
+| + resident tier removing assembly and stalls | **~182 us** | **~5,500** | the architecture decision |
+
+**So the target is not a kernel problem and not a placement problem alone — it is all four, and the
+micro-batch arena is the one that gates the large-prompt number.**
