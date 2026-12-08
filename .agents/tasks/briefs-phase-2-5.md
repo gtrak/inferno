@@ -214,3 +214,56 @@ ACCEPTANCE: expert oracles bit-identical (this is a transport change, not arithm
 green, fetch audit shows the assembly and bounce wait gone, and the 16k wall measured as a default.
 Quality arm is owed ONLY if activation rounding moves; say which.
 ```
+
+---
+
+## HYPER LANE — `ew_hyper_mma_bf16`, 243 us/token at 5.8 TF of 18.1 (the #1 kernel on the board)
+
+```
+Measured at a 16,384-token chunk (INFERNO_KERNEL_AUDIT): ew_hyper_mma_bf16 = 3,984.4 ms/forward =
+243 us/token = 16 % of the wall, 97 launches (2 per layer), 41 ms per launch. Ceiling 18.1 TF bf16 on
+this card; we run 5.8. It is the largest single kernel family now that the expert tile is at 88 %.
+
+ALREADY TRIED AND DECLINED: a tile_k=32 double-buffered pipeline — both halves earn 3.3-3.4 % but the
+substrate costs 11.6 %, so it was rejected. Do not re-propose it without a different substrate.
+
+THE QUESTION TO ANSWER FIRST: is the hi/lo bf16 split doubling the MACs? Commit `477a382` records
+"hyper connections -> real m16n8k16 GEMM, hi/lo bf16 split, register prefetch". If the weights are FP8
+and are expanded into two bf16 halves, then every multiply is done twice and the *useful* rate is
+2 x 5.8 = 11.6 TF (64 % of peak) — in which case the win is not in the MMA at all but in avoiding the
+split: a native FP8 MMA path with per-block scaling, or an int8 path (the dense families already run
+`gemv_q8_rows_mma_staged` at 10.4 TF), or dropping to one bf16 term where the oracle allows it.
+
+Plan: (1) establish the bound with numbers — instruction mix, MMA occupancy, whether the split is
+present, and what fraction of the 41 ms/launch is MMA vs unpack/convert; (2) fix the bound you measured;
+(3) prove it with the family audit before/after AND the 16k wall, as a default with no env.
+If the answer is "the split is inherent and 5.8 TF is the honest number for a 2x-MAC path", say so with
+the evidence — that redirects the night to GDN (0.93 TF) instead.
+```
+
+---
+
+## GDN LANE — `gdn_prefill`, 169 us/token at 0.93 TF = 3.9 % of FFMA
+
+```
+Measured at a 16,384-token chunk: gdn_prefill = 2,767.2 ms/forward = 169 us/token = 11 % of the wall,
+36 launches, 77 ms per launch, at 0.93 TF against a ~24 TF FFMA peak.
+
+KNOWN: stage E is a 1.50x win but it broke the prefill-vs-decode invariant (7.9e-8 -> 6.37e-3) and the
+state (1.06e-6 against its 5.65e-7 bar) — revisit it only with a TWO-TERM SPLIT that keeps the rounding
+exact, and prove it against both bars.
+
+THE LIKELY BOUND, to confirm before acting: GDN is a gated delta-net recurrence, which is sequential
+along the sequence. At 16,384 tokens that is 16,384 dependent steps per layer, so the parallelism is
+confined to the head dimension (48 heads) — which is exactly the shape that yields 3.9 % of peak. If
+that is the bound, the fix is algorithmic, not a tiling tweak: a CHUNKED formulation (parallel
+intra-block via the delta-rule closed form, sequential inter-block state), which is the standard
+treatment for chunked linear attention and turns the 16k-long serial chain into 16k/blocks parallel
+work plus a short serial chain of block states.
+
+Plan: (1) prove or disprove the sequential-recurrence bound with a measurement (e.g. time per token vs
+sequence length: flat = parallel, linear = serial); (2) if serial, implement the chunked form for the
+PREFILL path only, leaving decode's single-step recurrence untouched, and prove the invariant
+(7.9e-8) and the state bar (5.65e-7) are held exactly; (3) family audit before/after + the 16k wall.
+Any change to activation rounding owes the 810 s KLD arm at --kld-t 512 (effective bar 0.05546).
+```
