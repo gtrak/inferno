@@ -130,17 +130,23 @@ pub const dequant_columns_per_warp: u32 = dequant_columns / 2;
 pub const dequant_row_elements: u32 = dequant_k_stage + 8;
 pub const dequant_a_row_elements: u32 = dequant_k_stage + 4;
 
-/// Dynamic shared memory one launch of the dequantising grouped GEMM needs:
-/// two stages of (bf16 weight tile + packed weight stage + scale word per
-/// column + f32 activation tile) plus the 16-entry e2m1 magnitude table. The
-/// same sum is a `static_assert` beside `DqShared` in `moe.cu`, so a layout that
-/// grew a member fails the kernel build rather than overrunning this number.
+/// Dynamic shared memory one launch of the dequantising grouped GEMM needs: one
+/// expanded bf16 weight tile, two pipeline stages of (packed weight bytes + a
+/// ue4m3 scale word per column + the f32 activation tile). The same sum is a
+/// `static_assert` beside `DqShared` in `moe.cu`, so a layout that grew a member
+/// fails the kernel build rather than overrunning this number.
+///
+/// **The expanded tile is one stage and the block is 45,056 B because that is
+/// what two resident blocks per SM cost.** The two stages the tile used to carry
+/// are fenced by a barrier on both sides, so they never overlapped; the 18,432 B
+/// they took pinned the block to one per SM, which is four warps of the SM's 48
+/// and one warp per scheduler with nothing behind it. Two blocks is eight warps
+/// and 1.46x the tile.
 pub const dequant_shared_bytes: u32 =
-    2 * (dequant_columns * dequant_row_elements * @sizeOf(u16) +
-        dequant_columns * 2 * 16 +
+    dequant_columns * dequant_row_elements * @sizeOf(u16) +
+    2 * (dequant_columns * 2 * 16 +
         dequant_columns * @sizeOf(u32) +
-        dequant_rows * dequant_a_row_elements * @sizeOf(f32)) +
-    16 * @sizeOf(f32);
+        dequant_rows * dequant_a_row_elements * @sizeOf(f32));
 
 /// The gather's padding marker (`moe.cu`'s `row_invalid`): a gathered row no
 /// pair owns. `moe_quantize_gathered` and `moe_silu_quantize` write zeros for

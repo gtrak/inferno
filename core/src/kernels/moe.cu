@@ -1566,6 +1566,17 @@ moe_silu_split_bf16(const float *__restrict__ gate_up, int rows,
 // weight strip is fetched 5 times for a 640-column projection rather than once
 // per 64-column MMA tile - and the block's `dq_cols_per_warp` strip is what two
 // warps share.
+//
+// **The bound this tile actually ran into is occupancy, not the expansion.**
+// The block is 128 threads, so with one resident block an SM has four warps of
+// its 48 and every dependency stall inside the expansion, the fragment build and
+// the `cp.async` wait is exposed on the warp that issued it; the shipped strip
+// was 63,552 B, which is 1.6 blocks, so shared memory pinned it to one. Swapping
+// the expansion's four-instruction-per-nibble-pair table for the ISA's
+// `F2FP.BF16.E2M1` and dropping the expanded tile to one stage (nothing to
+// overlap: barriers fence it twice) takes the block to 45,056 B, two resident
+// blocks and 28.0 TFLOP/s - 85 % of this box's measured 32.9 TFLOP/s bf16 peak,
+// against 16.0 TFLOP/s before, byte for byte the same products.
 // ---------------------------------------------------------------------------
 
 // One block: 32 gathered rows (two MMA row tiles) x 128 output columns.
@@ -1598,21 +1609,6 @@ static_assert(dq_a_chunks == 4 * dq_threads, "four 16 B activation chunks per th
 static_assert(dq_rows == inplace_m_tiles * omma_m,
               "the block's rows are the in-place grouped GEMM's two MMA row tiles");
 
-// The e2m1 grid, both signs, as a 16-entry float table in **shared memory**
-// (code & 7 is the magnitude, bit 3 the sign). A `constexpr` table indexed by a
-// runtime code lands in local memory - the first build of this kernel carried
-// 192 STL/LDL and a 32 B stack frame - and a shared table is conflict-free here
-// because every entry is a distinct bank and two lanes at the same entry are a
-// broadcast.
-__device__ __forceinline__ void dq_build_magnitude(float *table, int thread) {
-    constexpr float signed_magnitude[16] = {0.f,   0.5f, 1.f,  1.5f, 2.f,  3.f,
-                                            4.f,   6.f,  -0.f, -0.5f, -1.f, -1.5f,
-                                            -2.f,  -3.f, -4.f, -6.f};
-    if (thread < 16) {
-        table[thread] = signed_magnitude[thread];
-    }
-}
-
 // Two adjacent bf16 (k, k+1) of an f32 activation row, rounded once.
 __device__ __forceinline__ uint32_t dq_f32_pair(const float *row, int k) {
     const float2 pair = *reinterpret_cast<const float2 *>(row + k);
@@ -1620,16 +1616,38 @@ __device__ __forceinline__ uint32_t dq_f32_pair(const float *row, int k) {
     return *reinterpret_cast<const uint32_t *>(&value);
 }
 
-// Two nibbles of one byte of the packed stream as one bf16 pair, scaled. The
-// product of an e2m1 magnitude with a ue4m3 scale needs six mantissa bits, so
-// the bf16 pair is the exact value: no rounding is introduced here.
-__device__ __forceinline__ uint32_t dq_bf16_pair(uint32_t byte,
-                                                 const float *magnitude,
-                                                 float scale) {
-    const float low = magnitude[byte & 0xfu] * scale;
-    const float high = magnitude[(byte >> 4) & 0xfu] * scale;
-    const __nv_bfloat162 value = __floats2bfloat162_rn(low, high);
-    return *reinterpret_cast<const uint32_t *>(&value);
+// Two nibbles of one byte of the packed stream as one bf16 pair, scaled.
+//
+// **The e2m1 grid is the ISA's, not a table.** `cvt.rn.bf16x2.e2m1x2`
+// (`F2FP.BF16.E2M1`) converts a byte's two nibbles to bf16x2 in one
+// instruction and `mul.bf16x2` (`HMUL2.BF16_V2`) applies the scale in one more;
+// the 16-entry shared magnitude table this replaces cost four instructions per
+// nibble pair (two shared reads, two multiplies, one pack) and 166 instructions
+// a stage, which was 29 % of the tile. Both instructions are **exact** here, so
+// the tile they produce is byte-identical to the table's: an e2m1 magnitude
+// times a ue4m3 scale is four significant bits against bf16's eight, and the
+// f32 scale `e4m3_decode` returns is itself exact in bf16 (three mantissa bits
+// against eight), so neither rounding moves a bit.
+// `tools/bench/moe_dequant_tile.cu` compares the two word for word over a real
+// entry's 3,440,640 outputs, which is what licenses this without a quality arm.
+__device__ __forceinline__ uint32_t dq_e2m1_pair(uint32_t byte,
+                                                 uint32_t scale_pair) {
+    uint32_t pair;
+    asm("{ .reg .b8 low, spare;\n"
+        "  mov.b16 {low, spare}, %1;\n"
+        "  cvt.rn.bf16x2.e2m1x2 %0, low;\n"
+        "}" : "=r"(pair) : "h"(static_cast<uint16_t>(byte)));
+    uint32_t scaled;
+    asm("mul.bf16x2 %0, %1, %2;" : "=r"(scaled) : "r"(pair),
+        "r"(scale_pair));
+    return scaled;
+}
+
+// One ue4m3 block scale as a bf16x2 broadcast, for `dq_e2m1_pair`.
+__device__ __forceinline__ uint32_t dq_scale_pair(uint32_t scale_byte) {
+    const __nv_bfloat16 scale = __float2bfloat16(e4m3_decode(scale_byte & 0xffu));
+    const uint32_t bits = __bfloat16_as_ushort(scale);
+    return bits | (bits << 16);
 }
 
 // Four bf16 pair words straight into shared memory. The explicit store keeps
@@ -1652,30 +1670,40 @@ __device__ __forceinline__ void dq_store_u32x4(__nv_bfloat16 *destination,
 // 16 B stores.
 __device__ __forceinline__ void dq_expand_column(const uint4 *packed,
                                                 uint32_t scale_word,
-                                                const float *magnitude,
                                                 __nv_bfloat16 *destination) {
     const uint32_t *words = reinterpret_cast<const uint32_t *>(packed);
 #pragma unroll
     for (int block = 0; block < dq_scale_blocks; ++block) {
-        const float scale = e4m3_decode((scale_word >> (8 * block)) & 0xffu);
+        const uint32_t scale_pair =
+            dq_scale_pair((scale_word >> (8 * block)) & 0xffu);
 #pragma unroll
         for (int word = 0; word < 2; ++word) {
             const uint32_t nibbles = words[2 * block + word];
             dq_store_u32x4(destination + (2 * block + word) * 8,
-                           dq_bf16_pair(nibbles, magnitude, scale),
-                           dq_bf16_pair(nibbles >> 8, magnitude, scale),
-                           dq_bf16_pair(nibbles >> 16, magnitude, scale),
-                           dq_bf16_pair(nibbles >> 24, magnitude, scale));
+                           dq_e2m1_pair(nibbles & 0xffu, scale_pair),
+                           dq_e2m1_pair((nibbles >> 8) & 0xffu, scale_pair),
+                           dq_e2m1_pair((nibbles >> 16) & 0xffu, scale_pair),
+                           dq_e2m1_pair(nibbles >> 24, scale_pair));
         }
     }
 }
 
-// The block's shared memory: two bf16 weight stages, two packed stages (a stage
-// of packed bytes is 16x smaller than the tile it expands to, so copying one and
-// expanding it is the whole pipeline), and two f32 activation stages.
+// The block's shared memory: **one** expanded bf16 weight stage and two of the
+// things the `cp.async` pipeline actually overlaps (a stage of packed bytes is
+// 16x smaller than the tile it expands to, so copying one and expanding it is
+// the whole pipeline).
+//
+// A second expanded stage buys nothing: the expansion is fenced by a barrier on
+// both sides (the MMA of stage `s` must finish before `s + 1` overwrites the
+// tile), so the two never overlapped - and the 18,432 B it cost is what pinned
+// the block to **one per SM**. At 45,056 B the SM (102,400 B of shared, opt-in)
+// holds two blocks, i.e. eight warps of its 48 instead of four, and a block of
+// four warps puts exactly one warp on each scheduler with nothing behind it to
+// cover a stall. Measured on this box at the checkpoint's shape
+// (`tools/bench/moe_dequant_tile.cu`): 0.824 -> 0.566 ms a schedule entry,
+// 16.0 -> 23.3 TFLOP/s, byte-identical output.
 struct DqShared {
-    float magnitude[16];
-    __nv_bfloat16 b_tile[dq_stages][dq_n_block * dq_row_elements];
+    __nv_bfloat16 b_tile[dq_n_block * dq_row_elements];
     uint4 b_packed[dq_stages][dq_n_block * 2];
     uint32_t b_scale[dq_stages][dq_n_block];
     float a_tile[dq_stages][dq_rows * dq_a_row_elements];
@@ -1685,17 +1713,16 @@ struct DqShared {
 // out arithmetically on the Zig side, so the sum is spelled here as well and
 // checked against the layout: a struct that grew a member must fail the build
 // rather than silently overrun the allocation.
-constexpr int dq_stage_bytes = dq_n_block * dq_row_elements * 2 +
-                              dq_n_block * 2 * 16 + dq_n_block * 4 +
+constexpr int dq_stage_bytes = dq_n_block * 2 * 16 + dq_n_block * 4 +
                               dq_rows * dq_a_row_elements * 4;
-constexpr int dq_magnitude_bytes = 16 * 4;
 constexpr int dq_shared_bytes =
-    dq_stages * dq_stage_bytes + dq_magnitude_bytes;
+    dq_n_block * dq_row_elements * 2 + dq_stages * dq_stage_bytes;
 static_assert(sizeof(DqShared) == dq_shared_bytes,
-              "the shared layout is two stages of the arithmetic sum, plus the"
-              " 16-entry magnitude table");
-static_assert(dq_shared_bytes <= 100 * 1024,
-              "the block's shared tile must fit the SM's default carve");
+              "the shared layout is one expanded stage and two pipeline"
+              " stages of the packed bytes and the activation tile");
+static_assert(2 * dq_shared_bytes <= 100 * 1024,
+              "the block's shared tile must fit twice into the SM's carve, or"
+              " the block loses its second resident and half its warps");
 
 extern "C" __global__ void __launch_bounds__(dq_threads)
 moe_grouped_dequant_hmma(const float *__restrict__ x,
@@ -1722,7 +1749,6 @@ moe_grouped_dequant_hmma(const float *__restrict__ x,
     const int row_base = tile_row_base[blockIdx.y];
     const int n_first = blockIdx.x * dq_n_block;
     const int k_stages = k_cols / dq_k_stage;
-    dq_build_magnitude(smem.magnitude, thread);
 
     const char *weight_base = reinterpret_cast<const char *>(
         static_cast<uintptr_t>(expert_weight[expert]));
@@ -1795,14 +1821,14 @@ moe_grouped_dequant_hmma(const float *__restrict__ x,
         // One group in flight is the next stage's copies; this one is complete.
         cp_async_wait<1>();
         __syncthreads();
-        // The previous stage's MMA is done with `slot` (every warp reached this
-        // barrier after it), so the packed bytes expand into it now.
+        // Barrier above: every warp is past the previous stage's MMA, so the one
+        // expanded tile is free for this stage's bytes.
         dq_expand_column(&smem.b_packed[slot][thread * 2],
-                         smem.b_scale[slot][thread], smem.magnitude,
-                         smem.b_tile[slot] + thread * dq_row_elements);
+                         smem.b_scale[slot][thread],
+                         smem.b_tile + thread * dq_row_elements);
         __syncthreads();
 
-        const __nv_bfloat16 *b_tile = &smem.b_tile[slot][0];
+        const __nv_bfloat16 *b_tile = &smem.b_tile[0];
         const float *a_tile = &smem.a_tile[slot][0];
         const float *a_low = a_tile + row_low * a_row_stride;
         const float *a_high = a_tile + row_high * a_row_stride;
