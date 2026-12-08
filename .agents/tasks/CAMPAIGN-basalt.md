@@ -366,3 +366,31 @@ cheap check later, not a night.
 
 **Instrument bias to remember**: arms measured at **T=512 sit ~0.00022 above** what T=66 reports, so
 the effective bar at T=512 is **~0.05546**, not 0.05568. Quote the T with every KLD from now on.
+
+## The 16k audit: the route readback is now the wall (631 us/token, 41 % of it)
+
+`/tmp/wall-p3-audit16k.log`, chunk 16,384, `INFERNO_PHASE_AUDIT=1`, median 25,179.347 ms = **1,537
+us/token = 651 t/s** (so the audit costs nothing):
+
+| | per forward | per token | share |
+|---|---:|---:|---:|
+| **moe lap** | 17.729 s | 1,082 us | 70 % |
+| **route readback (host-blocked)** | **10.343 s** | **631 us** | **41 %** |
+| fetch | 0.5 ms span | 0.1 ms exposed | 0 % |
+| per layer | 525 ms | | |
+
+`route_ids`: **48 copies, 30,720 KiB, 215 ms host-blocked EACH** — i.e. of each layer's 525 ms, 215 ms
+is the host waiting for the router's ids. `route_pairs` and `grouped_schedule` cost 9 and 10 ms total,
+so it is the ids readback alone.
+
+**This is the same readback that was measured as "106:1 absorbed" at a 4k chunk** — and the reason it
+was absorbed is now gone: at 4k the fetch gate was 1,353 us/token and the readback hid under it. At 16k
+the fetch span is 0.5 ms/token, so **the readback has nothing left to hide under and stands exposed.**
+The measurement that killed device-side dispatch was correct for the world it was taken in, and that
+world has changed.
+
+**Consequence for the phase order**: the next phase is neither expert-parallel nor TP4 — it is **getting
+the host out of the route round-trip**, because 631 us/token is 41 % of the wall and it needs no
+multi-rank machinery. The 4x compute spread (1,337 us/token of kernels) is still the bigger prize
+overall, but this one is contained, already half-built (the grouped pointer tables exist), and its
+old falsification is out of date.
