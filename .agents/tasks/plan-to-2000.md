@@ -214,6 +214,35 @@ span, so it is hidden" only shows the sync does not wait for the *whole* layer -
 finish the queued work, idle, and wait for the host. Whether the 684 µs/token of host block is
 exposed is now a direct experiment, not an inference.
 
+
+## The readback is absorbed, 106:1 — device-side dispatch is dead (measured 2026-12-08)
+
+The "skip the sync, use a stale route" probe cannot run: all three variants panic `reached
+unreachable code` in the first forward, because the host plan consumes the route **immediately** in
+the same function that downloads it (`exec.zig:4411` -> `observeRoute` -> `provider` ->
+`moeRoutedSlab`). There is no configuration of this engine that proceeds with a stale plan.
+
+So the same quantity was priced safely, by **injecting** a known host stall at the readback
+(`INFERNO_ROUTE_SLACK_PROBE_US`, confirmed firing 864 times = 18 forwards x 48 layers):
+
+| wall | median | ms/token | t/s |
+|---|---:|---:|---:|
+| off | 9,578.344 | 2.338 | 428 |
+| on: +20,000 us/layer = **+234 us/token** (+10.0 % of wall) | 9,587.369 | 2.341 | 427 |
+| **delta** | **+9.0 ms = +0.094 % = +2.2 us/token** | | |
+
+**106:1 attenuation.** 234 us/token of host stall at the readback buys 2.2 us/token of wall, so the
+wait is *fully absorbed* by queued device work. **Device-side dispatch would recover ~2 us/token:
+it is dead as a lever**, and so is every host-side reordering of that wait.
+
+**That leaves the accounting unambiguous and it is the next question:** the wall is
+2,335 us/token, audited kernels are 1,337, so **998 us/token (~4.75 s a chunk) executes no kernel**
+- and it is not the readback. Per layer the stream *span* is 213 ms against 114 ms of kernels, so
+**99 ms a layer is stream gap**: time when no recorded kernel is executing on that stream. The
+candidates, in order of size, are a cross-stream event join (the gather runs on
+`self.attention.stream`), the fetch's DMA gates, the head's 66-row bands, and arena memsets - all of
+which are invisible to a kernel-event audit because none of them is a kernel.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
