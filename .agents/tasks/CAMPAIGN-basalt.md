@@ -334,3 +334,35 @@ before it landed) — residency-neutrality proven, not assumed.
 
 **What this buys**: a quality check now costs 13.5 minutes, so the PLE-tile bisect (below) costs ~30
 minutes instead of ~90, and every future bf16 experiment can afford its own 100-chunk arm.
+
+### The margin bisect: tiles exonerated, 0.00031 left unattributed
+
+Three 100-chunk arms at T=512, diagnostics reverted, tree clean:
+
+| arm | PLE tile | shared tile | KLD mean | `rows.tsv` md5 |
+|---|---:|---:|---:|---|
+| A1 shipped | 1,024 | 2,048 | 0.05493 | `e2c07eb…` |
+| A2 PLE narrowed (really splits: 2 calls/forward) | **256** | 2,048 | **0.05493** | `e2c07eb…` (identical) |
+| B shared expert narrowed (really splits) | 1,024 | **256** | **0.05493** | `e2c07eb…` (identical) |
+
+**The tiles are inert, and not merely equal on the mean — all 25,500 rows are byte-identical.** The
+reason is structural: at T=66 and T=512 every tiled family is inside one tile (1,024 PLE, 2,048
+gather/shared), so tiling never splits at the shapes where the delta was recorded. My "a halved tile
+splits a reduction differently" hypothesis is **dead**.
+
+So the delta decomposes as:
+
+| | KLD mean | what it is |
+|---|---:|---|
+| `1a91c80`, T=66 | 0.05462 | pre-campaign |
+| `main`, T=66 | 0.05515 | **+0.00053 total** |
+| `main`, T=512 | 0.05493 | **−0.00022 is the fast gate itself** |
+| **residual** | **+0.00031** | **unattributed** |
+
+**Recorded as unattributed, not as explained.** It is inside the bar, the hot/pool rule is separately
+confirmed neutral (0.05515 before and after it landed), and the tiles are byte-identical across arms —
+so the remaining 0.00031 sits in some other Phase 1 edit and has not been found. It is worth one
+cheap check later, not a night.
+
+**Instrument bias to remember**: arms measured at **T=512 sit ~0.00022 above** what T=66 reports, so
+the effective bar at T=512 is **~0.05546**, not 0.05568. Quote the T with every KLD from now on.
