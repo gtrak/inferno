@@ -165,3 +165,52 @@ an 8x cut.
 So **tiling alone does not fit; bf16 on the GDN value buffers and the attention family (~86 k) is
 what closes it**, landing at **~583,332 B/token**. Both cuts are required — a lane that lands only
 the tiling must not report the phase as failing, it must continue to the bf16 step.
+
+---
+
+## TIERED-CACHE LANE (operator's architecture decision, `80ed559` — this is the one that matters)
+
+```
+REPO: /home/gary/dev/inferno. Read .agents/tasks/CAMPAIGN-basalt.md's ARCHITECTURE DECISION section
+first; it is the operator's directive and it supersedes any earlier plan.
+
+ARCHITECTURE (fixed by the operator): experts are resident and treated as a THREE-LEVEL CACHE, and
+PLE is SSD-offloaded in basalt's --ple-io style.
+  L1 VRAM   hot set per card. Decode's working set is small and heavily reused; prefill at 16k touches
+            17,777 slabs and cannot be hot.
+  L2 DRAM   ~33-35 GB pinned, ANY card reads it zero-copy over its own link (6.3-6.7 GB/s measured).
+  L3 SSD    PLE only (51.2 GB table, ~4.6 KB of rows per token). NO expert traffic from disk: the
+            full 68.1 GB tier fits in 33.3 GB VRAM + 34.8 GB DRAM even at a 262k context.
+Budget check to keep in the code's comments: 15.38 GB/card - KV 1.6 (layer-split at 262k) - dense 1.8
+- arena 2.9 (m=4 micro-batch) - PLE 0.75 = 8.3 GB/card free for experts.
+
+WHY IT IS THE HIGHEST-VALUE BUILD: it removes the assembly (~200 us/token at 16k) and the bounce wait,
+AND it decouples where weights live from how compute is split — which is what makes TP4-for-decode and
+PP4-for-prefill both possible. It does NOT reduce the bytes: 3.0 MB/token at a 16k chunk is a property
+of the tier and the chunk; 51 % of it comes from VRAM and 49 % from DRAM.
+
+MEASURED FACTS (do not re-derive):
+- Phase 0: a kernel reading mapped-pinned host memory in place sustains 6.68 GB/s at a 2.77 MB slab,
+  0.91-0.93x the cudaMemcpyAsync path, and 64 blocks == 1024 blocks (link-bound, not latency-bound).
+- cudaHostRegister REFUSES a file-backed mapping ("invalid argument", measured). In-place reads must
+  come from ANONYMOUS PINNED memory: cuda_context.MappedHostBuffer (cuMemHostAlloc, mapped).
+- Today a cold slab has no pinned copy: model/multi.zig's SlabSource.fill assembles it from the
+  mapping into a rotating host bounce (loaded.zig assembleSlabBytes; up to 12 contiguous records at
+  fixed offsets, zeroUncovered() zero-fills the gaps), then copies it into a VRAM pool.
+- RAM 62 GB total; expert tier 68.1 GB; the PLE table is already mapped-never-resident (loaded.zig:2463).
+
+BUILD, in this order, committing each green step immediately:
+1. A pinned host expert cache (one large MappedHostBuffer, slab-granular, filled from the mapping on
+   first use, REUSED ACROSS FORWARDS) with an LRU that reports hit rate under an audit env var.
+2. A transport that hands the tier the DEVICE ALIAS of a cached slab so the expert tile reads it in
+   place: no bounce, no per-forward assembly, no VRAM staging copy. Keep the existing path as the miss
+   fallback and as the default until the new one wins.
+3. PLE: read its rows from SSD on demand with prefetch, in the --ple-io style, so it stops competing
+   for RAM. Measure the latency it adds per token and keep it off the critical path.
+4. Report: the cache's hit rate, the assembly time eliminated (INFERNO_FETCH_AUDIT), the fetch span and
+   exposed figures, and the 16k wall before/after.
+
+ACCEPTANCE: expert oracles bit-identical (this is a transport change, not arithmetic), `tier FULL`
+green, fetch audit shows the assembly and bounce wait gone, and the 16k wall measured as a default.
+Quality arm is owed ONLY if activation rounding moves; say which.
+```
