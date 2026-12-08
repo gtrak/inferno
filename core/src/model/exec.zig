@@ -3698,27 +3698,26 @@ pub const Model = struct {
         try self.loadEmbeddingBf16(loaded, ids);
         const hidden: u32 = self.config.hidden_size;
         const streams: u32 = self.config.hc_count;
-        for (0..tokens) |token| {
-            const row = state_module.view(
+        // **One launch per stream, not one per (token, stream).** Every stream's
+        // `hyper` slice starts as the same embedding row, so the per-token form
+        // issued `tokens x streams` launches - 16,384 of the audit's 16,396
+        // `moe_convert_f32` launches at a 4,096-token chunk, at 2.9 us of host
+        // issue each - to widen `hidden` bf16 values per token. The strided
+        // widen does the same elements: `tokens` rows of `hidden` from the
+        // `hidden`-wide `stream_bf16` into the `hyper_size`-wide `hyper` at
+        // `stream * hidden`, one `bf16_to_f32` per element either way.
+        for (0..streams) |stream| {
+            try moe.launchConvertF32Rows(
+                &self.moe_kernels,
+                &self.ple.stream,
                 &self.state.stream_bf16.raw,
-                @as(u64, token) * hidden * bf16_bytes,
-                @as(u64, hidden) * bf16_bytes,
+                hidden,
+                tokens,
+                hidden,
+                &self.state.hyper,
+                self.config.hyper_size(),
+                @as(u32, @intCast(stream)) * hidden,
             );
-            for (0..streams) |stream| {
-                const target = state_module.view(
-                    &self.state.hyper,
-                    @as(u64, token) * self.config.hyper_size() * 4 +
-                        @as(u64, stream) * hidden * 4,
-                    @as(u64, hidden) * 4,
-                );
-                try moe.launchConvertF32(
-                    &self.moe_kernels,
-                    &self.ple.stream,
-                    &row,
-                    hidden,
-                    &target,
-                );
-            }
         }
         assert(self.state.hyper.bytes >=
             @as(u64, tokens) * self.config.hyper_size() * 4);
