@@ -326,10 +326,24 @@ honest constraint: 2,000 t/s is 500 us/token, and our *kernels alone* are 1,337 
 card. Closing that needs compute spread across all four cards (the same rewrite, but the ledger
 above assumed the compute time unchanged), plus the wire at 459-682, plus no residual waits.
 
-**The binding constraint is VRAM and PCIe, not code.** The expert tier is 63.4 GiB and the box has
-63.7 GiB of VRAM *in total* - so experts alone consume it, before dense weights (7.1 GB as fp8),
-KV and the arena. There is no placement of this checkpoint on this box that is both fully resident
-and leaves room to compute, which is why 40.5 GB crosses PCIe per 4,096-token forward.
+**CORRECTION (operator): basalt's 2,298 t/s is measured on THIS box.** So the placement I called
+impossible is not: it is different, and the difference is where their VRAM goes.
+
+| | experts resident | arena | PLE table |
+|---|---|---|---|
+| **basalt** | **37 GiB total (`--resident-budget-gib 37`) = 9.25 GiB/device** | dense + KV only | **`--ple-io dir`: the 51.2 GB table streamed from disk** |
+| **ours** | **21.0 GB (`pool asks for 1,898 slabs` = 4.9 GiB/rank, 31 % of a rank's share)** | **9.7 GiB/rank**: state 3.24 + forward 3.1 + dens + kv | mapped, competing for the same VRAM |
+
+So we hold **21 GB of experts against their 39.7 GB**, and our arena is fat by ~5 GiB/rank because
+the PLE table and the state/forward arena sit in VRAM where they spend a budget on residency.
+**That is the 40.5 GB/chunk wire, and it is a placement problem - no combine, no dispatch rewrite.**
+
+Rung B is therefore the night's main line, in this order:
+1. **Audit the 9.7 GiB/rank arena** - what is state (3.24), forward (3.1), dense, kv - and which of
+   it can move to host or be I/O'd the way basalt's PLE table is.
+2. **Every GiB freed becomes ~370 more resident slabs** (2.77 MB each), so freeing 5 GiB/rank takes
+   the pool from 1,898 to ~3,700 slabs/rank and roughly halves the wire.
+3. Re-measure the fetch audit's `exposed` and the wall.
 
 ## What would falsify this plan
 
