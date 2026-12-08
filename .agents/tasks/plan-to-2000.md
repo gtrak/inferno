@@ -287,6 +287,50 @@ them. That is the structural gap to basalt, whose served config is
 **The kernels are 1,337 µs/token and the products chain is 29.** Every kernel slot spent tonight was
 spent on 11 % of the wall; the path to 2,000 is the wire.
 
+
+## The cross-rank dispatch spike: YES, but it buys 1.4-1.6x, not the 5x (measured 2026-12-08)
+
+Harness under `/tmp/laneSpike/`, tree clean at `1a91c80`, no dispatcher/scheduler/combine built.
+Its instrument reproduces the whole-forward instrument: 40.65 GB/forward at **7.14 GB/s** = 1,390
+us/token against the audit's 1,353 (2.7 %), and its compute route cross-checks at **43.5 TFLOPS**
+against the audit's independently measured 43.32.
+
+Per expert batch (10 experts, 800 rows):
+
+| | us/batch | ratio |
+|---|---:|---:|
+| (a) today: copy 10 slabs (27.7 MB) + compute | 4,120 | - |
+| (b) dispatch in + compute there + combine back | 2,525 | 1.63x |
+| (c) weights resident on the owner card (steady state) | **217** | **19x** |
+
+**And the correction that matters: the wire falls 2.2-3.6x per token, not 25x**, for three
+measured reasons:
+1. a down projection returns **2,560 f32 wide (10 KiB/row), not 640** - the combine is
+   **348 us/batch, 1.6x the batch's compute and 3.9x the plan's unit**, and it is un-overlappable;
+2. a row must be sent once per **destination card** (~3.77 of them): dispatch in 3.80 GB, combine
+   out 7.60 GB per forward;
+3. the tier still does not fit (17.0 GB of experts per rank against a 16.4 GB card), leaving
+   **70-292 us/token** of residual fetch.
+
+**Wire ledger: 459-682 us/token against 1,390 today. Wall 2,335 -> 1,441-1,664 us/token =
+601-694 t/s** (pessimistic per-batch framing 492 t/s).
+
+**Also measured: pipelining the fetch buys 1.02x.** The wire is 17.9x the batch's compute, so there
+is nothing to hide it under - **Rung A (overlap the fetch) is dead**, and it died by measurement
+rather than by argument.
+
+### What this says about 2,000 t/s and about basalt
+
+At 601-694 t/s the rewrite lands inside a factor of 3-4 of basalt, and **nowhere near 2,000**. The
+honest constraint: 2,000 t/s is 500 us/token, and our *kernels alone* are 1,337 us/token on one
+card. Closing that needs compute spread across all four cards (the same rewrite, but the ledger
+above assumed the compute time unchanged), plus the wire at 459-682, plus no residual waits.
+
+**The binding constraint is VRAM and PCIe, not code.** The expert tier is 63.4 GiB and the box has
+63.7 GiB of VRAM *in total* - so experts alone consume it, before dense weights (7.1 GB as fp8),
+KV and the arena. There is no placement of this checkpoint on this box that is both fully resident
+and leaves room to compute, which is why 40.5 GB crosses PCIe per 4,096-token forward.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
