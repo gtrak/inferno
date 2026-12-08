@@ -53,9 +53,51 @@ const decode_passes_max: u32 =
     lane_passes_max * dims_per_warp_pass / decode_dims_per_pass;
 
 /// Query rows one tensor-core prefill block attends to; mirrors `mma_rows` in
-/// the device file. Public because it is also the batch width the engine
-/// prefill loops over: a launch of exactly this many rows fills one m-tile.
-pub const prefill_mma_rows: u32 = 16;
+/// the device file. This is the *m-tile*, not the batch: `row_blocks` divides
+/// by it and the block advances `row_base = blockIdx.y * mma_rows`, so it is
+/// the grid's y count and must match the device constant exactly.
+pub const prefill_mma_tile_rows: u32 = 16;
+
+/// Query rows the union **reservation**'s worst case is computed over:
+/// `unionSlotsOf = prefill_union_rows x slots`, and the gathered K/V are
+/// `[union_slots, kv_dim]` bf16 each.
+///
+/// It stays 16 while the batch grows, and that separation is the whole point.
+/// The bound is a worst case the batch essentially never reaches - 16 rows whose
+/// selection lists are pairwise disjoint - and it is carried in the plan as a
+/// fixed `forward_scratch_fixed`, so doubling it costs 134 MB of scratch and
+/// overflows the arena at a 1,024-token context (`StateArenaFull`, and a
+/// non-finite layer 2 once the layout no longer fits). Sizing the reservation
+/// for the batch instead would buy nothing: the buffers would be twice as large
+/// to serve unions that are, in practice, a few thousand entries because
+/// neighbouring rows select almost the same blocks.
+///
+/// So a batch wider than this is admitted **at runtime**: `selection_union.build`
+/// already refuses rather than truncates (`error.UnionOverflow`), `attendUnion`
+/// turns that into `false`, and the caller runs the batch one row per launch -
+/// the arithmetic this loop ran before a batch shared a gather. A wide batch
+/// then costs the same as today on the rare overflow and 1.63x less on every
+/// other one.
+pub const prefill_union_rows: u32 = 16;
+
+/// Query rows one tensor-core prefill **batch** covers: the width the engine's
+/// prefill loop steps by and every union, mask and gathered-K/V buffer is sized
+/// for. A batch spans `prefill_mma_rows / prefill_mma_tile_rows` m-tiles, so a
+/// launch is `grid(heads, that many)`.
+///
+/// It was 16, identical to the m-tile, and the coincidence was load-bearing:
+/// `row_blocks` divided by *this* constant while the block advanced by
+/// `mma_rows`, so the two were indistinguishable until they were not. Doubling
+/// it collapsed the grid to one y-block and left rows 16..31 unwritten - an
+/// unwritten `attn_out` row is uninitialised, which surfaced as "layer 2 is not
+/// finite" rather than as a wrong number.
+///
+/// **Why a bigger batch is the whole point.** A launch of 16 rows is
+/// `grid(24, 1)` = 24 blocks of 128 threads - 24 of 36 SMs, four of the 48
+/// warps an SM holds, 8.3 % occupancy - and 0.118 of its 0.1966 ms is ramp.
+/// Measured on the production shape (24 heads, 2 kv, head_dim 256, count 2,051):
+/// 32 rows costs 1.63x less per 16-row batch, 256 rows 2.51x.
+pub const prefill_mma_rows: u32 = 32;
 
 /// Threads per tensor-core prefill block; mirrors `mma_threads`.
 const prefill_mma_threads: u32 = 128;
@@ -122,7 +164,7 @@ pub fn unionSlotsOf(shapes: Shapes) u32 {
     assert(shapes.compress_ratio > 0);
     assert(shapes.slots() > 0);
 
-    return prefill_mma_rows * shapes.slots();
+    return prefill_union_rows * shapes.slots();
 }
 
 /// Words of the per-row selection bitmap over `count` gathered rows:
@@ -1028,7 +1070,10 @@ pub const Attention = struct {
             @ptrCast(&scale),
             @ptrCast(&violations),
         };
-        const row_blocks = (args.rows + prefill_mma_rows - 1) / prefill_mma_rows;
+        // The grid's y count is m-tiles, not batches: `prefill_mma_rows` is how
+        // many rows the caller gathered for, `prefill_mma_tile_rows` is what one
+        // block computes.
+        const row_blocks = (args.rows + prefill_mma_tile_rows - 1) / prefill_mma_tile_rows;
         try self.kernels.attn_prefill_mma.launch(
             .{ shapes.heads, row_blocks, 1 },
             .{ prefill_mma_threads, 1, 1 },
@@ -5589,24 +5634,28 @@ test "the union gather's reservation is a constant, and a full batch fills it ex
     assert(shapes.slots() == saturated);
 
     const reserved = unionSlotsOf(shapes);
-    // 16 x 2,051: a batch's 16 rows can hold at most `slots` distinct positions
-    // each, so no union can need a 32,817th entry — at any arena.
+    // 16 x 2,051: 16 rows can hold at most `slots` distinct positions each, so
+    // no union can need a 32,817th entry — at any arena. The count is over
+    // `prefill_union_rows`, not `prefill_mma_rows`: the reservation is the
+    // worst case a plan's fixed scratch carries, and a wider batch is admitted
+    // against it at runtime (a union that does not fit makes `build` refuse and
+    // the caller fall back to one row per launch).
     try std.testing.expectEqual(@as(u32, 32_816), reserved);
-    try std.testing.expectEqual(prefill_mma_rows * saturated, reserved);
+    try std.testing.expectEqual(prefill_union_rows * saturated, reserved);
 
     // The worst legal batch: every row of a full one selecting `slots`
     // **disjoint** positions. It fills the reservation to the last entry, which
     // is what makes 32,816 a bound rather than a guess — and it is why a 17th row
     // would overflow (`selection_union.build` refuses rather than truncates).
     const allocator = std.testing.allocator;
-    const lists = try allocator.alloc(i32, @as(usize, prefill_mma_rows) * saturated);
+    const lists = try allocator.alloc(i32, @as(usize, prefill_union_rows) * saturated);
     defer allocator.free(lists);
-    for (0..prefill_mma_rows) |row| {
+    for (0..prefill_union_rows) |row| {
         for (0..saturated) |item| {
             lists[row * saturated + item] = @intCast(row * saturated + item);
         }
     }
-    const counts = [_]u32{saturated} ** prefill_mma_rows;
+    const counts = [_]u32{saturated} ** prefill_union_rows;
     const seen = try allocator.alloc(u32, (reserved + 31) / 32);
     defer allocator.free(seen);
     const slot_of = try allocator.alloc(i32, reserved);
@@ -5615,13 +5664,13 @@ test "the union gather's reservation is a constant, and a full batch fills it ex
     defer allocator.free(index);
     const mask = try allocator.alloc(
         u32,
-        @as(usize, prefill_mma_rows) * selection_union.maskWords(reserved),
+        @as(usize, prefill_union_rows) * selection_union.maskWords(reserved),
     );
     defer allocator.free(mask);
     const gathered = try selection_union.build(
         lists,
         &counts,
-        prefill_mma_rows,
+        prefill_union_rows,
         saturated,
         seen,
         slot_of,

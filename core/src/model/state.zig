@@ -458,7 +458,7 @@ pub const State = struct {
     index_selected: cuda_context.DeviceBuffer,
     /// i32 `[union_slots]` and bf16 `[union_slots, kv_dim]` each: the gather a
     /// prefill batch reads. `union_slots` is `attention.unionSlotsOf` —
-    /// `16 x slots`, a constant — because past 2,051 visible tokens the rows of a
+    /// `prefill_union_rows x slots`, a constant — because past 2,051 visible tokens the rows of a
     /// batch no longer share one selection list (I-083) and a full batch's union
     /// is bounded by the lists themselves, not by the arena (I-084).
     gather_index: cuda_context.DeviceBuffer,
