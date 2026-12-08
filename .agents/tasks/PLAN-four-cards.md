@@ -66,6 +66,61 @@ Expert bytes per token as the chunk grows (512 experts, top-10, 2.77 MB a slab):
 
 ## The plan
 
+## PHASE 0 RESULTS (2026-12-08, measured — this section supersedes the phase order below it)
+
+Harnesses: `/tmp/p0/zerocopy.cu`, `/tmp/p0/registered.cu` (nvcc 13.2, `-arch=sm_120`).
+
+**0.1 — in-place reads cost the same as copying.** A kernel reading a mapped-pinned host buffer
+in place: **6.68 GB/s** at a 2.77 MB slab, 6.53 at 410 KiB, 6.37 at 205 KiB, against **7.21 GB/s**
+for the `cudaMemcpyAsync` H2D path — **0.91–0.93×**, i.e. the same link. 64 blocks and 1,024 blocks
+give identical bandwidth, so it is link-bound, not latency-bound. The link is **Gen 4 ×4** (7.88 GB/s
+theoretical) on all four cards and we sustain **91 %** of it. The engine's own copies already reach
+**8.33 GB/s** (`40.5 GB / 4.86 s` fetch span), so **use 8.33 as the link rate**, not the microbench.
+
+**0.1b — `cudaHostRegister` REFUSES a file-backed mapping** (`invalid argument`). So the checkpoint
+mapping can never be read in place: in-place reads must come from **anonymous pinned memory**, i.e.
+a **pinned-RAM expert cache** filled from the mapping once and reused across forwards — exactly
+basalt's expert tier. The page cache cannot be the read path for the device.
+
+**0.2 — PLE is already mapped, never resident** (`loaded.zig:2463`, "the table is mapped, never
+read"). The operator's requirement already holds; the only PLE cost is its arena block,
+**184,320 B/token**.
+
+**0.3 — chunk 16,384 REFUSES at load**: `load: the checkpoint does not fit: vram_below_resident_set`.
+The forward arena is **1,077,248 B/token** (892,928 + the PLE block) = **16.44 GiB at 16,384**
+against 16.5 GB per rank in total. To fit, the arena must reach **≤ 630,628 B/token — a 1.7× cut**.
+The levers, sized from `bytesOf` with the real dims (hidden 2,560, moe-intermediate 640, 512 experts,
+top-10, conv_dim 8,192, value_dim 6,144):
+
+| lever | B/token | how |
+|---|---:|---|
+| slot-scoped MoE (`gate_up` 51.3k, `act` 25.7k, `down_out` 102.6k, frags, `expert_out`) | **199–281 k** | tile the gather phase over token tiles — they are per-slot, not per-chunk |
+| PLE block | **184 k** | tile the same way |
+| GDN family (chunk-wide f32: `gdn_qkv` 32.8k, `gdn_value`, `gdn_z`, `gdn_normed_f32`…) | **168 k** | bf16 where the oracle holds, and tile |
+| attention family (chunk-wide f32: `attn_query/gate/out/out_f32/gated`) | **98 k** | bf16 halves it |
+| stream family (`stream_in/out/mixed` f32) | 36 k | not reducible (residuals) |
+
+Tiling the MoE gather and the PLE block at a 2,048-token tile removes ~407 k B/token; bf16 on the
+GDN value buffers and the attention family removes ~86 k → **~584 k B/token, under the 630,628
+gate.** That is Phase 1's work.
+
+**0.4 — the consequence that reorders everything.** At 8.33 GB/s the **link alone** costs
+**1,193 µs/token** at a 4,096 chunk (40.7 GB) and **499 µs/token** at 16,384 (68.1 GB). Today the
+wall is 2,335 with the fetch 4.86 s of 9.56 s. **No amount of overlap fixes a 4k chunk: the wire is
+already 51 % of the wall before any compute.** A 16,384 chunk is the single largest lever available
+and it costs arena bytes, not new machinery.
+
+### The order is therefore
+
+| phase | what | why now |
+|---|---|---|
+| **1** | **arena slimming -> chunk 16,384** (tile the MoE gather + PLE block; bf16 the GDN/attention chunk-wide buffers) | the keystone: 1,193 -> 499 µs/token of wire, and every per-chunk cost divides by 4 |
+| **2** | **pinned-RAM expert cache + in-place reads** (no bounce, no assembly-per-forward, no VRAM staging) | kills the 884 µs/token bounce wait and 441 of assembly, and lets the link overlap compute |
+| **3** | **expert-parallel across ranks** | four links instead of one: 499 -> ~125 µs/token, and 4× the expert compute |
+| **4** | **TP4 dense** | ~4× on the block/attention term |
+| **5** | kernel efficiency (expert tile 10.4->18 TF, hyper 5.8->12, gdn 0.93->4) | the last 3× |
+
+
 ### Phase 0 — three measurements, no code (gate for everything after)
 
 1. **Zero-copy read bandwidth per card**, at the expert access pattern: read a 2.77 MB slab from a
