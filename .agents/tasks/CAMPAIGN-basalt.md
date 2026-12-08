@@ -1,0 +1,42 @@
+# CAMPAIGN — beat basalt (2,298 t/s) on this box, overnight, serial
+
+**Read `.agents/tasks/PLAN-four-cards.md` first — it is the plan, and its Phase 0 section is
+measured fact.** This file is the campaign brief: who runs which phase, in what order, and the gates
+that must be green before anything is committed.
+
+## Hard rules (each one earned; a violation voids the night's work)
+
+1. **One engine process at a time.** The engine shards across all four cards and refuses a
+   restricted `CUDA_VISIBLE_DEVICES`. Never run two walls, and **never build or test while a wall
+   runs** — `perfbench` fingerprints the host and voids the run on `load_average.five`.
+2. **Walls run in the foreground** via `/tmp/wallrun.sh <name> [ENV=…]`; it returns the median or
+   the failure. `WALL_CHUNK=16384 /tmp/wallrun.sh <name>` runs a 16k chunk (ids in
+   `.agents/perf/ids-16384.txt`). **Never sleep, never poll** — block on the process.
+3. **Commit only with a measured wall and a green gate**:
+   `env -u INFERNO_MODEL_DIR -u INFERNO_SHARD_LOAD tools/gpu-lock.sh bash -c 'unset INFERNO_GPU_WAIT; tools/gate.sh'`
+   must print `== gate passed (tier FULL)`. Quote **tree + flags + chunk + samples** with every
+   number. A default and an arm are different products.
+4. **Quality is a gate, not a trade.** Bar is **KLD ≤ 0.05568** via
+   `target/release/qualitygate --chunks 100` (baseline 0.05462). A near miss is a **fail**.
+5. **Delete diagnostics before committing** (audit env vars, probe kernels, temporary prints).
+6. **Do not touch** the expert kernels' arithmetic, route/fetch seam semantics, or the chunk default
+   without saying so in the commit message. Arena changes are **approved for this campaign**.
+7. **Do not rebase, revert or reset** another lane's commits. `main` is shared and serial.
+
+## The target
+
+`perfbench --scenario forward` at a pinned chunk, **below 435 µs/token (2,298 t/s)**, KLD ≤ 0.05568,
+`tier FULL` green. Baseline today: **2,335 µs/token = 428 t/s at chunk 4,096**, KLD 0.05462.
+
+## Phases, in order, serial
+
+| # | phase | why it is here | the number that proves it |
+|---|---|---|---|
+| 1 | **Arena slimming → chunk 16,384** | the wire is 1,193 µs/token at a 4k chunk and 499 at 16k; no overlap can fix 4k | 16,384 loads (`vram_below_resident_set` today) and the wall per token beats 4,096 |
+| 2 | **Pinned-RAM expert cache + in-place reads** | kills the 884 µs/token bounce wait and 441 of assembly; lets the link overlap compute | fetch audit `exposed` falls; the wall follows |
+| 3 | **Expert-parallel across ranks** | four links instead of one: 499 → ~125 µs/token, and 4× the expert compute | wall; combine cost ≤ the batch compute |
+| 4 | **TP4 dense** | ~4× on the block/attention term (`DenseMode.tensor_parallel` already reserved) | per-family oracle + wall |
+| 5 | **Kernel efficiency** | expert tile 10.4→18 TF, hyper 5.8→12, gdn 0.93→4 | per-family TF and the wall |
+
+A phase that fails its gate twice is **stopped and reported**, not forced — the next phase still
+runs, because the phases are independent until the last.
