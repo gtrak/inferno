@@ -194,3 +194,28 @@ is the prime suspect, and it must be bisected before anything else is built on t
 resolve a regression — the T-sweep's stability threshold must be << 0.00053, not << 0.00106, and any
 phase that touches activation numerics (Phase 2's bf16 combine, Phase 3's bf16 products) now has half
 the room it thought it had.
+
+### Cheap-KLD experiment: the chunk-count shortcut is dead, the T shortcut needs a tool change
+
+Three runs on the Phase 1 tree, same base (`flashnext-bf16-base.kld`), 25 chunks:
+
+| run | result |
+|---|---|
+| T=66, 25 chunks | **KLD mean 0.06307** (wall 702 s) |
+| T=512, 25 chunks | refused: `T 512 is outside the plan's 1..=66 tokens per forward` |
+| T=4096, 25 chunks | same refusal, even with `INFERNO_CHUNK_TOKENS=4096` |
+
+**Finding 1 — fewer chunks is NOT a usable tripwire.** 25 chunks gives **0.06307** where 100 chunks
+gives **0.05515**: a 0.008 swing, which is 15x the 0.00053 margin. The WikiText chunks differ wildly
+(per-chunk KLD median 0.012, max 15), so any subset is a different measurement. **The KLD gate must
+stay at 100 chunks**, and my earlier "20-chunk smoke test" proposal is withdrawn on measurement.
+
+**Finding 2 — the T shortcut is blocked by the tool, not by physics.** `qualitygate`'s
+`limits.chunk_tokens` is **66** (the base's condition) and it bounds `--kld-t`, even though the engine
+loaded a 4,096-token plan happily ("forward arena 2,923,208,704 B at 4096 tokens"). So the 42 minutes
+are structural *as the tool is written*: the plan is sized at the base's T and T cannot exceed it.
+
+**The fix that pays**: decouple `--kld-t` from the plan's chunk bound in `qualitygate` (host-only Rust,
+no engine arithmetic), so the plan can be loaded at 4,096 while scoring the same 100 chunks and the
+same 25,500 rows. Expected: **~106 min of link becomes ~1.7 min**, i.e. the 42-minute check becomes
+~2-3 minutes, with the KLD value verified against the T=66 number before it is trusted.
