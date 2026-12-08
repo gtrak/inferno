@@ -786,3 +786,41 @@ hold the attention and hyper steps against when they are proposed: a per-layer c
 
 Harness: `tools/wallrun-flags.sh <name> [perfbench flags]` is `wallrun.sh`'s body with the flags
 passed through, so a non-default deployment is measured on the same ids, chunk and sample count.
+
+## M1 ANSWERED: the four links are INDEPENDENT — 26.7 GB/s aggregate, not 9.4 (`tools/bench/link_aggregate.cu`)
+
+**Four ranks, four flows, one wall clock.** `tools/bench/link_aggregate.cu`, `nvcc -O3 -arch=sm_120a
+-Xcompiler -pthread`, 20 samples per row, median, whole-box lock, box idle. Each rank's own mapped
+pinned host buffer read **in place** by a kernel is the tier's zero-copy path; the copy engine row is
+the tier's DMA path; the peer row is the product-exchange path (four flows in a ring).
+
+| pattern (4 ranks concurrent unless marked) | 2,768,896 B/rank | 67,108,864 B/rank |
+|---|---:|---:|
+| one rank only, own DRAM in place | 417.2 us, **6.64 GB/s** | 10,006.4 us, **6.71 GB/s** |
+| 4 x own DRAM in place | 419.0 us, 6.61 GB/s/rank, **26.43 agg** | 10,046.1 us, 6.68 GB/s/rank, **26.72 agg** |
+| 4 x own pinned -> own device (DMA) | 409.5 us, 6.76 GB/s/rank, **27.05 agg** | 9,331.0 us, 7.19 GB/s/rank, **28.77 agg** |
+| 4 x peer device memory (P2P ring) | 673.0 us, 4.11 GB/s/rank, **16.46 agg** | 16,552.6 us, 4.05 GB/s/rank, **16.22 agg** |
+
+**The links are independent, and the number is the same at a slab and at 64 MiB** (26.4 and 26.7
+GB/s), so it is the fabric's shape and not a size effect. Four ranks doing the same read one rank does
+alone each get **6.68 GB/s against that rank's 6.71** — the bifurcated x16 is four x4s, each
+delivering its own link, and the layer-split's wire claim is real:
+
+- **1.038 MB/token/rank at 6.68 GB/s = 155 us/token** (the design priced 165 at 6.3 GB/s), against
+  today's 3.01 MB/token on one link;
+- the 640 MiB residual handoff is 16.5 us/token at the measured 7.14 GB/s peer rate;
+- **P2P is not the same fabric as host↔device**: 4.05 GB/s per rank when all four exchange at once,
+  0.61x the local rate, 16.2 GB/s aggregate. Any *combine* therefore costs 2.5x what a local read of
+  the same bytes costs, which is the number to price an expert exchange against.
+
+**This corrects the TP4 conclusion in the two commits below, and does not change its verdict.**
+TP4's per-rank rate was 2.35 GB/s, and I read that as a shared uplink. It is not: pure DMA from
+pinned memory delivers **7.19 GB/s on all four ranks at once**. The 9.4 GB/s TP4 achieved is the
+**tier's assemble path** — three DDR4 touches per byte (page-cache read, write into the pinned bounce,
+DMA read of that bounce) — now running on four host threads at once instead of one. So TP4's
+regression decomposes into (a) the **4x byte multiplication**, which stands: four ranks each fetch the
+whole 3 MB/token route, and (b) an assembly path that runs four times in parallel on the host, which
+the campaign's Phase 2 (pinned cache read in place, two of the three touches removed) would fix.
+(a) is why TP4 cannot pay and (b) is why it looked worse than the arithmetic predicted. A four-card
+deployment still needs each rank to read a quarter of the experts, i.e. the layer-split (whole layers,
+local experts) or an EP combine — and the layer-split is the one whose reads are local.
