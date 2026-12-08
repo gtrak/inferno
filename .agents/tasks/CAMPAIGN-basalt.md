@@ -999,3 +999,31 @@ have fixed is TP4's *four-rank* assemble path, and on the assemble default this 
 5. **KV streaming** through the attention gather, after measuring random-block KV read latency.
 6. **Continuous batching**.
 7. TP4 decode + speculation.
+
+## The pinned tier is retired, and a measurement landmine was found (`b0d1627`)
+
+**The in-place read path is dead, measured in situ**: **255.7 s** of host block for one forward against
+24.95 s (**10.2x**), five consecutive forwards 257.8 / 287.5 / 286.8 / 286.7 / 286.9 s. It gathered
+**48.6 GB per forward at an achieved 0.19 GB/s — 35x under the 6.68 GB/s sequential probe**, which is
+the scattered-128-byte-row explanation confirmed on the real kernel. Against the 6.31 GB/s the
+single-rank assemble default already reaches, and with the read landing *inside* the product kernel
+where it has no compute to hide under, there is no wire win to be had.
+
+**The landmine — pinning host memory is self-poisoning on a 62 GB box.** The same binary and tier
+config, minutes apart, no environment:
+
+| default arm | median | t/s | `buff/cache` |
+|---|---:|---:|---:|
+| page cache **cold** (after a 49.8 GB pin) | 40,267.7 ms | **407** | 10 GB |
+| page cache **warm** | **25,012.1 ms** | **655** | 58 GB |
+
+So the 40.3 s I flagged as a stale binary was a **cold page cache**, and the cause was the previous arm
+having squeezed `buff/cache` from 56 GB to 10 GB. **Any experiment that pins tens of GB therefore
+poisons every measurement that follows it**, and the first request after a load is up to 60 % slower
+than the steady state. Rule for the rest of the campaign: after any host-memory experiment, warm the
+page cache (or measure `buff/cache` alongside the wall) before quoting a number.
+
+**What survives of the tiered cache**: the page cache already *is* L2 today (24,096 of 24,576 slabs are
+read from the mapping), so pinning does not add a level — it steals one. A small pinned staging buffer
+(three DDR4 touches -> one) is still defensible; a large one is not. **The real lever remains VRAM
+residency, i.e. fewer copies**, which is the arena's job.
