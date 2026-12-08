@@ -845,7 +845,8 @@ pub fn chunk_tokens_max() u32 {
 /// 13.294 ms/token on that id list; it is not a knob to turn up.
 pub const chunk_tokens_optimum: u32 = 1_024;
 
-/// The chunk the forward can afford out of `room_bytes` of free VRAM.
+/// The chunk the forward can afford out of `room_bytes` of free VRAM, when one
+/// forward **walk** covers `micro_batch_request` tokens (0 = the chunk itself).
 ///
 /// A search, not a division: the arena's total is monotone in the token bound
 /// (pinned by a test in `forward_arena.zig`) but not linear — the peak moves
@@ -854,17 +855,35 @@ pub const chunk_tokens_optimum: u32 = 1_024;
 /// then by one, and never return less than one token (a card that cannot hold
 /// one token is `vram_below_resident_set`'s finding, not a silent clamp).
 ///
+/// **The arena is the walk's, the PLE block's is the chunk's, and the two are
+/// searched together**: a micro-batched forward holds activations for `walk`
+/// tokens and runs the PLE block one `ple.run_tile_tokens` tile at a time, so the
+/// room a chunk needs is `arena(walkTokens(chunk, request)) +
+/// pleBlockGrowth(chunk)`. With a request of 0 the walk is the chunk and this is
+/// the shape it has always had.
+///
 /// **This is the room's ceiling, not the load path's choice**: what the forward
 /// runs is `min(this, chunk_tokens_optimum)`, because a wider chunk than the
 /// optimum measures *worse* (see that constant). `placeMeasured` keeps both
 /// numbers on the rank's record so the report can say which one decided the
 /// width.
-pub fn chunkForRoom(room_bytes: u64, layout: CombineLayout) u32 {
+pub fn chunkForRoom(
+    room_bytes: u64,
+    layout: CombineLayout,
+    micro_batch_request: u32,
+) u32 {
     assert(combineRows(layout) > 0);
+    assert(micro_batch_request <= chunk_tokens_max());
 
     const fits = struct {
-        fn at(room: u64, shape: CombineLayout, tokens: u32) bool {
-            return forwardBufferBytesAt(shape, tokens) +
+        fn at(
+            room: u64,
+            shape: CombineLayout,
+            request: u32,
+            tokens: u32,
+        ) bool {
+            const walk = walkTokens(tokens, request);
+            return forwardBufferBytesAt(shape, walk) +
                 pleBlockGrowth(tokens) <= room;
         }
     }.at;
@@ -874,15 +893,67 @@ pub fn chunkForRoom(room_bytes: u64, layout: CombineLayout) u32 {
         // Clamped, not `tokens + step`: an unclamped step walked past the bound
         // (4096 -> 4097) and tripped this function's own ceiling.
         const next = @min(bound, tokens + chunk_search_step);
-        if (!fits(room_bytes, layout, next)) break;
+        if (!fits(room_bytes, layout, micro_batch_request, next)) break;
         tokens = next;
     }
-    while (tokens < bound and fits(room_bytes, layout, tokens + 1)) {
+    while (tokens < bound and
+        fits(room_bytes, layout, micro_batch_request, tokens + 1))
+    {
         tokens += 1;
     }
     assert(tokens >= 1);
     assert(tokens <= bound);
     return tokens;
+}
+
+/// Tokens one forward **walk** covers: `chunk_tokens` unless a narrower width is
+/// pinned (0 = no pin).
+///
+/// **The forward arena is sized by this, not by the chunk.** The arena's
+/// per-token term is ~570 KB, so it is 9.93 GB at a 16,384-token chunk and 2.92 GB
+/// at a 4,096-token walk; it is live for exactly as many tokens as one walk of
+/// the layer stack covers, and walking the chunk in micro-batches sizes it to the
+/// walk (`DESIGN-layer-split.md` §6, PLAN v2 item 2). Everything the chunk
+/// *means* is unchanged, because the KV append, the mRoPE row and the GDN
+/// recurrence read `State.length`: a walk boundary is invisible to them as long
+/// as it lands on a `kernels/gdn.zig` chunk boundary, which every micro-batch
+/// this campaign tries does.
+///
+/// Clamped in the one direction that costs nothing: a request wider than the
+/// chunk walks the chunk.
+pub fn walkTokens(chunk_tokens: u32, request: u32) u32 {
+    assert(chunk_tokens >= 1);
+    assert(chunk_tokens <= chunk_tokens_max());
+
+    if (request == 0 or request > chunk_tokens) return chunk_tokens;
+    assert(request >= 1 and request <= chunk_tokens);
+    return request;
+}
+
+/// The walk width a chunk runs at, or the one refusal that width can be given: a
+/// walk narrower than the head's logits window.
+///
+/// **Why the window is the floor.** `forwardHeadBf16` runs the head once, over
+/// the forward's final walk, and writes that walk's last
+/// `min(walk, logits_rows)` rows into `state.logits`; the window a
+/// teacher-forced caller reads is the **chunk's** last `min(chunk, logits_rows)`
+/// rows. Unless the last walk is at least that wide, rows the logits surface
+/// promises are never computed. The campaign's micro-batches (2,730 and up) are
+/// all far wider than 66, so this only bounds an arm that walks below the
+/// window.
+pub fn microBatchFor(chunk_tokens: u32, request: u32) PlacementError!u32 {
+    assert(chunk_tokens >= 1);
+    assert(request <= chunk_tokens_max());
+
+    const walk = walkTokens(chunk_tokens, request);
+    const window = @min(chunk_tokens, forward_arena_module.logits_rows);
+    if (walk < window) {
+        return PlacementError.micro_batch_below_logits_window;
+    } else {
+        assert(walk >= window);
+    }
+    assert(walk >= 1 and walk <= chunk_tokens);
+    return walk;
 }
 
 /// Tokens `chunkForRoom` advances by while the coarse search is still fitting.
@@ -1249,6 +1320,9 @@ pub const RankQuery = struct {
     hot_slab_count: u32 = 0,
     /// Chunk to size the forward for; 0 derives it from `vram_bytes`.
     chunk_tokens: u32 = 0,
+    /// Tokens one forward walk covers; 0 walks the whole chunk. See
+    /// `MeasuredSet.micro_batch_tokens`.
+    micro_batch_tokens: u32 = 0,
 };
 
 /// What one rank ends up holding.
@@ -1281,6 +1355,12 @@ pub const RankPlacement = struct {
     /// measured optimum said not to. Kept so the report can say which of the
     /// two decided the width instead of implying the ceiling did.
     chunk_tokens_fitting: u32,
+    /// Tokens one forward **walk** covers: the number the forward arena and the
+    /// state reservation were sized by (`walkTokens`). Equal to `chunk_tokens`
+    /// when no micro-batch is pinned, which is the shape every plan before this
+    /// one had; below it, the chunk is walked in slices of this width and the
+    /// arena is this much smaller.
+    micro_batch_tokens: u32,
     /// Bytes beside the arena the forward's workspace needs at that chunk: the
     /// measured base plus the PLE block's growth over its 66-token baseline.
     workspace_bytes: u64,
@@ -1294,6 +1374,12 @@ pub const PlacementError = error{
     /// A caller-supplied chunk is zero or above `chunk_tokens_max()`: the
     /// PLE block cannot be built that wide, so it is a refusal and not a clamp.
     chunk_tokens_out_of_range,
+    /// A pinned micro-batch is narrower than the head's logits window
+    /// (`min(chunk, forward_arena.logits_rows)`) while the chunk is wider than
+    /// it. The head runs once, over the final walk of the chunk, and writes
+    /// that walk's rows into the window — so a walk narrower than the window
+    /// would promise a teacher-forced caller rows the forward never keeps.
+    micro_batch_below_logits_window,
     vram_below_resident_set,
     hot_slab_count_too_large,
     hot_slab_count_zero,
@@ -1413,6 +1499,12 @@ pub const MeasuredSet = struct {
     /// load path does. A non-zero value is a measurement input and is taken as
     /// given, so an arm can pin any width up to `chunk_tokens_max()`.
     chunk_tokens: u32 = 0,
+    /// Tokens one forward **walk** covers; 0 walks the whole chunk, which is the
+    /// shape every plan before the micro-batched arena had. A non-zero value
+    /// sizes the forward arena (and so the state reservation) to the micro-batch
+    /// and leaves the chunk — the caller-facing bound, the KV append, the GDN
+    /// recurrence — alone; see `walkTokens`. Clamped to the chunk.
+    micro_batch_tokens: u32 = 0,
     /// The layers this rank owns. The whole model for every mode but
     /// `layer_split`, so a caller that says nothing gets today's arithmetic
     /// byte for byte.
@@ -1462,7 +1554,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     const fitting = if (query.chunk_tokens > 0)
         query.chunk_tokens
     else if (query.vram_bytes > immovable)
-        chunkForRoom(query.vram_bytes - immovable, query.layout)
+        chunkForRoom(
+            query.vram_bytes - immovable,
+            query.layout,
+            query.micro_batch_tokens,
+        )
     else
         1;
     // **The room is a ceiling, not a target.** Past the measured optimum a
@@ -1483,10 +1579,16 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         assert(chunk >= 1 and chunk <= chunk_tokens_max());
     }
     const workspace = query.workspace_bytes + pleBlockGrowth(chunk);
+    // **The arena is sized by the walk, not by the chunk.** One forward holds
+    // activations for `micro` tokens and the state reservation is exactly that
+    // plan; the chunk is the bound a *caller* may ask for, and the forward
+    // walks it in slices of `micro`.
+    const micro = try microBatchFor(chunk, query.micro_batch_tokens);
+    assert(micro >= 1 and micro <= chunk);
     const state_bytes = stateBytesPerRankFor(
         query.context_tokens,
         query.layout,
-        chunk,
+        micro,
         query.range,
     );
     // Workspace and modules are both VRAM the rank must leave free: the hot
@@ -1521,9 +1623,9 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
                     layerStateBytesFor(query.context_tokens, query.range),
                     query.context_tokens,
                     ropeStateBytes(query.context_tokens),
-                    forwardBufferBytesAt(query.layout, chunk),
-                    chunk,
-                    forwardPerToken(query.layout, chunk),
+                    forwardBufferBytesAt(query.layout, micro),
+                    micro,
+                    forwardPerToken(query.layout, micro),
                     workspace,
                     query.modules_bytes,
                 },
@@ -1571,6 +1673,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         .tier_bytes = @as(u64, cold) * stride,
         .chunk_tokens = chunk,
         .chunk_tokens_fitting = fitting,
+        .micro_batch_tokens = micro,
         .workspace_bytes = workspace,
         .layout = query.layout,
     };
@@ -1597,6 +1700,7 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
         else
             hot_slab_preferred,
         .chunk_tokens = query.chunk_tokens,
+        .micro_batch_tokens = query.micro_batch_tokens,
     });
 }
 
@@ -2332,7 +2436,7 @@ test "the chunk the load runs is the measured optimum, not the widest that fits"
     // the one authority on the widest forward.
     try std.testing.expectEqual(
         chunk_tokens_max(),
-        chunkForRoom(1 << 40, CombineLayout.expert),
+        chunkForRoom(1 << 40, CombineLayout.expert, 0),
     );
     // A card too small for the optimum runs what it affords, and the two
     // numbers are one: the card, not the optimum, decided that width.
@@ -2368,6 +2472,90 @@ test "the chunk the load runs is the measured optimum, not the widest that fits"
         .chunk_tokens = chunk_tokens_optimum * 4,
     });
     try std.testing.expectEqual(chunk_tokens_optimum * 4, pinned.chunk_tokens);
+}
+
+test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning" {
+    // **The campaign's largest single VRAM win, stated as arithmetic.** The
+    // forward arena's per-token term is ~570 KB, so at a 16,384-token chunk it is
+    // 9.93 GB — 14 % of a card's 15.38 GB usable budget once the weights are paid
+    // — and the expert tier gets what is left. Walking that same chunk in
+    // micro-batches sizes the arena to the walk instead, and every byte the arena
+    // gives back is a byte the expert tier can keep resident.
+    const layout = CombineLayout.slot;
+    const chunk: u32 = 16_384;
+    // The control: no pin, one walk per forward, today's shape byte for byte.
+    try std.testing.expectEqual(chunk, walkTokens(chunk, 0));
+    try std.testing.expectEqual(chunk, try microBatchFor(chunk, 0));
+    // The arms, 16,384 / m for m = 1, 2, 4, 6 (m = 6 rounded up to the next
+    // multiple of 64 so no walk boundary lands inside a `gdn.chunk_size`).
+    const arms = [_]struct { walk: u32, arena: u64 }{
+        .{ .walk = chunk, .arena = 9_930_055_680 },
+        .{ .walk = 8_192, .arena = 5_252_358_144 },
+        .{ .walk = 4_096, .arena = 2_923_208_704 },
+        .{ .walk = 2_752, .arena = 2_158_960_640 },
+    };
+    for (arms) |arm| {
+        try std.testing.expectEqual(arm.walk, try microBatchFor(chunk, arm.walk));
+        try std.testing.expectEqual(arm.arena, forwardBufferBytesAt(layout, arm.walk));
+    }
+    // 3.4x smaller at m = 4 and 4.6x at m = 6, which is the 7 GB/card the plan
+    // is buying.
+    const whole = arms[0].arena;
+    try std.testing.expect(whole / arms[2].arena >= 3);
+    try std.testing.expect((whole - arms[2].arena) > 7_000_000_000);
+    try std.testing.expect((whole - arms[3].arena) > 7_700_000_000);
+    // The slope falls too, because the arena's *fixed* part (the logits window,
+    // the gather union, the tiled expert product) stops being amortised over a
+    // huge chunk: 892,928 B/token at today's 1,024-token default chunk against
+    // 565,248 at the 4,096-token walk.
+    try std.testing.expectEqual(@as(u64, 892_928), forwardPerToken(layout, 1_024));
+    try std.testing.expectEqual(@as(u64, 565_248), forwardPerToken(layout, 4_096));
+    try std.testing.expect(forwardPerToken(layout, 1_024) > forwardPerToken(layout, 4_096));
+
+    // **The walk rules.** A request wider than the chunk walks the chunk (no
+    // window cost), and a walk below the head's logits window is refused by name
+    // while the chunk is wider than the window.
+    try std.testing.expectEqual(chunk, walkTokens(chunk, 65_536));
+    try std.testing.expectEqual(@as(u32, 4_096), walkTokens(4_096, 65_536));
+    try std.testing.expectEqual(@as(u32, 66), try microBatchFor(16_384, 66));
+    try std.testing.expectError(
+        PlacementError.micro_batch_below_logits_window,
+        microBatchFor(chunk, 32),
+    );
+    // The floor is `min(chunk, the window)`, so a narrow chunk's floor is its
+    // own width — and a one-token chunk (a decode step) walks one token.
+    try std.testing.expectEqual(@as(u32, 16), try microBatchFor(16, 16));
+    try std.testing.expectError(
+        PlacementError.micro_batch_below_logits_window,
+        microBatchFor(16, 1),
+    );
+    try std.testing.expectEqual(@as(u32, 1), try microBatchFor(1, 1));
+
+    // **The same geometry still reserves correctly at the other contexts the
+    // campaign quotes.** The state reservation is the walk's plan at every
+    // context, and it is the *chunk's* only when no micro-batch is pinned.
+    for ([_]u32{ 4_096, 262_144 }) |context| {
+        const wide = try microBatchFor(chunk, 0);
+        try std.testing.expectEqual(
+            stateBytesPerRankFor(context, layout, chunk, whole_range),
+            stateBytesPerRankFor(context, layout, wide, whole_range),
+        );
+        const quarter = try microBatchFor(chunk, 4_096);
+        try std.testing.expectEqual(
+            layerStateBytes(context) + ropeStateBytes(context) +
+                forwardBufferBytesAt(layout, 4_096),
+            stateBytesPerRankFor(context, layout, quarter, whole_range),
+        );
+        try std.testing.expect(
+            stateBytesPerRankFor(context, layout, quarter, whole_range) <
+                stateBytesPerRankFor(context, layout, wide, whole_range),
+        );
+        // And a chunk of 4,096 cannot walk wider than itself.
+        try std.testing.expectEqual(
+            @min(@as(u32, 4_096), context),
+            walkTokens(@min(@as(u32, 4_096), context), 4_096),
+        );
+    }
 }
 
 test "a rank another tenant loaded gets a smaller forward, and never more slabs" {
@@ -2942,7 +3130,7 @@ test "each layout's forward region is a whole number of pages" {
         // The chunk a card with 2 GiB of forward room affords is the shape the
         // property is checked at: any chunk would do, and this one is a real
         // one from `chunkForRoom`'s search.
-        const chunk = chunkForRoom(2 << 30, layout);
+        const chunk = chunkForRoom(2 << 30, layout, 0);
         try std.testing.expect(chunk > 0);
         const bytes = forwardBufferBytesAt(layout, chunk);
         try std.testing.expect(bytes > 0);

@@ -564,6 +564,7 @@ pub const State = struct {
             plan,
             config.max_position_embeddings,
             tokens_max,
+            tokens_max,
             // The fixture forward computes every expert and the expert-parallel
             // gather addresses a peer's product by expert id, so its combine
             // buffer is the one shape that serves both.
@@ -573,10 +574,17 @@ pub const State = struct {
         );
     }
 
-    /// Allocates the same buffers under an explicit context, token bound, layer
-    /// scope and — for the real path — a region of the load session's arena to
-    /// carve them out of. One sizing formula: the shapes come from `config`
-    /// either way, and only the source of the bytes differs.
+    /// Allocates the same buffers under an explicit context, **walk** width,
+    /// chunk, layer scope and — for the real path — a region of the load
+    /// session's arena to carve them out of. One sizing formula: the shapes come
+    /// from `config` either way, and only the source of the bytes differs.
+    ///
+    /// **`token_bound` is the walk, not the chunk.** Every forward buffer below
+    /// is `[tokens, ...]` for `tokens <= token_bound`, so this is the number the
+    /// forward arena is sized by and the number the model's `forward` slices a
+    /// chunk into; `chunk_tokens` is what a caller may ask for, and it only
+    /// decides the words this function prints (`forward_arena.zig`'s claims are
+    /// all walk-scoped). The two are equal when no micro-batch is pinned.
     pub fn initScoped(
         allocator: std.mem.Allocator,
         queue: *cuda_context.Stream,
@@ -584,6 +592,7 @@ pub const State = struct {
         plan: plan_module.Plan,
         context_tokens: u32,
         token_bound: u32,
+        chunk_tokens: u32,
         combine_layout: CombineLayout,
         scope: Scope,
         carve: ?Carve,
@@ -592,6 +601,7 @@ pub const State = struct {
         assert(plan.layer_count == config.num_hidden_layers);
         assert(context_tokens > 0);
         assert(token_bound > 0);
+        assert(chunk_tokens >= token_bound);
         assert(combine_layout.rows(
             config.num_experts,
             config.num_experts_per_tok,
@@ -762,7 +772,9 @@ pub const State = struct {
             // it — so state it with the reason here. A 1,024-token arena read as
             // "the card ran out" is the assumption stage 84 retired (4,096 is
             // 3.3 % *worse* per token than 1,024).
-            const width_reason: []const u8 = if (token_bound == placement.chunk_tokens_optimum)
+            const width_reason: []const u8 = if (token_bound < chunk_tokens)
+                "a micro-batch of a wider chunk, so the arena is the walk's"
+            else if (token_bound == placement.chunk_tokens_optimum)
                 "the measured throughput optimum, not the ceiling"
             else if (token_bound < placement.chunk_tokens_optimum)
                 "narrower than the measured optimum"
@@ -772,15 +784,16 @@ pub const State = struct {
             // block is opened for `ple.run_tile_tokens` and the forward walks a
             // wider chunk in tiles of that width, so the term **stops growing**
             // at the tile and a per-token slope quoted past it would be a lie.
-            const ple_growth: u64 = placement.pleBlockGrowth(token_bound);
+            const ple_growth: u64 = placement.pleBlockGrowth(chunk_tokens);
             std.debug.print(
-                "loaded: forward arena: {d} B at {d} tokens ({s}; ceiling {d}), " ++
-                    "{d} B/token, saturating: {d} B once; PLE block +{d} B at " ++
-                    "this chunk -> {d} B/token of forward scratch, of the {d} B " ++
-                    "state carve\n",
+                "loaded: forward arena: {d} B at a {d}-token walk of a {d}-token " ++
+                    "chunk ({s}; ceiling {d}), {d} B/token, saturating: {d} B " ++
+                    "once; PLE block +{d} B at this chunk -> {d} B/token of " ++
+                    "forward scratch, of the {d} B state carve\n",
                 .{
                     state.forward.total,
                     token_bound,
+                    chunk_tokens,
                     width_reason,
                     placement.chunk_tokens_max(),
                     slope,

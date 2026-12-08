@@ -770,3 +770,90 @@ test "a chunked prefill lands at absolute positions and carries the recurrence" 
     assert(recurrent_signal > 0.0);
     try std.testing.expect(recurrent_error <= 1.0e-4 * recurrent_signal);
 }
+
+// **The micro-batched arena.** `mem/placement.zig`'s `walkTokens` sizes the
+// forward's scratch by a *walk* narrower than the chunk and `exec.Model.forward`
+// slices the chunk into it. The mechanism has one invariant that no tolerance
+// can stand in for: a sliced walk must be the **same launches** as one `forward`
+// per slice — same absolute positions, same KV rows, same recurrences, same
+// logits bits — because the slice loop is the only thing that makes the chunk
+// and the arena two different numbers.
+//
+// What this test deliberately does **not** claim: that a sliced walk equals one
+// wide walk. That is the sibling test above (a chunk boundary reassociates the
+// delta-rule decay products, so it is a band, not bits), and on the real
+// checkpoint a micro-batch is bit-identical to another micro-batch width only
+// while both widths preserve the kernels' tilings — 8,192 and 4,096 both do
+// (measured on the real checkpoint, `CAMPAIGN-basalt.md`).
+test "a chunk walked in micro-batches is one forward per slice, bit for bit" {
+    const allocator = std.testing.allocator;
+    var golden = try Golden.open(allocator);
+    defer golden.close();
+    var model: exec.Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+
+    const prompt = golden.prompt;
+    const rows: u32 = @intCast(prompt.len);
+    // A quarter of the prompt, so the chunk is walked in four slices.
+    const slice: u32 = rows / 4;
+    assert(slice >= 2 and slice * 4 == rows);
+    // The fixture state is sized for the tiny plan's own bound (64 tokens),
+    // wider than this prompt, so the numbers are read rather than assumed.
+    const walk_saved = model.state.tokens_max;
+    const chunk_saved = model.chunk_tokens;
+    assert(walk_saved >= rows);
+    assert(chunk_saved == walk_saved);
+
+    // 1. The chunk, walked in four slices inside one call. The chunk is four
+    //    times the walk, so `forward` runs the loop and the head once.
+    try model.reset();
+    model.chunk_tokens = rows;
+    model.state.tokens_max = slice;
+    try model.forward(prompt);
+    assert(model.state.length == rows);
+    assert(model.state.tokens_max == slice);
+    var sliced = try PrefillEvidence.capture(allocator, &model, rows, slice - 1);
+    defer sliced.deinit();
+    // 2. The same four slices as four `forward` calls: the shape the slicing
+    //    has to reproduce, and the arithmetic the loaded path's chunked prefill
+    //    already uses.
+    try model.reset();
+    var piece: u32 = 0;
+    while (piece < rows) : (piece += slice) {
+        try model.forward(prompt[piece..][0..slice]);
+    }
+    assert(model.state.length == rows);
+    var split_calls = try PrefillEvidence.capture(allocator, &model, rows, slice - 1);
+    defer split_calls.deinit();
+
+    // The logits row of the sequence's last position, by bits.
+    const logits_at = firstDifference(sliced.logits, split_calls.logits);
+    try std.testing.expect(logits_at == null);
+    // Every KV row, and the GDN recurrent state, by bits.
+    try std.testing.expectEqualSlices(u8, split_calls.keys, sliced.keys);
+    try std.testing.expectEqualSlices(f32, split_calls.recurrent, sliced.recurrent);
+
+    // 3. And the number the campaign actually wants: the sliced walk against
+    //    one wide walk. Printed, not gated — the sibling test owns that band.
+    model.state.tokens_max = walk_saved;
+    model.chunk_tokens = chunk_saved;
+    try model.reset();
+    try model.forward(prompt);
+    var whole = try PrefillEvidence.capture(allocator, &model, rows, rows - 1);
+    defer whole.deinit();
+    model.chunk_tokens = chunk_saved;
+    std.debug.print(
+        "micro-batched walk ({d} in {d}-token slices): last-row logits relative " ++
+            "delta {e:.3} against one wide walk, argmax {d} vs {d}; the sliced " ++
+            "and per-slice forms agree bit for bit\n",
+        .{
+            rows,
+            slice,
+            relativeDelta(sliced.logits, whole.logits),
+            argmaxOf(sliced.logits),
+            argmaxOf(whole.logits),
+        },
+    );
+    assert(model.chunk_tokens == chunk_saved);
+}

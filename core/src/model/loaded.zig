@@ -121,33 +121,62 @@ const bf16_bytes: u64 = 2;
 /// refusing the name.
 const head_gather_audit_variable = "INFERNO_HEAD_GATHER_AUDIT";
 
-/// Tokens one forward of this model may cover.
+/// The two token bounds one rank's plan carries: the **chunk** one forward call
+/// accepts, and the **walk** the forward arena is sized by.
+const ForwardBounds = struct {
+    /// Tokens one `forward` may be asked for. The KV append, the mRoPE row and
+    /// the GDN recurrence are indexed by absolute position, so this is what a
+    /// caller walks a prompt in.
+    chunk_tokens: u32,
+    /// Tokens one walk of the layer stack covers: what the state's forward
+    /// buffers are and what `exec.Model.forward` slices the chunk into. Equal to
+    /// `chunk_tokens` unless the load pinned a micro-batch.
+    walk_tokens: u32,
+};
+
+/// The chunk and the walk this model's plan decided.
 ///
 /// **Derived at load from this rank's measured free VRAM**, not chosen here:
 /// `placement.placeMeasured` searches for the widest chunk the card's room
-/// carries and then caps it at the measured throughput optimum
-/// (`placement.chunk_tokens_optimum`, stage 84), and carries the result on the
-/// rank's record, so the state's token bound, the reservation the arena was
-/// carved out of and the chunk the forward runs are one number. It was a
-/// 66-token constant while the per-token term was 7.06 MiB, then 448 from the
-/// old scratch budget; both were constants because the reservation could not
-/// ask the card.
+/// carries, caps it at the measured throughput optimum
+/// (`placement.chunk_tokens_optimum`, stage 84) and sizes the arena by the walk
+/// (`placement.walkTokens`), carrying both on the rank's record — so the state's
+/// token bound, the reservation the arena was carved out of and the slice the
+/// forward walks are one number each, and they cannot disagree. The chunk was a
+/// 66-token constant while the per-token term was 7.06 MiB, then 448 from the old
+/// scratch budget; both were constants because the reservation could not ask the
+/// card.
 ///
-/// The head pass chunks by this number rather than by the caller's id count,
-/// and its logits are bit-identical either way (pinned in
+/// The head pass chunks by the caller's id count (the ABI caps that at
+/// `chunk_tokens`), and its logits are bit-identical either way (pinned in
 /// `host/tests/real_logits.rs`).
-fn tokenBound(plan: *const load_api.Session, rank: u32) !u32 {
+fn forwardBounds(plan: *const load_api.Session, rank: u32) !ForwardBounds {
     assert(rank < shard.rank_count);
     assert(plan.context_tokens > 0);
 
     const shards = plan.shards orelse return BindError.NotPlanned;
-    const bound = shards.ranks[rank].placement.chunk_tokens;
-    if (bound == 0 or bound > placement.chunk_tokens_max()) {
+    const record = shards.ranks[rank].placement;
+    if (record.chunk_tokens == 0 or
+        record.chunk_tokens > placement.chunk_tokens_max())
+    {
         return BindError.StateNotReserved;
     } else {
-        assert(bound > 0 and bound <= placement.chunk_tokens_max());
+        assert(record.chunk_tokens >= 1);
     }
-    return bound;
+    // The walk is the arena's, and a plan that carries none is a reservation
+    // this forward cannot spend.
+    if (record.micro_batch_tokens == 0 or
+        record.micro_batch_tokens > record.chunk_tokens)
+    {
+        return BindError.StateNotReserved;
+    } else {
+        assert(record.micro_batch_tokens >= 1);
+    }
+    assert(record.micro_batch_tokens <= record.chunk_tokens);
+    return .{
+        .chunk_tokens = record.chunk_tokens,
+        .walk_tokens = record.micro_batch_tokens,
+    };
 }
 
 /// The ceiling on one forward's token bound: what a stack array sized for
@@ -438,7 +467,7 @@ pub const PrefillLimits = extern struct {
     context_tokens: u32,
     /// Logits values per row.
     vocab: u32,
-    /// The widest forward the plan runs at all: `State.tokens_max`, the chunk
+    /// The widest forward the plan runs at all: `Model.chunk_tokens`, the chunk
     /// the load derived from the cards' room. `chunk_tokens` bounds a prompt
     /// walk that wants every row of one forward; above it the forward is
     /// accepted and its rows arrive in `chunk_tokens`-row bands, which is what
@@ -2846,13 +2875,15 @@ pub const Model = struct {
         // router slot. An expert-parallel plan addresses them by expert id.
         const combine_layout =
             placement.CombineLayout.forMode(shards.mode);
+        const bounds = try forwardBounds(self.plan, self.rank);
         try self.exec_model.initLoaded(
             std.heap.page_allocator,
             config,
             self.session,
             loaded,
             self.plan.context_tokens,
-            try tokenBound(self.plan, self.rank),
+            bounds.walk_tokens,
+            bounds.chunk_tokens,
             combine_layout,
             viewOf(self.arena, rank.state_offset, reserved),
             // The whole decoder stack: every layer of the plan holds its
@@ -5357,16 +5388,18 @@ pub const Model = struct {
         report: *ForwardReport,
     ) !void {
         assert(ids.len > 0);
-        // A chunk wider than the state was carved for is a **refusal by name**,
-        // not an assertion: this body is reachable from the C ABI (`count` is
-        // checked at the entry, and this is the same check one level in), and a
-        // panic here aborts the Rust server instead of returning a code.
-        // `token_bound_max` is derived from the platform ceiling, so the
-        // conversion array below cannot be the thing that refuses (I-118).
-        if (ids.len > self.exec_model.state.tokens_max) {
+        // A chunk wider than the plan decided is a **refusal by name**, not an
+        // assertion: this body is reachable from the C ABI (`count` is checked at
+        // the entry, and this is the same check one level in), and a panic here
+        // aborts the Rust server instead of returning a code. The bound is the
+        // **chunk**; the walk below it is the arena's and `exec.forward` slices
+        // the chunk into it. `token_bound_max` is derived from the platform
+        // ceiling, so the conversion array below cannot be the thing that
+        // refuses (I-118).
+        if (ids.len > self.exec_model.chunk_tokens) {
             return BindError.OutOfRange;
         } else {
-            assert(ids.len <= self.exec_model.state.tokens_max);
+            assert(ids.len <= self.exec_model.chunk_tokens);
         }
         // Past the KV arena there is no row to append, and the forward's own
         // bound is an assertion: a chunked prefill that walked off the end of
@@ -5399,7 +5432,7 @@ pub const Model = struct {
         // `tokens_max <= token_bound_max`, so the array holds any chunk the
         // forward accepts. No allocation after init.
         assert(ids.len <= token_bound_max);
-        assert(ids.len <= self.exec_model.state.tokens_max);
+        assert(ids.len <= self.exec_model.chunk_tokens);
         var sequence: [token_bound_max]i64 = undefined;
         for (ids, 0..) |id, index| {
             if (id >= self.vocab) {
@@ -5622,7 +5655,7 @@ pub const Model = struct {
         }
         try self.resetState();
         var timer = std.time.Timer.start() catch return BindError.Driver;
-        const chunk_max: usize = self.exec_model.state.tokens_max;
+        const chunk_max: usize = self.exec_model.chunk_tokens;
         var done: usize = 0;
         var chunks: u32 = 0;
         var last_take: usize = 0;
@@ -11011,14 +11044,14 @@ pub export fn inferno_model_forward_loaded(
     const self = model orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
-    if (count == 0 or count > self.exec_model.state.tokens_max) {
+    if (count == 0 or count > self.exec_model.chunk_tokens) {
         return code_out_of_range;
     } else {
         assert(count > 0);
-        // The state's own bound cannot exceed the array the forward converts
-        // the ids into: `tokenBound` refuses a plan chunk above
+        // The chunk cannot exceed the array the forward converts the ids into:
+        // `forwardBounds` refuses a plan chunk above
         // `placement.chunk_tokens_max()`, and `token_bound_max` *is* that.
-        assert(self.exec_model.state.tokens_max <= token_bound_max);
+        assert(self.exec_model.chunk_tokens <= token_bound_max);
     }
     setCurrentFor(self) catch return code_device;
     self.runForwardLoaded(source[0..count], summary) catch |err| {
@@ -11059,6 +11092,10 @@ pub export fn inferno_model_forward_logits_loaded(
     const logits_out = out orelse return code_invalid_argument;
     const summary = report orelse return code_invalid_argument;
     const source = ids orelse return code_invalid_argument;
+    // **The banded surface is the walk's, not the chunk's.** Every band re-reads
+    // the head over the forward's own final `stream_bf16`, which holds one walk's
+    // rows: a chunk wider than the walk has already overwritten the earlier
+    // slices, so a caller is refused rather than handed another slice's rows.
     if (count == 0 or count > self.exec_model.state.tokens_max) {
         return code_out_of_range;
     } else {
@@ -11133,12 +11170,12 @@ pub export fn inferno_model_prefill_limits_loaded(
     // that number with the result.
     limits.* = .{
         .chunk_tokens = @min(
-            self.exec_model.state.tokens_max,
+            self.exec_model.chunk_tokens,
             forward_arena.logits_rows,
         ),
         .context_tokens = self.exec_model.state.arena_length,
         .vocab = self.vocab,
-        .chunk_tokens_max = self.exec_model.state.tokens_max,
+        .chunk_tokens_max = self.exec_model.chunk_tokens,
     };
     if (limits.chunk_tokens == 0 or limits.context_tokens == 0 or
         limits.vocab == 0 or limits.chunk_tokens_max < limits.chunk_tokens)
@@ -11529,6 +11566,7 @@ test "the state grid holds at every context, not at two endpoints" {
                 config,
                 plan,
                 tokens,
+                record.micro_batch_tokens,
                 bound,
                 layout,
                 .{ .first = 0, .count = placement.layer_count },
@@ -11738,9 +11776,10 @@ test "a forward one token past the state's bound is a refusal code, never a pani
     var ids: [token_bound_max + 1]u32 = undefined;
     for (&ids, 0..) |*id, index| id.* = @intCast(index % 7 + 1);
 
-    // (1) A state carved for 1,024 refuses 1,025 by name, with the code the ABI
-    // already answers for a count it cannot serve.
-    model.exec_model.state.tokens_max = 1024;
+    // (1) A plan whose chunk is 1,024 refuses 1,025 by name, with the code the
+    // ABI already answers for a count it cannot serve. The bound is the chunk,
+    // not the walk: the forward slices a chunk into the arena's own width.
+    model.exec_model.chunk_tokens = 1024;
     try std.testing.expectEqual(
         code_out_of_range,
         inferno_model_forward_loaded(
@@ -11750,9 +11789,9 @@ test "a forward one token past the state's bound is a refusal code, never a pani
             &report,
         ),
     );
-    // (2) A state at the platform ceiling refuses one past it, so the ceiling
+    // (2) A plan at the platform ceiling refuses one past it, so the ceiling
     // is the plan's derived bound and not a second, smaller number.
-    model.exec_model.state.tokens_max = token_bound_max;
+    model.exec_model.chunk_tokens = token_bound_max;
     try std.testing.expectEqual(
         code_out_of_range,
         inferno_model_forward_loaded(

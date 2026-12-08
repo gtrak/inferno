@@ -1811,6 +1811,7 @@ pub fn plan(
     const subject = &loaded.manifest;
     const hot_request = try hotSlabRequest();
     const chunk_request = try chunkRequest();
+    const micro_batch_request = try microBatchRequest();
     // The width is printed at load whether it was derived or pinned: the arena
     // bytes, the chunk and the reason are one statement, so a number in a
     // report can always be traced to the arm that produced it.
@@ -1825,6 +1826,20 @@ pub fn plan(
         std.debug.print(
             "shard plan: INFERNO_CHUNK_TOKENS={d} pins the chunk (ceiling {d})\n",
             .{ chunk_request, placement.chunk_tokens_max() },
+        );
+    }
+    if (micro_batch_request == 0) {
+        std.debug.print(
+            "shard plan: one forward walk covers the whole chunk, so the arena " ++
+                "is the chunk's; INFERNO_MICRO_BATCH=N sizes it to an N-token " ++
+                "walk instead (the chunk keeps its meaning)\n",
+            .{},
+        );
+    } else {
+        std.debug.print(
+            "shard plan: INFERNO_MICRO_BATCH={d} sizes the forward arena to a " ++
+                "{d}-token walk\n",
+            .{ micro_batch_request, micro_batch_request },
         );
     }
     const hot_split = switch (hot_request) {
@@ -1893,6 +1908,7 @@ pub fn plan(
             mode,
             hot_request,
             chunk_request,
+            micro_batch_request,
         );
         ready += 1;
     }
@@ -2003,6 +2019,29 @@ fn chunkRequest() !u32 {
     return value;
 }
 
+/// `INFERNO_MICRO_BATCH`: how many tokens one forward **walk** covers, when a
+/// measurement needs a micro-batched arena.
+///
+/// Unset (or `0`) walks the whole chunk, which is the shape every plan before
+/// the micro-batched arena had and is still the default: the arena is then
+/// `forwardBufferBytesAt(chunk)`. `N` sizes the arena — and the state
+/// reservation — to a walk of `N` tokens and leaves the chunk alone: the KV
+/// append, the mRoPE row and the GDN recurrence read `State.length`, so the
+/// chunk's own meaning does not move (see `placement.walkTokens`). A value above
+/// the chunk walks the chunk; a value below the head's logits window is refused
+/// by `placement.microBatchFor`, because the head runs over the final walk.
+///
+/// It exists because the arena's per-token term (~570 KB) is the largest single
+/// item on the card's forward budget: 9.93 GB at a 16,384-token chunk against
+/// 2.92 GB for a 4,096-token walk, and every byte of the difference is expert
+/// residency (`DESIGN-layer-split.md` §6, PLAN v2 item 2).
+fn microBatchRequest() !u32 {
+    const text = std.posix.getenv("INFERNO_MICRO_BATCH") orelse return 0;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.MicroBatchOverrideInvalid;
+    return value;
+}
+
 /// Sizes one rank: account, then let the placement decide hot against cold.
 fn planRank(
     allocator: std.mem.Allocator,
@@ -2015,6 +2054,7 @@ fn planRank(
     mode: placement.DenseMode,
     hot_request: HotRequest,
     chunk_request: u32,
+    micro_batch_request: u32,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
@@ -2066,6 +2106,9 @@ fn planRank(
         // the PLE block's capacity ceiling can refuse it); 0 is the derivation
         // capped at the measured optimum.
         .chunk_tokens = chunk_request,
+        // A pinned micro-batch sizes the arena to the walk. 0 is the chunk,
+        // i.e. one walk per forward.
+        .micro_batch_tokens = micro_batch_request,
         // **The range is what a layer split divides.** Every other mode sizes
         // itself for the whole model (the same arithmetic as before, byte for
         // byte), and a layer split sizes itself for the layers it owns: its KV
@@ -2265,9 +2308,13 @@ fn renderRank(
         "the measured throughput optimum, not the ceiling"
     else
         "room-limited, below the optimum";
+    // **The arena is the walk's**, so both numbers are printed: the chunk is
+    // what a caller may ask for and what the KV append, the mRoPE row and the
+    // GDN recurrence are indexed by, and the walk is what the forward's scratch
+    // is sized by. Equal unless `INFERNO_MICRO_BATCH` pinned a narrower walk.
     try writer.print(
         "    chunk: {d} of {d} tokens the card affords ({s}; ceiling {d}), " ++
-            "scratch {d} B, free {d} B\n",
+            "scratch {d} B at a {d}-token walk, free {d} B\n",
         .{
             record.chunk_tokens,
             record.chunk_tokens_fitting,
@@ -2275,8 +2322,9 @@ fn renderRank(
             placement.chunk_tokens_max(),
             placement.forwardBufferBytesAt(
                 placement.CombineLayout.forMode(subject.mode),
-                record.chunk_tokens,
+                record.micro_batch_tokens,
             ),
+            record.micro_batch_tokens,
             record.vram_bytes,
         },
     );

@@ -1432,6 +1432,16 @@ pub const Model = struct {
     owns_context: bool,
     weights: Weights,
     state: state_module.State,
+    /// Tokens one `forward` call accepts: the **chunk**.
+    ///
+    /// The state's forward buffers are the **walk** (`state.tokens_max`), so a
+    /// chunk wider than the walk is sliced by `forward` and every slice runs the
+    /// whole graph from embed to the layer walk. The chunk is still what the KV
+    /// append, the mRoPE row and the GDN recurrence are indexed by, because
+    /// `State.length` carries the absolute position across the slices. Equal to
+    /// `state.tokens_max` when no micro-batch is pinned (every plan before the
+    /// micro-batched arena).
+    chunk_tokens: u32,
     /// The BF16 GEMV module: the real checkpoint's projections. The tiny path's
     /// projections go through `ple.project`'s f32 matmul instead.
     gemv_kernels: gemv.Kernels,
@@ -1653,6 +1663,7 @@ pub const Model = struct {
         loaded: Loaded,
         context_tokens: u32,
         token_bound: u32,
+        chunk_tokens: u32,
         combine_layout: state_module.CombineLayout,
         state_region: cuda_context.DeviceBuffer,
         scope: state_module.Scope,
@@ -1660,6 +1671,7 @@ pub const Model = struct {
         assert(config.num_hidden_layers > 0);
         assert(context_tokens > 0);
         assert(token_bound > 0);
+        assert(chunk_tokens >= token_bound);
         assert(allocator.vtable != undefined);
         assert(combine_layout.rows(
             config.num_experts,
@@ -1681,6 +1693,7 @@ pub const Model = struct {
             .owns_context = false,
             .weights = .{ .loaded = loaded },
             .state = undefined,
+            .chunk_tokens = chunk_tokens,
             .gemv_kernels = undefined,
             .glue_kernels = undefined,
             .elementwise_kernels = undefined,
@@ -1737,6 +1750,7 @@ pub const Model = struct {
             plan,
             context_tokens,
             token_bound,
+            chunk_tokens,
             combine_layout,
             scope,
             .{ .buffer = state_region },
@@ -1832,6 +1846,9 @@ pub const Model = struct {
             .owns_context = true,
             .weights = undefined,
             .state = undefined,
+            // The tiny fixture runs one walk per forward, so the chunk and the
+            // walk are the same number (`state`'s own bound is `tokens_max`).
+            .chunk_tokens = state_module.tokens_max,
             .gemv_kernels = undefined,
             .glue_kernels = undefined,
             .elementwise_kernels = undefined,
@@ -2467,16 +2484,29 @@ pub const Model = struct {
         self.id_stream.reset();
     }
 
-    /// One forward over `ids`, writing the logits of every row.
+    /// One forward over `ids`, writing the logits of the chunk's last rows.
     ///
     /// The one forward for either weight source: the embedding gather, the
     /// decoder-layer walk, the final mixer and `lm_head`. A loaded source walks
     /// the layers `Loaded` bound, so a layer that was never bound refuses by
     /// name (`error.LayerNotBound`) instead of being skipped.
+    ///
+    /// **A chunk wider than the walk is walked in micro-batches.** The forward
+    /// arena is sized by `state.tokens_max` — the walk — and this loop is the
+    /// only place a chunk wider than it exists: each slice runs the whole graph
+    /// (`forwardSlice`) over the next `walk` tokens and `State.length` advances,
+    /// so the KV append, the mRoPE row and the GDN recurrence see the absolute
+    /// positions the same forward would have given them. The head runs once,
+    /// over the final slice, which is the only slice holding the chunk's last
+    /// rows; `placement.microBatchFor` refuses a walk narrower than the head's
+    /// window, so that slice always carries the whole window. With one walk per
+    /// forward (no micro-batch pinned) this is the body it always was.
     pub fn forward(self: *Model, ids: []const i64) !void {
         const tokens: u32 = @intCast(ids.len);
+        const walk: u32 = self.state.tokens_max;
         assert(tokens > 0);
-        assert(tokens <= self.state.tokens_max);
+        assert(tokens <= self.chunk_tokens);
+        assert(walk > 0 and walk <= self.chunk_tokens);
         // The audit needs the forward's token count to tell a decode step from
         // a prompt prefill; `INFERNO_KERNEL_AUDIT_SKIP` uses it to skip the
         // cold forwards at the start of a burst. It is called before the timer
@@ -2485,19 +2515,25 @@ pub const Model = struct {
         var timer = try std.time.Timer.start();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
-        assert(self.state.length == past);
 
-        switch (self.weights) {
-            .fixture => try self.loadEmbedding(ids, tokens),
-            .loaded => |loaded| try self.loadEmbeddingLoaded(
-                loaded,
-                try self.embedIds(ids),
-                tokens,
-            ),
+        // The **final** slice's width, which is the width the head runs at: the
+        // last slice is the only one holding the chunk's last rows, and the head
+        // window is `min(width, logits_rows)` of them. It is the walk's width
+        // unless the chunk's last slice is short.
+        var last_width: u32 = 0;
+        var done: u32 = 0;
+        while (done < tokens) {
+            const width: u32 = @min(walk, tokens - done);
+            assert(width >= 1 and width <= walk);
+            try self.forwardSlice(ids[done..][0..width], width);
+            last_width = width;
+            done += width;
+            assert(self.state.length == past + done);
         }
-        self.timings.embed_ns += timer.lap();
-        try self.forwardLayers(ids, tokens, past);
-        try self.forwardHead(tokens);
+        assert(done == tokens);
+        assert(last_width >= 1 and last_width == tokens - (done - last_width));
+        try self.forwardHead(last_width);
+
         if (guards.enabled()) {
             try self.state.verifyGuards();
         } else {
@@ -2511,6 +2547,29 @@ pub const Model = struct {
         } else {
             assert(!self.route_audit.enabled or tokens > 1);
         }
+        assert(self.state.length == past + tokens);
+    }
+
+    /// One **walk** of the graph over at most `state.tokens_max` tokens: the
+    /// embedding gather, every decoder layer, the final mixer, and the advance of
+    /// `State.length`. `forward` calls it once per micro-batch of a chunk.
+    fn forwardSlice(self: *Model, ids: []const i64, tokens: u32) !void {
+        const past = self.state.length;
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+        assert(ids.len == tokens);
+
+        var timer = try std.time.Timer.start();
+        switch (self.weights) {
+            .fixture => try self.loadEmbedding(ids, tokens),
+            .loaded => |loaded| try self.loadEmbeddingLoaded(
+                loaded,
+                try self.embedIds(ids),
+                tokens,
+            ),
+        }
+        self.timings.embed_ns += timer.lap();
+        try self.forwardLayers(ids, tokens, past);
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
     }
