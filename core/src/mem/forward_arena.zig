@@ -454,6 +454,9 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
     // the two; the max is what keeps the single-expert arms correct for a chunk
     // wider than one tile, which is the case the tile exists for.
     const moe_rows: u32 = @max(moeRows(geo, tokens), tokens);
+    // The token bound of a tile: the shared expert's projections are launched
+    // over exactly this many rows per call (`loadedSharedExpert`).
+    const moe_tokens: u64 = @min(t, moe_tile_tokens);
     return switch (which) {
         .hyper => t * geo.hyper * f32_bytes,
         .injection => t * geo.hc_count * f32_bytes,
@@ -534,8 +537,11 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .moe_grouped_tables => groupedTableBytes(geo),
         .moe_gemv_groups => 3 * geo.top_k * @import("../kernels/gemv.zig").f32_group_bytes,
         .moe_expert_out => @as(u64, combine_rows) * t * geo.hidden * f32_bytes,
-        .moe_shared_gate_up => t * 2 * geo.shared * f32_bytes,
-        .moe_shared_act => t * geo.shared * f32_bytes,
+        // The shared expert's gate/up and its `silu * up` are **tile-scoped**:
+        // the expert is run one gather tile at a time and only its down product
+        // - `moe_shared_out`, which the combine reads per token - is chunk-wide.
+        .moe_shared_gate_up => moe_tokens * 2 * geo.shared * f32_bytes,
+        .moe_shared_act => moe_tokens * geo.shared * f32_bytes,
         .moe_shared_out => t * geo.hidden * f32_bytes,
         .moe_shared_gated => t * geo.hidden * f32_bytes,
         // `t * widest` int8 codes plus `t * (widest / 32)` f32 scales, the two
@@ -929,7 +935,13 @@ test "the routed products and the PLE block are tile-bounded, not chunk-bounded"
     // chunk's own token rows quantised once per layer, so it is per-token by
     // construction (3,600 B/token across the four planes). Those four claims are
     // the wider of the two shapes and the next test states that.
-    const tiled = [_]Buffer{ .moe_gate_up, .moe_act, .moe_down_out };
+    const tiled = [_]Buffer{
+        .moe_gate_up,
+        .moe_act,
+        .moe_down_out,
+        .moe_shared_gate_up,
+        .moe_shared_act,
+    };
     var family: u64 = 0;
     for (tiled) |which| {
         const at_tile = roundedClaim(which, moe_tile_tokens);
@@ -948,10 +960,11 @@ test "the routed products and the PLE block are tile-bounded, not chunk-bounded"
     for ([_]Buffer{ .moe_a_frag, .moe_a_scale, .moe_down_frag, .moe_down_scale }) |which| {
         family += roundedClaim(which, 16384);
     }
-    // The family's whole cost at a 16,384-token chunk, per token: 26,175 B
-    // against the 203,200 it was. The bound is stated, not re-derived.
+    // The family's whole cost at a 16,384-token chunk, per token: 27,135 B
+    // against the 203,200 the routed products were. The bound is stated, not
+    // re-derived.
     const per_token = family / 16384;
-    try std.testing.expect(per_token <= 27_000);
+    try std.testing.expect(per_token <= 28_000);
     try std.testing.expect(203_200 / per_token >= 7);
 
     // The PLE block, the same claim on the other family.
@@ -988,8 +1001,8 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     const tokens: u32 = 16384;
     const arena = plan(geo, tokens, test_combine_rows).total;
     const pair = arena + placement.pleBlockGrowth(tokens);
-    try std.testing.expectEqual(@as(u64, 10_040_156_160), arena);
-    try std.testing.expect(pair <= 10_430_000_000);
+    try std.testing.expectEqual(@as(u64, 9_930_055_680), arena);
+    try std.testing.expect(pair <= 10_120_000_000);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);
     try std.testing.expect(plan(geo, 4096, test_combine_rows).total < arena);

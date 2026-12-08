@@ -81,10 +81,16 @@ pub const tokens_max: u32 = 16384;
 /// prefill boundary), so a wide chunk can be walked in tiles of this many tokens
 /// with the same carried state, and the reservation becomes a fixed 377 MB.
 ///
-/// 2,048 tokens: the same tile `mem/forward_arena.zig` uses for the MoE gather,
-/// eight calls at the 16,384-token chunk, and the largest chunk every
-/// measurement before a wide chunk existed was taken at.
-pub const run_tile_tokens: u32 = 2_048;
+/// **1,024 tokens, and the number is a VRAM decision.** The block's scratch is
+/// 187 KB/token at the tile, so the tile is 187-190 MB of the forward's
+/// reservation (the load is charged `pleBlockGrowth`, the block's total over the
+/// 66-token workspace it was measured at). At the 16,384-token chunk this is what
+/// the arena can afford: 2,048 costs 383 MB, 1,024 costs 198 MB, and the 185 MB
+/// difference is inside the 2.3 GB a 16k chunk still has to find (see
+/// `mem/forward_arena.zig`'s fit test). Sixteen calls per forward, each one
+/// gather plus ten launches, and the block's carry is per call - the same
+/// mechanism the chunked-prefill boundary already uses.
+pub const run_tile_tokens: u32 = 1_024;
 
 /// Capacity a `Block` is opened with for a forward of `tokens` tokens.
 pub fn capacityFor(tokens: u32) u32 {

@@ -4279,31 +4279,54 @@ pub const Model = struct {
         } else {
             assert(down.cols() == shared);
         }
-        try self.sharedGateUp(gate, up, tokens);
-        try moe.launchSiluMul(
-            &self.moe_kernels,
-            &self.ple.stream,
-            &self.state.moe_shared_gate_up,
-            tokens,
-            shared,
-            &self.state.moe_shared_act,
-        );
-        if (tokens == 1) {
-            try self.denseF32Row(
+        // **The expert's gate/up and `silu * up` are one gather tile wide.** Those
+        // two buffers were 7,680 B/token of the arena (126 MB at a 16,384-token
+        // chunk) for a stage whose rows are independent: the projections, the
+        // activation and the down product are all per row, and the down product
+        // lands in `moe_shared_out` at the row the tile starts at, which the
+        // combine then reads the whole chunk of. So a wide chunk runs the expert
+        // in tiles with the weights resident - the same arithmetic per row, the
+        // same launches, fewer rows each.
+        const tile: u32 = forward_arena.moe_tile_tokens;
+        assert(tile > 0);
+        var start: u32 = 0;
+        while (start < tokens) {
+            const rows: u32 = @min(tile, tokens - start);
+            assert(rows > 0);
+            try self.sharedGateUp(gate, up, start, rows);
+            try moe.launchSiluMul(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &self.state.moe_shared_gate_up,
+                rows,
+                shared,
                 &self.state.moe_shared_act,
-                down,
-                &self.state.moe_shared_out,
-                1.0,
             );
-        } else {
-            try self.denseF32(
-                &self.state.moe_shared_act,
-                down,
+            const hidden_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
+            const destination = state_module.view(
                 &self.state.moe_shared_out,
-                tokens,
-                1.0,
+                @as(u64, start) * hidden_bytes,
+                @as(u64, rows) * hidden_bytes,
             );
+            if (rows == 1) {
+                try self.denseF32Row(
+                    &self.state.moe_shared_act,
+                    down,
+                    &destination,
+                    1.0,
+                );
+            } else {
+                try self.denseF32(
+                    &self.state.moe_shared_act,
+                    down,
+                    &destination,
+                    rows,
+                    1.0,
+                );
+            }
+            start += rows;
         }
+        assert(start == tokens);
     }
 
     /// One combine launch: the routed sum in router slot order plus the
@@ -6845,6 +6868,7 @@ pub const Model = struct {
         self: *Model,
         gate: Weight,
         up: Weight,
+        first: u32,
         tokens: u32,
     ) !void {
         assert(tokens > 0);
@@ -6857,9 +6881,17 @@ pub const Model = struct {
         const slot_bytes = 2 * @as(u64, rows) * 4;
         assert(@as(u64, tokens) * slot_bytes <=
             self.state.moe_shared_gate_up.bytes);
+        // The activation rows this call reads: `first` is the chunk row the tile
+        // starts at, and the gate/up scratch is the tile's own, so it restarts at
+        // row 0.
+        const activation = state_module.view(
+            &self.state.stream_in.raw,
+            @as(u64, first) * row_bytes,
+            @as(u64, tokens) * row_bytes,
+        );
         if (tokens == 1) {
             const row = state_module.view(
-                &self.state.stream_in.raw,
+                &activation,
                 0,
                 row_bytes,
             );
@@ -6878,7 +6910,7 @@ pub const Model = struct {
         }
         const stride: u32 = 2 * rows;
         try self.denseF32Rows(
-            &self.state.stream_in.raw,
+            &activation,
             gate,
             &self.state.moe_shared_gate_up,
             tokens,
@@ -6887,7 +6919,7 @@ pub const Model = struct {
             0,
         );
         try self.denseF32Rows(
-            &self.state.stream_in.raw,
+            &activation,
             up,
             &self.state.moe_shared_gate_up,
             tokens,
