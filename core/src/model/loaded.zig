@@ -424,14 +424,20 @@ pub const ForwardReport = extern struct {
 /// recurrence all read it (target state invariant 1 - this is not a second
 /// forward).
 pub const PrefillLimits = extern struct {
-    /// Tokens one forward accepts: `State.tokens_max`, the plan's bound.
+    /// Tokens per forward a caller may ask for **and read every logits row of
+    /// without banding**: `forward_arena.logits_rows`, the head's window.
     chunk_tokens: u32,
     /// Tokens the caches were reserved for: `State.arena_length`.
     context_tokens: u32,
     /// Logits values per row.
     vocab: u32,
-    /// Explicit padding: the record is handed across the C ABI.
-    padding: u32 = 0,
+    /// The widest forward the plan runs at all: `State.tokens_max`, the chunk
+    /// the load derived from the cards' room. `chunk_tokens` bounds a prompt
+    /// walk that wants every row of one forward; above it the forward is
+    /// accepted and its rows arrive in `chunk_tokens`-row bands, which is what
+    /// `inferno_model_forward_logits_loaded` does. This field was the record's
+    /// explicit padding, so the ABI's size and offsets are unchanged.
+    chunk_tokens_max: u32,
 };
 
 /// What opening a loaded sequence did: the prompt it prefilled (one chunk per
@@ -10874,6 +10880,16 @@ pub export fn inferno_model_forward_loaded(
 /// published reference instead of one argmax. `out` is `[count][vocab]` f32,
 /// row-major; `capacity` is bytes and a short buffer is refused, never
 /// truncated.
+///
+/// **Every row of a chunk wider than the logits window arrives in bands.**
+/// `state.logits` holds `forward_arena.logits_rows` rows, so a forward of
+/// `count` > that is copied `logits_rows` rows at a time: `rerunHeadBand`
+/// recomputes one window of the head over the forward's own final activations
+/// and this copies it out before the next window overwrites the arena. It is
+/// the same launch `forwardHeadBf16` makes for the chunk's last window — a
+/// teacher-forced caller over 512 ids therefore runs **one** forward instead of
+/// eight, which is the whole cost of a KLD check — and it changes no VRAM and
+/// no arithmetic per row (`host/tests/real_head_bands.rs` holds that by byte).
 pub export fn inferno_model_forward_logits_loaded(
     model: ?*Model,
     ids: ?[*]const u32,
@@ -10890,17 +10906,7 @@ pub export fn inferno_model_forward_logits_loaded(
         return code_out_of_range;
     } else {
         assert(count > 0);
-    }
-    // **Every row, so the chunk is the logits window.** `state.logits` holds
-    // `forward_arena.logits_rows` rows; a forward covers up to the plan's
-    // chunk, which is larger. A caller that wants every row therefore chunks
-    // by the smaller of the two — that is what `prefill_limits` answers — and a
-    // refusal here is the alternative to silently returning the last rows for
-    // the first ones.
-    if (count > forward_arena.logits_rows) {
-        return code_out_of_range;
-    } else {
-        assert(count <= forward_arena.logits_rows);
+        assert(count <= self.exec_model.state.tokens_max);
     }
     const values: u64 = @as(u64, count) * self.vocab;
     if (capacity < values * @sizeOf(f32)) {
@@ -10916,18 +10922,47 @@ pub export fn inferno_model_forward_logits_loaded(
         );
         return codeFor(err);
     };
-    self.exec_model.state.downloadF32(
-        &self.exec_model.state.logits,
-        logits_out[0..@intCast(values)],
-    ) catch return code_device;
+    const vocab: usize = self.vocab;
+    if (count <= forward_arena.logits_rows) {
+        self.exec_model.state.downloadF32(
+            &self.exec_model.state.logits,
+            logits_out[0..@intCast(values)],
+        ) catch return code_device;
+    } else {
+        var first: u32 = 0;
+        while (first < count) {
+            const band: u32 = @min(count - first, forward_arena.logits_rows);
+            self.exec_model.rerunHeadBand(first, band) catch |err| {
+                std.debug.print(
+                    "inferno_model_forward_logits_loaded band {d}: {s}\n",
+                    .{ first, @errorName(err) },
+                );
+                return codeFor(err);
+            };
+            const window: cuda_context.DeviceBuffer = .{
+                .pointer = self.exec_model.state.logits.pointer,
+                .bytes = @as(u64, band) * vocab * @sizeOf(f32),
+            };
+            assert(window.bytes <= self.exec_model.state.logits.bytes);
+            const from: usize = @intCast(first);
+            const to: usize = @intCast(first + band);
+            self.exec_model.state.downloadF32(
+                &window,
+                logits_out[from * vocab ..][0 .. (to - from) * vocab],
+            ) catch return code_device;
+            first += band;
+        }
+    }
     return code_ok;
 }
 
 /// Answers the three numbers a chunked prefill sizes itself from
 /// (`PrefillLimits`). A caller that has them can walk a prompt longer than one
 /// forward accepts by calling `inferno_model_forward_logits_loaded` once per
-/// chunk: `State.length` is the absolute position, so the caches, the mRoPE
-/// rows and the GDN recurrence continue across the calls.
+/// chunk of `chunk_tokens_max`: `State.length` is the absolute position, so the
+/// caches, the mRoPE rows and the GDN recurrence continue across the calls, and
+/// a chunk above `chunk_tokens` returns its rows in `chunk_tokens`-row bands
+/// rather than being refused.
 pub export fn inferno_model_prefill_limits_loaded(
     model: ?*Model,
     out: ?*PrefillLimits,
@@ -10946,15 +10981,66 @@ pub export fn inferno_model_prefill_limits_loaded(
         ),
         .context_tokens = self.exec_model.state.arena_length,
         .vocab = self.vocab,
+        .chunk_tokens_max = self.exec_model.state.tokens_max,
     };
     if (limits.chunk_tokens == 0 or limits.context_tokens == 0 or
-        limits.vocab == 0)
+        limits.vocab == 0 or limits.chunk_tokens_max < limits.chunk_tokens)
     {
         return code_refused;
     } else {
         assert(limits.chunk_tokens > 0);
         assert(limits.vocab > 0);
     }
+    return code_ok;
+}
+
+/// One window of the head over the **last forward's** final activations: rows
+/// `[first, first+band)` of `stream_bf16`, written as `[band][vocab]` f32 — the
+/// launch `inferno_model_forward_logits_loaded` makes per band, named so a test
+/// can band one forward two ways and compare the bytes
+/// (`host/tests/real_head_bands.rs`). The window is the arena's own
+/// `logits_rows`, so `band` may not exceed `PrefillLimits.chunk_tokens`.
+pub export fn inferno_model_head_band_loaded(
+    model: ?*Model,
+    first: u32,
+    band: u32,
+    out: ?[*]f32,
+    capacity: u64,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const logits_out = out orelse return code_invalid_argument;
+    if (band == 0 or band > forward_arena.logits_rows) {
+        return code_invalid_argument;
+    } else {
+        assert(band > 0 and band <= forward_arena.logits_rows);
+    }
+    if (first + band > self.exec_model.state.tokens_max) {
+        return code_out_of_range;
+    } else {
+        assert(first + band <= self.exec_model.state.tokens_max);
+    }
+    const values: u64 = @as(u64, band) * self.vocab;
+    if (capacity < values * @sizeOf(f32)) {
+        return code_out_of_range;
+    } else {
+        assert(capacity >= values * @sizeOf(f32));
+    }
+    self.exec_model.rerunHeadBand(first, band) catch |err| {
+        std.debug.print(
+            "inferno_model_head_band_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    const window: cuda_context.DeviceBuffer = .{
+        .pointer = self.exec_model.state.logits.pointer,
+        .bytes = values * @sizeOf(f32),
+    };
+    assert(window.bytes <= self.exec_model.state.logits.bytes);
+    self.exec_model.state.downloadF32(
+        &window,
+        logits_out[0..@intCast(values)],
+    ) catch return code_device;
     return code_ok;
 }
 

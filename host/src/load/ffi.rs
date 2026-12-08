@@ -541,8 +541,8 @@ pub struct ForwardReport {
     pub fetch_overlapped_ns: u64,
 }
 
-/// The mirror of `model/loaded.zig`'s `PrefillLimits`: the three numbers a
-/// chunked prefill sizes itself from.
+/// The mirror of `model/loaded.zig`'s `PrefillLimits`: the numbers a chunked
+/// prefill sizes itself from.
 ///
 /// A prompt longer than one forward accepts is prefilled by calling the same
 /// forward once per chunk; `State.length` is the absolute position, so the KV
@@ -550,14 +550,17 @@ pub struct ForwardReport {
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillLimits {
-    /// Tokens one forward accepts: the plan's `tokens_max`.
+    /// Tokens per forward a prompt walk may use **and read every logits row
+    /// of**: the head's logits window. It is below `chunk_tokens_max` because
+    /// the arena keeps one window of rows, not one row per chunk token.
     pub chunk_tokens: u32,
     /// Tokens the caches were reserved for: the KV arena's context length.
     pub context_tokens: u32,
     /// Logits values in one row.
     pub vocab: u32,
-    /// Explicit padding, so the record is the core's size exactly.
-    pub padding: u32,
+    /// The widest forward the plan runs: a chunk of this many tokens is
+    /// accepted and its rows come back in `chunk_tokens`-row bands.
+    pub chunk_tokens_max: u32,
 }
 
 /// What one chunked prefill did, assembled from the per-chunk `ForwardReport`s
@@ -912,6 +915,13 @@ unsafe extern "C" {
     fn inferno_model_prefill_limits_loaded(
         model: *mut inferno_loaded_model,
         out: *mut PrefillLimits,
+    ) -> i32;
+    fn inferno_model_head_band_loaded(
+        model: *mut inferno_loaded_model,
+        first: u32,
+        band: u32,
+        out: *mut f32,
+        capacity: u64,
     ) -> i32;
 }
 
@@ -1921,8 +1931,12 @@ impl LoadedModel {
     /// resets first**: this continues whatever the model already holds, so a
     /// second call extends the first instead of starting over.
     ///
-    /// `chunk_tokens` of 0 means the plan's bound; anything above it is
-    /// refused by the core rather than silently clamped.
+    /// `chunk_tokens` of 0 means `PrefillLimits::chunk_tokens`, the head's
+    /// logits window; anything above `chunk_tokens_max` is refused by the core
+    /// rather than silently clamped. A chunk between the two is one forward
+    /// whose rows come back in window-sized bands, which is what makes a
+    /// whole-chunk teacher-forced pass cost one forward instead of
+    /// `ceil(chunk / window)`.
     pub fn prefill_logits_at(
         &mut self,
         ids: &[u32],
@@ -1950,14 +1964,15 @@ impl LoadedModel {
         {
             return Err(LoadError::OutOfRange);
         }
-        // A chunk is the plan's bound unless the caller asks for less: one
-        // forward cannot take more, and the core would refuse it anyway.
+        // A chunk is the logits window unless the caller asks for more: one
+        // forward cannot take more than the plan's bound, and the core would
+        // refuse it anyway.
         let chunk = if chunk_tokens == 0 {
             limits.chunk_tokens
         } else {
             chunk_tokens
         };
-        if chunk == 0 || chunk > limits.chunk_tokens {
+        if chunk == 0 || chunk > limits.chunk_tokens_max {
             return Err(LoadError::InvalidArgument);
         }
         let chunk = usize::try_from(chunk).map_err(|_| LoadError::OutOfRange)?;
@@ -2001,6 +2016,25 @@ impl LoadedModel {
             return Err(LoadError::InvalidArgument);
         }
         Ok(report)
+    }
+
+    /// One window of the head over the **last forward's** final activations:
+    /// rows `[first, first+band)` of the forward's last chunk, as `[band][vocab]`
+    /// f32 row-major.
+    ///
+    /// This is the launch `prefill_logits_at` makes per band for a chunk wider
+    /// than the logits window, named so a caller can band one forward two ways
+    /// and compare the bytes: the row values must not depend on which band
+    /// carried them (`host/tests/real_head_bands.rs`). `band` may not exceed
+    /// the logits window (`PrefillLimits::chunk_tokens`).
+    pub fn head_band(&mut self, first: u32, band: u32, out: &mut [f32]) -> Result<(), LoadError> {
+        let capacity = u64::try_from(size_of_val(out)).map_err(|_| LoadError::InvalidArgument)?;
+        // SAFETY: the handle is live, `out` holds `capacity` writable bytes, and
+        // `first`/`band` are bounds-checked by the core against the forward that
+        // produced the activations.
+        check(unsafe {
+            inferno_model_head_band_loaded(self.handle, first, band, out.as_mut_ptr(), capacity)
+        })
     }
 
     /// Zeroes one staged GDN block's caches, so a second run of the same ids

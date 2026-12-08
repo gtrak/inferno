@@ -245,3 +245,68 @@ us/token, hot 480 / pool 2,258 — inside the previous lane's window, -0.09 % on
 **Gate**: `== gate passed (tier FULL)`, 503.46 s. Residency-only change, so no KLD is owed.
 
 **Campaign standing: 428 -> 648-650 t/s (1.52x), all measured as defaults at a 16,384-token chunk.**
+
+## The 42-minute KLD is **810 s**: one forward per chunk, and 66 was the engine's logits window
+
+The brief above said the fix was "host-only Rust" and worth ~15x. Both halves were wrong, and the
+measurement says so.
+
+**66 was never the tool's bound — it is `forward_arena.logits_rows`** (`core/src/mem/forward_arena.zig`),
+a constant sized by `real_quality`'s 66-id natural-text pass. `inferno_model_prefill_limits_loaded`
+answers `chunk_tokens = min(State.tokens_max, logits_rows)`, so the plan really is loaded wide
+(`/tmp/qg-final.log`: "forward arena ... at 1024 tokens", "1024 token bound") and the `min` pins 66.
+`INFERNO_CHUNK_TOKENS` moves `State.tokens_max` and the `min` swallows it. Worse,
+`inferno_model_forward_logits_loaded` **refused** `count > 66` because `forwardHeadBf16` wrote only the
+chunk's last `min(tokens, 66)` rows into a 66-row `state.logits` — and the scored rows are positions
+256..510, i.e. the last 255 rows of a 512-token chunk. There were no rows for host Rust to read.
+
+**The fix is a banded head, and it costs no VRAM and no arithmetic.** `rerunHeadBand` is now the one
+head seam: one window of `[first, first+band)` over the forward's own final `stream_bf16`,
+`forwardHeadBf16`'s single launch and the wide forward's per-band loop are the same call, and
+`inferno_model_forward_logits_loaded` copies each band out before the next overwrites the arena.
+`PrefillLimits` gained `chunk_tokens_max` in the slot its explicit padding occupied (size and offsets
+unchanged, artifacts regenerated), `chunk_tokens` still answers 66 so no arm moved, and `qualitygate`
+validates `--kld-t` against `chunk_tokens_max`. `--kld-t 0` is still T 66: the default is byte-for-byte
+the old measurement.
+
+**Bit-identity, held by bytes** (`host/tests/real_head_bands.rs`, in the gate's `RUN` list, 85 s): the
+window path and a re-headed window on the same activations are byte-identical; bands `[16,66)` and
+`[0,66)` agree on every shared row; a **6-row** band — below `gemv.tile_tokens` 16, i.e. the
+non-tiled kernel — agrees with the 66-row tiled window on every shared row, which is the check that
+says the width is not part of the arithmetic; and a 512-token forward's band loop reproduces its last
+window exactly.
+
+**The two arms, same tree, same base, 100 chunks, 25,500 rows:**
+
+| arm | T | KLD mean | same top-1 | ln(PPL/base) | wall | per chunk |
+|---|---:|---:|---:|---:|---:|---:|
+| reference (`--kld-t 0`) | 66 | 0.05515 | 92.28 % | 0.00507 | **2,583 s** | 25.19 s |
+| **fast (`--kld-t 512`)** | 512 | **0.05493** | 92.20 % | 0.00679 | **810 s** | **7.48 s** |
+
+**ΔKLD mean 0.00022**, inside the 0.0005 the 0.00053 margin allows — and the T 66 arm reproduces the
+pre-change tree exactly (0.05515 / 92.28 % / 3.2899 / 0.00507 / 2,587 s), so the default is untouched.
+
+**Cheaper, but 3.2x and not 7.75x, and the reason is worth keeping.** Per-row the measurement is *not*
+stable: 63 % of rows move by more than 1e-3, the mean |Δkld| is 0.020, the worst row moves 7.03, and
+818 rows (3.2 %) flip top-1 (92.28 → 92.20 %). What is stable is the mean over 25,500 rows. And the
+wall: T 66 runs 8 forwards per chunk and refetches experts between them (53,120 slab fetches/chunk),
+T 512 runs one forward and fetches the tier once (13,626/chunk, 3.9x fewer) — but that one pass is now
+the wall, so the 7.75x on the wire becomes 3.4x on the clock. **T 4,096 is not available for this
+base at all**: a chunk is an independent 512-token window, so 512 is the ceiling and 8 -> 1 forwards
+is the whole prize.
+
+**The routine command line** (13.5 min, of which 43 s is the load):
+
+```
+INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 INFERNO_SHARD_LOAD=1 tools/gpu-lock.sh bash -c \
+  "unset INFERNO_GPU_WAIT; target/release/qualitygate \
+     --base /home/gary/opt/basalt/models/kld/flashnext-bf16-base.kld --chunks 100 --kld-t 512 \
+     --out /tmp/kld-fast"
+```
+
+The full **T 66 / 100-chunk** arm stays the basalt-comparable one and is now for the final verification
+only (43 min), since a 0.00022 swing on the mean is 0.44 of the margin left — not a tripwire on its
+own, but it is the number that resolves a regression the mean-shift cannot.
+
+**Gate**: `== gate passed (tier FULL)`, 685.5 s (the real-checkpoint suite is now 445 s of it; 85 s is
+the new band test).

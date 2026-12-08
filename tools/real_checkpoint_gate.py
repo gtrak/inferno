@@ -73,7 +73,13 @@ BUILD_ZIG = CORE / "build.zig"
 #: routed experts against `ref/`, so it is the only test that can disagree with
 #: the engine at *layer* granularity, and it was the one failing. It costs one
 #: 52 GB load (~25 s) and needs the four cards the probe step already requires.
-RUN = ["load_conformance", "real_layers"]
+#:
+#: `real_head_bands` is here because it holds the head's band seam by byte: the
+#: logits window is 66 rows, so a wider forward hands its rows back in bands, and
+#: `qualitygate --kld-t 512` (one forward per 512-token chunk instead of eight)
+#: rests on a band being the same arithmetic as the window it replaces. One load
+#: plus a 66- and a 512-token forward, 80 s measured 2026-12-08.
+RUN = ["load_conformance", "real_head_bands", "real_layers"]
 
 #: Files nothing in the gate runs, with the reason and the issue that owns it.
 #:

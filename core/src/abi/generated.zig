@@ -673,8 +673,8 @@ pub fn verify() void {
     assert(fieldIs(loaded.PrefillLimits, "context_tokens", "u32"));
     assert(@offsetOf(loaded.PrefillLimits, "vocab") == 8);
     assert(fieldIs(loaded.PrefillLimits, "vocab", "u32"));
-    assert(@offsetOf(loaded.PrefillLimits, "padding") == 12);
-    assert(fieldIs(loaded.PrefillLimits, "padding", "u32"));
+    assert(@offsetOf(loaded.PrefillLimits, "chunk_tokens_max") == 12);
+    assert(fieldIs(loaded.PrefillLimits, "chunk_tokens_max", "u32"));
 
     // loaded.SequenceOpenReport: 40 bytes, align 8.
     assert(@sizeOf(loaded.SequenceOpenReport) == 40);
@@ -1140,6 +1140,16 @@ pub fn verify() void {
     assert(returns(loaded.inferno_model_prefill_limits_loaded, i32));
     assert(paramIs(loaded.inferno_model_prefill_limits_loaded, 0, "?*model.loaded.Model"));
     assert(paramIs(loaded.inferno_model_prefill_limits_loaded, 1, "?*model.loaded.PrefillLimits"));
+
+    // loaded.inferno_model_head_band_loaded: 5 parameters, i32.
+    assert(isC(loaded.inferno_model_head_band_loaded));
+    assert(arity(loaded.inferno_model_head_band_loaded) == 5);
+    assert(returns(loaded.inferno_model_head_band_loaded, i32));
+    assert(paramIs(loaded.inferno_model_head_band_loaded, 0, "?*model.loaded.Model"));
+    assert(paramIs(loaded.inferno_model_head_band_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_head_band_loaded, 2, "u32"));
+    assert(paramIs(loaded.inferno_model_head_band_loaded, 3, "?[*]f32"));
+    assert(paramIs(loaded.inferno_model_head_band_loaded, 4, "u64"));
 
     // loaded.inferno_model_tier_slab_loaded: 4 parameters, i32.
     assert(isC(loaded.inferno_model_tier_slab_loaded));

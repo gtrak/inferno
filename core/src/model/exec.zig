@@ -3613,9 +3613,66 @@ pub const Model = struct {
         }
     }
 
+    /// One window of head rows: `[first, first+band)` of the forward's final
+    /// `stream_bf16` activations, widened into `state.logits` rows `0..band` at
+    /// the whole vocabulary stride and this rank's vocabulary offset.
+    ///
+    /// **This is the whole head seam.** `forwardHeadBf16` calls it once for the
+    /// chunk's last window, which is all generation ever read; a teacher-forced
+    /// caller that needs *every* row of a wider chunk calls it once per window
+    /// (`inferno_model_forward_logits_loaded`). Both are the same launch on the
+    /// same activations, so a row's bytes cannot depend on which window carried
+    /// it — `host/tests/real_head_bands.rs` holds that by byte, including across
+    /// the banded/one-launch kernel threshold.
+    ///
+    /// `band` is at most `forward_arena.logits_rows` because `state.logits` has
+    /// that many rows and this writes them all: the window is the arena's, so
+    /// banding a wide chunk costs no VRAM.
+    pub fn rerunHeadBand(self: *Model, first: u32, band: u32) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(band > 0);
+        assert(band <= forward_arena.logits_rows);
+        assert(first + band <= self.state.tokens_max);
+        const vocab: u32 = @intCast(self.config.vocab_size);
+        const rows: u32 = loaded.head.rows();
+        try self.forwardHeadBand(
+            loaded,
+            first,
+            band,
+            vocab,
+            @intCast(loaded.head_first),
+        );
+        const target = state_module.view(
+            &self.state.logits,
+            0,
+            @as(u64, band) * vocab * 4,
+        );
+        assert(target.bytes <= self.state.logits.bytes);
+        if (self.cluster) |cluster| {
+            // Every rank wrote its own vocabulary band above; the gather
+            // copies the peers' bands into this rank's full row. This is the
+            // loaded path's one collective: a row split is completed by a
+            // concat, not a sum, so the reduction is a gather.
+            assert(cluster.head_rows == rows);
+            assert(cluster.head_first == loaded.head_first);
+            try cluster.gather_head(
+                cluster.user,
+                &target,
+                band,
+                self.config.vocab_size,
+            );
+        } else {
+            assert(loaded.headIsWhole());
+        }
+    }
+
     /// The BF16 head over the chunk's **last** rows of `stream_bf16`: one
-    /// `forwardHeadBand` launch against this rank's `lm_head` slice, widened
-    /// into `logits` at the slice's vocabulary offset.
+    /// `rerunHeadBand` window against this rank's `lm_head` slice, widened into
+    /// `logits` at the slice's vocabulary offset, and the device-side argmax of
+    /// its last row.
     ///
     /// **The logits window.** `state.logits` holds `forward_arena.logits_rows`
     /// rows for a chunk of any size, so this writes the last `window =
@@ -3641,37 +3698,10 @@ pub const Model = struct {
         assert(loaded.head.cols() == self.config.hidden_size);
         assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
 
-        const vocab: u32 = @intCast(self.config.vocab_size);
-        const rows: u32 = loaded.head.rows();
-        const first: u32 = @intCast(loaded.head_first);
         const window: u32 = @min(tokens, forward_arena.logits_rows);
         assert(window > 0);
         assert(window <= forward_arena.logits_rows);
-        const band: u32 = tokens - window;
-        try self.forwardHeadBand(loaded, band, window, vocab, first);
-        const target = state_module.view(
-            &self.state.logits,
-            0,
-            @as(u64, window) * vocab * 4,
-        );
-        assert(target.bytes <= self.state.logits.bytes);
-        if (gather) {
-            const cluster = self.cluster orelse return error.ClusterAbsent;
-            // Every rank wrote its own vocabulary band above; the gather
-            // copies the peers' bands into this rank's full row. This is the
-            // loaded path's one collective: a row split is completed by a
-            // concat, not a sum, so the reduction is a gather.
-            assert(cluster.head_rows == rows);
-            assert(cluster.head_first == loaded.head_first);
-            try cluster.gather_head(
-                cluster.user,
-                &target,
-                window,
-                self.config.vocab_size,
-            );
-        } else {
-            assert(loaded.headIsWhole() or self.cluster != null);
-        }
+        try self.rerunHeadBand(tokens - window, window);
         if (loaded.headIsWhole() or gather) {
             const vocab_bytes: u64 = @as(u64, self.config.vocab_size) * 4;
             const last = state_module.view(

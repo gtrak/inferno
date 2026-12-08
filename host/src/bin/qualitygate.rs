@@ -71,6 +71,20 @@
 //! reads our rows with their own tool — the summary this binary prints mirrors
 //! it, and the two agreeing is a check on the report as well as on the rows.
 //!
+//! # `--kld-t`: the batching bound, not the measurement
+//!
+//! `T` is tokens per forward **inside** a chunk, and the scoring rule above is
+//! fixed by the base, so a larger `T` scores the same chunks and the same rows.
+//! It is also the whole cost: an expert-fetch layer touches nearly all of its
+//! 512 experts to serve 66 tokens, so the wire per token falls with `T` —
+//! `T 66` is 8 forwards for a 512-token chunk and `T 512` is one. `--kld-t 0`
+//! keeps `T` at the plan's logits window, which is basalt's condition and the
+//! number the bar was set from; a whole-chunk `T` is the cheap arm and is only
+//! trusted while it agrees with `T 66` inside the margin the bar leaves
+//! (0.0005 on the KLD mean). It is one forward because the engine bands the
+//! head over the chunk's own activations — `PrefillLimits::chunk_tokens_max` is
+//! the widest chunk it will take, not `chunk_tokens`, which is the window.
+//!
 //! The engine arm refuses to run without `INFERNO_GPU_LOCKED=1`, the same
 //! discipline `tools/gate.sh` uses: a lane's co-tenant turns a resource refusal
 //! into a "regression" (`.agents/runbook-gate.md`).
@@ -138,9 +152,12 @@ struct Cli {
     /// Chunks to score; 0 is all of them.
     #[arg(long, default_value_t = 0, value_name = "N")]
     chunks: u32,
-    /// Tokens per forward inside a chunk, i.e. basalt's `T`. **0 means one
-    /// forward per 512-token chunk** (the plan's own bound), which is the
-    /// shipped arm's arithmetic; `3` reproduces their verify-window size.
+    /// Tokens per forward inside a chunk, i.e. basalt's `T`. **0 means the
+    /// plan's logits window** (`PrefillLimits::chunk_tokens`, 66 on this build),
+    /// which is basalt's condition and `3` reproduces their verify-window size.
+    /// A larger T is one forward over more of the chunk — the same 100 chunks
+    /// and the same scored rows, in fewer forwards — and may go up to the
+    /// plan's `chunk_tokens_max`.
     #[arg(long, default_value_t = 0, value_name = "N")]
     kld_t: u32,
     /// Chunk-0 forwards run and discarded before the scored loop.
@@ -932,20 +949,22 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
     } else {
         cli.kld_t
     };
-    if per_forward == 0 || per_forward > limits.chunk_tokens {
+    if per_forward == 0 || per_forward > limits.chunk_tokens_max {
         return Err(format!(
-            "T {per_forward} is outside the plan's 1..={} tokens per forward",
-            limits.chunk_tokens
+            "T {per_forward} is outside the plan's 1..={} tokens per forward (the plan's \
+             logits window is {}, and a chunk wider than that returns its rows in bands of it)",
+            limits.chunk_tokens_max, limits.chunk_tokens
         ));
     }
     println!(
-        "engine: plan chunk_tokens {}  context {}  vocab {}; T {} token(s) per forward ({})",
+        "engine: plan chunk_tokens {} of {}  context {}  vocab {}; T {} token(s) per forward ({})",
         limits.chunk_tokens,
+        limits.chunk_tokens_max,
         limits.context_tokens,
         limits.vocab,
         per_forward,
         if cli.kld_t == 0 {
-            "the plan's bound, i.e. one forward per 512-id chunk"
+            "the plan's logits window, which is basalt's condition"
         } else {
             "--kld-t"
         }
@@ -971,7 +990,7 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
         for pass in 0..cli.warmup {
             reset(&mut model)?;
             let report = model
-                .prefill_logits_at(&ids, &positions, &mut ours, cli.kld_t)
+                .prefill_logits_at(&ids, &positions, &mut ours, per_forward)
                 .map_err(|error| format!("warm-up forward {pass} failed: {error}"))?;
             if report.all_finite != 1 {
                 return Err(format!("warm-up forward {pass} was not finite"));
@@ -1002,7 +1021,7 @@ fn score_engine(cli: &Cli, base: &Base, out: &Path) -> Result<(), String> {
         let mut ours = vec![0.0f32; positions.len() * vocab];
         reset(&mut model)?;
         let report = model
-            .prefill_logits_at(&ids, &positions, &mut ours, cli.kld_t)
+            .prefill_logits_at(&ids, &positions, &mut ours, per_forward)
             .map_err(|error| format!("chunk {chunk}'s prefill failed: {error}"))?;
         if report.all_finite != 1 {
             return Err(format!(

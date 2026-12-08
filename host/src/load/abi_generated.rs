@@ -419,7 +419,7 @@ abi_record!(crate::load::ffi::PrefillLimits, 16, 4, {
     chunk_tokens: u32 = 0,
     context_tokens: u32 = 4,
     vocab: u32 = 8,
-    padding: u32 = 12,
+    chunk_tokens_max: u32 = 12,
 });
 
 // loaded.SequenceOpenReport: 40 bytes, align 8.
@@ -706,6 +706,10 @@ const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, *cons
 // loaded.inferno_model_prefill_limits_loaded.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, *mut crate::load::ffi::PrefillLimits) -> i32 = crate::load::ffi::inferno_model_prefill_limits_loaded;
+
+// loaded.inferno_model_head_band_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, u32, u32, *mut f32, u64) -> i32 = crate::load::ffi::inferno_model_head_band_loaded;
 
 // loaded.inferno_model_tier_slab_loaded.
 #[rustfmt::skip]
