@@ -920,7 +920,48 @@ DRAM one.
 | assemble path | **2.35 GB/s/rank**, three DDR4 touches per byte | `12c2730` |
 | KLD | 0.05493 at T=512 (810 s) / 0.05515 at T=66 (2,583 s); bar 0.05568; **T=512 reads ~0.0002 high** | `97636e1` |
 | TP4 dense at 16k | **1.65x SLOWER** (655 -> 397 t/s): ~90 us bought, ~900 spent | `12c2730` |
-| in-place expert reads | **catastrophic**: one 16k forward showed **286.7 s of host block** vs a 25 s baseline | running |
+| in-place expert reads | **catastrophic and retired**: one 16k forward **255.7 s of host block = 15,606 us/token** vs 24.95 s / 1,523 (10.2x); five consecutive forwards 257.8 / 287.5 / 286.8 / 286.7 / 286.9 s; 48.6 GB gathered at an achieved **0.19 GB/s**, 35x under the 6.68 GB/s sequential probe | `b0d1627` |
+| pinned staging cache (opt-in, 18,000 slabs = 49.8 GB) | **26,645.4 ms = 615 t/s at 88.2 % hits** against the default's 25,012.1 warm and **40,267.7 cold** page cache | `b0d1627` |
+| **the page-cache state is a 1.61x term on the DEFAULT path** | same binary minutes apart: 40,267.7 ms (10 GB buff/cache) vs 25,012.1 ms (56 GB). Every 16k wall in this file is a warm-page-cache wall | `b0d1627` |
+
+## The pinned tier, measured (`b0d1627`): staging yes, in-place never
+
+The operator's AD asked for a pinned host expert cache **and** an in-place read off the device alias.
+Both were built; the arms are below, same tree, same ids, same flags, 6 samples + 12 warmup.
+
+| arm | median | us/token | t/s |
+|---|---:|---:|---:|
+| default, page cache warm (56 GB) | 25,012.1 ms | 1,526.6 | 655 |
+| default, page cache **cold** (10 GB) | **40,267.7** | 2,457.7 | 407 |
+| pinned cache, 49.8 GB, 88.2 % hits | **26,645.4** | 1,626.3 | 615 |
+| pinned cache, 11.1 GB, 0.0 % hits | 39,263.6 | 2,396.5 | 417 |
+| in-place pool read (no copy at all) | **~256-287 s per forward** | 15,606 | — |
+
+**Three things this settles.**
+
+1. **In-place reads are retired, for a reason that is about the access pattern.** The Phase 0 probe
+   read a slab *sequentially, coalesced, 1024 blocks* at 6.68 GB/s; the expert tile **gathers 128-byte
+   rows** scattered over the same 2.77 MB, and each gather pays the full round trip with no DMA engine
+   batching it - 48.6 GB per forward at **0.19 GB/s**. The assemble-then-DMA path exists because bulk
+   copy is what a link is good at. The FLOP arithmetic caps it as well: at ~320 FLOP per weight byte a
+   6.68 GB/s link allows ~2 TF against the 19.4 TF the tile reaches from HBM. Two further prices, both
+   measured: the read is inside the product kernel, so its 449 us/token has no compute to hide under
+   (the copy overlaps 76-88 % of it), and a 49.8 GB pin starves a 62 GB box's page cache.
+2. **The pinned cache is not a speed-up; it is a determinism fix.** Against a *warm* page cache it
+   loses (26.6 vs 25.0 s) because the page cache holds the same bytes in the same DRAM and its misses
+   are cheaper - the 22 MB bounce ring stays in L3 while a 49.8 GB slot array does not. Against a
+   *cold* page cache it wins 1.51x on identical bytes (40.3 -> 26.6 s). What it removes is the
+   dependence on how much of a 132 GB checkpoint the kernel happens to be caching.
+3. **The page-cache state is a 1.61x term on the default path, and it has been an uncontrolled
+   variable in every wall in this file.** The 40,267.7 ms row and the 25,012.1 ms row are the same
+   binary minutes apart; the difference is that the preceding 49.8 GB-pinned run had squeezed
+   `buff/cache` from 56 GB to 10 GB, so every cold slab's assembly read NVMe instead of page cache.
+   **A wall is only comparable after stating `buff/cache`**, and the honest way out is the
+   determinism the pinned cache buys, not a faster assembly.
+
+It also retires the earlier "the pinned tier is a 2.8x wire-rate fix" framing: the 2.35 GB/s it would
+have fixed is TP4's *four-rank* assemble path, and on the assemble default this box already achieves
+6.31 GB/s per rank. There is no 2.8x sitting in the single-rank wire.
 
 ## Dead ends, priced (do not re-open without new measurement)
 
@@ -949,7 +990,8 @@ DRAM one.
 
 ## Order of work
 
-1. Confirm the in-place result and **retire in-place reads**; keep the pinned cache only as staging.
+1. ~~Confirm the in-place result and retire in-place reads~~ **DONE (`b0d1627`)**: 10.2x regression,
+   retired, the pinned cache kept as opt-in staging (`INFERNO_PINNED_SLABS`).
 2. **Micro-batched arena** (m=4, 2.9 GB) — worth 7 GB/card of expert residency, the largest single
    budget win.
 3. **Layer-split walk + handoff** (step 2 of `DESIGN-layer-split.md`), then m>=4.
