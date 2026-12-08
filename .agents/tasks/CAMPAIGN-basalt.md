@@ -636,3 +636,31 @@ split *and* kernel efficiency on hyper (5.8 TF of 18.1) and GDN (0.93 TF of 24) 
 
 **The realistic ladder**: TP4 ~1,100 (building) -> layer-split m=4 1,483 -> m=6 1,614 -> + kernel
 efficiency on hyper/GDN ~2,000 -> basalt's 2,298 needs all of it plus the pinned DRAM tier.
+
+## ARCHITECTURE DECISION (operator, 2026-12-08): the expert tier is a three-level cache, PLE is SSD-backed
+
+**Experts are resident in DRAM and treated as a tiered cache. PLE is SSD-offload, copying basalt's
+`--ple-io` design.**
+
+The constraint that shapes it: the expert tier is **68.1 GB** and the box has **62 GB of RAM**, so the
+DRAM level cannot hold it. Three levels, not two:
+
+| level | holds | served by | notes |
+|---|---|---|---|
+| **L1 VRAM** | a hot set per card | HBM | decode's working set is small (10 experts × 48 layers, heavily reused between tokens); prefill at 16k touches 17,777 slabs and cannot be hot |
+| **L2 DRAM** | **~50 GB pinned (73 % of the tier)** | any card, zero-copy, over its own link (6.3-6.7 GB/s measured) | this is the level that decouples *where weights live* from *how compute is split*, which is what makes TP4-for-decode and PP4-for-prefill both possible |
+| **L3 SSD** | the remaining ~18 GB of experts **and the 51.2 GB PLE table** | page cache / direct I/O | PLE rows per token are tiny (~4.6 KB), so its cost is IO latency, not bandwidth — it needs prefetch, not residency |
+
+**Why PLE must leave RAM**: the 51.2 GB table would evict the expert tier it is competing with. Basalt
+solved exactly this with `--ple-io dir`; we copy the design rather than invent one.
+
+**What this makes possible, and what it does not**: it removes the assembly (441 us/token at 4k, ~200
+at 16k) and the bounce wait, and it makes the compute layout a free choice. It does **not** reduce the
+bytes: 3.0 MB/token at a 16k chunk is a property of the tier and the chunk, and 73 % of it will come
+from DRAM at 6.3 GB/s. The wire stays ~350-500 us/token of span; what changes is that it is no longer
+serialised behind a copy path and no longer pins the placement.
+
+**Placement consequence**: with experts in the shared tier, TP4 and PP4 stop being rival layouts of the
+weights — they become rival layouts of the *compute*, chosen per workload: TP4 for an agentic mix
+(parallelises the decode step, ~4× per-layer latency, all-reduce negligible at batch 1), PP4 for pure
+prefill throughput (1,483-1,614 us/token projected).
