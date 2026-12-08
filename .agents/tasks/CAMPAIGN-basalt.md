@@ -701,3 +701,38 @@ Revised ladder to 5,500 t/s (182 us/token):
 
 **So the target is not a kernel problem and not a placement problem alone — it is all four, and the
 micro-batch arena is the one that gates the large-prompt number.**
+
+## CORRECTION (operator): 5,500 t/s at a 16,384 **prefill chunk** is reachable — I divided by one link
+
+My "a single sequence cannot do 5,500 at 16k" was wrong, and the error was elementary: I computed the
+whole tier's wire over **one** link. Under layer-split (or expert-parallel) **each card reads only its
+own share over its own link**, so the aggregate is four links:
+
+| | us/token | ceiling |
+|---|---:|---:|
+| 4.30 MB/token over ONE link (6.3 GB/s) | 683 | 1,465 t/s ← what I wrongly quoted |
+| **4.30 MB/token over FOUR links, each its own share (1.08 MB/link)** | **171** | **5,859 t/s** |
+
+**16384 is the prefill chunk size, not the prompt** — so a long prompt is many 16k chunks, and the
+chunk's expert set is read once per chunk *per card, over that card's own link*. That is the
+difference I was not taking into account.
+
+**And the design lane already had this right**: its m=4 table lists fetch span **194 us/token** with
+**41 exposed**. Its 674 us/token wall comes from **kernels 321 + bubble 241**, not from the wire.
+
+### So the ladder to 5,500 is not about the wire at all
+
+| term at m=4 | now | for 182 us/token |
+|---|---:|---|
+| kernels (per token, 4 stages) | 321 us | **~180** — hyper 5.8 -> 12 TF, GDN 0.93 -> 4 TF |
+| pipeline bubble | 241 us | **~30** — more micro-batches (m=8+), not a kernel problem |
+| wire | 194 us (41 exposed) | **stays** — it is inside the budget once overlapped |
+| host + handoff | 72 us | ~40 |
+
+**5,500 t/s = 182 us/token is therefore a kernel-efficiency and pipelining problem**, on top of the
+layer-split build — and the two families that must move are exactly the two measured furthest from
+their ceilings: `ew_hyper_mma_bf16` at **5.8 TF of 18.1** (243 us/token single-card) and
+`gdn_prefill` at **0.93 TF of 24** (169 us/token single-card).
+
+This is the most important correction of the night: it turns the target from "probably impossible" into
+"kernel work plus a build we have already designed".
