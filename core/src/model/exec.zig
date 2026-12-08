@@ -2987,13 +2987,18 @@ pub const Model = struct {
         const row_bytes: cuda_driver.DevicePtr = @as(u64, self.config.hyper_size()) *
             @sizeOf(f32);
         const tile: u32 = if (snapshots != null) tokens else ple.run_tile_tokens;
-        if (snapshots != null) {
-            assert(tile == tokens);
-        }
         var start: u32 = 0;
         while (start < tokens) {
             const length: u32 = @min(tile, tokens - start);
-            assert(length > 0 and length <= self.ple_block.capacity_tokens);
+            assert(length > 0);
+            // A tiled run is inside the block it was opened for by construction
+            // (`capacityFor`). A **capture** asks for the whole chunk in one
+            // call, so the block's own `BadTokenCount` is what refuses a chunk
+            // wider than its capacity - a refusal, not an assertion failure in a
+            // path whose only callers are the phase oracles.
+            if (snapshots == null) {
+                assert(length <= self.ple_block.capacity_tokens);
+            }
             const offset: cuda_driver.DevicePtr = @as(u64, start) * row_bytes;
             try self.ple_block.runCaptured(
                 self.ngram_ids[@as(usize, start) * heads ..][0 .. @as(usize, length) * heads],
