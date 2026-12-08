@@ -243,6 +243,50 @@ candidates, in order of size, are a cross-stream event join (the gather runs on
 `self.attention.stream`), the fetch's DMA gates, the head's 66-row bands, and arena memsets - all of
 which are invisible to a kernel-event audit because none of them is a kernel.
 
+
+## THE WALL IS THE EXPERT FETCH (measured 2026-12-08, two instruments, 1 % apart)
+
+Host-clock phase instrument (env-gated, since deleted) closes against the wall: **2,326 of 2,335
+µs/token accounted.**
+
+| term | µs/token | share of wall |
+|---|---:|---:|
+| **fetch gate (`provider.prepare`, per batch)** | **1,353** | **58 %** |
+|  - host bounce-slot wait | 884 | 38 % |
+|  - host assembly | 441 | 19 % |
+|  - issue | 13 | 0.6 % |
+| route readback (drain of queued work) | 680 | 29 % |
+| attention / GDN block | 254 | 11 % |
+| **products chain (silu -> down -> scatter)** | **29** | **1.2 %** |
+| router / shared / gather / combine / embed / head | ~3 | 0.1 % |
+
+`INFERNO_FETCH_AUDIT` confirms it from the device side independently:
+
+    fetch: 14,704 moves in 1,496 batches, span 6,014,143 us = precopy 1,152,279 + copy 4,861,863
+           host: bounce wait 3,621,773 + assemble 1,806,839 + issue 53,260
+           exposed 2,424,144 = host 22,274 + copy 2,401,869 (on the wire); overlapped 58 %
+           6.79 GB/s achieved
+
+**14,704 slab copies moving 40.5 GB per 4,096-token forward at 6.79 GB/s.** 4.86 s of a 9.56 s
+chunk is expert weights on the wire, 2.40 s of it exposed.
+
+### What that means, and why it reorders everything
+
+The expert weights are **already sharded across the four cards** (16.5 GiB a rank) but **compute
+runs on one card**, so every routed expert's weights cross PCIe to reach the compute that uses
+them. That is the structural gap to basalt, whose served config is
+`--layer-split 9,21,35 --resident-experts`, i.e. **compute where the weights live**.
+
+| lever | measured basis | wall |
+|---|---|---|
+| overlap the exposed wire time (deeper prefetch, no gate) | exposed 2.40 s | 9.57 -> 7.17 s = **571 t/s** |
+| cut the move count (residency / bigger pool) | 14,704 moves, 1,496 batches | scales with moves |
+| **compute where the weights live (expert-parallel across ranks)** | 4.86 s of 9.57 s is wire | 9.57 -> ~4.7 s = **~870 t/s** |
+| kernels at their ceilings (all families) | 1,337 -> ~700 µs/token | ~+180 us/token |
+
+**The kernels are 1,337 µs/token and the products chain is 29.** Every kernel slot spent tonight was
+spent on 11 % of the wall; the path to 2,000 is the wire.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
