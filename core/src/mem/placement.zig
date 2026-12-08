@@ -631,17 +631,27 @@ pub const CombineLayout = enum(u32) {
     ///
     /// `replica` puts every non-expert tensor whole on every rank, so one rank
     /// computes the full hidden state and no peer exchange is needed: the
-    /// loaded forward addresses a selected expert by slot. `tensor_parallel`
-    /// and `expert_parallel` compute the routed experts on their owner only
-    /// and exchange the products by expert id. An expert-parallel gather over
-    /// a `.slot` state is refused by name (`error.ClusterHalfWired`), never
-    /// served wrong.
+    /// loaded forward addresses a selected expert by slot. `expert_parallel`
+    /// computes the routed experts on their owner only and exchanges the
+    /// products by expert id, so its buffer carries a row per expert. An
+    /// expert-parallel gather over a `.slot` state is refused by name
+    /// (`error.ClusterHalfWired`), never served wrong.
+    ///
+    /// **`tensor_parallel` splits the dense linears and nothing else.** Its
+    /// experts are the tier's own, fetched and computed whole on every rank, so
+    /// a selected expert is addressed by its router slot exactly as in
+    /// `replica` - and the `.expert` layout is not a conservative choice here,
+    /// it is an unusable one: `[num_experts][tokens][hidden]` f32 is 85.9 GB at
+    /// a 16,384-token chunk, so a TP4 deployment given that buffer could not
+    /// load at all and the dense split could never be measured. The two
+    /// parallelisms are independent knobs and this is the row that keeps them
+    /// independent (`DenseMode.expert_parallel` is the one that moves experts).
     pub fn forMode(mode: DenseMode) CombineLayout {
         assert(@intFromEnum(mode) <= @intFromEnum(DenseMode.expert_parallel));
 
         return switch (mode) {
-            .tensor_parallel, .expert_parallel => .expert,
-            .replica => .slot,
+            .expert_parallel => .expert,
+            .tensor_parallel, .replica => .slot,
         };
     }
 };
@@ -1783,8 +1793,15 @@ test "expert_parallel is the replica dense layout with the expert-id combine" {
         CombineLayout.expert,
         CombineLayout.forMode(.expert_parallel),
     );
+    // **`tensor_parallel` keeps the slot combine.** The design pairs TP=4 dense
+    // with EP=4 experts, but they are two levers: a TP4-dense deployment still
+    // fetches and computes the whole route on every rank (`shard.zig`'s expert
+    // row is expert-parallel in every mode), so its products are addressed by
+    // router slot exactly as `replica`'s are. `forMode`'s note records the
+    // other half: the `.expert` layout is 85.9 GB at a 16,384-token chunk, so
+    // that assignment is an unusable buffer rather than a conservative one.
     try std.testing.expectEqual(
-        CombineLayout.expert,
+        CombineLayout.slot,
         CombineLayout.forMode(.tensor_parallel),
     );
     try std.testing.expectEqual(

@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
-use inferno_host::load::{DeviceSession, LoadedModel, Session};
+use inferno_host::load::{DenseMode, DeviceSession, ForwardReport, LoadedModel, Session};
 use inferno_host::perf::efficiency::{EfficiencySampler, MIN_SAMPLE_INTERVAL, NvmlSource};
 use inferno_host::perf::ledger;
 use inferno_host::perf::local::LocalEnvironment;
@@ -72,6 +72,33 @@ const SLAB_BYTES: u64 = 2_768_384;
 const DEFAULT_IDS: [u32; 16] = [
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
 ];
+
+/// The deployment a run measures, spelled on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DenseModeArg {
+    /// Every non-expert tensor whole on rank 0: one model, one forward.
+    Replica,
+    /// `lm_head` and the GDN `out_proj` split over four ranks.
+    Tp4,
+}
+
+impl DenseModeArg {
+    fn mode(self) -> DenseMode {
+        match self {
+            DenseModeArg::Replica => DenseMode::Replica,
+            DenseModeArg::Tp4 => DenseMode::TensorParallel,
+        }
+    }
+
+    /// Ranks one sample drives: the dense split needs all four in flight at
+    /// once, because the gather's rendezvous waits for them.
+    fn ranks(self) -> usize {
+        match self {
+            DenseModeArg::Replica => 1,
+            DenseModeArg::Tp4 => 4,
+        }
+    }
+}
 
 /// The public entry points the harness can time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -128,9 +155,17 @@ struct Cli {
     /// Interval between the efficiency sampler's cheap reads, milliseconds.
     #[arg(long, default_value_t = 100, value_name = "MS")]
     sample_ms: u64,
-    /// Rank to drive (rank r drives device r).
+    /// Rank to drive (rank r drives device r). With `--dense-mode tp4` the run
+    /// drives **all four** ranks and only rank 0 may be named.
     #[arg(long, default_value_t = 0)]
     rank: u32,
+    /// How the dense linears are spread: `replica` (every non-expert tensor
+    /// whole on rank 0, one model, the shipped default) or `tp4`
+    /// (`lm_head` and each layer's GDN `out_proj` row-split over four ranks,
+    /// completed per layer by the dense gather). A `tp4` sample is one forward
+    /// on four threads and its wall is the slowest rank's.
+    #[arg(long, value_enum, default_value_t = DenseModeArg::Replica)]
+    dense_mode: DenseModeArg,
     /// Context the plan is sized for.
     #[arg(long, default_value_t = 4096, value_name = "N")]
     context: u32,
@@ -414,10 +449,14 @@ fn print_panel(panel: Option<&EfficiencySummary>) {
 
 /// The real checkpoint, opened once and sampled through the public ABI.
 struct CheckpointScenario {
-    /// Dropped first: the model borrows the sessions below it.
-    model: Option<LoadedModel>,
+    /// Dropped first: the models borrow the sessions below them. One entry for
+    /// `replica`, four for `tp4` (indexed by rank).
+    models: Vec<LoadedModel>,
     devices: Vec<DeviceSession>,
     plan: Option<Session>,
+    /// The deployment this run measures: it decides how many models are open
+    /// and whether a sample is one forward or four.
+    dense_mode: DenseModeArg,
     scenario: Scenario,
     ids: Vec<u32>,
     layer: u32,
@@ -505,12 +544,34 @@ impl Counters {
     }
 }
 
+/// One rank's model lent to one thread. `LoadedModel` owns a raw handle and is
+/// not `Send` by itself; each thread gets a **unique** borrow of one rank's
+/// model, and the core re-establishes that rank's CUDA context on every call.
+struct ThreadModel<'a> {
+    model: &'a mut LoadedModel,
+    rank: usize,
+}
+
+// SAFETY: one model per thread, one unique borrow each, and the core
+// re-establishes the model's context on every entry.
+unsafe impl Send for ThreadModel<'_> {}
+
+impl ThreadModel<'_> {
+    fn forward(self, ids: &[u32]) -> ForwardReport {
+        let rank = self.rank;
+        self.model
+            .forward_ids(ids)
+            .unwrap_or_else(|error| panic!("rank {rank}: forward refused: {error}"))
+    }
+}
+
 impl CheckpointScenario {
     fn new(cli: &Cli, ids: Vec<u32>) -> CheckpointScenario {
         CheckpointScenario {
-            model: None,
+            models: Vec::new(),
             devices: Vec::new(),
             plan: None,
+            dense_mode: cli.dense_mode,
             scenario: cli.scenario,
             ids,
             layer: cli.layer,
@@ -602,6 +663,75 @@ impl CheckpointScenario {
         }
         Ok(())
     }
+
+    /// One **four-rank** forward: every rank's model runs on its own thread,
+    /// because the dense gather's and the head gather's rendezvous wait for all
+    /// four. The returned wall is the fan-out's own elapsed time, which is the
+    /// slowest rank's, and the counters are taken from that rank.
+    fn sample_four_ranks(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+        assert!(self.models.len() > 1);
+        assert!(!self.ids.is_empty());
+
+        for model in self.models.iter_mut() {
+            model
+                .reset()
+                .map_err(|error| format!("the reset failed: {error}"))?;
+        }
+        let ids = &self.ids;
+        let start = meter.begin();
+        let started = Instant::now();
+        let reports: Vec<(u32, ForwardReport)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .models
+                .iter_mut()
+                .enumerate()
+                .map(|(rank, model)| {
+                    let lent = ThreadModel { model, rank };
+                    scope.spawn(move || (rank as u32, lent.forward(ids)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread panicked"))
+                .collect()
+        });
+        let elapsed = started.elapsed();
+        for (rank, report) in &reports {
+            if report.all_finite != 1 {
+                return Err(format!(
+                    "rank {rank}'s forward was not finite (layer mask {:#x})",
+                    report.layer_finite
+                ));
+            }
+            if report.tokens != ids.len() as u32 {
+                return Err(format!(
+                    "rank {rank} reported {} tokens for {} ids",
+                    report.tokens,
+                    ids.len()
+                ));
+            }
+        }
+        // The wall is the slowest rank's: a four-rank step is only as fast as
+        // its last member, and every rank agrees on the token, so the counters
+        // of the slowest one are the honest per-token terms.
+        let slowest = reports
+            .iter()
+            .max_by_key(|(_, report)| report.elapsed_ns)
+            .map(|(_, report)| *report)
+            .ok_or_else(|| "no rank ran".to_owned())?;
+        self.counters.push(Counters::from_forward(&slowest));
+        meter.end(
+            start,
+            elapsed,
+            SampleFacts {
+                tokens: u64::from(slowest.tokens),
+                engine_bytes: self
+                    .slab_bytes
+                    .map(|bytes| u64::from(slowest.cold_fetches).saturating_mul(bytes)),
+            },
+        );
+        Ok(elapsed)
+    }
 }
 
 impl SampleSource for CheckpointScenario {
@@ -657,20 +787,20 @@ impl SampleSource for CheckpointScenario {
             .collect::<Result<_, _>>()
             .map_err(|error| format!("cannot open a device session: {error}"))?;
         // The replica plan makes every non-expert tensor whole on the rank the
-        // scenario samples, so one rank's forward is the model's forward.
-        let load = load_with(
-            &mut plan,
-            &directory,
-            &LoadOptions::replica(self.context),
-            &mut devices,
-        )
-        .map_err(|error| format!("the checkpoint load failed: {error}"))?;
-        let copies = load
-            .ranks
-            .get(rank)
-            .ok_or_else(|| format!("rank {} was not loaded", self.rank))?
-            .copies
-            .clone();
+        // scenario samples, so one rank's forward is the model's forward; the
+        // tensor-parallel plan splits `lm_head` and the GDN `out_proj` over all
+        // four, so that run drives every rank and joins them.
+        let mut options = LoadOptions::replica(self.context);
+        options.dense_mode = self.dense_mode.mode();
+        let load = load_with(&mut plan, &directory, &options, &mut devices)
+            .map_err(|error| format!("the checkpoint load failed: {error}"))?;
+        if self.dense_mode.ranks() > 1 {
+            assert_eq!(0, self.rank, "a four-rank run drives rank 0's metrics");
+            assert!(
+                self.scenario == Scenario::Forward,
+                "--dense-mode tp4 times a forward; the other scenarios are one rank's"
+            );
+        }
         // The panel's byte column needs the slab size, and the core owns it.
         // A missed lookup is a missing column, never an invented slab size.
         self.slab_bytes = plan
@@ -678,18 +808,35 @@ impl SampleSource for CheckpointScenario {
             .ok()
             .map(|rank_plan| rank_plan.slab_bytes)
             .filter(|bytes| *bytes > 0);
-        let model = LoadedModel::open(&plan, &mut devices[rank], self.rank, &copies)
-            .map_err(|error| format!("the loaded model did not bind: {error}"))?;
+        let mut models: Vec<LoadedModel> = Vec::with_capacity(self.dense_mode.ranks());
+        for (driven, device) in devices.iter_mut().take(self.dense_mode.ranks()).enumerate() {
+            let rank_copies = load
+                .ranks
+                .get(driven)
+                .ok_or_else(|| format!("rank {driven} was not loaded"))?
+                .copies
+                .clone();
+            models.push(
+                LoadedModel::open(&plan, device, driven as u32, &rank_copies)
+                    .map_err(|error| format!("rank {driven} did not bind: {error}"))?,
+            );
+        }
+        if models.len() > 1 {
+            // The dense gather's rendezvous waits for all four ranks, so the
+            // join is what makes the split reachable at all.
+            LoadedModel::connect_cluster(&mut models)
+                .map_err(|error| format!("the four ranks did not join: {error}"))?;
+        }
 
         self.plan = Some(plan);
         self.devices = devices;
-        self.model = Some(model);
+        self.models = models;
         Ok(())
     }
 
     fn release(&mut self) {
-        // The same order as the fields: the model borrows the sessions.
-        self.model = None;
+        // The same order as the fields: the models borrow the sessions.
+        self.models.clear();
         self.devices.clear();
         self.plan = None;
     }
@@ -729,9 +876,12 @@ impl SampleSource for CheckpointScenario {
             );
             return Ok(elapsed);
         }
+        if self.models.len() > 1 {
+            return self.sample_four_ranks(meter);
+        }
         let model = self
-            .model
-            .as_mut()
+            .models
+            .first_mut()
             .ok_or_else(|| "prepare was not called".to_owned())?;
         if self.scenario == Scenario::Decode {
             // Opening the sequence resets the caches and prefills the prompt:

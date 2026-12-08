@@ -15,6 +15,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const generated_cubins = @import("generated_cubins");
 const kernel = @import("../hw/kernel.zig");
+const placement = @import("../mem/placement.zig");
 const quant = @import("../weights/quant.zig");
 const ref_ops = @import("../ref/ops.zig");
 
@@ -60,6 +61,8 @@ pub const Kernels = struct {
     gdn_prepare: kernel.Function,
     gdn_decay: kernel.Function,
     moe_combine: kernel.Function,
+    collective_sum: kernel.Function,
+    collective_gather_bands: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
     /// current.
@@ -78,6 +81,10 @@ pub const Kernels = struct {
             .gdn_prepare = try module.function("model_gdn_prepare"),
             .gdn_decay = try module.function("model_gdn_decay"),
             .moe_combine = try module.function("model_moe_combine"),
+            .collective_sum = try module.function("model_collective_sum"),
+            .collective_gather_bands = try module.function(
+                "model_collective_gather_bands",
+            ),
         };
     }
 
@@ -441,10 +448,102 @@ pub fn launchMoeCombine(
     );
 }
 
+/// Launches `model_collective_sum`: `destination[i] = bands[0][i] + ... +
+/// bands[sources-1][i]`, left to right in rank order.
+///
+/// `bands` is `sources` device pointers **in rank order**; on a joined rank one
+/// of them is this rank's own buffer and the rest are read over P2P. The
+/// argument list is fixed at four pointers because the deployment's rank count
+/// is, and a peer the deployment does not have is passed as the last band so no
+/// argument is a null pointer.
+pub fn launchCollectiveSum(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    bands: [placement.rank_count]cuda_driver.DevicePtr,
+    sources: u32,
+    destination: cuda_driver.DevicePtr,
+    count: u32,
+) KernelError!void {
+    assert(destination != 0);
+    assert(count > 0);
+    assert(sources >= 1);
+    assert(sources <= placement.rank_count);
+
+    var s0 = bands[0];
+    var s1 = bands[1];
+    var s2 = bands[2];
+    var s3 = bands[3];
+    var present: i32 = @intCast(sources);
+    var target = destination;
+    var elements: i32 = @intCast(count);
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&s0),       @ptrCast(&s1),      @ptrCast(&s2),
+        @ptrCast(&s3),       @ptrCast(&present), @ptrCast(&target),
+        @ptrCast(&elements),
+    };
+    try kernels.collective_sum.launch(
+        .{ flatGrid(count), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_collective_gather_bands`: completes a row split's column
+/// bands **in place**, `target[token][band*slice + column] = bands[band]`'s own
+/// value at that offset, for every band but `own_band`.
+///
+/// The caller's own band is already in `target` (the projection wrote it there),
+/// so this moves `rank_count - 1` bands. `bands` is the four ranks' buffers in
+/// rank order, each holding its own band at the same offset in its own target.
+pub fn launchCollectiveGatherBands(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    bands: [placement.rank_count]cuda_driver.DevicePtr,
+    own_band: u32,
+    tokens: u32,
+    columns: u32,
+    slice_columns: u32,
+    target: cuda_driver.DevicePtr,
+) KernelError!void {
+    assert(target != 0);
+    assert(tokens > 0);
+    assert(columns > 0);
+    assert(slice_columns > 0);
+    assert(placement.rank_count >= 2);
+    assert(own_band < placement.rank_count);
+    assert(@as(u64, slice_columns) * placement.rank_count == columns);
+
+    var s0 = bands[0];
+    var s1 = bands[1];
+    var s2 = bands[2];
+    var s3 = bands[3];
+    var sources: i32 = @intCast(placement.rank_count);
+    var own: i32 = @intCast(own_band);
+    var token_count: i32 = @intCast(tokens);
+    var width: i32 = @intCast(columns);
+    var slice: i32 = @intCast(slice_columns);
+    var destination = target;
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&s0),          @ptrCast(&s1),      @ptrCast(&s2),
+        @ptrCast(&s3),          @ptrCast(&sources), @ptrCast(&own),
+        @ptrCast(&token_count), @ptrCast(&width),   @ptrCast(&slice),
+        @ptrCast(&destination),
+    };
+    const count = @as(u64, tokens) * (placement.rank_count - 1) * slice_columns;
+    try kernels.collective_gather_bands.launch(
+        .{ flatGrid(count), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Oracle checks. The f32 expression each kernel computes is the oracle.
 // ---------------------------------------------------------------------------
-
 /// One device, its stream, the glue cubin and every allocation the test makes.
 const TestGpu = struct {
     context: cuda_context.Context,

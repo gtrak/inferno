@@ -11,6 +11,7 @@
 test {
     _ = @import("plan.zig");
     _ = @import("load.zig");
+    _ = @import("collective.zig");
     _ = @import("glue.zig");
     _ = @import("state.zig");
     _ = @import("exec.zig");

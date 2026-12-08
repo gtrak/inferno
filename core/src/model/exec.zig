@@ -1349,8 +1349,15 @@ pub const Cluster = struct {
     shared_gate_up_slice: cuda_context.DeviceBuffer,
     shared_act_slice: cuda_context.DeviceBuffer,
     head_slice: cuda_context.DeviceBuffer,
-    /// Copy every rank's slice into `target`'s column band, then return with
-    /// the copy complete. Called with this rank's compute stream current.
+    /// Complete `target`'s column bands from the peers, then return with the
+    /// copy done. Called with this rank's compute stream current.
+    ///
+    /// Two deployments satisfy this one contract differently, and the
+    /// difference is where this rank's own band comes from: the loaded path
+    /// writes it straight into `target` at `out.first_row` and its hook copies
+    /// only the peers' bands, while the fixture path leaves its product in
+    /// `dense_slice` and its hook places all four. A caller that has not put
+    /// its own band in `target` must therefore use a hook that places it.
     gather_dense: *const fn (
         user: *anyopaque,
         target: *const cuda_context.DeviceBuffer,
@@ -3292,33 +3299,19 @@ pub const Model = struct {
         assert(self.state.injection.bytes >=
             @as(u64, tokens) * self.config.hc_count * 4);
 
-        const block = switch (self.weights) {
-            .fixture => BlockColumns{
-                .first_row = 0,
-                .rows = self.config.hidden_size,
-            },
-            // The MoE block's output is whole: the router, the shared expert
-            // and the routed experts are computed in full on every rank, so
-            // there is no column slice to keep. Only the block before it is
-            // row-parallel (`out_proj` split over output rows).
-            .loaded => |loaded| blk: {
-                if (which == .mlp) {
-                    break :blk BlockColumns{
-                        .first_row = 0,
-                        .rows = self.config.hidden_size,
-                    };
-                } else {
-                    assert(which == .attn);
-                }
-                const layer = loaded.layer(index) orelse
-                    return error.LayerNotBound;
-                const out_proj = layer.findTensor(.out_proj) orelse
-                    return error.LayerNotBound;
-                break :blk BlockColumns{
-                    .first_row = @intCast(out_proj.first_row),
-                    .rows = out_proj.matrix.rows(),
-                };
-            },
+        // **The block's output is complete in every mode, so the injection
+        // covers the whole hidden stream.** The MoE block is whole by
+        // construction (router, shared expert and routed experts all run in
+        // full on every rank); the block before it is row parallel under
+        // `DenseMode.tensor_parallel`, and its `out_proj` split is completed in
+        // place by `gather_dense` before this runs. This used to inject only
+        // this rank's own `out_proj` rows, which is why a tensor-parallel arena
+        // could not inject at all: three quarters of the hidden stream would
+        // have been left out of the hyper-connection update.
+        assert(which == .attn or which == .mlp);
+        const block = BlockColumns{
+            .first_row = 0,
+            .rows = self.config.hidden_size,
         };
         assert(block.rows > 0);
         try glue.launchInject(
@@ -7879,7 +7872,16 @@ pub const Model = struct {
         assert(weights.shared_gate_up.rows ==
             2 * self.config.shared_expert_intermediate_size);
 
-        if (self.cluster) |cluster| {
+        // The same rule as the dense block: only a **split** shared expert
+        // gathers. `weights/shard.zig` replicates the shared expert whole in
+        // every mode, so on the loaded path `shared_rows` is the whole
+        // intermediate width and the single-device projection below runs.
+        const shared_split = if (self.cluster) |cluster|
+            cluster.shared_rows < self.config.shared_expert_intermediate_size
+        else
+            false;
+        if (shared_split) {
+            const cluster = self.cluster.?;
             assert(index < cluster.shared_gate_up.len);
             assert(cluster.shared_rows > 0);
             assert(self.config.shared_expert_intermediate_size %
@@ -9346,6 +9348,29 @@ pub const Model = struct {
             hidden,
             out.first_row,
         );
+        if (self.cluster) |cluster| {
+            // **A split `out_proj` is completed here.** The launch above wrote
+            // this rank's `out.matrix.rows()` columns of every token's row at
+            // `out.first_row`; under `DenseMode.tensor_parallel` that is a
+            // quarter of the hidden stream and the residual cannot be built
+            // from it. `gather_dense` copies the peers' bands in over P2P, in
+            // place, and re-adds nothing: a row split's exchange is a concat,
+            // so the completed row is the single-device row's own bytes.
+            //
+            // A whole `out_proj` (`dense_rows == hidden`, the replica and
+            // expert-parallel shapes) writes every column itself and has
+            // nothing to gather.
+            if (cluster.dense_rows < hidden) {
+                assert(cluster.dense_rows == out.matrix.rows());
+                assert(out.first_row + out.matrix.rows() <= hidden);
+                try cluster.gather_dense(
+                    cluster.user,
+                    &self.state.stream_out,
+                    tokens,
+                    hidden,
+                );
+            }
+        }
         self.timings.attention_ns += timer.lap();
         assert(self.state.gdn_query.bytes > 0);
     }
@@ -9732,7 +9757,18 @@ pub const Model = struct {
             tokens * value_dim,
             &target,
         );
-        if (self.cluster) |cluster| {
+        // A **split** `out_proj` is the only one that gathers. `dense_rows ==
+        // hidden` is the whole tensor - the replica and expert-parallel
+        // deployments - and there the single-device projection below is the
+        // whole answer; running it through `dense_slice` and a gather would
+        // copy an activation to itself through a buffer sized for a quarter of
+        // it.
+        const dense_split = if (self.cluster) |cluster|
+            cluster.dense_rows < config.hidden_size
+        else
+            false;
+        if (dense_split) {
+            const cluster = self.cluster.?;
             // Column parallel: this rank computes its output rows over the
             // full contraction, then the peers' rows are gathered in. The
             // gathered stream feeds the residual add, so nothing downstream

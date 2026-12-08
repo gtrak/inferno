@@ -113,6 +113,14 @@ NAMED_SKIP = {
     "and it has to be run once per arm (INFERNO_INT8_PREFILL=1 and =0) with "
     "INFERNO_CHUNK_TOKENS=4096; run by hand for any int8 prefill claim, the "
     "same bargain as real_quality",
+    "real_tp4_dense": "TP4 dense (2026-12-08): the replica reference and the "
+    "tensor-parallel deployment loaded one after the other, four arenas and a "
+    "132 GB mapping each, plus a 16-token prefill and 7 single-token steps per "
+    "phase; ~4 min measured. It is the only test that exercises the GG dense "
+    "gather (`model/collective.zig`) inside a real forward, and the only one "
+    "that compares a **split** `out_proj`'s assembled row against the "
+    "single-device row byte for byte: run it by hand with INFERNO_SHARD_LOAD=1 "
+    "INFERNO_TP=1 before any change to the dense placement or the collectives",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "

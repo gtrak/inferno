@@ -313,6 +313,8 @@ pub fn build(b: *std.Build) !void {
     }
 
     // The multi-rank group: needs all four devices, so it is ordered after the shards.
+    // `model.collective.` is here for the same reason: it opens all four cards and
+    // exchanges between them, which is not a thing a one-card shard can do.
     const multi_tests = b.addTest(.{
         .root_module = create_core_module(
             b,
@@ -321,7 +323,7 @@ pub fn build(b: *std.Build) !void {
             cubin_directory,
             core_root_file,
         ),
-        .filters = &.{"model.multi."},
+        .filters = &.{ "model.multi.", "model.collective." },
     });
     const run_multi_tests = b.addRunArtifact(multi_tests);
     for (single_device_runs) |run| {

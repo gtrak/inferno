@@ -314,3 +314,83 @@ model_moe_combine(const float *__restrict__ expert_out,
                                       column];
     }
 }
+
+// --- the four-rank dense collectives (TP4 dense) -----------------------------
+//
+// A tensor-parallel layer leaves each rank holding *part* of one activation:
+// the GDN `out_proj` is row split, so rank r owns output rows
+// `[r*hidden/4, (r+1)*hidden/4)` of every token's row and the residual needs
+// all four bands. These two entry points are the one place that part becomes
+// the whole, and they are the only kernels in this file that read **another
+// card's** memory.
+//
+// **Read in place, not staged.** The sources are the four ranks' partial
+// buffers, in rank order, and every rank reads the three that are not its own
+// over P2P (peer access is enabled by `model/collective.zig`'s join before any
+// of this runs). Staging them instead would cost
+// `tokens * slice_columns * (ranks - 1) * 4` bytes of VRAM per layer: at a
+// 16,384-token chunk with a 640-row slice that is 126 MB, against the ~192 MB a
+// 16k chunk leaves on the card at all. The bytes on the link are the same
+// either way - 3/4 of the activation per rank - so reading costs nothing that
+// copying would have saved and saves the arena.
+
+// `destination[i] = s0[i] + s1[i] + s2[i] + s3[i]` over `count` f32 values, with
+// `sources` (1..4) naming how many are present.
+//
+// **The order is rank order on every rank, not the reader's own order first.**
+// f32 addition is commutative but not associative, so a sum written
+// `own + others` would give rank 1 `(1+0)+2+3` and rank 2 `(2+0)+1+3`, which
+// are different f32 values. Summing left to right in rank order makes every
+// rank's result bit-identical, which is what lets the collected vector feed a
+// compared activation.
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_collective_sum(const float *__restrict__ s0, const float *__restrict__ s1,
+                     const float *__restrict__ s2, const float *__restrict__ s3,
+                     int sources, float *__restrict__ destination, int count) {
+    const float *bands[4] = {s0, s1, s2, s3};
+    for (int index = static_cast<int>(blockIdx.x) * glue_threads +
+                         static_cast<int>(threadIdx.x);
+         index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
+        float total = bands[0][index];
+        for (int band = 1; band < sources; ++band) {
+            total += bands[band][index];
+        }
+        destination[index] = total;
+    }
+}
+
+// The all-gather inverse of a row split, **in place**: `destination` already
+// holds this rank's own band of every token's row (the projection wrote it at
+// its own column offset), and the bands that are not this rank's are read out of
+// the peers' buffers at the *same* offset and copied in.
+//
+// This is a concat, not a sum. A row-split projection's parts are *different
+// output features*, so each band lands at its own offset of the token's row and
+// no arithmetic runs twice - which is why the gathered activation is the
+// single-device one's bytes and the TP4 gate needs no all-reduce bound here.
+//
+// `own_band` is skipped rather than copied: a rank's own band is already where
+// it belongs, so this moves `sources - 1` bands and not `sources`.
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_collective_gather_bands(const float *__restrict__ s0,
+                              const float *__restrict__ s1,
+                              const float *__restrict__ s2,
+                              const float *__restrict__ s3, int sources,
+                              int own_band, int tokens, int columns,
+                              int slice_columns, float *__restrict__ target) {
+    const float *bands[4] = {s0, s1, s2, s3};
+    const long long stride = slice_columns;
+    const long long others = sources - 1;
+    const long long total = static_cast<long long>(tokens) * others * stride;
+    for (long long index = static_cast<long long>(blockIdx.x) * glue_threads +
+                                static_cast<long long>(threadIdx.x);
+         index < total; index += static_cast<long long>(gridDim.x) * glue_threads) {
+        const int column = static_cast<int>(index % stride);
+        const int other = static_cast<int>((index / stride) % others);
+        const long long token = index / (stride * others);
+        const int band = other >= own_band ? other + 1 : other;
+        const long long offset =
+            token * columns + static_cast<long long>(band) * stride + column;
+        target[offset] = bands[band][offset];
+    }
+}

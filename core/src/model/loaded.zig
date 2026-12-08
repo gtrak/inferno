@@ -83,6 +83,7 @@ const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const collective = @import("collective.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
 const device = @import("../hw/api.zig").load_session;
 const config_bridge = @import("config_bridge.zig");
@@ -1798,55 +1799,20 @@ const FinalMixerViews = struct {
     }
 };
 
-/// The rendezvous the loaded head gather needs: every rank must have finished
-/// writing its own vocabulary band before any rank reads a peer's, and no rank
-/// may start writing the next row while a peer is still copying.
-const HeadBarrier = struct {
-    mutex: std.Thread.Mutex = .{},
-    condition: std.Thread.Condition = .{},
-    parties: u32,
-    arrived: u32 = 0,
-    generation: u32 = 0,
-    timeout_ns: u64 = 30 * std.time.ns_per_s,
-
-    fn init(parties: u32) HeadBarrier {
-        assert(parties > 0);
-        assert(parties <= placement.rank_count);
-        return .{ .parties = parties };
-    }
-
-    fn wait(self: *HeadBarrier) !void {
-        assert(self.parties > 0);
-        assert(self.arrived < self.parties);
-
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        const generation = self.generation;
-        self.arrived += 1;
-        if (self.arrived == self.parties) {
-            self.arrived = 0;
-            self.generation +%= 1;
-            self.condition.broadcast();
-        } else {
-            while (self.generation == generation) {
-                self.condition.timedWait(&self.mutex, self.timeout_ns) catch |err| switch (err) {
-                    error.Timeout => return error.barrier_timeout,
-                };
-            }
-        }
-        assert(self.arrived < self.parties);
-    }
-};
-
-/// The loaded forward's rank set, as the head needs it: every peer's model so
-/// the gather can read each peer's logits band, and the barrier that orders
-/// the write against the read.
+/// The loaded forward's rank set, as the collectives need it: every peer's
+/// model, so a gather can read each peer's band of this layer's activation,
+/// and the barrier that orders the write against the read.
+///
+/// **One rendezvous for every exchange.** The head gather, the expert gather
+/// and `model/collective.zig`'s dense exchange are all "everyone has written,
+/// now everyone reads", so they share the barrier the join installs; a second
+/// rendezvous would be a second thing to keep in step with the first.
 const HeadCluster = struct {
     /// Indexed by rank; `peers[rank]` is the model this cluster is installed on.
     peers: [placement.rank_count]*Model,
     /// The process-wide rendezvous; see `head_barrier`. A pointer because all
     /// four ranks' clusters must name the same barrier for the gather to meet.
-    barrier: *HeadBarrier,
+    barrier: *collective.Barrier,
 };
 
 /// The loaded head cluster's rendezvous, process-wide.
@@ -1860,7 +1826,7 @@ const HeadCluster = struct {
 /// after every rank's `connect`, and each model's `deinit` decrements it so a
 /// cluster can be formed again in the same process. `connect` and model close
 /// are host-serialised by the caller (the C ABI's cluster call is one loop).
-var head_barrier: HeadBarrier = .{ .parties = placement.rank_count };
+var head_barrier: collective.Barrier = .{ .parties = placement.rank_count };
 var head_cluster_peers: ?[placement.rank_count]*Model = null;
 var head_cluster_joined: u32 = 0;
 
@@ -2065,16 +2031,26 @@ pub const Model = struct {
             if (peer == self and index != self.rank) return BindError.WrongShape;
         }
         if (peers[self.rank] != self) return BindError.WrongShape;
-        // This window defers the dense gather: every rank must hold the whole
-        // GDN `out_proj`, or its residual stream is a quarter of the hidden
-        // state and the layer walk would read as a real number. A TP arena is
-        // refused by name until that gather is wired.
+        // A tensor-parallel arena is joined only if **every** layer's GDN
+        // `out_proj` really is this rank's row slice: a rank holding the whole
+        // tensor while its peers hold quarters would gather a residual with
+        // rows no rank computed. `gatherDense` is the exchange that completes a
+        // split, and `exec` runs the whole-projection path instead when this
+        // rank holds every row.
+        const split_dense = shape.mode == .tensor_parallel;
         for (self.layer_tensors[0..self.layer_count]) |tensor| {
-            if (tensor.kind == .out_proj and tensor.rows != self.hidden) {
+            // The **GDN** `out_proj`, by its role: an indexed-attention layer's
+            // `o_proj` is the same `kind` and is replicated whole in every mode
+            // (`shardingFor`'s `.o_proj` row), so a check on the kind alone
+            // would refuse a correct TP arena at the first indexed layer.
+            if (tensor.kind != .out_proj or tensor.role != .linear_attn) continue;
+            const rows = if (split_dense) self.hidden / placement.rank_count else self.hidden;
+            const first: u32 = if (split_dense) rows * self.rank else 0;
+            if (tensor.rows != rows or tensor.first_row != first) {
                 std.debug.print(
-                    "loaded: rank {d} holds {d} of the {d}-row out_proj; " ++
-                        "the dense gather is not wired\n",
-                    .{ self.rank, tensor.rows, self.hidden },
+                    "loaded: rank {d} holds {d} rows of out_proj from row {d} " ++
+                        "in {s} mode, where {d} rows from {d} is the shape\n",
+                    .{ self.rank, tensor.rows, tensor.first_row, @tagName(shape.mode), rows, first },
                 );
                 return BindError.WrongShape;
             }
@@ -2129,7 +2105,7 @@ pub const Model = struct {
             assert(head_cluster_joined == 0);
             // A fresh cluster starts from a barrier with no arrivals, so a
             // predecessor that timed out cannot leak into this rendezvous.
-            head_barrier = HeadBarrier.init(placement.rank_count);
+            head_barrier = collective.Barrier.init(placement.rank_count);
             head_cluster_peers = incoming;
         } else {
             assert(head_cluster_joined > 0);
@@ -2174,41 +2150,48 @@ pub const Model = struct {
         };
         self.exec_model.cluster = .{
             .user = @ptrCast(self),
+            // **This rank's own `out_proj` view, not an offset into a whole
+            // one.** The walk already loaded `dense_rows` rows here, so the
+            // slice `exec` takes starts at its first row; a non-zero
+            // `dense_first` would read past this rank's rows. `dense_rows ==
+            // hidden` is the whole tensor, and `exec` then runs the
+            // single-device projection and never calls the gather.
             .dense_first = 0,
-            .dense_rows = 1,
+            .dense_rows = if (split_dense) self.hidden / placement.rank_count else self.hidden,
+            // The shared expert is replicated whole by the walk in every mode
+            // (`weights/shard.zig`'s `shardingFor`), so its columns are never
+            // split and `exec` never gathers it: `shared_rows` is the whole
+            // intermediate width.
             .shared_first = 0,
-            .shared_rows = 1,
+            .shared_rows = self.exec_model.config.shared_expert_intermediate_size,
             .shared_gate_up = &.{},
             .head_first = first,
             .head_rows = per_rank,
             // The routed shard this rank computes: the whole layer for a
-            // replica deployment (every rank computes the whole route, and the
-            // `.slot` combine addresses it by router slot), the rank's own 128
-            // consecutive experts for an expert-parallel one. `exec` reads this
-            // only when the combine layout is `.expert`; a replica cluster's
-            // cluster is for the head gather and never reaches it.
-            .expert_first = if (mode == .replica)
-                0
+            // replica or tensor-parallel deployment (every rank fetches and
+            // computes the whole route, and the `.slot` combine addresses a
+            // product by router slot), the rank's own 128 consecutive experts
+            // for an expert-parallel one. `exec` reads this only when the
+            // combine layout is `.expert`.
+            .expert_first = if (mode == .expert_parallel)
+                placement.experts_per_rank * self.rank
             else
-                placement.experts_per_rank * self.rank,
-            .expert_count = if (mode == .replica)
-                placement.experts_total
+                0,
+            .expert_count = if (mode == .expert_parallel)
+                placement.experts_per_rank
             else
-                placement.experts_per_rank,
+                placement.experts_total,
             .dense_slice = self.exec_model.state.stream_bf16.raw,
             .shared_gate_up_slice = self.exec_model.state.stream_bf16.raw,
             .shared_act_slice = self.exec_model.state.stream_bf16.raw,
             .head_slice = band,
-            .gather_dense = struct {
-                fn refuse(
-                    _: *anyopaque,
-                    _: *const cuda_context.DeviceBuffer,
-                    _: u32,
-                    _: u32,
-                ) anyerror!void {
-                    return error.ClusterHalfWired;
-                }
-            }.refuse,
+            .gather_dense = gatherDense,
+            // The shared expert is replicated whole on every rank in every
+            // mode, so there is no shared band to gather and `exec` never asks.
+            // A hook that refuses is what makes that a fact rather than an
+            // assumption: a mode that split it would fail here on its first
+            // layer instead of running a down projection over a quarter of the
+            // activation.
             .gather_shared = struct {
                 fn refuse(
                     _: *anyopaque,
@@ -2361,6 +2344,99 @@ pub const Model = struct {
                     micros,
                     gigabytes_per_second,
                     row_bytes - band_bytes,
+                },
+            );
+        }
+    }
+
+    /// Completes the GDN `out_proj`'s row split: the peers' hidden-column bands
+    /// copied into this rank's `stream_out`, in place.
+    ///
+    /// **A concat, not a sum.** Under `DenseMode.tensor_parallel` the walk loads
+    /// `hidden / ranks` rows of each layer's `out_proj` on this rank, so
+    /// `gdnBlockLoaded` writes that band of every token's row at
+    /// `out.first_row` and the residual needs all four. Rank `r`'s band is a
+    /// different set of output features, so the exchange moves bytes and
+    /// re-adds nothing: the completed row is the single-device one's own
+    /// values, which is why the TP4 oracle needs no all-reduce bound.
+    ///
+    /// This rank's own band is already in `target` - the projection put it
+    /// there - so only the other `rank_count - 1` bands move. The exchange
+    /// itself is `model/collective.zig`'s, reading each peer's slice **in
+    /// place** over P2P: staging a 640-row slice at a 16,384-token chunk would
+    /// cost 126 MB per layer, against the ~192 MB such a chunk leaves on the
+    /// card in total.
+    ///
+    /// `INFERNO_HEAD_GATHER_AUDIT=1` prints the gather's own cost, the figure
+    /// the fetch accounting's `exposed` term does not carry: a kernel that reads
+    /// a peer is wall time `fetch_span_ns` never sees.
+    fn gatherDense(
+        user: *anyopaque,
+        target: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        columns: u32,
+    ) anyerror!void {
+        const self: *Model = @ptrCast(@alignCast(user));
+        const cluster = if (self.head_cluster) |*joined| joined else return BindError.MissingTensor;
+        assert(tokens > 0);
+        assert(columns == self.hidden);
+        assert(cluster.peers[self.rank] == self);
+        assert(columns % placement.rank_count == 0);
+        const slice = columns / placement.rank_count;
+        const row_bytes: u64 = @as(u64, tokens) * columns * @sizeOf(f32);
+        if (target.bytes < row_bytes) {
+            return BindError.OutOfRange;
+        } else {
+            assert(target.bytes >= row_bytes);
+        }
+        const audit = std.posix.getenv(head_gather_audit_variable) != null;
+        var audit_timer: ?std.time.Timer = if (audit)
+            std.time.Timer.start() catch null
+        else
+            null;
+
+        // Every party's buffer is its own `stream_out`, which holds its band at
+        // the same offset this rank's holds its own.
+        var parties: [collective.rank_count]collective.Party = undefined;
+        for (cluster.peers, 0..) |peer, index| {
+            assert(peer.rank == index);
+            assert(peer.hidden == columns);
+            parties[index] = .{
+                .context = &peer.session.context,
+                .partial = peer.exec_model.state.stream_out,
+            };
+        }
+        const exchange: collective.Collective = .{
+            .parties = parties,
+            .rank = self.rank,
+            .partial_stream = &self.exec_model.ple.stream,
+            .stream = &self.exec_model.ple.stream,
+            .barrier = cluster.barrier,
+        };
+        try exchange.allGatherBands(
+            &self.exec_model.glue_kernels,
+            target,
+            tokens,
+            columns,
+        );
+        if (audit) {
+            const moved: u64 = (placement.rank_count - 1) *
+                @as(u64, tokens) * slice * @sizeOf(f32);
+            const elapsed_ns: u64 = if (audit_timer) |*clock| clock.read() else 0;
+            const micros: u64 = @max(elapsed_ns / 1000, 1);
+            std.debug.print(
+                "dense gather: rank {d}, {d} tokens, {d} B from {d} peers in {d} us " ++
+                    "({d:.2} GB/s), band {d} of {d} columns\n",
+                .{
+                    self.rank,
+                    tokens,
+                    moved,
+                    placement.rank_count - 1,
+                    micros,
+                    @as(f64, @floatFromInt(moved)) /
+                        (@as(f64, @floatFromInt(micros)) * 1000.0),
+                    slice,
+                    columns,
                 },
             );
         }
@@ -3455,15 +3531,21 @@ pub const Model = struct {
             assert(image_bytes <= stride);
         }
         // Experts of one layer this deployment owns, from the plan's own
-        // table: the replica shape holds every non-expert tensor whole and
-        // computes the whole route itself, so it owns every expert; the two
-        // expert-parallel shapes own their `experts_per_rank` shard and gather
-        // the peers' products (`.expert_parallel` through the loaded cluster,
-        // `tensor_parallel` would need the dense gathers this path does not
-        // have).
+        // table: a shape that computes the whole route itself owns every
+        // expert, and a shape that computes only its own shard owns
+        // `experts_per_rank` and gathers the peers' products.
+        //
+        // **`tensor_parallel` owns every expert**, because it splits only the
+        // dense linears: the routed experts are still fetched per slab out of
+        // the mapped checkpoint and computed whole on every rank, and the
+        // `.slot` combine addresses a product by router slot
+        // (`CombineLayout.forMode`). Grouping it with `expert_parallel` here
+        // would refuse every expert outside this rank's arena shard - the
+        // forward died as `ExpertNotInShard` on its first layer - and the
+        // dense split could not be run at all.
         const owners: u32 = switch (shards.mode) {
-            .replica => placement.experts_total,
-            .tensor_parallel, .expert_parallel => placement.experts_per_rank,
+            .replica, .tensor_parallel => placement.experts_total,
+            .expert_parallel => placement.experts_per_rank,
         };
         if (owners < placement.experts_per_rank) {
             return BindError.WrongShape;
