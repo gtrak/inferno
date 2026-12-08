@@ -345,6 +345,35 @@ Rung B is therefore the night's main line, in this order:
    the pool from 1,898 to ~3,700 slabs/rank and roughly halves the wire.
 3. Re-measure the fetch audit's `exposed` and the wall.
 
+
+## The real structural difference (operator input, 2026-12-08)
+
+**Basalt keeps the experts in DRAM and reads them zero-copy; it does not stage them into VRAM.**
+`--resident-budget-gib 37` is a **pinned-RAM** budget for the expert cache, not a VRAM one, and the
+"63.3 GiB fully resident" in their notes means *resident in DRAM* - the pack file is not read, the
+weights are read in place over PCIe. Their production config is `--layer-split 9,21,35
+--resident-experts`, and in **pipeline-split mode KV cannot stream** (it must be resident); streaming
+KV is an expert-tier-mode feature only. The PLE table is `--ple-io dir`: **read from disk, never
+resident.**
+
+Our engine does the opposite of the first one: it maintains a **4.9 GiB/rank VRAM pool of 1,898
+slabs** and *copies* DRAM-resident experts into it - 40.5 GB per 4,096-token forward, 4.86 s of a
+9.56 s chunk. The bytes are already in DRAM (24,096 of 24,576 slabs are "cold, from the mapping");
+the cost is the copy, the bounce slots (884 µs/token of host wait) and the assembly (441).
+
+Two consequences, and they reorder the night again:
+
+1. **Read the experts in place, zero-copy, inside the expert tile** - then there is no fetch to
+   schedule, no bounce slot to wait on, no assembly to do. The kernel pays the PCIe read instead,
+   which is the same bytes basalt pays for.
+2. **The 4.9 GiB pool stops being needed**, and the VRAM it held plus the PLE table's residency
+   become forward-arena budget - which is what blocks **chunk 16,384** (`892,928 B/token` needs
+   14.6 GB at 16k). A 16k chunk amortises the expert read 4x per token, which is the other half of
+   how a 4,096-token arm becomes a 16k-prefill arm.
+
+So the ladder is: **zero-copy expert reads -> free the pool -> chunk 16,384 -> then per-card
+pipeline split**, with PLE off VRAM from the start.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
