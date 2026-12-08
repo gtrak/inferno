@@ -144,3 +144,24 @@ ACCEPTANCE: the family's own oracle identical, KLD <= 0.05568, gate FULL green, 
 4. `target/release/qualitygate --chunks 100` → KLD <= 0.05568.
 5. Only then launch the next phase; if a check fails, send the child the exact defect (resume the
    same session — its context is worth more than a fresh one) and do not advance.
+
+---
+
+## The gate arithmetic for Phase 1 (computed from `bytesOf`, exact — do not re-derive)
+
+`batchRowsUpper(4096, top_k 10, capacity 10)` = **41,032 rows** = **10.02 rows/token** today.
+With `moeRows` tiling at 2,048 and a 16,384 chunk: **20,552 rows over 16,384 tokens = 1.254/token** —
+an 8x cut.
+
+| term | today (4k chunk) | tiled (16k) | saves |
+|---|---:|---:|---:|
+| slot-scoped MoE (`gate_up` + `act` + `down_out`) | 179,515 | 22,479 | **157,036** |
+| PLE block, tiled | 184,320 | 23,040 | **161,280** |
+| `moe_expert_out`, tiled with the combine | 102,400 | 12,800 | **89,600** |
+| **subtotal** | 1,077,248 | | **407,916** |
+
+**1,077,248 − 407,916 = 669,332 B/token — still 38,704 ABOVE the 630,628 gate.**
+
+So **tiling alone does not fit; bf16 on the GDN value buffers and the attention family (~86 k) is
+what closes it**, landing at **~583,332 B/token**. Both cuts are required — a lane that lands only
+the tiling must not report the phase as failing, it must continue to the bf16 step.
