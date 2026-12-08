@@ -186,6 +186,34 @@ Route 2 from the brief is **not available**, and the reason is a model statement
 geometry one: `selectionsNest` is `visible / ratio <= block_topk`, i.e. whether rows genuinely
 share a selection list. Making it succeed past the window would change which keys rows attend to.
 
+
+## CORRECTION (2026-12-08): there is no "PLE stream is free" — the wall is not kernel-bound
+
+`1f708a1`'s commit message claimed the convert family was hidden because it runs on `ple.stream`.
+**That is wrong, and the mapping is unambiguous**: every family - the expert tile, hyper, gdn, the
+dense int8 arms, attention prefill, PLE, scatter, silu, convert - launches on
+`self.ple.stream`. `ple.stream` *is* the layer chain. The only families on another stream are
+`model_gather_bf16` (`self.attention.stream`) and the head.
+
+The real explanation, from the same tree:
+
+| | µs/token |
+|---|---:|
+| audited **kernel** device time | **1,337** (5,474.6 ms of a 9,572 ms forward) |
+| **host blocked on copies** | **684** (1,698 copies, **930 barriers**, 2.80 s) |
+| wall | **2,335** |
+
+**`2,335 - 1,337 = 998 µs/token does not execute a kernel.** That is why removing 45 ms of device
+time (16,384 launches) moved the wall 0.2 %: the chain has ~1 ms/token of slack that kernels do not
+touch, and it is the binding constraint. The staged dense arm moving 12.6 % while convert moved
+0.2 %, on the *same stream*, is consistent with that - one reduced kernel time on the critical
+chain, the other did not.
+
+`R1`'s closure needs revisiting under this accounting: "the sync is shorter than the layer's device
+span, so it is hidden" only shows the sync does not wait for the *whole* layer - the device can
+finish the queued work, idle, and wait for the host. Whether the 684 µs/token of host block is
+exposed is now a direct experiment, not an inference.
+
 ## What would falsify this plan
 
 - If hyper cannot exceed ~8 TF because the hi/lo split doubles the MACs, R1 lands lower and
