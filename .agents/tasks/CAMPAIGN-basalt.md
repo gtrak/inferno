@@ -861,3 +861,99 @@ it moves.
 2. **Layer-split** — keeps expert reads local (163 us/token at 4 links), only activations cross.
 3. **Hyper (5.8 TF of 18.1) and GDN (0.93 TF of 24)** — the compute terms, ~180 us/token required.
 4. TP4 stays landed, `.replica` default, used for decode where its collective is 10 KB at batch 1.
+
+# PLAN v2 — after the 2026-12-08 measurements
+
+Supersedes `PLAN-four-cards.md`'s phase table. Every number below was measured on this box unless it
+says "arithmetic".
+
+## The target
+
+**5,500 t/s at a 16,384-token prefill chunk** (basalt, on this box, PCIe 4x4) = **182 us/token**.
+Not 2,298: that was their pp16k figure; 5,500 is what they reach at a 16k chunk. Decode must also be
+won: their raw decode is 102-192 t/s but they run `--spec 8 --suffix-draft 8`, so their *effective*
+decode is ~250-500 t/s.
+
+## The thesis
+
+1. **Match prefill** (no edge claimed): layer-split + kernel efficiency on hyper and GDN.
+2. **Beat decode by composition**: TP4 divides per-layer latency 4x with a **10 KB collective at batch
+   1**, and speculative decoding then multiplies tokens-per-step. They chose one lever; the two
+   compose. TP4 is already built and bit-identical (`9ff14c5`).
+3. **Beat both on work-per-byte**: continuous batching shares expert bytes across concurrent
+   sequences (4 concurrent 16k requests = 1.08 MB/token instead of 4.30).
+4. **Beat both on context/concurrency**: **KV streamed, not resident**, which their production
+   config cannot do.
+
+## The architecture (one 128 GB tier, four cards)
+
+| level | holds | rate |
+|---|---|---|
+| L1 VRAM | ~55 % of the expert tier + hot KV | HBM |
+| L2 DRAM | ~45 % of the tier, KV for idle sessions, PLE staging | 6.68 GB/s per card, **26.43 GB/s aggregate** (4 independent links, measured) |
+| L3 SSD | PLE only (`--ple-io` style), ~4.6 KB of rows per token | page cache / direct I/O |
+
+**Budget arithmetic per card** (15.38 GB usable, layer-split, m=4 micro-batch, KV streamed):
+dense 2.09 + arena 2.9 + PLE 0.75 + KV 0 => **9.65 GB/card for experts = 55 % of the 17.6 GB share**;
+spill 7.97 GB/card => **0.49 MB/token at 6.68 GB/s = 73 us/token, overlapped under 321 us of
+kernels**. Total 39 GB VRAM + 32 GB DRAM = the whole 70.47 GB tier, leaving **30 GB of DRAM for 5
+concurrent 262k sessions**.
+
+**KV streaming works because the selection is capped, not proportional to context**:
+`indexer_budget = 2048`, `compress_ratio = 4` => **2,048 selected tokens per query** whatever the
+context is. 12 attention layers x 2,048 x 512 x 2 B = **25.2 MB per decode step, context-independent**
+= 0.95 ms/token at 26.43 GB/s aggregate. Context therefore stops being a VRAM question and becomes a
+DRAM one.
+
+## Measured facts (do not re-derive)
+
+| fact | number | commit |
+|---|---|---|
+| 16k chunk wall, default | **24,896.6 ms = 658 t/s** (also 24,953.6 / 25,008.5 on lanes) | `9d76cce` |
+| 4k chunk wall, default | 9,556.5 ms = 428 t/s | `9d76cce` |
+| expert tile | **28.98 TF = 88 %** of this box's 32.9 TF bf16 peak (was 16.05) | tile lane |
+| hyper | 243 us/token at **5.8 TF of 18.1** | audit |
+| GDN | 169 us/token at **0.93 TF of ~24** | audit |
+| attention prefill | 182 us/token | audit |
+| four links | **independent**: 26.43 GB/s aggregate at 2.77 MB and 26.72 at 64 MiB | `405c690` |
+| P2P | **16.46 GB/s aggregate = 0.61x** a local read per rank | `405c690` |
+| assemble path | **2.35 GB/s/rank**, three DDR4 touches per byte | `12c2730` |
+| KLD | 0.05493 at T=512 (810 s) / 0.05515 at T=66 (2,583 s); bar 0.05568; **T=512 reads ~0.0002 high** | `97636e1` |
+| TP4 dense at 16k | **1.65x SLOWER** (655 -> 397 t/s): ~90 us bought, ~900 spent | `12c2730` |
+| in-place expert reads | **catastrophic**: one 16k forward showed **286.7 s of host block** vs a 25 s baseline | running |
+
+## Dead ends, priced (do not re-open without new measurement)
+
+- **Expert-parallel**: P2P is 0.61x local and every exchange costs 2.5x the same bytes read locally;
+  ceiling 3,827 t/s *before* the combine's 209 us/token.
+- **TP4 for prefill**: 1.65x regression; the dense split cannot pay while every rank pays the whole
+  route. TP4 is kept for **decode**.
+- **In-place expert reads from the host mapping**: the tile gathers rows, so the access pattern is
+  scattered 128-byte requests over PCIe, not the sequential stream the microbench measured. The
+  assemble-then-DMA path exists because DMA is bulk-optimised.
+- **A chunk larger than 16k for the wire**: it touches 100 % of the tier instead of 72 %, i.e. more
+  bytes per token.
+- **Cheap KLD via fewer chunks**: 25 chunks gives 0.06307 against 0.05515 — a 0.008 swing, 15x the margin.
+
+## Levers that would beat basalt, ranked by headroom per unit of risk
+
+1. **Continuous batching** — share expert bytes across sequences; 4 concurrent 16k requests = 4x the
+   tokens per byte. No quality risk; it is a scheduler.
+2. **FP4 MMA with a 2-term hi/lo split** — the expert tile is at 88 % of bf16 peak; FP4 cores run ~4x
+   bf16, so 2 passes = **2x net** (195 -> ~98 us/token). Owes a KLD arm; needs sm_120 FP4 MMA verified.
+3. **GDN chunked formulation** — if the bound is the sequential recurrence (prove by timing vs sequence
+   length), 169 -> ~40 us/token. Owes exactness proofs against both invariants.
+4. **Remove the 48 host syncs** — a precondition for levers 1-3 paying in full, and for TP4 decode.
+5. **Pinned staging (3 -> 1 DDR4 touches)** — keep the copy path, fill a pinned cache once, DMA from
+   pinned to VRAM; do NOT read in place.
+
+## Order of work
+
+1. Confirm the in-place result and **retire in-place reads**; keep the pinned cache only as staging.
+2. **Micro-batched arena** (m=4, 2.9 GB) — worth 7 GB/card of expert residency, the largest single
+   budget win.
+3. **Layer-split walk + handoff** (step 2 of `DESIGN-layer-split.md`), then m>=4.
+4. **Hyper and GDN kernel lanes** (briefs in `briefs-phase-2-5.md`).
+5. **KV streaming** through the attention gather, after measuring random-block KV read latency.
+6. **Continuous batching**.
+7. TP4 decode + speculation.
