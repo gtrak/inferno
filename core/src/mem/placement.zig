@@ -17,6 +17,7 @@
 //! expert tier is where the plan puts it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const forward_arena_module = @import("forward_arena.zig");
 const moe = @import("../kernels/moe.zig");
@@ -897,6 +898,11 @@ pub fn pleBlockPerToken() u64 {
 
 /// The same term at `tokens`, plus the block's one token-independent buffer
 /// (the causal conv's history ring).
+///
+/// **Clipped to the block's run tile.** `kernels/ple.zig`'s `Block` is opened for
+/// `capacityFor(tokens)` tokens and the forward walks a wider chunk in tiles of
+/// that width, so the reservation stops growing at the tile instead of tracking
+/// the chunk (`ple.run_tile_tokens`).
 pub fn pleBlockBytes(tokens: u32) u64 {
     assert(tokens > 0);
 
@@ -904,7 +910,7 @@ pub fn pleBlockBytes(tokens: u32) u64 {
     const bytes = block.planScratch(
         block.real_shapes,
         block.real_table_row_bytes,
-        tokens,
+        block.capacityFor(tokens),
     ).total + block.convStateBytes(block.real_shapes);
     assert(bytes > 0);
     return bytes;
@@ -1226,6 +1232,32 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
             return PlacementError.hot_slab_count_too_large;
         } else {
             assert(query.hot_slab_count == 0);
+        }
+        // A refusal with no numbers is not actionable: say what the resident
+        // set costs against the card, term by term, and what the forward's own
+        // plan asks for at the chunk the caller pinned. Silent under the test
+        // runner, whose stderr is not an operator's console.
+        if (!builtin.is_test) {
+            std.debug.print(
+                "placement: vram {d} B against a resident set of {d} B " ++
+                    "(fixed {d}, kv {d}, layer state {d} at {d} tokens, rope {d}, " ++
+                    "forward {d} at {d} tokens = {d} B/token, workspace {d}, " ++
+                    "modules {d})\n",
+                .{
+                    query.vram_bytes,
+                    resident_bytes,
+                    query.fixed_bytes,
+                    kv_bytes,
+                    layerStateBytes(query.context_tokens),
+                    query.context_tokens,
+                    ropeStateBytes(query.context_tokens),
+                    forwardBufferBytesAt(query.layout, chunk),
+                    chunk,
+                    forwardPerToken(query.layout, chunk),
+                    workspace,
+                    query.modules_bytes,
+                },
+            );
         }
         return PlacementError.vram_below_resident_set;
     } else {

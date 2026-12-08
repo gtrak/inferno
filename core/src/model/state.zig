@@ -768,10 +768,16 @@ pub const State = struct {
                 "narrower than the measured optimum"
             else
                 "a pinned chunk above the measured optimum";
+            // The PLE block's own reservation at this chunk, not its slope: the
+            // block is opened for `ple.run_tile_tokens` and the forward walks a
+            // wider chunk in tiles of that width, so the term **stops growing**
+            // at the tile and a per-token slope quoted past it would be a lie.
+            const ple_growth: u64 = placement.pleBlockGrowth(token_bound);
             std.debug.print(
                 "loaded: forward arena: {d} B at {d} tokens ({s}; ceiling {d}), " ++
-                    "{d} B/token, saturating: {d} B once; PLE block +{d} B/token " ++
-                    "-> {d} B/token of forward scratch, of the {d} B state carve\n",
+                    "{d} B/token, saturating: {d} B once; PLE block +{d} B at " ++
+                    "this chunk -> {d} B/token of forward scratch, of the {d} B " ++
+                    "state carve\n",
                 .{
                     state.forward.total,
                     token_bound,
@@ -782,8 +788,8 @@ pub const State = struct {
                     // bounds can exceed the average: a claim that crosses its
                     // own page rounding moves more than its per-token share.
                     state.forward.total -| slope * @as(u64, token_bound),
-                    placement.pleBlockPerToken(),
-                    slope + placement.pleBlockPerToken(),
+                    ple_growth,
+                    slope + ple_growth / @as(u64, token_bound),
                     carved.cursor,
                 },
             );

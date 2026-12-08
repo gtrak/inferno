@@ -447,6 +447,13 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
 
     const t: u64 = tokens;
     const f32_bytes: u64 = @sizeOf(f32);
+    // The gathered-row bound the routed products are sized by: one gather tile,
+    // widened to `tokens` because the two arms that run **one expert at a time**
+    // (the int8 prefill and the row-batched GEMV) address that expert's whole row
+    // set in a single launch. Inside the chunk ceiling the tile is the wider of
+    // the two; the max is what keeps the single-expert arms correct for a chunk
+    // wider than one tile, which is the case the tile exists for.
+    const moe_rows: u32 = @max(moeRows(geo, tokens), tokens);
     return switch (which) {
         .hyper => t * geo.hyper * f32_bytes,
         .injection => t * geo.hc_count * f32_bytes,
@@ -499,18 +506,29 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .moe_weights => t * geo.top_k * f32_bytes,
         .moe_slots => t * geo.top_k * f32_bytes,
         .moe_route => 2 * t * geo.top_k * f32_bytes,
-        .moe_gate_up => groupedRows(geo, tokens) * 2 * geo.intermediate * f32_bytes,
-        .moe_act => groupedRows(geo, tokens) * geo.intermediate * f32_bytes,
-        .moe_down_out => groupedRows(geo, tokens) * geo.hidden * f32_bytes,
-        .moe_a_frag => groupedFragmentBytes(groupedRows(geo, tokens), @intCast(geo.hidden)),
-        .moe_a_scale => groupedScaleBytes(groupedRows(geo, tokens), @intCast(geo.hidden)),
-        .moe_down_frag => groupedFragmentBytes(
-            groupedRows(geo, tokens),
-            @intCast(geo.intermediate),
+        .moe_gate_up => moe_rows * 2 * geo.intermediate * f32_bytes,
+        .moe_act => moe_rows * geo.intermediate * f32_bytes,
+        .moe_down_out => moe_rows * geo.hidden * f32_bytes,
+        // The four staged-activation planes are the **wider of two shapes**: the
+        // grouped MMA's FP4 fragments over the gather tile's rows, and the int8
+        // prefill arm's `Q8_1` codes over one expert's whole row set. Neither arm
+        // widens a buffer the other needs to be bigger, and the arena must hold
+        // whichever one the flags select.
+        .moe_a_frag => @max(
+            groupedFragmentBytes(moe_rows, @intCast(geo.hidden)),
+            t * geo.hidden,
         ),
-        .moe_down_scale => groupedScaleBytes(
-            groupedRows(geo, tokens),
-            @intCast(geo.intermediate),
+        .moe_a_scale => @max(
+            groupedScaleBytes(moe_rows, @intCast(geo.hidden)),
+            t * (geo.hidden / 32) * f32_bytes,
+        ),
+        .moe_down_frag => @max(
+            groupedFragmentBytes(moe_rows, @intCast(geo.intermediate)),
+            t * geo.intermediate,
+        ),
+        .moe_down_scale => @max(
+            groupedScaleBytes(moe_rows, @intCast(geo.intermediate)),
+            t * (geo.intermediate / 32) * f32_bytes,
         ),
         .moe_grouped_schedule => groupedScheduleBytes(geo, tokens),
         .moe_grouped_tables => groupedTableBytes(geo),
@@ -555,6 +573,11 @@ fn selectionMaskBytes(geo: Geometry) u64 {
 
 /// Gathered rows one batch of the grouped MMA covers: the routed path's own
 /// bound, because the slab tier holds `top_k` experts at a time.
+///
+/// **The whole-layer bound, not the gather scratch's.** `rowsUpper` sizes the
+/// per-layer schedule (every batch's gather and destination rows), which is one
+/// upload of a few tens of bytes per token and is not tiled. The *product*
+/// buffers are `moeRows` below, one gather tile at a time.
 pub fn groupedRows(geo: Geometry, tokens: u32) u32 {
     assert(tokens > 0);
     assert(geo.top_k > 0);
@@ -564,6 +587,36 @@ pub fn groupedRows(geo: Geometry, tokens: u32) u32 {
         @intCast(geo.top_k),
         @intCast(geo.top_k),
     );
+}
+
+/// Tokens one **MoE gather tile** covers.
+///
+/// The routed expert products are `top_k * tokens` gathered rows at worst, and
+/// every one of those rows is a per-token term in the arena: at the checkpoint's
+/// geometry the batch's `gate_up`, `act`, `down_out` and fragment buffers cost
+/// **203,200 B/token**, which is 3.3 GB at a 16,384-token chunk and more than the
+/// card has. None of it has to be that wide: an expert's weights are resident
+/// while its rows are processed, and the rows of one expert inside one batch are
+/// a contiguous span of the gathered-row space in token order, so the batch's row
+/// span can be walked in **row tiles** with the weights untouched. The same
+/// number of product launches, over fewer rows each; the gather index, the
+/// combine destination and the tile map are already absolute, so a tile is a
+/// `[row_first, rows)` slice of the schedule and no arithmetic moves.
+///
+/// 2,048 tokens is the tile: it is the chunk the PLE block and the arena were
+/// measured at before a wide chunk existed, it keeps ~8 tiles at the 16,384-token
+/// chunk the campaign is buying, and a tile costs 438 MB of fixed scratch against
+/// the 3.3 GB the whole chunk's batch would.
+pub const moe_tile_tokens: u32 = 2_048;
+
+/// Gathered rows one MoE gather tile can address: the batch bound at
+/// `min(tokens, moe_tile_tokens)`.
+pub fn moeRows(geo: Geometry, tokens: u32) u32 {
+    assert(tokens > 0);
+    assert(geo.top_k > 0);
+    assert(moe_tile_tokens > 0);
+
+    return groupedRows(geo, @min(tokens, moe_tile_tokens));
 }
 
 /// Gathered rows one layer's grouped schedule spans at `tokens`.
@@ -860,4 +913,84 @@ pub fn checkpointGeometry() Geometry {
         .compress_ratio = 4,
         .union_slots = 32816,
     };
+}
+
+test "the routed products and the PLE block are tile-bounded, not chunk-bounded" {
+    // **The keystone of the 16,384-token chunk.** Both families were per-token
+    // terms of the arena: the routed products were `top_k * tokens` gathered rows
+    // (203,200 B/token at the checkpoint's geometry) and the PLE block's own
+    // scratch was 184,320 B/token, so the pair was 15.9 GB at 16,384 tokens
+    // against a card that has 16.5 G and 5.5 G of it already spent on weights.
+    // Both are now one tile wide - `moe_tile_tokens` here and
+    // `kernels/ple.zig`'s `run_tile_tokens` - so their cost stops growing at the
+    // tile and the same forward reserves correctly at any chunk above it.
+    //
+    // What is **not** tile-bounded is the int8 arm's `Q8_1` plane: it is the
+    // chunk's own token rows quantised once per layer, so it is per-token by
+    // construction (3,600 B/token across the four planes). Those four claims are
+    // the wider of the two shapes and the next test states that.
+    const tiled = [_]Buffer{ .moe_gate_up, .moe_act, .moe_down_out };
+    var family: u64 = 0;
+    for (tiled) |which| {
+        const at_tile = roundedClaim(which, moe_tile_tokens);
+        try std.testing.expect(at_tile > 0);
+        // The same bytes at every chunk from the tile up: a chunk cannot widen
+        // the product buffers, because a gather tile is what a launch covers.
+        for ([_]u32{ 2048, 4096, 8192, 16384 }) |tokens| {
+            try std.testing.expectEqual(at_tile, roundedClaim(which, tokens));
+        }
+        // And below the tile the chunk is the bound: a 1,024-token chunk asks for
+        // fewer rows than the tile (the row padding is why it is not exactly
+        // half).
+        try std.testing.expect(roundedClaim(which, 1024) < at_tile);
+        family += at_tile;
+    }
+    for ([_]Buffer{ .moe_a_frag, .moe_a_scale, .moe_down_frag, .moe_down_scale }) |which| {
+        family += roundedClaim(which, 16384);
+    }
+    // The family's whole cost at a 16,384-token chunk, per token: 26,175 B
+    // against the 203,200 it was. The bound is stated, not re-derived.
+    const per_token = family / 16384;
+    try std.testing.expect(per_token <= 27_000);
+    try std.testing.expect(203_200 / per_token >= 7);
+
+    // The PLE block, the same claim on the other family.
+    const placement = @import("placement.zig");
+    const ple = @import("../kernels/ple.zig");
+    try std.testing.expectEqual(
+        placement.pleBlockBytes(ple.run_tile_tokens),
+        placement.pleBlockBytes(16384),
+    );
+    try std.testing.expect(placement.pleBlockBytes(16384) <= 400_000_000);
+}
+
+/// Bytes one claim occupies, exactly as `plan` rounds it.
+fn roundedClaim(which: Buffer, tokens: u32) u64 {
+    assert(tokens > 0);
+
+    const raw = bytesOf(checkpointGeometry(), which, tokens, test_combine_rows);
+    return std.mem.alignForward(u64, raw, claim_align);
+}
+
+test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is named" {
+    // What this pins is the progress the tile bought, not the final fit: the
+    // pair (forward arena + the PLE block's growth over the measured 66-token
+    // workspace) at 16,384 tokens, against the terms the load itself reported
+    // when it refused that chunk (`placement`'s refusal print, tree 3e02396 —
+    // vram 16,514,613,248, fixed dense weights 5,521,688,320, kv 402,653,184,
+    // layer state 180,584,448, rope 8,454,144, modules 25,165,824, workspace base
+    // 92,274,688). Those terms leave **10,283,792,640 B** for the pair, and the
+    // policy's 480-slab hot set takes 1,329,686,400 B of it before any fetch-pool
+    // slot. A future change that shrinks the arena further moves this number; a
+    // change that grows a per-token term above the tile moves it up.
+    const geo = checkpointGeometry();
+    const placement = @import("placement.zig");
+    const tokens: u32 = 16384;
+    const arena = plan(geo, tokens, test_combine_rows).total;
+    const pair = arena + placement.pleBlockGrowth(tokens);
+    try std.testing.expectEqual(@as(u64, 10_040_156_160), arena);
+    try std.testing.expect(pair <= 10_430_000_000);
+    // The reserve is a whole number of pages and grows with the chunk.
+    try std.testing.expect(arena % page_bytes == 0);
+    try std.testing.expect(plan(geo, 4096, test_combine_rows).total < arena);
 }

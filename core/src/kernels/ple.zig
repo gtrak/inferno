@@ -71,6 +71,29 @@ pub const state_len_max: u32 = 64;
 /// per-token budget reaches four times as far.
 pub const tokens_max: u32 = 16384;
 
+/// Tokens one `Block.run` call covers.
+///
+/// **The block's scratch does not have to be the chunk's.** Its device buffers
+/// are `planScratch(...).total` at the capacity the block is opened with, and at
+/// the checkpoint's geometry that is **184,320 B/token** - 3.06 GB at a
+/// 16,384-token chunk, a fifth of the card. The block is a recurrent stage with a
+/// conv ring and an id stream that already carry across calls (the chunked-
+/// prefill boundary), so a wide chunk can be walked in tiles of this many tokens
+/// with the same carried state, and the reservation becomes a fixed 377 MB.
+///
+/// 2,048 tokens: the same tile `mem/forward_arena.zig` uses for the MoE gather,
+/// eight calls at the 16,384-token chunk, and the largest chunk every
+/// measurement before a wide chunk existed was taken at.
+pub const run_tile_tokens: u32 = 2_048;
+
+/// Capacity a `Block` is opened with for a forward of `tokens` tokens.
+pub fn capacityFor(tokens: u32) u32 {
+    assert(tokens > 0);
+    assert(run_tile_tokens > 0);
+
+    return @min(tokens, run_tile_tokens);
+}
+
 /// Threads per block the kernels launch; mirrors `ple_threads` in the device
 /// file.
 /// Token rows one `ple_project_body` warp owns (`ple.cu`'s

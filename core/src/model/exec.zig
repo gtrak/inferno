@@ -2225,7 +2225,7 @@ pub const Model = struct {
                 .conv_dilation = self.config.ngram_size,
                 .eps = self.config.rms_norm_eps,
             },
-            state_module.tokens_max,
+            ple.capacityFor(state_module.tokens_max),
         );
         self.ple_open = true;
         assert(self.head_table.head_count == self.config.ngram_heads());
@@ -2282,7 +2282,7 @@ pub const Model = struct {
             self.pool,
             weights,
             setup.shapes,
-            setup.capacity_tokens,
+            ple.capacityFor(setup.capacity_tokens),
         );
         try self.ple_block.reset();
         self.head_table = setup.head_table;
@@ -2390,10 +2390,20 @@ pub const Model = struct {
             @intCast(self.state.moe_grouped_schedule.bytes / 4),
         );
         errdefer self.allocator.free(self.grouped_schedule_host);
-        self.grouped_batches = try self.allocator.alloc(
-            GroupedBatch,
+        // One entry per (expert batch, gather tile), and an entry is never
+        // narrower than one MMA row tile, so the entry count is bounded by the
+        // block count at the widest chunk the forward admits - the schedule's
+        // own row space at `chunk_tokens_max()`. Sized once here because the
+        // chunk is a per-forward input and this scratch is not.
+        const entry_bound: usize = @max(
             self.config.num_experts,
+            @as(usize, moe.rowsUpper(
+                placement.chunk_tokens_max(),
+                self.config.num_experts_per_tok,
+                self.config.num_experts,
+            )) / moe.mma_rows,
         );
+        self.grouped_batches = try self.allocator.alloc(GroupedBatch, entry_bound);
         errdefer self.allocator.free(self.grouped_batches);
         self.grouped_tables_pinned = try cuda_context.PinnedHostBuffer.allocate(
             std.mem.alignForward(
@@ -2938,10 +2948,18 @@ pub const Model = struct {
 
     /// Runs the PLE block: it adds its output into the residual itself.
     ///
-    /// One body for both weight sources: the fixture's block reads uploaded f32
-    /// shards, the real one reads the mapped e4m3 table and bf16 projections,
-    /// and neither changes a line of this. A model with no block open refuses
-    /// by name.
+    /// **A chunk wider than `ple.run_tile_tokens` is walked in tiles.** The block
+    /// is opened for `capacityFor(tokens)` tokens and its scratch is sized for
+    /// that capacity, so the forward hands it one tile at a time, at the residual
+    /// row that tile starts at (`hyper` is a raw device pointer, so a tile is a
+    /// pointer offset and nothing else). The block's conv ring and the id stream
+    /// carry across calls - that carry is what the chunked-prefill boundary
+    /// already relies on - so a tiled chunk computes what an untiled one would,
+    /// and the arena pays 377 MB fixed instead of 184,320 B/token.
+    ///
+    /// A caller that wants the phases copied out (`snapshots`) gets them for a
+    /// **single** tile, so it is refused above one: a capture that silently
+    /// covered only the last tile would read as a whole-chunk comparison.
     fn runPle(
         self: *Model,
         ids: []const i64,
@@ -2955,6 +2973,7 @@ pub const Model = struct {
             assert(self.ple_open);
         }
         assert(self.head_table.head_count == self.config.ngram_heads());
+        assert(self.ple_block.capacity_tokens >= @min(tokens, ple.run_tile_tokens));
 
         const heads: usize = self.config.ngram_heads();
         assert(self.ngram_ids.len >= tokens * heads);
@@ -2963,13 +2982,30 @@ pub const Model = struct {
             ids,
             self.ngram_ids[0 .. tokens * heads],
         );
-        try self.ple_block.runCaptured(
-            self.ngram_ids[0 .. tokens * heads],
-            tokens,
-            self.state.hyper.pointer,
-            self.state.hyper.pointer,
-            snapshots,
-        );
+        // One token of the residual is `hyper` f32 columns, and the block adds
+        // into it row for row.
+        const row_bytes: cuda_driver.DevicePtr = @as(u64, self.config.hyper_size()) *
+            @sizeOf(f32);
+        const tile: u32 = if (snapshots != null) tokens else ple.run_tile_tokens;
+        if (snapshots != null) {
+            assert(tile == tokens);
+        }
+        var start: u32 = 0;
+        while (start < tokens) {
+            const length: u32 = @min(tile, tokens - start);
+            assert(length > 0 and length <= self.ple_block.capacity_tokens);
+            const offset: cuda_driver.DevicePtr = @as(u64, start) * row_bytes;
+            try self.ple_block.runCaptured(
+                self.ngram_ids[@as(usize, start) * heads ..][0 .. @as(usize, length) * heads],
+                length,
+                self.state.hyper.pointer + offset,
+                self.state.hyper.pointer + offset,
+                snapshots,
+            );
+            assert(start + length <= tokens);
+            start += length;
+        }
+        assert(start == tokens);
         assert(self.id_stream.count >= tokens);
     }
 
@@ -5015,20 +5051,34 @@ pub const Model = struct {
                 assert(first != 0);
             }
             if (grouped) {
-                // `first` walks the same `capacity`-wide cut the schedule was
-                // built on, so batch `i` is schedule entry `i`.
+                // The schedule walks the same `capacity`-wide expert cut, one
+                // **entry per (batch, gather tile)**: every entry naming this
+                // batch's `table_index` runs here, back to back, with the batch's
+                // weights already resident. A batch whose rows fit one tile - the
+                // shape every chunk below the tile has - presents exactly one.
                 const index = first / provider.capacity;
                 assert(first % provider.capacity == 0);
                 assert(index < schedule.len);
-                try self.groupedBatchProducts(
-                    provider,
-                    layer.index,
-                    batch,
-                    schedule[index],
-                    tokens,
-                    top_k,
-                    path,
-                );
+                var entry: usize = 0;
+                while (entry < schedule.len and
+                    schedule[entry].table_index < index)
+                {
+                    entry += 1;
+                }
+                assert(entry < schedule.len);
+                assert(schedule[entry].table_index == index);
+                while (entry < schedule.len and schedule[entry].table_index == index) {
+                    try self.groupedBatchProducts(
+                        provider,
+                        layer.index,
+                        batch,
+                        schedule[entry],
+                        tokens,
+                        top_k,
+                        path,
+                    );
+                    entry += 1;
+                }
             } else if (path == .int8_mma) {
                 for (batch) |expert| {
                     try self.routedExpertSlabInt8(
@@ -5487,8 +5537,15 @@ pub const Model = struct {
     ///
     /// The batches are the ones `moeRoutedSlab` then runs: `capacity` experts
     /// wide, in `plan.experts` order. Their row ranges in this schedule are
-    /// disjoint, but each batch's tile rows are local to row 0, which is what
-    /// lets the product buffers be reused batch by batch.
+    /// disjoint, but each **entry's** tile rows are local to row 0, which is what
+    /// lets the product buffers be reused entry by entry.
+    ///
+    /// **A batch is walked in gather tiles.** Every entry is one (expert batch,
+    /// gather tile) pair: same `table_index` (so the tier fetch and the weight
+    /// tables are per batch, untouched), its own `row_first`/`tile_first` and at
+    /// most `forward_arena.moe_tile_tokens` worth of rows. `moeRoutedSlab` runs
+    /// the entries of a batch back to back with its weights resident, so a row
+    /// tile costs launches, not wire.
     fn planGroupedSchedule(
         self: *Model,
         plan: RoutePlan,
@@ -5503,13 +5560,28 @@ pub const Model = struct {
 
         const pairs: usize = @as(usize, tokens) * top_k;
         assert(self.route_pairs.len >= 2 * pairs);
-        assert(self.grouped_batches.len >= plan.experts.len);
         const row_max: u32 = moe.rowsUpper(tokens, top_k, self.config.num_experts);
         const tile_max: u32 = row_max / moe.mma_rows;
+        // **One entry per (expert batch, gather tile).** A batch's rows are cut
+        // into tiles of at most `tile_rows_max` gathered rows, so the product
+        // buffers the launches write are one tile wide instead of one batch wide
+        // (see `forward_arena.moe_tile_tokens`). Entries of the same batch share
+        // its weight tables (`table_index`), so the tier fetch still happens once
+        // per batch; entries never straddle a batch, so a tile map never names an
+        // expert the resident tables do not hold. An entry is at least one
+        // block, so there are never more entries than blocks.
+        assert(self.grouped_batches.len >= tile_max);
         const words: u64 = @as(u64, row_max) * 2 + @as(u64, tile_max) * 3;
         assert(words * 4 <= self.state.moe_grouped_schedule.bytes);
         assert(self.grouped_schedule_host.len >= words);
         const batch_row_max: u32 = moe.batchRowsUpper(tokens, top_k, capacity);
+        const tile_rows_max: u32 = @min(batch_row_max, moe.batchRowsUpper(
+            @min(tokens, forward_arena.moe_tile_tokens),
+            top_k,
+            capacity,
+        ));
+        assert(tile_rows_max > 0 and tile_rows_max % moe.mma_rows == 0);
+        assert(tile_rows_max <= batch_row_max);
 
         const sources = self.route_pairs[0..pairs];
         const destinations = self.route_pairs[pairs..][0..pairs];
@@ -5520,6 +5592,7 @@ pub const Model = struct {
         const tile_live = self.grouped_schedule_host[row_max * 2 + tile_max * 2 ..][0..tile_max];
 
         var batches: usize = 0;
+        var table_index: u32 = 0;
         var first: usize = 0;
         var row_cursor: u32 = 0;
         var tile_cursor: u32 = 0;
@@ -5527,11 +5600,15 @@ pub const Model = struct {
             const end = @min(first + capacity, plan.experts.len);
             const batch = plan.experts[first..end];
             assert(batch.len > 0 and batch.len <= capacity);
-            const pair_first = plan.first[batch[0]];
-            const last_expert = batch[batch.len - 1];
-            const pair_count = plan.first[last_expert] + plan.count[last_expert] - pair_first;
-            const row_first = row_cursor;
-            const tile_first = tile_cursor;
+            // The open entry: its row 0, its first tile map slot and its first
+            // pair. `open` is false only before the batch's first block, so a
+            // batch always records at least one entry; `pair_cursor` counts the
+            // batch's live pairs (the padding rows a block adds are not pairs).
+            var open = false;
+            var entry_row_first: u32 = row_cursor;
+            var entry_tile_first: u32 = tile_cursor;
+            var entry_pair_first: u32 = 0;
+            var pair_cursor: u32 = plan.first[batch[0]];
             for (batch, 0..) |expert, slot| {
                 const count: u32 = plan.count[expert];
                 assert(count > 0);
@@ -5551,16 +5628,34 @@ pub const Model = struct {
                         moe.tile_rows
                     else
                         moe.mma_rows;
+                    if (!open or row_cursor - entry_row_first + advance > tile_rows_max) {
+                        if (open) {
+                            self.recordGroupedEntry(&batches, .{
+                                .table_index = table_index,
+                                .pair_first = entry_pair_first,
+                                .pair_count = pair_cursor - entry_pair_first,
+                                .row_first = entry_row_first,
+                                .rows = row_cursor - entry_row_first,
+                                .tile_first = entry_tile_first,
+                                .tiles = tile_cursor - entry_tile_first,
+                            });
+                        }
+                        entry_row_first = row_cursor;
+                        entry_tile_first = tile_cursor;
+                        entry_pair_first = pair_cursor;
+                        open = true;
+                    }
                     assert(row_cursor + advance <= row_max);
                     assert(tile_cursor < tile_max);
+                    assert(row_cursor - entry_row_first + advance <= tile_rows_max);
                     // **One map entry per block**, carrying the block's whole
                     // live row count (up to `tile_rows`): a block occupies one
                     // slot whatever its size, so entry `k` is block `k` and the
                     // pairing can never straddle two experts.
                     tile_expert[tile_cursor] = @intCast(slot);
-                    // Rows local to the batch: the product buffers restart at
-                    // row 0 for every batch.
-                    tile_base[tile_cursor] = row_cursor - row_first;
+                    // Rows local to the entry: the product buffers restart at
+                    // row 0 for every gather tile.
+                    tile_base[tile_cursor] = row_cursor - entry_row_first;
                     tile_live[tile_cursor] = live;
                     tile_cursor += 1;
                     for (0..advance) |row_index| {
@@ -5577,25 +5672,28 @@ pub const Model = struct {
                     }
                     remaining -= live;
                     row_cursor += advance;
+                    pair_cursor += live;
                 }
                 assert(pair == plan.first[expert] + count);
             }
-            const rows = row_cursor - row_first;
-            assert(pair_count > 0 and pair_count <= @as(u32, @intCast(tokens)) * top_k);
-            assert(rows > 0 and rows <= batch_row_max);
-            self.grouped_batches[batches] = .{
-                .pair_first = pair_first,
-                .pair_count = pair_count,
-                .row_first = row_first,
-                .rows = rows,
-                .tile_first = tile_first,
-                .tiles = tile_cursor - tile_first,
-                .table_index = @intCast(batches),
-            };
-            batches += 1;
+            assert(open);
+            self.recordGroupedEntry(&batches, .{
+                .table_index = table_index,
+                .pair_first = entry_pair_first,
+                .pair_count = pair_cursor - entry_pair_first,
+                .row_first = entry_row_first,
+                .rows = row_cursor - entry_row_first,
+                .tile_first = entry_tile_first,
+                .tiles = tile_cursor - entry_tile_first,
+            });
+            assert(pair_cursor == plan.first[batch[batch.len - 1]] +
+                plan.count[batch[batch.len - 1]]);
+            table_index += 1;
             first = end;
         }
         assert(batches > 0 and batches <= self.grouped_batches.len);
+        assert(batches <= tile_max);
+        assert(table_index == (plan.experts.len + capacity - 1) / capacity);
         // One copy for the whole layer, the shape the pair list already uses:
         // an upload per batch would be a host call and a stream wait per batch,
         // and the wait would drain the compute queue the fetch overlaps.
@@ -5605,6 +5703,22 @@ pub const Model = struct {
             .grouped_schedule,
         );
         return self.grouped_batches[0..batches];
+    }
+
+    /// Appends one `GroupedBatch` to the schedule's host list.
+    ///
+    /// The entry's own bounds are asserted here rather than at the two call
+    /// sites that close one, so "every entry is a non-empty whole number of MMA
+    /// row tiles that maps into the batch's weight tables" has one spelling.
+    fn recordGroupedEntry(self: *Model, count: *usize, entry: GroupedBatch) void {
+        assert(count.* < self.grouped_batches.len);
+        assert(entry.rows > 0 and entry.rows % moe.mma_rows == 0);
+        assert(entry.tiles > 0);
+        assert(entry.tiles <= entry.rows / moe.mma_rows);
+        assert(entry.pair_count > 0 and entry.pair_count <= entry.rows);
+
+        self.grouped_batches[count.*] = entry;
+        count.* += 1;
     }
 
     /// One batch of this layer's routed products through the grouped,
@@ -5726,11 +5840,12 @@ pub const Model = struct {
             scales[capacity + slot] = slab.up.scale_2;
             scales[capacity * 2 + slot] = slab.down.scale_2;
         }
-        if (schedule.table_index == 0) {
+        if (schedule.table_index == 0 and schedule.row_first == 0) {
             // The pinned table staging holds one layer's tables, so the previous
             // layer's copies must have read it before this layer's first write.
             // Once per layer, before the first write: inside a layer every
-            // batch has its own slice. Waiting per batch instead would drain the
+            // batch has its own slice, and every gather tile of a batch shares
+            // its batch's slice. Waiting per batch instead would drain the
             // compute queue between batches and take the fetch overlap with it.
             try stream.synchronize();
         }
