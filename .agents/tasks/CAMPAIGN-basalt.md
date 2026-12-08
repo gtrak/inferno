@@ -56,3 +56,26 @@ runs, because the phases are independent until the last.
   staging is finished as a strategy at any useful chunk size; a **pinned host cache read in place**
   is the only way left to serve experts without the bounce wait (884 us/token) and the assembly
   (441). Phase 2 is not an optimisation — it is what the 16k chunk requires.
+
+### The 16k chunk pays: 426 -> 649 t/s (1.52x per token), measured
+
+`/tmp/wall-p1-16k-a.log`, chunk 16,384, 6 samples, 12 warmup, p10 25,223.5 / p90 25,317.7 (±0.2%):
+
+| chunk | wall | per token | t/s |
+|---|---:|---:|---:|
+| 4,096 (after tiling) | 9,615.9 ms | 2,348 us | 426 |
+| **16,384** | **25,262.0 ms** | **1,542 us** | **649** |
+
+**1.52x per token.** And the fetch audit explains it: **3.0 MB/token** moved (was 9.94), fetch span
+0.47 ms with **exposed 0.10 ms** (88 % overlapped) and host assembly 0.2 ms — against a 4k chunk's
+1,353 us/token fetch gate with 586 exposed. The wire stopped being the wall.
+
+**Caveat, stated because it flatters the number**: the 16k ids are the canonical 4,096 ids repeated
+four times, so the routing distribution is that of a 4k prompt amplified — 17,837 slabs touched per
+chunk against 14,704 at 4k, where a genuinely distinct 16k prompt would touch ~24,576 (4.16 MB/token).
+Expect some of this gain to soften on real distinct prompts; the direction and the overlap will hold.
+
+**What the wall is made of now**: ~1,337 us/token of single-card kernels + 100 us of exposed fetch.
+**The expert fetch is no longer the bottleneck — compute is.** Spreading compute across four cards
+(334 us/token) plus the 100 us of exposed fetch plus ~70 us of other work is **~504 us/token =
+~1,984 t/s**, i.e. basalt's number. That is what phases 3 and 4 exist to collect.
