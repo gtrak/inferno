@@ -127,3 +127,42 @@ INFERNO_PHASE_AUDIT=1 INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_HOST=1 \
 Then pick: if the MoE/expert families dominate -> Phase 3; if block/attention/GDN/hyper dominate ->
 Phase 4; if one family is at a fraction of its tile ceiling -> Phase 5. **A phase chosen on a stale
 audit is how a night gets spent on the wrong 300 us.**
+
+### Two findings on process cost (operator asked for cheaper gate/KLD)
+
+**1. The `argmax_index` "20 ms stall" is an attribution artifact — hypothesis killed.**
+`/tmp/qg-tiles2.log`: `copy sites total 150 copies, 150 barriers, host blocked 431834 us for 50
+tokens` — that is **8.6 ms/token on a 50-token warm-up forward**, i.e. the whole pipeline drain,
+attributed to the first host sync after the queue (which happens to be the 4-byte argmax readback).
+The audit's "391,300 us per 1000 tokens" is an extrapolation from a 50-token sample. **There is no
+20 ms stall to collect.** The real signal in that line is **150 barriers for 50 tokens** — syncs, not
+bytes, which is the already-recorded reason a CUDA graph cannot be captured (48 host syncs/forward).
+
+**2. The 42-minute KLD is spent on basalt's *measurement conditions*, not on quality.**
+`qualitygate --kld-t <N>` is a **pure batching bound**: `per_forward`, bounded by the plan's
+`chunk_tokens`, with the scoring rule fixed ("each chunk's first N tokens are the prompt; positions
+first..=n_ctx-2 are scored"). The run used **T=66**, which is basalt's condition, and that is
+7.75x more forwards than a 512-token forward and 62x more than 4,096:
+
+| T | forwards for 51,200 tokens | expert wire/token | link time alone |
+|---:|---:|---:|---:|
+| **66** (today) | 775.8 | **1,031 MB** | ~106 min |
+| 512 | 100.0 | 133 MB | ~14 min |
+| 4,096 | 12.5 | 16.6 MB | **~1.7 min** |
+
+Same scored rows in every case. At a 66-token forward every layer touches most of its 512 experts
+for 66 tokens, which is why a chunk costs 24.25 s.
+
+**The experiment that licenses the change** (run when the box frees, same tree, three runs):
+```
+for T in 66 512 4096; do
+  target/release/qualitygate --base <basalt kld base> --chunks 25 --kld-t $T --out /tmp/kld-T$T
+done
+```
+If the KLD mean moves by **much less than the 0.00106 margin** across T, then routine gating uses
+**T=512 or 4,096** (minutes instead of 42) and the full **T=66 / 100-chunk** run is reserved for the
+final basalt-comparability verification. If it moves materially, T stays at 66 and the cost is real.
+
+**The gate itself needs no change**: `zig build test` is 259.85 s of a 261.65 s run, everything else is
+sub-second, and `--core-only`/`--rust-only` already exist for scoped runs. The 42-minute item was the
+KLD, not the gate.
