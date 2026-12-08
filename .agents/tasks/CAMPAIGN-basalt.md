@@ -736,3 +736,53 @@ their ceilings: `ew_hyper_mma_bf16` at **5.8 TF of 18.1** (243 us/token single-c
 
 This is the most important correction of the night: it turns the target from "probably impossible" into
 "kernel work plus a build we have already designed".
+
+## TP4 dense lands, is bit-identical, and is a **1.65x regression at a 16k chunk** — the replicated expert wire is multiplied by four (`9ff14c5`)
+
+**The dense split works.** `9ff14c5` lands the collectives (`core/src/model/collective.zig`), the
+`lm_head` + GDN `out_proj` row split in the loaded forward, and an oracle that needs no tolerance:
+four ranks' assembled logit rows are the replica single-device row's **own bytes over 3,973,120
+values**, and a 16-token prefill followed by 7 single-token steps gives the recorded chain
+`[279, 2614, 10895, 11, 321, 3019, 25522, 1518]`. `.replica` is still the default.
+
+**And it does not pay, for a reason that is not about the split.** Same tree, same ids
+(`.agents/perf/ids-16384.txt`), same flags, 6 samples + 12 warmup, `--scenario forward --context
+16384`:
+
+| arm | median | per token | t/s | MB/token/rank | achieved/rank | fetch span | MoE lap | forward |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `replica` (default) | 25,008.470 ms | **1,526.4 us** | **655** | **3.0** | 6.31 GB/s | 0.5 ms | 1.1 ms | 1.5 ms |
+| `--dense-mode tp4` | 41,279.541 ms | **2,519.5 us** | **397** | **3.2** | 2.35 GB/s | 1.4 ms | 1.6 ms | 2.5 ms |
+
+**The expert bytes are not divided — they are multiplied.** TP4 splits the *dense* linears and
+nothing else, so every rank still fetches and computes the whole route: **3.2 MB/token/rank against
+replica's 3.0**, i.e. four ranks move the same 3 MB four times over one shared PCIe complex. The
+per-rank rate falls 6.31 -> 2.35 GB/s (a 9.4 GB/s aggregate, which is the complex's shape), so the
+wire goes 0.5 -> 1.4 ms/token while the compute it hides under barely moves. 12.8 MB/token at
+9.4 GB/s is **1.36 ms of link against ~1.25 ms of per-rank kernels** — the wire becomes the wall
+again, exactly as `1a91c80`'s Phase-0 note said it would if a second forward joined it.
+
+**The dense saving is real and small next to that.** `out_proj` is 36 x 2,560 x 6,144 bf16 = 109
+us/token at the measured 10.4 TF, divided by four to ~27; `lm_head` is 122 us/token at a chunk and is
+only read over the 66-row logits window in a prefill, so its share of a 16k wall is a few us. That is
+~90 us/token of compute bought against ~900 us/token of wire spent.
+
+**What this establishes, and it reorders the campaign rather than the phase list.** Phases 3 and 4 are
+not independent: **TP4 dense can only pay once each rank fetches a quarter of the experts**, i.e. on
+top of expert parallelism. The floor table's 219 us/token is a *combined* four-card number and this
+measurement is what that sentence costs when it is ignored. It also prices the standing blocker on
+phase 3: `CombineLayout.expert` is `[512][tokens][2560]` f32 = **85.9 GB at a 16,384-token chunk**, so
+expert parallelism at this chunk needs a **sparse** combine (dispatch by destination rank, combine by
+token), not the row-per-expert buffer. That sparse combine is the real next piece of machinery on the
+four-card path; TP4 dense is now one line of `LoadOptions` away from being ready for it.
+
+**The collective's own cost, measured** (`model.collective`'s tests, slowest rank's median of 32,
+`9ff14c5`): 10,240 B/rank **sum 27.8 us, band gather 22.6 us per layer**; 20,480 B: 37.2 and 24.2 us.
+Over the model that is 1,334 us/token for a sum on 48 layers and 814 us/token for a band gather on the
+36 GDN layers, against the design's 1,500 us/token bound (both gated). At one token these payloads are
+latency-bound rather than bandwidth-bound — 3 x 2.5 KB cannot fill a link — which is the number to
+hold the attention and hyper steps against when they are proposed: a per-layer collective that costs
+~20 us is 700-1,000 us/token of decode on its own.
+
+Harness: `tools/wallrun-flags.sh <name> [perfbench flags]` is `wallrun.sh`'s body with the flags
+passed through, so a non-default deployment is measured on the same ids, chunk and sample count.
