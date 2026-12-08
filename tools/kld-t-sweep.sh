@@ -20,12 +20,14 @@ chunks="${1:-25}"
 base="/home/gary/opt/basalt/models/kld/flashnext-bf16-base.kld"
 margin="0.00106"
 out_root="/tmp/kld-t-sweep"
+model_dir="${INFERNO_MODEL_DIR:-$HOME/models/qwen38-flash-next-nvfp4}"
 
 [ -f "$base" ] || { echo "FAILED: base not found at $base"; exit 1; }
 
 run_one() {
     local t="$1" out="$out_root/T$t"
     rm -rf "$out"
+    INFERNO_MODEL_DIR="$model_dir" INFERNO_GPU_LOCKED=1 \
     target/release/qualitygate --base "$base" --chunks "$chunks" --kld-t "$t" --out "$out" \
         > "$out.log" 2>&1
     local status=$?
