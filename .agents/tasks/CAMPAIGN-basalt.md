@@ -103,3 +103,27 @@ reproduces `925e9008f57ca325`, which validates the implementation):
 the synthesis, before 649 t/s is quoted as a product number; (2) tokenise a real text corpus with the
 model's own tokenizer and store it beside its hash — that is the arm this project still lacks, and the
 one basalt's 2,298 was measured on.
+
+### The next phase must be chosen by measurement, not by the pre-16k plan
+
+The phase order in the table above was written when the wire owned the wall. At a 16,384-token chunk
+the composition has changed underneath it (`/tmp/wall-p1-16k-a.log`, per token): **3.0 MB moved,
+fetch span 0.47 ms, exposed 0.10 ms, overlapped 0.40 ms (88 %), host assembly 0.2 ms of the tier's
+0.4 ms wait.** So:
+
+- Phase 2's remaining prize is ~0.1-0.3 ms/token (the exposed slice plus the 200 us of assembly) —
+  real, but no longer the 1,353 us/token it was priced at.
+- Phases 3 and 4 (four-card compute) now own the wall: ~1,337 us/token of single-card kernels.
+
+**Before launching either, re-run the audit at 16k and let the numbers pick the phase:**
+
+```
+INFERNO_PHASE_AUDIT=1 INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_HOST=1 \
+  INFERNO_KERNEL_AUDIT_TOKENS=16384 tools/gpu-lock.sh bash -c \
+  "unset INFERNO_GPU_WAIT; INFERNO_CHUNK_TOKENS=16384 target/release/perfbench --scenario forward \
+  --context 16384 --samples 6 --warmup 12 --ids \$(tr -s ' \n' ',' < .agents/perf/ids-16384.txt | sed 's/,\$//')"
+```
+
+Then pick: if the MoE/expert families dominate -> Phase 3; if block/attention/GDN/hyper dominate ->
+Phase 4; if one family is at a fraction of its tile ceiling -> Phase 5. **A phase chosen on a stale
+audit is how a night gets spent on the wrong 300 us.**
