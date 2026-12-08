@@ -219,3 +219,29 @@ are structural *as the tool is written*: the plan is sized at the base's T and T
 no engine arithmetic), so the plan can be loaded at 4,096 while scoring the same 100 chunks and the
 same 25,500 rows. Expected: **~106 min of link becomes ~1.7 min**, i.e. the 42-minute check becomes
 ~2-3 minutes, with the KLD value verified against the T=66 number before it is trusted.
+
+## The hot/pool split becomes a rule — 600 -> 650 t/s as a DEFAULT (`9d76cce`)
+
+`mem/placement.zig`'s `policyHotSlabs` (`hot_share_divisor = 4`): the fetch pool is served one token's
+route (480 slabs) of VRAM first, the hot set then takes what is left up to one route, and **never
+less than a quarter of what the card holds**. So a card with room for two routes keeps one hot (every
+4,096-token shape, byte-identical residency) and a card the chunk has eaten keeps its quarter.
+
+| 16,384-token chunk | hot | pool | median | µs/token | t/s |
+|---|---:|---:|---:|---:|---:|
+| default before the rule | 63 | 16 | 27,300.978 ms | 1,666.3 | 600 |
+| `HOT_SLABS=8` (arm) | 8 | 71 | 25,226.216 ms | 1,539.7 | 649 |
+| `HOT_SLABS=16` (arm) | 16 | 63 | 25,222.209 ms | 1,539.4 | 650 |
+| `HOT_SLABS=32` (arm) | 32 | 47 | 25,322.093 ms | 1,545.5 | 647 |
+| **rule, no env** | **15** | **64** | **25,207.1 / 25,176.6 / 25,226.4 ms** | **1,538.5** | **650** |
+| **rule, no env (orchestrator re-wall)** | 15 | 64 | **25,273.985 ms** | 1,542.6 | **648** |
+
+Flat 8→16, +0.4 % at 32, and a cliff at 16 pool slabs. `HOT_SLABS` above the card's 63-slab capacity
+is refused (`hot_slab_count_too_large`), which is why the pre-rule default is the 480 row clamped to 63.
+
+**4,096 stays byte-identical in residency**: 9,585.024 ms (p10 9,549.6 / p90 9,598.1) = 2,340.1
+us/token, hot 480 / pool 2,258 — inside the previous lane's window, -0.09 % on the median.
+
+**Gate**: `== gate passed (tier FULL)`, 503.46 s. Residency-only change, so no KLD is owed.
+
+**Campaign standing: 428 -> 648-650 t/s (1.52x), all measured as defaults at a 16,384-token chunk.**
