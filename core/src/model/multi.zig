@@ -427,6 +427,405 @@ pub const SlabSource = struct {
     ) anyerror!void,
 };
 
+/// `INFERNO_PINNED_SLABS`: how many cold slab images the tier keeps pinned in
+/// host DRAM as a cache.
+///
+/// **Zero - the default - is the mapping-backed tier**, which is what every
+/// number before this arm was measured on: a cold slab is assembled out of the
+/// checkpoint's page cache into a lane bounce on *every* fetch, and the copy
+/// engine then reads that bounce into VRAM. A nonzero count allocates that many
+/// slab strides of pinned, device-mapped host memory **once** and fills each
+/// slot from the mapping on first use, so a slab the tier fetches a second time
+/// is assembled once and copied thereafter - and the fetch that hits does no
+/// host work at all.
+///
+/// An input that is not a number, or past `pinned_slabs_max`, is a refusal: an
+/// input that silently falls back to a default is a measurement of the default.
+pub const pinned_slabs_max: u32 = 24_000;
+
+pub fn pinnedSlabCount() !u32 {
+    const text = std.posix.getenv("INFERNO_PINNED_SLABS") orelse return 0;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.PinnedSlabsInvalid;
+    if (value > pinned_slabs_max) {
+        return error.PinnedSlabsInvalid;
+    } else {
+        assert(value <= pinned_slabs_max);
+    }
+    return value;
+}
+
+/// One cache access: the slot that now holds `address`, and whether this access
+/// had to fill it.
+pub const PinnedAcquire = struct {
+    slot: u32,
+    filled: bool,
+};
+
+/// The cold side's pinned per-slab cache: one **device-mapped** host
+/// allocation of `slot_count` slab strides, an LRU over the slots, and the
+/// checkpoint mapping as its backing store.
+///
+/// **Why this exists, in the tier's own numbers.** A mapping-backed tier
+/// assembles every fetched slab out of the checkpoint's page cache into a lane
+/// bounce (`assemble_ns`) and then has the copy engine read that bounce into
+/// VRAM. Measured at a 16,384-token chunk (`INFERNO_FETCH_AUDIT`, this box):
+/// 17,631 moves, 6.887 s of assembly and 0.35 s of bounce wait per forward =
+/// **420 us/token of host work** behind a 1,523 us/token wall, at a 0 % pool
+/// hit rate. The bytes are the same bytes every forward, so the assembly is
+/// paid again for them: this cache is what makes the second fetch free.
+///
+/// **It is one allocation, filled from the mapping on first use**, so the slab
+/// it hands the transport is a stable, pinned, device-addressable image: the
+/// copy no longer needs a bounce (`deviceBytes` is the UVA alias, which is what
+/// an in-place read would use), and a hit needs no host work at all.
+///
+/// The LRU is over slots, not over bytes: an evicted slot's slab is dropped and
+/// re-assembled if it is next selected, exactly as a mapping-backed fetch would
+/// have done. A slot is refilled only after the copy that last read it landed
+/// (`awaitSlot`), which is the same rule the tier's host slots carry.
+///
+/// **Measured, and the verdict is in `prefetch`'s source comment.** Two arms at
+/// a 16,384-token chunk, same ids, same flags, 6 samples + 12 warmup:
+///
+/// | arm | pinned | hits | median | t/s |
+/// |---|---:|---:|---:|---:|
+/// | default, page cache warm (56 GB) | 0 | - | 25,012.1 ms | 655 |
+/// | default, page cache cold (10 GB) | 0 | - | **40,267.7 ms** | **407** |
+/// | this cache | 49.8 GB | 88.2 % | **26,645.4 ms** | **615** |
+/// | this cache, 11.1 GB | 0.0 % | 0.0 % | 39,263.6 ms | 417 |
+///
+/// So it is **not a speed-up against a warm page cache** - the page cache holds
+/// the same bytes in the same DRAM and its `misses` are cheaper, because the
+/// 22 MB bounce ring the assembly writes into stays in L3 while a 49.8 GB slot
+/// array does not - and it **is a 1.51x fix when the page cache cannot hold the
+/// tier**, which is the regime a box reading the tier once per chunk is in
+/// (40.3 -> 26.6 s on identical bytes). What it buys is determinism: the tier's
+/// residency stops depending on how much of a 132 GB checkpoint the kernel
+/// happens to be caching. `INFERNO_PINNED_SLABS=0` - the default - is the
+/// mapping-backed tier.
+pub const PinnedColdCache = struct {
+    buffer: cuda_context.MappedHostBuffer,
+    geometry: SlabGeometry,
+    slot_count: u32,
+    source: SlabSource,
+    /// slab address -> cache slot, `no_slot` when the slab is not cached.
+    slot_of_slab: []u32,
+    /// cache slot -> slab address, `no_slab` when the slot has never been used.
+    slab_of_slot: []u32,
+    /// LRU chain over the used slots: `previous` towards the most recently used
+    /// slot, `next` towards the eviction candidate.
+    previous: []u32,
+    next: []u32,
+    head: u32,
+    tail: u32,
+    /// Slots used so far. A slot below it has been filled at least once; the
+    /// slots above it are untouched and are taken before anything is evicted,
+    /// so a cache that is not yet full never evicts.
+    used: u32,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    /// Host wall time spent filling slots, summed over misses.
+    fill_ns: u64,
+    /// Per slot: the last copy that read these bytes, recorded on the lane that
+    /// issued it, and whether that copy has since been waited for. A slot may be
+    /// refilled only once its last reader landed.
+    copied: []cuda_context.Event,
+    clean: []bool,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        geometry: SlabGeometry,
+        slot_count: u32,
+        source: SlabSource,
+    ) !PinnedColdCache {
+        assert(geometry.slab_count > 0);
+        assert(geometry.slab_stride_bytes > 0);
+        assert(geometry.slab_bytes > 0);
+        assert(slot_count > 0);
+        assert(slot_count <= pinned_slabs_max);
+
+        const arena_bytes = @as(u64, slot_count) * geometry.slab_stride_bytes;
+        var cache: PinnedColdCache = undefined;
+        cache.buffer = try cuda_context.MappedHostBuffer.allocate(arena_bytes);
+        errdefer cache.buffer.free();
+        cache.geometry = geometry;
+        cache.slot_count = slot_count;
+        cache.source = source;
+        cache.slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
+        errdefer allocator.free(cache.slot_of_slab);
+        cache.slab_of_slot = try allocator.alloc(u32, slot_count);
+        errdefer allocator.free(cache.slab_of_slot);
+        cache.previous = try allocator.alloc(u32, slot_count);
+        errdefer allocator.free(cache.previous);
+        cache.next = try allocator.alloc(u32, slot_count);
+        errdefer allocator.free(cache.next);
+        cache.clean = try allocator.alloc(bool, slot_count);
+        errdefer allocator.free(cache.clean);
+        cache.copied = try allocator.alloc(cuda_context.Event, slot_count);
+        errdefer allocator.free(cache.copied);
+        @memset(cache.slot_of_slab, no_slot);
+        @memset(cache.slab_of_slot, no_slab);
+        @memset(cache.previous, no_slot);
+        @memset(cache.next, no_slot);
+        @memset(cache.clean, true);
+        cache.head = no_slot;
+        cache.tail = no_slot;
+        cache.used = 0;
+        cache.hits = 0;
+        cache.misses = 0;
+        cache.evictions = 0;
+        cache.fill_ns = 0;
+        var ready: u32 = 0;
+        errdefer {
+            while (ready > 0) {
+                ready -= 1;
+                cache.copied[ready].destroy();
+            }
+        }
+        while (ready < slot_count) : (ready += 1) {
+            cache.copied[ready] = try cuda_context.Event.create();
+        }
+        assert(cache.buffer.bytes == arena_bytes);
+        return cache;
+    }
+
+    pub fn deinit(cache: *PinnedColdCache, allocator: std.mem.Allocator) void {
+        assert(cache.slot_count > 0);
+        assert(cache.copied.len == cache.slot_count);
+
+        for (cache.copied) |*event| event.destroy();
+        allocator.free(cache.copied);
+        allocator.free(cache.clean);
+        allocator.free(cache.next);
+        allocator.free(cache.previous);
+        allocator.free(cache.slab_of_slot);
+        allocator.free(cache.slot_of_slab);
+        cache.buffer.free();
+    }
+
+    /// Pinned host bytes the cache holds: its whole arena, not the resident
+    /// part, because every slot is allocated and pinned for the tier's life.
+    pub fn bytes(cache: *const PinnedColdCache) u64 {
+        assert(cache.slot_count > 0);
+        assert(cache.buffer.bytes > 0);
+        return cache.buffer.bytes;
+    }
+
+    /// Hits over accesses since init. Zero accesses is a zero rate, not a
+    /// division by nothing.
+    pub fn hitRate(cache: *const PinnedColdCache) f64 {
+        assert(cache.hits + cache.misses >= cache.hits);
+        const total = cache.hits + cache.misses;
+        if (total == 0) {
+            assert(cache.hits == 0);
+            return 0.0;
+        } else {
+            assert(total > 0);
+        }
+        return @as(f64, @floatFromInt(cache.hits)) /
+            @as(f64, @floatFromInt(total));
+    }
+
+    /// The checkpoint bytes of one slot, as the CPU sees them.
+    pub fn hostBytes(cache: *PinnedColdCache, slot: u32) []u8 {
+        assert(slot < cache.slot_count);
+        assert(cache.geometry.slab_bytes <= cache.geometry.slab_stride_bytes);
+
+        const offset = @as(u64, slot) * cache.geometry.slab_stride_bytes;
+        const arena = cache.buffer.slice();
+        assert(offset + cache.geometry.slab_bytes <= arena.len);
+        return arena[@intCast(offset)..][0..cache.geometry.slab_bytes];
+    }
+
+    /// One slot as the copy engine reads it: pinned, and the source of a fetch's
+    /// H2D.
+    pub fn pinned(cache: *const PinnedColdCache, slot: u32) cuda_context.PinnedHostBuffer {
+        assert(slot < cache.slot_count);
+        assert(cache.geometry.slab_bytes > 0);
+
+        const offset: usize = @intCast(
+            @as(u64, slot) * cache.geometry.slab_stride_bytes,
+        );
+        assert(@as(u64, offset) + cache.geometry.slab_bytes <= cache.buffer.bytes);
+        return .{
+            .pointer = cache.buffer.pointer + offset,
+            .bytes = cache.geometry.slab_bytes,
+        };
+    }
+
+    /// One slot as a **kernel** reads it: the UVA alias of the same pinned
+    /// bytes, so an expert product can read a cached slab in place instead of
+    /// through a VRAM copy.
+    pub fn deviceBytes(cache: *const PinnedColdCache, slot: u32) cuda_context.DeviceBuffer {
+        assert(slot < cache.slot_count);
+        assert(cache.geometry.slab_bytes > 0);
+
+        const offset: usize = @intCast(
+            @as(u64, slot) * cache.geometry.slab_stride_bytes,
+        );
+        assert(@as(u64, offset) + cache.geometry.slab_bytes <= cache.buffer.bytes);
+        return .{
+            .pointer = @intFromPtr(cache.buffer.device_pointer) + offset,
+            .bytes = cache.geometry.slab_bytes,
+        };
+    }
+
+    /// Records, on the lane that queued it, that a copy is now reading this
+    /// slot. `awaitSlot` is the other half: the host may not refill the slot
+    /// until that copy landed.
+    pub fn noteCopy(
+        cache: *PinnedColdCache,
+        slot: u32,
+        lane: *const cuda_context.Stream,
+    ) !void {
+        assert(slot < cache.slot_count);
+        assert(@intFromPtr(lane.handle) != 0);
+
+        try cache.copied[slot].record(lane);
+        cache.clean[slot] = false;
+        assert(!cache.clean[slot]);
+    }
+
+    /// Blocks the host until the copy that last read `slot` landed. A slot
+    /// nobody has copied from yet has nothing to wait for, which is the common
+    /// case for a cache that is still filling.
+    pub fn awaitSlot(cache: *PinnedColdCache, slot: u32) !void {
+        assert(slot < cache.slot_count);
+        assert(cache.clean.len == cache.slot_count);
+
+        if (cache.clean[slot]) {
+            assert(slot < cache.slot_count);
+            return;
+        } else {
+            assert(!cache.clean[slot]);
+        }
+        try cache.copied[slot].synchronize();
+        cache.clean[slot] = true;
+        assert(cache.clean[slot]);
+    }
+
+    /// The slot holding `address`, filling it from the mapping on a miss. The
+    /// returned slot's bytes are the address's checkpoint image until something
+    /// else is fetched into it, so a caller that hands them to a copy must call
+    /// `noteCopy` before the host can reach this function again.
+    pub fn acquire(cache: *PinnedColdCache, address: u32) !PinnedAcquire {
+        assert(address < cache.geometry.slab_count);
+        assert(cache.slot_count > 0);
+        assert(cache.slot_of_slab.len == cache.geometry.slab_count);
+
+        const held = cache.slot_of_slab[address];
+        if (held != no_slot) {
+            assert(held < cache.slot_count);
+            assert(cache.slab_of_slot[held] == address);
+            cache.touch(held);
+            cache.hits += 1;
+            return .{ .slot = held, .filled = false };
+        } else {
+            assert(held == no_slot);
+        }
+        const slot = cache.takeSlot();
+        // Rule: a slot is refilled only after the copy that last read it
+        // landed. The victim of an LRU walk was read long ago in the steady
+        // state, so this is a no-op there and a real wait only when the cache
+        // is smaller than the working set.
+        try cache.awaitSlot(slot);
+        var timer = std.time.Timer.start() catch
+            return SwapError.bookkeeping_inconsistent;
+        try cache.source.fill(cache.source.user, address, cache.hostBytes(slot));
+        cache.fill_ns += timer.read();
+        const displaced = cache.slab_of_slot[slot];
+        if (displaced != no_slab) {
+            assert(cache.slot_of_slab[displaced] == slot);
+            cache.slot_of_slab[displaced] = no_slot;
+            cache.evictions += 1;
+            cache.unlink(slot);
+        } else {
+            assert(cache.used <= cache.slot_count);
+        }
+        cache.slab_of_slot[slot] = address;
+        cache.slot_of_slab[address] = slot;
+        cache.pushHead(slot);
+        cache.misses += 1;
+        assert(cache.slab_of_slot[slot] == address);
+        return .{ .slot = slot, .filled = true };
+    }
+
+    /// The slot one miss fills: an untouched slot first, so a cache that is not
+    /// yet full never evicts, and the LRU tail once every slot has been used.
+    fn takeSlot(cache: *PinnedColdCache) u32 {
+        assert(cache.slot_count > 0);
+        assert(cache.used <= cache.slot_count);
+
+        if (cache.used < cache.slot_count) {
+            const slot = cache.used;
+            cache.used += 1;
+            assert(slot < cache.slot_count);
+            return slot;
+        } else {
+            assert(cache.used == cache.slot_count);
+        }
+        assert(cache.tail != no_slot);
+        assert(cache.tail < cache.slot_count);
+        return cache.tail;
+    }
+
+    /// Moves a used slot to the most recently used end of the chain.
+    fn touch(cache: *PinnedColdCache, slot: u32) void {
+        assert(slot < cache.slot_count);
+        assert(cache.slab_of_slot[slot] != no_slab);
+
+        cache.unlink(slot);
+        cache.pushHead(slot);
+        assert(cache.head == slot);
+    }
+
+    /// Pushes an unchained slot onto the most recently used end.
+    fn pushHead(cache: *PinnedColdCache, slot: u32) void {
+        assert(slot < cache.slot_count);
+        assert(cache.next[slot] == no_slot);
+
+        cache.previous[slot] = no_slot;
+        cache.next[slot] = cache.head;
+        if (cache.head != no_slot) {
+            assert(cache.head < cache.slot_count);
+            cache.previous[cache.head] = slot;
+        } else {
+            assert(cache.head == no_slot);
+            cache.tail = slot;
+        }
+        cache.head = slot;
+        assert(cache.head == slot);
+    }
+
+    /// Removes a chained slot from the LRU list.
+    fn unlink(cache: *PinnedColdCache, slot: u32) void {
+        assert(slot < cache.slot_count);
+        assert(cache.head != no_slot);
+
+        const before = cache.previous[slot];
+        const after = cache.next[slot];
+        if (before != no_slot) {
+            assert(before < cache.slot_count);
+            cache.next[before] = after;
+        } else {
+            assert(cache.head == slot);
+            cache.head = after;
+        }
+        if (after != no_slot) {
+            assert(after < cache.slot_count);
+            cache.previous[after] = before;
+        } else {
+            assert(cache.tail == slot);
+            cache.tail = before;
+        }
+        cache.previous[slot] = no_slot;
+        cache.next[slot] = no_slot;
+        assert(cache.next[slot] == no_slot);
+    }
+};
+
 pub const SwapError = error{
     slab_out_of_range,
     slot_out_of_range,
@@ -1447,6 +1846,13 @@ pub const ExpertTier = struct {
     /// mapping instead of copied out of the pinned host tier. Then
     /// `host_slot_count` is zero and `host` is empty.
     source: ?SlabSource,
+    /// The pinned per-slab cache of cold slab images (`INFERNO_PINNED_SLABS`),
+    /// when the deployment has one. A fetch then copies out of the cached slot
+    /// instead of a bounce assembled from the mapping, so there is no bounce
+    /// wait and no assembly memcpy on a hit, and the assembly happens once per
+    /// slab instead of once per fetch. Null is the mapping-backed tier, which is
+    /// the default and what every number before this arm was measured on.
+    cache: ?PinnedColdCache,
     /// Cold slabs assembled from the mapping since init, and the CPU wall time
     /// those assemblies took. Reported, never gated: it is the decode-critical
     /// cost of the shape (one 12-record memcpy per cold slab).
@@ -1607,13 +2013,13 @@ pub const ExpertTier = struct {
         host_slot_count: u32,
         stream: ?*cuda_context.Stream,
         source: ?SlabSource,
+        pinned_slabs: u32,
     ) !ExpertTier {
         assert(geometry.slab_count > 0);
         assert(hot_slot_count > 0);
         assert(hot_slot_count + host_slot_count <= geometry.slab_count);
         assert(hot.bytes >= @as(u64, hot_slot_count) *
             geometry.slab_stride_bytes);
-        assert(pool.bytes >= geometry.slab_stride_bytes);
         if (source != null) {
             // A mapping-backed tier keeps no cold slab: the two would be two
             // sources for the same bytes, and the pinned one would be invisible
@@ -1621,6 +2027,17 @@ pub const ExpertTier = struct {
             assert(host_slot_count == 0);
         } else {
             assert(host_slot_count > 0);
+        }
+        assert(pool.bytes >= geometry.slab_stride_bytes);
+        if (pinned_slabs > 0) {
+            // A pinned cache is filled from the mapping and from nowhere else:
+            // it is the cold side's own store, so there is no host slot for it
+            // to be a second source of.
+            assert(source != null);
+            assert(host_slot_count == 0);
+            assert(pinned_slabs <= pinned_slabs_max);
+        } else {
+            assert(pinned_slabs == 0);
         }
 
         const pool_slots: u32 = @intCast(pool.bytes /
@@ -1660,6 +2077,18 @@ pub const ExpertTier = struct {
         );
         tier.swap.enableWindow(try poolWindowRoutes());
         tier.window_marks = tier.poolWindow();
+        if (pinned_slabs > 0) {
+            assert(tier.cache == null);
+            assert(host_slot_count == 0);
+            tier.cache = try PinnedColdCache.init(
+                allocator,
+                geometry,
+                pinned_slabs,
+                source.?,
+            );
+        } else {
+            assert(tier.cache == null);
+        }
         // The arena's slabs are admitted by the caller, which is the only
         // place that knows how a slab address maps onto the loader's slot
         // order (`admitArena`): a whole-model address space is layer-major over
@@ -1715,6 +2144,9 @@ pub const ExpertTier = struct {
         tier.fetch_kernels = null;
         assert(tier.transport == .copy_engine);
         assert(tier.fetch_kernels == null);
+        // Same reason: a tier built as `undefined` reads as `Some` here, and an
+        // unset cache tag would have `deinit` free an allocation nobody made.
+        tier.cache = null;
 
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
@@ -1962,6 +2394,12 @@ pub const ExpertTier = struct {
 
         tier.swap.deinit(allocator);
         tier.deinitPipeline();
+        if (tier.cache) |*cache| {
+            cache.deinit(allocator);
+            tier.cache = null;
+        } else {
+            assert(tier.cache == null);
+        }
         if (tier.fetch_kernels) |*kernels| {
             kernels.deinit();
             tier.fetch_kernels = null;
@@ -2362,10 +2800,18 @@ pub const ExpertTier = struct {
             // completed. It is also the host's forward progress: with four
             // lanes and two bounces the CPU is always assembling a bounce whose
             // last reader completed a whole batch of moves ago.
+            //
+            // A tier with a pinned cache does not touch the bounce at all - its
+            // copy reads the cached slot - so it has nothing to wait for here,
+            // and the wait is the term the cache removes.
             var host = std.time.Timer.start() catch
                 return SwapError.bookkeeping_inconsistent;
-            try lane.landed[slot_index].synchronize();
-            tier.bounce_wait_ns += host.lap();
+            if (tier.cache == null) {
+                try lane.landed[slot_index].synchronize();
+                tier.bounce_wait_ns += host.lap();
+            } else {
+                assert(tier.cache != null);
+            }
             // Rule 3, per slot: wait this slot's own last reader, on the lane
             // that is about to overwrite it. It is enqueued before the
             // writeback (which reads the victim) and before the H2D (which
@@ -2385,8 +2831,53 @@ pub const ExpertTier = struct {
                 .pointer = lane.bounces[slot_index].pointer,
                 .bytes = tier.geometry.slab_bytes,
             };
-            const image = lane.bounces[slot_index].slice()[0..tier.geometry.slab_bytes];
-            if (tier.source) |source| {
+            // **The one place the copy's source is chosen.** A tier with a
+            // pinned cache copies out of the cached slot: filled from the
+            // mapping on a miss, already resident on a hit. Nothing is
+            // assembled into the bounce then, so the bounce wait above, the
+            // per-fetch assembly memcpy and its third DDR4 touch are all gone,
+            // and a hit costs the host one array probe.
+            //
+            // **There is deliberately no in-place variant here.** Reading the
+            // cached slab where it lies - the pool slot's own device alias, no
+            // copy at all - was built and measured at a 16,384-token chunk and
+            // it is a dead end: **255.7 s of host block for one forward against
+            // 24.95 s**, 15,606 us/token against 1,523 (10.2x; five consecutive
+            // forwards of the same arm ran 257.8-287.5 s). The reason is the
+            // access pattern, not the cache: the Phase 0 probe read a slab
+            // *sequentially, coalesced, 1024 blocks* and got 6.68 GB/s, while
+            // the expert tile **gathers 128-byte rows** scattered across those
+            // 2.77 MB, and each gather pays the full link round trip with no DMA
+            // engine batching them - 48.6 GB of them per forward at an achieved
+            // **0.19 GB/s**, 35x below the probe. Bulk copy is what PCIe is
+            // good at; random access is not. The arithmetic says the same thing
+            // from the other end: at the tile's ~320 FLOP per weight byte a
+            // 6.68 GB/s link caps it at ~2 TF against the 19.4 TF it reaches
+            // from HBM. Two more prices, both measured: the read lands *inside*
+            // the product kernel, so the 449 us/token of link time it costs has
+            // no compute to hide under (the copy path overlaps 76-88 % of it),
+            // and a 49.8 GB pin starves a 62 GB box's page cache. The pinned
+            // cache is a **staging** structure - it is what makes the bytes
+            // resident and repeatable - and it is never a read path.
+            var origin = bounce;
+            var cache_slot: u32 = no_slot;
+            if (tier.cache) |*cache| {
+                const filled_before = cache.fill_ns;
+                const acquired = cache.acquire(move.fetch_slab) catch
+                    return SwapError.slab_not_loaded;
+                const filled_ns = cache.fill_ns - filled_before;
+                origin = cache.pinned(acquired.slot);
+                cache_slot = acquired.slot;
+                if (filled_ns > 0) {
+                    tier.assemble_ns += filled_ns;
+                    if (row) |layer_row| layer_row.assemble_ns += filled_ns;
+                    tier.assembled_fetches += 1;
+                    assert(tier.assembled_fetches > 0);
+                } else {
+                    assert(acquired.filled == false);
+                }
+            } else if (tier.source) |source| {
+                const image = lane.bounces[slot_index].slice()[0..tier.geometry.slab_bytes];
                 // Mapping-backed: the cold slab is assembled out of the
                 // checkpoint's pages. This is the one CPU memcpy of the fetch
                 // and its cost is reported (`assemble_ns`), because it, not the
@@ -2401,6 +2892,7 @@ pub const ExpertTier = struct {
                 tier.assembled_fetches += 1;
                 assert(tier.assembled_fetches > 0);
             } else {
+                const image = lane.bounces[slot_index].slice()[0..tier.geometry.slab_bytes];
                 // Rule 2: the pinned host slot is readable by the CPU only
                 // after the last writeback queued into it completed.
                 try tier.awaitHostSlot(move.host_slot);
@@ -2428,11 +2920,11 @@ pub const ExpertTier = struct {
                 // checkpoint's, so it is dropped rather than written anywhere.
                 assert(tier.source != null);
             } else {
-                const origin = tier.deviceSlot(move.device_slot);
+                const victim = tier.deviceSlot(move.device_slot);
                 const destination = tier.hostSlot(move.host_slot);
                 try lane.stream.copy_d_to_h(
                     &destination,
-                    &origin,
+                    &victim,
                     tier.geometry.slab_bytes,
                 );
                 try tier.noteHostWrite(move.host_slot, lane);
@@ -2440,24 +2932,34 @@ pub const ExpertTier = struct {
             }
             const destination = tier.deviceSlot(move.device_slot);
             // **The one place the transport is chosen.** Both arms copy the same
-            // bytes from the same bounce into the same slot on the same lane
+            // bytes from the same source into the same slot on the same lane
             // stream and are ordered by the same `landed` event below, so the
             // comparison is of the mover and of nothing else.
             switch (tier.transport) {
                 .copy_engine => try lane.stream.copy_h_to_d(
                     &destination,
-                    &bounce,
+                    &origin,
                     tier.geometry.slab_bytes,
                 ),
                 .sm_kernel => fetch.launchSlabFetchOne(
                     &(tier.fetch_kernels orelse
                         return SwapError.bookkeeping_inconsistent),
                     &lane.stream,
-                    @intFromPtr(lane.bounces[slot_index].device_pointer),
+                    if (cache_slot != no_slot)
+                        tier.cache.?.deviceBytes(cache_slot).pointer
+                    else
+                        @intFromPtr(lane.bounces[slot_index].device_pointer),
                     destination.pointer,
                     tier.geometry.slab_bytes,
                     fetch.blocks_per_item,
                 ) catch return SwapError.bookkeeping_inconsistent,
+            }
+            // The cached slot's bytes are now on the wire: the host may not
+            // refill it until this lane's read of it landed.
+            if (cache_slot != no_slot) {
+                try tier.cache.?.noteCopy(cache_slot, &lane.stream);
+            } else {
+                assert(cache_slot == no_slot);
             }
             // The timeline's third point: this batch's first copy is now on the
             // wire. Everything between `requested` and here - the bounce wait,
@@ -2989,6 +3491,29 @@ pub const ExpertTier = struct {
                 window.probes,
             },
         );
+        // The pinned cache's own line: cumulative since init, not per forward,
+        // because the cache is the one structure in the tier that outlives a
+        // forward - that is the whole point of it - and a per-forward view of a
+        // cumulative store would read as a 100 % hit rate on every forward.
+        if (tier.cache) |cache| {
+            std.debug.print(
+                "pinned cache: {d} slots x {d} B = {d} B, {d} hits of {d} accesses ({d:.1} %), " ++
+                    "{d} fills ({d} evictions) taking {d} us of host assembly\n",
+                .{
+                    cache.slot_count,
+                    cache.geometry.slab_stride_bytes,
+                    cache.bytes(),
+                    cache.hits,
+                    cache.hits + cache.misses,
+                    cache.hitRate() * 100.0,
+                    cache.misses,
+                    cache.evictions,
+                    cache.fill_ns / 1000,
+                },
+            );
+        } else {
+            assert(tier.cache == null);
+        }
         tier.printLayerTimeline();
     }
 

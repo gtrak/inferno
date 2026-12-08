@@ -3644,6 +3644,28 @@ pub const Model = struct {
                 "one expert's staging\n",
             .{ free, DeviceStaging.bytes(self.exec_model.config) },
         );
+        // The pinned cold cache (`INFERNO_PINNED_SLABS`, zero by default): one
+        // pinned, device-mapped allocation of that many slab strides, filled
+        // from the mapping on first use and reused across forwards, so a fetch
+        // that hits it copies out of pinned DRAM instead of assembling the slab
+        // out of the checkpoint's page cache again. Sized by the caller rather
+        // than by a heuristic: it is pinned RAM the box cannot get back, and a
+        // default nobody chose is a number nobody can attribute.
+        const pinned_slabs = multi.pinnedSlabCount() catch {
+            std.debug.print(
+                "loaded: INFERNO_PINNED_SLABS must be 0..{d}\n",
+                .{multi.pinned_slabs_max},
+            );
+            return BindError.OutOfRange;
+        };
+        if (pinned_slabs > 0) {
+            std.debug.print(
+                "loaded: pinned cold cache asks for {d} slabs x {d} B = {d} B of host DRAM\n",
+                .{ pinned_slabs, stride, pinned_slabs * stride },
+            );
+        } else {
+            assert(pinned_slabs == 0);
+        }
         const fit = free / stride;
         const split = shards.hot_split;
         // The tier's own pinned buffers are mapped into the context **after**
@@ -3709,6 +3731,7 @@ pub const Model = struct {
         } else {
             assert(pool_slots > 0);
         }
+        assert(pool.bytes > 0);
         self.tier_pool = pool;
         // Exactly one undo for the pool: two errdefers freed the same
         // allocation and made the *first* error of a failed tier open report
@@ -3727,6 +3750,7 @@ pub const Model = struct {
             0,
             &self.session.stream,
             .{ .user = @ptrCast(self), .fill = fillTierSlab },
+            pinned_slabs,
         ) catch |err| {
             std.debug.print("loaded: tier init: {s}\n", .{@errorName(err)});
             return BindError.Driver;
@@ -3813,7 +3837,7 @@ pub const Model = struct {
         std.debug.print(
             "loaded: tier addresses {d} = {d} layers x {d} experts, hot {d} " ++
                 "in the arena, cold {d} from the mapping, pool {d} slots, " ++
-                "pinned {d} B\n",
+                "pinned {d} B, cold cache {d} slots ({d} B)\n",
             .{
                 addresses,
                 placement.layer_count,
@@ -3822,6 +3846,8 @@ pub const Model = struct {
                 addresses - hot,
                 pool_slots,
                 multi.ExpertTier.hostAllocatedBytes(tier),
+                if (tier.cache) |cache| cache.slot_count else 0,
+                if (tier.cache) |cache| cache.bytes() else 0,
             },
         );
     }
