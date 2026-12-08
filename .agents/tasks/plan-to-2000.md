@@ -1,3 +1,7 @@
+> **THIS FILE IS THE AUDIT TRAIL, NOT THE PLAN.** The executable plan is
+> `.agents/tasks/PLAN-four-cards.md` (base `3e68c51`). Read that first; come here for how each
+> number was obtained and which hypotheses died on the way.
+
 # Plan to 2,000 t/s single-card (from 394), 2026-12-07
 
 Baseline: `c013f0d`, **2.541 ms/token = 394 t/s**, KLD 0.05462 (inside basalt's 0.05568),
