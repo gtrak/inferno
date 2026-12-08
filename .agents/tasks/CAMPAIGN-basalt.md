@@ -40,3 +40,19 @@ that must be green before anything is committed.
 
 A phase that fails its gate twice is **stopped and reported**, not forced — the next phase still
 runs, because the phases are independent until the last.
+
+## Measured checkpoint (overnight, by the orchestrator on the wall logs)
+
+- **Chunk 16,384 LOADS** after the gather/PLE tiling (`8de6752`): `INFERNO_CHUNK_TOKENS=16384 pins
+  the chunk (ceiling 16384)` and the load completes. The keystone is in.
+- **The tiling costs 0.52 % at a 4k chunk** (`/tmp/wall-p1-tiles.log`: median 9,615.902 ms against a
+  9,566.0 ms baseline, p10 9,561.7 / p90 9,642.9). Correct trade: it buys nothing at 4k and buys the
+  16k chunk, where the wire falls from 1,193 to 499 us/token.
+- **Forward arena: 892,928 -> 573,440 B/token at 4k, 569,344 B/token at 16k.** The arena now fits.
+- **The 16k chunk's real price is the state, not the arena**: at 16,384 tokens the arena is 15.0 GiB
+  of which **state is 9.4 GiB** (KV + indexer, up from 3.24 GiB at 4k) and the forward arena 9.25 GiB,
+  leaving **192 MB — 71 slabs — for the expert fetch pool** (against 1,898 at a 4k chunk).
+- **Consequence, and it is a Phase 2 argument**: 71 VRAM slots cannot stage a 68.1 GB tier. VRAM
+  staging is finished as a strategy at any useful chunk size; a **pinned host cache read in place**
+  is the only way left to serve experts without the bounce wait (884 us/token) and the assembly
+  (441). Phase 2 is not an optimisation — it is what the 16k chunk requires.
