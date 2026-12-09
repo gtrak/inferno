@@ -117,10 +117,19 @@ things their *architecture* cannot do, and those are the claims worth proving:
    measured revival conditions, are in `CAMPAIGN-basalt.md` → "SHELVED: KV streaming". No lane budgets for
    it.** The claim narrows honestly: KV resident at 262 k fits at low concurrency, and concurrency at long
    context is an admission-control question, not a fetch-path one.
-2. **Work per byte, not per sequence.** Four concurrent 16 k sequences share the same expert bytes —
-   1.08 MB/token against 4.30 — because the experts are a shared cache, not a per-request working set. That
-   is a throughput-per-GB claim no per-request residency policy can match, and it needs **no** KV streaming.
-   **Prove it: aggregate t/s at 1, 2, 4, 8 concurrent 16 k prefills, with the byte count per token quoted.**
+2. **Single session is the objective — concurrency is out of scope, by the operator's decision.** This model's
+expert caching degrades with concurrency (the route set grows, the hot set stops fitting, and the tier
+starts missing), whereas a dense model is the better fit for concurrent serving and SGLang is hard to beat
+there. So we do **not** compete on batched throughput, and **continuous batching is not a claim** — it was
+listed here for a few hours and it is withdrawn. What follows from the choice, and it is a real advantage:
+**the whole VRAM budget belongs to the expert tier and one session's KV**, and single-session decode speed is
+a direct function of **expert hit rate**. With 65.6 GB of VRAM, 3.5 GB of fp8 dense weights, and 6.44 GB of
+262 k KV, ~55 GB can be resident experts against a 70.47 GB tier — where basalt runs 44 GB
+(`BASALT_RESIDENT_GIB=44`). **Decode is therefore a residency problem before it is a kernel problem**: at
+top-10 × 48 layers = 480 expert looks per token, a 62 % resident set at 2.87 MB per miss costs, at a 10 %
+miss, 138 MB/token ⇒ ~20 ms ⇒ ~50 t/s; at a 2 % miss it is ~29 MB ⇒ ~4 ms ⇒ ~230 t/s. That spread is the
+whole decode game, and it is measurable from the routing profile. **Prove it: hit rate, miss bytes per token,
+and per-step decomposition at batch 1 by resident-set size.**
 3. **Reproducibility.** We can state a 16,389,120-value logits row that is **byte-identical across runs,
    processes, ranks and micro-batch sizes**. That is a debugging and trust property, not a benchmark one, and
    it is what let us find the embedding-staging bug and the slab-numbering bug in one night each.
@@ -130,10 +139,14 @@ things their *architecture* cannot do, and those are the claims worth proving:
 5. **Levers that compose.** Layer-split × micro-batch × TP4-at-decode × speculation. Basalt picked one
    (speculation). The two multiply, and TP4 is already landed and bit-identical — parked for exactly this.
 
-**So the benchmark matrix that decides the campaign is not one number.** It is: prefill 16 k (parity),
-pp16 k (parity), decode batch 1 (parity), **aggregate t/s at 4–8 concurrent 16 k (win)**, and **a
-determinism statement (win)**. A lane that improves our 16 k number while leaving these unmeasured is working
-on the cost of entry.
+**So the benchmark matrix that decides the campaign is not one number, and it is single-session.** It is:
+prefill 16 k (parity), pp16 k (parity), **decode batch 1 (parity — never measured by us)**, **decode with
+`--spec 8`-class speculation composed with TP4 (win: they picked one lever, the two multiply)**, **long single
+session at 262 k context (parity: KV resident, 6.44 GB)**, and **a determinism statement (a trust property,
+not a benchmark)**. A lane that improves our 16 k number while leaving decode unmeasured is working on the
+cost of entry — and with concurrency withdrawn there is no batching multiplier left to hide behind: **5,500
+t/s of prefill has to be earned by the machine itself.**
+
 
 
 ## Non-negotiables
