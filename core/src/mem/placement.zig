@@ -1175,11 +1175,16 @@ pub fn rangeIsFirstStage(range: LayerRange) bool {
 /// Whether a walk over `range` is the deployment's **last stage**: the one that
 /// runs the final mixer and the head, because the tail consumes the residual it
 /// produces. See `rangeIsFirstStage` for why the whole-model range is both.
-pub fn rangeIsLastStage(range: LayerRange) bool {
+/// `layers` is the model's own layer count, which is `layer_count` for the real
+/// checkpoint and fewer for the tiny fixture: the predicate is a property of the
+/// stack the model actually walks, not of the checkpoint this file is proudest
+/// of.
+pub fn rangeIsLastStage(range: LayerRange, layers: u32) bool {
     assert(range.count > 0);
-    assert(range.last() <= layer_count);
+    assert(layers > 0);
+    assert(range.last() <= layers);
 
-    return range.last() == layer_count;
+    return range.last() == layers;
 }
 
 /// What one layer's attention slot runs: the checkpoint's `layer_types`, whose
@@ -2236,7 +2241,7 @@ test "a whole-model range is both the first and the last stage, so one rank runs
     // predicate said no, the split's path would silently drop the embedding or
     // the head from every replica run.
     try std.testing.expect(rangeIsFirstStage(whole_range));
-    try std.testing.expect(rangeIsLastStage(whole_range));
+    try std.testing.expect(rangeIsLastStage(whole_range, layer_count));
     // The four ranges of a layer split: exactly one is the first stage, exactly
     // one is the last, and the two middle ones are neither.
     var firsts: u32 = 0;
@@ -2244,12 +2249,14 @@ test "a whole-model range is both the first and the last stage, so one rank runs
     for (0..rank_count) |index| {
         const range = layersOf(@intCast(index));
         if (rangeIsFirstStage(range)) firsts += 1;
-        if (rangeIsLastStage(range)) lasts += 1;
+        if (rangeIsLastStage(range, layer_count)) lasts += 1;
         // A middle range never runs the embedding, the mixer or the head, which
         // is the half of the predicate that costs VRAM: `lm_head` is 1.27 GB and
         // the mixer three tensors of `[hidden, 10240]`.
         if (index != 0) try std.testing.expect(!rangeIsFirstStage(range));
-        if (index + 1 != rank_count) try std.testing.expect(!rangeIsLastStage(range));
+        if (index + 1 != rank_count) {
+            try std.testing.expect(!rangeIsLastStage(range, layer_count));
+        }
     }
     try std.testing.expectEqual(@as(u32, 1), firsts);
     try std.testing.expectEqual(@as(u32, 1), lasts);
