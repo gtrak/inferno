@@ -4786,6 +4786,39 @@ pub const Model = struct {
     /// I-119's refused W4A4 arm.
     const RoutedPrefillPath = enum { gemv, int8_mma, dequant_hmma, fp4_mma };
 
+    /// The prefill ladder: every arithmetic the routed experts have, named once
+    /// so one binary can run any rung against any other.
+    ///
+    /// The four rungs are priced against their own instruction ceilings on this
+    /// card, not against each other, because they are different MMA families
+    /// (`tools/bench/mma_family_rate.cu`, medians of 7, one card: bf16
+    /// `m16n8k16` 55.73 TFLOP/s, int8 `m16n8k32` 220.72, `kind::mxf8f6f4`
+    /// W4A8 219.78, `kind::mxf4nvf4` 439.53). A rung's achieved rate divided by
+    /// *its* ceiling is the only comparable number; the ratio between rungs is
+    /// a property of the tile, not of the instruction.
+    ///
+    /// | rung | ceiling | operand precision |
+    /// |---|---:|---|
+    /// | `bf16` | 55.73 | bf16 activation, weights dequantised bit-exactly |
+    /// | `q8` | 220.72 | Q8_1 activation, weights exact in int8 |
+    /// | `fp4` | 439.53 | FP4 activation, weights in place |
+    /// | `w4a8` | 219.78 | FP8 activation, weights in place -- **not built** |
+    ///
+    /// `gemv` is the fifth value and the control: decode's row-batched GEMV,
+    /// bit-exact against the f32 forms, so it is the arm the other four are
+    /// *correctness*-compared against even where they cannot be speed-compared.
+    ///
+    /// **`w4a8` is an explicit refusal, not a silent fallback.** The
+    /// instruction exists on this card and is the only mixed-width block-scaled
+    /// MMA here, but its B operand cannot be the checkpoint's slab:
+    /// `.agents/design/mma-sm120-nvfp4.md` §6 records the measured verdict - one
+    /// `ue8m0` scale per 32 weights against the slab's one `ue4m3` per 16 - so
+    /// reaching it means requantising every expert's 4-bit values onto the MXFP4
+    /// grid at load time, which is a weight-format change with its own quality
+    /// arm rather than a repack. Asking for it here returns
+    /// `error.ExpertMmaUnavailable` instead of quietly running something else.
+    const ExpertMma = enum { gemv, bf16, q8, fp4 };
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -5585,7 +5618,7 @@ pub const Model = struct {
         // the refused W4A4 block-scaled MMA when a flag asks for the A/B arm.
         // Selected here and **asserted** below, so a forward cannot run a family
         // its shape does not name.
-        const path = routedPrefillPath(tokens);
+        const path = try routedPrefillPath(tokens);
         // The two block-scheduled MMA paths carry a per-layer tile map; the int8
         // GEMM is driven one expert at a time by the batch loop below, so it
         // needs no schedule and no grouped row space.
@@ -5879,23 +5912,67 @@ pub const Model = struct {
     /// -> `launchGroupedDequantHmma`), and the refused W4A4 block-scaled MMA is
     /// reachable only through `INFERNO_GROUPED_PREFILL=1`, which is I-119's A/B
     /// arm rather than a deployment mode.
-    fn routedPrefillPath(tokens: u32) RoutedPrefillPath {
+    fn routedPrefillPath(tokens: u32) error{ExpertMmaUnavailable}!RoutedPrefillPath {
         assert(tokens > 0);
         if (tokens == 1) {
             return .gemv;
         } else {
             assert(tokens > 1);
         }
+        return switch (try expertMmaSetting()) {
+            .gemv => .gemv,
+            .bf16 => .dequant_hmma,
+            .q8 => .int8_mma,
+            .fp4 => .fp4_mma,
+        };
+    }
+
+    /// The ladder's selector: `INFERNO_EXPERT_MMA` = `gemv` | `bf16` | `q8` |
+    /// `fp4`.
+    ///
+    /// Unset, the three older per-arm variables still decide, in the order they
+    /// always did (`INFERNO_INT8_PREFILL`, `INFERNO_GROUPED_PREFILL`,
+    /// `INFERNO_DEQUANT_PREFILL`), so every existing script and recorded arm is
+    /// unchanged. Set, it overrides all three and an unrecognised value is
+    /// refused rather than defaulted: a flag whose typo silently runs the
+    /// shipped arm is a gate that cannot fail.
+    ///
+    /// `w4a8` is named in the refusal because it is the rung a reader will
+    /// reach for next; `ExpertMma` records why it does not exist yet.
+    fn expertMmaSetting() error{ExpertMmaUnavailable}!ExpertMma {
+        const value = std.posix.getenv("INFERNO_EXPERT_MMA") orelse
+            return legacyExpertMma();
+        if (value.len > 0) {
+            assert(value.len > 0);
+        }
+        if (std.mem.eql(u8, value, "gemv")) {
+            return .gemv;
+        } else if (std.mem.eql(u8, value, "bf16")) {
+            return .bf16;
+        } else if (std.mem.eql(u8, value, "q8")) {
+            return .q8;
+        } else if (std.mem.eql(u8, value, "fp4")) {
+            return .fp4;
+        }
+        return error.ExpertMmaUnavailable;
+    }
+
+    /// The pre-`INFERNO_EXPERT_MMA` selection, unchanged, including
+    /// `INFERNO_DEQUANT_PREFILL=0`'s GEMV arm.
+    fn legacyExpertMma() ExpertMma {
         if (int8PrefillEnabled()) {
-            return .int8_mma;
+            return .q8;
         }
         if (groupedPrefillEnabled()) {
-            return .fp4_mma;
+            return .fp4;
         }
-        if (dequantPrefillEnabled()) {
-            return .dequant_hmma;
+        assert(!int8PrefillEnabled() or !groupedPrefillEnabled());
+        if (!dequantPrefillEnabled()) {
+            return .gemv;
+        } else {
+            assert(dequantPrefillEnabled());
         }
-        return .gemv;
+        return .bf16;
     }
 
     /// Whether a chunk's routed experts run the **int8 prefill GEMM**

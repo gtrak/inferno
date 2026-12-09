@@ -2866,7 +2866,13 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     // The arms, 16,384 / m for m = 1, 2, 4, 6 (m = 6 rounded up to the next
     // multiple of 64 so no walk boundary lands inside a `gdn.chunk_size`).
     const arms = [_]struct { walk: u32, arena: u64 }{
-        .{ .walk = chunk, .arena = 9_930_055_680 },
+        // +4,853,760 on the whole-chunk arm only: the int8 arm's `Q8_1` scale
+        // planes are one f32 per 16 elements and the arena was reserving one per
+        // 32 (`forward_arena.zig`), which is the reservation
+        // `INFERNO_EXPERT_MMA=q8` needs. The three micro-batch arms are
+        // unchanged -- below 16,384 tokens the grouped FP4 plane is still the
+        // wider of the two -- so the win this test pins is intact.
+        .{ .walk = chunk, .arena = 9_934_909_440 },
         .{ .walk = 8_192, .arena = 5_252_358_144 },
         .{ .walk = 4_096, .arena = 2_923_208_704 },
         .{ .walk = 2_752, .arena = 2_158_960_640 },

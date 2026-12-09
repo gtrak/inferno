@@ -50,6 +50,7 @@
 //! claims.
 
 const std = @import("std");
+const int8_mma = @import("../kernels/int8_mma.zig");
 
 const assert = std.debug.assert;
 
@@ -521,9 +522,16 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
             groupedFragmentBytes(moe_rows, @intCast(geo.hidden)),
             t * geo.hidden,
         ),
+        // The int8 arm's `Q8_1` scale planes are one f32 per
+        // `int8_mma.activation_block` elements, and that block is **16**, not
+        // the 32 this expression was written for: halving it (issue-148, the
+        // 0.05604 -> 0.05577 arm) doubled the plane and left the reservation
+        // behind, so `INFERNO_EXPERT_MMA=q8` tripped
+        // `routedExpertSlabInt8`'s size assertion before its first launch.
+        // Read the kernel's own constant rather than copy its value.
         .moe_a_scale => @max(
             groupedScaleBytes(moe_rows, @intCast(geo.hidden)),
-            t * (geo.hidden / 32) * f32_bytes,
+            t * (geo.hidden / int8_mma.activation_block) * f32_bytes,
         ),
         .moe_down_frag => @max(
             groupedFragmentBytes(moe_rows, @intCast(geo.intermediate)),
@@ -531,7 +539,7 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         ),
         .moe_down_scale => @max(
             groupedScaleBytes(moe_rows, @intCast(geo.intermediate)),
-            t * (geo.intermediate / 32) * f32_bytes,
+            t * (geo.intermediate / int8_mma.activation_block) * f32_bytes,
         ),
         .moe_grouped_schedule => groupedScheduleBytes(geo, tokens),
         .moe_grouped_tables => groupedTableBytes(geo),
@@ -1001,7 +1009,9 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     const tokens: u32 = 16384;
     const arena = plan(geo, tokens, test_combine_rows).total;
     const pair = arena + placement.pleBlockGrowth(tokens);
-    try std.testing.expectEqual(@as(u64, 9_930_055_680), arena);
+    // 9,930,055,680 before the int8 arm's `Q8_1` scale planes were resized from
+    // one f32 per 32 elements to one per `int8_mma.activation_block` (16).
+    try std.testing.expectEqual(@as(u64, 9_934_909_440), arena);
     try std.testing.expect(pair <= 10_120_000_000);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);
