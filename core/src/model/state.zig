@@ -608,6 +608,16 @@ pub const State = struct {
         ) > 0);
 
         scope.check(config.num_hidden_layers);
+        // The layers this carve is sized for, as the placement's own spelling:
+        // the reservation is a sum over the scope, so a rank that owns twelve
+        // layers reserves a quarter of the KV and of the layer schedule's state
+        // (`DESIGN-layer-split.md` §4). The whole scope is `whole_range`, which
+        // is what every deployment but a layer split passes, so the arithmetic
+        // below is the single-rank one byte for byte.
+        const range = placement.LayerRange{
+            .first = scope.first,
+            .count = scope.count,
+        };
         if (carve) |reserved| {
             reserved.check();
             // The plan's reservation is what this carve spends, term for term:
@@ -617,11 +627,12 @@ pub const State = struct {
             // size has now failed three times as an allocation error at the far
             // end (state, workspace, kernel modules).
             assert(reserved.buffer.bytes ==
-                placement.kvBytesPerRank(context_tokens) +
-                    placement.stateBytesPerRank(
+                placement.kvBytesPerRankFor(context_tokens, range) +
+                    placement.stateBytesPerRankFor(
                         context_tokens,
                         combine_layout,
                         token_bound,
+                        range,
                     ));
             // One spelling of the per-layer sizes: the config's shapes and the
             // plan's constants must be the same arithmetic for both kinds.

@@ -80,6 +80,9 @@ enum DenseModeArg {
     Replica,
     /// `lm_head` and the GDN `out_proj` split over four ranks.
     Tp4,
+    /// Each rank owns 12 layers whole - their dense tensors, all 512 experts
+    /// and their state - and only the residual crosses, over P2P.
+    LayerSplit,
 }
 
 impl DenseModeArg {
@@ -87,15 +90,17 @@ impl DenseModeArg {
         match self {
             DenseModeArg::Replica => DenseMode::Replica,
             DenseModeArg::Tp4 => DenseMode::TensorParallel,
+            DenseModeArg::LayerSplit => DenseMode::LayerSplit,
         }
     }
 
-    /// Ranks one sample drives: the dense split needs all four in flight at
-    /// once, because the gather's rendezvous waits for them.
+    /// Ranks one sample drives: a split needs all four in flight at once,
+    /// because its rendezvous (the dense gather's or the residual handoff's)
+    /// waits for them.
     fn ranks(self) -> usize {
         match self {
             DenseModeArg::Replica => 1,
-            DenseModeArg::Tp4 => 4,
+            DenseModeArg::Tp4 | DenseModeArg::LayerSplit => 4,
         }
     }
 }
@@ -155,15 +160,17 @@ struct Cli {
     /// Interval between the efficiency sampler's cheap reads, milliseconds.
     #[arg(long, default_value_t = 100, value_name = "MS")]
     sample_ms: u64,
-    /// Rank to drive (rank r drives device r). With `--dense-mode tp4` the run
-    /// drives **all four** ranks and only rank 0 may be named.
+    /// Rank to drive (rank r drives device r). With `--dense-mode tp4` or
+    /// `layer-split` the run drives **all four** ranks and only rank 0 may be
+    /// named.
     #[arg(long, default_value_t = 0)]
     rank: u32,
-    /// How the dense linears are spread: `replica` (every non-expert tensor
-    /// whole on rank 0, one model, the shipped default) or `tp4`
-    /// (`lm_head` and each layer's GDN `out_proj` row-split over four ranks,
-    /// completed per layer by the dense gather). A `tp4` sample is one forward
-    /// on four threads and its wall is the slowest rank's.
+    /// How the model is spread: `replica` (every non-expert tensor whole on
+    /// rank 0, one model, the shipped default), `tp4` (`lm_head` and each
+    /// layer's GDN `out_proj` row-split over four ranks, completed per layer by
+    /// the dense gather), or `layer-split` (each rank owns 12 layers whole and
+    /// the residual crosses between stages over P2P). A split sample is one
+    /// forward on four threads and its wall is the slowest rank's.
     #[arg(long, value_enum, default_value_t = DenseModeArg::Replica)]
     dense_mode: DenseModeArg,
     /// Context the plan is sized for.
@@ -798,7 +805,8 @@ impl SampleSource for CheckpointScenario {
             assert_eq!(0, self.rank, "a four-rank run drives rank 0's metrics");
             assert!(
                 self.scenario == Scenario::Forward,
-                "--dense-mode tp4 times a forward; the other scenarios are one rank's"
+                "--dense-mode tp4/layer-split times a forward; the other scenarios \
+                 are one rank's"
             );
         }
         // The panel's byte column needs the slab size, and the core owns it.
@@ -822,8 +830,9 @@ impl SampleSource for CheckpointScenario {
             );
         }
         if models.len() > 1 {
-            // The dense gather's rendezvous waits for all four ranks, so the
-            // join is what makes the split reachable at all.
+            // The split's rendezvous (a gather for tp4, the residual handoff for
+            // layer-split) waits for all four ranks, so the join is what makes
+            // the split reachable at all.
             LoadedModel::connect_cluster(&mut models)
                 .map_err(|error| format!("the four ranks did not join: {error}"))?;
         }

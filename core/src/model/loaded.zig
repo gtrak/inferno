@@ -150,6 +150,45 @@ const ForwardBounds = struct {
 /// The head pass chunks by the caller's id count (the ABI caps that at
 /// `chunk_tokens`), and its logits are bit-identical either way (pinned in
 /// `host/tests/real_logits.rs`).
+/// The layers one rank owns under `mode`: the layer split's range, and the whole
+/// model for every other mode. The one spelling the bind, the forward's layer
+/// groups and the tier's address space read.
+fn ownedLayers(mode: placement.DenseMode, rank: u32) placement.LayerRange {
+    assert(rank < shard.rank_count);
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
+
+    return if (mode == .layer_split)
+        placement.layersOf(rank)
+    else
+        placement.whole_range;
+}
+
+/// The device finiteness mask a walk over `scope` seeds: bits
+/// `[first, first + count)` set. It is `exec.scopeMask`'s arithmetic, restated
+/// here because the report is what compares against it, and a bit that leaks in
+/// from outside the scope would make every stage's `all_finite` false.
+fn scopeMask(scope: state_module.Scope) u64 {
+    assert(scope.count > 0);
+    assert(scope.first + scope.count < 64);
+
+    return ((@as(u64, 1) << @intCast(scope.count)) - 1) << @intCast(scope.first);
+}
+
+/// Whether `rank` is the rank that owns the model's tail — `lm_head` and the
+/// final mixer — and therefore runs them.
+///
+/// Every rank does in every mode but a layer split: a replica arena holds the
+/// head whole on each rank and a tensor-parallel one holds a band of it. Under a
+/// layer split only the **last stage** does, because the tail consumes the
+/// residual that stage produces (`DESIGN-layer-split.md` §2.2).
+fn rankOwnsTail(mode: placement.DenseMode, rank: u32) bool {
+    assert(rank < shard.rank_count);
+    assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
+
+    if (mode != .layer_split) return true;
+    return placement.layersOf(rank).last() == placement.layer_count;
+}
+
 fn forwardBounds(plan: *const load_api.Session, rank: u32) !ForwardBounds {
     assert(rank < shard.rank_count);
     assert(plan.context_tokens > 0);
@@ -1865,6 +1904,31 @@ var head_barrier: collective.Barrier = .{ .parties = placement.rank_count };
 var head_cluster_peers: ?[placement.rank_count]*Model = null;
 var head_cluster_joined: u32 = 0;
 
+/// The layer split's stage rendezvous, process-wide, for the same reason the
+/// head cluster has one: the four rank threads live in one process, so the
+/// barrier the residual handoff meets at is one object. It is a **second**
+/// barrier rather than the head cluster's because a layer split never runs the
+/// head gather - its `lm_head` is whole on the last stage - and two exchanges
+/// that must not share a rendezvous must not share a barrier either.
+var stage_barrier: collective.Barrier = .{ .parties = placement.rank_count };
+var stage_cluster_peers: ?[placement.rank_count]*Model = null;
+var stage_cluster_joined: u32 = 0;
+
+/// The layer split's stage set: every peer's model, so a consumer can read the
+/// producer's residual over P2P, and the rendezvous that orders the write
+/// against the copy.
+///
+/// **It is not the head cluster, and a layer split has no head cluster.** The
+/// design's whole point is that a rank owns whole layers: the router runs on the
+/// layer's owner over the full 512-expert space, so no product is exchanged and
+/// nothing is all-reduced. The only cross-rank buffer is the residual.
+const StageCluster = struct {
+    /// Indexed by rank; `peers[rank]` is the model it is installed on.
+    peers: [placement.rank_count]*Model,
+    /// The process-wide rendezvous; see `stage_barrier`.
+    barrier: *collective.Barrier,
+};
+
 /// The real checkpoint's weights, bound to one rank's loaded arena.
 pub const Model = struct {
     /// The plan session: the manifest, the walk's extent list and the mapping
@@ -1936,9 +2000,14 @@ pub const Model = struct {
     /// interface holds its address for the forward's lifetime.
     forward_provider: ?TierProvider = null,
     /// Experts of one layer this deployment owns: the tier's address space is
-    /// `placement.layer_count * tier_owners`, layer-major, and the same number
-    /// decodes an address back into (layer, expert) for the assembler.
+    /// `layers * tier_owners`, layer-major, and the same number decodes an
+    /// address back into (layer, expert) for the assembler.
     tier_owners: u32 = 0,
+    /// The global layer the tier's local layer 0 is, and how many layers its
+    /// address space covers: 0 and 48 for every mode but a layer split, whose
+    /// tier covers only its own range.
+    tier_first_layer: u32 = 0,
+    tier_layers: u32 = 0,
     /// The twelve in-slab offsets of the shipped layout, bound once at tier
     /// open from `shard.slabRecords`. The measurement and probe paths use it;
     /// the token path reads `slab_index`.
@@ -1964,6 +2033,11 @@ pub const Model = struct {
     /// gathers every rank's band into `state.logits` before the argmax. Null
     /// is the single-device forward the existing tests open, unchanged.
     head_cluster: ?HeadCluster = null,
+    /// Non-null once `connectStage` has joined this rank to the other stages of
+    /// a layer split: the peers, and the rendezvous the residual handoff meets
+    /// at. A layer split has no `head_cluster`: nothing is gathered or summed,
+    /// and `lm_head` and the final mixer are whole on the last stage.
+    stage_cluster: ?StageCluster = null,
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -1984,20 +2058,25 @@ pub const Model = struct {
         assert(session.arena != null);
 
         const shards = plan.shards orelse return BindError.NotPlanned;
-        // **Step 1 of the layer split sizes and loads the plan; it does not run
-        // the forward.** The residual handoff between stages and the scoped
-        // layer loop are step 2, and a model that opened here would walk all 48
-        // layers over an arena that holds twelve - reading unbound weights and
-        // reporting a plausible number. Refused by name, with the range, so a
-        // reader knows the plan is right and the forward is missing.
+        // A layer split's rank opens the layers it owns and runs them: the walk
+        // below is scoped to its range, the tail (`lm_head`, the final mixer) is
+        // the last stage's, and the residual crossing a boundary is
+        // `decl.Model.Stage`. The range is printed because the failure this
+        // design is most exposed to is a plan that loads 12 layers and a forward
+        // that walks 48.
         if (shards.mode == .layer_split) {
             const range = placement.layersOf(rank);
             std.debug.print(
-                "loaded: rank {d} owns layers [{d}, {d}) of {d} and the layer " ++
-                    "split's forward is not wired yet (step 2)\n",
-                .{ rank, range.first, range.last(), placement.layer_count },
+                "loaded: rank {d} owns layers [{d}, {d}) of {d}, {s} stage; " ++
+                    "residual handoff over P2P\n",
+                .{
+                    rank,
+                    range.first,
+                    range.last(),
+                    placement.layer_count,
+                    if (rankOwnsTail(shards.mode, rank)) "last" else "interior",
+                },
             );
-            return BindError.LayerSplitForwardUnwired;
         }
         const arena = session.arena orelse return BindError.NoArena;
         if (arena.bytes == 0) {
@@ -2035,11 +2114,28 @@ pub const Model = struct {
             std.debug.print("loaded: openForward: {s}\n", .{@errorName(err)});
             return err;
         };
-        self.openPle() catch |err| {
-            std.debug.print("loaded: openPle: {s}\n", .{@errorName(err)});
-            return err;
-        };
-        assert(self.head != null);
+        // **The PLE block is the PLE layer owner's.** It is 51.2 GB of
+        // gather-only table plus a per-token conv ring, and only the rank that
+        // runs the PLE layer reads any of it: a layer split whose rank 0 owns
+        // layer 1 skips the block on the other three ranks entirely
+        // (`DESIGN-layer-split.md` §5). `runPle` refuses where the block is not
+        // open, and the layer is outside those ranks' scope, so nothing reaches
+        // it.
+        const owns_ple = ownedLayers(shards.mode, rank).contains(
+            plan.loaded.manifest.text.ple_layer_index,
+        );
+        if (owns_ple) {
+            self.openPle() catch |err| {
+                std.debug.print("loaded: openPle: {s}\n", .{@errorName(err)});
+                return err;
+            };
+        } else {
+            assert(!self.exec_model.ple_open);
+        }
+        // A head is present exactly on the rank that owns the tail - `bind`
+        // holds the head and the mixer to that - so this is the statement that
+        // the walk's own layer groups were built for the same rank.
+        assert((self.head != null) == rankOwnsTail(shards.mode, rank));
         assert(self.forward_ready);
     }
 
@@ -2059,6 +2155,8 @@ pub const Model = struct {
         assert(self.forward_ready);
         const shape = self.plan.shards orelse return BindError.NotPlanned;
         const mode = shape.mode;
+        if (mode == .layer_split) return self.connectStage(peers);
+        assert(mode != .layer_split);
         // The rendezvous is process-wide, so a full cluster is the one this
         // process has; a second join is refused before the per-model check so
         // a repeated cluster call is named for what it is. A re-join of a
@@ -2259,6 +2357,103 @@ pub const Model = struct {
         };
         assert(cluster.peers[self.rank] == self);
         assert(self.exec_model.cluster.?.head_rows == per_rank);
+    }
+
+    /// Joins this rank to the other stages of a layer split.
+    ///
+    /// What a join installs is small, because the split needs almost nothing:
+    /// peer access between every pair (one `cuMemcpyPeerAsync` per boundary
+    /// reads the producer's residual in place), one process-wide rendezvous, and
+    /// the four legs `exec.Stage` copies between. No band is sliced, no head is
+    /// gathered, no expert product is exchanged - the design's `CombineLayout`
+    /// stays `.slot` and every layer's route is computed whole on its owner.
+    ///
+    /// The peers are checked the same way the head cluster's are, because a rank
+    /// joined to the wrong set would meet a barrier satisfied by threads it does
+    /// not know, and the residual would cross between two models that disagree
+    /// about the vocabulary or the hidden width.
+    pub fn connectStage(self: *Model, peers: []const *Model) !void {
+        assert(self.forward_ready);
+        assert(self.stage_cluster == null);
+        assert(self.head_cluster == null);
+
+        const shape = self.plan.shards orelse return BindError.NotPlanned;
+        if (shape.mode != .layer_split) return BindError.WrongShape;
+        if (stage_cluster_joined == placement.rank_count) {
+            return BindError.ClusterInUse;
+        } else {
+            assert(stage_cluster_joined < placement.rank_count);
+        }
+        if (peers.len != placement.rank_count) return BindError.WrongShape;
+        for (peers, 0..) |peer, index| {
+            if (peer.rank != index) return BindError.WrongShape;
+            if (peer.vocab != self.vocab or peer.hidden != self.hidden) {
+                return BindError.WrongShape;
+            }
+            if (peer == self and index != self.rank) return BindError.WrongShape;
+        }
+        if (peers[self.rank] != self) return BindError.WrongShape;
+        const incoming = peers[0..placement.rank_count].*;
+        if (stage_cluster_peers) |joined_peers| {
+            for (joined_peers, incoming) |joined_peer, peer| {
+                if (joined_peer != peer) return BindError.ClusterInUse;
+            }
+        } else {
+            assert(stage_cluster_joined == 0);
+            stage_barrier = collective.Barrier.init(placement.rank_count);
+            stage_cluster_peers = incoming;
+        }
+        for (peers) |peer| {
+            if (peer != self) try self.enablePeer(peer);
+        }
+        self.stage_cluster = .{
+            .peers = incoming,
+            .barrier = &stage_barrier,
+        };
+        stage_cluster_joined += 1;
+        assert(stage_cluster_joined <= placement.rank_count);
+        // The four legs the handoff copies between: each rank's residual buffer
+        // and the context it lives in, this rank's own included.
+        var legs: [placement.rank_count]exec.StageLeg = undefined;
+        for (peers, 0..) |peer, index| {
+            const residual = peer.exec_model.state.hyper;
+            if (residual.pointer == 0 or residual.bytes == 0) {
+                return BindError.StateNotReserved;
+            } else {
+                assert(residual.bytes > 0);
+            }
+            legs[index] = .{
+                .context = &peer.session.context,
+                .residual = residual,
+            };
+        }
+        const range = placement.layersOf(self.rank);
+        if (self.exec_model.state.scope.first != range.first or
+            self.exec_model.state.scope.count != range.count)
+        {
+            return BindError.WrongShape;
+        } else {
+            assert(self.exec_model.state.scope.first == range.first);
+        }
+        try self.exec_model.attachStage(.{
+            .legs = legs,
+            .rank = self.rank,
+            .barrier = &stage_barrier,
+            .stream = &self.exec_model.ple.stream,
+        });
+        std.debug.print(
+            "loaded: rank {d} joined the layer-split stage: layers [{d}, {d}), " ++
+                "{d} B of residual per boundary at {d} tokens, {d} ranks\n",
+            .{
+                self.rank,
+                range.first,
+                range.last(),
+                @as(u64, self.exec_model.state.tokens_max) *
+                    self.exec_model.config.hyper_size() * @sizeOf(f32),
+                self.exec_model.state.tokens_max,
+                placement.rank_count,
+            },
+        );
     }
 
     /// Enables this rank's context to read `peer`'s memory, after checking the
@@ -2761,10 +2956,17 @@ pub const Model = struct {
     /// arena, past the weights — so no device memory is allocated here and the
     /// size comes from `mem/placement.zig` alone.
     fn openForward(self: *Model) !void {
-        assert(self.head != null);
+        // The tail (`lm_head`, the final mixer) is the last stage's; an interior
+        // stage of a layer split binds neither, and `bind` has already checked
+        // that the two are present or absent together.
+        const shards = self.plan.shards orelse return BindError.NotPlanned;
+        // A head is present exactly on the rank that owns the tail: `bind` holds
+        // the head and the mixer to that, and this is the assertion that the
+        // forward's own layer groups were built for the same rank.
+        assert((self.head != null) ==
+            rankOwnsTail(shards.mode, self.rank));
         assert(self.forward_ready == false);
 
-        const shards = self.plan.shards orelse return BindError.NotPlanned;
         const rank = &shards.ranks[self.rank];
         const reserved = rank.arena_bytes - rank.state_offset;
         if (reserved == 0 or reserved != rank.reserved_bytes) {
@@ -2799,8 +3001,14 @@ pub const Model = struct {
         );
         const tensors = &self.forward_tensors;
         const layers = &self.forward_layers;
+        // **Only the layers this rank owns.** A layer split's rank binds 12
+        // layers, all whole; every other mode owns the whole schedule. The
+        // groups are keyed by the **global** layer index, which is what
+        // `exec.forwardLayer` looks up, and `state.scope` below is the same
+        // range, so a walk cannot name a layer whose weights are elsewhere.
+        const range = ownedLayers(shards.mode, self.rank);
         var layer_count: u32 = 0;
-        for (0..placement.layer_count) |index| {
+        for (range.first..range.last()) |index| {
             const slot = stagedSlot(@intCast(index)) orelse
                 return BindError.WrongShape;
             var count: u32 = 0;
@@ -2843,29 +3051,29 @@ pub const Model = struct {
             layer_count += 1;
             self.used_tensors += count;
         }
-        if (layer_count != placement.layer_count) {
+        if (layer_count != range.count) {
             std.debug.print(
-                "loaded: the forward groups {d} layers of the plan's {d}\n",
-                .{ layer_count, placement.layer_count },
+                "loaded: the forward groups {d} layers of this rank's {d}\n",
+                .{ layer_count, range.count },
             );
             return BindError.WrongShape;
         } else {
-            assert(layer_count == placement.layer_count);
+            assert(layer_count == range.count);
         }
-        const head = self.head orelse return BindError.MissingTensor;
+        // The tail is the last stage's; a stage without it walks its own layers
+        // and hands the residual on, so the mixer and the head are simply absent
+        // rather than bound to something else.
+        const mixer: ?exec.LoadedMixer = if (self.mixer_views.complete()) .{
+            .norm = self.mixer_views.norm.?,
+            .mix_down = self.mixer_views.mix_down.?,
+            .mix_up = self.mixer_views.mix_up.?,
+        } else null;
         const loaded = exec.Loaded{
             .embed = self.embed,
-            .head = head,
+            .head = self.head,
             .head_first = self.head_first,
             .layers = layers[0..layer_count],
-            .mixer = .{
-                .norm = self.mixer_views.norm orelse
-                    return BindError.MissingTensor,
-                .mix_down = self.mixer_views.mix_down orelse
-                    return BindError.MissingTensor,
-                .mix_up = self.mixer_views.mix_up orelse
-                    return BindError.MissingTensor,
-            },
+            .mixer = mixer,
             .hidden = self.hidden,
             .vocab = self.vocab,
         };
@@ -2886,28 +3094,48 @@ pub const Model = struct {
             bounds.chunk_tokens,
             combine_layout,
             viewOf(self.arena, rank.state_offset, reserved),
-            // The whole decoder stack: every layer of the plan holds its
-            // caches, which is what the reservation was sized for
-            // (`placement.stateBytesPerRank`: 12 indexers + 36 GDN states over
-            // the whole schedule). **Why a prefix and not a layer list:** the
-            // placement reserves KV and state as a contiguous tail of the
-            // arena, and the carve spends it in plan order, so a scope must be
-            // the prefix the reservation was sized for.
-            .{ .first = 0, .count = placement.layer_count },
+            // The layers this rank's caches are carved for, which is exactly
+            // what its reservation was sized from (`placement.kvBytesPerRankFor`
+            // and `stateBytesPerRankFor`: a 12-layer stage is 3 indexers and 9
+            // GDN recurrent states, against the whole schedule's 12 and 36).
+            // **Why a contiguous range:** the placement reserves KV and state as
+            // a contiguous tail of the arena and the carve spends it in plan
+            // order, so the scope must be the same half-open interval.
+            .{ .first = range.first, .count = range.count },
         );
         self.forward_ready = true;
-        assert(self.exec_model.state.scope.count == placement.layer_count);
+        assert(self.exec_model.state.scope.count == range.count);
+        assert(self.exec_model.state.scope.first == range.first);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
     /// session and is not touched here.
     pub fn deinit(self: *Model) void {
         assert(self.session.arena != null);
-        assert(self.head != null);
+        // A layer split's interior stage owns neither `lm_head` nor the final
+        // mixer (`DESIGN-layer-split.md` §2.2), so its head is absent by design.
+        assert(self.head != null or !rankOwnsTail(
+            (self.plan.shards orelse return).mode,
+            self.rank,
+        ));
 
         // Leave the process-wide rendezvous before freeing anything: a model
         // that was connected is one of the cluster's four members, and the
-        // last one out clears the membership so a later cluster can form.
+        // last one out clears the membership so a later cluster can form. A
+        // layer split's stage rendezvous is the same rule on its own barrier.
+        if (self.stage_cluster != null) {
+            assert(stage_cluster_joined > 0);
+            stage_cluster_joined -= 1;
+            if (stage_cluster_joined == 0) {
+                stage_cluster_peers = null;
+            } else {
+                assert(stage_cluster_peers != null);
+            }
+            self.exec_model.stage = null;
+            self.stage_cluster = null;
+        } else {
+            assert(self.stage_cluster == null);
+        }
         if (self.head_cluster != null) {
             assert(head_cluster_joined > 0);
             head_cluster_joined -= 1;
@@ -3001,29 +3229,52 @@ pub const Model = struct {
         } else {
             assert(self.embed.len > 0);
         }
-        const head = self.head orelse return BindError.MissingTensor;
-        head.check();
-        if (!self.mixer_views.complete()) {
+        // **The tail is the last stage's.** A layer split emits `lm_head` and the
+        // final mixer on the rank that owns the last layers, so every other
+        // stage binds none of them and would fail a check that required them
+        // (`DESIGN-layer-split.md` §2.2 item 2). The two are present or absent
+        // together, and `Loaded.check` holds that.
+        const tail = rankOwnsTail(shards.mode, self.rank);
+        if (self.mixer_views.complete() != tail or (self.head != null) != tail) {
             std.debug.print(
-                "loaded: the final mixer bound {d} of its three tensors\n",
-                .{@intFromBool(self.mixer_views.norm != null) +
-                    @intFromBool(self.mixer_views.mix_down != null) +
-                    @intFromBool(self.mixer_views.mix_up != null)},
+                "loaded: rank {d} bound {d} of the mixer's three tensors and {d} head, " ++
+                    "where {s} stage is the {s}\n",
+                .{
+                    self.rank,
+                    @intFromBool(self.mixer_views.norm != null) +
+                        @intFromBool(self.mixer_views.mix_down != null) +
+                        @intFromBool(self.mixer_views.mix_up != null),
+                    @intFromBool(self.head != null),
+                    shards.mode.label(),
+                    if (tail) "last" else "not the last",
+                },
             );
             return BindError.MissingTensor;
         } else {
-            assert(self.mixer_views.complete());
+            assert(self.mixer_views.complete() == tail);
         }
-        if (self.layer_count != layer_tensor_max) {
+        if (self.head) |head| {
+            head.check();
+            assert(self.head_first + head.rows() <= self.vocab);
+        } else {
+            assert(self.head == null);
+        }
+        // Every layer of the **scope** binds 22 views, so the count is the
+        // layers this rank owns times that - 1,056 for the whole model, 264 for
+        // a 12-layer stage. An empty group is a binding defect and is refused
+        // rather than skipped: a walk over 47 layers that silently ran 46 is the
+        // failure this whole stage exists to prevent.
+        const expected = ownedLayers(shards.mode, self.rank).count *
+            tensors_per_layer_max;
+        if (self.layer_count != expected) {
             std.debug.print(
-                "loaded: bound {d} decoder-layer views of the {d} three layers hold\n",
-                .{ self.layer_count, layer_tensor_max },
+                "loaded: bound {d} decoder-layer views of the {d} this rank's layers hold\n",
+                .{ self.layer_count, expected },
             );
             return BindError.MissingTensor;
         } else {
-            assert(self.layer_count == layer_tensor_max);
+            assert(self.layer_count == expected);
         }
-        assert(self.head_first + head.rows() <= self.vocab);
     }
 
     /// The forward's typed view of one bound tensor: the tag is the slot's own
@@ -3097,10 +3348,13 @@ pub const Model = struct {
     /// widest view either of them reads, and the BF16 head that owns them.
     fn allocate(self: *Model) !void {
         assert(self.hidden > 0);
-        assert(self.head != null);
 
-        const head = self.head.?;
-        var rows_max = head.rows();
+        // The head scratch is the head's and the layer probe's: a layer split's
+        // interior stage has neither, so its widest rows and columns are its own
+        // layers' and the scratch starts from zero rather than from a `lm_head`
+        // it does not hold.
+        var rows_max: u32 = 0;
+        if (self.head) |head| rows_max = head.rows();
         var cols_max = self.hidden;
         for (self.layer_tensors[0..self.layer_count]) |tensor| {
             rows_max = @max(rows_max, tensor.rows);
@@ -3111,8 +3365,13 @@ pub const Model = struct {
             cols_max,
             rows_max,
         ) catch |err| return headError(err);
-        assert(self.head_scratch.?.rows_max >= head.rows());
+        if (self.head) |head| {
+            assert(self.head_scratch.?.rows_max >= head.rows());
+        } else {
+            assert(self.head == null);
+        }
         assert(self.head_scratch.?.cols_max >= self.hidden);
+        assert(self.head_scratch.?.rows_max > 0);
     }
 
     /// One head-only pass: gather every id's embedding row, project it through
@@ -3621,11 +3880,27 @@ pub const Model = struct {
         } else {
             assert(owners >= placement.experts_per_rank);
         }
-        const addresses = placement.layer_count * owners;
-        if (addresses < placement.expert_slabs_per_rank) {
+        // **The address space is this rank's own layers.** A replica or
+        // tensor-parallel tier spans the whole schedule (48 x 512), since every
+        // rank holds every layer's shard; a layer split's holds its range
+        // (12 x 512), addressed by a **local** layer number inside it. The two
+        // counts coincide (12 x 512 == 48 x 128), which is why nothing sized
+        // from the slab count moves.
+        const addresses = range.count * owners;
+        const slabs_owned = placement.expertSlabsPerRankFor(shards.mode, range);
+        // The address space must hold the slabs the plan loaded. It is larger for
+        // a replica or tensor-parallel tier, whose 48 layers each address the
+        // whole 512-expert space while the arena holds only the hot 6,144, and
+        // exactly equal for an expert-parallel or layer-split one, whose space is
+        // its own shard.
+        if (addresses < slabs_owned) {
+            std.debug.print(
+                "loaded: tier address space {d} against the plan's {d} slabs\n",
+                .{ addresses, slabs_owned },
+            );
             return BindError.WrongShape;
         } else {
-            assert(addresses >= placement.expert_slabs_per_rank);
+            assert(addresses >= slabs_owned);
         }
         const geometry = multi.SlabGeometry{
             .slab_count = addresses,
@@ -3772,6 +4047,8 @@ pub const Model = struct {
             self.tier_pool = null;
         }
         self.tier_owners = owners;
+        self.tier_first_layer = range.first;
+        self.tier_layers = range.count;
         self.tier = multi.ExpertTier.initOnArena(
             std.heap.page_allocator,
             geometry,
@@ -4302,6 +4579,14 @@ pub const Model = struct {
         /// experts_per_rank` for an expert-parallel one, whose tier is the
         /// rank's own shard. `address` is the only reader.
         first_expert: u32,
+        /// The **global** layer the tier's local layer 0 is: 0 for every mode but
+        /// a layer split, whose tier covers its own 12-layer range, and the
+        /// number of layers the tier covers is `layers`. `address` is the only
+        /// reader.
+        first_layer: u32,
+        /// Layers the tier's address space spans: the whole schedule, or the
+        /// layer split's range.
+        layers: u32,
         /// The layer the oracle accounting was begun for.
         measured_layer: u32,
         tokens: u32,
@@ -4402,6 +4687,8 @@ pub const Model = struct {
                     0
                 else
                     placement.experts_per_rank * model.rank,
+                .first_layer = model.tier_first_layer,
+                .layers = model.tier_layers,
                 .measured_layer = 0,
                 .tokens = tokens,
                 .top_k = config.num_experts_per_tok,
@@ -4667,7 +4954,31 @@ pub const Model = struct {
             assert(layer < placement.layer_count);
             assert(expert < layer_expert_count);
 
-            return tierAddress(layer, try provider.localExpert(expert), provider.owners);
+            return tierAddress(
+                try provider.localLayer(layer),
+                try provider.localExpert(expert),
+                provider.owners,
+            );
+        }
+
+        /// The layer offset a **global** layer has in this rank's tier: the
+        /// identity for every mode but a layer split, whose tier starts at its
+        /// own first layer. One spelling, because the tier's address space and
+        /// the slab index's rows are the same interval - a global index reaching
+        /// either would name another rank's layer.
+        fn localLayer(provider: *const TierProvider, layer: u32) !u32 {
+            assert(layer < placement.layer_count);
+            assert(provider.layers > 0);
+
+            if (layer < provider.first_layer or
+                layer >= provider.first_layer + provider.layers)
+            {
+                return error.ExpertNotInShard;
+            } else {
+                assert(layer >= provider.first_layer);
+                assert(layer < provider.first_layer + provider.layers);
+            }
+            return layer - provider.first_layer;
         }
 
         /// The same translation for the slab index, which is keyed by the
@@ -4770,7 +5081,10 @@ pub const Model = struct {
             // (top-1 13938 instead of 279).
             const index = self.model.slab_index orelse
                 return BindError.MissingTensor;
-            const meta = index.meta(layer, try self.localExpert(expert));
+            const meta = index.meta(
+                try self.localLayer(layer),
+                try self.localExpert(expert),
+            );
             const hidden: u32 = self.model.hidden;
             const inter: u32 = @intCast(self.oracle_config.moe_intermediate_size);
             // gate, up, down: the index refuses a slab whose gate/up pair stops
@@ -4956,7 +5270,10 @@ pub const Model = struct {
             const image = self.image.slice()[0..@intCast(slab_bytes)];
             const index = self.model.slab_index orelse
                 return BindError.MissingTensor;
-            const meta = index.meta(layer, try self.localExpert(expert));
+            const meta = index.meta(
+                try self.localLayer(layer),
+                try self.localExpert(expert),
+            );
             const records = meta.extents;
             const hidden: u32 = self.model.hidden;
             const hidden_usize: usize = hidden;
@@ -5483,30 +5800,40 @@ pub const Model = struct {
         // holds the whole vocabulary), so nothing here reduces logits again.
         const bound = self.exec_model.loadedSource() orelse
             return BindError.MissingTensor;
-        if (!bound.headIsWhole() and self.head_cluster == null) {
-            // A row-sliced head's argmax is a quarter of the vocabulary unless
-            // the peers are connected: refuse, never report a slice's argmax
-            // as the model's token.
-            return BindError.WrongShape;
-        } else {
-            assert(bound.headIsWhole() or self.head_cluster != null);
-        }
         var next_token: u32 = 0;
-        try self.exec_model.state.downloadRawAt(
-            &self.exec_model.state.argmax_index,
-            std.mem.asBytes(&next_token),
-            .argmax_index,
-        );
         var next_value: f32 = 0;
-        try self.exec_model.state.downloadRawAt(
-            &self.exec_model.state.argmax_value,
-            std.mem.asBytes(&next_value),
-            .argmax_value,
-        );
-        if (next_token >= self.vocab) {
-            return BindError.OutOfRange;
+        if (rankOwnsTail(self.planMode(), self.rank)) {
+            if (!bound.headIsWhole() and self.head_cluster == null) {
+                // A row-sliced head's argmax is a quarter of the vocabulary
+                // unless the peers are connected: refuse, never report a
+                // slice's argmax as the model's token.
+                return BindError.WrongShape;
+            } else {
+                assert(bound.headIsWhole() or self.head_cluster != null);
+            }
+            try self.exec_model.state.downloadRawAt(
+                &self.exec_model.state.argmax_index,
+                std.mem.asBytes(&next_token),
+                .argmax_index,
+            );
+            try self.exec_model.state.downloadRawAt(
+                &self.exec_model.state.argmax_value,
+                std.mem.asBytes(&next_value),
+                .argmax_value,
+            );
+            if (next_token >= self.vocab) {
+                return BindError.OutOfRange;
+            } else {
+                assert(next_token < self.vocab);
+            }
         } else {
-            assert(next_token < self.vocab);
+            // The head is the last stage's (`DESIGN-layer-split.md` §2.2), so an
+            // interior stage has no argmax to report: it reports 0 and says so
+            // by its `layers`, which is its own range's count rather than the
+            // model's. The stream is still synchronised here, because draining
+            // the fetch attribution below reads the lanes' own events.
+            assert(!rankOwnsTail(self.planMode(), self.rank));
+            try self.exec_model.ple.stream.synchronize();
         }
         // The forward's counters are this forward's, so the fetch timing ring
         // is drained here: the argmax copies above synchronised the compute
@@ -5554,13 +5881,16 @@ pub const Model = struct {
             .rank = self.rank,
             .device_index = self.session.device_index,
             .tokens = tokens,
-            .layers = placement.layer_count,
+            // The layers **this rank walked**: the whole model for every mode
+            // but a layer split, whose stage reports its own range and whose
+            // finiteness mask is its own scope's.
+            .layers = self.exec_model.state.scope.count,
             .next_token = next_token,
             .next_value = next_value,
             .layer_finite = bits,
-            .all_finite = @intFromBool(
-                bits == (@as(u64, 1) << @intCast(placement.layer_count)) - 1,
-            ),
+            // The scope's own mask: `[first, first + count)` bits set, which is
+            // the mask `exec` seeds the device reduction with.
+            .all_finite = @intFromBool(bits == scopeMask(self.exec_model.state.scope)),
             .cold_fetches = if (self.forward_provider) |provider|
                 provider.cold_fetched - fetches_before
             else
@@ -5597,7 +5927,7 @@ pub const Model = struct {
             .moe_ns = moe_ns,
             .head_ns = head_ns,
         };
-        assert(report.layers == placement.layer_count);
+        assert(report.layers == self.exec_model.state.scope.count);
         assert(report.tokens == tokens);
     }
 
@@ -8556,6 +8886,16 @@ pub const Model = struct {
     /// the loader copied them from. One source of bytes — `tensorBytes` — so
     /// the oracle cannot read a different tensor or a second derivation of the
     /// offsets.
+    /// The deployment this model's plan was made for. Every rank of a plan
+    /// answers the same mode; it is read rather than stored so the mode and the
+    /// arena cannot disagree.
+    fn planMode(self: *const Model) placement.DenseMode {
+        const shards = self.plan.shards orelse return .replica;
+        assert(@intFromEnum(shards.mode) <= @intFromEnum(placement.DenseMode.layer_split));
+
+        return shards.mode;
+    }
+
     fn mappingRows(self: *Model, tensor: LayerTensor) ![]const u8 {
         assert(tensor.rows > 0);
         assert(!tensor.ref.isEmpty());
@@ -11108,6 +11448,10 @@ pub export fn inferno_model_forward_logits_loaded(
     } else {
         assert(capacity >= values * @sizeOf(f32));
     }
+    // The logits are the head's, and the head is the last stage's. A middle
+    // stage holds no rows to give: refused by code rather than returning a
+    // buffer the forward never wrote (`DESIGN-layer-split.md` §2.2).
+    if (!rankOwnsTail(self.planMode(), self.rank)) return code_refused;
     setCurrentFor(self) catch return code_device;
     self.runForwardLoaded(source[0..count], summary) catch |err| {
         std.debug.print(

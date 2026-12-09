@@ -2161,6 +2161,46 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
     );
 }
 
+test "a layer split's reservation at 16k with a 4,096-token walk, and the handoff inside it" {
+    // The two numbers the layer split's forward is judged on before it runs
+    // (`DESIGN-layer-split.md` §3.2 and §4): what one stage reserves at the
+    // chunk the campaign measures, and how much of that reservation the residual
+    // handoff is.
+    const context: u32 = 16_384;
+    const walk: u32 = 4_096;
+    const range = layersOf(1);
+    const whole = stateBytesPerRankFor(context, .slot, walk, whole_range);
+    const staged = stateBytesPerRankFor(context, .slot, walk, range);
+    // Only the layer schedule divides: the mRoPE tables are needed at every
+    // position on every rank and the forward arena is the scratch for the tokens
+    // in flight, so the difference is exactly the state of the layers the rank
+    // does not own.
+    try std.testing.expectEqual(
+        layerStateBytes(context) - layerStateBytesFor(context, range),
+        whole - staged,
+    );
+    try std.testing.expect(staged < whole);
+    try std.testing.expectEqual(0, staged % page_bytes);
+    // The residual handoff is one of the arena's own buffers, not a new one:
+    // `state.hyper` is `[walk][10,240]` f32 and the exchange copies it, so the
+    // hop costs no VRAM beyond the arena both stages already reserved.
+    const geo = forward_arena_module.checkpointGeometry();
+    const handoff = forward_arena_module.bytesOf(
+        geo,
+        .hyper,
+        walk,
+        combineRows(.slot),
+    );
+    try std.testing.expectEqual(@as(u64, 160) * 1024 * 1024, handoff);
+    try std.testing.expect(handoff <= forwardBufferBytesAt(.slot, walk));
+    // A whole-chunk walk is the design's 640 MiB boundary: four times the
+    // micro-batch's, which is why the micro-batch is also the hop's own size.
+    try std.testing.expectEqual(
+        4 * handoff,
+        forward_arena_module.bytesOf(geo, .hyper, 16_384, combineRows(.slot)),
+    );
+}
+
 test "expert_parallel is the replica dense layout with the expert-id combine" {
     // The one shape neither existing mode could express (I-105): the dense
     // linears are **whole on every rank** exactly as `replica` loads them, and

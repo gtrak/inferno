@@ -1,0 +1,327 @@
+//! The layer split's four-rank walk against the single-device row
+//! (`DESIGN-layer-split.md` §2-§3, `NIGHT-PLAN.md` step 2).
+//!
+//! **What the split is here.** Each rank owns twelve layers **whole** — their
+//! dense tensors, all 512 of their experts, their KV/indexer/GDN state and their
+//! router — and the only thing that crosses a boundary is the residual:
+//! `state.hyper`, four hidden-wide f32 streams, copied from the producer's
+//! device buffer into the consumer's over P2P. Nothing is summed, nothing is
+//! gathered and no product is exchanged, because the router runs on the layer's
+//! own owner over the full expert space.
+//!
+//! **So the oracle needs no tolerance: a peer copy moves bytes.** The single
+//! device's f32 values are the split's f32 values — the same kernels, the same
+//! order, the same operands, with a `cuMemcpyPeerAsync` where the single-device
+//! run had the next layer reading a buffer it had just written. Every value of
+//! the compared window must therefore have the same bits, and a differing one is
+//! an offset, a stride, a stage that ran the wrong layers, or a residual that
+//! crossed in the wrong direction — never a rounding.
+//!
+//! **Two phases, one process, one chunk of 4,096 tokens.** Phase 1 loads the
+//! `replica` plan and captures the head's last 66 rows — `forward_arena`'s logits
+//! window — over a 4,096-token prompt. Phase 2 loads the `layer_split` plan, joins
+//! all four ranks, forwards the same prompt on four threads and captures the same
+//! window from the rank that owns `lm_head`. Both phases pin the chunk to 4,096
+//! (`INFERNO_CHUNK_TOKENS`), so the two deployments run one walk each and the
+//! compared rows are the same rows of the same sequence.
+//!
+//! Behind `INFERNO_SHARD_LOAD=1` and `INFERNO_LAYER_SPLIT=1`: two plans, five
+//! arenas and a 132 GB mapping per phase.
+
+use std::path::{Path, PathBuf};
+
+use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
+use inferno_host::load::{DenseMode, DeviceSession, ForwardReport, LoadedModel, Session};
+
+/// Context the plan is made for, and the chunk the prompt is scored at: the
+/// gate's own number, pinned so both deployments walk it as one slice.
+const CONTEXT_TOKENS: u32 = 4_096;
+
+/// The prompt: the published trace's first sixteen ids, cycled to one chunk.
+const PROMPT_A: [u32; 16] = [
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
+];
+
+/// Rows of the logits window the head writes per forward: `forward_arena`'s
+/// `logits_rows`, which is what a banded head reads out.
+const BAND: u32 = 66;
+
+/// Layers one rank owns under the even four-way split, and the model's total.
+const LAYERS_PER_RANK: u32 = 12;
+const LAYERS_TOTAL: u32 = 48;
+
+fn shard_load_enabled() -> bool {
+    std::env::var("INFERNO_SHARD_LOAD").is_ok_and(|value| value == "1")
+}
+
+fn layer_split_enabled() -> bool {
+    std::env::var("INFERNO_LAYER_SPLIT").is_ok_and(|value| value == "1")
+}
+
+fn checkpoint() -> Option<PathBuf> {
+    let directory = checkpoint_directory();
+    if directory.is_none() {
+        eprintln!("SKIP real-checkpoint: set INFERNO_MODEL_DIR to the checkpoint");
+    }
+    directory
+}
+
+/// One rank's model lent to one thread. `LoadedModel` owns a raw handle and is
+/// not `Send`; each thread gets a **unique** borrow of one rank's model, and the
+/// core re-establishes that rank's CUDA context on every call.
+struct ThreadModel<'a> {
+    model: &'a mut LoadedModel,
+    rank: u32,
+}
+
+// SAFETY: one model per thread, one unique borrow each, and the core
+// re-establishes the model's context on every entry.
+unsafe impl Send for ThreadModel<'_> {}
+
+impl ThreadModel<'_> {
+    fn forward(&mut self, ids: &[u32]) -> ForwardReport {
+        let rank = self.rank;
+        self.model
+            .forward_ids(ids)
+            .unwrap_or_else(|error| panic!("rank {rank}: forward refused: {error}"))
+    }
+}
+
+/// The prompt at one chunk: the trace's sixteen ids cycled.
+fn prompt(tokens: usize) -> Vec<u32> {
+    (0..tokens)
+        .map(|index| PROMPT_A[index % PROMPT_A.len()])
+        .collect()
+}
+
+/// Runs the same forward on all four ranks concurrently: the handoff's
+/// rendezvous needs every rank in flight, so a single-threaded call would
+/// deadlock on the first boundary.
+fn forward_on_ranks(models: &mut [LoadedModel], ids: &[u32]) -> Vec<(u32, ForwardReport)> {
+    assert_eq!(4, models.len());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = models
+            .iter_mut()
+            .enumerate()
+            .map(|(rank, model)| {
+                let mut lent = ThreadModel {
+                    model,
+                    rank: rank as u32,
+                };
+                scope.spawn(move || (lent.rank, lent.forward(ids)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rank thread panicked"))
+            .collect()
+    })
+}
+
+/// Every f32's bits must match, and the first difference names its row and
+/// column so a wrong band or a displaced residual is named rather than averaged
+/// away.
+fn assert_same_bytes(reference: &[f32], measured: &[f32], vocab: usize, label: &str) {
+    assert_eq!(reference.len(), measured.len(), "{label}: value count");
+    let mut differing: u64 = 0;
+    let mut worst: f32 = 0.0;
+    for (index, (left, right)) in reference.iter().zip(measured).enumerate() {
+        if left.to_bits() != right.to_bits() {
+            differing += 1;
+            worst = worst.max((left - right).abs());
+            if differing == 1 {
+                eprintln!(
+                    "{label}: first differs at row {} vocabulary {}: {left:e} vs {right:e}",
+                    index / vocab,
+                    index % vocab
+                );
+            }
+        }
+    }
+    assert_eq!(
+        0, differing,
+        "{label}: the split's row is not the single-device row \
+         ({differing} values, max |d| {worst:e})"
+    );
+}
+
+/// One phase's models, their plan and the devices they borrow, dropped in the
+/// order the borrowing requires. `plan` and `devices` are held only to outlive
+/// `models`, which borrows both.
+struct Deployment {
+    #[allow(dead_code)]
+    plan: Session,
+    #[allow(dead_code)]
+    devices: Vec<DeviceSession>,
+    models: Vec<LoadedModel>,
+    vocab: usize,
+    chunk: u32,
+}
+
+impl Deployment {
+    /// Loads `mode` (over one rank for `replica`, four for `layer_split`) and
+    /// opens every rank's model. Every rank's arena is checked against the
+    /// layers it owns, so "twelve layers" in a label is a claim about the plan.
+    fn open(directory: &Path, mode: DenseMode, label: &str) -> Deployment {
+        let options = match mode {
+            DenseMode::Replica => LoadOptions::replica(CONTEXT_TOKENS),
+            DenseMode::LayerSplit => LoadOptions::layer_split(CONTEXT_TOKENS),
+            DenseMode::TensorParallel | DenseMode::ExpertParallel => {
+                panic!("{label}: the tp4 and expert-parallel arms are their own tests")
+            }
+        };
+        // Every phase opens all four device sessions: the load pipeline is
+        // handed one session per rank of the **plan**, whatever subset of them
+        // the deployment then opens models on.
+        let ranks: usize = if mode == DenseMode::LayerSplit { 4 } else { 1 };
+        let mut plan = Session::open(directory, CONTEXT_TOKENS).expect("the checkpoint opens");
+        let mut devices: Vec<DeviceSession> = (0..plan.rank_count())
+            .map(|index| DeviceSession::open(index).expect("the device opens"))
+            .collect();
+        let load = load_with(&mut plan, directory, &options, &mut devices).expect("the load ends");
+        let mut models: Vec<LoadedModel> = (0..ranks)
+            .map(|rank| {
+                let copies = load.ranks[rank].copies.clone();
+                LoadedModel::open(&plan, &mut devices[rank], rank as u32, &copies)
+                    .expect("the rank's walk and arena agree")
+            })
+            .collect();
+        let limits = models[0]
+            .prefill_limits()
+            .expect("the plan answers its limits");
+        assert_eq!(
+            4,
+            plan.rank_count(),
+            "{label}: the plan is not a four-rank plan"
+        );
+        assert_eq!(
+            CONTEXT_TOKENS, limits.chunk_tokens_max,
+            "{label}: INFERNO_CHUNK_TOKENS must pin the chunk to {CONTEXT_TOKENS}"
+        );
+        eprintln!(
+            "{label}: dense mode {:?}, {} context tokens, chunk {} of {}, vocab {}",
+            mode, limits.context_tokens, limits.chunk_tokens, limits.chunk_tokens_max, limits.vocab
+        );
+        Deployment {
+            plan,
+            devices,
+            models,
+            vocab: limits.vocab as usize,
+            chunk: limits.chunk_tokens_max,
+        }
+    }
+
+    /// Drops the models, then the devices, then the plan: the order the loaded
+    /// ABI requires (a model borrows both).
+    fn close(mut self) {
+        while let Some(mut model) = self.models.pop() {
+            let _ = model.reset();
+            drop(model);
+        }
+        self.devices.clear();
+    }
+}
+
+#[test]
+fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
+    if !shard_load_enabled() {
+        eprintln!("SKIP real-checkpoint: set INFERNO_SHARD_LOAD=1 to copy the checkpoint");
+        return;
+    }
+    if !layer_split_enabled() {
+        eprintln!("SKIP real-checkpoint: set INFERNO_LAYER_SPLIT=1 to join four stages");
+        return;
+    }
+    let Some(directory) = checkpoint() else {
+        return;
+    };
+    let ids = prompt(CONTEXT_TOKENS as usize);
+
+    // --- phase 1: the reference, from the replica plan -----------------------
+    let (reference, reference_token) = {
+        let mut deployment = Deployment::open(&directory, DenseMode::Replica, "replica");
+        assert_eq!(CONTEXT_TOKENS, deployment.chunk, "replica: chunk");
+        let vocab = deployment.vocab;
+        deployment.models[0]
+            .reset()
+            .expect("the single-device rank returns to its start");
+        let report = deployment.models[0]
+            .forward_ids(&ids)
+            .expect("the single-device forward runs");
+        assert_eq!(1, report.all_finite, "the reference was not finite");
+        assert_eq!(
+            LAYERS_TOTAL, report.layers,
+            "replica: the reference walked {} layers of {LAYERS_TOTAL}",
+            report.layers
+        );
+        let mut rows = vec![0f32; BAND as usize * vocab];
+        deployment.models[0]
+            .head_band(CONTEXT_TOKENS - BAND, BAND, &mut rows)
+            .expect("the reference's logits window reads");
+        eprintln!(
+            "replica: top-1 {} over {} tokens in {:.3} s, {} logits values captured",
+            report.next_token,
+            report.tokens,
+            report.elapsed_ns as f64 / 1e9,
+            rows.len()
+        );
+        let token = report.next_token;
+        deployment.close();
+        (rows, token)
+    };
+
+    // --- phase 2: the layer split, four stages joined ------------------------
+    let mut deployment = Deployment::open(&directory, DenseMode::LayerSplit, "layer-split");
+    assert_eq!(CONTEXT_TOKENS, deployment.chunk, "layer-split: chunk");
+    let vocab = deployment.vocab;
+    LoadedModel::connect_cluster(&mut deployment.models).expect("the four stages join");
+    for model in deployment.models.iter_mut() {
+        model.reset().expect("every stage returns to its start");
+    }
+
+    let reports = forward_on_ranks(&mut deployment.models, &ids);
+    for (rank, report) in &reports {
+        assert_eq!(
+            1, report.all_finite,
+            "layer-split: rank {rank} was not finite (mask {:#x})",
+            report.layer_finite
+        );
+        assert_eq!(
+            LAYERS_PER_RANK, report.layers,
+            "layer-split: rank {rank} walked {} layers, not its own {LAYERS_PER_RANK}",
+            report.layers
+        );
+        assert_eq!(
+            CONTEXT_TOKENS, report.tokens,
+            "layer-split: rank {rank} tokens"
+        );
+        eprintln!(
+            "layer-split: rank {rank} walked {} layers, top-1 {}, {:.3} ms, \
+             cold fetches {}",
+            report.layers,
+            report.next_token,
+            report.elapsed_ns as f64 / 1e6,
+            report.cold_fetches,
+        );
+    }
+    assert_eq!(
+        reference_token, reports[3].1.next_token,
+        "layer-split: the head rank's top-1 is not the single-device one"
+    );
+
+    // The oracle: the head rank's window against the replica run's window.
+    let last = deployment.models.last_mut().expect("four stages are open");
+    let mut rows = vec![0f32; BAND as usize * vocab];
+    last.head_band(CONTEXT_TOKENS - BAND, BAND, &mut rows)
+        .expect("the head rank's logits window reads");
+    assert_same_bytes(&reference, &rows, vocab, "layer-split logits window");
+    eprintln!(
+        "layer-split: the four-stage walk's head window is the replica row's own \
+         bytes ({} values, {} rows of vocab {vocab})",
+        rows.len(),
+        BAND
+    );
+
+    deployment.close();
+}

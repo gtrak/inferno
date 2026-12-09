@@ -17,6 +17,7 @@ const std = @import("std");
 const attention = @import("../kernels/attention.zig");
 const cuda_context = @import("../hw/api.zig").cuda_context;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
+const collective = @import("collective.zig");
 const dense_int8 = @import("../weights/dense_int8.zig");
 const epochs = @import("../hw/epochs.zig");
 const guards = @import("../hw/buffer.zig");
@@ -57,6 +58,11 @@ pub const Timings = struct {
     /// device drain, and at decode it is the one term that is neither a kernel
     /// nor a copy.
     route_ns: u64 = 0,
+    /// Host wall time the layer split's residual handoff blocked this rank:
+    /// the two rendezvous and the peer copy of one boundary. It is inside
+    /// `total_ns` and inside no other term, because the copy is neither a
+    /// kernel nor the tier's fetch.
+    handoff_ns: u64 = 0,
 
     /// Adds `other` into `self`.
     pub fn accumulate(self: *Timings, other: Timings) void {
@@ -66,6 +72,7 @@ pub const Timings = struct {
         self.head_ns += other.head_ns;
         self.total_ns += other.total_ns;
         self.route_ns += other.route_ns;
+        self.handoff_ns += other.handoff_ns;
     }
 };
 
@@ -874,35 +881,53 @@ pub const Loaded = struct {
     /// bf16 `[vocab, hidden]` out of the read-only mapping: gather only.
     embed: []const u8,
     /// This rank's `lm_head` row slice, in the dtype the loader left it in.
-    head: Weight,
+    ///
+    /// **Null on a layer split's middle stages**, which own neither `lm_head`
+    /// nor the final mixer: those consume the residual the last stage produces
+    /// (`DESIGN-layer-split.md` §2.2), so the walk emits them on the last stage
+    /// only and a stage that has no head refuses to run one rather than reading
+    /// a view nobody bound.
+    head: ?Weight,
     /// First vocabulary row of `head`.
     head_first: u32,
     /// The decoder layers this source has bound.
     layers: []const LoadedLayer,
-    /// The final mixer before `lm_head`.
-    mixer: LoadedMixer,
+    /// The final mixer before `lm_head`; null on a middle stage, as `head` is.
+    mixer: ?LoadedMixer,
     hidden: u32,
     vocab: u32,
 
     pub fn check(self: Loaded) void {
         assert(self.embed.len > 0);
         assert(self.layers.len > 0);
+        // The tail is present or absent **together**: the head reads the mixer's
+        // output, so a stage with one and not the other is a bind that disagrees
+        // with itself.
+        assert((self.head == null) == (self.mixer == null));
         assert(self.hidden > 0);
         // The numbers the gather and the head read as bounds and strides rather
         // than as views. A zero here is not a shape a kernel can reject: it makes
         // the gather's id bound `id < 0` and the row stride zero, which is why
         // they are asserted at construction instead of read as facts.
         assert(self.vocab > 0);
-        assert(self.head_first < self.vocab);
-        assert(self.head.cols() == self.hidden);
+        if (self.head) |head| {
+            assert(self.head_first < self.vocab);
+            assert(head.cols() == self.hidden);
+        } else {
+            assert(self.mixer == null);
+        }
         // The table the gather reads must hold the vocabulary it bounds ids by:
         // a short mapping would make a legal id read past the end, and
         // `embeddingRow`'s refusal would name the wrong cause.
         assert(self.embed.len >= @as(u64, self.vocab) * self.hidden *
             bf16_bytes);
-        assert(self.head_first + self.head.rows() <= self.vocab);
-        self.head.check();
-        self.mixer.check();
+        if (self.head) |head| {
+            assert(self.head_first + head.rows() <= self.vocab);
+            head.check();
+            self.mixer.?.check();
+        } else {
+            assert(self.mixer == null);
+        }
         for (self.layers) |bound| {
             for (bound.tensors) |tensor| {
                 if (tensor.role > manifest_role_max) {
@@ -939,9 +964,10 @@ pub const Loaded = struct {
     /// Whether this rank's head slice is the whole vocabulary, which is the only
     /// case where its argmax is the model's next token.
     pub fn headIsWhole(self: Loaded) bool {
-        assert(self.head.rows() > 0);
+        const head = self.head orelse return false;
+        assert(head.rows() > 0);
 
-        return self.head_first == 0 and self.head.rows() == self.vocab;
+        return self.head_first == 0 and head.rows() == self.vocab;
     }
 };
 
@@ -1500,6 +1526,81 @@ pub const Cluster = struct {
     }
 };
 
+/// One rank's residual stream as the layer split's handoff sees it: the buffer
+/// the previous stage's last layer wrote and the context it lives in, so a peer
+/// can read it over P2P.
+pub const StageLeg = struct {
+    context: *const cuda_context.Context,
+    /// `state.hyper` of the model that owns this leg.
+    residual: cuda_context.DeviceBuffer,
+};
+
+/// A layer split's stage boundary: the one place a rank talks to its
+/// neighbours.
+///
+/// **What crosses is the residual and nothing else** (`DESIGN-layer-split.md`
+/// §3.2): four hidden-wide f32 streams, `tokens * hyper_size * 4` bytes per
+/// boundary, which is 160 MiB at a 4,096-token micro-batch and 640 MiB for a
+/// whole 16,384-token chunk. Every other buffer a layer reads - its weights, KV,
+/// indexer, GDN state, router and expert tier - belongs to the rank that owns
+/// the layer, so there is no reduction and no combine here: a peer copy of the
+/// producer's `hyper` into the consumer's is the whole exchange, and it is why
+/// the layer split's crossed bytes are the same f32 values the single-device
+/// walk would have had in that buffer.
+///
+/// A `null` stage on `Model` is every deployment but a layer split: the walk runs
+/// the whole scope, the embedding is gathered here, the mixer and the head run
+/// here, and no branch below reaches a peer.
+pub const Stage = struct {
+    /// Indexed by rank; `legs[rank]` is this model's own.
+    legs: [placement.rank_count]StageLeg,
+    /// This rank's position: the boundary it consumes is `rank - 1`, the one it
+    /// produces is `rank`.
+    rank: u32,
+    /// The rendezvous all four rank threads meet at. One barrier for the whole
+    /// cluster, because this stage walk is **serial**: a slice's residual
+    /// crosses before the consumer's layers, so the four ranks are in lock step
+    /// at every boundary. Overlapping slice `k+1`'s compute with slice `k`'s hop
+    /// needs a semaphore per edge instead of one barrier and is the design's
+    /// step 3, not this one.
+    barrier: *collective.Barrier,
+    /// The stream the residual crosses on: this rank's compute stream, the one
+    /// every layer writes `state.hyper` on.
+    stream: *const cuda_context.Stream,
+
+    /// Bytes one boundary carries for a walk of `tokens` rows.
+    pub fn bytes(self: *const Stage, tokens: u32, hyper: u32) u64 {
+        assert(tokens > 0);
+        assert(hyper > 0);
+        assert(self.rank < placement.rank_count);
+
+        return @as(u64, tokens) * hyper * @sizeOf(f32);
+    }
+};
+
+/// Whether a walk is the deployment's **first** stage, which is the one that
+/// gathers the embedding and has nothing to receive.
+///
+/// Derived from the state's scope rather than stored: the ranges tile from layer
+/// 0, so "owns layer 0" is exactly "`scope.first == 0`", and a whole-model scope
+/// is both the first and the last stage - which is what makes the single-rank
+/// path the same code as the default one.
+pub fn stageIsFirst(scope: state_module.Scope) bool {
+    assert(scope.count > 0);
+
+    return scope.first == 0;
+}
+
+/// Whether a walk is the deployment's **last** stage, which is the one that runs
+/// the final mixer and the head.
+pub fn stageIsLast(scope: state_module.Scope, layers: u32) bool {
+    assert(scope.count > 0);
+    assert(layers > 0);
+    assert(scope.first + scope.count <= layers);
+
+    return scope.first + scope.count == layers;
+}
+
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.
 ///
 /// A plan built with one of these leaves every peer's pair out: the expert is
@@ -1628,6 +1729,12 @@ pub const Model = struct {
     gemv_group_slot: usize = 0,
     /// Non-null when the graph runs split across ranks; see `Cluster`.
     cluster: ?Cluster = null,
+    /// Non-null when this rank is one stage of a layer split; see `Stage`. A
+    /// null stage is every other deployment, and then the walk's own scope
+    /// decides what runs: the whole scope is both the first and the last stage,
+    /// so the embedding, the mixer and the head run here exactly as they always
+    /// did.
+    stage: ?Stage = null,
     /// Non-null when the loaded forward has a tier to read the routed experts
     /// through; `forwardLayers` refuses a loaded layer without one rather than
     /// computing a MoE block whose routed half is silently absent.
@@ -2568,13 +2675,16 @@ pub const Model = struct {
         if (self.ple_open) {
             assert(self.ple_block.capacity_tokens > 0);
             try self.ple_block.reset();
+            // The n-gram history belongs to the block: a stage that opened none
+            // (a layer split's middle ranks, which do not own the PLE layer) has
+            // no `id_stream` to reset.
+            self.id_stream.reset();
         } else {
             switch (self.weights) {
                 .fixture => assert(self.state.scope.count >= 0),
                 .loaded => assert(self.state.scope.count > 0),
             }
         }
-        self.id_stream.reset();
     }
 
     /// One forward over `ids`, writing the logits of the chunk's last rows.
@@ -2625,7 +2735,15 @@ pub const Model = struct {
         }
         assert(done == tokens);
         assert(last_width >= 1 and last_width == tokens - (done - last_width));
-        try self.forwardHead(last_width);
+        // The head reads the last stage's mixer output, so only that stage runs
+        // it. A middle stage's `state.logits` is left as it was: the logits of
+        // a layer split belong to the rank that owns `lm_head`, and a caller
+        // asking any other rank for them is refused where the head would be.
+        if (stageIsLast(self.state.scope, self.config.num_hidden_layers)) {
+            try self.forwardHead(last_width);
+        } else {
+            assert(!stageIsLast(self.state.scope, self.config.num_hidden_layers));
+        }
 
         if (guards.enabled()) {
             try self.state.verifyGuards();
@@ -2653,13 +2771,19 @@ pub const Model = struct {
         assert(ids.len == tokens);
 
         var timer = try std.time.Timer.start();
-        switch (self.weights) {
-            .fixture => try self.loadEmbedding(ids, tokens),
-            .loaded => |loaded| try self.loadEmbeddingLoaded(
-                loaded,
-                try self.embedIds(ids),
-                tokens,
-            ),
+        if (stageIsFirst(self.state.scope)) {
+            switch (self.weights) {
+                .fixture => try self.loadEmbedding(ids, tokens),
+                .loaded => |loaded| try self.loadEmbeddingLoaded(
+                    loaded,
+                    try self.embedIds(ids),
+                    tokens,
+                ),
+            }
+        } else {
+            // A stage past the first has no embedding to gather: the residual it
+            // starts from is the previous stage's, and it arrives here.
+            try self.receiveResidual(tokens);
         }
         self.timings.embed_ns += timer.lap();
         try self.forwardLayers(ids, tokens, past);
@@ -2697,14 +2821,108 @@ pub const Model = struct {
         assert(self.hyper_host.len >= tokens * hyper);
     }
 
-    /// Walks the plan: every decoder layer, then the final mixer.
+    /// Walks the plan: the layers in scope, the boundary this stage produces,
+    /// then the final mixer - the last two only on the stages that own them.
+    ///
+    /// The scope is the layer split's range and, for every other deployment, the
+    /// whole model: `stageIsLast` is then true and this is the body it always
+    /// was.
     fn forwardLayers(self: *Model, ids: []const i64, tokens: u32, past: u32) !void {
         assert(ids.len == tokens);
         assert(tokens > 0);
 
         try self.forwardLayerWalk(ids, tokens, past);
-        try self.forwardMixer(tokens);
+        // A stage that is not the last hands its residual on **before** the
+        // mixer, because the mixer is the last stage's consumer of it.
+        if (!stageIsLast(self.state.scope, self.config.num_hidden_layers)) {
+            try self.sendResidual(tokens);
+        } else {
+            try self.forwardMixer(tokens);
+        }
         assert(self.state.hyper.bytes > 0);
+    }
+
+    /// Takes the previous stage's residual into this rank's `state.hyper`.
+    ///
+    /// The receiver **pulls**: the producer's buffer is peer memory, so the copy
+    /// is one `cuMemcpyPeerAsync` issued on this rank's own compute stream after
+    /// the producer's write is complete. Pushing would need a second device
+    /// buffer and would save nothing - one boundary moves the same bytes either
+    /// way and at most one edge is in flight at a time.
+    ///
+    /// A rank arrives at every boundary **before** its own first, because the
+    /// boundaries are a cluster-wide sequence: rank 2 meets boundary 0 (which it
+    /// neither produces nor consumes) before it meets boundary 1.
+    fn receiveResidual(self: *Model, tokens: u32) !void {
+        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
+        assert(stage.rank > 0);
+
+        var boundary: u32 = 0;
+        while (boundary + 1 < stage.rank) : (boundary += 1) {
+            try self.handoffBoundary(stage, boundary, tokens);
+        }
+        try self.handoffBoundary(stage, stage.rank - 1, tokens);
+        assert(self.state.hyper.bytes > 0);
+    }
+
+    /// Hands this stage's residual to the next one, then meets every boundary
+    /// after it so the cluster stays in step.
+    fn sendResidual(self: *Model, tokens: u32) !void {
+        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
+        assert(stage.rank + 1 < placement.rank_count);
+
+        var boundary: u32 = stage.rank;
+        while (boundary + 1 < placement.rank_count) : (boundary += 1) {
+            try self.handoffBoundary(stage, boundary, tokens);
+        }
+    }
+
+    /// One stage boundary of one walk: the producer's residual is complete, the
+    /// consumer reads it over P2P, and no rank overwrites that buffer until the
+    /// copy has landed.
+    ///
+    /// Two rendezvous, the same pair the collectives make
+    /// (`collective.Collective.awaitWrites` / `awaitReads`), because two separate
+    /// things must be true: every rank's residual for this walk is written before
+    /// any rank copies, and the next walk cannot start writing `hyper` while a
+    /// peer is still reading it.
+    ///
+    /// **The copies overlap nothing, deliberately.** Each rank arrives at
+    /// `rank_count - 1` boundaries in boundary order, so a rank that is neither
+    /// this edge's producer nor its consumer still meets both rendezvous and the
+    /// four stay in step: this is the serial handoff of the design's step 2, and
+    /// its wall is the sum of the stages plus the hops rather than the slowest
+    /// stage.
+    fn handoffBoundary(self: *Model, stage: *const Stage, boundary: u32, tokens: u32) !void {
+        assert(boundary + 1 < placement.rank_count);
+        assert(tokens > 0 and tokens <= self.state.tokens_max);
+        assert(stage.rank < placement.rank_count);
+
+        const moved = stage.bytes(tokens, self.config.hyper_size());
+        const own = stage.legs[stage.rank].residual;
+        if (own.bytes < moved) return error.handoff_buffer_too_small;
+        var timer = try std.time.Timer.start();
+        // The producer's write must be visible before anybody reads it. Only the
+        // producer has work queued for this boundary, so the wait is free on the
+        // other three ranks.
+        try stage.stream.synchronize();
+        try stage.barrier.wait();
+        if (stage.rank == boundary + 1) {
+            const source = stage.legs[boundary];
+            try cuda_context.Stream.copy_peer(
+                stage.stream,
+                &own,
+                stage.legs[stage.rank].context,
+                &source.residual,
+                source.context,
+                moved,
+            );
+            try stage.stream.synchronize();
+        } else {
+            assert(stage.rank != boundary + 1);
+        }
+        try stage.barrier.wait();
+        self.timings.handoff_ns += timer.read();
     }
 
     /// The decoder-layer walk every forward shares: each layer in plan order,
@@ -2769,6 +2987,42 @@ pub const Model = struct {
         } else {
             assert(!self.check_layers);
         }
+    }
+
+    /// Joins this model to the other stages of a layer split, or leaves them.
+    ///
+    /// A layer split's rank runs its own layers and hands the residual on; the
+    /// stage is what says which rank this is and where the four residual buffers
+    /// live. Attaching one to a model whose scope is the whole model would make
+    /// `stageIsLast` true everywhere and the handoff dead code, so the two are
+    /// checked against each other here instead of trusted.
+    pub fn attachStage(self: *Model, stage: Stage) !void {
+        assert(stage.rank < placement.rank_count);
+        assert(self.state.scope.count > 0);
+        assert(self.stage == null);
+
+        const layers = self.config.num_hidden_layers;
+        const range = placement.layersOf(stage.rank);
+        if (self.state.scope.first != range.first or
+            self.state.scope.count != range.count)
+        {
+            return error.StageScopeMismatch;
+        } else {
+            assert(self.state.scope.first == range.first);
+        }
+        // The ranges tile [0, layers), so "the last range" is the last stage; a
+        // deployment whose last stage is not the one that owns `lm_head` would
+        // hand the residual to nobody.
+        assert(stageIsLast(self.state.scope, layers) ==
+            (stage.rank + 1 == placement.rank_count));
+        if (stage.legs[stage.rank].residual.bytes <
+            @as(u64, self.state.tokens_max) * self.config.hyper_size() * @sizeOf(f32))
+        {
+            return error.handoff_buffer_too_small;
+        } else {
+            assert(stage.legs[stage.rank].residual.bytes > 0);
+        }
+        self.stage = stage;
     }
 
     /// Whether layer `index`'s residual was entirely finite in the last walk
@@ -3496,7 +3750,7 @@ pub const Model = struct {
 
         switch (self.weights) {
             .loaded => |loaded| try self.launchHyperMixBf16(
-                loaded.mixer.block(),
+                (loaded.mixer orelse return error.NoModelTailOnStage).block(),
                 null,
                 tokens,
                 &self.state.mixed,
@@ -3639,13 +3893,14 @@ pub const Model = struct {
         assert(band > 0);
         assert(band <= forward_arena.logits_rows);
         assert(first + band <= self.state.tokens_max);
-        assert(loaded.head.cols() == self.config.hidden_size);
-        assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
-        assert(y_stride >= y_first + loaded.head.rows());
+        const whole = loaded.head orelse return error.NoModelTailOnStage;
+        assert(whole.cols() == self.config.hidden_size);
+        assert(loaded.head_first + whole.rows() <= self.config.vocab_size);
+        assert(y_stride >= y_first + whole.rows());
 
         const hidden: u64 = self.config.hidden_size;
-        const rows: u32 = loaded.head.rows();
-        const cols: u32 = loaded.head.cols();
+        const rows: u32 = whole.rows();
+        const cols: u32 = whole.cols();
         const activations = state_module.view(
             &self.state.stream_bf16.raw,
             @as(u64, first) * hidden * bf16_bytes,
@@ -3657,8 +3912,8 @@ pub const Model = struct {
             @as(u64, band) * y_stride * @sizeOf(f32),
         );
         assert(target.bytes <= self.state.logits.bytes);
-        loaded.head.check();
-        switch (loaded.head) {
+        whole.check();
+        switch (whole) {
             .bf16 => |matrix| if (band >= gemv.tile_tokens) {
                 try gemv.launchGemvBf16RowsF32Tiled(
                     &self.gemv_kernels,
@@ -3782,7 +4037,8 @@ pub const Model = struct {
         assert(band <= forward_arena.logits_rows);
         assert(first + band <= self.state.tokens_max);
         const vocab: u32 = @intCast(self.config.vocab_size);
-        const rows: u32 = loaded.head.rows();
+        const rows: u32 = (loaded.head orelse
+            return error.NoModelTailOnStage).rows();
         try self.forwardHeadBand(
             loaded,
             first,
@@ -3840,8 +4096,9 @@ pub const Model = struct {
         gather: bool,
     ) !void {
         assert(tokens > 0);
-        assert(loaded.head.cols() == self.config.hidden_size);
-        assert(loaded.head_first + loaded.head.rows() <= self.config.vocab_size);
+        const whole = loaded.head orelse return error.NoModelTailOnStage;
+        assert(whole.cols() == self.config.hidden_size);
+        assert(loaded.head_first + whole.rows() <= self.config.vocab_size);
 
         const window: u32 = @min(tokens, forward_arena.logits_rows);
         assert(window > 0);
@@ -7788,12 +8045,14 @@ pub const Model = struct {
             .fixture => return error.NotLoaded,
         };
         assert(ids.len > 0);
-        assert(out.len >= ids.len * loaded.head.rows());
+        assert(out.len >= ids.len * (loaded.head orelse
+            return error.NoModelTailOnStage).rows());
         assert(self.state.tokens_max > 0);
         self.checkConfigAgrees(loaded);
 
         var timer = try std.time.Timer.start();
-        const rows: usize = loaded.head.rows();
+        const rows: usize = (loaded.head orelse
+            return error.NoModelTailOnStage).rows();
         const barriers_before = self.state.host_copy_barriers;
         stats.* = .{};
         var done: usize = 0;
@@ -7835,13 +8094,13 @@ pub const Model = struct {
             assert(first == chunk);
             stats.embed_bytes += @as(u64, @intCast(chunk)) *
                 loaded.hidden * bf16_bytes;
-            stats.head_bytes += loaded.head.slotBytes() * @as(u64, @intCast(chunk));
+            const head = loaded.head orelse return error.NoModelTailOnStage;
+            stats.head_bytes += head.slotBytes() * @as(u64, @intCast(chunk));
             // The stored stride, for callers that check coverage: `slotBytes` is
             // the whole slice's stored size, so dividing by its row count gives
             // the packed bytes per row (2,880 at hidden 2,560, against 5,120
             // unpacked) - see `HeadStats.head_row_bytes`.
-            stats.head_row_bytes =
-                loaded.head.slotBytes() / @max(loaded.head.rows(), 1);
+            stats.head_row_bytes = head.slotBytes() / @max(head.rows(), 1);
             done += chunk;
         }
         assert(done == ids.len);

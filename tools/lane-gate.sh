@@ -39,9 +39,14 @@ step() {
 
 echo "LANE GATE (fast, targeted) — NOT tier FULL. Run tools/gate.sh before a quoted wall."
 step "zig fmt --check"                   zig fmt --check core/src core/build.zig
-step "core builds (ReleaseSafe)"         zig build -Doptimize=ReleaseSafe
-step "device-free core shard"            zig build test-cpu
-[ -n "$tests_filter" ] && step "core tests: $tests_filter" zig build test -Dtest-filter="$tests_filter"
+# The core's build.zig lives in `core/`, and `zig build` finds no build file from the repo
+# root: every core step runs there, the same way `tools/gate.sh` runs them. (Found the first
+# time this script was used: the two `zig build` steps were red with "no build.zig file
+# found" while everything else was green, which is the shape of a step that never ran.)
+zig_core() { ( cd core && "$@" ); }
+step "core builds (ReleaseSafe)"         zig_core zig build -Doptimize=ReleaseSafe
+step "device-free core shard"            zig_core zig build test-cpu
+[ -n "$tests_filter" ] && step "core tests: $tests_filter" zig_core zig build test -Dtest-filter="$tests_filter"
 step "cargo fmt --check"                 cargo fmt --all -- --check
 step "cargo clippy -D warnings"          cargo clippy --workspace --all-targets -- -D warnings
 step "cargo build --release"             cargo build --workspace --release

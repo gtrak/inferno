@@ -130,6 +130,15 @@ NAMED_SKIP = {
     "that compares a **split** `out_proj`'s assembled row against the "
     "single-device row byte for byte: run it by hand with INFERNO_SHARD_LOAD=1 "
     "INFERNO_TP=1 before any change to the dense placement or the collectives",
+    "real_layer_split": "layer-split step 2 (2026-12-09): the replica reference "
+    "and the four-stage layer split loaded one after the other - five arenas, a "
+    "132 GB mapping each - plus one 4,096-token chunk per phase and a 66-row "
+    "logits window compared over 16,389,120 f32. It is the only test that runs "
+    "the residual handoff (`model.exec`'s `Stage`) inside a real forward, and it "
+    "is the bit-identity gate the split's safety rests on: run it by hand with "
+    "INFERNO_SHARD_LOAD=1 INFERNO_LAYER_SPLIT=1 INFERNO_CHUNK_TOKENS=4096 "
+    "before any change to the layer placement, the walk's scope or the prefill "
+    "criteria",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
