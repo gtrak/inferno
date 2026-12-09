@@ -534,3 +534,56 @@ The prize: an expert GEMM at the fraction of its ceiling the bf16 tile already r
 at ~228 TF against today's 28.98, i.e. **195 → ~25 µs/token**, and FP4-native *avoids doubling*
 the weight bytes that a Q8_1 fallback would cost. Owed before the default moves: the 100-chunk
 KLD at `--kld-t 512` (810 s, bar 0.05568, baseline 0.05493).
+
+## Result — the FP4-native ladder, attempt 1: one flag, two working rungs, and a kernel ratio that does not reach the wall
+
+**Task 2 (hyper occupancy) shipped and is byte-identical.** `ew_hyper_mma_bf16` was one resident per SM
+at 90,660 B of shared and 238 registers — the expert tile's pre-fix shape. Cutting the token tile (32 →
+16) and the staged chunk (`hm_tile_k` 64 → 32) takes it to **43,300 B, 100 registers, 2 blocks/SM**, and
+`__launch_bounds__(ew_threads, 2)` is what caps the register file (at `1` ptxas spent 238 on a block that
+could not have a second resident; the same source at 176 runs 1.32× faster at one block). Measured, one
+card, medians of 30 launches, the engine's own kernel:
+
+| chunk | before (1 blk/SM) | after (2 blk/SM) | ratio | per token |
+|---:|---:|---:|---:|---:|
+| 2,048 | 5.400 ms | 4.360 ms | 1.24× | 2.64 → 2.13 µs |
+| 4,096 | 10.691 ms | 8.692 ms | 1.23× | 2.61 → 2.12 µs |
+| 16,384 | 40.601 ms | 31.304 ms | 1.30× | 2.48 → 1.91 µs |
+
+**5.00 → 6.90 TFLOP/s useful, 10.0 → 13.8 issued = 24.8 % of the 55.73 ceiling** (was 18.5 %), i.e.
+hyper ≈ **240 → 185 µs/token** across the 97 launches a token. **Byte-identical, proved across binaries**:
+the harness dumps `mixed` and `injection`, and the dump from the pre-change tree `cmp`s equal to the
+post-change one at all three chunk sizes (42 M f32 of `mixed` at 16,384 tokens, md5 `ce76748637f7c8f6`).
+No KLD arm is owed — a staging granularity is not an accumulation order.
+
+**What is left in that kernel, measured rather than guessed:** the same geometry in a bench-local copy
+with `hidden`/`hyper`/`lowrank` as **compile-time** constants runs the same bytes in **25.75 ms** at
+16,384 tokens (1.58× over the pre-change kernel). The engine keeps them as runtime parameters (its shape
+gate allows any conforming `lowrank`/`hidden`), and the bench copy at runtime shape reproduces the shipped
+number — so the last 1.26× is bought by specialising the kernel on the production shape. Ruled out on the
+way: in-loop device asserts (1.03×), the carveout, launch order, a first-arm penalty. Five other arms are
+priced in `tools/bench/hyper_occupancy.cu`, including `mixv` in a global scratch (a third resident block,
+23.2–25.2 ms at 16,384 tokens) which loses at the 2,048-token walk the layer split actually runs.
+
+**Task 1 is now a seam, per the operator's correction, and its first two rungs are measured
+(`INFERNO_EXPERT_MMA=gemv|bf16|q8|fp4`, commit `e3cafd5`).** The headline is negative and it is the
+useful part: **the FP4 rung's expert GEMM is 1.88× the bf16 one (993.62 → 530.68 ms per 4,096-token
+forward, 0.2202 → 0.1171 ms a launch, the checkpoint's slab read in place with zero requantisation) and
+the wall does not move — 9,097.2 against 9,125.4 ms, i.e. 2,221 against 2,228 µs/token.** The counters
+say why: the FP4 arm's audited forward is 26.0 s against 19.5 s while its kernels are 4,086 against
+4,507 ms, and it issues 17,346 launches against 15,800 — the gathered-activation FP4 quantiser and the
+per-tile schedule eat more than the GEMM saves, and at a 4,096-token chunk the wall is not expert-bound
+(hyper 18.7 %, dense `Q8_1` GEMV 12.4 %, GDN 10 %, 77 % of the forward not kernels).
+
+**`q8` — the rung that carries the like-for-like claim against basalt's `DQ8` — does not run.** Its
+`Q8_1` scale planes were reserved one f32 per 32 elements after the activation block had been halved to
+16, so the arm tripped its own size assertion; that is fixed (a named defect, +4.85 MB at a 16,384-token
+chunk, micro-batch arms unchanged) and **it still panics** with no location, so at least one further
+assertion in the int8 launch path is unsatisfiable at the loaded path's shape. `w4a8` is refused by name
+(`error.ExpertMmaUnavailable`) because the mixed-width instruction's one `ue8m0` per 32 weights cannot be
+the slab's one `ue4m3` per 16 — reaching it is a load-time MXFP4 requantisation with its own arm.
+
+**Next, in order:** name and fix the `q8` panic (a Debug core build, then one forward); measure every rung
+on the **16,384-token four-card wall** rather than a kernel profile; then each rung's 100-chunk KLD at
+`--kld-t 512`. The ladder's protocol is one binary, one wall methodology, one KLD protocol — and a kernel
+ratio at chunk 4,096 is none of those three.

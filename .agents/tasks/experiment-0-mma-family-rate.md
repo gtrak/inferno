@@ -78,3 +78,58 @@ tools/gpu-lock.sh mma_family_rate 8192
 toolchain emit `compute_120.ptx`, and ptxas then rejects every block-scaled form with
 "Feature '.kind::mxf4nvf4' not supported on .target 'sm_120'" — the engine's `--cubin` path
 does not have the problem, but a full program does.
+
+## The ladder, measured on this tree (attempt 1, one card, chunk 4,096)
+
+The operator's correction to the follow-up: basalt ships a `DQ8` model, so **int8 is scheduled work
+rather than a fallback**, and the deliverable is a *seam* — the expert path as a four-way ladder behind
+one flag, so every comparison is one binary, one wall methodology, one KLD protocol.
+
+`INFERNO_EXPERT_MMA=gemv|bf16|q8|fp4` (commit `e3cafd5`) is that selector. Each rung is priced against
+**its own** instruction ceiling from the table above, because a rung's achieved rate over its own ceiling
+is the only comparable number; the ratio between rungs is a property of the tile, not of the instruction.
+
+| rung | ceiling | activation | weight precision | kernel, chunk 4,096 | wall |
+|---|---:|---|---|---|---:|
+| `bf16` | 55.73 | bf16 | dequantised bit-exactly | `moe_grouped_dequant_hmma` 4,512 launches, **993.62 ms**, 0.2202 ms each | **9,097.2 ms = 2,221.0 µs/token = 450 t/s** |
+| `fp4` | 439.53 | FP4 | **in place, zero requantisation** | `moe_grouped_gemm_inplace` 4,533 launches, **530.68 ms**, 0.1171 ms each (**1.88×**) | **9,125.4 ms = 2,227.9 µs/token = 449 t/s** |
+| `q8` | 220.72 | Q8_1 | exact in int8 | **panics before its first launch**, see below | — |
+| `w4a8` | 219.78 | FP8 | cannot be in place | **refused by name**, `error.ExpertMmaUnavailable` | — |
+
+**The result that outranks the ratio: the expert GEMM's 1.88× does not reach the wall.** Both arms
+measure 2,221 and 2,228 µs/token — 0.3 % apart, inside the dev wall's own spread — while the kernel they
+differ in is 421 ms cheaper per 4,096-token forward. The counters say where it goes: the `fp4` arm's
+audited forward is **26.0 s against the `bf16` arm's 19.5 s** while its *kernels* are 4,086 ms against
+4,507 ms, and it issues **17,346 launches against 15,800**. So the FP4 path buys 421 ms of GEMM and pays
+more than that outside the GEMM — the gathered-activation FP4 quantiser, the per-tile schedule and the
+host-side table work — and the wall at this shape is not expert-bound at all (hyper 18.7 %, the dense
+`Q8_1` GEMV 12.4 %, GDN 10 %, and 77 % of the audited forward is not kernels).
+
+**Consequence for the ladder's protocol.** A rung must be judged on the 16,384-token four-card wall and
+on its own KLD arm, in that order — a kernel ratio at chunk 4,096 is not a wall number, and this attempt
+moved no wall. The next lane's first measurement is the 16k four-card arm per rung, not a kernel profile.
+
+### `q8` is broken on this tree, and the first defect is fixed
+
+`INFERNO_EXPERT_MMA=q8` panicked before its first launch. The cause found: `forward_arena.zig` reserved
+the int8 arm's `Q8_1` scale planes at one f32 per **32** elements while
+`int8_mma.activation_block` is **16** — halving the grid (issue-148's 0.05604 → 0.05577 arm) doubled the
+plane and left the reservation behind, so `routedExpertSlabInt8`'s size assertion fired. The planes now
+read the kernel's own constant; cost +4.85 MB at a 16,384-token chunk (0.05 %), and the micro-batch arms
+do not move at all.
+
+**It still panics** after that fix (`reached unreachable code`, no location in the ReleaseSafe ABI
+binary), so at least one further assertion in the int8 launch path cannot be satisfied by the loaded
+path's shape. A `-Doptimize=Debug` core build surfaced a *different*, earlier failure instead
+(`prepare-failed: cannot open a device session: an index was past the end`), so the Debug arm is not a
+substitute for reading the path. This is the first item of the next lane and it is why the int8 rung has
+no number here: **the arm that carries the like-for-like claim against basalt's `DQ8` does not run.**
+
+### `w4a8` — why it is a refusal and not a gap in the code
+
+`.agents/design/mma-sm120-nvfp4.md` §6: `kind::mxf8f6f4` takes `.scale_vec::1X` with `ue8m0`, i.e. one
+power-of-two scale per **32** weights, and the checkpoint carries one `ue4m3` per **16**. Neither the
+scale-vector length nor the dtype is a permutation, and re-rounding 4-bit values through a non-power-of-2
+ratio costs up to ~25 % per element — far more than the 4-bit quantisation it would be re-doing. So the
+mixed-width instruction is reachable only through a load-time MXFP4 requantisation with its own quality
+arm, which is a weight-format change and not a repack.
