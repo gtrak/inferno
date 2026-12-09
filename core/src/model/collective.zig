@@ -101,6 +101,107 @@ pub const Barrier = struct {
     }
 };
 
+/// One **pipeline edge**'s rendezvous: a producer publishes slice `k`'s residual,
+/// the consumer copies it, and the producer may not write that buffer again until
+/// it has been copied.
+///
+/// **Why this is not the `Barrier` above.** A collective needs all four ranks at
+/// one instant, because every rank reads every other. A layer split's hop is
+/// point to point and its whole value is that the stages do **not** meet: rank 1
+/// computing slice `k` while rank 0 computes slice `k+1` is the pipeline, and a
+/// cluster-wide barrier cannot express it — it would relock the four ranks into
+/// one serial chain per slice.
+///
+/// **Two signals, one per direction, and both are load-bearing.**
+/// `publish` → `awaitPublished` orders the producer's write against the
+/// consumer's copy. `markCopied` → `awaitCopied` is the other direction, and it
+/// is the one that is easy to miss: the consumer copies **out of** the producer's
+/// `state.hyper`, so the producer's next slice must not overwrite it until the
+/// copy has landed. That bounds the pipeline's depth to one slice of lookahead,
+/// which is all a linear chain needs: every stage then has a slice to work on at
+/// all times and the steady-state rate is the slowest stage's, with the design's
+/// `p - 1` slice bubble at the start.
+///
+/// The counters are **monotone for the life of the process** and are never reset.
+/// They are a FIFO of slices, so a rank that returns from one forward and begins
+/// the next needs no second rendezvous to say so: its first slice's write waits
+/// for the previous forward's last copy through the same predicate.
+pub const Gate = struct {
+    mutex: std.Thread.Mutex = .{},
+    condition: std.Thread.Condition = .{},
+    /// Slices the producer has written and synchronised its stream for.
+    published: u32 = 0,
+    /// Slices the consumer has finished copying out of that buffer.
+    copied: u32 = 0,
+    /// A rank that failed stops the pipeline rather than hanging it: the same
+    /// bargain `Barrier` makes, and a timeout is fatal to the run either way.
+    timeout_ns: u64 = 30 * std.time.ns_per_s,
+
+    pub fn init() Gate {
+        return .{};
+    }
+
+    /// Whether the edge has no slice in flight: published == copied.
+    pub fn quiescent(self: *const Gate) bool {
+        assert(self.copied <= self.published);
+
+        return self.copied == self.published;
+    }
+
+    /// Producer: slice `published` is written and the stream that wrote it has
+    /// been synchronised, so the consumer may copy it.
+    pub fn publish(self: *Gate) !void {
+        assert(self.copied <= self.published);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.published += 1;
+        self.condition.broadcast();
+    }
+
+    /// Consumer: wait for a slice this edge has not copied yet. Returns at once
+    /// when one is already waiting, which is the steady state of a pipeline whose
+    /// producer is ahead of this stage.
+    pub fn awaitPublished(self: *Gate) !void {
+        assert(self.copied <= self.published);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.published == self.copied) {
+            self.condition.timedWait(&self.mutex, self.timeout_ns) catch |err| switch (err) {
+                error.Timeout => return error.stage_timeout,
+            };
+        }
+        assert(self.published > self.copied);
+    }
+
+    /// Consumer: the copy out of the producer's buffer has landed, so that
+    /// buffer may be written again.
+    pub fn markCopied(self: *Gate) !void {
+        assert(self.copied < self.published);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.copied += 1;
+        self.condition.broadcast();
+    }
+
+    /// Producer: every slice published so far has been copied, so this rank's
+    /// residual buffer is free to be written again.
+    pub fn awaitCopied(self: *Gate) !void {
+        assert(self.copied <= self.published);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.copied < self.published) {
+            self.condition.timedWait(&self.mutex, self.timeout_ns) catch |err| switch (err) {
+                error.Timeout => return error.stage_timeout,
+            };
+        }
+        assert(self.copied == self.published);
+    }
+};
+
 /// One rank's contribution: where its partial lives and which context can read
 /// it.
 pub const Party = struct {

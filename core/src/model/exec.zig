@@ -1557,13 +1557,12 @@ pub const Stage = struct {
     /// This rank's position: the boundary it consumes is `rank - 1`, the one it
     /// produces is `rank`.
     rank: u32,
-    /// The rendezvous all four rank threads meet at. One barrier for the whole
-    /// cluster, because this stage walk is **serial**: a slice's residual
-    /// crosses before the consumer's layers, so the four ranks are in lock step
-    /// at every boundary. Overlapping slice `k+1`'s compute with slice `k`'s hop
-    /// needs a semaphore per edge instead of one barrier and is the design's
-    /// step 3, not this one.
-    barrier: *collective.Barrier,
+    /// The three edges, indexed by boundary: `gates[b]` is the hop from rank `b`
+    /// to rank `b+1`. **Per edge, not one cluster-wide barrier**, because the
+    /// point of a pipeline is that the stages do not meet: rank 1 computes slice
+    /// `k` while rank 0 computes slice `k+1`. `gates[rank]` is the edge this rank
+    /// produces on, `gates[rank - 1]` the one it consumes.
+    gates: *[placement.rank_count]collective.Gate,
     /// The stream the residual crosses on: this rank's compute stream, the one
     /// every layer writes `state.hyper` on.
     stream: *const cuda_context.Stream,
@@ -1587,7 +1586,6 @@ pub const Stage = struct {
 /// code as the default one.
 pub fn stageIsFirst(scope: state_module.Scope) bool {
     assert(scope.count > 0);
-    assert(scope.first + scope.count <= placement.layer_count);
 
     return placement.rangeIsFirstStage(scopeRange(scope));
 }
@@ -1598,9 +1596,8 @@ pub fn stageIsLast(scope: state_module.Scope, layers: u32) bool {
     assert(scope.count > 0);
     assert(layers > 0);
     assert(scope.first + scope.count <= layers);
-    assert(layers == placement.layer_count);
 
-    return placement.rangeIsLastStage(scopeRange(scope));
+    return placement.rangeIsLastStage(scopeRange(scope), layers);
 }
 
 /// The scope as the placement spells a range: one conversion, because the state
@@ -2781,6 +2778,9 @@ pub const Model = struct {
         assert(ids.len == tokens);
 
         var timer = try std.time.Timer.start();
+        // A rank that hands its residual downstream may not write that buffer
+        // again until the hop out of it has landed.
+        try self.awaitHandoffBuffer();
         if (stageIsFirst(self.state.scope)) {
             switch (self.weights) {
                 .fixture => try self.loadEmbedding(ids, tokens),
@@ -2850,89 +2850,6 @@ pub const Model = struct {
             try self.forwardMixer(tokens);
         }
         assert(self.state.hyper.bytes > 0);
-    }
-
-    /// Takes the previous stage's residual into this rank's `state.hyper`.
-    ///
-    /// The receiver **pulls**: the producer's buffer is peer memory, so the copy
-    /// is one `cuMemcpyPeerAsync` issued on this rank's own compute stream after
-    /// the producer's write is complete. Pushing would need a second device
-    /// buffer and would save nothing - one boundary moves the same bytes either
-    /// way and at most one edge is in flight at a time.
-    ///
-    /// A rank arrives at every boundary **before** its own first, because the
-    /// boundaries are a cluster-wide sequence: rank 2 meets boundary 0 (which it
-    /// neither produces nor consumes) before it meets boundary 1.
-    fn receiveResidual(self: *Model, tokens: u32) !void {
-        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
-        assert(stage.rank > 0);
-
-        var boundary: u32 = 0;
-        while (boundary + 1 < stage.rank) : (boundary += 1) {
-            try self.handoffBoundary(stage, boundary, tokens);
-        }
-        try self.handoffBoundary(stage, stage.rank - 1, tokens);
-        assert(self.state.hyper.bytes > 0);
-    }
-
-    /// Hands this stage's residual to the next one, then meets every boundary
-    /// after it so the cluster stays in step.
-    fn sendResidual(self: *Model, tokens: u32) !void {
-        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
-        assert(stage.rank + 1 < placement.rank_count);
-
-        var boundary: u32 = stage.rank;
-        while (boundary + 1 < placement.rank_count) : (boundary += 1) {
-            try self.handoffBoundary(stage, boundary, tokens);
-        }
-    }
-
-    /// One stage boundary of one walk: the producer's residual is complete, the
-    /// consumer reads it over P2P, and no rank overwrites that buffer until the
-    /// copy has landed.
-    ///
-    /// Two rendezvous, the same pair the collectives make
-    /// (`collective.Collective.awaitWrites` / `awaitReads`), because two separate
-    /// things must be true: every rank's residual for this walk is written before
-    /// any rank copies, and the next walk cannot start writing `hyper` while a
-    /// peer is still reading it.
-    ///
-    /// **The copies overlap nothing, deliberately.** Each rank arrives at
-    /// `rank_count - 1` boundaries in boundary order, so a rank that is neither
-    /// this edge's producer nor its consumer still meets both rendezvous and the
-    /// four stay in step: this is the serial handoff of the design's step 2, and
-    /// its wall is the sum of the stages plus the hops rather than the slowest
-    /// stage.
-    fn handoffBoundary(self: *Model, stage: *const Stage, boundary: u32, tokens: u32) !void {
-        assert(boundary + 1 < placement.rank_count);
-        assert(tokens > 0 and tokens <= self.state.tokens_max);
-        assert(stage.rank < placement.rank_count);
-
-        const moved = stage.bytes(tokens, self.config.hyper_size());
-        const own = stage.legs[stage.rank].residual;
-        if (own.bytes < moved) return error.handoff_buffer_too_small;
-        var timer = try std.time.Timer.start();
-        // The producer's write must be visible before anybody reads it. Only the
-        // producer has work queued for this boundary, so the wait is free on the
-        // other three ranks.
-        try stage.stream.synchronize();
-        try stage.barrier.wait();
-        if (stage.rank == boundary + 1) {
-            const source = stage.legs[boundary];
-            try cuda_context.Stream.copy_peer(
-                stage.stream,
-                &own,
-                stage.legs[stage.rank].context,
-                &source.residual,
-                source.context,
-                moved,
-            );
-            try stage.stream.synchronize();
-        } else {
-            assert(stage.rank != boundary + 1);
-        }
-        try stage.barrier.wait();
-        self.timings.handoff_ns += timer.read();
     }
 
     /// The decoder-layer walk every forward shares: each layer in plan order,
@@ -3033,6 +2950,77 @@ pub const Model = struct {
             assert(stage.legs[stage.rank].residual.bytes > 0);
         }
         self.stage = stage;
+    }
+
+    /// Waits until this rank's residual buffer is free to be written again:
+    /// every slice it has published has been copied out of it.
+    ///
+    /// It is the first thing a slice does on a rank with a downstream edge, and
+    /// it is what bounds the pipeline's depth to one slice of lookahead. That is
+    /// enough for a linear chain - every stage then has a slice at all times,
+    /// with the design's `p - 1` slice bubble at the start - and it is the reason
+    /// the consumer can copy **out of** the producer's buffer instead of the
+    /// producer pushing into a second one.
+    fn awaitHandoffBuffer(self: *Model) !void {
+        const stage = if (self.stage) |*joined| joined else return;
+        assert(stage.rank < placement.rank_count);
+
+        if (stage.rank + 1 == placement.rank_count) {
+            assert(stage.gates[stage.rank].quiescent());
+            return;
+        }
+        try stage.gates[stage.rank].awaitCopied();
+    }
+
+    /// Takes the previous stage's residual into this rank's `state.hyper`.
+    ///
+    /// The receiver **pulls**: the producer's buffer is peer memory, so the copy
+    /// is one `cuMemcpyPeerAsync` issued on this rank's own compute stream once
+    /// the producer has published the slice. Pushing would need a second device
+    /// buffer and would save nothing - one boundary moves the same bytes either
+    /// way and at most one edge is in flight at a time.
+    fn receiveResidual(self: *Model, tokens: u32) !void {
+        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
+        assert(stage.rank > 0);
+        const gate = &stage.gates[stage.rank - 1];
+        const source = stage.legs[stage.rank - 1];
+        const own = stage.legs[stage.rank];
+        const moved = stage.bytes(tokens, self.config.hyper_size());
+        if (own.residual.bytes < moved) return error.handoff_buffer_too_small;
+        var timer = try std.time.Timer.start();
+        try gate.awaitPublished();
+        try cuda_context.Stream.copy_peer(
+            stage.stream,
+            &own.residual,
+            own.context,
+            &source.residual,
+            source.context,
+            moved,
+        );
+        try stage.stream.synchronize();
+        try gate.markCopied();
+        self.timings.handoff_ns += timer.read();
+        assert(self.state.hyper.bytes > 0);
+    }
+
+    /// Hands this slice's residual to the next stage, and returns without
+    /// waiting for it: the copy is the **consumer's**, so this rank is free to
+    /// start the next slice's layers. That is the overlap - it is the difference
+    /// between a serial chain of four stages and a four-deep pipeline - and the
+    /// only thing that bounds it is `awaitHandoffBuffer`, which is one slice
+    /// behind.
+    fn sendResidual(self: *Model, tokens: u32) !void {
+        const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
+        assert(stage.rank + 1 < placement.rank_count);
+        const moved = stage.bytes(tokens, self.config.hyper_size());
+        if (stage.legs[stage.rank].residual.bytes < moved) {
+            return error.handoff_buffer_too_small;
+        }
+        var timer = try std.time.Timer.start();
+        // The write must be complete before the consumer reads it.
+        try stage.stream.synchronize();
+        try stage.gates[stage.rank].publish();
+        self.timings.handoff_ns += timer.read();
     }
 
     /// Whether layer `index`'s residual was entirely finite in the last walk

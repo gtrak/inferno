@@ -1904,13 +1904,15 @@ var head_barrier: collective.Barrier = .{ .parties = placement.rank_count };
 var head_cluster_peers: ?[placement.rank_count]*Model = null;
 var head_cluster_joined: u32 = 0;
 
-/// The layer split's stage rendezvous, process-wide, for the same reason the
-/// head cluster has one: the four rank threads live in one process, so the
-/// barrier the residual handoff meets at is one object. It is a **second**
-/// barrier rather than the head cluster's because a layer split never runs the
-/// head gather - its `lm_head` is whole on the last stage - and two exchanges
-/// that must not share a rendezvous must not share a barrier either.
-var stage_barrier: collective.Barrier = .{ .parties = placement.rank_count };
+/// The layer split's three pipeline edges, process-wide: `stage_gates[b]` is the
+/// hop from rank `b` to rank `b+1`, and the four rank threads live in one
+/// process so they share these the way they shared the barrier before. It is a
+/// **separate** set from the head cluster's barrier because a layer split never
+/// runs the head gather - its `lm_head` is whole on the last stage - and a
+/// point-to-point hop must not wait on a cluster-wide rendezvous (that is what
+/// would relock the pipeline into a serial chain).
+var stage_gates: [placement.rank_count]collective.Gate =
+    [_]collective.Gate{.{}} ** placement.rank_count;
 var stage_cluster_peers: ?[placement.rank_count]*Model = null;
 var stage_cluster_joined: u32 = 0;
 
@@ -1925,8 +1927,6 @@ var stage_cluster_joined: u32 = 0;
 const StageCluster = struct {
     /// Indexed by rank; `peers[rank]` is the model it is installed on.
     peers: [placement.rank_count]*Model,
-    /// The process-wide rendezvous; see `stage_barrier`.
-    barrier: *collective.Barrier,
 };
 
 /// The real checkpoint's weights, bound to one rank's loaded arena.
@@ -2400,7 +2400,12 @@ pub const Model = struct {
             }
         } else {
             assert(stage_cluster_joined == 0);
-            stage_barrier = collective.Barrier.init(placement.rank_count);
+            // A fresh pipeline starts with every edge empty, so a predecessor's
+            // in-flight slice cannot leak into it.
+            for (&stage_gates) |*gate| {
+                gate.* = collective.Gate.init();
+                assert(gate.quiescent());
+            }
             stage_cluster_peers = incoming;
         }
         for (peers) |peer| {
@@ -2408,7 +2413,6 @@ pub const Model = struct {
         }
         self.stage_cluster = .{
             .peers = incoming,
-            .barrier = &stage_barrier,
         };
         stage_cluster_joined += 1;
         assert(stage_cluster_joined <= placement.rank_count);
@@ -2438,7 +2442,7 @@ pub const Model = struct {
         try self.exec_model.attachStage(.{
             .legs = legs,
             .rank = self.rank,
-            .barrier = &stage_barrier,
+            .gates = &stage_gates,
             .stream = &self.exec_model.ple.stream,
         });
         std.debug.print(
@@ -3122,8 +3126,12 @@ pub const Model = struct {
         // Leave the process-wide rendezvous before freeing anything: a model
         // that was connected is one of the cluster's four members, and the
         // last one out clears the membership so a later cluster can form. A
-        // layer split's stage rendezvous is the same rule on its own barrier.
+        // layer split's pipeline edges are the same rule on their own gates.
         if (self.stage_cluster != null) {
+            // A rank that leaves with a slice in flight would strand its
+            // neighbours on a gate that can never advance: the pipeline is only
+            // ever torn down once every hop it issued has been copied.
+            for (&stage_gates) |*gate| assert(gate.quiescent());
             assert(stage_cluster_joined > 0);
             stage_cluster_joined -= 1;
             if (stage_cluster_joined == 0) {
