@@ -1227,6 +1227,7 @@ pub fn launchQuantizeGathered(
     k_cols: u32,
     frag: *const Buffer(typed.Fp4Pair),
     scales: *const Buffer(typed.Ue4m3),
+    terms: u32,
 ) KernelError!void {
     assert(tiles > 0);
     assert(k_cols % nvfp4_k == 0);
@@ -1246,6 +1247,7 @@ pub fn launchQuantizeGathered(
         k_cols,
         &frag.raw,
         &scales.raw,
+        terms,
     );
 }
 
@@ -1260,6 +1262,7 @@ pub fn launchQuantizeGatheredF32(
     k_cols: u32,
     frag: *const Buffer(typed.Fp4Pair),
     scales: *const Buffer(typed.Ue4m3),
+    terms: u32,
 ) KernelError!void {
     assert(tiles > 0);
     assert(k_cols % nvfp4_k == 0);
@@ -1276,6 +1279,7 @@ pub fn launchQuantizeGatheredF32(
         k_cols,
         &frag.raw,
         &scales.raw,
+        terms,
     );
 }
 
@@ -1290,24 +1294,30 @@ fn launchQuantizeGatheredWith(
     k_cols: u32,
     frag: *const cuda_context.DeviceBuffer,
     scales: *const cuda_context.DeviceBuffer,
+    terms: u32,
 ) KernelError!void {
     assert(tiles > 0);
     assert(k_cols % nvfp4_k == 0);
+    assert(terms == 1 or terms == 2);
     const rows = tiles * mma_rows;
-    assert(frag.bytes >= pack_nvfp4.activationFragmentWords(rows, k_cols) * 4);
-    assert(scales.bytes >= pack_nvfp4.activationScaleWords(rows, k_cols) * 4);
+    assert(frag.bytes >=
+        pack_nvfp4.activationFragmentWords(rows, k_cols) * 4 * terms);
+    assert(scales.bytes >=
+        pack_nvfp4.activationScaleWords(rows, k_cols) * 4 * terms);
 
     var x_pointer = x.pointer;
     var row_pointer = row_index.pointer;
     var frag_pointer = frag.pointer;
     var scale_pointer = scales.pointer;
     var contraction: i32 = @intCast(k_cols);
+    var term_count: i32 = @intCast(terms);
     var arguments = [_]?*anyopaque{
         &x_pointer,
         &row_pointer,
         &contraction,
         &frag_pointer,
         &scale_pointer,
+        &term_count,
     };
     try function.launch(
         .{ k_cols / nvfp4_k, tiles, 1 },
@@ -1492,8 +1502,10 @@ pub fn launchGroupedGemmInPlace(
     k_cols: u32,
     output_row_stride: u32,
     output_first: u32,
+    terms: u32,
 ) KernelError!void {
     assert(tiles > 0);
+    assert(terms == 1 or terms == 2);
     assert(n_cols % dense_columns == 0);
     // A packed row must be 16-byte aligned: that is `k % 32 == 0`.
     assert(k_cols % 32 == 0);
@@ -1509,6 +1521,15 @@ pub fn launchGroupedGemmInPlace(
         (@as(u64, tiles) * mma_rows - 1) * output_row_stride *
             Buffer(f32).element_bytes +
             @as(u64, output_first + n_cols) * Buffer(f32).element_bytes);
+    // `terms` fragment tiles per 64-value K window, so the A planes the caller
+    // quantised into must hold that many: the kernel's k loop reads tile
+    // `terms * k_tile + t` against weight tile `k_tile`.
+    assert(a_frag.raw.bytes >=
+        pack_nvfp4.activationFragmentWords(tiles * mma_rows, k_cols) *
+            @sizeOf(u32) * terms);
+    assert(a_scale.raw.bytes >=
+        pack_nvfp4.activationScaleWords(tiles * mma_rows, k_cols) *
+            @sizeOf(u32) * terms);
 
     var a_frag_pointer = a_frag.raw.pointer;
     var a_scale_pointer = a_scale.raw.pointer;
@@ -1528,6 +1549,7 @@ pub fn launchGroupedGemmInPlace(
     var row_stride: i32 = @intCast(output_row_stride);
     var column_first: i32 = @intCast(output_first);
     var tile_count: i32 = @intCast(tiles);
+    var term_count: i32 = @intCast(terms);
     var arguments = [_]?*anyopaque{
         &a_frag_pointer,
         &a_scale_pointer,
@@ -1544,6 +1566,7 @@ pub fn launchGroupedGemmInPlace(
         &row_stride,
         &column_first,
         &tile_count,
+        &term_count,
     };
     try kernels.grouped_gemm_inplace.launch(
         .{ n_cols / dense_columns, tiles, 1 },
@@ -1776,29 +1799,35 @@ pub fn launchSiluQuantize(
     intermediate: u32,
     frag: *const Buffer(typed.Fp4Pair),
     scales: *const Buffer(typed.Ue4m3),
+    terms: u32,
 ) KernelError!void {
     assert(tiles > 0);
     assert(intermediate % nvfp4_k == 0);
+    assert(terms == 1 or terms == 2);
     const rows = tiles * mma_rows;
     // The layouts are `u32` **words**: `activationFragmentWords` counts them, so
     // the byte count is the word count times the word size, not times the
     // one-byte fragment element the assertion is checking the extent of.
     assert(frag.raw.bytes >=
-        pack_nvfp4.activationFragmentWords(rows, intermediate) * @sizeOf(u32));
+        pack_nvfp4.activationFragmentWords(rows, intermediate) *
+            @sizeOf(u32) * terms);
     assert(scales.raw.bytes >=
-        pack_nvfp4.activationScaleWords(rows, intermediate) * @sizeOf(u32));
+        pack_nvfp4.activationScaleWords(rows, intermediate) *
+            @sizeOf(u32) * terms);
 
     var gate_up_pointer = gate_up.raw.pointer;
     var row_pointer = row_index.pointer;
     var frag_pointer = frag.raw.pointer;
     var scale_pointer = scales.raw.pointer;
     var width: i32 = @intCast(intermediate);
+    var term_count: i32 = @intCast(terms);
     var arguments = [_]?*anyopaque{
         &gate_up_pointer,
         &row_pointer,
         &width,
         &frag_pointer,
         &scale_pointer,
+        &term_count,
     };
     try kernels.silu_quantize.launch(
         .{ intermediate / nvfp4_k, tiles, 1 },
@@ -2621,6 +2650,7 @@ pub const Stage = struct {
             hidden_size,
             &stage.a_frag,
             &stage.a_scale,
+            1,
         );
         try launchGroupedGemm(
             kernels,
@@ -2647,6 +2677,7 @@ pub const Stage = struct {
             expert_intermediate,
             &stage.act_frag,
             &stage.act_scale,
+            1,
         );
         try launchGroupedGemm(
             kernels,
@@ -5566,6 +5597,7 @@ const InPlaceAb = struct {
             k,
             &rig.a_frag,
             &rig.a_scale,
+            1,
         );
 
         // The same weight bytes, both ways round.
@@ -5691,6 +5723,7 @@ const InPlaceAb = struct {
                 rig.k,
                 rig.n,
                 0,
+                1,
             ),
         }
     }
@@ -6589,6 +6622,7 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
         hidden_size,
         &a_frag,
         &a_scale,
+        1,
     );
     // The two halves of the `[row][gate | up]` layout, in the engine's order.
     for (0..2) |half| {
@@ -6610,6 +6644,7 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
             hidden_size,
             width,
             @intCast(half * expert_intermediate),
+            1,
         );
     }
 
@@ -6975,6 +7010,7 @@ test "the grouped down stage writes every gathered row" {
         hidden_size,
         &a_frag,
         &a_scale,
+        1,
     );
     for (0..2) |half| {
         try launchGroupedGemmInPlace(
@@ -6995,6 +7031,7 @@ test "the grouped down stage writes every gathered row" {
             hidden_size,
             width,
             @intCast(half * expert_intermediate),
+            1,
         );
     }
 
@@ -7046,6 +7083,7 @@ test "the grouped down stage writes every gathered row" {
         expert_intermediate,
         &down_frag,
         &down_frag_scale,
+        1,
     );
     try launchGroupedGemmInPlace(
         &harness.kernels,
@@ -7065,6 +7103,7 @@ test "the grouped down stage writes every gathered row" {
         expert_intermediate,
         hidden_size,
         0,
+        1,
     );
 
     // The scatter's destinations: gathered row `r` belongs at row
@@ -7194,6 +7233,7 @@ test "the grouped down stage writes every gathered row" {
         expert_intermediate,
         hidden_size,
         0,
+        1,
     );
     const routed_host = try allocator.alloc(f32, @as(usize, down_out_rows) * hidden_size);
     defer allocator.free(routed_host);

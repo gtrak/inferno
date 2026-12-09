@@ -4824,7 +4824,7 @@ pub const Model = struct {
     /// reproduction: `.agents/tasks/w4a8-format-closure.md`. Asking for it here
     /// returns `error.ExpertMmaUnavailable` instead of quietly running
     /// something else.
-    const ExpertMma = enum { gemv, bf16, q8, fp4 };
+    const ExpertMma = enum { gemv, bf16, q8, fp4, fp4_two_term };
 
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
@@ -5930,8 +5930,28 @@ pub const Model = struct {
             .gemv => .gemv,
             .bf16 => .dequant_hmma,
             .q8 => .int8_mma,
-            .fp4 => .fp4_mma,
+            .fp4, .fp4_two_term => .fp4_mma,
         };
+    }
+
+    /// How many FP4 activation terms the `fp4` rung quantises: 1 is the
+    /// single-term W4A4 that measured KLD 0.09125 against a 0.05568 bar, 2 is
+    /// the two-term split (a second plane holding the residual of the first
+    /// rounding, multiplied by the same weight tile) that buys ~8 bits of
+    /// activation instead of ~4.
+    ///
+    /// The two terms cost **2x the MMA issues and no extra weight bytes**: the
+    /// k loop stages each weight tile once and multiplies it by both activation
+    /// terms into one accumulator, which is what makes the two products add up
+    /// to the 8-bit one rather than to two 4-bit ones.
+    fn expertMmaTerms() u32 {
+        const value = std.posix.getenv("INFERNO_EXPERT_MMA") orelse
+            return 1;
+        if (std.mem.eql(u8, value, "fp4x2")) {
+            return 2;
+        }
+        assert(!std.mem.eql(u8, value, "fp4x2"));
+        return 1;
     }
 
     /// The ladder's selector: `INFERNO_EXPERT_MMA` = `gemv` | `bf16` | `q8` |
@@ -5960,6 +5980,8 @@ pub const Model = struct {
             return .q8;
         } else if (std.mem.eql(u8, value, "fp4")) {
             return .fp4;
+        } else if (std.mem.eql(u8, value, "fp4x2")) {
+            return .fp4_two_term;
         }
         return error.ExpertMmaUnavailable;
     }
@@ -6460,6 +6482,9 @@ pub const Model = struct {
         // the GEMM's.
         const sub_tiles: u32 = schedule.rows / moe.mma_rows;
         assert(schedule.tiles > 0 and schedule.tiles <= sub_tiles);
+        // One FP4 activation term, or two (`INFERNO_EXPERT_MMA=fp4x2`).
+        const terms = expertMmaTerms();
+        assert(terms == 1 or terms == 2);
 
         const stream = &self.ple.stream;
         const hidden: u32 = self.config.hidden_size;
@@ -6662,6 +6687,7 @@ pub const Model = struct {
             hidden,
             &self.state.moe_a_frag,
             &self.state.moe_a_scale,
+            terms,
         );
         // Gate at column 0 and up at `intermediate` of the same
         // `2 * intermediate`-wide row: the layout `moe_silu_quantize` reads, and
@@ -6694,6 +6720,7 @@ pub const Model = struct {
                 hidden,
                 intermediate * 2,
                 half.first,
+                terms,
             );
         }
         try moe.launchSiluQuantize(
@@ -6705,6 +6732,7 @@ pub const Model = struct {
             intermediate,
             &self.state.moe_down_frag,
             &self.state.moe_down_scale,
+            terms,
         );
         // The down stage writes its gathered rows **straight at the combine
         // rows** the route gave them (`destination_rows`), which is what
@@ -6730,6 +6758,7 @@ pub const Model = struct {
             intermediate,
             hidden,
             0,
+            terms,
         );
     }
 

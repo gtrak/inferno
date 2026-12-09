@@ -763,18 +763,56 @@ __device__ __forceinline__ float gathered_activation(const float *x,
     return x[index];
 }
 
+// The magnitude an E2M1 code stands for (`e2m1_encode`'s grid, read back):
+// codes 0..7 are 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+__device__ __forceinline__ float e2m1_magnitude(uint32_t code) {
+    const uint32_t magnitude = code & 7u;
+    if (magnitude < 2u) {
+        return 0.5f * static_cast<float>(magnitude);
+    }
+    return ((magnitude & 1u) ? 1.5f : 1.0f) *
+           static_cast<float>(1u << ((magnitude >> 1) - 1u));
+}
+
+// The **second term** of a two-term activation (basalt's `e2m1_residual`, the
+// trick that makes W4A4 usable): the values a block's E2M1 rounding left
+// behind, `x - dequant(codes) * stored`. A 4-bit first term carries ~4 bits of
+// an activation; rounding the residual to a second 4-bit term and multiplying
+// both by the same weight tile (the MMA accumulates them) carries ~8, which is
+// the difference between the 0.09125 KLD the single-term rung measured and a
+// rung that can pass the bar.
+//
+// The residual is produced from the same 16 values the first term quantised, so
+// the two planes are one pass over the row and never a second kernel.
+__device__ __forceinline__ float e2m1_residual(float values[nvfp4_block_k],
+                                               const uint32_t packed[2],
+                                               float stored) {
+    float largest = 0.f;
+    for (int j = 0; j < nvfp4_block_k; ++j) {
+        const uint32_t code = (packed[j / 8] >> (4 * (j % 8))) & 0xfu;
+        const float rounded = e2m1_magnitude(code) * stored;
+        values[j] -= (code & 8u) ? -rounded : rounded;
+        largest = fmaxf(largest, fabsf(values[j]));
+    }
+    return largest;
+}
+
 template <typename Element>
 __device__ __forceinline__ void quantize_gathered_body(
     const Element *__restrict__ x, const uint32_t *__restrict__ row_index,
     int k_cols, uint32_t *__restrict__ frag,
-    uint32_t *__restrict__ scale_frag) {
+    uint32_t *__restrict__ scale_frag, int terms) {
     const int lane = threadIdx.x;
     const int k_tile = blockIdx.x;
     const int m_tile = blockIdx.y;
     const int k_tiles = k_cols / omma_k;
     const int k_base = k_tile * omma_k;
-    const int scale_base = (m_tile * k_tiles + k_tile) * warp_size;
-    const int frag_base = scale_base * omma_a_words;
+    // `terms` fragment tiles per 64-value K window: the first term's codes and,
+    // for `terms == 2`, the residual's. Adjacent, so the GEMM's k loop reads
+    // tile `terms * k_tile + t` with the weight tile `k_tile` for both - the
+    // weight is staged once and multiplied twice, which is the whole point of
+    // the split (2x the MACs, no extra weight bytes).
+    const int tile_index = m_tile * k_tiles + k_tile;
 
     for (int step = 0; step < 2; ++step) {
         const int block = lane + step * warp_size;
@@ -794,8 +832,33 @@ __device__ __forceinline__ void quantize_gathered_body(
         uint32_t packed[2];
         uint32_t scale_byte;
         quantize_block(packed, &scale_byte, values);
-        write_fragment(frag, scale_frag, frag_base, scale_base, row, k_block,
-                       packed, scale_byte);
+        const int first_scale = (tile_index * terms + 0) * warp_size;
+        write_fragment(frag, scale_frag, first_scale * omma_a_words,
+                       first_scale, row, k_block, packed, scale_byte);
+        if (terms < 2) {
+            continue;
+        }
+        // The residual is quantised by the same `quantize_block`, i.e. its own
+        // `e4m3` scale per 16 values and E2M1 codes against it: exactly the
+        // first term's rule applied to what the first term could not represent.
+        const float stored = e4m3_decode(scale_byte);
+        const float largest = live ? e2m1_residual(values, packed, stored) : 0.f;
+        uint32_t packed_residual[2];
+        uint32_t residual_scale_byte;
+        quantize_block(packed_residual, &residual_scale_byte, values);
+        if (!live) {
+            // A padding lane's residual must multiply as zero, not as the
+            // rounding of zero against a scale of 1.
+            packed_residual[0] = 0u;
+            packed_residual[1] = 0u;
+            residual_scale_byte = e4m3_encode(1.f);
+        } else {
+            assert(largest >= 0.f);
+        }
+        const int second_scale = (tile_index * terms + 1) * warp_size;
+        write_fragment(frag, scale_frag, second_scale * omma_a_words,
+                       second_scale, row, k_block, packed_residual,
+                       residual_scale_byte);
     }
 }
 
@@ -804,18 +867,22 @@ extern "C" __global__ void __launch_bounds__(warp_size)
 moe_quantize_gathered(const __nv_bfloat16 *__restrict__ x,
                       const uint32_t *__restrict__ row_index, int k_cols,
                       uint32_t *__restrict__ frag,
-                      uint32_t *__restrict__ scale_frag) {
-    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag);
+                      uint32_t *__restrict__ scale_frag, int terms) {
+    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag, terms);
 }
 
 // The engine's: `model/state.zig`'s `stream_in` is f32, and so is the block's
 // `moe_silu_mul` operand. Same tile, same fragment, same quantiser.
+//
+// `terms` is 1 for the single-term W4A4 rung and 2 for the two-term one; the
+// fragment is `terms` times as deep in K either way, and the GEMM's k loop reads
+// tile `terms * k_tile + t` against weight tile `k_tile`.
 extern "C" __global__ void __launch_bounds__(warp_size)
 moe_quantize_gathered_f32(const float *__restrict__ x,
                           const uint32_t *__restrict__ row_index, int k_cols,
                           uint32_t *__restrict__ frag,
-                          uint32_t *__restrict__ scale_frag) {
-    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag);
+                          uint32_t *__restrict__ scale_frag, int terms) {
+    quantize_gathered_body(x, row_index, k_cols, frag, scale_frag, terms);
 }
 
 // ---------------------------------------------------------------------------
@@ -923,7 +990,7 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const int *__restrict__ tile_rows_live,
                          const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
-                         int c_row_stride, int c_first, int tiles) {
+                         int c_row_stride, int c_first, int tiles, int terms) {
     __shared__ uint32_t b_stage[stages][b_stage_words];
     __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
 
@@ -966,10 +1033,10 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
     const float scale2 = expert_scale2[expert];
     const b_inplace_offsets offsets =
         b_inplace_lane_offsets(n_tile0, k_cols, thread);
-    // This warp's A-fragment row tile: `a_frag` holds one 16-row tile per
-    // `k_tiles` steps.
+    // This warp's A-fragment row tile: `a_frag` holds `terms` 16-row tiles per
+    // `k_tiles` steps, the first term's and (for `terms == 2`) the residual's.
     const int64_t a_tile_index =
-        static_cast<int64_t>(row_base / omma_m) * k_tiles;
+        static_cast<int64_t>(row_base / omma_m) * k_tiles * terms;
     const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
 
     for (int stage = 0; stage < stages - 1; ++stage) {
@@ -1000,21 +1067,29 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
 
         const uint32_t *b_words = &b_stage[k_tile % stages][0];
         const uint32_t *b_scales = &b_scale_stage[k_tile % stages][0];
-        const int64_t a_tile_base =
-            a_base + static_cast<int64_t>(k_tile) * (warp_size * omma_a_words);
-        uint32_t a[omma_a_words];
-        for (int word = 0; word < omma_a_words; ++word) {
-            a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
-        }
-        const uint32_t scale_a =
-            a_scale_frag[(a_tile_index + k_tile) * warp_size + lane];
-
-        for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
-            const uint32_t b0 = b_words[n_tile * warp_size + lane];
-            const uint32_t b1 =
-                b_words[(b_stage_words / 2) + n_tile * warp_size + lane];
-            const uint32_t scale_b = b_scales[n_tile * omma_n + lane / 4];
-            omma_nvfp4(acc[n_tile], a, b0, b1, scale_a, scale_b);
+        for (int term = 0; term < terms; ++term) {
+            // The **same** weight stage multiplies both activation terms: the
+            // first term's codes and the residual's are two fragments of the
+            // same 64-value K window, so the residual costs 2x the MMA issues
+            // and **no** extra weight bytes. The accumulator is shared, which
+            // is what makes the two terms add up to the 8-bit product rather
+            // than to two 4-bit products.
+            const int64_t tile = a_tile_index + k_tile * terms + term;
+            const int64_t a_tile_base =
+                a_base + static_cast<int64_t>(k_tile * terms + term) *
+                            (warp_size * omma_a_words);
+            uint32_t a[omma_a_words];
+            for (int word = 0; word < omma_a_words; ++word) {
+                a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
+            }
+            const uint32_t scale_a = a_scale_frag[tile * warp_size + lane];
+            for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+                const uint32_t b0 = b_words[n_tile * warp_size + lane];
+                const uint32_t b1 =
+                    b_words[(b_stage_words / 2) + n_tile * warp_size + lane];
+                const uint32_t scale_b = b_scales[n_tile * omma_n + lane / 4];
+                omma_nvfp4(acc[n_tile], a, b0, b1, scale_a, scale_b);
+            }
         }
     }
 
@@ -1174,15 +1249,14 @@ extern "C" __global__ void __launch_bounds__(warp_size)
 moe_silu_quantize(const float *__restrict__ gate_up,
                   const uint32_t *__restrict__ row_index, int intermediate,
                   uint32_t *__restrict__ frag,
-                  uint32_t *__restrict__ scale_frag) {
+                  uint32_t *__restrict__ scale_frag, int terms) {
     const int lane = threadIdx.x;
     const int k_tile = blockIdx.x;
     const int m_tile = blockIdx.y;
     const int k_tiles = intermediate / omma_k;
     const int k_base = k_tile * omma_k;
     const int width = 2 * intermediate;
-    const int scale_base = (m_tile * k_tiles + k_tile) * warp_size;
-    const int frag_base = scale_base * omma_a_words;
+    const int tile_index = m_tile * k_tiles + k_tile;
 
     for (int step = 0; step < 2; ++step) {
         const int block = lane + step * warp_size;
@@ -1202,8 +1276,31 @@ moe_silu_quantize(const float *__restrict__ gate_up,
         uint32_t packed[2];
         uint32_t scale_byte;
         quantize_block(packed, &scale_byte, values);
-        write_fragment(frag, scale_frag, frag_base, scale_base, row, k_block,
-                       packed, scale_byte);
+        const int first_scale = (tile_index * terms + 0) * warp_size;
+        write_fragment(frag, scale_frag, first_scale * omma_a_words,
+                       first_scale, row, k_block, packed, scale_byte);
+        if (terms < 2) {
+            continue;
+        }
+        // The down stage's operand gets the same two-term treatment as the gate
+        // and up stages' input: its residual is what a 4-bit rounding of
+        // `silu(gate) * up` leaves, quantised by the same rule.
+        const float stored = e4m3_decode(scale_byte);
+        if (live) {
+            const float largest = e2m1_residual(values, packed, stored);
+            assert(largest >= 0.f);
+        } else {
+            for (int j = 0; j < nvfp4_block_k; ++j) {
+                values[j] = 0.f;
+            }
+        }
+        uint32_t packed_residual[2];
+        uint32_t residual_scale_byte;
+        quantize_block(packed_residual, &residual_scale_byte, values);
+        const int second_scale = (tile_index * terms + 1) * warp_size;
+        write_fragment(frag, scale_frag, second_scale * omma_a_words,
+                       second_scale, row, k_block, packed_residual,
+                       residual_scale_byte);
     }
 }
 

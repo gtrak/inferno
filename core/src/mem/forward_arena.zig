@@ -518,8 +518,15 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         // prefill arm's `Q8_1` codes over one expert's whole row set. Neither arm
         // widens a buffer the other needs to be bigger, and the arena must hold
         // whichever one the flags select.
+        //
+        // The FP4 side is sized for `fp4_term_max` terms because the ladder picks
+        // its arm at run time (`INFERNO_EXPERT_MMA=fp4x2` is two terms) and a
+        // buffer sized for the arm a run did *not* select cannot hold the one it
+        // did - the same argument the int8 `@max` above makes. One term is the
+        // single-term W4A4 rung and two is the residual split; both read the
+        // fragment as `terms * k_tiles` tiles per row tile.
         .moe_a_frag => @max(
-            groupedFragmentBytes(moe_rows, @intCast(geo.hidden)),
+            groupedFragmentBytes(moe_rows, @intCast(geo.hidden)) * fp4_term_max,
             t * geo.hidden,
         ),
         // The int8 arm's `Q8_1` scale planes are one f32 per
@@ -530,15 +537,15 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         // `routedExpertSlabInt8`'s size assertion before its first launch.
         // Read the kernel's own constant rather than copy its value.
         .moe_a_scale => @max(
-            groupedScaleBytes(moe_rows, @intCast(geo.hidden)),
+            groupedScaleBytes(moe_rows, @intCast(geo.hidden)) * fp4_term_max,
             t * (geo.hidden / int8_mma.activation_block) * f32_bytes,
         ),
         .moe_down_frag => @max(
-            groupedFragmentBytes(moe_rows, @intCast(geo.intermediate)),
+            groupedFragmentBytes(moe_rows, @intCast(geo.intermediate)) * fp4_term_max,
             t * geo.intermediate,
         ),
         .moe_down_scale => @max(
-            groupedScaleBytes(moe_rows, @intCast(geo.intermediate)),
+            groupedScaleBytes(moe_rows, @intCast(geo.intermediate)) * fp4_term_max,
             t * (geo.intermediate / int8_mma.activation_block) * f32_bytes,
         ),
         .moe_grouped_schedule => groupedScheduleBytes(geo, tokens),
@@ -643,6 +650,11 @@ fn groupedScheduleRows(geo: Geometry, tokens: u32) u32 {
         @intCast(geo.experts),
     );
 }
+
+/// The most FP4 activation terms the ladder stages per 64-value K window: the
+/// two-term split (`INFERNO_EXPERT_MMA=fp4x2`) writes the first term's codes and
+/// the residual's, one fragment tile each, so the planes are two deep.
+pub const fp4_term_max: u64 = 2;
 
 /// Bytes `rows` gathered rows' FP4 activation fragments occupy for `width`.
 pub fn groupedFragmentBytes(rows: u32, width: u32) u64 {

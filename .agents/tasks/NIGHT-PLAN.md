@@ -133,6 +133,21 @@ files (`/home/gary/opt/basalt`) give the config to match:
    | `fp4` (`mxf4nvf4`) | **KILLED — no wall gain, and it fails quality** | The format is *solved* — `mxf4nvf4` takes the checkpoint's own `ue4m3`/`scale_vec::4X` per-16 scales in place, zero requantisation, 436–438 TF instruction rate — and the wall still does not move. Measured on `f01cb9c`+ the quantiser rework, 6 samples, warm-up 1 (dev): **4,096 tokens 9,118.4 ms `fp4` vs 9,122.6 `bf16` (parity); 16,384 tokens 23,046.1 vs 22,990.0 (0.24 % worse)**. The expert GEMM is 1.88× the bf16 one (993.62 → 530.68 ms/4,096-token forward) and the tile now runs at a small fraction of its own 436 TF issue ceiling because at these shapes the expert path is **fetch-paced, not MMA-paced** (same 4-bit bytes, ~3× the compute: fp4 converts the path from compute-bound to bandwidth-bound). Quantiser rework: `moe_scatter_rows` folded into the down stage's epilogue (465.8 ms device, 1,737 launches at 16 k, **0 of 327,680 product words differ** from the scatter it replaces), 17,346 → 15,835 launches at 4 k, forward −13.5 ms. So the shortfall was never the quantiser's launches. **KLD arm spent anyway (810 s): mean 0.09125 against the 0.05568 bar**, control `bf16` 0.05493 on the same tree, box and protocol — W4A4 activation quantisation costs 0.0363 KLD, matching the 8.90e-2 W4A4 refusal recorded 2026-12-06. `bf16` stays the default. |
    | **`w4a8` (`mxf8f6f4`)** | **KILLED — operand format** | The instruction is native and fast (**218.56 TF**, `QMMA.SF.16832.F32.E4M3.E2M1.E8`), but `ptxas` accepts **only** `scale_vec::1X` + `ue8m0` — one power-of-two scale per 32 — for the mixed family, and the checkpoint carries one `e4m3` per 16 (`weight_scale` `F8_E4M3` `[640,160]` against a `U8` `[640,1280]` weight). No per-16 form, no non-power-of-two form: the `e4m3` mantissa has nowhere to go. The in-place alternative (unscaled `kind::f8f6f4`, `QMMA.16832.F32.E4M3.E2M1`) issues at **110.65 TF** — half — and a per-16 scale needs K split at 16, i.e. **55.3 TF = 1.00× bf16** before the extra epilogue. Reproduce + full matrix: `.agents/tasks/w4a8-format-closure.md`; arm added to `tools/bench/mma_family_rate.cu` |
 
+   **`fp4x2` — the two-term split, IMPLEMENTED AND UNMEASURED (next lane's first job).** Basalt's
+   experts are our format (`mxf4nvf4` `.ue4m3`/`4X`) and they solve the activation problem the
+   single-term rung died of: a second plane holds the **residual** of the first FP4 rounding
+   (`x - dequant(codes) * stored`), quantised by its own per-16 `e4m3` scale, and the k loop
+   multiplies **each weight tile by both activation terms into one accumulator** — 2× the MMA
+   issues, **no** extra weight bytes, ~8 bits of activation instead of ~4
+   (`/home/gary/opt/basalt/git/src/prefill/moe_fp4.cu`, `e2m1_block`/`e2m1_residual`). It is a
+   parameter (`terms`) on the shipped quantisers and the shipped in-place GEMM, so `terms == 1` is
+   the old rung bit for bit, and it is selected by `INFERNO_EXPERT_MMA=fp4x2`. Status: **compiles,
+   `terms == 1` untouched by construction, and it has never executed on a device** — the GPU test
+   shard hit `driver_out_of_memory` because a sibling lane held VRAM at the time, so there is no
+   correctness run, no KLD and no wall for it. Its 100-chunk KLD at `--kld-t 512` is **mandatory and
+   expected to pass** (single term measured 0.09125; ~8-bit activations should land near the 0.05493
+   baseline), and its wall is judged against `bf16`'s 16,384-token 22,990 ms.
+
    **The precision axis is closed, 2026-12-10, by two measurements that point the same way.**
    (a) *Format is a solved problem*: `kind::mxf4nvf4` `.ue4m3`/`scale_vec::4X` — 16 elements per
    `e4m3` scale — is the checkpoint's own format, sanctioned (`.scale_vec::4X` exists only for
