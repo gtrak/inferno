@@ -125,6 +125,27 @@ MXFP4** (lever L3 / I-020) plus FP8 activations carrying per-32 `ue8m0` scales.
 Load-time is allowed (I-116); the hot path is not, so this route is a weight
 format change with its own quality gate, not a repack.
 
+**Closed 2026-12-10, and the closure is the format matrix itself.** `ptxas`
+V13.2.86 was asked for every scale-vector length and dtype the mixed family
+could plausibly take, at `-gencode arch=compute_120a,code=sm_120a`:
+`scale_vec::1X` + `ue8m0` is the **only** accepted spelling
+(`QMMA.SF.16832.F32.E4M3.E2M1.E8`); `scale_vec::2X` is rejected as an illegal
+modifier, and both `scale_vec::1X` + `ue4m3` and `scale_vec::4X` + `ue4m3` as an
+instruction-type mismatch. The mixed family's scale factor is therefore one
+power of two per 32 on each operand, and the checkpoint's `e4m3` mantissa has
+nowhere to go. The one form that *can* read the slab in place, unscaled
+`kind::f8f6f4` (`QMMA.16832.F32.E4M3.E2M1`), issues at **110.65 TFLOP/s** — half
+the block-scaled rate — and a per-16 scale then needs K split at 16 (two MMA
+issues per 32-K), i.e. **55.3 TF = 1.00x bf16** before its extra epilogue. So
+there is no in-place W4A8 on this part. Full record and reproduction:
+`.agents/tasks/w4a8-format-closure.md`.
+
+**The positive half of the same finding: the format-native path is
+`kind::mxf4nvf4`, not `mxf8f6f4`.** `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`
+accepts exactly the checkpoint's `e4m3` / `scale_vec::4X` scales, reads the slab
+in place with zero requantisation loss, and issues at **436.17 TFLOP/s** (7.86x
+bf16). Any future work on expert MMA rate belongs there.
+
 **Measured instruction rate** (register-resident: no operand loads, 1,024 blocks
 x 256 threads over 36 SMs, 8 independent accumulator chains, best of 12
 launches, source `tools/mma-peak-probe.cu`):

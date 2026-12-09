@@ -106,8 +106,8 @@ files (`/home/gary/opt/basalt`) give the config to match:
    |---|---|---:|---|
    | bf16 | `bf16` | 1.00× | today's default; the byte-identity reference |
    | **int8 Q8_1** | `q8` | **3.96×** | **basalt parity** — their `DQ8` config, so the head-to-head is like-for-like |
-   | W4A8 | `w4a8` | **3.94×** | FP4 weights (already ours) × FP8 activations — same speed as int8, no requantization loss |
-   | FP4 | `fp4` | **7.89×** | the ceiling, if activation precision survives the KLD margin |
+   | W4A8 | ~~`w4a8`~~ | — | **killed 2026-12-10 by operand format, not a wall**: `mxf8f6f4` accepts only one `ue8m0` (power-of-two) scale per 32 and the checkpoint carries one `e4m3` per 16, so "FP4 weights as stored × FP8 activations" is not expressible; its unscaled in-place form issues at 110.65 TF and collapses to 1.00× bf16 once K is split at 16. Full proof: `.agents/tasks/w4a8-format-closure.md` |
+   | FP4 | `fp4` | **7.86×** | the ceiling, **and it is the checkpoint's own `ue4m3`/`scale_vec::4X` format read in place** — the format-native path is this rung, not `w4a8`; owed a KLD arm, not a new instruction |
 
    **int8 is scheduled work, not a fallback**: it is the only variant that can be compared to basalt
    without an argument about precision. The ladder must swap by flag on the same tree so the comparison is
@@ -131,7 +131,7 @@ files (`/home/gary/opt/basalt`) give the config to match:
    | `gemv` | shipped alternative | pre-ladder path, unchanged |
    | `q8` (int8 Q8_1) | **built, panics** | `prepare-failed: an index was past the end`; owed for basalt parity |
    | `fp4` (`mxf4nvf4`) | **measured, dead** | kernels 9 % faster, forward 33 % slower (26.0 s vs 19.5 s), +1,546 launches; cause = activation FP4 quantisation |
-   | **`w4a8` (`mxf8f6f4`)** | **NOT BUILT — owed** | 219.78 TF measured in Experiment 0; probe exists in `fp4_mma_probe.cu`; design note `.agents/design/expert-int8-w4a8.md`; it is the cheapest test of whether fp4's failure was packing or block-scaled MMA itself |
+   | **`w4a8` (`mxf8f6f4`)** | **KILLED — operand format** | The instruction is native and fast (**218.56 TF**, `QMMA.SF.16832.F32.E4M3.E2M1.E8`), but `ptxas` accepts **only** `scale_vec::1X` + `ue8m0` — one power-of-two scale per 32 — for the mixed family, and the checkpoint carries one `e4m3` per 16 (`weight_scale` `F8_E4M3` `[640,160]` against a `U8` `[640,1280]` weight). No per-16 form, no non-power-of-two form: the `e4m3` mantissa has nowhere to go. The in-place alternative (unscaled `kind::f8f6f4`, `QMMA.16832.F32.E4M3.E2M1`) issues at **110.65 TF** — half — and a per-16 scale needs K split at 16, i.e. **55.3 TF = 1.00× bf16** before the extra epilogue. Reproduce + full matrix: `.agents/tasks/w4a8-format-closure.md`; arm added to `tools/bench/mma_family_rate.cu` |
 
 ## Why a new engine is worth it (the claim, not the cost of entry)
 

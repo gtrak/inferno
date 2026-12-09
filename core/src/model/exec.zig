@@ -4793,30 +4793,37 @@ pub const Model = struct {
     /// card, not against each other, because they are different MMA families
     /// (`tools/bench/mma_family_rate.cu`, medians of 7, one card: bf16
     /// `m16n8k16` 55.73 TFLOP/s, int8 `m16n8k32` 220.72, `kind::mxf8f6f4`
-    /// W4A8 219.78, `kind::mxf4nvf4` 439.53). A rung's achieved rate divided by
-    /// *its* ceiling is the only comparable number; the ratio between rungs is
-    /// a property of the tile, not of the instruction.
+    /// W4A8 219.78, `kind::mxf4nvf4` 439.53; re-run at 8,192 rounds on
+    /// 2026-12-10 the same probe reads 55.52 / 219.63 / 218.56 / 436.17, i.e.
+    /// every ceiling below reproduces within 0.8 %). A rung's achieved rate
+    /// divided by *its* ceiling is the only comparable number; the ratio between
+    /// rungs is a property of the tile, not of the instruction.
     ///
     /// | rung | ceiling | operand precision |
     /// |---|---:|---|
     /// | `bf16` | 55.73 | bf16 activation, weights dequantised bit-exactly |
     /// | `q8` | 220.72 | Q8_1 activation, weights exact in int8 |
     /// | `fp4` | 439.53 | FP4 activation, weights in place |
-    /// | `w4a8` | 219.78 | FP8 activation, weights in place -- **not built** |
+    /// | `w4a8` | 219.78 block-scaled / 110.65 unscaled | FP8 activation, weights in place -- **killed by operand format** |
     ///
     /// `gemv` is the fifth value and the control: decode's row-batched GEMV,
     /// bit-exact against the f32 forms, so it is the arm the other four are
     /// *correctness*-compared against even where they cannot be speed-compared.
     ///
-    /// **`w4a8` is an explicit refusal, not a silent fallback.** The
-    /// instruction exists on this card and is the only mixed-width block-scaled
-    /// MMA here, but its B operand cannot be the checkpoint's slab:
-    /// `.agents/design/mma-sm120-nvfp4.md` §6 records the measured verdict - one
-    /// `ue8m0` scale per 32 weights against the slab's one `ue4m3` per 16 - so
-    /// reaching it means requantising every expert's 4-bit values onto the MXFP4
-    /// grid at load time, which is a weight-format change with its own quality
-    /// arm rather than a repack. Asking for it here returns
-    /// `error.ExpertMmaUnavailable` instead of quietly running something else.
+    /// **`w4a8` is an explicit refusal, and the reason is measured rather than
+    /// read.** `ptxas` accepts the mixed family in exactly one scale form,
+    /// `scale_vec::1X` + `ue8m0` (one power-of-two scale per 32), while the
+    /// checkpoint carries one `e4m3` per 16: every other spelling is rejected
+    /// by name (`scale_vec::2X` as an illegal modifier, the `ue4m3` forms as an
+    /// instruction type mismatch). Its unscaled form can read the slab in place
+    /// but issues at **half** the block-scaled rate, and a per-16 scale then
+    /// needs K split at 16, which is 2 MMAs per 32-K -- 1.00x bf16 before the
+    /// extra epilogue. So there is no in-place W4A8 on this card; reaching one
+    /// would mean requantising every expert to MXFP4 at load time, a weight
+    /// format change refused against a 0.00053 KLD margin. Full proof and
+    /// reproduction: `.agents/tasks/w4a8-format-closure.md`. Asking for it here
+    /// returns `error.ExpertMmaUnavailable` instead of quietly running
+    /// something else.
     const ExpertMma = enum { gemv, bf16, q8, fp4 };
 
     /// The MoE block's router logits on a loaded layer (the shared-expert and

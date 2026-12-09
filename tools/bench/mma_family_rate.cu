@@ -21,6 +21,12 @@
 //   m16n8k64 e2m1 mx4      16 x 8 x 64 = 8,192 MAC   (4x bf16 per instruction)
 //   m16n8k32 e4m3 x e2m1   16 x 8 x 32 = 4,096 MAC   (mixed widths)
 //
+// The mixed family is issued twice: **block-scaled** (`kind::mxf8f6f4`, one
+// `ue8m0` per 32) and **unscaled** (`kind::f8f6f4`, no scale operands). The
+// unscaled form is the only one that can read the checkpoint's per-16 `e4m3`
+// weight scales in place, so its rate is the in-place ceiling for a
+// FP4-weight x FP8-activation rung: `.agents/tasks/w4a8-format-closure.md`.
+//
 // So a family earns 2x or 4x bf16 by *moving more K per instruction* — if the
 // instruction rate is the same. That is exactly the question, and it is why the
 // rates are reported beside the rates per instruction.
@@ -227,6 +233,35 @@ rate_mxf8f6f4(float *out, uint32_t *clocks, int rounds) {
     PROBE_TAIL()
 }
 
+// m16n8k32 e4m3 x e2m1, UNSCALED: the mixed-width instruction with no block
+// scales. It is the only form that can take the checkpoint's per-16 `e4m3`
+// weight scales in place (a per-32 `ue8m0` is the block-scaled form's only
+// spelling), so this is the ceiling an in-place W4A8 would run at.
+extern "C" __global__ void __launch_bounds__(kThreads)
+rate_f8f6f4_unscaled(float *out, uint32_t *clocks, int rounds) {
+    PROBE_HEAD()
+    const long start = clock64();
+    for (int round = 0; round < rounds; ++round) {
+#pragma unroll
+        for (int c = 0; c < kChains; ++c) {
+            asm volatile(
+                "mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e2m1.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                "{%0, %1, %2, %3};\n"
+                : "+f"(d[c][0]), "+f"(d[c][1]), "+f"(d[c][2]), "+f"(d[c][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+    const long stop = clock64();
+    if (threadIdx.x == 0) {
+        clocks[0] = static_cast<uint32_t>(stop - start);
+    }
+    PROBE_TAIL()
+}
+
+// Families the probe issues and prices.
+constexpr int kFamilies = 6;
+
 struct Family {
     const char *name;
     void (*kernel)(float *, uint32_t *, int);
@@ -281,14 +316,17 @@ int main(int argc, char **argv) {
         {"m16n8k32 e4m3", rate_fp8, 4096.0},
         {"m16n8k64 mxf4nvf4", rate_mxf4nvf4, 8192.0},
         {"m16n8k32 mxf8f6f4", rate_mxf8f6f4, 4096.0},
+        {"m16n8k32 f8f6f4 unscaled", rate_f8f6f4_unscaled, 4096.0},
     };
+    static_assert(sizeof(families) / sizeof(families[0]) == kFamilies,
+                  "one rate row per family");
 
     // The launch geometry: one block per SM, so every SM issues the loop and the
     // rate is the device's rather than one SM's.
     const dim3 grid(sms * kBlocksPerSm);
-    double tf[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    double mma_per_sm_clock[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    for (int f = 0; f < 5; ++f) {
+    double tf[kFamilies] = {};
+    double mma_per_sm_clock[kFamilies] = {};
+    for (int f = 0; f < kFamilies; ++f) {
         std::vector<double> rates;
         std::vector<double> per_clock;
         for (int sample = 0; sample < samples; ++sample) {
@@ -326,7 +364,7 @@ int main(int argc, char **argv) {
 
     std::printf("\n%-20s %10s %12s %12s %12s\n", "family", "TFLOP/s",
                 "MMA/SM/clock", "vs bf16", "vs int8");
-    for (int f = 0; f < 5; ++f) {
+    for (int f = 0; f < kFamilies; ++f) {
         std::printf("%-20s %10.2f %12.3f %11.2fx %11.2fx\n", families[f].name,
                     tf[f], mma_per_sm_clock[f], tf[f] / tf[0], tf[f] / tf[1]);
     }
