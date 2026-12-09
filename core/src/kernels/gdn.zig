@@ -300,21 +300,27 @@ fn prefillWidestVCols(shape: DeltaShape) u32 {
 
 /// Dynamic shared bytes `gdn_prefill` needs for `shape`: this block's slice of
 /// the recurrent state, the chunk's staged keys, the substitution history (the
-/// solved `v_new`) and the four chunk vectors (`cum`, `beta`, the UT row and the
-/// intra-chunk attention column). Every row is padded by one element, or by
-/// `prefill_lanes` for the key tile, so that the lanes of one column reach
-/// different shared banks; `gdn.cu`'s layout comment is the same arithmetic.
+/// solved `v_new`), the buffer that holds the chunk's inter-chunk read and then
+/// the intra-chunk dot matrix, and the two chunk vectors (`cum`, `beta`). Every
+/// row is padded by one element, or by `prefill_lanes` for the key tile, so that
+/// the lanes of one column reach different shared banks; `gdn.cu`'s layout
+/// comment is the same arithmetic.
+///
+/// The dot matrix is `chunk x chunk` whatever the value-column count is, because
+/// the UT system spans the whole chunk while a block owns `v_cols` value columns;
+/// its buffer is the wider of the two.
 fn prefillSharedBytes(shape: DeltaShape) u32 {
     shape.check();
     assert(shape.num_k_heads > 0);
     assert(chunk_size > 0);
 
     const v_cols = prefillWidestVCols(shape);
+    const ut_stride = @max(v_cols, chunk_size);
     const floats = shape.k_head * (v_cols + 1) +
         chunk_size * (shape.k_head + prefill_key_pad) +
         chunk_size * (v_cols + 1) +
-        chunk_size * v_cols +
-        4 * chunk_size;
+        chunk_size * ut_stride +
+        2 * chunk_size;
     const bytes = floats * @sizeOf(f32);
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;

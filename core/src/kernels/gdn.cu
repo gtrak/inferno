@@ -554,11 +554,16 @@ extern "C" __global__ void gdn_prefill(
     float *state_shared = shared;                                 // [k_head][v_cols]
     float *key_shared = state_shared + k_head * state_stride;     // [chunk][k_head]
     float *vnew_shared = key_shared + gdn_chunk * key_stride;     // [chunk][v_cols]
-    float *row_out = vnew_shared + gdn_chunk * vnew_stride;       // [chunk][v_cols]
-    float *cum_shared = row_out + gdn_chunk * v_cols;             // [chunk]
+    // `row_out` holds this chunk's inter-chunk read first and the intra-chunk dot
+    // matrix after, so its row is as wide as the wider of the two: the matrix is
+    // `chunk x chunk` (every dot index is a thread of the block, not only the
+    // valid value columns, because the UT system spans the whole chunk while a
+    // block owns `v_cols` of the value columns). At the production shape both are
+    // 64 and the buffer is the size it always was.
+    const int ut_stride = max(v_cols, gdn_chunk);
+    float *row_out = vnew_shared + gdn_chunk * vnew_stride;       // [chunk][ut_stride]
+    float *cum_shared = row_out + gdn_chunk * ut_stride;          // [chunk]
     float *beta_shared = cum_shared + gdn_chunk;                  // [chunk]
-    float *ut_row = beta_shared + gdn_chunk;                      // [chunk]
-    float *intra_column = ut_row + gdn_chunk;                     // [chunk]
 
     const int group = num_v_heads / num_k_heads;
     const int key_head = head / group;
@@ -705,10 +710,10 @@ extern "C" __global__ void gdn_prefill(
                 const int col = col_first + n * mma_n + quad;
                 if (col < v_cols) {
                     if (product == 0) {
-                        row_out[row_low * v_cols + col] = acc[n][0] * scale_low;
-                        row_out[row_low * v_cols + col + 1] = acc[n][1] * scale_low;
-                        row_out[row_high * v_cols + col] = acc[n][2] * scale_high;
-                        row_out[row_high * v_cols + col + 1] = acc[n][3] * scale_high;
+                        row_out[row_low * ut_stride + col] = acc[n][0] * scale_low;
+                        row_out[row_low * ut_stride + col + 1] = acc[n][1] * scale_low;
+                        row_out[row_high * ut_stride + col] = acc[n][2] * scale_high;
+                        row_out[row_high * ut_stride + col + 1] = acc[n][3] * scale_high;
                     } else {
                         // v_new's right-hand side: `v * beta` minus the state's
                         // prediction, the asymmetry the reference's delta rule is.
@@ -748,45 +753,74 @@ extern "C" __global__ void gdn_prefill(
         #pragma unroll
         for (int slot = 0; slot < prefill_register_rows; ++slot) {
             const int ahead = lane + prefill_lanes * slot;
-            row_acc[slot] = column_valid ? row_out[ahead * v_cols + column] : 0.0f;
+            row_acc[slot] = column_valid ? row_out[ahead * ut_stride + column] : 0.0f;
         }
+        __syncthreads();
+
+        // The whole intra-chunk dot matrix, into `row_out`'s buffer, which the
+        // register load above is what frees. `row_out[row][dot]` is the strictly
+        // lower UT entry when `dot < row` and the intra-chunk attention weight
+        // otherwise, each scaled by the decays the reference scales it by.
+        //
+        // It is the same 64 x 64 products the per-row form computed one row at a
+        // time, in the same order - `lane` sums the dims `lane, lane + 8, ...` in
+        // ascending order and `gdn_sum_lanes` reduces the eight lanes of a column -
+        // so every entry is the same f32 sum. What changes is *when*: all of it
+        // before the substitution, so the substitution needs no block barrier per
+        // row, and each thread holds the dot's second operand (a `query` row, from
+        // L2) in a register for all 64 rows instead of re-reading it per row.
+        {
+            float dots[gdn_chunk];
+            #pragma unroll
+            for (int row = 0; row < gdn_chunk; ++row) {
+                dots[row] = 0.0f;
+            }
+            const bool live_dot = start + dot < tokens;
+            for (int step = 0; step < prefill_register_dims; ++step) {
+                const int dim = lane + prefill_lanes * step;
+                // `prefill_register_dims` is sized for the widest head; a shorter
+                // `k_head` stops where the per-row form's loop stopped, so the two
+                // read exactly the same elements.
+                if (dim >= k_head) {
+                    continue;
+                }
+                const float second_key = key_shared[dot * key_stride + dim];
+                const float second_query = live_dot
+                    ? query[((long)(start + dot) * num_k_heads + key_head) * k_head + dim]
+                    : 0.0f;
+                #pragma unroll
+                for (int row = 0; row < gdn_chunk; ++row) {
+                    const float against = key_shared[row * key_stride + dim];
+                    const float other = (dot < row) ? second_key : second_query;
+                    dots[row] += against * other;
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < gdn_chunk; ++row) {
+                dots[row] = gdn_sum_lanes(dots[row]);
+            }
+            if (part == 0) {
+                #pragma unroll
+                for (int row = 0; row < gdn_chunk; ++row) {
+                    row_out[row * ut_stride + dot] = (dot < row)
+                        ? beta_shared[row] * dots[row] *
+                              expf(cum_shared[row] - cum_shared[dot])
+                        : dots[row] * expf(cum_shared[dot] - cum_shared[row]);
+                }
+            }
+        }
+        __syncthreads();
 
         for (int row = 0; row < gdn_chunk; ++row) {
             const int token = start + row;
-            // One dot product per `(j, row)` pair, four lanes wide: the strictly
-            // lower part of the UT system, or the intra-chunk attention column.
-            // A row past the sequence contributes zeros rather than a stale row.
-            float partial = 0.0f;
-            if (token < tokens && start + dot < tokens) {
-                for (int dim = part; dim < k_head; dim += prefill_lanes) {
-                    const float against = key_shared[row * key_stride + dim];
-                    if (dot < row) {
-                        partial += against * key_shared[dot * key_stride + dim];
-                    } else {
-                        const long other = ((long)(start + dot) * num_k_heads + key_head) * k_head;
-                        partial += against * query[other + dim];
-                    }
-                }
-            }
-            partial = gdn_sum_lanes(partial);
-
-            if (part == 0) {
-                if (dot < row) {
-                    ut_row[dot] = beta_shared[row] * partial *
-                        expf(cum_shared[row] - cum_shared[dot]);
-                } else {
-                    intra_column[dot] = partial *
-                        expf(cum_shared[dot] - cum_shared[row]);
-                }
-            }
-            __syncthreads();
-
-            // Forward substitution, one column per four lanes: every `inner` row
-            // is already final, and the four lanes of a column are in one warp,
-            // so advancing a row costs a warp sync and not a block one.
+            // Forward substitution, one column per `prefill_lanes` lanes: every
+            // `inner` row is already final, the lanes of a column sit in one warp,
+            // and the UT row is in shared, so advancing a row costs a warp sync
+            // and not a block one.
             float total = (lane == 0) ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
             for (int inner = lane; inner < row; inner += prefill_lanes) {
-                total -= ut_row[inner] * vnew_shared[inner * vnew_stride + safe_column];
+                total -= row_out[row * ut_stride + inner] *
+                         vnew_shared[inner * vnew_stride + safe_column];
             }
             total = gdn_sum_lanes(total);
             if (lane == 0 && column_valid) {
@@ -800,7 +834,7 @@ extern "C" __global__ void gdn_prefill(
                 for (int slot = 0; slot < prefill_register_rows; ++slot) {
                     const int ahead = lane + prefill_lanes * slot;
                     if (ahead >= row) {
-                        row_acc[slot] += intra_column[ahead] * fresh;
+                        row_acc[slot] += row_out[row * ut_stride + ahead] * fresh;
                     }
                 }
             }
