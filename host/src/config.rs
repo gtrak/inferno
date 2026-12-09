@@ -188,7 +188,7 @@ fn declared_keys() -> Vec<String> {
 /// absorbs that is really a typo would be accepted silently, which is why
 /// `an_unknown_environment_key_is_still_refused` (server/tests/config_env.rs)
 /// still has to hold.
-const FOREIGN_VARIABLES: [(&str, &str); 50] = [
+const FOREIGN_VARIABLES: [(&str, &str); 51] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -204,6 +204,10 @@ const FOREIGN_VARIABLES: [(&str, &str); 50] = [
     (
         "int8_prefill",
         "core/model/exec.zig: the int8 expert prefill arm",
+    ),
+    (
+        "expert_mma",
+        "core/model/exec.zig: the prefill ladder's selector (gemv|bf16|q8|fp4)",
     ),
     ("context_tokens", "host/tests/real_pool_split.rs input"),
     (
