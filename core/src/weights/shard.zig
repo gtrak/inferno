@@ -1822,7 +1822,8 @@ pub fn plan(
         const table = placement.splitRangesOf(ranges);
         std.debug.print(
             "shard plan: layer ranges {s}: {d}/{d}/{d}/{d} layers by rank " ++
-                "(INFERNO_SPLIT_RANGES=balanced|even selects)\n",
+                "(INFERNO_SPLIT_RANGES=balanced|even, or a,b,c boundaries " ++
+                "of which basalt's 9,21,35 is 9/12/14/13)\n",
             .{
                 @tagName(ranges),
                 table[0].count,

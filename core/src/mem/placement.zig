@@ -1234,9 +1234,9 @@ pub fn layerKindAt(layer: u32) LayerKind {
         .linear_attention;
 }
 
-/// The two layer tables a layer split may run, as one type: **which layers rank
-/// `r` owns is a placement decision, and the two tables are different
-/// placements, not a spelling of one.**
+/// The layer tables a layer split may run, as one type: **which layers rank `r`
+/// owns is a placement decision, and the tables are different placements, not
+/// spellings of one.**
 pub const SplitRanges = enum {
     /// 12/12/11/13: rank 2 gives its last layer to rank 3.
     ///
@@ -1259,11 +1259,32 @@ pub const SplitRanges = enum {
     /// slope. So this table is the one to **retry after residency** (design
     /// step 4): with the tier fixed, the term that decides a stage's cost is the
     /// work it carries, and then this table is the arithmetic.
+    ///
+    /// **Retried 2026-12-09 on the boundary tree, and it still does not pay:
+    /// 7,726.7 ms against the even table's 7,698.3** at chunk 16,384 / walk
+    /// 2,048 / depth 1, 6 samples, warm-up 12 (p10/p90 7,723.5/7,729.6 against
+    /// 7,696.0/7,703.2). Rank 3's thirteenth layer needs ~5,331 slabs of
+    /// working set against the 4,038 its pool holds — the last stage is the one
+    /// with the smallest pool on the machine, because its arena carries the
+    /// head — so it pays 1,293 fetches/forward. The cliff did not move; the
+    /// measured map of it, and the six splits that lose to the even table, are
+    /// in `.agents/tasks/split-residency-map.md`.
     balanced,
     /// The even 12/12/12/12 table `DESIGN-layer-split.md` §2 assumed, and the
     /// **default**: it is the fastest arm measured on this machine, because
     /// twelve layers each is what each rank's expert pool actually holds.
     even,
+    /// Boundaries spelled by the operator, `INFERNO_SPLIT_RANGES=a,b,c`: rank 0
+    /// owns `[0, a)`, rank 1 `[a, b)`, rank 2 `[b, c)` and rank 3 `[c, 48)`.
+    ///
+    /// This is basalt's `--layer-split 9,21,35` in our own spelling, and it
+    /// exists because the two named tables are two points on a curve nobody has
+    /// mapped: a stage's cost is its expert residency, and residency moves in
+    /// **steps** as a range crosses what that rank's hot set holds. A sweep
+    /// needs to name the ranges it swept rather than add a table per arm;
+    /// `custom_ranges` holds the one this mode means, and `selectSplitRanges`
+    /// is its only writer.
+    custom,
 };
 
 /// How many layers each rank owns, per table. Both **tile** `[0,
@@ -1285,6 +1306,11 @@ pub const even_ranges = [rank_count]LayerRange{
     .{ .first = 36, .count = 12 },
 };
 
+/// The table `.custom` means, written by `selectSplitRanges` from the
+/// operator's boundaries and never read before it: the default is the even
+/// table so that a reader which ran first cannot see an untiled one.
+var custom_ranges: [rank_count]LayerRange = even_ranges;
+
 /// The table this process plans with, resolved once from
 /// `INFERNO_SPLIT_RANGES` at load (`selectSplitRanges`) and read by every
 /// `layersOf` call after it.
@@ -1298,7 +1324,7 @@ var split_ranges: SplitRanges = .even;
 
 /// The table in force.
 pub fn currentSplitRanges() SplitRanges {
-    assert(@intFromEnum(split_ranges) <= @intFromEnum(SplitRanges.even));
+    assert(@intFromEnum(split_ranges) <= @intFromEnum(SplitRanges.custom));
 
     return split_ranges;
 }
@@ -1308,6 +1334,7 @@ pub fn splitRangesOf(mode: SplitRanges) [rank_count]LayerRange {
     const table = switch (mode) {
         .balanced => balanced_ranges,
         .even => even_ranges,
+        .custom => custom_ranges,
     };
     var next: u32 = 0;
     for (table) |range| {
@@ -1333,14 +1360,59 @@ pub fn selectSplitRanges() SplitRangesError!SplitRanges {
         SplitRanges.balanced
     else if (std.mem.eql(u8, text, "even"))
         SplitRanges.even
-    else
-        return SplitRangesError.SplitRangesOverrideInvalid;
+    else custom: {
+        custom_ranges = try parseSplitBoundaries(text);
+        break :custom SplitRanges.custom;
+    };
     split_ranges = mode;
     assert(currentSplitRanges() == mode);
     return mode;
 }
 
 pub const SplitRangesError = error{SplitRangesOverrideInvalid};
+
+/// The three boundaries `INFERNO_SPLIT_RANGES=a,b,c` spells, cut into the four
+/// ranges `splitRangesOf` returns.
+///
+/// A malformed value is a refusal, never a silent fallback to a named table:
+/// the boundaries place **different weights on different cards**, so a typo that
+/// defaulted would serve a split the operator did not ask for - and the ranks
+/// would be told about it by a wall that moved for no reason. A boundary that
+/// does not advance leaves a rank with no layers, one past the last layer
+/// leaves the tail unwalked, and an empty one is not a number.
+fn parseSplitBoundaries(text: []const u8) SplitRangesError![rank_count]LayerRange {
+    assert(rank_count == 4);
+    if (text.len == 0) return SplitRangesError.SplitRangesOverrideInvalid;
+    assert(text.len > 0);
+
+    var boundaries: [rank_count - 1]u32 = undefined;
+    var parsed: u32 = 0;
+    var iterator = std.mem.splitScalar(u8, text, ',');
+    while (iterator.next()) |field| {
+        if (parsed == boundaries.len) return SplitRangesError.SplitRangesOverrideInvalid;
+        assert(parsed < boundaries.len);
+        boundaries[parsed] = std.fmt.parseUnsigned(u32, field, 10) catch
+            return SplitRangesError.SplitRangesOverrideInvalid;
+        parsed += 1;
+    }
+    if (parsed != boundaries.len) return SplitRangesError.SplitRangesOverrideInvalid;
+    assert(parsed == rank_count - 1);
+
+    var table: [rank_count]LayerRange = undefined;
+    var first: u32 = 0;
+    for (boundaries, 0..) |boundary, index| {
+        if (boundary <= first) return SplitRangesError.SplitRangesOverrideInvalid;
+        if (boundary >= layer_count) return SplitRangesError.SplitRangesOverrideInvalid;
+        assert(boundary > first);
+        table[index] = .{ .first = first, .count = boundary - first };
+        first = boundary;
+    }
+    if (first >= layer_count) return SplitRangesError.SplitRangesOverrideInvalid;
+    assert(first > 0);
+    table[rank_count - 1] = .{ .first = first, .count = layer_count - first };
+    assert(table[rank_count - 1].last() == layer_count);
+    return table;
+}
 
 /// Overrides the table for a test; `null` returns to the module default.
 pub fn setSplitRangesForTest(mode: ?SplitRanges) void {
@@ -2466,6 +2538,63 @@ test "both layer tables tile every layer and every expert" {
     try std.testing.expectEqual(even_ranges[3].count, layersOf(3).count);
     setSplitRangesForTest(.balanced);
     try std.testing.expectEqual(balanced_ranges[3].count, layersOf(3).count);
+    setSplitRangesForTest(null);
+}
+
+test "a custom table is the operator's three boundaries, and a typo is a refusal" {
+    // The arm a sweep needs to exist at all: basalt's own tuned answer,
+    // `--layer-split 9,21,35`, is 9/12/14/13 and neither named table is it.
+    const table = try parseSplitBoundaries("9,21,35");
+    try std.testing.expectEqual(@as(u32, 9), table[0].count);
+    try std.testing.expectEqual(@as(u32, 12), table[1].count);
+    try std.testing.expectEqual(@as(u32, 14), table[2].count);
+    try std.testing.expectEqual(@as(u32, 13), table[3].count);
+    try std.testing.expectEqual(@as(u32, 9), table[1].first);
+    try std.testing.expectEqual(layer_count, table[3].last());
+    // It tiles, which is the property every reader of the table rests on.
+    var next: u32 = 0;
+    var indexed: u32 = 0;
+    var linear: u32 = 0;
+    for (table) |range| {
+        try std.testing.expectEqual(next, range.first);
+        next = range.last();
+        indexed += range.countOf(.indexed_attention);
+        linear += range.countOf(.linear_attention);
+    }
+    try std.testing.expectEqual(layer_count, next);
+    try std.testing.expectEqual(full_attention_layers, indexed);
+    try std.testing.expectEqual(gdn_layers, linear);
+    // Every malformed spelling refuses: too few boundaries, too many, a rank
+    // with no layers, a boundary past the last layer, a duplicate, a
+    // non-number and the empty string. A silent fallback here would serve a
+    // split nobody asked for with a wall that moved for no reason.
+    for ([_][]const u8{
+        "9,21",
+        "9,21,35,40",
+        "0,21,35",
+        "9,9,35",
+        "9,21,48",
+        "21,9,35",
+        "9,21,foo",
+        "9,,35",
+        "",
+    }) |text| {
+        try std.testing.expectError(
+            SplitRangesError.SplitRangesOverrideInvalid,
+            parseSplitBoundaries(text),
+        );
+    }
+    // And the mode reads the table it stored: `layersOf` is the one spelling
+    // the plan, the state carve and the walk share.
+    custom_ranges = table;
+    setSplitRangesForTest(.custom);
+    try std.testing.expectEqual(@as(u32, 9), layersOf(0).count);
+    try std.testing.expectEqual(@as(u32, 14), layersOf(2).count);
+    try std.testing.expectEqual(@as(u32, 35), layersOf(3).first);
+    try std.testing.expectEqual(
+        @as(u32, 13) * experts_total,
+        expertSlabsPerRankFor(.layer_split, layersOf(3)),
+    );
     setSplitRangesForTest(null);
 }
 
