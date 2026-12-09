@@ -119,6 +119,20 @@ files (`/home/gary/opt/basalt`) give the config to match:
    `DQ8`) does **not** move the hit rate, we **escalate** — change the lever rather than tune the rung. No
    separate residency ledger, no bytes-vs-policy study: the ladder itself is the experiment.
 
+   **Ladder status — every rung has a state, and a rung cannot disappear by being reordered.** On
+   2026-12-10 `w4a8` was in the brief, was moved behind `q8` for the parity claim, and then silently never
+   got built when `q8` panicked and `fp4` came back negative — a planned variant lost to a sequencing
+   change. The rule from now on: **reordering may change a rung's position, never its existence**; a rung
+   leaves the ladder only with a measurement that kills it, and the reason is written here.
+
+   | rung | state | evidence |
+   |---|---|---|
+   | `bf16` | **shipped default** | 2,298 t/s quotable; digests `3817c4a7752d9132` / `fcb9ded94cf95932` |
+   | `gemv` | shipped alternative | pre-ladder path, unchanged |
+   | `q8` (int8 Q8_1) | **built, panics** | `prepare-failed: an index was past the end`; owed for basalt parity |
+   | `fp4` (`mxf4nvf4`) | **measured, dead** | kernels 9 % faster, forward 33 % slower (26.0 s vs 19.5 s), +1,546 launches; cause = activation FP4 quantisation |
+   | **`w4a8` (`mxf8f6f4`)** | **NOT BUILT — owed** | 219.78 TF measured in Experiment 0; probe exists in `fp4_mma_probe.cu`; design note `.agents/design/expert-int8-w4a8.md`; it is the cheapest test of whether fp4's failure was packing or block-scaled MMA itself |
+
 ## Why a new engine is worth it (the claim, not the cost of entry)
 
 Kernel parity is **necessary and not sufficient**. Matching basalt's MMA rate gets us into their lane; it does
