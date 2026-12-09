@@ -15,6 +15,7 @@
 const raw_context = @import("cuda_context.zig");
 const raw_driver = @import("cuda_driver.zig");
 const raw_load_session = @import("load_session.zig");
+const raw_staging = @import("staging.zig");
 const raw_typed_buffer = @import("typed_buffer.zig");
 
 /// Typed driver-resource handles. Each owns exactly one driver resource.
@@ -71,6 +72,15 @@ pub const load_session = struct {
     pub const code_capacity = raw_load_session.code_capacity;
 };
 
+/// A pinned host window a caller copies **through**. The loop, the copy and the
+/// wait for it are the window's, so "refill the window before its copy landed"
+/// - defect `9ebe28f` - is not a statement this API can express.
+pub const staging = struct {
+    pub const StagingWindow = raw_staging.StagingWindow;
+    pub const Lease = raw_staging.Lease;
+    pub const Moved = raw_staging.Moved;
+};
+
 /// Device buffers that carry their element dtype (I-079). `Buffer(f32)` and
 /// `Buffer(bf16)` are different types, so a kernel wrapper that declares one
 /// cannot be handed the other: the `moe_quantize_gathered` defect — an f32
@@ -90,5 +100,6 @@ test {
     _ = @import("cuda_driver.zig");
     _ = @import("epochs.zig");
     _ = @import("load_session.zig");
+    _ = @import("staging.zig");
     _ = @import("typed_buffer.zig");
 }

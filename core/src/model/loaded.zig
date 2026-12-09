@@ -4027,28 +4027,44 @@ pub const Model = struct {
         } else {
             assert(pinned_slabs == 0);
         }
-        const fit = free / stride;
         const split = shards.hot_split;
-        // The tier's own pinned buffers are mapped into the context **after**
-        // this pool is sized, and the tier's pinned slab costs 2,097,152 B of
-        // device free VRAM (the term `workspaceBytes` documents). The split's
-        // pool therefore leaves that much, so a pool that spends the arena's
-        // returned bytes does not eat the mapping.
-        const mapping_reserve: u64 = 2 << 20;
-        const room = if (free > mapping_reserve) free - mapping_reserve else 0;
-        const wanted = if (split)
-            room / stride
-        else
-            @min(fit, self.exec_model.config.num_experts_per_tok);
-        if (wanted == 0) {
-            std.debug.print(
-                "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
-                .{ free, stride },
-            );
+        // **The pool's size is `placement`'s number, not this file's.** The plan
+        // spells the workspace term the pool may spend
+        // (`weights/shard.zig`'s `workspace_bytes`, paid inside
+        // `placeMeasured`), one token's route bounds it, and
+        // `placement.poolSlabsFor` is the only place the three become a count.
+        // I-043 was this function deciding the same number a second time from a
+        // second `free_bytes()`, with the two bounded by different expressions -
+        // a probabilistic guard on the load path. What stays here is the
+        // measurement (`free`, which only the driver can answer) and the probe
+        // below, which finds what the driver actually hands back.
+        const sizing = placement.PoolSizing{
+            .free_bytes = free,
+            .slab_stride_bytes = stride,
+            .workspace_bytes = shard.workspace_bytes,
+            .hot_split = split,
+            .route_slabs = self.exec_model.config.num_experts_per_tok,
+        };
+        const wanted = placement.poolSlabsFor(sizing) catch |err| switch (err) {
+            error.pool_does_not_fit => {
+                std.debug.print(
+                    "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
+                    .{ free, stride },
+                );
+                return BindError.PoolDoesNotFit;
+            },
+            error.pool_over_workspace => {
+                std.debug.print(
+                    "loaded: the pool the free VRAM holds is wider than the " ++
+                        "{d} B of workspace the plan paid for it\n",
+                    .{shard.workspace_bytes},
+                );
+                return BindError.OutOfRange;
+            },
+        };
+        assert(wanted > 0);
+        const pool_bytes = placement.poolBytesFor(sizing) catch
             return BindError.PoolDoesNotFit;
-        } else {
-            assert(wanted > 0);
-        }
         if (split) {
             // The plan chose a hot set smaller than the VRAM holds, so the
             // pool's only bound is the VRAM the shrink returned; the driver is
@@ -4056,13 +4072,17 @@ pub const Model = struct {
             std.debug.print(
                 "loaded: split: {d} B free beside the arena, {d} B kept for " ++
                     "the tier's page mapping; the pool asks for {d} slabs\n",
-                .{ free, mapping_reserve, wanted },
+                .{ free, placement.pool_mapping_reserve_bytes, wanted },
             );
-            assert(@as(u64, wanted) * stride <= free);
-        } else if (@as(u64, wanted) * stride > shard.workspace_bytes) {
-            return BindError.OutOfRange;
+            assert(pool_bytes <= free);
         } else {
-            assert(@as(u64, wanted) * stride <= shard.workspace_bytes);
+            // The plan paid this term inside `placeMeasured`, so the pool it
+            // sized is inside the plan's own reservation as well: the equality
+            // that says the plan, not this file, owns the number. (A split
+            // pool's bound is the VRAM the hot-set shrink returned, which is
+            // why this holds for the workspace-bounded shape only.)
+            assert(pool_bytes <= shard.workspace_bytes);
+            assert(pool_bytes <= rank.placement.workspace_bytes);
         }
         // The pool is the largest number of slabs the driver **actually hands
         // back**, not the largest the arithmetic allows: cuMemGetInfo's free
@@ -4129,9 +4149,8 @@ pub const Model = struct {
         // No copy: the slab is read where it lies.
         var arena_slot: u32 = 0;
         while (arena_slot < hot) : (arena_slot += 1) {
-            const pair = arenaSlabPair(shards.mode, range, self.rank, arena_slot);
             try tier.admitArena(
-                tierAddress(pair.local_layer, pair.expert, owners),
+                arenaSlotAddress(shards.mode, range, self.rank, arena_slot, owners),
                 arena_slot,
             );
         }
@@ -4216,8 +4235,9 @@ pub const Model = struct {
         );
     }
 
-    /// One arena slot's (local layer, expert): **the walk's own numbering**, which is
-    /// the only thing the slot's bytes are ordered by.
+    /// One arena slot's **tier address**: the plan's slot order translated into
+    /// the tier's own address space, and the only place that translation
+    /// exists.
     ///
     /// `shard.walkExperts` numbers a shard `layer * 128 + local` over the whole
     /// schedule - the rank's 128 experts of every layer, layer-major - and a layer
@@ -4229,16 +4249,21 @@ pub const Model = struct {
     /// still looks healthy. That is the defect this function exists to make
     /// impossible; it was found as layer 0's residual matching the single-device run
     /// byte for byte and layer 1's not.
-    const ArenaSlab = struct { local_layer: u32, expert: u32 };
-
-    fn arenaSlabPair(
+    ///
+    /// The two numberings were also two `u32` values over one 6,144-slab arena,
+    /// which is why the result is a `multi.SlabAddress`: a slot number cannot be
+    /// used where a tier address is wanted, and it cannot be built except by the
+    /// one bijection.
+    fn arenaSlotAddress(
         mode: placement.DenseMode,
         range: placement.LayerRange,
         rank: u32,
         slot: u32,
-    ) ArenaSlab {
+        owners: u32,
+    ) multi.SlabAddress {
         assert(rank < shard.rank_count);
         assert(range.count > 0);
+        assert(owners > 0);
         assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
 
         if (mode == .layer_split) {
@@ -4246,30 +4271,18 @@ pub const Model = struct {
             const local_layer = slot / placement.experts_total;
             const expert = slot % placement.experts_total;
             assert(local_layer < range.count);
-            return .{ .local_layer = local_layer, .expert = expert };
+            return multi.SlabAddress.layerMajor(local_layer, expert, owners);
         }
         // The rank's shard: `experts_per_rank` of every layer, layer-major, its own
         // consecutive expert ids.
         const local_layer = slot / placement.experts_per_rank;
         const local = slot % placement.experts_per_rank;
         assert(local_layer < range.count);
-        return .{
-            .local_layer = local_layer,
-            .expert = placement.experts_per_rank * rank + local,
-        };
-    }
-
-    /// The tier's address of one (layer, expert), in the layer-major space of
-    /// `owners` experts per layer. One spelling: the admission loop, the
-    /// provider and the assembler all go through it.
-    fn tierAddress(layer: u32, expert: u32, owners: u32) u32 {
-        assert(layer < placement.layer_count);
-        assert(expert < owners);
-        assert(owners > 0);
-
-        const address = layer * owners + expert;
-        assert(address < placement.layer_count * owners);
-        return address;
+        return multi.SlabAddress.layerMajor(
+            local_layer,
+            placement.experts_per_rank * rank + local,
+            owners,
+        );
     }
 
     /// Fills one cold slab's image out of the checkpoint mapping: the tier's
@@ -4279,7 +4292,7 @@ pub const Model = struct {
     /// bytes in the same order.
     fn fillTierSlab(
         user: *anyopaque,
-        address: u32,
+        address: multi.SlabAddress,
         image: []u8,
     ) anyerror!void {
         assert(@intFromPtr(user) != 0);
@@ -4292,15 +4305,17 @@ pub const Model = struct {
         } else {
             assert(owners > 0);
         }
-        const layer = address / owners;
-        const expert = address % owners;
+        // The address decodes against the tier's own divisor, which is the one
+        // it was built with: this callback is the assembler and nothing else.
+        const layer = address.layerOf(owners);
+        const expert = address.expertOf(owners);
         if (layer >= placement.layer_count or expert >= layer_expert_count) {
             return BindError.OutOfRange;
         } else {
             assert(layer < placement.layer_count);
             assert(expert < layer_expert_count);
         }
-        const written = try self.assembleSlabFromIndex(address, image);
+        const written = try self.assembleSlabFromIndex(address.index(), image);
         if (written != slab_record_max) {
             return BindError.WrongShape;
         } else {
@@ -4658,8 +4673,8 @@ pub const Model = struct {
 
     /// One in-flight fetch the compute stream has not waited for yet.
     const PendingSlab = struct {
-        /// The tier address being fetched, or `multi.no_slab` once consumed.
-        address: u32 = multi.no_slab,
+        /// The tier address being fetched, or `SlabAddress.none` once consumed.
+        address: multi.SlabAddress = multi.SlabAddress.none,
         /// The fetch lane carrying it and the lane bounce whose `landed` event
         /// says it arrived. Two bounces per lane, so the lane alone does not
         /// name the copy: the slot does.
@@ -5044,16 +5059,17 @@ pub const Model = struct {
         /// spans only this rank's shard, so the id is translated to the local
         /// index, and a peer's expert is refused here rather than read as
         /// another expert's slab. One spelling: every fetch, product and read
-        /// marker goes through it.
+        /// marker goes through it, and it returns the arena's own type so a
+        /// slot number cannot stand in for an address.
         fn tierAddressOf(
             provider: *const TierProvider,
             layer: u32,
             expert: u32,
-        ) !u32 {
+        ) !multi.SlabAddress {
             assert(layer < placement.layer_count);
             assert(expert < layer_expert_count);
 
-            return tierAddress(
+            return multi.SlabAddress.layerMajor(
                 try provider.localLayer(layer),
                 try provider.localExpert(expert),
                 provider.owners,
@@ -5206,7 +5222,7 @@ pub const Model = struct {
             assert(selected.len <= self.pool_slots);
             assert(selected.len <= batch_slot_max);
             assert(layer < placement.layer_count);
-            var addresses: [batch_slot_max]u32 = undefined;
+            var addresses: [batch_slot_max]multi.SlabAddress = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
                 addresses[index] = try self.tierAddressOf(layer, expert);
@@ -5315,7 +5331,7 @@ pub const Model = struct {
         /// stream actually waited for. Both are enqueued on the compute stream
         /// in the layer's own order, so a wait costs nothing unless the slab has
         /// not landed; `slab()` then reads the slot the copy wrote.
-        fn awaitPending(provider: *TierProvider, address: u32) !void {
+        fn awaitPending(provider: *TierProvider, address: multi.SlabAddress) !void {
             assert(provider.pending_count <= batch_slot_max);
             const stream = &provider.model.exec_model.ple.stream;
             if (provider.pending_need) {
@@ -5343,7 +5359,7 @@ pub const Model = struct {
                     assert(entry.slot < multi.bounces_per_lane);
                 }
                 try stream.wait_event(&provider.tier.lanes[entry.lane].landed[entry.slot]);
-                entry.address = multi.no_slab;
+                entry.address = multi.SlabAddress.none;
                 entry.lane = multi.no_lane;
                 entry.slot = multi.no_bounce;
                 return;
@@ -6265,7 +6281,12 @@ pub const Model = struct {
             assert(self.tier_ready);
         }
         const tier = &(self.tier orelse return BindError.MissingTensor);
-        const address = tierAddress(layer, expert, self.tier_owners);
+        assert(layer < placement.layer_count);
+        assert(expert < self.tier_owners);
+        // The probe names one (layer, expert) **in the tier's own space**: a
+        // local layer inside the range, and the expert of the layer this
+        // deployment owns. The one bijection is what says so.
+        const address = multi.SlabAddress.layerMajor(layer, expert, self.tier_owners);
         var fetch_ns: u64 = 0;
         var slot = tier.residentSlot(address);
         if (slot == null) {
@@ -6321,7 +6342,7 @@ pub const Model = struct {
         report.* = .{
             .layer = layer,
             .expert = expert,
-            .address = address,
+            .address = address.index(),
             .hot = @intFromBool(resolved < tier.hot_slot_count),
             .device_slot = resolved,
             .records = written,
@@ -6332,7 +6353,7 @@ pub const Model = struct {
             .fetch_ns = fetch_ns,
         };
         assert(report.layer == layer);
-        assert(report.address == address);
+        assert(report.address == address.index());
     }
 
     /// FNV-1a over one slab image: the digest both sides of

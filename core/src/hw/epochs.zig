@@ -42,6 +42,8 @@
 //! and both contexts. A `Sealed` carries its scope, so its epoch is its own.
 
 const std = @import("std");
+
+const staging = @import("staging.zig");
 const builtin = @import("builtin");
 
 const cuda_context = @import("cuda_context.zig");
@@ -410,12 +412,12 @@ pub fn markWritten(pointer: cuda_driver.DevicePtr) void {
 pub fn fillVoid(
     buffer: cuda_context.DeviceBuffer,
     stream: *const cuda_context.Stream,
-    staging: *const cuda_context.PinnedHostBuffer,
+    window: *staging.StagingWindow,
 ) !void {
     assert(buffer.pointer != 0);
     assert(buffer.bytes > 0);
 
-    try fillZeros(buffer, stream, staging);
+    try fillZeros(buffer, stream, window);
     if (comptime tracking) {
         const scope = currentScope();
         registry_mutex.lock();
@@ -734,29 +736,19 @@ fn slotOfAny(pointer: cuda_driver.DevicePtr) ?u32 {
     return null;
 }
 
-/// Zeroes a payload through pinned staging, chunk by chunk.
+/// Zeroes a payload through the pinned window, chunk by chunk.
 fn fillZeros(
     buffer: cuda_context.DeviceBuffer,
     stream: *const cuda_context.Stream,
-    staging: *const cuda_context.PinnedHostBuffer,
+    window: *staging.StagingWindow,
 ) !void {
     assert(buffer.pointer != 0);
     assert(buffer.bytes > 0);
-    assert(staging.bytes > 0);
+    assert(window.bytes() > 0);
 
-    @memset(staging.slice(), 0);
-    var written: u64 = 0;
-    while (written < buffer.bytes) {
-        const chunk: u64 = @min(staging.bytes, buffer.bytes - written);
-        const destination = cuda_context.DeviceBuffer{
-            .pointer = buffer.pointer + written,
-            .bytes = chunk,
-        };
-        try stream.copy_h_to_d(&destination, staging, chunk);
-        written += chunk;
-    }
-    try stream.synchronize();
-    assert(written == buffer.bytes);
+    const moved = try window.fill(stream, &buffer, 0);
+    assert(moved.bytes == buffer.bytes);
+    assert(moved.barriers == 1);
 }
 
 /// A buffer for the host-side tests: no device memory is touched by `open`,

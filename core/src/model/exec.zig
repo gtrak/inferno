@@ -1352,13 +1352,13 @@ test "an upload that reuses the staging window waits for the copy that reads it"
     try model.init(allocator);
     defer model.deinit();
 
-    const staging = model.state.staging.bytes;
+    const staging = model.state.staging.bytes();
     assert(staging > 0);
-    const window = @max(staging, model.state.bulk_staging.bytes);
+    const window = @max(staging, model.state.bulk_staging.bytes());
     const bytes_len: usize = @intCast(window + 3 * staging);
     // The loop is the branch under test: a request this wide cannot be one copy.
-    assert(bytes_len > model.state.bulk_staging.bytes);
-    assert(bytes_len > model.state.staging.bytes);
+    assert(bytes_len > model.state.bulk_staging.bytes());
+    assert(bytes_len > model.state.staging.bytes());
 
     // A copy long enough (several milliseconds) that the window is rewritten
     // long before the queue reaches the upload under test.

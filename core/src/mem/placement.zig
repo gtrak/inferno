@@ -1645,6 +1645,102 @@ fn policyHotSlabs(preferred: u32, capacity: u32) u32 {
     return @min(preferred, share);
 }
 
+/// VRAM the tier's page mapping costs **after** the fetch pool is sized.
+///
+/// The tier maps its pinned cold cache and its host slots into the context it
+/// already holds, and on this driver that costs 2,097,152 B of the free bytes a
+/// pool is measured against. A pool that spent every free byte took the room
+/// the mapping needed and the tier refused to open.
+pub const pool_mapping_reserve_bytes: u64 = 2 << 20;
+
+/// What the fetch pool's size is a function of: the plan's own workspace term,
+/// one token's route, and the VRAM the driver reports when the tier opens.
+pub const PoolSizing = struct {
+    /// Bytes the driver reports free **beside the arena**, measured at init.
+    /// Only the caller can measure this; nothing here re-derives it.
+    free_bytes: u64,
+    /// One pool slot's stride, from the plan's slab geometry.
+    slab_stride_bytes: u64,
+    /// The workspace term the plan paid for the pool. It is the budget: a pool
+    /// wider than this is a plan that under-reserved.
+    workspace_bytes: u64,
+    /// The plan chose a hot set below what the card holds (`INFERNO_HOT_SLABS`),
+    /// so the VRAM the shrink returned is the bound instead: the workspace is
+    /// already paid out of the hot set's own bytes.
+    hot_split: bool,
+    /// One token's route: the pool is never wider than this many slabs.
+    route_slabs: u32,
+    /// VRAM the tier's page mapping needs afterwards.
+    mapping_reserve_bytes: u64 = pool_mapping_reserve_bytes,
+};
+
+pub const PoolSlotError = error{
+    /// Not one slab fits in the bytes the driver reported.
+    pool_does_not_fit,
+    /// The slots the free VRAM holds are wider than the workspace the plan
+    /// paid: the plan and the card disagree about the pool.
+    pool_over_workspace,
+};
+
+/// Slots the fetch pool gets.
+///
+/// **The one owner of this number.** The plan spells the workspace term the
+/// pool may spend (`RankPlacement.workspace_bytes`, via
+/// `weights/shard.zig`'s `workspace_bytes`), one token's route bounds it, and
+/// this function is the only place the three are turned into a count. Defect
+/// I-043 was `loaded.openTier` deciding the same number a second time from a
+/// second `free_bytes()`, with the two bound by different expressions; the
+/// caller now measures, calls this, and probes one slot at a time to find what
+/// the driver actually hands back.
+pub fn poolSlabsFor(sizing: PoolSizing) PoolSlotError!u32 {
+    assert(sizing.slab_stride_bytes > 0);
+    assert(sizing.route_slabs > 0);
+
+    const fit = sizing.free_bytes / sizing.slab_stride_bytes;
+    const room = if (sizing.free_bytes > sizing.mapping_reserve_bytes)
+        sizing.free_bytes - sizing.mapping_reserve_bytes
+    else
+        0;
+    const wanted = if (sizing.hot_split)
+        room / sizing.slab_stride_bytes
+    else
+        @min(fit, @as(u64, sizing.route_slabs));
+    if (wanted == 0) {
+        return PoolSlotError.pool_does_not_fit;
+    } else {
+        assert(wanted > 0);
+    }
+    const bytes = wanted * sizing.slab_stride_bytes;
+    assert(bytes > 0);
+    if (sizing.hot_split) {
+        // The freed slab bytes are the bound and the driver is the final
+        // authority: a pool that fits `free` still has to be allocatable, which
+        // the caller finds out by asking for it.
+        assert(bytes <= sizing.free_bytes);
+    } else if (bytes > sizing.workspace_bytes) {
+        return PoolSlotError.pool_over_workspace;
+    } else {
+        assert(bytes <= sizing.workspace_bytes);
+    }
+    // A slot count wider than `maxInt(u32)` is not a pool, it is a card that
+    // does not exist; the cast is checked by the assert above (bytes fit in the
+    // workspace or the free bytes, both of which are u64 byte counts).
+    if (wanted > std.math.maxInt(u32)) {
+        return PoolSlotError.pool_over_workspace;
+    } else {
+        assert(wanted <= std.math.maxInt(u32));
+    }
+    return @intCast(wanted);
+}
+
+/// Bytes those slots hold, which is the pool the arena is opened beside.
+pub fn poolBytesFor(sizing: PoolSizing) PoolSlotError!u64 {
+    const slots = try poolSlabsFor(sizing);
+    assert(slots > 0);
+
+    return @as(u64, slots) * sizing.slab_stride_bytes;
+}
+
 /// The operator's slab count, or every slab that fits; never zero.
 fn chosenHotSlabs(requested: u32, capacity: u32) PlacementError!u32 {
     assert(expert_slabs_per_rank > 0);
@@ -3636,4 +3732,110 @@ test "the phase arena's region is the packing when aliasing is on, the sum when 
             planned.total - forward_arena_module.perToken(geo, 10, tokens) * tokens,
         },
     );
+}
+
+test "the pool's slot count is one formula, and it is the loader's own" {
+    // **The anti-drift pin for I-043.** `loaded.openTier` computed this count
+    // inline from a second `free_bytes()`; the expression it used is written
+    // out here as `expected`, and the grid asserts the plan's function agrees
+    // with it on every shape. A move that changed a number - the pool's bytes,
+    // which the arena is opened beside - fails here rather than at a load.
+    const stride: u64 = 2_768_896;
+    const workspace: u64 = 88 << 20;
+    const frees = [_]u64{
+        0,
+        stride - 1,
+        stride,
+        10 * stride,
+        19 * stride,
+        19 * stride + 7,
+        25 * stride,
+        40 * stride,
+        workspace,
+        300 << 20,
+    };
+    // A control that reaches the workspace refusal: 10 slots of this stride are
+    // wider than a 20 MiB workspace.
+    try std.testing.expectError(
+        PoolSlotError.pool_over_workspace,
+        poolSlabsFor(.{
+            .free_bytes = 4096 << 20,
+            .slab_stride_bytes = stride,
+            .workspace_bytes = 20 << 20,
+            .hot_split = false,
+            .route_slabs = 10,
+        }),
+    );
+    for (frees) |free| {
+        for ([_]bool{ false, true }) |split| {
+            for ([_]u32{ 1, 10, 32 }) |route| {
+                const sizing = PoolSizing{
+                    .free_bytes = free,
+                    .slab_stride_bytes = stride,
+                    .workspace_bytes = workspace,
+                    .hot_split = split,
+                    .route_slabs = route,
+                };
+                const fit = free / stride;
+                const room = if (free > pool_mapping_reserve_bytes)
+                    free - pool_mapping_reserve_bytes
+                else
+                    0;
+                const expected = if (split) room / stride else @min(fit, route);
+                if (expected == 0) {
+                    try std.testing.expectError(
+                        PoolSlotError.pool_does_not_fit,
+                        poolSlabsFor(sizing),
+                    );
+                } else {
+                    const slots = try poolSlabsFor(sizing);
+                    try std.testing.expectEqual(@as(u32, @intCast(expected)), slots);
+                    // The pool's bytes are its slots times the stride, and they
+                    // are what the arena is opened beside: the equality the
+                    // duplicate formula made impossible to state.
+                    try std.testing.expectEqual(
+                        @as(u64, @intCast(expected)) * stride,
+                        try poolBytesFor(sizing),
+                    );
+                    if (!split) {
+                        try std.testing.expect(
+                            (try poolBytesFor(sizing)) <= workspace,
+                        );
+                        try std.testing.expect(slots <= route);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the shipped pool is one route of slabs inside the loader's workspace" {
+    const stride = expertSlabStrideBytes();
+    const sizing = PoolSizing{
+        .free_bytes = 4096 << 20,
+        .slab_stride_bytes = stride,
+        .workspace_bytes = 88 << 20,
+        .hot_split = false,
+        .route_slabs = num_experts_per_tok,
+    };
+    // One token's route is 10 of 512 experts, and the pool is one route wide.
+    try std.testing.expectEqual(@as(u32, 10), try poolSlabsFor(sizing));
+    try std.testing.expectEqual(
+        @as(u64, 10) * stride,
+        try poolBytesFor(sizing),
+    );
+    try std.testing.expect((try poolBytesFor(sizing)) <= (88 << 20));
+    // The mapping reserve is the 2 MiB the tier's pinned slab costs on this
+    // driver, and it is subtracted before the split's pool is counted.
+    try std.testing.expectEqual(@as(u64, 2 << 20), pool_mapping_reserve_bytes);
+    const split = PoolSizing{
+        .free_bytes = 4096 << 20,
+        .slab_stride_bytes = stride,
+        .workspace_bytes = 88 << 20,
+        .hot_split = true,
+        .route_slabs = 10,
+    };
+    const split_slots: u64 = ((4096 << 20) - pool_mapping_reserve_bytes) / stride;
+    try std.testing.expectEqual(@as(u32, @intCast(split_slots)), try poolSlabsFor(split));
+    try std.testing.expect((try poolBytesFor(split)) <= (4096 << 20));
 }
