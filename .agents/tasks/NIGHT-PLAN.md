@@ -72,6 +72,35 @@ requantizes NVFP4 weights to Q8_1. Our weights are already NVFP4, so the FP4-nat
 on sm_120 is **unverified**, which is why `brief-fp4-native.md` opens with a 30-minute microbench and
 explicitly says *stop and fall back to int8* if the FP4 kind is emulated.
 
+## Basalt parity matrix — the scoreboard is THEIR shapes and THEIR config
+
+An optimisation that moves our number on our shape, while we lose on theirs, is not progress. Basalt's own
+files (`/home/gary/opt/basalt`) give the config to match:
+
+| axis | basalt | ours today | owed |
+|---|---|---|---|
+| prefill, 16,384-token chunk | **5,500 t/s** | **1,916** (quotable) | the headline gap |
+| pp16k (435 µs/token) | **2,298 t/s** | **never measured at this shape** | measure it |
+| decode, batch 1 | **102 / 192 / 113 t/s** (prose/struct/conv) | **never measured in this campaign** | measure it |
+| decode with `--spec 8 --suffix-draft 8` | ~250–500 effective | no speculation at all | the second lever |
+| layer split | **`--layer-split 9,21,35`** → 9 / 12 / 14 / 13 | 12/12/12/12 | **free experiment: use their ranges** |
+| resident experts | `--resident-experts`, `BASALT_RESIDENT_GIB=44` | tier 6,144 slabs, 480 hot | compare residency policies |
+| KV | 262 k, fp16, 6.44 GB | same | parity |
+| precision | `DQ8` — NVFP4 requantized to **Q8_1 int8** | bf16 MMA (88 % of bf16 peak) | `brief-fp4-native.md` |
+| quality bar | KLD ≤ 0.05568 | **0.05493** (T=512) | we are stricter, and should say so |
+
+**Three obligations that follow from this table:**
+1. **Try basalt's ranges (9/12/14/13).** Our balance attempt (12/12/11/13) lost by 0.6 % to the pool
+   cliff, but theirs was tuned against a residency policy we don't share. It is a five-minute arm and it
+   is a competitor's answer key.
+2. **Measure pp16k and decode.** We have quoted neither. A prefill chunk number is not a prompt-processing
+   number and it says nothing about decode — and decode is where speculation multiplies, which is the
+   only place we have no lever at all.
+3. **State precision when comparing.** Basalt's 5,500 runs `DQ8` (int8/MXFP8 ladder); ours runs bf16 at
+   0.05493 against their 0.05568 bar. We are paying ~2× in MMA rate for quality they did not pay for — so
+   either we match their precision (`brief-fp4-native.md`, which is *better* than theirs if it lands) or we
+   win at a quality level they cannot reach. Both are defensible claims; conflating them is not.
+
 ## Non-negotiables
 
 - One engine process at a time; `tools/gpu-lock.sh` for every wall; never build/test/bench during a
