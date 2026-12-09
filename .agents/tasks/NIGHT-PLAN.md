@@ -72,3 +72,76 @@ unchanged (25,058.1 ms → 654 t/s), so nothing in the throughput story needs re
 - Commit each green step immediately; an uncommitted tree is worth nothing if a lane is cut off.
 - **Never quote a number measured on a forward whose output is not proven reproducible.** That is the
   lesson of tonight, and it outranks any wall.
+
+## Result — step 2, the layer-split walk and activation handoff (2026-12-09)
+
+**Pipelined, not the prototype.** The serial handoff was built first (`43953a5`) and measured, then
+replaced by a point-to-point signal per edge (`ba9d534`): `publish`/`awaitPublished` orders the
+producer's write against the consumer's copy, and `markCopied`/`awaitCopied` stops the producer
+overwriting the buffer the consumer is still reading out of. It is a four-deep pipeline whose depth
+is one slice of lookahead per edge, which is all a linear chain needs.
+
+**The identity gate is byte-exact.** `host/tests/real_layer_split.rs`: the replica plan's 66-row
+logits window over a **4,096-token chunk** against the four-stage split's — 16,389,120 f32 compared
+as bits, 0 differ, all four ranks reporting their own twelve layers and the head rank reporting the
+single-device top-1 (248046). 149.3 s, run by hand (`INFERNO_SHARD_LOAD=1 INFERNO_LAYER_SPLIT=1
+INFERNO_CHUNK_TOKENS=4096`) and registered in `tools/real_checkpoint_gate.py`'s `NAMED_SKIP` like
+`real_tp4_dense`. `tools/gate.sh` → `== gate passed (tier FULL)` on the final commit.
+
+**Per-rank memory at a 16,384-token chunk with a 4,096-token walk** (the load print, measured):
+
+| term | per rank |
+|---|---:|
+| KV (3 indexed layers of its 12) | 100,663,296 B |
+| state (indexer + 9 GDN recurrent + mRoPE + the arena) | 2,976,808,960 B |
+| **reserved tail of the arena** | **3,077,472,256 B** |
+| of which the forward arena at the 4,096-token walk | 2,923,208,704 B |
+| dense weights (step 1's plan) | 1.18–1.91 GB |
+| expert tier: 6,144 slabs, 480 hot in the arena + a pool of 3,664–3,928 | ≈ 11.5–12.2 GB |
+
+The pool counts matter more than the total: the design's step 4 asked for ~4,339 slabs of residency
+per rank at m=4, and the arena the micro-batch freed **already gives 4,144–4,408** (hot + pool) on
+each rank. The residency gain that the design priced as step 4 is therefore mostly present at m=4;
+what step 4 still owes is making the *hot* half a useful set rather than 480 slabs of one route.
+
+**UNQUOTABLE directional datapoints** (`tools/wallrun-flags.sh`, warmup 1 / 6 samples,
+`--dense-mode layer-split`; `buff/cache` 56–58 GB):
+
+| arm | serial (barrier) | **pipelined (gates)** | single card, same chunk |
+|---|---:|---:|---:|
+| chunk 4,096, m=1 | 7,758.4 ms = 528 t/s | 7,766.6 ms = **527 t/s** | 9,602.9 ms = 427 t/s (dev wall) |
+| chunk 16,384, m=4 | 24,766.8 ms = 662 t/s | 15,806.1 ms = **1,037 t/s** | 25,008.5 ms = 655 t/s (`12c2730`) |
+
+The m=1 arm is the control: one slice cannot overlap, so the pipelined mechanism must cost nothing —
+0.1 % apart. The m=4 arm is **1.57×** the serial prototype and 1.57× the single card on the same
+chunk. The dev-wall 4k split number being *ahead* of the single card is residency, not compute: rank
+3's tier is warm after warmup (0 cold fetches) where the single card's 2,258-slot pool cannot hold a
+4k chunk's working set. **None of the four numbers above may be quoted**; they are warmup-1 medians.
+
+**What step 5 (full re-measure) must test**, in order:
+1. **The M7 KLD arm at the micro-batch width** — micro-batching is not expected to be bit-identical to
+   a single walk (the NVFP4 router is discontinuous, `plan.md` §7i) and the banded logits API is
+   walk-scoped, so the 4-slice path's numerics are *unverified* by this lane. 100 chunks, `--kld-t
+   512`, bar 0.05546.
+2. **A quotable wall**: `/tmp/wallrun.sh` at 16k for `replica`, `layer-split` m=1 and m=4/m=6, per
+   token, with `buff/cache` quoted beside each.
+3. **Determinism at m=4**: the same chunk twice, byte-compare (the m=1 identity is not evidence for
+   the multi-slice path's scheduling).
+4. **Per-rank fetch attribution** (`INFERNO_FETCH_AUDIT=1`): span/exposed/assembly on each of the
+   four ranks, because the aggregate wire now rises while each link's span falls (design §2.4).
+5. **Whether the last stage is the critical path** — rank 3 carries `lm_head`, the final mixer and a
+   larger dense set; if it is, the design's step 7 (unbalanced 9/12/14/13) is the next lever.
+6. **Decode through the split at batch 1**, which is the design's §4 claim (cross-rank state reads
+   cost nothing there) and is not exercised by anything in this lane.
+
+**Defect classes found by this lane, recorded because they are the shapes that will recur:**
+- the expert tier admitted its hot slabs with the *shard's* slab numbering (`layer * 128 + local`)
+  while a layer split's walk writes `(layer - first) * 512 + expert`, so a rank multiplied another
+  expert's weights and every aggregate number stayed healthy. Fixed in `43953a5` by making the
+  arena-slot decode one function, `arenaSlabPair`.
+- `tools/lane-gate.sh` ran its two `zig build` steps from the repo root, where there is no
+  `build.zig`: both were red with "no build.zig file found" on first use, which is the shape of a
+  gate step that never runs. Fixed in `0fef5de`.
+- `stageIsLast` was briefly defined against `placement.layer_count` (48) rather than the model's own
+  layer count, which the *tiny fixture* walk caught as an assertion failure: the fixture is why the
+  predicate takes `layers` as an argument.
