@@ -1206,7 +1206,7 @@ test "the routed quantisers and both grouped MMAs keep their dtype tags" {
     expectTaggedParameter(launchGroupedGemm, 10, f32);
     expectTaggedParameter(launchGroupedGemmInPlace, 2, typed.Fp4Pair);
     expectTaggedParameter(launchGroupedGemmInPlace, 3, typed.Ue4m3);
-    expectTaggedParameter(launchGroupedGemmInPlace, 10, f32);
+    expectTaggedParameter(launchGroupedGemmInPlace, 11, f32);
     expectTaggedParameter(launchSiluQuantize, 2, f32);
     expectTaggedParameter(launchSiluQuantize, 6, typed.Fp4Pair);
     expectTaggedParameter(launchSiluQuantize, 7, typed.Ue4m3);
@@ -1466,6 +1466,14 @@ pub fn launchGroupedGemm(
 /// per-tensor scale **per expert**, so a batch that serves ten experts carries
 /// ten of them and the launch cannot fold one into a scalar. It multiplies the
 /// epilogue only.
+///
+/// `destination_rows` is the product's row map, or `null` when a gathered row is
+/// its own output row (I-153). The down stage passes the schedule's combine rows
+/// and the kernel writes each live row's product straight at
+/// `destination[row] * output_row_stride`, dropping a row the route marked
+/// `row_invalid` - which is exactly what `launchScatterRows` applied as a second
+/// launch over the same bytes. `moe_grouped_dequant_hmma` takes the same map by
+/// the same convention, so the two down stages place their rows by one rule.
 pub fn launchGroupedGemmInPlace(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -1477,6 +1485,7 @@ pub fn launchGroupedGemmInPlace(
     tile_expert: *const cuda_context.DeviceBuffer,
     tile_row_base: *const cuda_context.DeviceBuffer,
     tile_rows_live: *const cuda_context.DeviceBuffer,
+    destination_rows: ?*const cuda_context.DeviceBuffer,
     output: *const Buffer(f32),
     tiles: u32,
     n_cols: u32,
@@ -1509,6 +1518,10 @@ pub fn launchGroupedGemmInPlace(
     var tile_expert_pointer = tile_expert.pointer;
     var tile_base_pointer = tile_row_base.pointer;
     var tile_live_pointer = tile_rows_live.pointer;
+    // A null row map means "the gathered row is the output row", which the
+    // kernel tests against null: the gate/up stage's rows are already gathered
+    // and the down stage's are the schedule's combine rows.
+    var destination_pointer = if (destination_rows) |rows| rows.pointer else null;
     var output_pointer = output.raw.pointer;
     var columns: i32 = @intCast(n_cols);
     var contraction: i32 = @intCast(k_cols);
@@ -1524,6 +1537,7 @@ pub fn launchGroupedGemmInPlace(
         &tile_expert_pointer,
         &tile_base_pointer,
         &tile_live_pointer,
+        &destination_pointer,
         &output_pointer,
         &columns,
         &contraction,
@@ -5670,6 +5684,7 @@ const InPlaceAb = struct {
                 &rig.tile_expert,
                 &rig.tile_row_base,
                 &rig.tile_rows_live,
+                null,
                 &rig.out_in_place,
                 1,
                 rig.n,
@@ -6588,6 +6603,7 @@ test "the grouped MMA and the row GEMV agree on identical FP4 activations" {
             &tile_expert_buffer,
             &tile_row_base_buffer,
             &tile_live_buffer,
+            null,
             &gate_up,
             tiles,
             expert_intermediate,
@@ -6972,6 +6988,7 @@ test "the grouped down stage writes every gathered row" {
             &tile_expert_buffer,
             &tile_row_base_buffer,
             &tile_live_buffer,
+            null,
             &gate_up,
             tiles,
             expert_intermediate,
@@ -7041,6 +7058,7 @@ test "the grouped down stage writes every gathered row" {
         &tile_expert_buffer,
         &tile_row_base_buffer,
         &tile_live_buffer,
+        null,
         &down_out,
         tiles,
         hidden_size,
@@ -7148,6 +7166,49 @@ test "the grouped down stage writes every gathered row" {
         hidden_size,
         down_out_rows,
     );
+
+    // The epilogue's row map **is** the scatter, and this is where that claim
+    // stops being a comment: the same down product launched again with the
+    // schedule's destination rows must land, byte for byte, where the scatter
+    // launch moved it. A destination row the map does not name must still be
+    // zero, exactly as `expectScatter` requires of the two-launch form, so a
+    // row the route dropped cannot be written by the fused path either.
+    var routed = try allocateElements(f32, @as(u64, down_out_rows) * hidden_size);
+    defer routed.raw.free();
+    try uploadF32(stream, &routed.raw, zeros);
+    try launchGroupedGemmInPlace(
+        &harness.kernels,
+        stream,
+        &down_frag,
+        &down_frag_scale,
+        &weight_tables[2],
+        &scale_tables[2],
+        &scale2_table,
+        &tile_expert_buffer,
+        &tile_row_base_buffer,
+        &tile_live_buffer,
+        &destination_rows,
+        &routed,
+        tiles,
+        hidden_size,
+        expert_intermediate,
+        hidden_size,
+        0,
+    );
+    const routed_host = try allocator.alloc(f32, @as(usize, down_out_rows) * hidden_size);
+    defer allocator.free(routed_host);
+    try downloadSlice(stream, routed_host, &routed.raw);
+    var differing: usize = 0;
+    for (routed_host, scattered_host) |fused, moved| {
+        if (!std.mem.eql(u8, std.mem.asBytes(&fused), std.mem.asBytes(&moved))) {
+            differing += 1;
+        }
+    }
+    std.debug.print(
+        "  I-078 {s:<24} {d} of {d} product words differ from the scatter it replaces\n",
+        .{ "down row map", differing, routed_host.len },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
 }
 
 // ---------------------------------------------------------------------------

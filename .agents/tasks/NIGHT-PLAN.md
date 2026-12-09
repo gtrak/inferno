@@ -130,8 +130,36 @@ files (`/home/gary/opt/basalt`) give the config to match:
    | `bf16` | **shipped default** | 2,298 t/s quotable; digests `3817c4a7752d9132` / `fcb9ded94cf95932` |
    | `gemv` | shipped alternative | pre-ladder path, unchanged |
    | `q8` (int8 Q8_1) | **built, panics** | `prepare-failed: an index was past the end`; owed for basalt parity |
-   | `fp4` (`mxf4nvf4`) | **measured, dead** | kernels 9 % faster, forward 33 % slower (26.0 s vs 19.5 s), +1,546 launches; cause = activation FP4 quantisation |
+   | `fp4` (`mxf4nvf4`) | **KILLED — no wall gain, and it fails quality** | The format is *solved* — `mxf4nvf4` takes the checkpoint's own `ue4m3`/`scale_vec::4X` per-16 scales in place, zero requantisation, 436–438 TF instruction rate — and the wall still does not move. Measured on `f01cb9c`+ the quantiser rework, 6 samples, warm-up 1 (dev): **4,096 tokens 9,118.4 ms `fp4` vs 9,122.6 `bf16` (parity); 16,384 tokens 23,046.1 vs 22,990.0 (0.24 % worse)**. The expert GEMM is 1.88× the bf16 one (993.62 → 530.68 ms/4,096-token forward) and the tile now runs at a small fraction of its own 436 TF issue ceiling because at these shapes the expert path is **fetch-paced, not MMA-paced** (same 4-bit bytes, ~3× the compute: fp4 converts the path from compute-bound to bandwidth-bound). Quantiser rework: `moe_scatter_rows` folded into the down stage's epilogue (465.8 ms device, 1,737 launches at 16 k, **0 of 327,680 product words differ** from the scatter it replaces), 17,346 → 15,835 launches at 4 k, forward −13.5 ms. So the shortfall was never the quantiser's launches. **KLD arm spent anyway (810 s): mean 0.09125 against the 0.05568 bar**, control `bf16` 0.05493 on the same tree, box and protocol — W4A4 activation quantisation costs 0.0363 KLD, matching the 8.90e-2 W4A4 refusal recorded 2026-12-06. `bf16` stays the default. |
    | **`w4a8` (`mxf8f6f4`)** | **KILLED — operand format** | The instruction is native and fast (**218.56 TF**, `QMMA.SF.16832.F32.E4M3.E2M1.E8`), but `ptxas` accepts **only** `scale_vec::1X` + `ue8m0` — one power-of-two scale per 32 — for the mixed family, and the checkpoint carries one `e4m3` per 16 (`weight_scale` `F8_E4M3` `[640,160]` against a `U8` `[640,1280]` weight). No per-16 form, no non-power-of-two form: the `e4m3` mantissa has nowhere to go. The in-place alternative (unscaled `kind::f8f6f4`, `QMMA.16832.F32.E4M3.E2M1`) issues at **110.65 TF** — half — and a per-16 scale needs K split at 16, i.e. **55.3 TF = 1.00× bf16** before the extra epilogue. Reproduce + full matrix: `.agents/tasks/w4a8-format-closure.md`; arm added to `tools/bench/mma_family_rate.cu` |
+
+   **The precision axis is closed, 2026-12-10, by two measurements that point the same way.**
+   (a) *Format is a solved problem*: `kind::mxf4nvf4` `.ue4m3`/`scale_vec::4X` — 16 elements per
+   `e4m3` scale — is the checkpoint's own format, sanctioned (`.scale_vec::4X` exists only for
+   `mxf4nvf4`), read in place with no requantisation, at 436–438 TF. `w4a8` was the one rung whose
+   format did not exist (`mxf8f6f4` admits only 32-element/`ue8m0` scales) and it is now killed by
+   `ptxas` itself (`.agents/tasks/w4a8-format-closure.md`). (b) *Even so the wall does not move*: the
+   format-native rung at 1.88× the GEMM is a wash on wall and fails the KLD bar by 0.0363. So on this
+   machine, at these tile sizes, **precision is not a lever** — the expert path is fetch-paced
+   (`.agents/tasks/split-residency-map.md`) and a faster instruction rate has nothing to convert into.
+   The next gain must come from *which families own the wall*, not from a wider MMA for the experts.
+
+   **Next candidate lever, with numbers (not yet kernel work): dense block-scaled MXFP8.**
+   `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...f32.e4m3.e4m3.f32.ue8m0`
+   issues at **218.56 TF** in our own probe (`tools/bench/mma_family_rate.cu`, medians of 7, one card)
+   against the plain `m16n8k32.e4m3.e4m3` the dense path uses today at **110.91 TF** — 2× for the same
+   operands, with **no mantissa requantisation**: our dense weights are *already* `e4m3`, and the only
+   load-time work is one `ue8m0` scale per 32 elements (MXFP8's own definition, an exponent, no
+   rounding of the values). Dense is ~22 % of the single-card budget (`Q8_1` GEMV 12.4 % + dense GEMM
+   families), so a 2× on that family is worth more than a 3.9× on a family the fetch already paces.
+   The instruction is verified present on `sm_120a` (`bench/fp4-mma-probe.txt`); the kernel is untouched.
+
+   **SM120 envelope, for whoever builds that tile** (reference: lna-lab's sm120-architecture note, and
+   our own measurements agree): 99 KB of shared per SM, **49 KB per block is the 2-blocks/SM budget**,
+   which is exactly why the dequant expert tile sits at 45,056 B and hyper was cut 90,660 → 43,300 B.
+   There is no `tcgen05`/TMEM/UMMA on `sm_120`; every operand goes through `ldmatrix`/`ld.shared` into
+   registers, which is why this file's own decomposition prices the operand path at 28 % and calls it
+   the architecture's, not a tiling defect.
 
 ## Why a new engine is worth it (the claim, not the cost of entry)
 

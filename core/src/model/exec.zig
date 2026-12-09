@@ -6687,6 +6687,7 @@ pub const Model = struct {
                 &tile_expert,
                 &tile_row_base,
                 &tile_rows_live,
+                null,
                 &self.state.moe_gate_up,
                 schedule.tiles,
                 intermediate,
@@ -6705,6 +6706,12 @@ pub const Model = struct {
             &self.state.moe_down_frag,
             &self.state.moe_down_scale,
         );
+        // The down stage writes its gathered rows **straight at the combine
+        // rows** the route gave them (`destination_rows`), which is what
+        // `launchScatterRows` used to do as a second launch over the same
+        // bytes: `moe_scatter_rows` was 465.8 ms of a 16,384-token forward and
+        // a pure move, so the row map applies in the epilogue exactly as it does
+        // in the dequantising down stage (`moe_grouped_dequant_hmma`).
         try moe.launchGroupedGemmInPlace(
             &self.moe_kernels,
             stream,
@@ -6716,23 +6723,13 @@ pub const Model = struct {
             &tile_expert,
             &tile_row_base,
             &tile_rows_live,
-            &self.state.moe_down_out,
+            &destination_rows,
+            &self.state.moe_expert_out,
             schedule.tiles,
             hidden,
             intermediate,
             hidden,
             0,
-        );
-        // The grouped epilogue wrote gathered rows; the combine reads by
-        // (row, token). This is where the two orders meet.
-        try moe.launchScatterRows(
-            &self.moe_kernels,
-            stream,
-            &self.state.moe_down_out,
-            &destination_rows,
-            schedule.rows,
-            hidden,
-            &self.state.moe_expert_out,
         );
     }
 

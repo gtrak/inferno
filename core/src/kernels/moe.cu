@@ -921,6 +921,7 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const int *__restrict__ tile_expert,
                          const int *__restrict__ tile_row_base,
                          const int *__restrict__ tile_rows_live,
+                         const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
                          int c_row_stride, int c_first, int tiles) {
     __shared__ uint32_t b_stage[stages][b_stage_words];
@@ -1020,7 +1021,27 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
     if (rows_live <= 0) {
         return;
     }
-    const int row_low = row_base + lane / 4;
+    const int row_low_gathered = row_base + lane / 4;
+    const int row_high_gathered = row_low_gathered + 8;
+    // `destination` is the product's row map, or null when a gathered row is its
+    // own output row: the down stage's rows go to the combine rows the route
+    // gave them, which is what `moe_scatter_rows` used to do in a second launch.
+    // The same bytes at the same address - the scatter is a pure move - and a
+    // row the route marked `row_invalid` is dropped exactly as the scatter
+    // dropped it. The convention is `moe_grouped_dequant_hmma`'s, so the two
+    // down stages place their rows by one rule.
+    const uint32_t row_low_target =
+        lane / 4 < rows_live
+            ? (destination == nullptr
+                   ? static_cast<uint32_t>(row_low_gathered)
+                   : destination[row_low_gathered])
+            : row_invalid;
+    const uint32_t row_high_target =
+        lane / 4 + 8 < rows_live
+            ? (destination == nullptr
+                   ? static_cast<uint32_t>(row_high_gathered)
+                   : destination[row_high_gathered])
+            : row_invalid;
     const int column = blockIdx.x * tile_n + 2 * (lane % 4);
     for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
         const int n = column + n_tile * omma_n;
@@ -1030,17 +1051,19 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
         // each lands `c_first` elements into a `2 * intermediate`-wide row.
         // They address the write, not the product: every accumulator above is
         // reached in the same k order.
-        if (lane / 4 < rows_live) {
-            float *destination = c +
-                static_cast<int64_t>(row_low) * c_row_stride + c_first + n;
-            destination[0] = acc[n_tile][0] * scale2;
-            destination[1] = acc[n_tile][1] * scale2;
+        if (row_low_target != row_invalid) {
+            float *out =
+                c + static_cast<int64_t>(row_low_target) * c_row_stride +
+                c_first + n;
+            out[0] = acc[n_tile][0] * scale2;
+            out[1] = acc[n_tile][1] * scale2;
         }
-        if (lane / 4 + 8 < rows_live) {
-            float *destination = c +
-                static_cast<int64_t>(row_low + 8) * c_row_stride + c_first + n;
-            destination[0] = acc[n_tile][2] * scale2;
-            destination[1] = acc[n_tile][3] * scale2;
+        if (row_high_target != row_invalid) {
+            float *out =
+                c + static_cast<int64_t>(row_high_target) * c_row_stride +
+                c_first + n;
+            out[0] = acc[n_tile][2] * scale2;
+            out[1] = acc[n_tile][3] * scale2;
         }
     }
 }
