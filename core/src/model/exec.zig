@@ -1581,14 +1581,15 @@ pub const Stage = struct {
 /// Whether a walk is the deployment's **first** stage, which is the one that
 /// gathers the embedding and has nothing to receive.
 ///
-/// Derived from the state's scope rather than stored: the ranges tile from layer
-/// 0, so "owns layer 0" is exactly "`scope.first == 0`", and a whole-model scope
-/// is both the first and the last stage - which is what makes the single-rank
-/// path the same code as the default one.
+/// Derived from the state's scope rather than stored, through the placement's
+/// own spelling (`placement.rangeIsFirstStage`): a whole-model scope is both the
+/// first and the last stage, which is what makes the single-rank path the same
+/// code as the default one.
 pub fn stageIsFirst(scope: state_module.Scope) bool {
     assert(scope.count > 0);
+    assert(scope.first + scope.count <= placement.layer_count);
 
-    return scope.first == 0;
+    return placement.rangeIsFirstStage(scopeRange(scope));
 }
 
 /// Whether a walk is the deployment's **last** stage, which is the one that runs
@@ -1597,8 +1598,17 @@ pub fn stageIsLast(scope: state_module.Scope, layers: u32) bool {
     assert(scope.count > 0);
     assert(layers > 0);
     assert(scope.first + scope.count <= layers);
+    assert(layers == placement.layer_count);
 
-    return scope.first + scope.count == layers;
+    return placement.rangeIsLastStage(scopeRange(scope));
+}
+
+/// The scope as the placement spells a range: one conversion, because the state
+/// carves a `Scope` and the placement sizes a `LayerRange`.
+fn scopeRange(scope: state_module.Scope) placement.LayerRange {
+    assert(scope.count > 0);
+
+    return .{ .first = scope.first, .count = scope.count };
 }
 
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.

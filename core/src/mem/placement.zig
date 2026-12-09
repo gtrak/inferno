@@ -1156,6 +1156,32 @@ pub const LayerRange = struct {
     }
 };
 
+/// Whether a walk over `range` is the deployment's **first stage**: the one that
+/// gathers the embedding and has nothing to receive.
+///
+/// The ranges tile `[0, layer_count)`, so "owns layer 0" is exactly "starts at
+/// 0". A whole-model range - every deployment that is not a layer split, one
+/// rank included - is therefore both the first and the last stage, which is why
+/// such a walk runs the embedding, the layers, the mixer and the head exactly as
+/// it always did (`exec.forwardSlice` / `forwardLayers` / `forward` branch on
+/// these two and take the same path they took before the split existed).
+pub fn rangeIsFirstStage(range: LayerRange) bool {
+    assert(range.count > 0);
+    assert(range.last() <= layer_count);
+
+    return range.first == 0;
+}
+
+/// Whether a walk over `range` is the deployment's **last stage**: the one that
+/// runs the final mixer and the head, because the tail consumes the residual it
+/// produces. See `rangeIsFirstStage` for why the whole-model range is both.
+pub fn rangeIsLastStage(range: LayerRange) bool {
+    assert(range.count > 0);
+    assert(range.last() <= layer_count);
+
+    return range.last() == layer_count;
+}
+
 /// What one layer's attention slot runs: the checkpoint's `layer_types`, whose
 /// only two values this engine implements.
 pub const LayerKind = enum { linear_attention, indexed_attention };
@@ -2199,6 +2225,34 @@ test "a layer split's reservation at 16k with a 4,096-token walk, and the handof
         4 * handoff,
         forward_arena_module.bytesOf(geo, .hyper, 16_384, combineRows(.slot)),
     );
+}
+
+test "a whole-model range is both the first and the last stage, so one rank runs the whole forward" {
+    // The layer split's two stage predicates are derived from the range, not
+    // stored: `first == 0` and `last == layer_count`. The deployment this has to
+    // leave untouched is the single-rank one - "RANKS=1" - which walks the whole
+    // model in one scope: it must be **both** stages, so the embedding, the
+    // mixer and the head all run and no stage handoff is ever attached. If either
+    // predicate said no, the split's path would silently drop the embedding or
+    // the head from every replica run.
+    try std.testing.expect(rangeIsFirstStage(whole_range));
+    try std.testing.expect(rangeIsLastStage(whole_range));
+    // The four ranges of a layer split: exactly one is the first stage, exactly
+    // one is the last, and the two middle ones are neither.
+    var firsts: u32 = 0;
+    var lasts: u32 = 0;
+    for (0..rank_count) |index| {
+        const range = layersOf(@intCast(index));
+        if (rangeIsFirstStage(range)) firsts += 1;
+        if (rangeIsLastStage(range)) lasts += 1;
+        // A middle range never runs the embedding, the mixer or the head, which
+        // is the half of the predicate that costs VRAM: `lm_head` is 1.27 GB and
+        // the mixer three tensors of `[hidden, 10240]`.
+        if (index != 0) try std.testing.expect(!rangeIsFirstStage(range));
+        if (index + 1 != rank_count) try std.testing.expect(!rangeIsLastStage(range));
+    }
+    try std.testing.expectEqual(@as(u32, 1), firsts);
+    try std.testing.expectEqual(@as(u32, 1), lasts);
 }
 
 test "expert_parallel is the replica dense layout with the expert-id combine" {
