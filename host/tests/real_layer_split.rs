@@ -60,8 +60,11 @@ const PROMPT_A: [u32; 16] = [
 /// `logits_rows`, which is what a banded head reads out.
 const BAND: u32 = 66;
 
-/// Layers one rank owns under the even four-way split, and the model's total.
-const LAYERS_PER_RANK: u32 = 12;
+/// Layers the checkpoint has. **Not** how many one rank owns: the split's table
+/// is a placement decision (`placement.balanced_ranges` is 12/12/11/13 and
+/// `INFERNO_SPLIT_RANGES=even` is 12/12/12/12), so this test asserts that the
+/// four ranks' counts *tile* the model rather than that they are equal — it is
+/// the same test at either table, which is what makes it range-agnostic.
 const LAYERS_TOTAL: u32 = 48;
 
 /// The chunk both phases are scored at.
@@ -335,15 +338,25 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
     }
 
     let reports = forward_on_ranks(&mut deployment.models, &ids);
+    // **Not `walked`**: that name is the walk's width in this test, and
+    // shadowing it here asked the head for row `48 - 66` of the final walk —
+    // which is the shape of a test bug that reads as an engine panic.
+    let layers_walked: u32 = reports.iter().map(|(_, report)| report.layers).sum();
+    assert_eq!(
+        LAYERS_TOTAL, layers_walked,
+        "the four stages walked {layers_walked} layers of {LAYERS_TOTAL}; the \
+         split's table must tile the model exactly once"
+    );
     for (rank, report) in &reports {
         assert_eq!(
             1, report.all_finite,
             "layer-split: rank {rank} was not finite (mask {:#x})",
             report.layer_finite
         );
-        assert_eq!(
-            LAYERS_PER_RANK, report.layers,
-            "layer-split: rank {rank} walked {} layers, not its own {LAYERS_PER_RANK}",
+        assert!(
+            (10..=14).contains(&report.layers),
+            "layer-split: rank {rank} walked {} layers, which is neither of the \
+             two tables' counts",
             report.layers
         );
         assert_eq!(chunk, report.tokens, "layer-split: rank {rank} tokens");

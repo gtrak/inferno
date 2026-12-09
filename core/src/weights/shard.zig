@@ -1812,6 +1812,26 @@ pub fn plan(
     assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
 
     const subject = &loaded.manifest;
+    // **Which layers each rank owns is a placement decision, and it is made
+    // before anything is sized.** The two tables place different weights on
+    // different cards, so this is read first and stated at load: the walk, the
+    // state carve, the arena and the expert tier all read it through
+    // `placement.layersOf`.
+    const ranges = try placement.selectSplitRanges();
+    if (mode == .layer_split) {
+        const table = placement.splitRangesOf(ranges);
+        std.debug.print(
+            "shard plan: layer ranges {s}: {d}/{d}/{d}/{d} layers by rank " ++
+                "(INFERNO_SPLIT_RANGES=balanced|even selects)\n",
+            .{
+                @tagName(ranges),
+                table[0].count,
+                table[1].count,
+                table[2].count,
+                table[3].count,
+            },
+        );
+    }
     const hot_request = try hotSlabRequest();
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();

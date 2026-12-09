@@ -1234,20 +1234,119 @@ pub fn layerKindAt(layer: u32) LayerKind {
         .linear_attention;
 }
 
-/// The one spelling of "which layers rank `r` owns": an even split, with the
-/// remainder given to the earliest ranks so the ranges tile with no gap. For
-/// this checkpoint's 48 layers over 4 ranks that is 12/12/12/12.
+/// The two layer tables a layer split may run, as one type: **which layers rank
+/// `r` owns is a placement decision, and the two tables are different
+/// placements, not a spelling of one.**
+pub const SplitRanges = enum {
+    /// **Cost-balanced**, and the default: 12/12/11/13. The even table gives
+    /// every rank the same *layer count*, and that is not the same as the same
+    /// *cost*: on this machine a stage's cost is dominated by how much of its
+    /// expert tier fits, so 12 layers whose working set is just over the pool
+    /// cost nearly twice as much as 12 whose set just fits (the measured
+    /// per-stage compute at chunk 16,384 / walk 2,048 was 6,003 / 5,675 / 6,235 /
+    /// 5,525 ms for ranks 0-3, with 0 / 1,037 / 2,748 / 0 cold fetches).
+    /// Moving **one** of rank 2's layers to rank 3 - the cheapest stage, which
+    /// fetches nothing - is what those numbers say: 6,235 x 11/12 = 5,715 and
+    /// 5,525 x 13/12 = 5,985, which puts every stage under the old maximum.
+    /// A *second* layer moves the maximum to rank 3 (6,445 ms), so one is the
+    /// arithmetic and not a taste.
+    balanced,
+    /// The even 12/12/12/12 table `DESIGN-layer-split.md` §2 assumed, kept
+    /// selectable because it is what the depth table's "before" columns and the
+    /// landed identity arms were measured on - a table is a measurement input,
+    /// and one that can only be replaced cannot be compared.
+    even,
+};
+
+/// How many layers each rank owns, per table. Both **tile** `[0,
+/// layer_count)`: rank `r`'s end is rank `r+1`'s start and the last rank's end
+/// is the last layer, or the walk loads a layer twice (double VRAM) or not at all
+/// (a forward reading unbound bytes).
+pub const balanced_ranges = [rank_count]LayerRange{
+    .{ .first = 0, .count = 12 }, // layers 0..11, 3 indexed
+    .{ .first = 12, .count = 12 }, // layers 12..23, 3 indexed
+    .{ .first = 24, .count = 11 }, // layers 24..34, 2 indexed, 9 linear
+    .{ .first = 35, .count = 13 }, // layers 35..47, 4 indexed, 9 linear
+};
+
+/// The even split, with the remainder given to the earliest ranks.
+pub const even_ranges = [rank_count]LayerRange{
+    .{ .first = 0, .count = 12 },
+    .{ .first = 12, .count = 12 },
+    .{ .first = 24, .count = 12 },
+    .{ .first = 36, .count = 12 },
+};
+
+/// The table this process plans with, resolved once from
+/// `INFERNO_SPLIT_RANGES` at load (`selectSplitRanges`) and read by every
+/// `layersOf` call after it.
+///
+/// Process-wide rather than a parameter because the range is **one** decision
+/// with many readers - the weight walk, the state carve, the pipeline's stage
+/// check and the placement's own sizing all ask `layersOf` - and a second
+/// spelling of it is how a plan that loads twelve layers meets a forward that
+/// walks thirteen. `selectSplitRanges` is the one writer.
+var split_ranges: SplitRanges = .balanced;
+
+/// The table in force.
+pub fn currentSplitRanges() SplitRanges {
+    assert(@intFromEnum(split_ranges) <= @intFromEnum(SplitRanges.even));
+
+    return split_ranges;
+}
+
+/// The four ranges of `mode`, with the tiling checked rather than assumed.
+pub fn splitRangesOf(mode: SplitRanges) [rank_count]LayerRange {
+    const table = switch (mode) {
+        .balanced => balanced_ranges,
+        .even => even_ranges,
+    };
+    var next: u32 = 0;
+    for (table) |range| {
+        assert(range.count > 0);
+        assert(range.first == next);
+        next = range.last();
+    }
+    assert(next == layer_count);
+    return table;
+}
+
+/// Reads `INFERNO_SPLIT_RANGES` (`balanced` or `even`) and makes it the table
+/// this process plans with. Unset is `balanced`; a malformed value is a refusal,
+/// never a silent default, because the two tables place **different weights on
+/// different cards** and a typo would silently serve the other one.
+pub fn selectSplitRanges() SplitRangesError!SplitRanges {
+    const text = std.posix.getenv("INFERNO_SPLIT_RANGES") orelse {
+        split_ranges = .balanced;
+        return .balanced;
+    };
+    const mode = if (std.mem.eql(u8, text, "balanced"))
+        SplitRanges.balanced
+    else if (std.mem.eql(u8, text, "even"))
+        SplitRanges.even
+    else
+        return SplitRangesError.SplitRangesOverrideInvalid;
+    split_ranges = mode;
+    assert(currentSplitRanges() == mode);
+    return mode;
+}
+
+pub const SplitRangesError = error{SplitRangesOverrideInvalid};
+
+/// Overrides the table for a test; `null` returns to the module default.
+pub fn setSplitRangesForTest(mode: ?SplitRanges) void {
+    split_ranges = mode orelse .balanced;
+}
+
+/// The one spelling of "which layers rank `r` owns", from the table in force.
 pub fn layersOf(rank: u32) LayerRange {
     assert(rank < rank_count);
     assert(layer_count >= rank_count);
 
-    const base = layer_count / rank_count;
-    const extra = layer_count % rank_count;
-    const first = base * rank + @min(rank, extra);
-    const count = base + (if (rank < extra) @as(u32, 1) else 0);
-    assert(count > 0);
-    assert(first + count <= layer_count);
-    return .{ .first = first, .count = count };
+    const range = splitRangesOf(split_ranges)[rank];
+    assert(range.count > 0);
+    assert(range.last() <= layer_count);
+    return range;
 }
 
 /// KV bytes one rank holds at `context_tokens` **for the layers it owns**: the
@@ -2194,51 +2293,75 @@ test "replica mode moves the dense bytes onto every rank, nothing else" {
     try std.testing.expect(DenseMode.fromCode(4) == null);
 }
 
-test "the layer split's four ranges tile every layer and every expert" {
+test "both layer tables tile every layer and every expert" {
     // Step 1 of the layer split is ownership; this is the property the rest of
     // it rests on. The ranges must **tile** `[0, 48)` - rank r's end is rank
     // r+1's start, and the last is the checkpoint's last layer - or the walk
     // loads a layer on two ranks (double VRAM) or on none (a forward that
-    // reads unbound bytes).
-    var next: u32 = 0;
-    var indexed_total: u32 = 0;
-    var linear_total: u32 = 0;
-    for (0..rank_count) |index| {
-        const range = layersOf(@intCast(index));
-        try std.testing.expectEqual(next, range.first);
-        try std.testing.expectEqual(layer_count / rank_count, range.count);
-        next = range.last();
-        indexed_total += range.countOf(.indexed_attention);
-        linear_total += range.countOf(.linear_attention);
-        // Each rank owns every expert of its own layers, and the count is the
-        // shard's 6,144 by `12 x 512 == 48 x 128`. Nothing sized from the slab
-        // count moves, which is why the tier arithmetic is untouched.
-        try std.testing.expectEqual(
-            expert_slabs_per_rank,
-            expertSlabsPerRankFor(.layer_split, range),
-        );
-        try std.testing.expectEqual(
-            range.count * experts_total,
-            expertSlabsPerRankFor(.layer_split, range),
-        );
+    // reads unbound bytes). **Both tables**, because the cost-balanced one is a
+    // different placement and not a spelling of the even one.
+    inline for ([_]SplitRanges{ .balanced, .even }) |mode| {
+        setSplitRangesForTest(mode);
+        const table = splitRangesOf(mode);
+        var next: u32 = 0;
+        var indexed_total: u32 = 0;
+        var linear_total: u32 = 0;
+        var layers_total: u32 = 0;
+        for (0..rank_count) |index| {
+            const range = table[index];
+            try std.testing.expectEqual(next, range.first);
+            next = range.last();
+            layers_total += range.count;
+            indexed_total += range.countOf(.indexed_attention);
+            linear_total += range.countOf(.linear_attention);
+            // Each rank owns every expert of its own layers. `12 x 512` and
+            // `48 x 128` are both 6,144, and the balanced table keeps the
+            // slab count inside a tier's arithmetic: 11-13 layers is 5,632 to
+            // 6,656 slabs, against 6,144 for the even table.
+            try std.testing.expectEqual(
+                range.count * experts_total,
+                expertSlabsPerRankFor(.layer_split, range),
+            );
+        }
+        try std.testing.expectEqual(layer_count, next);
+        try std.testing.expectEqual(layer_count, layers_total);
+        try std.testing.expectEqual(full_attention_layers, indexed_total);
+        try std.testing.expectEqual(gdn_layers, linear_total);
+        // **The even table divides the two kinds evenly; the balanced one cannot
+        // and does not try.** Three indexed layers per rank needs a boundary at
+        // every fourth layer, so any table that moves a single layer gives one
+        // rank four and another two. That is the trade the balanced table makes
+        // deliberately: it balances *measured cost*, and on this machine a
+        // stage's cost is its expert residency, not its layer kinds.
+        if (mode == .even) {
+            for (0..rank_count) |index| {
+                const range = table[index];
+                try std.testing.expectEqual(layer_count / rank_count, range.count);
+                try std.testing.expectEqual(
+                    full_attention_layers / rank_count,
+                    range.countOf(.indexed_attention),
+                );
+                try std.testing.expectEqual(
+                    gdn_layers / rank_count,
+                    range.countOf(.linear_attention),
+                );
+            }
+        } else {
+            try std.testing.expectEqual(@as(u32, 13), table[3].count);
+            try std.testing.expectEqual(@as(u32, 11), table[2].count);
+            try std.testing.expectEqual(@as(u32, 4), table[3].countOf(.indexed_attention));
+            try std.testing.expectEqual(@as(u32, 2), table[2].countOf(.indexed_attention));
+        }
     }
-    try std.testing.expectEqual(layer_count, next);
-    try std.testing.expectEqual(full_attention_layers, indexed_total);
-    try std.testing.expectEqual(gdn_layers, linear_total);
-    // The two kinds are distributed evenly across the ranges (the interval 4
-    // divides a 12-layer range), which is what makes the four ranks' state and
-    // KV equal as well as their layer counts.
-    for (0..rank_count) |index| {
-        const range = layersOf(@intCast(index));
-        try std.testing.expectEqual(
-            full_attention_layers / rank_count,
-            range.countOf(.indexed_attention),
-        );
-        try std.testing.expectEqual(
-            gdn_layers / rank_count,
-            range.countOf(.linear_attention),
-        );
-    }
+    setSplitRangesForTest(null);
+    try std.testing.expectEqual(SplitRanges.balanced, currentSplitRanges());
+    // And `layersOf` reads the table in force, which is what every sizing
+    // function and the walk use: the tables are two placements, so a silicon
+    // default that disagreed with `splitRangesOf` would be a second spelling.
+    try std.testing.expectEqual(balanced_ranges[3].count, layersOf(3).count);
+    setSplitRangesForTest(.even);
+    try std.testing.expectEqual(even_ranges[3].count, layersOf(3).count);
+    setSplitRangesForTest(null);
 }
 
 test "a layer split's per-rank state is its own layers, and the four sum to the whole" {
@@ -2254,12 +2377,12 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
         const range = layersOf(@intCast(index));
         kv_sum += kvBytesPerRankFor(context, range);
         state_sum += layerStateBytesFor(context, range);
-        // Three indexed layers of twelve keep a third of the KV and a third of
-        // the indexer state, and nine linear ones keep three quarters of the
-        // recurrent state: the range is what divides them, not the mode.
-        try std.testing.expectEqual(
-            kvBytesPerRank(context) / rank_count,
-            kvBytesPerRankFor(context, range),
+        // The range is what divides the state, not the mode: no rank holds the
+        // whole schedule, and the four together are exactly it. The **even**
+        // table is the one whose per-rank shares are equal (three indexed
+        // layers each), so that equality is asserted where it is true.
+        try std.testing.expect(
+            kvBytesPerRankFor(context, range) < kvBytesPerRank(context),
         );
         try std.testing.expect(
             layerStateBytesFor(context, range) < layerStateBytes(context),
