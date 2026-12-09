@@ -4141,13 +4141,16 @@ pub const Model = struct {
         self.exec_model.expert_provider = self.forward_provider.?.interfaceSlab();
         assert(self.exec_model.expert_provider != null);
         std.debug.print(
-            "loaded: tier addresses {d} = {d} layers x {d} experts, hot {d} " ++
-                "in the arena, cold {d} from the mapping, pool {d} slots, " ++
-                "pinned {d} B, cold cache {d} slots ({d} B)\n",
+            "loaded: tier addresses {d} = {d} layers x {d} experts " ++
+                "(layers [{d}, {d})), hot {d} in the arena, cold {d} from the " ++
+                "mapping, pool {d} slots, pinned {d} B, cold cache {d} slots " ++
+                "({d} B)\n",
             .{
                 addresses,
-                placement.layer_count,
+                range.count,
                 owners,
+                range.first,
+                range.last(),
                 hot,
                 addresses - hot,
                 pool_slots,
