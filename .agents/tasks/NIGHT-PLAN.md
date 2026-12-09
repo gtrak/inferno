@@ -145,3 +145,109 @@ chunk. The dev-wall 4k split number being *ahead* of the single card is residenc
 - `stageIsLast` was briefly defined against `placement.layer_count` (48) rather than the model's own
   layer count, which the *tiny fixture* walk caught as an assertion failure: the fixture is why the
   predicate takes `layers` as an argument.
+
+## Result — Task A: micro-batching is exact, and it was the licence everything else needed (2026-12-10)
+
+The pipelined split's wall is measured at `m = 4` (a 16,384-token chunk walked as four 4,096-token
+slices) while every quality number this project has was measured at `m = 1`, and §7i records that
+chunked prefill is bit-exact in the state carry but **not** in the logits. So the equivalence was
+owed as a measurement.
+
+`host/tests/real_micro_batch.rs` loads the **replica** plan twice on the same 16,384-token prompt and
+changes exactly one variable — `INFERNO_MICRO_BATCH` (16,384 = one slice, 4,096 = four) — then
+compares the chunk's last 66 logits rows as bits.
+
+**16,389,120 f32 compared as bits: 0 differ, max |d| 0**, top-1 `248046` on both. 237.6 s, one load
+per phase. **Verdict: micro-batching is bit-identical to a single walk.** No KLD arm is owed for
+`m > 1`, and an `m > 1` wall is the model's own bytes. §7i's discontinuity is a property of a *chunk*
+boundary (two forwards) and not of a *walk* boundary inside one forward — which is what the engine's
+own structure promised, since `State.length` is the absolute position and KV/mRoPE/GDN are indexed
+identically either way. The test fails by name if it ever stops being true.
+
+The same run records what `m = 4` costs on **one card**: 2,329.5 µs/token (429 t/s) at `m = 1`
+against 3,719.6 (269 t/s) at `m = 4`, cold fetches 18,220 against 56,590 — the 4× smaller arena hands
+2.1 GB to the tier's pool and a 16k chunk read in four 4k slices fetches each layer's experts four
+times. On one card that is a 1.6× loss. The layer split is what turns the same slices into four
+ranks' worth of concurrency — and, as below, the *pool* is what decides whether it works.
+
+## Result — Task B: the hop is a ring, and the depth was mispriced (2026-12-10)
+
+**What landed.** `collective.Gate` gained a `depth`: `awaitCopied` became `awaitRoom`, which waits
+until fewer than `depth` slices are published and not yet copied — so at `depth = 1` it is exactly the
+landed call and at `depth = N` the producer fills `N` slots before waiting. `state.hyper_ring[k %
+depth]` is the residual (the working `hyper` is slot 0, so `depth = 1` allocates nothing and every
+other deployment is byte for byte unchanged), `placement.hopRingBytes` is a term of
+`stateBytesPerRankFor` so the depth is paid for out of the state reservation *before* the expert pool
+is sized, `INFERNO_HOP_DEPTH` is the arm switch, and a depth that disagrees across ranks, stages or
+the state's own ring is a refusal (the slot index is `slice % depth` on both sides of every edge).
+
+**Correctness.** `real_layer_split` at chunk 4,096/walk 4,096 (151.6 s) and at chunk 16,384/walk
+4,096 with `INFERNO_HOP_DEPTH` = 1 (195.5 s), 2 (181.8 s) and 4: the replica row's own bytes every
+time — 16,389,120 f32, 0 differ, head rank top-1 `248046`. The ring moves the same bytes into the
+same slot, so the identity test is the ring's gate at every depth.
+
+**Depth table** (`tools/wallrun-flags.sh --dense-mode layer-split`, warmup 1 / 6 samples, chunk
+16,384; **UNQUOTABLE**). `hop move / wait` and `compute` are per rank, from the per-rank print, and
+are medians of the sample the counters came from; `wall` is the slowest rank's:
+
+| chunk | walk (m) | depth | wall ms | µs/token | t/s | hop move (per forward) | rank-3 wait | rank-2 compute (cold fetches) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 4,096 | 4,096 (1) | 1 | 7,764 | 1,895 | **528** | — | 6,513 | 2,702 (4,586) |
+| 16,384 | 4,096 (4) | **1** | **15,815** | 965 | **1,036** | **94 ms = 23.5 ms/slice/boundary** | 10,177 | 11,392 (17,905) |
+| 16,384 | 4,096 (4) | 2 | 15,816 | 965 | 1,036 | — | — | — |
+| 16,384 | 4,096 (4) | 4 | 16,130 | 985 | 1,016 | 107–153 ms | 10,415 | 11,400 (17,905) |
+| 16,384 | 2,048 (8) | **1** | **8,554** | 522 | **1,915** | 94 ms | 2,908 | 6,235 (2,748) |
+| 16,384 | 2,048 (8) | 2 | 8,553 | 522 | 1,916 | — | — | — |
+| 16,384 | 2,048 (8) | 4 | 9,001 | 549 | 1,820 | 102–156 ms | 3,326 | 6,712 (4,019) |
+
+The 4,096/m=1 row is the regression control: the landed arm measured **527 t/s** and this binary
+measures 528 at `INFERNO_HOP_DEPTH=1`, i.e. the ring costs nothing when its depth is one.
+
+**Three things the numbers say, in order of how much they change the plan.**
+
+1. **The hop was never the problem, and the depth is not the lever.** The hop's *moving* cost is
+   **94 ms per 16,384-token forward** — 23.5 ms per 4,096-token slice per boundary, which is the
+   design's own 160 MiB / 7.14 GB/s estimate to the millisecond — i.e. **0.6 % of the wall**. What
+   the hop spends its time on is *waiting*: 10.2 s of rank 3's 15.8 s is rank 3 being starved by
+   rank 2. Depth removes exactly the waiting it can (rank 0's 1,145 ms → 0, rank 1's 4,109 → 1,321 at
+   m=4) and leaves the wall where the slowest stage put it.
+2. **A depth-1 edge is already a one-slice-lookahead pipeline, and the machine sits on its bound.**
+   The producer waits for the consumer to have *copied* its slice, i.e. to have *started* it, so
+   `wall ≈ Σ stage compute + (m − 1)·max stage compute`. Predicted from the measured per-stage
+   computes: m=4 15,664 ms against 15,815 measured (+1.0 %); m=8 8,384 against 8,554 (+2.0 %); the
+   4,096/m=1 control 7,652 against 7,764 (+1.5 %). The landed hop was therefore **not** "1.6 of 4
+   stages overlapping": at m=4 the pipeline is within 1 % of what these stage times allow. The
+   brief's 6,100 t/s four-stage bound assumed 383 µs/token of compute per stage; the slow stage
+   actually costs 695 µs/token at a 4,096-token walk (2,848 ms/slice), and that, not the hop, is the
+   distance to the ceiling.
+3. **The bound is one stage's expert tier, and the pool is a cliff.** Rank 2's per-slice compute is
+   2,848 ms of which its MoE lap is 2,400 ms, with **17,905 cold slab fetches per forward** (~47 GB at
+   6.5 GB/s = 7.2 s) against **0** on rank 0 with the same 6,144-slab tier. The four pools differ
+   only by the free VRAM each card had at open (3,482–3,746 slots at walk 4,096) and the working set
+   per slice is up to 6,144 slabs, so a rank whose pool is a few per cent short does not fetch a few
+   per cent more — LRU over a cyclic layer walk makes "just short" cost nearly everything. The ring
+   makes this *worse*, because a slot is 181 pool slabs: at m=8 the ring's 480 MiB/rank took rank 2's
+   cold fetches from 2,748 to 4,019 (+46 %) and the wall from 8,554 to 9,001 ms (−5.2 %).
+4. **Width-down beats depth-up on this machine.** The *same* chunk walked in eight 2,048-token slices
+   is **1,915 t/s** against 1,036 at four 4,096-token slices, because the smaller arena hands
+   ~600 slots back to the pool (3,482 → 4,085–4,348) and the slow stage's cost halves
+   (695 → 380 µs/token; cold fetches 17,905 → 2,748). That is the design's step 4 arriving through
+   the micro-batch knob rather than through a residency policy.
+
+**So the next lever is residency, and the depth ring should stay at 1 until it is fixed.**
+`INFERNO_HOP_DEPTH` defaults to 1; `INFERNO_MICRO_BATCH=2048` at chunk 16,384 is the best arm measured
+here. The ring is kept as the mechanism a *balanced* pipeline will want once the pools stop being the
+bound — the design's step 4 (a usable hot set / a pinned in-place cold cache) and step 7 (an
+unbalanced 9/12/14/13 split so the head rank's tail is not the slowest stage).
+
+**Defect classes this lane found, recorded because they recur:**
+- A hop term that is two different things (moving and waiting) in one counter makes "the pipeline is
+  not overlapping" and "one stage is slow" indistinguishable. `handoff_ns`/`hop_wait_ns` are disjoint
+  now, and the per-rank print is what turned this lane's answer around.
+- `tools/lane-gate.sh --tests <filter>` passes `-Dtest-filter`, which `core/build.zig` does not
+  define: the step fails as "invalid option" rather than running a filtered suite. Not used here;
+  `zig build test` is the real step.
+- Three walls were **voided by perfbench's load-average guard** (`fingerprint changed:
+  load_average.one changed: 1.5 -> 2.3`) because the box's own load was still decaying when the run
+  started. The per-rank lines and the sample medians are still coherent — and every number here is
+  warmup-1 and UNQUOTABLE — but a quotable arm must start on a settled box.
