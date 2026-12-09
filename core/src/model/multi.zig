@@ -72,6 +72,7 @@ const generate = @import("generate.zig");
 const kernel = @import("../hw/kernel.zig");
 const load = @import("load.zig");
 const placement = @import("../mem/placement.zig");
+const slab_address = @import("slab_address.zig");
 const tiny_check = @import("tiny_check.zig");
 const fetch = @import("../kernels/fetch.zig");
 const generated_cubins = @import("generated_cubins");
@@ -81,8 +82,10 @@ const assert = std.debug.assert;
 /// Ranks the engine runs on: one per GPU, straight from the placement.
 pub const rank_count: u32 = placement.rank_count;
 
-/// A slab id that this rank does not own.
-pub const no_slab: u32 = std.math.maxInt(u32);
+/// The one address type this file's tier is indexed by. Re-exported so a
+/// caller that holds a tier says `multi.SlabAddress` and a call that wants a
+/// tier address cannot be handed a shard-numbered `u32`.
+pub const SlabAddress = slab_address.SlabAddress;
 
 /// A slot index that does not exist.
 pub const no_slot: u32 = std.math.maxInt(u32);
@@ -174,39 +177,6 @@ fn cubinBytes(index: u32) []const u8 {
     const bytes = entry.bytes[0..entry.length];
     assert(bytes.len > 0);
     return bytes;
-}
-
-/// The slab id of one of this rank's experts in one layer.
-///
-/// Slab ids are dense over the shard, which is what lets the tier index them
-/// with a plain array instead of a hash table.
-pub fn slabId(layer: u32, expert_in_shard: u32) u32 {
-    assert(layer < placement.layer_count);
-    assert(expert_in_shard < placement.experts_per_rank);
-
-    const id = layer * placement.experts_per_rank + expert_in_shard;
-    assert(id < placement.expert_slabs_per_rank);
-    return id;
-}
-
-/// The layer a slab belongs to.
-pub fn slabLayer(slab: u32) u32 {
-    assert(slab < placement.expert_slabs_per_rank);
-    assert(placement.experts_per_rank > 0);
-
-    const layer = slab / placement.experts_per_rank;
-    assert(layer < placement.layer_count);
-    return layer;
-}
-
-/// The shard-local expert index a slab belongs to.
-pub fn slabExpertInShard(slab: u32) u32 {
-    assert(slab < placement.expert_slabs_per_rank);
-    assert(placement.experts_per_rank > 0);
-
-    const expert = slab % placement.experts_per_rank;
-    assert(expert < placement.experts_per_rank);
-    return expert;
 }
 
 /// The shard-local index of a router expert id, or null when another rank owns
@@ -389,12 +359,13 @@ pub const SlabGeometry = struct {
 
 /// One planned move of the tier: fetch `fetch_slab` from `host_slot` into
 /// `device_slot`, after writing what that slot held back into the same host
-/// slot. `displaced_slab` is `no_slab` when the device slot was still free.
+/// slot. `displaced_slab` is `SlabAddress.none` when the device slot was
+/// still free.
 pub const Move = struct {
-    fetch_slab: u32,
+    fetch_slab: SlabAddress,
     host_slot: u32,
     device_slot: u32,
-    displaced_slab: u32,
+    displaced_slab: SlabAddress,
     /// The fetch lane `prefetch` carried this move on: which stream issued the
     /// copies and whose `landed` event says they are done. Set by `prefetch`,
     /// not by `planLayer` — planning says *what* moves, the pipeline says
@@ -422,7 +393,7 @@ pub const SlabSource = struct {
     /// Fills `image[0..slab_bytes]` with `address`'s checkpoint bytes.
     fill: *const fn (
         user: *anyopaque,
-        address: u32,
+        address: SlabAddress,
         image: []u8,
     ) anyerror!void,
 };
@@ -511,8 +482,9 @@ pub const PinnedColdCache = struct {
     source: SlabSource,
     /// slab address -> cache slot, `no_slot` when the slab is not cached.
     slot_of_slab: []u32,
-    /// cache slot -> slab address, `no_slab` when the slot has never been used.
-    slab_of_slot: []u32,
+    /// cache slot -> slab address, `SlabAddress.none` when the slot has never
+    /// been used.
+    slab_of_slot: []SlabAddress,
     /// LRU chain over the used slots: `previous` towards the most recently used
     /// slot, `next` towards the eviction candidate.
     previous: []u32,
@@ -555,7 +527,7 @@ pub const PinnedColdCache = struct {
         cache.source = source;
         cache.slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         errdefer allocator.free(cache.slot_of_slab);
-        cache.slab_of_slot = try allocator.alloc(u32, slot_count);
+        cache.slab_of_slot = try allocator.alloc(SlabAddress, slot_count);
         errdefer allocator.free(cache.slab_of_slot);
         cache.previous = try allocator.alloc(u32, slot_count);
         errdefer allocator.free(cache.previous);
@@ -566,7 +538,7 @@ pub const PinnedColdCache = struct {
         cache.copied = try allocator.alloc(cuda_context.Event, slot_count);
         errdefer allocator.free(cache.copied);
         @memset(cache.slot_of_slab, no_slot);
-        @memset(cache.slab_of_slot, no_slab);
+        @memset(cache.slab_of_slot, SlabAddress.none);
         @memset(cache.previous, no_slot);
         @memset(cache.next, no_slot);
         @memset(cache.clean, true);
@@ -710,12 +682,12 @@ pub const PinnedColdCache = struct {
     /// returned slot's bytes are the address's checkpoint image until something
     /// else is fetched into it, so a caller that hands them to a copy must call
     /// `noteCopy` before the host can reach this function again.
-    pub fn acquire(cache: *PinnedColdCache, address: u32) !PinnedAcquire {
-        assert(address < cache.geometry.slab_count);
+    pub fn acquire(cache: *PinnedColdCache, address: SlabAddress) !PinnedAcquire {
+        assert(address.inside(cache.geometry.slab_count));
         assert(cache.slot_count > 0);
         assert(cache.slot_of_slab.len == cache.geometry.slab_count);
 
-        const held = cache.slot_of_slab[address];
+        const held = cache.slot_of_slab[address.index()];
         if (held != no_slot) {
             assert(held < cache.slot_count);
             assert(cache.slab_of_slot[held] == address);
@@ -736,16 +708,16 @@ pub const PinnedColdCache = struct {
         try cache.source.fill(cache.source.user, address, cache.hostBytes(slot));
         cache.fill_ns += timer.read();
         const displaced = cache.slab_of_slot[slot];
-        if (displaced != no_slab) {
-            assert(cache.slot_of_slab[displaced] == slot);
-            cache.slot_of_slab[displaced] = no_slot;
+        if (displaced != SlabAddress.none) {
+            assert(cache.slot_of_slab[displaced.index()] == slot);
+            cache.slot_of_slab[displaced.index()] = no_slot;
             cache.evictions += 1;
             cache.unlink(slot);
         } else {
             assert(cache.used <= cache.slot_count);
         }
         cache.slab_of_slot[slot] = address;
-        cache.slot_of_slab[address] = slot;
+        cache.slot_of_slab[address.index()] = slot;
         cache.pushHead(slot);
         cache.misses += 1;
         assert(cache.slab_of_slot[slot] == address);
@@ -774,7 +746,7 @@ pub const PinnedColdCache = struct {
     /// Moves a used slot to the most recently used end of the chain.
     fn touch(cache: *PinnedColdCache, slot: u32) void {
         assert(slot < cache.slot_count);
-        assert(cache.slab_of_slot[slot] != no_slab);
+        assert(cache.slab_of_slot[slot] != SlabAddress.none);
 
         cache.unlink(slot);
         cache.pushHead(slot);
@@ -846,11 +818,11 @@ pub const SwapSet = struct {
     /// slab -> device slot.
     device_slot_of_slab: []u32,
     /// device slot -> slab.
-    slab_of_device_slot: []u32,
+    slab_of_device_slot: []SlabAddress,
     /// slab -> host slot.
     host_slot_of_slab: []u32,
     /// host slot -> slab.
-    slab_of_host_slot: []u32,
+    slab_of_host_slot: []SlabAddress,
     /// LRU chain over the evictable device slots: `previous` towards the most
     /// recently used slot, `next` towards the eviction candidate.
     previous: []u32,
@@ -968,14 +940,14 @@ pub const SwapSet = struct {
         @memset(set.route_of_slab, no_route);
         set.device_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
         set.host_slot_of_slab = try allocator.alloc(u32, geometry.slab_count);
-        set.slab_of_device_slot = try allocator.alloc(u32, device_slot_count);
-        set.slab_of_host_slot = try allocator.alloc(u32, host_slot_count);
+        set.slab_of_device_slot = try allocator.alloc(SlabAddress, device_slot_count);
+        set.slab_of_host_slot = try allocator.alloc(SlabAddress, host_slot_count);
         set.previous = try allocator.alloc(u32, device_slot_count);
         set.next = try allocator.alloc(u32, device_slot_count);
         @memset(set.device_slot_of_slab, no_slot);
         @memset(set.host_slot_of_slab, no_slot);
-        @memset(set.slab_of_device_slot, no_slab);
-        @memset(set.slab_of_host_slot, no_slab);
+        @memset(set.slab_of_device_slot, SlabAddress.none);
+        @memset(set.slab_of_host_slot, SlabAddress.none);
         @memset(set.previous, no_slot);
         @memset(set.next, no_slot);
         set.head = no_slot;
@@ -1022,10 +994,11 @@ pub const SwapSet = struct {
     /// Whether a recent route of the slab's own layer references it. Always
     /// false with the window off, which is what keeps the control path pure
     /// LRU.
-    pub fn inWindow(set: *const SwapSet, slab: u32) bool {
-        assert(slab < set.geometry.slab_count);
+    pub fn inWindow(set: *const SwapSet, address: SlabAddress) bool {
+        assert(address.inside(set.geometry.slab_count));
         assert(set.route_of_slab.len == set.geometry.slab_count);
 
+        const slab = address.index();
         if (set.window_routes == 0) {
             return false;
         } else {
@@ -1041,25 +1014,26 @@ pub const SwapSet = struct {
         return set.sweep - mark < set.window_span;
     }
 
-    /// Records that `slab` already sits in device slot `slot`, as the loader
+    /// Records that `address` already sits in device slot `slot`, as the loader
     /// leaves the hot part of the shard.
-    pub fn admit(set: *SwapSet, slab: u32, slot: u32) SwapError!void {
+    pub fn admit(set: *SwapSet, address: SlabAddress, slot: u32) SwapError!void {
         assert(set.geometry.slab_count > 0);
         assert(set.slab_of_device_slot.len > 0);
 
+        const slab = address.index();
         if (slab >= set.geometry.slab_count) {
             return SwapError.slab_out_of_range;
         } else if (slot >= set.slab_of_device_slot.len) {
             return SwapError.slot_out_of_range;
         } else if (set.device_slot_of_slab[slab] != no_slot) {
             return SwapError.slab_already_placed;
-        } else if (set.slab_of_device_slot[slot] != no_slab) {
+        } else if (set.slab_of_device_slot[slot] != SlabAddress.none) {
             return SwapError.slot_occupied;
         } else {
-            assert(set.slab_of_device_slot[slot] == no_slab);
+            assert(set.slab_of_device_slot[slot] == SlabAddress.none);
         }
         set.device_slot_of_slab[slab] = slot;
-        set.slab_of_device_slot[slot] = slab;
+        set.slab_of_device_slot[slot] = address;
         set.host_slot_of_slab[slab] = no_slot;
         if (slot >= set.hot_slot_count) {
             // A fetch-pool slot joins the eviction chain; a hot slot is read
@@ -1069,30 +1043,31 @@ pub const SwapSet = struct {
             assert(slot < set.hot_slot_count);
         }
         set.device_resident += 1;
-        assert(set.slab_of_device_slot[slot] == slab);
+        assert(set.slab_of_device_slot[slot] == address);
     }
 
-    /// Records that `slab` already sits in pinned host slot `slot`.
-    pub fn stage(set: *SwapSet, slab: u32, slot: u32) SwapError!void {
+    /// Records that `address` already sits in pinned host slot `slot`.
+    pub fn stage(set: *SwapSet, address: SlabAddress, slot: u32) SwapError!void {
         assert(set.geometry.slab_count > 0);
         assert(set.slab_of_host_slot.len > 0);
 
+        const slab = address.index();
         if (slab >= set.geometry.slab_count) {
             return SwapError.slab_out_of_range;
         } else if (slot >= set.slab_of_host_slot.len) {
             return SwapError.slot_out_of_range;
         } else if (set.host_slot_of_slab[slab] != no_slot) {
             return SwapError.slab_already_placed;
-        } else if (set.slab_of_host_slot[slot] != no_slab) {
+        } else if (set.slab_of_host_slot[slot] != SlabAddress.none) {
             return SwapError.slot_occupied;
         } else {
-            assert(set.slab_of_host_slot[slot] == no_slab);
+            assert(set.slab_of_host_slot[slot] == SlabAddress.none);
         }
         set.host_slot_of_slab[slab] = slot;
-        set.slab_of_host_slot[slot] = slab;
+        set.slab_of_host_slot[slot] = address;
         set.device_slot_of_slab[slab] = no_slot;
         set.host_resident += 1;
-        assert(set.slab_of_host_slot[slot] == slab);
+        assert(set.slab_of_host_slot[slot] == address);
     }
 
     /// Plans the moves one routing result needs: every selected slab this rank
@@ -1101,7 +1076,7 @@ pub const SwapSet = struct {
     /// are only touched, so the LRU order follows the routing, not the clock.
     pub fn planLayer(
         set: *SwapSet,
-        selected: []const u32,
+        selected: []const SlabAddress,
         moves: []Move,
     ) SwapError!u32 {
         assert(set.geometry.slab_count > 0);
@@ -1119,7 +1094,8 @@ pub const SwapSet = struct {
         }
 
         var count: u32 = 0;
-        for (selected) |slab| {
+        for (selected) |address| {
+            const slab = address.index();
             if (slab >= set.geometry.slab_count) {
                 return SwapError.slab_out_of_range;
             } else {
@@ -1138,7 +1114,7 @@ pub const SwapSet = struct {
                 } else {
                     assert(count < moves.len);
                 }
-                moves[count] = try set.planFetch(slab);
+                moves[count] = try set.planFetch(address);
                 count += 1;
                 set.pool_misses += 1;
             }
@@ -1151,20 +1127,22 @@ pub const SwapSet = struct {
     /// selected with it. The caller's selection is one layer's routing, which
     /// is why one sweep number per route is enough to answer "did the last k
     /// routes of this slab's layer reference it" - see `window_span`.
-    fn beginRoute(set: *SwapSet, selected: []const u32) void {
+    fn beginRoute(set: *SwapSet, selected: []const SlabAddress) void {
         assert(set.window_routes > 0);
         assert(set.window_span > 0);
         assert(set.sweep < no_route - 1);
 
         set.sweep += 1;
-        for (selected) |slab| {
+        for (selected) |address| {
+            const slab = address.index();
             assert(slab < set.geometry.slab_count);
             set.route_of_slab[slab] = set.sweep;
         }
     }
 
     /// Reserves a device slot for one cold slab and describes the swap.
-    fn planFetch(set: *SwapSet, slab: u32) SwapError!Move {
+    fn planFetch(set: *SwapSet, address: SlabAddress) SwapError!Move {
+        const slab = address.index();
         assert(slab < set.geometry.slab_count);
         assert(set.device_slot_of_slab[slab] == no_slot);
 
@@ -1189,14 +1167,14 @@ pub const SwapSet = struct {
         if (set.hot_slot_count > 0 and set.freePoolSlot() != null) {
             const free = set.freePoolSlot().?;
             set.device_slot_of_slab[slab] = free;
-            set.slab_of_device_slot[free] = slab;
+            set.slab_of_device_slot[free] = address;
             set.host_slot_of_slab[slab] = no_slot;
             if (host_slot == no_slot) {
                 // Mapping-backed: the slab was in no host slot, so no host
                 // slot empties and the host count does not move.
                 assert(set.host_slot_count == 0);
             } else {
-                set.slab_of_host_slot[host_slot] = no_slab;
+                set.slab_of_host_slot[host_slot] = SlabAddress.none;
                 // The cold slab is now on the device; its host slot is free
                 // until the next eviction reuses it. The pools of placed slabs
                 // still add up: one slab left the host tier for a device slot.
@@ -1205,12 +1183,12 @@ pub const SwapSet = struct {
             set.device_resident += 1;
             set.pushHead(free);
             set.planned_moves += 1;
-            assert(set.slab_of_device_slot[free] == slab);
+            assert(set.slab_of_device_slot[free] == address);
             return .{
-                .fetch_slab = slab,
+                .fetch_slab = address,
                 .host_slot = host_slot,
                 .device_slot = free,
-                .displaced_slab = no_slab,
+                .displaced_slab = SlabAddress.none,
             };
         } else {
             // Owning mode with an empty device tier, or an arena tier whose
@@ -1223,31 +1201,31 @@ pub const SwapSet = struct {
         }
         const device_slot = set.victimSlot();
         const displaced = set.slab_of_device_slot[device_slot];
-        assert(displaced != no_slab);
+        assert(displaced != SlabAddress.none);
         set.unlink(device_slot);
         // The victim takes the host slot the fetched slab leaves: the tiers
         // exchange one slab, so neither total ever changes.
-        set.device_slot_of_slab[displaced] = no_slot;
+        set.device_slot_of_slab[displaced.index()] = no_slot;
         if (host_slot == no_slot) {
             // Mapping-backed: the victim is written nowhere. Its bytes are the
             // checkpoint's, so it is assembled again if it is next selected -
             // which is what keeps the cold side out of this process's RAM.
             assert(set.host_slot_count == 0);
-            set.host_slot_of_slab[displaced] = no_slot;
+            set.host_slot_of_slab[displaced.index()] = no_slot;
         } else {
-            set.host_slot_of_slab[displaced] = host_slot;
+            set.host_slot_of_slab[displaced.index()] = host_slot;
             set.slab_of_host_slot[host_slot] = displaced;
         }
         set.device_slot_of_slab[slab] = device_slot;
-        set.slab_of_device_slot[device_slot] = slab;
+        set.slab_of_device_slot[device_slot] = address;
         set.host_slot_of_slab[slab] = no_slot;
         set.pushHead(device_slot);
         set.planned_moves += 1;
-        assert(set.slab_of_device_slot[device_slot] == slab);
+        assert(set.slab_of_device_slot[device_slot] == address);
         assert(host_slot == no_slot or
             set.slab_of_host_slot[host_slot] == displaced);
         return .{
-            .fetch_slab = slab,
+            .fetch_slab = address,
             .host_slot = host_slot,
             .device_slot = device_slot,
             .displaced_slab = displaced,
@@ -1264,7 +1242,7 @@ pub const SwapSet = struct {
     /// so.
     fn victimSlot(set: *SwapSet) u32 {
         assert(set.tail < set.slab_of_device_slot.len);
-        assert(set.slab_of_device_slot[set.tail] != no_slab);
+        assert(set.slab_of_device_slot[set.tail] != SlabAddress.none);
 
         if (set.window_routes == 0) {
             return set.tail;
@@ -1276,7 +1254,7 @@ pub const SwapSet = struct {
             assert(cursor >= set.hot_slot_count);
             assert(cursor < set.slab_of_device_slot.len);
             const slab = set.slab_of_device_slot[cursor];
-            assert(slab != no_slab);
+            assert(slab != SlabAddress.none);
             set.window_probes += 1;
             if (!set.inWindow(slab)) {
                 set.window_evictions_out += 1;
@@ -1297,10 +1275,10 @@ pub const SwapSet = struct {
 
         var slot = set.hot_slot_count;
         while (slot < set.slab_of_device_slot.len) : (slot += 1) {
-            if (set.slab_of_device_slot[slot] == no_slab) {
+            if (set.slab_of_device_slot[slot] == SlabAddress.none) {
                 return slot;
             } else {
-                assert(set.slab_of_device_slot[slot] != no_slab);
+                assert(set.slab_of_device_slot[slot] != SlabAddress.none);
             }
         }
         return null;
@@ -1311,7 +1289,7 @@ pub const SwapSet = struct {
     /// is a no-op.
     fn touch(set: *SwapSet, slot: u32) void {
         assert(slot < set.slab_of_device_slot.len);
-        assert(set.slab_of_device_slot[slot] != no_slab);
+        assert(set.slab_of_device_slot[slot] != SlabAddress.none);
 
         if (slot >= set.hot_slot_count) {
             set.unlink(slot);
@@ -1380,17 +1358,17 @@ pub const SwapSet = struct {
                 } else {
                     assert(host_slot == no_slot);
                 }
-                if (set.slab_of_device_slot[device_slot] != slab) {
+                if (set.slab_of_device_slot[device_slot].index() != slab) {
                     return SwapError.bookkeeping_inconsistent;
                 } else {
-                    assert(set.slab_of_device_slot[device_slot] == slab);
+                    assert(set.slab_of_device_slot[device_slot].index() == slab);
                 }
                 device_count += 1;
             } else if (host_slot != no_slot) {
-                if (set.slab_of_host_slot[host_slot] != slab) {
+                if (set.slab_of_host_slot[host_slot].index() != slab) {
                     return SwapError.bookkeeping_inconsistent;
                 } else {
-                    assert(set.slab_of_host_slot[host_slot] == slab);
+                    assert(set.slab_of_host_slot[host_slot].index() == slab);
                 }
                 host_count += 1;
             } else if (set.host_slot_count > 0) {
@@ -1448,10 +1426,10 @@ pub const SwapSet = struct {
             } else {
                 assert(cursor >= set.hot_slot_count);
             }
-            if (set.slab_of_device_slot[cursor] == no_slab) {
+            if (set.slab_of_device_slot[cursor] == SlabAddress.none) {
                 return SwapError.bookkeeping_inconsistent;
             } else {
-                assert(set.slab_of_device_slot[cursor] != no_slab);
+                assert(set.slab_of_device_slot[cursor] != SlabAddress.none);
             }
             walked += 1;
             cursor = set.previous[cursor];
@@ -1648,7 +1626,7 @@ const SlotRead = struct {
 /// This is the ownership decision itself, in one place and testable: the lane
 /// wait that `prefetch` enqueues is chosen by it and nowhere else.
 pub const RefillOrder = enum {
-    /// The slot was free (`displaced_slab == no_slab`): it holds no bytes and
+    /// The slot was free (`displaced_slab == SlabAddress.none`): it holds no bytes and
     /// has no queued reader, so there is nothing to wait for.
     free_slot,
     /// The slot's last reader is marked: wait that event, and only that event.
@@ -2104,14 +2082,14 @@ pub const ExpertTier = struct {
     /// the hot side free.
     pub fn admitArena(
         tier: *ExpertTier,
-        address: u32,
+        address: SlabAddress,
         arena_slot: u32,
     ) SwapError!void {
-        assert(address < tier.geometry.slab_count);
+        assert(address.inside(tier.geometry.slab_count));
         assert(arena_slot < tier.hot_slot_count);
 
         try tier.swap.admit(address, arena_slot);
-        assert(tier.swap.device_slot_of_slab[address] == arena_slot);
+        assert(tier.swap.device_slot_of_slab[address.index()] == arena_slot);
     }
 
     /// Brings up the fetch pipeline: one bounce, one copy stream and one
@@ -2423,11 +2401,11 @@ pub const ExpertTier = struct {
     /// The slab resident in a device slot, if any. The forward resolves the
     /// weights it computes from here, so an unfetched slab is an error at the
     /// product, not a silently stale matrix.
-    pub fn residentSlot(tier: *const ExpertTier, slab: u32) ?u32 {
-        assert(slab < tier.geometry.slab_count);
+    pub fn residentSlot(tier: *const ExpertTier, address: SlabAddress) ?u32 {
+        assert(address.inside(tier.geometry.slab_count));
         assert(tier.swap.device_slot_of_slab.len == tier.geometry.slab_count);
 
-        const slot = tier.swap.device_slot_of_slab[slab];
+        const slot = tier.swap.device_slot_of_slab[address.index()];
         if (slot == no_slot) {
             return null;
         } else {
@@ -2475,22 +2453,23 @@ pub const ExpertTier = struct {
     }
 
     /// The wait a refill of `move`'s device slot must enqueue before its first
-    /// copy. `displaced_slab == no_slab` means the slot held nothing; an armed
-    /// marker means the slot's last reader is named; a displaced slot with no
-    /// marker was populated outside a provider batch and keeps the old fence.
+    /// copy. A displaced address of `SlabAddress.none` means the slot held
+    /// nothing; an armed marker means the slot's last reader is named; a
+    /// displaced slot with no marker was populated outside a provider batch and
+    /// keeps the old fence.
     pub fn refillOrder(
         tier: *const ExpertTier,
-        displaced_slab: u32,
+        displaced: SlabAddress,
         device_slot: u32,
     ) RefillOrder {
         assert(device_slot >= tier.hot_slot_count);
         assert(device_slot < tier.device_slot_count);
         assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
 
-        if (displaced_slab == no_slab) {
+        if (displaced == SlabAddress.none) {
             return .free_slot;
         } else {
-            assert(displaced_slab < tier.geometry.slab_count);
+            assert(displaced.inside(tier.geometry.slab_count));
         }
         const read = &tier.slot_read[device_slot - tier.hot_slot_count];
         if (read.armed) {
@@ -2579,7 +2558,7 @@ pub const ExpertTier = struct {
     /// calls this once per slab that fits.
     pub fn uploadHotSlab(
         tier: *ExpertTier,
-        slab: u32,
+        address: SlabAddress,
         device_slot: u32,
         bytes: []const u8,
     ) TierError!void {
@@ -2598,14 +2577,14 @@ pub const ExpertTier = struct {
         try tier.lanes[0].stream.copy_h_to_d(&target, &staged, bytes.len);
         // The staging buffer must outlive the copy.
         try tier.lanes[0].stream.synchronize();
-        try tier.swap.admit(slab, device_slot);
+        try tier.swap.admit(address, device_slot);
         assert(tier.swap.deviceSlotsInUse() > 0);
     }
 
     /// Copies one cold slab's checkpoint bytes into its pinned host slot.
     pub fn stageColdSlab(
         tier: *ExpertTier,
-        slab: u32,
+        address: SlabAddress,
         host_slot: u32,
         bytes: []const u8,
     ) TierError!void {
@@ -2620,14 +2599,14 @@ pub const ExpertTier = struct {
             assert(offset + bytes.len <= arena.len);
         }
         @memcpy(arena[offset .. offset + bytes.len], bytes);
-        try tier.swap.stage(slab, host_slot);
+        try tier.swap.stage(address, host_slot);
         assert(tier.swap.hostSlotsInUse() > 0);
     }
 
     /// Plans the moves one layer's routing result needs.
     pub fn planLayer(
         tier: *ExpertTier,
-        selected: []const u32,
+        selected: []const SlabAddress,
         moves: []Move,
     ) SwapError!u32 {
         assert(tier.geometry.slab_count > 0);
@@ -2913,7 +2892,7 @@ pub const ExpertTier = struct {
                 assert(index >= lane_count);
             }
             host.reset();
-            if (move.displaced_slab == no_slab) {
+            if (move.displaced_slab == SlabAddress.none) {
                 // A slot that was never used holds nothing to write back.
             } else if (move.host_slot == no_slot) {
                 // Mapping-backed and evicting: the victim's bytes are the
@@ -3892,16 +3871,6 @@ pub const Shard = struct {
         assert(self.head_rows > 0);
         return rank * self.head_rows;
     }
-
-    /// Slab id of the `local`-th expert of `layer` in this rank's shard.
-    pub fn slabId(self: Shard, layer: u32, local: u32) u32 {
-        assert(layer < self.layer_count);
-        assert(local < self.experts_per_rank);
-
-        const id = layer * self.experts_per_rank + local;
-        assert(id < self.expertSlabs());
-        return id;
-    }
 };
 
 /// How the tier splits this fixture's slabs between device and host.
@@ -4035,7 +4004,7 @@ pub const Forward = struct {
     tier_count: u32 = 0,
     hooks: [rank_count]Hook = undefined,
     moves: [rank_count][placement.experts_per_rank]Move = undefined,
-    slab_scratch: [rank_count][placement.experts_per_rank]u32 = undefined,
+    slab_scratch: [rank_count][placement.experts_per_rank]SlabAddress = undefined,
     barrier: Barrier,
     /// Test only: skip the peers' slices, to prove the exchange is load-bearing.
     sabotage: bool = false,
@@ -4229,12 +4198,16 @@ pub const Forward = struct {
                     &weights.expert_down[expert].data,
                     slab[self.geometry.gate_up_bytes..self.geometry.slab_bytes],
                 );
-                const slab_id = self.shard.slabId(layer, local);
+                const address = SlabAddress.layerMajor(
+                    layer,
+                    local,
+                    self.shard.experts_per_rank,
+                );
                 if (device_slot < self.tier_split.device_slabs) {
-                    try tier.uploadHotSlab(slab_id, device_slot, slab);
+                    try tier.uploadHotSlab(address, device_slot, slab);
                     device_slot += 1;
                 } else {
-                    try tier.stageColdSlab(slab_id, host_slot, slab);
+                    try tier.stageColdSlab(address, host_slot, slab);
                     host_slot += 1;
                 }
             }
@@ -4649,7 +4622,11 @@ fn prepareExperts(
             } else {
                 assert(count < scratch.len);
             }
-            scratch[count] = f.shard.slabId(layer, local);
+            scratch[count] = SlabAddress.layerMajor(
+                layer,
+                local,
+                f.shard.experts_per_rank,
+            );
             count += 1;
         } else {
             assert(!f.shard.ownsExpert(rank, expert));
@@ -4688,8 +4665,8 @@ fn expertWeights(
         assert(f.shard.ownsExpert(rank, expert));
     }
     const local = expert - f.shard.expertFirst(rank);
-    const slab = f.shard.slabId(layer, local);
-    const slot = f.tiers[rank].residentSlot(slab) orelse
+    const address = SlabAddress.layerMajor(layer, local, f.shard.experts_per_rank);
+    const slot = f.tiers[rank].residentSlot(address) orelse
         return error.expert_not_resident;
     const arena = f.tiers[rank].slotBuffer(slot);
     const hidden = f.config.hidden_size;
@@ -5367,22 +5344,35 @@ test "a comms report no path accepts is an error, not a printed document" {
     try std.testing.expectEqual(@as(u64, 3), written.size);
 }
 
-test "slab ids are dense over the shard and invert back" {
+test "the shard's 6,144 slabs are one bijection and invert back" {
     try std.testing.expectEqual(
         @as(u32, 6_144),
         placement.expert_slabs_per_rank,
     );
-    try std.testing.expectEqual(@as(u32, 0), slabId(0, 0));
-    try std.testing.expectEqual(@as(u32, 127), slabId(0, 127));
-    try std.testing.expectEqual(@as(u32, 128), slabId(1, 0));
-    try std.testing.expectEqual(@as(u32, 6_143), slabId(47, 127));
+    const owners = placement.experts_per_rank;
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        SlabAddress.layerMajor(0, 0, owners).index(),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 127),
+        SlabAddress.layerMajor(0, 127, owners).index(),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 128),
+        SlabAddress.layerMajor(1, 0, owners).index(),
+    );
+    try std.testing.expectEqual(
+        @as(u32, 6_143),
+        SlabAddress.layerMajor(47, 127, owners).index(),
+    );
 
     var slab: u32 = 0;
     while (slab < placement.expert_slabs_per_rank) : (slab += 1) {
-        try std.testing.expectEqual(
-            slab,
-            slabId(slabLayer(slab), slabExpertInShard(slab)),
-        );
+        const address = SlabAddress.layerMajor(slab / owners, slab % owners, owners);
+        try std.testing.expectEqual(slab, address.index());
+        try std.testing.expectEqual(slab / owners, address.layerOf(owners));
+        try std.testing.expectEqual(slab % owners, address.expertOf(owners));
     }
 }
 
@@ -5410,6 +5400,17 @@ test "the router's expert ids map onto consecutive shards without comms" {
     for (owners) |count| {
         try std.testing.expectEqual(@as(u32, 1), count);
     }
+}
+
+/// A test's arena slot as an address.
+///
+/// The pure tests name slabs by their plan slot, and that number is what the
+/// flat address the bijection gives for it - `layerMajor(slot, 0, 1)` - is
+/// equal to. Using the real constructor here is the point: the bare `u32` this
+/// replaces could not be told apart from a shard-numbered slab id, which is the
+/// defect the type exists to prevent.
+fn testAddress(slot: u32) SlabAddress {
+    return SlabAddress.layerMajor(slot, 0, 1);
 }
 
 /// A tier of `slab_count` slabs split into two halves, for the pure tests.
@@ -5450,27 +5451,27 @@ test "the route window marks what each route selected and counts its hits" {
     try std.testing.expectEqual(@as(u32, 2), set.window_routes);
     try std.testing.expectEqual(@as(u32, 6), set.window_span);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
     // The seven cold slabs the host tier holds: 2 .. 8.
     for (2..9) |slab| {
-        try set.stage(@intCast(slab), @intCast(slab - 2));
+        try set.stage(testAddress(@intCast(slab)), @intCast(slab - 2));
     }
     try set.verify();
 
     var moves: [8]Move = undefined;
-    const fetched = try set.planLayer(&.{2}, moves[0..]);
+    const fetched = try set.planLayer(&.{testAddress(2)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), fetched);
     try std.testing.expectEqual(@as(u32, 1), set.sweep);
     try std.testing.expectEqual(@as(u32, 1), set.route_of_slab[2]);
     // The slab this route selected is in the window; one it did not is not.
-    try std.testing.expect(set.inWindow(2));
-    try std.testing.expect(!set.inWindow(3));
+    try std.testing.expect(set.inWindow(testAddress(2)));
+    try std.testing.expect(!set.inWindow(testAddress(3)));
     try std.testing.expectEqual(@as(u64, 1), set.pool_misses);
     try std.testing.expectEqual(@as(u64, 0), set.pool_hits);
 
     // A second route over the same slab is a pool hit, and re-marks it.
-    const resident = try set.planLayer(&.{2}, moves[0..]);
+    const resident = try set.planLayer(&.{testAddress(2)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 0), resident);
     try std.testing.expectEqual(@as(u32, 2), set.sweep);
     try std.testing.expectEqual(@as(u32, 2), set.route_of_slab[2]);
@@ -5481,10 +5482,10 @@ test "the route window marks what each route selected and counts its hits" {
     // A hot slab's route advances the sweep without marking anything, because
     // a hot slot is read in place and has no chain position.
     for (0..8) |_| {
-        _ = try set.planLayer(&.{1}, moves[0..]);
+        _ = try set.planLayer(&.{testAddress(1)}, moves[0..]);
     }
     try std.testing.expectEqual(@as(u32, 10), set.sweep);
-    try std.testing.expect(!set.inWindow(2));
+    try std.testing.expect(!set.inWindow(testAddress(2)));
     try set.verify();
 }
 
@@ -5493,26 +5494,29 @@ test "the window's victim is the LRU tail whenever an out-of-window slab exists"
     defer set.deinit(std.testing.allocator);
     set.enableWindow(2);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
     for (2..9) |slab| {
-        try set.stage(@intCast(slab), @intCast(slab - 2));
+        try set.stage(testAddress(@intCast(slab)), @intCast(slab - 2));
     }
     var moves: [8]Move = undefined;
     // Three routes fill the pool: slabs 6, 7 and 8 in slots 2, 3 and 4, with 6
     // the least recently selected and therefore the eviction end.
-    _ = try set.planLayer(&.{6}, moves[0..]);
-    _ = try set.planLayer(&.{7}, moves[0..]);
-    _ = try set.planLayer(&.{8}, moves[0..]);
-    try std.testing.expectEqual(@as(u32, 6), set.slab_of_device_slot[set.tail]);
+    _ = try set.planLayer(&.{testAddress(6)}, moves[0..]);
+    _ = try set.planLayer(&.{testAddress(7)}, moves[0..]);
+    _ = try set.planLayer(&.{testAddress(8)}, moves[0..]);
+    try std.testing.expectEqual(
+        @as(u32, 6),
+        set.slab_of_device_slot[set.tail].index(),
+    );
     // Two hot slabs read in place and three pool slots now holding slabs.
     try std.testing.expectEqual(@as(u32, 5), set.deviceSlotsInUse());
 
     // Every resident slab is inside the window, so nothing can be spared: the
     // walk covers the whole chain, says so, and LRU decides.
-    const inside = try set.planLayer(&.{5}, moves[0..]);
+    const inside = try set.planLayer(&.{testAddress(5)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), inside);
-    try std.testing.expectEqual(@as(u32, 6), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 6), moves[0].displaced_slab.index());
     try std.testing.expectEqual(@as(u64, 1), set.window_victim_fallbacks);
     try std.testing.expectEqual(@as(u64, 1), set.window_evictions_in);
     try std.testing.expectEqual(@as(u64, 0), set.window_evictions_out);
@@ -5522,11 +5526,11 @@ test "the window's victim is the LRU tail whenever an out-of-window slab exists"
     // Eight sweeps later the resident set is out of the window, and the walk
     // stops on its first probe: the tail, which is LRU's own choice.
     for (0..8) |_| {
-        _ = try set.planLayer(&.{0}, moves[0..]);
+        _ = try set.planLayer(&.{testAddress(0)}, moves[0..]);
     }
     try std.testing.expect(!set.inWindow(set.slab_of_device_slot[set.tail]));
     const probes_before = set.window_probes;
-    const outside = try set.planLayer(&.{2}, moves[0..]);
+    const outside = try set.planLayer(&.{testAddress(2)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), outside);
     try std.testing.expectEqual(@as(u64, probes_before + 1), set.window_probes);
     try std.testing.expectEqual(@as(u64, 1), set.window_evictions_out);
@@ -5538,12 +5542,12 @@ test "the swap set keeps every slab in exactly one tier" {
     var set = try testSwapSet(std.testing.allocator, 6, 4, 2);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.admit(2, 2);
-    try set.admit(3, 3);
-    try set.stage(4, 0);
-    try set.stage(5, 1);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.admit(testAddress(2), 2);
+    try set.admit(testAddress(3), 3);
+    try set.stage(testAddress(4), 0);
+    try set.stage(testAddress(5), 1);
     try set.verify();
     try std.testing.expectEqual(@as(u32, 4), set.deviceSlotsInUse());
     try std.testing.expectEqual(@as(u32, 2), set.hostSlotsInUse());
@@ -5563,19 +5567,19 @@ test "an arena tier keeps hot slots in place and fetches cold slabs into a pool"
 
     // Slabs 0 and 1 are the loader's hot slabs; 2..5 are cold. The pool is
     // slots 2 and 3, so two fetches need no writeback at all.
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.stage(2, 0);
-    try set.stage(3, 1);
-    try set.stage(4, 2);
-    try set.stage(5, 3);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.stage(testAddress(2), 0);
+    try set.stage(testAddress(3), 1);
+    try set.stage(testAddress(4), 2);
+    try set.stage(testAddress(5), 3);
     try set.verify();
 
     var moves: [8]Move = undefined;
-    const planned = try set.planLayer(&.{ 2, 3 }, moves[0..]);
+    const planned = try set.planLayer(&.{ testAddress(2), testAddress(3) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), planned);
-    try std.testing.expectEqual(no_slab, moves[0].displaced_slab);
-    try std.testing.expectEqual(no_slab, moves[1].displaced_slab);
+    try std.testing.expectEqual(SlabAddress.none, moves[0].displaced_slab);
+    try std.testing.expectEqual(SlabAddress.none, moves[1].displaced_slab);
     try std.testing.expectEqual(@as(u32, 2), moves[0].device_slot);
     try std.testing.expectEqual(@as(u32, 3), moves[1].device_slot);
     try set.verify();
@@ -5584,46 +5588,46 @@ test "an arena tier keeps hot slots in place and fetches cold slabs into a pool"
     try std.testing.expectEqual(@as(u32, 1), set.device_slot_of_slab[1]);
     // One more fetch: the pool is full, so slab 2 (the LRU) is evicted into
     // the host slot slab 4 leaves.
-    const one = try set.planLayer(&.{4}, moves[0..]);
+    const one = try set.planLayer(&.{testAddress(4)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), one);
-    try std.testing.expectEqual(@as(u32, 2), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].displaced_slab.index());
     try std.testing.expectEqual(@as(u32, 2), moves[0].host_slot);
     try set.verify();
     try std.testing.expectEqual(@as(u32, 2), set.host_slot_of_slab[2]);
     try std.testing.expectEqual(@as(u32, 2), set.device_slot_of_slab[4]);
-    try std.testing.expectEqual(no_slab, set.host_slot_of_slab[4]);
+    try std.testing.expectEqual(no_slot, set.host_slot_of_slab[4]);
 }
 
 test "a cold slab evicts the least recently used slot and swaps its host slot" {
     var set = try testSwapSet(std.testing.allocator, 6, 4, 2);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.admit(2, 2);
-    try set.admit(3, 3);
-    try set.stage(4, 0);
-    try set.stage(5, 1);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.admit(testAddress(2), 2);
+    try set.admit(testAddress(3), 3);
+    try set.stage(testAddress(4), 0);
+    try set.stage(testAddress(5), 1);
 
     var moves: [8]Move = undefined;
     // Slab 1 is used, so slab 0 becomes the eviction candidate.
-    const touched = try set.planLayer(&.{1}, moves[0..]);
+    const touched = try set.planLayer(&.{testAddress(1)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 0), touched);
     // Slab 4 is cold: it takes slot 0 and slab 0 takes host slot 0.
-    const fetched = try set.planLayer(&.{4}, moves[0..]);
+    const fetched = try set.planLayer(&.{testAddress(4)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), fetched);
-    try std.testing.expectEqual(@as(u32, 4), moves[0].fetch_slab);
+    try std.testing.expectEqual(@as(u32, 4), moves[0].fetch_slab.index());
     try std.testing.expectEqual(@as(u32, 0), moves[0].device_slot);
     try std.testing.expectEqual(@as(u32, 0), moves[0].host_slot);
-    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab.index());
     try set.verify();
 
     // Slab 1 was touched last, so slot 2 (slab 2) is next.
-    const second = try set.planLayer(&.{5}, moves[0..]);
+    const second = try set.planLayer(&.{testAddress(5)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), second);
     try std.testing.expectEqual(@as(u32, 2), moves[0].device_slot);
     try std.testing.expectEqual(@as(u32, 1), moves[0].host_slot);
-    try std.testing.expectEqual(@as(u32, 2), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].displaced_slab.index());
     try set.verify();
     try std.testing.expectEqual(@as(u32, 4), set.deviceSlotsInUse());
     try std.testing.expectEqual(@as(u32, 2), set.hostSlotsInUse());
@@ -5634,18 +5638,18 @@ test "a resident slab is touched, never fetched twice in one result" {
     var set = try testSwapSet(std.testing.allocator, 4, 2, 2);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.stage(2, 0);
-    try set.stage(3, 1);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.stage(testAddress(2), 0);
+    try set.stage(testAddress(3), 1);
 
     var moves: [8]Move = undefined;
     // Two tokens in the same batch may select the same expert once each; only
     // the first selection costs a fetch.
-    const planned = try set.planLayer(&.{ 0, 2, 2, 0 }, moves[0..]);
+    const planned = try set.planLayer(&.{ testAddress(0), testAddress(2), testAddress(2), testAddress(0) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), planned);
-    try std.testing.expectEqual(@as(u32, 2), moves[0].fetch_slab);
-    try std.testing.expectEqual(@as(u32, 1), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].fetch_slab.index());
+    try std.testing.expectEqual(@as(u32, 1), moves[0].displaced_slab.index());
     try set.verify();
 }
 
@@ -5653,25 +5657,25 @@ test "a slab nobody loaded is refused instead of fetched from nowhere" {
     var set = try testSwapSet(std.testing.allocator, 4, 2, 2);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.stage(2, 0);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.stage(testAddress(2), 0);
     // Slab 3 is in neither tier: the loader has not run for it yet.
     var moves: [4]Move = undefined;
     try std.testing.expectError(
         SwapError.slab_not_loaded,
-        set.planLayer(&.{3}, moves[0..]),
+        set.planLayer(&.{testAddress(3)}, moves[0..]),
     );
     try std.testing.expectError(
         SwapError.bookkeeping_inconsistent,
         set.verify(),
     );
     // Once it has bytes, the same selection swaps it in.
-    try set.stage(3, 1);
+    try set.stage(testAddress(3), 1);
     try set.verify();
     try std.testing.expectEqual(
         @as(u32, 1),
-        try set.planLayer(&.{3}, moves[0..]),
+        try set.planLayer(&.{testAddress(3)}, moves[0..]),
     );
 }
 
@@ -5679,22 +5683,22 @@ test "a move buffer that cannot hold the plan is an error, not a truncation" {
     var set = try testSwapSet(std.testing.allocator, 6, 3, 3);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try set.admit(1, 1);
-    try set.admit(2, 2);
-    try set.stage(3, 0);
-    try set.stage(4, 1);
-    try set.stage(5, 2);
+    try set.admit(testAddress(0), 0);
+    try set.admit(testAddress(1), 1);
+    try set.admit(testAddress(2), 2);
+    try set.stage(testAddress(3), 0);
+    try set.stage(testAddress(4), 1);
+    try set.stage(testAddress(5), 2);
 
     var one_move: [1]Move = undefined;
     try std.testing.expectError(
         SwapError.move_buffer_too_small,
-        set.planLayer(&.{ 3, 4 }, one_move[0..]),
+        set.planLayer(&.{ testAddress(3), testAddress(4) }, one_move[0..]),
     );
     // Zero is not a valid slab id, but 6144 is past the end of the shard.
     try std.testing.expectError(
         SwapError.slab_out_of_range,
-        set.planLayer(&.{6}, one_move[0..]),
+        set.planLayer(&.{testAddress(6)}, one_move[0..]),
     );
 }
 
@@ -5702,15 +5706,15 @@ test "a slot may hold one slab and a slab one slot" {
     var set = try testSwapSet(std.testing.allocator, 4, 2, 2);
     defer set.deinit(std.testing.allocator);
 
-    try set.admit(0, 0);
-    try std.testing.expectError(SwapError.slot_occupied, set.admit(1, 0));
-    try std.testing.expectError(SwapError.slab_already_placed, set.admit(0, 1));
-    try std.testing.expectError(SwapError.slot_out_of_range, set.admit(1, 2));
-    try set.admit(1, 1);
-    try set.stage(2, 0);
-    try std.testing.expectError(SwapError.slot_occupied, set.stage(3, 0));
-    try std.testing.expectError(SwapError.slab_already_placed, set.stage(2, 1));
-    try set.stage(3, 1);
+    try set.admit(testAddress(0), 0);
+    try std.testing.expectError(SwapError.slot_occupied, set.admit(testAddress(1), 0));
+    try std.testing.expectError(SwapError.slab_already_placed, set.admit(testAddress(0), 1));
+    try std.testing.expectError(SwapError.slot_out_of_range, set.admit(testAddress(1), 2));
+    try set.admit(testAddress(1), 1);
+    try set.stage(testAddress(2), 0);
+    try std.testing.expectError(SwapError.slot_occupied, set.stage(testAddress(3), 0));
+    try std.testing.expectError(SwapError.slab_already_placed, set.stage(testAddress(2), 1));
+    try set.stage(testAddress(3), 1);
     try set.verify();
 }
 
@@ -5722,12 +5726,12 @@ test "an empty hot set cannot fetch at all" {
     }, 1, 1);
     defer set.deinit(std.testing.allocator);
 
-    try set.stage(0, 0);
+    try set.stage(testAddress(0), 0);
     var moves: [2]Move = undefined;
     // The device half is empty, so there is no victim to displace.
     try std.testing.expectError(
         SwapError.tier_not_populated,
-        set.planLayer(&.{0}, moves[0..]),
+        set.planLayer(&.{testAddress(0)}, moves[0..]),
     );
 }
 
@@ -5821,17 +5825,17 @@ test "the tier moves a cold slab to the device and writes the victim back" {
     var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 2);
     defer tier.deinit(std.testing.allocator);
 
-    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
-    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
-    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
-    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
+    try tier.uploadHotSlab(testAddress(0), 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(testAddress(1), 1, slabPattern(0xb1));
+    try tier.stageColdSlab(testAddress(2), 0, slabPattern(0xc2));
+    try tier.stageColdSlab(testAddress(3), 1, slabPattern(0xd3));
     try tier.swap.verify();
 
     // Selecting slab 2 evicts the least recently used slab 0 into host slot 0.
     var moves: [4]Move = undefined;
-    const planned = try tier.planLayer(&.{2}, moves[0..]);
+    const planned = try tier.planLayer(&.{testAddress(2)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), planned);
-    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab.index());
     try tier.fetchAndWait(moves[0..planned]);
     try std.testing.expectEqual(slab_bytes, tier.fetch_bytes);
     try std.testing.expectEqual(slab_bytes, tier.writeback_bytes);
@@ -5872,10 +5876,10 @@ test "a refill waits its own slot's read marker, not the global fence" {
     var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 2);
     defer tier.deinit(std.testing.allocator);
 
-    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
-    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
-    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
-    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
+    try tier.uploadHotSlab(testAddress(0), 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(testAddress(1), 1, slabPattern(0xb1));
+    try tier.stageColdSlab(testAddress(2), 0, slabPattern(0xc2));
+    try tier.stageColdSlab(testAddress(3), 1, slabPattern(0xd3));
     try tier.swap.verify();
 
     // The compute stream the products run on, distinct from every fetch lane.
@@ -5885,9 +5889,9 @@ test "a refill waits its own slot's read marker, not the global fence" {
     // One move: the LRU tail is slab 0 in its device slot. Nothing has read
     // that slot on the compute stream, so the refill takes the named fallback.
     var moves: [4]Move = undefined;
-    const planned = try tier.planLayer(&.{2}, moves[0..]);
+    const planned = try tier.planLayer(&.{testAddress(2)}, moves[0..]);
     try std.testing.expectEqual(@as(u32, 1), planned);
-    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab.index());
     try std.testing.expectEqual(
         RefillOrder.compute_fence,
         tier.refillOrder(moves[0].displaced_slab, moves[0].device_slot),
@@ -5902,7 +5906,7 @@ test "a refill waits its own slot's read marker, not the global fence" {
     // A free slot has no reader at all, whatever markers exist elsewhere.
     try std.testing.expectEqual(
         RefillOrder.free_slot,
-        tier.refillOrder(no_slab, moves[0].device_slot),
+        tier.refillOrder(SlabAddress.none, moves[0].device_slot),
     );
 
     // The move still lands its bytes and writes its victim back: the marker
@@ -5943,12 +5947,12 @@ test "the fetch attribution reports one forward, not the process" {
     var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 4);
     defer tier.deinit(std.testing.allocator);
 
-    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
-    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
-    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
-    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
-    try tier.stageColdSlab(4, 2, slabPattern(0xe4));
-    try tier.stageColdSlab(5, 3, slabPattern(0xf5));
+    try tier.uploadHotSlab(testAddress(0), 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(testAddress(1), 1, slabPattern(0xb1));
+    try tier.stageColdSlab(testAddress(2), 0, slabPattern(0xc2));
+    try tier.stageColdSlab(testAddress(3), 1, slabPattern(0xd3));
+    try tier.stageColdSlab(testAddress(4), 2, slabPattern(0xe4));
+    try tier.stageColdSlab(testAddress(5), 3, slabPattern(0xf5));
     try tier.swap.verify();
 
     const compute = try cuda_context.Stream.create();
@@ -5958,7 +5962,7 @@ test "the fetch attribution reports one forward, not the process" {
     // begins (the order `loaded.zig` uses).
     var moves: [4]Move = undefined;
     tier.beginFetchAttribution();
-    const first_planned = try tier.planLayer(&.{ 2, 3 }, moves[0..]);
+    const first_planned = try tier.planLayer(&.{ testAddress(2), testAddress(3) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), first_planned);
     try tier.prefetch(moves[0..first_planned], &compute, no_layer);
     try tier.waitReady();
@@ -5978,7 +5982,7 @@ test "the fetch attribution reports one forward, not the process" {
     // Forward two: the two cold slabs still staged in host slots 2 and 3,
     // fetched through the device slots the first forward filled.
     tier.beginFetchAttribution();
-    const second_planned = try tier.planLayer(&.{ 4, 5 }, moves[0..]);
+    const second_planned = try tier.planLayer(&.{ testAddress(4), testAddress(5) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), second_planned);
     try tier.prefetch(moves[0..second_planned], &compute, no_layer);
     try tier.waitReady();
@@ -6030,18 +6034,18 @@ test "a two-move batch fetches both slabs, not the last one twice" {
     var tier = try ExpertTier.init(std.testing.allocator, geometry, 2, 2);
     defer tier.deinit(std.testing.allocator);
 
-    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
-    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
-    try tier.stageColdSlab(2, 0, slabPattern(0xc2));
-    try tier.stageColdSlab(3, 1, slabPattern(0xd3));
+    try tier.uploadHotSlab(testAddress(0), 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(testAddress(1), 1, slabPattern(0xb1));
+    try tier.stageColdSlab(testAddress(2), 0, slabPattern(0xc2));
+    try tier.stageColdSlab(testAddress(3), 1, slabPattern(0xd3));
     try tier.swap.verify();
 
     // Both selected slabs are cold, so each one plans its own move.
     var moves: [4]Move = undefined;
-    const planned = try tier.planLayer(&.{ 2, 3 }, moves[0..]);
+    const planned = try tier.planLayer(&.{ testAddress(2), testAddress(3) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), planned);
-    try std.testing.expectEqual(@as(u32, 2), moves[0].fetch_slab);
-    try std.testing.expectEqual(@as(u32, 3), moves[1].fetch_slab);
+    try std.testing.expectEqual(@as(u32, 2), moves[0].fetch_slab.index());
+    try std.testing.expectEqual(@as(u32, 3), moves[1].fetch_slab.index());
     try tier.fetchAndWait(moves[0..planned]);
     try std.testing.expectEqual(2 * slab_bytes, tier.fetch_bytes);
     try std.testing.expectEqual(2 * slab_bytes, tier.writeback_bytes);
@@ -6101,7 +6105,7 @@ test "a batch wider than the lanes refills a bounce only after its copy" {
 
     for (0..5) |slot| {
         try tier.uploadHotSlab(
-            @intCast(slot),
+            testAddress(@intCast(slot)),
             @intCast(slot),
             slabPattern(0x11 + @as(u8, @intCast(slot))),
         );
@@ -6109,7 +6113,7 @@ test "a batch wider than the lanes refills a bounce only after its copy" {
     const patterns = [5]u8{ 0xa0, 0xb1, 0xc2, 0xd3, 0xe4 };
     for (patterns, 0..) |pattern, host_slot| {
         try tier.stageColdSlab(
-            @intCast(5 + host_slot),
+            testAddress(@intCast(5 + host_slot)),
             @intCast(host_slot),
             slabPattern(pattern),
         );
@@ -6117,7 +6121,7 @@ test "a batch wider than the lanes refills a bounce only after its copy" {
     try tier.swap.verify();
 
     var moves: [8]Move = undefined;
-    const planned = try tier.planLayer(&.{ 5, 6, 7, 8, 9 }, moves[0..]);
+    const planned = try tier.planLayer(&.{ testAddress(5), testAddress(6), testAddress(7), testAddress(8), testAddress(9) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 5), planned);
     try tier.fetchAndWait(moves[0..planned]);
     try std.testing.expectEqual(5 * slab_bytes, tier.fetch_bytes);
@@ -6173,20 +6177,20 @@ test "a batch that plans its own victim reads the writeback it queued" {
     var tier = try ExpertTier.init(std.testing.allocator, geometry, 3, 3);
     defer tier.deinit(std.testing.allocator);
 
-    try tier.uploadHotSlab(0, 0, slabPattern(0xa0));
-    try tier.uploadHotSlab(1, 1, slabPattern(0xb1));
-    try tier.uploadHotSlab(2, 2, slabPattern(0xc2));
-    try tier.stageColdSlab(3, 0, slabPattern(0xd3));
-    try tier.stageColdSlab(4, 1, slabPattern(0xe4));
-    try tier.stageColdSlab(5, 2, slabPattern(0xf5));
+    try tier.uploadHotSlab(testAddress(0), 0, slabPattern(0xa0));
+    try tier.uploadHotSlab(testAddress(1), 1, slabPattern(0xb1));
+    try tier.uploadHotSlab(testAddress(2), 2, slabPattern(0xc2));
+    try tier.stageColdSlab(testAddress(3), 0, slabPattern(0xd3));
+    try tier.stageColdSlab(testAddress(4), 1, slabPattern(0xe4));
+    try tier.stageColdSlab(testAddress(5), 2, slabPattern(0xf5));
     try tier.swap.verify();
 
     var moves: [4]Move = undefined;
-    const planned = try tier.planLayer(&.{ 3, 0 }, moves[0..]);
+    const planned = try tier.planLayer(&.{ testAddress(3), testAddress(0) }, moves[0..]);
     try std.testing.expectEqual(@as(u32, 2), planned);
     // Move 0 evicts slab 0 into host slot 0; move 1 fetches slab 0 from it.
-    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab);
-    try std.testing.expectEqual(@as(u32, 0), moves[1].fetch_slab);
+    try std.testing.expectEqual(@as(u32, 0), moves[0].displaced_slab.index());
+    try std.testing.expectEqual(@as(u32, 0), moves[1].fetch_slab.index());
     try std.testing.expectEqual(moves[0].host_slot, moves[1].host_slot);
     // `planLayer` clears the lane (the pipeline owns that field); `prefetch`
     // assigns it, and these two moves must land on different lanes for the
@@ -6471,14 +6475,22 @@ test "four ranks run the tiny forward and reproduce the single-device greedy ids
     // 4. The tier's own half, deterministically: a slab that is cold now is
     // fetched on the prefetch stream and is resident afterwards.
     try forward.ranks.ranks[0].context.set_current();
-    var cold: ?u32 = null;
-    var slab: u32 = 0;
-    while (slab < forward.shard.expertSlabs()) : (slab += 1) {
-        if (forward.tiers[0].residentSlot(slab) == null) {
-            cold = slab;
+    var cold: ?SlabAddress = null;
+    var slot_index: u32 = 0;
+    while (slot_index < forward.shard.expertSlabs()) : (slot_index += 1) {
+        // The fixture tier's arena *is* the shard, so the plan's slab index is
+        // the address it names: the bijection is the shard's divisor.
+        const address = SlabAddress.layerMajor(
+            slot_index / forward.shard.experts_per_rank,
+            slot_index % forward.shard.experts_per_rank,
+            forward.shard.experts_per_rank,
+        );
+        try std.testing.expectEqual(slot_index, address.index());
+        if (forward.tiers[0].residentSlot(address) == null) {
+            cold = address;
             break;
         } else {
-            assert(forward.tiers[0].residentSlot(slab) != null);
+            assert(forward.tiers[0].residentSlot(address) != null);
         }
     }
     const wanted = cold orelse return error.no_cold_slab;
