@@ -802,6 +802,12 @@ pub const PinnedColdCache = struct {
     }
 };
 
+/// Chain slots a mass eviction examines before it takes the LRU tail. A pool is
+/// thousands of slots, so an unbounded walk would be a scan per eviction; the
+/// bound keeps the policy's host cost inside a batch's own budget, and the
+/// fallback is the recency decision rather than a wrong one.
+pub const weight_probe_default: u32 = 512;
+
 pub const SwapError = error{
     slab_out_of_range,
     slot_out_of_range,
@@ -879,6 +885,21 @@ pub const SwapSet = struct {
     /// from the counters rather than inferred from the wall time.
     pool_hits: u64,
     pool_misses: u64,
+    /// **Measured route mass per slab** (`INFERNO_EVICT_POLICY=mass`), or empty
+    /// for pure recency. A pin is capacity and a weight is a *choice*: the pool
+    /// stays the same size, and the victim is the least recently used resident
+    /// slab that the measurement says is worth less than the one being fetched.
+    weight: []const u32,
+    /// Chain slots a mass eviction may examine before it gives up and takes the
+    /// tail: the policy's cost is bounded by construction, not by luck.
+    weight_probe_max: u32,
+    /// Evictions that displaced a slab of lower measured mass, and those that
+    /// found none in the probe window and took the LRU tail instead.
+    mass_evictions: u64,
+    mass_fallbacks: u64,
+    /// Chain slots examined by the mass walk, so its cost is a number rather
+    /// than an assumption.
+    mass_probes: u64,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -938,6 +959,11 @@ pub const SwapSet = struct {
         set.window_probes = 0;
         set.pool_hits = 0;
         set.pool_misses = 0;
+        set.weight = &.{};
+        set.weight_probe_max = weight_probe_default;
+        set.mass_evictions = 0;
+        set.mass_fallbacks = 0;
+        set.mass_probes = 0;
         set.sweep = 0;
         set.window_span = 0;
         set.route_of_slab = try allocator.alloc(u32, geometry.slab_count);
@@ -993,6 +1019,17 @@ pub const SwapSet = struct {
         set.window_routes = if (set.geometry.experts_per_rank > 1) routes else 0;
         set.window_span = set.window_routes * set.geometry.layerCount();
         assert(set.window_routes == 0 or set.window_span > 0);
+    }
+
+    /// Installs a measured route mass per slab: the pool keeps its size and its
+    /// chain, and only the **choice** of victim changes (`victimSlot`). An empty
+    /// slice is the recency policy this tree has always run.
+    pub fn setWeights(set: *SwapSet, weight: []const u32) void {
+        assert(set.geometry.slab_count > 0);
+        assert(weight.len == 0 or weight.len == set.geometry.slab_count);
+
+        set.weight = weight;
+        assert(set.weight.len == 0 or set.weight.len == set.geometry.slab_count);
     }
 
     /// Whether a recent route of the slab's own layer references it. Always
@@ -1203,7 +1240,10 @@ pub const SwapSet = struct {
                 assert(set.tail < set.slab_of_device_slot.len);
             }
         }
-        const device_slot = set.victimSlot();
+        // The incoming slab's measured mass, or zero when no weights are
+        // installed: `victimSlot` takes the recency path then and never reads it.
+        const incoming = if (set.weight.len == 0) 0 else set.weight[slab];
+        const device_slot = set.victimSlot(incoming);
         const displaced = set.slab_of_device_slot[device_slot];
         assert(displaced != SlabAddress.none);
         set.unlink(device_slot);
@@ -1244,10 +1284,27 @@ pub const SwapSet = struct {
     /// A slab inside the window can still be evicted when the pool is entirely
     /// inside it - then LRU decides, as before, and the fallback counter says
     /// so.
-    fn victimSlot(set: *SwapSet) u32 {
+    /// The pool slot a fetch displaces. **Capacity is not the variable here**:
+    /// the pool holds what it holds, and this decides which slab leaves it.
+    ///
+    /// With no weights it is the LRU tail (and I-087's route window, when that
+    /// is switched on). With measured route mass it is the least recently used
+    /// resident slab whose mass is **below `incoming`'s**: a slab the router
+    /// keeps selecting is never displaced for one it rarely selects, and a rare
+    /// slab preferred over a popular one is exactly the thrash a flat routing
+    /// distribution produces. The walk is bounded by `weight_probe_max`; a fetch
+    /// that finds no cheaper victim within the window takes the LRU tail, which
+    /// is the recency decision unchanged.
+    fn victimSlot(set: *SwapSet, incoming: u32) u32 {
         assert(set.tail < set.slab_of_device_slot.len);
         assert(set.slab_of_device_slot[set.tail] != SlabAddress.none);
 
+        if (set.weight.len > 0) {
+            assert(set.weight.len == set.geometry.slab_count);
+            return set.massVictim(incoming);
+        } else {
+            assert(set.weight.len == 0);
+        }
         if (set.window_routes == 0) {
             return set.tail;
         } else {
@@ -1270,6 +1327,34 @@ pub const SwapSet = struct {
         }
         set.window_victim_fallbacks += 1;
         set.window_evictions_in += 1;
+        return set.tail;
+    }
+
+    /// `victimSlot`'s mass policy: the least recently used resident slab the
+    /// measurement ranks below `incoming`.
+    fn massVictim(set: *SwapSet, incoming: u32) u32 {
+        assert(set.weight.len == set.geometry.slab_count);
+        assert(set.tail >= set.hot_slot_count);
+
+        var cursor = set.tail;
+        var probes: u32 = 0;
+        while (cursor != no_slot and probes < set.weight_probe_max) : (probes += 1) {
+            assert(cursor >= set.hot_slot_count);
+            assert(cursor < set.slab_of_device_slot.len);
+            const slab = set.slab_of_device_slot[cursor];
+            assert(slab != SlabAddress.none);
+            const mass = set.weight[slab.index()];
+            if (mass < incoming) {
+                set.mass_probes += probes + 1;
+                set.mass_evictions += 1;
+                return cursor;
+            } else {
+                assert(mass >= incoming);
+                cursor = set.previous[cursor];
+            }
+        }
+        set.mass_probes += probes;
+        set.mass_fallbacks += 1;
         return set.tail;
     }
 
@@ -1712,6 +1797,28 @@ pub const window_routes_max: u32 = 64;
 /// refusal: an input that silently falls back to a default is a measurement of
 /// the default.
 pub const window_routes_default: u32 = 0;
+
+/// `INFERNO_EVICT_POLICY`: which resident slab a fetch displaces.
+///
+/// `recency` (the default, and every number before this arm) is the LRU tail.
+/// `mass` is `SwapSet.setWeights`'s measured rule: the least recently used
+/// resident slab whose route mass is below the fetched slab's. It is a *choice*
+/// inside the same pool - the capacity a rank holds does not move - which is
+/// what makes it a policy rather than a knob.
+pub const EvictionPolicy = enum { recency, mass };
+
+/// The one reader of `INFERNO_EVICT_POLICY`. A malformed value is a refusal: an
+/// input that silently falls back to a default is a measurement of the default.
+pub fn evictionPolicy() !EvictionPolicy {
+    const text = std.posix.getenv("INFERNO_EVICT_POLICY") orelse return .recency;
+    if (std.mem.eql(u8, text, "recency")) {
+        return .recency;
+    } else if (std.mem.eql(u8, text, "mass")) {
+        return .mass;
+    } else {
+        return error.EvictionPolicyInvalid;
+    }
+}
 
 fn poolWindowRoutes() !u32 {
     const text = std.posix.getenv("INFERNO_POOL_WINDOW") orelse
@@ -4470,6 +4577,58 @@ fn testWindowSet(allocator: std.mem.Allocator) !SwapSet {
         .slab_stride_bytes = 4096,
         .experts_per_rank = 3,
     }, 5, 7, 2);
+}
+
+test "the mass policy displaces a cheaper resident slab, not the tail" {
+    // Six slabs, one pinned hot and five device slots: the pool is full after
+    // four fetches, so the fifth decides the victim. The tier is mapping-backed
+    // (`host_slot_count == 0`), which is the shape `openTier` builds.
+    var set = try SwapSet.initHot(std.testing.allocator, .{
+        .slab_count = 6,
+        .slab_bytes = 4096,
+        .slab_stride_bytes = 4096,
+    }, 5, 0, 1);
+    defer set.deinit(std.testing.allocator);
+    try set.admit(testAddress(5), 0);
+    // Slab 2 is the one fetched longest ago and it is **popular** (mass 500);
+    // slab 1 is the cheap-and-used one the policy should give up, and slab 4 is
+    // the slab being fetched.
+    const weight = [_]u32{ 0, 10, 500, 40, 400, 7 };
+    set.setWeights(weight[0..]);
+    var moves: [1]Move = undefined;
+    _ = try set.planLayer(&.{testAddress(2)}, moves[0..]);
+    _ = try set.planLayer(&.{testAddress(3)}, moves[0..]);
+    _ = try set.planLayer(&.{testAddress(1)}, moves[0..]);
+    _ = try set.planLayer(&.{testAddress(0)}, moves[0..]);
+    try set.verify();
+    // Fetching slab 4 must skip the LRU tail (slab 2, measured popular) and the
+    // next oldest (slab 3) - and in fact it gives up slab 3, the first resident
+    // slab the profile ranks below the one arriving.
+    _ = try set.planLayer(&.{testAddress(4)}, moves[0..]);
+    try std.testing.expectEqual(@as(u64, 1), set.mass_evictions);
+    try std.testing.expect(set.device_slot_of_slab[4] != no_slot);
+    try std.testing.expect(set.device_slot_of_slab[3] == no_slot);
+    try std.testing.expect(set.device_slot_of_slab[2] != no_slot);
+    try set.verify();
+
+    // Without weights the same shape takes the LRU tail: slab 0 stays and slab
+    // 2, fetched longest ago, leaves. The recency policy never reads a mass.
+    var plain = try SwapSet.initHot(std.testing.allocator, .{
+        .slab_count = 6,
+        .slab_bytes = 4096,
+        .slab_stride_bytes = 4096,
+    }, 5, 0, 1);
+    defer plain.deinit(std.testing.allocator);
+    try plain.admit(testAddress(5), 0);
+    _ = try plain.planLayer(&.{testAddress(2)}, moves[0..]);
+    _ = try plain.planLayer(&.{testAddress(3)}, moves[0..]);
+    _ = try plain.planLayer(&.{testAddress(1)}, moves[0..]);
+    _ = try plain.planLayer(&.{testAddress(0)}, moves[0..]);
+    _ = try plain.planLayer(&.{testAddress(4)}, moves[0..]);
+    try std.testing.expectEqual(@as(u64, 0), plain.mass_evictions);
+    try std.testing.expect(plain.device_slot_of_slab[0] != no_slot);
+    try std.testing.expect(plain.device_slot_of_slab[2] == no_slot);
+    try plain.verify();
 }
 
 fn testSwapSet(

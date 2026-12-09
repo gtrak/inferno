@@ -61,6 +61,7 @@ const dense_int8 = @import("dense_int8.zig");
 const manifest = @import("manifest.zig");
 const module_reserve = @import("../mem/module_reserve.zig");
 const placement = @import("../mem/placement.zig");
+const route_profile = @import("../mem/route_profile.zig");
 const safetensors = @import("safetensors.zig");
 const testing_alloc = @import("../testing_alloc.zig");
 
@@ -159,6 +160,18 @@ pub const ShardError = error{
     /// `INFERNO_HOP_DEPTH` is not a slot count this build can size: zero, a
     /// non-number, or above `placement.hop_depth_max`.
     HopDepthOverrideInvalid,
+    /// `INFERNO_HOT_POLICY` names a policy this build does not have, or asks
+    /// for the demand policy beside `INFERNO_HOT_SLABS` (two owners of one
+    /// number), or names no profile at all.
+    HotPolicyInvalid,
+    /// The profile a demand policy was pointed at is from another deployment:
+    /// it routes a layer or an expert this plan does not give this rank. Two
+    /// ranks' profiles are not interchangeable, so this is a refusal.
+    RouteProfileMismatch,
+    /// The profile records fewer routed slabs than the hot set the card wants.
+    /// A hot slot pinned for a slab the measurement never saw is a pool slot
+    /// the tail cannot use, so the plan refuses rather than guessing.
+    RouteProfileTooSparse,
 };
 
 /// Where a rank keeps one tensor.
@@ -586,8 +599,19 @@ fn walkExperts(
         @as(u32, @intCast(layer.index)) * per_rank;
     for (0..per_rank) |offset| {
         const local: u32 = @intCast(offset);
-        const expert = &layer.experts[first + local];
+        const expert_id: u32 = first + local;
+        const expert = &layer.experts[expert_id];
         const slab = slab_base + local;
+        // The walk's own arithmetic and `placement`'s one numbering have to
+        // agree: the profile is written against global (layer, expert) pairs
+        // and the extent list against slabs, and a second spelling of the
+        // translation is defect 43953a5.
+        assert(placement.slabOfExpert(
+            mode,
+            rank,
+            @intCast(layer.index),
+            expert_id,
+        ) == slab);
         try emitSlab(expert.gate_proj, layer.index, slab, sink);
         try emitSlab(expert.up_proj, layer.index, slab, sink);
         try emitSlab(expert.down_proj, layer.index, slab, sink);
@@ -1584,7 +1608,12 @@ const ExtentSink = struct {
     /// Bytes of the region that cannot move, page-rounded: where slabs start.
     fixed_region_bytes: u64,
     slab_stride_bytes: u64,
-    hot_slabs: u32,
+    /// Which slabs are pinned and the arena slot each holds: the residency map
+    /// the walk's extents are written against.
+    hot: placement.HotSet,
+    /// Hot slabs the walk has visited, so the caller can hold the walk to the
+    /// set it was given.
+    hot_seen: u32 = 0,
     /// Running offset inside the fixed region.
     fixed_cursor: u64 = 0,
     /// The slab the previous item belonged to, and its running offset.
@@ -1615,12 +1644,13 @@ const ExtentSink = struct {
                 } else {
                     assert(item.slab != no_slab);
                 }
-                if (item.slab >= self.hot_slabs) {
+                const arena_slot = self.hot.slotOf(item.slab);
+                if (arena_slot == placement.HotSet.no_slot) {
                     // Cold: the tier holds it in pinned host memory, so the
                     // device arena has no slot for it.
                     return;
                 } else {
-                    assert(item.slab < self.hot_slabs);
+                    assert(arena_slot < self.hot.count());
                 }
                 if (item.slab != self.slab) {
                     try self.openSlab(item.slab);
@@ -1628,7 +1658,7 @@ const ExtentSink = struct {
                     assert(item.slab == self.slab);
                 }
                 const base = self.fixed_region_bytes +
-                    @as(u64, item.slab) * self.slab_stride_bytes;
+                    @as(u64, arena_slot) * self.slab_stride_bytes;
                 const slot = std.mem.alignForward(
                     u64,
                     base + self.slab_cursor,
@@ -1644,10 +1674,11 @@ const ExtentSink = struct {
         }
     }
 
-    /// Starts a new slab; the walk visits slabs in ascending order.
+    /// Starts a new slab; the walk visits slabs in ascending order, which is
+    /// the order `placement.demandHotSet` keeps the pinned set in.
     fn openSlab(self: *ExtentSink, slab: u32) !void {
         assert(slab != no_slab);
-        assert(slab < self.hot_slabs);
+        assert(self.hot.slotOf(slab) != placement.HotSet.no_slot);
 
         if (self.slab != no_slab and slab <= self.slab) {
             return ShardError.extent_out_of_order;
@@ -1656,6 +1687,9 @@ const ExtentSink = struct {
         }
         self.slab = slab;
         self.slab_cursor = 0;
+        // One pinned **slab**, not one of its twelve tensor records: the count
+        // is held against the residency map's own.
+        self.hot_seen += 1;
     }
 
     fn append(self: *ExtentSink, item: Item, slot: u64, slab: u32) !void {
@@ -1691,12 +1725,12 @@ fn collectExtents(
     rank: u32,
     accounting: *const Accounting,
     slab_bytes_total: u64,
-    hot_slabs: u32,
+    hot: placement.HotSet,
     mode: placement.DenseMode,
     members: ?[]const dense_fp8.Member,
 ) ![]Extent {
     assert(rank < rank_count);
-    assert(hot_slabs <= accounting.slab_count);
+    assert(hot.count() <= accounting.slab_count);
 
     var collector = ExtentSink{
         .extents = std.ArrayList(Extent).init(allocator),
@@ -1707,17 +1741,17 @@ fn collectExtents(
             placement.page_bytes,
         ),
         .slab_stride_bytes = placement.slabStrideBytes(slab_bytes_total),
-        .hot_slabs = hot_slabs,
+        .hot = hot,
     };
     errdefer collector.extents.deinit();
     try walkRank(subject, rank, mode, collector.sink());
     // The fixed region holds exactly the bytes the accounting pass summed, plus
     // the padding between tensors.
     assert(collector.fixed_cursor <= collector.fixed_region_bytes);
-    if (hot_slabs > 0) {
-        assert(collector.slab == hot_slabs - 1);
-    } else {
-        assert(collector.slab == no_slab);
+    // Every pinned slab was visited exactly once, whatever order the set is in.
+    assert(collector.hot_seen == hot.count());
+    if (hot.count() > 0) {
+        assert(collector.slab != no_slab);
     }
     return collector.extents.toOwnedSlice();
 }
@@ -1752,11 +1786,16 @@ pub const RankShard = struct {
     /// Bytes actually copied into it; the difference from `arena_bytes` is
     /// alignment padding.
     resident_bytes: u64,
+    /// **The residency map**: which slabs this rank pins and which arena slot
+    /// each holds. `placement.hot_slab_count` is `hot.count()`; the two are the
+    /// same number stated once (`placeMeasured` sized the arena with it).
+    hot: placement.HotSet,
 
     pub fn free(self: *RankShard, allocator: std.mem.Allocator) void {
         assert(self.rank < rank_count);
         allocator.free(self.extents);
         self.extents = &.{};
+        self.hot.deinit(allocator);
     }
 };
 
@@ -1834,6 +1873,19 @@ pub fn plan(
         );
     }
     const hot_request = try hotSlabRequest();
+    const hot_policy = try hotPolicyRequest();
+    if (hot_policy == .demand and hot_request != .preferred) {
+        // Two owners of one count: the operator named a hot set and a policy
+        // that derives one. Refuse rather than pick.
+        std.debug.print(
+            "shard plan: INFERNO_HOT_POLICY=demand derives the hot set, so it " ++
+                "cannot be combined with INFERNO_HOT_SLABS\n",
+            .{},
+        );
+        return ShardError.HotPolicyInvalid;
+    } else {
+        assert(hot_policy == .even or hot_request == .preferred);
+    }
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();
     const hop_depth = try hopDepthRequest();
@@ -1918,6 +1970,53 @@ pub fn plan(
             .{},
         );
     }
+    // **The demand policy's input is a profile, read once per rank before
+    // anything is sized.** Its count is an argument to `placeMeasured`, so it
+    // cannot be derived after the arena exists.
+    var demands: [rank_count]?DemandRank = @splat(null);
+    defer for (&demands) |*entry| {
+        if (entry.*) |measured| allocator.free(measured.mass);
+        entry.* = null;
+    };
+    if (hot_policy == .demand) {
+        const prefix = std.posix.getenv(route_profile.variable) orelse {
+            std.debug.print(
+                "shard plan: INFERNO_HOT_POLICY=demand needs " ++
+                    "INFERNO_ROUTE_PROFILE to name the measurement's files\n",
+                .{},
+            );
+            return ShardError.HotPolicyInvalid;
+        };
+        if (prefix.len == 0) {
+            std.debug.print(
+                "shard plan: INFERNO_ROUTE_PROFILE is empty; the demand policy " ++
+                    "needs a path\n",
+                .{},
+            );
+            return ShardError.HotPolicyInvalid;
+        } else {
+            assert(prefix.len > 0);
+        }
+        for (0..rank_count) |index| {
+            const measured = try demandFor(allocator, mode, @intCast(index), prefix);
+            assert(measured.mass.len == placement.expert_slabs_per_rank);
+            std.debug.print(
+                "shard plan: demand policy rank {d}: {d} route entries over {d} " ++
+                    "forward(s) of {s}, covering {d} % of them takes {d} slabs\n",
+                .{
+                    index,
+                    measured.entries,
+                    measured.forwards,
+                    prefix,
+                    placement.hot_mass_share,
+                    measured.hot,
+                },
+            );
+            demands[index] = measured;
+        }
+    } else {
+        assert(hot_policy == .even);
+    }
     const self = try allocator.create(Shards);
     errdefer allocator.destroy(self);
     self.* = .{
@@ -1953,6 +2052,7 @@ pub fn plan(
             self.slab_bytes,
             mode,
             hot_request,
+            demands[index],
             chunk_request,
             micro_batch_request,
             hop_depth,
@@ -2129,6 +2229,132 @@ fn microBatchRequest() !u32 {
     return value;
 }
 
+/// `INFERNO_HOT_POLICY`: how each rank's pinned hot set is chosen.
+///
+/// Unset (or `even`) is the walk's order, which is every number this tree has
+/// measured so far. `demand` reads a profile written by a previous run
+/// (`INFERNO_ROUTE_PROFILE`) and pins the slabs the router actually selected,
+/// with the count derived from that measurement (`placement.demandHotCount`).
+/// A malformed value is a refusal, and asking for `demand` beside
+/// `INFERNO_HOT_SLABS` is refused too: two policies for one count is one too
+/// many, and silently preferring either would make a wall unattributeable.
+fn hotPolicyRequest() !placement.HotPolicy {
+    const text = std.posix.getenv("INFERNO_HOT_POLICY") orelse return .even;
+    if (std.mem.eql(u8, text, "even")) {
+        return .even;
+    } else if (std.mem.eql(u8, text, "demand")) {
+        return .demand;
+    } else {
+        return error.HotPolicyInvalid;
+    }
+}
+
+/// One rank's measured route mass and the pin it asks for. Built once, before
+/// any rank is sized, because the count is an input to `placeMeasured`.
+const DemandRank = struct {
+    /// Route entries per slab of this rank, `expert_slabs_per_rank` entries.
+    mass: []const u32,
+    /// The pinned count the profile asks for, before the card clamps it.
+    hot: u32,
+    /// Entries the profile recorded for this rank and the forwards it covered:
+    /// what the pin was derived from, printed at load.
+    entries: u64,
+    forwards: u32,
+};
+
+/// Reads `<prefix>.rank<rank>` and turns its global (layer, expert) counts into
+/// this rank's own slab numbering.
+///
+/// A count against a pair this rank does not own is `RouteProfileMismatch`, not
+/// a skipped row: it means the profile came from another deployment, whose
+/// numbering is a different map onto the same cards.
+fn demandFor(
+    allocator: std.mem.Allocator,
+    mode: placement.DenseMode,
+    rank: u32,
+    prefix: []const u8,
+) !DemandRank {
+    assert(prefix.len > 0);
+    assert(rank < rank_count);
+
+    var measured = route_profile.load(allocator, prefix, rank) catch |err| switch (err) {
+        error.RouteProfileMissing => {
+            std.debug.print(
+                "shard plan: INFERNO_HOT_POLICY=demand has no profile at " ++
+                    "{s}.rank{d} - write one with INFERNO_ROUTE_PROFILE on a " ++
+                    "forward first\n",
+                .{ prefix, rank },
+            );
+            return ShardError.HotPolicyInvalid;
+        },
+        else => return err,
+    };
+    defer measured.deinit(allocator);
+    const mass = try allocator.alloc(u32, placement.expert_slabs_per_rank);
+    errdefer allocator.free(mass);
+    @memset(mass, 0);
+    for (measured.counts, 0..) |count, index| {
+        if (count == 0) continue;
+        const layer: u32 = @intCast(index / placement.experts_total);
+        const expert: u32 = @intCast(index % placement.experts_total);
+        const slab = placement.slabOfExpert(mode, rank, layer, expert) orelse {
+            std.debug.print(
+                "shard plan: the profile routes layer {d} expert {d}, which " ++
+                    "rank {d} does not hold in {s} mode\n",
+                .{ layer, expert, rank, @tagName(mode) },
+            );
+            return ShardError.RouteProfileMismatch;
+        };
+        assert(slab < mass.len);
+        mass[slab] = count;
+    }
+    const hot = try placement.demandHotCount(
+        allocator,
+        mass,
+        placement.hot_mass_share,
+    );
+    return .{
+        .mass = mass,
+        .hot = hot,
+        .entries = measured.entries(),
+        .forwards = measured.forwards,
+    };
+}
+
+/// The residency map one rank loads with: the walk's order under `even`, the
+/// measured mass under `demand`. `hot` is the count the placement decided on, so
+/// a set that cannot fill it is a refusal rather than a shower of assertions.
+fn hotSetFor(
+    allocator: std.mem.Allocator,
+    rank: u32,
+    hot: u32,
+    demand: ?DemandRank,
+) !placement.HotSet {
+    assert(rank < rank_count);
+    assert(hot > 0);
+
+    const set = if (demand) |measured|
+        try placement.demandHotSet(allocator, measured.mass, hot)
+    else
+        try placement.evenHotSet(
+            allocator,
+            placement.expert_slabs_per_rank,
+            hot,
+        );
+    if (set.count() != hot) {
+        set.deinit(allocator);
+        std.debug.print(
+            "shard plan: rank {d} pins {d} slabs but the profile records route " ++
+                "mass for {d} - the hot region would hold experts nothing routed\n",
+            .{ rank, hot, set.count() },
+        );
+        return ShardError.RouteProfileTooSparse;
+    } else {
+        assert(set.count() == hot);
+    }
+    return set;
+}
+
 /// Sizes one rank: account, then let the placement decide hot against cold.
 fn planRank(
     allocator: std.mem.Allocator,
@@ -2140,6 +2366,7 @@ fn planRank(
     slab_bytes_total: u64,
     mode: placement.DenseMode,
     hot_request: HotRequest,
+    demand: ?DemandRank,
     chunk_request: u32,
     micro_batch_request: u32,
     hop_depth: u32,
@@ -2187,7 +2414,13 @@ fn planRank(
             .auto => 0,
         },
         .preferred_hot_slab_count = switch (hot_request) {
-            .preferred => placement.hot_slab_preferred,
+            // The demand policy names its own count - the measurement's answer
+            // to "how many slabs carry this rank's routes" - and the card still
+            // clamps it (`policyHotSlabs`).
+            .preferred => if (demand) |measured|
+                measured.hot
+            else
+                placement.hot_slab_preferred,
             .exact, .auto => 0,
         },
         // A pinned chunk is a measurement arm, so it is taken as given (only
@@ -2214,13 +2447,17 @@ fn planRank(
         // the depth shows up as slabs rather than as a silently larger arena.
         .hop_depth = hop_depth,
     });
+    // The residency map the loader fills and the tier admits, built from the
+    // count the placement decided on: one number, one set.
+    const hot = try hotSetFor(allocator, rank, record.hot_slab_count, demand);
+    errdefer hot.deinit(allocator);
     const extents = try collectExtents(
         allocator,
         subject,
         rank,
         &accounting,
         slab_bytes_total,
-        record.hot_slab_count,
+        hot,
         mode,
         members,
     );
@@ -2258,6 +2495,7 @@ fn planRank(
         .state_bytes = record.state_bytes,
         .reserved_bytes = reserved,
         .resident_bytes = resident,
+        .hot = hot,
     };
 }
 

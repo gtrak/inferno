@@ -1430,6 +1430,76 @@ pub fn layersOf(rank: u32) LayerRange {
     return range;
 }
 
+/// One `(layer, expert)` pair of the schedule, as a profile counts them.
+pub const ExpertRef = struct {
+    layer: u32,
+    expert: u32,
+};
+
+/// The slab index a rank's walk gives `layer`'s global `expert`, or null when
+/// this rank holds neither the layer nor the expert.
+///
+/// **The one numbering.** `weights/shard.zig`'s `walkExperts` numbers a shard
+/// `layer * experts_per_rank + local` over every layer, and a layer split
+/// `(layer - range.first) * experts_total + expert` over the layers it owns;
+/// `model/loaded.zig` decodes the same numbers back into tier addresses and
+/// `mem/route_profile.zig` writes route mass against global pairs. Two
+/// spellings of it produced defect 43953a5 (a slot and a slab silently
+/// swapped), so the walk asserts against this function and the loader decodes
+/// through `expertOfSlab`, which is its inverse.
+pub fn slabOfExpert(
+    mode: DenseMode,
+    rank: u32,
+    layer: u32,
+    expert: u32,
+) ?u32 {
+    assert(rank < rank_count);
+    assert(layer < layer_count);
+    assert(expert < experts_total);
+
+    if (mode == .layer_split) {
+        const range = layersOf(rank);
+        if (!range.contains(layer)) return null;
+        const slab = (layer - range.first) * experts_total + expert;
+        assert(slab < expert_slabs_per_rank);
+        return slab;
+    }
+    const first_expert = experts_per_rank * rank;
+    if (expert < first_expert or expert >= first_expert + experts_per_rank) {
+        return null;
+    }
+    const slab = layer * experts_per_rank + (expert - first_expert);
+    assert(slab < expert_slabs_per_rank);
+    return slab;
+}
+
+/// The `(layer, expert)` pair a rank's `slab` index holds: `slabOfExpert`'s
+/// inverse, and the only reader of a slab number outside the walk.
+pub fn expertOfSlab(mode: DenseMode, rank: u32, slab: u32) ?ExpertRef {
+    assert(rank < rank_count);
+    assert(slab < expert_slabs_per_rank);
+
+    if (mode == .layer_split) {
+        const range = layersOf(rank);
+        const local_layer = slab / experts_total;
+        if (local_layer >= range.count) return null;
+        const pair = ExpertRef{
+            .layer = range.first + local_layer,
+            .expert = slab % experts_total,
+        };
+        assert(pair.layer < range.last());
+        return pair;
+    }
+    const layer = slab / experts_per_rank;
+    if (layer >= layer_count) return null;
+    const pair = ExpertRef{
+        .layer = layer,
+        .expert = experts_per_rank * rank + (slab % experts_per_rank),
+    };
+    assert(pair.expert < experts_total);
+    return pair;
+}
+
 /// KV bytes one rank holds at `context_tokens` **for the layers it owns**: the
 /// indexed layers inside `range`, each holding its own key and value caches.
 pub fn kvBytesPerRankFor(context_tokens: u32, range: LayerRange) u64 {
@@ -1811,6 +1881,223 @@ pub fn poolBytesFor(sizing: PoolSizing) PoolSlotError!u64 {
     assert(slots > 0);
 
     return @as(u64, slots) * sizing.slab_stride_bytes;
+}
+
+// --- the residency map ------------------------------------------------------
+
+/// How a rank's pinned hot set is chosen.
+///
+/// Residency is **placement, not arithmetic**: a pinned slab is read where the
+/// loader wrote it and a cold one is fetched into the pool, so which slabs are
+/// pinned changes no product.
+///
+/// `even` is the walk's own order - slabs `0 .. hot` of the rank's numbering,
+/// which in a layer split is the first owned layer's experts `0 .. hot` and in
+/// an expert-parallel shard is the first layers' whole 128-expert shard. It is
+/// what every number before the demand policy was measured on, and it is the
+/// default because a policy whose input is a measurement from *another* prompt
+/// is only as good as that measurement's transfer.
+///
+/// `demand` is the same count of pinned slabs, chosen from measured route mass:
+/// the slabs the router selected most often, and the count is derived from the
+/// profile by `demandHotCount` rather than fixed. The total residency a rank
+/// holds does not move - the arena's hot region and the fetch pool are the two
+/// halves of one card's expert VRAM, so a pinned slab is a pool slot - which is
+/// what makes the policy a *distribution*.
+pub const HotPolicy = enum { even, demand };
+
+/// The share of a rank's measured route entries the demand policy's pinned set
+/// covers, in percent.
+///
+/// **This is the measured content of the rule, not a preference.** A cold slab
+/// costs one fetch in the batch that routes it, and a pinned slab costs none in
+/// any batch, so the fetch count a rank pays is decided by how much of its own
+/// route mass sits in the pinned set - `demandHotSet` ranks by that mass and
+/// `demandHotCount` asks how many slabs 90 % of it takes.
+///
+/// The ceiling is still the card: a set that would leave the pool with no room
+/// for a chunk's strangers is clamped by `policyHotSlabs` at the plan, and the
+/// pool floor is what keeps a slab the profile has never seen fetchable.
+pub const hot_mass_share: u32 = 90;
+
+/// One rank's pinned residency: which slab each arena slot holds, and the
+/// inverse. **The one statement of the mapping**, read by the loader that fills
+/// the arena (`weights/shard.zig`'s extents) and by the tier that admits its
+/// slabs (`model/loaded.zig`'s `openTier`), so a slot and a slab cannot be
+/// confused by two files that each think the identity holds.
+pub const HotSet = struct {
+    /// The slab index held by each arena slot, in slot order: `count` entries.
+    slots: []const u32,
+    /// The arena slot each slab holds, one entry per slab of the rank;
+    /// `no_slot` when the slab is cold.
+    slot_of_slab: []const u32,
+
+    /// The value `slot_of_slab` carries for a cold slab.
+    pub const no_slot: u32 = std.math.maxInt(u32);
+
+    pub fn count(self: HotSet) u32 {
+        assert(self.slots.len <= self.slot_of_slab.len);
+        assert(self.slots.len <= std.math.maxInt(u32));
+
+        return @intCast(self.slots.len);
+    }
+
+    /// The slab arena slot `slot` holds. A slot outside the hot set is a caller
+    /// defect, not a cold slab: only the hot region is numbered this way.
+    pub fn slabOf(self: HotSet, slot: u32) u32 {
+        assert(slot < self.slots.len);
+        assert(self.slots.len > 0);
+
+        const slab = self.slots[slot];
+        assert(self.slot_of_slab[slab] == slot);
+        return slab;
+    }
+
+    /// The arena slot `slab` holds, or `no_slot` when it is cold.
+    pub fn slotOf(self: HotSet, slab: u32) u32 {
+        assert(slab < self.slot_of_slab.len);
+        assert(self.slot_of_slab.len > 0);
+
+        const slot = self.slot_of_slab[slab];
+        assert(slot == no_slot or slot < self.slots.len);
+        return slot;
+    }
+
+    pub fn deinit(self: HotSet, allocator: std.mem.Allocator) void {
+        assert(self.slots.len <= self.slot_of_slab.len);
+        assert(self.slots.len > 0);
+
+        allocator.free(self.slots);
+        allocator.free(self.slot_of_slab);
+    }
+};
+
+/// The walk's order: slabs `0 .. hot` pinned, the rest cold. Byte for byte the
+/// shape every measurement before the demand policy ran on.
+pub fn evenHotSet(
+    allocator: std.mem.Allocator,
+    slab_count: u32,
+    hot: u32,
+) std.mem.Allocator.Error!HotSet {
+    assert(slab_count > 0);
+    assert(hot <= slab_count);
+
+    const slots = try allocator.alloc(u32, hot);
+    errdefer allocator.free(slots);
+    const slot_of_slab = try allocator.alloc(u32, slab_count);
+    @memset(slot_of_slab, HotSet.no_slot);
+    for (slots, 0..) |*slot, index| {
+        const slab: u32 = @intCast(index);
+        slot.* = slab;
+        slot_of_slab[slab] = slab;
+    }
+    return .{ .slots = slots, .slot_of_slab = slot_of_slab };
+}
+
+/// One slab's measured route entries, for ranking.
+const MassEntry = struct {
+    slab: u32,
+    count: u32,
+};
+
+/// Descending route mass, ties to the lower slab: a profile is a measurement
+/// and the set it produces has to be reproducible across two runs of it.
+fn massDescending(_: void, lhs: MassEntry, rhs: MassEntry) bool {
+    if (lhs.count != rhs.count) return lhs.count > rhs.count;
+    return lhs.slab < rhs.slab;
+}
+
+/// Ascending slab index: the arena fills in the walk's order, so the pinned set
+/// is held in that order too.
+fn slabAscending(_: void, lhs: u32, rhs: u32) bool {
+    return lhs < rhs;
+}
+
+/// Every slab's route mass, ranked: the working order of both policy
+/// functions.
+fn rankedMass(
+    allocator: std.mem.Allocator,
+    mass: []const u32,
+) std.mem.Allocator.Error![]MassEntry {
+    assert(mass.len > 0);
+    assert(mass.len <= std.math.maxInt(u32));
+
+    const ranked = try allocator.alloc(MassEntry, mass.len);
+    for (ranked, 0..) |*entry, index| {
+        entry.* = .{ .slab = @intCast(index), .count = mass[index] };
+    }
+    std.mem.sort(MassEntry, ranked, {}, massDescending);
+    return ranked;
+}
+
+/// How many slabs the demand policy pins on a rank whose `mass` is the measured
+/// route entries per slab: the smallest set that covers `share` percent of the
+/// rank's own entries.
+///
+/// A rank that routes a narrow set gets a small hot region and hands the rest of
+/// its residency to the pool; a rank whose routes are wide gets the whole
+/// ceiling. Zero entries is `demandHotCount == 0`, which the caller refuses: a
+/// demand policy with no measurement is not a policy, it is a profile that was
+/// never written.
+pub fn demandHotCount(
+    allocator: std.mem.Allocator,
+    mass: []const u32,
+    share: u32,
+) std.mem.Allocator.Error!u32 {
+    assert(mass.len > 0);
+    assert(share > 0 and share <= 100);
+
+    const ranked = try rankedMass(allocator, mass);
+    defer allocator.free(ranked);
+    var total: u64 = 0;
+    for (ranked) |entry| total += entry.count;
+    if (total == 0) return 0;
+    const target = total * share / 100;
+    var cumulative: u64 = 0;
+    for (ranked, 0..) |entry, index| {
+        cumulative += entry.count;
+        if (cumulative >= target) {
+            assert(index < ranked.len);
+            return @intCast(index + 1);
+        }
+    }
+    assert(cumulative == total);
+    return @intCast(ranked.len);
+}
+
+/// The demand policy's pinned set: the `hot` slabs with the most measured route
+/// entries, held in ascending slab order so the arena fills in the walk's order.
+///
+/// A rank with fewer measured slabs than `hot` pins what it has: the rest of the
+/// hot region would be slabs the profile never saw, and a slot pinned for a
+/// stranger is a pool slot the tail cannot use.
+pub fn demandHotSet(
+    allocator: std.mem.Allocator,
+    mass: []const u32,
+    hot: u32,
+) std.mem.Allocator.Error!HotSet {
+    assert(mass.len > 0);
+    assert(hot <= mass.len);
+
+    const ranked = try rankedMass(allocator, mass);
+    defer allocator.free(ranked);
+    var pinned: u32 = 0;
+    for (ranked) |entry| {
+        if (pinned == hot) break;
+        if (entry.count == 0) break;
+        pinned += 1;
+    }
+    const slots = try allocator.alloc(u32, pinned);
+    errdefer allocator.free(slots);
+    for (slots, 0..) |*slot, index| slot.* = ranked[index].slab;
+    std.mem.sort(u32, slots, {}, slabAscending);
+    const slot_of_slab = try allocator.alloc(u32, mass.len);
+    @memset(slot_of_slab, HotSet.no_slot);
+    for (slots, 0..) |slab, index| {
+        assert(slot_of_slab[slab] == HotSet.no_slot);
+        slot_of_slab[slab] = @intCast(index);
+    }
+    return .{ .slots = slots, .slot_of_slab = slot_of_slab };
 }
 
 /// The operator's slab count, or every slab that fits; never zero.

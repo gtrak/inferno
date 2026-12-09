@@ -106,6 +106,7 @@ const ref_rope = @import("../ref/rope.zig");
 const state_module = @import("state.zig");
 const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
+const route_profile = @import("../mem/route_profile.zig");
 const shard = @import("../weights/shard.zig");
 
 const assert = std.debug.assert;
@@ -2007,6 +2008,10 @@ pub const Model = struct {
     /// this model's: without this, closing a tier leaks the pool and opening a
     /// second one no longer finds room for ten slabs.
     tier_pool: ?cuda_context.DeviceBuffer = null,
+    /// The measured route mass per tier slab, when `INFERNO_EVICT_POLICY=mass`
+    /// installed one: the swap set borrows it for the tier's life, so it is
+    /// owned here beside the pool it was measured for.
+    eviction_weight: ?[]u32 = null,
     /// The forward's provider over `tier`: fetch-only, installed into
     /// `exec_model.expert_provider` when the tier opens so the one forward can
     /// read a cold expert. It lives here, not on the stack, because the
@@ -3228,6 +3233,12 @@ pub const Model = struct {
             } else {
                 assert(self.tier_pool == null);
             }
+            if (self.eviction_weight) |weight| {
+                std.heap.page_allocator.free(weight);
+                self.eviction_weight = null;
+            } else {
+                assert(self.eviction_weight == null);
+            }
             if (self.slab_index) |index| {
                 index.deinit(std.heap.page_allocator);
                 self.slab_index = null;
@@ -3260,7 +3271,7 @@ pub const Model = struct {
         var binder = Binder{
             .model = self,
             .extents = extents,
-            .hot_slabs = shards.ranks[self.rank].placement.hot_slab_count,
+            .hot = shards.ranks[self.rank].hot,
             .mode = shards.mode,
         };
         try shard.walkRank(
@@ -3893,6 +3904,11 @@ pub const Model = struct {
         else
             placement.whole_range;
         const hot = rank.placement.hot_slab_count;
+        const residency = rank.hot;
+        // The plan's count and the map are the same number stated twice, and
+        // only the plan's sizes the arena: a map that disagrees would admit a
+        // different number of slabs than the hot region holds.
+        assert(residency.count() == hot);
         if (hot == 0) {
             std.debug.print("loaded: the plan kept no slab on the device\n", .{});
             return BindError.OutOfRange;
@@ -4149,10 +4165,29 @@ pub const Model = struct {
         // No copy: the slab is read where it lies.
         var arena_slot: u32 = 0;
         while (arena_slot < hot) : (arena_slot += 1) {
+            // The residency map says which slab this slot holds: under the even
+            // policy that is the identity, under the demand policy it is the
+            // measured set, and only the map knows which.
+            const slab = residency.slabOf(arena_slot);
             try tier.admitArena(
-                arenaSlotAddress(shards.mode, range, self.rank, arena_slot, owners),
+                arenaSlotAddress(shards.mode, range, self.rank, slab, owners),
                 arena_slot,
             );
+        }
+        // **The pool's replacement policy, when the operator asked for the
+        // measured one** (`INFERNO_EVICT_POLICY=mass`). It changes which
+        // resident slab a fetch displaces, never how many are resident:
+        // `setWeights` borrows the mass array, so it lives beside the tier.
+        const policy = multi.evictionPolicy() catch |err| {
+            std.debug.print("loaded: INFERNO_EVICT_POLICY: {s}\n", .{@errorName(err)});
+            return BindError.OutOfRange;
+        };
+        if (policy == .mass) {
+            const weight = try self.evictionMass(shards, addresses, owners);
+            self.eviction_weight = weight;
+            tier.swap.setWeights(weight);
+        } else {
+            assert(policy == .recency);
         }
         tier.swap.verify() catch |err| {
             std.debug.print("loaded: tier bookkeeping: {s}\n", .{@errorName(err)});
@@ -4235,6 +4270,94 @@ pub const Model = struct {
         );
     }
 
+    /// The route mass of every tier slab, from the profile a previous run wrote
+    /// (`INFERNO_ROUTE_PROFILE`), in this rank's own slab numbering.
+    ///
+    /// A pair the profile names that this rank does not hold is a refusal: the
+    /// profile came from another deployment, and its numbers are a map onto
+    /// other cards. A slab the profile never routed keeps mass zero, which the
+    /// policy treats as the cheapest slab on the card - a stranger is the right
+    /// thing to displace.
+    fn evictionMass(
+        self: *Model,
+        shards: *const shard.Shards,
+        addresses: u32,
+        owners: u32,
+    ) ![]u32 {
+        // The tier's own slab count is the array's length: a deployment whose
+        // tier addresses more slabs than the plan's per-rank count is one this
+        // policy has no measurement for.
+        if (addresses != placement.expert_slabs_per_rank) {
+            std.debug.print(
+                "loaded: eviction mass: the tier addresses {d} slabs against the " ++
+                    "plan's {d} per rank; a weight array is per rank's shard\n",
+                .{ addresses, placement.expert_slabs_per_rank },
+            );
+            return BindError.OutOfRange;
+        } else {
+            assert(addresses == placement.expert_slabs_per_rank);
+        }
+        assert(owners > 0);
+
+        const allocator = std.heap.page_allocator;
+        const prefix = std.posix.getenv(route_profile.variable) orelse {
+            std.debug.print(
+                "loaded: INFERNO_EVICT_POLICY=mass needs INFERNO_ROUTE_PROFILE to " ++
+                    "name the measured profiles\n",
+                .{},
+            );
+            return BindError.OutOfRange;
+        };
+        if (prefix.len == 0) {
+            return BindError.OutOfRange;
+        } else {
+            assert(prefix.len > 0);
+        }
+        var measured = route_profile.load(allocator, prefix, self.rank) catch |err| {
+            std.debug.print(
+                "loaded: eviction mass: {s} ({s}.rank{d})\n",
+                .{ @errorName(err), prefix, self.rank },
+            );
+            return BindError.OutOfRange;
+        };
+        defer measured.deinit(allocator);
+        const weight = try allocator.alloc(u32, addresses);
+        @memset(weight, 0);
+        for (measured.counts, 0..) |count, index| {
+            if (count == 0) continue;
+            const layer: u32 = @intCast(index / placement.experts_total);
+            const expert: u32 = @intCast(index % placement.experts_total);
+            const slab = placement.slabOfExpert(
+                shards.mode,
+                self.rank,
+                layer,
+                expert,
+            ) orelse {
+                std.debug.print(
+                    "loaded: eviction mass: the profile routes layer {d} expert " ++
+                        "{d}, which rank {d} does not hold in {s} mode\n",
+                    .{ layer, expert, self.rank, @tagName(shards.mode) },
+                );
+                allocator.free(weight);
+                return BindError.OutOfRange;
+            };
+            assert(slab < weight.len);
+            weight[slab] = count;
+        }
+        std.debug.print(
+            "loaded: eviction policy mass, rank {d}: {d} route entries over {d} " ++
+                "forward(s) weight {d} slabs ({d} of them never routed)\n",
+            .{
+                self.rank,
+                measured.entries(),
+                measured.forwards,
+                addresses,
+                countZero(weight),
+            },
+        );
+        return weight;
+    }
+
     /// One arena slot's **tier address**: the plan's slot order translated into
     /// the tier's own address space, and the only place that translation
     /// exists.
@@ -4258,7 +4381,7 @@ pub const Model = struct {
         mode: placement.DenseMode,
         range: placement.LayerRange,
         rank: u32,
-        slot: u32,
+        slab: u32,
         owners: u32,
     ) multi.SlabAddress {
         assert(rank < shard.rank_count);
@@ -4266,23 +4389,21 @@ pub const Model = struct {
         assert(owners > 0);
         assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
 
-        if (mode == .layer_split) {
-            // All 512 experts of each owned layer, layer-major inside the range.
-            const local_layer = slot / placement.experts_total;
-            const expert = slot % placement.experts_total;
-            assert(local_layer < range.count);
-            return multi.SlabAddress.layerMajor(local_layer, expert, owners);
-        }
-        // The rank's shard: `experts_per_rank` of every layer, layer-major, its own
-        // consecutive expert ids.
-        const local_layer = slot / placement.experts_per_rank;
-        const local = slot % placement.experts_per_rank;
+        // Slab -> (layer, expert) is `placement`'s one numbering, and this
+        // function must not spell it a second time: a layer split reads
+        // `local_layer * 512 + expert` and a shard `layer * 128 + local`, and
+        // reading one as the other is defect 43953a5 (a slot and a slab
+        // silently swapped, layer 1 multiplying another expert's weights).
+        const pair = placement.expertOfSlab(mode, rank, slab) orelse {
+            // Unreachable for a slab the walk produced; the search space is
+            // this rank's own, so a miss is a plan/walk disagreement.
+            std.debug.assert(mode == .layer_split);
+            std.debug.assert(range.count > 0);
+            return multi.SlabAddress.none;
+        };
+        const local_layer = pair.layer - range.first;
         assert(local_layer < range.count);
-        return multi.SlabAddress.layerMajor(
-            local_layer,
-            placement.experts_per_rank * rank + local,
-            owners,
-        );
+        return multi.SlabAddress.layerMajor(local_layer, pair.expert, owners);
     }
 
     /// Fills one cold slab's image out of the checkpoint mapping: the tier's
@@ -4366,6 +4487,19 @@ pub const Model = struct {
             assert(at < slab_record_max);
         }
         return slab_record_max;
+    }
+
+    /// Slabs a weight array leaves at zero: the ones the profile never routed.
+    fn countZero(weight: []const u32) u32 {
+        assert(weight.len > 0);
+        assert(weight.len <= std.math.maxInt(u32));
+
+        var zero: u32 = 0;
+        for (weight) |mass| {
+            if (mass == 0) zero += 1;
+        }
+        assert(zero <= weight.len);
+        return zero;
     }
 
     /// Zeroes the bytes of `image` that no record covers: the 16-byte
@@ -4682,6 +4816,33 @@ pub const Model = struct {
         slot: u8 = multi.no_bounce,
     };
 
+    /// `INFERNO_ROUTE_PROFILE`: where this rank's routing profile is written.
+    ///
+    /// Resolved once, at tier open, because the counter is an allocation and
+    /// this core does not allocate after init. An empty value is a refusal: a
+    /// prefix of nothing names a file in the working directory, which is not a
+    /// measurement anyone asked for.
+    fn routeProfileWriter(rank: u32) !?route_profile.Writer {
+        assert(rank < placement.rank_count);
+
+        const prefix = std.posix.getenv(route_profile.variable) orelse return null;
+        if (prefix.len == 0) {
+            return BindError.OutOfRange;
+        } else {
+            assert(prefix.len > 0);
+        }
+        const writer = try route_profile.Writer.init(
+            std.heap.page_allocator,
+            prefix,
+            rank,
+        );
+        std.debug.print(
+            "loaded: route profile on, rank {d} writes {s} at the end of every forward\n",
+            .{ rank, writer.path },
+        );
+        return writer;
+    }
+
     const TierProvider = struct {
         model: *Model,
         tier: *multi.ExpertTier,
@@ -4766,6 +4927,11 @@ pub const Model = struct {
         /// `exec.Model` does the arithmetic. The stage-L measurement run sets
         /// it, and every oracle field below is empty otherwise.
         measure: bool,
+        /// The routing profile (`INFERNO_ROUTE_PROFILE`), when the operator
+        /// asked for one: every (layer, expert) this rank routed, counted at
+        /// the one site that sees a batch before it is fetched. Null is the
+        /// instrument off, which costs the token path nothing.
+        profile: ?route_profile.Writer,
 
         fn init(
             model: *Model,
@@ -4831,6 +4997,7 @@ pub const Model = struct {
                 .pool_slots = pool_slots,
                 .batch_slots = batch_slots,
                 .measure = false,
+                .profile = try routeProfileWriter(model.rank),
             };
             errdefer provider.image.free();
             provider.gate_up_host = try allocator.alloc(u16, gate_values);
@@ -5014,6 +5181,38 @@ pub const Model = struct {
             allocator.free(provider.down_host);
             allocator.free(provider.gate_up_host);
             provider.image.free();
+            if (provider.profile) |*profile| {
+                profile.deinit(allocator);
+                provider.profile = null;
+            } else {
+                assert(provider.profile == null);
+            }
+        }
+
+        /// One finished forward, counted and written out. The file a later
+        /// process's planner reads is therefore the run's **cumulative**
+        /// profile - the last write wins - and a run that cannot write it says
+        /// so and drops the instrument instead of failing a measurement it was
+        /// only supposed to observe.
+        fn finishProfile(provider: *TierProvider) void {
+            assert(provider.tokens > 0);
+            assert(provider.profile == null or
+                provider.profile.?.counts.len == route_profile.rows);
+
+            if (provider.profile) |*profile| {
+                profile.endForward();
+                profile.dump() catch |err| {
+                    std.debug.print(
+                        "loaded: route profile {s}: {s} - instrument off\n",
+                        .{ profile.path, @errorName(err) },
+                    );
+                    profile.deinit(std.heap.page_allocator);
+                    provider.profile = null;
+                    return;
+                };
+            } else {
+                assert(provider.profile == null);
+            }
         }
 
         /// The forward's provider: the hot path, which multiplies the tier's
@@ -5222,6 +5421,14 @@ pub const Model = struct {
             assert(selected.len <= self.pool_slots);
             assert(selected.len <= batch_slot_max);
             assert(layer < placement.layer_count);
+            // The measurement the residency policy is read from: this batch's
+            // (layer, expert) pairs are exactly what a pin would have saved a
+            // fetch for, so they are counted where the fetch is planned.
+            if (self.profile) |*profile| {
+                for (selected) |expert| profile.record(layer, expert);
+            } else {
+                assert(self.profile == null);
+            }
             var addresses: [batch_slot_max]multi.SlabAddress = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
@@ -5990,6 +6197,14 @@ pub const Model = struct {
             self.exec_model.state.printCopySites(copy_sites_before, tokens);
         } else {
             assert(self.tier == null);
+        }
+        // The routing profile's one write per forward (`INFERNO_ROUTE_PROFILE`):
+        // the residency policy is read from these counts, so the forward that
+        // produced them is the one that states how many it covers.
+        if (self.forward_provider) |*provider| {
+            provider.finishProfile();
+        } else {
+            assert(self.forward_provider == null);
         }
         // Route-prediction statistics are off unless `INFERNO_ROUTE_STATS`
         // named them; printing is a no-op otherwise.
@@ -9089,9 +9304,10 @@ fn checkStateReservation(
 const Binder = struct {
     model: *Model,
     extents: []const shard.Extent,
-    /// Slabs the placement kept on the device. The walk also visits the cold
-    /// ones, which have no arena slot and therefore no extent.
-    hot_slabs: u32,
+    /// The placement's residency map: which slabs are pinned and the arena slot
+    /// each holds. The walk also visits the cold ones, which have no arena slot
+    /// and therefore no extent.
+    hot: placement.HotSet,
     /// The dense placement the plan was built for. `bindHead` is the one view
     /// whose shape it changes: a row slice under TP, the whole table in
     /// replica mode.
@@ -9110,13 +9326,16 @@ const Binder = struct {
         assert(item.rows > 0);
 
         const self: *Binder = @ptrCast(@alignCast(user));
-        if (item.storage == .device_slab and item.slab >= self.hot_slabs) {
+        if (item.storage == .device_slab and
+            self.hot.slotOf(item.slab) == placement.HotSet.no_slot)
+        {
             // Cold: the tier holds it, the arena has no slot for it. This is
             // the same skip `shard.collectExtents` applies, and the only rule
             // in this file that is not a lookup.
             return;
         } else {
-            assert(item.storage != .device_slab or item.slab < self.hot_slabs);
+            assert(item.storage != .device_slab or
+                self.hot.slotOf(item.slab) != placement.HotSet.no_slot);
         }
         if (item.storage == .mapping) {
             try self.bindMapping(item);

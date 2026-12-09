@@ -207,7 +207,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 52] = [
+const FOREIGN_VARIABLES: [(&str, &str); 55] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -287,6 +287,20 @@ const FOREIGN_VARIABLES: [(&str, &str); 52] = [
         "core/mem/placement.zig: the layer split's range table (balanced|even)",
     ),
     ("hot_slabs", "core/mem/placement.zig, weights/shard.zig"),
+    (
+        "hot_policy",
+        "core/weights/shard.zig: even (the walk's order) or demand (the measured \
+         route mass), the residency map's policy",
+    ),
+    (
+        "route_profile",
+        "core/mem/route_profile.zig: where a rank writes its per-(layer, expert) \
+         route mass, and where the planner reads one back",
+    ),
+    (
+        "evict_policy",
+        "core/model/multi.zig: the fetch pool's victim rule, recency or mass",
+    ),
     ("kernel_audit", "core/hw/kernel_audit.zig"),
     ("kernel_audit_host", "core/hw/kernel_audit.zig"),
     ("kernel_audit_order", "core/hw/kernel_audit.zig"),
