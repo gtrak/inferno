@@ -148,6 +148,17 @@ pub const dequant_shared_bytes: u32 =
         dequant_columns * @sizeOf(u32) +
         dequant_rows * dequant_a_row_elements * @sizeOf(f32));
 
+/// The fused gate/up block's column strip: **half** the unfused block's, for
+/// **two** projections instead of one (I-153).
+///
+/// The pair reads the same activation rows, so the fused block keeps the
+/// unfused block's shape and shared-memory footprint - two resident blocks per
+/// SM, 32 rows, one expanded 128-column bf16 tile - and gives each projection
+/// half of it. A thread stages one column of one projection, which keeps the
+/// packed staging and the number of blocks exactly as they were; what changes is
+/// that the activation tile is copied once per (gate, up) pair instead of twice.
+pub const dequant_pair_columns: u32 = dequant_columns / 2;
+
 /// The gather's padding marker (`moe.cu`'s `row_invalid`): a gathered row no
 /// pair owns. `moe_quantize_gathered` and `moe_silu_quantize` write zeros for
 /// it and `moe_scatter_rows` skips it.
@@ -401,6 +412,7 @@ test "the dequantising grouped GEMM matches the dequantised oracle" {
         &tile_expert,
         &tile_row_base,
         &tile_rows_live,
+        null,
         &out,
         tokens,
         1,
@@ -459,6 +471,300 @@ test "the dequantising grouped GEMM matches the dequantised oracle" {
     try std.testing.expect(relative < 1e-4);
 }
 
+test "the fused gate/up and down/scatter tiles are bit-identical to the launches they replace" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const n: u32 = expert_intermediate;
+    const k: u32 = hidden_size;
+    const tokens: u32 = dequant_rows;
+    const live: u32 = tokens - 2;
+
+    // One expert's gate and up, **as the tier presents them**: two packed
+    // matrices with their own row spaces, generated from the same stream the
+    // single-projection test uses.
+    const gate_up = try allocator.alloc(f32, @as(usize, 2 * n) * k);
+    defer allocator.free(gate_up);
+    const down = try allocator.alloc(f32, @as(usize, hidden_size) * n);
+    defer allocator.free(down);
+    generateExpert(0, gate_up, down);
+    const packed_bytes = try allocator.alloc(u8, @as(usize, n) * k / 2);
+    defer allocator.free(packed_bytes);
+    const scales = try allocator.alloc(u8, @as(usize, n) * k / nvfp4_block);
+    defer allocator.free(scales);
+    quantizeMatrix(gate_up[0 .. @as(usize, n) * k], n, k, packed_bytes, scales);
+
+    // The activation: as in the single-projection test, `tokens` rows gathered in
+    // reverse with the last two gathered rows unowned.
+    const values = try allocator.alloc(f32, @as(usize, tokens) * k);
+    defer allocator.free(values);
+    var gen = Generator.init(input_seed ^ 0x1234_5678);
+    fillMatrix(&gen, values, k, 0.05);
+    roundToBf16(values);
+
+    const x = try allocateElements(f32, @as(u64, tokens) * k);
+    defer x.raw.free();
+    const row_index = try allocate(@as(u64, tokens) * @sizeOf(u32));
+    defer row_index.free();
+    var index: [dequant_rows]u32 = undefined;
+    for (&index, 0..) |*entry, row| {
+        entry.* = if (row < live) tokens - 1 - @as(u32, @intCast(row)) else row_invalid;
+    }
+    try uploadAt(&harness.stream, &row_index, 0, std.mem.sliceAsBytes(index[0..]));
+    try uploadF32(&harness.stream, &x.raw, values);
+
+    const tile_expert = try allocate(@sizeOf(u32));
+    defer tile_expert.free();
+    const tile_row_base = try allocate(@sizeOf(u32));
+    defer tile_row_base.free();
+    const tile_rows_live = try allocate(@sizeOf(u32));
+    defer tile_rows_live.free();
+    try uploadAt(&harness.stream, &tile_expert, 0, std.mem.sliceAsBytes(&[_]u32{0}));
+    try uploadAt(&harness.stream, &tile_row_base, 0, std.mem.sliceAsBytes(&[_]u32{0}));
+    try uploadAt(&harness.stream, &tile_rows_live, 0, std.mem.sliceAsBytes(&[_]u32{live}));
+
+    // The two projections' tables. `quantizeMatrix` is called once, so up reads
+    // the same bytes gate does: this test is about the tile's arithmetic, not
+    // about the weights.
+    const packed_device = try allocate(@as(u64, n) * k / 2);
+    defer packed_device.free();
+    const scales_device = try allocate(@as(u64, n) * k / nvfp4_block);
+    defer scales_device.free();
+    const weight_table = try allocate(@sizeOf(u64));
+    defer weight_table.free();
+    const scale_table = try allocate(@sizeOf(u64));
+    defer scale_table.free();
+    const scalar_table = try allocate(@sizeOf(f32));
+    defer scalar_table.free();
+    try uploadAt(&harness.stream, &packed_device, 0, packed_bytes);
+    try uploadAt(&harness.stream, &scales_device, 0, scales);
+    try uploadAt(
+        &harness.stream,
+        &weight_table,
+        0,
+        std.mem.sliceAsBytes(&[_]u64{packed_device.pointer}),
+    );
+    try uploadAt(
+        &harness.stream,
+        &scale_table,
+        0,
+        std.mem.sliceAsBytes(&[_]u64{scales_device.pointer}),
+    );
+    try uploadAt(
+        &harness.stream,
+        &scalar_table,
+        0,
+        std.mem.sliceAsBytes(&[_]f32{weight_scale2}),
+    );
+
+    // (a) The five launches the fused form replaces: gate at column 0 and up at
+    // `n` of one `[gate | up]` row, `silu * up` in a third launch, then the down
+    // projection and the move onto its own rows.
+    const gate_up_stage = try allocateElements(f32, @as(u64, tokens) * 2 * n);
+    defer gate_up_stage.raw.free();
+    const act_unfused = try allocateElements(f32, @as(u64, tokens) * n);
+    defer act_unfused.raw.free();
+    const halves = [2]u32{ 0, n };
+    for (halves) |first| {
+        try launchGroupedDequantHmma(
+            &harness.kernels,
+            &harness.stream,
+            &x,
+            &row_index,
+            &weight_table,
+            &scale_table,
+            &scalar_table,
+            &tile_expert,
+            &tile_row_base,
+            &tile_rows_live,
+            null,
+            &gate_up_stage,
+            tokens,
+            1,
+            n,
+            k,
+            2 * n,
+            first,
+        );
+    }
+    try launchSiluMul(
+        &harness.kernels,
+        &harness.stream,
+        &gate_up_stage.raw,
+        tokens,
+        n,
+        &act_unfused.raw,
+    );
+
+    // (b) The fused pair.
+    const act_fused = try allocateElements(f32, @as(u64, tokens) * n);
+    defer act_fused.raw.free();
+    try launchGroupedDequantHmmaPair(
+        &harness.kernels,
+        &harness.stream,
+        &x,
+        &row_index,
+        &weight_table,
+        &scale_table,
+        &scalar_table,
+        &weight_table,
+        &scale_table,
+        &scalar_table,
+        &tile_expert,
+        &tile_row_base,
+        &tile_rows_live,
+        &act_fused,
+        tokens,
+        1,
+        n,
+        k,
+    );
+    try harness.stream.synchronize();
+
+    const pair_unfused = try allocator.alloc(u32, @as(usize, tokens) * n);
+    defer allocator.free(pair_unfused);
+    try downloadSlice(&harness.stream, std.mem.sliceAsBytes(pair_unfused), &act_unfused.raw);
+    const pair_fused = try allocator.alloc(u32, @as(usize, tokens) * n);
+    defer allocator.free(pair_fused);
+    try downloadSlice(&harness.stream, std.mem.sliceAsBytes(pair_fused), &act_fused.raw);
+    var differing: usize = 0;
+    for (pair_unfused, pair_fused) |before, after| {
+        if (before != after) differing += 1;
+    }
+    std.debug.print(
+        "  fused gate/up: {d} of {d} activation words differ from the two launches\n",
+        .{ differing, pair_unfused.len },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+
+    // The down stage's two forms: gathered rows plus a move, or the combine rows
+    // written in place. The destination is a reversal of the live rows, so a
+    // kernel that ignored it could not match, and the two padding rows are
+    // `row_invalid` in both arms.
+    const down_packed = try allocator.alloc(u8, @as(usize, hidden_size) * n / 2);
+    defer allocator.free(down_packed);
+    const down_scales = try allocator.alloc(u8, @as(usize, hidden_size) * n / nvfp4_block);
+    defer allocator.free(down_scales);
+    quantizeMatrix(down, hidden_size, n, down_packed, down_scales);
+    const down_packed_device = try allocate(@as(u64, hidden_size) * n / 2);
+    defer down_packed_device.free();
+    const down_scales_device = try allocate(@as(u64, hidden_size) * n / nvfp4_block);
+    defer down_scales_device.free();
+    const down_weight_table = try allocate(@sizeOf(u64));
+    defer down_weight_table.free();
+    const down_scale_table = try allocate(@sizeOf(u64));
+    defer down_scale_table.free();
+    try uploadAt(&harness.stream, &down_packed_device, 0, down_packed);
+    try uploadAt(&harness.stream, &down_scales_device, 0, down_scales);
+    try uploadAt(
+        &harness.stream,
+        &down_weight_table,
+        0,
+        std.mem.sliceAsBytes(&[_]u64{down_packed_device.pointer}),
+    );
+    try uploadAt(
+        &harness.stream,
+        &down_scale_table,
+        0,
+        std.mem.sliceAsBytes(&[_]u64{down_scales_device.pointer}),
+    );
+
+    const destination = try allocate(@as(u64, tokens) * @sizeOf(u32));
+    defer destination.free();
+    var destination_rows: [dequant_rows]u32 = undefined;
+    for (&destination_rows, 0..) |*entry, row| {
+        entry.* = if (row < live) live - 1 - @as(u32, @intCast(row)) else row_invalid;
+    }
+    try uploadAt(
+        &harness.stream,
+        &destination,
+        0,
+        std.mem.sliceAsBytes(destination_rows[0..]),
+    );
+
+    const down_out = try allocateElements(f32, @as(u64, tokens) * hidden_size);
+    defer down_out.raw.free();
+    const moved = try allocateElements(f32, @as(u64, tokens) * hidden_size);
+    defer moved.raw.free();
+    const inplace = try allocateElements(f32, @as(u64, tokens) * hidden_size);
+    defer inplace.raw.free();
+    // Both buffers start at zero so a row neither form writes reads back equal:
+    // the two padding rows are `row_invalid` for the destination, and a kernel
+    // that wrote them would show up as a difference.
+    const zeros = try allocator.alloc(f32, @as(usize, tokens) * hidden_size);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    try uploadF32(&harness.stream, &moved.raw, zeros);
+    try uploadF32(&harness.stream, &inplace.raw, zeros);
+    try launchGroupedDequantHmma(
+        &harness.kernels,
+        &harness.stream,
+        &act_unfused,
+        null,
+        &down_weight_table,
+        &down_scale_table,
+        &scalar_table,
+        &tile_expert,
+        &tile_row_base,
+        &tile_rows_live,
+        null,
+        &down_out,
+        tokens,
+        1,
+        hidden_size,
+        n,
+        hidden_size,
+        0,
+    );
+    try launchScatterRows(
+        &harness.kernels,
+        &harness.stream,
+        &down_out,
+        &destination,
+        tokens,
+        hidden_size,
+        &moved,
+    );
+    try launchGroupedDequantHmma(
+        &harness.kernels,
+        &harness.stream,
+        &act_unfused,
+        null,
+        &down_weight_table,
+        &down_scale_table,
+        &scalar_table,
+        &tile_expert,
+        &tile_row_base,
+        &tile_rows_live,
+        &destination,
+        &inplace,
+        tokens,
+        1,
+        hidden_size,
+        n,
+        hidden_size,
+        0,
+    );
+    try harness.stream.synchronize();
+
+    const moved_words = try allocator.alloc(u32, @as(usize, tokens) * hidden_size);
+    defer allocator.free(moved_words);
+    try downloadSlice(&harness.stream, std.mem.sliceAsBytes(moved_words), &moved.raw);
+    const inplace_words = try allocator.alloc(u32, @as(usize, tokens) * hidden_size);
+    defer allocator.free(inplace_words);
+    try downloadSlice(&harness.stream, std.mem.sliceAsBytes(inplace_words), &inplace.raw);
+    var moved_away: usize = 0;
+    for (moved_words, inplace_words) |before, after| {
+        if (before != after) moved_away += 1;
+    }
+    std.debug.print(
+        "  fused scatter: {d} of {d} product words differ from the scatter launch\n",
+        .{ moved_away, moved_words.len },
+    );
+    try std.testing.expectEqual(@as(usize, 0), moved_away);
+}
+
 /// The sixteen kernels of `moe.cu`, resolved once and launched many times.
 pub const Kernels = struct {
     module: kernel.Module,
@@ -484,6 +790,7 @@ pub const Kernels = struct {
     silu_mul: kernel.Function,
     silu_split: kernel.Function,
     grouped_dequant_hmma: kernel.Function,
+    grouped_dequant_hmma_pair: kernel.Function,
 
     pub fn init(image: []const u8) KernelError!Kernels {
         assert(image.len > 0);
@@ -514,11 +821,16 @@ pub const Kernels = struct {
             .silu_mul = try module.function("moe_silu_mul"),
             .silu_split = try module.function("moe_silu_split_bf16"),
             .grouped_dequant_hmma = try module.function("moe_grouped_dequant_hmma"),
+            .grouped_dequant_hmma_pair = try module.function("moe_grouped_dequant_hmma_pair"),
         };
         // The dequantising grouped GEMM stages a bf16 weight tile and an f32
         // activation tile, so it needs more than the 48 KiB a block gets by
         // default. Raised once at load, before any launch.
         try kernels.grouped_dequant_hmma.setDynamicSharedBytes(dequant_shared_bytes);
+        // The fused pair is the same block with the same tile, so it asks for
+        // the same bytes; a fuse that grew the tile would fail here rather than
+        // launch with a carve the kernel overruns.
+        try kernels.grouped_dequant_hmma_pair.setDynamicSharedBytes(dequant_shared_bytes);
         return kernels;
     }
 
@@ -1249,6 +1561,13 @@ pub fn launchGroupedGemmInPlace(
 /// gate/up stage's `[row][gate | up]` layout, exactly as the in-place FP4 form
 /// does; with `output_row_stride == n_cols` and `output_first == 0` it is the
 /// contiguous form.
+///
+/// `destination_rows` is the product's row map, or `null` when a gathered row is
+/// its own output row (I-153). The down stage passes the schedule's combine rows,
+/// which is what `launchScatterRows` used to apply as a second launch: the
+/// kernel writes each live row's product straight at
+/// `destination[row] * output_row_stride` and drops a row the route marked
+/// `row_invalid`, exactly as the scatter did.
 pub fn launchGroupedDequantHmma(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -1260,6 +1579,7 @@ pub fn launchGroupedDequantHmma(
     tile_expert: *const cuda_context.DeviceBuffer,
     tile_row_base: *const cuda_context.DeviceBuffer,
     tile_rows_live: *const cuda_context.DeviceBuffer,
+    destination_rows: ?*const cuda_context.DeviceBuffer,
     output: *const Buffer(f32),
     rows: u32,
     tiles: u32,
@@ -1270,6 +1590,9 @@ pub fn launchGroupedDequantHmma(
 ) KernelError!void {
     assert(tiles > 0);
     assert(n_cols % dequant_columns == 0);
+    if (destination_rows) |destination| {
+        assert(destination.bytes >= @as(u64, rows) * @sizeOf(u32));
+    }
     // A packed row must be 16-byte aligned (k % 32 == 0), and a stage's scale
     // word 4-byte aligned (k % 64 == 0).
     assert(k_cols % dequant_k_stage == 0);
@@ -1302,6 +1625,10 @@ pub fn launchGroupedDequantHmma(
     var tile_expert_pointer = tile_expert.pointer;
     var tile_base_pointer = tile_row_base.pointer;
     var tile_live_pointer = tile_rows_live.pointer;
+    var destination_address: u64 = if (destination_rows) |destination|
+        destination.pointer
+    else
+        0;
     var output_pointer = output.raw.pointer;
     var columns: i32 = @intCast(n_cols);
     var contraction: i32 = @intCast(k_cols);
@@ -1316,6 +1643,7 @@ pub fn launchGroupedDequantHmma(
         &tile_expert_pointer,
         &tile_base_pointer,
         &tile_live_pointer,
+        &destination_address,
         &output_pointer,
         &columns,
         &contraction,
@@ -1324,6 +1652,99 @@ pub fn launchGroupedDequantHmma(
     };
     try kernels.grouped_dequant_hmma.launch(
         .{ n_cols / dequant_columns, tiles, 1 },
+        .{ dequant_threads, 1, 1 },
+        dequant_shared_bytes,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches the routed **gate and up** projections and their `silu(gate) * up`
+/// as one kernel per (expert batch, gather tile) (I-153).
+///
+/// The two projections read the same `x` rows through the same gather, so the
+/// fused block halves its column strip and runs both against one staged
+/// activation tile: one launch and one activation read where the separate arms
+/// issue two of each. Every product element is the same MMA over the same
+/// dequantised weight and the same k order as `launchGroupedDequantHmma` would
+/// have computed it, and `act` holds `silu(gate) * up` of the same f32 values
+/// `launchSiluMul` would have read back, so the fused route is bit-identical to
+/// the three launches it replaces.
+///
+/// `output` is the down stage's activation operand (`moe_act`), gathered row
+/// order, `output_row_stride == n_cols`.
+pub fn launchGroupedDequantHmmaPair(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    x: *const Buffer(f32),
+    row_index: ?*const cuda_context.DeviceBuffer,
+    gate_weight: *const cuda_context.DeviceBuffer,
+    gate_scale: *const cuda_context.DeviceBuffer,
+    gate_scale2: *const cuda_context.DeviceBuffer,
+    up_weight: *const cuda_context.DeviceBuffer,
+    up_scale: *const cuda_context.DeviceBuffer,
+    up_scale2: *const cuda_context.DeviceBuffer,
+    tile_expert: *const cuda_context.DeviceBuffer,
+    tile_row_base: *const cuda_context.DeviceBuffer,
+    tile_rows_live: *const cuda_context.DeviceBuffer,
+    output: *const Buffer(f32),
+    rows: u32,
+    tiles: u32,
+    n_cols: u32,
+    k_cols: u32,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(n_cols % dequant_pair_columns == 0);
+    assert(k_cols % dequant_k_stage == 0);
+    assert(up_weight.bytes % 8 == 0 and up_weight.bytes >= 8);
+    assert(up_scale.bytes == up_weight.bytes);
+    assert(up_scale2.bytes >= up_weight.bytes / 8 * 4);
+    assert(gate_weight.bytes == up_weight.bytes);
+    assert(gate_scale.bytes == up_scale.bytes);
+    assert(gate_scale2.bytes == up_scale2.bytes);
+    assert(rows > 0 and rows <= tiles * dequant_rows);
+    assert(output.raw.bytes >= @as(u64, rows) * n_cols * Buffer(f32).element_bytes);
+    assert(x.raw.bytes >= @as(u64, k_cols) * Buffer(f32).element_bytes);
+    if (row_index) |index| {
+        assert(index.bytes >= @as(u64, rows) * @sizeOf(u32));
+    } else {
+        assert(rows > 0);
+    }
+
+    var x_pointer = x.raw.pointer;
+    var row_address: u64 = if (row_index) |index| index.pointer else 0;
+    var gate_weight_pointer = gate_weight.pointer;
+    var gate_scale_pointer = gate_scale.pointer;
+    var gate_scale2_pointer = gate_scale2.pointer;
+    var up_weight_pointer = up_weight.pointer;
+    var up_scale_pointer = up_scale.pointer;
+    var up_scale2_pointer = up_scale2.pointer;
+    var tile_expert_pointer = tile_expert.pointer;
+    var tile_base_pointer = tile_row_base.pointer;
+    var tile_live_pointer = tile_rows_live.pointer;
+    var output_pointer = output.raw.pointer;
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var row_stride: i32 = @intCast(n_cols);
+    var arguments = [_]?*anyopaque{
+        &x_pointer,
+        &row_address,
+        &gate_weight_pointer,
+        &gate_scale_pointer,
+        &gate_scale2_pointer,
+        &up_weight_pointer,
+        &up_scale_pointer,
+        &up_scale2_pointer,
+        &tile_expert_pointer,
+        &tile_base_pointer,
+        &tile_live_pointer,
+        &output_pointer,
+        &columns,
+        &contraction,
+        &row_stride,
+    };
+    try kernels.grouped_dequant_hmma_pair.launch(
+        .{ n_cols / dequant_pair_columns, tiles, 1 },
         .{ dequant_threads, 1, 1 },
         dequant_shared_bytes,
         stream.handle,

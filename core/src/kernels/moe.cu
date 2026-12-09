@@ -1609,6 +1609,31 @@ static_assert(dq_a_chunks == 4 * dq_threads, "four 16 B activation chunks per th
 static_assert(dq_rows == inplace_m_tiles * omma_m,
               "the block's rows are the in-place grouped GEMM's two MMA row tiles");
 
+// The **fused gate/up block** (I-153): the same 32 rows, the same two row tiles,
+// the same 45,056 B of shared and therefore the same two resident blocks, but
+// **half the output columns of two projections** instead of one projection's
+// whole strip. Gate's 64 columns take the first half of the expanded tile and
+// up's take the second, so the activation tile - the operand both projections
+// read and the one thing the unfused pair cannot share - is staged **once**.
+//
+// A thread stages one column of one projection: threads 0..63 the gate's, the
+// rest the up's. That keeps the packed staging, the activation staging and the
+// number of blocks in flight identical to the unfused kernel's, and it keeps the
+// accumulator count at 32 floats a thread (two projections x four n tiles) as
+// the unfused warp had for eight.
+constexpr int dq_pair_columns = dq_n_block / 2;
+constexpr int dq_pair_cols_per_warp = dq_pair_columns / dq_warps_per_row_tile;
+constexpr int dq_pair_n_tiles = dq_pair_cols_per_warp / hmma_n;
+
+static_assert(dq_pair_columns * 2 == dq_n_block,
+              "the pair's columns fill the unfused block's expanded tile");
+static_assert(dq_pair_columns == dq_threads / 2,
+              "one thread per (projection, column) of the pair's block");
+static_assert(dq_pair_cols_per_warp % hmma_n == 0,
+              "a warp's columns are whole MMA tiles");
+static_assert(2 * dq_pair_n_tiles * 4 == dq_n_tiles * 4,
+              "the fused block holds exactly the unfused block's accumulators");
+
 // Two adjacent bf16 (k, k+1) of an f32 activation row, rounded once.
 __device__ __forceinline__ uint32_t dq_f32_pair(const float *row, int k) {
     const float2 pair = *reinterpret_cast<const float2 *>(row + k);
@@ -1733,6 +1758,7 @@ moe_grouped_dequant_hmma(const float *__restrict__ x,
                          const int *__restrict__ tile_expert,
                          const int *__restrict__ tile_row_base,
                          const int *__restrict__ tile_rows_live,
+                         const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
                          int c_row_stride, int c_first) {
     extern __shared__ __align__(16) char dq_smem[];
@@ -1868,23 +1894,236 @@ moe_grouped_dequant_hmma(const float *__restrict__ x,
     // Epilogue: the per-tensor weight scale, the caller's row stride and column
     // offset (the routed gate/up pair writes both halves of one `[gate | up]`
     // row), and the gathered rows this block's tiles own.
+    //
+    // `destination` is the product's row map, or null when the gathered row is
+    // the output row: the down stage's rows go to the combine rows the route
+    // gave them, which is what `moe_scatter_rows` used to do in a second launch.
+    // Writing the value straight there is the same bytes at the same address -
+    // the scatter is a pure move - and a row the route marked `row_invalid` is
+    // dropped exactly as the scatter dropped it.
     const int row_low_gathered = row_base + row_low;
     const int row_high_gathered = row_base + row_high;
+    const uint32_t row_low_target =
+        row_low < rows_live
+            ? (destination == nullptr
+                   ? static_cast<uint32_t>(row_low_gathered)
+                   : destination[row_low_gathered])
+            : row_invalid;
+    const uint32_t row_high_target =
+        row_high < rows_live
+            ? (destination == nullptr
+                   ? static_cast<uint32_t>(row_high_gathered)
+                   : destination[row_high_gathered])
+            : row_invalid;
     const int column = n_first + warp_column + column_quad;
 #pragma unroll
     for (int n_tile = 0; n_tile < dq_n_tiles; ++n_tile) {
         const int n = column + n_tile * hmma_n;
+        if (row_low_target != row_invalid) {
+            float *out = c + static_cast<int64_t>(row_low_target) * c_row_stride +
+                         c_first + n;
+            out[0] = acc[n_tile][0] * scale2;
+            out[1] = acc[n_tile][1] * scale2;
+        }
+        if (row_high_target != row_invalid) {
+            float *out = c + static_cast<int64_t>(row_high_target) * c_row_stride +
+                         c_first + n;
+            out[0] = acc[n_tile][2] * scale2;
+            out[1] = acc[n_tile][3] * scale2;
+        }
+    }
+}
+
+// The routed gate and up projections and their `silu(gate) * up`, in **one**
+// launch per (expert batch, gather tile) instead of three (I-153).
+//
+// The two projections read the same activation rows and nothing else is shared,
+// so the fused block halves its column strip and computes both halves against
+// one staged activation tile: 64 columns of gate in the first half of the
+// expanded bf16 tile, 64 columns of up in the second, one `cp.async` pipeline
+// for both. The L2 traffic the pair used to duplicate is the activation tile -
+// 32 rows x 2,560 f32 = 327,680 B **per block**, once for gate and again for
+// up - and it is now read once.
+//
+// **The arithmetic is the unfused three launches' arithmetic, not an
+// approximation of it.** A weight element is dequantised by the same
+// `dq_expand_column`, each product is accumulated by the same `hmma_bf16` over
+// the same k order, and the epilogue applies the two per-tensor scales and
+// `silu` to the same f32 values `moe_silu_mul` would have read back. The gate's
+// and up's accumulator chains are independent, so neither sees a different
+// summation order from the launch it replaces.
+//
+// `act` is the `silu * up` operand of the down stage, `c_row_stride` its row
+// stride (`moe_intermediate_size`, gathered row order).
+extern "C" __global__ void __launch_bounds__(dq_threads)
+moe_grouped_dequant_hmma_pair(const float *__restrict__ x,
+                              const uint32_t *__restrict__ row_index,
+                              const int64_t *__restrict__ gate_weight,
+                              const int64_t *__restrict__ gate_scale,
+                              const float *__restrict__ gate_scale2,
+                              const int64_t *__restrict__ up_weight,
+                              const int64_t *__restrict__ up_scale,
+                              const float *__restrict__ up_scale2,
+                              const int *__restrict__ tile_expert,
+                              const int *__restrict__ tile_row_base,
+                              const int *__restrict__ tile_rows_live,
+                              float *__restrict__ act, int n_cols, int k_cols,
+                              int c_row_stride) {
+    extern __shared__ __align__(16) char dq_smem[];
+    DqShared &smem = *reinterpret_cast<DqShared *>(dq_smem);
+
+    const int thread = threadIdx.x;
+    const int lane = thread % warp_size;
+    const int warp = thread / warp_size;
+    const int expert = tile_expert[blockIdx.y];
+    if (expert < 0) {
+        return;
+    }
+    const int rows_live = tile_rows_live[blockIdx.y];
+    const int row_base = tile_row_base[blockIdx.y];
+    const int n_first = blockIdx.x * dq_pair_columns;
+    const int k_stages = k_cols / dq_k_stage;
+
+    // This thread's (projection, column): threads 0..63 stage the gate's
+    // columns, the rest the up's, into the same 128-column staging the unfused
+    // kernel uses for one projection. Both `n_first` and the column index are
+    // the same for the two projections - they are both `[intermediate][hidden]`
+    // matrices over the same expert - so one index serves both.
+    const bool is_up = thread >= dq_pair_columns;
+    const int64_t weight_column =
+        n_first + (is_up ? thread - dq_pair_columns : thread);
+    const char *weight_base = reinterpret_cast<const char *>(static_cast<uintptr_t>(
+        is_up ? up_weight[expert] : gate_weight[expert]));
+    const char *scale_base = reinterpret_cast<const char *>(static_cast<uintptr_t>(
+        is_up ? up_scale[expert] : gate_scale[expert]));
+    const int64_t packed_row_bytes = k_cols / 2;
+    const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
+    const int a_row_stride = dq_a_row_elements;
+
+    // One stage's copies, exactly the unfused kernel's: this thread's 32 packed
+    // bytes, four scale bytes and four activation chunks.
+    auto prefetch = [&](int stage) {
+        const int slot = stage % dq_stages;
+        const int64_t k_byte = static_cast<int64_t>(stage) * (dq_k_stage / 2);
+        const int64_t source = weight_column * packed_row_bytes + k_byte;
+        uint4 *packed = &smem.b_packed[slot][thread * 2];
+        cp_async16(packed, weight_base + source);
+        cp_async16(packed + 1, weight_base + source + 16);
+        cp_async4(&smem.b_scale[slot][thread],
+                  scale_base + weight_column * scale_row_bytes +
+                      static_cast<int64_t>(stage) * dq_scale_blocks);
+        const int64_t column_base = static_cast<int64_t>(stage) * dq_k_stage;
+#pragma unroll
+        for (int index = 0; index < 4; ++index) {
+            const int chunk = thread + index * dq_threads;
+            const int row = chunk / 16;
+            const int element = (chunk % 16) * 4;
+            const uint32_t gathered = static_cast<uint32_t>(row_base + row);
+            const uint32_t token =
+                row_index == nullptr ? gathered : row_index[gathered];
+            const bool live = row < rows_live && token != row_invalid;
+            cp_async16_pred(&smem.a_tile[slot][row * a_row_stride + element],
+                            x + static_cast<int64_t>(token) * k_cols +
+                                column_base + element,
+                            live);
+        }
+    };
+
+    float acc_gate[dq_pair_n_tiles][4];
+    float acc_up[dq_pair_n_tiles][4];
+#pragma unroll
+    for (int n_tile = 0; n_tile < dq_pair_n_tiles; ++n_tile) {
+#pragma unroll
+        for (int value = 0; value < 4; ++value) {
+            acc_gate[n_tile][value] = 0.f;
+            acc_up[n_tile][value] = 0.f;
+        }
+    }
+
+    if (k_stages > 0) {
+        prefetch(0);
+    }
+    cp_async_commit();
+    if (k_stages > 1) {
+        prefetch(1);
+    }
+    cp_async_commit();
+
+    const int row_tile = warp / dq_warps_per_row_tile;
+    const int column_half = warp % dq_warps_per_row_tile;
+    const int row_low = row_tile * hmma_m + lane / 4;
+    const int row_high = row_low + hmma_m / 2;
+    const int column_quad = 2 * (lane % 4);
+    const int warp_column = column_half * dq_pair_cols_per_warp;
+
+    for (int stage = 0; stage < k_stages; ++stage) {
+        const int slot = stage % dq_stages;
+        cp_async_wait<1>();
+        __syncthreads();
+        // Both projections expand in the same step: thread `t` owns one column of
+        // one of them, so the tile is whole - gate in columns 0..63, up in
+        // 64..127 - after this one barrier.
+        dq_expand_column(&smem.b_packed[slot][thread * 2],
+                         smem.b_scale[slot][thread],
+                         smem.b_tile + thread * dq_row_elements);
+        __syncthreads();
+
+        const __nv_bfloat16 *b_tile = &smem.b_tile[0];
+        const float *a_tile = &smem.a_tile[slot][0];
+        const float *a_low = a_tile + row_low * a_row_stride;
+        const float *a_high = a_tile + row_high * a_row_stride;
+#pragma unroll
+        for (int step = 0; step < dq_k_steps; ++step) {
+            const int k_low = step * hmma_k + column_quad;
+            const uint32_t a_words[4] = {
+                dq_f32_pair(a_low, k_low),
+                dq_f32_pair(a_high, k_low),
+                dq_f32_pair(a_low, k_low + 8),
+                dq_f32_pair(a_high, k_low + 8),
+            };
+#pragma unroll
+            for (int n_tile = 0; n_tile < dq_pair_n_tiles; ++n_tile) {
+                const int column = warp_column + n_tile * hmma_n + lane / 4;
+                const __nv_bfloat16 *gate_row =
+                    b_tile + column * dq_row_elements;
+                const __nv_bfloat16 *up_row =
+                    b_tile + (dq_pair_columns + column) * dq_row_elements;
+                hmma_bf16(acc_gate[n_tile], a_words, bf16_pair(gate_row, k_low),
+                          bf16_pair(gate_row, k_low + 8));
+                hmma_bf16(acc_up[n_tile], a_words, bf16_pair(up_row, k_low),
+                          bf16_pair(up_row, k_low + 8));
+            }
+        }
+        __syncthreads();
+        if (stage + 2 < k_stages) {
+            prefetch(stage + 2);
+        }
+        cp_async_commit();
+    }
+
+    // Epilogue: the two per-tensor weight scales, then `silu(gate) * up` on the
+    // same f32 values `moe_silu_mul` reads back from the `[gate | up]` row - the
+    // product `moe_silu_mul` forms, written straight into `act` instead of a
+    // 2x-wide intermediate and a second pass.
+    const float gate2 = gate_scale2[expert];
+    const float up2 = up_scale2[expert];
+    const int row_low_gathered = row_base + row_low;
+    const int row_high_gathered = row_base + row_high;
+    const int column = n_first + warp_column + column_quad;
+#pragma unroll
+    for (int n_tile = 0; n_tile < dq_pair_n_tiles; ++n_tile) {
+        const int n = column + n_tile * hmma_n;
         if (row_low < rows_live) {
-            float *destination = c +
-                static_cast<int64_t>(row_low_gathered) * c_row_stride + c_first + n;
-            destination[0] = acc[n_tile][0] * scale2;
-            destination[1] = acc[n_tile][1] * scale2;
+            float *out = act +
+                static_cast<int64_t>(row_low_gathered) * c_row_stride + n;
+            out[0] = silu(acc_gate[n_tile][0] * gate2) * (acc_up[n_tile][0] * up2);
+            out[1] = silu(acc_gate[n_tile][1] * gate2) * (acc_up[n_tile][1] * up2);
         }
         if (row_high < rows_live) {
-            float *destination = c +
-                static_cast<int64_t>(row_high_gathered) * c_row_stride + c_first + n;
-            destination[0] = acc[n_tile][2] * scale2;
-            destination[1] = acc[n_tile][3] * scale2;
+            float *out = act +
+                static_cast<int64_t>(row_high_gathered) * c_row_stride + n;
+            out[0] = silu(acc_gate[n_tile][2] * gate2) * (acc_up[n_tile][2] * up2);
+            out[1] = silu(acc_gate[n_tile][3] * gate2) * (acc_up[n_tile][3] * up2);
         }
     }
 }

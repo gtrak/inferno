@@ -6068,6 +6068,27 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
+    /// Whether a chunk's routed experts take the **fused** gate/up and
+    /// down/scatter form (I-153): two launches an entry instead of five.
+    ///
+    /// The fused pair computes the same two projections the separate launches
+    /// compute - one staged activation tile instead of two, `silu(gate) * up` in
+    /// its epilogue instead of a third pass over a `[gate | up]` intermediate -
+    /// and the down launch writes each live row at the combine row the scatter
+    /// used to copy it to. The arithmetic per output element is unchanged: the
+    /// same dequantisation, the same MMA over the same k order, the same two
+    /// per-tensor scales, and a scatter that was a pure move. So this is a launch
+    /// and activation-traffic change, and **byte-identity is its gate**.
+    ///
+    /// `INFERNO_EXPERT_FUSE=0` restores the five-launch form, which is the A/B
+    /// arm the identity check is taken against (`host/tests/real_determinism.rs`
+    /// at both chunk sizes, plus a logits digest against the same tree with the
+    /// flag off).
+    fn expertFuseEnabled() bool {
+        const value = std.posix.getenv("INFERNO_EXPERT_FUSE") orelse return true;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// Whether the dense w8a16 prefill may take the dequantising HMMA tile
     /// (`gemv_fp8_rows_hmma`, I-133).
     ///
@@ -6741,6 +6762,15 @@ pub const Model = struct {
     /// the gate and up launches read directly: no gathered activation buffer
     /// exists. The down stage's rows are already gathered, so it passes `null`
     /// and reads `moe_act` row for row.
+    ///
+    /// **Two launches an entry, not five** (`expertFuseEnabled`): the gate and up
+    /// projections become one kernel that stages the shared activation tile once
+    /// and forms `silu(gate) * up` in its own epilogue, and the down kernel
+    /// writes its gathered rows straight at the combine rows the scatter used to
+    /// move them to. Both are the same products in the same order - the fused
+    /// pair's accumulator chains are the two launches' own, and the scatter was a
+    /// pure move - so the route is bit-identical to the five-launch form, which
+    /// `INFERNO_EXPERT_FUSE=0` still runs as the A/B arm.
     fn groupedBatchProductsDequant(
         self: *Model,
         schedule: GroupedBatch,
@@ -6760,6 +6790,53 @@ pub const Model = struct {
         const stream = &self.ple.stream;
         const hidden: u32 = self.config.hidden_size;
         const intermediate: u32 = self.config.moe_intermediate_size;
+        if (expertFuseEnabled()) {
+            try moe.launchGroupedDequantHmmaPair(
+                &self.moe_kernels,
+                stream,
+                &self.state.stream_in,
+                &index_rows,
+                tables.gate.weight,
+                tables.gate.scale,
+                tables.gate.scalar,
+                tables.up.weight,
+                tables.up.scale,
+                tables.up.scalar,
+                &tile_expert,
+                &tile_row_base,
+                &tile_rows_live,
+                &self.state.moe_act,
+                schedule.rows,
+                schedule.tiles,
+                intermediate,
+                hidden,
+            );
+            // The down stage reads the activation rows already gathered, so it
+            // passes `null` for the gather and the batch's combine rows for the
+            // destination: the product lands where the combine reads it, which is
+            // what the scatter launch did after the fact.
+            try moe.launchGroupedDequantHmma(
+                &self.moe_kernels,
+                stream,
+                &self.state.moe_act,
+                null,
+                tables.down.weight,
+                tables.down.scale,
+                tables.down.scalar,
+                &tile_expert,
+                &tile_row_base,
+                &tile_rows_live,
+                &destination_rows,
+                &self.state.moe_expert_out,
+                schedule.rows,
+                schedule.tiles,
+                hidden,
+                intermediate,
+                hidden,
+                0,
+            );
+            return;
+        }
         // gate at column 0 and up at `intermediate` of the same
         // `2 * intermediate`-wide row: the layout `moe_silu_mul` reads, which is
         // the one the GEMV path's two row strides wrote.
@@ -6782,6 +6859,7 @@ pub const Model = struct {
                 &tile_expert,
                 &tile_row_base,
                 &tile_rows_live,
+                null,
                 &self.state.moe_gate_up,
                 schedule.rows,
                 schedule.tiles,
@@ -6810,6 +6888,7 @@ pub const Model = struct {
             &tile_expert,
             &tile_row_base,
             &tile_rows_live,
+            null,
             &self.state.moe_down_out,
             schedule.rows,
             schedule.tiles,
