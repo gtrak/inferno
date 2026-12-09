@@ -882,8 +882,39 @@ decode is ~250-500 t/s.
    compose. TP4 is already built and bit-identical (`9ff14c5`).
 3. **Beat both on work-per-byte**: continuous batching shares expert bytes across concurrent
    sequences (4 concurrent 16k requests = 1.08 MB/token instead of 4.30).
-4. **Beat both on context/concurrency**: **KV streamed, not resident**, which their production
-   config cannot do.
+4. **Beat both on context/concurrency**: **KV streamed, not resident** — ~~which their production config
+   cannot do~~. **SHELVED 2026-12-10; see "Shelved: KV streaming" below. Do not plan against this lever.**
+
+## SHELVED: KV streaming (2026-12-10) — the arithmetic does not close on this box
+
+The idea was sound and the mechanism is real (`indexer_budget=2048`, `compress_ratio=4` ⇒ 2,048 selected
+tokens per query whatever the context, 12 attn layers × 2,048 × 512 × 2 B = **25.2 MB per decode step,
+context-independent**). Three measured facts retired it as a *plan*:
+
+1. **Resident KV is the cheaper purchase at low concurrency.** At 262 k, KV is **6.44 GB**, and every byte
+   of resident KV is a byte of expert residency displaced. 6.44 GB ≈ **2,244 slabs ≈ 9 % of the 24,576-expert
+   tier**, and at decode batch 1 the expert miss traffic is already the dominant PCIe consumer — it is paid
+   **every token**, while the KV gather is at least prefetchable. Residency of KV therefore buys back more
+   traffic than streaming it saves.
+2. **Streaming puts ~0.95 ms/token on a ~5 ms decode step's critical path** (25.2 MB at 26.43 GB/s
+   aggregate). That is an 18 % decode tax paid by *every* request, to buy capacity only some requests need.
+3. **The host-RAM budget overdrew before decode was even considered.** This box has **62 GB of RAM**. The
+   tier plan wanted 32 GB of expert spill **plus** ~30–32 GB of KV for five concurrent 262 k sessions —
+   over 62 GB, leaving nothing for the page cache. We measured that failure mode directly: a 49.8 GB host pin
+   squeezed `buff/cache` to 10 GB and the **same binary went from 655 to 407 t/s (−38 %)**. The plan was
+   funded with memory that does not exist.
+
+**What replaces it:** KV **resident** (6.44 GB fits inside the 262 k budget at low concurrency), and
+concurrency at long context becomes an explicit VRAM question answered by admission control rather than by a
+fetch path. The engine's remaining claims are work-per-byte via **continuous batching** (which needs no
+streaming), **determinism**, and **quality headroom** — all three of which we can prove with code we already
+have.
+
+**Revival conditions (any one of these, measured):** (a) an expert-miss-traffic count at decode batch 1
+showing that KV residency costs more than 0.95 ms/token; (b) more host RAM than 62 GB; (c) a real
+requirement for ≥4 concurrent 262 k sessions — the only regime where KV and the expert hot set genuinely
+cannot both be resident. Until one of those exists, this lever stays on the shelf and no lane budgets for
+it.
 
 ## The architecture (one 128 GB tier, four cards)
 

@@ -107,15 +107,20 @@ Kernel parity is **necessary and not sufficient**. Matching basalt's MMA rate ge
 not justify a new engine, because it is a choice they could make too. What a new engine buys is the set of
 things their *architecture* cannot do, and those are the claims worth proving:
 
-1. **Context does not trade against concurrency.** Basalt's production config keeps the KV resident — 262 k
-   fp16 = **6.44 GB**, exactly ours if we did the same. Our capped-selection gather reads **2,048 selected
-   tokens per query regardless of context**: 25.2 MB/step × 12 layers, **constant** in context length, and it
-   frees 1.6 GB/card at 262 k. So their context budget and their batch budget are the same budget, and ours
-   are not. **Prove it: decode at 262 k context with flat VRAM, and N concurrent sequences at 262 k.**
+1. **Context does not trade against concurrency** — **SHELVED, see below.** Basalt's production config keeps
+   the KV resident (262 k fp16 = **6.44 GB**), and after pricing the alternative in the same currency we
+   concluded **residency is the cheaper purchase on this box**: 6.44 GB of resident KV displaces ≈9 % of the
+   expert tier, whose miss traffic is paid every token at decode batch 1, while streaming costs ~0.95 ms per
+   ~5 ms decode step *and* the host-RAM budget for it (32 GB expert spill + ~32 GB for 5 × 262 k sessions)
+   exceeds the 62 GB this box has — a failure mode we already measured once, when a 49.8 GB pin cut
+   `buff/cache` to 10 GB and took the same binary from 655 to 407 t/s. **Full reasoning, and the three
+   measured revival conditions, are in `CAMPAIGN-basalt.md` → "SHELVED: KV streaming". No lane budgets for
+   it.** The claim narrows honestly: KV resident at 262 k fits at low concurrency, and concurrency at long
+   context is an admission-control question, not a fetch-path one.
 2. **Work per byte, not per sequence.** Four concurrent 16 k sequences share the same expert bytes —
    1.08 MB/token against 4.30 — because the experts are a shared cache, not a per-request working set. That
-   is a throughput-per-GB claim no per-request residency policy can match. **Prove it: aggregate t/s at 1, 2,
-   4, 8 concurrent 16 k prefills, with the byte count per token quoted.**
+   is a throughput-per-GB claim no per-request residency policy can match, and it needs **no** KV streaming.
+   **Prove it: aggregate t/s at 1, 2, 4, 8 concurrent 16 k prefills, with the byte count per token quoted.**
 3. **Reproducibility.** We can state a 16,389,120-value logits row that is **byte-identical across runs,
    processes, ranks and micro-batch sizes**. That is a debugging and trust property, not a benchmark one, and
    it is what let us find the embedding-staging bug and the slab-numbering bug in one night each.
@@ -126,9 +131,10 @@ things their *architecture* cannot do, and those are the claims worth proving:
    (speculation). The two multiply, and TP4 is already landed and bit-identical — parked for exactly this.
 
 **So the benchmark matrix that decides the campaign is not one number.** It is: prefill 16 k (parity),
-pp16 k (parity), decode batch 1 (parity), **decode at 262 k with flat VRAM (win)**, **aggregate t/s at 4–8
-concurrent 16 k (win)**, and **a determinism statement (win)**. A lane that improves our 16 k number while
-leaving these unmeasured is working on the cost of entry.
+pp16 k (parity), decode batch 1 (parity), **aggregate t/s at 4–8 concurrent 16 k (win)**, and **a
+determinism statement (win)**. A lane that improves our 16 k number while leaving these unmeasured is working
+on the cost of entry.
+
 
 ## Non-negotiables
 
