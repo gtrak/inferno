@@ -96,10 +96,22 @@ files (`/home/gary/opt/basalt`) give the config to match:
 2. **Measure pp16k and decode.** We have quoted neither. A prefill chunk number is not a prompt-processing
    number and it says nothing about decode — and decode is where speculation multiplies, which is the
    only place we have no lever at all.
-3. **State precision when comparing.** Basalt's 5,500 runs `DQ8` (int8/MXFP8 ladder); ours runs bf16 at
-   0.05493 against their 0.05568 bar. We are paying ~2× in MMA rate for quality they did not pay for — so
-   either we match their precision (`brief-fp4-native.md`, which is *better* than theirs if it lands) or we
-   win at a quality level they cannot reach. Both are defensible claims; conflating them is not.
+3. **State precision when comparing — and ship the SAME ladder as one swappable seam.** Basalt's 5,500 runs
+   `DQ8` (int8/MXFP8 ladder); ours runs bf16 at **0.05493** against their 0.05568 bar, i.e. we are paying
+   ~2× in MMA rate for quality they did not pay for. Both claims are worth making, and they must be **made
+   separately** — so the expert/dense path is not one implementation but a **four-way ladder behind one
+   flag**, selected at run time, each with its own measured wall and its own KLD arm:
+
+   | variant | seam value | rate vs bf16 | why it exists |
+   |---|---|---:|---|
+   | bf16 | `bf16` | 1.00× | today's default; the byte-identity reference |
+   | **int8 Q8_1** | `q8` | **3.96×** | **basalt parity** — their `DQ8` config, so the head-to-head is like-for-like |
+   | W4A8 | `w4a8` | **3.94×** | FP4 weights (already ours) × FP8 activations — same speed as int8, no requantization loss |
+   | FP4 | `fp4` | **7.89×** | the ceiling, if activation precision survives the KLD margin |
+
+   **int8 is scheduled work, not a fallback**: it is the only variant that can be compared to basalt
+   without an argument about precision. The ladder must swap by flag on the same tree so the comparison is
+   one binary, one wall methodology, one KLD protocol.
 
 ## Why a new engine is worth it (the claim, not the cost of entry)
 
