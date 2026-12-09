@@ -156,6 +156,9 @@ pub const ShardError = error{
     rank_bytes_disagree,
     extent_out_of_order,
     staging_too_small,
+    /// `INFERNO_HOP_DEPTH` is not a slot count this build can size: zero, a
+    /// non-number, or above `placement.hop_depth_max`.
+    HopDepthOverrideInvalid,
 };
 
 /// Where a rank keeps one tensor.
@@ -1812,6 +1815,7 @@ pub fn plan(
     const hot_request = try hotSlabRequest();
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();
+    const hop_depth = try hopDepthRequest();
     // The width is printed at load whether it was derived or pinned: the arena
     // bytes, the chunk and the reason are one statement, so a number in a
     // report can always be traced to the arm that produced it.
@@ -1840,6 +1844,27 @@ pub fn plan(
             "shard plan: INFERNO_MICRO_BATCH={d} sizes the forward arena to a " ++
                 "{d}-token walk\n",
             .{ micro_batch_request, micro_batch_request },
+        );
+    }
+    // **The hop ring is VRAM, so it is stated at load like the chunk is.** A
+    // layer split's pipeline is as deep as its ring is long, and the ring is
+    // paid for out of the same free VRAM the expert pool comes from: the number
+    // is printed with the trade beside it rather than left to be inferred from
+    // a smaller pool.
+    if (hop_depth == 1) {
+        std.debug.print(
+            "shard plan: the layer split's hop ring is one slot, so the producer " ++
+                "waits for each slice's copy before writing the next; " ++
+                "INFERNO_HOP_DEPTH=N sizes it to N slots\n",
+            .{},
+        );
+    } else {
+        std.debug.print(
+            "shard plan: INFERNO_HOP_DEPTH={d} - the layer split's producer may fill " ++
+                "{d} slice(s) before waiting for a copy, at {d} extra residual " ++
+                "buffer(s) per rank taken from the state reservation before the " ++
+                "expert pool is sized (the per-rank line states the bytes)\n",
+            .{ hop_depth, hop_depth, hop_depth - 1 },
         );
     }
     const hot_split = switch (hot_request) {
@@ -1909,7 +1934,21 @@ pub fn plan(
             hot_request,
             chunk_request,
             micro_batch_request,
+            hop_depth,
         );
+        // The depth's own price, per rank, in the unit the pool is spent in.
+        if (hop_depth > 1) {
+            const layout = placement.CombineLayout.forMode(mode);
+            const walk = self.ranks[index].placement.micro_batch_tokens;
+            const ring = placement.hopRingBytes(layout, walk, hop_depth);
+            const stride = placement.slabStrideBytes(self.slab_bytes);
+            std.debug.print(
+                "shard plan: rank {d} hop ring {d} slot(s) = {d} B of the state " ++
+                    "reservation at the {d}-token walk, i.e. {d} slabs of the fetch " ++
+                    "pool not spent on experts\n",
+                .{ index, hop_depth, ring, walk, ring / stride },
+            );
+        }
         ready += 1;
     }
     assert(ready == rank_count);
@@ -2012,6 +2051,33 @@ fn hotSlabRequest() !HotRequest {
 /// rests on: re-testing it must not need an edit to the planner, and the
 /// control arm has to be one variable away. A malformed value is a refusal,
 /// never a silent default.
+/// `INFERNO_HOP_DEPTH`: slots in the layer split's hop ring, i.e. how many slices
+/// the producer may run ahead of the consumer.
+///
+/// Unset (or `1`) is the single-buffer hop: the producer publishes a slice's
+/// residual out of its working buffer and may not write it again until that slice
+/// has been copied, which is what bounds the pipeline to one slice of lookahead.
+/// `N` is a ring of `N` residual buffers per rank — the depth the four-stage
+/// pipeline needs, at `N - 1` extra buffers out of the state reservation.
+///
+/// It exists for the same reason `INFERNO_MICRO_BATCH` does: the depth curve is
+/// the measurement this lever rests on, so trying a depth must be one variable
+/// away and not an edit to the planner. A malformed value, or one above
+/// `placement.hop_depth_max`, is a refusal and never a clamp — the slot index is
+/// `slice % depth` on both sides of every edge, so two ranks disagreeing about it
+/// would read each other's slices.
+fn hopDepthRequest() !u32 {
+    const text = std.posix.getenv("INFERNO_HOP_DEPTH") orelse return 1;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.HopDepthOverrideInvalid;
+    if (value == 0 or value > placement.hop_depth_max) {
+        return error.HopDepthOverrideInvalid;
+    } else {
+        assert(value >= 1 and value <= placement.hop_depth_max);
+    }
+    return value;
+}
+
 fn chunkRequest() !u32 {
     const text = std.posix.getenv("INFERNO_CHUNK_TOKENS") orelse return 0;
     const value = std.fmt.parseInt(u32, text, 10) catch
@@ -2055,6 +2121,7 @@ fn planRank(
     hot_request: HotRequest,
     chunk_request: u32,
     micro_batch_request: u32,
+    hop_depth: u32,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
@@ -2118,6 +2185,13 @@ fn planRank(
             placement.layersOf(rank)
         else
             placement.whole_range,
+        // **The hop ring is the pipeline's depth, and the reservation pays for
+        // it.** `INFERNO_HOP_DEPTH` defaults to 1, which is the single-buffer hop
+        // every deployment but a pipelined layer split runs at and costs nothing;
+        // `N` puts `N - 1` more residual buffers per rank into the state
+        // reservation, so `placeMeasured` sizes the expert pool *after* them and
+        // the depth shows up as slabs rather than as a silently larger arena.
+        .hop_depth = hop_depth,
     });
     const extents = try collectExtents(
         allocator,

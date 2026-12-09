@@ -37,6 +37,20 @@ pub const page_bytes: u64 = 4096;
 /// Context the KV arena is sized for unless the operator asks for less.
 pub const max_context_tokens: u32 = 262_144;
 
+/// Slots a layer split's hop ring may hold: **one residual buffer per stage of
+/// lookahead**.
+///
+/// A slot is a whole `state.hyper` — four hidden-wide f32 streams, 160 MiB at a
+/// 4,096-token walk — because the residual slice `k` leaves behind is what the
+/// next stage reads while this stage writes slice `k + 1`. So the ring is the
+/// pipeline's depth in bytes: `slots - 1` extra buffers per rank, taken from the
+/// expert tier's pool (a 2,768,896 B slab each, so 58 slabs per slot).
+///
+/// Four is the depth this machine's chunk affords: at `m = 4` a 16,384-token
+/// chunk is four slices, so a four-slot ring is a pipeline as deep as the chunk
+/// is, and a deeper one would hold slices the forward has not issued yet.
+pub const hop_depth_max: u32 = 4;
+
 // --- the checkpoint, as the placement reads it ------------------------------
 
 /// Text layers in the checkpoint.
@@ -867,23 +881,34 @@ pub const chunk_tokens_optimum: u32 = 1_024;
 /// optimum measures *worse* (see that constant). `placeMeasured` keeps both
 /// numbers on the rank's record so the report can say which one decided the
 /// width.
+///
+/// **The hop ring is in the search, because it is walk-sized too.** A ring of
+/// `hop_slots` is `(slots - 1)` residual buffers at the walk's width, so a chunk
+/// search that ignored it would derive a width whose ring does not fit the room
+/// it was derived from — the reservation would then refuse at `initScoped`, one
+/// error away from the number that caused it.
 pub fn chunkForRoom(
     room_bytes: u64,
     layout: CombineLayout,
     micro_batch_request: u32,
+    hop_slots: u32,
 ) u32 {
     assert(combineRows(layout) > 0);
     assert(micro_batch_request <= chunk_tokens_max());
+    assert(hop_slots >= 1);
+    assert(hop_slots <= hop_depth_max);
 
     const fits = struct {
         fn at(
             room: u64,
             shape: CombineLayout,
             request: u32,
+            slots: u32,
             tokens: u32,
         ) bool {
             const walk = walkTokens(tokens, request);
             return forwardBufferBytesAt(shape, walk) +
+                hopRingBytes(shape, walk, slots) +
                 pleBlockGrowth(tokens) <= room;
         }
     }.at;
@@ -893,11 +918,11 @@ pub fn chunkForRoom(
         // Clamped, not `tokens + step`: an unclamped step walked past the bound
         // (4096 -> 4097) and tripped this function's own ceiling.
         const next = @min(bound, tokens + chunk_search_step);
-        if (!fits(room_bytes, layout, micro_batch_request, next)) break;
+        if (!fits(room_bytes, layout, micro_batch_request, hop_slots, next)) break;
         tokens = next;
     }
     while (tokens < bound and
-        fits(room_bytes, layout, micro_batch_request, tokens + 1))
+        fits(room_bytes, layout, micro_batch_request, hop_slots, tokens + 1))
     {
         tokens += 1;
     }
@@ -1291,7 +1316,34 @@ pub fn stateBytesPerRank(
     return terms;
 }
 
-/// `stateBytesPerRank` for a rank that owns only `range` of the layers.
+/// Bytes the layer split's hop ring holds **beyond** the working `state.hyper`:
+/// one residual buffer per slot of lookahead.
+///
+/// `slots = 1` is every deployment but a pipelined layer split, and it costs
+/// nothing: the working buffer is the single slot, exactly as the first cut
+/// shipped. `slots = N` adds `N - 1` more, and they are what let the producer
+/// fill `N` slices before it has to wait for the consumer — the pipeline's depth
+/// bought in VRAM, at a 2,768,896 B expert slab per 47,726 B of ring.
+pub fn hopRingBytes(layout: CombineLayout, walk_tokens: u32, slots: u32) u64 {
+    assert(walk_tokens > 0);
+    assert(slots >= 1);
+    assert(slots <= hop_depth_max);
+    assert(combineRows(layout) > 0);
+
+    const slot = forward_arena_module.bytesOf(
+        checkpointGeometry(),
+        .hyper,
+        walk_tokens,
+        combineRows(layout),
+    );
+    assert(slot > 0);
+    const extra = @as(u64, slots - 1) * slot;
+    assert(extra % page_bytes == 0);
+    return extra;
+}
+
+/// `stateBytesPerRank` for a rank that owns only `range` of the layers, with a
+/// hop ring of `hop_slots` residual buffers.
 ///
 /// The mRoPE tables do **not** divide: every rank needs the whole cos/sin table
 /// at the sequence's positions, because every rank is handed the residual at
@@ -1299,19 +1351,29 @@ pub fn stateBytesPerRank(
 /// scratch for the tokens in flight on this rank, and it divides only by
 /// micro-batching. What divides is the layer schedule's state: 3 indexed layers
 /// and 9 linear ones per a 12-layer range, instead of 12 and 36.
+///
+/// **The ring is charged here, so a deeper pipeline cannot be silent.** It is
+/// part of the state reservation `weights/shard.zig` hands the carve, which
+/// means the tier's hot set and pool are sized *after* it: a four-slot ring at a
+/// 4,096-token walk is 480 MiB per rank, i.e. 173 slabs off a pool of
+/// 3,664-3,928. That trade is stated in the report rather than taken quietly.
 pub fn stateBytesPerRankFor(
     context_tokens: u32,
     layout: CombineLayout,
     chunk_tokens: u32,
     range: LayerRange,
+    hop_slots: u32,
 ) u64 {
     assert(context_tokens > 0);
     assert(chunk_tokens > 0);
     assert(range.count > 0);
+    assert(hop_slots >= 1);
+    assert(hop_slots <= hop_depth_max);
 
     const terms = layerStateBytesFor(context_tokens, range) +
         ropeStateBytes(context_tokens) +
-        forwardBufferBytesAt(layout, chunk_tokens);
+        forwardBufferBytesAt(layout, chunk_tokens) +
+        hopRingBytes(layout, chunk_tokens, hop_slots);
     assert(terms > 0);
     assert(terms % page_bytes == 0);
     return terms;
@@ -1354,6 +1416,9 @@ pub const RankQuery = struct {
     /// Tokens one forward walk covers; 0 walks the whole chunk. See
     /// `MeasuredSet.micro_batch_tokens`.
     micro_batch_tokens: u32 = 0,
+    /// Slots in the layer split's hop ring; 1 is the single-buffer hop. See
+    /// `MeasuredSet.hop_depth`.
+    hop_depth: u32 = 1,
 };
 
 /// What one rank ends up holding.
@@ -1398,6 +1463,11 @@ pub const RankPlacement = struct {
     /// The combine layout the state term was sized for, so the report can price
     /// the arena it states without being told a second time.
     layout: CombineLayout,
+    /// Slots in this rank's hop ring, i.e. how many residual buffers the state
+    /// reservation paid for beyond the working one (`hopRingBytes`). The
+    /// forward's stage is sized from it, so the plan and the pipeline cannot
+    /// disagree about the depth.
+    hop_depth: u32 = 1,
 };
 
 pub const PlacementError = error{
@@ -1411,6 +1481,10 @@ pub const PlacementError = error{
     /// that walk's rows into the window — so a walk narrower than the window
     /// would promise a teacher-forced caller rows the forward never keeps.
     micro_batch_below_logits_window,
+    /// A hop ring deeper than `hop_depth_max`, or zero: the slot index is
+    /// `slice % depth` on both sides of every edge, so a depth this build
+    /// cannot size is a refusal rather than a clamp.
+    hop_depth_out_of_range,
     vram_below_resident_set,
     hot_slab_count_too_large,
     hot_slab_count_zero,
@@ -1536,6 +1610,13 @@ pub const MeasuredSet = struct {
     /// and leaves the chunk — the caller-facing bound, the KV append, the GDN
     /// recurrence — alone; see `walkTokens`. Clamped to the chunk.
     micro_batch_tokens: u32 = 0,
+    /// Slots in the layer split's hop ring: 1 (the default) publishes the
+    /// residual out of the working buffer and waits for its copy before the next
+    /// slice, which is the single-slice pipeline the first cut shipped; `N` adds
+    /// `N - 1` residual buffers per rank so the producer may fill `N` slices
+    /// before waiting (`hopRingBytes`). Only meaningful under `layer_split`, and
+    /// the reservation is where it is paid.
+    hop_depth: u32 = 1,
     /// The layers this rank owns. The whole model for every mode but
     /// `layer_split`, so a caller that says nothing gets today's arithmetic
     /// byte for byte.
@@ -1556,6 +1637,13 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         return PlacementError.context_tokens_zero;
     } else {
         assert(query.context_tokens > 0);
+    }
+    // Before the chunk search, which sizes the ring per candidate width: a depth
+    // this build cannot size is the caller's error and must say so by name.
+    if (query.hop_depth == 0 or query.hop_depth > hop_depth_max) {
+        return PlacementError.hop_depth_out_of_range;
+    } else {
+        assert(query.hop_depth >= 1 and query.hop_depth <= hop_depth_max);
     }
     const kv_bytes = kvBytesPerRankFor(query.context_tokens, query.range);
     const stride = slabStrideBytes(query.slab_bytes);
@@ -1589,6 +1677,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
             query.vram_bytes - immovable,
             query.layout,
             query.micro_batch_tokens,
+            query.hop_depth,
         )
     else
         1;
@@ -1616,11 +1705,16 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     // walks it in slices of `micro`.
     const micro = try microBatchFor(chunk, query.micro_batch_tokens);
     assert(micro >= 1 and micro <= chunk);
+    // **The hop ring is part of the state reservation, so depth is paid for
+    // before the tier is sized.** A layer split at `m = 4` walks 4,096 tokens,
+    // so a slot is 160 MiB and a four-slot ring is 480 MiB per rank — 181 slabs
+    // off the fetch pool, stated in the report rather than taken quietly.
     const state_bytes = stateBytesPerRankFor(
         query.context_tokens,
         query.layout,
         micro,
         query.range,
+        query.hop_depth,
     );
     // Workspace and modules are both VRAM the rank must leave free: the hot
     // set is chosen with them already paid, so the arena can carry the whole
@@ -1707,6 +1801,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         .micro_batch_tokens = micro,
         .workspace_bytes = workspace,
         .layout = query.layout,
+        .hop_depth = query.hop_depth,
     };
 }
 
@@ -1732,6 +1827,7 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
             hot_slab_preferred,
         .chunk_tokens = query.chunk_tokens,
         .micro_batch_tokens = query.micro_batch_tokens,
+        .hop_depth = query.hop_depth,
     });
 }
 
@@ -2180,11 +2276,11 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
     );
     try std.testing.expectEqual(
         stateBytesPerRank(context, .slot, 1_024),
-        stateBytesPerRankFor(context, .slot, 1_024, whole_range),
+        stateBytesPerRankFor(context, .slot, 1_024, whole_range, 1),
     );
     // And a quarter range costs less than the whole: the layer schedule's
     // state divides, while the mRoPE tables and the forward arena do not.
-    const quarter = stateBytesPerRankFor(context, .slot, 1_024, layersOf(0));
+    const quarter = stateBytesPerRankFor(context, .slot, 1_024, layersOf(0), 1);
     try std.testing.expect(quarter < stateBytesPerRank(context, .slot, 1_024));
     try std.testing.expect(
         stateBytesPerRank(context, .slot, 1_024) - quarter ==
@@ -2200,8 +2296,8 @@ test "a layer split's reservation at 16k with a 4,096-token walk, and the handof
     const context: u32 = 16_384;
     const walk: u32 = 4_096;
     const range = layersOf(1);
-    const whole = stateBytesPerRankFor(context, .slot, walk, whole_range);
-    const staged = stateBytesPerRankFor(context, .slot, walk, range);
+    const whole = stateBytesPerRankFor(context, .slot, walk, whole_range, 1);
+    const staged = stateBytesPerRankFor(context, .slot, walk, range, 1);
     // Only the layer schedule divides: the mRoPE tables are needed at every
     // position on every rank and the forward arena is the scratch for the tokens
     // in flight, so the difference is exactly the state of the layers the rank
@@ -2229,6 +2325,54 @@ test "a layer split's reservation at 16k with a 4,096-token walk, and the handof
     try std.testing.expectEqual(
         4 * handoff,
         forward_arena_module.bytesOf(geo, .hyper, 16_384, combineRows(.slot)),
+    );
+}
+
+test "a deeper hop ring costs one residual buffer per slot of lookahead, paid by the pool" {
+    // **The depth lane's one price, and the reason it is stated.** The ring is
+    // not free: slot 0 is the working `state.hyper` the forward already had, and
+    // every slot after it is another residual buffer at the walk's width — 160
+    // MiB at a 4,096-token walk — taken out of the state reservation *before*
+    // the tier is sized, so it is slabs of fetch pool rather than bytes the card
+    // had spare.
+    const walk: u32 = 4_096;
+    const layout = CombineLayout.slot;
+    const context: u32 = 16_384;
+    // Depth 1 is the hop the first cut shipped and costs no VRAM at all.
+    try std.testing.expectEqual(@as(u64, 0), hopRingBytes(layout, walk, 1));
+    const four = hopRingBytes(layout, walk, 4);
+    try std.testing.expectEqual(@as(u64, 3) * 160 * 1024 * 1024, four);
+    // It lands in the reservation, which is what makes it a pool cost rather
+    // than a comment.
+    try std.testing.expectEqual(
+        four,
+        stateBytesPerRankFor(context, layout, walk, layersOf(0), 4) -
+            stateBytesPerRankFor(context, layout, walk, layersOf(0), 1),
+    );
+    // In the tier's own unit: 480 MiB is 192 slabs of the *planned* table's
+    // 2,613,248 B stride, or 181 of the real checkpoint's 2,768,896 B one — the
+    // number the load's per-rank line prints. Against a pool the split measured
+    // at 3,664-3,928 slots for a 12-layer stage at m=4, that is 4.6-5.2 % of the
+    // residency: the trade the operator is being asked to make for depth.
+    const planned = slabStrideBytes(expertSlabBytes());
+    try std.testing.expectEqual(@as(u64, 2_613_248), planned);
+    try std.testing.expectEqual(@as(u64, 192), four / planned);
+    try std.testing.expectEqual(@as(u64, 181), four / 2_768_896);
+    // A depth this build cannot size is a refusal, not a clamp: the slot index
+    // is `slice % depth` on both sides of every edge.
+    try std.testing.expectError(
+        PlacementError.hop_depth_out_of_range,
+        placeMeasured(.{
+            .vram_bytes = 16_514_613_248,
+            .fixed_bytes = 1_000_000_000,
+            .slab_bytes = 2_764_800,
+            .slab_count = 6_144,
+            .context_tokens = context,
+            .chunk_tokens = 16_384,
+            .micro_batch_tokens = walk,
+            .hop_depth = hop_depth_max + 1,
+            .range = layersOf(0),
+        }),
     );
 }
 
@@ -2537,7 +2681,7 @@ test "the chunk the load runs is the measured optimum, not the widest that fits"
     // the one authority on the widest forward.
     try std.testing.expectEqual(
         chunk_tokens_max(),
-        chunkForRoom(1 << 40, CombineLayout.expert, 0),
+        chunkForRoom(1 << 40, CombineLayout.expert, 0, 1),
     );
     // A card too small for the optimum runs what it affords, and the two
     // numbers are one: the card, not the optimum, decided that width.
@@ -2638,18 +2782,18 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     for ([_]u32{ 4_096, 262_144 }) |context| {
         const wide = try microBatchFor(chunk, 0);
         try std.testing.expectEqual(
-            stateBytesPerRankFor(context, layout, chunk, whole_range),
-            stateBytesPerRankFor(context, layout, wide, whole_range),
+            stateBytesPerRankFor(context, layout, chunk, whole_range, 1),
+            stateBytesPerRankFor(context, layout, wide, whole_range, 1),
         );
         const quarter = try microBatchFor(chunk, 4_096);
         try std.testing.expectEqual(
             layerStateBytes(context) + ropeStateBytes(context) +
                 forwardBufferBytesAt(layout, 4_096),
-            stateBytesPerRankFor(context, layout, quarter, whole_range),
+            stateBytesPerRankFor(context, layout, quarter, whole_range, 1),
         );
         try std.testing.expect(
-            stateBytesPerRankFor(context, layout, quarter, whole_range) <
-                stateBytesPerRankFor(context, layout, wide, whole_range),
+            stateBytesPerRankFor(context, layout, quarter, whole_range, 1) <
+                stateBytesPerRankFor(context, layout, wide, whole_range, 1),
         );
         // And a chunk of 4,096 cannot walk wider than itself.
         try std.testing.expectEqual(
@@ -3231,7 +3375,7 @@ test "each layout's forward region is a whole number of pages" {
         // The chunk a card with 2 GiB of forward room affords is the shape the
         // property is checked at: any chunk would do, and this one is a real
         // one from `chunkForRoom`'s search.
-        const chunk = chunkForRoom(2 << 30, layout, 0);
+        const chunk = chunkForRoom(2 << 30, layout, 0, 1);
         try std.testing.expect(chunk > 0);
         const bytes = forwardBufferBytesAt(layout, chunk);
         try std.testing.expect(bytes > 0);

@@ -17,13 +17,26 @@
 //! an offset, a stride, a stage that ran the wrong layers, or a residual that
 //! crossed in the wrong direction — never a rounding.
 //!
-//! **Two phases, one process, one chunk of 4,096 tokens.** Phase 1 loads the
-//! `replica` plan and captures the head's last 66 rows — `forward_arena`'s logits
-//! window — over a 4,096-token prompt. Phase 2 loads the `layer_split` plan, joins
-//! all four ranks, forwards the same prompt on four threads and captures the same
-//! window from the rank that owns `lm_head`. Both phases pin the chunk to 4,096
-//! (`INFERNO_CHUNK_TOKENS`), so the two deployments run one walk each and the
-//! compared rows are the same rows of the same sequence.
+//! **Two phases, one process, one chunk.** Phase 1 loads the `replica` plan and
+//! captures the head's last 66 rows — `forward_arena`'s logits window — over the
+//! prompt. Phase 2 loads the `layer_split` plan, joins all four ranks, forwards the
+//! same prompt on four threads and captures the same window from the rank that owns
+//! `lm_head`. Both phases take the chunk from `INFERNO_CHUNK_TOKENS` and the walk
+//! from `INFERNO_MICRO_BATCH`, so the two deployments differ in exactly one
+//! variable — the split — and the compared rows are the same rows of the same
+//! sequence.
+//!
+//! Two arms are worth running, and both must be 0-differ:
+//!
+//! * `INFERNO_CHUNK_TOKENS=4096` (walk = chunk, `m = 1`): the landed identity, one
+//!   slice per forward, and the ring is the single working buffer.
+//! * `INFERNO_CHUNK_TOKENS=16384 INFERNO_MICRO_BATCH=4096` (`m = 4`): the arm the
+//!   pipeline's wall is measured at. The rows are the chunk's last 66, which live
+//!   at the end of the final 4,096-token slice.
+//!
+//! An `INFERNO_HOP_DEPTH` of 2 or 4 changes no arithmetic — the ring moves the
+//! same bytes into the same slot — so this test must pass at every depth, which is
+//! what makes it the ring's correctness gate and not just the handoff's.
 //!
 //! Behind `INFERNO_SHARD_LOAD=1` and `INFERNO_LAYER_SPLIT=1`: two plans, five
 //! arenas and a 132 GB mapping per phase.
@@ -33,9 +46,10 @@ use std::path::{Path, PathBuf};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, ForwardReport, LoadedModel, Session};
 
-/// Context the plan is made for, and the chunk the prompt is scored at: the
-/// gate's own number, pinned so both deployments walk it as one slice.
-const CONTEXT_TOKENS: u32 = 4_096;
+/// The chunk the prompt is scored at and the context the plan is made for:
+/// `INFERNO_CHUNK_TOKENS`, which both deployments pin so the compared rows are
+/// the same rows.
+const DEFAULT_CHUNK: u32 = 4_096;
 
 /// The prompt: the published trace's first sixteen ids, cycled to one chunk.
 const PROMPT_A: [u32; 16] = [
@@ -49,6 +63,23 @@ const BAND: u32 = 66;
 /// Layers one rank owns under the even four-way split, and the model's total.
 const LAYERS_PER_RANK: u32 = 12;
 const LAYERS_TOTAL: u32 = 48;
+
+/// The chunk both phases are scored at.
+fn chunk() -> u32 {
+    match std::env::var("INFERNO_CHUNK_TOKENS") {
+        Ok(text) => text.parse().expect("INFERNO_CHUNK_TOKENS is a token count"),
+        Err(_) => DEFAULT_CHUNK,
+    }
+}
+
+/// Tokens one forward walk covers: `INFERNO_MICRO_BATCH`, and the chunk when it
+/// is unset — so the default arm is one slice per forward (`m = 1`).
+fn walk(chunk: u32) -> u32 {
+    match std::env::var("INFERNO_MICRO_BATCH") {
+        Ok(text) => text.parse().expect("INFERNO_MICRO_BATCH is a token count"),
+        Err(_) => chunk,
+    }
+}
 
 fn shard_load_enabled() -> bool {
     std::env::var("INFERNO_SHARD_LOAD").is_ok_and(|value| value == "1")
@@ -163,10 +194,10 @@ impl Deployment {
     /// Loads `mode` (over one rank for `replica`, four for `layer_split`) and
     /// opens every rank's model. Every rank's arena is checked against the
     /// layers it owns, so "twelve layers" in a label is a claim about the plan.
-    fn open(directory: &Path, mode: DenseMode, label: &str) -> Deployment {
+    fn open(directory: &Path, mode: DenseMode, label: &str, chunk: u32) -> Deployment {
         let options = match mode {
-            DenseMode::Replica => LoadOptions::replica(CONTEXT_TOKENS),
-            DenseMode::LayerSplit => LoadOptions::layer_split(CONTEXT_TOKENS),
+            DenseMode::Replica => LoadOptions::replica(chunk),
+            DenseMode::LayerSplit => LoadOptions::layer_split(chunk),
             DenseMode::TensorParallel | DenseMode::ExpertParallel => {
                 panic!("{label}: the tp4 and expert-parallel arms are their own tests")
             }
@@ -175,7 +206,7 @@ impl Deployment {
         // handed one session per rank of the **plan**, whatever subset of them
         // the deployment then opens models on.
         let ranks: usize = if mode == DenseMode::LayerSplit { 4 } else { 1 };
-        let mut plan = Session::open(directory, CONTEXT_TOKENS).expect("the checkpoint opens");
+        let mut plan = Session::open(directory, chunk).expect("the checkpoint opens");
         let mut devices: Vec<DeviceSession> = (0..plan.rank_count())
             .map(|index| DeviceSession::open(index).expect("the device opens"))
             .collect();
@@ -196,12 +227,22 @@ impl Deployment {
             "{label}: the plan is not a four-rank plan"
         );
         assert_eq!(
-            CONTEXT_TOKENS, limits.chunk_tokens_max,
-            "{label}: INFERNO_CHUNK_TOKENS must pin the chunk to {CONTEXT_TOKENS}"
+            chunk, limits.chunk_tokens_max,
+            "{label}: INFERNO_CHUNK_TOKENS must pin the chunk to {chunk}"
+        );
+        let walked = walk(chunk);
+        assert!(
+            u64::from(walked) >= u64::from(BAND),
+            "{label}: a {walked}-token walk cannot carry the head's {BAND}-row window"
         );
         eprintln!(
-            "{label}: dense mode {:?}, {} context tokens, chunk {} of {}, vocab {}",
-            mode, limits.context_tokens, limits.chunk_tokens, limits.chunk_tokens_max, limits.vocab
+            "{label}: dense mode {:?}, {} context tokens, chunk {} of {}, walked {} token(s) at a              time, vocab {}",
+            mode,
+            limits.context_tokens,
+            limits.chunk_tokens,
+            limits.chunk_tokens_max,
+            walked,
+            limits.vocab
         );
         Deployment {
             plan,
@@ -236,12 +277,22 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
     let Some(directory) = checkpoint() else {
         return;
     };
-    let ids = prompt(CONTEXT_TOKENS as usize);
+    let chunk = chunk();
+    let walked = walk(chunk);
+    assert!(
+        walked >= chunk.min(BAND),
+        "a {walked}-token walk cannot carry the head's {BAND}-row window"
+    );
+    let ids = prompt(chunk as usize);
+    eprintln!(
+        "layer-split identity: chunk {chunk} walked in {} slice(s) of at most {walked} tokens",
+        chunk.div_ceil(walked)
+    );
 
     // --- phase 1: the reference, from the replica plan -----------------------
     let (reference, reference_token) = {
-        let mut deployment = Deployment::open(&directory, DenseMode::Replica, "replica");
-        assert_eq!(CONTEXT_TOKENS, deployment.chunk, "replica: chunk");
+        let mut deployment = Deployment::open(&directory, DenseMode::Replica, "replica", chunk);
+        assert_eq!(chunk, deployment.chunk, "replica: chunk");
         let vocab = deployment.vocab;
         deployment.models[0]
             .reset()
@@ -256,8 +307,11 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
             report.layers
         );
         let mut rows = vec![0f32; BAND as usize * vocab];
+        // The window is the chunk's **last** `BAND` rows, which live at the end
+        // of its final walk: a micro-batched forward keeps only the last slice's
+        // activations, and this is where its rows are.
         deployment.models[0]
-            .head_band(CONTEXT_TOKENS - BAND, BAND, &mut rows)
+            .head_band(walked - BAND, BAND, &mut rows)
             .expect("the reference's logits window reads");
         eprintln!(
             "replica: top-1 {} over {} tokens in {:.3} s, {} logits values captured",
@@ -272,8 +326,8 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
     };
 
     // --- phase 2: the layer split, four stages joined ------------------------
-    let mut deployment = Deployment::open(&directory, DenseMode::LayerSplit, "layer-split");
-    assert_eq!(CONTEXT_TOKENS, deployment.chunk, "layer-split: chunk");
+    let mut deployment = Deployment::open(&directory, DenseMode::LayerSplit, "layer-split", chunk);
+    assert_eq!(chunk, deployment.chunk, "layer-split: chunk");
     let vocab = deployment.vocab;
     LoadedModel::connect_cluster(&mut deployment.models).expect("the four stages join");
     for model in deployment.models.iter_mut() {
@@ -292,10 +346,7 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
             "layer-split: rank {rank} walked {} layers, not its own {LAYERS_PER_RANK}",
             report.layers
         );
-        assert_eq!(
-            CONTEXT_TOKENS, report.tokens,
-            "layer-split: rank {rank} tokens"
-        );
+        assert_eq!(chunk, report.tokens, "layer-split: rank {rank} tokens");
         eprintln!(
             "layer-split: rank {rank} walked {} layers, top-1 {}, {:.3} ms, \
              cold fetches {}",
@@ -313,7 +364,7 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
     // The oracle: the head rank's window against the replica run's window.
     let last = deployment.models.last_mut().expect("four stages are open");
     let mut rows = vec![0f32; BAND as usize * vocab];
-    last.head_band(CONTEXT_TOKENS - BAND, BAND, &mut rows)
+    last.head_band(walked - BAND, BAND, &mut rows)
         .expect("the head rank's logits window reads");
     assert_same_bytes(&reference, &rows, vocab, "layer-split logits window");
     eprintln!(

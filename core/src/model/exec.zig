@@ -63,6 +63,12 @@ pub const Timings = struct {
     /// `total_ns` and inside no other term, because the copy is neither a
     /// kernel nor the tier's fetch.
     handoff_ns: u64 = 0,
+    /// The part of `handoff_ns` that is **waiting**: the producer's wait for a
+    /// free ring slot, and the consumer's wait for the peer's publish. It is the
+    /// depth's own number — at depth 1 the producer cannot start a slice until
+    /// its last one has been copied, so this term is the pipeline's bubble; a
+    /// deeper ring should drive it to zero while the copy itself stays put.
+    hop_wait_ns: u64 = 0,
 
     /// Adds `other` into `self`.
     pub fn accumulate(self: *Timings, other: Timings) void {
@@ -73,6 +79,7 @@ pub const Timings = struct {
         self.total_ns += other.total_ns;
         self.route_ns += other.route_ns;
         self.handoff_ns += other.handoff_ns;
+        self.hop_wait_ns += other.hop_wait_ns;
     }
 };
 
@@ -1531,8 +1538,19 @@ pub const Cluster = struct {
 /// can read it over P2P.
 pub const StageLeg = struct {
     context: *const cuda_context.Context,
-    /// `state.hyper` of the model that owns this leg.
-    residual: cuda_context.DeviceBuffer,
+    /// `state.hyper_ring` of the model that owns this leg: one residual buffer per
+    /// ring slot, `residuals[k]` carrying the slices whose index is `k % depth`.
+    residuals: [placement.hop_depth_max]cuda_context.DeviceBuffer,
+
+    /// Slot `index`'s residual, checked to be a bound buffer.
+    pub fn residual(self: StageLeg, index: u32) cuda_context.DeviceBuffer {
+        assert(index < placement.hop_depth_max);
+
+        const buffer = self.residuals[@intCast(index)];
+        assert(buffer.pointer != 0);
+        assert(buffer.bytes > 0);
+        return buffer;
+    }
 };
 
 /// A layer split's stage boundary: the one place a rank talks to its
@@ -1547,6 +1565,15 @@ pub const StageLeg = struct {
 /// producer's `hyper` into the consumer's is the whole exchange, and it is why
 /// the layer split's crossed bytes are the same f32 values the single-device
 /// walk would have had in that buffer.
+///
+/// **How deep it runs.** `depth` residual buffers per rank (`hyper_ring`), so the
+/// producer may publish `depth` slices before it has to wait for the consumer —
+/// a ring, not one buffer, because a slice's residual is what the next stage reads
+/// while this one writes the next slice. At `depth = 1` the producer waits for its
+/// own slice's copy before starting the next, which is why the first cut overlapped
+/// 1.6 of four stages; `depth = 4` is a full four-stage pipeline over a four-slice
+/// chunk. The buffers are the price (`placement.hopRingBytes`) and they are taken
+/// from the state reservation, so the report prices the depth at load.
 ///
 /// A `null` stage on `Model` is every deployment but a layer split: the walk runs
 /// the whole scope, the embedding is gathered here, the mixer and the head run
@@ -1566,6 +1593,25 @@ pub const Stage = struct {
     /// The stream the residual crosses on: this rank's compute stream, the one
     /// every layer writes `state.hyper` on.
     stream: *const cuda_context.Stream,
+    /// Slots in the hop ring: how many slices this stage may have in flight, i.e.
+    /// how far the producer may run ahead of the consumer. `1` is the
+    /// single-buffer hop of the first cut; `N` is `N` residual buffers per rank
+    /// (`state.hyper_ring`) and `gates[rank].depth == N`.
+    depth: u32,
+    /// Slices this stage has walked since it joined the pipeline. **Not** reset
+    /// by `state.reset`: the gates' counters are monotone for the life of the
+    /// process and the ring slot is this counter's remainder, so a counter that
+    /// restarted would address slots its neighbours have not published.
+    slice: u32 = 0,
+
+    /// The ring slot slice `index` of this stage occupies.
+    pub fn slotOf(self: *const Stage, index: u32) u32 {
+        assert(self.depth >= 1);
+        assert(self.depth <= placement.hop_depth_max);
+        assert(index < std.math.maxInt(u32));
+
+        return index % self.depth;
+    }
 
     /// Bytes one boundary carries for a walk of `tokens` rows.
     pub fn bytes(self: *const Stage, tokens: u32, hyper: u32) u64 {
@@ -1874,6 +1920,7 @@ pub const Model = struct {
         combine_layout: state_module.CombineLayout,
         state_region: cuda_context.DeviceBuffer,
         scope: state_module.Scope,
+        hop_depth: u32,
     ) !void {
         assert(config.num_hidden_layers > 0);
         assert(context_tokens > 0);
@@ -1960,6 +2007,7 @@ pub const Model = struct {
             chunk_tokens,
             combine_layout,
             scope,
+            hop_depth,
             .{ .buffer = state_region },
         );
         errdefer self.state.deinit();
@@ -2778,9 +2826,11 @@ pub const Model = struct {
         assert(ids.len == tokens);
 
         var timer = try std.time.Timer.start();
-        // A rank that hands its residual downstream may not write that buffer
-        // again until the hop out of it has landed.
-        try self.awaitHandoffBuffer();
+        // A rank that hands its residual downstream may not write a ring slot
+        // again until the hop out of it has landed, and this slice walks the slot
+        // its index names.
+        try self.awaitHandoffRoom();
+        self.selectResidual();
         if (stageIsFirst(self.state.scope)) {
             switch (self.weights) {
                 .fixture => try self.loadEmbedding(ids, tokens),
@@ -2799,6 +2849,10 @@ pub const Model = struct {
         try self.forwardLayers(ids, tokens, past);
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
+        // One slice of the pipeline consumed. Every stage counts the same slices
+        // in the same order, so this counter is what makes `slice % depth` name
+        // one residual buffer on both sides of every edge.
+        if (self.stage) |*joined| joined.slice +%= 1;
     }
 
     /// Gathers the embedding rows and repeats them into every residual stream.
@@ -2919,10 +2973,17 @@ pub const Model = struct {
     /// Joins this model to the other stages of a layer split, or leaves them.
     ///
     /// A layer split's rank runs its own layers and hands the residual on; the
-    /// stage is what says which rank this is and where the four residual buffers
-    /// live. Attaching one to a model whose scope is the whole model would make
-    /// `stageIsLast` true everywhere and the handoff dead code, so the two are
-    /// checked against each other here instead of trusted.
+    /// stage is what says which rank this is and where the four ranks' residual
+    /// rings live. Attaching one to a model whose scope is the whole model would
+    /// make `stageIsLast` true everywhere and the handoff dead code, so the two
+    /// are checked against each other here instead of trusted.
+    ///
+    /// **The depth is checked three ways, because a disagreement is silent.** The
+    /// ring's slot index is `slice % depth` on both sides of every edge, so a
+    /// stage whose depth differs from its neighbours' would read another slice's
+    /// residual and produce a plausible wrong answer; and a stage whose depth
+    /// differs from its own state's ring would read past the buffers the
+    /// reservation paid for. Both are refused here.
     pub fn attachStage(self: *Model, stage: Stage) !void {
         assert(stage.rank < placement.rank_count);
         assert(self.state.scope.count > 0);
@@ -2937,31 +2998,59 @@ pub const Model = struct {
         } else {
             assert(self.state.scope.first == range.first);
         }
+        if (stage.depth != self.state.hop_depth) {
+            return error.StageDepthMismatch;
+        } else {
+            assert(stage.depth == self.state.hop_depth);
+        }
+        // Every edge this rank touches must carry the same depth, because the
+        // slot a slice occupies is one number on both sides of the edge.
+        for (0..stage.gates.len) |edge| {
+            if (stage.gates[edge].depth != stage.depth) {
+                return error.StageDepthMismatch;
+            } else {
+                assert(stage.gates[edge].depth == stage.depth);
+            }
+        }
         // The ranges tile [0, layers), so "the last range" is the last stage; a
         // deployment whose last stage is not the one that owns `lm_head` would
         // hand the residual to nobody.
         assert(stageIsLast(self.state.scope, layers) ==
             (stage.rank + 1 == placement.rank_count));
-        if (stage.legs[stage.rank].residual.bytes <
-            @as(u64, self.state.tokens_max) * self.config.hyper_size() * @sizeOf(f32))
-        {
-            return error.handoff_buffer_too_small;
-        } else {
-            assert(stage.legs[stage.rank].residual.bytes > 0);
+        // Every slot of every leg must hold a whole walk's residual, and this
+        // rank's own legs must be this rank's ring: a peer's slot is read over
+        // P2P at the same index, so a short one is a read past the end.
+        const moved = @as(u64, self.state.tokens_max) *
+            self.config.hyper_size() * @sizeOf(f32);
+        var slot: u32 = 0;
+        while (slot < stage.depth) : (slot += 1) {
+            for (stage.legs, 0..) |leg, index| {
+                const residual = leg.residual(slot);
+                if (residual.bytes < moved) return error.handoff_buffer_too_small;
+                if (index == @as(usize, stage.rank)) {
+                    // This rank's leg must be this rank's own ring slot: the peer
+                    // copies out of exactly the buffer this stage walks.
+                    if (residual.pointer != self.state.hyper_ring[slot].pointer) {
+                        return error.StageScopeMismatch;
+                    } else {
+                        assert(residual.pointer == self.state.hyper_ring[slot].pointer);
+                    }
+                }
+            }
         }
         self.stage = stage;
     }
 
-    /// Waits until this rank's residual buffer is free to be written again:
-    /// every slice it has published has been copied out of it.
+    /// Waits until the ring has a slot free to be written: fewer than `depth`
+    /// slices published and not yet copied.
     ///
     /// It is the first thing a slice does on a rank with a downstream edge, and
-    /// it is what bounds the pipeline's depth to one slice of lookahead. That is
-    /// enough for a linear chain - every stage then has a slice at all times,
-    /// with the design's `p - 1` slice bubble at the start - and it is the reason
-    /// the consumer can copy **out of** the producer's buffer instead of the
-    /// producer pushing into a second one.
-    fn awaitHandoffBuffer(self: *Model) !void {
+    /// it is the pipeline's **depth**: at `depth = 1` it waits for the previous
+    /// slice's copy, which is what held the first cut to one slice of lookahead;
+    /// at `depth = N` it returns at once while the consumer is within `N` slices,
+    /// so the stages overlap `N` deep. The wait is timed into `hop_wait_ns`, which
+    /// is the number that says whether the depth is being used.
+    fn awaitHandoffRoom(self: *Model) !void {
         const stage = if (self.stage) |*joined| joined else return;
         assert(stage.rank < placement.rank_count);
 
@@ -2969,7 +3058,33 @@ pub const Model = struct {
             assert(stage.gates[stage.rank].quiescent());
             return;
         }
-        try stage.gates[stage.rank].awaitCopied();
+        // Always through the mutex, and always timed: at `depth = 1` this is the
+        // landed `awaitCopied` (every published slice copied), and at `depth = N`
+        // it returns at once while the consumer is within `N` slices. Reading the
+        // counters outside the lock to skip a cheap call would be a data race
+        // between stages for a microsecond of a four-second slice.
+        const gate = &stage.gates[stage.rank];
+        var timer = try std.time.Timer.start();
+        try gate.awaitRoom();
+        self.timings.hop_wait_ns += timer.read();
+    }
+
+    /// Sets `state.hyper` to this slice's ring slot.
+    ///
+    /// The forward reads and writes **one** residual buffer, as it always did;
+    /// which one is the only thing a ring changes. Slice `k` uses slot
+    /// `k % depth`, so the slot names the same residual for the producer that
+    /// published it and the consumer that copies it - and with `depth = 1` this
+    /// is `hyper_ring[0]`, the buffer the state has always walked, so every
+    /// deployment that is not a pipelined layer split takes this as a no-op.
+    fn selectResidual(self: *Model) void {
+        const stage = if (self.stage) |*joined| joined else return;
+        assert(stage.depth == self.state.hop_depth);
+
+        const slot = self.state.residualForSlice(stage.slice);
+        assert(slot.pointer != 0);
+        assert(slot.bytes >= self.state.hyper.bytes);
+        self.state.hyper = slot;
     }
 
     /// Takes the previous stage's residual into this rank's `state.hyper`.
@@ -2983,18 +3098,27 @@ pub const Model = struct {
         const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
         assert(stage.rank > 0);
         const gate = &stage.gates[stage.rank - 1];
-        const source = stage.legs[stage.rank - 1];
-        const own = stage.legs[stage.rank];
+        const slot = stage.slotOf(stage.slice);
+        // The edge's counters are this stage's slice count: this stage is about
+        // to copy slice `slice`, so exactly `slice` of them have been copied, and
+        // a mismatch means the two stages disagree about which slice is in flight.
+        assert(gate.copied == stage.slice);
+        const source = stage.legs[stage.rank - 1].residual(slot);
+        const own = stage.legs[stage.rank].residual(slot);
         const moved = stage.bytes(tokens, self.config.hyper_size());
-        if (own.residual.bytes < moved) return error.handoff_buffer_too_small;
+        if (own.bytes < moved) return error.handoff_buffer_too_small;
+        // The ring has already rotated this stage's `hyper` to `slot`.
+        assert(own.pointer == self.state.hyper.pointer);
         var timer = try std.time.Timer.start();
+        var wait = try std.time.Timer.start();
         try gate.awaitPublished();
+        self.timings.hop_wait_ns += wait.read();
         try cuda_context.Stream.copy_peer(
             stage.stream,
-            &own.residual,
-            own.context,
-            &source.residual,
-            source.context,
+            &own,
+            stage.legs[stage.rank].context,
+            &source,
+            stage.legs[stage.rank - 1].context,
             moved,
         );
         try stage.stream.synchronize();
@@ -3007,15 +3131,21 @@ pub const Model = struct {
     /// waiting for it: the copy is the **consumer's**, so this rank is free to
     /// start the next slice's layers. That is the overlap - it is the difference
     /// between a serial chain of four stages and a four-deep pipeline - and the
-    /// only thing that bounds it is `awaitHandoffBuffer`, which is one slice
-    /// behind.
+    /// only thing that bounds it is `awaitHandoffRoom`, which stops the producer
+    /// `depth` slices ahead of the consumer.
     fn sendResidual(self: *Model, tokens: u32) !void {
         const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
         assert(stage.rank + 1 < placement.rank_count);
         const moved = stage.bytes(tokens, self.config.hyper_size());
-        if (stage.legs[stage.rank].residual.bytes < moved) {
+        const slot = stage.slotOf(stage.slice);
+        const own = stage.legs[stage.rank].residual(slot);
+        if (own.bytes < moved) {
             return error.handoff_buffer_too_small;
         }
+        // The ring has already rotated this stage's `hyper` to `slot`, and the
+        // consumer copies out of exactly that buffer.
+        assert(own.pointer == self.state.hyper.pointer);
+        assert(stage.gates[stage.rank].published == stage.slice);
         var timer = try std.time.Timer.start();
         // The write must be complete before the consumer reads it.
         try stage.stream.synchronize();

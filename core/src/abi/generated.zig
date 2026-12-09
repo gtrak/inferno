@@ -622,8 +622,8 @@ pub fn verify() void {
     assert(@offsetOf(loaded.LayerTotalReport, "elapsed_ns") == 176);
     assert(fieldIs(loaded.LayerTotalReport, "elapsed_ns", "u64"));
 
-    // loaded.ForwardReport: 120 bytes, align 8.
-    assert(@sizeOf(loaded.ForwardReport) == 120);
+    // loaded.ForwardReport: 136 bytes, align 8.
+    assert(@sizeOf(loaded.ForwardReport) == 136);
     assert(@alignOf(loaded.ForwardReport) == 8);
     assert(@offsetOf(loaded.ForwardReport, "rank") == 0);
     assert(fieldIs(loaded.ForwardReport, "rank", "u32"));
@@ -663,6 +663,10 @@ pub fn verify() void {
     assert(fieldIs(loaded.ForwardReport, "fetch_exposed_ns", "u64"));
     assert(@offsetOf(loaded.ForwardReport, "fetch_overlapped_ns") == 112);
     assert(fieldIs(loaded.ForwardReport, "fetch_overlapped_ns", "u64"));
+    assert(@offsetOf(loaded.ForwardReport, "handoff_ns") == 120);
+    assert(fieldIs(loaded.ForwardReport, "handoff_ns", "u64"));
+    assert(@offsetOf(loaded.ForwardReport, "hop_wait_ns") == 128);
+    assert(fieldIs(loaded.ForwardReport, "hop_wait_ns", "u64"));
 
     // loaded.PrefillLimits: 16 bytes, align 4.
     assert(@sizeOf(loaded.PrefillLimits) == 16);

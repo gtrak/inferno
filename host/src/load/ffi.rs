@@ -545,6 +545,17 @@ pub struct ForwardReport {
     pub fetch_span_ns: u64,
     pub fetch_exposed_ns: u64,
     pub fetch_overlapped_ns: u64,
+    /// Host wall time this rank spent in the layer split's residual handoff
+    /// (`model/exec.zig`'s `Stage`): the hop ring's two rendezvous and the peer
+    /// copy of one boundary. Zero on every deployment that is not a layer split.
+    /// It is inside `elapsed_ns` and inside no other term, so the depth a
+    /// pipeline is run at is measured here and not inferred.
+    pub handoff_ns: u64,
+    /// The part of `handoff_ns` spent **waiting** rather than moving bytes: the
+    /// producer's wait for a free ring slot and the consumer's wait for the
+    /// peer's publish. Reading the two together says whether a depth is being
+    /// used — a deeper ring shrinks the wait and leaves the copy where it was.
+    pub hop_wait_ns: u64,
 }
 
 /// The mirror of `model/loaded.zig`'s `PrefillLimits`: the numbers a chunked

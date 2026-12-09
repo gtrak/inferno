@@ -23,6 +23,9 @@ const typed = @import("../hw/api.zig").typed_buffer;
 
 const assert = std.debug.assert;
 
+/// An unallocated device buffer, as the hop ring's unused slots are spelled.
+const empty_buffer = cuda_context.DeviceBuffer{ .pointer = 0, .bytes = 0 };
+
 /// Tokens one forward may cover: a prefill of the tiny prompt plus fourteen
 /// decode steps fits in 32; 64 leaves room for the full-recompute variant with
 /// margin, and the arena still bounds the total sequence length.
@@ -358,8 +361,25 @@ pub const State = struct {
         [_]CopySiteTally{.{}} ** copy_site_count,
 
     // Per-forward activations, all `[tokens, ...]` for `tokens <= tokens_max`.
-    /// f32 `[tokens, hyper]`: the multi-stream residual.
+    /// f32 `[tokens, hyper]`: the multi-stream residual **of the slice being
+    /// walked**, which is `hyper_ring[slice % hop_depth]`.
+    ///
+    /// Every buffer below is one buffer the forward reads and writes; this one is
+    /// the exception, because a pipelined layer split hands a slice's residual to
+    /// the next stage while it computes the next slice, so two slices cannot share
+    /// it. `hyper_ring` is the ring; this field names the slot in play, and the
+    /// forward sets it at the start of each slice. With `hop_depth == 1` — every
+    /// deployment but a pipelined layer split — it is `hyper_ring[0]` for the life
+    /// of the state and nothing rotates.
     hyper: cuda_context.DeviceBuffer,
+    /// The layer split's hop ring: `hyper_ring[0]` is the `.hyper` claim and
+    /// slots `1 .. hop_depth` are the extra residual buffers a deeper pipeline
+    /// paid for out of the state reservation (`placement.hopRingBytes`). Slots at
+    /// or above `hop_depth` are empty and never addressed.
+    hyper_ring: [placement.hop_depth_max]cuda_context.DeviceBuffer,
+    /// Slots in `hyper_ring`: 1 for every deployment but a pipelined layer split,
+    /// where it is the depth of each pipeline edge (`collective.Gate.depth`).
+    hop_depth: u32,
     /// f32 `[tokens, hc_count]`.
     injection: cuda_context.DeviceBuffer,
     /// f32 `[tokens, hidden]`: a block's single-stream input.
@@ -570,6 +590,7 @@ pub const State = struct {
             // buffer is the one shape that serves both.
             .expert,
             scope,
+            1,
             null,
         );
     }
@@ -595,6 +616,7 @@ pub const State = struct {
         chunk_tokens: u32,
         combine_layout: CombineLayout,
         scope: Scope,
+        hop_depth: u32,
         carve: ?Carve,
     ) !State {
         assert(config.num_hidden_layers > 0);
@@ -608,6 +630,14 @@ pub const State = struct {
         ) > 0);
 
         scope.check(config.num_hidden_layers);
+        // The ring the reservation paid for, before a byte is carved: a depth the
+        // placement cannot size is refused here rather than carving a ring that
+        // does not add up to the reservation (`reserved.buffer.bytes` below).
+        if (hop_depth == 0 or hop_depth > placement.hop_depth_max) {
+            return error.HopDepthOutOfRange;
+        } else {
+            assert(hop_depth >= 1 and hop_depth <= placement.hop_depth_max);
+        }
         // The layers this carve is sized for, as the placement's own spelling:
         // the reservation is a sum over the scope, so a rank that owns twelve
         // layers reserves a quarter of the KV and of the layer schedule's state
@@ -633,6 +663,7 @@ pub const State = struct {
                         combine_layout,
                         token_bound,
                         range,
+                        hop_depth,
                     ));
             // One spelling of the per-layer sizes: the config's shapes and the
             // plan's constants must be the same arithmetic for both kinds.
@@ -677,6 +708,9 @@ pub const State = struct {
             .staging = staging,
             .bulk_staging = bulk_staging,
             .hyper = undefined,
+            .hyper_ring = [_]cuda_context.DeviceBuffer{empty_buffer} **
+                placement.hop_depth_max,
+            .hop_depth = hop_depth,
             .injection = undefined,
             .stream_in = undefined,
             .stream_out = undefined,
@@ -750,6 +784,7 @@ pub const State = struct {
         };
         errdefer state.release();
         try state.allocateForwardBuffers();
+        try state.allocateHopRing();
         try state.allocateRope();
         try state.allocateLayers();
         // A fresh state is a start-of-sequence state, which includes the
@@ -819,7 +854,8 @@ pub const State = struct {
             );
             assert(carved.cursor == layers +
                 placement.ropeStateBytes(context_tokens) +
-                state.forward.total);
+                state.forward.total +
+                placement.hopRingBytes(combine_layout, token_bound, hop_depth));
         } else {
             assert(carve == null);
         }
@@ -1085,6 +1121,66 @@ pub const State = struct {
         self.moe_shared_out = try self.claim(.moe_shared_out);
         self.moe_shared_gated = try self.claim(.moe_shared_gated);
         assert(self.staging.bytes >= staging_bytes);
+    }
+
+    /// Allocates the layer split's hop ring: the residual buffers a pipelined
+    /// stage hands its slices across.
+    ///
+    /// **Slot 0 is the working `state.hyper`** the forward already had, so
+    /// `hop_depth == 1` allocates nothing and every deployment but a pipelined
+    /// layer split is byte for byte the state it was before the ring existed.
+    /// Slots `1 .. hop_depth` are one residual each — `[tokens, hyper]` f32,
+    /// 160 MiB at a 4,096-token walk — and they are carved from the same
+    /// reservation as the arena, which is why `placement.hopRingBytes` is a term
+    /// of `stateBytesPerRankFor` and why `initScoped`'s cursor assert counts
+    /// them.
+    fn allocateHopRing(self: *State) !void {
+        assert(self.hop_depth >= 1);
+        assert(self.hop_depth <= placement.hop_depth_max);
+        assert(self.hyper_ring.len == placement.hop_depth_max);
+
+        // Slot 0 is the claim the arena already holds, whatever the depth: a
+        // depth of one means the ring *is* the working buffer.
+        self.hyper_ring[0] = self.hyper;
+        self.hyper = self.hyper_ring[0];
+        const rows = self.combine_layout.rows(
+            self.config.num_experts,
+            self.config.num_experts_per_tok,
+        );
+        const slot_bytes = forward_arena.bytesOf(
+            self.forward_geometry,
+            .hyper,
+            self.tokens_max,
+            rows,
+        );
+        assert(slot_bytes > 0);
+        assert(slot_bytes == self.hyper.bytes);
+        var slot: u32 = 1;
+        while (slot < self.hop_depth) : (slot += 1) {
+            const index = @as(usize, slot);
+            self.hyper_ring[index] = try self.push("hop_ring.slot", slot_bytes);
+            assert(self.hyper_ring[index].bytes >= slot_bytes);
+        }
+        assert(self.hyper_ring[0].pointer == self.hyper.pointer);
+    }
+
+    /// The residual buffer slice `slice` of a forward writes, from the ring.
+    ///
+    /// One spelling of the rotation, because the slot index is the hop's
+    /// arithmetic: the producer published slice `k` into slot `k % hop_depth` and
+    /// the consumer reads that slot, so a stage whose index disagrees with its
+    /// neighbour's reads another slice's residual. That is why the depth is
+    /// process-wide (`placement.hopRingBytes` sized it from the same number).
+    pub fn residualForSlice(self: *State, slice: u32) cuda_context.DeviceBuffer {
+        assert(self.hop_depth >= 1);
+        assert(self.hop_depth <= placement.hop_depth_max);
+        assert(slice < std.math.maxInt(u32) / 2);
+
+        const slot = slice % self.hop_depth;
+        const buffer = self.hyper_ring[@intCast(slot)];
+        assert(buffer.pointer != 0);
+        assert(buffer.bytes >= self.hyper.bytes);
+        return buffer;
     }
 
     /// Whether `buffer` is one of the forward arena's claims, i.e. bytes inside

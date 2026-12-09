@@ -483,6 +483,19 @@ pub const ForwardReport = extern struct {
     /// `fetch_span_ns - fetch_exposed_ns`: fetch time that overlapped compute.
     /// It is a subtraction of two measured device times, not an estimate.
     fetch_overlapped_ns: u64,
+    /// Host wall time this rank spent in the layer split's residual handoff:
+    /// the ring's two rendezvous and the peer copy of one boundary, summed over
+    /// the forward's slices. Zero on every deployment that is not a layer split,
+    /// because no hop runs. It is inside `elapsed_ns` and inside no other term —
+    /// the copy is neither a kernel nor the tier's fetch — so it is the hop's
+    /// price per forward, and dividing by the slice count gives it per boundary.
+    handoff_ns: u64,
+    /// The part of `handoff_ns` that was **waiting** rather than moving bytes: the
+    /// producer's wait for a free ring slot and the consumer's wait for the peer's
+    /// publish. It is the pipeline's bubble, so the depth table reads the two
+    /// together: a deeper ring should shrink this and leave the copy's own time
+    /// where it was.
+    hop_wait_ns: u64,
 };
 
 /// The three numbers a chunked prefill sizes itself from, and the only ones it
@@ -2394,6 +2407,19 @@ pub const Model = struct {
         }
         if (peers[self.rank] != self) return BindError.WrongShape;
         const incoming = peers[0..placement.rank_count].*;
+        // **The depth is one number for the whole pipeline.** A slot is
+        // `slice % depth`, and a stage that disagreed with its neighbour about
+        // `depth` would read a different slice's residual with every count still
+        // healthy - so the four ranks' rings are compared before any edge is set
+        // up, and a mismatch is a refusal.
+        const depth = self.exec_model.state.hop_depth;
+        for (peers) |peer| {
+            if (peer.exec_model.state.hop_depth != depth) {
+                return BindError.WrongShape;
+            } else {
+                assert(peer.exec_model.state.hop_depth == depth);
+            }
+        }
         if (stage_cluster_peers) |joined_peers| {
             for (joined_peers, incoming) |joined_peer, peer| {
                 if (joined_peer != peer) return BindError.ClusterInUse;
@@ -2403,7 +2429,7 @@ pub const Model = struct {
             // A fresh pipeline starts with every edge empty, so a predecessor's
             // in-flight slice cannot leak into it.
             for (&stage_gates) |*gate| {
-                gate.* = collective.Gate.init();
+                gate.* = collective.Gate.init(depth);
                 assert(gate.quiescent());
             }
             stage_cluster_peers = incoming;
@@ -2416,19 +2442,28 @@ pub const Model = struct {
         };
         stage_cluster_joined += 1;
         assert(stage_cluster_joined <= placement.rank_count);
-        // The four legs the handoff copies between: each rank's residual buffer
-        // and the context it lives in, this rank's own included.
+        // The four legs the handoff copies between: each rank's residual **ring**
+        // and the context it lives in, this rank's own included. Every slot is
+        // handed over, because the consumer copies slot `slice % depth` and has to
+        // find the producer's buffer of that index.
         var legs: [placement.rank_count]exec.StageLeg = undefined;
         for (peers, 0..) |peer, index| {
-            const residual = peer.exec_model.state.hyper;
-            if (residual.pointer == 0 or residual.bytes == 0) {
-                return BindError.StateNotReserved;
-            } else {
-                assert(residual.bytes > 0);
+            var residuals: [placement.hop_depth_max]cuda_context.DeviceBuffer =
+                [_]cuda_context.DeviceBuffer{.{ .pointer = 0, .bytes = 0 }} **
+                placement.hop_depth_max;
+            var slot: u32 = 0;
+            while (slot < depth) : (slot += 1) {
+                const residual = peer.exec_model.state.hyper_ring[slot];
+                if (residual.pointer == 0 or residual.bytes == 0) {
+                    return BindError.StateNotReserved;
+                } else {
+                    assert(residual.bytes > 0);
+                }
+                residuals[slot] = residual;
             }
             legs[index] = .{
                 .context = &peer.session.context,
-                .residual = residual,
+                .residuals = residuals,
             };
         }
         const range = placement.layersOf(self.rank);
@@ -2444,10 +2479,12 @@ pub const Model = struct {
             .rank = self.rank,
             .gates = &stage_gates,
             .stream = &self.exec_model.ple.stream,
+            .depth = depth,
         });
         std.debug.print(
             "loaded: rank {d} joined the layer-split stage: layers [{d}, {d}), " ++
-                "{d} B of residual per boundary at {d} tokens, {d} ranks\n",
+                "{d} B of residual per boundary at {d} tokens, {d} ranks, " ++
+                "hop ring {d} slot(s) = {d} B\n",
             .{
                 self.rank,
                 range.first,
@@ -2456,6 +2493,12 @@ pub const Model = struct {
                     self.exec_model.config.hyper_size() * @sizeOf(f32),
                 self.exec_model.state.tokens_max,
                 placement.rank_count,
+                depth,
+                placement.hopRingBytes(
+                    self.exec_model.state.combine_layout,
+                    self.exec_model.state.tokens_max,
+                    depth,
+                ),
             },
         );
     }
@@ -3106,6 +3149,10 @@ pub const Model = struct {
             // a contiguous tail of the arena and the carve spends it in plan
             // order, so the scope must be the same half-open interval.
             .{ .first = range.first, .count = range.count },
+            // The hop ring the reservation paid for. The state must be carved for
+            // the same depth the gates run at, because the slot index is one
+            // arithmetic on both sides of every edge.
+            rank.placement.hop_depth,
         );
         self.forward_ready = true;
         assert(self.exec_model.state.scope.count == range.count);
@@ -5834,6 +5881,8 @@ pub const Model = struct {
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
         const route_before = self.exec_model.timings.route_ns;
+        const handoff_before = self.exec_model.timings.handoff_ns;
+        const hop_wait_before = self.exec_model.timings.hop_wait_ns;
         const barriers_before = self.exec_model.state.host_copy_barriers;
         const copy_sites_before = self.exec_model.state.copy_sites;
         if (self.tier) |*tier| tier.beginFetchAttribution();
@@ -5978,6 +6027,8 @@ pub const Model = struct {
                 0,
             .moe_ns = moe_ns,
             .head_ns = head_ns,
+            .handoff_ns = self.exec_model.timings.handoff_ns - handoff_before,
+            .hop_wait_ns = self.exec_model.timings.hop_wait_ns - hop_wait_before,
         };
         assert(report.layers == self.exec_model.state.scope.count);
         assert(report.tokens == tokens);
@@ -11966,6 +12017,9 @@ test "the state grid holds at every context, not at two endpoints" {
                 bound,
                 layout,
                 .{ .first = 0, .count = placement.layer_count },
+                // One slot: this grid is the deployment's own reservation, and
+                // the hop ring is a layer split's (its own test covers it).
+                record.hop_depth,
                 .{ .buffer = region },
             ) catch |err| {
                 std.debug.print(

@@ -101,9 +101,9 @@ pub const Barrier = struct {
     }
 };
 
-/// One **pipeline edge**'s rendezvous: a producer publishes slice `k`'s residual,
-/// the consumer copies it, and the producer may not write that buffer again until
-/// it has been copied.
+/// One **pipeline edge**'s rendezvous: a producer publishes slice `k`'s residual
+/// into ring slot `k % depth`, the consumer copies that slot, and the producer
+/// may not write that slot again until it has been copied.
 ///
 /// **Why this is not the `Barrier` above.** A collective needs all four ranks at
 /// one instant, because every rank reads every other. A layer split's hop is
@@ -114,13 +114,20 @@ pub const Barrier = struct {
 ///
 /// **Two signals, one per direction, and both are load-bearing.**
 /// `publish` → `awaitPublished` orders the producer's write against the
-/// consumer's copy. `markCopied` → `awaitCopied` is the other direction, and it
-/// is the one that is easy to miss: the consumer copies **out of** the producer's
-/// `state.hyper`, so the producer's next slice must not overwrite it until the
-/// copy has landed. That bounds the pipeline's depth to one slice of lookahead,
-/// which is all a linear chain needs: every stage then has a slice to work on at
-/// all times and the steady-state rate is the slowest stage's, with the design's
-/// `p - 1` slice bubble at the start.
+/// consumer's copy. `markCopied` → `awaitRoom` is the other direction, and it is
+/// the one that decides the pipeline's **depth**: the consumer copies out of the
+/// producer's residual buffer, so the producer's next slice must not overwrite a
+/// slot until that slot's previous copy has landed. At `depth = 1` that is the
+/// next write itself and the producer can never be more than one slice ahead,
+/// which is what the first cut shipped (1,037 t/s at 16 k against a 6,100 t/s
+/// four-stage bound). At `depth = N` the producer may fill `N` slots before it
+/// has to wait, so the stages overlap `N` slices deep.
+///
+/// **A ring, not a partition of one buffer.** Slot `k % depth` is a whole
+/// `state.hyper` of its own (`DESIGN-layer-split.md` §3.2: four hidden-wide f32
+/// streams per boundary), because the residual a slice leaves behind is what the
+/// *next stage* reads while this stage writes the next slice — two slices cannot
+/// share one buffer whatever the bookkeeping.
 ///
 /// The counters are **monotone for the life of the process** and are never reset.
 /// They are a FIFO of slices, so a rank that returns from one forward and begins
@@ -131,14 +138,28 @@ pub const Gate = struct {
     condition: std.Thread.Condition = .{},
     /// Slices the producer has written and synchronised its stream for.
     published: u32 = 0,
-    /// Slices the consumer has finished copying out of that buffer.
+    /// Slices the consumer has finished copying out of their slot.
     copied: u32 = 0,
+    /// Slots in the edge's ring, i.e. how many slices may be published and not
+    /// yet copied before the producer has to wait: 1 is the single-buffer hop.
+    depth: u32 = 1,
     /// A rank that failed stops the pipeline rather than hanging it: the same
     /// bargain `Barrier` makes, and a timeout is fatal to the run either way.
     timeout_ns: u64 = 30 * std.time.ns_per_s,
 
-    pub fn init() Gate {
-        return .{};
+    pub fn init(depth: u32) Gate {
+        assert(depth >= 1);
+        assert(depth <= placement.hop_depth_max);
+
+        return .{ .depth = depth };
+    }
+
+    /// Slices published and not yet copied: the ring's occupancy.
+    pub fn inFlight(self: *const Gate) u32 {
+        assert(self.copied <= self.published);
+        assert(self.depth >= 1);
+
+        return self.published - self.copied;
     }
 
     /// Whether the edge has no slice in flight: published == copied.
@@ -152,6 +173,7 @@ pub const Gate = struct {
     /// been synchronised, so the consumer may copy it.
     pub fn publish(self: *Gate) !void {
         assert(self.copied <= self.published);
+        assert(self.published - self.copied < self.depth);
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -175,10 +197,11 @@ pub const Gate = struct {
         assert(self.published > self.copied);
     }
 
-    /// Consumer: the copy out of the producer's buffer has landed, so that
-    /// buffer may be written again.
+    /// Consumer: the copy out of slot `copied % depth` has landed, so that slot
+    /// may be written again.
     pub fn markCopied(self: *Gate) !void {
         assert(self.copied < self.published);
+        assert(self.depth >= 1);
 
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -186,19 +209,25 @@ pub const Gate = struct {
         self.condition.broadcast();
     }
 
-    /// Producer: every slice published so far has been copied, so this rank's
-    /// residual buffer is free to be written again.
-    pub fn awaitCopied(self: *Gate) !void {
+    /// Producer: wait until the ring has a free slot, i.e. until fewer than
+    /// `depth` slices are in flight. Returns at once while the consumer keeps up.
+    ///
+    /// **This is the depth.** At `depth = 1` the wait is "every published slice
+    /// has been copied", which is what bound the first cut to one slice of
+    /// lookahead; at `depth = N` the producer runs `N` slices ahead and the only
+    /// cost of a deeper ring is `N` residual buffers per rank.
+    pub fn awaitRoom(self: *Gate) !void {
         assert(self.copied <= self.published);
+        assert(self.depth >= 1);
 
         self.mutex.lock();
         defer self.mutex.unlock();
-        while (self.copied < self.published) {
+        while (self.published - self.copied >= self.depth) {
             self.condition.timedWait(&self.mutex, self.timeout_ns) catch |err| switch (err) {
                 error.Timeout => return error.stage_timeout,
             };
         }
-        assert(self.copied == self.published);
+        assert(self.published - self.copied < self.depth);
     }
 };
 
@@ -858,6 +887,56 @@ fn timeRankInner(
         );
         gathers_us[rep] = nsToUs(clock.lap());
     }
+}
+
+test "the edge's depth is how many slices the producer may run ahead" {
+    // **The number this lane exists for.** A `Gate` is host state, so its depth
+    // can be checked without a device: a deep ring must let the producer publish
+    // `depth` slices before it waits at all, and a single-slot ring must not let
+    // it publish a second one until the first has been copied. Both are asserted
+    // through the counters, because the counters are what the producer's wait
+    // reads.
+    inline for ([_]u32{ 1, 2, 4 }) |depth| {
+        var gate = Gate.init(depth);
+        try std.testing.expect(gate.quiescent());
+        try std.testing.expectEqual(@as(u32, 0), gate.inFlight());
+
+        // The producer's first `depth` slices need no room from the consumer.
+        for (0..depth) |slice| {
+            try gate.awaitRoom();
+            try gate.publish();
+            try std.testing.expectEqual(@as(u32, @intCast(slice + 1)), gate.inFlight());
+        }
+        try std.testing.expectEqual(depth, gate.inFlight());
+
+        // The next one blocks: `awaitRoom` is the wait, so ask the consumer to
+        // copy exactly one slice and then room must be granted again.
+        const blocked = struct {
+            fn entered(g: *Gate) bool {
+                return g.inFlight() == g.depth;
+            }
+        };
+        try std.testing.expect(blocked.entered(&gate));
+        try gate.markCopied();
+        try std.testing.expectEqual(depth - 1, gate.inFlight());
+        try gate.awaitRoom();
+        try gate.publish();
+
+        // Drain: the consumer copies every slice still in flight, and the edge
+        // returns to quiescent having published `depth + 1` slices and copied
+        // every one of them.
+        while (!gate.quiescent()) {
+            try gate.awaitPublished();
+            try gate.markCopied();
+        }
+        try std.testing.expectEqual(depth + 1, gate.copied);
+        try std.testing.expectEqual(depth + 1, gate.published);
+    }
+    // A depth above the ring the placement sizes is refused rather than
+    // silently clamped: the slot index is `slice % depth` on both sides of the
+    // edge, so two ranks disagreeing about `depth` would read each other's
+    // slices.
+    try std.testing.expectEqual(@as(u32, 4), placement.hop_depth_max);
 }
 
 fn nsToUs(nanos: u64) f64 {

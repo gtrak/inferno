@@ -389,9 +389,9 @@ abi_record!(crate::load::ffi::LayerTotalReport, 184, 8, {
     elapsed_ns: u64 = 176,
 });
 
-// loaded.ForwardReport: 120 bytes, align 8.
+// loaded.ForwardReport: 136 bytes, align 8.
 #[rustfmt::skip]
-abi_record!(crate::load::ffi::ForwardReport, 120, 8, {
+abi_record!(crate::load::ffi::ForwardReport, 136, 8, {
     rank: u32 = 0,
     device_index: u32 = 4,
     tokens: u32 = 8,
@@ -411,6 +411,8 @@ abi_record!(crate::load::ffi::ForwardReport, 120, 8, {
     fetch_span_ns: u64 = 96,
     fetch_exposed_ns: u64 = 104,
     fetch_overlapped_ns: u64 = 112,
+    handoff_ns: u64 = 120,
+    hop_wait_ns: u64 = 128,
 });
 
 // loaded.PrefillLimits: 16 bytes, align 4.
