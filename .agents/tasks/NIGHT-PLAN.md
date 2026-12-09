@@ -379,3 +379,108 @@ and the core's `first + band` overflowed — a "integer overflow" panic *after* 
 the window read. The core was right to panic; the test computed an offset from the wrong denominator.
 The identity arms are now range-agnostic by construction (they assert the four counts *tile* the
 model), and all three are green at the balanced table as well as the even one.
+
+## Result — Task 1: the quotable wall of the best arm (2026-12-09)
+
+One stable binary (`target/release/perfbench`, built before the run and not during it), the box
+settled (`load average` 0.28 one minute before the start of the run, 1.20 before the second), the
+lock held by `tools/gpu-lock.sh`, and **`buff/cache` 58.6 GB** (MemAvailable 62.0 GB) — the same
+window as the lane's dev walls, so the page cache is not starving the run.
+
+| arm | wall | p10 / p90 | µs/token | t/s |
+|---|---:|---|---:|---:|
+| chunk 16,384, layer-split, m=8 (`INFERNO_MICRO_BATCH=2048`), even 12/12/12/12, hop depth 1 | **8,551.097 ms** | 8,547.139 / 8,553.306 | **521.9** | **1,916** |
+
+`tools/wallrun-flags.sh wall-quote-m8-n1 --dense-mode layer-split`, 6 samples, warm-up 12,
+`--ids` = `.agents/perf/ids-16384.txt` (fnv1a64 `2f8bad55498c2325`), **outcome reported, no
+fingerprint change** — the co-tenancy guard did not void it. Six samples span 8,545.4–8,554.1 ms
+(0.1 %), so the p10/p90 bracket is the run's own jitter and not a regime change. `tools/gate.sh` →
+`tier FULL` green on the same tree (`fef38cf`, 695.99 s).
+
+Per rank, from the same run: rank 3 (head) 8,565 ms with 3,042 ms of it *waiting* for rank 2; rank
+2's compute 6,233 ms with 2,748 cold slab fetches; the hop moves 94 ms per forward. Nothing in this
+number is warm-up-1 and nothing in it is a dev wall.
+
+## Result — Task 2: the hyper kernel's arithmetic is 2.00× what it looks like, and that is not the whole story
+
+**The count, from the source rather than from the wall** (`elementwise.cu`'s `ew_hyper_mma_bf16`,
+`hidden` 2,560 × 4 streams = `hyper` 10,240, `lowrank` 320, 32 tokens a block, `hm_tile_k` 64):
+
+| phase | issued MMA per block | issued MAC/token | useful MAC/token | ratio |
+|---|---:|---:|---:|---:|
+| `down` (320 × 10,240) | 8 warps × 5 n8-tiles × 2 m-tiles × 2 (hi, lo) × 4 k-halves × 160 k-chunks = **102,400** | 6,553,600 | 3,276,800 | **2.00** |
+| `up` (4 × 2,560 × 320) | 8 × 4 × 2 × 2 × 4 × 5 k-chunks × 40 windows = **102,400** | 6,553,600 | 3,276,800 | **2.00** |
+| `inject` (4 rows, FFMA, unsplit) | — | 40,960 | 40,960 | 1.00 |
+
+97 launches a token (48 layers × 2 blocks + the final mixer): **2.543 GFLOP issued against 1.271
+GFLOP mathematical, ratio exactly 2.00.** At the audited 243 µs/token that is **10.46 TF issued**
+(5.23 TF useful; the brief's 1.41 GFLOP/token is this count × a 10 %-wide derivation from the wall).
+
+**So hypothesis 1 is confirmed: the hi/lo split is inherent.** One bf16 round of a f32 operand is
+~1.4e-3, the block's gate needs 1e-5, and the split is what buys it — the second MMA pass is the
+accuracy, not waste.
+
+**But the brief's consequence does not follow, and the brief says why itself.** "5.8 TF is really
+64 % of peak" is arithmetic against the **18.1 TF** dense peak, which the same brief records as *an
+earlier under-measurement*. On the numbers this box has actually produced, the issued rate is
+**10.46 TF = 32 % of the 32.9 TF bf16 probe floor** (`peak-rebase-2026-12-05.md`: cuBLASLt reaches
+54.1–56.5 TF on matched bf16 pairs, so 32.9 is a floor and 56.5 a working ceiling — 18.5 %), and
+the kernel measures **1 block/SM with 90,660 B of shared and 8 warps**, which is the *same shape* as
+the expert tile at 16.05 of 32.9 TF before its occupancy fix. The standalone harness
+(`tools/bench/hyper_mix_shape.cu`, real shape, 4,096 tokens, 10.69 ms a launch, 5.05 TF
+mathematical) reproduces the audit's 253 µs/token to 4 %.
+
+**Verdict as the brief defines it: inherent — the 2× cannot be removed without a quality decision
+(dropping the residual term).** The peak correction is recorded because the brief's stop rule rests
+on it and the corrected number says the occupancy headroom is still open: at 32 % of the probe floor
+with one block per SM, the *next* hyper lane is the expert tile's method (two blocks/SM by cutting
+shared, or a taller token tile so the 13.1 MB of staged weights serves more than 32 tokens), not a
+different arithmetic.
+
+## Result — Task 3: GDN is flat in sequence length, so the recurrence is not the bound — the per-row barrier was
+
+**The table that decides** (`INFERNO_KERNEL_AUDIT=1`, one card, replica, `--ids` = the 8 canonical
+ids cycled, `gdn_prefill`'s own device-event time, 36 launches a forward):
+
+| chunk | `gdn_prefill` per forward | µs/token |
+|---:|---:|---:|
+| 1,024 | 168.58 ms | **164.6** |
+| 4,096 | 691.94 ms | **168.9** |
+| 8,192 | 1,385.46 ms | **169.1** |
+| 16,384 | 2,768.44 ms | **169.0** |
+
+**Flat to 0.3 % across a 16× range of sequence length.** Read with the source, that is not the
+brief's "already parallel" *or* its "serial": the recurrence is **already the chunked UT form**
+(chunk 64, in-chunk parallel, a chunk-level fold — `gdn.cu`'s header documents it and I-148/I-150
+landed it), so the total is ∝ tokens and the per-token cost is naturally flat. The brief's dichotomy
+would read a *serial* walk as linear-in-chunk, which is what a quadratic implementation would show;
+this one shows the flat line of an O(T) kernel. So the remaining 169 µs/token was an efficiency
+question, and the answer was in the counters.
+
+**The ablation** (`tools/bench/gdn_prefill_shape.cu`, production shape 16,384 tokens × 48 value
+heads, 96 blocks × 512 threads, 1 block/SM, medians of 10 launches, one term removed at a time):
+
+| arm | ms | saved | share |
+|---|---:|---:|---:|
+| shipped | **77.219** | — | — |
+| no per-row dot product | 51.737 | **25.48** | **33.0 %** |
+| no state-update loop | 64.810 | 12.41 | 16.1 % |
+| no per-row block barrier | 68.386 | 8.83 | 11.4 % |
+| no substitution inner loop | 73.985 | 3.23 | 4.2 % |
+| no `expf` in the row loop | 76.264 | 0.96 | 1.3 % |
+| no MMA in the tensor-pipe prelude | 78.281 | −1.06 | noise |
+
+The top two are one term: the intra-chunk 64×64 dot matrix was computed **one row per block barrier**,
+16 MACs a thread per row, and the dot's second operand — a `query` row out of L2 — was re-read for
+each of the 64 rows. Computing the whole matrix first collapses 64 barriers into 1 and turns 64
+re-reads into one.
+
+**Landed** (`4778ab6`): 77.219 → **49.269 ms** a launch, **1.567×**, i.e. **169 → 108 µs/token**, and
+**byte-identical** — out (100,663,296 bf16 words) and state (786,432 f32 words) compare equal, 0
+differ, against the shipped kernel's own dump — so no KLD arm is owed. Wall: the four-card arm above
+went **8,551.097 → 8,209.065 ms (1,916 → 1,996 t/s, +4.2 %)**, and the single card at 4,096
+9,555 → 9,337 ms (429 → 439 t/s). Gate FULL green on the committed tree (769.98 s).
+
+**What is left in this kernel**, priced rather than guessed: the state-update loop (12.41 ms, 16.1 %)
+is the next term and it has the same shape as the dot had — 64 rows by hand with one `expf` each —
+and the substitution (3.23 ms) is inherently sequential over the chunk.
