@@ -484,3 +484,35 @@ went **8,551.097 → 8,209.065 ms (1,916 → 1,996 t/s, +4.2 %)**, and the singl
 **What is left in this kernel**, priced rather than guessed: the state-update loop (12.41 ms, 16.1 %)
 is the next term and it has the same shape as the dot had — 64 rows by hand with one `expf` each —
 and the substitution (3.23 ms) is inherently sequential over the chunk.
+
+## Result — Experiment 0: FP4 block scaling is hardware, 1.99× int8 and 7.89× bf16 (2026-12-09)
+
+Five MMA families, one probe, medians of 7, real instruction spellings, on one card
+(`tools/bench/mma_family_rate.cu`; full table and reasoning in
+`.agents/tasks/experiment-0-mma-family-rate.md`):
+
+| family | TFLOP/s | MMA/SM/clock | vs bf16 | vs int8 |
+|---|---:|---:|---:|---:|
+| `m16n8k16` bf16 | 55.73 | 0.125 | 1.00× | 0.25× |
+| `m16n8k32` int8 | 220.72 | 0.249 | 3.96× | 1.00× |
+| `m16n8k32` e4m3 | 111.01 | 0.125 | 1.99× | 0.50× |
+| **`kind::mxf4nvf4`** (NVFP4's own format) | **439.53** | 0.248 | **7.89×** | **1.99×** |
+| `kind::mxf8f6f4` (W4A8) | 219.78 | 0.248 | 3.94× | 1.00× |
+
+**Verdict: build FP4-native.** 1.99× int8 in three separate loop lengths — the block-scaled
+forms issue at twice the bf16 instruction rate *and* contract 4× the K, which is a hardware pipe
+and not an emulation. Nothing borderline but the last digit.
+
+Two consequences that outrank the decision itself:
+
+1. **The bf16 ceiling is 55.7 TFLOP/s, not 32.9** — this probe reproduces cuBLASLt's 54.1–56.5
+   from the other side, so the expert tile's 28.98 TF is **52 % of the ceiling**, not 88 %, and
+   every "% of peak" in the campaign that used 32.9 is 1.7× too kind.
+2. **The tree already has an NVFP4 MMA GEMM at 36.8–67.0 TF** (the core's own reported numbers),
+   i.e. 8–15 % of the 439 ceiling — so the dense path is a tiling problem on a working
+   instruction, not a new instruction.
+
+The prize: an expert GEMM at the fraction of its ceiling the bf16 tile already reaches would run
+at ~228 TF against today's 28.98, i.e. **195 → ~25 µs/token**, and FP4-native *avoids doubling*
+the weight bytes that a Q8_1 fallback would cost. Owed before the default moves: the 100-chunk
+KLD at `--kld-t 512` (810 s, bar 0.05568, baseline 0.05493).
