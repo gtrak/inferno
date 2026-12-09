@@ -1290,6 +1290,99 @@ test "an embedding row is the id-th bf16 row and nothing else" {
     try std.testing.expect(embeddingRow(short, 2, 4) == null);
 }
 
+// The hazard this test exists for is not arithmetic: it is a pinned staging
+// window reused by the next iteration of an upload loop while the copy engine
+// is still reading it, which lands a mixture of two adjacent windows and does so
+// differently on every run.
+//
+// **What it cost on the real checkpoint.** The embedding upload is
+// `tokens x 2,560 x 2 B`: 41.9 MiB at an 8,192-token chunk (one bulk copy) and
+// 80 MiB at the shipped 16,384-token chunk, which is over the 62.5 MiB bulk
+// window and therefore takes the staging loop. Two forwards of the same 16,384
+// ids differed in **247,194 of 248,320** logits values, and the residual already
+// differed by 7,437,272 of 167,772,160 values at the embedding stage, before any
+// layer ran. `copy_h_to_d` is `cuMemcpyHtoDAsync`, so the host's next `memcpy`
+// into that window raced the DMA that had not read it yet.
+//
+// **Why the sizes are derived and why a slow copy is queued first.** Only a
+// request larger than `max(staging, bulk_staging)` reaches the loop at all, so a
+// fixed size would take the single-copy path on one config and prove nothing.
+// And the race is a race: with nothing ahead of it the copy engine can finish
+// reading a window before the host rewrites it, so the test would pass on a
+// broken tree. A 16 MiB copy is queued on the same stream first, which makes the
+// hazard deterministic - the window is certainly rewritten before the queued
+// transfer reaches it - instead of a timing accident.
+test "an upload that reuses the staging window waits for the copy that reads it" {
+    const allocator = std.testing.allocator;
+    var model: Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+
+    const staging = model.state.staging.bytes;
+    assert(staging > 0);
+    const window = @max(staging, model.state.bulk_staging.bytes);
+    const bytes_len: usize = @intCast(window + 3 * staging);
+    // The loop is the branch under test: a request this wide cannot be one copy.
+    assert(bytes_len > model.state.bulk_staging.bytes);
+    assert(bytes_len > model.state.staging.bytes);
+
+    // A copy long enough (several milliseconds) that the window is rewritten
+    // long before the queue reaches the upload under test.
+    const slow_bytes: u64 = 16 << 20;
+    const slow_host = try cuda_context.PinnedHostBuffer.allocate(slow_bytes);
+    defer slow_host.free();
+    const slow_device = try cuda_context.DeviceBuffer.allocate(slow_bytes);
+    defer slow_device.free();
+    @memset(slow_host.slice(), 0);
+
+    // Fills `out` with a pattern that cannot agree with itself one window early
+    // or late: the period is 251 x 4,096 bytes, which divides neither the 1 MiB
+    // staging window nor any multiple of it, so a window that lands shifted is a
+    // mismatch rather than the same bytes twice.
+    const fill = struct {
+        fn run(out: []u8) void {
+            for (out, 0..) |*byte, index| {
+                byte.* = @truncate(index / 4096 *% 7 +% index % 251);
+            }
+        }
+    }.run;
+
+    const host = try allocator.alloc(u8, bytes_len);
+    defer allocator.free(host);
+    fill(host);
+    const back = try allocator.alloc(u8, bytes_len);
+    defer allocator.free(back);
+    const raw = try cuda_context.DeviceBuffer.allocate(bytes_len);
+    defer raw.free();
+
+    try model.ple.stream.copy_h_to_d(&slow_device, &slow_host, slow_bytes);
+    try model.state.uploadRawAt(&raw, host, .other);
+    try model.state.downloadRaw(&raw, back);
+    try std.testing.expectEqualSlices(u8, host, back);
+
+    // The ordering itself, not only its symptom: every copy that read the window
+    // was waited for before the window was rewritten.
+    const copies = model.state.copy_sites[@intFromEnum(state_module.CopySite.other)].copies;
+    try std.testing.expect(copies >= 2);
+    try std.testing.expectEqual(copies, model.state.host_copy_barriers);
+
+    // `uploadF32` had the same shape and the same missing wait.
+    const values_len: usize = @intCast(window / 4 + 3 * staging / 4);
+    const values = try allocator.alloc(f32, values_len);
+    defer allocator.free(values);
+    for (values, 0..) |*value, index| {
+        value.* = @as(f32, @floatFromInt(index % 251)) * 0.25 - 3.0;
+    }
+    const widened = try cuda_context.DeviceBuffer.allocate(values_len * 4);
+    defer widened.free();
+    const widened_back = try allocator.alloc(f32, values_len);
+    defer allocator.free(widened_back);
+    try model.ple.stream.copy_h_to_d(&slow_device, &slow_host, slow_bytes);
+    try model.state.uploadF32(&widened, values);
+    try model.state.downloadF32(&widened, widened_back);
+    try std.testing.expectEqualSlices(f32, values, widened_back);
+}
+
 /// The device bytes of one expert the tier has placed: `gate_up` then `down`,
 /// in the layout the loading path already uses, so a shard is a byte range and
 /// not a re-interpretation.

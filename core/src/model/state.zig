@@ -1370,9 +1370,14 @@ pub const State = struct {
                 chunk,
             );
             try self.stream().copy_h_to_d(&destination, &self.staging, chunk);
+            // **The window is reused by the next iteration.** `copy_h_to_d` is
+            // an async DMA out of this pinned buffer, so the copy is still
+            // reading it when this call returns: without the wait the next
+            // `memcpy` overwrites bytes the transfer has not taken yet. See
+            // `uploadRawAt`, where the same missing wait was measured.
+            try self.stream().synchronize();
             written += chunk;
         }
-        try self.stream().synchronize();
         assert(written == bytes.len);
     }
 
@@ -1432,10 +1437,21 @@ pub const State = struct {
             );
             const destination = view(buffer, written, chunk);
             try self.stream().copy_h_to_d(&destination, &self.staging, chunk);
+            // **The staging window is reused by the next iteration, so the copy
+            // that reads it must be finished** - `copy_h_to_d` is an async DMA
+            // out of this pinned buffer and is still reading it when it returns.
+            // Without this wait a request larger than `bulk_staging` lands as a
+            // mixture of two adjacent windows, nondeterministically, and only
+            // requests above that size reach this loop at all: it was the 80 MiB
+            // embedding upload at a 16,384-token chunk (16,384 x 2,560 x 2 B
+            // against a 62.5 MiB bulk window), which made two runs of one binary
+            // differ in 7,437,272 of 167,772,160 residual values at chunk 16,384
+            // and in none at chunk 8,192 (41.9 MiB, one bulk copy).
+            // `downloadRawAt`'s loop has always waited here for the same reason.
+            try self.synchronizeAt(site);
+            self.noteCopy(site, chunk);
             written += chunk;
         }
-        try self.synchronizeAt(site);
-        self.noteCopy(site, bytes.len);
         assert(written == bytes.len);
     }
 

@@ -113,6 +113,15 @@ NAMED_SKIP = {
     "and it has to be run once per arm (INFERNO_INT8_PREFILL=1 and =0) with "
     "INFERNO_CHUNK_TOKENS=4096; run by hand for any int8 prefill claim, the "
     "same bargain as real_quality",
+    "real_determinism": "the repeated-forward determinism check at the shipped "
+    "chunk: one load plus three 16,384-token forwards, 172 s measured "
+    "2026-12-09. It is the file that found the staging-window race (two runs of "
+    "one binary differed in 247,194 of 248,320 logits values at chunk 16,384 "
+    "and in none at 8,192), so it is run by hand for any change to the "
+    "upload/download seam, the arena sizing, the fetch pool or the walk split; "
+    "the deterministic regression test for that hazard itself is "
+    "`model.exec`'s `an upload that reuses the staging window waits for the "
+    "copy that reads it`, which runs in the gpu-support shard on every gate",
     "real_tp4_dense": "TP4 dense (2026-12-08): the replica reference and the "
     "tensor-parallel deployment loaded one after the other, four arenas and a "
     "132 GB mapping each, plus a 16-token prefill and 7 single-token steps per "
