@@ -113,6 +113,12 @@ files (`/home/gary/opt/basalt`) give the config to match:
    without an argument about precision. The ladder must swap by flag on the same tree so the comparison is
    one binary, one wall methodology, one KLD protocol.
 
+   **Each rung records hit rate, not just t/s.** Weight bytes are the residency currency (2.87 MB per expert
+   slab), so every variant reports **cold fetches per forward and hit rate at batch-1 decode** alongside its
+   wall. If halving the bytes (q8 → w4a8/fp4 halves the expert tier's footprint against basalt's 8-bit
+   `DQ8`) does **not** move the hit rate, we **escalate** — change the lever rather than tune the rung. No
+   separate residency ledger, no bytes-vs-policy study: the ladder itself is the experiment.
+
 ## Why a new engine is worth it (the claim, not the cost of entry)
 
 Kernel parity is **necessary and not sufficient**. Matching basalt's MMA rate gets us into their lane; it does
