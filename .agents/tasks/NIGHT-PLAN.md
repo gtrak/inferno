@@ -101,6 +101,35 @@ files (`/home/gary/opt/basalt`) give the config to match:
    either we match their precision (`brief-fp4-native.md`, which is *better* than theirs if it lands) or we
    win at a quality level they cannot reach. Both are defensible claims; conflating them is not.
 
+## Why a new engine is worth it (the claim, not the cost of entry)
+
+Kernel parity is **necessary and not sufficient**. Matching basalt's MMA rate gets us into their lane; it does
+not justify a new engine, because it is a choice they could make too. What a new engine buys is the set of
+things their *architecture* cannot do, and those are the claims worth proving:
+
+1. **Context does not trade against concurrency.** Basalt's production config keeps the KV resident — 262 k
+   fp16 = **6.44 GB**, exactly ours if we did the same. Our capped-selection gather reads **2,048 selected
+   tokens per query regardless of context**: 25.2 MB/step × 12 layers, **constant** in context length, and it
+   frees 1.6 GB/card at 262 k. So their context budget and their batch budget are the same budget, and ours
+   are not. **Prove it: decode at 262 k context with flat VRAM, and N concurrent sequences at 262 k.**
+2. **Work per byte, not per sequence.** Four concurrent 16 k sequences share the same expert bytes —
+   1.08 MB/token against 4.30 — because the experts are a shared cache, not a per-request working set. That
+   is a throughput-per-GB claim no per-request residency policy can match. **Prove it: aggregate t/s at 1, 2,
+   4, 8 concurrent 16 k prefills, with the byte count per token quoted.**
+3. **Reproducibility.** We can state a 16,389,120-value logits row that is **byte-identical across runs,
+   processes, ranks and micro-batch sizes**. That is a debugging and trust property, not a benchmark one, and
+   it is what let us find the embedding-staging bug and the slab-numbering bug in one night each.
+4. **Quality headroom.** 0.05493 against their 0.05568 bar — so we can adopt int8-class arithmetic **without
+   their quality cost**, or keep bf16 and be strictly better quality at parity speed. That is a choice their
+   bar does not give them.
+5. **Levers that compose.** Layer-split × micro-batch × TP4-at-decode × speculation. Basalt picked one
+   (speculation). The two multiply, and TP4 is already landed and bit-identical — parked for exactly this.
+
+**So the benchmark matrix that decides the campaign is not one number.** It is: prefill 16 k (parity),
+pp16 k (parity), decode batch 1 (parity), **decode at 262 k with flat VRAM (win)**, **aggregate t/s at 4–8
+concurrent 16 k (win)**, and **a determinism statement (win)**. A lane that improves our 16 k number while
+leaving these unmeasured is working on the cost of entry.
+
 ## Non-negotiables
 
 - One engine process at a time; `tools/gpu-lock.sh` for every wall; never build/test/bench during a
