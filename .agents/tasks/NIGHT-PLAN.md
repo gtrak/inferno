@@ -251,3 +251,45 @@ unbalanced 9/12/14/13 split so the head rank's tail is not the slowest stage).
   load_average.one changed: 1.5 -> 2.3`) because the box's own load was still decaying when the run
   started. The per-rank lines and the sample medians are still coherent — and every number here is
   warmup-1 and UNQUOTABLE — but a quotable arm must start on a settled box.
+
+## Result — the lever after depth: stage balance, measured and it does not pay either (2026-12-10)
+
+The orchestrator's read of the depth table was that a pipeline runs at its slowest stage and
+therefore the ranges should be rebalanced by **cost**, not by layer count. That is right in
+principle and it was implemented, measured, and it lost — for a reason that is worth more than the
+0.6 %:
+
+`placement.layersOf` now reads a table (`SplitRanges`). The even `12/12/12/12` and the balanced
+`12/12/11/13` (rank 2 gives its last layer to rank 3) are both maintained, `INFERNO_SPLIT_RANGES`
+selects, and the **default is `even`** because it is the faster arm on this machine.
+
+| arm (chunk 16,384, walk 2,048, depth 1, dev wall, **UNQUOTABLE**) | median ms | t/s | per-stage compute (0/1/2/3) | cold fetches (0/1/2/3) |
+|---|---:|---:|---|---|
+| even 12/12/12/12 | **8,554.1** | **1,915** | 6,003 / 5,675 / **6,235** / 5,525 | 0 / 1,037 / **2,748** / 0 |
+| balanced 12/12/11/13 | 8,603.4 | 1,904 | 5,978 / 5,686 / 5,209 / **6,479** | 0 / 1,037 / 933 / **1,293** |
+
+The prediction was right about the stage the work moved **off** and wrong about the stage it moved
+work **onto**. Rank 2's compute fell 6,235 → 5,209 ms and its cold fetches 2,748 → 933, exactly as
+the residency argument says it should. Rank 3 went 5,525 → 6,479 ms and 0 → 1,293 cold fetches,
+because a 13-layer working set is 512 slabs past what its pool holds. **The pool is a cliff, not a
+slope**: one extra layer on the stage that fetched nothing made it fetch a thousand slabs. So the
+maximum *rose*, and the wall rose with it.
+
+Depth on the balanced split is the same story (two runs, `outcome=Void` on perfbench's
+load-average co-tenancy guard, per-rank numbers identical run to run, so directional only): rank 3
+8,670–8,677 ms at depth 4 against 8,577 ms at depth 1. `INFERNO_HOP_DEPTH` remains 1 by default.
+
+**What this settles, and what it hands on.** Depth (measured, neutral-to-negative), then balance
+(measured, negative): both levers were aimed at the *shape* of the pipeline, and neither touched the
+term that owns 60 % of the slow stage — its expert fetch. The next lever is residency (design step 4:
+a usable hot set and a pinned in-place cold cache), and the balanced table is the first thing to
+re-measure after it, because with the tier fixed the deciding term is the work a stage carries and
+then 12/12/11/13 is the arithmetic.
+
+**Test defect found and fixed while doing this**, recorded because the symptom was indistinguishable
+from an engine fault: the identity test bound `walked` to the sum of the four stages' layer counts,
+shadowing `walked`, the walk's width. Phase 2 then asked the head for row `48 - 66` = 4,294,967,278
+and the core's `first + band` overflowed — a "integer overflow" panic *after* a correct forward, in
+the window read. The core was right to panic; the test computed an offset from the wrong denominator.
+The identity arms are now range-agnostic by construction (they assert the four counts *tile* the
+model), and all three are green at the balanced table as well as the even one.
