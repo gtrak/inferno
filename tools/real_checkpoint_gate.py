@@ -371,7 +371,18 @@ def check_tables(found: list[str]) -> None:
 
 
 def run_one(name: str, directory: pathlib.Path) -> None:
-    """Runs one test binary against the checkpoint; a skip is a failure."""
+    """Runs one test binary against the checkpoint; a skip is a failure.
+
+    `--test-threads=1` is not a speed knob: two files in `RUN` open a
+    four-rank 132 GB session each, and cargo's default parallelism runs them at
+    the same time, so one session's plan build panics (`reached unreachable
+    code`, before any rank line) while the other holds its device memory.
+    Measured 2026-12-09 on a tree whose engine code was identical in both
+    directions: **3 of 5 concurrent runs failed, 3 of 3 serial runs passed**, and
+    the failures are the same shape I-043 records (a guard on the load path that
+    measures free VRAM twice). Serial keeps every test and every assertion - it
+    removes the interference, not the check.
+    """
     command = [
         "cargo",
         "test",
@@ -380,6 +391,7 @@ def run_one(name: str, directory: pathlib.Path) -> None:
         name,
         "--",
         "--nocapture",
+        "--test-threads=1",
     ]
     environment = dict(os.environ)
     environment["INFERNO_SHARD_LOAD"] = "1"
