@@ -28,6 +28,7 @@
 const std = @import("std");
 
 const cuda_context = @import("../hw/api.zig").cuda_context;
+const staging_window = @import("../hw/api.zig").staging;
 const cuda_driver = @import("../hw/api.zig").cuda_driver;
 const generated_cubins = @import("generated_cubins");
 const kernel = @import("../hw/kernel.zig");
@@ -1747,7 +1748,10 @@ pub const Block = struct {
     ple: *const Ple,
     table: *const Table,
     pool: *GatherPool,
-    staging: cuda_context.PinnedHostBuffer,
+    /// The pinned window the gathered rows go through. Its bytes never leave
+    /// `hw/staging.zig`, so the copy that reads them and the wait for it are the
+    /// window's - the shape of defect `9ebe28f` is not expressible here.
+    staging: staging_window.StagingWindow,
     /// The one device allocation the per-token scratch is carved out of.
     region: cuda_context.DeviceBuffer,
     /// `Buffers.conv_state`'s own allocation: the conv ring does not grow with
@@ -1794,10 +1798,10 @@ pub const Block = struct {
         // size that is not a page multiple, so the window is never short of the
         // scratch it stages. The test below pins that for every capacity.
         const rows_bytes: u64 = scratchBytes(shapes, row_bytes, .rows, capacity_tokens);
-        const staging = try cuda_context.PinnedHostBuffer.allocate(
+        const staging = try staging_window.StagingWindow.init(
             roundToAllocation(rows_bytes),
         );
-        assert(staging.bytes >= rows_bytes);
+        assert(staging.bytes() >= rows_bytes);
 
         var buffers: Buffers = undefined;
         inline for (std.meta.fields(Scratch)) |field| {
@@ -1810,7 +1814,7 @@ pub const Block = struct {
         }
         buffers.conv_state = conv_region;
         assert(buffers.rows.bytes == rows_bytes);
-        assert(staging.bytes >= buffers.rows.bytes);
+        assert(staging.bytes() >= buffers.rows.bytes);
         return .{
             .ple = ple,
             .table = table,
@@ -1828,10 +1832,10 @@ pub const Block = struct {
     /// Frees the device buffers and the pinned window.
     pub fn deinit(self: *Block) void {
         assert(self.capacity_tokens > 0);
-        assert(self.staging.bytes > 0);
+        assert(self.staging.bytes() > 0);
         assert(self.region.bytes > 0);
 
-        self.staging.free();
+        self.staging.deinit();
         self.conv_region.free();
         self.region.free();
         self.capacity_tokens = 0;
@@ -1849,26 +1853,13 @@ pub const Block = struct {
         assert(self.shapes.stateLen() > 0);
         assert(self.buffers.conv_state.bytes > 0);
 
-        const total = self.buffers.conv_state.bytes;
-        const window = self.staging.bytes;
-        assert(window > 0);
-        @memset(self.staging.slice(), 0);
-        var written: u64 = 0;
-        while (written < total) {
-            const size: u64 = @min(window, total - written);
-            const destination = cuda_context.DeviceBuffer{
-                .pointer = self.buffers.conv_state.pointer + written,
-                .bytes = size,
-            };
-            try self.ple.stream.copy_h_to_d(
-                &destination,
-                &self.staging,
-                size,
-            );
-            written += size;
-        }
-        try self.ple.stream.synchronize();
-        assert(written == total);
+        const moved = try self.staging.fill(
+            &self.ple.stream,
+            &self.buffers.conv_state,
+            0,
+        );
+        assert(moved.bytes == self.buffers.conv_state.bytes);
+        assert(moved.barriers == 1);
     }
 
     /// Runs one token batch: `ids` is `[tokens, ngram_heads]` table ids.
@@ -1941,20 +1932,15 @@ pub const Block = struct {
 
         const row_bytes: usize = @intCast(self.table.rowBytes());
         const staged_bytes: u64 = @as(u64, ids.len) * row_bytes;
-        assert(staged_bytes <= self.staging.bytes);
-        try self.pool.gather(
-            ids,
-            self.staging.slice()[0..@intCast(staged_bytes)],
-        );
-        try self.ple.stream.copy_h_to_d(
-            &self.buffers.rows,
-            &self.staging,
-            staged_bytes,
-        );
-        // The staged bytes are pinned host memory the next gather overwrites, so
-        // the copy has to land before this call returns; the kernels below then
-        // queue behind it and the host is free to gather the next token.
-        try self.ple.stream.synchronize();
+        // The borrow names its single use: the gather fills it and `commit`
+        // copies it out and waits, so the next gather cannot overwrite bytes a
+        // copy is still reading. The kernels below then queue behind that copy
+        // and the host is free to gather the next token.
+        const lease = self.staging.lease(staged_bytes);
+        try self.pool.gather(ids, lease.bytes());
+        const moved = try lease.commit(&self.ple.stream, &self.buffers.rows, 0);
+        assert(moved.bytes == staged_bytes);
+        assert(moved.barriers == 1);
         assert(staged_bytes > 0);
     }
 

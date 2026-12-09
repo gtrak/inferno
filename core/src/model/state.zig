@@ -19,6 +19,7 @@ const fixtures = @import("../ref/fixtures.zig");
 const forward_arena = @import("../mem/forward_arena.zig");
 const placement = @import("../mem/placement.zig");
 const plan_module = @import("plan.zig");
+const staging_window = @import("../hw/api.zig").staging;
 const typed = @import("../hw/api.zig").typed_buffer;
 
 const assert = std.debug.assert;
@@ -339,10 +340,14 @@ pub const State = struct {
     /// individually at the plan's own sizes.
     forward_region: ?cuda_context.DeviceBuffer,
     allocations: std.ArrayList(cuda_context.DeviceBuffer),
-    staging: cuda_context.PinnedHostBuffer,
+    /// The windows every upload and download goes through. Their bytes never
+    /// leave `hw/staging.zig`: the loop, the copy and the wait for it are the
+    /// window's, so a caller cannot refill one before its copy landed (defect
+    /// `9ebe28f`).
+    staging: staging_window.StagingWindow,
     /// The window `downloadRaw`/`uploadRaw` use when the request is larger than
     /// `staging`. It is sized by `bulkStagingBytes`.
-    bulk_staging: cuda_context.PinnedHostBuffer,
+    bulk_staging: staging_window.StagingWindow,
     /// Host nanoseconds spent in the two halves of `downloadRaw` over this
     /// state's lifetime: issuing the D2H copy, and then waiting for it. They
     /// are split because the route readback's 540-630 us per layer is either a
@@ -676,19 +681,19 @@ pub const State = struct {
             assert(carve == null);
         }
         const arena_length = context_tokens;
-        const staging = try cuda_context.PinnedHostBuffer.allocate(staging_bytes);
+        var window = try staging_window.StagingWindow.init(staging_bytes);
         // The `State` below owns this window from construction (`release` frees
-        // it), so there is no `errdefer staging.free()` beside it: two owners of
-        // one pinned allocation is a double `cuMemFreeHost`, which logged
+        // it), so there is no `errdefer window.deinit()` beside it: two owners
+        // of one pinned allocation is a double `cuMemFreeHost`, which logged
         // `driver_invalid_value` on this function's failure path and made
         // I-085's carve overrun look like a second driver defect. The struct
         // literal in between cannot fail — so the one fallible step after the
         // window, the bulk window's own allocation, frees it by hand: with the
         // struct built, `release` owns both.
-        const bulk_staging = cuda_context.PinnedHostBuffer.allocate(
+        const bulk_staging = staging_window.StagingWindow.init(
             bulkStagingBytes(config),
         ) catch |err| {
-            staging.free();
+            window.deinit();
             return err;
         };
         var state = State{
@@ -705,7 +710,7 @@ pub const State = struct {
             .forward = .{ .total = 0 },
             .forward_region = null,
             .allocations = std.ArrayList(cuda_context.DeviceBuffer).init(allocator),
-            .staging = staging,
+            .staging = window,
             .bulk_staging = bulk_staging,
             .hyper = undefined,
             .hyper_ring = [_]cuda_context.DeviceBuffer{empty_buffer} **
@@ -999,8 +1004,8 @@ pub const State = struct {
             }
         }
         self.allocations.deinit();
-        self.staging.free();
-        self.bulk_staging.free();
+        self.staging.deinit();
+        self.bulk_staging.deinit();
     }
 
     /// Allocates the per-forward activation buffers: **one region**, placed by
@@ -1120,7 +1125,7 @@ pub const State = struct {
         self.moe_shared_act = try self.claim(.moe_shared_act);
         self.moe_shared_out = try self.claim(.moe_shared_out);
         self.moe_shared_gated = try self.claim(.moe_shared_gated);
-        assert(self.staging.bytes >= staging_bytes);
+        assert(self.staging.bytes() >= staging_bytes);
     }
 
     /// Allocates the layer split's hop ring: the residual buffers a pipelined
@@ -1464,28 +1469,12 @@ pub const State = struct {
         assert(values.len * 4 <= buffer.bytes);
 
         const bytes = std.mem.sliceAsBytes(values);
-        var written: u64 = 0;
-        while (written < bytes.len) {
-            const chunk: u64 = @min(self.staging.bytes, bytes.len - written);
-            @memcpy(
-                self.staging.slice()[0..@intCast(chunk)],
-                bytes[@intCast(written)..][0..@intCast(chunk)],
-            );
-            const destination = view(
-                buffer,
-                written,
-                chunk,
-            );
-            try self.stream().copy_h_to_d(&destination, &self.staging, chunk);
-            // **The window is reused by the next iteration.** `copy_h_to_d` is
-            // an async DMA out of this pinned buffer, so the copy is still
-            // reading it when this call returns: without the wait the next
-            // `memcpy` overwrites bytes the transfer has not taken yet. See
-            // `uploadRawAt`, where the same missing wait was measured.
-            try self.stream().synchronize();
-            written += chunk;
-        }
-        assert(written == bytes.len);
+        // The window owns the loop and the wait a reused window needs, so a
+        // request larger than it is the same statement as one that fits: the
+        // `memcpy`-before-the-copy-landed defect is not expressible here.
+        const moved = try self.staging.upload(self.stream(), buffer, bytes);
+        assert(moved.bytes == bytes.len);
+        assert(moved.copies > 0);
     }
 
     /// Uploads `values` into `buffer` as i32 words.
@@ -1518,48 +1507,34 @@ pub const State = struct {
     ) !void {
         assert(bytes.len > 0);
         assert(bytes.len <= buffer.bytes);
+        assert(@intFromEnum(site) < copy_site_count);
 
         // A request larger than the 1 MiB staging window is one copy and one
         // barrier when it fits the bulk window; otherwise the staging loop
-        // below keeps the old behaviour, one barrier per MiB.
-        if (bytes.len > self.staging.bytes and bytes.len <= self.bulk_staging.bytes) {
-            assert(self.bulk_staging.bytes >= bytes.len);
-            @memcpy(self.bulk_staging.slice()[0..bytes.len], bytes);
-            var whole = self.bulk_staging;
-            whole.bytes = bytes.len;
-            try self.stream().copy_h_to_d(buffer, &whole, bytes.len);
-            try self.synchronizeAt(site);
-            self.noteCopy(site, bytes.len);
+        // keeps its behaviour, one barrier per MiB.
+        if (bytes.len > self.staging.bytes() and bytes.len <= self.bulk_staging.bytes()) {
+            const moved = try self.bulk_staging.upload(self.stream(), buffer, bytes);
+            self.recordMoved(site, moved);
+            assert(moved.copies == 1);
             return;
         } else {
-            assert(bytes.len <= self.staging.bytes or
-                bytes.len > self.bulk_staging.bytes);
+            assert(bytes.len <= self.staging.bytes() or
+                bytes.len > self.bulk_staging.bytes());
         }
-        var written: u64 = 0;
-        while (written < bytes.len) {
-            const chunk: u64 = @min(self.staging.bytes, bytes.len - written);
-            @memcpy(
-                self.staging.slice()[0..@intCast(chunk)],
-                bytes[@intCast(written)..][0..@intCast(chunk)],
-            );
-            const destination = view(buffer, written, chunk);
-            try self.stream().copy_h_to_d(&destination, &self.staging, chunk);
-            // **The staging window is reused by the next iteration, so the copy
-            // that reads it must be finished** - `copy_h_to_d` is an async DMA
-            // out of this pinned buffer and is still reading it when it returns.
-            // Without this wait a request larger than `bulk_staging` lands as a
-            // mixture of two adjacent windows, nondeterministically, and only
-            // requests above that size reach this loop at all: it was the 80 MiB
-            // embedding upload at a 16,384-token chunk (16,384 x 2,560 x 2 B
-            // against a 62.5 MiB bulk window), which made two runs of one binary
-            // differ in 7,437,272 of 167,772,160 residual values at chunk 16,384
-            // and in none at chunk 8,192 (41.9 MiB, one bulk copy).
-            // `downloadRawAt`'s loop has always waited here for the same reason.
-            try self.synchronizeAt(site);
-            self.noteCopy(site, chunk);
-            written += chunk;
-        }
-        assert(written == bytes.len);
+        // **One copy per window and a wait between them**, which is the window's
+        // loop and not this function's: `copy_h_to_d` is an async DMA out of the
+        // pinned buffer and is still reading it when it returns, so the next
+        // `memcpy` into that buffer must not start until it lands. Without the
+        // wait a request larger than `bulk_staging` lands as a mixture of two
+        // adjacent windows, nondeterministically, and only requests above that
+        // size reach this loop at all: it was the 80 MiB embedding upload at a
+        // 16,384-token chunk (16,384 x 2,560 x 2 B against a 62.5 MiB bulk
+        // window), which made two runs of one binary differ in 7,437,272 of
+        // 167,772,160 residual values at chunk 16,384 and in none at chunk 8,192
+        // (41.9 MiB, one bulk copy).
+        const moved = try self.staging.upload(self.stream(), buffer, bytes);
+        self.recordMoved(site, moved);
+        assert(moved.bytes == bytes.len);
     }
 
     /// Uploads two requests into two buffers with **one** barrier (I-129).
@@ -1587,22 +1562,29 @@ pub const State = struct {
         assert(first_bytes.len > 0 and second_bytes.len > 0);
         assert(first_bytes.len <= first_buffer.bytes);
         assert(second_bytes.len <= second_buffer.bytes);
-        assert(first_bytes.len + second_bytes.len <= self.staging.bytes);
+        assert(first_bytes.len + second_bytes.len <= self.staging.bytes());
 
-        const window = self.staging.slice();
-        @memcpy(window[0..first_bytes.len], first_bytes);
-        @memcpy(window[first_bytes.len..][0..second_bytes.len], second_bytes);
-        var first_window = self.staging;
-        first_window.bytes = first_bytes.len;
-        var second_window = self.staging;
-        second_window.pointer = self.staging.pointer + first_bytes.len;
-        second_window.bytes = second_bytes.len;
-        try self.stream().copy_h_to_d(first_buffer, &first_window, first_bytes.len);
-        try self.stream().copy_h_to_d(second_buffer, &second_window, second_bytes.len);
-        try self.synchronizeAt(first_site);
-        self.noteCopy(first_site, first_bytes.len);
-        self.noteCopy(second_site, second_bytes.len);
-        assert(second_window.bytes == second_bytes.len);
+        const moved = try self.staging.uploadPair(
+            self.stream(),
+            first_bytes,
+            first_buffer,
+            second_bytes,
+            second_buffer,
+        );
+        // The barrier is the first site's, as it was when this loop called
+        // `synchronizeAt(first_site)` by hand.
+        self.recordMoved(first_site, .{
+            .copies = 1,
+            .bytes = first_bytes.len,
+            .barriers = moved.barriers,
+            .wait_ns = moved.wait_ns,
+        });
+        self.recordMoved(second_site, .{
+            .copies = 1,
+            .bytes = second_bytes.len,
+        });
+        assert(moved.copies == 2);
+        assert(moved.barriers == 1);
     }
 
     /// Records one copy against `site`: its count and its bytes.
@@ -1618,6 +1600,26 @@ pub const State = struct {
 
         self.copy_sites[@intFromEnum(site)].copies += 1;
         self.copy_sites[@intFromEnum(site)].bytes += bytes;
+    }
+
+    /// Records what one window operation did against `site`: its copies and
+    /// bytes, its barriers and the host nanoseconds they blocked for.
+    ///
+    /// The window reports these rather than the caller counting them, so a
+    /// measurement cannot disagree with the operation it describes, and a
+    /// request the window looped over is `copies` copies and `barriers`
+    /// barriers exactly as the loop issued them.
+    fn recordMoved(self: *State, site: CopySite, moved: staging_window.Moved) void {
+        assert(@intFromEnum(site) < copy_site_count);
+        assert(moved.bytes > 0);
+        assert(moved.copies > 0);
+
+        const tally = &self.copy_sites[@intFromEnum(site)];
+        tally.copies += moved.copies;
+        tally.bytes += moved.bytes;
+        tally.waits += moved.barriers;
+        tally.wait_ns += moved.wait_ns;
+        self.host_copy_barriers += moved.barriers;
     }
 
     /// Records one synchronise against `site`: the barrier count and the host
@@ -1679,42 +1681,23 @@ pub const State = struct {
         assert(out.len > 0);
         assert(out.len <= buffer.bytes);
 
-        if (out.len > self.staging.bytes and out.len <= self.bulk_staging.bytes) {
-            assert(self.bulk_staging.bytes >= out.len);
-            var whole = self.bulk_staging;
-            whole.bytes = out.len;
-            try self.stream().copy_d_to_h(&whole, buffer, out.len);
-            try self.synchronizeAt(site);
-            self.noteCopy(site, out.len);
-            @memcpy(out, self.bulk_staging.slice()[0..out.len]);
+        if (out.len > self.staging.bytes() and out.len <= self.bulk_staging.bytes()) {
+            const moved = try self.bulk_staging.download(self.stream(), buffer, out);
+            self.recordMoved(site, moved);
+            assert(moved.copies == 1);
             return;
         } else {
-            assert(out.len <= self.staging.bytes or
-                out.len > self.bulk_staging.bytes);
+            assert(out.len <= self.staging.bytes() or
+                out.len > self.bulk_staging.bytes());
         }
-        var read: u64 = 0;
-        while (read < out.len) {
-            const chunk: u64 = @min(self.staging.bytes, out.len - read);
-            const source = view(buffer, read, chunk);
-            var timer = std.time.Timer.start() catch null;
-            try self.stream().copy_d_to_h(&self.staging, &source, chunk);
-            if (timer) |*lap| self.copy_ns += lap.lap();
-            var wait = std.time.Timer.start() catch null;
-            try self.stream().synchronize();
-            self.host_copy_barriers += 1;
-            self.noteCopy(site, chunk);
-            if (wait) |*lap| {
-                const nanoseconds = lap.lap();
-                self.wait_ns += nanoseconds;
-                self.noteWait(site, nanoseconds);
-            }
-            @memcpy(
-                out[@intCast(read)..][0..@intCast(chunk)],
-                self.staging.slice()[0..@intCast(chunk)],
-            );
-            read += chunk;
-        }
-        assert(read == out.len);
+        const moved = try self.staging.download(self.stream(), buffer, out);
+        self.recordMoved(site, moved);
+        // The copy and the wait are split because the route readback's 540-630
+        // us per layer is either a transfer or a wait, and the two have
+        // different fixes (I-098).
+        self.copy_ns += moved.copy_ns;
+        self.wait_ns += moved.wait_ns;
+        assert(moved.bytes == out.len);
     }
 
     /// Prints the per-site copy table over the window `before` opened, one
