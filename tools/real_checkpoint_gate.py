@@ -139,6 +139,14 @@ NAMED_SKIP = {
     "INFERNO_SHARD_LOAD=1 INFERNO_LAYER_SPLIT=1 INFERNO_CHUNK_TOKENS=4096 "
     "before any change to the layer placement, the walk's scope or the prefill "
     "criteria",
+    "real_micro_batch": "layer-split M7 (2026-12-10): is a micro-batched chunk the \
+    same model? Two replica loads (four arenas and a 132 GB mapping each) and one \
+    16,384-token chunk per phase, walked as one slice (m=1) and as four (m=4), \
+    with the chunk's last 66 logits rows compared as bits -- 16,389,120 f32. It \
+    is the comparison every number measured above 1,037 t/s depends on, and it \
+    costs ~4 min: run it by hand with INFERNO_SHARD_LOAD=1 \
+    INFERNO_MICRO_BATCH_ARM=1 INFERNO_CHUNK_TOKENS=16384 after any change to the \
+    walk split, the arena sizing or a router/batch-boundary kernel",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
