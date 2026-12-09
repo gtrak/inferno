@@ -56,12 +56,21 @@ unchanged (25,058.1 ms → 654 t/s), so nothing in the throughput story needs re
 
 ## The ladder, and what "movement" means
 
-| step | t/s |
-|---|---:|
-| today (valid) | 654 |
-| + hyper/GDN kernel work | ~750–800 |
-| + complete four-card layer-split (m=4, design's own projection) | 1,483 |
-| + m=6, + FP4 MMA 2-term split, + continuous batching | 5,500 territory |
+| step | t/s | measured? |
+|---|---:|---|
+| campaign start, one card | 654 | quotable |
+| **four-card layer-split, m=8, even ranges** | **1,916** | **quotable** (8,551.097 ms, p10/p90 ±0.04 %) |
+| + hyper/GDN kernel work | ~2,200 | projection |
+| + FP4-native MMA on experts and dense (`brief-fp4-native.md`) | ~3,000 | projection, depends on Experiment 0 |
+| + residency from halved weight bytes, + deeper overlap | ~4,000–4,500 | projection |
+| basalt | 5,500 | their number on this box |
+
+**Where the gap actually is (measured, not guessed):** the single-card kernel budget is 1,529 µs/token,
+and basalt's dominant MMA is `m16n8k32.s8.s8.s32` (**int8, 2× our bf16 rate**) on a `DQ8` model that
+requantizes NVFP4 weights to Q8_1. Our weights are already NVFP4, so the FP4-native path
+(`kind::mxf4nvf4`) is both faster (4× bf16) and free of their second quantization — but its hardware rate
+on sm_120 is **unverified**, which is why `brief-fp4-native.md` opens with a 30-minute microbench and
+explicitly says *stop and fall back to int8* if the FP4 kind is emulated.
 
 ## Non-negotiables
 
