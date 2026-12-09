@@ -4027,28 +4027,44 @@ pub const Model = struct {
         } else {
             assert(pinned_slabs == 0);
         }
-        const fit = free / stride;
         const split = shards.hot_split;
-        // The tier's own pinned buffers are mapped into the context **after**
-        // this pool is sized, and the tier's pinned slab costs 2,097,152 B of
-        // device free VRAM (the term `workspaceBytes` documents). The split's
-        // pool therefore leaves that much, so a pool that spends the arena's
-        // returned bytes does not eat the mapping.
-        const mapping_reserve: u64 = 2 << 20;
-        const room = if (free > mapping_reserve) free - mapping_reserve else 0;
-        const wanted = if (split)
-            room / stride
-        else
-            @min(fit, self.exec_model.config.num_experts_per_tok);
-        if (wanted == 0) {
-            std.debug.print(
-                "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
-                .{ free, stride },
-            );
+        // **The pool's size is `placement`'s number, not this file's.** The plan
+        // spells the workspace term the pool may spend
+        // (`weights/shard.zig`'s `workspace_bytes`, paid inside
+        // `placeMeasured`), one token's route bounds it, and
+        // `placement.poolSlabsFor` is the only place the three become a count.
+        // I-043 was this function deciding the same number a second time from a
+        // second `free_bytes()`, with the two bounded by different expressions -
+        // a probabilistic guard on the load path. What stays here is the
+        // measurement (`free`, which only the driver can answer) and the probe
+        // below, which finds what the driver actually hands back.
+        const sizing = placement.PoolSizing{
+            .free_bytes = free,
+            .slab_stride_bytes = stride,
+            .workspace_bytes = shard.workspace_bytes,
+            .hot_split = split,
+            .route_slabs = self.exec_model.config.num_experts_per_tok,
+        };
+        const wanted = placement.poolSlabsFor(sizing) catch |err| switch (err) {
+            error.pool_does_not_fit => {
+                std.debug.print(
+                    "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
+                    .{ free, stride },
+                );
+                return BindError.PoolDoesNotFit;
+            },
+            error.pool_over_workspace => {
+                std.debug.print(
+                    "loaded: the pool the free VRAM holds is wider than the " ++
+                        "{d} B of workspace the plan paid for it\n",
+                    .{shard.workspace_bytes},
+                );
+                return BindError.OutOfRange;
+            },
+        };
+        assert(wanted > 0);
+        const pool_bytes = placement.poolBytesFor(sizing) catch
             return BindError.PoolDoesNotFit;
-        } else {
-            assert(wanted > 0);
-        }
         if (split) {
             // The plan chose a hot set smaller than the VRAM holds, so the
             // pool's only bound is the VRAM the shrink returned; the driver is
@@ -4056,13 +4072,17 @@ pub const Model = struct {
             std.debug.print(
                 "loaded: split: {d} B free beside the arena, {d} B kept for " ++
                     "the tier's page mapping; the pool asks for {d} slabs\n",
-                .{ free, mapping_reserve, wanted },
+                .{ free, placement.pool_mapping_reserve_bytes, wanted },
             );
-            assert(@as(u64, wanted) * stride <= free);
-        } else if (@as(u64, wanted) * stride > shard.workspace_bytes) {
-            return BindError.OutOfRange;
+            assert(pool_bytes <= free);
         } else {
-            assert(@as(u64, wanted) * stride <= shard.workspace_bytes);
+            // The plan paid this term inside `placeMeasured`, so the pool it
+            // sized is inside the plan's own reservation as well: the equality
+            // that says the plan, not this file, owns the number. (A split
+            // pool's bound is the VRAM the hot-set shrink returned, which is
+            // why this holds for the workspace-bounded shape only.)
+            assert(pool_bytes <= shard.workspace_bytes);
+            assert(pool_bytes <= rank.placement.workspace_bytes);
         }
         // The pool is the largest number of slabs the driver **actually hands
         // back**, not the largest the arithmetic allows: cuMemGetInfo's free
