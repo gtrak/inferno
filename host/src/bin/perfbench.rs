@@ -500,6 +500,12 @@ struct Counters {
     overlapped_ns: u64,
     moe_ns: u64,
     elapsed_ns: u64,
+    /// Host wall time the layer split's residual handoff cost this rank, and the
+    /// part of it that was waiting for a ring slot or a peer's publish. Zero on
+    /// every deployment that is not a layer split; with one, their ratio is what
+    /// says whether the pipeline's depth is being used.
+    handoff_ns: u64,
+    hop_wait_ns: u64,
 }
 
 impl Counters {
@@ -515,6 +521,8 @@ impl Counters {
             overlapped_ns: report.fetch_overlapped_ns,
             moe_ns: report.moe_ns,
             elapsed_ns: report.elapsed_ns,
+            handoff_ns: report.handoff_ns,
+            hop_wait_ns: report.hop_wait_ns,
         }
     }
 
@@ -530,6 +538,8 @@ impl Counters {
             overlapped_ns: report.fetch_overlapped_ns,
             moe_ns: report.moe_ns,
             elapsed_ns: report.elapsed_ns,
+            handoff_ns: 0,
+            hop_wait_ns: 0,
         }
     }
 
@@ -548,6 +558,8 @@ impl Counters {
         self.overlapped_ns = self.overlapped_ns.saturating_add(step.overlapped_ns);
         self.moe_ns = self.moe_ns.saturating_add(step.moe_ns);
         self.elapsed_ns = self.elapsed_ns.saturating_add(step.elapsed_ns);
+        self.handoff_ns = self.handoff_ns.saturating_add(step.handoff_ns);
+        self.hop_wait_ns = self.hop_wait_ns.saturating_add(step.hop_wait_ns);
     }
 }
 
@@ -721,6 +733,33 @@ impl CheckpointScenario {
         // The wall is the slowest rank's: a four-rank step is only as fast as
         // its last member, and every rank agrees on the token, so the counters
         // of the slowest one are the honest per-token terms.
+        // **Every rank's own numbers**, because a pipeline's wall is the slowest
+        // stage's and the question a depth asks is *which* stage that is and how
+        // much of it is waiting. A four-rank split that does not speed up needs
+        // this line: `compute` is the forward minus the residual hop, `hop` is
+        // the rendezvous plus the copy, and `wait` is the part of the hop that
+        // was blocked on a ring slot or on a peer's publish.
+        for (rank, report) in &reports {
+            // The hop's two terms are disjoint by construction
+            // (`model/exec.zig`'s `Timings`): `handoff_ns` moves the bytes,
+            // `hop_wait_ns` waits for a ring slot or a peer's publish.
+            let wait = report.hop_wait_ns.min(report.elapsed_ns);
+            let hop = report
+                .handoff_ns
+                .saturating_add(wait)
+                .min(report.elapsed_ns);
+            eprintln!(
+                "perfbench: rank {rank}: forward {:.1} ms, moe {:.1} ms, hop {:.1} ms \
+                 (move {:.1} ms, wait {:.1} ms), compute {:.1} ms, cold fetches {}",
+                report.elapsed_ns as f64 / 1e6,
+                report.moe_ns as f64 / 1e6,
+                hop as f64 / 1e6,
+                hop.saturating_sub(wait) as f64 / 1e6,
+                wait as f64 / 1e6,
+                report.elapsed_ns.saturating_sub(hop) as f64 / 1e6,
+                report.cold_fetches,
+            );
+        }
         let slowest = reports
             .iter()
             .max_by_key(|(_, report)| report.elapsed_ns)
@@ -1061,6 +1100,8 @@ impl SampleSource for CheckpointScenario {
                 overlapped_ns: counters.overlapped_ns / tokens,
                 moe_ns: counters.moe_ns / tokens,
                 elapsed_ns: counters.elapsed_ns / tokens,
+                handoff_ns: counters.handoff_ns / tokens,
+                hop_wait_ns: counters.hop_wait_ns / tokens,
             });
         }
         let fetches = median_of(&per_token, |c| u64::from(c.cold_fetches));
@@ -1072,6 +1113,8 @@ impl SampleSource for CheckpointScenario {
         let fetch_ns = median_of(&per_token, |c| c.fetch_ns);
         let moe_ns = median_of(&per_token, |c| c.moe_ns);
         let elapsed = median_of(&per_token, |c| c.elapsed_ns);
+        let handoff = median_of(&per_token, |c| c.handoff_ns);
+        let hop_wait = median_of(&per_token, |c| c.hop_wait_ns);
         // The achieved fetch rate: the bytes the counters say moved over the
         // device-measured span, which includes the host assembly pipelined
         // into it. The pure copy rate is the `copy` scenario's number.
@@ -1089,7 +1132,8 @@ impl SampleSource for CheckpointScenario {
             "per token (median of {} samples): {fetches} slabs, {:.1} MB moved, \
              fetch span {:.1} ms ({gb_s:.2} GB/s achieved), exposed {:.1} ms, \
              overlapped {:.1} ms ({hidden:.0}% of the span); host assembly {:.1} ms \
-             of the tier's {:.1} ms wall fetch; MoE lap {:.1} ms; whole forward {:.1} ms",
+             of the tier's {:.1} ms wall fetch; MoE lap {:.1} ms; whole forward {:.1} ms; \
+             residual hop {:.1} ms ({:.1} ms of it waiting)",
             self.counters.len(),
             bytes as f64 / 1e6,
             span as f64 / 1e6,
@@ -1099,6 +1143,8 @@ impl SampleSource for CheckpointScenario {
             fetch_ns as f64 / 1e6,
             moe_ns as f64 / 1e6,
             elapsed as f64 / 1e6,
+            handoff as f64 / 1e6,
+            hop_wait as f64 / 1e6,
         ))
     }
 }

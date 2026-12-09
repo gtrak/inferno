@@ -58,16 +58,17 @@ pub const Timings = struct {
     /// device drain, and at decode it is the one term that is neither a kernel
     /// nor a copy.
     route_ns: u64 = 0,
-    /// Host wall time the layer split's residual handoff blocked this rank:
-    /// the two rendezvous and the peer copy of one boundary. It is inside
-    /// `total_ns` and inside no other term, because the copy is neither a
-    /// kernel nor the tier's fetch.
+    /// Host wall time the layer split's residual handoff spent **moving** this
+    /// rank's slices: the peer copy of one boundary and the stream drains around
+    /// it. It is inside `total_ns` and inside no other term, because the copy is
+    /// neither a kernel nor the tier's fetch.
     handoff_ns: u64 = 0,
-    /// The part of `handoff_ns` that is **waiting**: the producer's wait for a
-    /// free ring slot, and the consumer's wait for the peer's publish. It is the
-    /// depth's own number — at depth 1 the producer cannot start a slice until
-    /// its last one has been copied, so this term is the pipeline's bubble; a
-    /// deeper ring should drive it to zero while the copy itself stays put.
+    /// Host wall time the handoff spent **blocked**: the producer's wait for a
+    /// free ring slot and the consumer's wait for the peer's publish. Disjoint
+    /// from `handoff_ns`, so `handoff_ns + hop_wait_ns` is the hop and
+    /// `total_ns` minus that is the stage's own compute — the three terms the
+    /// depth table is read from. A deeper ring should move time from here into
+    /// the stage's compute and leave the copy where it was.
     hop_wait_ns: u64 = 0,
 
     /// Adds `other` into `self`.
@@ -3109,10 +3110,14 @@ pub const Model = struct {
         if (own.bytes < moved) return error.handoff_buffer_too_small;
         // The ring has already rotated this stage's `hyper` to `slot`.
         assert(own.pointer == self.state.hyper.pointer);
-        var timer = try std.time.Timer.start();
         var wait = try std.time.Timer.start();
         try gate.awaitPublished();
         self.timings.hop_wait_ns += wait.read();
+        // The copy and its drain are the hop's **moving** cost; the wait above
+        // and the producer's will be `hop_wait_ns`. The two are disjoint, so
+        // `handoff_ns + hop_wait_ns` is the hop and `elapsed` minus that is the
+        // stage's own compute.
+        var timer = try std.time.Timer.start();
         try cuda_context.Stream.copy_peer(
             stage.stream,
             &own,
