@@ -718,10 +718,16 @@ fn maxHyperGemmSharedBytes() u32 {
 
 /// Tokens one `ew_hyper_mma_bf16` block owns: the M of one `m16n8k16`, mirrored
 /// from `elementwise.cu`. The block's warps divide the N side, not M.
-const hyper_mma_tokens: u32 = 32;
+const hyper_mma_tokens: u32 = 16;
 
 /// Contraction depth of one staged chunk, from the same kernel.
-const hyper_mma_tile_k: u32 = 64;
+const hyper_mma_tile_k: u32 = 32;
+
+/// Tokens a launch needs before the tensor-core form is preferred over the
+/// tiled one: four token tiles. The threshold is a policy choice and did not
+/// move with `hyper_mma_tokens` — it is the chunk size below which a prompt's
+/// last chunk keeps the tiled form it was measured at (`hyperMmaPreferred`).
+const hyper_mma_preferred_tokens: u32 = 64;
 
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
@@ -767,7 +773,7 @@ const hyper_mma_inject_k: u32 = 320;
 /// which stays a statement about geometry and stays true for a direct launch.
 pub fn hyperMmaPreferred(shape: HyperShape) bool {
     shape.check();
-    return shape.tokens >= 2 * hyper_mma_tokens;
+    return shape.tokens >= hyper_mma_preferred_tokens;
 }
 
 pub fn hyperMmaFits(shape: HyperShape) bool {

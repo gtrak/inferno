@@ -1426,8 +1426,45 @@ ew_hyper_gemm_bf16(const float *__restrict__ hyper_input,
 // warp five n8 tiles of the whole `lowrank` 320 slab it stages, and `up` gives
 // each warp four n8 tiles of one stream's half of a `hm_up_columns`-wide window
 // of `hidden`, which keeps the four streams of a column in one block and the
-// sigmoid mix weights in shared memory. Production: 16 tokens per block, 82,212
-// B of shared, `hm_tile_k` 64, one block per SM, 178 registers.
+// sigmoid mix weights in shared memory.
+//
+// **Occupancy is the bound, and the shape that fixes it is the expert tile's.**
+// At 32 tokens and `hm_tile_k` 64 the block asked for 90,660 B of shared and 238
+// registers, i.e. one resident block: eight warps of the SM's 48, with nothing
+// behind a stall in the staging, the fragment build or the barrier. Shared was
+// owned by four terms and only one of them can be cut without cost, so the two
+// that set the *pipeline's* shape were cut instead — the token tile (the M of
+// the MMA, and the axis the staged weights are amortised over) and `hm_tile_k`
+// (the depth of one staged chunk, which sizes the weight slab *and* the number
+// of 16 B prefetch chunks a thread holds in registers):
+//
+//   b_tile            20,480 B   320 rows x `hm_tile_k` 32
+//   mixv_hi + mixv_lo 20,480 B   `down`'s 16 x 320 low-rank vectors, hi and lo
+//   a_hi + a_lo        2,048 B   one staged activation chunk, two bf16 terms
+//   scales + scratch     292 B
+//
+// 43,300 B, two resident blocks and 100 registers (from 238 — the shipped form
+// was leaving the register budget of a second block unused). The three float
+// `lowrank` terms sit at `lowrank` 320 in shared either way; moving `mixv` to a
+// global scratch would buy a third block (measured below) at the price of a
+// per-block global region and a new kernel argument, which is why the shape
+// here is the one that changes nothing but the geometry.
+//
+// Measured on `tools/bench/hyper_occupancy.cu`, one card, medians of 20-40
+// launches, `hidden` 2,560, four streams, `lowrank` 320, every arm compared
+// against this kernel's own bytes (**0 of 42 M differ** at a 16,384-token
+// chunk, mixed and injection both), so these are the same products:
+//
+//   chunk   shipped (1 blk/SM)  this shape (2 blk/SM)   ratio
+//   2,048        5.395 ms            3.579 ms          1.51x
+//   4,096       10.700 ms            7.139 ms          1.50x
+//   16,384      40.601 ms           25.799 ms          1.57x
+//
+// and the same harness prices the two arms not taken: the identical source at
+// 176 registers instead of 238 is 1.32x on its own, and `mixv` in a global
+// scratch with `hm_tile_k` 32 is 23.227 ms at 16,384 tokens (1.75x) but loses
+// to this shape at the 2,048-token walk a layer-split micro-batch runs
+// (3.729 against 3.579 ms).
 //
 // Measured at chunk 4,096, four streams, `hc_lowrank` 320 (`tools/bench/`), each
 // step separate so the payoff of each is known:
@@ -1450,13 +1487,18 @@ ew_hyper_gemm_bf16(const float *__restrict__ hyper_input,
 // up runs this form. At 15 tokens that is 1.32 ms against 2.71 ms for the tiled
 // block — a single block streams the whole 13.1 MB of mix weights either way, so
 // the tail is ~130 ms of a prompt and the mask halves it.
-// Tokens one block owns: two m16 tiles. The tile is the reuse axis that is left
-// -- a block's 13.1 MB of staged mix weights serves `hm_tokens` tokens, so
-// doubling the tile halves the staging per token, which is what one n8 tile per
-// warp in `up` and the register prefetch could not do.
-static constexpr int hm_tokens = 32;
+// Tokens one block owns: one m16 tile. The tile is also the axis a block's 13.1
+// MB of staged mix weights is amortised over, so a taller tile is cheaper in
+// staged bytes — and it was measured, not assumed: at 32 tokens the shared
+// request pins the block to one per SM, which costs more than the staging it
+// saves (the note at the top of this section has the table).
+static constexpr int hm_tokens = 16;
 static constexpr int hm_m_tiles = hm_tokens / 16;
-static constexpr int hm_tile_k = 64;
+// Depth of one staged chunk. It sizes the weight slab and the register-resident
+// prefetch, and it is a staging granularity rather than an accumulation order:
+// the k steps inside a chunk are walked in the same ascending order either way,
+// which is why the output is byte-identical.
+static constexpr int hm_tile_k = 32;
 // n8 tiles of `mix_down` one warp accumulates: 8 warps x 5 x 8 rows = 320, the
 // whole low-rank width, so a `down` pass is one pass over `lowrank`.
 static constexpr int hm_down_tiles = 5;
@@ -1516,9 +1558,6 @@ static constexpr int hm_chunks_max =
 __device__ __forceinline__ void hm_fetch_down(
     const __nv_bfloat16 *__restrict__ mix_down, int row0, int kc, int hyper,
     uint4 *raw) {
-    assert(raw != nullptr);
-    assert(mix_down != nullptr);
-    assert(kc >= 0);
 
     constexpr int per_row = hm_tile_k / 8;
 #pragma unroll
@@ -1535,9 +1574,6 @@ __device__ __forceinline__ void hm_fetch_down(
 __device__ __forceinline__ void hm_fetch_up(
     const __nv_bfloat16 *__restrict__ mix_up, int h0, int kc, int hidden,
     int lowrank, uint4 *raw) {
-    assert(raw != nullptr);
-    assert(mix_up != nullptr);
-    assert(h0 < hidden);
 
     constexpr int per_row = hm_tile_k / 8;
 #pragma unroll
@@ -1558,9 +1594,6 @@ __device__ __forceinline__ void hm_fetch_up(
 __device__ __forceinline__ void hm_store_slab(__nv_bfloat16 *__restrict__ b_tile,
                                               const uint4 *raw, int chunks,
                                               int per_row) {
-    assert(b_tile != nullptr);
-    assert(raw != nullptr);
-    assert(chunks > 0);
 
     for (int step = 0; step < chunks; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
@@ -1574,12 +1607,10 @@ __device__ __forceinline__ void hm_store_slab(__nv_bfloat16 *__restrict__ b_tile
 // One `mma.sync.m16n8k16` at row.col: A is m16k16 row-major, B is n8k16 with k
 // contiguous — which is `mix_down`'s and `mix_up`'s own layout, a weight row per
 // output. The accumulator is f32, `d[0..1]` the low token row and `d[2..3]` the
-// high one, two adjacent output columns each.
+// high one, two adjacent output columns each. Assertion-free for the reason
+// `hm_pair` gives: this is the innermost instruction of the block.
 __device__ __forceinline__ void hm_mma(float d[4], const uint32_t a[4],
                                        uint32_t b0, uint32_t b1) {
-    assert(d != nullptr);
-    assert(a != nullptr);
-
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
@@ -1589,10 +1620,16 @@ __device__ __forceinline__ void hm_mma(float d[4], const uint32_t a[4],
 }
 
 // Two adjacent bf16 of a staged row, as one operand word.
+//
+// **No assertion here, and that is a measurement rather than a preference.**
+// This and `hm_a_words` are called once per MMA tile per k step, so two
+// `assert`s apiece are in the innermost loop of the block: with them the kernel
+// runs 33.323 ms at a 16,384-token chunk, without them 29.831 ms (1.12x), and
+// they cannot fire — every shape they check (a row of the shared tile, a k
+// offset inside `hm_tile_k`, `group < 8`) is fixed by the geometry assertions at
+// the kernel entry and the `static_assert`s beside the constants. The entry
+// assertions are the contract; these were decoration on the hot path.
 __device__ __forceinline__ uint32_t hm_pair(const __nv_bfloat16 *row, int k) {
-    assert(row != nullptr);
-    assert(k >= 0);
-
     const uint32_t low = __bfloat16_as_ushort(row[k]);
     const uint32_t high = __bfloat16_as_ushort(row[k + 1]);
     return low | (high << 16);
@@ -1603,15 +1640,11 @@ __device__ __forceinline__ uint32_t hm_pair(const __nv_bfloat16 *row, int k) {
 // Every warp of the block reads the same sixteen rows, because the block's M is
 // one MMA. `down` reads its staged tile (stride `hm_tile_k`, k inside the
 // chunk); `up` reads the low-rank vector where it lies in shared (stride
-// `lowrank`, k across the whole contraction).
+// `lowrank`, k across the whole contraction). Assertion-free for the reason
+// `hm_pair` gives.
 __device__ __forceinline__ void hm_a_words(const __nv_bfloat16 *matrix,
                                            int stride, int m_tile, int group,
                                            int k, uint32_t words[4]) {
-    assert(matrix != nullptr);
-    assert(group >= 0);
-    assert(group < 8);
-    assert(stride >= hm_tile_k);
-
     const __nv_bfloat16 *low = matrix + (m_tile * 16 + group) * stride;
     const __nv_bfloat16 *high = low + 8 * stride;
     words[0] = hm_pair(low, k);
@@ -1630,15 +1663,8 @@ __device__ __forceinline__ void hm_stage_a(
     const float *__restrict__ scales, __nv_bfloat16 *a_hi,
     __nv_bfloat16 *a_lo, int base, int live, int hyper, int hidden, int kc,
     int streams) {
-    assert(hidden % hm_tile_k == 0);
-    assert(live > 0);
-    assert(live <= hm_tokens);
-    assert(a_hi != nullptr);
-    assert(a_lo != nullptr);
-    assert(kc < hyper);
 
     const int stream = kc / hidden;
-    assert(stream < streams);
     for (int index = static_cast<int>(threadIdx.x); index < hm_tokens * hm_tile_k;
          index += ew_threads) {
         const int token = index / hm_tile_k;
@@ -2005,9 +2031,12 @@ __device__ __forceinline__ void hm_inject(
     }
 }
 
-// One block per SM, which is what the 82,212 B of shared allows anyway: telling
-// ptxas so lets it keep the prefetched slab in registers instead of spilling it.
-extern "C" __global__ void __launch_bounds__(ew_threads, 1)
+// Two blocks per SM: 43,300 B of shared and 100 registers each, so the SM runs
+// sixteen warps of its 48 instead of eight. Telling ptxas the target is what
+// caps the register file at 128 a thread; at `1` it spent 238 registers on a
+// block that could not have a second resident, and the same source at 176 runs
+// 1.32x faster at one block per SM (measured, note above).
+extern "C" __global__ void __launch_bounds__(ew_threads, 2)
  ew_hyper_mma_bf16(const float *__restrict__ hyper_input,
                    const __nv_bfloat16 *__restrict__ norm_weight,
                    const __nv_bfloat16 *__restrict__ mix_down,
