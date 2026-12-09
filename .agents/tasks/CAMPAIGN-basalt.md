@@ -909,8 +909,8 @@ DRAM one.
 
 | fact | number | commit |
 |---|---|---|
-| 16k chunk wall, default | **24,896.6 ms = 658 t/s** (also 24,953.6 / 25,008.5 on lanes) | `9d76cce` |
-| 4k chunk wall, default | 9,556.5 ms = 428 t/s | `9d76cce` |
+| 16k chunk wall, default | **25,058.1 ms = 654 t/s** after `9ebe28f` (p10 25,050.9 / p90 25,061.4). The pre-fix figures this row used to hold — 24,896.6 = 658 t/s, 24,953.6, 25,008.5, 25,012.1, and the hot/pool rule's 25,207.1 / 25,176.6 / 25,226.4 / 25,273.985 — were measured on a **nondeterministic forward** and are withdrawn, not re-read | `9ebe28f` |
+| 4k chunk wall, default | 9,554.965 ms = 428 t/s after `9ebe28f` (p10 9,536.8 / p90 9,566.3); the pre-fix 9,556.5 / 9,572.3 / 9,585.0 / 9,615.9 stand, because 4k was **never** affected | `9ebe28f` |
 | expert tile | **28.98 TF = 88 %** of this box's 32.9 TF bf16 peak (was 16.05) | tile lane |
 | hyper | 243 us/token at **5.8 TF of 18.1** | audit |
 | GDN | 169 us/token at **0.93 TF of ~24** | audit |
@@ -918,11 +918,17 @@ DRAM one.
 | four links | **independent**: 26.43 GB/s aggregate at 2.77 MB and 26.72 at 64 MiB | `405c690` |
 | P2P | **16.46 GB/s aggregate = 0.61x** a local read per rank | `405c690` |
 | assemble path | **2.35 GB/s/rank**, three DDR4 touches per byte | `12c2730` |
-| KLD | 0.05493 at T=512 (810 s) / 0.05515 at T=66 (2,583 s); bar 0.05568; **T=512 reads ~0.0002 high** | `97636e1` |
+| KLD | 0.05493 at T=512 (829 s) / 0.05515 at T=66 (2,583 s); bar 0.05568; **T=512 reads ~0.0002 high**. Re-measured after `9ebe28f` at T=512: **0.05493, every printed digit unchanged**, because a 512-token chunk's 2.6 MB embedding upload never reached the staging loop — the quality gate was never affected by the hazard below | `9ebe28f` |
 | TP4 dense at 16k | **1.65x SLOWER** (655 -> 397 t/s): ~90 us bought, ~900 spent | `12c2730` |
 | in-place expert reads | **catastrophic and retired**: one 16k forward **255.7 s of host block = 15,606 us/token** vs 24.95 s / 1,523 (10.2x); five consecutive forwards 257.8 / 287.5 / 286.8 / 286.7 / 286.9 s; 48.6 GB gathered at an achieved **0.19 GB/s**, 35x under the 6.68 GB/s sequential probe | `b0d1627` |
 | pinned staging cache (opt-in, 18,000 slabs = 49.8 GB) | **26,645.4 ms = 615 t/s at 88.2 % hits** against the default's 25,012.1 warm and **40,267.7 cold** page cache | `b0d1627` |
 | **the page-cache state is a 1.61x term on the DEFAULT path** | same binary minutes apart: 40,267.7 ms (10 GB buff/cache) vs 25,012.1 ms (56 GB). Every 16k wall in this file is a warm-page-cache wall | `b0d1627` |
+
+**Every 16k absolute in this table other than the two re-measured rows above was taken on a forward
+that was not a function of its inputs** (see "THE SHIPPED 16k FORWARD WAS NONDETERMINISTIC" at the end
+of this file). Their *ratios* — TP4's 1.65x, the pinned cache's 1.51x cold, the page cache's 1.61x —
+compare two arms of one binary and are still the record; their absolute ms and t/s are not. 4k
+absolutes are unaffected, because a 4k forward was measured deterministic **before** the fix.
 
 ## The pinned tier, measured (`b0d1627`): staging yes, in-place never
 
@@ -1051,3 +1057,118 @@ Applying it honestly to tonight's reversals:
 **What this means for the rest of the night**: the next work is the layer-split walk and handoff —
 the piece that makes the four-card machine complete — measured as a whole, with the flag flipped. Its
 intermediate walls are not evidence.
+
+## THE SHIPPED 16k FORWARD WAS NONDETERMINISTIC — an 80 MiB embedding upload cycled a 1 MiB pinned staging window (`9ebe28f`)
+
+**The measurement first, because it licenses or voids every number above it.** The same forward
+twice, at the same chunk, same ids, same flags, comparing the whole last logits row — 248,320 f32,
+by bytes (`host/tests/real_determinism.rs`):
+
+| arm | before `9ebe28f` | after `9ebe28f` |
+|---|---|---|
+| **16,384, twice in one process** | **247,194 of 248,320 values differ, max |d| 3.71** | **byte-identical, 3 runs** |
+| **16,384, twice across processes** | **247,336 differ, max |d| 3.73** | **byte-identical** (digest `3817c4a7752d9132` both) |
+| **4,096, twice in one process** | byte-identical | byte-identical (digest `fcb9ded94cf95932`, unchanged) |
+| **4,096, twice across processes** | byte-identical | byte-identical (same digest) |
+
+**So the 4k history in this file was never affected, and the 16k history was.** That is the
+sentence the walls need: every 16k wall, 16k fetch audit and 16k kernel audit quoted above was
+taken on a forward that was not a function of its inputs and is **withdrawn**; the 4k numbers were
+taken on a deterministic forward and stand. The 16,384 digest now equals the one the micro-batched
+arm (walk 8,192) was already producing when it was measured as "bit-identical" — so the fixed
+value is the correct one, not merely a stable one, and micro-batching was never the variable.
+
+### The cause, and why every resource-shaped suspect was innocent
+
+The standing suspicion was the fetch pool: a 16k chunk leaves 182 MB beside a 9.93 GB arena, so 15
+slabs stay hot and the pool gets **64 slots against 24,576 selected slabs**. Three measurements
+acquit it, and the third is the one that matters:
+
+1. **Serialising the whole fetch pipeline** — a compute-stream drain before every move's refill wait
+   and a lane drain after every copy — still differs (247,085 of 248,320, max |d| 3.29). No
+   slot/bounce/`landed` ordering is at fault.
+2. **Capping the pool at 64 slots at an 8,192-token chunk** (stock pool there ~1,288) is still
+   byte-identical across 3 runs. Pool size alone is not it.
+3. **Chunk 8,192 is byte-identical; 16,384 is not.** The boundary is neither the pool (1,288 vs 64
+   slots and both clean/racy) nor the attention union path (both take it past 8,192 visible tokens)
+   nor the MoE tile shapes.
+
+Bisected inside the forward with a temporary per-phase digest (removed): **the residual already
+differs at the embedding stage, before any layer** — 7,437,272 of 167,772,160 values, max |d|
+4.4e-2 — while the **host's** gathered embedding bytes are identical between the two runs and the
+**device's** `stream_bf16` is not. So the upload is what varies.
+
+`State.uploadRawAt` sends a request through a 1 MiB pinned staging window in a loop, and
+`copy_h_to_d` is `cuMemcpyHtoDAsync`: **the DMA is still reading the window when the next
+iteration's `memcpy` overwrites it**, so the request lands as a mixture of two adjacent windows,
+differently every run. Only requests larger than `bulk_staging` reach that loop at all, and
+`bulk_staging` is the logits window — 66 x 248,320 x 4 = **62.5 MiB**. The embedding upload is
+`tokens x 2,560 x 2 B`:
+
+| chunk | embedding upload | path | verdict |
+|---:|---:|---|---|
+| 512 (KLD T=512) | 2.6 MB | one bulk copy | clean |
+| 4,096 | 20.97 MB | one bulk copy | **clean, measured** |
+| 8,192 | 41.9 MB | one bulk copy | **clean, measured** |
+| **16,384** | **83.9 MB** | **80-chunk staging loop** | **racy, measured** |
+
+**The scope, stated exactly: this affects every prefill chunk above 12,804 tokens**
+(`65,556,480 / 5,120`), and any *other* upload over `bulk_staging`. It does **not** affect chunks at
+or below 12,804, which is why 4k and 8k were clean and why the quality gate — 512-token chunks, a
+2.6 MB upload — never saw it. `uploadF32` had the same shape and the same missing wait (no bulk
+path at all, so every f32 upload above 1 MiB took it); `downloadRawAt`'s loop has always waited
+here, which is why the same bug never showed on a read.
+
+The fix is the ordering, not the sizing: each iteration waits for the copy that read the window
+before rewriting it, and counts the barrier at its site — so `embedding_rows` now reads **80 copies
+/ 80 barriers** at 16,384 instead of 1 / 1, which was the audit describing a loop as one copy.
+**`bulk_staging` was deliberately not widened** to 80 MiB: that would take the single-copy path and
+turn 80 barriers into 1, but it is a pinned-RAM decision (`+80 MiB`) and this lane is correctness
+only. It is the follow-up if the waits ever show in a wall.
+
+### The corrected ledger, measured after the fix, `buff/cache` quoted
+
+| arm | wall | us/token | t/s | `buff/cache` |
+|---|---:|---:|---:|---:|
+| **16,384, default** | **25,058.1 ms** (p10 25,050.9 / p90 25,061.4, ±0.02 %) | 1,529.4 | **654** | 56 GB -> 56 GB |
+| **4,096, default** | **9,554.965 ms** (p10 9,536.8 / p90 9,566.3) | 2,332.8 | **428** | 56 GB -> 58 GB |
+
+**The fix is free on the wall, and it costs nothing measurable**: 25,058.1 ms sits inside the
+24,896.6-25,012.1 window the pre-fix (invalid) runs spanned, and 9,554.965 ms is inside the
+9,556.5-9,615.9 window the 4k runs spanned. The waits add 79 stream syncs per 16k forward (83.9 MB /
+1 MiB) and 15 per 4k forward, which is under this harness's resolution at 6 samples — a correct
+number, not a slower one.
+
+**KLD, unchanged and proven so**: 100 chunks at `--kld-t 512`, 25,500 rows, 829 s —
+**0.05493** mean, median 0.01193, p99 0.6332, max 7.0216, same top-1 **92.20 %**, `ln(PPL/base)`
+0.00679, PPL 3.2956. **Every printed digit is identical to the pre-fix T=512 arm**, which is what the
+scope predicts: a 512-token chunk's 2.6 MB embedding upload never reached the staging loop, so the
+quality gate was never measuring a nondeterministic forward. The bar is unchanged (0.05568;
+**0.05546 effective at T=512**), and the basalt-comparable reference at T=66 stays **0.05515**
+(not re-run — 2,583 s, and nothing it measures was affected).
+
+### The regression test, and how the next lane runs it
+
+`model.exec`'s **`an upload that reuses the staging window waits for the copy that reads it`**, in
+the `gpu-support` shard, so **every gate runs it** — that is the sanity check for any lane touching
+the upload/download seam:
+
+```
+tools/gpu-lock.sh bash -c 'cd core && zig build test-gpu-support'
+```
+
+It is deterministic rather than lucky: a 16 MiB copy is queued on the same stream first, so the
+window is certainly rewritten before the queue reaches the upload under test, and its pattern has a
+period (251 x 4,096 B) that divides neither the 1 MiB window nor any multiple of it. **It fails on
+the pre-fix tree — it did, at index 0 of a 4 MiB upload — and passes after.** The end-to-end
+counterpart is `host/tests/real_determinism.rs` (one load, three forwards, the last logits row by
+bytes, 172 s), named in `tools/real_checkpoint_gate.py`'s `NAMED_SKIP`: run it by hand with
+`INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR=<checkpoint>` for any change to the upload seam, the arena
+sizing, the fetch pool or the walk split.
+
+**Lesson worth keeping**: the three "innocent" measurements above each cost 3-20 minutes and the
+bisect cost one instrumented build. The suspicion was a *plausible* mechanism with a matching
+correlation (only at 16k, eviction-rate-shaped), and it was wrong — the correlation was the upload
+size crossing a 62.5 MiB constant, which happens to be crossed by the same chunk size. A wall that
+moves at exactly one chunk size should be tested against **every** term that changes at that chunk
+size, not the most interesting one.
