@@ -4074,13 +4074,11 @@ pub const Model = struct {
         // No copy: the slab is read where it lies.
         var arena_slot: u32 = 0;
         while (arena_slot < hot) : (arena_slot += 1) {
-            const layer = arena_slot / placement.experts_per_rank;
-            const local = arena_slot % placement.experts_per_rank;
-            const expert = if (owners == placement.experts_total)
-                placement.experts_per_rank * self.rank + local
-            else
-                local;
-            try tier.admitArena(tierAddress(layer, expert, owners), arena_slot);
+            const pair = arenaSlabPair(shards.mode, range, self.rank, arena_slot);
+            try tier.admitArena(
+                tierAddress(pair.local_layer, pair.expert, owners),
+                arena_slot,
+            );
         }
         tier.swap.verify() catch |err| {
             std.debug.print("loaded: tier bookkeeping: {s}\n", .{@errorName(err)});
@@ -4158,6 +4156,49 @@ pub const Model = struct {
                 if (tier.cache) |cache| cache.bytes() else 0,
             },
         );
+    }
+
+    /// One arena slot's (local layer, expert): **the walk's own numbering**, which is
+    /// the only thing the slot's bytes are ordered by.
+    ///
+    /// `shard.walkExperts` numbers a shard `layer * 128 + local` over the whole
+    /// schedule - the rank's 128 experts of every layer, layer-major - and a layer
+    /// split `(layer - first) * 512 + expert` over its own range. Reading a slot
+    /// with the wrong one of those is silent and wrong: a 480-slot hot set under a
+    /// replica plan maps slots 128..255 to layer 1's experts 0..127, while under a
+    /// layer split those same slots hold layer 0's experts 128..255, so the layer-1
+    /// MoE block multiplies another expert's weights and every aggregate number
+    /// still looks healthy. That is the defect this function exists to make
+    /// impossible; it was found as layer 0's residual matching the single-device run
+    /// byte for byte and layer 1's not.
+    const ArenaSlab = struct { local_layer: u32, expert: u32 };
+
+    fn arenaSlabPair(
+        mode: placement.DenseMode,
+        range: placement.LayerRange,
+        rank: u32,
+        slot: u32,
+    ) ArenaSlab {
+        assert(rank < shard.rank_count);
+        assert(range.count > 0);
+        assert(@intFromEnum(mode) <= @intFromEnum(placement.DenseMode.layer_split));
+
+        if (mode == .layer_split) {
+            // All 512 experts of each owned layer, layer-major inside the range.
+            const local_layer = slot / placement.experts_total;
+            const expert = slot % placement.experts_total;
+            assert(local_layer < range.count);
+            return .{ .local_layer = local_layer, .expert = expert };
+        }
+        // The rank's shard: `experts_per_rank` of every layer, layer-major, its own
+        // consecutive expert ids.
+        const local_layer = slot / placement.experts_per_rank;
+        const local = slot % placement.experts_per_rank;
+        assert(local_layer < range.count);
+        return .{
+            .local_layer = local_layer,
+            .expert = placement.experts_per_rank * rank + local,
+        };
     }
 
     /// The tier's address of one (layer, expert), in the layer-major space of
