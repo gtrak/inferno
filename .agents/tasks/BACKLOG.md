@@ -172,3 +172,30 @@ quantity a working supply mechanism would change. **Any walk value we tune now i
 committed, and the 65 k walk-4,096 and ring-at-4,096 arms are **cancelled** — both existed only to pick a walk value.
 The real work is supply: **bulk sequential streaming (`stream_all_min`)** or the ring tested in the regime it was built
 for. Re-measure the walk *after* supply changes, once, and expect the peak to move or disappear.
+
+## THE STRUCTURAL BET: no cache, a pipeline
+
+The general design we have been tuning is wrong **for this topology**, and the measurements say so plainly:
+
+- The working set of one 16,384-token chunk is **~17.6 GB per rank — the entire expert tier**. Every expert is routed
+  by every chunk, so **a hot set cannot exist at that working-set size**. Hot slabs, LRU, mass eviction and pool sizing
+  are all optimising a cache that the workload makes meaningless — which is why every one of them measured at ±0.5 % and
+  why the "best" walk is an artifact of where the arena leaves the pool.
+- The fetch path runs at **6.62 GB/s per card** over **four independent x4 links** (**26.43 GB/s aggregate**, measured),
+  and we use **8 %** of it.
+- Streaming the whole tier per rank costs **17.6 GB / 6.62 GB/s = 2.66 s**, against **~19.7 s** of compute at the best
+  walk — **13 % of the wall**, and fully overlappable.
+
+**So: stream the entire tier, deterministically, every chunk, with no residency policy at all.** Fixed order (layer,
+then expert), every card on its own link, copies issued ahead of the walk and consumed in route order. This is a design a
+general engine cannot take: it needs the tier size, the chunk shape and the per-card link topology known in advance —
+our specialization, not a knob.
+
+**What it removes rather than improves:** the pool cliff, hot/pool sizing, eviction policy, the ~4,200-slab knee, and the
+walk artifact (there is no arena/pool trade left to make). **What it must prove:** that 13 % of link time stays hidden
+behind compute at every context, and that byte-identity holds (a stream changes *when* a slab arrives, never *what* it
+holds).
+
+**Reject the alternative explicitly:** tuning the demand-fetch path further — walk values, ring depth, hot-set policies —
+is optimising an inferior mechanism. The thesis of this project is structural specialization on one topology; a
+general-purpose cache is the thing we are supposed to beat.
