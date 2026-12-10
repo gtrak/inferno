@@ -1975,20 +1975,51 @@ pub fn prefetchRingRequest() error{PrefetchRingInvalid}!PrefetchRing {
 /// identity is the gate: a stream changes *when* a slab arrives, never what it
 /// holds, so `ROW-DIGEST` must be unchanged with this on.
 ///
-/// **Built, never executed, and the measurement it was built for says it cannot
-/// pay.** Setting `INFERNO_EXPERT_STREAM=on` panics (`reached unreachable`)
-/// inside `streamAhead` on the first forward at every shape tried - 262 k and
-/// 16 k context, walks 4,096 and 16,384 - because that function's last
-/// assertion (`cursor - consumed <= stream_window`, 64 slabs) contradicts its
-/// own documented gap-fill: a ten-expert batch of a sparse route reaches
-/// 70-109 experts ahead, which the comment above it calls legal. So the
-/// mechanism has no measurement behind it, only a compile.
+/// **Executed on 2026-12-10, byte-identical, and refused by its own assembler.**
+/// The stream runs: `host/tests/real_determinism` reproduces `ROW-DIGEST`
+/// `fcb9ded94cf95932` at chunk 4,096 and `3817c4a7752d9132` at 16,384 with this
+/// on, so a stream does change only *when* a slab arrives. Three defects stood
+/// in the way of that first run, all of them a ledger written for one supply
+/// mechanism and read by two: the window assertion above (a gap fill legally
+/// reaches past the window), the walk restart (which re-issued over the
+/// previous walk's stale entries) and `TierProvider.deinit` (which freed the
+/// table a stream allocates only when `ring_depth > 0`).
 ///
-/// The premise it rests on is also the one the counters contradict: at a
-/// 262,144-context plan, chunk 16,384, walk 4,096 the wall rank's fetch is
-/// **1,843 ms of a 19,691 ms forward (9.4 %)** at **6.76 GB/s**, against the
-/// 6.62 GB/s the link itself measures (`perfbench` per-rank line, 2026-12-10).
-/// A stream can only win the exposed slice, and the exposed slice is 9 %.
+/// **What it actually costs is the host, not the link.** A streamed walk sets
+/// `host_slot = no_slot` on every move, so every slab is re-assembled from the
+/// checkpoint mapping by `SlabSource.fill` (twelve memcpys and a padding fill)
+/// on *every* walk instead of once per cold slab. Measured at chunk 4,096,
+/// 24,576 slabs = **68.0 GB per walk** (`INFERNO_FETCH_AUDIT=1`):
+///
+/// ```text
+/// layer fetch total: span 25.48 s = precopy 1.22 + copy 24.25
+///                    exposed 0.62 s (the copy on the wire; 2.2 % of the forward)
+///                    assembly 23.90 s, issue 0.13 s;  forward 27.84 s
+/// ```
+///
+/// **Assembly is 86 % of the forward at 2.84 GB/s, and the copy is hidden behind
+/// it.** So the mechanism trades a fetch term that is already overlapped (9.4 %
+/// of the wall at 262 k, 6.76 GB/s, exposed 1.84 s) for a host term four times
+/// its size that the pipeline cannot hide, because it is the same host thread
+/// that has to keep the walks fed. Per rank in a layer split that is 17.0 GB a
+/// walk = ~6 s of assembly; at walk 4,096 a chunk is four such walks.
+///
+/// The consequence is measurable and it is why this is still off: at 262,144
+/// context in a layer split the streamed arm cannot finish a forward - the cold
+/// prefix and first warm-up exceed the layer split's 30 s rendezvous
+/// (`collective.zig`'s `timeout_ns`) and return `error.stage_timeout`, which
+/// `perfbench` reports as a refused forward. Nothing asserts; the walk is simply
+/// slower than the pipeline's own watchdog.
+///
+/// **What a stream would need to pay** is an assembly-free source for the whole
+/// tier: the pinned host cold cache (`tier.cache`, `INFERNO_COLD_CACHE`) makes
+/// `prefetch` copy from pinned memory instead of the mapping, and it is the only
+/// path that removes the memcpy. It needs 17.0 GB per rank resident, which does
+/// not fit beside the 262 k state carve on this box (60 GB of DRAM for four
+/// ranks), so it would have to be partial - and then assembly is paid only for
+/// the part off it. Until that exists the demand path's pool is the assembler,
+/// and the stream moves strictly more bytes than it on three of the four ranks.
+///
 ///
 /// Unset or `off` is the shipped path, byte for byte; a malformed value is a
 /// refusal, never a silent default.
