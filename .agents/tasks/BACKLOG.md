@@ -68,3 +68,20 @@ same rate and byte-identical).
 | expert fusion (gate/up/silu, down/scatter) | 20.5 TF, launches 8,884 → 3,400 at 16 k |
 | dense `int8x32` | GDN dense **−12.6 %**, byte-identical |
 | boundary types (`SlabAddress`, DMA-scoped staging) | two defect classes now unrepresentable |
+
+## What reopens if the prefetch ring makes 262 k compute-bound
+
+Everything closed tonight was closed **at a supply-bound operating point**. If supply stops pacing the stage, the bound
+moves to compute and these reopen with better odds — re-measure rather than re-argue:
+
+| reopens | why it was closed | what changes when compute-bound |
+|---|---|---|
+| **fp4x2 + fused quantiser** (16b) | wall wash: 1,306 ms of GEMM saving lost to **~466 ms quantiser device work + ~770 ms launch gaps** | the GEMM saving converts instead of being eaten; ~3.8 % at 16 k, more at 262 k |
+| **hyper kernel** | "2.00× split inherent, occupancy fixed at 2 blocks/SM" — a *rate* verdict | 185 µs/token at **13.8 TF issued = 24.8 % of 55.73** is the largest remaining compute term |
+| **attention / indexer at long context** | grew only 11 % (213 → 236 ms/slice) — small **because** we were stalled on copies | becomes a genuine share of a smaller budget |
+| **GDN** (108 µs/token) | improved 36 %, deprioritised | meaningful fraction of a shrinking budget |
+| TP4 + speculation | parked for decode | unchanged — different axis (items 6–8) |
+
+**Do not reopen** (supply does not touch these): stage balance (cliff, 8 arms), hop depth (0.015 %), hot-set capacity
+(starves the pool), cross-card reallocation (VRAM is per-card), `w4a8` (operand format), expert-tile ablations
+(63 % MMA issue, 79 % of its own instruction floor).
