@@ -635,28 +635,14 @@ impl CheckpointScenario {
     /// the prefix is fed in the plan's own chunk so it is the same sequence the
     /// engine would prefill; the state carries between the calls, which is the
     /// documented continuation (`prefill_logits_at`).
-    fn prefill_prefix(
-        past_tokens: u32,
-        ids: &[u32],
-        model: &mut LoadedModel,
-    ) -> Result<(), String> {
+    /// The prefix's own ids: the measured list cycled to `past_tokens`. Both
+    /// the one-rank and the four-rank path feed exactly this sequence, so the
+    /// two shapes reach the same `past` on the same ids.
+    fn cycled_prefix(past_tokens: u32, ids: &[u32]) -> Result<Vec<u32>, String> {
         let wanted = usize::try_from(past_tokens)
             .map_err(|_| format!("--past-tokens {past_tokens} does not fit a usize"))?;
-        // Half the plan's bound, so no untimed prefix forward carries the
-        // measured chunk's token count: `INFERNO_KERNEL_AUDIT_TOKENS` picks its
-        // forward by token count, and a prefix the same size would be the one
-        // the launch table described.
-        let chunk = usize::try_from(
-            model
-                .prefill_limits()
-                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
-                .chunk_tokens,
-        )
-        .map_err(|_| "the plan's chunk does not fit a usize".to_owned())?
-        .max(2)
-            / 2;
-        if chunk == 0 || ids.is_empty() {
-            return Err("the prefix needs a chunk and at least one id".to_owned());
+        if ids.is_empty() {
+            return Err("the prefix needs at least one id".to_owned());
         }
         let mut prefix: Vec<u32> = Vec::with_capacity(wanted);
         while prefix.len() < wanted {
@@ -669,6 +655,102 @@ impl CheckpointScenario {
                 prefix.len()
             ));
         }
+        Ok(prefix)
+    }
+
+    /// The width one untimed prefix forward carries: half the plan's bound, so
+    /// no prefix forward carries the measured chunk's token count
+    /// (`INFERNO_KERNEL_AUDIT_TOKENS` picks its forward by token count, and a
+    /// prefix the same size would be the one the launch table described).
+    fn prefix_chunk(chunk_tokens: u32) -> Result<usize, String> {
+        let chunk = usize::try_from(chunk_tokens)
+            .map_err(|_| "the plan's chunk does not fit a usize".to_owned())?
+            .max(2)
+            / 2;
+        if chunk == 0 {
+            return Err("the prefix needs a chunk".to_owned());
+        }
+        Ok(chunk)
+    }
+
+    /// One **four-rank** forward of `ids` with no timing: every rank's model
+    /// runs on its own thread, because the dense gather's and the head gather's
+    /// rendezvous wait for all four. The reports are every rank's own, and the
+    /// caller owns the meter: this is the unit both a timed sample and an
+    /// untimed prefix forward are made of.
+    fn forward_four_ranks(
+        models: &mut [LoadedModel],
+        ids: &[u32],
+    ) -> Result<Vec<(u32, ForwardReport)>, String> {
+        let reports: Vec<(u32, ForwardReport)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = models
+                .iter_mut()
+                .enumerate()
+                .map(|(rank, model)| {
+                    let lent = ThreadModel { model, rank };
+                    scope.spawn(move || (rank as u32, lent.forward(ids)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a rank thread panicked"))
+                .collect()
+        });
+        for (rank, report) in &reports {
+            if report.all_finite != 1 {
+                return Err(format!(
+                    "rank {rank}'s forward was not finite (layer mask {:#x})",
+                    report.layer_finite
+                ));
+            }
+            if report.tokens != ids.len() as u32 {
+                return Err(format!(
+                    "rank {rank} reported {} tokens for {} ids",
+                    report.tokens,
+                    ids.len()
+                ));
+            }
+        }
+        Ok(reports)
+    }
+
+    /// Prefills `--past-tokens` on a four-rank deployment. The ranks are ONE
+    /// pipeline, so the prefix goes to all four **together**, one chunk per
+    /// forward, exactly what the one-rank path asks of its one model.
+    ///
+    /// Measured defect this repairs: the flag was read only by the one-rank
+    /// sample, so `--dense-mode layer-split --past-tokens N` silently measured a
+    /// forward at `past` 0 - a long-context arm that was not at long context,
+    /// which is the failure mode `tools/measure.sh`'s header records.
+    fn prefill_prefix_four_ranks(&mut self) -> Result<(), String> {
+        assert!(self.models.len() > 1);
+        assert!(self.past_tokens > 0);
+
+        let chunk = Self::prefix_chunk(
+            self.models[0]
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens,
+        )?;
+        let prefix = Self::cycled_prefix(self.past_tokens, &self.ids)?;
+        for part in prefix.chunks(chunk) {
+            Self::forward_four_ranks(&mut self.models, part)?;
+        }
+        Ok(())
+    }
+
+    fn prefill_prefix(
+        past_tokens: u32,
+        ids: &[u32],
+        model: &mut LoadedModel,
+    ) -> Result<(), String> {
+        let chunk = Self::prefix_chunk(
+            model
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens,
+        )?;
+        let prefix = Self::cycled_prefix(past_tokens, ids)?;
         for part in prefix.chunks(chunk) {
             let report = model
                 .forward_ids(part)
@@ -696,40 +778,16 @@ impl CheckpointScenario {
                 .reset()
                 .map_err(|error| format!("the reset failed: {error}"))?;
         }
+        // The prefix is setup, so it is outside the timer and outside the
+        // window: the same protocol the one-rank path uses.
+        if self.past_tokens > 0 {
+            self.prefill_prefix_four_ranks()?;
+        }
         let ids = &self.ids;
         let start = meter.begin();
         let started = Instant::now();
-        let reports: Vec<(u32, ForwardReport)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = self
-                .models
-                .iter_mut()
-                .enumerate()
-                .map(|(rank, model)| {
-                    let lent = ThreadModel { model, rank };
-                    scope.spawn(move || (rank as u32, lent.forward(ids)))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("a rank thread panicked"))
-                .collect()
-        });
+        let reports = Self::forward_four_ranks(&mut self.models, ids)?;
         let elapsed = started.elapsed();
-        for (rank, report) in &reports {
-            if report.all_finite != 1 {
-                return Err(format!(
-                    "rank {rank}'s forward was not finite (layer mask {:#x})",
-                    report.layer_finite
-                ));
-            }
-            if report.tokens != ids.len() as u32 {
-                return Err(format!(
-                    "rank {rank} reported {} tokens for {} ids",
-                    report.tokens,
-                    ids.len()
-                ));
-            }
-        }
         // The wall is the slowest rank's: a four-rank step is only as fast as
         // its last member, and every rank agrees on the token, so the counters
         // of the slowest one are the honest per-token terms.
