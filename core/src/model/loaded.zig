@@ -7197,7 +7197,19 @@ pub const Model = struct {
             attention += cost.attention_ns[layer];
         }
         assert(moe + attention <= total);
-        const attributed = total + hop_ns + head_ns + embed_ns;
+        // **The hop is inside the pre-stage lap on every stage but the first.**
+        // `forwardSlice` laps `embed_ns` across the embedding gather *or* the
+        // residual receive, so on an interior stage that lap already contains
+        // the hop and adding both counts it twice (it did: rank 2's footer read
+        // `hop 4,024` and `embed 4,024` for one receive). `scope.first != 0` is
+        // the identical test `stageIsFirst` makes, spelled here because the
+        // stage is not attached on every deployment.
+        const hop_inside_embed = first != 0;
+        const embed_outside = if (hop_inside_embed)
+            embed_ns - @min(embed_ns, hop_ns)
+        else
+            embed_ns;
+        const attributed = total + embed_outside + head_ns + hop_ns;
         // A negative `unattributed` would mean a term was counted twice; it is
         // reported as zero rather than as a wrapped number.
         const unattributed = if (elapsed_ns > attributed)
@@ -7207,8 +7219,8 @@ pub const Model = struct {
         assert(total > 0);
         std.debug.print(
             "layer cost rank={d} total: layers={d} slices={d} layer_ms={d:.2} " ++
-                "(moe {d:.2}, attn {d:.2}, rest {d:.2}), hop_ms={d:.2}, " ++
-                "head_ms={d:.2}, embed_ms={d:.2}, unattributed_ms={d:.2}, " ++
+                "(moe {d:.2}, attn {d:.2}, rest {d:.2}), embed_or_receive_ms={d:.2}, " ++
+                "of which hop_ms={d:.2}, head_ms={d:.2}, unattributed_ms={d:.2}, " ++
                 "wall_ms={d:.2}\n",
             .{
                 self.rank,
@@ -7218,9 +7230,9 @@ pub const Model = struct {
                 @as(f64, @floatFromInt(moe)) / 1e6,
                 @as(f64, @floatFromInt(attention)) / 1e6,
                 @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
+                @as(f64, @floatFromInt(embed_ns)) / 1e6,
                 @as(f64, @floatFromInt(hop_ns)) / 1e6,
                 @as(f64, @floatFromInt(head_ns)) / 1e6,
-                @as(f64, @floatFromInt(embed_ns)) / 1e6,
                 @as(f64, @floatFromInt(unattributed)) / 1e6,
                 @as(f64, @floatFromInt(elapsed_ns)) / 1e6,
             },
