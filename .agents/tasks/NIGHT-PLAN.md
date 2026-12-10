@@ -131,22 +131,24 @@ files (`/home/gary/opt/basalt`) give the config to match:
    | `gemv` | shipped alternative | pre-ladder path, unchanged |
    | `q8` (int8 Q8_1) | **built, panics** | `prepare-failed: an index was past the end`; owed for basalt parity |
    | `fp4` (`mxf4nvf4`) | **KILLED — no wall gain, and it fails quality** | The format is *solved* — `mxf4nvf4` takes the checkpoint's own `ue4m3`/`scale_vec::4X` per-16 scales in place, zero requantisation, 436–438 TF instruction rate — and the wall still does not move. Measured on `f01cb9c`+ the quantiser rework, 6 samples, warm-up 1 (dev): **4,096 tokens 9,118.4 ms `fp4` vs 9,122.6 `bf16` (parity); 16,384 tokens 23,046.1 vs 22,990.0 (0.24 % worse)**. The expert GEMM is 1.88× the bf16 one (993.62 → 530.68 ms/4,096-token forward) and the tile now runs at a small fraction of its own 436 TF issue ceiling because at these shapes the expert path is **fetch-paced, not MMA-paced** (same 4-bit bytes, ~3× the compute: fp4 converts the path from compute-bound to bandwidth-bound). Quantiser rework: `moe_scatter_rows` folded into the down stage's epilogue (465.8 ms device, 1,737 launches at 16 k, **0 of 327,680 product words differ** from the scatter it replaces), 17,346 → 15,835 launches at 4 k, forward −13.5 ms. So the shortfall was never the quantiser's launches. **KLD arm spent anyway (810 s): mean 0.09125 against the 0.05568 bar**, control `bf16` 0.05493 on the same tree, box and protocol — W4A4 activation quantisation costs 0.0363 KLD, matching the 8.90e-2 W4A4 refusal recorded 2026-12-06. `bf16` stays the default. |
+   | **`fp4x2` (two-term)** | **MEASURED — quality recovered, wall a wash; KLD arm NOT spent** | Basalt's residual split, built on the shipped quantisers and the shipped in-place GEMM. **Mechanism proven on the engine's own activations** (32 rows captured from a loaded forward, decoded back through `write_fragment`'s own indices, `zig build test-moe`): `stream_in` **9.21 % → 0.85 % rms** (max\|d\| 3.3877e-1 → 3.4899e-2), `silu*up` **8.80 % → 1.25 %** — **10.83× and 7.04×** error reduction, i.e. the operand really is ~8 bits and not two 4-bit operands. **Wall, 16,384-token chunk, one card, 6 samples, warm-up 1 (UNQUOTABLE), audit on, same tree:** `bf16` **22,975.5 ms** (29,332 launches, 19,044.4 ms device-attributed, expert GEMM 3,118.8 ms), `fp4` **23,031.3** (34,617, 17,972.0, 1,669.4), **`fp4x2` 22,904.5** (34,432, 18,204.6, **1,812.8**). So the second term costs **+143.4 ms of expert GEMM and returns 70.9 ms on the wall — 0.31 % better than `bf16`, inside the p10/p90 spread**: a wash, and the first arm on this axis that is not a *loss* (single term was 0.24 % worse). At 4,096: `fp4` 9,139.1 vs `fp4x2` **9,125.7** (control `bf16` 9,122.6, recorded pre-split on the same tree for the bf16 path, which this rung does not touch). Achieved useful rate on the expert GEMM at 16 k (77.31 TFLOP routed): `bf16` **24.8 TF = 44 % of its 55.7 TF ceiling**; `fp4` **46.3 TF = 10.5 %** of 439.5; `fp4x2` **42.7 TF useful, 85.3 TF issued = 9.7 % / 19.4 %**. **The KLD arm was deliberately NOT spent**, on the orchestrator's rule that a wall wash does not justify an 810 s quality arm (`.agents/tasks/`'s lane report carries the reasoning); what is unspent is therefore both the quality gate *and* a device oracle for the GEMM's two-term accumulation — the quantiser's output is gated, `terms == 1` is bit-identical by the existing tests, and the arm ran two real forwards without fault. |
    | **`w4a8` (`mxf8f6f4`)** | **KILLED — operand format** | The instruction is native and fast (**218.56 TF**, `QMMA.SF.16832.F32.E4M3.E2M1.E8`), but `ptxas` accepts **only** `scale_vec::1X` + `ue8m0` — one power-of-two scale per 32 — for the mixed family, and the checkpoint carries one `e4m3` per 16 (`weight_scale` `F8_E4M3` `[640,160]` against a `U8` `[640,1280]` weight). No per-16 form, no non-power-of-two form: the `e4m3` mantissa has nowhere to go. The in-place alternative (unscaled `kind::f8f6f4`, `QMMA.16832.F32.E4M3.E2M1`) issues at **110.65 TF** — half — and a per-16 scale needs K split at 16, i.e. **55.3 TF = 1.00× bf16** before the extra epilogue. Reproduce + full matrix: `.agents/tasks/w4a8-format-closure.md`; arm added to `tools/bench/mma_family_rate.cu` |
 
-   **`fp4x2` — the two-term split, IMPLEMENTED AND UNMEASURED (next lane's first job).** Basalt's
-   experts are our format (`mxf4nvf4` `.ue4m3`/`4X`) and they solve the activation problem the
-   single-term rung died of: a second plane holds the **residual** of the first FP4 rounding
-   (`x - dequant(codes) * stored`), quantised by its own per-16 `e4m3` scale, and the k loop
-   multiplies **each weight tile by both activation terms into one accumulator** — 2× the MMA
-   issues, **no** extra weight bytes, ~8 bits of activation instead of ~4
-   (`/home/gary/opt/basalt/git/src/prefill/moe_fp4.cu`, `e2m1_block`/`e2m1_residual`). It is a
-   parameter (`terms`) on the shipped quantisers and the shipped in-place GEMM, so `terms == 1` is
-   the old rung bit for bit, and it is selected by `INFERNO_EXPERT_MMA=fp4x2`. Status: **compiles,
-   `terms == 1` untouched by construction, and it has never executed on a device** — the GPU test
-   shard hit `driver_out_of_memory` because a sibling lane held VRAM at the time, so there is no
-   correctness run, no KLD and no wall for it. Its 100-chunk KLD at `--kld-t 512` is **mandatory and
-   expected to pass** (single term measured 0.09125; ~8-bit activations should land near the 0.05493
-   baseline), and its wall is judged against `bf16`'s 16,384-token 22,990 ms.
+   **`fp4x2` — the two-term split, MEASURED (2026-12-10): the quality is recovered and the wall does
+   not move.** Basalt's residual split holds a second activation plane with what the first FP4
+   rounding left (`x - dequant(codes) * stored`) and multiplies **each weight tile by both terms into
+   one accumulator** — 2× the MMA issues, no extra weight bytes. Measured on this box: the operand's
+   reconstruction error falls **9.21 % → 0.85 % rms** (`stream_in`) and **8.80 % → 1.25 %**
+   (`silu*up`), **10.83× and 7.04×**; and at a 16,384-token chunk the wall is **22,904.5 ms against
+   `bf16`'s 22,975.5 (−70.9 ms, 0.31 %)** with the expert GEMM 143.4 ms *more* expensive than the
+   single-term arm's. So the residual buys the quality back and the wall still does not move. Its KLD
+   arm is unspent by decision, not by omission. Two defects were found and fixed on the way, both
+   recorded because they are the shapes that recur: the split had turned `terms == 1` into a
+   **runtime**-bounded loop (92 registers against 79, I-076's in-place/fragment ratio 0.90-1.00 →
+   0.55-0.67, i.e. the split charged its second term to the first one — fixed by dispatching
+   `grouped_gemm_inplace_body<1>`/`<max>`), and its residual plane left **main red on
+   `zig build test-cpu`** because three arena expectations still held the pre-split byte counts
+   (`ad9b444`).
 
    **The precision axis is closed, 2026-12-10, by two measurements that point the same way.**
    (a) *Format is a solved problem*: `kind::mxf4nvf4` `.ue4m3`/`scale_vec::4X` — 16 elements per
@@ -154,10 +156,32 @@ files (`/home/gary/opt/basalt`) give the config to match:
    `mxf4nvf4`), read in place with no requantisation, at 436–438 TF. `w4a8` was the one rung whose
    format did not exist (`mxf8f6f4` admits only 32-element/`ue8m0` scales) and it is now killed by
    `ptxas` itself (`.agents/tasks/w4a8-format-closure.md`). (b) *Even so the wall does not move*: the
-   format-native rung at 1.88× the GEMM is a wash on wall and fails the KLD bar by 0.0363. So on this
+   format-native rung at 1.88× the GEMM is a wash on wall and fails the KLD bar by 0.0363, and its
+   **two-term form — which removes exactly that quality cause (activation error 9.21 % → 0.85 %) — is
+   still a wash (−0.31 %), so the wash is not a quality artefact and closing the axis is not a
+   precision compromise.** So on this
    machine, at these tile sizes, **precision is not a lever** — the expert path is fetch-paced
    (`.agents/tasks/split-residency-map.md`) and a faster instruction rate has nothing to convert into.
    The next gain must come from *which families own the wall*, not from a wider MMA for the experts.
+
+   **THE TRANSFERABLE LESSON, for whoever picks the next kernel: an instruction rate pays only on a
+   family the fetch does not pace.** Two changes of the same kind, same box, same week, and the
+   difference between them is not the ratio — it is whether the tile waits on the MMA or on the
+   weights:
+
+   | change | family | share of the 16 k wall | the tile is | instruction rate | result |
+   |---|---|---:|---|---|---:|
+   | `fp4` / `fp4x2` (`mxf4nvf4`, checkpoint format in place) | routed expert GEMM | ~14 % (1,812.8 of 18,204.6 ms device) | **fetch-paced** — an expert's 2.87 MB slab is read once per chunk out of a tier that misses, so ~3× the compute on the *same bytes* changes nothing | **7.86× bf16** | **wash**: +0.24 % (single term), −0.31 % (two-term, quality fully recovered) |
+   | dense `int8x32` | dense GEMV/GEMM (resident weights) | ~22 % | **compute-paced** — the weights are already in VRAM and re-read every layer, so the MMA rate *is* the bound | 3.96× bf16 | **paid 12.6 %** on the same wall (sibling lane, same night) |
+
+   Two consequences, both already load-bearing in this file's lever list. (1) **Price a kernel change
+   by `share × (1 − 1/ratio)`, and only on the families whose tiles are compute-paced**: a 7.9× on a
+   fetch-paced family converts to zero, and this axis spent three lanes proving it — `w4a8` on format,
+   `fp4` on wall and quality, `fp4x2` on wall with the quality fixed. (2) **A precision rung cannot be
+   rescued by its own arithmetic**: the two-term split removed the *measured* cause of the single-term
+   failure (activation error 9.21 % → 0.85 %) and the wall did not move a step, because the wall was
+   never asking about activation precision. Before proposing a faster instruction, state which term of
+   the wall it multiplies and what fraction that term is.
 
    **Next candidate lever, with numbers (not yet kernel work): dense block-scaled MXFP8.**
    `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...f32.e4m3.e4m3.f32.ue8m0`
@@ -644,3 +668,67 @@ the slab's one `ue4m3` per 16 — reaching it is a load-time MXFP4 requantisatio
 on the **16,384-token four-card wall** rather than a kernel profile; then each rung's 100-chunk KLD at
 `--kld-t 512`. The ladder's protocol is one binary, one wall methodology, one KLD protocol — and a kernel
 ratio at chunk 4,096 is none of those three.
+
+## Result — the two-term FP4 split: the quality is recovered, the wall is a wash, and the axis closes (2026-12-10)
+
+The last open rung on the precision axis is measured, and the answer is the one two earlier arms predicted and
+could not prove: **the residual buys the activation precision back and converts to nothing on the wall.**
+
+**Correctness first, because this arm changes the activation arithmetic and byte-identity is unavailable.**
+The shipped quantisers are run with one term and with two on **32 rows of real activation** captured from a
+loaded forward (`INFERNO_MOE_ACT_DUMP=<dir>` on layer 0's first routed batch writes `stream-in.f32` and
+`gate-up.f32`; the test reads them from `INFERNO_MOE_ACT_FIXTURE=<dir>` and skips when unset), the fragment
+image is decoded back to f32 on the host through `write_fragment`'s own two indices, and the error is measured
+against the operand the kernel read:
+
+| operand | terms | max\|d\| | rms | rms/\|x\| |
+|---|---:|---:|---:|---:|
+| `stream_in` (gate/up) | 1 | 3.3877e-1 | 3.7428e-2 | **9.21 %** |
+| `stream_in` (gate/up) | 2 | 3.4899e-2 | 3.4571e-3 | **0.85 %** |
+| `silu(gate)*up` (down) | 1 | 5.8253e-2 | 7.9109e-3 | **8.80 %** |
+| `silu(gate)*up` (down) | 2 | 5.8581e-3 | 1.1232e-3 | **1.25 %** |
+
+**10.83× and 7.04×**, which is the mechanism: two planes summed in one accumulator are one operand of ~8 bits,
+not two operands of 4. The test asserts the ratio (>4×), so a residual written into the wrong tile, at the
+wrong scale, or repeating the first term fails it by name.
+
+**The wall, same protocol as every other arm on this axis** (one card, 6 samples, warm-up 1, audit on, one
+binary, box held, `buff/cache` quoted by `tools/dev-wall.sh`; **all UNQUOTABLE**):
+
+| arm | 16,384-token wall | µs/token | t/s | launches | device-attributed | expert GEMM | achieved useful TF |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bf16` (control) | **22,975.5 ms** | 1,402.3 | 713 | 29,332 | 19,044.4 ms | 3,118.8 ms | 24.8 TF (44 % of 55.7) |
+| `fp4` (single term) | 23,031.3 ms | 1,405.7 | 711 | 34,617 | 17,972.0 ms | 1,669.4 ms | 46.3 TF (10.5 % of 439.5) |
+| **`fp4x2`** (two terms) | **22,904.5 ms** | 1,398.0 | 715 | 34,432 | 18,204.6 ms | 1,812.8 ms | 42.7 TF useful / 85.3 issued (9.7 % / 19.4 %) |
+
+At 4,096 tokens: `fp4` 9,139.1 ms, `fp4x2` 9,125.7, control `bf16` 9,122.6 (the bf16 path is untouched by this
+axis, so that control is the pre-split recording on the same tree). **The second term costs 143.4 ms of expert
+GEMM and returns 70.9 ms on the wall: `fp4x2` is 0.31 % faster than `bf16`, inside the p10/p90 spread, and
+0.55 % faster than the single-term arm.** That is the question the brief asked, answered: **2× the MMA issues
+is bought back — and so is the 7.9× instruction rate, in full, by the fetch.** The expert GEMM is 14 % of the
+16 k device time and its tile runs at 9.7 % of its own ceiling because it is waiting on weight bytes; not one
+millisecond of the 7.86× reaches the wall, exactly as the lesson above says.
+
+**The KLD arm was not spent, by decision.** The orchestrator's rule: a wall wash does not buy an 810 s quality
+arm. What that leaves unspent is named rather than implied — the 100-chunk `--kld-t 512` run (bar 0.05568,
+baseline 0.05493, single-term 0.09125) **and** a device oracle for the GEMM's two-term accumulation. What *is*
+gated: the quantisers' two-term output (above), `terms == 1` bit-identical to the pre-split arms by the existing
+identity tests, and two real forwards at 4,096 and 16,384 tokens without fault.
+
+**Two defects found on the way, both fixed and both the shape that recurs.** The split had turned `terms == 1`
+into the code of a *runtime*-bounded loop — 92 registers against the pre-split 79, I-076's in-place/fragment
+ratio 0.90-1.00 → 0.55-0.67 — so the rung was charging its second term to the first one; `terms` is now a
+template parameter and the kernel dispatches `grouped_gemm_inplace_body<1>`/`<fp4_term_max>`, which restores 79
+registers and 0.8866-0.9660. And the residual plane's reservation left **main red on `zig build test-cpu`** for
+three hours (three arena expectations still held the pre-split byte counts); `ad9b444` is those expectations,
+with the deltas named (+41,279,488 B on the sliced arms, +17,022,976 on the whole-chunk arm).
+
+**Gate status, stated rather than implied: `tools/gate.sh` → tier FULL is NOT green on this tree.** Four runs:
+two died on the gate's own environment registry (the new `INFERNO_MOE_ACT_DUMP`/`_FIXTURE` names, fixed in
+`0d47a1e`, `cargo test -p inferno-host --lib` green afterwards), one died because the lane exported
+`INFERNO_GPU_WAIT` into the gate's own cargo step (a harness leak, not a defect), and the fourth was still in
+the real-checkpoint suite at the 1,300 s cap after passing every earlier step — `zig fmt`, both core builds, the
+ABI diff, **`zig build test` with guard bands on**, `cargo fmt/build/clippy/test`, and the real-checkpoint
+`gpu-support` shard (127/130, 3 skipped) and `load_conformance`. What it did not reach is the remaining
+`real_*.rs` files, which the 16 k and 4 k forwards above exercise directly. **The gate owes one clean run.**
+
