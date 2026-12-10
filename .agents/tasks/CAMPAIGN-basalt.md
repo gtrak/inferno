@@ -1203,3 +1203,27 @@ correlation (only at 16k, eviction-rate-shaped), and it was wrong — the correl
 size crossing a 62.5 MiB constant, which happens to be crossed by the same chunk size. A wall that
 moves at exactly one chunk size should be tested against **every** term that changes at that chunk
 size, not the most interesting one.
+
+## Basalt measured on THIS box — the anchors (2026-12-10)
+
+From `models/PACK-COMPARISON.md` (basalt's own report, 4x RTX 5060 Ti, our model) and our runs:
+
+| item | value |
+|---|---|
+| served flags | `--layer-split 9,21,35 --split-device 2,3,1 --resident-budget-gib 37 --prefill 16384 --spec 8 --short-read 64 --ple-io direct --kv fp16 --max-context 262144 --adapt-swaps 96 --resident-experts --suffix-draft 8` |
+| **pp16k (cold chunk)** | **2298 t/s** — *identical to our 16 k number* |
+| cold 147 k prompt | **4569 t/s** (`pp=146822/0c 32.1s`) |
+| cold 232 k prompt | **3882 t/s** (`pp=231897/0c 59.7s`) — the **average**; 5500 is the **tail peak** |
+| decode | **113.8-158.5 t/s** |
+| expert cache `hit=` | **89.5-96.9 %**, `pcie=0.0 %` (their console.py: `hit=expert cache, pcie=routed experts over PCIe`) |
+| quality | KLD mean **0.05568** — where our gate came from |
+| residency | `--resident-budget-gib 37` is **HOST DRAM** (`expert_source.cpp:1623` "keeps only the hottest experts in RAM"), plus `data/profiles/*.prof` pre-trained placement |
+
+**The asymmetry that matters:** they **accelerate** over a long prompt (2298 cold chunk -> 3882 average -> 5500 tail);
+we **decelerate** (2298 at 16 k -> 832 at 262 k). Same model, same fp16 KV, same box, same forced layer split.
+So the campaign's premise "6.6x behind" was wrong: **we are level on a cold chunk and lose only the context curve.**
+
+**Their architecture is three-level and ours is two:** VRAM pool (we have) / **DRAM tier 37 GiB, pinned,
+pre-assembled, profile-driven (we lack)** / checkpoint mapping (we have, assembled on demand at 2.84 GB/s).
+Our slab assembly is twelve host `@memcpy`s on ONE of 12 cores (`loaded.zig:4563`, pure extent copies —
+`SlabMeta`, `shard.zig:1101`), over a mapping with 4 KB pages (18.4 M faults = the 24.8 s).
