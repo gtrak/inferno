@@ -157,3 +157,18 @@ churn (fewer slices, fewer eviction rounds), and it is the reason to finish the 
 context", a default change rather than a tuning one); walk 512 at 65 k (voided, needs a quiet box); and the crossover
 for 1,024-vs-2,048 lies between 65 k and 262 k. **Unavailable:** walk 512 **refuses** at 262 k (`a device call or a
 kernel refused`), so the usable range has a measured floor — capture the bytes that explain it.
+
+## STOP TUNING THE WALK — it is a compensation, not a lever
+
+Measured at 262 k (timed chunk, chunk 16,384): walk 1,024 → **535 t/s**, 2,048 → **748**, **4,096 → 829 (peak)**,
+8,192 → 772, 16,384 → **555**. At 65 k: 1,024 → **1,736**, 2,048 → 750. At 16 k: 1,024 → **2,298**, 2,048 → 2,128.
+Walk 512 **refuses** at 262 k.
+
+**That peak is an artifact of the supply path, not a property of the hardware.** A demand-fetch tier starves the pool at
+certain working-set sizes, so the "best" walk is wherever the arena happens to leave enough slabs — which is exactly the
+quantity a working supply mechanism would change. **Any walk value we tune now is invalidated by the next supply fix.**
+
+**Therefore:** the default stays `walk 1,024` with `INFERNO_MICRO_BATCH` as the pin, no policy and no threshold is
+committed, and the 65 k walk-4,096 and ring-at-4,096 arms are **cancelled** — both existed only to pick a walk value.
+The real work is supply: **bulk sequential streaming (`stream_all_min`)** or the ring tested in the regime it was built
+for. Re-measure the walk *after* supply changes, once, and expect the peak to move or disappear.
