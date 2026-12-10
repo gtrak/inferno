@@ -4068,25 +4068,90 @@ pub const Model = struct {
                 "one expert's staging\n",
             .{ free, DeviceStaging.bytes(self.exec_model.config) },
         );
-        // The pinned cold cache (`INFERNO_PINNED_SLABS`, zero by default): one
-        // pinned, device-mapped allocation of that many slab strides, filled
-        // from the mapping on first use and reused across forwards, so a fetch
-        // that hits it copies out of pinned DRAM instead of assembling the slab
-        // out of the checkpoint's page cache again. Sized by the caller rather
-        // than by a heuristic: it is pinned RAM the box cannot get back, and a
-        // default nobody chose is a number nobody can attribute.
-        const pinned_slabs = multi.pinnedSlabCount() catch {
+        // The pinned DRAM arena: one pinned, device-mapped allocation of
+        // assembled slab images, filled from the mapping on first touch and
+        // reused across forwards, so a fetch that hits it copies out of pinned
+        // DRAM instead of reading the checkpoint's page cache and re-assembling
+        // the slab. Two ways to size it and **one** arena: `INFERNO_PINNED_SLABS`
+        // in slabs (the exact form every earlier measurement used) and
+        // `INFERNO_RESIDENT_GIB` in GiB of this process's host DRAM (the form an
+        // operator budgets in), and asking for both is refused rather than
+        // silently preferring one. Both are 0 by default: pinned RAM the box
+        // cannot get back, and a default nobody chose is a number nobody can
+        // attribute.
+        const slab_count = geometry.slab_count;
+        const pinned_request = multi.pinnedSlabCount() catch {
             std.debug.print(
                 "loaded: INFERNO_PINNED_SLABS must be 0..{d}\n",
                 .{multi.pinned_slabs_max},
             );
             return BindError.OutOfRange;
         };
-        if (pinned_slabs > 0) {
+        const resident_gib = multi.residentGibRequest() catch {
+            std.debug.print(
+                "loaded: INFERNO_RESIDENT_GIB must be 0..{d}\n",
+                .{multi.resident_gib_max},
+            );
+            return BindError.OutOfRange;
+        };
+        if (pinned_request > 0 and resident_gib > 0) {
+            std.debug.print(
+                "loaded: INFERNO_PINNED_SLABS and INFERNO_RESIDENT_GIB size the " ++
+                    "same pinned arena; unset one of them\n",
+                .{},
+            );
+            return BindError.OutOfRange;
+        } else {
+            assert(pinned_request == 0 or resident_gib == 0);
+        }
+        const pinned_slabs = if (resident_gib > 0) blk: {
+            // The budget is the **process's**, divided by the ranks running in
+            // it: the ranks are threads on this box's one 62 GB of DDR4, so a
+            // per-rank GiB would be four times the number the operator typed.
+            const derived = multi.residentSlabsFor(
+                resident_gib,
+                placement.rank_count,
+                stride,
+                slab_count,
+            ) catch {
+                std.debug.print(
+                    "loaded: {d} GiB is under one {d} B slab a rank across {d} ranks\n",
+                    .{ resident_gib, stride, placement.rank_count },
+                );
+                return BindError.OutOfRange;
+            };
+            std.debug.print(
+                "loaded: resident arena {d} GiB of host DRAM over {d} ranks = " ++
+                    "{d} B a rank = {d} slabs of {d} B ({d} of the tier's {d})\n",
+                .{
+                    resident_gib,
+                    placement.rank_count,
+                    (resident_gib * multi.gib_bytes) / placement.rank_count,
+                    derived,
+                    stride,
+                    derived,
+                    slab_count,
+                },
+            );
+            if (derived == slab_count) {
+                std.debug.print(
+                    "loaded: the requested arena holds this rank's whole tier " ++
+                        "({d} slabs); the rest of the budget is not spent\n",
+                    .{slab_count},
+                );
+            } else {
+                assert(derived < slab_count);
+            }
+            break :blk derived;
+        } else if (pinned_request > 0) blk: {
             std.debug.print(
                 "loaded: pinned cold cache asks for {d} slabs x {d} B = {d} B of host DRAM\n",
-                .{ pinned_slabs, stride, pinned_slabs * stride },
+                .{ pinned_request, stride, pinned_request * stride },
             );
+            break :blk pinned_request;
+        } else 0;
+        if (pinned_slabs > 0) {
+            assert(pinned_slabs <= multi.pinned_slabs_max);
         } else {
             assert(pinned_slabs == 0);
         }
@@ -6951,6 +7016,34 @@ pub const Model = struct {
                 return BindError.Driver;
             };
             multi.ExpertTier.printFetchAttribution(tier);
+            // **The arena's line, per rank and per forward.** Rank-tagged and
+            // unconditional on `INFERNO_FETCH_AUDIT`, because without a tag the
+            // four ranks' hit rates cannot be told apart (the load line prints
+            // in thread order, which is not rank order), and because the hit
+            // rate *is* the residency question the arena exists to answer. It
+            // prints only when the deployment has an arena, so the shipped path
+            // stays silent.
+            if (multi.ExpertTier.forwardCache(tier)) |arena| {
+                std.debug.print(
+                    "arena rank={d}: {d} slots x {d} B = {d} B pinned, " ++
+                        "{d} hits of {d} accesses ({d:.1} %), {d} fills ({d} evictions) " ++
+                        "in {d} ms of host assembly\n",
+                    .{
+                        self.rank,
+                        arena.slots,
+                        arena.stride_bytes,
+                        arena.arena_bytes,
+                        arena.hits,
+                        arena.hits + arena.misses,
+                        arena.hitRate() * 100.0,
+                        arena.misses,
+                        arena.evictions,
+                        arena.fill_ns / std.time.ns_per_ms,
+                    },
+                );
+            } else {
+                assert(tier.cache == null);
+            }
             // The ring's own counter, when it is on: how many of this forward's
             // slabs the walk never had to ask for behind time. Silence is the
             // shipped path, which is what makes a zero-depth arm's log

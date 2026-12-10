@@ -154,6 +154,37 @@ pub const Header = struct {
     }
 };
 
+/// Asks the kernel to back this mapping with transparent huge pages, unless
+/// `INFERNO_MAP_HUGEPAGE=off` says not to.
+///
+/// **Why a mapping needs asking.** This box runs `transparent_hugepage=enabled`
+/// with mode `[madvise]`, so a mapping nobody advises is 4 KiB pages and every
+/// first touch of a region is a minor fault. The expert tier is 70.47 GB, i.e.
+/// **18.4 M of them**, and the tier's cold path touches all of it: at ~1.3 us a
+/// fault that is ~24 s, which is the same 24 s the `SlabSource.fill` assembler
+/// measures for the whole tier at 2.84 GB/s. Whether that coincidence is causal
+/// is the measurement, not the argument - if the assembly rate does not move
+/// with the advice on, the fault theory is wrong and the number says so.
+///
+/// It changes no byte of what is read (the advice cannot alter file contents),
+/// so byte-identity is the control and not the risk. Failure is silent by
+/// design: an advisory that the kernel or the filesystem declines leaves the
+/// mapping exactly as it was, and a load must not fail over an optimisation.
+fn adviseHugePages(map: []align(std.heap.page_size_min) u8) void {
+    assert(map.len > 0);
+    assert(@intFromPtr(map.ptr) % std.heap.page_size_min == 0);
+
+    if (std.posix.getenv("INFERNO_MAP_HUGEPAGE")) |text| {
+        if (std.mem.eql(u8, text, "off")) return;
+    }
+    std.posix.madvise(map.ptr, map.len, std.posix.MADV.HUGEPAGE) catch |err| {
+        std.log.warn(
+            "safetensors: MADV_HUGEPAGE declined for a {d} B mapping: {s}",
+            .{ map.len, @errorName(err) },
+        );
+    };
+}
+
 /// A mapped safetensors file. `map` owns the mapping; `bytes` views it.
 pub const File = struct {
     path: []const u8,
@@ -201,6 +232,7 @@ pub const File = struct {
             0,
         );
         errdefer std.posix.munmap(map);
+        adviseHugePages(map);
 
         const file = File{
             .path = path,

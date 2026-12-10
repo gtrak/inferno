@@ -329,6 +329,17 @@ pub fn build(b: *std.Build) !void {
     for (single_device_runs) |run| {
         run_multi_tests.step.dependOn(&run.step);
     }
+    // The quad-rank group's own entry point: `model.multi.` and
+    // `model.collective.` are the tests a residency or tier change has to see
+    // (the pinned arena's fill pool and its LRU are tested there), and in `test`
+    // they run only after every shard, including the ones that are slow. A lane
+    // editing the tier wants them on their own, the same way `test-moe` gives
+    // the MoE lane its own.
+    const multi_step = b.step(
+        "test-multi-ranks",
+        "Run the quad-rank tests: model.multi. and model.collective.",
+    );
+    multi_step.dependOn(&run_multi_tests.step);
 
     // The probe binary ENUMERATES all four devices, so it cannot be pinned to one: it runs
     // after the single-device shards, alongside the multi-rank group.

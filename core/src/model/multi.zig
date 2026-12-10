@@ -430,11 +430,105 @@ pub fn pinnedSlabCount() !u32 {
     return value;
 }
 
+/// `INFERNO_RESIDENT_GIB`: the pinned DRAM arena, in **GiB of this process's
+/// host DRAM**, zero (off) by default.
+///
+/// It is the same arena `INFERNO_PINNED_SLABS` sizes, stated in the unit an
+/// operator budgets in: the box has 62 GB of DDR4 for four ranks and a 132 GB
+/// checkpoint mapping whose page cache the arena competes with, so the number
+/// that has to be chosen is a byte budget and not a slab count. Deriving the
+/// count is where a hand conversion goes wrong - a slab stride is 2,768,384 B,
+/// so 37 GiB is 4,300 slabs a rank and not 13,600 - so the derivation is here,
+/// once, and it prints what it derived.
+///
+/// **The budget is the process's, divided by the ranks in it**, because the
+/// ranks are threads in one process on one box: a per-rank GiB would be four
+/// times the number the operator typed. The division is deliberate and it is
+/// the one thing about this flag a reader could get wrong, so
+/// `residentSlabsFor` takes it as an argument and the load line prints both
+/// sides.
+pub const resident_gib_max: u64 = 60;
+pub const gib_bytes: u64 = 1 << 30;
+
+pub fn residentGibRequest() error{ResidentGibInvalid}!u64 {
+    const text = std.posix.getenv("INFERNO_RESIDENT_GIB") orelse return 0;
+    const value = std.fmt.parseInt(u64, text, 10) catch
+        return error.ResidentGibInvalid;
+    if (value > resident_gib_max) {
+        return error.ResidentGibInvalid;
+    } else {
+        assert(value <= resident_gib_max);
+    }
+    return value;
+}
+
+/// Slabs one rank's share of a **per-process** GiB budget buys: the budget
+/// divided by the ranks, floored to whole slab strides, clamped to the tier's
+/// own slab count (an arena wider than the tier can only hold the tier) and to
+/// `pinned_slabs_max`.
+///
+/// A nonzero budget that floors to zero slabs is a refusal and not a silent
+/// zero: an arena nobody got is a measurement of no arena, reported as one.
+pub fn residentSlabsFor(
+    gib: u64,
+    ranks: u32,
+    stride_bytes: u64,
+    slab_count: u32,
+) error{ResidentGibTooSmall}!u32 {
+    assert(stride_bytes > 0);
+    assert(ranks > 0);
+    assert(slab_count > 0);
+
+    if (gib == 0) {
+        return 0;
+    } else {
+        assert(gib > 0);
+    }
+    const per_rank_bytes = (gib * gib_bytes) / ranks;
+    const slots = per_rank_bytes / stride_bytes;
+    if (slots == 0) {
+        return error.ResidentGibTooSmall;
+    } else {
+        assert(slots > 0);
+    }
+    const tier_bound = @min(slab_count, pinned_slabs_max);
+    const bounded = @min(slots, @as(u64, tier_bound));
+    assert(bounded > 0 and bounded <= tier_bound);
+    return @intCast(bounded);
+}
+
+/// Workers one rank's slab assembler runs, and the ceiling on them.
+///
+/// `SlabSource.fill` is twelve independent extent copies per slab with no
+/// dependency between slabs, so the unit of parallelism is the **slab** and
+/// never one slab's twelve records: a slab is 2.77 MB (~1 ms), where splitting
+/// its records would cost more in dispatch than it saves. Four ranks run
+/// concurrently in this process on a 12-core box, so the per-rank count is the
+/// cores divided by the ranks; a deployment that separated the ranks would want
+/// a different number and must change this constant rather than add a knob.
+pub const slab_fill_workers_max: u32 = 4;
+pub const slab_fill_workers: u32 = 3;
+/// Slabs one fill window reserves before it dispatches: bounded so the pool's
+/// scratch is a fixed array rather than an allocation, and wide enough to cover
+/// a stream's 64-slab issue and a demand batch in one window.
+pub const slab_fill_batch_max: u32 = 64;
+
 /// One cache access: the slot that now holds `address`, and whether this access
 /// had to fill it.
 pub const PinnedAcquire = struct {
     slot: u32,
     filled: bool,
+};
+
+/// One slot a fill window has taken but not yet published: `acquire`'s work
+/// split into the part that must be serial (choosing and clearing the victim,
+/// waiting for its last reader) and the part that may run on any thread (the
+/// assembly memcpy). See `PinnedColdCache.reserve`.
+pub const PinnedReservation = struct {
+    slot: u32,
+    /// What the slot held before this reservation, `SlabAddress.none` if it was
+    /// untouched. Kept so a failed fill can put it back.`
+    displaced: SlabAddress,
 };
 
 /// The cold side's pinned per-slab cache: one **device-mapped** host
@@ -691,26 +785,88 @@ pub const PinnedColdCache = struct {
         assert(cache.slot_count > 0);
         assert(cache.slot_of_slab.len == cache.geometry.slab_count);
 
-        const held = cache.slot_of_slab[address.index()];
+        const held = cache.hold(address);
         if (held != no_slot) {
-            assert(held < cache.slot_count);
-            assert(cache.slab_of_slot[held] == address);
-            cache.touch(held);
-            cache.hits += 1;
             return .{ .slot = held, .filled = false };
         } else {
             assert(held == no_slot);
         }
+        const reservation = try cache.reserve(address);
+        var timer = std.time.Timer.start() catch
+            return SwapError.bookkeeping_inconsistent;
+        cache.fillReserved(reservation, address) catch |err| {
+            cache.release(reservation);
+            return err;
+        };
+        cache.fill_ns += timer.read();
+        cache.commit(reservation, address);
+        assert(cache.slab_of_slot[reservation.slot] == address);
+        return .{ .slot = reservation.slot, .filled = true };
+    }
+
+    /// The slot holding `address` and `no_slot` otherwise, **without** counting
+    /// an access: a fill window asks whether it has work to do, and that
+    /// question is not a hit. If it counted, every slab would be probed twice
+    /// per move (once here, once by the copy's `acquire`) and a fully resident
+    /// arena would report a rate against a doubled denominator.
+    fn peek(cache: *PinnedColdCache, address: SlabAddress) u32 {
+        assert(address.inside(cache.geometry.slab_count));
+        assert(cache.slot_of_slab.len == cache.geometry.slab_count);
+
+        const held = cache.slot_of_slab[address.index()];
+        if (held == no_slot) {
+            return no_slot;
+        } else {
+            assert(held < cache.slot_count);
+        }
+        assert(cache.slab_of_slot[held] == address);
+        return held;
+    }
+
+    /// The slot holding `address` and `no_slot` otherwise, touching it as an
+    /// access. One hit is one access, which is what `hitRate` divides.
+    fn hold(cache: *PinnedColdCache, address: SlabAddress) u32 {
+        assert(address.inside(cache.geometry.slab_count));
+        assert(cache.slot_of_slab.len == cache.geometry.slab_count);
+
+        const held = cache.slot_of_slab[address.index()];
+        if (held == no_slot) {
+            return no_slot;
+        } else {
+            assert(held < cache.slot_count);
+        }
+        assert(cache.slab_of_slot[held] == address);
+        cache.touch(held);
+        cache.hits += 1;
+        return held;
+    }
+
+    /// Takes the slot `address` will be filled into and clears its old
+    /// occupant, or returns null when the address is already resident.
+    ///
+    /// The serial half of a fill: the victim choice is an LRU decision over the
+    /// chain and the wait is for the copy that last read the slot, and neither
+    /// may run beside another reservation. The assembly itself is not here - it
+    /// is `fillReserved`, which may run on any thread - and a reservation is
+    /// invisible to `slot_of_slab` until it is committed, so a fill window that
+    /// fails part-way leaves no half-published slot.
+    pub fn reserve(
+        cache: *PinnedColdCache,
+        address: SlabAddress,
+    ) !PinnedReservation {
+        assert(address.inside(cache.geometry.slab_count));
+        assert(cache.slot_count > 0);
+
+        // The caller has established the address is not resident (`hold`
+        // returns `no_slot`); reserving over a resident slot would drop a live
+        // mapping and leave the slab counted twice.
+        assert(cache.slot_of_slab[address.index()] == no_slot);
         const slot = cache.takeSlot();
         // Rule: a slot is refilled only after the copy that last read it
         // landed. The victim of an LRU walk was read long ago in the steady
         // state, so this is a no-op there and a real wait only when the cache
         // is smaller than the working set.
         try cache.awaitSlot(slot);
-        var timer = std.time.Timer.start() catch
-            return SwapError.bookkeeping_inconsistent;
-        try cache.source.fill(cache.source.user, address, cache.hostBytes(slot));
-        cache.fill_ns += timer.read();
         const displaced = cache.slab_of_slot[slot];
         if (displaced != SlabAddress.none) {
             assert(cache.slot_of_slab[displaced.index()] == slot);
@@ -720,12 +876,190 @@ pub const PinnedColdCache = struct {
         } else {
             assert(cache.used <= cache.slot_count);
         }
-        cache.slab_of_slot[slot] = address;
-        cache.slot_of_slab[address.index()] = slot;
-        cache.pushHead(slot);
+        cache.slab_of_slot[slot] = SlabAddress.none;
+        assert(cache.slab_of_slot[slot] == SlabAddress.none);
+        return .{ .slot = slot, .displaced = displaced };
+    }
+
+    /// Assembles `address` into a reserved slot's bytes. Usable from any thread:
+    /// the destination is this reservation's own slot and the source is the
+    /// checkpoint mapping, which is read-only.
+    pub fn fillReserved(
+        cache: *PinnedColdCache,
+        reservation: PinnedReservation,
+        address: SlabAddress,
+    ) !void {
+        assert(address.inside(cache.geometry.slab_count));
+        assert(reservation.slot < cache.slot_count);
+
+        assert(cache.slab_of_slot[reservation.slot] == SlabAddress.none);
+        try cache.source.fill(
+            cache.source.user,
+            address,
+            cache.hostBytes(reservation.slot),
+        );
+    }
+
+    /// Publishes a filled reservation: the address is resident from here and the
+    /// slot is the most recently used one.
+    pub fn commit(
+        cache: *PinnedColdCache,
+        reservation: PinnedReservation,
+        address: SlabAddress,
+    ) void {
+        assert(address.inside(cache.geometry.slab_count));
+        assert(reservation.slot < cache.slot_count);
+
+        assert(cache.slab_of_slot[reservation.slot] == SlabAddress.none);
+        assert(cache.slot_of_slab[address.index()] == no_slot);
+        cache.slab_of_slot[reservation.slot] = address;
+        cache.slot_of_slab[address.index()] = reservation.slot;
+        cache.pushHead(reservation.slot);
         cache.misses += 1;
-        assert(cache.slab_of_slot[slot] == address);
-        return .{ .slot = slot, .filled = true };
+        assert(cache.slab_of_slot[reservation.slot] == address);
+    }
+
+    /// Undoes a reservation whose fill failed: the displaced slab is resident
+    /// again where it was, and a slot taken for the first time is returned to
+    /// the untouched region so the next fill uses it rather than leaking it.
+    /// Only a failed assembly reaches this, and a failed assembly fails the
+    /// forward.
+    fn release(cache: *PinnedColdCache, reservation: PinnedReservation) void {
+        assert(reservation.slot < cache.slot_count);
+        assert(cache.slab_of_slot[reservation.slot] == SlabAddress.none);
+
+        if (reservation.displaced != SlabAddress.none) {
+            assert(cache.slot_of_slab[reservation.displaced.index()] == no_slot);
+            cache.slab_of_slot[reservation.slot] = reservation.displaced;
+            cache.slot_of_slab[reservation.displaced.index()] = reservation.slot;
+            cache.pushHead(reservation.slot);
+            cache.evictions -= 1;
+        } else if (cache.used > 0 and cache.used - 1 == reservation.slot) {
+            cache.used -= 1;
+        } else {
+            assert(cache.used == cache.slot_count);
+        }
+    }
+
+    /// Fills every one of `addresses` that is not resident, **assembling them
+    /// concurrently across slabs** when a pool is running and serially when it
+    /// is not.
+    ///
+    /// This is the difference between paying the assembly once per slab and
+    /// paying it once per slab per walk: the reservation is serial (one LRU
+    /// decision each, in caller order), the fill is not, and the commit is in
+    /// reservation order so the hit rate a caller then observes is independent
+    /// of which worker finished first.
+    ///
+    /// Windows are `slab_fill_batch_max` wide and a window is fully committed
+    /// before the next reserves, so no slot is ever reserved twice in one call.
+    /// An address repeated inside a window is skipped the second time: the
+    /// second reservation would take a second slot for one slab.
+    pub fn prefill(
+        cache: *PinnedColdCache,
+        addresses: []const SlabAddress,
+        pool: ?*SlabFillPool,
+    ) !void {
+        assert(cache.slot_count > 0);
+        assert(addresses.len <= std.math.maxInt(u32));
+
+        // A window never reserves more slabs than the cache has slots: past
+        // that point `takeSlot` would be asked for a victim from an empty chain,
+        // because every slot is already reserved and unchained by this window.
+        // A batch wider than the arena therefore takes several windows, each of
+        // which evicts the last.
+        const window_max: usize = @min(slab_fill_batch_max, cache.slot_count);
+        assert(window_max > 0);
+        var window: usize = 0;
+        while (window < addresses.len) {
+            const remaining = addresses.len - window;
+            const width: usize = @min(remaining, window_max);
+            assert(width > 0);
+            try cache.prefillWindow(addresses[window..][0..width], pool);
+            window += width;
+        }
+        assert(window == addresses.len);
+    }
+
+    /// One window: reserve serially, fill (concurrently when a pool is running),
+    /// commit in reservation order. `reservations[i]` is the slot `pending[i]`
+    /// is assembled into, which is why the two arrays are kept side by side - a
+    /// slot number is not an address, and reading one as the other is how a slab
+    /// gets filled with another expert's weights.
+    fn prefillWindow(
+        cache: *PinnedColdCache,
+        addresses: []const SlabAddress,
+        pool: ?*SlabFillPool,
+    ) !void {
+        assert(addresses.len > 0);
+        assert(addresses.len <= slab_fill_batch_max);
+
+        var pending: [slab_fill_batch_max]SlabAddress = undefined;
+        var reservations: [slab_fill_batch_max]PinnedReservation = undefined;
+        var width: u32 = 0;
+        for (addresses, 0..) |address, index| {
+            assert(address.inside(cache.geometry.slab_count));
+            if (repeatedBefore(addresses[0..index], address)) continue;
+            if (cache.peek(address) != no_slot) continue;
+            const reservation = try cache.reserve(address);
+            assert(width < slab_fill_batch_max);
+            pending[width] = address;
+            reservations[width] = reservation;
+            width += 1;
+        }
+        if (width == 0) return;
+        assert(width <= slab_fill_batch_max);
+        var timer = std.time.Timer.start() catch
+            return SwapError.bookkeeping_inconsistent;
+        if (pool) |slab_pool| {
+            slab_pool.fill(cache, pending[0..width], reservations[0..width]) catch |err| {
+                cache.fill_ns += timer.read();
+                cache.releaseAll(reservations[0..width]);
+                return err;
+            };
+        } else {
+            var at: u32 = 0;
+            while (at < width) : (at += 1) {
+                cache.fillReserved(reservations[at], pending[at]) catch |err| {
+                    while (at < width) : (at += 1) {
+                        cache.release(reservations[at]);
+                    }
+                    cache.fill_ns += timer.read();
+                    return err;
+                };
+            }
+        }
+        cache.fill_ns += timer.read();
+        var committed: u32 = 0;
+        while (committed < width) : (committed += 1) {
+            cache.commit(reservations[committed], pending[committed]);
+        }
+        assert(committed == width);
+    }
+
+    /// Releases a window's reservations after a failed fill, in reverse order so
+    /// a slot taken from the untouched region is given back last.
+    fn releaseAll(cache: *PinnedColdCache, reservations: []const PinnedReservation) void {
+        assert(reservations.len > 0);
+        assert(reservations.len <= slab_fill_batch_max);
+
+        var at = reservations.len;
+        while (at > 0) {
+            at -= 1;
+            cache.release(reservations[at]);
+        }
+    }
+
+    /// Whether `address` already appears in `earlier`: a duplicate inside one
+    /// window would take a second slot for one slab and leak the first.
+    fn repeatedBefore(earlier: []const SlabAddress, address: SlabAddress) bool {
+        assert(earlier.len <= slab_fill_batch_max);
+        assert(address != SlabAddress.none);
+
+        for (earlier) |seen| {
+            if (seen.index() == address.index()) return true;
+        }
+        return false;
     }
 
     /// The slot one miss fills: an untouched slot first, so a cache that is not
@@ -799,6 +1133,191 @@ pub const PinnedColdCache = struct {
         cache.previous[slot] = no_slot;
         cache.next[slot] = no_slot;
         assert(cache.next[slot] == no_slot);
+    }
+};
+
+/// The slab assembler's worker pool: fixed threads, one fill window at a time,
+/// every worker taking slabs from a shared cursor.
+///
+/// **What it is for.** `SlabSource.fill` runs at 2.84 GB/s on one thread, and a
+/// streamed walk's assembly is 86 % of its forward (`stream-regime-b.md` §3).
+/// The work is twelve independent extent copies per slab with no dependency
+/// between slabs, so one thread is leaving eleven of this box's twelve cores
+/// idle. This pool is the eleven, applied at the only granularity that scales:
+/// whole slabs, so each job is a ~1 ms memcpy of 2.77 MB.
+///
+/// **Why it cannot deadlock against the fill path.** The GPU-facing half of a
+/// fill - choosing the victim and waiting for the copy that last read the slot
+/// (`PinnedColdCache.reserve`) - runs on the **dispatching** thread and has
+/// already finished for every slot in the window before a worker is woken. A
+/// worker therefore only ever runs the host memcpy, never waits on a copy, and
+/// so cannot be blocked on a job queued behind it. The dispatching thread waits
+/// only for workers that are already filling.
+///
+/// **Bounded by construction:** a window is at most `slab_fill_batch_max`
+/// slabs, the job tables are fixed arrays in this struct, and nothing is
+/// allocated after `create`.
+pub const SlabFillPool = struct {
+    workers: [slab_fill_workers_max]std.Thread = undefined,
+    worker_count: u32,
+    mutex: std.Thread.Mutex = .{},
+    start: std.Thread.Condition = .{},
+    done: std.Thread.Condition = .{},
+    epoch: u64 = 0,
+    finished: u32 = 0,
+    stopped: bool = false,
+    /// The next job's index: shared, so a slow slab does not idle the others.
+    cursor: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Fills that failed. A window with any failure is reported to the
+    /// dispatcher as one error after every worker has left the window, so a
+    /// partial window is never published.
+    failures: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The window being filled: `pending[i]` is assembled into slot `slots[i]`.
+    /// Written by the dispatching thread before the epoch is published.
+    pending: [slab_fill_batch_max]SlabAddress =
+        [_]SlabAddress{SlabAddress.none} ** slab_fill_batch_max,
+    slots: [slab_fill_batch_max]u32 = [_]u32{no_slot} ** slab_fill_batch_max,
+    width: u32 = 0,
+    /// The cache this window belongs to, for the duration of one `fill` call.
+    /// The pool is heap allocated and outlived by the cache, which is the
+    /// order `ExpertTier.deinit` destroys them in.
+    cache: ?*PinnedColdCache = null,
+
+    /// Starts `worker_count` workers. Heap allocated, because the workers hold a
+    /// pointer to it: a pool that moved would leave them writing to freed
+    /// memory.
+    pub fn create(
+        allocator: std.mem.Allocator,
+        worker_count: u32,
+    ) !*SlabFillPool {
+        assert(worker_count > 0);
+        assert(worker_count <= slab_fill_workers_max);
+
+        const pool = try allocator.create(SlabFillPool);
+        errdefer allocator.destroy(pool);
+        pool.* = .{ .worker_count = 0 };
+        while (pool.worker_count < worker_count) {
+            pool.workers[pool.worker_count] = try std.Thread.spawn(
+                .{},
+                worker,
+                .{pool},
+            );
+            pool.worker_count += 1;
+        }
+        assert(pool.worker_count == worker_count);
+        return pool;
+    }
+
+    pub fn destroy(pool: *SlabFillPool, allocator: std.mem.Allocator) void {
+        assert(pool.worker_count > 0);
+        assert(pool.stopped == false);
+
+        const count = pool.worker_count;
+        pool.mutex.lock();
+        pool.stopped = true;
+        pool.start.broadcast();
+        pool.mutex.unlock();
+        for (pool.workers[0..count]) |handle| {
+            handle.join();
+        }
+        allocator.destroy(pool);
+    }
+
+    /// Assembles a window: `pending[i]` into `reservations[i]`'s slot, on up to
+    /// `worker_count` threads. Returns after every job has been attempted, and
+    /// returns an error if any of them failed - never a half-filled window that
+    /// the caller would publish as resident.
+    pub fn fill(
+        pool: *SlabFillPool,
+        cache: *PinnedColdCache,
+        pending: []const SlabAddress,
+        reservations: []const PinnedReservation,
+    ) !void {
+        assert(pending.len > 0);
+        assert(pending.len == reservations.len);
+        assert(pending.len <= slab_fill_batch_max);
+
+        if (pending.len == 1) {
+            // One slab is not worth three wakeups: the dispatching thread's own
+            // memcpy is the whole of it.
+            return cache.fillReserved(reservations[0], pending[0]);
+        } else {
+            assert(pending.len > 1);
+        }
+        pool.mutex.lock();
+        var at: usize = 0;
+        while (at < pending.len) : (at += 1) {
+            pool.pending[at] = pending[at];
+            pool.slots[at] = reservations[at].slot;
+        }
+        pool.width = @intCast(pending.len);
+        pool.cache = cache;
+        pool.cursor.store(0, .monotonic);
+        pool.failures.store(0, .monotonic);
+        pool.finished = 0;
+        pool.epoch +%= 1;
+        pool.start.broadcast();
+        while (pool.finished < pool.worker_count) {
+            pool.done.wait(&pool.mutex);
+        }
+        const failed = pool.failures.load(.monotonic);
+        pool.cache = null;
+        pool.width = 0;
+        pool.mutex.unlock();
+        if (failed > 0) {
+            return SwapError.slab_not_loaded;
+        } else {
+            assert(failed == 0);
+        }
+    }
+
+    /// One worker: waits for a window, fills from the shared cursor until it is
+    /// empty, then reports itself finished. It holds the mutex only around the
+    /// two condition variables' own state, never across a fill.
+    fn worker(pool: *SlabFillPool) void {
+        assert(pool.worker_count > 0);
+        assert(pool.width <= slab_fill_batch_max);
+
+        while (true) {
+            pool.mutex.lock();
+            const epoch = pool.epoch;
+            while (!pool.stopped and pool.epoch == epoch) {
+                pool.start.wait(&pool.mutex);
+            }
+            const stopped = pool.stopped;
+            pool.mutex.unlock();
+            if (stopped) return;
+            fillWindow(pool);
+            pool.mutex.lock();
+            pool.finished += 1;
+            pool.done.signal();
+            pool.mutex.unlock();
+        }
+    }
+
+    /// The shared-cursor loop: each worker claims the next index and assembles
+    /// that slab, so eleven workers on a window of eleven slabs do eleven
+    /// memcpys at once rather than one each per round.
+    fn fillWindow(pool: *SlabFillPool) void {
+        assert(pool.width > 0);
+        assert(pool.cache != null);
+
+        const cache = pool.cache.?;
+        const width = pool.width;
+        assert(width <= slab_fill_batch_max);
+        while (true) {
+            const index = pool.cursor.fetchAdd(1, .monotonic);
+            if (index >= width) return;
+            assert(index < slab_fill_batch_max);
+            const address = pool.pending[index];
+            const reservation = PinnedReservation{
+                .slot = pool.slots[index],
+                .displaced = SlabAddress.none,
+            };
+            cache.fillReserved(reservation, address) catch {
+                _ = pool.failures.fetchAdd(1, .monotonic);
+            };
+        }
     }
 };
 
@@ -2121,6 +2640,46 @@ pub fn bounceCountFor(ring_depth: u32) usize {
 /// they are the policy's own arithmetic and not a reconstruction.
 /// `evictions_in_window + evictions_out_of_window` is every eviction the
 /// forward planned, and `hits + misses` is every slab its routes named.
+/// The arena's cumulative counters at one instant. `forwardCache` differences
+/// the live ones against these, which is how a cumulative store reports one
+/// forward's hit rate.
+pub const CacheMarks = struct {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    fill_ns: u64 = 0,
+};
+
+/// One forward's view of the pinned DRAM arena: hits and misses differenced
+/// against the marks `beginFetchAttribution` left, and the fill time it paid.
+///
+/// Cumulative counters are the wrong shape for the question the arena answers -
+/// "is the tier resident yet" - because a store that outlives the forward reads
+/// as a 100 % hit rate from the second chunk on whether or not it is working.
+/// Per forward, the hit rate is the residency and the fill time is the price of
+/// the first touch, and a curve over chunks is both of them in order.
+pub const CacheWindow = struct {
+    slots: u32,
+    stride_bytes: u64,
+    arena_bytes: u64,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    fill_ns: u64,
+
+    pub fn hitRate(self: CacheWindow) f64 {
+        const total = self.hits + self.misses;
+        if (total == 0) {
+            assert(self.hits == 0);
+            return 0.0;
+        } else {
+            assert(total > 0);
+        }
+        return @as(f64, @floatFromInt(self.hits)) /
+            @as(f64, @floatFromInt(total));
+    }
+};
+
 pub const PoolWindow = struct {
     routes: u32,
     hits: u64,
@@ -2248,6 +2807,11 @@ pub const ExpertTier = struct {
     /// slab instead of once per fetch. Null is the mapping-backed tier, which is
     /// the default and what every number before this arm was measured on.
     cache: ?PinnedColdCache,
+    /// The threads that assemble a fill window's slabs concurrently, when the
+    /// deployment also has a pinned cache to assemble them into. Null means
+    /// every fill runs on the caller, which is the path that existed before the
+    /// pool and stays the fallback when a thread cannot be started.
+    fill_pool: ?*SlabFillPool,
     /// Cold slabs assembled from the mapping since init, and the CPU wall time
     /// those assemblies took. Reported, never gated: it is the decode-critical
     /// cost of the shape (one 12-record memcpy per cold slab).
@@ -2325,6 +2889,9 @@ pub const ExpertTier = struct {
     /// I-087's policy counters at the last `beginFetchAttribution`, so the
     /// printed eviction table is one forward's and not the process's.
     window_marks: PoolWindow,
+    /// The arena's counters at the last `beginFetchAttribution`: `forwardCache`
+    /// differences them, so the hit rate a report quotes is one forward's.
+    cache_marks: CacheMarks,
     /// The timing ring (`FetchTiming`) and the batch whose `need` has not been
     /// recorded yet.
     fetch_timings: [fetch_timing_slots]FetchTiming,
@@ -2383,6 +2950,8 @@ pub const ExpertTier = struct {
         try tier.initPipeline(stream, host_slot_count, bounces_per_lane, false);
         errdefer tier.deinitPipeline();
         tier.source = null;
+        tier.cache = null;
+        tier.fill_pool = null;
         tier.swap = try SwapSet.init(
             allocator,
             geometry,
@@ -2391,6 +2960,7 @@ pub const ExpertTier = struct {
         );
         tier.swap.enableWindow(try poolWindowRoutes());
         tier.window_marks = tier.poolWindow();
+        tier.cache_marks = .{};
         assert(tier.pool.bytes >= device_bytes);
         return tier;
     }
@@ -2499,6 +3069,7 @@ pub const ExpertTier = struct {
         );
         tier.swap.enableWindow(try poolWindowRoutes());
         tier.window_marks = tier.poolWindow();
+        tier.cache_marks = .{};
         if (pinned_slabs > 0) {
             assert(tier.cache == null);
             assert(host_slot_count == 0);
@@ -2508,8 +3079,23 @@ pub const ExpertTier = struct {
                 pinned_slabs,
                 source.?,
             );
+            // The assembler's workers. A pool that cannot be started is not a
+            // refusal: the cache's own `prefill` fills serially when there is
+            // no pool, which is the path every number before this one took, so
+            // a box out of threads loses the speed-up and not the forwards.
+            tier.fill_pool = SlabFillPool.create(
+                allocator,
+                slab_fill_workers,
+            ) catch |err| blk: {
+                std.log.warn(
+                    "tier: slab fill pool unavailable ({s}); assembling serially",
+                    .{@errorName(err)},
+                );
+                break :blk null;
+            };
         } else {
             assert(tier.cache == null);
+            assert(tier.fill_pool == null);
         }
         // The arena's slabs are admitted by the caller, which is the only
         // place that knows how a slab address maps onto the loader's slot
@@ -2839,6 +3425,14 @@ pub const ExpertTier = struct {
 
         tier.swap.deinit(allocator);
         tier.deinitPipeline();
+        // The pool first: its workers write into the cache's slots, so the
+        // threads must be joined before the arena they write to is freed.
+        if (tier.fill_pool) |pool| {
+            pool.destroy(allocator);
+            tier.fill_pool = null;
+        } else {
+            assert(tier.fill_pool == null);
+        }
         if (tier.cache) |*cache| {
             cache.deinit(allocator);
             tier.cache = null;
@@ -3294,6 +3888,52 @@ pub const ExpertTier = struct {
     /// added to that layer's row of the per-forward timeline (`LayerFetch`).
     /// `no_layer` is a caller outside a layer walk; its batches are timed into
     /// the forward's totals and into no row.
+    /// Assembles every slab this batch will copy into the pinned arena, before
+    /// the batch's copies are issued. `moves` is walked in windows of
+    /// `slab_fill_batch_max` because the address scratch is a fixed array: the
+    /// batch a stream issues is 64 slabs and a demand batch is one route step,
+    /// so a window covers both and a caller with more simply takes more
+    /// windows.
+    ///
+    /// The fill time and the number of slabs assembled are charged to the tier
+    /// and to this layer, exactly where the issue loop's own misses used to
+    /// charge them, so `assemble_ns` and the layer table mean the same thing
+    /// whichever half paid it.
+    fn prefillCache(
+        tier: *ExpertTier,
+        moves: []const Move,
+        row: ?*LayerFetch,
+    ) TierError!void {
+        assert(moves.len > 0);
+        assert(tier.cache != null);
+
+        const cache = &tier.cache.?;
+        const fill_before = cache.fill_ns;
+        const misses_before = cache.misses;
+        var addresses: [slab_fill_batch_max]SlabAddress = undefined;
+        var window: usize = 0;
+        while (window < moves.len) {
+            const width: usize = @min(moves.len - window, slab_fill_batch_max);
+            assert(width > 0);
+            for (moves[window..][0..width], 0..) |move, at| {
+                addresses[at] = move.fetch_slab;
+            }
+            cache.prefill(addresses[0..width], tier.fill_pool) catch
+                return SwapError.slab_not_loaded;
+            window += width;
+        }
+        assert(window == moves.len);
+        const filled_ns = cache.fill_ns - fill_before;
+        if (filled_ns > 0) {
+            tier.assemble_ns += filled_ns;
+            if (row) |layer_row| layer_row.assemble_ns += filled_ns;
+        } else {
+            assert(filled_ns == 0);
+        }
+        const assembled = cache.misses - misses_before;
+        tier.assembled_fetches += assembled;
+    }
+
     pub fn prefetch(
         tier: *ExpertTier,
         moves: []Move,
@@ -3329,6 +3969,24 @@ pub const ExpertTier = struct {
             layer_row.moves += @intCast(moves.len);
         } else {
             assert(layer == no_layer);
+        }
+        // **The pinned cache's fills are issued before any copy, and on every
+        // core.** A batch's misses are host memcpys out of the checkpoint
+        // mapping with no dependency on each other, so paying them one at a
+        // time in the issue loop below is what made a streamed walk 23.90 s of
+        // assembly against 24.25 s of copy (`stream-regime-b.md` §3). They are
+        // paid here instead: reserve serially, assemble concurrently, then let
+        // the loop below find every slab resident, so its `acquire` is a hit
+        // and costs the host one array probe.
+        //
+        // The cost of that ordering is stated rather than hidden: the batch's
+        // first copy now waits for the whole window's assembly instead of one
+        // slab's. It is a fact of the first chunk only, because a slab already
+        // assembled into the arena is filled once and never again.
+        if (tier.cache != null) {
+            try tier.prefillCache(moves, row);
+        } else {
+            assert(tier.cache == null);
         }
         for (moves, 0..) |*move, index| {
             // **A stream rotates its lanes globally; the shipped paths rotate
@@ -3934,6 +4592,38 @@ pub const ExpertTier = struct {
         tier.attribution_span_mark = tier.fetch_span_ns;
         tier.attribution_batch_mark = tier.fetch_batches_timed;
         tier.window_marks = tier.poolWindow();
+        if (tier.cache) |cache| {
+            tier.cache_marks = .{
+                .hits = cache.hits,
+                .misses = cache.misses,
+                .evictions = cache.evictions,
+                .fill_ns = cache.fill_ns,
+            };
+        } else {
+            assert(tier.cache == null);
+            tier.cache_marks = .{};
+        }
+    }
+
+    /// This forward's arena counters, or null when the deployment has no arena.
+    pub fn forwardCache(tier: *const ExpertTier) ?CacheWindow {
+        assert(tier.fill_pool == null or tier.cache != null);
+
+        const cache = if (tier.cache) |*store| store else return null;
+        const marks = tier.cache_marks;
+        assert(cache.hits >= marks.hits);
+        assert(cache.misses >= marks.misses);
+        assert(cache.evictions >= marks.evictions);
+        assert(cache.fill_ns >= marks.fill_ns);
+        return .{
+            .slots = cache.slot_count,
+            .stride_bytes = cache.geometry.slab_stride_bytes,
+            .arena_bytes = cache.bytes(),
+            .hits = cache.hits - marks.hits,
+            .misses = cache.misses - marks.misses,
+            .evictions = cache.evictions - marks.evictions,
+            .fill_ns = cache.fill_ns - marks.fill_ns,
+        };
     }
 
     /// The route window's counters since init, read from the swap set.
@@ -6200,4 +6890,186 @@ fn readDeviceSlot(tier: *const ExpertTier, device_slot: u32) ![]u8 {
     @memcpy(bytes, staged.slice()[0..tier.geometry.slab_bytes]);
     assert(bytes.len == tier.geometry.slab_bytes);
     return bytes;
+}
+
+/// A fill source that writes one byte value per address and counts its calls:
+/// the cache tests need to know that a hit assembled nothing, which is a
+/// counter and not an inference from the wall.
+const FillCounter = struct {
+    fills: u32 = 0,
+    last: u32 = no_slot,
+
+    fn fill(user: *anyopaque, address: SlabAddress, image: []u8) anyerror!void {
+        assert(@intFromPtr(user) != 0);
+        assert(image.len > 0);
+
+        const self: *FillCounter = @ptrCast(@alignCast(user));
+        self.fills += 1;
+        self.last = address.index();
+        @memset(image, slabFillValue(address));
+    }
+
+    fn source(self: *FillCounter) SlabSource {
+        assert(@intFromPtr(self) != 0);
+        return .{ .user = @ptrCast(self), .fill = fill };
+    }
+};
+
+/// The byte one slab's image is filled with: distinct per address, so a slot
+/// holding another slab's bytes reads as a wrong byte and not as a plausible
+/// one.
+fn slabFillValue(address: SlabAddress) u8 {
+    assert(address != SlabAddress.none);
+    return @intCast(@as(u32, 1) + address.index());
+}
+
+fn testCacheGeometry() SlabGeometry {
+    return .{
+        .slab_count = 8,
+        .slab_bytes = 4096,
+        .slab_stride_bytes = 4096,
+        .experts_per_rank = 4,
+    };
+}
+
+test "a GiB arena becomes slabs per rank, clamped to the tier" {
+    // 37 GiB over four ranks is 9.25 GiB a rank: 3,587 whole 2,768,384 B slabs,
+    // which is the number the operator's budget buys and not the 13,600 a
+    // straight GiB-to-slab division would suggest.
+    const stride = placement.expertSlabStrideBytes();
+    const slabs = try residentSlabsFor(37, 4, stride, 6144);
+    try std.testing.expectEqual(@as(u32, 3587), slabs);
+    // An arena wider than the tier holds the tier: 60 GiB over one rank is
+    // 23,272 slabs against a 6,144-slab tier, so the extra is not allocated.
+    try std.testing.expectEqual(
+        @as(u32, 6144),
+        try residentSlabsFor(60, 1, stride, 6144),
+    );
+    // Zero is off: no allocation, no behaviour change.
+    try std.testing.expectEqual(@as(u32, 0), try residentSlabsFor(0, 4, stride, 6144));
+    // A budget under one slab a rank is a refusal, never a silent zero arena.
+    try std.testing.expectError(
+        error.ResidentGibTooSmall,
+        residentSlabsFor(1, 4, gib_bytes, 6144),
+    );
+}
+
+test "the pinned arena assembles a slab once, serves it, and evicts the LRU one" {
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < 1) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= 1);
+    }
+
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+
+    var counter = FillCounter{};
+    const geometry = testCacheGeometry();
+    var cache = try PinnedColdCache.init(
+        std.testing.allocator,
+        geometry,
+        2,
+        counter.source(),
+    );
+    defer cache.deinit(std.testing.allocator);
+
+    // A miss assembles; the second access to the same slab is a hit and
+    // assembles nothing at all - the property the whole arena exists for.
+    const first = try cache.acquire(testAddress(0));
+    try std.testing.expect(first.filled);
+    try std.testing.expectEqual(@as(u32, 1), counter.fills);
+    try std.testing.expect(equalPattern(cache.hostBytes(first.slot), slabFillValue(testAddress(0))));
+    const again = try cache.acquire(testAddress(0));
+    try std.testing.expect(!again.filled);
+    try std.testing.expectEqual(first.slot, again.slot);
+    try std.testing.expectEqual(@as(u32, 1), counter.fills);
+
+    // Fill the second slot, then a third slab has to evict: the victim is the
+    // LRU tail, which is slab 0 after slab 1 was touched.
+    _ = try cache.acquire(testAddress(1));
+    try std.testing.expectEqual(@as(u32, 2), counter.fills);
+    const third = try cache.acquire(testAddress(2));
+    try std.testing.expect(third.filled);
+    try std.testing.expectEqual(@as(u32, 1), cache.evictions);
+    try std.testing.expectEqual(@as(u32, 3), counter.fills);
+    try std.testing.expect(equalPattern(cache.hostBytes(third.slot), slabFillValue(testAddress(2))));
+    try std.testing.expectEqual(no_slot, cache.slot_of_slab[testAddress(0).index()]);
+    try std.testing.expectEqual(@as(u64, 1), cache.hits);
+    try std.testing.expectEqual(@as(u64, 3), cache.misses);
+    try std.testing.expect(cache.fill_ns > 0);
+}
+
+test "a fill window assembles concurrently and publishes only whole slabs" {
+    var devices: [cuda_driver.device_count_max]cuda_driver.Device = undefined;
+    const queried = cuda_driver.query_devices(devices[0..]);
+    const device_count = queried catch |err| switch (err) {
+        error.driver_library_missing => return error.SkipZigTest,
+        else => return err,
+    };
+    if (device_count < 1) {
+        return error.SkipZigTest;
+    } else {
+        assert(device_count >= 1);
+    }
+
+    const context = try cuda_context.Context.retain(&devices[0]);
+    defer context.release();
+    try context.set_current();
+
+    var counter = FillCounter{};
+    const geometry = testCacheGeometry();
+    var cache = try PinnedColdCache.init(
+        std.testing.allocator,
+        geometry,
+        8,
+        counter.source(),
+    );
+    defer cache.deinit(std.testing.allocator);
+    const pool = try SlabFillPool.create(std.testing.allocator, slab_fill_workers);
+    defer pool.destroy(std.testing.allocator);
+
+    // The whole tier in one window, on the pool: eight slabs assembled on the
+    // workers and committed after every one of them landed.
+    var wanted: [8]SlabAddress = undefined;
+    for (&wanted, 0..) |*address, at| address.* = testAddress(@intCast(at));
+    try cache.prefill(&wanted, pool);
+    try std.testing.expectEqual(@as(u32, 8), counter.fills);
+    try std.testing.expectEqual(@as(u64, 8), cache.misses);
+    try std.testing.expectEqual(@as(u64, 0), cache.hits);
+
+    // **Every resident slot holds its own address's bytes.** A window that
+    // committed a slot before its fill landed, or paired one slab's bytes with
+    // another's address, reads here as a wrong byte value.
+    var checked: u32 = 0;
+    for (wanted) |address| {
+        const slot = cache.slot_of_slab[address.index()];
+        try std.testing.expect(slot != no_slot);
+        try std.testing.expect(equalPattern(
+            cache.hostBytes(slot),
+            slabFillValue(address),
+        ));
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 8), checked);
+
+    // The same window again assembles nothing: this is the second walk over one
+    // chunk, which is the case the arena is built for. The window's own probe
+    // is not an access (see `peek`), so the counters stay where they were and
+    // the *copies* that follow report the hits.
+    const fills_before = counter.fills;
+    const misses_before = cache.misses;
+    try cache.prefill(&wanted, pool);
+    try std.testing.expectEqual(fills_before, counter.fills);
+    try std.testing.expectEqual(misses_before, cache.misses);
+    const served = try cache.acquire(testAddress(3));
+    try std.testing.expect(!served.filled);
+    try std.testing.expectEqual(@as(u32, 1), cache.hits);
 }
