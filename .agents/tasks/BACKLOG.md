@@ -107,3 +107,26 @@ step), not re-sharding. KV and state never move: in layer-split the KV for a lay
 **Consequence:** the decode baseline (item 6) must be measured **in layer-split**, because that is the path a real
 session takes. TP4 stays landed for the decode-only case and composes with speculation; it is not the same process as
 our prefill, and no prefill tuning may bake a mode into shared state.
+
+## MTP: the decode lever both engines have in their weights, and only one has built
+
+**Our checkpoint ships MTP heads**: 3,101 tensors, **2.70 GB = 2.03 %** of the model, one layer
+(`mtp.fc_embedding`, `mtp.fc_hidden`, `mtp.hyper_connection_mixer.*`, `mtp.layers.0.*`). No separate draft model.
+
+**Basalt ships MTP as a first-class spec path** (`src/spec/controller.cpp`): `CostModel::step_ms(k, mtp)` picking between
+`mtp_draft_ms` and `lookup_draft_ms`, `mtp_p_.fill(0.86)` acceptance, `Controller::choose(lookup_available,
+lookup_match, mtp_ready)`, flags `--mtp-window`, `--mtp-max-t`, `--spec-oracle`, `--suffix-draft`.
+At p = 0.86 and a 3-token window the expected tokens per step is `1 + 0.86 + 0.86² + 0.86³ = 3.2×`, which is precisely
+their **102-192 → ~250-500 t/s** decode range. **So their decode win is MTP at ~0.86 acceptance, not only suffix lookup.**
+
+We have neither MTP nor suffix drafting. Given item 6's finding that prefill and decode must share one weight partition
+and layer-split decode costs ~one model pass per token, **tokens-per-step is the only lever that closes decode** — and
+MTP is the version that costs 2.70 GB of weights rather than a second model.
+
+**Cost to build:** 2.70 GB resident (≈940 expert slabs, ~24 % of the 262 k pool — so decode-time only, paid deliberately);
+a draft loop (propose k, one verification forward, accept a prefix by exact match); a per-step k policy. **Gate: the
+assisted path must produce byte-identical tokens to the unassisted path on the same prompt and seed** — the same
+discipline that caught the nondeterminism bug.
+
+**Trigger: immediately after the prefill queue,** because it is the only decode lever of size and the weights are
+already on disk.
