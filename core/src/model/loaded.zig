@@ -5604,6 +5604,7 @@ pub const Model = struct {
             // span as exposed, which is the opposite of what the ring does.
             self.pending_need = planned > 0 or
                 self.anyInFlight(addresses[0..selected.len]);
+            std.debug.print("P1 t{d} rank{d} layer {d} sel {d} planned {d} need {}\n", .{ std.Thread.getCurrentId(), self.model.rank, layer, selected.len, planned, self.pending_need });
             if (planned > 0) {
                 try self.tier.prefetch(
                     moves[0..planned],
@@ -5621,7 +5622,16 @@ pub const Model = struct {
                 self.cold_fetched += planned;
             } else {
                 assert(planned == 0);
-                assert(self.pending_need == false);
+                // **A batch with no moves of its own has nothing to wait for —
+                // unless the ring is already fetching for it.** That is the case
+                // the shipped path could not express: `pending_count` is zero
+                // because the slabs are resident (planned by a tranche), and the
+                // wait is the ring's own table in `awaitPending`. This assertion
+                // caught exactly that when the ring first ran, which is what it
+                // is for: a batch with no pending copy and no `need` taken would
+                // read a slot whose bytes are still on the wire.
+                assert(self.pending_need ==
+                    self.anyInFlight(addresses[0..selected.len]));
             }
             // Host time spent here: assembly plus queueing. The waiting is the
             // compute stream's, and the tier times it separately.
@@ -5688,6 +5698,7 @@ pub const Model = struct {
             assert(self.ring_moves.len == self.ring_depth);
             assert(self.ring_lane.len == self.tier.geometry.slab_count);
 
+            std.debug.print("R1 t{d} rank{d} layer {d} remaining {d} inflight {d}\n", .{ std.Thread.getCurrentId(), self.model.rank, layer, remaining.len, self.ring_inflight });
             if (remaining.len == 0) return;
             if (self.ring_inflight >= self.ring_depth) return;
             const room = self.ring_depth - self.ring_inflight;
@@ -5709,10 +5720,12 @@ pub const Model = struct {
             }
             if (wanted == 0) return;
             assert(wanted <= room and wanted <= self.ring_depth);
+            std.debug.print("R2 t{d} rank{d} wanted {d}\n", .{ std.Thread.getCurrentId(), self.model.rank, wanted });
             const planned = try self.tier.planLayer(
                 self.ring_addresses[0..wanted],
                 self.ring_moves,
             );
+            std.debug.print("R3 t{d} rank{d} planned {d}\n", .{ std.Thread.getCurrentId(), self.model.rank, planned });
             self.ring_tranches += 1;
             if (planned == 0) return;
             assert(planned <= wanted);
@@ -5721,6 +5734,7 @@ pub const Model = struct {
                 &self.model.exec_model.ple.stream,
                 layer,
             );
+            std.debug.print("R4 t{d} rank{d} prefetched\n", .{ std.Thread.getCurrentId(), self.model.rank });
             for (self.ring_moves[0..planned]) |move| {
                 const index = move.fetch_slab.index();
                 assert(self.ring_lane[index] == multi.no_lane);
@@ -5796,6 +5810,7 @@ pub const Model = struct {
             // slab, evicted later under the same read marker as any fetch).
             if (provider.ring_depth > 0 and address.index() < provider.ring_lane.len) {
                 const ring_index = address.index();
+                std.debug.print("A0 t{d} rank{d} slab {d} ring {d} inflight {d}\n", .{ std.Thread.getCurrentId(), provider.model.rank, ring_index, provider.ring_lane[ring_index], provider.ring_inflight });
                 if (provider.ring_lane[ring_index] != multi.no_lane) {
                     const lane_index: usize = provider.ring_lane[ring_index];
                     const bounce_index: usize = provider.ring_bounce[ring_index];
@@ -5805,6 +5820,7 @@ pub const Model = struct {
                     try stream.wait_event(
                         &provider.tier.lanes[lane_index].landed[bounce_index],
                     );
+                    std.debug.print("A1 t{d} rank{d} waited slab {d}\n", .{ std.Thread.getCurrentId(), provider.model.rank, ring_index });
                     provider.ring_lane[ring_index] = multi.no_lane;
                     provider.ring_bounce[ring_index] = multi.no_bounce;
                     provider.ring_inflight -= 1;
@@ -6437,6 +6453,35 @@ pub const Model = struct {
                 return BindError.Driver;
             };
             multi.ExpertTier.printFetchAttribution(tier);
+            // The ring's own counter, when it is on: how many of this forward's
+            // slabs the walk never had to ask for behind time. Silence is the
+            // shipped path, which is what makes a zero-depth arm's log
+            // indistinguishable from every number before the ring.
+            if (self.forward_provider) |provider| {
+                if (provider.ring_depth > 0) {
+                    std.debug.print(
+                        "prefetch ring: depth {d} slabs, {d} tranches, {d} of " ++
+                            "{d} fetched slabs issued ahead of the walk ({d:.1} %), " ++
+                            "{d} still in flight at the end\n",
+                        .{
+                            provider.ring_depth,
+                            provider.ring_tranches,
+                            provider.ring_fetched,
+                            provider.cold_fetched,
+                            if (provider.cold_fetched == 0)
+                                0.0
+                            else
+                                100.0 * @as(f64, @floatFromInt(provider.ring_fetched)) /
+                                    @as(f64, @floatFromInt(provider.cold_fetched)),
+                            provider.ring_inflight,
+                        },
+                    );
+                } else {
+                    assert(provider.ring_depth == 0);
+                }
+            } else {
+                assert(self.forward_provider == null);
+            }
             // The route readback is one synchronous D2H per layer, so it is
             // counted with the fetch table rather than inside a kernel's lap.
             //

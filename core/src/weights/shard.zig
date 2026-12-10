@@ -164,6 +164,15 @@ pub const ShardError = error{
     /// for the demand policy beside `INFERNO_HOT_SLABS` (two owners of one
     /// number), or names no profile at all.
     HotPolicyInvalid,
+    /// `INFERNO_HOT_SLABS` is not a number: a malformed value is a refusal and
+    /// never a silent default.
+    HotSlabOverrideInvalid,
+    /// `INFERNO_HOT_SLABS` names an exact hot set **above one token's route**
+    /// (`placement.hot_slab_preferred`), which is the ceiling `policyHotSlabs`
+    /// already clamps the policy to. A refusal, never a clamp: the count is a
+    /// measurement input, so an arm this plan will not run is named rather than
+    /// silently turned into a different one. See `hotRequestAboveRoute`.
+    HotSlabOverrideAboveRoute,
     /// The profile a demand policy was pointed at is from another deployment:
     /// it routes a layer or an expert this plan does not give this rank. Two
     /// ranks' profiles are not interchangeable, so this is a refusal.
@@ -1886,6 +1895,27 @@ pub fn plan(
     } else {
         assert(hot_policy == .even or hot_request == .preferred);
     }
+    if (hotRequestAboveRoute(hot_request)) {
+        // One token's route is the hot set's ceiling and the pool's floor: a
+        // wider hot set is bought out of the fetch pool, and the arms that
+        // measured it are 9.4x the thrash for no residency the router reads.
+        // Refuse by name rather than clamp, so a sweep cannot silently run a
+        // count nobody asked for.
+        std.debug.print(
+            "shard plan: INFERNO_HOT_SLABS={d} is above the hot set's ceiling, " ++
+                "one token's route of {d} slabs (top_k {d} x {d} layers); " ++
+                "every slab above it comes out of the fetch pool. Sweep " ++
+                "downward, or use INFERNO_HOT_POLICY=demand to pin the set " ++
+                "the router actually reads\n",
+            .{
+                hot_request.exact,
+                placement.hot_slab_preferred,
+                placement.num_experts_per_tok,
+                placement.layer_count,
+            },
+        );
+        return ShardError.HotSlabOverrideAboveRoute;
+    }
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();
     const hop_depth = try hopDepthRequest();
@@ -2153,13 +2183,41 @@ const HotRequest = union(enum) {
 /// `INFERNO_HOT_SLABS`: the split's one operator-facing input. Unset is the
 /// policy, `0` is the pre-split shape, and `N` is an exact hot count for a
 /// measurement. A malformed value is a refusal, never a silent default.
-fn hotSlabRequest() !HotRequest {
+fn hotSlabRequest() ShardError!HotRequest {
     const text = std.posix.getenv("INFERNO_HOT_SLABS") orelse
         return .preferred;
     const value = std.fmt.parseInt(u32, text, 10) catch
-        return error.HotSlabOverrideInvalid;
+        return ShardError.HotSlabOverrideInvalid;
     if (value == 0) return .auto;
     return .{ .exact = value };
+}
+
+/// Whether an exact `INFERNO_HOT_SLABS` count is **above the hot set's
+/// ceiling**, one token's route across the layers
+/// (`placement.hot_slab_preferred`, 480 on this checkpoint and independent of
+/// the deployment). `preferred` and `auto` are the two shapes the policy itself
+/// produces and are never above it.
+///
+/// **Why this is a refusal and not a clamp.** A hot slab is residency a route
+/// reads; a slab above one route's worth is residency nothing asks for, and it
+/// is bought out of the fetch pool — the same bytes, on the same card. What
+/// that costs is measured, not argued (`.agents/tasks/residency-distribution.md`
+/// §2, `.agents/tasks/hot-slabs-refusal.md` §1: 16,384-token chunk, walk 1,024,
+/// four-card layer split): rank 2's cold fetches a forward are **2,748** at the
+/// ceiling, **2,753** at `INFERNO_HOT_SLABS=600` (neutral - the twenty extra
+/// slabs buy nothing) and **25,940** at `1,235`, where rank 2's MoE lap is
+/// 12,457.9 ms of a 16,322.4 ms forward and rank 3's forward reaches 18,308 ms
+/// with 11,602 ms of hop wait. A hot set 2.6x wider than the route that reads it
+/// is 9.4x the thrash. The same two arms **aborted at teardown** in that lane's
+/// tree (`exec.Model.release`); on this tree they do not (both reach their
+/// report), so the abort is not reproducible here and this refusal is the
+/// landmine's removal rather than a diagnosis of it: the knob stops accepting a
+/// count whose own measurement is already no better than the ceiling's.
+fn hotRequestAboveRoute(request: HotRequest) bool {
+    return switch (request) {
+        .exact => |count| count > placement.hot_slab_preferred,
+        .preferred, .auto => false,
+    };
 }
 
 /// `INFERNO_CHUNK_TOKENS`: the forward's width, when a measurement needs to pin
@@ -3671,6 +3729,29 @@ fn hotSlabs(
     });
     assert(record.hot_slab_count + record.cold_slab_count == 6_144);
     return record;
+}
+
+test "a hot set above one token's route is refused, not clamped" {
+    // The ceiling is the policy's own name for one token's route, and it is the
+    // count `policyHotSlabs` clamps a roomy card to, so nothing above it is an
+    // arm the plan would run any differently from the ceiling itself.
+    try std.testing.expectEqual(
+        @as(u32, 480),
+        placement.hot_slab_preferred,
+    );
+    try std.testing.expect(!hotRequestAboveRoute(.preferred));
+    try std.testing.expect(!hotRequestAboveRoute(.auto));
+    try std.testing.expect(!hotRequestAboveRoute(.{
+        .exact = placement.hot_slab_preferred,
+    }));
+    try std.testing.expect(!hotRequestAboveRoute(.{ .exact = 1 }));
+    // One slab above is the first count the knob refuses: the two the lane
+    // measured (`600` neutral and `1,235` at 9.4x the thrash) are both above it.
+    try std.testing.expect(hotRequestAboveRoute(.{
+        .exact = placement.hot_slab_preferred + 1,
+    }));
+    try std.testing.expect(hotRequestAboveRoute(.{ .exact = 600 }));
+    try std.testing.expect(hotRequestAboveRoute(.{ .exact = 1_235 }));
 }
 
 test "the hot set is the policy, and the chunk is the optimum the room allows" {
