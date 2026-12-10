@@ -1,0 +1,67 @@
+# BACKLOG — deferred work, each with the trigger that would justify doing it
+
+**Purpose.** Tonight produced far more *closed* questions than open ones, and the open ones were
+scattered across `NIGHT-PLAN.md`, `CAMPAIGN-basalt.md`, `AUDIT-zig-vs-rust-and-scaling.md`,
+`launch-census.md` and subagent reports that live in `/tmp`. This file is the single list of what we
+deliberately did **not** do, why, and what would change the answer.
+
+**Rule for this file:** an item with no *trigger* is a wish, not a backlog entry. Every row must say
+what measurement or requirement would promote it. Items are removed only when done or when a
+measurement kills them (with the number recorded).
+
+## Where the campaign actually stands (measured)
+
+| shape | t/s | note |
+|---|---:|---|
+| prefill, 16,384-token chunk, **context 16 k** | **2,298** | quotable, 6 samples, walk 1,024, four-card layer-split, byte-identical |
+| prefill, same chunk, **context 65 k** | 1,906 | 34,381.9 ms for a 65,536-token prompt |
+| prefill, same chunk, **context 262 k** (basalt's config) | **646** | 101,362.1 ms — **the comparable number** |
+
+The gap between rows 1 and 3 is **3.6×**, and it is not a kernel problem: at 262 k each card gives
+**1.5 GiB to KV and 1.29 GiB to state**, leaving ~9.2 GiB for experts and arena (~3,200 of 6,144
+slabs ≈ 52 % residency, against ~78 % at short context), and the capped 2,048-token selection
+becomes a **random gather over a 1.5 GiB buffer** instead of a dense one over 100 MB.
+
+## The backlog
+
+| # | item | why deferred / what we know | **trigger to promote** | cost |
+|---:|---|---|---|---|
+| 1 | **262 k residency vs gather-locality discrimination** | The 3.6× loss has two candidate causes and we have not separated them: pool squeeze (residency) or random KV gather (locality). Nothing else should be built until this is known. | **Always next.** Needs cold-fetches-per-rank at 262 k versus 16 k from the existing profile instrumentation. | hours |
+| 2 | fp8 KV at long context | KV is 1.5 GiB/card at 262 k fp16; fp8 would free **0.75 GiB/card** ≈ 260 slabs of expert pool. Quality cost unmeasured. | Item 1 says residency. Then a KLD arm at 262 k. | 1 night |
+| 3 | the **1.29 GiB of state** at 262 k | Second-largest VRAM consumer at long context, never decomposed. May be conv window + S + PLE staging in one allocation. | Item 1 says residency. Decompose before changing. | 1 night |
+| 4 | gather locality: KV layout / prefetch depth / block ordering | If the gather is the cause, residency work is wasted. Our selection is capped at 2,048 tokens/query (§ "context-independent" claim was count-only, not locality). | Item 1 says locality. | 1–2 nights |
+| 5 | **hop ring depth 2 at walk 1,024** | Measured **void twice** (`fingerprint-changed`, co-tenancy). We rejected depth 2/4 at walk 2,048 where a slot costs 160 MiB; at walk 1,024 it costs 40 MiB with ~6 % of hop overlap available. | One quiet box and 10 minutes. Otherwise record "no ring — by absence of evidence". | 10 min |
+| 6 | **decode measurement** | **Never measured in this campaign.** Single-session is the stated objective and decode is basalt's strongest axis (102–192 raw, ~250–500 with `--spec 8`). | **Promote early.** Nothing about prefill tells us our decode. | 1 night |
+| 7 | TP4 at decode | Landed and bit-identical (`9ff14c5`), parked for decode; 1.65× *slower* at prefill. Divides per-layer latency 4× with a 10 KB collective at batch 1. | Item 6 exists (needs a decode baseline to compare against). | 1 night |
+| 8 | speculation (`--spec 8`-class) composed with TP4 | Basalt picked one lever; the two multiply (campaign thesis 2). Untouched. | Item 6 exists. | 2+ nights |
+| 9 | per-rank hot set from a **persisted routing profile** | `INFERNO_HOT_POLICY=demand` and `INFERNO_ROUTE_PROFILE` exist and are **off by default**; nothing persists across runs. Basalt's `--expert-profile-save` does, and their `prefill_chunk` even *depends* on having a profile. | Long-context residency work (items 2–4) failing to close the gap. | 1 night |
+| 10 | **q8 rung panic** (`prepare-failed: an index was past the end`) | Built, kept only as the basalt-parity instrument; it does not run. | Any claim needing int8-parity comparison. | hours |
+| 11 | oracle harness extraction (`model/measure.zig`) | 2,445 lines + **16 of 26 C ABI probe exports** live inside the production type `loaded.Model`; the test rig is inside the thing under test. Nothing was half-moved. | When `loaded.zig` churn hurts again, or before any large refactor of it. | 1 night |
+| 12 | **platform: Gen4 x4 vs the cards' Gen5 x8** | `nvidia-smi` reports all four at **gen 4, width 4**; GPU 0's slot advertises x16, GPUs 1–3 x8. Measured 6.68 GB/s per card, P2P 4.05. | Cheap to investigate (riser/bifurcation rating, x8/x8 with two cards). **Promote if any peer-residency idea is wanted**, because it is what makes them viable. | hours |
+| 13 | peer-VRAM expert residency / stage duplication + affinity routing | Priced out **on this link**: peer 4.05 GB/s vs host fetch 6.62 GB/s, and exposed fetch is 0.2 ms of 7,728 ms. | Exposed fetch > 5 % of wall, **or** P2P ≥ 2× host fetch (i.e. after item 12). | 2 nights |
+| 14 | per-card SSD / GPUDirect capacity tier | Bandwidth would match today's path (~6.5 GB/s); it buys **capacity and freedom from page cache**, not speed. We measured what page-cache starvation costs: 655 → 407 t/s. | Effective fetch bandwidth < 4 GB/s, or a requirement for multi-session / bigger tiers. | 2 nights |
+| 15 | PLE on dedicated storage | PLE is 52.56 GB, mapped-never-resident, **184,320 B/token ≈ 3 GB per 16 k forward**, competing for the same page cache the experts need. Pure sequential streaming. | Item 14, or page-cache pressure at long context. | 1 night |
+| 16 | 4 k-context shape (fetch-paced: 6.1 s fetch span, **2.9 s exposed**) | Only matters for short-prompt serving, which is not the target shape. Batch-8 prefill answered this before; not revisited since the layer split. | A product requirement for short prompts. | 1 night |
+| 17 | continuous batching | **Withdrawn by the operator**: single session is the objective; this model's expert caching degrades with concurrency and a dense model + SGLang owns that space. | A change of product objective. | — |
+
+## Closed tonight (kept so nobody re-opens them)
+
+`fp4` single-term (KLD **0.09125**), `fp4x2` (wall wash, 0.3 %), `w4a8` (operand format: `ptxas` accepts
+only `scale_vec::1X`+`ue8m0`), `q8` (panics, item 10 above), stage balance (8 quotable arms, every
+perturbation worse; basalt's own `9/21/35` is **62 % worse**), hop depth 1/2/4 at walk 2,048 (worse),
+hot-set growth (18,308 ms, starves the pool), cross-card reallocation (**VRAM is per-card**), expert tile
+ablations (63 % MMA issue, 79 % of its own instruction floor; the 0.420 ms around it is SM120's
+register-based operand path), `mxfp8` for dense (`mxf8f6f4` needs per-32 `ue8m0`; int8 `m16n8k32` is the
+same rate and byte-identical).
+
+## Landed tonight (for context on what already paid)
+
+| change | effect |
+|---|---|
+| determinism fix (embedding staging) | forward went from **nondeterministic** (247 k of 248 k values wrong) to byte-identical across runs/processes |
+| four-card layer-split + micro-batch + mass eviction | **654 → 2,298 t/s** at 16 k context, byte-identical |
+| hyper occupancy (2 blocks/SM) | 240 → 185 µs/token |
+| GDN one-matrix dots | 169 → 108 µs/token |
+| expert fusion (gate/up/silu, down/scatter) | 20.5 TF, launches 8,884 → 3,400 at 16 k |
+| dense `int8x32` | GDN dense **−12.6 %**, byte-identical |
+| boundary types (`SlabAddress`, DMA-scoped staging) | two defect classes now unrepresentable |
