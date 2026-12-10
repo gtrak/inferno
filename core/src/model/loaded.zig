@@ -5451,7 +5451,13 @@ pub const Model = struct {
             provider.gate_up_pinned.free();
             allocator.free(provider.down_host);
             allocator.free(provider.gate_up_host);
-            if (provider.ring_depth > 0) {
+            // **One table for both supply mechanisms** (`init` below allocates
+            // it for a stream as well as for a ring), so it is freed for both:
+            // `ring_depth` is zero on a stream, and testing it alone leaked the
+            // three tables and tripped the "nothing was allocated" assertion on
+            // the way out.
+            if (provider.ring_depth > 0 or provider.stream) {
+                assert(provider.ring_lane.len > 0);
                 allocator.free(provider.ring_moves);
                 allocator.free(provider.ring_bounce);
                 allocator.free(provider.ring_lane);
@@ -5956,10 +5962,26 @@ pub const Model = struct {
             }
             if (self.stream_started and local < self.stream_layer) {
                 // A new walk over the same tier: restart at the first slab this
-                // layer needs. The tables keep their stale entries and the
-                // issuer overwrites them as it re-issues - a wait for a slab
-                // this walk needs is always preceded by its own issue (the
-                // `prepare` guard asserts exactly that).
+                // layer needs. **The tables are cleared first**, because the
+                // invariant `streamIssue` and `awaitPending` both rely on is
+                // "a slab's entry names a copy this walk issued": the slabs a
+                // previous walk issued but the route never read still hold
+                // their (lane, bounce), and re-issuing over a set entry would
+                // make the ledger disagree with the wire. Clearing costs one
+                // byte per tier slab per walk and restores exactly the state
+                // the first walk starts in.
+                //
+                // A copy of the previous walk may still be *physically* on the
+                // wire, into the device slot `slab % ring_width`. That cannot
+                // race this walk's copy of another slab into the same slot:
+                // a restart begins at the lowest ordinals of the tier while a
+                // flight that is still open sits at the highest, and the two
+                // are a whole ring apart - the window is 64 slabs against a
+                // ring of thousands, so the near end of the tier is reached
+                // (thousands of slabs and ~150 ms of compute later) long after
+                // any tail copy has landed.
+                @memset(self.ring_lane, multi.no_lane);
+                @memset(self.ring_bounce, multi.no_bounce);
                 self.stream_cursor = start + try self.localExpert(remaining[0]);
                 self.stream_consumed = self.stream_cursor;
                 assert(self.stream_cursor < self.tier.geometry.slab_count);
