@@ -24,11 +24,22 @@ the tensor pipe's *instruction* throughput — a ceiling, not a GEMM.
 | int8 | `m16n8k32.s8.s8.s32` | **220.72** | 0.249 | 4,096 | 3.96× | 1.00× |
 | fp8 | `m16n8k32.e4m3.e4m3.f32` | 111.01 | 0.125 | 4,096 | 1.99× | 0.50× |
 | **fp4 block-scaled** | `kind::mxf4nvf4…scale_vec::4X …ue4m3` `m16n8k64` | **439.53** | **0.248** | 8,192 | **7.89×** | **1.99×** |
+| fp4, **with its operand path** | the same instruction, A via `ldmatrix.x4`, B and scales via `ld.shared` | **400.43** | 0.233 | 8,192 | 7.18× | 1.81× |
 | mixed W4A8 | `kind::mxf8f6f4…scale_vec::1X …ue8m0` `m16n8k32` | 219.78 | 0.248 | 4,096 | 3.94× | 1.00× |
 
 Second and third runs (32,768 and 1,024 rounds): bf16 55.73 / 54.20, int8 220.72 / 208.56,
 fp4 **439.53 / 414.25**, ratio to int8 **1.99 / 1.99**. The 1,024-round arm runs 4.6 % cooler and
-the ratio does not move, so this is not a clock artifact.
+the ratio does not move, so this is not a clock artifact. The operand-path row reads
+**400.43 / 411.09 / 409.27** over the same three lengths.
+
+**The operand-path row is the one a kernel can actually reach.** Every other row keeps its
+operands loop-invariant in registers, which prices the tensor pipe and nothing else. The last
+row runs the same instruction in the tile shape the shipped expert kernels use
+(`tools/bench/mma_family_rate.cu`'s `rate_mxf4nvf4_smem`: 256 threads, 8 warps, 64 tokens x 32
+weight rows each, 4 m-tiles x 4 n-tiles riding one weight fragment, two stages alternating by
+round parity so no load is loop-invariant), and its SASS is `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X`
+x32 + `LDSM.16.M88.4` x8 + 28 `LDS` per warp-round. **So the operand path costs 8.9 % of the
+instruction's ceiling, not 4x.** See `.agents/tasks/w4a8-4x-format.md`.
 
 ## What the table says, in the order it changes the plan
 
