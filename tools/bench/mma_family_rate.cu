@@ -20,6 +20,8 @@
 //   m16n8k32 e4m3          16 x 8 x 32 = 4,096 MAC
 //   m16n8k64 e2m1 mx4      16 x 8 x 64 = 8,192 MAC   (4x bf16 per instruction)
 //   m16n8k32 e4m3 x e2m1   16 x 8 x 32 = 4,096 MAC   (mixed widths)
+//   m8n8k16 s8              8 x  8 x 16 = 1,024 MAC   (the dense path's own)
+//   m16n8k32 e4m3 mx1      16 x 8 x 32 = 4,096 MAC   (block-scaled FP8 x FP8)
 //
 // The mixed family is issued twice: **block-scaled** (`kind::mxf8f6f4`, one
 // `ue8m0` per 32) and **unscaled** (`kind::f8f6f4`, no scale operands). The
@@ -259,8 +261,83 @@ rate_f8f6f4_unscaled(float *out, uint32_t *clocks, int rounds) {
     PROBE_TAIL()
 }
 
+// m16n8k32 e4m3 x e4m3 with ue8m0 scales, `scale_vec::1X`: the block-scaled
+// form of the SAME 8-bit operands the unscaled FP8 arm above issues, i.e. the
+// instruction a block-scaled (mxfp8) dense rung would run on.
+//
+// The engine's dense path does not issue `rate_fp8` today: it issues the
+// **m8n8k16** int8 MMA below, which contracts a quarter of the K at the same
+// fragment width. Both rows are here so the dense path's own ceiling and the
+// candidate rung's ceiling are measured by one probe, on one clock, in one run.
+extern "C" __global__ void __launch_bounds__(kThreads)
+rate_mxf8f6f4_fp8(float *out, uint32_t *clocks, int rounds) {
+    PROBE_HEAD()
+    const uint32_t scale_a = 0x7f007f00u;
+    const uint32_t scale_b = 0x7f007f00u;
+    const long start = clock64();
+    for (int round = 0; round < rounds; ++round) {
+#pragma unroll
+        for (int c = 0; c < kChains; ++c) {
+            asm volatile(
+                "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
+                "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                "{%0, %1, %2, %3}, {%10}, {%11, %12}, {%13}, {%14, %15};\n"
+                : "+f"(d[c][0]), "+f"(d[c][1]), "+f"(d[c][2]), "+f"(d[c][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                  "r"(scale_a), "h"(byte_id), "h"(thread_id), "r"(scale_b),
+                  "h"(byte_id), "h"(thread_id));
+        }
+    }
+    const long stop = clock64();
+    if (threadIdx.x == 0) {
+        clocks[0] = static_cast<uint32_t>(stop - start);
+    }
+    PROBE_TAIL()
+}
+
+// m8n8k16 s8 x s8 -> s32, the instruction the dense path issues today
+// (`gemv_q8_rows_mma_staged`, `gemv_q8_rows_mma_staged_f32x`,
+// `gemv_q8_rows_mma_f32x` in `core/src/kernels/gemv.cu`): A and B are one .b32
+// each, C is two .s32, i.e. **1,024 MAC per instruction** against m16n8k32's
+// 4,096. This row is the dense term's real ceiling, and it is the one the
+// campaign quoted 220.72 TF against until now.
+extern "C" __global__ void __launch_bounds__(kThreads)
+rate_int8_small(float *out, uint32_t *clocks, int rounds) {
+    PROBE_HEAD()
+    int e[kChains][2];
+#pragma unroll
+    for (int c = 0; c < kChains; ++c) {
+        e[c][0] = 0;
+        e[c][1] = 0;
+    }
+    const long start = clock64();
+    for (int round = 0; round < rounds; ++round) {
+#pragma unroll
+        for (int c = 0; c < kChains; ++c) {
+            asm volatile(
+                "mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 "
+                "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
+                : "+r"(e[c][0]), "+r"(e[c][1])
+                : "r"(a0), "r"(b0));
+        }
+    }
+    const long stop = clock64();
+    if (threadIdx.x == 0) {
+        clocks[0] = static_cast<uint32_t>(stop - start);
+    }
+    float sink = 0.0f;
+#pragma unroll
+    for (int c = 0; c < kChains; ++c) {
+        sink += static_cast<float>(e[c][0] + e[c][1]);
+    }
+    if (sink == 1234.5678f) {
+        out[threadIdx.x] = sink;
+    }
+}
+
 // Families the probe issues and prices.
-constexpr int kFamilies = 6;
+constexpr int kFamilies = 8;
 
 struct Family {
     const char *name;
@@ -317,6 +394,8 @@ int main(int argc, char **argv) {
         {"m16n8k64 mxf4nvf4", rate_mxf4nvf4, 8192.0},
         {"m16n8k32 mxf8f6f4", rate_mxf8f6f4, 4096.0},
         {"m16n8k32 f8f6f4 unscaled", rate_f8f6f4_unscaled, 4096.0},
+        {"m16n8k32 mxf8f6f4 e4m3", rate_mxf8f6f4_fp8, 4096.0},
+        {"m8n8k16 s8", rate_int8_small, 1024.0},
     };
     static_assert(sizeof(families) / sizeof(families[0]) == kFamilies,
                   "one rate row per family");

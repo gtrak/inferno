@@ -2634,6 +2634,17 @@ static constexpr int q8_mma_rows_per_warp = 32;
 static constexpr int q8_mma_columns_per_warp = 32;
 static constexpr int q8_mma_tiles = q8_mma_rows_per_warp / q8_mma_m;
 
+/// Row tiles one warp owns when its MMA is the **K-32** int8 form: the same 32
+/// rows, split 16 at a time instead of 8, so a warp issues 8 MMA instructions
+/// per activation block in place of 32 and every one of them contracts a whole
+/// `q8_block_elems` (32) instead of half of it.
+static constexpr int q8_mma_wide_rows = 16;
+static constexpr int q8_mma_wide_tiles = q8_mma_rows_per_warp / q8_mma_wide_rows;
+static_assert(q8_mma_wide_tiles * 2 == q8_mma_tiles,
+              "a wide row tile covers two narrow ones");
+static_assert(q8_mma_stage_k == 32,
+              "the K-32 form reads one whole activation block per instruction");
+
 /// Activation rows one stage copy covers per row: a stage is 32 elements, and
 /// 128 threads x 16 elements is 64 rows x 32 exactly.
 static constexpr int q8_mma_elements_per_thread = 16;
@@ -2678,6 +2689,10 @@ struct Q8MmaPlane {
 ///   A: one .b32 = 4 int8 at row `group`, contracted `quad*4 + {0..3}`
 ///   B: one .b32 = 4 int8 at column `group`, contracted `quad*4 + {0..3}`
 ///   C: two .s32 at row `group`, columns `quad*2 + {0,1}`
+///
+/// That is **1,024 MAC a instruction**. `q8_mma32_step` below is the same
+/// arithmetic at four times the width on the same tensor pipe, and it is what
+/// `q8_mma_tile<..., Wide>` issues when the dense MMA selector asks for it.
 __device__ __forceinline__ void q8_mma_step(int32_t (&accumulator)[2],
                                             uint32_t a, uint32_t b) {
     asm volatile(
@@ -2685,6 +2700,37 @@ __device__ __forceinline__ void q8_mma_step(int32_t (&accumulator)[2],
         "{%0, %1}, {%2}, {%3}, {%0, %1};\n"
         : "+r"(accumulator[0]), "+r"(accumulator[1])
         : "r"(a), "r"(b));
+}
+
+/// One `mma.sync.aligned.m16n8k32` int8 step, accumulating in place: **4,096
+/// MAC a instruction**, the family's full width, at the same issue rate as
+/// `q8_mma_step` (measured: 54.33 TF for `m8n8k16` against 219.37 TF for
+/// `m16n8k32`, both 0.248 MMA/SM/clock, `tools/bench/mma_family_rate.cu`).
+///
+/// Fragment layout, with `group = lane >> 2` and `quad = lane & 3`:
+///   A: four .b32 = 16 int8 - rows `group` and `group + 8`, each at the
+///      contracted columns `quad*4 + {0..3}` (registers 0 and 1) and
+///      `16 + quad*4 + {0..3}` (registers 2 and 3)
+///   B: two .b32 = 8 int8 at column `group`, contracted `quad*4 + {0..3}` and
+///      `16 + quad*4 + {0..3}`
+///   C: four .s32 - rows `group` and `group + 8`, columns `quad*2 + {0,1}`
+///
+/// The accumulator arguments are passed as the caller's own registers in the
+/// `block_sums[2*wide][ni]` / `block_sums[2*wide + 1][ni]` slots, so the K-32
+/// form fills exactly the two narrow tiles' int32 accumulators and the epilogue
+/// below is unchanged - one f32 fold per 32-element block, in the block's k
+/// order, which is what makes the two widths bit-identical rather than merely
+/// close.
+__device__ __forceinline__ void q8_mma32_step(int32_t &low0, int32_t &low1,
+                                              int32_t &high0, int32_t &high1,
+                                              uint32_t a0, uint32_t a1,
+                                              uint32_t a2, uint32_t a3,
+                                              uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(low0), "+r"(low1), "+r"(high0), "+r"(high1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 /// One activation value as the f32 the quantiser reads: the f32 itself, or a
@@ -2873,7 +2919,12 @@ __device__ __forceinline__ void q8_mma_plane_stage(
 /// scaled term added once after both - `expert_int8.dotInt8Row`'s order.
 /// `__fadd_rn`/`__fmul_rn` are used where a contractible `a * b + c` would let
 /// nvcc fuse the epilogue into an FFMA and change the bits.
-template <typename Source, typename Out>
+///
+/// `Wide` picks the MMA and nothing else: the staging, the row map, the int32
+/// accumulator's per-block flush and the epilogue are one body, and the two
+/// widths fill the same `block_sums` slots (a K-32 instruction covers two narrow
+/// row tiles).
+template <typename Source, typename Out, bool Wide = false>
 __device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
                                             const float *__restrict__ w_scale,
                                             const Source *__restrict__ x,
@@ -2931,31 +2982,74 @@ __device__ __forceinline__ void q8_mma_tile(const int8_t *__restrict__ w,
         __syncthreads();
 
         int32_t block_sums[q8_mma_tiles][q8_mma_tiles][2] = {};
+        if constexpr (Wide) {
+            // One instruction per (16-row, 8-column) tile per block: the block
+            // *is* the contracted width, so there is no k-step loop.
+            uint32_t a_fragments[q8_mma_wide_tiles][4];
+            uint32_t b_fragments[q8_mma_tiles][2];
 #pragma unroll
-        for (int step = 0; step < q8_mma_stage_k / q8_mma_k; ++step) {
-            const int step_start = step * q8_mma_k;
-            uint32_t a_fragments[q8_mma_tiles];
-            uint32_t b_fragments[q8_mma_tiles];
-#pragma unroll
-            for (int mi = 0; mi < q8_mma_tiles; ++mi) {
-                a_fragments[mi] = *reinterpret_cast<const uint32_t *>(
-                    &tiles.activations[(warp_row + mi * q8_mma_m + group) *
-                                           q8_mma_row +
-                                       step_start + quad * 4]);
+            for (int wi = 0; wi < q8_mma_wide_tiles; ++wi) {
+                const int low = (warp_row + wi * q8_mma_wide_rows + group) *
+                                q8_mma_row;
+                const int high = low + q8_mma_m * q8_mma_row;
+                a_fragments[wi][0] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.activations[low + quad * 4]);
+                a_fragments[wi][1] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.activations[high + quad * 4]);
+                a_fragments[wi][2] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.activations[low + q8_mma_k + quad * 4]);
+                a_fragments[wi][3] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.activations[high + q8_mma_k + quad * 4]);
             }
 #pragma unroll
             for (int ni = 0; ni < q8_mma_tiles; ++ni) {
-                b_fragments[ni] = *reinterpret_cast<const uint32_t *>(
-                    &tiles.weights[(warp_column + ni * q8_mma_n + group) *
-                                       q8_mma_row +
-                                   step_start + quad * 4]);
+                const int row = (warp_column + ni * q8_mma_n + group) *
+                                q8_mma_row;
+                b_fragments[ni][0] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.weights[row + quad * 4]);
+                b_fragments[ni][1] = *reinterpret_cast<const uint32_t *>(
+                    &tiles.weights[row + q8_mma_k + quad * 4]);
             }
 #pragma unroll
-            for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+            for (int wi = 0; wi < q8_mma_wide_tiles; ++wi) {
 #pragma unroll
                 for (int ni = 0; ni < q8_mma_tiles; ++ni) {
-                    q8_mma_step(block_sums[mi][ni], a_fragments[mi],
-                                b_fragments[ni]);
+                    q8_mma32_step(block_sums[2 * wi][ni][0],
+                                  block_sums[2 * wi][ni][1],
+                                  block_sums[2 * wi + 1][ni][0],
+                                  block_sums[2 * wi + 1][ni][1],
+                                  a_fragments[wi][0], a_fragments[wi][1],
+                                  a_fragments[wi][2], a_fragments[wi][3],
+                                  b_fragments[ni][0], b_fragments[ni][1]);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int step = 0; step < q8_mma_stage_k / q8_mma_k; ++step) {
+                const int step_start = step * q8_mma_k;
+                uint32_t a_fragments[q8_mma_tiles];
+                uint32_t b_fragments[q8_mma_tiles];
+#pragma unroll
+                for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+                    a_fragments[mi] = *reinterpret_cast<const uint32_t *>(
+                        &tiles.activations[(warp_row + mi * q8_mma_m + group) *
+                                               q8_mma_row +
+                                           step_start + quad * 4]);
+                }
+#pragma unroll
+                for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                    b_fragments[ni] = *reinterpret_cast<const uint32_t *>(
+                        &tiles.weights[(warp_column + ni * q8_mma_n + group) *
+                                           q8_mma_row +
+                                       step_start + quad * 4]);
+                }
+#pragma unroll
+                for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                        q8_mma_step(block_sums[mi][ni], a_fragments[mi],
+                                    b_fragments[ni]);
+                    }
                 }
             }
         }
@@ -3137,6 +3231,43 @@ gemv_q8_rows_mma_staged_f32x(const int8_t *__restrict__ w,
     const Q8MmaPlane source{plane, plane_scale};
     q8_mma_tile<Q8MmaPlane, float>(w, w_scale, &source, y, n, k, m, x_rows,
                                    y_rows, y_row_stride, y_first);
+}
+
+// The two **K-32** entry points: `gemv_q8_rows_mma_staged_f32x` and
+// `gemv_q8_rows_mma_staged`'s products, issued as `m16n8k32` int8 MMAs.
+//
+// Same argument lists, same tile geometry, same shared bytes, same destination;
+// the only difference is that each instruction contracts a whole 32-element
+// block instead of half of one, which is 4x the MAC per instruction on the same
+// tensor pipe. The int32 accumulation is exact either way and the epilogue's
+// f32 fold is once per block in both, so the products are **bit-identical** -
+// `kernels/gemv.zig`'s gate asserts that word for word, not to a bound.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma32_staged_f32x(const int8_t *__restrict__ w,
+                               const float *__restrict__ w_scale,
+                               const int8_t *__restrict__ plane,
+                               const float *__restrict__ plane_scale,
+                               float *__restrict__ y, int n, int k, int m,
+                               const int *x_rows,
+                               const int *__restrict__ y_rows,
+                               int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, float, true>(w, w_scale, &source, y, n, k, m, x_rows,
+                                         y_rows, y_row_stride, y_first);
+}
+
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_mma32_staged(const int8_t *__restrict__ w,
+                          const float *__restrict__ w_scale,
+                          const int8_t *__restrict__ plane,
+                          const float *__restrict__ plane_scale,
+                          __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                          const int *x_rows, const int *__restrict__ y_rows,
+                          int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_mma_tile<Q8MmaPlane, __nv_bfloat16, true>(w, w_scale, &source, y, n, k, m,
+                                                 x_rows, y_rows, y_row_stride,
+                                                 0);
 }
 
 // The BF16-activation entry point: `gemv_q8_rows_tiled`'s product.

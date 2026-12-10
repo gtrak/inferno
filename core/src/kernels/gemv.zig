@@ -345,6 +345,8 @@ pub const Kernels = struct {
     q8_rows_mma_f32x: kernel.Function,
     q8_rows_mma_staged_f32x: kernel.Function,
     q8_rows_mma_staged: kernel.Function,
+    q8_rows_mma32_staged_f32x: kernel.Function,
+    q8_rows_mma32_staged: kernel.Function,
     q8_quantize_rows_bf16: kernel.Function,
     q8_quantize_rows_f32: kernel.Function,
     bf16: kernel.Function,
@@ -392,6 +394,8 @@ pub const Kernels = struct {
             .q8_rows_mma_f32x = try module.function("gemv_q8_rows_mma_f32x"),
             .q8_rows_mma_staged_f32x = try module.function("gemv_q8_rows_mma_staged_f32x"),
             .q8_rows_mma_staged = try module.function("gemv_q8_rows_mma_staged"),
+            .q8_rows_mma32_staged_f32x = try module.function("gemv_q8_rows_mma32_staged_f32x"),
+            .q8_rows_mma32_staged = try module.function("gemv_q8_rows_mma32_staged"),
             .q8_quantize_rows_bf16 = try module.function("gemv_q8_quantize_rows_bf16"),
             .q8_quantize_rows_f32 = try module.function("gemv_q8_quantize_rows_f32"),
             .bf16 = try module.function("gemv_bf16"),
@@ -2064,6 +2068,60 @@ pub fn launchGemvQ8RowsMmaF32x(
     );
 }
 
+/// The dense MMA selector's variable: `INFERNO_DENSE_MMA` = `int8x16` |
+/// `int8x32`.
+///
+/// **It lives in this file and not in `model/exec.zig`** because this is where
+/// both kernels are in scope: the staged launchers below are the only two sites
+/// that can issue either width, so the read sits beside the `launch` calls it
+/// chooses between rather than an owner away from them.
+///
+/// Unset (or empty) runs the **K-16** tile that shipped - `m8n8k16`, 1,024 MAC a
+/// instruction - and `int8x32` runs the **K-32** one - `m16n8k32`, 4,096 MAC a
+/// instruction at the same issue rate, measured 54.33 against 219.37 TFLOP/s
+/// (`tools/bench/mma_family_rate.cu`, medians of 7, one clock, one run).
+///
+/// **It is not a numerics arm.** Both widths take the same int8 codes and the
+/// same per-32 f32 scales, sum a 32-element block into one exact int32
+/// accumulator, and fold the block's f32 scale once after it, so the products
+/// are bit-identical and the gate asserts that word for word against the CPU
+/// reference *and* against the K-16 tile. No quality budget is spent on it.
+///
+/// A value that is none of the two is **refused, never defaulted**: a flag whose
+/// typo silently runs the shipped arm is a gate that cannot fail. The refusal
+/// names the member a reader will reach for next, `mxfp8`, with the measurement
+/// that closed it - the block-scaled FP8 instruction is 217.12 TFLOP/s against
+/// int8's 219.37 on the same 0.248-MMA/clock pipe, and its operands are `e4m3`,
+/// i.e. a 3-bit mantissa that measured KLD 0.06815 against a 0.05568 bar the last
+/// time the dense path ran at that precision.
+pub const dense_mma_variable = "INFERNO_DENSE_MMA";
+
+/// Which int8 MMA the dense tiles issue: the K-16 one that shipped, or the K-32
+/// one `dense_mma_variable` selects.
+pub const DenseMma = enum { k16, k32 };
+
+/// Reads `dense_mma_variable` once per launch, the way every other dense arm
+/// switch in this tree is read.
+///
+/// The refusal is `kernel.KernelError.invalid_value` rather than a bare error of
+/// its own: a launcher's contract is that set, and a variant switch that widened
+/// it would be a new failure mode on every caller's error handling. The name it
+/// printed is the diagnosis; the code is the family's own.
+pub fn denseMmaSetting() kernel.KernelError!DenseMma {
+    const value = std.posix.getenv(dense_mma_variable) orelse return .k16;
+    if (value.len == 0) return .k16;
+    assert(value.len > 0);
+    if (std.mem.eql(u8, value, "int8x16")) return .k16;
+    if (std.mem.eql(u8, value, "int8x32")) return .k32;
+    std.debug.print(
+        "dense mma: {s} is not a rung; {s} takes int8x16 | int8x32 " ++
+            "(mxfp8 is 217.12 TFLOP/s against int8's 219.37 on the same pipe " ++
+            "and needs a 3-bit mantissa: .agents/tasks/dense-m16n8k32.md)\n",
+        .{ value, dense_mma_variable },
+    );
+    return kernel.KernelError.invalid_value;
+}
+
 /// Launches `gemv_q8_rows_mma_staged_f32x`: the same tile, arithmetic and
 /// destination as `launchGemvQ8RowsMmaF32x`, with its activation operand the
 /// `Q8_1` plane a `int8_mma.launchQuantizeRows` call already wrote.
@@ -2073,6 +2131,13 @@ pub fn launchGemvQ8RowsMmaF32x(
 /// only in *when* they are computed. What the staged form buys is that the
 /// quantisation happens once per token tile instead of once per output tile,
 /// which the ablation priced at 3.3x (10.4 -> 34.9 TFLOP/s).
+///
+/// **And the instruction is the selector's.** `dense_mma_variable` names the
+/// K-32 form, in which case this launches `gemv_q8_rows_mma32_staged_f32x` -
+/// the same tile at four times the contracted width per instruction, whose
+/// products are bit-identical - and the K-16 launch below otherwise. The
+/// contract above is checked for both, so the flag chooses a pipe, never a
+/// shape.
 pub fn launchGemvQ8RowsMmaStagedF32x(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2125,7 +2190,99 @@ pub fn launchGemvQ8RowsMmaStagedF32x(
     };
     assert(parameters.len == 12);
 
+    // The K-32 selector, one branch ahead of the launch it changes. Both arms
+    // have passed the same contract above, so this is a choice of instruction
+    // and nothing else.
+    if (try denseMmaSetting() == .k32) {
+        try launchGemvQ8RowsMma32StagedF32x(
+            kernels,
+            stream,
+            weight,
+            block_scale,
+            plane_codes,
+            plane_scales,
+            y,
+            y_rows,
+            y_row_stride,
+            y_first,
+            shape,
+            rows,
+        );
+        return;
+    }
+
     try kernels.q8_rows_mma_staged_f32x.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_mma32_staged_f32x`: the **K-32** int8 tile - the same
+/// argument list, the same 64x64 grid, the same 128 threads and the same 5,376 B
+/// of shared as `launchGemvQ8RowsMmaStagedF32x`, issuing `m16n8k32` int8 MMAs.
+///
+/// One instruction contracts a whole 32-element block instead of half of one,
+/// which is 4x the MAC per instruction on the same tensor pipe: 219.37 TFLOP/s
+/// against 54.33 for `m8n8k16`, both at 0.248 MMA/SM/clock
+/// (`tools/bench/mma_family_rate.cu`, medians of 7). The products are
+/// **bit-identical** to the narrow tile's - int32 accumulation is exact at both
+/// widths and the epilogue folds its f32 scale once per block in both - and the
+/// gate in this file asserts that word for word rather than to a bound, which is
+/// why this is a speed switch and not a quality arm.
+pub fn launchGemvQ8RowsMma32StagedF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(rows >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
+    assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, .f32);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 12);
+
+    try kernels.q8_rows_mma32_staged_f32x.launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -2231,7 +2388,8 @@ pub fn launchQ8QuantizeRowsF32(
 
 /// Launches `gemv_q8_rows_mma_staged`: the BF16 arm's tile out of a `Q8_1` plane.
 /// `launchGemvQ8RowsMmaStagedF32x`'s sibling, argument for argument, and
-/// bit-identical to `launchGemvQ8RowsMma` on the same rows.
+/// bit-identical to `launchGemvQ8RowsMma` on the same rows - including its
+/// `dense_mma_variable` dispatch to `gemv_q8_rows_mma32_staged`.
 pub fn launchGemvQ8RowsMmaStaged(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2277,7 +2435,85 @@ pub fn launchGemvQ8RowsMmaStaged(
     };
     assert(parameters.len == 11);
 
+    if (try denseMmaSetting() == .k32) {
+        try launchGemvQ8RowsMma32Staged(
+            kernels,
+            stream,
+            weight,
+            block_scale,
+            plane_codes,
+            plane_scales,
+            y,
+            y_rows,
+            y_row_stride,
+            shape,
+            rows,
+        );
+        return;
+    }
+
     try kernels.q8_rows_mma_staged.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_mma32_staged`: the K-32 tile's BF16-product entry
+/// point, `launchGemvQ8RowsMma32StagedF32x`'s sibling argument for argument.
+///
+/// The two wide launches and the two narrow ones are interchangeable in the
+/// destination they write and differ only in the instruction's contracted width,
+/// which is why the selector that reaches them (`INFERNO_DENSE_MMA=int8x32`) is a
+/// speed switch and not a numerics arm.
+pub fn launchGemvQ8RowsMma32Staged(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(rows >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
+    assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
+    checkQ8OutExtent(y, y_rows, y_row_stride, 0, shape, rows, .bf16);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.q8_rows_mma32_staged.launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -4964,6 +5200,43 @@ fn checkQ8MmaBf16Agree(harness: *Harness, shape: Shape, tokens: u32) !void {
         .{ shape.n, shape.k, tokens, staged_differing, out_elements },
     );
     try std.testing.expectEqual(@as(u64, 0), staged_differing);
+
+    // The **K-32** staged BF16 tile on the same plane: the GDN projections' arm
+    // of the wide selector, held to the same reference word for word and to the
+    // K-16 staged tile beside it. `checkQ8Mma32StagedAgree` carries the f32
+    // entry point; this is the one that skips a BF16 destination, so it is
+    // checked here where the reference and the narrow sibling already exist.
+    const wide_y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, out_elements) * bf16_bytes),
+    );
+    defer wide_y.free();
+    try launchGemvQ8RowsMma32Staged(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &block_scale,
+        &viewAfter(plane, 0),
+        &viewAfter(plane, plane_code_bytes),
+        &wide_y,
+        null,
+        shape.n,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+    const wide_words = try allocator.alloc(u16, out_elements);
+    defer allocator.free(wide_words);
+    try download(&harness.stream, &wide_y, std.mem.sliceAsBytes(wide_words));
+    var wide_differing: u64 = 0;
+    for (wide_words, staged_words) |wide_word, staged_word| {
+        if (wide_word != staged_word) wide_differing += 1;
+    }
+    std.debug.print(
+        "  int8 mma32 bf16 staged {d}x{d} m={d}: {d}/{d} words differ from the " ++
+            "K-16 staged BF16 tile\n",
+        .{ shape.n, shape.k, tokens, wide_differing, out_elements },
+    );
+    try std.testing.expectEqual(@as(u64, 0), wide_differing);
 }
 
 test "the int8 tensor-core tile is bit-identical to the int8 reference" {
@@ -5156,8 +5429,170 @@ fn checkQ8MmaStagedAgree(harness: *Harness, shape: Shape, tokens: u32) !void {
         q8_mma_quantisation_ratio_max);
 }
 
-/// The two int8 dense tiles a throughput comparison runs on one operand set.
-const Int8DenseLaunch = enum { tiled, mma, staged };
+/// Runs one shape through the **K-32** staged tile (`m16n8k32`) and holds it to
+/// the int8 reference word for word **and** to the K-16 staged tile word for
+/// word. The second comparison is the one that makes the selector a speed
+/// switch: the two widths fill the same int32 accumulators over the same block
+/// and fold the same f32 scale once per block, so a word that differs means the
+/// fragment mapping or the fold order moved and the arm is a numerics change
+/// that owes a quality gate.
+fn checkQ8Mma32StagedAgree(harness: *Harness, shape: Shape, tokens: u32) !void {
+    const allocator = std.testing.allocator;
+    assert(tokens >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0148_0000 + shape.n);
+    var activation_random = std.Random.DefaultPrng.init(0x0148_4000 + shape.n);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const columns: usize = shape.k;
+    const blocks: usize = columns / dense_int8.block_elements;
+    const plane_codes = try allocator.alloc(i8, @as(usize, tokens) * columns);
+    defer allocator.free(plane_codes);
+    const plane_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(plane_scales);
+    fillQ8Plane(prepared.activation, shape, tokens, plane_codes, plane_scales);
+    const plane_code_bytes = std.mem.sliceAsBytes(plane_codes).len;
+    const plane_host = try allocator.alloc(
+        u8,
+        plane_code_bytes + std.mem.sliceAsBytes(plane_scales).len,
+    );
+    defer allocator.free(plane_host);
+    @memcpy(plane_host[0..plane_code_bytes], std.mem.sliceAsBytes(plane_codes));
+    @memcpy(plane_host[plane_code_bytes..], std.mem.sliceAsBytes(plane_scales));
+
+    const codes = std.mem.bytesAsSlice(i8, prepared.blob[0..prepared.codes_bytes]);
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const plane = try upload(&harness.stream, plane_host);
+    defer plane.free();
+    const plane_code_view = viewAfter(plane, 0);
+    const plane_scale_view = viewAfter(plane, plane_code_bytes);
+    const out_bytes = allocBytes(@as(u64, tokens) * shape.n * f32_bytes);
+    const wide = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer wide.free();
+    const narrow = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer narrow.free();
+
+    try launchGemvQ8RowsMma32StagedF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &plane_code_view,
+        &plane_scale_view,
+        &wide,
+        null,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try launchGemvQ8RowsMmaStagedF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &plane_code_view,
+        &plane_scale_view,
+        &narrow,
+        null,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    const elements: usize = @as(usize, tokens) * shape.n;
+    const wide_host = try allocator.alloc(f32, elements);
+    defer allocator.free(wide_host);
+    try download(&harness.stream, &wide, std.mem.sliceAsBytes(wide_host));
+    const narrow_host = try allocator.alloc(f32, elements);
+    defer allocator.free(narrow_host);
+    try download(&harness.stream, &narrow, std.mem.sliceAsBytes(narrow_host));
+
+    var agreement = Q8MmaAgreement{};
+    try q8MmaCompare(
+        allocator,
+        shape,
+        tokens,
+        codes,
+        prepared.scales,
+        prepared.activation,
+        wide_host,
+        narrow_host,
+        prepared.dequantised,
+        &agreement,
+    );
+    std.debug.print(
+        "  int8 mma32 staged {d}x{d} m={d}: {d}/{d} words differ from the int8 " ++
+            "reference (max {e:.3}); vs the K-16 tile {d}/{d} words, {e:.3} apart\n",
+        .{
+            shape.n,
+            shape.k,
+            tokens,
+            agreement.differing,
+            agreement.compared,
+            agreement.worst_deviation,
+            agreement.cross_differing,
+            agreement.compared,
+            agreement.cross_deviation,
+        },
+    );
+    // Non-vacuous first: an all-zero product would make both equalities free.
+    try std.testing.expect(agreement.magnitude > 0.0);
+    try std.testing.expect(agreement.compared == elements);
+    // The gate, twice: against the CPU reference and against the K-16 tile. The
+    // int32 accumulator is exact at both widths and the f32 fold is once per
+    // 32-element block in both, so **no word may differ** at either width.
+    try std.testing.expectEqual(@as(u64, 0), agreement.differing);
+    try std.testing.expectEqual(@as(f64, 0.0), agreement.worst_deviation);
+    try std.testing.expectEqual(@as(u64, 0), agreement.cross_differing);
+    try std.testing.expectEqual(@as(f64, 0.0), agreement.cross_deviation);
+    try std.testing.expect(agreement.worst_quantisation_ratio <=
+        q8_mma_quantisation_ratio_max);
+}
+
+test "the K-32 int8 tile is bit-identical to the K-16 one" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // Both entry points resolved, and neither is the other: a cubin whose export
+    // was missed would otherwise leave the selector running the narrow tile and
+    // the arm would measure nothing.
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma32_staged_f32x",
+        std.mem.span(harness.kernels.q8_rows_mma32_staged_f32x.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma32_staged",
+        std.mem.span(harness.kernels.q8_rows_mma32_staged.name),
+    );
+    try std.testing.expect(harness.kernels.q8_rows_mma32_staged_f32x.handle !=
+        harness.kernels.q8_rows_mma_staged_f32x.handle);
+    try std.testing.expect(harness.kernels.q8_rows_mma32_staged.handle !=
+        harness.kernels.q8_rows_mma_staged.handle);
+
+    // The shared expert's two production shapes (a whole token tile and a
+    // partial one, so the last tile's dead rows are covered), then the GDN
+    // `out_proj`'s 6,144-deep contraction, which is the deepest stage the plane
+    // was sized for.
+    try checkQ8Mma32StagedAgree(&harness, .{ .n = 640, .k = 2560 }, q8_mma_tokens);
+    try checkQ8Mma32StagedAgree(&harness, .{ .n = 2560, .k = 640 }, q8_mma_tokens + 7);
+    try checkQ8Mma32StagedAgree(&harness, .{ .n = q8_mma_rows, .k = 6144 }, q8_mma_tokens + 5);
+}
+
+/// The int8 dense tiles a throughput comparison runs on one operand set.
+const Int8DenseLaunch = enum { tiled, mma, staged, wide };
 
 /// Median nanoseconds of one launch of one int8 dense tile, one device event
 /// pair per launch so the figure is the kernel's own time.
@@ -5242,6 +5677,20 @@ fn launchInt8Dense(
             rows,
         ),
         .staged => try launchGemvQ8RowsMmaStagedF32x(
+            &harness.kernels,
+            &harness.stream,
+            weights,
+            scales,
+            plane_codes,
+            plane_scales,
+            y,
+            null,
+            shape.n,
+            0,
+            shape,
+            rows,
+        ),
+        .wide => try launchGemvQ8RowsMma32StagedF32x(
             &harness.kernels,
             &harness.stream,
             weights,
@@ -5428,6 +5877,8 @@ test "the int8 tensor-core tile's throughput against the FFMA tile" {
         defer mma.free();
         const staged = try cuda_context.DeviceBuffer.allocate(out_bytes);
         defer staged.free();
+        const wide = try cuda_context.DeviceBuffer.allocate(out_bytes);
+        defer wide.free();
 
         // The staged arm's plane, quantised on the host once and timing the same
         // activation every sample reads: the win it measures is the quantisation
@@ -5483,17 +5934,32 @@ test "the int8 tensor-core tile's throughput against the FFMA tile" {
             shape,
             point.tokens,
         );
+        const wide_nanos = try medianInt8LaunchNanos(
+            &harness,
+            .wide,
+            &weights,
+            &scales,
+            &x,
+            &wide,
+            &plane_code_view,
+            &plane_scale_view,
+            shape,
+            point.tokens,
+        );
         const flops = 2.0 * @as(f64, @floatFromInt(point.tokens)) *
             @as(f64, @floatFromInt(shape.n)) * @as(f64, @floatFromInt(shape.k));
         // One flop per nanosecond is one GFLOP/s.
         const ffma_tflops = flops / @as(f64, @floatFromInt(ffma_nanos)) / 1000.0;
         const mma_tflops = flops / @as(f64, @floatFromInt(mma_nanos)) / 1000.0;
         const staged_tflops = flops / @as(f64, @floatFromInt(staged_nanos)) / 1000.0;
+        const wide_tflops = flops / @as(f64, @floatFromInt(wide_nanos)) / 1000.0;
         std.debug.print(
             "int8 {d}x{d} m={d}: ffma {d:.3} ms {d:.2} TFLOP/s; inline mma {d:.3} ms " ++
                 "{d:.2} TFLOP/s ({d:.1} % of 48.33); staged {d:.3} ms {d:.2} TFLOP/s " ++
                 "({d:.1} % of the 48.33 priced s8 MMA, {d:.1} % of the expert path's " ++
-                "27.64), {d:.2}x inline, {d:.2}x ffma\n",
+                "27.64), {d:.2}x inline, {d:.2}x ffma; staged32 {d:.3} ms {d:.2} " ++
+                "TFLOP/s ({d:.1} % of the 54.33 measured m8n8k16 ceiling, {d:.1} % of " ++
+                "the 219.37 measured m16n8k32 one), {d:.2}x the K-16 staged tile\n",
             .{
                 shape.n,
                 shape.k,
@@ -5509,11 +5975,17 @@ test "the int8 tensor-core tile's throughput against the FFMA tile" {
                 staged_tflops / 27.64 * 100.0,
                 @as(f64, @floatFromInt(mma_nanos)) / @as(f64, @floatFromInt(staged_nanos)),
                 @as(f64, @floatFromInt(ffma_nanos)) / @as(f64, @floatFromInt(staged_nanos)),
+                @as(f64, @floatFromInt(wide_nanos)) / 1e6,
+                wide_tflops,
+                wide_tflops / 54.33 * 100.0,
+                wide_tflops / 219.37 * 100.0,
+                @as(f64, @floatFromInt(staged_nanos)) / @as(f64, @floatFromInt(wide_nanos)),
             },
         );
         try std.testing.expect(ffma_nanos > 0);
         try std.testing.expect(mma_nanos > 0);
         try std.testing.expect(staged_nanos > 0);
+        try std.testing.expect(wide_nanos > 0);
     }
 }
 
