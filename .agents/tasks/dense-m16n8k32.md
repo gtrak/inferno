@@ -119,4 +119,72 @@ Gates in `gemv.zig`:
 
 ## 5. Numbers
 
-<!-- filled in below by the measurement section -->
+### Kernel, isolated (`INFERNO_BENCH=1 zig build test-gemm-gemv`, 4,096 tokens,
+production shapes, median of the harness's timing samples)
+
+| shape | K-16 staged | K-32 staged | ratio | K-32 as % of its 219.37 TF ceiling |
+|---|---:|---:|---:|---:|
+| 640×2560 (shared gate/up) | 30.16 TF | **34.65 TF** | 1.15× | 15.8 % |
+| 2560×640 (shared down) | 29.36 TF | **36.27 TF** | 1.24× | 16.5 % |
+| 10240×2560 (GDN qkv) | 30.18 TF | **33.64 TF** | 1.11× | 15.3 % |
+
+The K-16 tile was at 62 % of *its* 48.33 TF ceiling; the K-32 tile is at 16 % of
+219.37. **Four times fewer instructions bought 1.1–1.24×**, which sizes the rest
+of the tile: with `T = S + L/4`, the GDN family's `2,204.06 → 1,926.63 ms` gives
+the MMA issue at 369 ms and **staging, barrier and epilogue at 1,835 ms — 83 % of
+the kernel**. That is the next lever on this term (one 32-deep single-buffered
+stage, two barriers a block, byte-at-a-time global loads, arithmetic intensity
+64 flops/byte), not another instruction.
+
+### In the forward, chunk 16,384, one replica rank (per-forward audit, both arms
+on one tree)
+
+| family | K-16 | K-32 | delta | TFLOP/s |
+|---|---:|---:|---:|---:|
+| `gemv_q8_rows_mma_staged` (GDN qkv/z/out) | 2,204.06 ms | **1,926.63 ms** | −12.6 % | 30.8 → 35.3 |
+| `gemv_q8_rows_mma_staged_f32x` (attn + `lm_head`) | 998.51 ms | **869.95 ms** | −12.9 % | 40.6 → 46.4 |
+| `gemv_q8_quantize_rows_f32` | 457.84 ms | 458.72 ms | 0 | — |
+| `moe_dense_f32_gemm` (shared expert, BF16) | 263.61 ms | 264.18 ms | 0 | — |
+| **dense MMA** | **195.5 µs/token** | **170.7 µs/token** | **−24.8** | — |
+| dense incl. quantiser + shared expert | 238.2 µs/token | 213.4 µs/token | −24.8 | — |
+
+Launches are unchanged at 108 + 1,764, and the audit names the wide kernels, so
+the selector is what routed.
+
+### The quotable four-card wall
+
+An **isolated tree** (clean `dc30aed` + this lane's three files, no neighbour's
+in-progress source in the binary), `tools/wallrun-flags.sh --dense-mode layer-split`,
+chunk 16,384, `INFERNO_MICRO_BATCH=2048`, `INFERNO_EXPERT_FUSE=1`, one engine
+process per run, **6 samples, warm-up 12**, both arms back to back:
+
+| arm | wall, 6 samples | p10 / p90 | µs/token | t/s |
+|---|---|---:|---:|---:|
+| `int8x16` (shipped) | **7,721.062 ms** | 7,718.758 / 7,731.330 | 471.3 | 2,122 |
+| `int8x32` | **7,595.932 ms** | 7,592.885 / 7,598.124 | 463.6 | **2,157** |
+| delta | **−125.13 ms (−1.62 %)** | bands do not overlap | −7.7 | **+35** |
+
+`buff/cache` 59.5 GB of 62.6 GB before the wide arm (50.5 GB before the narrow
+one), load average 3.43 / 2.91 — no fingerprint change on either run. The
+single-card attribution predicted −1.74 %; the four-card arm lands at −1.62 %,
+which is the same number at the split's overlap.
+
+### Gate state
+
+* `zig build test-gemm-gemv` green, including the new bit-identity test;
+* byte-identity end to end, flag on: **ROW-DIGEST `fcb9ded94cf95932` at 4,096** and
+  **`3817c4a7752d9132` at 16,384** — the recorded history's digests — 0 of 248,320
+  logits values differing across three runs at each chunk;
+* `tools/gate.sh` tier FULL is **blocked at `zig build test-cpu` by three
+  pre-existing failures at HEAD `dc30aed`** (the fp4x2 commit's `fp4_term_max = 2`
+  arena growth against three unsettled sizing expectations: 9,934,909,440 expected,
+  9,951,932,416 found; 527,084,032 vs 527,085,568 at 448 tokens). Proven not this
+  change's: a scratch worktree at that HEAD fails the same three with this change
+  stashed. It is owed once those three are settled.
+
+### What this does not do
+
+No KLD arm, and none is owed: the products are byte-identical, so the arm could
+only report the shipped arm's own noise. No default moved — `INFERNO_DENSE_MMA`
+unset is still `int8x16`; flipping it is one line in `denseMmaSetting` and is an
+operator decision on the strength of the −1.62 % above.
