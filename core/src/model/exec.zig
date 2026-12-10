@@ -84,6 +84,65 @@ pub const Timings = struct {
     }
 };
 
+/// One forward's cost **per layer**: the breakdown a stage-split decision is
+/// read from, because a split's stage cost is the sum over the layers it owns
+/// and every table we have ever run (`even`, `balanced`, the operator's
+/// `9,21,35`) was chosen by guessing at that sum.
+///
+/// The three terms are the same laps `Timings` takes (`moe_ns` around the MoE
+/// block, `attention_ns` around the attention block) attributed to the layer
+/// that took them, plus a lap around the whole layer so `total - moe -
+/// attention` is the hyper-connections, injection and norms. All three are host
+/// wall time, which is the meaning `Timings` already has: the router readback
+/// drains the stream once per layer, so a host lap around a block is that
+/// block's cost and not its launch time.
+///
+/// Per **forward**, not per slice: a chunk wider than the walk walks every layer
+/// once per slice, so a layer's row is the sum over the chunk's slices and
+/// `slices` says how many. Off unless `INFERNO_LAYER_COST` is set, and then the
+/// laps cost one timer per block (nothing when unset: the flag is tested before
+/// any timer starts).
+pub const LayerCost = struct {
+    /// Whether the operator asked for the per-layer table. Read once per
+    /// forward from the environment; false makes every lap below a no-op.
+    enabled: bool = false,
+    /// Slices this forward ran: the rows are sums over exactly this many walks.
+    slices: u32 = 0,
+    /// Per **global** layer index, so a rank in a layer split fills the rows of
+    /// its own range and leaves the rest zero - which is what makes four ranks'
+    /// tables one table.
+    moe_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
+    attention_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
+    total_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
+
+    /// Zeroes the rows for a new forward. `enabled` is the caller's, so a
+    /// disabled table stays disabled rather than being re-read here.
+    fn begin(self: *LayerCost, enabled: bool) void {
+        assert(self.moe_ns.len == layer_cost_rows);
+        assert(self.attention_ns.len == layer_cost_rows);
+        self.enabled = enabled;
+        self.slices = 0;
+        self.moe_ns = [_]u64{0} ** layer_cost_rows;
+        self.attention_ns = [_]u64{0} ** layer_cost_rows;
+        self.total_ns = [_]u64{0} ** layer_cost_rows;
+    }
+};
+
+/// Rows a per-layer cost table has: one per model layer.
+pub const layer_cost_rows: usize = placement.layer_count;
+
+/// `INFERNO_LAYER_COST`: whether the operator asked for the per-layer cost
+/// table. Unset is off, which is the shipped path and the only one the wall
+/// arms before this instrument were measured on. A malformed value is a
+/// refusal, never a silent default, because a table that quietly did not run
+/// reads exactly like a table of zeros.
+pub fn layerCostRequested() error{LayerCostInvalid}!bool {
+    const text = std.posix.getenv("INFERNO_LAYER_COST") orelse return false;
+    if (text.len == 0) return error.LayerCostInvalid;
+    if (std.mem.eql(u8, text, "0") or std.mem.eql(u8, text, "off")) return false;
+    return true;
+}
+
 /// Whether a layer's route can be predicted from its own recent routes, measured
 /// on the routes the forward already reads back (`INFERNO_ROUTE_STATS`).
 ///
@@ -1817,6 +1876,8 @@ pub const Model = struct {
     /// cannot move the prefill chunk the carve derives.
     hc_scratch: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
     timings: Timings,
+    /// This forward's cost per layer (`INFERNO_LAYER_COST`); see `LayerCost`.
+    cost: LayerCost = .{},
     /// Route-prediction history and counts; see `RouteStats`.
     route_stats: RouteStats = .{},
     /// What the per-layer route readback actually waits on
@@ -2772,6 +2833,7 @@ pub const Model = struct {
         // starts so `timings.total_ns` keeps its exact bracket.
         kernel_audit.beginStep(tokens);
         var timer = try std.time.Timer.start();
+        self.cost.begin(try layerCostRequested());
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
 
@@ -2787,6 +2849,7 @@ pub const Model = struct {
             try self.forwardSlice(ids[done..][0..width], width);
             last_width = width;
             done += width;
+            self.cost.slices += 1;
             assert(self.state.length == past + done);
         }
         assert(done == tokens);
@@ -2940,7 +3003,22 @@ pub const Model = struct {
         const first = self.state.scope.first;
         const count = self.state.scope.count;
         for (first..first + count) |index| {
+            // The layer's whole cost, lap-timed here so `total - moe -
+            // attention` is the hyper-connections, injection and norms rather
+            // than an unattributed remainder of the forward. The timestamp is
+            // only taken when the table is asked for (`INFERNO_LAYER_COST`).
+            const layer_start = if (self.cost.enabled)
+                std.time.nanoTimestamp()
+            else
+                0;
             try self.forwardLayer(@intCast(index), ids, tokens, past, recurrent_form);
+            if (self.cost.enabled) {
+                const elapsed = std.time.nanoTimestamp() - layer_start;
+                assert(elapsed >= 0);
+                self.cost.total_ns[index] += @intCast(elapsed);
+            } else {
+                assert(!self.cost.enabled);
+            }
             if (self.check_layers) {
                 try self.recordLayerFiniteness(@intCast(index), tokens, self.state.hyper);
             } else {
@@ -8636,7 +8714,9 @@ pub const Model = struct {
                 const provider = self.expert_provider orelse
                     return error.ExpertTierNotWired;
                 try self.moeBlockRouted(layer, tokens, provider);
-                self.timings.moe_ns += timer.lap();
+                const lap = timer.lap();
+                self.timings.moe_ns += lap;
+                if (self.cost.enabled) self.cost.moe_ns[index] += lap;
                 return;
             },
         }
@@ -8713,7 +8793,9 @@ pub const Model = struct {
             self.config.hidden_size,
             self.config.num_experts_per_tok,
         );
-        self.timings.moe_ns += timer.lap();
+        const lap = timer.lap();
+        self.timings.moe_ns += lap;
+        if (self.cost.enabled) self.cost.moe_ns[index] += lap;
     }
 
     /// The sigmoid-gated shared expert: `shared_out` without the gate.
@@ -9057,7 +9139,9 @@ pub const Model = struct {
         );
         try self.attend(tokens, past, cache);
         try self.attentionOutputLoaded(tokens, out_weight);
-        self.timings.attention_ns += timer.lap();
+        const lap = timer.lap();
+        self.timings.attention_ns += lap;
+        if (self.cost.enabled) self.cost.attention_ns[layer.index] += lap;
     }
 
     /// The interleaved `q_proj` of the checkpoint, split per head into the
@@ -9389,7 +9473,9 @@ pub const Model = struct {
         );
         try self.attend(tokens, past, cache);
         try self.attentionOutput(tokens, weights);
-        self.timings.attention_ns += timer.lap();
+        const lap = timer.lap();
+        self.timings.attention_ns += lap;
+        if (self.cost.enabled) self.cost.attention_ns[index] += lap;
     }
 
     /// Applies mRoPE to the normed q/k and appends k/v to the layer's cache.
@@ -10234,7 +10320,9 @@ pub const Model = struct {
                 );
             }
         }
-        self.timings.attention_ns += timer.lap();
+        const lap = timer.lap();
+        self.timings.attention_ns += lap;
+        if (self.cost.enabled) self.cost.attention_ns[layer.index] += lap;
         assert(self.state.gdn_query.bytes > 0);
     }
 
@@ -10666,7 +10754,9 @@ pub const Model = struct {
                 .out_features = config.hidden_size,
             });
         }
-        self.timings.attention_ns += timer.lap();
+        const lap = timer.lap();
+        self.timings.attention_ns += lap;
+        if (self.cost.enabled) self.cost.attention_ns[index] += lap;
         assert(self.state.gdn_query.bytes >= @as(u64, tokens) * k_heads * k_head * 4);
     }
 

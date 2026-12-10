@@ -5143,6 +5143,25 @@ pub const Model = struct {
         /// the one site that sees a batch before it is fetched. Null is the
         /// instrument off, which costs the token path nothing.
         profile: ?route_profile.Writer,
+        /// Which experts each **global** layer's route touched this forward, one
+        /// bit per expert id (`experts_total`), so the per-layer table can say
+        /// how much of a layer's 512 the router actually asks for. It is the
+        /// route mass a stage pays for, and it is a property of the router and
+        /// not of the tier: a streamed slab is copied whether or not the route
+        /// names it, which is exactly why the two have to be read side by side.
+        ///
+        /// Recorded at the one site that sees a batch before it is fetched
+        /// (`prepare`), which already translates every selected expert to a slab
+        /// address - so the set test costs a byte update beside an address
+        /// computation. Zeroed per forward by `resetRouted`.
+        routed_bits: [placement.layer_count][placement.experts_total / 8]u8 =
+            [_][placement.experts_total / 8]u8{
+                [_]u8{0} ** (placement.experts_total / 8),
+            } ** placement.layer_count,
+        /// Distinct experts `routed_bits` holds per layer: the popcount, kept as
+        /// a count so the table's print does not scan 64 KiB.
+        routed_count: [placement.layer_count]u32 =
+            [_]u32{0} ** placement.layer_count,
 
         fn init(
             model: *Model,
@@ -5704,6 +5723,35 @@ pub const Model = struct {
             return prepare(user, layer, selected);
         }
 
+        /// Adds one selected expert to its layer's route set, counting it only
+        /// the first time this forward (`routed_count` is the popcount the
+        /// per-layer table prints).
+        fn recordRouted(provider: *TierProvider, layer: u32, expert: u32) void {
+            assert(layer < placement.layer_count);
+            assert(expert < placement.experts_total);
+            const byte = expert / 8;
+            const bit: u3 = @intCast(expert % 8);
+            const mask: u8 = @as(u8, 1) << bit;
+            if (provider.routed_bits[layer][byte] & mask == 0) {
+                provider.routed_bits[layer][byte] |= mask;
+                provider.routed_count[layer] += 1;
+            } else {
+                assert(provider.routed_bits[layer][byte] & mask != 0);
+            }
+            assert(provider.routed_count[layer] <= placement.experts_total);
+        }
+
+        /// Zeroes the per-forward route counters: a table row is one forward's.
+        fn resetRouted(provider: *TierProvider) void {
+            assert(provider.routed_bits.len == placement.layer_count);
+            provider.routed_bits =
+                [_][placement.experts_total / 8]u8{
+                    [_]u8{0} ** (placement.experts_total / 8),
+                } ** placement.layer_count;
+            provider.routed_count = [_]u32{0} ** placement.layer_count;
+            assert(provider.routed_count.len == placement.layer_count);
+        }
+
         fn prepare(
             user: *anyopaque,
             layer: u32,
@@ -5722,6 +5770,9 @@ pub const Model = struct {
             } else {
                 assert(self.profile == null);
             }
+            // The route's own mass per layer, for the per-layer cost table
+            // (`exec.LayerCost`): one bit per expert id, counted when it is set.
+            for (selected) |expert| self.recordRouted(layer, expert);
             var addresses: [batch_slot_max]multi.SlabAddress = undefined;
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
@@ -5926,6 +5977,19 @@ pub const Model = struct {
             const slab_count = self.tier.geometry.slab_count;
             const in_flight = self.stream_cursor - self.stream_consumed;
             assert(in_flight <= self.stream_window);
+            // **How far ahead this batch may legally put the copies.** The
+            // window is the regular bound, but the walk needs the batch's *last*
+            // expert on the wire whatever its index is: a ten-expert batch of a
+            // sparse route names experts up to 70-109 slabs past the window's
+            // end, and filling that gap is the gap-fill the loop below is
+            // documented to do ("the copies are then further ahead than the
+            // window ... never a wrong byte"). The lookahead is therefore the
+            // window **or the batch's own reach**, whichever is further - and
+            // the reach is bounded by the layer's own width, because `start`
+            // bounds `consumed` from below and `through` is inside the layer.
+            const covered = @min(through + 1, self.stream_consumed);
+            const reach = through + 1 - covered;
+            const lookahead_bound = @max(self.stream_window, reach);
             const window_room = self.stream_cursor +
                 (self.stream_window - in_flight);
             const target = @max(through + 1, @min(slab_count, window_room));
@@ -5949,7 +6013,8 @@ pub const Model = struct {
                 try self.streamIssue(layer, count);
             }
             assert(self.stream_cursor == target);
-            assert(self.stream_cursor - self.stream_consumed <= self.stream_window);
+            assert(self.stream_cursor - self.stream_consumed <= lookahead_bound);
+            assert(through < self.stream_cursor);
         }
 
         /// Queues `count` copies from the stream's cursor, in fixed (layer,
@@ -6789,12 +6854,21 @@ pub const Model = struct {
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const moe_before = self.exec_model.timings.moe_ns;
         const head_before = self.exec_model.timings.head_ns;
+        const embed_before = self.exec_model.timings.embed_ns;
         const route_before = self.exec_model.timings.route_ns;
         const handoff_before = self.exec_model.timings.handoff_ns;
         const hop_wait_before = self.exec_model.timings.hop_wait_ns;
         const barriers_before = self.exec_model.state.host_copy_barriers;
         const copy_sites_before = self.exec_model.state.copy_sites;
         if (self.tier) |*tier| tier.beginFetchAttribution();
+        // The route set behind the per-layer table (`INFERNO_LAYER_COST`): one
+        // forward's rows, so it starts empty. The cost is a 3 KiB clear, which
+        // is why it is unconditional rather than plumbed through the flag.
+        if (self.forward_provider) |*provider| {
+            provider.resetRouted();
+        } else {
+            assert(self.forward_provider == null);
+        }
         self.exec_model.forward(sequence[0..ids.len]) catch |err| {
             std.debug.print("loaded: forward: {s}\n", .{@errorName(err)});
             return BindError.Kernel;
@@ -6942,6 +7016,28 @@ pub const Model = struct {
         // Route-prediction statistics are off unless `INFERNO_ROUTE_STATS`
         // named them; printing is a no-op otherwise.
         self.exec_model.printRouteStats(tokens);
+        // The per-layer cost table (`INFERNO_LAYER_COST`): the rows, then the
+        // footer that closes the forward's wall against them.
+        if (self.exec_model.cost.enabled) {
+            const hop_ns = (self.exec_model.timings.handoff_ns - handoff_before) +
+                (self.exec_model.timings.hop_wait_ns - hop_wait_before);
+            self.printLayerCostRows(
+                &self.exec_model.cost,
+                if (self.tier) |*tier| tier else null,
+                if (self.forward_provider) |*provider| provider else null,
+                tokens,
+            );
+            self.printLayerCostTotal(
+                &self.exec_model.cost,
+                tokens,
+                elapsed,
+                hop_ns,
+                head_ns,
+                self.exec_model.timings.embed_ns - embed_before,
+            );
+        } else {
+            assert(!self.exec_model.cost.enabled);
+        }
         report.* = .{
             .rank = self.rank,
             .device_index = self.session.device_index,
@@ -6996,6 +7092,117 @@ pub const Model = struct {
         };
         assert(report.layers == self.exec_model.state.scope.count);
         assert(report.tokens == tokens);
+    }
+
+    /// The **rows** of `INFERNO_LAYER_COST`: one line per layer of this rank's
+    /// scope, rank-tagged because a layer split's four ranks walk disjoint
+    /// ranges and write to one log.
+    ///
+    /// The columns are the layer's own laps (`exec.LayerCost`), the fetch its
+    /// walk issued (`multi.LayerFetch` counts moves per layer whatever the
+    /// supply mechanism is) and the route mass that fetch serves
+    /// (`TierProvider.routed_count`) - the three quantities a stage's cost is
+    /// made of, which is what a split has to equalise.
+    fn printLayerCostRows(
+        self: *Model,
+        cost: *const exec.LayerCost,
+        tier: ?*const multi.ExpertTier,
+        provider: ?*const TierProvider,
+        tokens: u32,
+    ) void {
+        assert(cost.enabled);
+        assert(tokens > 0);
+        const first = self.exec_model.state.scope.first;
+        const count = self.exec_model.state.scope.count;
+        assert(count > 0 and first + count <= placement.layer_count);
+        var layer = first;
+        while (layer < first + count) : (layer += 1) {
+            const moe = cost.moe_ns[layer];
+            const attention = cost.attention_ns[layer];
+            const total = cost.total_ns[layer];
+            assert(moe + attention <= total);
+            const slab_bytes = if (tier) |t| t.geometry.slab_bytes else 0;
+            const row = if (tier) |t| t.layers[layer] else multi.LayerFetch{};
+            std.debug.print(
+                "layer cost rank={d} layer={d} kind={s} tokens={d} slices={d} " ++
+                    "total_ms={d:.2} moe_ms={d:.2} attn_ms={d:.2} rest_ms={d:.2} " ++
+                    "fetches={d} fetch_mb={d:.2} exposed_ms={d:.2} experts={d}/{d}\n",
+                .{
+                    self.rank,
+                    layer,
+                    @tagName(placement.layerKindAt(layer)),
+                    tokens,
+                    cost.slices,
+                    @as(f64, @floatFromInt(total)) / 1e6,
+                    @as(f64, @floatFromInt(moe)) / 1e6,
+                    @as(f64, @floatFromInt(attention)) / 1e6,
+                    @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
+                    row.moves,
+                    @as(f64, @floatFromInt(row.moves * slab_bytes)) / 1e6,
+                    @as(f64, @floatFromInt(row.exposed_ns)) / 1e6,
+                    if (provider) |p| p.routed_count[layer] else 0,
+                    placement.experts_total,
+                },
+            );
+        }
+    }
+
+    /// The **footer** of `INFERNO_LAYER_COST`: this rank's layers summed, then
+    /// every other term of the forward's wall, so a table that missed a term
+    /// reads as an `unattributed` gap instead of as a plausible breakdown.
+    /// `wall` is the forward's own elapsed time and the rows are inside it.
+    fn printLayerCostTotal(
+        self: *Model,
+        cost: *const exec.LayerCost,
+        tokens: u32,
+        elapsed_ns: u64,
+        hop_ns: u64,
+        head_ns: u64,
+        embed_ns: u64,
+    ) void {
+        assert(cost.enabled);
+        assert(tokens > 0);
+        const first = self.exec_model.state.scope.first;
+        const count = self.exec_model.state.scope.count;
+        assert(count > 0);
+        var total: u64 = 0;
+        var moe: u64 = 0;
+        var attention: u64 = 0;
+        var layer = first;
+        while (layer < first + count) : (layer += 1) {
+            total += cost.total_ns[layer];
+            moe += cost.moe_ns[layer];
+            attention += cost.attention_ns[layer];
+        }
+        assert(moe + attention <= total);
+        const attributed = total + hop_ns + head_ns + embed_ns;
+        // A negative `unattributed` would mean a term was counted twice; it is
+        // reported as zero rather than as a wrapped number.
+        const unattributed = if (elapsed_ns > attributed)
+            elapsed_ns - attributed
+        else
+            0;
+        assert(total > 0);
+        std.debug.print(
+            "layer cost rank={d} total: layers={d} slices={d} layer_ms={d:.2} " ++
+                "(moe {d:.2}, attn {d:.2}, rest {d:.2}), hop_ms={d:.2}, " ++
+                "head_ms={d:.2}, embed_ms={d:.2}, unattributed_ms={d:.2}, " ++
+                "wall_ms={d:.2}\n",
+            .{
+                self.rank,
+                count,
+                cost.slices,
+                @as(f64, @floatFromInt(total)) / 1e6,
+                @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(attention)) / 1e6,
+                @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
+                @as(f64, @floatFromInt(hop_ns)) / 1e6,
+                @as(f64, @floatFromInt(head_ns)) / 1e6,
+                @as(f64, @floatFromInt(embed_ns)) / 1e6,
+                @as(f64, @floatFromInt(unattributed)) / 1e6,
+                @as(f64, @floatFromInt(elapsed_ns)) / 1e6,
+            },
+        );
     }
 
     /// Opens the model's one sequence: voids the caches, prefills `ids` through
