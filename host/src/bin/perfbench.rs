@@ -662,6 +662,14 @@ impl CheckpointScenario {
     /// no prefix forward carries the measured chunk's token count
     /// (`INFERNO_KERNEL_AUDIT_TOKENS` picks its forward by token count, and a
     /// prefix the same size would be the one the launch table described).
+    ///
+    /// The caller passes `chunk_tokens_max`, **not** `chunk_tokens`.
+    /// `PrefillLimits::chunk_tokens` is capped by the head's logits window - 66
+    /// rows - so a prefix built from it is walked in **33-token forwards**: at
+    /// `--past-tokens 49152` that is 1,489 forwards per prefix, measured at 91 ms
+    /// of host-blocked copy-site barriers each, i.e. 17 minutes per sample
+    /// against the 28.8 s the measured chunk itself took. It is the plan's chunk
+    /// the prefix is prefilled in, as the flag's doc comment says.
     fn prefix_chunk(chunk_tokens: u32) -> Result<usize, String> {
         let chunk = usize::try_from(chunk_tokens)
             .map_err(|_| "the plan's chunk does not fit a usize".to_owned())?
@@ -730,7 +738,7 @@ impl CheckpointScenario {
             self.models[0]
                 .prefill_limits()
                 .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
-                .chunk_tokens,
+                .chunk_tokens_max,
         )?;
         let prefix = Self::cycled_prefix(self.past_tokens, &self.ids)?;
         for part in prefix.chunks(chunk) {
@@ -748,7 +756,7 @@ impl CheckpointScenario {
             model
                 .prefill_limits()
                 .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
-                .chunk_tokens,
+                .chunk_tokens_max,
         )?;
         let prefix = Self::cycled_prefix(past_tokens, ids)?;
         for part in prefix.chunks(chunk) {

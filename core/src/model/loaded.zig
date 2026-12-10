@@ -5604,7 +5604,6 @@ pub const Model = struct {
             // span as exposed, which is the opposite of what the ring does.
             self.pending_need = planned > 0 or
                 self.anyInFlight(addresses[0..selected.len]);
-            std.debug.print("P1 t{d} rank{d} layer {d} sel {d} planned {d} need {}\n", .{ std.Thread.getCurrentId(), self.model.rank, layer, selected.len, planned, self.pending_need });
             if (planned > 0) {
                 try self.tier.prefetch(
                     moves[0..planned],
