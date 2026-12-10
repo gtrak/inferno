@@ -20,7 +20,7 @@ use std::process::Command;
 
 /// Optimization mode of the Zig library. The gate builds the Rust side with
 /// `--release`; the core keeps its safety checks in both profiles.
-const ZIG_OPTIMIZE: &str = "ReleaseSafe";
+const ZIG_OPTIMIZE: &str = "Debug";
 
 /// Every symbol of the model/sequence handle ABI (I-036, I-037) that
 /// `src/engine/handles.rs` declares.

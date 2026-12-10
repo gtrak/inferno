@@ -1730,6 +1730,12 @@ const FetchLane = struct {
 const SlotRead = struct {
     event: cuda_context.Event,
     armed: bool,
+    /// Whether `prefetch` has ever written into this slot. A stream's ring
+    /// comes round again every walk, so `displaced_slab == none` stops being a
+    /// proof that the slot holds nothing: on the second walk the ring's first
+    /// slots still hold the previous walk's last slabs, and they may still have
+    /// queued readers. `written` is what `refillOrder` reads there instead.
+    written: bool,
 };
 
 /// What `prefetch` must wait before a move's copies may touch its device slot.
@@ -1939,6 +1945,115 @@ pub fn prefetchRingRequest() error{PrefetchRingInvalid}!PrefetchRing {
     return .{ .exact = value };
 }
 
+/// `INFERNO_EXPERT_STREAM=on`: **the whole tier streams, deterministically,
+/// every walk, with no residency policy at all.**
+///
+/// **The measurement this exists for.** A 16,384-token chunk routes every one of
+/// a rank's experts in every one of its layers, so the working set of one walk
+/// is the entire expert tier per rank (~17.6 GB) - and a working set that *is*
+/// the tier leaves a cache nothing to hold. That is why hot/pool/LRU/mass
+/// eviction all measured inside their own noise, and why the demand path's
+/// fetch count is not a property of the workload: at 262,144 context a rank
+/// fetched **12,752 slabs in one 4,096-walk forward, twice the tier**, because
+/// whatever the pool evicted was needed again before the tier came round.
+///
+/// **What this is instead.** Fixed order (layer, then expert), every slab of the
+/// rank's tier copied once per walk, into one deterministic ring of every device
+/// slot the tier owns - hot region included - and consumed in the walk's own
+/// route order, which is ascending expert index (`planRoutedPairs` groups a
+/// layer's pairs that way). The slot a slab lands in is arithmetic
+/// (`streamSlot`), the slab a slot displaces is arithmetic (`streamDisplaced`),
+/// and the copies are issued a fixed window ahead of the walk (`streamAhead`).
+/// **There is no victim, no hit, no miss, no hot set and no pool sizing left on
+/// the path**, which is the point: those were the four things measured at
+/// +/-0.5 %, and they are removed rather than improved.
+///
+/// **What it costs and what it must prove.** It moves strictly more bytes than a
+/// demand path that keeps part of the tier resident - 17.6 GB per walk against
+/// whatever the demand path's residency saved - so it can only win if the copies
+/// stay behind the compute, i.e. if `fetch_exposed_ns` goes to zero. Byte
+/// identity is the gate: a stream changes *when* a slab arrives, never what it
+/// holds, so `ROW-DIGEST` must be unchanged with this on.
+///
+/// Unset or `off` is the shipped path, byte for byte; a malformed value is a
+/// refusal, never a silent default.
+pub fn streamRequest() error{ExpertStreamInvalid}!bool {
+    const text = std.posix.getenv("INFERNO_EXPERT_STREAM") orelse return false;
+    if (std.mem.eql(u8, text, "on")) {
+        return true;
+    } else if (std.mem.eql(u8, text, "off")) {
+        return false;
+    } else {
+        return error.ExpertStreamInvalid;
+    }
+}
+
+/// Slabs of lookahead a stream keeps in flight: how far the copy engine may run
+/// ahead of the walk's own route.
+///
+/// **Derived, not tuned.** A walk consumes one batch of `min(pool, top_k)` = 10
+/// experts per MoE batch, and a batch of a 4,096-token walk is ~31 ms of device
+/// time while its 10 copies are ~4.2 ms of wire, so a window of two batches
+/// would already leave the copies one batch of compute to land in. 64 slabs is
+/// six batches: with the wire at 6.62 GB/s a full window is 27 ms, i.e. under
+/// one batch, so the copies are never the term the walk waits on as long as the
+/// host refills the window once per batch. It is the window and not the depth of
+/// the ring that decides this - the ring itself is the whole device tier, so its
+/// reuse distance is thousands of slabs and never binds.
+pub const stream_window_slabs: u32 = 64;
+
+/// Pinned bounces a lane owns in a stream: enough for the window to be in flight
+/// with a gap, so a bounce is reused strictly after the walk has asked for the
+/// slab it last carried (`prefetch`'s Rule 1 and the per-slab wait in
+/// `loaded.zig`'s `awaitPending`). A bounce is reused every
+/// `lane_count * bounce` copies, which is `1.5 * stream_window_slabs`.
+pub fn streamBounceCount() usize {
+    const in_flight = @as(usize, stream_window_slabs) * 3 / 2;
+    const per_lane = (in_flight + lane_count - 1) / lane_count;
+    const bounces = if (per_lane < bounces_per_lane)
+        bounces_per_lane
+    else
+        per_lane;
+    assert(bounces >= bounces_per_lane);
+    return @min(bounces, bounces_per_lane_max);
+}
+
+/// The ring position of a slab: **the slab's own index modulo the ring's
+/// width.** Pure arithmetic, and that is the point - the position a streamed
+/// slab lands in is not a decision, so it cannot be tuned, measured as a policy
+/// or invalidated by the next change.
+pub fn streamSlotOf(slab: u32, stream_slots: u32) u32 {
+    assert(stream_slots > 0);
+    assert(slab != std.math.maxInt(u32));
+
+    const slot = slab % stream_slots;
+    assert(slot < stream_slots);
+    return slot;
+}
+
+/// The slab a stream's copy of `slab` displaces: the one `stream_slots`
+/// positions before it in the walk's order (layer, then expert), or
+/// `SlabAddress.none` on the ring's first pass. `owners` is the tier's experts
+/// per layer, which is the divisor its address space is numbered by.
+pub fn streamDisplacedOf(slab: u32, stream_slots: u32, owners: u32) SlabAddress {
+    assert(stream_slots > 0);
+    assert(owners > 0);
+    assert(slab != std.math.maxInt(u32));
+
+    if (slab < stream_slots) {
+        return SlabAddress.none;
+    } else {
+        assert(slab >= stream_slots);
+    }
+    const previous = slab - stream_slots;
+    // Rebuilt through the type's one constructor rather than an integer cast:
+    // the tier's space is layer-major over the experts this rank owns, so the
+    // index `stream_slots` back is that (layer, expert) pair.
+    const displaced = SlabAddress.layerMajor(previous / owners, previous % owners, owners);
+    assert(displaced.index() == previous);
+    return displaced;
+}
+
 /// Pinned bounces a lane must own to carry a ring of `ring_depth` slabs: the
 /// host may not refill a bounce until the copy that read it landed
 /// (`prefetch`'s Rule 1), so the bounce count - not the slot count - is what
@@ -2020,6 +2135,22 @@ pub const ExpertTier = struct {
     /// Whether `deinit` frees `pool`. The hot region belongs to the load
     /// arena either way.
     owns_device: bool,
+    /// Whether this tier is a **stream** (`INFERNO_EXPERT_STREAM`): every slab
+    /// of the rank's tier is copied every walk, in fixed (layer, expert) order,
+    /// into one deterministic ring of device slots. Nothing on the path decides
+    /// residency - not `SwapSet.planLayer`, not a victim, not a hot set - and
+    /// `residentSlot` answers from the ring arithmetic instead of the swap set.
+    stream: bool,
+    /// Slots in that ring: **every** device slot the tier owns, the load
+    /// arena's hot region included, because in a stream the hot region is ring
+    /// space and not a resident set. Zero when `stream` is false, which is the
+    /// shipped path.
+    stream_slots: u32,
+    /// Copies `prefetch` has carried since init, so the lane and bounce
+    /// assignment is a **global** rotation: a bounce is reused only after every
+    /// other (lane, bounce) pair, which is what keeps a stream's per-slab wait
+    /// ahead of its own bounce's next refill.
+    copies_carried: u64,
     /// The fetch pipeline: `bounce_count` pinned bounces, one copy stream
     /// and that many completion events per lane (`FetchLane`). Lane 0 is the
     /// stream the caller handed in; the rest are the tier's.
@@ -2192,12 +2323,18 @@ pub const ExpertTier = struct {
         tier.host_slot_count = host_slot_count;
         tier.hot_slot_count = 0;
         tier.owns_device = true;
+        // The owning mode is the probes' and the tests': it is never a stream.
+        // A stream's ring is the tier a *deployment* owns, and its device slots
+        // are the load arena's hot region plus the pool beside it.
+        tier.stream = false;
+        tier.stream_slots = 0;
+        tier.copies_carried = 0;
         tier.hot = .{ .pointer = 0, .bytes = 0 };
         tier.pool = try cuda_context.DeviceBuffer.allocate(device_bytes);
         errdefer tier.pool.free();
         tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer tier.host.free();
-        try tier.initPipeline(stream, host_slot_count, bounces_per_lane);
+        try tier.initPipeline(stream, host_slot_count, bounces_per_lane, false);
         errdefer tier.deinitPipeline();
         tier.source = null;
         tier.swap = try SwapSet.init(
@@ -2222,6 +2359,13 @@ pub const ExpertTier = struct {
     /// cold and their host slots are `slab - hot_slot_count`. That is the
     /// all-512 single-device deployment of one layer, not the rank-sharded
     /// one; the caller names the geometry.
+    ///
+    /// `streaming` is `INFERNO_EXPERT_STREAM`: the hot region stops being a
+    /// resident set and becomes the first slots of one deterministic ring, so
+    /// the caller must not admit the arena's slabs (`admitArena`) and must load
+    /// every slab whose bytes are the checkpoint's. A stream and a prefetch ring
+    /// are two answers to one question - what supplies the walk - and asking for
+    /// both is refused by the caller rather than silently preferring one.
     pub fn initOnArena(
         allocator: std.mem.Allocator,
         geometry: SlabGeometry,
@@ -2233,9 +2377,11 @@ pub const ExpertTier = struct {
         source: ?SlabSource,
         pinned_slabs: u32,
         ring_depth: u32,
+        streaming: bool,
     ) !ExpertTier {
         assert(geometry.slab_count > 0);
         assert(ring_depth <= prefetch_ring_depth_max);
+        assert(!streaming or ring_depth == 0);
         assert(hot_slot_count > 0);
         assert(hot_slot_count + host_slot_count <= geometry.slab_count);
         assert(hot.bytes >= @as(u64, hot_slot_count) *
@@ -2274,6 +2420,12 @@ pub const ExpertTier = struct {
         tier.owns_device = false;
         tier.hot = hot;
         tier.pool = pool;
+        // The ring is every device slot the tier owns, because a stream has no
+        // resident set to leave out of it: the hot region's slots are ring
+        // positions in the same rotation as the pool's (see `streamSlot`).
+        tier.stream = streaming;
+        tier.stream_slots = if (streaming) device_slot_count else 0;
+        tier.copies_carried = 0;
         // A mapping-backed tier allocates no pinned arena: `host` stays empty
         // and the two `hostSlot*` accessors assert on a zero-slot tier, so a
         // host read is a loud error rather than a read of nothing.
@@ -2285,7 +2437,11 @@ pub const ExpertTier = struct {
         else
             try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer if (host_bytes > 0) tier.host.free();
-        try tier.initPipeline(stream, host_slot_count, bounceCountFor(ring_depth));
+        const bounce_count = if (streaming)
+            streamBounceCount()
+        else
+            bounceCountFor(ring_depth);
+        try tier.initPipeline(stream, host_slot_count, bounce_count, streaming);
         errdefer tier.deinitPipeline();
         tier.source = source;
         tier.swap = try SwapSet.initHot(
@@ -2348,6 +2504,7 @@ pub const ExpertTier = struct {
         given: ?*cuda_context.Stream,
         host_slot_count: u32,
         bounce_count: usize,
+        streaming: bool,
     ) !void {
         assert(tier.geometry.slab_stride_bytes > 0);
         assert(tier.geometry.slab_bytes > 0);
@@ -2402,10 +2559,16 @@ pub const ExpertTier = struct {
         tier.compute_fence = try cuda_context.Event.create();
         errdefer tier.compute_fence.destroy();
         // One read marker per fetch-pool slot: the primary refill ordering.
-        // A hot arena slot is never overwritten, so it needs none.
+        // A hot arena slot is never overwritten, so it needs none - **unless the
+        // tier is a stream**, whose ring covers the hot region too and therefore
+        // carries one marker per device slot (`slotReadIndex`).
         const pool_slots: usize = tier.device_slot_count - tier.hot_slot_count;
         assert(pool_slots > 0);
-        tier.slot_read = try std.heap.page_allocator.alloc(SlotRead, pool_slots);
+        const marker_slots: usize = if (streaming)
+            tier.device_slot_count
+        else
+            pool_slots;
+        tier.slot_read = try std.heap.page_allocator.alloc(SlotRead, marker_slots);
         errdefer std.heap.page_allocator.free(tier.slot_read);
         var read_ready: usize = 0;
         errdefer {
@@ -2414,10 +2577,11 @@ pub const ExpertTier = struct {
                 tier.slot_read[read_ready].event.destroy();
             }
         }
-        while (read_ready < pool_slots) : (read_ready += 1) {
+        while (read_ready < marker_slots) : (read_ready += 1) {
             tier.slot_read[read_ready] = .{
                 .event = try cuda_context.Event.create(),
                 .armed = false,
+                .written = false,
             };
         }
         var lane_ready: usize = 0;
@@ -2662,6 +2826,15 @@ pub const ExpertTier = struct {
         assert(address.inside(tier.geometry.slab_count));
         assert(tier.swap.device_slot_of_slab.len == tier.geometry.slab_count);
 
+        // **A stream has no residency to look up**: every slab of the tier is
+        // always in its own ring slot, and which slot that is, is arithmetic.
+        // The swap set is not consulted at all, which is what makes the hot set,
+        // the pool and the LRU absent from this path rather than bypassed.
+        if (tier.stream) {
+            return streamSlot(tier, address);
+        } else {
+            assert(tier.stream_slots == 0);
+        }
         const slot = tier.swap.device_slot_of_slab[address.index()];
         if (slot == no_slot) {
             return null;
@@ -2698,12 +2871,11 @@ pub const ExpertTier = struct {
         slot: u32,
         compute: *const cuda_context.Stream,
     ) TierError!void {
-        assert(slot >= tier.hot_slot_count);
+        assert(tier.stream or slot >= tier.hot_slot_count);
         assert(slot < tier.device_slot_count);
-        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
         assert(@intFromPtr(compute.handle) != 0);
 
-        const read = &tier.slot_read[slot - tier.hot_slot_count];
+        const read = &tier.slot_read[slotReadIndex(tier, slot)];
         try read.event.record(compute);
         read.armed = true;
         assert(read.armed);
@@ -2719,16 +2891,35 @@ pub const ExpertTier = struct {
         displaced: SlabAddress,
         device_slot: u32,
     ) RefillOrder {
-        assert(device_slot >= tier.hot_slot_count);
+        assert(tier.stream or device_slot >= tier.hot_slot_count);
         assert(device_slot < tier.device_slot_count);
-        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
 
+        if (tier.stream) {
+            // **A stream's ring is not a fresh pool.** Its slots are reused
+            // every `stream_slots` slabs, and the second walk's first slots
+            // still hold the first walk's last slabs, so `displaced_slab` is not
+            // a proof of emptiness. The slot's own state is: an armed marker is
+            // its last reader, a written slot with no marker is one the
+            // synchronous paths filled, and an unwritten slot is free.
+            const read = &tier.slot_read[slotReadIndex(tier, device_slot)];
+            if (read.armed) {
+                return .slot_read;
+            } else if (read.written) {
+                assert(!read.armed);
+                return .compute_fence;
+            } else {
+                assert(!read.written);
+                return .free_slot;
+            }
+        } else {
+            assert(!tier.stream);
+        }
         if (displaced == SlabAddress.none) {
             return .free_slot;
         } else {
             assert(displaced.inside(tier.geometry.slab_count));
         }
-        const read = &tier.slot_read[device_slot - tier.hot_slot_count];
+        const read = &tier.slot_read[slotReadIndex(tier, device_slot)];
         if (read.armed) {
             return .slot_read;
         } else {
@@ -2737,17 +2928,90 @@ pub const ExpertTier = struct {
         }
     }
 
+    /// Records that `prefetch` has written into a device slot, so a **stream**'s
+    /// next pass over it orders against that pass's readers instead of treating
+    /// it as free (`refillOrder`).
+    pub fn noteSlotWritten(tier: *ExpertTier, device_slot: u32) void {
+        assert(device_slot < tier.device_slot_count);
+        assert(tier.slot_read.len > 0);
+
+        tier.slot_read[slotReadIndex(tier, device_slot)].written = true;
+        assert(tier.slot_read[slotReadIndex(tier, device_slot)].written);
+    }
+
     /// The read marker of one fetch-pool slot. Only meaningful when
     /// `refillOrder` says `.slot_read`.
     pub fn slotReadEvent(
         tier: *const ExpertTier,
         device_slot: u32,
     ) *const cuda_context.Event {
-        assert(device_slot >= tier.hot_slot_count);
+        assert(tier.stream or device_slot >= tier.hot_slot_count);
         assert(device_slot < tier.device_slot_count);
-        assert(tier.slot_read.len == tier.device_slot_count - tier.hot_slot_count);
 
-        return &tier.slot_read[device_slot - tier.hot_slot_count].event;
+        return &tier.slot_read[slotReadIndex(tier, device_slot)].event;
+    }
+
+    /// The `slot_read` entry of a device slot. A stream overwrites the load
+    /// arena's hot region as well as the pool, so its markers are one per device
+    /// slot; the shipped path's are one per pool slot and a hot slot has none.
+    fn slotReadIndex(tier: *const ExpertTier, slot: u32) u32 {
+        assert(slot < tier.device_slot_count);
+        assert(tier.slot_read.len > 0);
+        if (tier.stream) {
+            assert(tier.slot_read.len == tier.device_slot_count);
+            return slot;
+        } else {
+            assert(tier.slot_read.len ==
+                tier.device_slot_count - tier.hot_slot_count);
+            assert(slot >= tier.hot_slot_count);
+            return slot - tier.hot_slot_count;
+        }
+    }
+
+    /// Moves after which the lane and bounce assignment repeats: every
+    /// (lane, bounce) pair is used once per period, so no bounce is refilled
+    /// while a move inside the same period still owns it.
+    pub fn lane_bounce_period(tier: *const ExpertTier) u64 {
+        assert(tier.bounce_count > 0);
+        assert(lane_count > 0);
+        return @as(u64, lane_count) * @as(u64, tier.bounce_count);
+    }
+
+    /// The device slot a stream puts `address` in: **the slab's own index,
+    /// modulo the ring's width.** The tier's address space is layer-major over
+    /// the experts the rank owns (`layer * experts_per_rank + expert`), so
+    /// ascending slab index *is* the fixed (layer, expert) order the stream is
+    /// defined by, and the ring position follows from it with no table, no
+    /// search and no policy.
+    pub fn streamSlot(tier: *const ExpertTier, address: SlabAddress) u32 {
+        assert(tier.stream);
+        assert(tier.stream_slots > 0);
+        assert(address.inside(tier.geometry.slab_count));
+
+        const slot = streamSlotOf(address.index(), tier.stream_slots);
+        assert(slot < tier.device_slot_count);
+        return slot;
+    }
+
+    /// The slab a stream's copy of `address` displaces: the one `stream_slots`
+    /// positions before it in the walk's order, or `SlabAddress.none` on the
+    /// ring's first pass. Purely arithmetic, so which slot a fetch overwrites is
+    /// not a decision anything can tune.
+    pub fn streamDisplaced(tier: *const ExpertTier, address: SlabAddress) SlabAddress {
+        assert(tier.stream);
+        assert(tier.stream_slots > 0);
+        assert(address.inside(tier.geometry.slab_count));
+
+        const owners = tier.geometry.experts_per_rank;
+        assert(owners > 0);
+        const displaced = streamDisplacedOf(
+            address.index(),
+            tier.stream_slots,
+            owners,
+        );
+        assert(displaced == SlabAddress.none or
+            displaced.inside(tier.geometry.slab_count));
+        return displaced;
     }
 
     /// The device arena a slot lives in.
@@ -2887,12 +3151,24 @@ pub const ExpertTier = struct {
     /// device slot. Order within a move matters: the victim is written back
     /// only after the bounce holds the fetched bytes.
     ///
-    /// **Ownership ledger.** Each move belongs to lane `index % lane_count`
-    /// and to that lane's bounce `(index / lane_count) % bounce_count`:
-    /// the lane's stream issues the writeback and the H2D, and that bounce's
-    /// `landed` event records their completion. `Move.lane` and `Move.slot`
-    /// are written here so the caller can wait for exactly the slab it is
-    /// about to multiply.
+    /// **Ownership ledger.** Each move belongs to lane `n % lane_count` and to
+    /// that lane's bounce `(n / lane_count) % bounce_count`, where `n` is the
+    /// move's position in the tier's **lifetime** copy count
+    /// (`copies_carried`), not in its batch: the lane's stream issues the
+    /// writeback and the H2D, and that bounce's `landed` event records their
+    /// completion. `Move.lane` and `Move.slot` are written here so the caller
+    /// can wait for exactly the slab it is about to multiply.
+    ///
+    /// **Why the rotation is global.** A stream issues copies far ahead of the
+    /// walk, and its per-slab wait (`loaded.zig`'s `awaitPending`) waits the
+    /// bounce that carried the slab. A per-batch rotation would hand the same
+    /// (lane, bounce) to a slab ten positions apart, so a refill could land
+    /// before the walk had even asked for the previous occupant and the wait
+    /// would then be for the *newer* copy - correct, but a stall of a whole
+    /// window. A global rotation makes a bounce's reuse distance
+    /// `lane_count * bounce_count` moves, which is wider than the window by
+    /// construction (`streamBounceCount`), so the walk's wait is always enqueued
+    /// against the copy it asked for.
     ///
     /// **The hazard, in one sentence:** a device slot must never be overwritten
     /// while any queued read of it is in flight. The readers are not just this
@@ -3009,8 +3285,20 @@ pub const ExpertTier = struct {
             assert(layer == no_layer);
         }
         for (moves, 0..) |*move, index| {
-            const lane_index: usize = index % lane_count;
-            const slot_index: usize = (index / lane_count) % tier.bounce_count;
+            // **A stream rotates its lanes globally; the shipped paths rotate
+            // per call.** One batch never has more moves than the pipeline can
+            // carry, so the per-call rotation is right where the caller issues a
+            // batch at a time - and it is left exactly as it was, because every
+            // number before the stream was measured with it. A stream issues
+            // thousands of copies through the same handful of lanes, so its
+            // rotation has to be over the tier's whole copy count or a bounce
+            // would be reused ten moves later, inside the walk's own window.
+            const position: usize = if (tier.stream)
+                @intCast((tier.copies_carried + index) % tier.lane_bounce_period())
+            else
+                index;
+            const lane_index: usize = position % lane_count;
+            const slot_index: usize = (position / lane_count) % tier.bounce_count;
             const lane = &tier.lanes[lane_index];
             if (move.lane != no_lane or move.slot != no_bounce) {
                 return SwapError.bookkeeping_inconsistent;
@@ -3167,6 +3455,9 @@ pub const ExpertTier = struct {
                 tier.writeback_bytes += tier.geometry.slab_bytes;
             }
             const destination = tier.deviceSlot(move.device_slot);
+            // The slot now holds a copy: a stream's next pass over it has to
+            // order against this pass's readers rather than call it free.
+            tier.noteSlotWritten(move.device_slot);
             // **The one place the transport is chosen.** Both arms copy the same
             // bytes from the same source into the same slot on the same lane
             // stream and are ordered by the same `landed` event below, so the
@@ -3230,6 +3521,8 @@ pub const ExpertTier = struct {
             if (row) |layer_row| layer_row.issue_ns += issued;
             tier.fetch_bytes += tier.geometry.slab_bytes;
         }
+        tier.copies_carried += moves.len;
+        assert(tier.copies_carried > 0);
         if (timing) |entry| {
             // One end event per used lane, after that lane's last copy of this
             // batch. `lanes_used` is the mask the drain reads them for.
@@ -4877,6 +5170,64 @@ test "the ring's depth is derived from the chunk, and its bounces from the depth
     // of the three shapes: a pin and a derivation must stay distinguishable or
     // the curve's x axis is a label rather than a measurement.
     try std.testing.expectEqual(@as(u32, 96), prefetchRingDepth(.{ .exact = 96 }, 4_096));
+}
+
+test "a stream's ring position is the slab's index, and its victim is arithmetic" {
+    // The four properties the streaming path rests on, GPU-free because they are
+    // arithmetic and not a policy: the fixed order is the slab's own index, so
+    // position is index modulo the ring, and the victim is the slab the ring
+    // came round from.
+    const owners: u32 = 512;
+    const ring: u32 = 3_900;
+    const slab_count = 12 * owners;
+
+    // 1. Every slab of a walk lands in exactly one ring slot, and the slots are
+    //    filled in ascending order - which is (layer, then expert), the order
+    //    the walk reads them in.
+    var ordinal: u32 = 0;
+    while (ordinal < slab_count) : (ordinal += 1) {
+        const slot = streamSlotOf(ordinal, ring);
+        try std.testing.expectEqual(ordinal % ring, slot);
+        try std.testing.expect(slot < ring);
+        // The walk's order is the ring's order: consecutive slabs of a layer
+        // are consecutive ring positions until the ring comes round.
+        const next = streamSlotOf(ordinal + 1, ring);
+        if (ordinal + 1 < slab_count) {
+            try std.testing.expectEqual((slot + 1) % ring, next);
+        }
+    }
+
+    // 2. The first pass through the ring displaces nothing; every later slab
+    //    displaces the one the ring came round from, and that slab is a real
+    //    address of this tier (the reconstruction through `layerMajor`).
+    try std.testing.expectEqual(SlabAddress.none, streamDisplacedOf(0, ring, owners));
+    try std.testing.expectEqual(SlabAddress.none, streamDisplacedOf(ring - 1, ring, owners));
+    try std.testing.expectEqual(@as(u32, 0), streamDisplacedOf(ring, ring, owners).index());
+    const late = 11 * owners + 511;
+    try std.testing.expectEqual(
+        late - ring,
+        streamDisplacedOf(late, ring, owners).index(),
+    );
+    try std.testing.expect(streamDisplacedOf(late, ring, owners).inside(slab_count));
+    // The displaced address decodes back to the (layer, expert) pair the index
+    // names: the stream's order and the tier's addressing are one numbering.
+    const displaced = streamDisplacedOf(late, ring, owners);
+    try std.testing.expectEqual((late - ring) / owners, displaced.layerOf(owners));
+    try std.testing.expectEqual((late - ring) % owners, displaced.expertOf(owners));
+
+    // 3. The window has to fit inside the ring twice over, or a slot would be
+    //    refilled before the walk had read what it held.
+    try std.testing.expect(stream_window_slabs < ring);
+    try std.testing.expect(ring > 2 * stream_window_slabs);
+
+    // 4. The bounce rotation is wider than the window, which is what keeps a
+    //    walk's per-slab wait on the copy it asked for rather than on a later
+    //    one that reused the same bounce.
+    const bounces = streamBounceCount();
+    try std.testing.expect(bounces >= bounces_per_lane);
+    try std.testing.expect(bounces <= bounces_per_lane_max);
+    const period = lane_count * bounces;
+    try std.testing.expect(period > stream_window_slabs);
 }
 
 test "the window's victim is the LRU tail whenever an out-of-window slab exists" {

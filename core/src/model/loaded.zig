@@ -2009,6 +2009,11 @@ pub const Model = struct {
     /// the shipped batch-at-a-time pipeline, and it is the only value a tier
     /// closed and reopened cannot change: the walk's provider is built from it.
     tier_ring_depth: u32 = 0,
+    /// Whether this model's tier is a **stream** (`INFERNO_EXPERT_STREAM`),
+    /// decided once at tier open beside the ring's depth and for the same
+    /// reason: the walk's provider is built from it, and the two supply
+    /// mechanisms are answers to one question, so they cannot both be on.
+    tier_stream: bool = false,
     /// The fetch pool `openTier` allocated beside the arena. The tier borrows
     /// it (`initOnArena` owns only the pinned host tier), so its lifetime is
     /// this model's: without this, closing a tier leaks the pool and opening a
@@ -3927,6 +3932,29 @@ pub const Model = struct {
         // read here because the depth is a function of the chunk, and a
         // refusal is a refusal: a malformed depth is never the shipped path.
         const chunk_tokens: u32 = self.exec_model.chunk_tokens;
+        // **The stream is the other answer to "what supplies the walk"**, and
+        // asking for both is refused: the ring prefetches part of a route into a
+        // pool the swap set keeps choosing, and the stream replaces the choice
+        // entirely. A deployment that set both would be reporting a mechanism
+        // nobody asked for.
+        const streaming = multi.streamRequest() catch {
+            std.debug.print(
+                "loaded: INFERNO_EXPERT_STREAM must be `on` or `off`\n",
+                .{},
+            );
+            return BindError.OutOfRange;
+        };
+        if (streaming and std.posix.getenv("INFERNO_PREFETCH_RING") != null) {
+            std.debug.print(
+                "loaded: INFERNO_EXPERT_STREAM and INFERNO_PREFETCH_RING are two " ++
+                    "supply mechanisms for one walk; unset INFERNO_PREFETCH_RING\n",
+                .{},
+            );
+            return BindError.OutOfRange;
+        } else {
+            assert(!streaming or std.posix.getenv("INFERNO_PREFETCH_RING") == null);
+        }
+        self.tier_stream = streaming;
         const ring_request = multi.prefetchRingRequest() catch {
             std.debug.print(
                 "loaded: INFERNO_PREFETCH_RING must be `off`, `derived` or 1..{d}\n",
@@ -4213,6 +4241,7 @@ pub const Model = struct {
             .{ .user = @ptrCast(self), .fill = fillTierSlab },
             pinned_slabs,
             ring_depth,
+            streaming,
         ) catch |err| {
             std.debug.print("loaded: tier init: {s}\n", .{@errorName(err)});
             return BindError.Driver;
@@ -4227,7 +4256,12 @@ pub const Model = struct {
         // replica tier's is the whole layer with this rank's shard inside it.
         // No copy: the slab is read where it lies.
         var arena_slot: u32 = 0;
-        while (arena_slot < hot) : (arena_slot += 1) {
+        // **A stream admits nothing.** The arena's slabs are not a resident set
+        // in a stream: its slots are the first positions of one ring
+        // (`multi.streamSlot`), every slab of the tier is copied into that ring
+        // every walk, and `residentSlot` never consults the swap set. Admitting
+        // them here would put a second, contradicting answer beside the ring's.
+        while (!streaming and arena_slot < hot) : (arena_slot += 1) {
             // The residency map says which slab this slot holds: under the even
             // policy that is the identity, under the demand policy it is the
             // measured set, and only the map knows which.
@@ -4245,19 +4279,70 @@ pub const Model = struct {
             std.debug.print("loaded: INFERNO_EVICT_POLICY: {s}\n", .{@errorName(err)});
             return BindError.OutOfRange;
         };
-        if (policy == .mass) {
+        if (policy == .mass and streaming) {
+            // A stream displaces by arithmetic (`multi.streamDisplaced`), so a
+            // measured victim policy beside it would install weights nothing
+            // reads - a knob that silently does nothing is a trap.
+            std.debug.print(
+                "loaded: INFERNO_EVICT_POLICY has no victim to choose under " ++
+                    "INFERNO_EXPERT_STREAM; unset one of them\n",
+                .{},
+            );
+            return BindError.OutOfRange;
+        } else if (policy == .mass) {
             const weight = try self.evictionMass(shards, addresses, owners);
             self.eviction_weight = weight;
             tier.swap.setWeights(weight);
         } else {
             assert(policy == .recency);
         }
-        tier.swap.verify() catch |err| {
-            std.debug.print("loaded: tier bookkeeping: {s}\n", .{@errorName(err)});
-            return BindError.Driver;
-        };
-        assert(tier.swap.deviceSlotsInUse() == hot);
-        assert(tier.swap.hostSlotsInUse() == 0);
+        if (streaming) {
+            // **Nothing to verify, because nothing is planned.** A stream's swap
+            // set is empty by construction - the arena is not admitted and every
+            // fetch is arithmetic - and `SwapSet.verify` reads the hot/pool
+            // split it was sized for (`device_resident - hot_slot_count`, an
+            // underflow on an empty set). Stating emptiness is the stronger
+            // check here: the ring's ordering is `refillOrder`'s, and this says
+            // the swap set cannot be answering anything beside it.
+            assert(tier.swap.deviceSlotsInUse() == 0);
+            assert(tier.swap.hostSlotsInUse() == 0);
+        } else {
+            tier.swap.verify() catch |err| {
+                std.debug.print("loaded: tier bookkeeping: {s}\n", .{@errorName(err)});
+                return BindError.Driver;
+            };
+            assert(tier.swap.deviceSlotsInUse() == hot);
+            assert(tier.swap.hostSlotsInUse() == 0);
+        }
+        if (streaming) {
+            // The ring, stated at load: how wide it is, what it must copy per
+            // walk, and what that is on the wire at the measured 6.62 GB/s. A
+            // stream's per-walk bytes are `slab_count` whatever the router did,
+            // which is the property that makes its supply independent of the
+            // working set.
+            const ring_slots = tier.stream_slots;
+            const slab_bytes = tier.geometry.slab_bytes;
+            const per_walk = @as(u64, addresses) * slab_bytes;
+            std.debug.print(
+                "loaded: expert stream ON: one ring of {d} device slots (hot " ++
+                    "{d} + pool {d}), {d} slabs x {d} B = {d} B per walk in " ++
+                    "fixed (layer, expert) order, window {d} slabs, {d} bounces a lane; " ++
+                    "no hot set, no pool policy, no eviction\n",
+                .{
+                    ring_slots,
+                    hot,
+                    pool_slots,
+                    addresses,
+                    slab_bytes,
+                    per_walk,
+                    multi.stream_window_slabs,
+                    multi.streamBounceCount(),
+                },
+            );
+            assert(ring_slots == tier.device_slot_count);
+        } else {
+            assert(tier.stream_slots == 0);
+        }
         self.tier_ready = true;
         // Every slab's metadata, once, from the same walk the loader's extents
         // use: twelve in-image extents, the mapping location of each, and the
@@ -4978,6 +5063,34 @@ pub const Model = struct {
         /// stream has not yet been told to wait for. The first product records
         /// the batch's `need` timestamp (see `ExpertTier.recordNeed`).
         pending_need: bool = false,
+        /// `INFERNO_EXPERT_STREAM`: this rank's tier is a stream, so nothing
+        /// here plans residency. `prepare` issues nothing and evicts nothing,
+        /// `streamAhead` copies every slab of the tier once per walk in fixed
+        /// (layer, expert) order into the tier's ring (`multi.streamSlot`), and
+        /// `slab()` waits the copy of exactly the slab the walk reads.
+        stream: bool = false,
+        /// The stream's next slab ordinal to issue: `0 .. slab_count`, in the
+        /// tier's own ascending address order, which is layer-major and
+        /// therefore (layer, then expert).
+        stream_cursor: u32 = 0,
+        /// Slabs of lookahead the stream keeps in flight
+        /// (`multi.stream_window_slabs`, clamped to the ring's width).
+        stream_window: u32 = 0,
+        /// The slab ordinal the walk has **passed**, which is not the same as
+        /// the last one it read: a layer's route names only the experts it
+        /// routed, and a stream copies all of a layer's slabs whether or not the
+        /// router asked for them. The window is `cursor - consumed`, so a
+        /// stream's depth stays honest on a route that skips slabs.
+        stream_consumed: u32 = 0,
+        /// The local layer the last `streamAhead` was called for. A layer that
+        /// goes *backwards* is a new walk over the same tier, and the stream
+        /// restarts from that layer's first needed slab.
+        stream_layer: u32 = 0,
+        stream_started: bool = false,
+        /// Slabs the stream has issued and copies it has queued, so an arm that
+        /// changed nothing says so.
+        stream_fetched: u64 = 0,
+        stream_issues: u64 = 0,
         /// The expert-blob prefetch ring's depth in slabs
         /// (`INFERNO_PREFETCH_RING`): how many slabs of **this layer's own
         /// route** may be fetched ahead of the batch the compute stream is on.
@@ -5144,19 +5257,39 @@ pub const Model = struct {
             // per tier address, so an in-flight slab is found by its address and
             // not by which batch asked for it.
             provider.ring_depth = ring_depth;
-            if (ring_depth > 0) {
+            // **One table for both supply mechanisms**, because they answer the
+            // same question: which (lane, bounce) carries a given slab's copy
+            // right now. A stream's window is bounded by the ring it copies
+            // into, not by the pool it borrows - the ring *is* the tier.
+            provider.stream = model.tier_stream;
+            provider.stream_window = if (provider.stream)
+                @min(multi.stream_window_slabs, tier.device_slot_count - 1)
+            else
+                0;
+            if (provider.stream) {
+                assert(ring_depth == 0);
+                assert(provider.stream_window > 0);
+            } else {
+                assert(provider.stream_window == 0);
+            }
+            if (ring_depth > 0 or provider.stream) {
                 assert(tier.geometry.slab_count > 0);
-                assert(ring_depth <= provider.pool_slots / 2);
+                assert(provider.stream or ring_depth <= provider.pool_slots / 2);
                 provider.ring_lane = try allocator.alloc(u8, tier.geometry.slab_count);
                 errdefer allocator.free(provider.ring_lane);
                 provider.ring_bounce = try allocator.alloc(u8, tier.geometry.slab_count);
                 errdefer allocator.free(provider.ring_bounce);
                 @memset(provider.ring_lane, multi.no_lane);
                 @memset(provider.ring_bounce, multi.no_bounce);
-                provider.ring_moves = try allocator.alloc(multi.Move, ring_depth);
+                const moves = if (provider.stream)
+                    provider.stream_window
+                else
+                    ring_depth;
+                provider.ring_moves = try allocator.alloc(multi.Move, moves);
                 errdefer allocator.free(provider.ring_moves);
             } else {
                 assert(ring_depth == 0);
+                assert(!provider.stream);
             }
             assert(provider.pool_slots > 0);
             return provider;
@@ -5355,7 +5488,12 @@ pub const Model = struct {
                 .capacity = provider.batch_slots,
                 .purpose = .slab,
                 .prepare = prepare,
-                .ringAhead = if (provider.ring_depth > 0) ringAhead else null,
+                .ringAhead = if (provider.stream)
+                    streamAhead
+                else if (provider.ring_depth > 0)
+                    ringAhead
+                else
+                    null,
                 .noteReads = noteReads,
                 .fetch = refuseStagedFetch,
                 .slab = slab,
@@ -5373,7 +5511,7 @@ pub const Model = struct {
                 .user = @ptrCast(provider),
                 .capacity = provider.batch_slots,
                 .purpose = .staged,
-                .prepare = prepare,
+                .prepare = refuseStagedPrepare,
                 .ringAhead = null,
                 .noteReads = noteReads,
                 .fetch = fetch,
@@ -5542,6 +5680,30 @@ pub const Model = struct {
             };
         }
 
+        /// The staged path's `prepare`: the same call, minus the tier. A
+        /// **stream** refuses it by name, because a streamed slab has no
+        /// resident set for a synchronous probe to read - the bytes are in the
+        /// ring for one batch and in the wire's hands before and after - and a
+        /// probe that answered from the ring would be reading a slot the stream
+        /// had already overwritten. The staged path is the oracle's, and the
+        /// oracle does not run under a supply experiment.
+        fn refuseStagedPrepare(
+            user: *anyopaque,
+            layer: u32,
+            selected: []const u32,
+        ) anyerror!void {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(@intFromPtr(user) != 0);
+            assert(selected.len > 0);
+            assert(layer < placement.layer_count);
+            if (self.stream) {
+                return error.ProviderPurposeMismatch;
+            } else {
+                assert(!self.stream);
+            }
+            return prepare(user, layer, selected);
+        }
+
         fn prepare(
             user: *anyopaque,
             layer: u32,
@@ -5566,8 +5728,13 @@ pub const Model = struct {
                 addresses[index] = try self.tierAddressOf(layer, expert);
                 // Hot is "the plan kept it in the arena", not "it happens to
                 // be resident": a slab fetched into the pool is still cold, and
-                // counting it as hot would hide the fetch cost.
-                const host_side = if (self.tier.residentSlot(addresses[index])) |slot|
+                // counting it as hot would hide the fetch cost. A stream has no
+                // hot set at all - every slab of the tier is copied every walk,
+                // including the ones the arena happens to hold - so each of its
+                // selections is a stream read and not a hot hit.
+                const host_side = if (self.stream) true else if (self.tier.residentSlot(
+                    addresses[index],
+                )) |slot|
                     slot >= self.tier.hot_slot_count
                 else
                     true;
@@ -5576,6 +5743,35 @@ pub const Model = struct {
                 } else {
                     self.hot_selected += 1;
                 }
+            }
+            // **A stream plans nothing here.** There is no victim to choose, no
+            // slot to reserve and no host side to bring a slab in from: every
+            // slab already has its ring slot (`multi.streamSlot`) and its copy
+            // was issued by `streamAhead` before this batch ran. What is left is
+            // the guard that the issuer really did get there first - a batch that
+            // read a slot whose copy had not been issued would read another
+            // slab's bytes, which is the one failure this mechanism can have.
+            if (self.stream) {
+                for (addresses[0..selected.len]) |address| {
+                    if (address.index() >= self.stream_cursor) {
+                        return error.ExpertNotResident;
+                    } else {
+                        assert(address.index() < self.stream_cursor);
+                    }
+                }
+                self.pending_count = 0;
+                self.pending_need = self.anyInFlight(addresses[0..selected.len]);
+                assert(self.pending_need ==
+                    self.anyInFlight(addresses[0..selected.len]));
+                // The window's lower end: the walk has now asked for every slab
+                // up to the last one this batch named, so those copies are its
+                // past and no longer its lookahead.
+                const last = addresses[selected.len - 1].index();
+                assert(last < self.stream_cursor);
+                self.stream_consumed = @max(self.stream_consumed, last + 1);
+                return;
+            } else {
+                assert(!self.stream and self.stream_window == 0);
             }
             var moves: [batch_slot_max]multi.Move = undefined;
             assert(selected.len <= moves.len);
@@ -5642,7 +5838,7 @@ pub const Model = struct {
         /// not asked for yet: the ring's table, one probe per address.
         fn anyInFlight(provider: *const TierProvider, addresses: []const multi.SlabAddress) bool {
             assert(provider.ring_depth == 0 or provider.ring_lane.len > 0);
-            if (provider.ring_depth == 0) return false;
+            if (provider.ring_depth == 0 and !provider.stream) return false;
 
             for (addresses) |address| {
                 assert(address.inside(@intCast(provider.ring_lane.len)));
@@ -5653,6 +5849,178 @@ pub const Model = struct {
                 }
             }
             return false;
+        }
+
+        /// **The stream's issuer**: copies this rank's tier in fixed
+        /// (layer, expert) order, `stream_window` slabs ahead of the walk.
+        ///
+        /// Called by the walk where the ring's tranche is called - once before
+        /// a layer's batch loop, and once after each batch's `noteReads` - so
+        /// the copies are queued while the previous batch's products are still
+        /// on the compute stream. That is the whole mechanism: **no residency
+        /// decision exists anywhere below it.** Which slot a slab lands in is
+        /// `multi.streamSlot`, which slab that slot displaced is
+        /// `multi.streamDisplaced`, and what to fetch next is the cursor.
+        ///
+        /// **What bounds the lookahead.** Not the pool: `cursor - consumed`,
+        /// where `consumed` is the last slab the walk has *passed*. A stream
+        /// copies a whole layer whether or not the router asked for its experts,
+        /// so a route that skips slabs would otherwise leave their copies
+        /// counted as lookahead for ever and the window would close.
+        ///
+        /// **A backward layer is a new walk.** A chunk wider than the walk is
+        /// walked in slices that each run the whole layer range, so the layer
+        /// number comes round again; the stream then restarts from that layer's
+        /// first needed slab and copies the tier again. A stream moves
+        /// `slab_count` slabs **per walk**, and the wall is the sum of the walks
+        /// - which is why a walk's width is a supply question as well as a
+        /// compute one.
+        fn streamAhead(
+            user: *anyopaque,
+            layer: u32,
+            remaining: []const u32,
+        ) anyerror!void {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(self.stream);
+            assert(self.stream_window > 0);
+            assert(layer < placement.layer_count);
+            assert(self.ring_lane.len == self.tier.geometry.slab_count);
+            assert(self.ring_moves.len >= self.stream_window);
+
+            const local = try self.localLayer(layer);
+            const start = local * self.owners;
+            assert(start < self.tier.geometry.slab_count);
+            // Every slab before this layer's first one has been walked past,
+            // named by a route or not. The mark never passes the cursor: a
+            // route that skips the tail of a layer never has those slabs copied,
+            // and counting them as passed is what keeps `cursor - consumed` a
+            // window and not an underflow.
+            self.streamConsumedThrough(start);
+            if (remaining.len == 0) {
+                // The layer's route is finished: so is the layer.
+                self.streamConsumedThrough(start + self.owners);
+                return;
+            } else {
+                assert(remaining.len > 0);
+            }
+            if (self.stream_started and local < self.stream_layer) {
+                // A new walk over the same tier: restart at the first slab this
+                // layer needs. The tables keep their stale entries and the
+                // issuer overwrites them as it re-issues - a wait for a slab
+                // this walk needs is always preceded by its own issue (the
+                // `prepare` guard asserts exactly that).
+                self.stream_cursor = start + try self.localExpert(remaining[0]);
+                self.stream_consumed = self.stream_cursor;
+                assert(self.stream_cursor < self.tier.geometry.slab_count);
+            } else {
+                assert(!self.stream_started or local >= self.stream_layer);
+            }
+            self.stream_layer = local;
+            self.stream_started = true;
+            // The batch this call is refilling the window for ends at its last
+            // selected expert: everything up to there must be on the wire.
+            const batch = @min(@as(usize, self.batch_slots), remaining.len);
+            assert(batch > 0);
+            const through = start + try self.localExpert(remaining[batch - 1]);
+            assert(through < self.tier.geometry.slab_count);
+            const slab_count = self.tier.geometry.slab_count;
+            const in_flight = self.stream_cursor - self.stream_consumed;
+            assert(in_flight <= self.stream_window);
+            const window_room = self.stream_cursor +
+                (self.stream_window - in_flight);
+            const target = @max(through + 1, @min(slab_count, window_room));
+            if (target <= self.stream_cursor) return;
+            assert(target > self.stream_cursor);
+            while (self.stream_cursor < target) {
+                // One window's worth per copy call, so the lookahead never
+                // outgrows the bounce rotation (`multi.streamBounceCount`) on
+                // the regular path. A route that skips the tail of a layer leaves
+                // a **gap** the walk needs on its next batch, and that is filled
+                // over as many copy calls as it takes: the copies are then
+                // further ahead than the window, which costs the host a bounce
+                // wait and never a wrong byte - a per-slab wait captures the
+                // copy in flight when it is enqueued, and a slab whose copy has
+                // landed in its slot is read correctly however late the wait.
+                const count: usize = @min(
+                    self.stream_window,
+                    target - self.stream_cursor,
+                );
+                assert(count > 0 and count <= self.ring_moves.len);
+                try self.streamIssue(layer, count);
+            }
+            assert(self.stream_cursor == target);
+            assert(self.stream_cursor - self.stream_consumed <= self.stream_window);
+        }
+
+        /// Queues `count` copies from the stream's cursor, in fixed (layer,
+        /// expert) order: the one place the stream's moves are built. Split out
+        /// of `streamAhead` so the issuer stays inside the project's line rule
+        /// and so the arithmetic of a move is in one place.
+        /// Marks every slab below `through` as walked past, never past the
+        /// stream's own cursor. `cursor - consumed` is the lookahead, so both
+        /// ends of it have to be ordered the same way round.
+        fn streamConsumedThrough(self: *TierProvider, through: u32) void {
+            assert(self.stream);
+            const bounded = @min(through, self.stream_cursor);
+            self.stream_consumed = @max(self.stream_consumed, bounded);
+            assert(self.stream_consumed <= self.stream_cursor);
+        }
+
+        fn streamIssue(
+            self: *TierProvider,
+            layer: u32,
+            count: usize,
+        ) !void {
+            assert(self.stream);
+            assert(count > 0);
+            assert(count <= self.ring_moves.len);
+            const slab_count = self.tier.geometry.slab_count;
+            const owners = self.owners;
+            assert(owners > 0);
+            var index: usize = 0;
+            while (index < count) : (index += 1) {
+                const ordinal = self.stream_cursor + @as(u32, @intCast(index));
+                assert(ordinal < slab_count);
+                const address = multi.SlabAddress.layerMajor(
+                    ordinal / owners,
+                    ordinal % owners,
+                    owners,
+                );
+                assert(address.index() == ordinal);
+                self.ring_moves[index] = .{
+                    .fetch_slab = address,
+                    .host_slot = multi.no_slot,
+                    .device_slot = multi.ExpertTier.streamSlot(self.tier, address),
+                    .displaced_slab = multi.ExpertTier.streamDisplaced(
+                        self.tier,
+                        address,
+                    ),
+                };
+            }
+            assert(index == count);
+            // Host time to assemble these slabs and queue their copies: the
+            // same term `prepare` reports on the demand path, so the stream's
+            // "host assembly of the tier's wall fetch" column is a ratio of like
+            // with like and not a zero over a number.
+            var issuing = std.time.Timer.start() catch
+                return error.TimerUnavailable;
+            try self.tier.prefetch(
+                self.ring_moves[0..count],
+                &self.model.exec_model.ple.stream,
+                layer,
+            );
+            self.prepare_ns += issuing.read();
+            for (self.ring_moves[0..count]) |move| {
+                const filled = move.fetch_slab.index();
+                assert(self.ring_lane[filled] == multi.no_lane);
+                self.ring_lane[filled] = move.lane;
+                self.ring_bounce[filled] = move.slot;
+            }
+            self.stream_cursor += @intCast(count);
+            self.stream_fetched += count;
+            self.stream_issues += 1;
+            self.cold_fetched += @intCast(count);
+            assert(self.stream_cursor <= slab_count);
         }
 
         /// Issues the prefetch ring's next tranche: up to `ring_depth` slabs of
@@ -5778,10 +6146,13 @@ pub const Model = struct {
                 const address = try self.tierAddressOf(layer, expert);
                 const slot = self.tier.residentSlot(address) orelse
                     return error.ExpertNotResident;
-                if (slot >= self.tier.hot_slot_count) {
+                // A stream's ring covers the load arena's slots as well as the
+                // pool's, so every slot it reads carries a marker; the shipped
+                // path reads the arena in place and marks only the pool.
+                if (self.stream or slot >= self.tier.hot_slot_count) {
                     try self.tier.noteSlotRead(slot, stream);
                 } else {
-                    assert(slot < self.tier.hot_slot_count);
+                    assert(!self.stream and slot < self.tier.hot_slot_count);
                 }
             }
         }
@@ -5803,13 +6174,44 @@ pub const Model = struct {
             } else {
                 assert(!provider.pending_need);
             }
-            // The ring first: a slab fetched by a tranche is not in this batch's
+            // **The stream's wait, and the whole of its ordering on this side.**
+            // Every slab of the walk was issued by `streamAhead` before the
+            // batch that reads it, so the table names the (lane, bounce) whose
+            // `landed` event bounds this copy. The wait is enqueued on the
+            // compute stream ahead of the products that read the slot, so a
+            // slab that has already landed costs nothing and one still on the
+            // wire costs exactly its remaining flight.
+            //
+            // The bounce cannot have been reused since: a stream's rotation
+            // period is wider than its window (`multi.streamBounceCount`), so a
+            // bounce's next refill is always issued after this wait was
+            // enqueued, and the wait keeps the record it captured.
+            if (provider.stream) {
+                const waiting = address.index();
+                assert(waiting < provider.stream_cursor);
+                if (provider.ring_lane[waiting] != multi.no_lane) {
+                    const lane_index: usize = provider.ring_lane[waiting];
+                    const bounce_index: usize = provider.ring_bounce[waiting];
+                    assert(lane_index < multi.lane_count);
+                    assert(bounce_index < provider.tier.bounce_count);
+                    try stream.wait_event(
+                        &provider.tier.lanes[lane_index].landed[bounce_index],
+                    );
+                    provider.ring_lane[waiting] = multi.no_lane;
+                    provider.ring_bounce[waiting] = multi.no_bounce;
+                } else {
+                    assert(provider.ring_bounce[waiting] == multi.no_bounce);
+                }
+                return;
+            } else {
+                assert(provider.stream_window == 0);
+            }
+            // The ring next: a slab fetched by a tranche is not in this batch's
             // `pending` list, and it stops being the ring's the moment the walk
             // asks for it (the slot's bytes are then the swap set's resident
             // slab, evicted later under the same read marker as any fetch).
             if (provider.ring_depth > 0 and address.index() < provider.ring_lane.len) {
                 const ring_index = address.index();
-                std.debug.print("A0 t{d} rank{d} slab {d} ring {d} inflight {d}\n", .{ std.Thread.getCurrentId(), provider.model.rank, ring_index, provider.ring_lane[ring_index], provider.ring_inflight });
                 if (provider.ring_lane[ring_index] != multi.no_lane) {
                     const lane_index: usize = provider.ring_lane[ring_index];
                     const bounce_index: usize = provider.ring_bounce[ring_index];
@@ -5819,7 +6221,6 @@ pub const Model = struct {
                     try stream.wait_event(
                         &provider.tier.lanes[lane_index].landed[bounce_index],
                     );
-                    std.debug.print("A1 t{d} rank{d} waited slab {d}\n", .{ std.Thread.getCurrentId(), provider.model.rank, ring_index });
                     provider.ring_lane[ring_index] = multi.no_lane;
                     provider.ring_bounce[ring_index] = multi.no_bounce;
                     provider.ring_inflight -= 1;
@@ -5846,7 +6247,7 @@ pub const Model = struct {
                 if (entry.slot == multi.no_bounce) {
                     return error.FetchLaneMissing;
                 } else {
-                    assert(entry.slot < multi.bounces_per_lane);
+                    assert(entry.slot < provider.tier.bounce_count);
                 }
                 try stream.wait_event(&provider.tier.lanes[entry.lane].landed[entry.slot]);
                 entry.address = multi.SlabAddress.none;
@@ -6223,9 +6624,11 @@ pub const Model = struct {
             .hot_selected = provider.hot_selected,
             .cold_selected = provider.cold_selected,
             .cold_fetched = provider.cold_fetched,
-            .hot_slabs = self.tier.?.hot_slot_count,
+            // A stream keeps no slab hot: every slab of the tier is copied
+            // every walk, so the arena's region is ring space and not residency.
+            .hot_slabs = if (self.tier_stream) 0 else self.tier.?.hot_slot_count,
             .cold_slabs = self.tier.?.geometry.slab_count -
-                self.tier.?.hot_slot_count,
+                (if (self.tier_stream) 0 else self.tier.?.hot_slot_count),
             .cold_fetch_ns = provider.prepare_ns,
             .cold_fetch_bytes = self.tier.?.fetch_bytes,
             // Bits 0..2 are the provider's per-product answers; bit 3 is the
@@ -6457,7 +6860,25 @@ pub const Model = struct {
             // shipped path, which is what makes a zero-depth arm's log
             // indistinguishable from every number before the ring.
             if (self.forward_provider) |provider| {
-                if (provider.ring_depth > 0) {
+                if (provider.stream) {
+                    // The stream's own line: how much of the tier this forward
+                    // copied, and how far ahead of the walk it ran. A stream's
+                    // byte count is `slab_count` per walk whatever the router
+                    // did, which is the property being measured.
+                    std.debug.print(
+                        "expert stream: {d} slabs copied in {d} issues ({d} window), " ++
+                            "{d} of {d} passed, {d} still issued ahead at the end\n",
+                        .{
+                            provider.stream_fetched,
+                            provider.stream_issues,
+                            provider.stream_window,
+                            provider.stream_consumed,
+                            provider.tier.geometry.slab_count,
+                            provider.stream_cursor -
+                                provider.stream_consumed,
+                        },
+                    );
+                } else if (provider.ring_depth > 0) {
                     std.debug.print(
                         "prefetch ring: depth {d} slabs, {d} tranches, {d} of " ++
                             "{d} fetched slabs issued ahead of the walk ({d:.1} %), " ++
