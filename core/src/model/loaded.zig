@@ -2003,6 +2003,12 @@ pub const Model = struct {
     /// `openTier`, because the existing probes never read a routed expert.
     tier: ?multi.ExpertTier = null,
     tier_ready: bool = false,
+    /// The expert-blob prefetch ring's depth in slabs, decided once at tier
+    /// open from the deployment's chunk (`INFERNO_PREFETCH_RING`,
+    /// `multi.prefetchRingDepth`) and bounded by the pool it borrows. Zero is
+    /// the shipped batch-at-a-time pipeline, and it is the only value a tier
+    /// closed and reopened cannot change: the walk's provider is built from it.
+    tier_ring_depth: u32 = 0,
     /// The fetch pool `openTier` allocated beside the arena. The tier borrows
     /// it (`initOnArena` owns only the pinned host tier), so its lifetime is
     /// this model's: without this, closing a tier leaks the pool and opening a
@@ -3916,6 +3922,19 @@ pub const Model = struct {
             assert(hot > 0);
         }
         const stride = shards.slab_stride_bytes;
+        // The chunk this deployment will prefill at, and the ring depth the
+        // prefetch asks for at that chunk (`INFERNO_PREFETCH_RING`). Both are
+        // read here because the depth is a function of the chunk, and a
+        // refusal is a refusal: a malformed depth is never the shipped path.
+        const chunk_tokens: u32 = self.exec_model.chunk_tokens;
+        const ring_request = multi.prefetchRingRequest() catch {
+            std.debug.print(
+                "loaded: INFERNO_PREFETCH_RING must be `off`, `derived` or 1..{d}\n",
+                .{multi.prefetch_ring_depth_max},
+            );
+            return BindError.OutOfRange;
+        };
+        assert(chunk_tokens > 0);
         const image_bytes = try shard.slabImageBytes(&self.plan.loaded.manifest);
         if (image_bytes > stride) {
             return BindError.WrongShape;
@@ -4140,6 +4159,49 @@ pub const Model = struct {
         self.tier_owners = owners;
         self.tier_first_layer = range.first;
         self.tier_layers = range.count;
+        // The expert-blob prefetch ring (`INFERNO_PREFETCH_RING`): its depth is
+        // derived from **this deployment's chunk**, because the lookahead a
+        // layer needs is a function of how long that layer's compute lasts
+        // against how long its route takes on the wire. Zero is the shipped
+        // batch-at-a-time pipeline.
+        // The ring's window is bounded by the pool it borrows: slabs fetched
+        // ahead sit at the head of the LRU chain and a fetch takes its victim
+        // from the tail, so half the pool is the most a tranche may hold and
+        // still leave the tail out of its own reach. A pool this narrow is a
+        // replica deployment's ten slabs, and there the ring is off rather than
+        // shrinking the residency that is the whole mechanism.
+        const ring_window = @min(
+            multi.prefetchRingDepth(ring_request, chunk_tokens),
+            @as(u32, @intCast(pool_slots / 2)),
+        );
+        if (ring_window != multi.prefetchRingDepth(ring_request, chunk_tokens)) {
+            std.debug.print(
+                "loaded: prefetch ring {d} slabs is wider than half this pool ({d}); " ++
+                    "the ring is {d}\n",
+                .{
+                    multi.prefetchRingDepth(ring_request, chunk_tokens),
+                    pool_slots,
+                    ring_window,
+                },
+            );
+        } else {
+            assert(ring_window == multi.prefetchRingDepth(ring_request, chunk_tokens));
+        }
+        const ring_depth = ring_window;
+        self.tier_ring_depth = ring_depth;
+        if (ring_depth > 0) {
+            std.debug.print(
+                "loaded: expert prefetch ring {d} slabs ({s}), {d} B of pinned " ++
+                    "bounces a lane; the pool is unchanged\n",
+                .{
+                    ring_depth,
+                    if (ring_request == .derived) "derived from the chunk" else "pinned",
+                    multi.bounceCountFor(ring_depth) * stride,
+                },
+            );
+        } else {
+            assert(ring_request == .off);
+        }
         self.tier = multi.ExpertTier.initOnArena(
             std.heap.page_allocator,
             geometry,
@@ -4150,6 +4212,7 @@ pub const Model = struct {
             &self.session.stream,
             .{ .user = @ptrCast(self), .fill = fillTierSlab },
             pinned_slabs,
+            ring_depth,
         ) catch |err| {
             std.debug.print("loaded: tier init: {s}\n", .{@errorName(err)});
             return BindError.Driver;
@@ -4245,6 +4308,7 @@ pub const Model = struct {
             owners,
             self.exec_model.state.tokens_max,
             staging,
+            self.tier_ring_depth,
         );
         self.forward_provider = provider;
         self.exec_model.expert_provider = self.forward_provider.?.interfaceSlab();
@@ -4914,6 +4978,40 @@ pub const Model = struct {
         /// stream has not yet been told to wait for. The first product records
         /// the batch's `need` timestamp (see `ExpertTier.recordNeed`).
         pending_need: bool = false,
+        /// The expert-blob prefetch ring's depth in slabs
+        /// (`INFERNO_PREFETCH_RING`): how many slabs of **this layer's own
+        /// route** may be fetched ahead of the batch the compute stream is on.
+        /// Zero is the shipped pipeline, in which `prepare` is the only issuer
+        /// and one batch is the whole lookahead.
+        ///
+        /// The route set is the deepest legal lookahead: layer `L+1`'s route
+        /// needs layer `L`'s output, so it cannot be known while `L` computes
+        /// (`observeRoute` records that prediction and it is not used for
+        /// supply). What *is* known, in one piece, is the rest of the current
+        /// layer's route (`planRoutedPairs` groups it before the walk starts),
+        /// and that is what the ring issues.
+        ring_depth: u32 = 0,
+        /// Per tier slab address, the lane and bounce its in-flight copy is on
+        /// (`no_lane` when nothing is in flight). Indexed by the address, not
+        /// by a batch position, because the copy that fills a slab this batch
+        /// reads may have been issued by a ring tranche batches ago: one probe
+        /// per product answers it either way, and a slab is in flight at most
+        /// once.
+        ring_lane: []u8 = &.{},
+        ring_bounce: []u8 = &.{},
+        /// Slabs in flight, so the ring's room is a count instead of a scan.
+        ring_inflight: u32 = 0,
+        /// The ring's plan buffer: at most `ring_depth` moves a tranche.
+        ring_moves: []multi.Move = &.{},
+        /// The addresses one tranche is about to plan, so a slab already
+        /// resident or already in flight is not planned twice.
+        ring_addresses: [multi.prefetch_ring_depth_max]multi.SlabAddress =
+            [_]multi.SlabAddress{multi.SlabAddress.none} **
+            multi.prefetch_ring_depth_max,
+        /// Slabs the ring fetched ahead and the number of tranches it issued:
+        /// the mechanism's own count, so an arm that changed nothing says so.
+        ring_fetched: u64 = 0,
+        ring_tranches: u64 = 0,
         finite: u32 = 0xf,
         pool_slots: u32,
         /// The most experts one `prepare` batch may hold: one token's whole
@@ -4939,10 +5037,12 @@ pub const Model = struct {
             owners: u32,
             tokens: u32,
             staging: DeviceStaging,
+            ring_depth: u32,
         ) !TierProvider {
             assert(tokens > 0);
             assert(model.hidden > 0);
             assert(owners >= placement.experts_per_rank);
+            assert(ring_depth <= multi.prefetch_ring_depth_max);
             staging.check();
 
             const allocator = std.heap.page_allocator;
@@ -5039,6 +5139,25 @@ pub const Model = struct {
             provider.device_act = &.{};
             provider.device_down = &.{};
             provider.oracle_scratch = undefined;
+            // The prefetch ring's own tables, sized once (`INFERNO_PREFETCH_RING`;
+            // empty when the ring is off, which is the shipped path). One entry
+            // per tier address, so an in-flight slab is found by its address and
+            // not by which batch asked for it.
+            provider.ring_depth = ring_depth;
+            if (ring_depth > 0) {
+                assert(tier.geometry.slab_count > 0);
+                assert(ring_depth <= provider.pool_slots / 2);
+                provider.ring_lane = try allocator.alloc(u8, tier.geometry.slab_count);
+                errdefer allocator.free(provider.ring_lane);
+                provider.ring_bounce = try allocator.alloc(u8, tier.geometry.slab_count);
+                errdefer allocator.free(provider.ring_bounce);
+                @memset(provider.ring_lane, multi.no_lane);
+                @memset(provider.ring_bounce, multi.no_bounce);
+                provider.ring_moves = try allocator.alloc(multi.Move, ring_depth);
+                errdefer allocator.free(provider.ring_moves);
+            } else {
+                assert(ring_depth == 0);
+            }
             assert(provider.pool_slots > 0);
             return provider;
         }
@@ -5180,6 +5299,16 @@ pub const Model = struct {
             provider.gate_up_pinned.free();
             allocator.free(provider.down_host);
             allocator.free(provider.gate_up_host);
+            if (provider.ring_depth > 0) {
+                allocator.free(provider.ring_moves);
+                allocator.free(provider.ring_bounce);
+                allocator.free(provider.ring_lane);
+                provider.ring_moves = &.{};
+                provider.ring_bounce = &.{};
+                provider.ring_lane = &.{};
+            } else {
+                assert(provider.ring_lane.len == 0);
+            }
             provider.image.free();
             if (provider.profile) |*profile| {
                 profile.deinit(allocator);
@@ -5226,6 +5355,7 @@ pub const Model = struct {
                 .capacity = provider.batch_slots,
                 .purpose = .slab,
                 .prepare = prepare,
+                .ringAhead = if (provider.ring_depth > 0) ringAhead else null,
                 .noteReads = noteReads,
                 .fetch = refuseStagedFetch,
                 .slab = slab,
@@ -5244,6 +5374,7 @@ pub const Model = struct {
                 .capacity = provider.batch_slots,
                 .purpose = .staged,
                 .prepare = prepare,
+                .ringAhead = null,
                 .noteReads = noteReads,
                 .fetch = fetch,
                 .slab = refuseSlab,
@@ -5466,7 +5597,13 @@ pub const Model = struct {
                 moves[0..],
             );
             self.pending_count = 0;
-            self.pending_need = planned > 0;
+            // A slab this batch reads may already be in flight from a ring
+            // tranche (`ringAhead`), in which case `planLayer` planned nothing
+            // for it and the `need` timestamp still has to be taken: without
+            // it the tranche's own attribution entry would report its whole
+            // span as exposed, which is the opposite of what the ring does.
+            self.pending_need = planned > 0 or
+                self.anyInFlight(addresses[0..selected.len]);
             if (planned > 0) {
                 try self.tier.prefetch(
                     moves[0..planned],
@@ -5490,6 +5627,112 @@ pub const Model = struct {
             // compute stream's, and the tier times it separately.
             self.prepare_ns += started.read();
             assert(self.pending_count <= batch_slot_max);
+        }
+
+        /// Whether any of `addresses` has a copy in flight that the walk has
+        /// not asked for yet: the ring's table, one probe per address.
+        fn anyInFlight(provider: *const TierProvider, addresses: []const multi.SlabAddress) bool {
+            assert(provider.ring_depth == 0 or provider.ring_lane.len > 0);
+            if (provider.ring_depth == 0) return false;
+
+            for (addresses) |address| {
+                assert(address.inside(@intCast(provider.ring_lane.len)));
+                if (provider.ring_lane[address.index()] != multi.no_lane) {
+                    return true;
+                } else {
+                    assert(provider.ring_lane[address.index()] == multi.no_lane);
+                }
+            }
+            return false;
+        }
+
+        /// Issues the prefetch ring's next tranche: up to `ring_depth` slabs of
+        /// this layer's **own** route are fetched now, ahead of the batch that
+        /// will read them.
+        ///
+        /// **The defect this exists for, measured.** A layer's route is known
+        /// to the host in one piece (`planRoutedPairs` cuts it before the walk
+        /// starts), but the shipped walk fetches it one batch of `capacity` = 10
+        /// experts at a time and multiplies each batch immediately, so the copy
+        /// engine has work only for the batch the compute stream is on: at the
+        /// 262,144-context arm the wall stage's 1.94 s slice is 1.52 s of
+        /// waiting on one rank, and that rank's own MoE lap is 1.69 s of it.
+        /// The ring turns *when* the copies are issued into a depth instead of a
+        /// batch boundary, which is what basalt's `kPrefillRing`/
+        /// `kPrefillRingDeep` do (see `multi.PrefetchRing`).
+        ///
+        /// **What it cannot do, stated where the code is.** A prefetch changes
+        /// when a slab arrives, never what it holds, and it does not reduce the
+        /// bytes: the ring is *supply depth*, so it can only recover the part of
+        /// the wait that is the pipeline's (a lane with nothing queued, a host
+        /// assembling between batches) and not the part that is the wire's.
+        /// Which of the two the wait is, is what `INFERNO_FETCH_AUDIT`'s
+        /// `host_exposed`/`copy_exposed` split says, and the depth curve in
+        /// `.agents/tasks/DESIGN-expert-prefetch-ring.md`'s follow-up is where
+        /// the knee is read off.
+        ///
+        /// **Depth is bounded by the pool, not by the slab count.** A slate of
+        /// slabs fetched ahead sits at the head of the LRU chain, and a fetch
+        /// takes its victim from the tail, so a window of at most half the pool
+        /// leaves the tail `pool/2` positions away from anything in flight; the
+        /// `init` assertion states that bound and this function keeps it by
+        /// construction (it never issues more than `ring_depth`).
+        fn ringAhead(
+            user: *anyopaque,
+            layer: u32,
+            remaining: []const u32,
+        ) anyerror!void {
+            const self: *TierProvider = @ptrCast(@alignCast(user));
+            assert(layer < placement.layer_count);
+            assert(self.ring_depth > 0);
+            assert(self.ring_moves.len == self.ring_depth);
+            assert(self.ring_lane.len == self.tier.geometry.slab_count);
+
+            if (remaining.len == 0) return;
+            if (self.ring_inflight >= self.ring_depth) return;
+            const room = self.ring_depth - self.ring_inflight;
+            assert(room > 0);
+            assert(self.ring_inflight <= self.pool_slots / 2);
+            // The tranche is the first `room` slabs of the rest of this layer's
+            // route that are neither resident nor already in flight: a resident
+            // slab needs no copy, and one in flight is already this ring's work.
+            var wanted: usize = 0;
+            for (remaining) |expert| {
+                if (wanted == room) break;
+                assert(expert < layer_expert_count);
+                const address = try self.tierAddressOf(layer, expert);
+                assert(address.inside(@intCast(self.ring_lane.len)));
+                if (self.ring_lane[address.index()] != multi.no_lane) continue;
+                if (self.tier.residentSlot(address) != null) continue;
+                self.ring_addresses[wanted] = address;
+                wanted += 1;
+            }
+            if (wanted == 0) return;
+            assert(wanted <= room and wanted <= self.ring_depth);
+            const planned = try self.tier.planLayer(
+                self.ring_addresses[0..wanted],
+                self.ring_moves,
+            );
+            self.ring_tranches += 1;
+            if (planned == 0) return;
+            assert(planned <= wanted);
+            try self.tier.prefetch(
+                self.ring_moves[0..planned],
+                &self.model.exec_model.ple.stream,
+                layer,
+            );
+            for (self.ring_moves[0..planned]) |move| {
+                const index = move.fetch_slab.index();
+                assert(self.ring_lane[index] == multi.no_lane);
+                self.ring_lane[index] = move.lane;
+                self.ring_bounce[index] = move.slot;
+            }
+            self.ring_inflight += planned;
+            assert(self.ring_inflight <= self.ring_depth);
+            assert(self.ring_inflight <= self.pool_slots / 2);
+            self.ring_fetched += planned;
+            self.cold_fetched += planned;
+            assert(self.ring_fetched > 0);
         }
 
         /// The read side of the ordering: every product that reads this batch's
@@ -5546,6 +5789,31 @@ pub const Model = struct {
                 provider.pending_need = false;
             } else {
                 assert(!provider.pending_need);
+            }
+            // The ring first: a slab fetched by a tranche is not in this batch's
+            // `pending` list, and it stops being the ring's the moment the walk
+            // asks for it (the slot's bytes are then the swap set's resident
+            // slab, evicted later under the same read marker as any fetch).
+            if (provider.ring_depth > 0 and address.index() < provider.ring_lane.len) {
+                const ring_index = address.index();
+                if (provider.ring_lane[ring_index] != multi.no_lane) {
+                    const lane_index: usize = provider.ring_lane[ring_index];
+                    const bounce_index: usize = provider.ring_bounce[ring_index];
+                    assert(lane_index < multi.lane_count);
+                    assert(bounce_index < provider.tier.bounce_count);
+                    assert(provider.ring_inflight > 0);
+                    try stream.wait_event(
+                        &provider.tier.lanes[lane_index].landed[bounce_index],
+                    );
+                    provider.ring_lane[ring_index] = multi.no_lane;
+                    provider.ring_bounce[ring_index] = multi.no_bounce;
+                    provider.ring_inflight -= 1;
+                    return;
+                } else {
+                    assert(provider.ring_bounce[ring_index] == multi.no_bounce);
+                }
+            } else {
+                assert(provider.ring_depth == 0 or address.index() >= provider.ring_lane.len);
             }
             var index: usize = 0;
             while (index < provider.pending_count) : (index += 1) {

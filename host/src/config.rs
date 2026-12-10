@@ -207,7 +207,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 58] = [
+const FOREIGN_VARIABLES: [(&str, &str); 59] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -347,6 +347,13 @@ const FOREIGN_VARIABLES: [(&str, &str); 58] = [
     ("pool_slabs", "host/tests/real_pool_split.rs input"),
     ("pool_window", "core/model/multi.zig"),
     ("prefill_union", "core/model/exec.zig"),
+    (
+        "prefetch_ring",
+        "core/model/multi.zig: the expert-blob prefetch ring's depth \
+         (`INFERNO_PREFETCH_RING`); the variable is read as a bare `getenv` \
+         literal, but its name is also printed on a non-comment line when the \
+         depth is refused, which is the mention this registry exists to answer",
+    ),
     ("probe_repeats", "core/bench/main.zig"),
     ("quality_trace", "host/tests/real_quality.rs input"),
     ("route_audit", "core/model/exec.zig"),

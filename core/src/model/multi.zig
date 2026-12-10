@@ -377,7 +377,7 @@ pub const Move = struct {
     /// reads it here. `no_lane` means "not issued yet".
     lane: u8 = no_lane,
     /// The lane's bounce this move was assembled in, and whose `landed` event
-    /// the compute stream must wait for. One lane owns `bounces_per_lane`
+    /// the compute stream must wait for. One lane owns `bounce_count`
     /// bounces, so the host can refill the next one while a copy still reads
     /// the last. `no_bounce` means "not issued yet".
     slot: u8 = no_bounce,
@@ -1580,7 +1580,24 @@ pub const lane_count: usize = 4;
 /// host stall — measured as 42 of the tier's 84 ms/token of `prepare` on the
 /// decode path. Prefill's batches reuse a bounce every `2 * lane_count` moves,
 /// so this changes nothing there (measured: `prepare` 40.2 -> 39.4 ms/token).
+///
+/// This is the **shipped** depth (`ExpertTier.bounce_count` defaults to it) and
+/// it is what a ring of one batch needs: `lane_count * bounces_per_lane` = 8
+/// copies in flight is already past the 4 lanes' own 6.56 GB/s ceiling. A
+/// deeper ring is a deeper *lookahead* (see `prefetchRingDepth`) and needs more
+/// bounces, because the host may not refill a bounce until the copy that read it
+/// landed (`prefetch`'s Rule 1) — the bounce count, not the slot count, is what
+/// caps how far ahead the copy engine can be queued.
 pub const bounces_per_lane: usize = 2;
+
+/// Pinned bounces one lane may own when the prefetch ring asks for a deeper
+/// lookahead: `prefetch_ring_depth_max / lane_count`. A bounce is one slab of
+/// pinned host memory (2.76 MB on this checkpoint), so the two derived rungs
+/// cost 16 bounces a lane = 177 MB pinned for a 64-slab ring and 32 a lane =
+/// 353 MB for a 128-slab one, across the four lanes. **The ring's depth is
+/// bought in host RAM, not in VRAM**: the destinations are pool slots the walk
+/// already owns, and what the depth adds is staging to fill them from.
+pub const bounces_per_lane_max: usize = 32;
 
 /// The lane a move that `prefetch` has not carried yet reports.
 pub const no_lane: u8 = 0xff;
@@ -1693,12 +1710,16 @@ const FetchLane = struct {
     /// (`cuda_context.MappedHostBuffer`). The copy engine reads the same bytes
     /// through `.pinned()`, so one allocation serves both transports and the
     /// arm cannot change the assembly.
-    bounces: [bounces_per_lane]cuda_context.MappedHostBuffer,
+    ///
+    /// `tier.bounce_count` entries, allocated at init: the shipped 2, or the
+    /// prefetch ring's deeper lookahead
+    /// (`lane_count * bounce_count` copies in flight).
+    bounces: []cuda_context.MappedHostBuffer,
     stream: cuda_context.Stream,
     /// Whether `deinit` destroys `stream`: lane 0 may be the caller's queue
     /// (`initOn`/`initOnArena` take one), the rest are the tier's.
     owns_stream: bool,
-    landed: [bounces_per_lane]cuda_context.Event,
+    landed: []cuda_context.Event,
 };
 
 /// One fetch-pool device slot's read marker: the compute stream's position
@@ -1833,6 +1854,108 @@ fn poolWindowRoutes() !u32 {
     return value;
 }
 
+/// `INFERNO_PREFETCH_RING`: the expert-blob prefetch ring's depth in **slab
+/// slots**, i.e. how many slabs of the walk's own route may be in flight or
+/// landed ahead of the batch the compute stream is on.
+///
+/// **Why depth and not capacity.** The fetch is asked for a batch at a time
+/// (`capacity` = min(pool, top_k) = 10 experts), so the copy engine has work
+/// only for the batch the walk is about to multiply: at the 262,144-context arm
+/// the wall stage's 1.94 s slice was 1.52 s of waiting on one rank's expert
+/// copies, and the walk's own lap on that rank (1.69 s) is that fetch. Basalt's
+/// engine answers the same shape by *not* depending on residency past
+/// `kDeepRingTokens` and streaming whole expert blobs through a 256/384-slot
+/// ring; the ring, not the pool, is what keeps their copy engine busy
+/// (`src/models/qwen4exp/prefill/common.hpp`, their own comment: *"the copy
+/// engine stops until the layer's experts start, and their walk then waits for
+/// the layer's last copies"*).
+///
+/// **Derived from the chunk, not pinned.** Theirs is 256 below `kDeepRingTokens`
+/// and 384 from it on; ours starts two rungs lower (64 and 128) because the
+/// wire here is 6.56 GB/s over one bifurcated x16 and the lookahead has to be
+/// earned, not borrowed. `exact` is the measurement arm: the depth-vs-wait-vs-
+/// t/s curve is how the derivation below gets replaced by a measured knee.
+/// Unset or `off` is the shipped path, byte for byte.
+pub const PrefetchRing = union(enum) {
+    /// No ring: `prefetch` is the batch-at-a-time pipeline it has always been.
+    off,
+    /// The depth derived from the chunk (`prefetchRingDepth`).
+    derived,
+    /// An exact depth, in slabs: the measurement arm.
+    exact: u32,
+};
+
+/// The widest ring this tier can carry: `lane_count * bounces_per_lane_max`,
+/// which is every bounce it can allocate. A deeper ring is not a bigger depth,
+/// it is a different pipeline (a second copy stream per lane).
+pub const prefetch_ring_depth_max: u32 =
+    @as(u32, @intCast(lane_count * bounces_per_lane_max));
+
+/// The chunk from which a layer's attention half outlasts what a three-batch
+/// ring can hold: basalt's own `kDeepRingTokens`, kept as the rung boundary so
+/// the two engines' derivations can be compared at the same place.
+pub const deep_ring_tokens: u32 = 16_384;
+
+/// The depth `derived` asks for: 64 slabs below `deep_ring_tokens`, 128 from it
+/// on. Two rungs, because that is the shape a derivation has to have before a
+/// measurement replaces it - and because 64 is 2.5 batches of one token's route
+/// while 128 is 12.8, i.e. the deeper rung is the one a long chunk's layer can
+/// actually use.
+pub fn prefetchRingDepth(request: PrefetchRing, chunk_tokens: u32) u32 {
+    assert(chunk_tokens > 0);
+
+    const depth: u32 = switch (request) {
+        .off => 0,
+        .derived => if (chunk_tokens >= deep_ring_tokens)
+            @as(u32, 128)
+        else
+            @as(u32, 64),
+        .exact => |slabs| slabs,
+    };
+    assert(depth <= prefetch_ring_depth_max);
+    return depth;
+}
+
+/// The one reader of `INFERNO_PREFETCH_RING`. A malformed value is a refusal,
+/// never a silent default: an input that falls back to a default is a
+/// measurement of the default.
+pub fn prefetchRingRequest() error{PrefetchRingInvalid}!PrefetchRing {
+    const text = std.posix.getenv("INFERNO_PREFETCH_RING") orelse
+        return .off;
+    if (std.mem.eql(u8, text, "off")) {
+        return .off;
+    } else if (std.mem.eql(u8, text, "derived")) {
+        return .derived;
+    } else {
+        assert(!std.mem.eql(u8, text, "derived"));
+    }
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.PrefetchRingInvalid;
+    if (value == 0 or value > prefetch_ring_depth_max) {
+        return error.PrefetchRingInvalid;
+    } else {
+        assert(value > 0 and value <= prefetch_ring_depth_max);
+    }
+    return .{ .exact = value };
+}
+
+/// Pinned bounces a lane must own to carry a ring of `ring_depth` slabs: the
+/// host may not refill a bounce until the copy that read it landed
+/// (`prefetch`'s Rule 1), so the bounce count - not the slot count - is what
+/// caps how far ahead of the walk the copies can be queued.
+///
+/// `ring_depth == 0` is the shipped two bounces a lane (eight copies in
+/// flight), which is what every number before the ring was measured on.
+pub fn bounceCountFor(ring_depth: u32) usize {
+    assert(ring_depth <= prefetch_ring_depth_max);
+
+    if (ring_depth == 0) return bounces_per_lane;
+    const needed = (@as(usize, ring_depth) + lane_count - 1) / lane_count;
+    const bounces = if (needed < bounces_per_lane) bounces_per_lane else needed;
+    assert(bounces >= bounces_per_lane);
+    return @min(bounces, bounces_per_lane_max);
+}
+
 /// One forward's route-window counters (I-087), all read from the swap set so
 /// they are the policy's own arithmetic and not a reconstruction.
 /// `evictions_in_window + evictions_out_of_window` is every eviction the
@@ -1897,10 +2020,16 @@ pub const ExpertTier = struct {
     /// Whether `deinit` frees `pool`. The hot region belongs to the load
     /// arena either way.
     owns_device: bool,
-    /// The fetch pipeline: `bounces_per_lane` pinned bounces, one copy stream
+    /// The fetch pipeline: `bounce_count` pinned bounces, one copy stream
     /// and that many completion events per lane (`FetchLane`). Lane 0 is the
     /// stream the caller handed in; the rest are the tier's.
     lanes: [lane_count]FetchLane,
+    /// Pinned bounces each lane owns: `bounces_per_lane` (the shipped depth, 8
+    /// copies in flight across the lanes) or the prefetch ring's deeper
+    /// lookahead. `prefetchRingDepth` / `bounceCountFor` are the only readers
+    /// that set it, and `lane_count * bounce_count` is the most copies the
+    /// pipeline can have queued at once.
+    bounce_count: usize,
     /// The **fallback** for a slot that held a slab but has no `slot_read`
     /// marker (see `RefillOrder.compute_fence`): recorded on the compute stream
     /// by every `prefetch` before any of that batch's copies are queued, and
@@ -2068,7 +2197,7 @@ pub const ExpertTier = struct {
         errdefer tier.pool.free();
         tier.host = try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer tier.host.free();
-        try tier.initPipeline(stream, host_slot_count);
+        try tier.initPipeline(stream, host_slot_count, bounces_per_lane);
         errdefer tier.deinitPipeline();
         tier.source = null;
         tier.swap = try SwapSet.init(
@@ -2103,8 +2232,10 @@ pub const ExpertTier = struct {
         stream: ?*cuda_context.Stream,
         source: ?SlabSource,
         pinned_slabs: u32,
+        ring_depth: u32,
     ) !ExpertTier {
         assert(geometry.slab_count > 0);
+        assert(ring_depth <= prefetch_ring_depth_max);
         assert(hot_slot_count > 0);
         assert(hot_slot_count + host_slot_count <= geometry.slab_count);
         assert(hot.bytes >= @as(u64, hot_slot_count) *
@@ -2154,7 +2285,7 @@ pub const ExpertTier = struct {
         else
             try cuda_context.PinnedHostBuffer.allocate(host_bytes);
         errdefer if (host_bytes > 0) tier.host.free();
-        try tier.initPipeline(stream, host_slot_count);
+        try tier.initPipeline(stream, host_slot_count, bounceCountFor(ring_depth));
         errdefer tier.deinitPipeline();
         tier.source = source;
         tier.swap = try SwapSet.initHot(
@@ -2216,10 +2347,15 @@ pub const ExpertTier = struct {
         tier: *ExpertTier,
         given: ?*cuda_context.Stream,
         host_slot_count: u32,
+        bounce_count: usize,
     ) !void {
         assert(tier.geometry.slab_stride_bytes > 0);
         assert(tier.geometry.slab_bytes > 0);
         assert(lane_count > 1);
+        assert(bounce_count >= bounces_per_lane);
+        assert(bounce_count <= bounces_per_lane_max);
+
+        tier.bounce_count = bounce_count;
 
         // The transport and its kernels start unset, and **these cannot come
         // from the field defaults on the struct**: both constructors build a
@@ -2294,6 +2430,14 @@ pub const ExpertTier = struct {
             else
                 try cuda_context.Stream.create();
             errdefer if (lane.owns_stream) lane.stream.destroy();
+            lane.landed = try std.heap.page_allocator.alloc(
+                cuda_context.Event,
+                bounce_count,
+            );
+            lane.bounces = try std.heap.page_allocator.alloc(
+                cuda_context.MappedHostBuffer,
+                bounce_count,
+            );
             var event_ready: usize = 0;
             errdefer {
                 while (event_ready > 0) {
@@ -2301,7 +2445,7 @@ pub const ExpertTier = struct {
                     lane.landed[event_ready].destroy();
                 }
             }
-            while (event_ready < bounces_per_lane) : (event_ready += 1) {
+            while (event_ready < bounce_count) : (event_ready += 1) {
                 lane.landed[event_ready] = try cuda_context.Event.create();
             }
             var bounce_ready: usize = 0;
@@ -2311,7 +2455,7 @@ pub const ExpertTier = struct {
                     lane.bounces[bounce_ready].free();
                 }
             }
-            while (bounce_ready < bounces_per_lane) : (bounce_ready += 1) {
+            while (bounce_ready < bounce_count) : (bounce_ready += 1) {
                 lane.bounces[bounce_ready] = try cuda_context.MappedHostBuffer.allocate(
                     tier.geometry.slab_stride_bytes,
                 );
@@ -2426,12 +2570,14 @@ pub const ExpertTier = struct {
         while (index > 0) {
             index -= 1;
             const lane = &tier.lanes[index];
-            var slot = bounces_per_lane;
+            var slot = tier.bounce_count;
             while (slot > 0) {
                 slot -= 1;
                 lane.bounces[slot].free();
                 lane.landed[slot].destroy();
             }
+            std.heap.page_allocator.free(lane.landed);
+            std.heap.page_allocator.free(lane.bounces);
             if (lane.owns_stream) {
                 lane.stream.destroy();
             } else {
@@ -2742,7 +2888,7 @@ pub const ExpertTier = struct {
     /// only after the bounce holds the fetched bytes.
     ///
     /// **Ownership ledger.** Each move belongs to lane `index % lane_count`
-    /// and to that lane's bounce `(index / lane_count) % bounces_per_lane`:
+    /// and to that lane's bounce `(index / lane_count) % bounce_count`:
     /// the lane's stream issues the writeback and the H2D, and that bounce's
     /// `landed` event records their completion. `Move.lane` and `Move.slot`
     /// are written here so the caller can wait for exactly the slab it is
@@ -2864,7 +3010,7 @@ pub const ExpertTier = struct {
         }
         for (moves, 0..) |*move, index| {
             const lane_index: usize = index % lane_count;
-            const slot_index: usize = (index / lane_count) % bounces_per_lane;
+            const slot_index: usize = (index / lane_count) % tier.bounce_count;
             const lane = &tier.lanes[lane_index];
             if (move.lane != no_lane or move.slot != no_bounce) {
                 return SwapError.bookkeeping_inconsistent;
@@ -3158,7 +3304,7 @@ pub const ExpertTier = struct {
         assert(tier.lanes.len == lane_count);
 
         return tier.host.bytes +
-            @as(u64, lane_count) * bounces_per_lane *
+            @as(u64, lane_count) * @as(u64, tier.bounce_count) *
                 tier.geometry.slab_stride_bytes;
     }
 
@@ -3182,7 +3328,7 @@ pub const ExpertTier = struct {
         assert(tier.fetch_bytes > 0);
 
         for (&tier.lanes) |*lane| {
-            for (&lane.landed) |*event| {
+            for (lane.landed) |*event| {
                 try event.synchronize();
             }
         }
@@ -3198,19 +3344,24 @@ pub const ExpertTier = struct {
         assert(@intFromPtr(compute.handle) != 0);
         assert(tier.open_timing <= fetch_timing_slots);
 
-        if (tier.open_timing == fetch_timing_slots) {
-            // The batch's timing was dropped (no ring entry); nothing to mark.
-            return;
-        } else {
-            assert(tier.open_timing < fetch_timing_slots);
-        }
-        const timing = &tier.fetch_timings[tier.open_timing];
-        if (timing.live and !timing.need_set) {
-            try timing.need.record(compute);
-            timing.need_set = true;
-            assert(timing.need_set);
-        } else {
-            assert(!timing.live or timing.need_set);
+        // **Every outstanding entry shares this one `need`**, not just the most
+        // recent one: each of them was issued before the host queued the
+        // products the compute stream is now reaching, so each one's exposure is
+        // measured from the same instant. With the batch-at-a-time pipeline
+        // exactly one entry is ever in that state, which is why this loop is the
+        // single-entry version it replaced on that path; with the prefetch ring
+        // several of a layer's tranches can be outstanding at once, and an entry
+        // left unmarked would be reported by `drainTiming` as *fully exposed* -
+        // the fallback for a batch that never reached a product - which would
+        // turn the ring's advantage into a number against it.
+        for (&tier.fetch_timings) |*timing| {
+            if (timing.live and !timing.need_set) {
+                try timing.need.record(compute);
+                timing.need_set = true;
+                assert(timing.need_set);
+            } else {
+                assert(!timing.live or timing.need_set);
+            }
         }
     }
 
@@ -4692,6 +4843,42 @@ test "the route window marks what each route selected and counts its hits" {
     try set.verify();
 }
 
+test "the ring's depth is derived from the chunk, and its bounces from the depth" {
+    // The shipped path: off is zero slabs and the two bounces a lane every
+    // number before the ring was measured on.
+    try std.testing.expectEqual(@as(u32, 0), prefetchRingDepth(.off, 16_384));
+    try std.testing.expectEqual(bounces_per_lane, bounceCountFor(0));
+    try std.testing.expectEqual(@as(usize, 8), lane_count * bounceCountFor(0));
+
+    // The derivation is a step at the deep rung, and it is the chunk that
+    // decides it: a 4,096-token chunk gets the shallow ring even when the plan
+    // is sized for 262,144 tokens of context, because the lookahead a layer
+    // needs is a function of the chunk the walk runs, not of `past`.
+    try std.testing.expectEqual(@as(u32, 64), prefetchRingDepth(.derived, 4_096));
+    try std.testing.expectEqual(@as(u32, 64), prefetchRingDepth(.derived, 8_192));
+    try std.testing.expectEqual(@as(u32, 128), prefetchRingDepth(.derived, deep_ring_tokens));
+    try std.testing.expectEqual(@as(u32, 128), prefetchRingDepth(.derived, 32_768));
+
+    // A depth the pipeline can actually carry: `lane_count` bounces a lane per
+    // `lane_count` slabs of window, never fewer than the shipped two, and the
+    // widest is every bounce the tier can allocate.
+    try std.testing.expectEqual(@as(usize, 16), bounceCountFor(64));
+    try std.testing.expectEqual(@as(usize, 32), bounceCountFor(128));
+    try std.testing.expectEqual(@as(usize, 32), bounceCountFor(prefetch_ring_depth_max));
+    try std.testing.expectEqual(
+        @as(u32, @intCast(lane_count * bounces_per_lane_max)),
+        prefetch_ring_depth_max,
+    );
+    // 8 slabs is one batch of one token's route: still the shipped two bounces,
+    // because the ring does not shrink the pipeline it replaces.
+    try std.testing.expectEqual(bounces_per_lane, bounceCountFor(8));
+
+    // The measurement arm names an exact depth, and the derivation is only one
+    // of the three shapes: a pin and a derivation must stay distinguishable or
+    // the curve's x axis is a label rather than a measurement.
+    try std.testing.expectEqual(@as(u32, 96), prefetchRingDepth(.{ .exact = 96 }, 4_096));
+}
+
 test "the window's victim is the LRU tail whenever an out-of-window slab exists" {
     var set = try testWindowSet(std.testing.allocator);
     defer set.deinit(std.testing.allocator);
@@ -5335,7 +5522,7 @@ test "a batch wider than the lanes refills a bounce only after its copy" {
     for (moves[0..planned], 0..) |move, index| {
         try std.testing.expectEqual(@as(u8, @intCast(index % lane_count)), move.lane);
         try std.testing.expectEqual(
-            @as(u8, @intCast((index / lane_count) % bounces_per_lane)),
+            @as(u8, @intCast((index / lane_count) % tier.bounce_count)),
             move.slot,
         );
     }

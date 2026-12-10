@@ -4699,6 +4699,22 @@ pub const Model = struct {
             layer: u32,
             selected: []const u32,
         ) anyerror!void,
+        /// The **prefetch ring's** issuer: fetches the next tranche of `layer`'s
+        /// own route — `remaining` is that route from the batch about to run to
+        /// its end — ahead of the walk. Called twice per layer batch: once
+        /// before the batch loop, so the layer's first batches are already on
+        /// the wire when the shared expert launches, and once after each
+        /// batch's `noteReads`, so the window refills as the walk consumes it.
+        ///
+        /// `null` is the shipped pipeline, in which `prepare` is the only issuer
+        /// and one batch (min(pool, top_k) experts) is the whole lookahead. It
+        /// changes *when* a slab arrives and never what it holds, so it cannot
+        /// move a result: `ROW-DIGEST` must be identical with it on and off.
+        ringAhead: ?*const fn (
+            user: *anyopaque,
+            layer: u32,
+            remaining: []const u32,
+        ) anyerror!void,
         /// Called **once after every product of a batch has been queued** on
         /// the stream `slab` reads, and before the next `prepare` can plan an
         /// eviction: the read side of I-044's ordering. The provider records
@@ -5658,6 +5674,14 @@ pub const Model = struct {
         } else {
             assert(path != .int8_mma);
         }
+        // The ring's first tranche, before the walk asks for anything: the
+        // layer's whole route is already on the host, so the depth is spent
+        // here rather than one batch at a time.
+        if (provider.ringAhead) |ahead| {
+            try ahead(provider.user, layer.index, plan.experts);
+        } else {
+            assert(provider.ringAhead == null);
+        }
         var first: usize = 0;
         while (first < plan.experts.len) {
             const end = @min(first + provider.capacity, plan.experts.len);
@@ -5742,6 +5766,14 @@ pub const Model = struct {
             }
             try provider.noteReads(provider.user, layer.index, batch);
             first = end;
+            // Refill the ring with the rest of this layer's route: the window
+            // the next batches read from is issued here, while this batch's
+            // products are still queued on the compute stream.
+            if (provider.ringAhead) |ahead| {
+                try ahead(provider.user, layer.index, plan.experts[first..]);
+            } else {
+                assert(provider.ringAhead == null);
+            }
         }
     }
 
