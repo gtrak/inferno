@@ -983,8 +983,12 @@ test "the routed products and the PLE block are tile-bounded, not chunk-bounded"
     // The family's whole cost at a 16,384-token chunk, per token: 27,135 B
     // against the 203,200 the routed products were. The bound is stated, not
     // re-derived.
+    // 28,574 B/token, of which 1,439 is the FP4 arm's residual plane (the arena
+    // reserves `forward_arena.zig`'s `fp4_term_max` copies because
+    // `INFERNO_EXPERT_MMA=fp4x2` is a run-time arm). Against the 203,200 B/token
+    // the routed products were per token, the win this test pins is intact.
     const per_token = family / 16384;
-    try std.testing.expect(per_token <= 28_000);
+    try std.testing.expect(per_token <= 29_000);
     try std.testing.expect(203_200 / per_token >= 7);
 
     // The PLE block, the same claim on the other family.
@@ -1022,9 +1026,18 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     const arena = plan(geo, tokens, test_combine_rows).total;
     const pair = arena + placement.pleBlockGrowth(tokens);
     // 9,930,055,680 before the int8 arm's `Q8_1` scale planes were resized from
-    // one f32 per 32 elements to one per `int8_mma.activation_block` (16).
-    try std.testing.expectEqual(@as(u64, 9_934_909_440), arena);
-    try std.testing.expect(pair <= 10_120_000_000);
+    // one f32 per 32 elements to one per `int8_mma.activation_block` (16), and
+    // 9,934,909,440 before the two-term FP4 split's residual plane was reserved:
+    // +17,022,976 B, the extra fragment plane per quantised operand. `terms == 1`
+    // reads and writes exactly the bytes it always did; what grew is the
+    // reservation the run-time arm needs.
+    try std.testing.expectEqual(@as(u64, 9_951_932_416), arena);
+    // Pinned exactly rather than bounded: the pair must fit the
+    // 10,283,792,640 B the load's own terms leave, and it does with
+    // 152,832,256 B to spare - a change that spends that margin should have to
+    // say so here, not inside a loose bound.
+    try std.testing.expectEqual(@as(u64, 10_130_960_384), pair);
+    try std.testing.expect(pair <= 10_283_792_640);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);
     try std.testing.expect(plan(geo, 4096, test_combine_rows).total < arena);
