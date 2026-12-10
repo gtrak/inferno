@@ -53,6 +53,16 @@ constexpr int omma_b_words = 2;  // 16 nibbles per lane
 constexpr int nvfp4_block_k = 16;
 constexpr int nvfp4_scale_bytes = omma_k / nvfp4_block_k;
 
+// The most activation terms one quantised operand carries (`forward_arena.zig`'s
+// `fp4_term_max`): the first term's codes and, for the two-term split, its
+// residual. The k loop's bound is this constant and not the kernel's `terms`
+// argument, because a runtime-bounded loop over the MMA issue keeps four more
+// registers live (92 against 83 at `-Xptxas -v`) and cost the in-place tile
+// 1.5x at M=32 - I-076's in-place/fragment ratio fell 0.90-1.00 to 0.55-0.66
+// when the split landed - so the split would have paid for its second term
+// twice. `terms` narrows it with a `break` the unroller removes.
+constexpr int fp4_terms_max = 2;
+
 constexpr int hmma_m = 16;
 constexpr int hmma_n = 8;
 constexpr int hmma_k = 16;
@@ -979,8 +989,15 @@ __device__ __forceinline__ void prefetch_b_inplace(
     cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
 }
 
-extern "C" __global__ void __launch_bounds__(inplace_threads)
-moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
+// `terms` is a **template parameter**, not the runtime argument the launch
+// passes, because the k loop's MMA issue has to be unrolled at a compile-time
+// trip count. With a runtime bound this tile kept 13 more registers than the
+// pre-split code (92 against 79 at `-Xptxas -v`) and lost 1.5x at M=32 - I-076's
+// in-place/fragment ratio fell 0.90-1.00 to 0.55-0.67 - which would have charged
+// the two-term split for its second term twice.
+template <int terms>
+__device__ __forceinline__ void grouped_gemm_inplace_body(
+    const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ a_scale_frag,
                          const int64_t *__restrict__ expert_weight,
                          const int64_t *__restrict__ expert_scale,
@@ -990,10 +1007,9 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const int *__restrict__ tile_rows_live,
                          const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
-                         int c_row_stride, int c_first, int tiles, int terms) {
-    __shared__ uint32_t b_stage[stages][b_stage_words];
-    __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
-
+                         int c_row_stride, int c_first, int tiles,
+                         uint32_t (*b_stage)[b_stage_words],
+                         uint32_t (*b_scale_stage)[b_scale_stage_words]) {
     const int thread = threadIdx.x;
     const int lane = thread % warp_size;
     const int warp = thread / warp_size;
@@ -1141,6 +1157,37 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
             out[1] = acc[n_tile][3] * scale2;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(inplace_threads)
+moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
+                         const uint32_t *__restrict__ a_scale_frag,
+                         const int64_t *__restrict__ expert_weight,
+                         const int64_t *__restrict__ expert_scale,
+                         const float *__restrict__ expert_scale2,
+                         const int *__restrict__ tile_expert,
+                         const int *__restrict__ tile_row_base,
+                         const int *__restrict__ tile_rows_live,
+                         const uint32_t *__restrict__ destination,
+                         float *__restrict__ c, int n_cols, int k_cols,
+                         int c_row_stride, int c_first, int tiles, int terms) {
+    __shared__ uint32_t b_stage[stages][b_stage_words];
+    __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
+
+    // `fp4_terms_max` terms at most (`forward_arena.zig`'s `fp4_term_max`), and
+    // the one-term instantiation is the pre-split kernel: same tile index, same
+    // fragment base, same scale word, no residual.
+    if (terms >= fp4_terms_max) {
+        grouped_gemm_inplace_body<fp4_terms_max>(
+            a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
+            tile_expert, tile_row_base, tile_rows_live, destination, c, n_cols,
+            k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
+        return;
+    }
+    grouped_gemm_inplace_body<1>(
+        a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
+        tile_expert, tile_row_base, tile_rows_live, destination, c, n_cols,
+        k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
 }
 
 extern "C" __global__ void __launch_bounds__(threads_per_block)

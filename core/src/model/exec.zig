@@ -6678,6 +6678,7 @@ pub const Model = struct {
         // particular weight. The rows are **f32** - `state.stream_in`'s dtype,
         // the one the row GEMV reads and every other MoE operand is in - so the
         // f32 entry point is the one this caller can hand them to.
+        try self.dumpMoeActivation(layer, hidden);
         try moe.launchQuantizeGatheredF32(
             &self.moe_kernels,
             stream,
@@ -6723,6 +6724,7 @@ pub const Model = struct {
                 terms,
             );
         }
+        try self.dumpMoeGateUp(layer, intermediate);
         try moe.launchSiluQuantize(
             &self.moe_kernels,
             stream,
@@ -6760,6 +6762,102 @@ pub const Model = struct {
             0,
             terms,
         );
+    }
+
+    /// Rows the FP4 activation capture keeps: two MMA row tiles of gathered
+    /// activation, 81,920 f32 of `stream_in` and 40,960 of the `[gate | up]`
+    /// product.
+    const act_dump_rows: u32 = 32;
+
+    /// Staging for one captured plane: `act_dump_rows` rows of the wider of the
+    /// two (2,560 columns of f32). A fixed buffer, because the capture is a
+    /// fixture producer and the forward path allocates nothing after init.
+    var act_dump_scratch: [act_dump_rows * moe.hidden_size * @sizeOf(f32)]u8 = undefined;
+    /// Whether this process has already written the capture, so a forward that
+    /// walks every layer and every batch writes it once.
+    var act_dump_done: bool = false;
+    /// `INFERNO_MOE_ACT_DUMP` read once: the capture is asked for on every routed
+    /// batch, and a `getenv` scan per batch would be a cost the arm that enables
+    /// it pays and the others do not.
+    var act_dump_directory: ?[]const u8 = null;
+    var act_dump_probed: bool = false;
+
+    fn actDumpDirectory() ?[]const u8 {
+        if (!act_dump_probed) {
+            act_dump_probed = true;
+            act_dump_directory = std.posix.getenv("INFERNO_MOE_ACT_DUMP");
+        }
+        return act_dump_directory;
+    }
+
+    /// One captured activation plane: `rows` x `width` f32 from the start of
+    /// `plane`, written to `<dir>/<name>` where `dir` is `INFERNO_MOE_ACT_DUMP`.
+    ///
+    /// The two-term split (`INFERNO_EXPERT_MMA=fp4x2`) changes the activation
+    /// arithmetic, so byte-identity is unavailable for it: its gate measures the
+    /// quantiser's own error on the bytes the engine reads (`kernels/moe.zig`,
+    /// "the second activation term buys back what the first rounding loses").
+    /// This is where those bytes come from - a real forward's `stream_in` rows
+    /// and its `silu(gate) * up` products - and `ref/tests.zig`'s
+    /// `INFERNO_GEMM_FIXTURE` is the same contract: a capture nothing in the
+    /// engine depends on, off unless asked for.
+    fn dumpActivationPlane(
+        self: *Model,
+        plane: *const cuda_context.DeviceBuffer,
+        rows: u32,
+        width: u32,
+        name: []const u8,
+    ) !void {
+        assert(rows == act_dump_rows);
+        assert(width > 0);
+        assert(name.len > 0);
+        const directory = actDumpDirectory() orelse return;
+        const bytes: usize = @as(usize, rows) * width * @sizeOf(f32);
+        assert(bytes <= act_dump_scratch.len);
+        assert(bytes <= plane.bytes);
+        const source = state_module.view(plane, 0, bytes);
+        try self.state.downloadRaw(&source, act_dump_scratch[0..bytes]);
+        var path_buffer: [1024]u8 = undefined;
+        const path = try std.fmt.bufPrint(
+            &path_buffer,
+            "{s}/{s}",
+            .{ directory, name },
+        );
+        const file = try std.fs.cwd().createFile(path, .{});
+        defer file.close();
+        try file.writeAll(act_dump_scratch[0..bytes]);
+    }
+
+    /// The gate/up operand (`stream_in`), captured on layer 0's first routed
+    /// batch; see `dumpActivationPlane`.
+    fn dumpMoeActivation(self: *Model, layer: u32, hidden: u32) !void {
+        assert(layer < self.plan.layer_count);
+        assert(hidden > 0);
+        if (act_dump_done) return;
+        if (actDumpDirectory() == null) return;
+        try self.dumpActivationPlane(
+            &self.state.stream_in.raw,
+            act_dump_rows,
+            hidden,
+            "stream-in.f32",
+        );
+    }
+
+    /// The down stage's operand: `silu(gate) * up` in f32 as
+    /// `moe_silu_quantize` reads it, captured on layer 0's first routed batch
+    /// and completing the capture `dumpMoeActivation` starts.
+    fn dumpMoeGateUp(self: *Model, layer: u32, intermediate: u32) !void {
+        assert(layer < self.plan.layer_count);
+        assert(intermediate > 0);
+        if (act_dump_done) return;
+        if (actDumpDirectory() == null) return;
+        try self.dumpActivationPlane(
+            &self.state.moe_gate_up.raw,
+            act_dump_rows,
+            2 * intermediate,
+            "gate-up.f32",
+        );
+        act_dump_done = true;
     }
 
     /// The three per-expert weight tables one batch's products read, each one a

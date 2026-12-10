@@ -7564,3 +7564,430 @@ fn compareBlocks(expected: []const f32, actual: []const f32) BlockGap {
     }
     return gap;
 }
+
+// ---------------------------------------------------------------------------
+// The two-term FP4 activation split (`INFERNO_EXPERT_MMA=fp4x2`).
+//
+// Byte-identity is unavailable for this arm: it changes the activation
+// arithmetic on purpose. Its gate is therefore a **measurement** of that
+// arithmetic through the shipped quantisers and the fragment layout the MMA
+// reads - one term against two, on the operand bytes a real forward produces.
+// A residual written into the wrong tile, or a scale word read against the wrong
+// sub-block, shows up as a second term that does not reduce the reconstruction
+// error; a second term that merely repeats the first shows up as a ratio of one.
+//
+// The operand bytes come from the engine itself: `INFERNO_MOE_ACT_DUMP=<dir>` on
+// a loaded run writes `<dir>/stream-in.f32` (32 rows x 2,560 f32, the gate/up
+// operand) and `<dir>/gate-up.f32` (32 rows x 1,280 f32, the down stage's
+// `[gate | up]` pairs). This test reads `INFERNO_MOE_ACT_FIXTURE=<dir>` and skips
+// when it is unset - the contract `ref/tests.zig`'s `INFERNO_GEMM_FIXTURE`
+// already uses for a checkpoint capture too large to commit.
+// ---------------------------------------------------------------------------
+
+/// Rows a capture carries, and the rows this test quantises: two MMA row tiles
+/// of gathered activation.
+const act_terms_rows: u32 = 32;
+
+/// The 4-bit quantiser's own floor: a 16-value block rounded onto E2M1's grid
+/// (`0, 0.5, 1, 1.5, 2, 3, 4, 6`) cannot round-trip better than a few per cent
+/// RMS, and I-078 measured ~9-10 % on synthetic blocks. The band below is loose
+/// on purpose - it separates "the first term quantised the operand" from "the
+/// decode is wrong", and the second term is where the claim is.
+const terms_single_floor: f64 = 0.01;
+
+// One lane's scale word carries one byte per 16-value sub-block of a 64-value
+// K window and its four fragment words hold the same codes: the packing
+// `write_fragment` writes and the MMA's `4X` scale operand reads.
+comptime {
+    assert(nvfp4_k / nvfp4_block == pack_nvfp4.a_words_per_lane);
+    assert(nvfp4_k / nvfp4_block * pack_nvfp4.a_scale_words_per_tile /
+        pack_nvfp4.warp_size == pack_nvfp4.a_words_per_lane);
+}
+
+/// What one operand's reconstruction error is, in absolute and relative terms.
+const TermError = struct {
+    max_abs: f64,
+    rms: f64,
+    relative: f64,
+};
+
+fn termError(original: []const f32, decoded: []const f32) TermError {
+    assert(original.len == decoded.len);
+    assert(original.len > 0);
+
+    var max_abs: f64 = 0.0;
+    var squared_error: f64 = 0.0;
+    var squared_signal: f64 = 0.0;
+    for (original, decoded) |reference, value| {
+        const gap = @abs(@as(f64, reference) - @as(f64, value));
+        if (gap > max_abs) max_abs = gap;
+        squared_error += gap * gap;
+        squared_signal += @as(f64, reference) * @as(f64, reference);
+    }
+    const count: f64 = @floatFromInt(original.len);
+    const rms = @sqrt(squared_error / count);
+    const signal = @sqrt(squared_signal / count);
+    return .{
+        .max_abs = max_abs,
+        .rms = rms,
+        .relative = if (signal > 0.0) rms / signal else std.math.inf(f64),
+    };
+}
+
+/// One E2M1 code's magnitude, read back from `e2m1_encode`'s grid: codes 0..7
+/// are 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+fn e2m1Magnitude(code: usize) f32 {
+    const magnitude = code & 7;
+    if (magnitude < 2) {
+        return 0.5 * @as(f32, @floatFromInt(magnitude));
+    }
+    const base: f32 = if ((magnitude & 1) != 0) 1.5 else 1.0;
+    return std.math.ldexp(base, @as(i32, @intCast((magnitude >> 1) - 1)));
+}
+
+/// `e4m3_decode`'s rule, host side: one sub-block's scale byte.
+fn e4m3Decode(bits: u32) f32 {
+    const sign = (bits >> 7) & 1;
+    const exponent = (bits >> 3) & 0xf;
+    const mantissa = bits & 7;
+    const magnitude = if (exponent == 0)
+        std.math.ldexp(@as(f32, @floatFromInt(mantissa)), -9)
+    else
+        std.math.ldexp(
+            1.0 + @as(f32, @floatFromInt(mantissa)) / 8.0,
+            @as(i32, @intCast(exponent)) - 7,
+        );
+    return if (sign != 0) -magnitude else magnitude;
+}
+
+/// Decodes `terms` fragment planes of a `[tiles * 16][k_cols]` operand back to
+/// f32, mirroring `write_fragment` and the k loop's `terms * k_tile + t` read.
+/// The terms **add**: two 4-bit planes multiplied by the same weight tile into
+/// one accumulator are one operand of ~8 bits, not two operands of 4.
+fn decodeActivation(
+    out: []f32,
+    frag: []const u32,
+    scales: []const u32,
+    tiles: usize,
+    k_cols: usize,
+    terms: usize,
+) void {
+    assert(terms == 1 or terms == 2);
+    assert(k_cols % nvfp4_k == 0);
+    assert(out.len == tiles * mma_rows * k_cols);
+
+    const k_window: usize = nvfp4_k;
+    const sub_block: usize = nvfp4_block;
+    const warp: usize = pack_nvfp4.warp_size;
+    const a_words: usize = pack_nvfp4.a_words_per_lane;
+    const row_tile: usize = mma_rows;
+    const blocks = k_window / sub_block;
+    const k_tiles = k_cols / k_window;
+    @memset(out, 0.0);
+    for (0..tiles) |tile| {
+        for (0..k_tiles) |k_tile| {
+            for (0..row_tile) |row| {
+                for (0..blocks) |k_block| {
+                    // `write_fragment`'s two indices: one scale byte per
+                    // (row, sub-block), and the fragment word pair its 16 codes.
+                    const lane_scale = 4 * (row % 8) + (row / 8);
+                    const lane_low = 4 * (row % 8) + 2 * (k_block % 2);
+                    const reg = (k_block / 2) * 2 + (row / 8);
+                    const column = k_tile * k_window + k_block * sub_block;
+                    const line = tile * row_tile + row;
+                    for (0..terms) |term| {
+                        const plane = (tile * k_tiles + k_tile) * terms + term;
+                        const scale_word = scales[plane * warp + lane_scale];
+                        const stored = e4m3Decode(
+                            (scale_word >> @as(u5, @intCast(8 * k_block))) & 0xff,
+                        );
+                        const base = plane * warp * a_words;
+                        const low = frag[base + lane_low * a_words + reg];
+                        const high = frag[base + (lane_low + 1) * a_words + reg];
+                        for (0..sub_block) |j| {
+                            const packed_word = if (j < 8) low else high;
+                            const code = (packed_word >>
+                                @as(u5, @intCast(4 * (j % 8)))) & 0xf;
+                            const rounded = e2m1Magnitude(code) * stored;
+                            const value = if ((code & 8) != 0) -rounded else rounded;
+                            out[line * k_cols + column + j] += value;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Which of the two routed quantisers an operand goes through.
+const TermsOperand = enum {
+    /// `moe_quantize_gathered_f32`: the gate and up stages' shared input, read
+    /// straight from `stream_in`.
+    gate_up_input,
+    /// `moe_silu_quantize`: the down stage's input, `silu(gate) * up` of the
+    /// `[gate | up]` row.
+    down_input,
+};
+
+/// `silu` as `moe.cu` computes it, for the down stage's reference operand.
+fn siluHost(value: f32) f32 {
+    return value / (1.0 + @exp(-value));
+}
+
+/// Quantises `source` with `terms` activation terms through the shipped
+/// quantiser, decodes the fragment image back to f32 and measures the error
+/// against the operand the kernel read.
+fn measureActivationTerms(
+    allocator: std.mem.Allocator,
+    harness: *Harness,
+    which: TermsOperand,
+    source: []const f32,
+    rows: u32,
+    k_cols: u32,
+    terms: u32,
+) !TermError {
+    assert(terms == 1 or terms == 2);
+    assert(rows > 0 and rows % mma_rows == 0);
+    assert(k_cols > 0 and k_cols % nvfp4_k == 0);
+
+    const width: usize = switch (which) {
+        .gate_up_input => k_cols,
+        .down_input => 2 * @as(usize, k_cols),
+    };
+    assert(source.len == @as(usize, rows) * width);
+    const tiles = rows / mma_rows;
+    const stream = &harness.stream;
+
+    var input = try allocateElements(f32, source.len);
+    defer input.raw.free();
+    try uploadF32(stream, &input.raw, source);
+    var row_index = try allocate(@as(u64, rows) * @sizeOf(u32));
+    defer row_index.free();
+    var identity: [act_terms_rows]u32 = undefined;
+    assert(rows <= identity.len);
+    for (identity[0..rows], 0..) |*slot, index| slot.* = @intCast(index);
+    try uploadAt(
+        stream,
+        &row_index,
+        0,
+        std.mem.sliceAsBytes(identity[0..rows]),
+    );
+
+    const frag_words = pack_nvfp4.activationFragmentWords(rows, k_cols);
+    const scale_words = pack_nvfp4.activationScaleWords(rows, k_cols);
+    const planes: u64 = terms;
+    var frag = try allocateTypedBytes(
+        typed.Fp4Pair,
+        frag_words * @sizeOf(u32) * planes,
+    );
+    defer frag.raw.free();
+    var scales = try allocateTypedBytes(
+        typed.Ue4m3,
+        scale_words * @sizeOf(u32) * planes,
+    );
+    defer scales.raw.free();
+
+    switch (which) {
+        .gate_up_input => try launchQuantizeGatheredF32(
+            &harness.kernels,
+            stream,
+            &input,
+            &row_index,
+            tiles,
+            k_cols,
+            &frag,
+            &scales,
+            terms,
+        ),
+        .down_input => try launchSiluQuantize(
+            &harness.kernels,
+            stream,
+            &input,
+            &row_index,
+            tiles,
+            k_cols,
+            &frag,
+            &scales,
+            terms,
+        ),
+    }
+
+    const host_frag = try allocator.alloc(u32, @intCast(frag_words * planes));
+    defer allocator.free(host_frag);
+    try downloadSlice(stream, host_frag, &frag.raw);
+    const host_scales = try allocator.alloc(u32, @intCast(scale_words * planes));
+    defer allocator.free(host_scales);
+    try downloadSlice(stream, host_scales, &scales.raw);
+
+    const decoded = try allocator.alloc(f32, @as(usize, rows) * k_cols);
+    defer allocator.free(decoded);
+    decodeActivation(
+        decoded,
+        host_frag,
+        host_scales,
+        tiles,
+        k_cols,
+        terms,
+    );
+
+    const reference = try allocator.alloc(f32, decoded.len);
+    defer allocator.free(reference);
+    switch (which) {
+        .gate_up_input => @memcpy(reference, source[0..decoded.len]),
+        // The down stage's operand, computed the way `moe_silu_quantize` reads
+        // it: element `j` of the product is `silu(gate[j]) * up[j]`.
+        .down_input => for (0..rows) |row| {
+            for (0..k_cols) |column| {
+                const at = @as(usize, row) * width + column;
+                reference[@as(usize, row) * k_cols + column] =
+                    siluHost(source[at]) * source[at + k_cols];
+            }
+        },
+    }
+    return termError(reference, decoded);
+}
+
+/// Reads `count` f32 from `<directory>/<name>`.
+fn readActFixture(
+    allocator: std.mem.Allocator,
+    directory: []const u8,
+    name: []const u8,
+    count: usize,
+) ![]f32 {
+    assert(name.len > 0);
+    assert(count > 0);
+
+    var path_buffer: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/{s}", .{ directory, name });
+    const file = try std.fs.cwd().openFile(path, .{});
+    defer file.close();
+    const values = try allocator.alloc(f32, count);
+    errdefer allocator.free(values);
+    const raw = std.mem.sliceAsBytes(values);
+    const read = try file.readAll(raw);
+    if (read != raw.len) return error.ShortFixture;
+    return values;
+}
+
+test "the second activation term buys back what the first rounding loses" {
+    const allocator = std.testing.allocator;
+    const directory = std.posix.getenv("INFERNO_MOE_ACT_FIXTURE") orelse
+        return error.SkipZigTest;
+    const rows: u32 = act_terms_rows;
+    const stream_in = try readActFixture(
+        allocator,
+        directory,
+        "stream-in.f32",
+        @as(usize, rows) * hidden_size,
+    );
+    defer allocator.free(stream_in);
+    const gate_up = try readActFixture(
+        allocator,
+        directory,
+        "gate-up.f32",
+        @as(usize, rows) * 2 * expert_intermediate,
+    );
+    defer allocator.free(gate_up);
+
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const measurements = [_]struct {
+        name: []const u8,
+        terms: u32,
+        measured: TermError,
+    }{
+        .{
+            .name = "stream_in",
+            .terms = 1,
+            .measured = try measureActivationTerms(
+                allocator,
+                &harness,
+                .gate_up_input,
+                stream_in,
+                rows,
+                hidden_size,
+                1,
+            ),
+        },
+        .{
+            .name = "stream_in",
+            .terms = 2,
+            .measured = try measureActivationTerms(
+                allocator,
+                &harness,
+                .gate_up_input,
+                stream_in,
+                rows,
+                hidden_size,
+                2,
+            ),
+        },
+        .{
+            .name = "silu*up",
+            .terms = 1,
+            .measured = try measureActivationTerms(
+                allocator,
+                &harness,
+                .down_input,
+                gate_up,
+                rows,
+                expert_intermediate,
+                1,
+            ),
+        },
+        .{
+            .name = "silu*up",
+            .terms = 2,
+            .measured = try measureActivationTerms(
+                allocator,
+                &harness,
+                .down_input,
+                gate_up,
+                rows,
+                expert_intermediate,
+                2,
+            ),
+        },
+    };
+
+    std.debug.print(
+        "FP4 activation terms on {d} real rows ({s}):\n",
+        .{ rows, directory },
+    );
+    for (measurements) |row| {
+        std.debug.print(
+            "  {s:<10} terms {d}  max|d| {e:.4}  rms {e:.4}  rms/|x| {d:.2}%\n",
+            .{
+                row.name,
+                row.terms,
+                row.measured.max_abs,
+                row.measured.rms,
+                row.measured.relative * 100.0,
+            },
+        );
+    }
+    const input_one = measurements[0].measured;
+    const input_two = measurements[1].measured;
+    const down_one = measurements[2].measured;
+    const down_two = measurements[3].measured;
+    std.debug.print(
+        "  residual buys: stream_in {d:.2}x, silu*up {d:.2}x error reduction\n",
+        .{
+            input_one.relative / input_two.relative,
+            down_one.relative / down_two.relative,
+        },
+    );
+
+    // Non-vacuity: each first term really quantised the operand to ~4 bits, so
+    // the reported error is a property of the format and not of comparing
+    // zeros.
+    try std.testing.expect(input_one.relative > terms_single_floor);
+    try std.testing.expect(down_one.relative > terms_single_floor);
+    // The mechanism: a residual plane holding `x - dequant(first term)` and
+    // multiplied by the same weight tile cannot leave within a factor of four
+    // of the first term's own error unless it is the wrong plane, at the wrong
+    // scale, or in the wrong tile.
+    try std.testing.expect(input_two.relative * 4.0 < input_one.relative);
+    try std.testing.expect(down_two.relative * 4.0 < down_one.relative);
+}
