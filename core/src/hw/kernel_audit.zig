@@ -102,6 +102,11 @@ var dropped: usize = 0;
 /// and it is what makes "sampled 10 %" impossible to mistake for "attributed
 /// 10 %": the sample is a fraction of the launches, not of the time.
 var issued: u64 = 0;
+/// Launches issued on the driver's **legacy (null) stream**, which this
+/// instrument cannot time: `cuda_context.Event.record` refuses a zero stream
+/// handle. They are counted so the dump names the omission instead of
+/// panicking inside the audited forward.
+var null_stream_launches: u64 = 0;
 /// Whether the one-line "this is not the forward you named" note has been
 /// printed. The instrument used to answer a mismatched `_TOKENS` with silence,
 /// which is indistinguishable from an audit that found nothing to say.
@@ -314,6 +319,7 @@ pub fn beginStep(tokens: u32) void {
     count = 0;
     dropped = 0;
     issued = 0;
+    null_stream_launches = 0;
     since_record = 0;
     open_record = false;
 }
@@ -368,6 +374,17 @@ pub fn begin(
     }
     if (!active()) return;
     if (!in_target) return;
+    // **A launch on the driver's legacy (null) stream cannot be timed here.**
+    // `Event.record` asserts a non-zero stream handle, and the long-context
+    // attention path's row gather is launched exactly that way
+    // (`model.glue.launchGatherBf16` from `exec.gatherRow`), so attempting it
+    // was a panic inside the audited forward rather than a missing row. The
+    // launch is counted as issued and as un-timed, so the dump's coverage
+    // states the omission instead of hiding it.
+    if (@intFromPtr(stream.handle) == 0) {
+        null_stream_launches += 1;
+        return;
+    }
     since_record += 1;
     if (sample_stride > 1 and since_record % sample_stride != 0) {
         // Outside the sample: not a drop, a stride. The dump's `dropped`
@@ -504,13 +521,14 @@ fn printTotal(forward_ns: u64) void {
     for (entries[0..count]) |entry| sampled_ns += entry.ns;
     const stride: u64 = @intCast(sample_stride);
     std.debug.print(
-        "kernel audit total: {d} launches recorded of {d} issued ({d:.1} % coverage), {d} dropped, sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
+        "kernel audit total: {d} launches recorded of {d} issued ({d:.1} % coverage), {d} dropped, {d} on the null stream (un-timeable), sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
         .{
             count,
             issued,
             if (issued == 0) 0 else @as(f64, @floatFromInt(count)) /
                 @as(f64, @floatFromInt(issued)) * 100.0,
             dropped,
+            null_stream_launches,
             @as(f64, @floatFromInt(sampled_ns)) / 1e6,
             sample_stride,
             @as(f64, @floatFromInt(sampled_ns * stride)) / 1e6,

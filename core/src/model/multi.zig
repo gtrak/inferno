@@ -1975,6 +1975,21 @@ pub fn prefetchRingRequest() error{PrefetchRingInvalid}!PrefetchRing {
 /// identity is the gate: a stream changes *when* a slab arrives, never what it
 /// holds, so `ROW-DIGEST` must be unchanged with this on.
 ///
+/// **Built, never executed, and the measurement it was built for says it cannot
+/// pay.** Setting `INFERNO_EXPERT_STREAM=on` panics (`reached unreachable`)
+/// inside `streamAhead` on the first forward at every shape tried - 262 k and
+/// 16 k context, walks 4,096 and 16,384 - because that function's last
+/// assertion (`cursor - consumed <= stream_window`, 64 slabs) contradicts its
+/// own documented gap-fill: a ten-expert batch of a sparse route reaches
+/// 70-109 experts ahead, which the comment above it calls legal. So the
+/// mechanism has no measurement behind it, only a compile.
+///
+/// The premise it rests on is also the one the counters contradict: at a
+/// 262,144-context plan, chunk 16,384, walk 4,096 the wall rank's fetch is
+/// **1,843 ms of a 19,691 ms forward (9.4 %)** at **6.76 GB/s**, against the
+/// 6.62 GB/s the link itself measures (`perfbench` per-rank line, 2026-12-10).
+/// A stream can only win the exposed slice, and the exposed slice is 9 %.
+///
 /// Unset or `off` is the shipped path, byte for byte; a malformed value is a
 /// refusal, never a silent default.
 pub fn streamRequest() error{ExpertStreamInvalid}!bool {

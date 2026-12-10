@@ -770,7 +770,19 @@ mod tests {
                     let known = declared.contains(&name)
                         || FOREIGN_VARIABLES
                             .iter()
-                            .any(|(foreign, _)| foreign.to_ascii_uppercase() == name);
+                            .any(|(foreign, _)| foreign.to_ascii_uppercase() == name)
+                        // **The core's own list counts**, and it has to: it is
+                        // *derived* from `core/src`'s `getenv` calls
+                        // (`host/build.rs`), so a variable the engine reads is
+                        // ignored by the server without an edit here. Leaving it
+                        // out of this union made the guard demand a
+                        // `FOREIGN_VARIABLES` entry for every core variable - the
+                        // hand-mirror commit `867dc4c` removed - and went red on
+                        // `INFERNO_EXPERT_STREAM`, which the core reads and the
+                        // derived list already carries.
+                        || CORE_VARIABLES
+                            .iter()
+                            .any(|(core, _)| core.to_ascii_uppercase() == name);
                     if !known {
                         unregistered.push(format!(
                             "{}:{}: {PREFIX}{name}",

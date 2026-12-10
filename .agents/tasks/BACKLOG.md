@@ -239,3 +239,45 @@ holds).
 **Reject the alternative explicitly:** tuning the demand-fetch path further — walk values, ring depth, hot-set policies —
 is optimising an inferior mechanism. The thesis of this project is structural specialization on one topology; a
 general-purpose cache is the thing we are supposed to beat.
+
+## MEASURED 2026-12-10 (afternoon): the 262 k fetch is at link rate and worth 9 %, so the residency story was a counter and not a time - and the family table names the real context-scaler
+
+Four-card layer-split, chunk 16,384, walk 4,096, timed chunk at **past 49,152**, 6 samples, warm-up 12, one arm per process under `tools/gpu-lock.sh`, `buff/cache` 58,606 MB, load 0.64 -> 1.70, root `2074d41` with `host/build.rs` back at `ZIG_OPTIMIZE=ReleaseSafe` (see the next section). `perfbench`'s per-rank line now prints the tier's own bytes, rate, span and exposed time; before this arm it printed a fetch **count** and nothing else, which is how a 34x count became a "residency" conclusion.
+
+| rank | forward ms | cold fetches | fetch bytes | achieved | span ms | **exposed ms** | overlapped ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 8,882.7 | 0 | 0.000 GB | - | 0.0 | 0.0 | 0.0 |
+| 1 | 12,219.3 | 5,916 | 16.357 GB | 6.55 GB/s | 2,497.5 | 851.0 | 1,646.5 |
+| 2 | 17,088.2 | 18,171 | 50.241 GB | 6.76 GB/s | 7,431.9 | 2,766.0 | 4,665.9 |
+| 3 (wall) | **19,684.8** | 12,752 | 35.258 GB | 6.76 GB/s | 5,214.4 | **1,843.5** | 3,370.9 |
+
+`forward: median 19,690.8 ms = 832 t/s` (the recorded curve's 19,752.9 / 829, so the tree matches history).
+
+**The verdict, and it is the opposite of the structural bet's premise.** The fetch is **at the link's own measured rate** (6.55-6.76 GB/s against the 6.62 GB/s the transport measures), and the entire supply term is **1,843 ms of the wall rank's 19,691 ms = 9.4 %** (0.11 ms/token). Streaming the tier cannot beat a copy that is already at wire rate: it can only remove an exposed slice that is bounded by ~9 % of the wall, and a stream moves strictly *more* bytes than the demand path on three of the four ranks (17.0 GB per walk against 0.0 / 16.4 / 50.2 / 35.3 GB). **`INFERNO_EXPERT_STREAM` stays default off** and its doc line now says built, never executed, and cannot pay.
+
+**Correcting the record: this campaign inferred a bottleneck from a counter, twice.** The count rose 33-38x between 16 k and 262 k (1,214-1,890 -> 12,752-18,171 cold slabs a chunk) and the time did not: exposure stays inside single-digit percent of the wall at every context measured, because 12,752 slabs x 2.77 MB is 35 GB of a 5.2 s span on a 6.76 GB/s link that was already there. **A fetch counter says how many trips were made, never how long anyone waited for one.** The printed `exposed` term is the only number that decides a supply mechanism, and no lane had printed it per rank until this arm.
+
+**The stream itself was never executed.** `INFERNO_EXPERT_STREAM=on` panics (`reached unreachable code`) in `streamAhead` on the first forward at 262 k/walk 4,096, 16 k/walk 4,096, 16 k/walk 16,384 and 4 k/walk 4,096 - diagnosed by instrumentation: its final `assert(cursor - consumed <= stream_window)` (64) fires on the second batch of the first layer, because a ten-expert batch of a sparse route reaches 70-109 experts ahead, which the function's own comment calls legal ("the copies are then further ahead than the window ... never a wrong byte"). Built, never run, unmeasurable as shipped.
+
+### Where the context cost actually is, per kernel family
+
+Same shape both arms (chunk 16,384, walk 4,096, four-card layer-split), `INFERNO_KERNEL_AUDIT=1 INFERNO_KERNEL_AUDIT_HOST=1 INFERNO_KERNEL_AUDIT_STRIDE=8`, 12.5 % coverage (2,951 of 23,609 launches at 16 k, 2,954 of 23,632 at 262 k), one family per kernel entry point, all four ranks in one table:
+
+| family | 16 k ms | 16 k % | 262 k ms | 262 k % | x8 est. 16 k | x8 est. 262 k | **ratio** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| attention (`attn_prefill_mma`) | 212.12 | 16.6 | 425.42 | 23.3 | 1,697 | 3,403 | **2.01** |
+| indexer (7 kernels) | 53.06 | 4.1 | 245.18 | 13.5 | 425 | 1,962 | **4.62** |
+| row gather (`model_gather_bf16`) | 26.74 | 2.1 | 69.47 | 3.8 | 214 | 556 | **2.60** |
+| hyper (`ew_hyper_mma_bf16`) | 222.74 | 17.4 | 272.39 | 15.0 | 1,782 | 2,179 | 1.22 |
+| GDN (5 kernels) | 142.32 | 11.1 | 160.68 | 8.8 | 1,139 | 1,285 | 1.13 |
+| dense + shared expert (8 kernels) | 280.98 | 21.9 | 319.80 | 17.6 | 2,248 | 2,558 | 1.14 |
+| MoE routed (5 kernels) | 265.26 | 20.7 | 245.17 | 13.5 | 2,122 | 1,961 | **0.92** |
+| PLE (8 kernels) | 43.64 | 3.4 | 48.75 | 2.7 | 349 | 390 | 1.12 |
+| norms / rope / epilogue | 34.57 | 2.7 | 35.54 | 2.0 | 277 | 284 | 1.03 |
+| **total** | **1,281.44** | 100 | **1,822.40** | 100 | **10,252** | **14,579** | **1.42** |
+
+**One family's input grows with context and only one**: the indexer at **4.62x** (`indexer_block_scores` alone 29.3 -> 213.3 ms = **7.28x**), then attention at 2.01x and its row gather at 2.60x. Everything whose input is the chunk alone is flat to 1.2x, and MoE *falls* (0.92x) because a longer context buys larger m per launch. So the target is the **indexer's block-score path plus the attention it feeds**: 37 % of device time at 262 k and 79 % of the device-time growth (2,335 -> 5,921 ms of the x8 estimates).
+
+**The other half of the story is not compute at all, and it is the larger half.** At the *same* walk the wall rank's forward is 14,864 ms at 16 k and 19,685 ms at 262 k - **1.32x, not 2.8x** - and at 262 k its 19,685 ms splits into `moe` 7,255 (37 %), **hop wait 9,302 (47 %)**, and 3,034 ms of everything else. The 2.8x in the campaign's framing compares 262 k at walk 4,096 against 16 k at walk 1,024 (7,128 ms), so most of it is the **walk**, i.e. layer-split pipelining, not context. Consistent with that: switching the kernel audit on costs +24 % of the wall at 16 k (12.07 -> 14.93 s) and **+0 % at 262 k** (19.691 -> 19.694 s), because at 262 k the machine is waiting, not computing.
+
+**Instrument repairs this measurement needed, all diagnostic and none changing a default:** `perfbench`'s per-rank line now prints bytes, achieved GB/s, span and exposed (it printed a count before); `host/build.rs` is back to `ReleaseSafe` (the previous commit had shipped `Debug`, +24 % wall and a 5x slower checkpoint classification); and the kernel audit now **counts and skips** launches on the driver's legacy null stream instead of panicking inside the audited forward - the long-context attention path's row gather launches that way, which is why the 262 k arm could not be audited at all.

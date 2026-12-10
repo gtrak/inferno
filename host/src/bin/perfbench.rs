@@ -814,9 +814,24 @@ impl CheckpointScenario {
                 .handoff_ns
                 .saturating_add(wait)
                 .min(report.elapsed_ns);
+            // The tier's own terms, per rank: the bytes this rank moved, the
+            // rate that is those bytes over the device-measured fetch span, and
+            // the part of the span the compute stream waited for. The rate is
+            // the same ratio the ledger's `notes` line reports for the slowest
+            // rank, so a rank's line and the summary are one arithmetic - and
+            // `fan_out` (the wall) minus each rank's `exposed` is what a supply
+            // mechanism would have to remove to matter.
+            let fetch_bytes = report.cold_fetch_bytes as f64;
+            let fetch_rate = if report.fetch_span_ns == 0 {
+                0.0
+            } else {
+                fetch_bytes / report.fetch_span_ns as f64
+            };
             eprintln!(
                 "perfbench: rank {rank}: forward {:.1} ms, moe {:.1} ms, hop {:.1} ms \
-                 (move {:.1} ms, wait {:.1} ms), compute {:.1} ms, cold fetches {}",
+                 (move {:.1} ms, wait {:.1} ms), compute {:.1} ms, cold fetches {}, \
+                 fetch {:.3} GB at {:.2} GB/s over {:.1} ms span, exposed {:.1} ms, \
+                 overlapped {:.1} ms",
                 report.elapsed_ns as f64 / 1e6,
                 report.moe_ns as f64 / 1e6,
                 hop as f64 / 1e6,
@@ -824,6 +839,11 @@ impl CheckpointScenario {
                 wait as f64 / 1e6,
                 report.elapsed_ns.saturating_sub(hop) as f64 / 1e6,
                 report.cold_fetches,
+                fetch_bytes / 1e9,
+                fetch_rate,
+                report.fetch_span_ns as f64 / 1e6,
+                report.fetch_exposed_ns as f64 / 1e6,
+                report.fetch_overlapped_ns as f64 / 1e6,
             );
         }
         let slowest = reports
