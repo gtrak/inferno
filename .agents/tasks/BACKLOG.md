@@ -85,3 +85,25 @@ moves to compute and these reopen with better odds — re-measure rather than re
 **Do not reopen** (supply does not touch these): stage balance (cliff, 8 arms), hop depth (0.015 %), hot-set capacity
 (starves the pool), cross-card reallocation (VRAM is per-card), `w4a8` (operand format), expert-tile ablations
 (63 % MMA issue, 79 % of its own instruction floor).
+
+## Mode switching: prefill and decode must share one weight partition
+
+**Prefill runs `layer_split`** (rank r owns layers `[12r, 12r+12)` in full); **decode's fast path is `tensor_parallel`**
+(rank r owns 1/4 of *every* layer). The two are **disjoint partitions of the same weights**, so switching per request
+re-shards **~74 GB** (70.47 experts + 3.55 dense fp8) over a **16.46 GB/s** aggregate ring — **~4.5 s per switch**, and
+P2P per rank is only 4.05 GB/s. Keeping both layouts resident needs 2× the tier, which does not exist.
+
+**Therefore the mode is a boot-time choice, and the default for a mixed workload is `layer_split` for both phases.**
+Decode in layer-split costs ~one full model pass per token (four serial stages + three hops) — which is exactly the
+102-192 t/s raw that basalt reports with `--layer-split` — and the lever that closes it is **speculation** (8 tokens per
+step), not re-sharding. KV and state never move: in layer-split the KV for a layer stays with the rank that owns it.
+
+| option | data moved | decode |
+|---|---|---|
+| switch to TP4 per request | ~74 GB, ~4.5 s | 4× per layer, swamped by the move |
+| **layer-split + speculation** | **none** | ≈ one-card decode ÷ tokens/step |
+| TP4, decode-only deployment | none (boot-sharded) | best; prefill then pays the 1.65× TP penalty |
+
+**Consequence:** the decode baseline (item 6) must be measured **in layer-split**, because that is the path a real
+session takes. TP4 stays landed for the decode-only case and composes with speculation; it is not the same process as
+our prefill, and no prefill tuning may bake a mode into shared state.
