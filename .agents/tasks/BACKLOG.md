@@ -173,6 +173,46 @@ committed, and the 65 k walk-4,096 and ring-at-4,096 arms are **cancelled** — 
 The real work is supply: **bulk sequential streaming (`stream_all_min`)** or the ring tested in the regime it was built
 for. Re-measure the walk *after* supply changes, once, and expect the peak to move or disappear.
 
+### The curve, with the counters that explain the peak
+
+Four-card layer-split, chunk 16,384, **timed chunk at past 49,152**, 6 samples, warm-up 12, one arm per process under
+`tools/gpu-lock.sh`, `buff/cache` 53-58 GB, no build during any arm. `pool` is the per-rank hot slab count **in rank
+order** (the load line prints in thread order and names its layer range, so it is mapped back: rank r owns
+`[12r, 12r+12)`), `cold` the straggler rank's cold slab fetches per chunk (`--scenario forward`'s own per-rank report).
+
+| context | walk | median | t/s | forward arena | pool r0/r1/r2/r3 | cold/chunk (straggler) |
+|---:|---:|---:|---:|---:|---|---:|
+| 65,536 | 1,024 | 9,440.9 ms | **1,735** | 985,305,088 | 4,398/4,491/4,491/4,229 | 1,527 |
+| 65,536 | 2,048 | 21,862.0 ms | 749 | 1,799,917,568 | 4,104/4,198/4,198/3,934 | 34,429 |
+| **262,144** | 1,024 | 30,614.3 ms | 535 | 985,305,088 | 3,857/3,951/3,951/3,688 | 59,387 |
+| 262,144 | 2,048 | 21,900.7 ms | 748 | 1,799,917,568 | 3,563/3,656/3,656/3,393 | 34,429 |
+| **262,144** | **4,096** | **19,752.9 ms** | **829** | 2,964,492,288 | 3,143/3,236/3,236/2,973 | 18,171 |
+| 262,144 | 8,192 | 21,212.7 ms | 772 | 5,293,637,632 | 2,301/2,394/2,394/2,131 | 9,469 |
+| 262,144 | 16,384 | 29,525.5 ms | 555 | 9,951,932,416 | 619/712/712/568 | 4,899 |
+| 262,144 | 16,384 + ring 128 | 30,372.4 ms | 539 | 9,951,932,416 | 619/712/712/568 | 4,899 |
+
+(16 k rows, walk 1,024 → **2,298 t/s** and 2,048 → 2,128, come from the ramp lane's tree, where the arena at walk
+1,024 was 964,505,600 B; this tree measures 985,305,088 B for the same walk, so the two rows are not mixed into the
+table above.)
+
+**Two mechanisms, and the peak is where they cross:**
+
+1. **Above the ~4,200-slab knee, residency holds** and the wall is compute — 65 k at walk 1,024 fetches 1,527 slabs a
+   chunk and runs 1,735 t/s. Below the knee the walk's own slice count sets the churn: **cold fetches fall as the walk
+   grows, 59,387 → 34,429 → 18,171 → 9,469 → 4,899**, i.e. roughly one re-read of the route set per slice, while the
+   pool simultaneously shrinks 3,857 → 619. Through 4,096 the churn saving wins (+55 % over walk 1,024); past it the
+   arena has taken so much of the card that the pool is 10 % of the tier and the wall goes *up* again.
+2. **A one-slice chunk removes the layer-split pipeline.** At walk 16,384 every rank's forward is its own compute plus
+   the whole of its predecessor's — rank waits are 0 / 6,616 / 13,819 / 22,038 ms and the wall (29,525 ms) is the sum
+   of the four stages, against 19,753 ms when four slices overlap. So chunk-granular work is not "no micro-batching
+   overhead", it is **no pipelining**, and it costs 33 % here on that alone.
+
+**The prefetch ring, tested in the supply-bound regime at last:** `INFERNO_PREFETCH_RING=derived` (depth 128, the
+maximum this tier carries) at 262 k / walk 16,384 measured **30,372.4 ms against 29,525.5 ms off**, with the cold-fetch
+count **identical rank for rank** (1,024/3,667/4,899/3,729) and the ring's 88,604,672 B of pinned bounces per rank. It
+does not help because at that shape the wall is stage serialisation, not fetch — the ring has never been the missing
+term at any walk measured so far, and the untested regime is the streamed tier, not a deeper ring.
+
 ## THE STRUCTURAL BET: no cache, a pipeline
 
 The general design we have been tuning is wrong **for this topology**, and the measurements say so plainly:
