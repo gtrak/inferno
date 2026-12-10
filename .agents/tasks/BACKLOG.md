@@ -130,3 +130,30 @@ discipline that caught the nondeterminism bug.
 
 **Trigger: immediately after the prefill queue,** because it is the only decode lever of size and the weights are
 already on disk.
+
+## MEASURED 2026-12-10 (dawn): the walk is a context-dependent lever, and it reverses
+
+Four-card layer-split, chunk 16,384, **timed chunk** (past tokens held at the context), 6 samples, one arm at a time
+under `tools/gpu-lock.sh`, `buff/cache` recorded, prefix built at `chunk_tokens_max` (`0917178`):
+
+| context | walk 1,024 | walk 2,048 | walk 4,096 | walk 8,192 |
+|---:|---:|---:|---:|---:|
+| 16,384 | **2,298 t/s** | 2,128 (−8 %) | — | — |
+| **65,536** | **1,736 t/s** (9,440.9 ms) | 750 (21,862.0 ms) | — | — |
+| **262,144** | **535 t/s** (30,614.3 ms) | 748 (21,900.7 ms) | **829** (19,752.9 ms) | *unfinished (lane timeout)* |
+
+**Two behaviours, not one trend:**
+
+1. **walk 1,024 is context-sensitive**: 1,736 → 535 t/s as context grows (3.2× collapse), because its arena keeps the
+   pool above the ~4,200-slab knee at 65 k and loses it at 262 k.
+2. **walk 2,048 is context-*invariant***: **750 at 65 k, 748 at 262 k**. Its larger arena puts the pool below the knee at
+   *both* contexts, and once below it throughput plateaus near ~750 t/s.
+
+So the variable that matters is **pool slabs, not context**, and the walk is the thing that crosses the knee.
+**At 262 k, coarser still wins** (535 → 748 → 829, **+55 %**), which the knee story alone does not predict — that is
+churn (fewer slices, fewer eviction rounds), and it is the reason to finish the 8,192 arm.
+
+**Open, and cheap:** walk 8,192 and 16,384 at 262 k (the single-slice arm would mean "turn micro-batching off at long
+context", a default change rather than a tuning one); walk 512 at 65 k (voided, needs a quiet box); and the crossover
+for 1,024-vs-2,048 lies between 65 k and 262 k. **Unavailable:** walk 512 **refuses** at 262 k (`a device call or a
+kernel refused`), so the usable range has a measured floor — capture the bytes that explain it.
