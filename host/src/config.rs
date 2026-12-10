@@ -207,7 +207,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 55] = [
+const FOREIGN_VARIABLES: [(&str, &str); 57] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -267,6 +267,15 @@ const FOREIGN_VARIABLES: [(&str, &str); 55] = [
         "core/model/exec.zig (I-147b staged Q8_1 plane arm)",
     ),
     ("fetch_audit", "core/model/multi.zig"),
+    (
+        "moe_act_dump",
+        "core/model/exec.zig: where the two-term FP4 gate's real activation \
+         capture is written",
+    ),
+    (
+        "moe_act_fixture",
+        "core/kernels/moe.zig: the two-term FP4 gate reads that capture back",
+    ),
     ("grouped_prefill", "core/model/exec.zig"),
     ("guard_bands", "core/hw/buffer.zig, model/exec.zig (I-033)"),
     ("head_gather_audit", "core/model/loaded.zig (I-106)"),
