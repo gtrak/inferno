@@ -281,3 +281,36 @@ Same shape both arms (chunk 16,384, walk 4,096, four-card layer-split), `INFERNO
 **The other half of the story is not compute at all, and it is the larger half.** At the *same* walk the wall rank's forward is 14,864 ms at 16 k and 19,685 ms at 262 k - **1.32x, not 2.8x** - and at 262 k its 19,685 ms splits into `moe` 7,255 (37 %), **hop wait 9,302 (47 %)**, and 3,034 ms of everything else. The 2.8x in the campaign's framing compares 262 k at walk 4,096 against 16 k at walk 1,024 (7,128 ms), so most of it is the **walk**, i.e. layer-split pipelining, not context. Consistent with that: switching the kernel audit on costs +24 % of the wall at 16 k (12.07 -> 14.93 s) and **+0 % at 262 k** (19.691 -> 19.694 s), because at 262 k the machine is waiting, not computing.
 
 **Instrument repairs this measurement needed, all diagnostic and none changing a default:** `perfbench`'s per-rank line now prints bytes, achieved GB/s, span and exposed (it printed a count before); `host/build.rs` is back to `ReleaseSafe` (the previous commit had shipped `Debug`, +24 % wall and a 5x slower checkpoint classification); and the kernel audit now **counts and skips** launches on the driver's legacy null stream instead of panicking inside the audited forward - the long-context attention path's row gather launches that way, which is why the 262 k arm could not be audited at all.
+
+## MEASURED 2026-12-10 (evening): the stream runs and is byte-identical, and Regime B is refused by the host assembler, not by the link
+
+`INFERNO_EXPERT_STREAM=on` now completes forwards: `ROW-DIGEST` **`fcb9ded94cf95932`** at chunk 4,096 and
+**`3817c4a7752d9132`** at 16,384 — the recorded history's digests, replica, `host/tests/real_determinism`
+green (`ca75300`). Three ledger defects had to move first, all "a ledger written for one supply mechanism
+and read by two": the window assertion was a ceiling where the documented behaviour is a floor; a walk
+restart inherited the previous walk's stale (lane, bounce) entries; and teardown freed the ring tables only
+when a *ring* had allocated them. Full detail in `.agents/tasks/stream-regime-b.md`.
+
+**What it costs, measured (`INFERNO_FETCH_AUDIT=1`, 24,576 slabs = 68.0 GB per walk):** `span 25.48 s =
+precopy 1.22 + copy 24.25`, **`exposed 0.62 s`** (2.2 % of the forward), **`assembly 23.90 s`** of a
+27.84 s forward. Assembly is **86 %** of the walk at **2.84 GB/s**, and the copy is hidden behind it,
+because a streamed walk sets `host_slot = no_slot` on every move and so rebuilds every slab out of the
+checkpoint mapping (`SlabSource.fill`, twelve memcpys) on every walk. The demand path's pool *is* the
+assembler and pays it once per cold slab.
+
+**So "1.47 GB/layer ≈ 217 ms, hidden behind 700-930 ms of compute" priced the link and omitted the
+assembler**, which is four times the link and not overlappable — it is the same host thread that feeds the
+walks. Per rank in a layer split that is 17.0 GB a walk ≈ 6 s; at walk 4,096 a chunk is four such walks
+(68 GB per rank, against the demand path's 0/16.4/50.2/35.3 GB), and at walk 16,384 the bytes are minimal
+but the chunk is one slice and the layer split has no overlap at all.
+
+**The 262 k layer-split arm refuses rather than panics:** the cold prefix/warm-up exceeds the layer
+split's 30 s rendezvous (`collective.zig`), the core returns `error.stage_timeout`, and `perfbench` turns
+a refused forward into a panic (`:583` then `:704`) — which is why a timeout read like an assert in the
+logs. Raising the watchdog would only let an arm finish that loses anyway.
+
+**The lever that remains, and it is one flag:** the pinned cold cache (`INFERNO_COLD_CACHE`) is the only
+path in the tree where `prefetch` copies from pinned host memory instead of the mapping, i.e. the only one
+that removes the memcpy. 17.0 GB per rank does not fit beside the 262 k state carve in 60 GB of DRAM, so the
+version to test is **partial**: assembly falls in proportion to `1 - cached_fraction` while the link term
+stays hidden. Promote when a stream is wanted again; do not re-derive the assembly term.
