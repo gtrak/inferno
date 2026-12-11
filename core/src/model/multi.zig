@@ -400,7 +400,41 @@ pub const SlabSource = struct {
         address: SlabAddress,
         image: []u8,
     ) anyerror!void,
+    /// Called **after** `fill` has put those bytes somewhere this process keeps
+    /// them (the pinned arena's slot), so the pages it read are no longer the
+    /// only copy and their source may release them.
+    ///
+    /// **Why this exists, in the arena's own first measurement.** The arena
+    /// holds *assembled copies of extents the page cache already holds*, so both
+    /// copies occupy RAM and the kernel evicts cache pages at random: 8 GiB of
+    /// arena at a 262 k forward cost `Cached` 8.6 GB and NVMe reads 38.7 -> 53.3
+    /// GB, which turned a 5x exposed-fetch win into a 3 % wall loss. Releasing
+    /// the source pages after the assembly makes the arena memory-**neutral** -
+    /// the same RAM, holding assembled copies instead of raw ones.
+    ///
+    /// Null is "the source keeps its own pages": the bounce path, and every
+    /// deployment with no arena at all (`INFERNO_RESIDENT_GIB=0`), where
+    /// nothing calls this.
+    release: ?*const fn (user: *anyopaque, address: SlabAddress) void = null,
 };
+
+/// `INFERNO_ARENA_RELEASE=on`: whether an assembled arena slab hands the pages
+/// it was read from back to the kernel.
+///
+/// **Off by default, because it was measured and it loses.** The reasoning that
+/// produced it is sound - the arena holds assembled copies of extents the page
+/// cache also holds, so both occupy RAM - and the mechanism does what it says:
+/// at 8 GiB of arena (775 of the tier's 6,144 slabs a rank) the arm went from
+/// 53.3 GB of NVMe reads to **1,644.7 GB** and failed outright, because 87 % of
+/// the pages dropped come back on the next forward and there is no level left to
+/// serve them but the SSD. The page cache was not wasted RAM; it was the level
+/// holding 58 GB of a 68 GB tier. Release is right only for an arena that covers
+/// the working set, and this box cannot hold one beside KV, state and the dense
+/// path, so the switch keeps the mechanism without making a default nobody chose.
+pub fn arenaReleaseEnabled() bool {
+    const text = std.posix.getenv("INFERNO_ARENA_RELEASE") orelse return false;
+    return std.mem.eql(u8, text, "on");
+}
 
 /// `INFERNO_PINNED_SLABS`: how many cold slab images the tier keeps pinned in
 /// host DRAM as a cache.
@@ -917,6 +951,12 @@ pub const PinnedColdCache = struct {
             address,
             cache.hostBytes(reservation.slot),
         );
+        // The arena now holds this slab's bytes, so the pages the assembler
+        // read are a second copy: the source drops them here, while they are
+        // the pages this thread just touched. An eviction does **not** re-advise
+        // - a slab that leaves the arena is read again from wherever the source
+        // put it, and that is the fault-back the release is buying.
+        if (cache.source.release) |drop| drop(cache.source.user, address);
     }
 
     /// Publishes a filled reservation: the address is resident from here and the

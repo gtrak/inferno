@@ -4310,7 +4310,19 @@ pub const Model = struct {
             hot,
             0,
             &self.session.stream,
-            .{ .user = @ptrCast(self), .fill = fillTierSlab },
+            .{
+                .user = @ptrCast(self),
+                .fill = fillTierSlab,
+                // Only a deployment with an arena has somewhere to put the
+                // second copy; `INFERNO_RESIDENT_GIB=0` therefore never
+                // allocates and never advises, which is the guard the shipped
+                // path depends on. `INFERNO_ARENA_RELEASE=off` is the control
+                // arm for the same mechanism.
+                .release = if (pinned_slabs > 0 and multi.arenaReleaseEnabled())
+                    releaseTierSlab
+                else
+                    null,
+            },
             pinned_slabs,
             ring_depth,
             streaming,
@@ -4662,6 +4674,62 @@ pub const Model = struct {
             return BindError.WrongShape;
         } else {
             assert(written == slab_record_max);
+        }
+    }
+
+    /// `SlabSource.release`: the pages an assembled slab was read from are a
+    /// **second copy** once the arena holds the image, so they are handed back.
+    ///
+    /// The ranges are the slab's own `SlabMeta.extents` - the twelve records
+    /// `assembleSlabFromIndex` just copied - page-rounded outward because
+    /// `madvise` takes whole pages. A page-rounded edge can reach into the
+    /// padding around a record, or into a neighbouring tensor's first bytes;
+    /// that costs a re-read at worst and can never hand back a wrong byte,
+    /// which is why the rounding is tolerable here and why nothing wider is:
+    /// the mapping also serves the dense tensors, the per-tensor scales and the
+    /// headers, and a range that named those would drop pages the walk reads
+    /// next.
+    ///
+    /// `MADV_PAGEOUT` rather than `POSIX_FADV_DONTNEED`: these pages are
+    /// **mapped** - the assembler reads them out of the mapping - and
+    /// `invalidate_mapping_pages` skips a mapped page, so the file-descriptor
+    /// advice is a no-op on exactly the pages this is for.
+    ///
+    /// Advisory and silent: a kernel that declines leaves the mapping as it was,
+    /// and no forward may fail over an optimisation. Nothing here is called when
+    /// the tier has no arena.
+    fn releaseTierSlab(user: *anyopaque, address: multi.SlabAddress) void {
+        assert(@intFromPtr(user) != 0);
+        assert(address != multi.SlabAddress.none);
+
+        const self: *Model = @ptrCast(@alignCast(user));
+        if (self.slab_index == null) return;
+        const index = &self.slab_index.?;
+        const owners = index.owners;
+        if (owners == 0) return;
+        const layer = address.layerOf(owners);
+        const expert = address.expertOf(owners);
+        if (layer >= index.layers or expert >= owners) return;
+        const meta = index.meta(layer, expert);
+        const page = std.heap.page_size_min;
+        assert(page > 0);
+        assert(@sizeOf(usize) >= @sizeOf(u64));
+        var released_to: usize = 0;
+        for (meta.extents) |extent| {
+            if (extent.bytes == 0) continue;
+            if (extent.file_index >= self.plan.loaded.files.len) continue;
+            const file = &self.plan.loaded.files[extent.file_index];
+            const base = @intFromPtr(file.bytes.ptr);
+            const limit = base + file.bytes.len;
+            const start = base + @as(usize, @intCast(extent.file_offset));
+            const stop = start + @as(usize, @intCast(extent.bytes));
+            if (stop > limit or start < base) continue;
+            const lo = start & ~(page - 1);
+            const hi = @min((stop + page - 1) & ~(page - 1), limit);
+            if (hi <= lo or lo < released_to) continue;
+            released_to = hi;
+            const at: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(lo);
+            std.posix.madvise(at, hi - lo, std.posix.MADV.PAGEOUT) catch {};
         }
     }
 

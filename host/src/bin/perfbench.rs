@@ -120,6 +120,14 @@ enum Scenario {
     /// stream and on four, no checkpoint and no engine. It is the rate the
     /// fetch numbers are divided by.
     Copy,
+    /// **The long-prompt curve**: the ids cycled to `--prompt-tokens`, fed one
+    /// chunk at a time from an empty context, timed and printed **per chunk**
+    /// with the average over the prompt. Every other scenario times one chunk at
+    /// one context; the pipeline's fill is `(stages-1)/n_slices` of the slowest
+    /// stage, so a single isolated chunk is 40 % fill by construction and a
+    /// prompt of fourteen chunks is not - the two are not the same measurement
+    /// and only one of them is what a long prefill costs.
+    Curve,
 }
 
 impl Scenario {
@@ -130,6 +138,7 @@ impl Scenario {
             Scenario::Moe => "moe",
             Scenario::Layer => "layer",
             Scenario::Copy => "copy",
+            Scenario::Curve => "curve",
         }
     }
 }
@@ -184,6 +193,11 @@ struct Cli {
     /// trace's first sixteen.
     #[arg(long, value_delimiter = ',', value_name = "ID,ID,...")]
     ids: Vec<u32>,
+    /// Prompt length for `--scenario curve`: the measured ids are cycled to this
+    /// many tokens and walked one chunk at a time from an empty context, the
+    /// whole prompt timed chunk by chunk. Ignored by every other scenario.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    prompt_tokens: u32,
     /// Tokens prefilled **untimed** before the timed `forward`, so the measured
     /// chunk runs at a nonzero `past`. The prefix is the id list cycled to this
     /// length and prefilled in the plan's own chunks; it is setup, like the
@@ -456,6 +470,9 @@ fn print_panel(panel: Option<&EfficiencySummary>) {
 
 /// The real checkpoint, opened once and sampled through the public ABI.
 struct CheckpointScenario {
+    /// `--scenario curve`: the prompt length walked chunk by chunk, zero for
+    /// every other scenario.
+    prompt_tokens: u32,
     /// Dropped first: the models borrow the sessions below them. One entry for
     /// `replica`, four for `tp4` (indexed by rank).
     models: Vec<LoadedModel>,
@@ -598,6 +615,7 @@ impl CheckpointScenario {
             rank: cli.rank,
             context: cli.context,
             past_tokens: cli.past_tokens,
+            prompt_tokens: cli.prompt_tokens,
             counters: Vec::new(),
             baselines: Vec::new(),
             slab_bytes: None,
@@ -720,6 +738,85 @@ impl CheckpointScenario {
             }
         }
         Ok(reports)
+    }
+
+    /// The long-prompt curve: the ids cycled to `--prompt-tokens`, walked one
+    /// chunk at a time **from an empty context**, each chunk timed and printed.
+    ///
+    /// **Why a scenario and not a loop of `--past-tokens` runs.** The same
+    /// prompt walked as one chunk at `past` = 49,152 costs 19,679 ms and is 47 %
+    /// pipeline fill: (stages-1)/n_slices of the slowest stage, by construction.
+    /// A prompt of fourteen chunks pays that fill three times over fourteen
+    /// slices instead of three times over four - so the isolated chunk is not
+    /// the long-prompt number, and the peer engine's 3,882 t/s average is a
+    /// long-prompt number. This is the missing measurement, and the per-chunk
+    /// line is what says whether the curve accelerates (theirs does: 2,298 cold
+    /// chunk -> 3,882 average -> 5,500 tail) or decelerates.
+    ///
+    /// The chunk width is the plan's own `chunk_tokens_max`, so the curve is
+    /// the same shape the wall arms measure; the arena's hit rate and the tier's
+    /// fetch counters are printed by the core, per forward, so one chunk's line
+    /// here and its own rank lines in the log are the same forward.
+    fn sample_curve(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+        assert!(self.prompt_tokens > 0, "the curve needs --prompt-tokens");
+
+        let prompt = Self::cycled_prefix(self.prompt_tokens, &self.ids)?;
+        for model in self.models.iter_mut() {
+            model
+                .reset()
+                .map_err(|error| format!("the reset failed: {error}"))?;
+        }
+        let chunk = Self::prefix_chunk(
+            self.models[0]
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens_max,
+        )?;
+        let start = meter.begin();
+        let started = Instant::now();
+        let mut context: usize = 0;
+        let mut index: usize = 0;
+        for part in prompt.chunks(chunk) {
+            let at = Instant::now();
+            if self.models.len() > 1 {
+                let reports = Self::forward_four_ranks(&mut self.models, part)?;
+                // The split's own completion check: a forward that was not
+                // finite is a wrong curve, not a slow one.
+                assert_eq!(reports.len(), self.models.len());
+            } else {
+                let report = self
+                    .models
+                    .first_mut()
+                    .ok_or_else(|| "prepare was not called".to_owned())?
+                    .forward_ids(part)
+                    .map_err(|error| format!("chunk {} failed: {error}", index + 1))?;
+                assert_eq!(report.tokens as usize, part.len());
+            }
+            let ms = at.elapsed().as_secs_f64() * 1e3;
+            context += part.len();
+            index += 1;
+            println!(
+                "curve chunk={index} context={context} tokens={} ms={ms:.3} t_s={:.0}",
+                part.len(),
+                part.len() as f64 * 1e3 / ms
+            );
+        }
+        let elapsed = started.elapsed();
+        let seconds = elapsed.as_secs_f64();
+        println!(
+            "curve average: chunks={index} tokens={context} ms={:.3} t_s={:.0}",
+            seconds * 1e3,
+            context as f64 / seconds
+        );
+        meter.end(
+            start,
+            elapsed,
+            SampleFacts {
+                tokens: u64::try_from(context).unwrap_or(u64::MAX),
+                engine_bytes: None,
+            },
+        );
+        Ok(elapsed)
     }
 
     /// Prefills `--past-tokens` on a four-rank deployment. The ranks are ONE
@@ -929,7 +1026,7 @@ impl SampleSource for CheckpointScenario {
         if self.dense_mode.ranks() > 1 {
             assert_eq!(0, self.rank, "a four-rank run drives rank 0's metrics");
             assert!(
-                self.scenario == Scenario::Forward,
+                self.scenario == Scenario::Forward || self.scenario == Scenario::Curve,
                 "--dense-mode tp4/layer-split times a forward; the other scenarios \
                  are one rank's"
             );
@@ -1010,6 +1107,9 @@ impl SampleSource for CheckpointScenario {
             );
             return Ok(elapsed);
         }
+        if self.scenario == Scenario::Curve {
+            return self.sample_curve(meter);
+        }
         if self.models.len() > 1 {
             return self.sample_four_ranks(meter);
         }
@@ -1065,6 +1165,12 @@ impl SampleSource for CheckpointScenario {
         let start = meter.begin();
         let started = Instant::now();
         let facts = match self.scenario {
+            Scenario::Curve => {
+                // The curve returns above, on its own path, and prints its own
+                // per-chunk table; a curve that reached here would be a curve
+                // with no chunks.
+                return Err("the curve scenario does not drive this path".to_owned());
+            }
             Scenario::Copy => {
                 // The copy scenario returned above; reaching here would mean it
                 // had a model, which it does not.
