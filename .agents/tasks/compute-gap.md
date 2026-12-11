@@ -381,3 +381,36 @@ scheduled before the next batch's - `grid = (heads, m-tiles)` reordered to `(m-t
 batch-major block index - which changes no value and no arithmetic but changes which 6.1 MB is hot. If
 `qsa_attn` falls, the L2 explanation is confirmed and the fix is scheduling; if it does not, the L2 slice is
 too small for 18 MB and the answer is fewer concurrent batches (smaller M, not larger).
+
+## The dispatch is already batch-major - and that correction changes M=32's expected win
+
+**One line: the launch is `grid(heads, row_blocks, 1)` (`attention.zig:1074`), so `blockIdx.x` is the head and
+`blockIdx.y` is the 16-row m-tile.** CUDA dispatches with x fastest, so the 24 heads of one m-tile are
+consecutive and a 32-row batch's 48 CTAs (2 m-tiles x 24 heads) are consecutive. **`(heads, m-tiles) ->
+(m-tiles, heads)` would hurt**, not help: it would interleave m-tiles of different batches and spread the hot
+set instead of concentrating it. Not run.
+
+**Consequence: the earlier 18 MB hot-set figure was wrong, and with it the "HBM-served" conclusion.** 72
+resident CTAs (2 per SM x 36 SMs) span **1.5 batches**, not 3, so the live working set is **9.1 MB** - inside a
+32 MB L2. So the 12-way head reuse *should* be landing in L2, which means the loads are ~15 ms, not 84 ms, and
+the layer is **not** explained by traffic. The ~100 ms left is latency/stall, and it is not barriers (16 ms,
+28 ns each) or softmax (1 ms) or the smem round trip (0.6 ms).
+
+**So M=32 is the right next lever, and the framing that makes it big is right - but read the second-order
+consequence before the arm:**
+
+| | today (M=16) | M=32 |
+|---|---:|---:|
+| CTAs per layer | 12,288 | **6,144** |
+| attention reads per layer | 37.8 GB | **18.9 GB** |
+| barriers per layer | 577,536 | **288,768** |
+| CTAs per batch | 48 | 24 |
+| **batches spanned by 72 resident CTAs** | 1.5 | **3.0** |
+| **hot working set** | **9.1 MB** | **18.3 MB** |
+| union arithmetic | 606 GFLOP | **606 GFLOP (unchanged)** |
+
+M=32 halves the reads *and* doubles the hot set - still inside L2, so the reuse story survives, but the margin
+narrows from 3.5x to 1.75x. That is the honest expectation: **up to ~50 ms if the loads are HBM-served, closer
+to ~8 ms of barriers plus whatever latency the shorter grid exposes if they are L2-served**, and the arm is
+what distinguishes them. It remains digest-clean (per-row rescale sequence and per-tile sequence both
+unchanged) and it is **not** a union-waste fix - 606 GFLOP stays 606 GFLOP.
