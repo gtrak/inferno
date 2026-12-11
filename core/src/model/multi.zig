@@ -436,6 +436,38 @@ pub fn arenaReleaseEnabled() bool {
     return std.mem.eql(u8, text, "on");
 }
 
+/// `INFERNO_TIER_RESIDENT=on`: size the pinned arena to **cover this rank's
+/// whole tier** out of the host RAM the box has, instead of from a GiB knob.
+///
+/// This is the operationally honest form of the arena. A partial arena loses
+/// (measured: 8 GiB cuts exposed fetch 5x and costs 3 % of the wall, because it
+/// displaces page-cache pages it then re-reads), and a *covering* arena is a
+/// different mechanism: every slab of the tier lives in pinned DRAM, the
+/// checkpoint's pages are never read twice, and the release below is correct
+/// rather than destructive. The tier is 17.0 GB a rank, 68.0 GB over four; the
+/// box has 62 GB of RAM, so a covering arena is a **budget question the box
+/// answers**, and the answer is printed.
+///
+/// A covering arena that does not fit is a refusal, never a silent partial: a
+/// partial arena is the mechanism that was measured to lose.
+pub fn tierResidentEnabled() bool {
+    const text = std.posix.getenv("INFERNO_TIER_RESIDENT") orelse return false;
+    return std.mem.eql(u8, text, "on");
+}
+
+/// GiB a covering arena needs for `ranks` ranks of `slab_count` slabs: rounded
+/// **up**, because a budget that floors to one slab short is a partial arena.
+pub fn coveringArenaGib(ranks: u32, slab_count: u32, stride_bytes: u64) u64 {
+    assert(ranks > 0);
+    assert(slab_count > 0);
+    assert(stride_bytes > 0);
+
+    const total = @as(u64, ranks) * @as(u64, slab_count) * stride_bytes;
+    const gibs = (total + gib_bytes - 1) / gib_bytes;
+    assert(gibs > 0);
+    return gibs;
+}
+
 /// `INFERNO_PINNED_SLABS`: how many cold slab images the tier keeps pinned in
 /// host DRAM as a cache.
 ///
@@ -7000,6 +7032,18 @@ fn testCacheGeometry() SlabGeometry {
         .slab_stride_bytes = 4096,
         .experts_per_rank = 4,
     };
+}
+
+test "a covering arena is sized from the tier, and rounds up" {
+    const stride = placement.expertSlabStrideBytes();
+    // 6,144 slabs a rank over four ranks is 68,043,146,240 B = 63.4 GiB, so the
+    // covering arena is 64 GiB and not 63: a budget one GiB short is a partial
+    // arena, which is the mechanism the 8 GiB arm measured as a wall loss.
+    try std.testing.expectEqual(@as(u64, 64), coveringArenaGib(4, 6144, stride));
+    try std.testing.expectEqual(@as(u64, 16), coveringArenaGib(1, 6144, stride));
+    // It is a real budget question, and this box answers "no": 64 GiB of pinned
+    // DRAM does not fit a 62 GB box, which is why the refusal path exists.
+    try std.testing.expect(coveringArenaGib(4, 6144, stride) > resident_gib_max);
 }
 
 test "a GiB arena becomes slabs per rank, clamped to the tier" {

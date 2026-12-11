@@ -4101,7 +4101,48 @@ pub const Model = struct {
             );
             return BindError.OutOfRange;
         };
-        if (pinned_request > 0 and resident_gib > 0) {
+        // `INFERNO_TIER_RESIDENT=on` replaces the GiB knob with the number the
+        // tier itself implies: enough pinned DRAM for every slab this rank owns,
+        // on every rank, so the arena **covers** the tier and the checkpoint's
+        // pages are never re-read. It is refused, not trimmed, when the box
+        // cannot hold it: a partial arena is the mechanism the 8 GiB arm
+        // measured as a 3 % wall loss, and silently running a smaller one is how
+        // that measurement would be re-taken by accident.
+        const covering = if (multi.tierResidentEnabled())
+            multi.coveringArenaGib(placement.rank_count, slab_count, stride)
+        else
+            0;
+        if (covering > 0) {
+            std.debug.print(
+                "loaded: INFERNO_TIER_RESIDENT asks for a covering arena: " ++
+                    "{d} slabs a rank x {d} B x {d} ranks = {d} GiB\n",
+                .{ slab_count, stride, placement.rank_count, covering },
+            );
+            if (resident_gib > 0) {
+                std.debug.print(
+                    "loaded: INFERNO_RESIDENT_GIB and INFERNO_TIER_RESIDENT size " ++
+                        "the same arena; unset the knob\n",
+                    .{},
+                );
+                return BindError.OutOfRange;
+            } else {
+                assert(resident_gib == 0);
+            }
+        } else {
+            assert(covering == 0);
+        }
+        const arena_gib = if (covering > 0) covering else resident_gib;
+        if (arena_gib > multi.resident_gib_max) {
+            std.debug.print(
+                "loaded: a covering arena needs {d} GiB of host DRAM; this box's " ++
+                    "budget is {d} GiB, so the tier cannot be made resident here\n",
+                .{ arena_gib, multi.resident_gib_max },
+            );
+            return BindError.OutOfRange;
+        } else {
+            assert(arena_gib <= multi.resident_gib_max);
+        }
+        if (pinned_request > 0 and arena_gib > 0) {
             std.debug.print(
                 "loaded: INFERNO_PINNED_SLABS and INFERNO_RESIDENT_GIB size the " ++
                     "same pinned arena; unset one of them\n",
@@ -4109,21 +4150,21 @@ pub const Model = struct {
             );
             return BindError.OutOfRange;
         } else {
-            assert(pinned_request == 0 or resident_gib == 0);
+            assert(pinned_request == 0 or arena_gib == 0);
         }
-        const pinned_slabs = if (resident_gib > 0) blk: {
+        const pinned_slabs = if (arena_gib > 0) blk: {
             // The budget is the **process's**, divided by the ranks running in
             // it: the ranks are threads on this box's one 62 GB of DDR4, so a
             // per-rank GiB would be four times the number the operator typed.
             const derived = multi.residentSlabsFor(
-                resident_gib,
+                arena_gib,
                 placement.rank_count,
                 stride,
                 slab_count,
             ) catch {
                 std.debug.print(
                     "loaded: {d} GiB is under one {d} B slab a rank across {d} ranks\n",
-                    .{ resident_gib, stride, placement.rank_count },
+                    .{ arena_gib, stride, placement.rank_count },
                 );
                 return BindError.OutOfRange;
             };
@@ -4131,9 +4172,9 @@ pub const Model = struct {
                 "loaded: resident arena {d} GiB of host DRAM over {d} ranks = " ++
                     "{d} B a rank = {d} slabs of {d} B ({d} of the tier's {d})\n",
                 .{
-                    resident_gib,
+                    arena_gib,
                     placement.rank_count,
-                    (resident_gib * multi.gib_bytes) / placement.rank_count,
+                    (arena_gib * multi.gib_bytes) / placement.rank_count,
                     derived,
                     stride,
                     derived,
