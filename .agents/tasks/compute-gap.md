@@ -646,3 +646,35 @@ the five constants and two index expressions I listed.** Reverted again; the tre
 the four-CTA/16-warp shape it would buy is still unmeasured. **What was bought tonight is the control**: the
 campaign's quality bar is reproducible on the shipped tree, which licenses every performance number here and
 tells the next lane that a 32-key attempt must be checked against `maskWords` before it is trusted.
+
+## The mask stride was not the bug; the ring producer was one bug; the tile still is not correct - stopped
+
+**Correction to my own diagnosis.** `slot_word = tile * (mma_keys_per_tile / 32) + word` is **arithmetically
+identical at both widths**: a mask word covers 32 slots, so `tile * (keys/32) + word` equals
+`(tile * keys)/32 + word = tile_first >> 5 + word` whenever `mma_keys_per_tile` is a multiple of 32. The mask
+therefore never misaligned, and the fix the ticket asked for would have changed nothing. Recorded so the next
+lane does not spend an arm on it.
+
+**A real latent bug was found next to it.** `stage_k_slice` (the K ring's producer) mapped `local_key = lane / 2`
+for all 32 lanes, i.e. **one 16-byte copy per (key, half) across 32 lanes = 16 keys**, and wrote
+`plane + local_key * (mma_k + 8)`. At the shipped 16 keys a warp that is exactly right; **at 8 keys a warp it
+writes rows 8..15 of an 8-row plane** - out of bounds into the next buffer, and the consumer reads only rows 0..7,
+so the warp's K is a mix of its own and its neighbour's slice. Guarded with
+`if (lane >= 2 * mma_keys_per_warp) return;`, which makes the mapping width-independent.
+
+**It did not fix the tile.** With the producer guarded and the mask word derivation rewritten as
+`(tile_first >> 5) + word`, the KLD gate returned **6.66069, top-1 25.00 %, PPL 2,054.8**. The previous,
+unguarded attempt was 1.89787 / 46.46 %. So the tile has **more than one defect**, and the guard changed which
+one dominates rather than removing them: something else in the 32-key path - the candidates are the `tile_p`
+`ldmatrix_x4` span at `mma_key_steps_pv = 2` (it reads 16 columns from `p_column`, whose last value is 24 in a
+40-half row), or the softmax's `mma_softmax_keys = 4` interaction with the mask word, or the partial last tile's
+clamp - is also wrong, and I did not isolate it.
+
+**Reverted.** Tree is the shipped K ring: KLD **0.05493**, both digests, `qsa_attn` 287.66 ms. Nothing
+uncommitted.
+
+**What a lane picking this up should do first:** stop treating the tile as a constants change. Take it as
+**64 -> 32 with one sub-change at a time** - (a) the n-tile count and `scores` only, keeping 64-key staging;
+(b) the V staging and `mma_key_steps_pv`; (c) the softmax's `mma_softmax_keys`; (d) the mask word - and KLD-gate
+after each, because this kernel has four independent 64-key assumptions and the digest can no longer separate
+them (it moves for every one of them).
