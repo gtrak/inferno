@@ -1820,6 +1820,12 @@ pub const Model = struct {
     /// both one entry per token of the arena.
     union_seen: []u32,
     union_slot_of: []i32,
+    /// Union-width probe: how wide the union gather makes a batch, which is the
+    /// quantity `qsa_attn`'s cost is linear in. `INFERNO_UNION_PROBE=1` prints
+    /// mean, p50, p90 and the headroom against `rows * slots` (the width a
+    /// batch of fully disjoint selections would produce) once per indexed
+    /// layer. Diagnostic only: no branch on it changes a launch.
+    union_probe: UnionProbe = .{},
     /// Host scratch: the sequence a recompute-form step forwards.
     sequence: []i64,
     /// Host scratch: one forward's ids as the loaded gather takes them.
@@ -9915,6 +9921,10 @@ pub const Model = struct {
         // The lists were read once for the layer, ahead of the first union
         // batch (`downloadUnionLists`), so this batch's rows are a slice of
         // what is already on the host: no copy and no barrier per m-tile.
+        // A layer's first batch closes the previous layer's histogram: the
+        // probe reports per indexed layer, not per forward.
+        self.union_probe.begin();
+        if (first == 0) self.union_probe.flush();
         const words: usize = @as(usize, rows) * slots;
         assert(first >= self.union_lists_first);
         assert(self.union_selected.len >=
@@ -9935,6 +9945,10 @@ pub const Model = struct {
         };
         assert(gathered.count > 0);
         assert(gathered.count <= self.union_index.len);
+        self.union_probe.add(
+            @intCast(gathered.count),
+            @as(u32, rows) * @as(u32, @intCast(slots)),
+        );
 
         // The previous batch's launch reads `gather_index` and `selection_mask`
         // on the attention queue, and these uploads overwrite both.
@@ -9997,6 +10011,75 @@ pub const Model = struct {
 
     /// One single-row prefill launch: gather this row's own selection and
     /// attend over it alone.
+    /// Histogram of union widths, flushed at each indexed layer's first batch.
+    /// Buckets are 1,024 slots wide - finer than the headroom question needs
+    /// and coarse enough to keep the probe to a few hundred bytes of state.
+    const UnionProbe = struct {
+        checked: bool = false,
+        enabled: bool = false,
+        batches: u32 = 0,
+        sum: u64 = 0,
+        bound: u64 = 0,
+        hist: [96]u32 = [_]u32{0} ** 96,
+        layers: u32 = 0,
+
+        fn begin(self: *UnionProbe) void {
+            if (!self.checked) {
+                self.checked = true;
+                self.enabled = std.posix.getenv("INFERNO_UNION_PROBE") != null;
+            }
+        }
+
+        fn add(self: *UnionProbe, width: u32, bound: u32) void {
+            if (!self.enabled) return;
+            self.hist[@min(width / 1024, 95)] += 1;
+            self.sum += width;
+            self.bound += bound;
+            self.batches += 1;
+        }
+
+        /// Print one line and reset, so each line is one indexed layer.
+        fn flush(self: *UnionProbe) void {
+            if (!self.enabled or self.batches == 0) {
+                self.batches = 0;
+                self.sum = 0;
+                self.bound = 0;
+                @memset(&self.hist, 0);
+                return;
+            }
+            const bound_per_batch = self.bound / self.batches;
+            const percentile = struct {
+                fn at(hist: *const [96]u32, total: u32, num: u32, den: u32) u32 {
+                    const target = (@as(u64, total) * num) / den;
+                    var seen: u64 = 0;
+                    for (hist, 0..) |count, bucket| {
+                        seen += count;
+                        if (seen >= target) return @as(u32, @intCast(bucket)) * 1024;
+                    }
+                    return 95 * 1024;
+                }
+            }.at;
+            std.debug.print(
+                "union-probe layer={d} batches={d} mean={d} p50={d} p90={d} disjoint={d} headroom={d:.1} percent\n",
+                .{
+                    self.layers,
+                    self.batches,
+                    self.sum / self.batches,
+                    percentile(&self.hist, self.batches, 50, 100),
+                    percentile(&self.hist, self.batches, 90, 100),
+                    bound_per_batch,
+                    if (bound_per_batch == 0) 0.0 else 100.0 * (1.0 - @as(f64, @floatFromInt(self.sum / self.batches)) /
+                        @as(f64, @floatFromInt(bound_per_batch))),
+                },
+            );
+            self.layers += 1;
+            self.batches = 0;
+            self.sum = 0;
+            self.bound = 0;
+            @memset(&self.hist, 0);
+        }
+    };
+
     fn attendRow(
         self: *Model,
         row: u32,

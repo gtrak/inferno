@@ -210,3 +210,52 @@ move is a refutation worth more than the win.
 selection key's quality is the whole bet - if the model's attention is diffuse the union barely moves. The
 probe that decides it (mean/p90 union width on today's batches) is one field in the existing union build and
 should be measured *before* the sort is built, because it costs one line and the sort costs a hundred.
+
+## 7. Measured: the union is 92-96 % overlapped already, so the sort is dead
+
+`INFERNO_UNION_PROBE=1` prints one line per indexed layer at the union build (mean, p50, p90, and the
+`rows * slots` disjoint bound). Shape: 8,192-token chunk at `past` 245,760, layer split, four ranks.
+
+```
+union-probe layer=0 batches=192 mean=3043 p50=2048 p90=3072 disjoint=65632 headroom=95.4 percent
+union-probe layer=1 batches=128 mean=5389 p50=5120 p90=5120 disjoint=65632 headroom=91.8 percent
+union-probe layer=2 batches=128 mean=5326 p50=5120 p90=5120 disjoint=65632 headroom=91.9 percent
+```
+
+**p50 union is 2,048-5,120 against a 65,632 disjoint bound** - the batch's 32 rows share their
+selections so heavily that the union is *one and a half to two and a half rows' worth* of slots, not
+thirty-two. The headroom a perfect sort could win is therefore **4-8 % of the union width**, not the
+24 % the decision rule asked for. **The permutation is dead: there is nothing to compress.** The
+model's attention pattern is as overlapped as the mechanism can make it, which also means the 463-916 ms
+per-layer spread is *not* union width - it is the per-layer variation in which slots are selected (the
+gather's stride and the count are already flat), and that is a different question from this one.
+
+## 8. The V slice: byte-identical, 5x the occupancy, wall still open
+
+Changed (kept): V is staged **one contraction step at a time** (`v_tile[mma_k][mma_v_row_elements]`,
+16 keys), not a whole 64-key tile.
+
+| quantity | before | after |
+|---|---:|---:|
+| shared memory per CTA | 40,768 B | **15,424 B** |
+| registers (`ptxas -v`) | - | **96** |
+| spills | - | **0 bytes** |
+| CTAs/SM from smem | 2 | 6 |
+| CTAs/SM from registers (12,288 regs/CTA) | - | **5** (20 warps of 48) |
+| warps/SM | 8 | **20** |
+| key tile | 64 | **64** (unchanged - this is why it is digest-clean) |
+| G4 digest, 4,096 | fcb9ded94cf95932 | **fcb9ded94cf95932 x3** |
+| G4 digest, 16,384 | 3817c4a7752d9132 | **3817c4a7752d9132 x3** |
+
+Both digests hold, so the change is a buffering change and nothing else - the strongest gate passes.
+Cost: three extra barriers per key tile and V read once per step instead of once per tile, from a link
+that is 83 % idle.
+
+**The wall is not measured.** The 262k family arm (`--scenario forward --past-tokens 245760`,
+`--samples 6`, `INFERNO_LAYER_FAMILY=1`) **timed out at the 2,400 s wrapper** without reaching its
+summary or its family table; the per-rank forwards it did print (13,918 ms rank 0, **28,810 ms rank 3**)
+come from an arm whose residency configuration is not the baseline's - it shows `cold fetches 18,415 /
+50.9 GB / 6.6 GB/s / exposed 3.1 s` on rank 2, which is the arena pattern, not the mass policy's 12,752
+fills. **So those numbers are not comparable to 19,078.8 and are not quoted as a regression.** What can
+be said from a shape that did finish: the 4,096 determinism forwards were **19.795 / 16.061 / 9.223 s**
+against ~9.1 s before, i.e. inside noise where the union path is not engaged.
