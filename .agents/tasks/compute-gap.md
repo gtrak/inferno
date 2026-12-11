@@ -53,3 +53,42 @@ are 80 %.
   subtraction and never measured directly). The residency rewrite attacks the fetch and host terms;
   this workstream attacks device. Neither alone reaches 5,500 t/s: matching their device (1,951)
   with ~500 ms of overhead gives ~6,700 t/s, and that is the target shape.
+
+## Attention roofline: compute-bound by 780x, so the gather is not the fix
+
+Constants read from the config, not from memory: `indexer_selected_slots() = indexer_budget +
+compress_ratio - 1 = 2048 + 3 = **2,051 keys per row**` (`core/src/ref/fixtures.zig:381`), so a selection
+unit is a **key**, and the union probe's p50 of 2,048-5,120 slots is keys per 32-row batch. `queries` =
+8,192 rows per layer per rank (the layer-cost table's `tokens=8192`), `heads` 24, `kv_heads` 2,
+`head_dim` 256.
+
+| quantity | value |
+|---|---:|
+| FLOPs per indexed layer (`2 x q x sel x hd x heads x 2`) | **412.9 GFLOP** |
+| bytes, each selected key read once (`sel x kv_heads x hd x 2 B x 2`) | **4.20 MB** |
+| arithmetic intensity | **98,304 FLOP/B** |
+| `t_compute` at 55.73 TF | **7.41 ms** |
+| `t_memory` at 448 GB/s | **0.0094 ms** |
+| **roofline** | **7.41 ms per layer** |
+
+| | ms/layer | x roofline | achieved TF |
+|---|---:|---:|---:|
+| ours | 157 | **21.2x** | **2.63** |
+| theirs | 21.7 | **2.9x** | **19.03** |
+
+**Verdict: at our shape attention is compute-bound by 780x, and our kernel is at 2.63 TF of a 55.73 TF
+ceiling - 4.7 % of the tensor-core rate.** The staged-gather design (`/home/gary/opt/basalt/git/src/
+models/qwen4exp/kernels/qsa.cu`: `kv_gather_kernel` at 406, `qsa_attend_kernel` at 439) reads each selected
+key once and is *worth remembering*, but the roofline says traffic is 0.0094 ms of a 7.41 ms budget: it
+cannot be where our 157 ms lives. **Do not build the gather on this evidence.** The defect is MMA
+utilisation - a 16-row m-tile at 2 CTAs is a shape that spends most of its issue slots on staging,
+barriers and softmax rather than on `mma.sync`.
+
+**Theirs is 2.9x the roofline, which is a fact about the constants.** Their 21.7 ms at 19.03 TF would be
+71 % of a single card's FP32 peak with scalar dot products and no tensor cores, which is not credible. Read
+the other way: at a plausible scalar-FP32 rate of 4.7-9.5 TF their FLOPs per layer are 102-206 GFLOP, i.e.
+**507-1,024 selected keys per row, not 2,051**. So one of two things is true and both are worth knowing:
+their effective selection is a quarter to a half of ours, or their `QSA attention` family boundary is
+narrower than ours. **The family-boundary question (d) is not yet ruled out** - it needs their
+`--prefill-profile` family definitions read beside ours, and the 2.9x-to-roofline gap is exactly the
+signature of a boundary difference.
