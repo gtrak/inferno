@@ -144,6 +144,21 @@ pub fn layerCostRequested() error{LayerCostInvalid}!bool {
     return true;
 }
 
+/// `INFERNO_LAYER_FAMILY`: whether the same forward is split into the peer
+/// engine's families (`kernel_family.Table`) and printed on `layer cost`'s own
+/// rows and footer. **Off unless exported, and deliberately not implied by
+/// `INFERNO_LAYER_COST`.** The table brackets every launch with an event pair,
+/// which is device work a wall can see, so `INFERNO_LAYER_COST=1` alone must
+/// stay the control the per-layer table was measured on (19,675.969 ms at
+/// chunk 16,384, walk 4,096, 262 k) and the family arm is the arm that pays the
+/// instrument. A malformed value is a refusal, never a silent default.
+pub fn layerFamilyRequested() error{LayerFamilyInvalid}!bool {
+    const text = std.posix.getenv("INFERNO_LAYER_FAMILY") orelse return false;
+    if (text.len == 0) return error.LayerFamilyInvalid;
+    if (std.mem.eql(u8, text, "0") or std.mem.eql(u8, text, "off")) return false;
+    return true;
+}
+
 /// Whether a layer's route can be predicted from its own recent routes, measured
 /// on the routes the forward already reads back (`INFERNO_ROUTE_STATS`).
 ///
@@ -2844,9 +2859,12 @@ pub const Model = struct {
         kernel_audit.beginStep(tokens);
         var timer = try std.time.Timer.start();
         self.cost.begin(try layerCostRequested());
-        // The family table's switch is the per-layer table's: one forward of the
-        // arm carries the attribution, the rest keep an uninstrumented wall.
-        self.cost_family.beginForward(self.cost.enabled, self.rank);
+        // The family table's own switch (`INFERNO_LAYER_FAMILY`, off by
+        // default): bracketing every launch with an event pair is device work
+        // the wall can see, so the per-layer table's arm stays the control and
+        // only the family arm pays it. One forward of that arm carries the
+        // attribution; the rest keep an uninstrumented wall.
+        self.cost_family.beginForward(try layerFamilyRequested(), self.rank);
         errdefer self.cost_family.abandonForward();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);

@@ -88,6 +88,7 @@ const dense_int8 = @import("../weights/dense_int8.zig");
 const device = @import("../hw/api.zig").load_session;
 const config_bridge = @import("config_bridge.zig");
 const exec = @import("exec.zig");
+const kernel_family = @import("../hw/kernel_family.zig");
 const load_api = @import("../weights/load_api.zig");
 const manifest = @import("../weights/manifest.zig");
 const multi = @import("multi.zig");
@@ -7157,8 +7158,9 @@ pub const Model = struct {
                 self.exec_model.timings.embed_ns - embed_before,
             );
             // The same forward's device time split into the peer engine's
-            // families: printed once, on the forward the instrument recorded,
-            // and a no-op on every other (`INFERNO_LAYER_COST`).
+            // families (`INFERNO_LAYER_FAMILY`): the columns are on the rows and
+            // the footer above, and this line says which forward they are - so
+            // printed after both, and a no-op on every other forward.
             self.exec_model.cost_family.print();
         } else {
             assert(!self.exec_model.cost.enabled);
@@ -7223,11 +7225,25 @@ pub const Model = struct {
     /// scope, rank-tagged because a layer split's four ranks walk disjoint
     /// ranges and write to one log.
     ///
-    /// The columns are the layer's own laps (`exec.LayerCost`), the fetch its
-    /// walk issued (`multi.LayerFetch` counts moves per layer whatever the
-    /// supply mechanism is) and the route mass that fetch serves
-    /// (`TierProvider.routed_count`) - the three quantities a stage's cost is
-    /// made of, which is what a split has to equalise.
+    /// The columns every `layer cost` row carries, whichever arm printed it:
+    /// the layer's own laps (`exec.LayerCost`), the fetch its walk issued
+    /// (`multi.LayerFetch` counts moves per layer whatever the supply mechanism
+    /// is) and the route mass that fetch serves (`TierProvider.routed_count`) -
+    /// the three quantities a stage's cost is made of, which is what a split
+    /// has to equalise.
+    const layer_cost_columns =
+        "layer cost rank={d} layer={d} kind={s} tokens={d} slices={d} " ++
+        "total_ms={d:.2} moe_ms={d:.2} attn_ms={d:.2} rest_ms={d:.2} " ++
+        "fetches={d} fetch_mb={d:.2} exposed_ms={d:.2} experts={d}/{d}";
+
+    /// The twelve families `INFERNO_LAYER_FAMILY` attributes a layer to, named
+    /// as the peer engine names them and in its order, so a row of ours and a
+    /// per-chunk figure of theirs are read against each other directly.
+    const layer_family_columns =
+        " inputs_ms={d:.2} ple_ms={d:.2} hyper_read_ms={d:.2} gdn_ms={d:.2} " ++
+        "qsa_proj_ms={d:.2} indexer_ms={d:.2} qsa_attn_ms={d:.2} router_ms={d:.2} " ++
+        "shared_ms={d:.2} routed_ms={d:.2} hyper_write_ms={d:.2} other_ms={d:.2}";
+
     fn printLayerCostRows(
         self: *Model,
         cost: *const exec.LayerCost,
@@ -7240,35 +7256,88 @@ pub const Model = struct {
         const first = self.exec_model.state.scope.first;
         const count = self.exec_model.state.scope.count;
         assert(count > 0 and first + count <= placement.layer_count);
-        var layer = first;
-        while (layer < first + count) : (layer += 1) {
-            const moe = cost.moe_ns[layer];
-            const attention = cost.attention_ns[layer];
-            const total = cost.total_ns[layer];
-            assert(moe + attention <= total);
-            const slab_bytes = if (tier) |t| t.geometry.slab_bytes else 0;
-            const row = if (tier) |t| t.layers[layer] else multi.LayerFetch{};
-            std.debug.print(
-                "layer cost rank={d} layer={d} kind={s} tokens={d} slices={d} " ++
-                    "total_ms={d:.2} moe_ms={d:.2} attn_ms={d:.2} rest_ms={d:.2} " ++
-                    "fetches={d} fetch_mb={d:.2} exposed_ms={d:.2} experts={d}/{d}\n",
-                .{
-                    self.rank,
-                    layer,
-                    @tagName(placement.layerKindAt(layer)),
-                    tokens,
-                    cost.slices,
-                    @as(f64, @floatFromInt(total)) / 1e6,
-                    @as(f64, @floatFromInt(moe)) / 1e6,
-                    @as(f64, @floatFromInt(attention)) / 1e6,
-                    @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
-                    row.moves,
-                    @as(f64, @floatFromInt(row.moves * slab_bytes)) / 1e6,
-                    @as(f64, @floatFromInt(row.exposed_ns)) / 1e6,
-                    if (provider) |p| p.routed_count[layer] else 0,
-                    placement.experts_total,
-                },
-            );
+        var layer: u32 = @intCast(first);
+        const last: u32 = @intCast(first + count);
+        while (layer < last) : (layer += 1) {
+            self.printLayerCostRow(cost, tier, provider, tokens, layer);
+        }
+    }
+
+    /// One `layer cost` row, and - on the one forward `INFERNO_LAYER_FAMILY`
+    /// recorded - the twelve families that row's `total_ms` decomposes into.
+    ///
+    /// **The families are on the same line only when they are this forward's.**
+    /// `kernel_family.Table` brackets the launches of one forward and keeps it,
+    /// so on every other forward of the arm the columns would be another
+    /// forward's device time printed beside these laps; they are omitted there
+    /// and the row says nothing rather than something wrong.
+    fn printLayerCostRow(
+        self: *Model,
+        cost: *const exec.LayerCost,
+        tier: ?*const multi.ExpertTier,
+        provider: ?*const TierProvider,
+        tokens: u32,
+        layer: u32,
+    ) void {
+        assert(cost.enabled);
+        assert(tokens > 0);
+        const moe = cost.moe_ns[layer];
+        const attention = cost.attention_ns[layer];
+        const total = cost.total_ns[layer];
+        assert(moe + attention <= total);
+        const slab_bytes = if (tier) |t| t.geometry.slab_bytes else 0;
+        const row = if (tier) |t| t.layers[layer] else multi.LayerFetch{};
+        const fetch_mb = @as(f64, @floatFromInt(row.moves * slab_bytes)) / 1e6;
+        const exposed_ms = @as(f64, @floatFromInt(row.exposed_ns)) / 1e6;
+        const experts = if (provider) |p| p.routed_count[layer] else 0;
+        const table = &self.exec_model.cost_family;
+        if (table.attributable()) {
+            const index: u16 = @intCast(layer);
+            std.debug.print(layer_cost_columns ++ layer_family_columns ++ "\n", .{
+                self.rank,
+                layer,
+                @tagName(placement.layerKindAt(layer)),
+                tokens,
+                cost.slices,
+                @as(f64, @floatFromInt(total)) / 1e6,
+                @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(attention)) / 1e6,
+                @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
+                row.moves,
+                fetch_mb,
+                exposed_ms,
+                experts,
+                placement.experts_total,
+                table.familyMs(index, .inputs),
+                table.familyMs(index, .ple),
+                table.familyMs(index, .hyper_read),
+                table.familyMs(index, .gdn),
+                table.familyMs(index, .qsa_projections),
+                table.familyMs(index, .indexer),
+                table.familyMs(index, .qsa_attention),
+                table.familyMs(index, .router),
+                table.familyMs(index, .shared_expert),
+                table.familyMs(index, .routed_experts),
+                table.familyMs(index, .hyper_write),
+                table.familyMs(index, .other),
+            });
+        } else {
+            std.debug.print(layer_cost_columns ++ "\n", .{
+                self.rank,
+                layer,
+                @tagName(placement.layerKindAt(layer)),
+                tokens,
+                cost.slices,
+                @as(f64, @floatFromInt(total)) / 1e6,
+                @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(attention)) / 1e6,
+                @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
+                row.moves,
+                fetch_mb,
+                exposed_ms,
+                experts,
+                placement.experts_total,
+            });
         }
     }
 
@@ -7338,6 +7407,46 @@ pub const Model = struct {
                 @as(f64, @floatFromInt(head_ns)) / 1e6,
                 @as(f64, @floatFromInt(unattributed)) / 1e6,
                 @as(f64, @floatFromInt(elapsed_ns)) / 1e6,
+            },
+        );
+        // The footer's family half, on the one forward the attribution
+        // recorded: the twelve families summed over this rank's rows, with the
+        // device time they are a share of, so a family reads as a share of
+        // compute rather than as an absolute nobody can check.
+        if (self.exec_model.cost_family.attributable()) self.printLayerCostFamilies(tokens);
+    }
+
+    /// The **family footer** of `INFERNO_LAYER_FAMILY`: this rank's twelve
+    /// families over the whole recorded forward, and the device time they add up
+    /// to. A line of its own rather than more columns on `layer cost rank=…
+    /// total:`, because that line already closes nine terms against the wall and
+    /// these twelve close a different quantity - device time, with the tier's
+    /// exposed fetch and the host's own time deliberately outside it.
+    fn printLayerCostFamilies(self: *Model, tokens: u32) void {
+        assert(tokens > 0);
+        const table = &self.exec_model.cost_family;
+        assert(table.attributable());
+        const device_ms = table.deviceMs();
+        assert(device_ms >= 0);
+        std.debug.print(
+            "layer cost rank={d} family: tokens={d} device_ms={d:.2}" ++
+                layer_family_columns ++ "\n",
+            .{
+                self.rank,
+                tokens,
+                device_ms,
+                table.totalMs(.inputs),
+                table.totalMs(.ple),
+                table.totalMs(.hyper_read),
+                table.totalMs(.gdn),
+                table.totalMs(.qsa_projections),
+                table.totalMs(.indexer),
+                table.totalMs(.qsa_attention),
+                table.totalMs(.router),
+                table.totalMs(.shared_expert),
+                table.totalMs(.routed_experts),
+                table.totalMs(.hyper_write),
+                table.totalMs(.other),
             },
         );
     }

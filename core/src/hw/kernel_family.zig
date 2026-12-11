@@ -425,6 +425,45 @@ pub const Table = struct {
         return self.familyNs(outside_row, family) + self.layerTotalNs(family);
     }
 
+    /// Milliseconds one family cost one row: the column `layer cost` carries
+    /// beside the layer's own laps, so a family and the lap it sits inside are
+    /// read on one line. Zero for a layer this rank does not walk.
+    pub fn familyMs(self: *const Table, row_index: u16, family: Family) f64 {
+        assert(row_index < rows_max);
+        assert(@intFromEnum(family) < family_count);
+
+        return @as(f64, @floatFromInt(self.familyNs(row_index, family))) / 1e6;
+    }
+
+    /// Milliseconds one family cost this rank over every row, for the footer,
+    /// whose denominator is `deviceMs` - the share is `totalMs / deviceMs`.
+    pub fn totalMs(self: *const Table, family: Family) f64 {
+        assert(@intFromEnum(family) < family_count);
+        assert(self.totalNs(family) <= self.deviceNs());
+
+        return @as(f64, @floatFromInt(self.totalNs(family))) / 1e6;
+    }
+
+    /// The device time the recorded forward holds in milliseconds: the
+    /// denominator of every family's share, and the number a reader checks the
+    /// family columns sum to.
+    pub fn deviceMs(self: *const Table) f64 {
+        assert(self.rows.len == rows_max);
+        return @as(f64, @floatFromInt(self.deviceNs())) / 1e6;
+    }
+
+    /// Whether this forward's rows are **the recorded forward's**: true on
+    /// exactly the forward whose launches were bracketed, and false on every
+    /// other forward of the arm and after `print` has run. The per-layer line
+    /// and the footer carry the family columns only when this is true, so a
+    /// column is never a lap of one forward beside a family of another.
+    pub fn attributable(self: *const Table) bool {
+        assert(self.rows.len == rows_max);
+        assert(!self.recording or !self.ready);
+
+        return self.enabled and self.ready and !self.printed;
+    }
+
     /// Nanoseconds one family cost one row: the column the per-layer table
     /// carries. A layer this rank does not walk reads 0, which is what a layer
     /// split's four ranks printing four tables means.
@@ -592,4 +631,29 @@ test "a family's nanosecond columns are per row, and the footer sums every row" 
     try std.testing.expectEqual(table.totalNs(.gdn), 5_000);
     try std.testing.expectEqual(table.totalNs(.inputs), 40);
     try std.testing.expectEqual(table.deviceNs(), 5_940);
+}
+
+test "the printed columns are the recorded forward's, and only then" {
+    var table = Table{};
+    const saved = Saved.capture(&table);
+    defer saved.restore(&table);
+
+    // A table nobody asked for has no columns to print, whatever it holds.
+    table.rows[3].ns[@intFromEnum(Family.routed_experts)] = 1_500_000;
+    try std.testing.expect(!table.attributable());
+    try std.testing.expectEqual(table.familyMs(3, .routed_experts), 1.5);
+    try std.testing.expectEqual(table.totalMs(.routed_experts), 1.5);
+    try std.testing.expectEqual(table.deviceMs(), 1.5);
+
+    // An enabled table that has not read a forward back has nothing either: its
+    // rows are mid-bracket, and `printing` one forward's families beside
+    // another's laps is the defect the gate is `ready and !printed`.
+    table.enabled = true;
+    try std.testing.expect(!table.attributable());
+    table.ready = true;
+    try std.testing.expect(table.attributable());
+    // `print` takes the columns away from every forward after the recorded one.
+    table.print();
+    try std.testing.expect(!table.attributable());
+    try std.testing.expect(table.reported());
 }
