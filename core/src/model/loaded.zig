@@ -4420,9 +4420,24 @@ pub const Model = struct {
             );
             return BindError.OutOfRange;
         } else if (policy == .mass) {
-            const weight = try self.evictionMass(shards, addresses, owners);
-            self.eviction_weight = weight;
-            tier.swap.setWeights(weight);
+            // **The live counter when no profile is named** (`INFERNO_ROUTE_PROFILE`
+            // unset): the operator's placement is learned online, so the mass the
+            // victim rule reads is this process's own route counts and not a file.
+            // A named profile still wins, because the arm that measured the policy
+            // was measured with one.
+            if (std.posix.getenv(route_profile.variable) == null) {
+                // The provider is built after the tier, so the weights are
+                // installed below (`live_mass`) rather than here.
+                std.debug.print(
+                    "loaded: eviction mass from the live route counter " ++
+                        "(installed once the provider exists)\n",
+                    .{},
+                );
+            } else {
+                const weight = try self.evictionMass(shards, addresses, owners);
+                self.eviction_weight = weight;
+                tier.swap.setWeights(weight);
+            }
         } else {
             assert(policy == .recency);
         }
@@ -4527,6 +4542,20 @@ pub const Model = struct {
         );
         self.forward_provider = provider;
         self.exec_model.expert_provider = self.forward_provider.?.interfaceSlab();
+        // The live mass, borrowed from the provider's own counter: the victim
+        // rule reads `weight[slab]` at each eviction, so one install is enough
+        // and the policy follows the route counts **without a re-weight call** -
+        // the array it reads is the counter itself.
+        if (policy == .mass and std.posix.getenv(route_profile.variable) == null) {
+            tier.swap.setWeights(self.forward_provider.?.mass[0..]);
+            std.debug.print(
+                "loaded: eviction mass installed from the live counter " ++
+                    "({d} slabs)\n",
+                .{self.forward_provider.?.mass.len},
+            );
+        } else {
+            assert(policy != .mass or std.posix.getenv(route_profile.variable) != null);
+        }
         assert(self.exec_model.expert_provider != null);
         std.debug.print(
             "loaded: tier addresses {d} = {d} layers x {d} experts " ++
@@ -5367,6 +5396,21 @@ pub const Model = struct {
         /// a count so the table's print does not scan 64 KiB.
         routed_count: [placement.layer_count]u32 =
             [_]u32{0} ** placement.layer_count,
+        /// **Live route mass per slab**, in the tier's own address space:
+        /// how many times this rank has selected each `(layer, expert)` since
+        /// the process started.
+        ///
+        /// `routed_bits` answers "was this expert selected", which is a presence
+        /// bitmap and cannot rank anything; the replacement policy needs a
+        /// *frequency*, and the only one in the tree was a profile file
+        /// (`INFERNO_ROUTE_PROFILE`), which an online placement must not need.
+        /// Counted at `prepare`, the one site that already translates every
+        /// selected expert to a slab address, so the count costs an increment
+        /// beside an address computation. Never reset: the mass is what the
+        /// chunk boundary re-weights the victim rule with (`setWeights`), and a
+        /// per-forward count would re-learn the same chunk every time.
+        mass: [placement.expert_slabs_per_rank]u32 =
+            [_]u32{0} ** placement.expert_slabs_per_rank,
 
         fn init(
             model: *Model,
@@ -5988,6 +6032,7 @@ pub const Model = struct {
             assert(selected.len <= addresses.len);
             for (selected, 0..) |expert, index| {
                 addresses[index] = try self.tierAddressOf(layer, expert);
+                self.mass[addresses[index].index()] += 1;
                 // Hot is "the plan kept it in the arena", not "it happens to
                 // be resident": a slab fetched into the pool is still cold, and
                 // counting it as hot would hide the fetch cost. A stream has no
