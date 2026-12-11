@@ -191,3 +191,45 @@ At 40,768 B of smem per CTA the ring fits (8 KB, total 48,768 B, still two CTAs 
 `cp.async` piece is not blocked by occupancy. The blocker on the whole rewrite is that it is three coupled
 changes - ownership, data path, gather - each needing its own digest or KLD gate, and **the digest gate is
 gone for the ownership half**: what was planned as a byte-identical rewrite is not one.
+
+## Gate correction (record, do not re-derive)
+
+**Union width is arithmetic, not layout.** `prefill_mma_rows` 32 -> 16 moves the digest
+`fcb9ded94cf95932` -> `30445564e35d6648`, stable over three runs, because a different union changes how many
+*masked* key tiles a row crosses and therefore how many times the online softmax rescales. Anyone
+re-attempting no-union ownership needs a **KLD <= 0.05568** arm, not a digest. The 32-key V tile failed the
+same way for the same reason. Digest-clean changes are the ones that touch *where bytes come from* or *when
+they are issued*, never *which tiles a row crosses*.
+
+## Arm 1, specified to the edit (not built: handed back with the reasoning)
+
+The design decision that matters, and it is not in the sketch above: **a CTA-wide `cp.async` ring risks
+repeating the V-slice failure.** `cp.async.wait_group` is per thread, but a lane consumes bytes another
+thread staged, so a `__syncthreads()` per k-step is still required - and per-step CTA barriers are exactly
+what cost the 16-key V slice 31 % of `qsa_attn`. So the ring must be **per warp**:
+
+| item | value | why |
+|---|---|---|
+| ring | `__shared__ __half k_ring[mma_warps][2][16][mma_k + 8]` = 4 x 2 x 24 x 16 x 2 B = **6,144 B** | per-warp, 2 deep: one slice in flight while the other is consumed |
+| CTA smem after | 40,768 + 6,144 = **46,912 B** | under the 48 KB static limit, still two CTAs |
+| producer | 2 `cp.async.cg` of 16 B per key-lane group: a warp's 16 keys x 16 dims x 2 B = 512 B = 32 threads x 16 B | exactly one instruction a thread, coalesced |
+| sync | **`__syncwarp()`**, not `__syncthreads()` | the bytes a lane reads were staged by its own warp - this is the piece that avoids the V-slice's cost |
+| consumer | today's `ld.shared` fragment math, retargeted from `gathered_k` to `k_ring[warp][buf][key][dim]`, **no `ldmatrix`** | keeps the verified register/fragment mapping; the only change is the source address |
+| depth | 2 to start, then 3-4 if it pays | registers untouched (51 today); only smem and the loader change |
+
+**Why no `ldmatrix`:** the verified QK path loads B as `b[0] = key_row[offset]`, `b[1] = key_row[offset + 8]`
+with `offset = step * mma_k + 2 * (lane % 4)`, which is already the col-major pair layout the instruction
+wants. `ldmatrix` would have to reproduce that mapping through a swizzle, and getting it wrong is a silent
+wrong-answer risk for no register saving we need. Read smem with the same indexing and the digest gate stays
+the only check that matters.
+
+**The exact next edit:** (1) add the `k_ring` declaration after `v_tile`; (2) a `stageKSlice(warp, buf, step)`
+inline that issues the warp's 32 `cp.async.cg` instructions; (3) call it for step 0 before the k-loop and
+for `step + 1` inside it, with `cp.async.wait_group 1` + `__syncwarp()` before consuming slot `step & 1`;
+(4) repoint the two fragment loads at the ring. Nothing else moves - tile width, MMA shape and accumulation
+order are untouched, so `3817c4a7752d9132` and `fcb9ded94cf95932` remain the gate.
+
+**Why it was not built here:** it is a new data path in the QK loop with an async-group discipline that has
+to be right the first time (a wrong `wait_group` reads stale shared memory, which the digest would catch
+only after a 2-minute run each attempt), and the remaining budget in this lane does not cover the edit plus
+the two digests plus an arm. Handing it back specified is worth more than a half-applied kernel.
