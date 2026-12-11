@@ -132,13 +132,26 @@ only be a hit on all four slices if it *stays*, and only 3,683 of 6,144 can stay
 6,144 resident slots (17.0 GB of VRAM; 7.4 GB is free after KV and state) or a walk that puts a
 layer's four slices together, which is a change to the pipeline's slice order rather than to supply.
 
-**What is reachable today, and it is a 3.4x cut:** today's 12,752 fills are 18,432 accesses minus
-5,680 hits, because the LRU evicts a resident slab when a *miss* arrives - so residents stop hitting.
-A **static** resident set of 3,683 slabs that is never evicted inside a forward gives 14,732 hits and
-**~3,700 fills; bytes 35.258 -> ~10 GB; span 5.2 s -> ~1.5 s**. The mechanism is `SwapSet`'s fixed
-(`hot`) slots, which are already read in place and never evicted, extended from 480 to the whole pool
-minus a small streaming tail, **with the resident set chosen by accumulated `routed_bits` mass at the
-chunk boundary** - admission on first touch would fill the set with layers 0-2 and be useless by the
-last slice.
+**What is reachable today, and the bound is 1.7x, not 3.4x - my first arithmetic was wrong.** The
+static set holds 3,683 of the 6,144 distinct slabs a rank, and the forward's 18,432 accesses are
+6,144 x **3** (rank 2's own line: 9,216 hits of 18,432), not x 4. So a static, never-evicted set of
+3,683 slabs caps the hits at 3,683 x 3 = **11,049**, which puts the fills at **>= 7,383** - a 1.7x cut
+from 12,752 (bytes 35.258 -> ~20 GB, span 5.2 s -> ~3.0 s). Today's 5,680 hits are what the LRU gets
+instead of 11,049, so the mechanism is still the right one and still the largest supply win available;
+the number it buys is 1.7x and not 3.4x.
 
-That is the next piece: an admission pass at the chunk boundary, not a sizing knob.
+Reaching one fill per distinct slab needs either 6,144 resident slots (17.0 GB of VRAM against 7.4
+free - impossible) **or** a **layer-major** walk that keeps a layer's slices adjacent: a layer's
+working set is 512 x 2.77 MB = **1.4 GB**, which fits VRAM easily, so layer-major would give one load
+per slab *and* larger grouped GEMMs. It interacts with the pipeline's fill term (9,271 ms, 47 % of the
+262 k wall), so it is a separate arm to be priced against that term before anyone changes the order.
+
+**Why the admission pass is not in this commit, stated precisely.** The weight the mass-victim rule
+consumes had to be a **frequency** per slab, and the live counter the provider keeps
+(`TierProvider.routed_bits`) is a **bitmap of distinct experts**, not a mass; the only frequency source
+in the tree is `INFERNO_ROUTE_PROFILE`, a profile file, which the operator's constraint forbids. So the
+change needs a new live per-slab counter plus a re-weight at every chunk boundary plus a default-policy
+flip - three coupled edits on the supply path, none of which I can verify inside this turn's budget,
+and an unverified replacement policy on the shipped path is exactly the kind of change that should not
+be left behind. The mechanism (`SwapSet`'s fixed slots, `setWeights`, the mass victim walk) is in place
+and the remaining work is the counter and the re-weight call.
