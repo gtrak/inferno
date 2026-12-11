@@ -4354,12 +4354,17 @@ pub const Model = struct {
             .{
                 .user = @ptrCast(self),
                 .fill = fillTierSlab,
-                // Only a deployment with an arena has somewhere to put the
-                // second copy; `INFERNO_RESIDENT_GIB=0` therefore never
-                // allocates and never advises, which is the guard the shipped
-                // path depends on. `INFERNO_ARENA_RELEASE=off` is the control
-                // arm for the same mechanism.
-                .release = if (pinned_slabs > 0 and multi.arenaReleaseEnabled())
+                // The release is correct **only when the covering set is
+                // complete**: every slab this rank owns sits in a pinned arena
+                // slot or in a device slot, so a page dropped here is a page
+                // nothing reads again. Coverage is VRAM + DRAM and not DRAM
+                // alone - 2,685 device slabs plus 3,459 arena slabs is 6,144,
+                // the whole tier, while no DRAM budget alone can hold it (63.4
+                // GiB against 57.7 available). A partial covering set keeps its
+                // pages: that is the 8 GiB arm, where releasing turned 53.3 GB
+                // of NVMe into 1,644.7 GB.
+                .release = if (coversTier(pinned_slabs, hot, pool_slots, slab_count) and
+                    multi.arenaReleaseEnabled())
                     releaseTierSlab
                 else
                     null,
@@ -4817,6 +4822,25 @@ pub const Model = struct {
             assert(at < slab_record_max);
         }
         return slab_record_max;
+    }
+
+    /// Whether the covering set holds **every** slab this rank owns: the pinned
+    /// arena's slots plus the device slots (the fixed hot set and the fetch
+    /// pool), against the tier's slab count.
+    ///
+    /// This is the gate on releasing a slab's source pages, and it is why the
+    /// two levels are one mechanism and not two: coverage is VRAM **plus** DRAM.
+    /// A DRAM budget that covers the tier alone cannot exist here (63.4 GiB
+    /// against 57.7 available), and a *partial* covering set that releases its
+    /// pages turns page-cache hits into NVMe reads - measured, 53.3 -> 1,644.7
+    /// GB at 8 GiB - because the pages it dropped are fetched again next chunk.
+    fn coversTier(arena_slots: u32, hot_slots: u32, pool_slots: u32, slab_count: u32) bool {
+        assert(hot_slots <= slab_count);
+        assert(pool_slots <= slab_count);
+        assert(arena_slots <= slab_count);
+
+        const covering = @as(u64, arena_slots) + hot_slots + pool_slots;
+        return covering >= slab_count;
     }
 
     /// Slabs a weight array leaves at zero: the ones the profile never routed.
