@@ -233,3 +233,38 @@ order are untouched, so `3817c4a7752d9132` and `fcb9ded94cf95932` remain the gat
 to be right the first time (a wrong `wait_group` reads stale shared memory, which the digest would catch
 only after a 2-minute run each attempt), and the remaining budget in this lane does not cover the edit plus
 the two digests plus an arm. Handing it back specified is worth more than a half-applied kernel.
+
+## The K ring landed at -6.7 %; the V ring as specified is sized wrong by 8x - here is the corrected spec
+
+**Measured** (rank 3, family arm, mass policy, arena off, 262k): `qsa_attn` **308.09 -> 287.66 ms (-6.7 %)**,
+wall 25,035 ms, `ptxas` **152 registers, 0 spills, 46,912 B smem**, both digests held
+(`fcb9ded94cf95932` x3, `3817c4a7753d9132` x3), 16,384 forward 26.576 -> 22.714 s. Committed `889a138`.
+
+**Why the V ring cannot be `v_ring[warps][2][16][mma_k + 8]`.** K and V differ in one decisive way: each
+warp scores only **its own 16 keys** of K, so a per-warp K ring stages exactly what that warp reads. **PV is
+the other way round** - every warp accumulates over **all 64 keys of the tile**, with `v_dim = dim_base +
+tile_index * 8` and `dim_base = warp * (head_dim / mma_warps)`, so a warp's V slice is **16 keys x 64 dims
+x 2 B = 2,048 B per step**, not `16 x 16 x 2 = 512 B`. The proposed `[16][mma_k + 8]` buffer would hold a
+quarter of one dimension group and read past its end.
+
+**Corrected:** `__shared__ __half v_ring[mma_warps][2][mma_k][mma_warps * mma_dims_per_warp / 8 * 8 + 8]`
+in practice **`[4][2][16][72]` = 16,384 B**, two steps deep per warp, each warp staging keys x its own
+64-dim window (no duplication across warps: the four windows tile the 256 dims). `ldmatrix_x2_trans` reads
+`v_ring[warp][buffer][lane & 15][tile_index * 8]`, so the transposed row layout and the 8-bit-aligned stride
+the instruction needs are preserved.
+
+| | today | with the corrected V ring |
+|---|---:|---:|
+| smem per CTA | 46,912 B | **29,504 B** (v_tile 33,792 out, 16,384 of ring in) |
+| CTAs per SM (100 KB) | 2 | **3** |
+| stalls it removes | - | V staged four steps ahead of PV instead of one tile ahead behind `__syncthreads()` |
+
+**One thing the V ring does not remove:** the per-tile `__syncthreads()` must stay, because it also publishes
+`tile_p` (written by the softmax lanes, read by PV's `ldmatrix_x4`). So the barrier count does not fall - only
+the smem and the wait do. That should be stated before the arm so a small win is not read as a failed idea.
+
+**Bucket re-count after the K ring**, same method as before: MMA 10.9 ms unchanged (the ring moves bytes, not
+maths), loads 37.8 GB unchanged in volume but now issued asynchronously, **stall ~130 ms of the ~147 ms
+layer**, i.e. the K chain was 7 % of the stall rather than most of it. Traffic per CTA-tile is unchanged at
+64 KB, so if the remaining stall is memory it is the **gather's scattered rows** (24.1x compulsory, a
+per-batch union rebuild), not the load instruction.
