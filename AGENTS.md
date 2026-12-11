@@ -82,3 +82,16 @@ Read this before dispatching or executing work.
 24. **When the operator asks what something has to do with the goal, answer with the term's share of
     the wall.** A mechanism worth 0 % of the gap should be named as such and dropped, however
     interesting it is.
+
+## When something you built loses
+
+25. **A mechanism that loses is a bug report about its implementation before it is a verdict about the idea.**
+    Ask what it *duplicated* or *interfered with* before concluding the mechanism cannot pay. Tonight an
+    arena cut exposed fetch 5x (measured: 2,870 -> 575 ms) and still lost the wall, and the correct
+    reading was not "residency is dead" but "the arena holds assembled copies of extents the page
+    cache already holds, so it duplicates RAM and the kernel evicts useful pages at random". The fix
+    was one `posix_fadvise(..., POSIX_FADV_DONTNEED)` per slab, not an abandonment.
+    A negative measurement names a number; the mechanism's fate is a separate judgement.
+26. **Check the accounting before the verdict.** Memory, threads, barriers, caches: if the change
+    allocates, holds, pins or serialises something, work out who else was using it. A regression
+    that appears when you add a resource is usually the resource stealing rather than the idea failing.
