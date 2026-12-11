@@ -268,3 +268,44 @@ maths), loads 37.8 GB unchanged in volume but now issued asynchronously, **stall
 layer**, i.e. the K chain was 7 % of the stall rather than most of it. Traffic per CTA-tile is unchanged at
 64 KB, so if the remaining stall is memory it is the **gather's scattered rows** (24.1x compulsory, a
 per-batch union rebuild), not the load instruction.
+
+## Arm A is blocked by a type conversion, and the barrier arithmetic has one unverified constant
+
+**The V ring cannot use `cp.async`, and the reason is not sizing.** The staged V tile is **converted**, not
+copied: `gathered_v` holds **bf16**, the ring must hold **`__half`**, and the conversion is
+`__floats2half2_rn(__low2float(...), ...)` (`attention.cu:1570-1590`) because PV runs `mma_f16` with P in
+fp16 - bf16 and fp16 are not the same bit layout, so a raw 16-byte async copy would produce garbage. Making
+the ring work needs one of:
+
+1. **P in bf16** so PV runs `mma_bf16` and the ring can hold raw bf16 bytes - but the softmax weights are not
+   exactly representable in bf16, so that is an **arithmetic** change and owes KLD, not a digest;
+2. **a converting loader** (load to a register, convert, store to smem) - which is exactly the synchronous
+   path we have, so nothing is asynchronous and no barrier is removed;
+3. **V staged per warp for the whole tile** - 64 keys x 64 dims x 2 B = 8,192 B a warp, 32,768 B total,
+   indistinguishable from today's 33,792 B (`v_tile`) and no gain.
+
+So the corrected 16,384 B ring is right in *size* and impossible in *type*. **Arm A as specified cannot be
+built without spending KLD**, which contradicts the premise that it is digest-gated. Not built.
+
+**The barrier arithmetic, checked.** 47 tiles x 12,288 CTAs = **577,536 `__syncthreads()` per layer** - that
+figure is right. At the assumed 200 ns of exposed stall each it is 115 ms against a measured stall of ~130 ms,
+which is the appealing part of the story. **The 200 ns is the unverified constant**: a barrier over four warps
+of one CTA usually costs 20-40 ns, and at 200 ns the barriers alone would be 88 % of the layer's stall. If the
+true cost is 30 ns the total is 17 ms and the barrier hypothesis explains 13 % of the stall rather than almost
+all of it. This number decides whether to spend arms on barrier count, and it is measurable - a tile loop with
+the barrier removed and the result ignored would over-count, but `clock64()` around the barrier in a variant
+kernel would not.
+
+**Consequences for the two levers in Arm B, both of which change the gate:**
+- **64 -> 128 keys per tile halves the barriers but is NOT digest-gated.** I established this twice already:
+  the 32-key V tile moved the digest (`77a19a4d3dd473ba`) and `prefill_mma_rows` 32 -> 16 moved it
+  (`30445564e35d6648`) for the same reason - the rescale count changes with the tile sequence. 128-key tiles
+  owe **KLD**.
+- **M=32 is the digest-clean lever** - it does not touch the key tiling, so each row crosses the same tiles in
+  the same order - and it halves the CTA count, i.e. the *total* barrier count, 577,536 -> 288,768. It does
+  **not** cut the union waste (a batch is 32 rows already; two 16-row CTAs and one 32-row CTA do the same
+  arithmetic over the same union), so the earlier 1.47x claim does not apply to it.
+
+**So the digest-clean barrier route is M=32 alone**, and it is the six-edit pass enumerated in
+`supply-and-attention.md` section 5 (second accumulator set at 80 floats/thread, both A halves, the 32-row
+softmax redistribution, doubled masks with four corrections, second PV half, epilogue).
