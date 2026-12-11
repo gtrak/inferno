@@ -4547,12 +4547,30 @@ pub const Model = struct {
         // and the policy follows the route counts **without a re-weight call** -
         // the array it reads is the counter itself.
         if (policy == .mass and std.posix.getenv(route_profile.variable) == null) {
-            tier.swap.setWeights(self.forward_provider.?.mass[0..]);
-            std.debug.print(
-                "loaded: eviction mass installed from the live counter " ++
-                    "({d} slabs)\n",
-                .{self.forward_provider.?.mass.len},
-            );
+            // The live counter is per **rank's own shard** (6,144 slabs under a
+            // layer split), and a weight array has to be one entry per slab of
+            // *this tier's* address space. A replica deployment's tier is the
+            // whole model (24,576), so the two do not line up there: refused as
+            // a policy that cannot be installed, rather than asserting inside
+            // the eviction path (which is how this was found - SIGABRT in
+            // `real_determinism`).
+            if (self.forward_provider.?.mass.len < tier.geometry.slab_count) {
+                std.debug.print(
+                    "loaded: live eviction mass is {d} slabs and this tier's address " ++
+                        "space is {d}; the mass policy needs the per-rank shard, so " ++
+                        "this deployment keeps the LRU\n",
+                    .{ self.forward_provider.?.mass.len, tier.geometry.slab_count },
+                );
+            } else {
+                tier.swap.setWeights(
+                    self.forward_provider.?.mass[0..tier.geometry.slab_count],
+                );
+                std.debug.print(
+                    "loaded: eviction mass installed from the live counter " ++
+                        "({d} slabs)\n",
+                    .{self.forward_provider.?.mass.len},
+                );
+            }
         } else {
             assert(policy != .mass or std.posix.getenv(route_profile.variable) != null);
         }
@@ -5409,8 +5427,14 @@ pub const Model = struct {
         /// beside an address computation. Never reset: the mass is what the
         /// chunk boundary re-weights the victim rule with (`setWeights`), and a
         /// per-forward count would re-learn the same chunk every time.
-        mass: [placement.expert_slabs_per_rank]u32 =
-            [_]u32{0} ** placement.expert_slabs_per_rank,
+        /// Sized by the **widest** tier this process can have - a replica
+        /// deployment's whole model, `layer_count x experts_total` - because the
+        /// index is the slab's address in *this tier's* space, which is 6,144
+        /// under a layer split and 24,576 in replica. Sizing it by the per-rank
+        /// constant indexed past its end in replica (found as
+        /// `index out of bounds: index 6144, len 6144`).
+        mass: [placement.layer_count * placement.experts_total]u32 =
+            [_]u32{0} ** (placement.layer_count * placement.experts_total),
 
         fn init(
             model: *Model,
