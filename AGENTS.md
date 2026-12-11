@@ -95,3 +95,20 @@ Read this before dispatching or executing work.
 26. **Check the accounting before the verdict.** Memory, threads, barriers, caches: if the change
     allocates, holds, pins or serialises something, work out who else was using it. A regression
     that appears when you add a resource is usually the resource stealing rather than the idea failing.
+
+## What can actually win
+
+27. **The win will not come from tuning a similar or worse mechanism than the one the competitor already ships.**
+    Parity-by-tuning is not a thesis. If their mechanism is the same as ours, or better, then matching
+    them by degrees leaves us behind by construction; a 3 % win against a 6.7x gap is noise with a
+    story attached. This was measured all night: residency, arena size, walk, huge pages, eviction
+    policy, prefetch depth and tile tweaks each returned 0-3 %, while the one asymmetric fact on the
+    board is worth 2.3x — **their attention runs scalar FP32 at 86 % of that unit's peak and cannot
+    exceed it; our tensor-core ceiling is 55.73 TF and we reach 4.7 % of it.**
+28. **The thesis must be a mechanism they cannot adopt**, and it must be stated as a falsifiable number
+    before the work starts. "Their design is capped by the unit it chose; ours is not" is a thesis.
+    "We tune our copy of their design harder" is not, and it should be rejected on sight however
+    plausible the narrative sounds.
+29. **A hypothesis is not a result.** Say which one is being reported. When the number arrives, either
+    the thesis cleared its bar or it died on the evidence — never on a story about why the number was
+    unfair.
