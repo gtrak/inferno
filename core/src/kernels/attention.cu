@@ -1541,20 +1541,28 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             queries + (static_cast<long long>(query_row0) * heads + head) * head_dim;
         const __nv_bfloat16* query1 =
             queries + (static_cast<long long>(query_row1) * heads + head) * head_dim;
-        for (int step = 0; step < k_steps; ++step) {
-            const int offset = step * mma_k + 2 * (lane % 4);
-            unsigned int a[4];
-            a[0] = *reinterpret_cast<const unsigned int*>(query0 + offset);
-            a[1] = *reinterpret_cast<const unsigned int*>(query1 + offset);
-            a[2] = *reinterpret_cast<const unsigned int*>(query0 + offset + 8);
-            a[3] = *reinterpret_cast<const unsigned int*>(query1 + offset + 8);
+        // **Software-pipelined, one step deep.** The loop below used to compute
+        // `slot`, load 16 B of K and issue its `mma.sync` on that result, sixteen
+        // times per key tile, so every step waited a full memory latency before
+        // the tensor pipe could start. Static counts put the MMA at 10.9 ms of a
+        // 157 ms layer and the traffic at 15-84 ms, which leaves latency as the
+        // bulk of the time, and eight warps per SM cannot hide it. Loading step
+        // `i+1` into a second fragment (both Q and K are two 16 B loads) before
+        // issuing step `i`'s MMA puts a whole step's work in flight behind each
+        // load. Same values, same accumulation order into `scores` - only the
+        // moment the load is issued changes, so this must be digest-identical.
+        unsigned int a_frag[2][4];
+        unsigned int b_frag[2][2][2];
+        // Step 0's fragments, so the first iteration has a pair to consume.
+        {
+            const int offset = 2 * (lane % 4);
+            a_frag[0][0] = *reinterpret_cast<const unsigned int*>(query0 + offset);
+            a_frag[0][1] = *reinterpret_cast<const unsigned int*>(query1 + offset);
+            a_frag[0][2] = *reinterpret_cast<const unsigned int*>(query0 + offset + 8);
+            a_frag[0][3] = *reinterpret_cast<const unsigned int*>(query1 + offset + 8);
 #pragma unroll
             for (int n_tile = 0; n_tile < 2; ++n_tile) {
-                // B's fragment puts key `n = lane / 4` in this lane, so the
-                // key row differs per lane and only the contraction offset is
-                // uniform across the quad.
-                int slot = tile_first + warp * mma_keys_per_warp +
-                    n_tile * 8 + lane / 4;
+                int slot = tile_first + warp * mma_keys_per_warp + n_tile * 8 + lane / 4;
                 if (slot >= count) {
                     slot = count - 1;
                 }
@@ -1562,11 +1570,43 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
                     slot = 0;
                 }
                 const __nv_bfloat16* key_row = gathered_k +
-                    static_cast<long long>(slot) * key_stride + head_offset;
-                unsigned int b[2];
-                b[0] = *reinterpret_cast<const unsigned int*>(key_row + offset);
-                b[1] = *reinterpret_cast<const unsigned int*>(key_row + offset + 8);
-                mma_bf16(scores[n_tile], a, b);
+                    static_cast<long long>(slot) * key_stride + head_offset + offset;
+                b_frag[0][n_tile][0] = *reinterpret_cast<const unsigned int*>(key_row);
+                b_frag[0][n_tile][1] = *reinterpret_cast<const unsigned int*>(key_row + 8);
+            }
+        }
+        for (int step = 0; step < k_steps; ++step) {
+            const int next = step + 1 < k_steps ? step + 1 : step;
+            const int cur = step & 1;
+            const int pre = next & 1;
+            // Issue next step's loads before this step's MMA: they are in flight
+            // while the tensor pipe works.
+            {
+                const int offset = next * mma_k + 2 * (lane % 4);
+                a_frag[pre][0] = *reinterpret_cast<const unsigned int*>(query0 + offset);
+                a_frag[pre][1] = *reinterpret_cast<const unsigned int*>(query1 + offset);
+                a_frag[pre][2] = *reinterpret_cast<const unsigned int*>(query0 + offset + 8);
+                a_frag[pre][3] = *reinterpret_cast<const unsigned int*>(query1 + offset + 8);
+#pragma unroll
+                for (int n_tile = 0; n_tile < 2; ++n_tile) {
+                    int slot = tile_first + warp * mma_keys_per_warp + n_tile * 8 + lane / 4;
+                    if (slot >= count) {
+                        slot = count - 1;
+                    }
+                    if (slot < 0) {
+                        slot = 0;
+                    }
+                    const __nv_bfloat16* key_row = gathered_k +
+                        static_cast<long long>(slot) * key_stride + head_offset + offset;
+                    b_frag[pre][n_tile][0] =
+                        *reinterpret_cast<const unsigned int*>(key_row);
+                    b_frag[pre][n_tile][1] =
+                        *reinterpret_cast<const unsigned int*>(key_row + 8);
+                }
+            }
+#pragma unroll
+            for (int n_tile = 0; n_tile < 2; ++n_tile) {
+                mma_bf16(scores[n_tile], a_frag[cur], b_frag[cur][n_tile]);
             }
         }
 #pragma unroll
