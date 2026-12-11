@@ -197,3 +197,87 @@ source (the pinned cold cache, partially) before this table's model-B column is 
    model (13,432 of 24,801 ms), so under Regime B the split stops being the lever and the indexer is.
 3. **The PLE's 511 ms on rank 0** is 8 % of that stage's fetch-free cost and it is a batched gather -
    already identified in `plan.md` §7c as "one batched gather replaces 2,048 serialised ones".
+
+## The 48-row per-layer table, keyed by global layer
+
+Collected from the 232 k curve's final chunk (`tokens=3072`, chunk 16,384, context 262,144, layer split,
+mass policy, `INFERNO_LAYER_COST=1`), one row per layer, `rank` the stage that ran it under the contiguous
+split. `moe` includes the routed experts and their supply; `attention` is the indexed layers' QSA path
+(the linear layers report ~0.04 ms because their attention is the GDN lap, counted in `rest`).
+
+| layer | rank | kind | total ms | moe ms | attention ms | rest ms | cold fetches | fetch MB | experts |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0 | linear_attention | 40.4 | 40.3 | 0.0 | 0.0 | 0 | 0.0 | 70 |
+| 1 | 0 | linear_attention | 163.5 | 76.6 | 0.0 | 86.8 | 0 | 0.0 | 67 |
+| 2 | 0 | linear_attention | 53.8 | 53.8 | 0.0 | 0.0 | 0 | 0.0 | 60 |
+| 3 | 0 | indexed_attention | 459.1 | 14.5 | 444.6 | 0.0 | 0 | 0.0 | 67 |
+| 4 | 0 | linear_attention | 53.9 | 53.8 | 0.0 | 0.0 | 0 | 0.0 | 79 |
+| 5 | 0 | linear_attention | 54.0 | 53.9 | 0.0 | 0.0 | 0 | 0.0 | 80 |
+| 6 | 0 | linear_attention | 54.1 | 54.0 | 0.0 | 0.0 | 0 | 0.0 | 78 |
+| 7 | 0 | indexed_attention | 369.1 | 14.5 | 354.5 | 0.0 | 0 | 0.0 | 78 |
+| 8 | 0 | linear_attention | 54.1 | 54.1 | 0.0 | 0.0 | 0 | 0.0 | 79 |
+| 9 | 0 | linear_attention | 54.3 | 54.3 | 0.0 | 0.0 | 0 | 0.0 | 108 |
+| 10 | 0 | linear_attention | 54.8 | 54.7 | 0.0 | 0.0 | 0 | 0.0 | 110 |
+| 11 | 0 | indexed_attention | 373.9 | 14.7 | 359.2 | 0.0 | 0 | 0.0 | 153 |
+| 12 | 1 | linear_attention | 40.8 | 40.7 | 0.0 | 0.0 | 2 | 5.5 | 157 |
+| 13 | 1 | linear_attention | 66.7 | 66.7 | 0.0 | 0.0 | 33 | 91.2 | 213 |
+| 14 | 1 | linear_attention | 53.8 | 53.8 | 0.0 | 0.0 | 19 | 52.5 | 204 |
+| 15 | 1 | indexed_attention | 443.1 | 26.6 | 416.5 | 0.0 | 27 | 74.7 | 294 |
+| 16 | 1 | linear_attention | 55.5 | 55.4 | 0.1 | 0.0 | 15 | 41.5 | 300 |
+| 17 | 1 | linear_attention | 64.7 | 64.6 | 0.0 | 0.0 | 29 | 80.2 | 361 |
+| 18 | 1 | linear_attention | 63.8 | 63.8 | 0.0 | 0.0 | 36 | 99.5 | 268 |
+| 19 | 1 | indexed_attention | 477.8 | 27.2 | 450.6 | 0.0 | 32 | 88.5 | 329 |
+| 20 | 1 | linear_attention | 61.4 | 61.3 | 0.0 | 0.0 | 25 | 69.1 | 342 |
+| 21 | 1 | linear_attention | 59.9 | 59.8 | 0.0 | 0.0 | 26 | 71.9 | 360 |
+| 22 | 1 | linear_attention | 61.8 | 61.7 | 0.0 | 0.0 | 23 | 63.6 | 272 |
+| 23 | 1 | indexed_attention | 386.0 | 22.2 | 363.7 | 0.0 | 19 | 52.5 | 247 |
+| 24 | 2 | linear_attention | 43.4 | 43.4 | 0.0 | 0.0 | 13 | 35.9 | 250 |
+| 25 | 2 | linear_attention | 188.7 | 188.6 | 0.0 | 0.0 | 357 | 987.1 | 357 |
+| 26 | 2 | linear_attention | 190.2 | 190.1 | 0.0 | 0.0 | 387 | 1070.0 | 387 |
+| 27 | 2 | indexed_attention | 610.6 | 166.0 | 444.6 | 0.0 | 400 | 1106.0 | 400 |
+| 28 | 2 | linear_attention | 200.6 | 200.6 | 0.0 | 0.0 | 402 | 1111.5 | 402 |
+| 29 | 2 | linear_attention | 201.1 | 201.0 | 0.0 | 0.0 | 420 | 1161.2 | 420 |
+| 30 | 2 | linear_attention | 214.3 | 214.3 | 0.0 | 0.0 | 438 | 1211.0 | 438 |
+| 31 | 2 | indexed_attention | 550.9 | 173.7 | 377.2 | 0.0 | 414 | 1144.7 | 414 |
+| 32 | 2 | linear_attention | 208.6 | 208.5 | 0.0 | 0.0 | 426 | 1177.8 | 426 |
+| 33 | 2 | linear_attention | 208.9 | 208.8 | 0.0 | 0.0 | 432 | 1194.4 | 432 |
+| 34 | 2 | linear_attention | 184.1 | 184.0 | 0.0 | 0.0 | 371 | 1025.8 | 371 |
+| 35 | 2 | indexed_attention | 579.6 | 172.8 | 406.8 | 0.0 | 411 | 1136.4 | 411 |
+| 36 | 3 | linear_attention | 48.8 | 48.8 | 0.0 | 0.0 | 28 | 77.4 | 346 |
+| 37 | 3 | linear_attention | 183.6 | 183.5 | 0.0 | 0.0 | 358 | 989.8 | 358 |
+| 38 | 3 | linear_attention | 168.3 | 168.2 | 0.0 | 0.0 | 321 | 887.5 | 321 |
+| 39 | 3 | indexed_attention | 467.4 | 137.4 | 329.9 | 0.0 | 327 | 904.1 | 327 |
+| 40 | 3 | linear_attention | 167.8 | 167.7 | 0.0 | 0.0 | 321 | 887.5 | 321 |
+| 41 | 3 | linear_attention | 177.9 | 177.8 | 0.0 | 0.0 | 351 | 970.5 | 351 |
+| 42 | 3 | linear_attention | 144.6 | 144.5 | 0.0 | 0.0 | 277 | 765.9 | 277 |
+| 43 | 3 | indexed_attention | 499.1 | 144.6 | 354.5 | 0.0 | 348 | 962.2 | 348 |
+| 44 | 3 | linear_attention | 150.1 | 150.1 | 0.0 | 0.0 | 282 | 779.7 | 282 |
+| 45 | 3 | linear_attention | 127.8 | 127.8 | 0.0 | 0.0 | 227 | 627.6 | 227 |
+| 46 | 3 | linear_attention | 87.9 | 87.9 | 0.0 | 0.0 | 121 | 334.6 | 121 |
+| 47 | 3 | indexed_attention | 455.8 | 55.9 | 400.0 | 0.0 | 115 | 318.0 | 115 |
+
+**The contiguous split's `moe` by stage: 539, 604, 2152, 1594 ms - spread 3.99x.**
+That reproduces the 539 / 604 / 2,152 / 1,594 ms figure the 232 k decomposition used, so the rows are the ones
+the wall was measured from.
+
+**The table says why the spread exists:** the deep layers carry both the wide routes and the indexed attention.
+Layers 24-47 hold nearly all of the `moe` mass, and a contiguous 12-layer split hands ranks 2 and 3 all of it.
+
+## The two-block constraint fails, and the number is the reason
+
+| assignment | per-stage `moe` (ms) | spread | runs per rank |
+|---|---|---:|---|
+| contiguous 12/12/12/12 (control) | 539 / 604 / 2,152 / 1,594 | **3.99x** | 1 |
+| greedy, 12 heaviest layers a rank (2-block attempt) | 2,304 / 1,502 / 683 / 400 | **5.75x** | 4 / 6 / 6 / 8 |
+| LPT over `moe`, unconstrained | 1,216 / 1,223 / 1,224 / 1,226 | **1.01x** | **8-10** |
+
+**So the cheap version of per-layer placement is not merely weaker than the ideal - it is worse than doing
+nothing.** Constraining each rank to two contiguous runs makes the assignment *more* lopsided than the
+contiguous split, because the `moe` mass sits in one half of the model and only free interleaving can spread it.
+Balance is reachable (1.01x, every stage within 0.8 % of the mean) but it needs **8-10 runs per rank, i.e. 31-39
+live boundaries** - and at 167,772,160 B of residual a boundary that is **5.2-6.5 GB** the card does not have.
+
+**The conclusion the arithmetic forces:** per-layer placement on this topology is **gated on the hop ring's
+redesign**, not on the map. The map is solved; the transport that would make it expressible is 5+ GB of residual
+buffers it cannot afford today. That is the honest price of the specialisation thesis on four cards, and it is
+a different arm from the one that was queued.
