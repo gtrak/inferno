@@ -414,3 +414,31 @@ narrows from 3.5x to 1.75x. That is the honest expectation: **up to ~50 ms if th
 to ~8 ms of barriers plus whatever latency the shorter grid exposes if they are L2-served**, and the arm is
 what distinguishes them. It remains digest-clean (per-row rescale sequence and per-tile sequence both
 unchanged) and it is **not** a union-waste fix - 606 GFLOP stays 606 GFLOP.
+
+## ILP, counted: PV already has 8 independent chains, QK has 2, and that is the asymmetry
+
+Arm 2 asks to interleave independent accumulator chains so the tensor pipe never drains a chain. **PV
+already does this and QK structurally cannot**, and the counts say so without an arm:
+
+| | chains per warp | where |
+|---|---:|---|
+| PV | **8** | `#pragma unroll` over `mma_dim_tiles` (8) with 8 separate `accumulator[tile_index]`s, all reading the same `a` and different `b` (`attention.cu`, the P V block) |
+| QK | **2** | `scores[2][4]`: two n-tiles, each a **16-step dependent chain** over `k_steps = head_dim / mma_k` |
+
+Eight independent MMAs at a four-cycle issue interval cover ~32 cycles, which is an MMA's latency - PV is not
+the starved loop. **QK is: two chains, each 16 steps deep, so at most two MMAs are in flight against a
+sixteen-deep dependency.** Reissuing the QK MMAs in rotation is not available - there are only two to rotate.
+The lever that widens it is *more n-tiles per warp*, i.e. a warp owning more than 16 keys, and that is the same
+edit as M=32 / 64 keys per warp, not a rescheduling.
+
+**So Arm 2 as specified is already satisfied in PV and unavailable in QK.** Recorded rather than built, and it
+narrows the queue: the ILP route and the M route are the same route.
+
+**Method note (record, at the orchestrator's request):** the earlier V-slice arm refuted **nothing** about warp
+starvation, because it raised occupancy **and** added 6 barriers per key tile - two variables, the same error
+as the one-step prefetch arm (which changed depth and register pressure together). **Isolation over
+cleverness.** Two further instances of the same discipline paid off tonight because they needed no arm at all:
+the barrier constant came out of the V-slice differential (28 ns), and the union/waste figures came out of
+constants already in the config. **A queued arm whose premise can be settled by counting instructions should be
+settled that way first** - three of the last four arms were retired that way, and each retirement was worth
+more than the arm it replaced.
