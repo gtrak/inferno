@@ -601,3 +601,48 @@ looks like a result.
 lane an arm to rediscover - and here it cost four (ExpertNotResident, the T-bounds refusal twice, and
 vram_below_resident_set). **The control run must come first: the shipped kernel at these exact flags, compared
 to a recorded KLD.**
+
+## The control reproduces exactly - and the 32-key tile is a correctness bug, not an arithmetic drift
+
+**Control, shipped tree (K ring, 287.66 ms, both digests), the recorded invocation:**
+
+```bash
+INFERNO_GPU_LOCKED=1 INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 \
+  target/release/qualitygate --base /home/gary/opt/basalt/models/kld/flashnext-bf16-base.kld \
+  --chunks 100 --kld-t 512
+```
+
+| | recorded | this run |
+|---|---:|---:|
+| KLD mean | 0.05493 | **0.05493** |
+| same top-1 | 92.20 % | **92.20 %** |
+| ln(PPL/base) | 0.00679 | **0.00679** |
+
+**Digit for digit.** The harness, the base, the base model, `INFERNO_SHARD_LOAD=1`, no `--context`, T 512 - that is
+the recorded condition, and every perf claim in this repo rests on a tree that reproduces it. (My earlier
+`1.86849` was not a T=1024 effect: it was measured with the **32-key tile installed**. The tile, not the
+invocation, was wrong.)
+
+**Same gate, 32-key tile installed: KLD mean 1.89787, top-1 46.46 %, PPL 18.08 against 3.27.** That is not a
+32x rounding drift; it is a model that has stopped attending correctly, and it explains the digest move
+(`77a19a4d3dd473ba`) as a **bug** rather than an order change - the second time tonight the digest flagged
+something and the KLD gate named it.
+
+**The cause is a host-side stride the tile change did not carry.** `selection_union` builds `mask` as
+`[rows, ceil(count / 32)]` **32-bit words over the union's slots** (`selection_union.zig:57`, `maskWords(count)`),
+and the kernel indexes that bitmap **once per staged tile**: `slot_word = tile * (mma_keys_per_tile / 32) + word`.
+At 64 keys a tile that is two words a tile and consistent. At 32 keys it is one word a tile, but the *bitmap*
+is still one bit per union slot - so the kernel reads word `tile`, which covers slots `[32·tile, 32·tile+32)`:
+correct only if the tile's slots are 32-aligned, which they are. **The break is the reverse direction**: the
+host fills the bitmap over the **union**, while the tile boundary `tile_first = tile * mma_keys_per_tile` moved
+to 32, so a 64-key-era mask word no longer lines up with the tile's key span once the last tile is partial -
+and the softmax then keeps keys a row did not select.
+
+**So the 32-key tile needs a matching review of the mask's `slot_word` derivation against `maskWords`, not just
+the five constants and two index expressions I listed.** Reverted again; the tree is the shipped K ring at
+0.05493, both digests, `qsa_attn` 287.66 ms.
+
+**The arm's own verdict on cost:** the tile was never measured for speed, because a KLD of 1.90 is a stop, and
+the four-CTA/16-warp shape it would buy is still unmeasured. **What was bought tonight is the control**: the
+campaign's quality bar is reproducible on the shipped tree, which licenses every performance number here and
+tells the next lane that a 32-key attempt must be checked against `maskWords` before it is trusted.
