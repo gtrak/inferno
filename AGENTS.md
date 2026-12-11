@@ -137,3 +137,21 @@ Read this before dispatching or executing work.
 34. **That thesis is falsifiable too:** the gain from per-layer placement/residency/precision must be separable
     from, and larger than, the gain of any single kernel change. Report both numbers separately or the whole
     claim collapses into "we wrote a faster kernel".
+
+35. **The option space is wider than one idea: the class is "decisions whose unit is smaller than the engine's".**
+    A general engine fixes one split, one residency budget, one precision pack, one chunk, one kernel per
+    family, one request at a time. Anything that moves a decision to a finer unit - a layer, a layer class,
+    a request, a family - is a mechanism it cannot express, and that class is where the reason to exist lives.
+    The axes with measured motivation on this box:
+      - **placement**: route width varies 2.4x with depth (62-176 -> 317-469 experts), 12 indexed layers are
+        56 % of compute, PLE is 511 ms on one rank. Single-session safe.
+      - **scheduling**: 47 % of the single-chunk wall is idle device time (9,271 ms of fill) against the
+        competitor's ~490 ms. Filling that with independent work is the largest idle resource on the box - but
+        it is concurrency, which the operator withdrew as an objective because the expert working set degrades
+        under it. Do not treat it as available without asking.
+      - **partitioning**: every rank reads its full KV slice for the 12 indexed layers (56 % of compute).
+        Sequence-parallel for those layers only, layer-parallel for the rest, divides traffic on the dominant
+        family. Single-session safe.
+      - **precision per layer within a quality budget**: two-term fp4 is measured at 400 TF and 0.85 % error,
+        and our KLD margin is 0.00053, so a per-layer allocation buys compute where it costs least quality.
+    Do not pick one of these and call it "the thesis"; report which is being tested.
