@@ -131,3 +131,34 @@ no prefetch. Nothing is in flight behind it. That is also why raising occupancy 
 helped. **The fix is to make the loads asynchronous - double-buffer K so step i+1's loads are in flight
 while step i's `mma.sync` runs - and to remove the 4-lane quad's redundant 16 B reads, not to widen the
 softmax or build the gather.**
+
+## Prefetch depth: one step is worse, four steps spill. The depth has to be in shared memory.
+
+Measured per your extraction at rank 3, `qsa_attn`: **no prefetch 308.09 ms, one-step register prefetch
+326.26 ms (+5.9 %)**, while the 16,384 determinism forward improved (26.576 -> 23.549 s) - the two disagree
+because the union path is engaged only at a large `past`, which is where the family number was taken; the
+family number is the one that counts.
+
+**Four-deep register prefetch, built and measured at the compiler: `ptxas` reports 173 registers and a
+128-byte stack frame** - the rotating `a_frag[4][4]` / `b_frag[4][2][2]` is indexed by `step % qk_ahead`,
+which is a runtime index, so the fragments are demoted to local memory. That is the failure mode that
+loses more than occupancy buys, and it is now known rather than suspected. Reverted; the tree is back to
+the no-prefetch kernel (`db6540e`), which is the best measured shape.
+
+**What this leaves, in one line each:**
+- **Register prefetch cannot carry depth.** Two buffers survive at 51 registers and lose 5.9 %; four spill.
+  Depth must live where it cannot spill, i.e. `cp.async` into shared memory with a 4-deep commit/wait
+  group, the pattern `moe.cu` uses.
+- **That restructure is not a patch.** K's B fragments would come from shared memory via `ldmatrix`
+  instead of registers, which changes the QK loop's whole data path, and a 4-deep ring of 64-key tiles is
+  4 x 32 KB - impossible at 40,768 B of smem per CTA. A ring of k-steps (64 keys x 16 dims x 2 B = 2 KB
+  a step, 8 KB for four) fits, but the loader has to write in the swizzled layout `ldmatrix` expects and
+  that is a new kernel path, not an edit.
+- **If latency is not the answer at all**, the counts say where to look: 37.8 GB per layer against 157.3 MB
+  compulsory, 24.1x, with a 6.1 MB per-batch working set. That is the head-slice reuse question, and the
+  cheap scheduling version of it - all 12 heads of one kv_head against one K/V slice before moving on -
+  is *already* what the launch does (grid.x is the head, so the 24 heads of an m-tile run consecutively and
+  12 of them share a kv_head), which weakens that candidate: the reuse is already being offered to L2.
+- **And if it is throughput**, the 606 GFLOP against 413 GFLOP of real work is the next 1.47x, which is
+  M=32 for the reason the counts now support: more rows per CTA multiplies each loaded slot by more
+  selected rows, so the union's masked-out third shrinks.
