@@ -523,3 +523,23 @@ and the enumeration was wrong to assume the softmax state was stateless across r
 `float row_max; float row_total;` to **`float row_max[2]; float row_total[2];`** initialised before the tile
 loop and indexed by `soft_pass` in the max, the correction, the running-sum update and the final
 normalisation. That is the only line of the original design that was wrong.
+
+## M=32 is digest-clean and 17 % SLOWER: QK chain starvation is refuted
+
+| | K ring (shipped) | M=32 |
+|---|---:|---:|
+| `qsa_attn`, rank 3 | **287.66 ms** | **336.39 ms** |
+| QK chains per warp | 2 | **4** |
+| CTAs / layer | 12,288 | 6,144 |
+| `ptxas` | 152 regs, 0 spills, 46,912 B | **222 regs, 0 spills, 47,488 B** |
+| CTAs/SM | 2 | 2 |
+| digests | held | **held** (`fcb9ded94cf95932` x3, `3817c4a7752d9132` x3) |
+
+**More rows *is* digest-safe once the carried softmax state is per row** (`row_max[2]` / `row_total[2]` indexed
+by the pass, with the reduction tree held at eight threads a row) - so the earlier digest move was the state
+bug alone, and that is now established rather than assumed.
+
+**And the arm refutes the hypothesis it was built to test.** Doubling the QK independent chains from two to four
+made the family **17 % slower**, because M=32 also costs the two-pass softmax, doubled masks, four rescale
+corrections and 70 more registers. QK chain starvation was not the ~100 ms. **Reverted whole.** The KLD route
+stays closed for anything that moves the tile sequence, and no KLD was spent.
