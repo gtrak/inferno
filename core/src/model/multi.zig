@@ -508,6 +508,25 @@ pub fn residentSlabsFor(
 /// a different number and must change this constant rather than add a knob.
 pub const slab_fill_workers_max: u32 = 4;
 pub const slab_fill_workers: u32 = 3;
+
+/// `INFERNO_SLAB_FILL_WORKERS`: how many assembler workers this rank runs, 0
+/// meaning "assemble on the calling thread". Unset is the shipped
+/// `slab_fill_workers`; the flag exists so the concurrent assembler and the
+/// serial one can be measured on the same tree, because a speed-up nobody
+/// isolated is a speed-up nobody can attribute. A count past
+/// `slab_fill_workers_max` is a refusal.
+pub fn slabFillWorkerRequest() error{SlabFillWorkersInvalid}!u32 {
+    const text = std.posix.getenv("INFERNO_SLAB_FILL_WORKERS") orelse
+        return slab_fill_workers;
+    const value = std.fmt.parseInt(u32, text, 10) catch
+        return error.SlabFillWorkersInvalid;
+    if (value > slab_fill_workers_max) {
+        return error.SlabFillWorkersInvalid;
+    } else {
+        assert(value <= slab_fill_workers_max);
+    }
+    return value;
+}
 /// Slabs one fill window reserves before it dispatches: bounded so the pool's
 /// scratch is a fixed array rather than an allocation, and wide enough to cover
 /// a stream's 64-slab issue and a demand batch in one window.
@@ -3083,16 +3102,22 @@ pub const ExpertTier = struct {
             // refusal: the cache's own `prefill` fills serially when there is
             // no pool, which is the path every number before this one took, so
             // a box out of threads loses the speed-up and not the forwards.
-            tier.fill_pool = SlabFillPool.create(
-                allocator,
-                slab_fill_workers,
-            ) catch |err| blk: {
-                std.log.warn(
-                    "tier: slab fill pool unavailable ({s}); assembling serially",
-                    .{@errorName(err)},
-                );
-                break :blk null;
-            };
+            // `INFERNO_SLAB_FILL_WORKERS=0` asks for that path on purpose.
+            const workers = try slabFillWorkerRequest();
+            if (workers == 0) {
+                assert(tier.fill_pool == null);
+            } else {
+                tier.fill_pool = SlabFillPool.create(
+                    allocator,
+                    workers,
+                ) catch |err| blk: {
+                    std.log.warn(
+                        "tier: slab fill pool unavailable ({s}); assembling serially",
+                        .{@errorName(err)},
+                    );
+                    break :blk null;
+                };
+            }
         } else {
             assert(tier.cache == null);
             assert(tier.fill_pool == null);
@@ -3161,6 +3186,11 @@ pub const ExpertTier = struct {
         // Same reason: a tier built as `undefined` reads as `Some` here, and an
         // unset cache tag would have `deinit` free an allocation nobody made.
         tier.cache = null;
+        // And the assembler pool for the same reason: `initOnArena` reads this
+        // tag before it decides whether to create one, and a tier built as
+        // `undefined` asserts on poison (`initOn`, which never has a pool, sets
+        // it at its own call site).
+        tier.fill_pool = null;
 
         tier.fetch_bytes = 0;
         tier.writeback_bytes = 0;
