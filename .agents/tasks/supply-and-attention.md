@@ -170,3 +170,43 @@ is set by the selection's overlap and is a property of the model's attention, no
 2x accumulator set is not a change to land without building, digesting and reading `ptxas` — and the
 digest is the gate that just caught the V tile in two minutes. It is written down in the form above so
 the next lane can do it in one pass rather than rediscovering the coupling.
+
+## 6. Sort the query rows by selection key: the plan, its real cost, and the one correction to §5
+
+**Correction first:** the batch is **32 rows**, not 16 - `attention.zig`'s `prefill_mma_rows = 32` and the
+kernel's `mma_rows = 16` is the m-tile *inside* a 32-row batched launch (a batch spans two m-tiles). So the
+union is built over **32** rows' selection lists (`exec.zig`'s `union_selected`, sized by
+`prefill_mma_rows`), and the spread between sixteen disjoint 2,048-slot sets and an overlapping batch is
+the same argument at 32. That makes the sort *more* valuable, not less: there are 32 chances to find overlap
+instead of 16.
+
+**Where the sort has to live, and why the naive version is unaffordable.** The kernel reads
+`queries[(row * heads + head) * head_dim]` and writes `out[...]` from `row_base`, where `row_base` comes
+from the grid - so changing *which rows share a batch* means either (a) a per-batch Q staging buffer, or
+(b) a permutation applied to the layer's whole row space. (a) is 32 rows x 24 heads x 256 dims x 2 B =
+**393 KB per batch**, times 512 batches = **201 MB per layer**, which is the full Q tensor and therefore no
+saving at all. (b) is the same 201 MB but paid **once per layer** instead of once per batch - a gather of Q
+into permuted order plus a scatter of the output back, ~400 MB of device traffic per layer, about
+**1 ms per layer / 48 ms per forward** at the measured rate. Against a `qsa_attn` that is 7,551 ms and
+whose cost is linear in union width, one forward's 48 ms buys back any union reduction above **0.6 %**.
+
+**The plan (b), in order:**
+1. Per layer, after the selection lists exist, compute a compact key per row: the **minimum selected
+   slot** (one `min` over 2,048 `i32`) - cheap, monotone with locality, and stable for a radix sort. If the
+   selection is contiguous-ish, min-slot alone groups rows well; if it is diffuse, the bitmap's first word
+   is the better key and costs one read.
+2. Sort 16,384 keys host-side (a counting/radix pass on a small range) -> `perm[rows]`, ~1 ms.
+3. Gather Q into `q_sorted[i] = q[perm[i]]` and set the batch boundaries over sorted order, so each batch's
+   32 rows are neighbours in key space.
+4. Scatter `out[perm[i]] = out_sorted[i]` - or, cheaper, write through `perm` in the epilogue.
+5. Report **mean and p90 union width per 32-row batch before and after** (`gathered.count` on the current
+   union build), which is the mechanism and moves even when the wall does not.
+
+**Digest safety:** a row's accumulation depends only on its own selected set and its key-tile order, both
+unchanged; only the CTA that runs it changes. So `3817c4a7752d9132` and `fcb9ded94cf95932` must hold, and a
+move is a refutation worth more than the win.
+
+**Not implemented this turn:** it needs a sort, a Q gather, an output scatter and two digest runs, and the
+selection key's quality is the whole bet - if the model's attention is diffuse the union barely moves. The
+probe that decides it (mean/p90 union width on today's batches) is one field in the existing union build and
+should be measured *before* the sort is built, because it costs one line and the sort costs a hundred.
