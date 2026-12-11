@@ -52,3 +52,48 @@ flat to +-5 %, which points at the *selection's shape* (the union's slot count) 
 tiling. A one-line probe at `attendUnion` (the `gathered.count` it already computes, and the per-row
 selection lengths) answers it in one arm: if the ratio is ~9x, the fix is packing queries per selected
 block, not the tile; if it is ~1x, the tile above is the whole answer.
+
+## 3. Attention's budget, computed from the kernel (no arm run)
+
+**The kernel is not bandwidth-bound, and that changes the first move.** Per (16-query tile, 64-key
+tile) the CTA reads 64 x 256 x 2 B of K plus the same of V = 64 KB for 1.05 MFLOP. Over a 2,048-slot
+selection that is 2 MB per query tile, so one indexed layer at a 16,384-token chunk moves
+24 heads x 1,024 query tiles x 2 MB = **~49 GB**, which at this box's 448 GB/s link would take 110 ms.
+The family table says `qsa_attn` is **629 ms per indexed layer** (7,551 ms over 12), so the kernel runs at
+**~78 GB/s = 17 % of the link**. It is not bandwidth-bound; it is **issue/latency-bound**, and the
+occupancy arithmetic says why: 40,768 B of shared memory per CTA with 128 threads is **2 CTAs, 8 warps,
+of 48 warp slots per SM** - ~17 % occupancy - and there is nothing behind a stall.
+
+**Current shared-memory budget (measured from the source, `attention.cu`'s constants):**
+
+| buffer | bytes |
+|---|---:|
+| `v_tile` 64 x 264 half (V staged per key tile) | 33,792 |
+| `tile_scores` 16 x 64 float | 4,096 |
+| `tile_p` 16 x 72 half | 2,304 |
+| `tile_key` 64 int | 256 |
+| `tile_mask` 16 x 2 uint | 128 |
+| row_position, running_sum, row_correction | 192 |
+| **total per CTA** | **40,768** |
+
+Per thread: `accumulator[8][4]` = 32 floats, `scores[2][4]` = 8, plus the online-softmax scalars.
+
+**Two tile shapes that fit, with their numbers:**
+
+| shape | smem/CTA | accum regs/thread | CTAs/SM at 100 KB | warps/SM | K+V traffic vs today |
+|---|---:|---:|---:|---:|---:|
+| today: M=16, K-tile 64 | 40,768 B | 40 | 2 | 8 | 1.0x |
+| **V tile 64 -> 32** (M=16) | **23,872 B** | 40 | **4** | **16** | 1.0x (transitions 2x) |
+| M=32, K-tile 64 | 47,232 B | 80 | 2 | 8 | **0.5x** |
+| **M=32, V tile 32** | **30,336 B** | 80 | **3** | **12** | **0.5x** |
+
+**Which one to try first, and why it is the opposite of the brief's order.** Halving V's staged tile
+costs nothing but transitions and takes occupancy from 8 to **16 warps/SM** on a kernel that is at 17 %
+of its link - that is the lever that matches the diagnosis. Doubling M halves K+V traffic, which we are
+*not* limited by, and it doubles the accumulators to 80 floats/thread (registers, not smem, become the
+bind). The combination (M=32, V=32) is the one worth building second: 12 warps/SM *and* half the traffic.
+
+Byte-identity: **both shapes are per-row order-preserving** - a query row still accumulates over the same
+key tiles in the same order, and the online softmax sequence per row is unchanged - so the stronger claim
+applies and digest equality is the gate, not KLD. If a shape changes the *key-tile order* (it does not,
+by construction), KLD would be owed instead.
