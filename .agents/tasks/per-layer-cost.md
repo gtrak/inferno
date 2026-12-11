@@ -321,3 +321,39 @@ leg, not a slow run.
 `depth`/walk); (2) reduce the allocation to slice size and re-run the **contiguous control** - the digest must
 hold and the wall must not move, which proves the reduction is free; (3) only then apply the LPT map with 8-10
 runs a rank and measure the spread, hop wait, `hop: hand-off copy`, wall chunk and the 232 k average against 591.
+
+## Correction, and it reverses the previous section: the residual is ALREADY one slice - placement costs 6.54 GB
+
+Step 1's answer, in one line: **the residual is written and sized per walk slice already** -
+`state.zig:370-379` says `hyper` is "the multi-stream residual **of the slice being walked**, which is
+`hyper_ring[slice % hop_depth]`", and `attachStage` (`exec.zig:3148`) requires every slot to hold
+`tokens_max x hyper_size x 4 B`.
+
+**That number is a slice, not a chunk, and my previous section had it wrong by 4x in the other direction:**
+
+```
+hyper_size() = hc_count x hidden = 4 x 2,560 = 10,240   (fixtures.zig:265)
+tokens_max   = 4,096                                    (the walk, not the 16,384 chunk)
+4,096 x 10,240 x 4 = 167,772,160 B  = one slice's residual, exactly the load line's figure
+```
+
+The coincidence that misled me: `16,384 x 5,120 x 2` equals the same 167,772,160, so a chunk-shaped reading
+reproduces the number and looks confirmed. It is not - `hyper_size` is **10,240**, not 5,120, and `tokens_max`
+is **4,096**, not 16,384. **167,772,160 B is already the minimal slice-sized residual**, so:
+
+| boundaries | residual at one slice a boundary |
+|---:|---:|
+| 4 (contiguous today) | 0.67 GB |
+| 39 (LPT map, 8-10 runs a rank) | **6.54 GB** |
+
+**So there is nothing to reduce, and placement is not affordable as stated.** The earlier "1.64 GB, ~410 MB a
+card" section is superseded by this one; the 5+ GB figure was right and my 4x "correction" was wrong.
+
+**What that means for the ring, precisely.** The ring holds one slice in flight per boundary and a boundary
+needs one buffer at 167,772,160 B, so cost scales with *boundaries*, not with depth. Cutting the boundary count
+is the only lever that does not need a new transport: **a map that keeps each rank to 2-3 runs** gives 11-15
+boundaries = **1.8-2.5 GB**, which fits - and the two-block arithmetic earlier showed a naive 12-heaviest
+assignment spreads *worse* than contiguous (5.75x vs 3.99x). But that search was greedy and unconstrained in
+shape: with three runs a rank (11 boundaries, 1.8 GB) a proper search may well beat 3.99x, and **that is now the
+cheapest live arm** - a pure host-side assignment search against the 48-row table, no kernel, no ring, no
+residual change, priced at 1.8 GB.
