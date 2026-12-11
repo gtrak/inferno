@@ -97,3 +97,35 @@ Byte-identity: **both shapes are per-row order-preserving** - a query row still 
 key tiles in the same order, and the online softmax sequence per row is unchanged - so the stronger claim
 applies and digest equality is the gate, not KLD. If a shape changes the *key-tile order* (it does not,
 by construction), KLD would be owed instead.
+
+## 4. The V tile 64 -> 32 was built, measured, and REVERTED: it is not order-preserving
+
+Implemented (smem 40,768 -> 23,872 B, `mma_keys_per_tile` 32, one 8-key n-tile per warp, one mask
+word per tile), built clean, and the digest **moved**:
+
+```
+4,096 tokens, three forwards:  ROW-DIGEST 77a19a4d3dd473ba   (recorded: fcb9ded94cf95932)
+```
+
+Stable across three runs, so it is a deterministic arithmetic difference and not a race — and it is a
+**stop-and-report correctness finding**, not a tolerance: rule 19 says a digest that moves is a finding,
+and the stronger claim I made in §3 ("both shapes are per-row order-preserving") **is wrong**.
+
+**Why, exactly:** the online softmax rescales the accumulator once per *tile*
+(`row_max`/`correction`/`running_sum`). A 32-key tile performs **twice as many rescale steps** per query
+row as a 64-key tile, each with an `expf` and a multiply. The result is mathematically equivalent and
+numerically different — the rounding of every rescale lands in the accumulator. So *any* change to
+`mma_keys_per_tile` is an arithmetic change, and **every tile arm owes KLD <= 0.05568**, not a digest.
+The same is true of any change that alters how many softmax tiles a row crosses (a wider M tile is fine
+only because it does not change the *key* tiling — that is why M=32 remains the digest-safe lever).
+
+**What was measured before the revert** (worth keeping, because it prices the next attempt): the build
+and all three forwards ran, at 24.0 / 14.2 / 9.3 s for 4,096 tokens against 24.9 / 14.7 / 9.1 s on the
+64-key tile — i.e. **no visible win at this size**, on a shape whose attention is a small share of the
+wall. The `qsa_attn` family sum and achieved GB/s were not taken: with a moved digest the arm is not a
+performance result until KLD licenses it, and taking the wall first would have been the wrong order.
+
+**So the attention line's next step is a KLD-gated arm, not a digest-gated one**, and the first candidate
+should be the one that is still digest-safe: **M=32 at the unchanged 64-key tile** (0.5x traffic, no
+change in the softmax's tile sequence). If that wins, the 32-key tile can be priced *on top of it* with
+KLD, and its 13.5-minute gate applies once.
