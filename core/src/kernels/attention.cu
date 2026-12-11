@@ -1407,7 +1407,17 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     int* violations) {
     __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
     __shared__ __half tile_p[mma_rows][mma_p_row_elements];
-    __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
+    // **16 keys of V, not 64.** The staged V tile was 33,792 B of this CTA's
+    // 40,768, and the SM therefore held two CTAs - eight warps of forty-eight
+    // slots - on a kernel measured at 78 GB/s of a 448 GB/s link, i.e. with five
+    // sixths of the link idle and nothing behind a stall. A slice is one PV
+    // contraction step (`mma_k` keys), so the buffer is 8,448 B and six CTAs
+    // fit per SM. The key tile is still 64 wide: the *key* tiling sets the
+    // online softmax's rescale sequence, so it must not move for this change to
+    // stay digest-clean, and it does not. The price is three extra barriers per
+    // key tile and V read from global once per step instead of once per tile -
+    // bytes from a resource that is five sixths idle, traded for warps.
+    __shared__ __half v_tile[mma_k][mma_v_row_elements];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ unsigned int tile_mask[mma_rows][2];
     __shared__ float row_position[mma_rows];
@@ -1486,42 +1496,6 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             }
             tile_mask[local_row][word] = bits;
         }
-        const int chunks = head_dim / 8;
-        for (int index = tid; index < mma_keys_per_tile * chunks;
-             index += blockDim.x) {
-            const int key_index = index / chunks;
-            const int dim = (index % chunks) * 8;
-            int slot = tile_first + key_index;
-            if (slot >= count) {
-                slot = count - 1;
-            }
-            if (slot < 0) {
-                slot = 0;
-            }
-            const __nv_bfloat16* source = gathered_v +
-                static_cast<long long>(slot) * key_stride + head_offset + dim;
-            // fp16 for the PV tensor core; a bf16 value is exact in fp16 for
-            // every normal magnitude, so this is a width change, not a
-            // rounding of the operand.
-            __half* target = &v_tile[key_index][dim];
-            const __nv_bfloat162 low =
-                *reinterpret_cast<const __nv_bfloat162*>(source);
-            const __nv_bfloat162 high =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 2);
-            const __nv_bfloat162 low2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 4);
-            const __nv_bfloat162 high2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 6);
-            *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
-                __low2float(low), __high2float(low));
-            *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
-                __low2float(high), __high2float(high));
-            *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
-                __low2float(low2), __high2float(low2));
-            *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
-                __low2float(high2), __high2float(high2));
-        }
-
         // QK^T: warp `w` owns keys [w*16, w*16+16), two 8-key n-tiles of the
         // same 16 query rows. A fragments come from registers holding the
         // query rows; B fragments are K's row-major pairs, which is exactly the
@@ -1650,7 +1624,45 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
         // P V: warp `w` accumulates output dims [w*64, w*64+64) over the same
         // 16 rows, four 16-key contraction steps. P is the shared bf16 tile; V
         // is the shared row-major tile read transposed.
+        // The slice for this contraction step is staged, consumed, then
+        // overwritten by the next step, so the two barriers a step costs are
+        // what buys the smaller buffer.
+        const int chunks = head_dim / 8;
         for (int step = 0; step < mma_key_steps_pv; ++step) {
+            for (int index = tid; index < mma_k * chunks; index += blockDim.x) {
+                const int key_index = index / chunks;
+                const int dim = (index % chunks) * 8;
+                int slot = tile_first + step * mma_k + key_index;
+                if (slot >= count) {
+                    slot = count - 1;
+                }
+                if (slot < 0) {
+                    slot = 0;
+                }
+                const __nv_bfloat16* source = gathered_v +
+                    static_cast<long long>(slot) * key_stride + head_offset + dim;
+                // fp16 for the PV tensor core; a bf16 value is exact in fp16 for
+                // every normal magnitude, so this is a width change, not a
+                // rounding of the operand.
+                __half* target = &v_tile[key_index][dim];
+                const __nv_bfloat162 low =
+                    *reinterpret_cast<const __nv_bfloat162*>(source);
+                const __nv_bfloat162 high =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 2);
+                const __nv_bfloat162 low2 =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 4);
+                const __nv_bfloat162 high2 =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 6);
+                *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
+                    __low2float(low), __high2float(low));
+                *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
+                    __low2float(high), __high2float(high));
+                *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
+                    __low2float(low2), __high2float(low2));
+                *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
+                    __low2float(high2), __high2float(high2));
+            }
+            __syncthreads();
             const int p_row = lane & 15;
             const int p_column = step * mma_k + (lane >= 16 ? 8 : 0);
             unsigned int a[4];
@@ -1659,17 +1671,17 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
                 if (tile_index < dim_tiles) {
                     // Only lanes 0-15 supply addresses to `ldmatrix.x2`; they
-                    // are the sixteen keys of this contraction step. Clamping
-                    // the rest to 0 keeps every address valid.
-                    const int v_key = step * mma_k + (lane & 15);
+                    // are the sixteen keys of this slice. Clamping the rest to
+                    // 0 keeps every address valid.
+                    const int v_key = lane & 15;
                     const int v_dim = dim_base + tile_index * 8;
                     unsigned int b[2];
                     ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
                     mma_f16(accumulator[tile_index], a, b);
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     const float sum0 = running_sum[lane / 4];
