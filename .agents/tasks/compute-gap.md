@@ -341,3 +341,43 @@ CTA barrier is expected to cost, and nowhere near the 200 ns that was assumed.
 effect is a known number of barriers is a measurement of the barrier cost, and we had already run one for a
 different reason. Instrumentation would have cost four files (a templated kernel body, a probe entry, the Zig
 launch and its args); the differential cost one paragraph.
+
+## The dense gather already exists - per batch, which is the only granularity that does not explode
+
+**`exec.zig:10140` `gatherRow` launches `launchGatherBf16` twice (K then V):** it reads `count` union slots x
+`kv_dim` (512) bf16 through the page table and writes them **contiguously** into `state.gathered_key` /
+`state.gathered_value`. The attention kernel then reads those dense rows with a plain linear address. **So the
+"scattered per-batch gather" is not inside `qsa_attn` at all** - it is a separate kernel that runs once per
+batch, coalesced, with the walk done once per selected cell, and its output is already the
+`[slot][kv_heads][head_dim]` buffer the arm asks for.
+
+| quantity | value |
+|---|---:|
+| gather traffic per layer (read from pool + write buffer, K and V) | **6.3 GB** |
+| at 448 GB/s | **14.0 ms** |
+| its cost sits in | `attn`-adjacent launches, **not** in `qsa_attn` |
+
+**Per-layer granularity would be self-defeating, with a number.** A per-layer union is the union of 8,192
+rows' selections, i.e. ~min(context, rows x slots) distinct tokens: at this shape **245,760 tokens = 503 MB**
+of K+V buffer, and the MMA would become `rows x 245,760` slots instead of `rows x 3,000` - **about 80x the
+arithmetic**. The per-batch union exists precisely to keep that bounded, and it is 92-96 % overlapped already
+(the probe), so there is nothing to compact.
+
+**What the attention kernel's 37.8 GB actually is:** 24.1x the compulsory 1.57 GB because 12 heads share a
+kv_head's 512-dim slice and each CTA-tile reads its key tile once. At HBM rate that is **84 ms**; at L2 rate
+**15 ms**. Together with MMA 10.9 ms, barriers 16 ms, softmax 1 ms and smem round-trip ~0.6 ms, the layer is
+explained **if and only if those reads are served at HBM rates** - 84 + 11 + 16 + 1 = 112 ms of 147 ms. The
+consequence is measurable and narrow: **the 12-way head reuse is not landing in L2**, which is the next
+suspect and it is not the gather.
+
+**So Arm 2 is not buildable as specified because its premise is void**, and the arm list's next entry - the
+`tile_p`/`tile_scores` round trip - is already counted at 0.6 ms, so it is not it either. The live question is
+**why 6.1 MB of per-batch K/V does not stay resident across the 12 heads that read it**: candidates are the
+L2 slice size on this part, the gather kernel's 1.4 GB-per-layer streaming writes evicting it, and the fact
+that 72 concurrent CTAs span **three** batches (18 MB of working set) rather than one.
+
+**A cheap discriminating arm exists and is digest-clean:** restrict the grid so one batch's 24 heads are
+scheduled before the next batch's - `grid = (heads, m-tiles)` reordered to `(m-tiles, heads)`, or an explicit
+batch-major block index - which changes no value and no arithmetic but changes which 6.1 MB is hot. If
+`qsa_attn` falls, the L2 explanation is confirmed and the fix is scheduling; if it does not, the L2 slice is
+too small for 18 MB and the answer is fewer concurrent batches (smaller M, not larger).
