@@ -543,3 +543,31 @@ bug alone, and that is now established rather than assumed.
 made the family **17 % slower**, because M=32 also costs the two-pass softmax, doubled masks, four rescale
 corrections and 70 more registers. QK chain starvation was not the ~100 ms. **Reverted whole.** The KLD route
 stays closed for anything that moves the tile sequence, and no KLD was spent.
+
+## The 32-key tile is built and gated on a KLD run that the gate harness refuses to start
+
+Built the last digest-clean-adjacent lever: `mma_keys_per_tile` 64 -> 32, one 8-key n-tile a warp, one mask
+word a tile. **`ptxas`: 128 registers, 8 bytes of spill (4 stores, 8 loads), 23,680 B of shared memory** -
+which is the number that motivated it: **4 CTAs per SM and 16 warps**, from 2 and 8, without adding a single
+barrier and with V's staging unchanged.
+
+**It cannot be shipped because the KLD gate will not run.** Both configurations fail before the first chunk is
+scored:
+
+```
+loaded: forward: ExpertNotResident
+qualitygate: chunk 1's prefill failed: a device call or a kernel refused
+```
+
+with the arena off (`INFERNO_TIER_RESIDENT=off INFERNO_RESIDENT_GIB=0`) and with the tier left at its default;
+`--chunks 100 --kld-t 4096 --context 262144` against `flashnext-bf16-base.kld`. The logits path needs experts
+resident in a way neither configuration provides, so the command that produced the recorded KLD figures is a
+third configuration that is not in this lane's notes. **An ungated arithmetic change does not ship, so the tile
+was reverted** and the tree is back at the K ring (`889a138`-equivalent, `qsa_attn` 287.66 ms, both digests).
+
+**This is a harness blocker, not a kernel result, and it is the last one on the critical path:** the 32-key
+tile's four CTAs and 16 warps are exactly what the latency accounting asks for, it needs no new barrier, and
+its cost is one KLD number against the 0.00053 real margin. The next lane's first action should be to recover
+the working `qualitygate` invocation from the campaign notes (`CAMPAIGN-basalt.md` records the arm shape at
+line 159), then run it against this tile - the diff is four constants and two index expressions, and it is
+written above.
