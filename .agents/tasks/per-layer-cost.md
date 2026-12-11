@@ -281,3 +281,43 @@ live boundaries** - and at 167,772,160 B of residual a boundary that is **5.2-6.
 redesign**, not on the map. The map is solved; the transport that would make it expressible is 5+ GB of residual
 buffers it cannot afford today. That is the honest price of the specialisation thesis on four cards, and it is
 a different arm from the one that was queued.
+
+## The 5+ GB was a 4x over-allocation, not a wall - corrected arithmetic
+
+`loaded.zig:2503` sizes each boundary's residual as **`tokens_max x hidden x 4 B`** - the **whole chunk's**
+activation in f32:
+
+```
+16,384 x 2,560 x 4 = 167,772,160 B   per boundary      (the load line's figure)
+ 4,096 x 2,560 x 4 =  41,943,040 B   per walk slice    (walk 4,096)
+```
+
+**My earlier "5.2-6.5 GB for 31-39 boundaries" was out of the chunk-sized figure and is wrong by 4x.** At slice
+sizing:
+
+| boundaries | residual, chunk-sized | residual, slice-sized |
+|---:|---:|---:|
+| 4 (contiguous today) | 0.67 GB | **0.17 GB** |
+| 39 (LPT map, 8-10 runs a rank) | **6.54 GB** | **1.64 GB** |
+
+1.64 GB across four cards is **~410 MB a card**, which fits beside the KV carve. **Placement costs 1.64 GB, not
+5+.**
+
+**And the fix is smaller than a granularity change.** The hop ring holds **one slot** (`hop ring 1 slot(s)` in
+every load line), so only **one slice is in flight** through a boundary at a time - the chunk-sized buffer is
+therefore **never more than a quarter occupied** at walk 4,096 (a quarter, not an eighth: 4 slices). So the change
+is to **size the residual by the walk slice (`tokens_max / slices`, or the ring depth times the walk) rather than
+by `tokens_max`**, at `loaded.zig:2503` and in the state carve that reserves it. The handoff's *granularity* does
+not have to move: whatever the stage already transfers is already slice-sized, because that is all the ring can
+hold.
+
+**Caveat that decides it, and it is checkable in one grep rather than an arm:** if any part of the stage copy
+writes the whole chunk's residual before the first slice leaves (i.e. the buffer is written chunk-at-once and read
+slice-at-once), then the sizing is load-bearing and the *transfer* really must move to slices. That is the one
+thing to confirm before reducing the allocation - a wrong reduction here is a heap overflow into the neighbouring
+leg, not a slow run.
+
+**Order for the next lane:** (1) confirm the residual is written per slice (grep the stage copy loop against
+`depth`/walk); (2) reduce the allocation to slice size and re-run the **contiguous control** - the digest must
+hold and the wall must not move, which proves the reduction is free; (3) only then apply the LPT map with 8-10
+runs a rank and measure the spread, hop wait, `hop: hand-off copy`, wall chunk and the 232 k average against 591.
