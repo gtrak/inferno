@@ -112,3 +112,15 @@ Read this before dispatching or executing work.
 29. **A hypothesis is not a result.** Say which one is being reported. When the number arrives, either
     the thesis cleared its bar or it died on the evidence — never on a story about why the number was
     unfair.
+
+30. **Specificity and topology, not silicon.** The competitor targets the same consumer Blackwell parts, so
+    "we use the tensor cores harder" is a claim they can adopt tomorrow and is therefore not a thesis.
+    The win has to come from something only THIS model on THIS topology knows: which layers carry the
+    compute (indexed 25 % of layers / 56 % of compute), how wide each layer routes (62-176 experts early,
+    317-469 late, a 2.4x gradient), where a fixed cost lands (PLE = 511 ms on one rank), which level each
+    byte should live in (host RAM 6.68 GB/s per card and 26.7 GB/s aggregate, P2P **0.61x** that so peers
+    are NOT a tier, one 7 GB/s SSD shared). Measured placement and per-layer residency compiled from those
+    numbers once is a mechanism a general engine cannot adopt; a hardware-unit argument is not.
+31. **Check the topology number before building on it.** The P2P aggregate (16.46 GB/s) reads like 2.5x the
+    host link and is actually 4.05 GB/s per rank, 0.61x of it. Aggregate figures on a 4-card star hide the
+    per-rank rate that a rank actually gets.
