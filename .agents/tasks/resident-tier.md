@@ -53,3 +53,50 @@ at 38): **the exposed-fetch win lands on the interior stages and the wall rank's
    test is cold fetches → the mmap remainder and bytes/forward → ~0.
 2. **Then** the 16,384 digest, the 232 k curve against 577 t/s (761 → 483), and the 262 k chunk against
    832.
+
+## 4. The +1,820 ms attributed: it is rank 2's arena, not the dense set
+
+One arm with `INFERNO_LAYER_FAMILY=1` on the covering config (38 GiB, release on, the instrument's
+recorded forward), against the recorded 48-layer table. **The dense hypothesis is refuted**: `hyper_read`,
+`gdn` and `qsa_proj` are unchanged per token, to within 1 % —
+
+| family | baseline (µs/token/rank) | covering (µs/token/rank) |
+|---|---:|---:|
+| hyper read | 202.7 | **202** |
+| GDN | 274.0 | **276** |
+| QSA projections | 76.2 | **76.7** |
+| routed experts | 235.9 | 248 |
+
+so the 7.09 GB dense set is not being re-read from SSD and shrinking the tier for it would buy nothing.
+
+**The regression is the arena on the pacing stage.** Per rank, same forward:
+
+| | arena hits | fills (evictions) | assembly | fetch rate | fetch span | exposed |
+|---|---:|---:|---:|---:|---:|---:|
+| rank 3 | 96.2 % (6,327/6,579) | 252 | 1,579 ms | 66.5 GB/s | 531 ms | **84 ms** |
+| **rank 2** | **50.0 % (9,216/18,432)** | **9,216** | **4,867 ms** | **23.5 GB/s** | **2,135 ms** | **1,682 ms** |
+
+Rank 2 routes **18,432 slab accesses** — 3x its arena's 3,683 slots and 3x its tier's 6,144 slabs
+(re-fetches inside one forward) — so half of them miss, every miss is a fill and an eviction, and with
+the 38 GiB pin having taken 39 GB out of the page cache **each fill now reads NVMe instead of DRAM**.
+Rank 2 is the pipeline's pacing stage, and its 1,682 ms of exposed fetch plus 4.9 s of assembly is what
+added the 1,820 ms to the wall.
+
+**The three arms now bracket the mechanism, and they are monotone the wrong way:**
+
+| arena | wall (rank 3) | `Cached` | exposed (rank 3) |
+|---|---:|---:|---:|
+| **0 GiB** | **19,636.7 ms** | 58.9 GB | 1,912 ms |
+| 8 GiB | 20,270.2 ms | 49.6 GB | 353.9 ms |
+| 38 GiB | 21,456.9 ms | 17.9 GB | 81.7 ms |
+
+**A pinned arena on this box is not a supply win at any size**, and the reason is arithmetic rather than
+tuning: the tier is 68 GB against 62 GB of RAM, so the page cache's ~58 GB is *the best level available*
+and any pin trades it for a smaller, faster-read one. The exposed-fetch win is real (23x) and lands on
+the interior stages; the wall is paced by the stage that the pin hurts.
+
+**Consequence for the persistence work** (the parent's item 2): stable slots would cut rank 2's 3x
+re-fetch toward 1x and so cut assembly and NVMe reads, which is worth doing — but it cannot reach the
+expected `bytes/forward ≈ 11 GB`, because that expectation assumes the misses left over are cheap. They
+are not: once the page cache is gone, every miss is an NVMe read. Persistence should be priced against
+**arena = 0** (page cache, 58 GB, free) and not against arena = 38 GiB.
