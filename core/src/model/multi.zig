@@ -659,7 +659,14 @@ pub const PinnedReservation = struct {
 /// happens to be caching. `INFERNO_PINNED_SLABS=0` - the default - is the
 /// mapping-backed tier.
 pub const PinnedColdCache = struct {
-    buffer: cuda_context.MappedHostBuffer,
+    /// **Plain pinned host memory, not a UVA device mapping.** The tier's
+    /// assembled images are read by the copy engine through `pinned()`, which
+    /// takes the *host* pointer, so the device mapping bought nothing this
+    /// structure uses - and it cost the one thing it cannot: a UVA mapping
+    /// consumes the card's mapping aperture, and a covering DRAM tier is 9.5 GB
+    /// a rank on a 16 GB card. Measured: with `MappedHostBuffer` a 38 GiB arena
+    /// loaded and then refused a device call on its first forward.
+    buffer: cuda_context.PinnedHostBuffer,
     geometry: SlabGeometry,
     slot_count: u32,
     source: SlabSource,
@@ -703,7 +710,7 @@ pub const PinnedColdCache = struct {
 
         const arena_bytes = @as(u64, slot_count) * geometry.slab_stride_bytes;
         var cache: PinnedColdCache = undefined;
-        cache.buffer = try cuda_context.MappedHostBuffer.allocate(arena_bytes);
+        cache.buffer = try cuda_context.PinnedHostBuffer.allocate(arena_bytes);
         errdefer cache.buffer.free();
         cache.geometry = geometry;
         cache.slot_count = slot_count;
@@ -789,8 +796,8 @@ pub const PinnedColdCache = struct {
         assert(cache.geometry.slab_bytes <= cache.geometry.slab_stride_bytes);
 
         const offset = @as(u64, slot) * cache.geometry.slab_stride_bytes;
-        const arena = cache.buffer.slice();
-        assert(offset + cache.geometry.slab_bytes <= arena.len);
+        assert(offset + cache.geometry.slab_bytes <= cache.buffer.bytes);
+        const arena = cache.buffer.pointer[0..@intCast(cache.buffer.bytes)];
         return arena[@intCast(offset)..][0..cache.geometry.slab_bytes];
     }
 
@@ -806,23 +813,6 @@ pub const PinnedColdCache = struct {
         assert(@as(u64, offset) + cache.geometry.slab_bytes <= cache.buffer.bytes);
         return .{
             .pointer = cache.buffer.pointer + offset,
-            .bytes = cache.geometry.slab_bytes,
-        };
-    }
-
-    /// One slot as a **kernel** reads it: the UVA alias of the same pinned
-    /// bytes, so an expert product can read a cached slab in place instead of
-    /// through a VRAM copy.
-    pub fn deviceBytes(cache: *const PinnedColdCache, slot: u32) cuda_context.DeviceBuffer {
-        assert(slot < cache.slot_count);
-        assert(cache.geometry.slab_bytes > 0);
-
-        const offset: usize = @intCast(
-            @as(u64, slot) * cache.geometry.slab_stride_bytes,
-        );
-        assert(@as(u64, offset) + cache.geometry.slab_bytes <= cache.buffer.bytes);
-        return .{
-            .pointer = @intFromPtr(cache.buffer.device_pointer) + offset,
             .bytes = cache.geometry.slab_bytes,
         };
     }
@@ -3364,6 +3354,11 @@ pub const ExpertTier = struct {
         const transport_env = std.posix.getenv("INFERNO_FETCH_TRANSPORT");
         if (transport_env) |value| {
             if (std.mem.eql(u8, value, "kernel")) {
+                // A pinned cold cache has no device alias (it is plain pinned
+                // memory, see `PinnedColdCache.buffer`), so the kernel transport
+                // would have no source pointer for a cache hit. Refused here,
+                // before a forward can reach it.
+                if (tier.cache != null) return SwapError.bookkeeping_inconsistent;
                 tier.transport = .sm_kernel;
                 const image = fetch.cubinBytes() catch
                     return SwapError.slab_not_loaded;
@@ -4274,18 +4269,23 @@ pub const ExpertTier = struct {
                     &origin,
                     tier.geometry.slab_bytes,
                 ),
-                .sm_kernel => fetch.launchSlabFetchOne(
-                    &(tier.fetch_kernels orelse
-                        return SwapError.bookkeeping_inconsistent),
-                    &lane.stream,
-                    if (cache_slot != no_slot)
-                        tier.cache.?.deviceBytes(cache_slot).pointer
-                    else
+                .sm_kernel => {
+                    // A cached slot is plain pinned memory now, so it has no
+                    // device alias to read: the kernel transport serves the
+                    // mapping-backed bounce only, and `init` refuses the
+                    // combination rather than reaching a pointer that would not
+                    // exist.
+                    assert(cache_slot == no_slot);
+                    fetch.launchSlabFetchOne(
+                        &(tier.fetch_kernels orelse
+                            return SwapError.bookkeeping_inconsistent),
+                        &lane.stream,
                         @intFromPtr(lane.bounces[slot_index].device_pointer),
-                    destination.pointer,
-                    tier.geometry.slab_bytes,
-                    fetch.blocks_per_item,
-                ) catch return SwapError.bookkeeping_inconsistent,
+                        destination.pointer,
+                        tier.geometry.slab_bytes,
+                        fetch.blocks_per_item,
+                    ) catch return SwapError.bookkeeping_inconsistent;
+                },
             }
             // The cached slot's bytes are now on the wire: the host may not
             // refill it until this lane's read of it landed.
