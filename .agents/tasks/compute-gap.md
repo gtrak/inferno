@@ -484,3 +484,42 @@ k-ring depth change - three coupled edits whose combined effect on `qsa_attn` ca
 of them, in a kernel whose digests are the only correctness net and each run costs two minutes. The budget
 above is what the next lane needs so that the first attempt is the fitting shape rather than another
 discovery of the 48 KB line.
+
+## M=32 built atomically and reverted: the digest moved twice, and the second move found a real bug
+
+Built the whole thing as one change - `mma_rows` 16 -> 32, `prefill_mma_tile_rows` 16 -> 32, the second
+accumulator set, both A halves in QK, doubled masks and four rescale values, the second PV half and the
+four-row epilogue - and it compiles clean at **186-224 registers, 0 spill stores and loads, 47,488 B of static
+shared memory**, i.e. **two CTAs per SM** (102,400 / 47,488 and 28,672 registers a CTA against 65,536). No
+dynamic-shared-memory conversion was needed after all: dropping the K ring brings the CTA under the 49,152 B
+static limit, so the depth-1 ring at 50,560 B was not necessary.
+
+**The digest moved - twice.**
+
+| variant | digest (4,096, x3) |
+|---|---|
+| shipped kernel | `fcb9ded94cf95932` |
+| M=32, softmax at 4 threads a row | `43f744056f03baa3` |
+| M=32, **two 16-row passes** at 8 threads a row | `71d0ec42572b1264` |
+
+**The second move is a bug I can name, and it is the interesting half.** The softmax carries per-thread state
+across key tiles in registers (`row_max`, `row_total`), and the original has **one row per thread**. In the
+two-pass form each thread owns **two** rows - `tid / 8` in pass 0 and `16 + tid / 8` in pass 1 - but they share
+the same two registers, so pass 1's row inherits pass 0's running maximum and sum. That is a wrong answer, not
+a rounding difference, and the digest caught it in two minutes.
+
+**So M=32 is not digest-clean for a reason nobody had counted:** widening the m-tile does not touch the key
+tiling, but it does force either (a) fewer threads a row, which changes the reduction tree (first move), or
+(b) more rows a thread, which requires the online-softmax state to become per-pass arrays (second move, and the
+fix). **Neither is unavoidable** - `row_max[2]` and `row_total[2]` indexed by `soft_pass`, restored with the
+pass loop, should give the same per-row sequence as before - but it is one more edit than the six enumerated,
+and the enumeration was wrong to assume the softmax state was stateless across rows.
+
+**Reverted whole** (`git checkout 889a138`), tree rebuilt and green: the shipped kernel is the K-ring version at
+`qsa_attn` 287.66 ms with both digests. The M=32 work is not carried forward in any half-applied form.
+
+**The exact next edit, for the lane that picks this up:** keep `mma_rows = 32`, keep the two-pass softmax with
+`mma_softmax_threads = 8`, and change the carried state from
+`float row_max; float row_total;` to **`float row_max[2]; float row_total[2];`** initialised before the tile
+loop and indexed by `soft_pass` in the max, the correction, the running-sum update and the final
+normalisation. That is the only line of the original design that was wrong.
