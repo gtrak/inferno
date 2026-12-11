@@ -309,3 +309,35 @@ kernel would not.
 **So the digest-clean barrier route is M=32 alone**, and it is the six-edit pass enumerated in
 `supply-and-attention.md` section 5 (second accumulator set at 80 floats/thread, both A halves, the 32-row
 softmax redistribution, doubled masks with four corrections, second PV half, epilogue).
+
+## The barrier constant, derived from an arm already run: ~28 ns, so barriers are 16 ms of 130, not 115
+
+No new kernel was needed. The 16-key V slice arm is exactly a barrier-count experiment: it replaced one
+`__syncthreads()` per key tile with a stage-and-consume pair per contraction step, i.e. **2 x (4 - 1) = 6
+extra barriers per key tile**, and it cost **+96.6 ms per layer** (`qsa_attn` 308.09 -> 404.27). At
+12,288 CTAs x 47 tiles that is **3,465,216 extra barriers** per layer, so:
+
+**28 ns per barrier, and that is an upper bound** - the same arm also added V staging traffic and three extra
+loop iterations, so the true barrier cost is at or below 28 ns. It lands squarely in the 20-40 ns a four-warp
+CTA barrier is expected to cost, and nowhere near the 200 ns that was assumed.
+
+| | per layer |
+|---|---:|
+| barriers | 577,536 |
+| at 28 ns | **16 ms** |
+| share of the ~130 ms stall | **12 %** |
+| share at the assumed 200 ns | 115 ms / 88 % |
+
+**This settles the ordering, and it reverses three of the queued arms:**
+
+1. **Barriers are a side issue.** They are 12 % of the stall, so **M=32 (Arm 3) buys ~8 ms of a 147 ms layer
+   for a six-edit rewrite** - not worth it, and it was already not a union-waste fix. Dropped.
+2. **128-key tiles** would halve barriers for the same ~8 ms and additionally owe KLD. Dropped.
+3. **The remaining ~110 ms of stall is the memory path**, and the only digest-clean lever there is the dense
+   gather (37.8 GB, 24.1x compulsory, scattered per-batch rows). That is Arm 2 and it is now the *only* live
+   route - which is the opposite of where the arm list was pointed.
+
+**Method note, because it is reusable:** the barrier constant did not need `clock64()`. A change whose only
+effect is a known number of barriers is a measurement of the barrier cost, and we had already run one for a
+different reason. Instrumentation would have cost four files (a templated kernel body, a probe entry, the Zig
+launch and its args); the differential cost one paragraph.
