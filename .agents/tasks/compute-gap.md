@@ -678,3 +678,34 @@ uncommitted.
 (b) the V staging and `mma_key_steps_pv`; (c) the softmax's `mma_softmax_keys`; (d) the mask word - and KLD-gate
 after each, because this kernel has four independent 64-key assumptions and the digest can no longer separate
 them (it moves for every one of them).
+
+## Attention line: closed. Three arms, one 6.7 % win, two dead ends, and a design recommendation
+
+| arm | result | gate | verdict |
+|---|---|---|---|
+| **K ring** (per-warp `cp.async`, depth 2) | `qsa_attn` 308.09 -> **287.66 ms, -6.7 %** | digest held x3 both sizes | **shipped** (`889a138`) |
+| **M=32** (two 16-row groups, 4 QK chains) | 287.66 -> **336.39 ms, +17 %** | digest held once the softmax state was per row | **refuted, reverted** |
+| **32-key tile** (4 CTAs / 16 warps) | KLD 1.898 -> 6.661 with the producer guarded | **KLD fail, top-1 46.5 % -> 25 %** | **closed, not finished** |
+
+**M=32 refutes QK chain starvation.** Doubling the independent chains per warp from two to four made the family
+17 % *slower*: the two-pass softmax, doubled masks, four rescale corrections and 222 registers cost more than
+the chains bought. **QK chain starvation was not the ~100 ms of stall.**
+
+**The 32-key tile is closed for two independent reasons, and only one of them is the bug.** Three 64-key
+assumptions remain unexamined (`tile_p`'s `ldmatrix_x4` span at `mma_key_steps_pv = 2`, `mma_softmax_keys = 4`,
+the partial-tile clamp), *and* its own physics says it loses anyway: **47 -> 94 tiles doubles the barriers
+(577,536 -> 1,155,072) and the per-tile transitions**, against an occupancy gain that two previous arms say is
+not the constraint. Even a correct tile would be trading a measured 16 ms of barriers for a hypothetical.
+
+**Recorded correction, mine as much as anyone's:** `slot_word = tile * (mma_keys_per_tile / 32) + word` is
+**arithmetically identical at both widths** - a mask word covers 32 slots, so it equals `tile_first >> 5 + word`
+for any tile width that is a multiple of 32. **The mask stride was never misaligned and the requested fix changes
+nothing.** The arm did find one real bug in passing and it is worth keeping: **`stage_k_slice`'s
+`local_key = lane / 2` is an out-of-bounds write at any width narrower than 16 keys a warp** (it writes rows
+8-15 of an 8-row plane). The guard (`if (lane >= 2 * mma_keys_per_warp) return;`) is recorded so the next width
+experiment does not rediscover it.
+
+**Tonight's accounting against the 7.2x gap:** three arms, one win worth 6.7 % of one family, two dead ends.
+`qsa_attn` is still 287.66 ms a layer against a 7.41 ms roofline and a competitor at 21.7 ms/layer with scalar
+code. **The recommendation is a different attention design, not more arms on this one** - and the two measured
+refutations (chains, occupancy-with-barriers) are exactly the evidence such a design should be built against.
