@@ -124,3 +124,16 @@ Read this before dispatching or executing work.
 31. **Check the topology number before building on it.** The P2P aggregate (16.46 GB/s) reads like 2.5x the
     host link and is actually 4.05 GB/s per rank, 0.61x of it. Aggregate figures on a 4-card star hide the
     per-rank rate that a rank actually gets.
+
+32. **A kernel win is upstreamable, so it is not a reason for this project to exist.** If the win is "use the
+    tensor cores for attention", the competitor can patch that in and be where it was. Kernel work is still
+    worth doing and worth shipping upstream - but it must never be counted as the differentiator.
+33. **The difference has to survive them adopting our patch.** The only candidate the measurements support is a
+    change of *granularity*: their config surface is global (one `--layer-split`, one residency budget, one
+    precision pack with one KLD, one chunk), ours can be per layer - placement, residency, precision and kernel
+    variant each decided from 48 measured rows. A per-layer compiler that takes (model, topology, quality
+    budget) and emits the plan, re-derived when any of the three changes, is not absorbable as a patch because
+    it changes the unit of every knob they expose.
+34. **That thesis is falsifiable too:** the gain from per-layer placement/residency/precision must be separable
+    from, and larger than, the gain of any single kernel change. Report both numbers separately or the whole
+    claim collapses into "we wrote a faster kernel".
