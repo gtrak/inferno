@@ -1,0 +1,84 @@
+# Operating policy for agents working in this repo
+
+These are rules earned from failures, not preferences. Each one cost time at least once.
+Read this before dispatching or executing work.
+
+## Delegation
+
+1. **When a subagent dies to a provider error (5xx, 522, timeout), RESUME it — do not relaunch.**
+   `subagent({ action: "resume", id: "<the dead run id>", message: "<what happened, what is safe, what to do next>" })`
+   A resume keeps its context: the files it wrote, the hypotheses it formed, the dead ends it
+   already ruled out. A fresh dispatch re-reads all of that at full price, and tonight that meant
+   re-reading a 595-line module a dead lane had just written.
+   Relaunch fresh **only** when the lane is genuinely lost or looping — not because it failed.
+2. **A resume message must state what is safe.** Say the work is committed (name the commit), say
+   what was verified (e.g. "builds clean"), and name the single next action. A resumed lane has no
+   way to know whether its uncommitted work survived.
+3. **Interrupt duplicates before resuming.** Two lanes on one GPU or one worktree produce
+   measurements that void each other and edits that revert each other.
+4. **Write the brief before dispatching.** A lane given a mechanism and no measurable deliverable
+   will explore. Name the number, the shape, and the gate.
+
+## Committing
+
+5. **Commit every green step, immediately.** Never accumulate uncommitted work across a lane's
+   life. Twice tonight a lane reached 500k+ tokens of real implementation sitting uncommitted, and
+   it had to be rescued by the orchestrator after a provider failure. If a piece is not green, say
+   which and why — do not leave it dirty and silent.
+6. **The orchestrator may bank WIP.** If a lane is not committing, `git add` the source files and
+   commit with a message that says it is WIP, says what it contains, and says what is missing.
+   Preserved work with an honest label beats lost work with a clean tree.
+7. **Commit code and the document that carries its numbers separately.**
+
+## Running things
+
+8. **Wrap every run and every helper in `timeout`.** A utility script that spawned an endless
+   `nvidia-smi -lms 100` sampler blocked a lane for 38 minutes after its actual work had finished.
+   A hang must cost minutes.
+9. **One engine on the GPU at a time**, through `tools/gpu-lock.sh`, and **block** on it. Never
+   co-run. A co-tenancy load change voids the measurement (it voided an arm tonight: load
+   3.64 → 4.56).
+10. **Never build during a measurement.**
+11. **6 samples + at least 1 warm-up** for anything quotable. Quote `buff/cache` and the load
+    average with any wall. `tools/dev-wall.sh` is unquotable by construction.
+
+## Measurement discipline
+
+12. **Re-run voids; never quote them.** A voided arm is not a result.
+13. **Counters are not clocks.** Exposed time is a measurement; fetch counts, launch counts and
+    kernel-count shares are not. Tonight a "0.1 ms exposed" figure was a per-token number compared
+    against a per-chunk wall, and it briefly closed the wrong question. Ask for the exposed
+    milliseconds of the thing being judged.
+14. **State the success criterion before running the arm.** If the result cannot be wrong, it is
+    not a test. Write the prediction down, then measure against it.
+15. **A warm cache hit is not a prefill rate.** Report the cached token count beside every
+    throughput number (`pp=…/0c` means cold).
+16. **The control arm must reproduce the recorded baseline within 1 %** before any other arm in the
+    matrix means anything. If the control is off, the configuration is wrong — fix that first.
+17. **Hold the configuration fixed except the one variable under test.** An arm that changed two
+    things at once (dense fp8 *and* a 9.66 GiB state) produced a 50 % "regression" that could not be
+    attributed to anything.
+18. **Compare like with like.** Our best chunk against their best chunk is not an engine
+    comparison. Tail against tail, average against average, same shape, same KV precision.
+
+## Correctness gates
+
+19. **Byte-identity is the gate for any change that does not alter arithmetic** — prefetch, walk,
+    fusion, residency, huge pages, thread counts, device order. The digests are
+    `3817c4a7752d9132` at 16,384 and `fcb9ded94cf95932` at 4,096. A digest that moves is a
+    stop-and-report correctness finding, never a tolerance.
+20. **KLD ≤ 0.05568 is the gate for anything that does change arithmetic.** There is no tolerance
+    instead of identity for the first class, and no arm without a KLD number for the second.
+
+## Working with the operator
+
+21. **Accept operator-validated choices without re-deriving them.** Card order `0,2,3,1` was chosen
+    from per-card boost behaviour and measured better; implement it, keep an override, do not sweep
+    it. The same applies to any config the operator says they tuned by hand.
+22. **A conditional claim is not a claim about today.** "This may become right after we fix X" is
+    not refuted by a measurement of the current regime.
+23. **Report numbers or "not reached".** No narration, no hypothesis presented as a finding. When a
+    figure is withdrawn, say which figure and why.
+24. **When the operator asks what something has to do with the goal, answer with the term's share of
+    the wall.** A mechanism worth 0 % of the gap should be named as such and dropped, however
+    interesting it is.
