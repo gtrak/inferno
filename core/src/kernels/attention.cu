@@ -206,6 +206,31 @@ __device__ __forceinline__ unsigned int shared_address(const void* pointer) {
     return static_cast<unsigned int>(__cvta_generic_to_shared(pointer));
 }
 
+/// Copies 16 B from global memory to shared memory without passing the value
+/// through a register, so the copy is in flight while the tensor pipe works.
+/// `cp.async.cg` is the 16-byte form; the destination must be a shared-space
+/// address, which is what `shared_address` returns.
+__device__ __forceinline__ void copy_async_16(
+    void* destination,
+    const void* source) {
+    const unsigned int address = shared_address(destination);
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(address),
+        "l"(source));
+}
+
+/// Closes the current group of async copies. A group with no copies in it is
+/// legal and is how the tail keeps the group count uniform.
+__device__ __forceinline__ void copy_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+/// Waits until at most `Pending` groups of async copies are outstanding.
+template <int Pending>
+__device__ __forceinline__ void copy_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(Pending));
+}
+
 /// Loads four 8x8 bf16 tiles in MMA A-fragment order.
 __device__ __forceinline__ void ldmatrix_x4(
     unsigned int* registers,
@@ -1390,6 +1415,33 @@ extern "C" __global__ void attn_prefill(
 /// The head dim must be a multiple of 32 and at most 256; `prefill` falls back
 /// to `attn_prefill` otherwise. `head_dim <= 256` keeps the V tile in the 48 KB
 /// static shared-memory budget.
+/// Stages one warp's 16 keys of one k-step of K into its ring buffer: 16 keys
+/// x 16 dims x 2 B = 512 B, one 16-byte async copy per lane, so two lanes serve
+/// one key (8 halfs each).
+__device__ __forceinline__ void stage_k_slice(
+    __half* plane,
+    const __nv_bfloat16* gathered_k,
+    long long key_stride,
+    int head_offset,
+    int tile_first,
+    int warp,
+    int count,
+    int step,
+    int lane) {
+    const int local_key = lane / 2;
+    int slot = tile_first + warp * mma_keys_per_warp + local_key;
+    if (slot >= count) {
+        slot = count - 1;
+    }
+    if (slot < 0) {
+        slot = 0;
+    }
+    const int dim = step * mma_k + (lane % 2) * 8;
+    const __nv_bfloat16* source = gathered_k + slot * key_stride + head_offset + dim;
+    __half* target = plane + local_key * (mma_k + 8) + (lane % 2) * 8;
+    copy_async_16(target, source);
+}
+
 extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* gathered_k,
@@ -1408,6 +1460,25 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
     __shared__ __half tile_p[mma_rows][mma_p_row_elements];
     __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
+    // **The K ring: one warp's 16 keys of one k-step, two deep.** The QK loop
+    // used to load 16 B of K from global and issue its `mma.sync` on the result,
+    // sixteen times per key tile, so each step waited a full memory latency
+    // before the tensor pipe could start: static counts put the MMA at 10.9 ms
+    // of a 157 ms layer and the traffic at 15-84 ms, leaving latency as the bulk
+    // of the time, and eight warps per SM cannot hide it. Software prefetch in
+    // registers does not work - one step deep measured 5.9 % worse and four
+    // spilled to a 128-byte stack frame at 173 registers - so the depth lives
+    // here, where it cannot spill.
+    //
+    // **Per warp, not per CTA.** `cp.async.wait_group` is per thread, but a lane
+    // consumes bytes another thread staged, so a CTA-wide ring would need a
+    // `__syncthreads()` per k-step - and per-step CTA barriers are exactly what
+    // cost the 16-key V slice 31 % of `qsa_attn`. Each warp stages only the 16
+    // keys it scores, so `__syncwarp()` is the whole synchronisation.
+    //
+    // 4 warps x 2 buffers x 16 keys x (mma_k + 8) halfs x 2 B = 6,144 B, taking
+    // the CTA from 40,768 to 46,912 B: still two CTAs per 100 KB SM.
+    __shared__ __half k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ unsigned int tile_mask[mma_rows][2];
     __shared__ float row_position[mma_rows];
@@ -1541,31 +1612,53 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             queries + (static_cast<long long>(query_row0) * heads + head) * head_dim;
         const __nv_bfloat16* query1 =
             queries + (static_cast<long long>(query_row1) * heads + head) * head_dim;
+        // The ring's prologue: this warp's 16 keys of k-step 0.
+        stage_k_slice(
+            &k_ring[warp][0][0][0], gathered_k, key_stride, head_offset,
+            tile_first, warp, count, 0, lane);
+        copy_async_commit();
         for (int step = 0; step < k_steps; ++step) {
-            const int offset = step * mma_k + 2 * (lane % 4);
+            const int buffer = step & 1;
+            // The previous iteration's lanes have finished reading this
+            // buffer before it is written again.
+            __syncwarp();
+            if (step + 1 < k_steps) {
+                stage_k_slice(
+                    &k_ring[warp][buffer ^ 1][0][0], gathered_k, key_stride,
+                    head_offset, tile_first, warp, count, step + 1, lane);
+            }
+            // Always a group, empty in the tail, so the count below is the
+            // number of slices rather than the number of steps left.
+            copy_async_commit();
+            // At most one group outstanding: step's slice is complete and
+            // step + 1's is still in flight.
+            copy_async_wait<1>();
+            __syncwarp();
+
+            const int offset = 2 * (lane % 4);
             unsigned int a[4];
-            a[0] = *reinterpret_cast<const unsigned int*>(query0 + offset);
-            a[1] = *reinterpret_cast<const unsigned int*>(query1 + offset);
-            a[2] = *reinterpret_cast<const unsigned int*>(query0 + offset + 8);
-            a[3] = *reinterpret_cast<const unsigned int*>(query1 + offset + 8);
+            a[0] = *reinterpret_cast<const unsigned int*>(
+                query0 + step * mma_k + offset);
+            a[1] = *reinterpret_cast<const unsigned int*>(
+                query1 + step * mma_k + offset);
+            a[2] = *reinterpret_cast<const unsigned int*>(
+                query0 + step * mma_k + offset + 8);
+            a[3] = *reinterpret_cast<const unsigned int*>(
+                query1 + step * mma_k + offset + 8);
 #pragma unroll
             for (int n_tile = 0; n_tile < 2; ++n_tile) {
-                // B's fragment puts key `n = lane / 4` in this lane, so the
-                // key row differs per lane and only the contraction offset is
-                // uniform across the quad.
-                int slot = tile_first + warp * mma_keys_per_warp +
-                    n_tile * 8 + lane / 4;
-                if (slot >= count) {
-                    slot = count - 1;
-                }
-                if (slot < 0) {
-                    slot = 0;
-                }
-                const __nv_bfloat16* key_row = gathered_k +
-                    static_cast<long long>(slot) * key_stride + head_offset;
+                // B's fragment puts key `n = lane / 4` in this lane, so the key
+                // row differs per lane and only the contraction offset is
+                // uniform across the quad. The row is this warp's own staged
+                // slice, so the step's dim window is already folded into the
+                // buffer the ring selected - the same indexing as the global
+                // read it replaces, minus the step term.
+                const __half* ring_row =
+                    &k_ring[warp][buffer][n_tile * 8 + lane / 4][0];
                 unsigned int b[2];
-                b[0] = *reinterpret_cast<const unsigned int*>(key_row + offset);
-                b[1] = *reinterpret_cast<const unsigned int*>(key_row + offset + 8);
+                b[0] = *reinterpret_cast<const unsigned int*>(ring_row + offset);
+                b[1] = *reinterpret_cast<const unsigned int*>(
+                    ring_row + offset + 8);
                 mma_bf16(scores[n_tile], a, b);
             }
         }
