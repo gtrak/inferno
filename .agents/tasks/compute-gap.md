@@ -162,3 +162,32 @@ the no-prefetch kernel (`db6540e`), which is the best measured shape.
 - **And if it is throughput**, the 606 GFLOP against 413 GFLOP of real work is the next 1.47x, which is
   M=32 for the reason the counts now support: more rows per CTA multiplies each loaded slot by more
   selected rows, so the union's masked-out third shrinks.
+
+## The union cannot be removed byte-identically - batch size is an arithmetic knob too
+
+Cheap test of the union-waste premise, one constant: `prefill_mma_rows` 32 -> 16 (a batch becomes exactly
+one 16-row m-tile, which shrinks the union toward a single row's 2,051 keys and cuts issued MMA about 17 %).
+Builds clean, loads clean, and the digest **moved**:
+
+```
+4,096 tokens, three forwards:  ROW-DIGEST 30445564e35d6648   (recorded: fcb9ded94cf95932)
+```
+
+Stable across three runs, so deterministic - and it is the same mechanism as the 32-key V tile: with a
+different union the number of *masked* key tiles a row crosses changes, so the online softmax's
+rescale sequence changes, and every rescale rounds. **The union is therefore arithmetic, not a batching
+detail**: "no union" is a KLD-gated change, not a byte-identity one, and the same is true of the per-block
+selection ownership that replaces it. Reverted; `prefill_mma_rows` stays 32.
+
+**What this means for the rewrite, stated as a budget rather than a narrative:**
+
+| piece | status | what it needs |
+|---|---|---|
+| per-block selection (no union) | blocked on a gate, not on code | KLD <= 0.05568 arm, ~13.5 min, plus the ownership change itself |
+| `cp.async` k-step ring (2 KB x 4, swizzled) | not started | a new QK data path: `ldmatrix` B fragments from smem, a loader writing the swizzle, ~4-deep commit/wait |
+| dense gather per layer | not started | a contiguous `[slot][kv_heads][head_dim]` buffer and one host-visible pass; traffic budget 0.0094 ms of 7.41 |
+
+At 40,768 B of smem per CTA the ring fits (8 KB, total 48,768 B, still two CTAs at a 100 KB SM), so the
+`cp.async` piece is not blocked by occupancy. The blocker on the whole rewrite is that it is three coupled
+changes - ownership, data path, gather - each needing its own digest or KLD gate, and **the digest gate is
+gone for the ownership half**: what was planned as a byte-identical rewrite is not one.
