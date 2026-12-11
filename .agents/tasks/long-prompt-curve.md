@@ -177,3 +177,40 @@ moe across the four ranks, a **4.0x spread**, and the pipeline pays the slowest 
 slowest stage stops setting the wall) and **partitioning**, not in attention's kernel - attention is 11 % of a
 chunk that is 72.5 % waiting. A new attention design would be worth at most what it takes off that 11 %.
 
+
+## Per-layer placement: the arm is blocked on its own input, and on the hop ring
+
+**Blocker 1 - the measured table the map must be derived from does not cover 48 layers.** `per-layer-cost.md`
+carries **48 rows but only four distinct layer indices** (0, 1, 2, 3): it is a per-rank table of a few layers, not
+one `moe` number per layer of the model. Balancing a 48-way assignment against it is not possible, and the brief
+is right that the map must come from measurement rather than a guess - so **the prerequisite is a 48-row `moe`
+table**, which is one `INFERNO_LAYER_COST=1` forward over the 232 k shape with the per-layer rows kept for all
+twelve layers of each rank (the curve logs already print them; the arm needs them aggregated into a file).
+
+**Blocker 2 - the hop ring is sized for a contiguous split.** `exec.zig:1672` defines the ring as "how many
+slices this stage may have in flight", and the load reports `hop ring N slot(s) = B` with the reservation carved
+for the contiguous case. A non-contiguous map lets **every adjacent layer cross cards**, so the boundary count
+goes from **3 per chunk to as many as 47**, and each live boundary needs a slot and its residual buffer
+(167,772,160 B a boundary at 4,096 tokens, per the load line). **47 live boundaries at 4,096 tokens is 7.9 GB of
+residual buffers** - more than the card has free beside the KV carve. So a non-contiguous map is not a
+`layer -> rank` table alone: it needs the ring resized (fewer slots in flight, i.e. a shallower pipeline across
+boundaries) or a boundary count deliberately kept low by construction.
+
+**What that means for the thesis, stated honestly:** the 4.0x `moe` spread (539 / 604 / 2,152 / 1,594 ms) is real
+and it is what feeds the 72.5 % hop wait, and a balanced map would set every stage near the mean (1,222 ms) - the
+projected wall chunk falls from 9,770 ms toward `1,222 + hop latency`, which would be **well past the 900 t/s
+bar**. But the two prerequisites above decide whether the map can be *expressed* on this topology: the ring's
+slot count and the residual buffers are the topology constraint that a generic engine does not have to solve and
+this one does. **That is exactly the asymmetry the project is built on - it just costs a ring redesign before it
+costs a map.**
+
+**The exact next edits, in order:**
+1. Emit a **48-row `moe`/`attention` table** from one 232 k curve run (`INFERNO_LAYER_COST=1`, all twelve layers
+   per rank, rows concatenated per rank and offset by `rank * 12`).
+2. Solve the assignment on it: LPT over `moe` descending with 12 layers a rank (the layer count is the KV and
+   state constraint, not a preference), and record the spread achieved.
+3. **Before that map runs, price the ring**: with a map that keeps each rank's layers in at most *k* runs
+   (contiguity groups), the boundary count is `sum(k_r) - 1`. Ask for `k <= 2` first - a two-block split per rank
+   is 8 boundaries, ~1.3 GB of residual, which fits - and only widen if the ring can pay for it.
+4. Keep `INFERNO_SPLIT_RANGES=even` as the control on the same run, digest-gate both, then measure per rank:
+   `moe`, attention, hop wait, wall, per-chunk curve, and the 232 k average against **591**.
