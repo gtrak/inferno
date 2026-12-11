@@ -571,3 +571,33 @@ its cost is one KLD number against the 0.00053 real margin. The next lane's firs
 the working `qualitygate` invocation from the campaign notes (`CAMPAIGN-basalt.md` records the arm shape at
 line 159), then run it against this tile - the diff is four constants and two index expressions, and it is
 written above.
+
+## The KLD gate runs now - and its absolute number says the invocation, not the kernel, is the open question
+
+**The blocker was `INFERNO_SHARD_LOAD=1` plus dropping `--context`, exactly as the orchestrator said**, with one
+further constraint discovered by running it: the plan's logits window caps `--kld-t` at the chunk, so
+`--kld-t 4096` is refused unless `INFERNO_CHUNK_TOKENS` is raised - and at 16,384 a *loaded* plan with logits
+buffers is refused for VRAM (`vram_below_resident_set`), as is 8,192 at context 262,144. **The invocation that
+runs is:**
+
+```bash
+INFERNO_GPU_LOCKED=1 INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 INFERNO_SHARD_LOAD=1 \
+  target/release/qualitygate --base /home/gary/opt/basalt/models/kld/flashnext-bf16-base.kld \
+  --chunks 25 --kld-t 1024 --out /tmp/kld-k32g
+```
+
+**It returns `KLD mean 1.86849` against the 0.05568 bar, top-1 51.48 % against 92.26 %, PPL 12.13 against
+2.20.** That is not a tile-width drift - it is a model that is not reproducing at all - so per rule 16 the
+number cannot be attributed to the 32-key tile until **the shipped kernel is measured at the same invocation
+and reproduces a known-good KLD**. The recorded campaign figures therefore came from a different configuration
+(most plausibly one with the resident tier, whose logits path the loaded plan reaches), and that configuration
+is not yet written down anywhere in the task docs.
+
+**So the 32-key tile is reverted again, ungated**, and the honest state of the KLD route is: **the harness runs,
+but the measurement condition is unidentified**, which is a worse place than "blocked" because a bad number
+looks like a result.
+
+**Written into the doc so no lane re-derives it:** a gate whose invocation lives only in a tool's flags costs a
+lane an arm to rediscover - and here it cost four (ExpertNotResident, the T-bounds refusal twice, and
+vram_below_resident_set). **The control run must come first: the shipped kernel at these exact flags, compared
+to a recorded KLD.**
