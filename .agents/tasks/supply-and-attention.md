@@ -129,3 +129,44 @@ performance result until KLD licenses it, and taking the wall first would have b
 should be the one that is still digest-safe: **M=32 at the unchanged 64-key tile** (0.5x traffic, no
 change in the softmax's tile sequence). If that wins, the 32-key tile can be priced *on top of it* with
 KLD, and its 13.5-minute gate applies once.
+
+## 5. M = 32: the exact edit list, and the two facts that make it a different job from the V tile
+
+**Why M is expected digest-safe and the V tile was not:** the online softmax rescales once per **key**
+tile. Doubling M leaves `mma_keys_per_tile` at 64, so each query row crosses the *same* tiles in the
+*same* order with the *same* rescale sequence — the new rows are rows that did not exist in this CTA
+before, not rows whose arithmetic changed. That is the whole claim, and it is falsifiable in one digest.
+
+**What it costs, from the constants:** smem 40,768 → 47,232 B (`tile_scores` 16×64→32×64 float = 8,192;
+`tile_p` 32×72 half = 4,608; `v_tile` unchanged; `tile_mask` 32×2 uint; three row arrays 32), accumulators
+40 → 80 floats/thread, **2 CTAs/SM** and 8 warps unchanged, K+V traffic **0.5x**.
+
+**It is not a constants change — it is six coupled edits, and this is the list:**
+
+1. `mma_rows` 16 → 32, and `row_base = blockIdx.y * 32`; peaks still clamp at `rows - 1`.
+2. `accumulator[mma_dim_tiles][4]` → `[2][mma_dim_tiles][4]`: 80 floats/thread. This is the register
+   bind, and `ptxas -v` must be read before the arm is believed.
+3. The QK^T A-fragment loop needs **both** halves of the 32 rows: `query_row0/1` (rows 0-15) and
+   `query_row0/1 + 16` (rows 16-31), i.e. two `mma_bf16` calls per n-tile instead of one.
+4. The softmax distribution changes: 8 threads per row × 8 keys is 16 rows for 128 threads, so 32 rows
+   needs either `mma_softmax_threads` 8 → 4 (4 keys each, and the shuffle reduction over 4 lanes) or two
+   full passes over the row block. The first keeps the barrier count; the second keeps the code shape.
+5. `tile_mask` and the three row arrays double, and `correction0/1` becomes four values (rows +0/+8 and
+   +16/+24) applied to `accumulator[0]`/`accumulator[1]`.
+6. The PV `ldmatrix` A-fragment read of `tile_p[p_row]` needs the same second half, and the epilogue's
+   `store_bf16_pair` runs for four rows per lane instead of two.
+
+**The union question, answered from the config without an arm.** The per-row selection is **constant**:
+`indexer_budget = 2048`, `compress_ratio = 4`, so at our context every row's `selectionCount` is 2,048
+and the `indexer` family measures flat at 287-301 ms per layer, which is the confirmation. What varies
+across layers is therefore **not how much each row selects but how much the 16-row batch's selections
+overlap** — the *union* width (`gathered.count`), which the attention kernel is shaped by. So the
+463-916 ms swing is **linear in the union and data-dependent**, not a second kernel defect: the same
+kernel over a batch whose selections are 16 nearly-disjoint 2,048-slot sets does ~2x the MMA work of one
+whose rows overlap. That also means the tile work is the whole story for the *rate*, while the *amount*
+is set by the selection's overlap and is a property of the model's attention, not of the kernel.
+
+**Verdict on this turn: not implemented.** Six coupled edits with a 32-row softmax redistribution and a
+2x accumulator set is not a change to land without building, digesting and reading `ptxas` — and the
+digest is the gate that just caught the V tile in two minutes. It is written down in the form above so
+the next lane can do it in one pass rather than rediscovering the coupling.
