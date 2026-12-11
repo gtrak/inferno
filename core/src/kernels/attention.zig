@@ -56,7 +56,7 @@ const decode_passes_max: u32 =
 /// the device file. This is the *m-tile*, not the batch: `row_blocks` divides
 /// by it and the block advances `row_base = blockIdx.y * mma_rows`, so it is
 /// the grid's y count and must match the device constant exactly.
-pub const prefill_mma_tile_rows: u32 = 16;
+pub const prefill_mma_tile_rows: u32 = 32;
 
 /// Query rows the union **reservation**'s worst case is computed over:
 /// `unionSlotsOf = prefill_union_rows x slots`, and the gathered K/V are

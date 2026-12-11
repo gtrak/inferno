@@ -106,7 +106,7 @@ constexpr int scores_per_cta = 16;
 // ---------------------------------------------------------------------------
 
 /// Query rows one prefill CTA attends to, and the bf16 MMA's m extent.
-constexpr int mma_rows = 16;
+constexpr int mma_rows = 32;
 
 /// Warps per prefill CTA: one 16-row m-tile shared by four warps, which split
 /// the key tile for QK^T and the output dims for PV.
@@ -1520,20 +1520,34 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     }
     __syncthreads();
 
-    float accumulator[mma_dim_tiles][4];
+    // Two 16-row groups, so an m-tile is 32 query rows: the QK chains per warp
+    // go from two to four and the CTA count halves (12,288 -> 6,144 a layer).
+    float accumulator[2][mma_dim_tiles][4];
 #pragma unroll
-    for (int tile = 0; tile < mma_dim_tiles; ++tile) {
-        accumulator[tile][0] = 0.0f;
-        accumulator[tile][1] = 0.0f;
-        accumulator[tile][2] = 0.0f;
-        accumulator[tile][3] = 0.0f;
+    for (int group = 0; group < 2; ++group) {
+#pragma unroll
+        for (int tile = 0; tile < mma_dim_tiles; ++tile) {
+            accumulator[group][tile][0] = 0.0f;
+            accumulator[group][tile][1] = 0.0f;
+            accumulator[group][tile][2] = 0.0f;
+            accumulator[group][tile][3] = 0.0f;
+        }
     }
 
     // The online softmax state of this thread's query row. It lives in a
     // register across key tiles, so no other thread ever reads a stale copy and
     // no barrier is needed between the tile maximum and the weight.
-    float row_max = negative_infinity;
-    float row_total = 0.0f;
+    // **Per row, not per thread.** The softmax runs in two 16-row passes and a
+    // thread owns one row in each, so the running maximum and sum have to be
+    // indexed by the pass: as scalars, pass 1's row inherited pass 0's state and
+    // the digest moved to 71d0ec42572b1264.
+    float row_max[2];
+    float row_total[2];
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        row_max[pass] = negative_infinity;
+        row_total[pass] = 0.0f;
+    }
 
     const int tiles = (count + mma_keys_per_tile - 1) / mma_keys_per_tile;
     for (int tile = 0; tile < tiles; ++tile) {
@@ -1593,150 +1607,150 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
                 __low2float(high2), __high2float(high2));
         }
 
-        // QK^T: warp `w` owns keys [w*16, w*16+16), two 8-key n-tiles of the
-        // same 16 query rows. A fragments come from registers holding the
-        // query rows; B fragments are K's row-major pairs, which is exactly the
-        // col-major layout the instruction wants.
-        float scores[2][4];
-        scores[0][0] = 0.0f;
-        scores[0][1] = 0.0f;
-        scores[0][2] = 0.0f;
-        scores[0][3] = 0.0f;
-        scores[1][0] = 0.0f;
-        scores[1][1] = 0.0f;
-        scores[1][2] = 0.0f;
-        scores[1][3] = 0.0f;
-        const int query_row0 = row_base + lane / 4 < rows ? row_base + lane / 4 : rows - 1;
-        const int query_row1 = row_base + lane / 4 + 8 < rows ? row_base + lane / 4 + 8 : rows - 1;
-        const __nv_bfloat16* query0 =
-            queries + (static_cast<long long>(query_row0) * heads + head) * head_dim;
-        const __nv_bfloat16* query1 =
-            queries + (static_cast<long long>(query_row1) * heads + head) * head_dim;
-        // The ring's prologue: this warp's 16 keys of k-step 0.
-        stage_k_slice(
-            &k_ring[warp][0][0][0], gathered_k, key_stride, head_offset,
-            tile_first, warp, count, 0, lane);
-        copy_async_commit();
-        for (int step = 0; step < k_steps; ++step) {
-            const int buffer = step & 1;
-            // The previous iteration's lanes have finished reading this
-            // buffer before it is written again.
-            __syncwarp();
-            if (step + 1 < k_steps) {
-                stage_k_slice(
-                    &k_ring[warp][buffer ^ 1][0][0], gathered_k, key_stride,
-                    head_offset, tile_first, warp, count, step + 1, lane);
-            }
-            // Always a group, empty in the tail, so the count below is the
-            // number of slices rather than the number of steps left.
-            copy_async_commit();
-            // At most one group outstanding: step's slice is complete and
-            // step + 1's is still in flight.
-            copy_async_wait<1>();
-            __syncwarp();
-
-            const int offset = 2 * (lane % 4);
-            unsigned int a[4];
-            a[0] = *reinterpret_cast<const unsigned int*>(
-                query0 + step * mma_k + offset);
-            a[1] = *reinterpret_cast<const unsigned int*>(
-                query1 + step * mma_k + offset);
-            a[2] = *reinterpret_cast<const unsigned int*>(
-                query0 + step * mma_k + offset + 8);
-            a[3] = *reinterpret_cast<const unsigned int*>(
-                query1 + step * mma_k + offset + 8);
+        // QK^T: warp `w` owns keys [w*16, w*16+16), two 8-key n-tiles of the same
+        // 32 query rows - two 16-row groups, so four independent accumulator
+        // chains rather than two.
+        float scores[2][2][4];
+#pragma unroll
+        for (int group = 0; group < 2; ++group) {
 #pragma unroll
             for (int n_tile = 0; n_tile < 2; ++n_tile) {
-                // B's fragment puts key `n = lane / 4` in this lane, so the key
-                // row differs per lane and only the contraction offset is
-                // uniform across the quad. The row is this warp's own staged
-                // slice, so the step's dim window is already folded into the
-                // buffer the ring selected - the same indexing as the global
-                // read it replaces, minus the step term.
-                const __half* ring_row =
-                    &k_ring[warp][buffer][n_tile * 8 + lane / 4][0];
+#pragma unroll
+                for (int part = 0; part < 4; ++part) {
+                    scores[group][n_tile][part] = 0.0f;
+                }
+            }
+        }
+        const __nv_bfloat16* query_rows[2][2];
+#pragma unroll
+        for (int group = 0; group < 2; ++group) {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int row = row_base + group * 16 + half * 8 + lane / 4;
+                const int clamped = row < rows ? row : rows - 1;
+                query_rows[group][half] =
+                    queries + (static_cast<long long>(clamped) * heads + head) * head_dim;
+            }
+        }
+        for (int step = 0; step < k_steps; ++step) {
+            const int offset = step * mma_k + 2 * (lane % 4);
+            unsigned int a[2][4];
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+                a[group][0] = *reinterpret_cast<const unsigned int*>(
+                    query_rows[group][0] + offset);
+                a[group][1] = *reinterpret_cast<const unsigned int*>(
+                    query_rows[group][1] + offset);
+                a[group][2] = *reinterpret_cast<const unsigned int*>(
+                    query_rows[group][0] + offset + 8);
+                a[group][3] = *reinterpret_cast<const unsigned int*>(
+                    query_rows[group][1] + offset + 8);
+            }
+#pragma unroll
+            for (int n_tile = 0; n_tile < 2; ++n_tile) {
+                int slot = tile_first + warp * mma_keys_per_warp +
+                    n_tile * 8 + lane / 4;
+                if (slot >= count) {
+                    slot = count - 1;
+                }
+                if (slot < 0) {
+                    slot = 0;
+                }
+                const __nv_bfloat16* key_row = gathered_k +
+                    static_cast<long long>(slot) * key_stride + head_offset;
                 unsigned int b[2];
-                b[0] = *reinterpret_cast<const unsigned int*>(ring_row + offset);
-                b[1] = *reinterpret_cast<const unsigned int*>(
-                    ring_row + offset + 8);
-                mma_bf16(scores[n_tile], a, b);
+                b[0] = *reinterpret_cast<const unsigned int*>(key_row + offset);
+                b[1] = *reinterpret_cast<const unsigned int*>(key_row + offset + 8);
+#pragma unroll
+                for (int group = 0; group < 2; ++group) {
+                    mma_bf16(scores[group][n_tile], a[group], b);
+                }
             }
         }
 #pragma unroll
-        for (int n_tile = 0; n_tile < 2; ++n_tile) {
-            const int column = warp * mma_keys_per_warp + n_tile * 8 + 2 * (lane % 4);
-            tile_scores[lane / 4][column] = scores[n_tile][0] * scale;
-            tile_scores[lane / 4][column + 1] = scores[n_tile][1] * scale;
-            tile_scores[lane / 4 + 8][column] = scores[n_tile][2] * scale;
-            tile_scores[lane / 4 + 8][column + 1] = scores[n_tile][3] * scale;
+        for (int group = 0; group < 2; ++group) {
+            const int row0 = group * 16 + lane / 4;
+            const int row1 = row0 + 8;
+#pragma unroll
+            for (int n_tile = 0; n_tile < 2; ++n_tile) {
+                const int column = warp * mma_keys_per_warp + n_tile * 8 + 2 * (lane % 4);
+                tile_scores[row0][column] = scores[group][n_tile][0] * scale;
+                tile_scores[row0][column + 1] = scores[group][n_tile][1] * scale;
+                tile_scores[row1][column] = scores[group][n_tile][2] * scale;
+                tile_scores[row1][column + 1] = scores[group][n_tile][3] * scale;
+            }
         }
         __syncthreads();
 
         // Softmax over the 64-key tile: eight threads per query row, eight keys
-        // each, a half-warp reduction over the eight lanes of the row.
-        const int soft_row = tid / mma_softmax_threads;
-        const int soft_part = tid % mma_softmax_threads;
-        float local_max = negative_infinity;
+        // each, a half-warp reduction over the eight lanes of the row - **two
+        // 16-row passes**, so the reduction tree keeps the shipped kernel's
+        // width and depth and the only change is which thread owns a row.
 #pragma unroll
-        for (int item = 0; item < mma_softmax_keys; ++item) {
-            const int index = soft_part * mma_softmax_keys + item;
-            const int slot = tile_first + index;
-            const int key = tile_key[index];
-            const bool selected = slot < count && key >= 0 &&
-                static_cast<float>(key) <= row_position[soft_row] &&
-                ((tile_mask[soft_row][index / 32] >> (index % 32)) & 1u) != 0u;
-            const float score = selected
-                ? tile_scores[soft_row][index]
-                : negative_infinity;
-            tile_scores[soft_row][index] = score;
-            local_max = fmaxf(local_max, score);
-        }
-        for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
-            local_max = fmaxf(
-                local_max,
-                __shfl_xor_sync(0xffffffffu, local_max, offset));
-        }
-        // Every lane of the row now holds the tile maximum. The online update
-        // is per-thread state (`row_max`), and one lane publishes the
-        // correction the PV lanes rescale by and the running sum the final
-        // normalisation divides by; the single barrier below covers both
-        // stores and the P tile.
-        const float combined = fmaxf(row_max, local_max);
-        const float correction = row_max > negative_infinity
-            ? expf(row_max - combined)
-            : 0.0f;
-        row_max = combined;
-
-        float local_sum = 0.0f;
-#pragma unroll
-        for (int item = 0; item < mma_softmax_keys; ++item) {
-            const int index = soft_part * mma_softmax_keys + item;
-            const float score = tile_scores[soft_row][index];
-            const float weight = score > negative_infinity
-                ? expf(score - combined)
+        for (int soft_pass = 0; soft_pass < 2; ++soft_pass) {
+            const int soft_row = soft_pass * 16 + tid / mma_softmax_threads;
+            const int soft_part = tid % mma_softmax_threads;
+            float local_max = negative_infinity;
+    #pragma unroll
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                const int slot = tile_first + index;
+                const int key = tile_key[index];
+                const bool selected = slot < count && key >= 0 &&
+                    static_cast<float>(key) <= row_position[soft_row] &&
+                    ((tile_mask[soft_row][index / 32] >> (index % 32)) & 1u) != 0u;
+                const float score = selected
+                    ? tile_scores[soft_row][index]
+                    : negative_infinity;
+                tile_scores[soft_row][index] = score;
+                local_max = fmaxf(local_max, score);
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_max = fmaxf(
+                    local_max,
+                    __shfl_xor_sync(0xffffffffu, local_max, offset));
+            }
+            const float combined = fmaxf(row_max[soft_pass], local_max);
+            const float correction = row_max[soft_pass] > negative_infinity
+                ? expf(row_max[soft_pass] - combined)
                 : 0.0f;
-            tile_p[soft_row][index] = __float2half(weight);
-            local_sum += weight;
+            row_max[soft_pass] = combined;
+            float local_sum = 0.0f;
+    #pragma unroll
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                const float score = tile_scores[soft_row][index];
+                const float weight = score > negative_infinity
+                    ? expf(score - combined)
+                    : 0.0f;
+                tile_p[soft_row][index] = __float2half(weight);
+                local_sum += weight;
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+            }
+            row_total[soft_pass] = row_total[soft_pass] * correction + local_sum;
+            if (soft_part == 0) {
+                row_correction[soft_row] = correction;
+                running_sum[soft_row] = row_total[soft_pass];
+            }
+            __syncthreads();
         }
-        for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
-        }
-        row_total = row_total * correction + local_sum;
-        if (soft_part == 0) {
-            row_correction[soft_row] = correction;
-            running_sum[soft_row] = row_total;
-        }
-        __syncthreads();
 
-        const float correction0 = row_correction[lane / 4];
-        const float correction1 = row_correction[lane / 4 + 8];
+        const float rescale[2][2] = {
+            { row_correction[lane / 4], row_correction[lane / 4 + 8] },
+            { row_correction[16 + lane / 4], row_correction[24 + lane / 4] },
+        };
 #pragma unroll
-        for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
-            if (tile_index < dim_tiles) {
-                accumulator[tile_index][0] *= correction0;
-                accumulator[tile_index][1] *= correction0;
-                accumulator[tile_index][2] *= correction1;
-                accumulator[tile_index][3] *= correction1;
+        for (int group = 0; group < 2; ++group) {
+#pragma unroll
+            for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
+                if (tile_index < dim_tiles) {
+                    accumulator[group][tile_index][0] *= rescale[group][0];
+                    accumulator[group][tile_index][1] *= rescale[group][0];
+                    accumulator[group][tile_index][2] *= rescale[group][1];
+                    accumulator[group][tile_index][3] *= rescale[group][1];
+                }
             }
         }
 
@@ -1744,56 +1758,53 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
         // 16 rows, four 16-key contraction steps. P is the shared bf16 tile; V
         // is the shared row-major tile read transposed.
         for (int step = 0; step < mma_key_steps_pv; ++step) {
-            const int p_row = lane & 15;
             const int p_column = step * mma_k + (lane >= 16 ? 8 : 0);
-            unsigned int a[4];
-            ldmatrix_x4(a, &tile_p[p_row][p_column]);
+            unsigned int a[2][4];
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+                ldmatrix_x4(a[group], &tile_p[group * 16 + (lane & 15)][p_column]);
+            }
 #pragma unroll
             for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
                 if (tile_index < dim_tiles) {
-                    // Only lanes 0-15 supply addresses to `ldmatrix.x2`; they
-                    // are the sixteen keys of this contraction step. Clamping
-                    // the rest to 0 keeps every address valid.
                     const int v_key = step * mma_k + (lane & 15);
                     const int v_dim = dim_base + tile_index * 8;
                     unsigned int b[2];
                     ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
-                    mma_f16(accumulator[tile_index], a, b);
+#pragma unroll
+                    for (int group = 0; group < 2; ++group) {
+                        mma_f16(accumulator[group][tile_index], a[group], b);
+                    }
                 }
             }
         }
         __syncthreads();
     }
 
-    const float sum0 = running_sum[lane / 4];
-    const float sum1 = running_sum[lane / 4 + 8];
-    const float inverse0 = sum0 > 0.0f ? 1.0f / sum0 : 0.0f;
-    const float inverse1 = sum1 > 0.0f ? 1.0f / sum1 : 0.0f;
-    const int row0 = row_base + lane / 4;
-    const int row1 = row0 + 8;
+    const int row_base0 = row_base + lane / 4;
 #pragma unroll
     for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
         if (tile_index < dim_tiles) {
             const int dim = dim_base + tile_index * 8 + 2 * (lane % 4);
-            if (row0 < rows) {
-                __nv_bfloat16* target =
-                    out + (static_cast<long long>(row0) * heads + head) * head_dim;
-                store_bf16_pair(
-                    target,
-                    dim,
-                    make_float2(
-                        accumulator[tile_index][0] * inverse0,
-                        accumulator[tile_index][1] * inverse0));
-            }
-            if (row1 < rows) {
-                __nv_bfloat16* target =
-                    out + (static_cast<long long>(row1) * heads + head) * head_dim;
-                store_bf16_pair(
-                    target,
-                    dim,
-                    make_float2(
-                        accumulator[tile_index][2] * inverse1,
-                        accumulator[tile_index][3] * inverse1));
+#pragma unroll
+            for (int group = 0; group < 2; ++group) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int row = row_base0 + group * 16 + half * 8;
+                    if (row < rows) {
+                        const int slot = group * 16 + half * 8 + lane / 4;
+                        const float sum = running_sum[slot];
+                        const float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+                        __nv_bfloat16* target =
+                            out + (static_cast<long long>(row) * heads + head) * head_dim;
+                        store_bf16_pair(
+                            target,
+                            dim,
+                            make_float2(
+                                accumulator[group][tile_index][half * 2] * inverse,
+                                accumulator[group][tile_index][half * 2 + 1] * inverse));
+                    }
+                }
             }
         }
     }
