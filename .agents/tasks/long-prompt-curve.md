@@ -132,3 +132,48 @@ route readback, and the tier's supply.
    consequences of assembling slabs at runtime, and each of them measured at roughly ±3 % of the wall.
 3. **The chunk width is a real, separate lever** (8,192 → 16,384 was 34 % per token at a fixed context),
    and the plan's split ceiling of 8,192 is what pins it. Not measured here; named so it is not lost.
+
+## 232 k decomposition: the largest term is hop wait, and attention is 11 % of device
+
+Shape: chunk 16,384 (walk 4,096), context 262,144, prompt 232,448 = 29 chunks, layer split over four ranks,
+mass policy. Six samples. **Average 591 t/s** (median 393,212 ms, p10 393,024, p90 393,674), **+2.4 % on the
+recorded 577 t/s** - that is the K ring's share at the long shape (the forward shape showed -6.7 % on
+`qsa_attn`, and this is where it lands).
+
+**Per chunk, the fill amortises exactly as expected and then the context cost takes over:**
+
+| chunk | context | tokens | ms | t/s |
+|---:|---:|---:|---:|---:|
+| 1 | 8,192 | 8,192 | 10,968.8 | **747** |
+| 2 | 16,384 | 8,192 | 9,966.4 | **822** |
+| 3 | 24,576 | 8,192 | 11,337.7 | **723** |
+| 27 | 221,184 | 8,192 | 16,146.6 | **507** |
+| 28 | 229,376 | 8,192 | 16,092.3 | **509** |
+| 29 | 232,448 | 3,072 | 9,797.2 | **314** |
+
+So the 761 -> 483 decay in the earlier arm now reads as 822 -> 507 between chunk 2 and chunk 28: **the last
+chunk is half-width and pays fill at full cost**, which is why the average (591) sits below the plateau.
+
+**Where the last chunk's 9,770 ms goes, per rank (rank 3 is the wall):**
+
+| rank | layer ms | moe | attn | hop wait | wall | hop share |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1,784.9 | 539.3 | 1,158.7 | 0.0 | 1,804.3 | 0 % |
+| 1 | 1,835.1 | 603.7 | 1,231.1 | 1,821.6 | 3,667.3 | 50 % |
+| 2 | 3,380.9 | 2,151.8 | 1,228.9 | 3,685.0 | 7,068.4 | 52 % |
+| 3 | 2,679.1 | 1,594.2 | 1,084.7 | 7,086.0 | **9,769.8** | **72.5 %** |
+
+**The largest term at 232 k is hop wait, not device.** On the wall-setting rank it is **7,086 ms of 9,770
+(72.5 %)**, while its own device work is 2,679 ms (27 %) - and of that device, **attention is 1,085 ms (11 %
+of the chunk) and moe 1,594 ms (16 %)**. The single-chunk split recorded earlier (fill 49 %, device 21 %,
+fetch 11 %, host 17 %) said fill was large; at the shape the product is judged by, **fill dominates**: every
+downstream rank idles while the upstream rank's layer work and hop latency are serialised.
+
+**Rank 2 is the slowest device stage (3,381 ms, moe 2,152 ms) and it is what feeds rank 3's 7,086 ms of wait.**
+That is a placement statement, not a kernel one: the stage cost is unbalanced 539 / 604 / 2,152 / 1,594 ms of
+moe across the four ranks, a **4.0x spread**, and the pipeline pays the slowest stage on every chunk.
+
+**This decides the axis:** at 232 k the value is in **placement** (even the moe work across stages so the
+slowest stage stops setting the wall) and **partitioning**, not in attention's kernel - attention is 11 % of a
+chunk that is 72.5 % waiting. A new attention design would be worth at most what it takes off that 11 %.
+
