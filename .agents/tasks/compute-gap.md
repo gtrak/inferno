@@ -92,3 +92,42 @@ their effective selection is a quarter to a half of ours, or their `QSA attentio
 narrower than ours. **The family-boundary question (d) is not yet ruled out** - it needs their
 `--prefill-profile` family definitions read beside ours, and the 2.9x-to-roofline gap is exactly the
 signature of a boundary difference.
+
+## Attention's 157 ms per indexed layer, in four buckets
+
+`ncu` is installed but the profile **timed out at the 3,000 s wrapper without emitting a table** - it
+serialises 12,288 CTAs a layer per instrumented launch, so it is not an arm this shape can afford. The
+buckets below are therefore **static counts from the kernel's own loops**, which is enough to name the
+dominant term because the spread is two orders of magnitude. Per indexed layer: 8,192 query rows,
+24 heads, union 3,000 keys (measured mean 3,043), one CTA per (head, 16-row m-tile) = **12,288 CTAs**,
+47 key tiles each, **256 `mma.sync` per (CTA, tile)** = 128 QK (16 k-steps x 2 n-tiles x 4 warps) + 128 PV
+(4 steps x 8 dim tiles x 4 warps).
+
+| bucket | count per layer | rate | time | share of 157 ms |
+|---|---|---:|---:|---:|
+| 1. MMA | 147.8 M `mma.sync` = **606 GFLOP** | 55.73 TF | **10.9 ms** | 7 % |
+| 2. softmax / scalar | **591 M `expf`**, 9.2 M row-rescales (32 FMA each), 6 shuffles a row a tile | 1.49e12 expf/s | **~1 ms** | <1 % |
+| 3. global loads | **37.8 GB** issued (32 KB K + 32 KB V per CTA-tile) | 448 GB/s HBM, 2.5 TB/s L2-served | **84 ms** / **15 ms** | 10-53 % |
+| 4. remainder = stalls | - | - | **49-130 ms** | 31-83 % |
+
+**Two facts fall out of the counts.**
+
+**The union costs 1.47x of arithmetic.** 606 GFLOP of MMA for 413 GFLOP of minimum work: each CTA computes
+all 3,000 union slots for its 16 rows, but a row selects only 2,051 of them, so 31 % of every `mma.sync`
+multiplies masked-out scores. Changing nothing but the batch width would not fix it (the union is already
+92-96 % overlapped); computing per row would.
+
+**Traffic is 24x the compulsory figure, and that is not the bottleneck either.** 37.8 GB issued against
+157.3 MB compulsory = 24.1x, because 12 heads share a kv_head's slice and each re-reads it. At HBM rates
+that is 84 ms, but the per-batch working set is 6.1 MB and the card's L2 is larger, so it should be served
+at 15 ms. **Bucket 2 - your hypothesis - is quantitatively dead: 591 M `expf` is 0.40 ms, and the rescale
+rounds are 1 ms.** The online softmax is not what costs 157 ms.
+
+**So the dominant term is bucket 4: latency, not throughput.** The counts say throughput is 12-95 ms of a
+157 ms layer, and the kernel has **8 warps per SM with a dependent load chain**: in the QK loop each
+k-step computes `slot`, loads 16 B of K, and issues `mma.sync` on the result, sixteen times per tile with
+no prefetch. Nothing is in flight behind it. That is also why raising occupancy to 20 warps bought nothing
+(the V slice, `db6540e`): the barrier-per-step it added serialised the CTA harder than the extra warps
+helped. **The fix is to make the loads asynchronous - double-buffer K so step i+1's loads are in flight
+while step i's `mma.sync` runs - and to remove the 4-lane quad's redundant 16 B reads, not to widen the
+softmax or build the gather.**
