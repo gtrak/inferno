@@ -100,3 +100,45 @@ re-fetch toward 1x and so cut assembly and NVMe reads, which is worth doing — 
 expected `bytes/forward ≈ 11 GB`, because that expectation assumes the misses left over are cheap. They
 are not: once the page cache is gone, every miss is an NVMe read. Persistence should be priced against
 **arena = 0** (page cache, 58 GB, free) and not against arena = 38 GiB.
+
+## 5. VERDICT: pinned-DRAM residency is closed on this hardware
+
+**The bracket is the evidence, and it is monotone:**
+
+| pinned arena | wall (rank 3) | `Cached` | exposed (rank 3) | arena hit (rank 2) |
+|---|---:|---:|---:|---:|
+| **0 GiB (default)** | **19,636.7 ms** | 58.9 GB | 1,912 ms | — |
+| 8 GiB | 20,270.2 ms | 49.6 GB | 353.9 ms | — |
+| 38 GiB | 21,456.9 ms | 17.9 GB | 81.7 ms | 50.0 % |
+
+The tier is 68 GB against 62 GB of RAM, so the page cache's ~58 GB **is the largest level this box
+has**, and any pin trades it for a smaller one whose misses then read NVMe. `INFERNO_TIER_RESIDENT`
+stays **off**, `INFERNO_RESIDENT_GIB` stays 0, and nobody should rebuild this: the arithmetic is a
+property of the hardware, not of the implementation. Huge pages stay on the mapping (they cost nothing
+and cut NVMe 54 -> 30 GB).
+
+**What the arena line did produce, and it is a real asset:** with a covering set, **exposed fetch fell
+1,912 -> 81.7 ms (23x)** and the fetch rate went 6.7 -> 67.3 GB/s. Any future supply design that keeps a
+slab's bytes resident and readable by the copy engine gets that number for free; what it cannot do is
+pay for it with page cache on a 62 GB box.
+
+## 6. The churn: what is reachable and what is not
+
+The target "fills ≈ distinct slabs" is **not reachable at this shape**, and the arithmetic says why:
+6,144 distinct slabs a rank, 3,683 device slots, four slices per forward. Each distinct slab is
+requested once per slice, so the forward's 18,432 accesses are 6,144 x 3 (rank 2's own line). A slab can
+only be a hit on all four slices if it *stays*, and only 3,683 of 6,144 can stay - so at best
+3,683 x 4 = 14,732 hits and **3,700 fills**, never 6,144. Reaching one fill per distinct slab needs
+6,144 resident slots (17.0 GB of VRAM; 7.4 GB is free after KV and state) or a walk that puts a
+layer's four slices together, which is a change to the pipeline's slice order rather than to supply.
+
+**What is reachable today, and it is a 3.4x cut:** today's 12,752 fills are 18,432 accesses minus
+5,680 hits, because the LRU evicts a resident slab when a *miss* arrives - so residents stop hitting.
+A **static** resident set of 3,683 slabs that is never evicted inside a forward gives 14,732 hits and
+**~3,700 fills; bytes 35.258 -> ~10 GB; span 5.2 s -> ~1.5 s**. The mechanism is `SwapSet`'s fixed
+(`hot`) slots, which are already read in place and never evicted, extended from 480 to the whole pool
+minus a small streaming tail, **with the resident set chosen by accumulated `routed_bits` mass at the
+chunk boundary** - admission on first touch would fill the set with layers 0-2 and be useless by the
+last slice.
+
+That is the next piece: an admission pass at the chunk boundary, not a sizing knob.
