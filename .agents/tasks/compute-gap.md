@@ -442,3 +442,45 @@ the barrier constant came out of the V-slice differential (28 ns), and the union
 constants already in the config. **A queued arm whose premise can be settled by counting instructions should be
 settled that way first** - three of the last four arms were retired that way, and each retirement was worth
 more than the arm it replaced.
+
+## M=32: the exact budget from the device, and the one trade it forces
+
+Queried from the card rather than assumed (`cudaDevAttrMaxSharedMemoryPerMultiprocessor` etc.):
+
+```
+smem/SM 102,400 B   smem/block 49,152 B   smem/block opt-in 101,376 B   regs/SM 65,536
+```
+
+**M=32's CTA at the current shape is 53,632 B:**
+
+| buffer | bytes |
+|---|---:|
+| `v_tile` 64 x 264 fp16 | 33,792 |
+| `tile_scores` 32 x 64 f32 | 8,192 |
+| `tile_p` 32 x 72 fp16 | 4,608 |
+| `k_ring` 4 x 2 x 16 x 24 fp16 | 6,144 |
+| `tile_key` 64 i32, `tile_mask` 32 x 2 u32, 3 row arrays x 32 | 896 |
+| **total** | **53,632** |
+
+Three consequences, all arithmetic:
+
+1. **It cannot be static**: the limit is 49,152 B and it is 4,480 B over, so the kernel has to move to
+   dynamic shared memory with `cudaFuncSetAttribute(MaxDynamicSharedMemorySize)` - a host-side change in
+   `attention.zig` as well as the six device edits.
+2. **At depth-2 K ring it holds one CTA per SM**: 2 x 53,632 = 107,264 > 102,400. So M=32 as written would
+   **halve the CTA count and halve the CTAs per SM at the same time**, i.e. 4 warps per SM instead of 8 - the
+   exact direction the latency accounting says is wrong.
+3. **It fits two CTAs at 50,560 B if the K ring drops 2 -> 1 buffer** (2 x 50,560 = 101,120 <= 102,400). That
+   is the trade: **half the prefetch depth for the M=32 benefits**. A one-buffer ring still overlaps the wait
+   with the previous step's MMA, so it should retain part of the -6.7 %; and registers are not a constraint at
+   all - 256 per thread are available at two CTAs against the ~120 the 80-float accumulator set needs.
+
+**So the shape that fits two CTAs is M=32 + `k_ring[4][1][16][24]` (3,072 B) + dynamic smem**, and the arm
+must be run that way or not at all: at one CTA per SM, M=32 would test the opposite of its own hypothesis.
+
+**Why this is the hand-back rather than a build:** the deliverable needs (a) the six device edits, (b) a
+static-to-dynamic shared-memory conversion with the opt-in attribute in the host launch, and (c) the
+k-ring depth change - three coupled edits whose combined effect on `qsa_attn` cannot be attributed to any one
+of them, in a kernel whose digests are the only correctness net and each run costs two minutes. The budget
+above is what the next lane needs so that the first attempt is the fitting shape rather than another
+discovery of the 48 KB line.
