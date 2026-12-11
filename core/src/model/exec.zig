@@ -31,6 +31,7 @@ const int8_mma = @import("../kernels/int8_mma.zig");
 const glue = @import("glue.zig");
 const kernel = @import("../hw/kernel.zig");
 const kernel_audit = @import("../hw/kernel_audit.zig");
+const kernel_family = @import("../hw/kernel_family.zig");
 const load = @import("load.zig");
 const manifest = @import("../weights/manifest.zig");
 const moe = @import("../kernels/moe.zig");
@@ -1878,6 +1879,15 @@ pub const Model = struct {
     timings: Timings,
     /// This forward's cost per layer (`INFERNO_LAYER_COST`); see `LayerCost`.
     cost: LayerCost = .{},
+    /// The same forward's device time split into the peer engine's families
+    /// (`INFERNO_LAYER_COST`); see `kernel_family.Table`. One per model, because
+    /// a layer split's four ranks are four models in one process, and the
+    /// launches of each thread are bound to its own.
+    cost_family: kernel_family.Table = .{},
+    /// The rank this model walks, for the tables that print it. A replica
+    /// deployment is rank 0 and leaves it at its default; `loaded.Model` sets
+    /// it to its own rank, and a layer split's four models then print four.
+    rank: u32 = 0,
     /// Route-prediction history and counts; see `RouteStats`.
     route_stats: RouteStats = .{},
     /// What the per-layer route readback actually waits on
@@ -2834,6 +2844,10 @@ pub const Model = struct {
         kernel_audit.beginStep(tokens);
         var timer = try std.time.Timer.start();
         self.cost.begin(try layerCostRequested());
+        // The family table's switch is the per-layer table's: one forward of the
+        // arm carries the attribution, the rest keep an uninstrumented wall.
+        self.cost_family.beginForward(self.cost.enabled, self.rank);
+        errdefer self.cost_family.abandonForward();
         const past = self.state.length;
         assert(past + tokens <= self.config.max_position_embeddings);
 
@@ -2872,6 +2886,7 @@ pub const Model = struct {
         const forward_ns = timer.read();
         self.timings.total_ns += forward_ns;
         kernel_audit.endStep(tokens, forward_ns);
+        self.cost_family.endForward();
         if (self.route_audit.enabled and tokens == 1) {
             self.printRouteAudit();
         } else {
@@ -2922,6 +2937,7 @@ pub const Model = struct {
     /// Gathers the embedding rows and repeats them into every residual stream.
     fn loadEmbedding(self: *Model, ids: []const i64, tokens: u32) !void {
         assert(ids.len == tokens);
+        self.cost_family.setPhase(.inputs);
         assert(self.embed_host.len >= tokens * self.config.hidden_size);
 
         const hidden: usize = self.config.hidden_size;
@@ -3003,6 +3019,11 @@ pub const Model = struct {
         const first = self.state.scope.first;
         const count = self.state.scope.count;
         for (first..first + count) |index| {
+            // The family table's row for this layer (`INFERNO_LAYER_COST`'s
+            // per-family half): the launches below are filed under this layer
+            // and the phase each block names, and everything outside the walk is
+            // the table's `outside` row.
+            self.cost_family.beginLayer(@intCast(index));
             // The layer's whole cost, lap-timed here so `total - moe -
             // attention` is the hyper-connections, injection and norms rather
             // than an unattributed remainder of the forward. The timestamp is
@@ -3033,6 +3054,7 @@ pub const Model = struct {
                 assert(!guards.enabled());
             }
         }
+        self.cost_family.endLayerWalk();
         self.route_stats.walk_active = false;
         // A completed single-token walk is one more age of history; a prefill
         // is per-token and cannot serve that role.
@@ -3591,6 +3613,7 @@ pub const Model = struct {
         snapshots: ?*const ple.Capture,
     ) !void {
         assert(tokens > 0);
+        self.cost_family.setPhase(.ple);
         if (!self.ple_open) {
             return error.PleNotOpen;
         } else {
@@ -3654,6 +3677,7 @@ pub const Model = struct {
         mixed: *const cuda_context.DeviceBuffer,
     ) !void {
         which.check();
+        self.cost_family.setPhase(.hyper_read);
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
 
@@ -3912,6 +3936,7 @@ pub const Model = struct {
     fn inject(self: *Model, index: u32, which: HcBlock, tokens: u32) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
+        self.cost_family.setPhase(.hyper_write);
         which.check();
         assert(self.state.injection.bytes >=
             @as(u64, tokens) * self.config.hc_count * 4);
@@ -3958,6 +3983,7 @@ pub const Model = struct {
     fn forwardMixer(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
+        self.cost_family.setPhase(.hyper_read);
 
         switch (self.weights) {
             .loaded => |loaded| try self.launchHyperMixBf16(
@@ -4000,6 +4026,10 @@ pub const Model = struct {
     /// arithmetic is not beside the forward any more.
     fn forwardHead(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
+        // The head is nobody's family in the peer engine's table (it is the
+        // mixer's reader, not a decoder block), so it is reported as `other`
+        // rather than folded into a family whose cost it is not.
+        self.cost_family.setPhase(.other);
 
         var timer = try std.time.Timer.start();
         switch (self.weights) {
@@ -4377,6 +4407,7 @@ pub const Model = struct {
     ) !void {
         assert(ids.len == tokens);
         assert(tokens > 0);
+        self.cost_family.setPhase(.inputs);
         assert(self.hyper_host.len >= tokens * self.config.hyper_size());
 
         try self.loadEmbeddingBf16(loaded, ids);
@@ -4925,6 +4956,7 @@ pub const Model = struct {
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
         assert(tokens > 0);
         assert(layer.index < self.plan.layer_count);
+        self.cost_family.setPhase(.router);
 
         const hidden: u32 = self.config.hidden_size;
         const router = layer.findKind(.router) orelse return error.LayerNotBound;
@@ -4959,6 +4991,7 @@ pub const Model = struct {
     fn loadedSharedExpert(self: *Model, layer: LoadedLayer, tokens: u32) !void {
         assert(tokens > 0);
         assert(layer.index < self.plan.layer_count);
+        self.cost_family.setPhase(.shared_expert);
 
         const hidden: u32 = self.config.hidden_size;
         const shared: u32 = self.config.shared_expert_intermediate_size;
@@ -5043,6 +5076,7 @@ pub const Model = struct {
         out: *const cuda_context.DeviceBuffer,
     ) !void {
         assert(tokens > 0);
+        self.cost_family.setPhase(.routed_experts);
         assert(layer.index < self.plan.layer_count);
 
         const logit = layer.params.shared_gate orelse
@@ -5696,6 +5730,7 @@ pub const Model = struct {
         assert(provider.purpose == .slab);
         assert(layer.index < self.plan.layer_count);
         assert(top_k > 0);
+        self.cost_family.setPhase(.routed_experts);
 
         const plan = try self.planRoutedPairs(tokens, top_k, shard);
         // An expert-parallel rank can own **none** of a layer's selected
@@ -5782,6 +5817,9 @@ pub const Model = struct {
             }
             if (first == 0) {
                 try self.loadedSharedExpert(layer, tokens);
+                // Back to the routed half: the shared expert is one launch chain
+                // inside the first batch's loop, not this batch's family.
+                self.cost_family.setPhase(.routed_experts);
             } else {
                 assert(first != 0);
             }
@@ -8704,6 +8742,7 @@ pub const Model = struct {
     fn moeBlock(self: *Model, index: u32, tokens: u32) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
+        self.cost_family.setPhase(.router);
 
         var timer = try std.time.Timer.start();
         switch (self.weights) {
@@ -8984,6 +9023,7 @@ pub const Model = struct {
     /// kernels the real decode path reads them with, and the four vectors the
     /// group norms read in f32 are widened once at bind.
     fn attentionBlock(self: *Model, index: u32, tokens: u32, past: u32) !void {
+        self.cost_family.setPhase(.qsa_projections);
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
 
@@ -9012,6 +9052,7 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
         assert(layer.index < self.plan.layer_count);
+        self.cost_family.setPhase(.qsa_projections);
 
         var timer = try std.time.Timer.start();
         const config = &self.config;
@@ -9129,6 +9170,7 @@ pub const Model = struct {
             .bf16 => |matrix| matrix.data,
             .fp8, .q8 => return error.IndexerWeightConverted,
         };
+        self.cost_family.setPhase(.indexer);
         try self.indexer(
             tokens,
             past,
@@ -9137,7 +9179,9 @@ pub const Model = struct {
             params.index_k_norm.?,
             cache,
         );
+        self.cost_family.setPhase(.qsa_attention);
         try self.attend(tokens, past, cache);
+        self.cost_family.setPhase(.qsa_projections);
         try self.attentionOutputLoaded(tokens, out_weight);
         const lap = timer.lap();
         self.timings.attention_ns += lap;
@@ -10078,6 +10122,7 @@ pub const Model = struct {
     fn gdnBlock(self: *Model, index: u32, tokens: u32, recurrent_form: bool) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
+        self.cost_family.setPhase(.gdn);
 
         switch (self.weights) {
             .fixture => try self.gdnBlockFixture(index, tokens, recurrent_form),

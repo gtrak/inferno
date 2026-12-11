@@ -3170,6 +3170,12 @@ pub const Model = struct {
             // arithmetic on both sides of every edge.
             rank.placement.hop_depth,
         );
+        // The one place the model learns which rank it is, **after**
+        // `initLoaded` has assigned the whole model (an assignment before it is
+        // overwritten by that `self.* = Model{...}`, which is how the first arm
+        // printed four ranks all labelled 0). The per-layer and per-family cost
+        // tables print it; a layer split's four models then print four.
+        self.exec_model.rank = self.rank;
         self.forward_ready = true;
         assert(self.exec_model.state.scope.count == range.count);
         assert(self.exec_model.state.scope.first == range.first);
@@ -7150,6 +7156,10 @@ pub const Model = struct {
                 head_ns,
                 self.exec_model.timings.embed_ns - embed_before,
             );
+            // The same forward's device time split into the peer engine's
+            // families: printed once, on the forward the instrument recorded,
+            // and a no-op on every other (`INFERNO_LAYER_COST`).
+            self.exec_model.cost_family.print();
         } else {
             assert(!self.exec_model.cost.enabled);
         }

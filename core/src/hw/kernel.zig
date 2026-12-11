@@ -16,6 +16,7 @@ const cuda_context = @import("cuda_context.zig");
 const cuda_driver = @import("cuda_driver.zig");
 const dl = @import("dl.zig");
 const kernel_audit = @import("kernel_audit.zig");
+const kernel_family = @import("kernel_family.zig");
 
 const assert = std.debug.assert;
 
@@ -316,37 +317,28 @@ pub const Function = struct {
         const parameter_count: u32 = @intCast(parameters.len);
         assert(parameter_count == parameters.len);
 
-        // I-065 audit hook: `INFERNO_KERNEL_AUDIT=1` brackets every launch with
-        // an event pair while a forward is in flight. `active()` is a cached
-        // boolean, so the cost of the hook in a normal run is one branch.
+        // Two hooks, both a cached boolean in a normal run:
+        //
+        // * I-065 `INFERNO_KERNEL_AUDIT=1` brackets every launch with an event
+        //   pair while a forward is in flight, and with its host tally on times
+        //   the driver's own launch call.
+        // * `INFERNO_LAYER_COST=1` brackets the launches of one whole forward
+        //   and files each one under the family the layer walk named
+        //   (`kernel_family`), which is the table the peer engine's own split is
+        //   comparable to.
+        //
+        // Both are ordered `begin`/`beginLaunch` outwards and closed in reverse,
+        // so each instrument's pair is the innermost one it recorded.
         const audit_stream = cuda_context.Stream{ .handle = stream };
-        if (kernel_audit.hostActive()) {
-            var host_timer = std.time.Timer.start() catch null;
-            kernel_audit.begin(function.name, grid, block, audit_stream);
-            defer kernel_audit.end(audit_stream);
-            const launched = map_result(
-                function.table.launch(
-                    function.handle,
-                    grid[0],
-                    grid[1],
-                    grid[2],
-                    block[0],
-                    block[1],
-                    block[2],
-                    shared_bytes,
-                    stream,
-                    @constCast(parameters.ptr),
-                    null,
-                ),
-                KernelError.launch_failed,
-            );
-            if (host_timer) |*timer| kernel_audit.noteHostLaunch(function.name, timer.read());
-            try launched;
-            return;
-        }
+        var host_timer: ?std.time.Timer = null;
+        if (kernel_audit.hostActive()) host_timer = std.time.Timer.start() catch null;
         kernel_audit.begin(function.name, grid, block, audit_stream);
-        defer kernel_audit.end(audit_stream);
-        try map_result(
+        kernel_family.beginLaunch(function.name, audit_stream);
+        defer {
+            kernel_family.endLaunch(audit_stream);
+            kernel_audit.end(audit_stream);
+        }
+        const launched = map_result(
             function.table.launch(
                 function.handle,
                 grid[0],
@@ -362,6 +354,8 @@ pub const Function = struct {
             ),
             KernelError.launch_failed,
         );
+        if (host_timer) |*timer| kernel_audit.noteHostLaunch(function.name, timer.read());
+        try launched;
     }
 };
 
