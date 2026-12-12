@@ -273,19 +273,19 @@ every counter unreadable to a lane, and the `no B fragment reads` ablation is wh
 arithmetic then predicted the fix exactly (20 banks, eight disjoint four-bank windows), which is why the
 first attempt worked.
 
-## indexer: 861.60 → 566.39 ms (−34.3 %), byte-identical — the key was re-read once per head *and* once per row
+## indexer: 861.60 → 527.32 ms (−38.8 %), byte-identical, in two arms — the key was re-read once per head *and* once per row, and the reduction was broadcasting to 32 lanes that throw the result away
 
 **`824022f`'s WIP is now gated.** Nothing in it was believed until the pair below held; both do.
 
 | | before | after |
 |---|---:|---:|
-| `indexer_block_scores`, 192 launches | 760.58 | **465.53** (−38.8 %) |
-| **`indexer_ms`, rank 3** | **861.60** (recorded 863.3) | **566.39** (−34.3 %) |
+| `indexer_block_scores`, 192 launches | 760.58 | **426.79** (−43.9 %) |
+| **`indexer_ms`, rank 3** | **861.60** (recorded 863.3) | **527.32** (−38.8 %) |
 | achieved TF (721.5 GFLOP/rank-chunk) | 0.949 = 4.1 % of the 23.3 TF FFMA peak | **1.550 = 6.8 %** |
 | `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
 | digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
-| wall | 19,355.08 | **18,831.10** (−2.71 %) |
-| family vs theirs | 2.9× | **1.91×** |
+| wall | 19,355.08 | **18,777.30** (−2.99 %) |
+| family vs theirs | 2.9× | **1.78×** |
 
 **The family is one mechanism**: `indexer_block_scores` was 88.3 % of it (projections 7.9 %, `group_topk` 3.2 %).
 
@@ -305,3 +305,16 @@ a statement about a pipe, not about tiles in general.
 2.719 → 1.526 ms in the bench, ~2.8× and ~590 ms of the family, and it is not byte-identical because summing a
 dot on one lane is sequential rather than a tree — and the scores feed the selection, so a moved selection is
 arithmetic. That is the next arm.
+
+**Arm 2 (`4b708b5`), counted before it was built:** the reduction is six `<SHFL>` — `DOWN` at 16/8/4/2/1 then one
+`IDX` — and **all five `DOWN` stages are live**, because `lane_dim` spreads the 128 dims over all 32 lanes. The
+partials are *not* in four lanes, so the two-shuffle quad form is not a shorter reduction of the same partials;
+it would change which dims each lane sums, i.e. the rounding, and it owes KLD. **The broadcast is the only dead
+instruction** — only lane 0 stores the score — and `warp_sum_to_lane0` removes it: static `<SHFL>` 192 → 160,
+`indexer_block_scores` 465.53 → **426.79**, `indexer_ms` 566.39 → **527.32**, both digests and every fixture
+selection gate green.
+
+**What is left is a decision, not an edit.** The remaining ~175 ms of the reduction bucket needs the quad form,
+which is arithmetic **and** collides with `test-attn-ew`'s exact `set_difference == 0` / `list_order 0` gates —
+the ones that caught `824022f`'s hardcoded head count. Spending quality margin and relaxing an exact correctness
+gate have to be decided together.
