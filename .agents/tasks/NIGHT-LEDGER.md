@@ -181,6 +181,23 @@ Sequence-parallelism for the 12 indexed layers cannot pay, and the reason is con
 | scheduling (fill the 47 % idle) | **withdrawn by the operator** - concurrency degrades the expert working set |
 | **precision per layer in a quality budget** | **untested** - the last axis standing |
 
+
+## The split comparison now has a valid control (first time in three days)
+
+`C-even`: **18,910.232 ms** (p10 18,906.6 / p90 18,936.9), `load before 1.41`, **no void**, with
+`INFERNO_LAYER_COST=1` and `INFERNO_EVICT_POLICY=mass` — the flags every challenger must use. Reproduces
+18,911.9 to **0.01 %**.
+
+Per-rank: `moe` 2,680.8 / 3,145.8 / 9,174.0 / 6,973.2 (**spread 3.42x**); hop wait 1,797 / 4,540 / 3,363 /
+**8,923** ms (rank 3 = 47 % of the wall); cold fetches 0 / 1,791 / 18,171 / 12,752 (**32,714 total**).
+
+The earlier 19,532.3 is **not** a control: it ran with the default eviction policy at load 2.21, i.e. a
+different config, and it sits 0.8 % under the recorded default-policy arm as expected.
+
+**No non-`even` split has completed a valid arm yet**, so the split question is open with a clean control
+for the first time. Challengers to run with the identical command: `balanced` 12/12/11/13,
+`9,21,35` 9/12/14/13, and one split placing the `moe`-heavy deep layers on the cheap ranks.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
