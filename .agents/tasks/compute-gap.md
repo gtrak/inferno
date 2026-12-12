@@ -709,3 +709,197 @@ experiment does not rediscover it.
 `qsa_attn` is still 287.66 ms a layer against a 7.41 ms roofline and a competitor at 21.7 ms/layer with scalar
 code. **The recommendation is a different attention design, not more arms on this one** - and the two measured
 refutations (chains, occupancy-with-barriers) are exactly the evidence such a design should be built against.
+
+## GDN: 1,086 ms is 53 % projection GEMM and 39 % recurrence - and the recurrence is latency-bound at 0.53 IPC
+
+Lane, 2026-12-12. The queue's entry 2, priced before any kernel was touched. **The entry's premise is
+half right and that is the first result: `gdn_prefill` is not where the family's 1,086 ms lives.**
+`gdn_ms` is a *phase* bucket (`exec.zig`'s `gdnBlock` seam), so it holds the four input projections and
+the out projection beside the recurrence kernel: rank 3's 1,086.3 ms is **578.3 ms of projections
+(53.2 %), 421.6 ms of `gdn_prefill` (38.8 %), 87.8 ms of conv/prepare/decay/norm (8.1 %)**.
+
+### The arm that produced the split
+
+```bash
+# the family table, now with one line per kernel name inside each family (commit 0ed78f0)
+tools/gpu-lock.sh env CUDA_VISIBLE_DEVICES=0,2,3,1 INFERNO_CHUNK_TOKENS=16384 \
+    INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 INFERNO_SHARD_LOAD=1 \
+    INFERNO_MICRO_BATCH=4096 INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 \
+    INFERNO_LAYER_COST_SKIP=1 \
+    target/release/perfbench --scenario forward --dense-mode layer-split \
+      --context 262144 --past-tokens 0 --samples 6 --warmup 2 --ids "$(cat .agents/perf/ids-16384.txt)"
+```
+
+`--past-tokens 0` because GDN is past-independent and a 262 k prefix costs 12 minutes for nothing. 162
+`layer cost kernel` lines, `launches=issued` with 0 dropped on all four ranks.
+
+**Control**: the family total this prints for rank 3 is **1,087.8 ms against the recorded 1,086.3 ms
+(+0.14 %)**, so the arm is the same measurement `per-family-cost.md` made and the split is inside it.
+
+| kernel | launches | rank 3 ms | share |
+|---|---:|---:|---:|
+| `gemv_q8_rows_mma_staged` (the four input projections) | 108 | **535.350** | 49.2 % |
+| `gdn_prefill` | 36 | **421.636** | 38.8 % |
+| `model_gdn_prepare` (l2norm + q/k/v split) | 36 | 37.281 | 3.4 % |
+| `gdn_conv` | 36 | 23.802 | 2.2 % |
+| `gemv_q8_quantize_rows_bf16` (their int8 activation quantisation) | 108 | 22.754 | 2.1 % |
+| `gdn_gate_norm` | 36 | 21.431 | 2.0 % |
+| `gemv_bf16_rows_tiled` (2 launches a layer) | 72 | 13.685 | 1.3 % |
+| `moe_convert_f32_rows` | 108 | 6.529 | 0.6 % |
+| `model_cast_f32_bf16` | 36 | 4.788 | 0.4 % |
+| `model_gdn_decay` | 36 | 0.501 | 0.05 % |
+| **total** | | **1,087.753** | |
+
+36 launches of `gdn_prefill` for 9 linear layers = **4 slices a layer** (walk 4,096), so 11.71 ms a launch
+in the engine and 46.85 ms a layer. The standalone shape bench at one 16,384-token launch gives 49.29 ms,
++5 % - the slice count, not the shape.
+
+**The projection half is the bigger half and it is at 23 TF.** The four input projections are
+`hidden 2,560 -> 10,240 / 6,144 / 48 / 48` = 42.19 M MAC a token a layer, i.e. **12.44 TFLOP over the
+nine layers**, done in 558 ms = **23.2 TFLOP/s** of an int8 ceiling near 111 TF (2x the measured bf16
+55.73). Their weights are 58 MB a layer, re-read four times a chunk = 2.1 GB, i.e. **4.7 ms of 558 at
+448 GB/s** - so the projection half is compute/occupancy-bound, not fetch-bound, and there is 4-5x
+sitting in it. (`gemv_q8_rows_mma_staged_f32x`, the same kernel with f32 activations, runs the QSA
+projections at 10.2 TF, so this is a family-wide GEMM number, not a GDN one.)
+
+### gdn_prefill's roofline, from the config's constants
+
+`tokens 16,384, 16 key heads x 128, 48 value heads x 128, UT chunk 64` -> 256 chunks a layer, 96 blocks
+(48 value heads x 2 column splits of 64), 512 threads, 100,608 B of dynamic shared, `ptxas` 128
+registers / 0 spills -> **1 CTA/SM, 16 warps, 96 blocks on 36 SMs = 2.67 waves.**
+
+| term | MAC per (value head, chunk) | note |
+|---|---:|---|
+| stage D: `q e^cum . S_prev` and `k beta e^cum . S_prev` | 2,097,152 | 2 x 64 x 128 x 128, tensor pipe, **x3** for the hi/lo split |
+| intra-chunk dot matrix | 1,048,576 | 64 x 64 <- K=128, computed by **both** column blocks (2x the 524,288 the reference needs) |
+| forward substitution | 258,048 | 64-row unit-lower, 64 columns |
+| intra-chunk output | 266,240 | masked 64 x 64 <- 64 |
+| state update `k_decayed^T v_new` | 1,048,576 | 128 x 64 <- 64 per block, + 16,384 decay multiplies |
+| **total** | **4,734,976** | x 48 heads x 256 chunks = **5.82e10 MAC = 116.4 GFLOP a layer** |
+
+1.06x the reference's own 4,452,352 MAC, so the kernel does not over-compute - the waste is in *how*.
+
+| quantity | value |
+|---|---:|
+| tensor-pipe work (stage D only, x3 passes) | 154.5 GFLOP |
+| `t_compute` on the tensor pipe at 55.73 TF | **2.77 ms** |
+| scalar f32 FFMA work | 64.8 GFLOP |
+| `t_compute` on the FFMA pipe at 23.7 TF | **2.73 ms** |
+| global bytes (query 805 MB + key 805 + value 402 + out 402 + state 6) | **2.42 GB** |
+| `t_memory` at 448 GB/s | **5.4 ms** |
+| arithmetic intensity | **48 FLOP/B** (ridge is 124) -> **compute-bound** |
+| shared-memory traffic (~46,200 warp-LDS a block-chunk) | 145 GB -> **10.5 ms** at 128 B/cycle/SM |
+| **roofline** | **2.77 ms a layer** (5.5 serialized) |
+| ours | **46.9 ms a layer - 16.9x the roofline, 4.5x the shared-memory floor** |
+| achieved | **2.48 TFLOP/s = 4.5 % of 55.73 TF** |
+
+GDN does not run in indexed layers - it is the 36 linear ones - so the per-layer figure is per *linear*
+layer and the per-chunk figure is 9 of them a rank under the 12/12/12/12 split.
+
+### The 49.3 ms in buckets, by ablation (and they sum to 98 %)
+
+`tools/bench/gdn_prefill_shape.cu` includes `gdn.cu` directly and already times the shipped kernel at
+the production shape; each variant below is one phase wrapped in `if constexpr` and compiled out. They
+compute a wrong answer **on purpose** - an instrument, not a candidate. 30 iterations each, whole box
+under `tools/gpu-lock.sh`, SM clock sampled at 2,992 MHz during the run.
+
+| phase | launch ms with it removed | cost | share |
+|---|---:|---:|---:|
+| state update `S = S e^cum[63] + k_decayed^T v_new` | 31.886 | **17.40** | **35.3 %** |
+| intra-chunk dot matrix (UT + intra weights) | 38.461 | **10.82** | **22.0 %** |
+| forward substitution + intra-chunk output | 41.602 | **7.68** | 15.6 % |
+| cum/beta + staged key tile | 42.504 | **6.78** | 13.8 % |
+| tensor-pipe contractions (stage D) | 43.721 | **5.56** | 11.3 % |
+| remainder (state load/store, chunk skeleton) | - | 1.04 | 2.1 % |
+| **shipped** | **49.283** | | |
+
+Against the four buckets the task asked for:
+
+| bucket | throughput floor | measured share |
+|---|---:|---:|
+| MMA (tensor pipe) | 2.77 ms (5.6 %) | 5.56 ms (11.3 %, stage D's operand staging included) |
+| non-MMA arithmetic (64.8 GFLOP FFMA + 2.5e7 `expf`) | 2.73 ms (5.5 %) | inside the three phases above |
+| loads (145 GB shared + 2.42 GB global) | 15.9 ms (32 %) | 7.0 ms of the 28.2 the two big phases cost |
+| **stall** | - | **the remainder, 55-60 %** |
+
+**The dominant term is latency, and it is countable: the SM issues 0.53 warp-instructions a cycle of its
+4.** Two probes settle it, and neither needed a new kernel:
+
+1. **It is not the shared loads.** Cut 94 % of them in the two biggest phases (1,024 -> 64 shared reads a
+   thread a chunk, every FMA kept): the state update falls 17.40 -> 12.82 (its loads are 26 % of it) and
+   the dot matrix 10.82 -> 8.33 (23 %). **Three quarters of each phase is not loads.**
+2. **It is not ILP inside the phase.** The state update's row loop unrolled 2x with the `token < tokens`
+   guard hoisted: **-0.2 %**. Full unrolling of that loop, or of the dots step loop, costs **247-254
+   registers at 512 threads and will not launch** - the same failure mode as attention's 4-deep register
+   prefetch, now for a third time.
+
+What is left is occupancy, and the arithmetic is exact: 100,608 B of shared (2 CTAs would need
+<= 51,200) *and* 128 registers x 512 threads = 65,536 = the whole register file. **One CTA of 16 warps,
+4 a scheduler, against a stream of shared-operand FFMA chains whose per-instruction latency is ~30
+cycles.** 2,200 instructions a warp a chunk in 68,000 cycles of the state phase is 31 cycles an
+instruction; with 4 warps a scheduler that is a 13 % issue rate, and no pragma fixes a 4-deep warp pool.
+
+### Arm 1, shipped: the chunk's cum/beta reads (13.8 %) - `no_keys`, -9.9 %
+
+The one phase whose cost is *not* the FFMA stream is the smallest-looking: `cum`/`beta` and the key
+tile. 511 of 512 threads sat at the barrier while **thread 0 walked 64 dependent global reads** -
+`decay[token * 48 + head]` is 192 B from its neighbour, so every row is its own sector and the next read
+could not issue until the previous was consumed.
+
+The fix is only *when* the reads are issued: 64 threads read their own row into shared, then thread 0
+runs **the same ascending accumulation** out of shared. Same additions, same order, so the gate is
+byte-identity and not KLD.
+
+| | before | after |
+|---|---:|---:|
+| `gdn_prefill` a launch (bench, one 16,384-token launch) | **49.292 ms** | **44.545 ms (-9.6 %)** |
+| kernel dumps across two binaries (100,663,296 out words + 786,432 state words) | md5 `82f45fb152bf30ca0ebc3ab120077c11` | **identical** |
+| `gdn_prefill` rank 3, engine, 36 launches (family arm) | 421.636 ms | **379.458 ms (-10.0 %)** |
+| rank 0 / 1 / 2 / 3 after | - | 400.860 / 396.445 / 394.406 / 379.458 |
+| GDN family, rank 3 | 1,087.753 ms | **1,044.3 ms (-4.0 %)** |
+| `ptxas` | 128 regs, 0 spills | **127 regs, 0 spills**, 101,120 B shared, 1 CTA/SM |
+| `ROW-DIGEST` 4,096 | `fcb9ded94cf95932` | **`fcb9ded94cf95932`** (2 runs) |
+| `ROW-DIGEST` 16,384 | `3817c4a7752d9132` | **`3817c4a7752d9132`** (2 runs) |
+
+The 4,096 control was taken on the **unmodified** tree first (`fcb9ded94cf95932` x2), so the invocation
+is confirmed and the digest is not the check that was skipped.
+
+**Two labels on the numbers above.** The kernel-level figures are quotable: exclusive lock, box idle,
+30 iterations, 2,992 MHz sampled mid-run. The *engine* row is **attribution only**: that arm came back
+`outcome=Void code=fingerprint-changed: load_average.one changed: 1.650 -> 3.200` - a co-tenant lane
+started work mid-run - so per rule 12 its wall is not quotable and its device milliseconds are read
+against the exclusive bench, which agrees to a tenth of a point (-9.6 % there, -10.0 % here).
+
+### Restructure plan for the other 86 %, with its estimated depth
+
+The two largest phases are matmuls this kernel does with scalar FFMA over shared memory, and the kernel
+**already ships the technique that would move them**: stage D converts an f32 tile to bf16 hi/lo pairs
+and runs three `mma.m16n8k16` passes, gated at 3.221e-3 against the fp32 oracle.
+
+| piece | today | as MMA | gate |
+|---|---|---|---|
+| state update 128x64 <- K=64 a block-chunk | 16,384 warp-FFMA + 17,664 warp-LDS | 768 `mma` (3 passes) + `ldmatrix` | **KLD** - accumulation order moves |
+| intra dot matrix 64x64 <- K=128 | 16,384 warp-FFMA + 16,640 warp-LDS | 768 `mma` (3 passes) + `ldmatrix` | **KLD** - and it is computed twice, so it also wants to move out of the value-column blocks into one kernel per (key head, chunk) |
+| forward substitution | 7.68 ms, serial over 64 rows | a blocked/recursive solve, or leave it | KLD if it reassociates |
+
+- **Estimated win**: the two phases are 57.3 % of a 44.5 ms launch. At the tensor-pipe rate that work is
+  ~2.8 ms, so with staging call it 8-10 ms -> the launch lands near **22-25 ms, i.e. -45 % of
+  `gdn_prefill`, -190 ms of the GDN family, -1 % of the 19,079 ms wall.** Worth doing, and it is the
+  largest *upstreamable* kernel win left in GDN.
+- **Estimated depth: three arms, not one**, because each changes accumulation order and each owes its own
+  KLD: (1) the state update as a hi/lo MMA; (2) the dot matrix moved out of the value-column blocks and
+  made MMA; (3) the substitution, if it survives as a serial tail at all. They interact only through
+  shared memory, so they can be gated separately - but none of them is digest-clean and the KLD gate is
+  ~810 s an arm.
+- **The bigger half is not the recurrence.** The projections are 578 ms at 23.2 TF of a ~111 TF int8
+  ceiling. Reaching 60 TF there is 215 ms, **saving 363 ms - 1.9x what the whole recurrence restructure
+  buys**, and it is the plain grouped-GEMM work this project already has a measured 75 TF example of
+  (routed NVFP4). It is not GDN's problem: the same `gemv_q8_rows_mma_staged` carries the QSA
+  projections (1,248 ms over four ranks) and the shared expert (374 ms), so the next lane on GDN should
+  be told which of the two halves it is being sent to.
+
+**One open item, named so it is not re-derived:** the GDN family closes to 1,088.0 ms with nothing
+missing, but I cannot name the kernel that carries `out_proj` (6,144 -> 2,560). `gemv_bf16_rows_tiled`
+is 72 launches and 13.685 ms, and 4.64 TFLOP in 13.7 ms would be 339 TF, so that name is not it; the
+likely reading is a row-sharded out projection elsewhere in a name this table attributes to another
+family. It is 1.3 % of the family either way.
