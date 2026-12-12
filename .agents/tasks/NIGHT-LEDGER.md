@@ -155,6 +155,32 @@ redesign is **not justified**: it would build transport for a map that does not 
 
 `LayerSet` (`22af09d`) stays: it is inert, it is a capability, and any future placement work needs it.
 
+
+## Partitioning refuted by arithmetic, before any build (`61ae067`)
+
+Sequence-parallelism for the 12 indexed layers cannot pay, and the reason is conservation, not tuning:
+
+- **KV bytes per rank per chunk are unchanged, exactly**: `262,144 x 2,048 B x layers_owned` = **1.50 GiB**
+  today (3 indexed layers/rank) and **the same** under a token split (12 layers x 65,536 rows). The /4 from
+  splitting tokens is cancelled by the x4 in layers owned - **`layers x tokens` is the conserved product**.
+- **FLOPs are conserved too**: row-passes are identical, `3 x 16,384 = 12 x 4,096 = 49,152`.
+- **The reduce costs more than the family measures**: all-reduce at P2P **4.05 GB/s per rank** (f32,
+  384 MiB/layer x 12 layers x 1.5 ring = 7.25 GB) = **1,790 ms/rank/chunk**, or 1,085 ms through host,
+  plus 447 ms of Q replication or 1,491 ms of residual replication (12 crossings - all 12 indexed layers
+  are singletons under `full_attention_interval: 4`). The attention family measures **1,552 ms**.
+
+**And the family is 35x its own compute floor** (1,552 ms against 44.5 ms) - attention is not short of work.
+
+## The specificity option space after tonight
+
+| axis | status |
+|---|---|
+| placement (per-layer, two runs) | **refuted** - per-layer `moe` is not additive (rank 1 of `9,21,35`: -33.5 %) |
+| residency (pinned DRAM tier) | **refuted** - monotone worse; page cache is the best level (tier 68 GB vs 62 GB RAM) |
+| partitioning (sequence-parallel) | **refuted by arithmetic** - bytes conserved, reduce 1,790 ms > family 1,552 ms |
+| scheduling (fill the 47 % idle) | **withdrawn by the operator** - concurrency degrades the expert working set |
+| **precision per layer in a quality budget** | **untested** - the last axis standing |
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
