@@ -434,3 +434,51 @@ with `count == 0` meaning "no second run"), which is the smallest form that expr
 **So: not built, and the reason is the type, not the memory, not the ring, and not the flag.** The map, the search
 method, the boundary arithmetic and the prediction are all recorded above; the next lane's first commit is the
 `[rank_count][2]LayerRange` widening and the 78 call sites that follow it.
+
+## Commit 1's exact shape, so it is mechanical for the lane that does it
+
+`LayerRange` is `{ first, count }` with `last()` and `contains()` (`placement.zig:1152-1167`), and a stage's
+ownership is `state.scope: Scope` (`state.zig:328`) which the loader binds to `placement.layersOf(rank)`
+(`loaded.zig:2486`) and the stage asserts against `stageIsLast` (`exec.zig:3143`).
+
+**The inert commit, in five mechanical steps:**
+
+1. **The type** (`placement.zig`, next to `LayerRange`):
+
+```zig
+/// The layers one stage owns, as at most two contiguous runs. Run 1 has
+/// `count == 0` when a stage owns a single run, which is every split the
+/// engine shipped before per-layer placement - so populating only run 0 is
+/// behaviour-preserving by construction.
+pub const LayerSet = struct {
+    runs: [2]LayerRange,
+
+    pub fn count(self: LayerSet) u32 { ... }                       // sum of run counts
+    pub fn layers(self: LayerSet, buf: *[layer_count]u32) []u32 {   // expanded, in order
+    pub fn contains(self: LayerSet, layer: u32) bool { ... }        // either run
+    pub fn first(self: LayerSet) u32 { return self.runs[0].first; } // the old accessor
+};
+```
+
+2. **`Scope` carries a `LayerSet`** instead of a `LayerRange` (`state.zig:328`), with `first()`/`count()`
+   kept as accessors so no reader changes meaning in this commit.
+
+3. **The 15 `range.first + i` sites** become `scope.layers()[i]`. Expanding to a stack `[48]u32` once per
+   stage (48 bytes) is cheaper than any other form and keeps the loop bodies untouched.
+
+4. **`layersOf(rank)` keeps returning `LayerRange`** - it is "the first run" - and call sites that mean
+   *iteration* move to `scope.layers()`. That distinction is what keeps the commit inert: the existing
+   `even`/`balanced`/`custom` tables populate run 0 only, run 1 is `{ .first = 0, .count = 0 }`.
+
+5. **The three assertions** re-expressed: `loaded.zig:2486` compares the stage's `LayerSet` against
+   `layersOf(rank)` **as run 0 with run 1 empty**; `exec.zig:3143`'s `stageIsLast` tests the *highest*
+   layer of the last run instead of `range.last()`.
+
+**Inertness is then provable twice over**: run 1 is empty, so every expansion is identical to the old range,
+and the digest plus the 19,078.8 ms wall check that nothing in the handoff contract moved.
+
+**Not attempted in this lane.** 78 sites across `model/`, `mem/` and the loader is a multi-hour mechanical edit,
+and a half-translated refactor in a layer-split pipeline is precisely the class of change that silently breaks
+the handoff contract - the one thing the inert-commit sequencing exists to prevent. Recorded here so the work is
+a transcription rather than a design exercise, and so commit 2 (populate run 1 from the k=2 map, `even` as the
+control, report spread / `hop: hand-off copy` / hop wait / wall chunk / curve) follows immediately behind it.
