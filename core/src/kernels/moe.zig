@@ -765,6 +765,414 @@ test "the fused gate/up and down/scatter tiles are bit-identical to the launches
     try std.testing.expectEqual(@as(usize, 0), moved_away);
 }
 
+// ---------------------------------------------------------------------------
+// The gate/up pair and its `silu * up` epilogue, against the three launches it
+// replaces.
+//
+// The claim is **byte-identity**, so that is what this asserts rather than a
+// tolerance: the same two launches of `moe_grouped_gemm_inplace` and then
+// `moe_silu_quantize`, against one `moe_grouped_gemm_inplace_pair`, over the
+// same operands. Both terms of the activation split are measured, because the
+// residual is a second quantiser pass over the same sixteen values and it is the
+// half of the epilogue with the most to get wrong.
+// ---------------------------------------------------------------------------
+
+test "the in-place pair and its quantised epilogue are bit-identical to the three launches" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+    const stream = &harness.stream;
+
+    const n: u32 = expert_intermediate;
+    const k: u32 = hidden_size;
+    // Four schedule blocks over **three** experts: a full 32-row block, an
+    // expert whose only block is half full, and an expert whose two blocks
+    // straddle 48 rows. One expert in one block cannot see a swapped expert
+    // base, a per-expert scale applied to the wrong projection, or the
+    // half-full block where the f32 plane and the fragment's padding rows
+    // disagree - and all three of those are what the engine's schedule is made
+    // of.
+    const blocks: u32 = 4;
+    const experts: u32 = 3;
+    const tokens: u32 = 96;
+    const sub_tiles: u32 = tokens / mma_rows;
+    const tile_expert_host = [_]u32{ 0, 1, 2, 2 };
+    const tile_base_host = [_]u32{ 0, 32, 48, 80 };
+    const tile_live_host = [_]u32{ 32, 16, 32, 16 };
+
+    // Three experts' weights, and gate and up are **different** matrices: a
+    // kernel that staged one expert's slab, or one projection's, for both could
+    // not match.
+    const gate_values = try allocator.alloc(f32, @as(usize, experts) * n * k);
+    defer allocator.free(gate_values);
+    const up_values = try allocator.alloc(f32, @as(usize, experts) * n * k);
+    defer allocator.free(up_values);
+    const down_values = try allocator.alloc(f32, @as(usize, experts) * hidden_size * n);
+    defer allocator.free(down_values);
+    var gen = Generator.init(expertSeed(0));
+    fillMatrix(&gen, gate_values, k, 0.05);
+    var up_gen = Generator.init(input_seed ^ 0x5b5b_5b5b);
+    fillMatrix(&up_gen, up_values, k, 0.05);
+    var down_gen = Generator.init(expertSeed(1));
+    fillMatrix(&down_gen, down_values, n, 0.05);
+
+    const experts_max = 8;
+    const Slab = struct {
+        weights: cuda_context.DeviceBuffer,
+        scales: cuda_context.DeviceBuffer,
+        weight_table: cuda_context.DeviceBuffer,
+        scale_table: cuda_context.DeviceBuffer,
+        scalar_table: cuda_context.DeviceBuffer,
+
+        /// One packed plane for `experts` matrices and the two `u64` tables and
+        /// one f32 table a launch reads them through, each entry the expert's
+        /// own base. A **different** per-tensor scale for every expert, so a
+        /// kernel reading the wrong slot's scalar shows up in the product.
+        fn init(
+            device_stream: *const cuda_context.Stream,
+            values: []const f32,
+            rows: u32,
+            cols: u32,
+            expert_count: u32,
+            scale_step: f32,
+        ) !@This() {
+            const matrix = @as(usize, rows) * cols;
+            assert(values.len == matrix * expert_count);
+            const packed_bytes = try std.heap.page_allocator.alloc(u8, matrix / 2 * expert_count);
+            defer std.heap.page_allocator.free(packed_bytes);
+            const scale_bytes = try std.heap.page_allocator.alloc(
+                u8,
+                matrix / nvfp4_block * expert_count,
+            );
+            defer std.heap.page_allocator.free(scale_bytes);
+            for (0..expert_count) |expert| {
+                quantizeMatrix(
+                    values[expert * matrix ..][0..matrix],
+                    rows,
+                    cols,
+                    packed_bytes[expert * matrix / 2 ..][0 .. matrix / 2],
+                    scale_bytes[expert * matrix / nvfp4_block ..][0 .. matrix / nvfp4_block],
+                );
+            }
+            const weights = try allocate(@intCast(packed_bytes.len));
+            const scales = try allocate(@intCast(scale_bytes.len));
+            const weight_table = try allocate(@as(u64, expert_count) * @sizeOf(u64));
+            const scale_table = try allocate(@as(u64, expert_count) * @sizeOf(u64));
+            const scalar_table = try allocate(@as(u64, expert_count) * @sizeOf(f32));
+            try uploadAt(device_stream, &weights, 0, packed_bytes);
+            try uploadAt(device_stream, &scales, 0, scale_bytes);
+            var weight_bases: [experts_max]u64 = @splat(0);
+            var scale_bases: [experts_max]u64 = @splat(0);
+            var scalar_values: [experts_max]f32 = @splat(0);
+            for (0..expert_count) |expert| {
+                weight_bases[expert] = weights.pointer + expert * (matrix / 2);
+                scale_bases[expert] = scales.pointer + expert * (matrix / nvfp4_block);
+                scalar_values[expert] = weight_scale2 *
+                    (1.0 + scale_step * @as(f32, @floatFromInt(expert)));
+            }
+            try uploadAt(
+                device_stream,
+                &weight_table,
+                0,
+                std.mem.sliceAsBytes(weight_bases[0..expert_count]),
+            );
+            try uploadAt(
+                device_stream,
+                &scale_table,
+                0,
+                std.mem.sliceAsBytes(scale_bases[0..expert_count]),
+            );
+            try uploadAt(
+                device_stream,
+                &scalar_table,
+                0,
+                std.mem.sliceAsBytes(scalar_values[0..expert_count]),
+            );
+            return .{
+                .weights = weights,
+                .scales = scales,
+                .weight_table = weight_table,
+                .scale_table = scale_table,
+                .scalar_table = scalar_table,
+            };
+        }
+
+        fn deinit(slab: *const @This()) void {
+            slab.scalar_table.free();
+            slab.scale_table.free();
+            slab.weight_table.free();
+            slab.scales.free();
+            slab.weights.free();
+        }
+    };
+    const gate = try Slab.init(stream, gate_values, n, k, experts, 0.5);
+    defer gate.deinit();
+    const up = try Slab.init(stream, up_values, n, k, experts, 0.25);
+    defer up.deinit();
+    const down = try Slab.init(stream, down_values, hidden_size, n, experts, 0.75);
+    defer down.deinit();
+    _ = &down;
+
+    // The gathered activation: `tokens` rows read through a reversed row map,
+    // whose last two rows are unowned - the padding the MMA multiplies and the
+    // down stage drops.
+    const values = try allocator.alloc(f32, @as(usize, tokens) * k);
+    defer allocator.free(values);
+    var input = Generator.init(input_seed ^ 0x1234_5678);
+    fillMatrix(&input, values, k, 0.05);
+    roundToBf16(values);
+    const x = try allocateElements(f32, @as(u64, tokens) * k);
+    defer x.raw.free();
+    try uploadF32(stream, &x.raw, values);
+    const row_index = try allocate(@as(u64, tokens) * @sizeOf(u32));
+    defer row_index.free();
+    var index: [tokens]u32 = undefined;
+    for (&index, 0..) |*entry, row| {
+        entry.* = if (row + 2 < tokens) tokens - 1 - @as(u32, @intCast(row)) else row_invalid;
+    }
+    try uploadAt(stream, &row_index, 0, std.mem.sliceAsBytes(index[0..]));
+
+    const tile_expert = try allocate(@as(u64, blocks) * @sizeOf(u32));
+    defer tile_expert.free();
+    const tile_row_base = try allocate(@as(u64, blocks) * @sizeOf(u32));
+    defer tile_row_base.free();
+    const tile_rows_live = try allocate(@as(u64, blocks) * @sizeOf(u32));
+    defer tile_rows_live.free();
+    try uploadAt(stream, &tile_expert, 0, std.mem.sliceAsBytes(tile_expert_host[0..]));
+    try uploadAt(stream, &tile_row_base, 0, std.mem.sliceAsBytes(tile_base_host[0..]));
+    try uploadAt(stream, &tile_rows_live, 0, std.mem.sliceAsBytes(tile_live_host[0..]));
+
+    const product_words = pack_nvfp4.activationFragmentWords(tokens, k);
+    const product_scales = pack_nvfp4.activationScaleWords(tokens, k);
+    const down_words = pack_nvfp4.activationFragmentWords(tokens, n);
+    const down_scales = pack_nvfp4.activationScaleWords(tokens, n);
+
+    for ([_]u32{ 1, 2 }) |terms| {
+        // Each arm gets its own quantised activation, its own f32 plane and its
+        // own fragments: the comparison is then between two launches, not
+        // between a launch and itself.
+        const Plane = struct {
+            a_frag: typed.Buffer(typed.Fp4Pair),
+            a_scale: typed.Buffer(typed.Ue4m3),
+            gate_up: typed.Buffer(f32),
+            down_frag: typed.Buffer(typed.Fp4Pair),
+            down_scale: typed.Buffer(typed.Ue4m3),
+
+            fn init(
+                rows: u32,
+                intermediate: u32,
+                term_count: u32,
+                product_word_count: u64,
+                product_scale_count: u64,
+                down_word_count: u64,
+                down_scale_count: u64,
+            ) !@This() {
+                return .{
+                    .a_frag = try allocateTypedBytes(
+                        typed.Fp4Pair,
+                        product_word_count * 4 * term_count,
+                    ),
+                    .a_scale = try allocateTypedBytes(
+                        typed.Ue4m3,
+                        product_scale_count * 4 * term_count,
+                    ),
+                    .gate_up = try allocateElements(
+                        f32,
+                        @as(u64, rows) * 2 * intermediate,
+                    ),
+                    .down_frag = try allocateTypedBytes(
+                        typed.Fp4Pair,
+                        down_word_count * 4 * term_count,
+                    ),
+                    .down_scale = try allocateTypedBytes(
+                        typed.Ue4m3,
+                        down_scale_count * 4 * term_count,
+                    ),
+                };
+            }
+
+            fn deinit(plane: *const @This()) void {
+                plane.down_scale.raw.free();
+                plane.down_frag.raw.free();
+                plane.gate_up.raw.free();
+                plane.a_scale.raw.free();
+                plane.a_frag.raw.free();
+            }
+        };
+        const unfused = try Plane.init(
+            tokens,
+            n,
+            terms,
+            product_words,
+            product_scales,
+            down_words,
+            down_scales,
+        );
+        defer unfused.deinit();
+        const fused = try Plane.init(
+            tokens,
+            n,
+            terms,
+            product_words,
+            product_scales,
+            down_words,
+            down_scales,
+        );
+        defer fused.deinit();
+        // Both f32 planes start at zero, so a row neither form writes - the
+        // packing rows past `tile_rows_live` - reads back equal, and a kernel
+        // that wrote one shows up as a difference rather than as whatever the
+        // allocation held.
+        const zeros = try allocator.alloc(f32, @as(usize, tokens) * 2 * n);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        try uploadF32(stream, &unfused.gate_up.raw, zeros);
+        try uploadF32(stream, &fused.gate_up.raw, zeros);
+
+        // (a) The three launches the pair replaces: gate at column 0 of the
+        // `[row][gate | up]` plane and up at `n`, then `silu * up` quantised.
+        try launchQuantizeGatheredF32(
+            &harness.kernels,
+            stream,
+            &x,
+            &row_index,
+            sub_tiles,
+            k,
+            &unfused.a_frag,
+            &unfused.a_scale,
+            terms,
+        );
+        const halves = [2]struct { slab: *const Slab, first: u32 }{
+            .{ .slab = &gate, .first = 0 },
+            .{ .slab = &up, .first = n },
+        };
+        for (halves) |half| {
+            try launchGroupedGemmInPlace(
+                &harness.kernels,
+                stream,
+                &unfused.a_frag,
+                &unfused.a_scale,
+                &half.slab.weight_table,
+                &half.slab.scale_table,
+                &half.slab.scalar_table,
+                &tile_expert,
+                &tile_row_base,
+                &tile_rows_live,
+                null,
+                &unfused.gate_up,
+                blocks,
+                n,
+                k,
+                2 * n,
+                half.first,
+                terms,
+            );
+        }
+        try launchSiluQuantize(
+            &harness.kernels,
+            stream,
+            &unfused.gate_up,
+            &row_index,
+            sub_tiles,
+            n,
+            &unfused.down_frag,
+            &unfused.down_scale,
+            terms,
+        );
+
+        // (b) The pair: one launch, the same quantised activation, and the
+        // product plane handed over only so it can be compared.
+        try launchQuantizeGatheredF32(
+            &harness.kernels,
+            stream,
+            &x,
+            &row_index,
+            sub_tiles,
+            k,
+            &fused.a_frag,
+            &fused.a_scale,
+            terms,
+        );
+        try launchGroupedGemmInPlacePair(
+            &harness.kernels,
+            stream,
+            &fused.a_frag,
+            &fused.a_scale,
+            &gate.weight_table,
+            &gate.scale_table,
+            &gate.scalar_table,
+            &up.weight_table,
+            &up.scale_table,
+            &up.scalar_table,
+            &tile_expert,
+            &tile_row_base,
+            &tile_rows_live,
+            &fused.gate_up,
+            &fused.down_frag,
+            &fused.down_scale,
+            blocks,
+            n,
+            k,
+            terms,
+        );
+        try stream.synchronize();
+
+        const before = try allocator.alloc(u32, @as(usize, tokens) * 2 * n);
+        defer allocator.free(before);
+        const after = try allocator.alloc(u32, @as(usize, tokens) * 2 * n);
+        defer allocator.free(after);
+        try downloadSlice(stream, before, &unfused.gate_up.raw);
+        try downloadSlice(stream, after, &fused.gate_up.raw);
+        const product_differing = countDifferences(before, after);
+
+        const codes = try allocator.alloc(u32, @intCast(down_words * terms));
+        defer allocator.free(codes);
+        const fused_codes = try allocator.alloc(u32, @intCast(down_words * terms));
+        defer allocator.free(fused_codes);
+        try downloadSlice(stream, codes, &unfused.down_frag.raw);
+        try downloadSlice(stream, fused_codes, &fused.down_frag.raw);
+        const code_differing = countDifferences(codes, fused_codes);
+
+        const scale_words = try allocator.alloc(u32, @intCast(down_scales * terms));
+        defer allocator.free(scale_words);
+        const fused_scale_words = try allocator.alloc(u32, @intCast(down_scales * terms));
+        defer allocator.free(fused_scale_words);
+        try downloadSlice(stream, scale_words, &unfused.down_scale.raw);
+        try downloadSlice(stream, fused_scale_words, &fused.down_scale.raw);
+        const scale_differing = countDifferences(scale_words, fused_scale_words);
+
+        std.debug.print(
+            "  pair terms {d}, {d} blocks over {d} experts: {d} of {d} product words," ++
+                " {d} of {d} code words and {d} of {d} scale words differ" ++
+                " from the three launches\n",
+            .{
+                terms,
+                blocks,
+                experts,
+                product_differing,
+                before.len,
+                code_differing,
+                codes.len,
+                scale_differing,
+                scale_words.len,
+            },
+        );
+        try std.testing.expectEqual(@as(usize, 0), product_differing);
+        try std.testing.expectEqual(@as(usize, 0), code_differing);
+        try std.testing.expectEqual(@as(usize, 0), scale_differing);
+    }
+}
+
+/// Words that differ between two equal-length slices.
+fn countDifferences(before: []const u32, after: []const u32) usize {
+    assert(before.len == after.len);
+    var differing: usize = 0;
+    for (before, after) |left, right| {
+        if (left != right) differing += 1;
+    }
+    return differing;
+}
+
 /// The sixteen kernels of `moe.cu`, resolved once and launched many times.
 pub const Kernels = struct {
     module: kernel.Module,
@@ -778,6 +1186,7 @@ pub const Kernels = struct {
     quantize_gathered_f32: kernel.Function,
     grouped_gemm: kernel.Function,
     grouped_gemm_inplace: kernel.Function,
+    grouped_gemm_inplace_pair: kernel.Function,
     silu_quantize: kernel.Function,
     scatter_rows: kernel.Function,
     combine: kernel.Function,
@@ -809,6 +1218,7 @@ pub const Kernels = struct {
             .quantize_gathered_f32 = try module.function("moe_quantize_gathered_f32"),
             .grouped_gemm = try module.function("moe_grouped_gemm"),
             .grouped_gemm_inplace = try module.function("moe_grouped_gemm_inplace"),
+            .grouped_gemm_inplace_pair = try module.function("moe_grouped_gemm_inplace_pair"),
             .silu_quantize = try module.function("moe_silu_quantize"),
             .scatter_rows = try module.function("moe_scatter_rows"),
             .combine = try module.function("moe_combine"),
@@ -1207,6 +1617,10 @@ test "the routed quantisers and both grouped MMAs keep their dtype tags" {
     expectTaggedParameter(launchGroupedGemmInPlace, 2, typed.Fp4Pair);
     expectTaggedParameter(launchGroupedGemmInPlace, 3, typed.Ue4m3);
     expectTaggedParameter(launchGroupedGemmInPlace, 11, f32);
+    expectTaggedParameter(launchGroupedGemmInPlacePair, 2, typed.Fp4Pair);
+    expectTaggedParameter(launchGroupedGemmInPlacePair, 3, typed.Ue4m3);
+    expectTaggedParameter(launchGroupedGemmInPlacePair, 14, typed.Fp4Pair);
+    expectTaggedParameter(launchGroupedGemmInPlacePair, 15, typed.Ue4m3);
     expectTaggedParameter(launchSiluQuantize, 2, f32);
     expectTaggedParameter(launchSiluQuantize, 6, typed.Fp4Pair);
     expectTaggedParameter(launchSiluQuantize, 7, typed.Ue4m3);
@@ -1570,6 +1984,125 @@ pub fn launchGroupedGemmInPlace(
     };
     try kernels.grouped_gemm_inplace.launch(
         .{ n_cols / dense_columns, tiles, 1 },
+        .{ tile_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches the gate/up **pair** over the in-place FP4 operands, with the down
+/// stage's activation quantised in the same epilogue: one launch where the
+/// shipped path spent three (`launchGroupedGemmInPlace` for gate, again for up,
+/// then `launchSiluQuantize`).
+///
+/// Both projections read `a_frag`/`a_scale` - the gathered `stream_in` rows,
+/// quantised once by `launchQuantizeGatheredF32` - and their own expert's packed
+/// slab through the same per-expert base tables. The block stages both weight
+/// strips and multiplies each k tile's A fragment twice, which is double the
+/// MACs against the bytes of one A read and one launch instead of two.
+///
+/// `gate_up` is the f32 `[row][gate | up]` product, or **null** for the quantised
+/// path: the down stage reads `down_frag`/`down_scale`, so the only caller that
+/// asks for the plane is the activation capture (`INFERNO_MOE_ACT_DUMP`).
+/// `down_frag` is the `silu(gate) * up` operand that `launchSiluQuantize` used to
+/// write from a second pass over that plane, in the layout the down stage's
+/// `launchGroupedGemmInPlace` reads.
+pub fn launchGroupedGemmInPlacePair(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a_frag: *const Buffer(typed.Fp4Pair),
+    a_scale: *const Buffer(typed.Ue4m3),
+    gate_weight: *const cuda_context.DeviceBuffer,
+    gate_scale: *const cuda_context.DeviceBuffer,
+    gate_scale2: *const cuda_context.DeviceBuffer,
+    up_weight: *const cuda_context.DeviceBuffer,
+    up_scale: *const cuda_context.DeviceBuffer,
+    up_scale2: *const cuda_context.DeviceBuffer,
+    tile_expert: *const cuda_context.DeviceBuffer,
+    tile_row_base: *const cuda_context.DeviceBuffer,
+    tile_rows_live: *const cuda_context.DeviceBuffer,
+    gate_up: ?*const Buffer(f32),
+    down_frag: *const Buffer(typed.Fp4Pair),
+    down_scale: *const Buffer(typed.Ue4m3),
+    tiles: u32,
+    intermediate: u32,
+    hidden: u32,
+    terms: u32,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(terms == 1 or terms == 2);
+    assert(intermediate % dense_columns == 0);
+    assert(hidden % 32 == 0);
+    assert(hidden % nvfp4_k == 0);
+    // One `int64` base pointer and one per-tensor scale per expert, in the two
+    // `u64` tables and the f32 one the batch's staging filled.
+    assert(gate_weight.bytes % 8 == 0 and gate_weight.bytes >= 8);
+    assert(gate_scale.bytes == gate_weight.bytes);
+    assert(up_weight.bytes % 8 == 0 and up_weight.bytes >= 8);
+    assert(up_scale.bytes == up_weight.bytes);
+    assert(gate_scale2.bytes >= gate_weight.bytes / 8 * 4);
+    assert(up_scale2.bytes >= up_weight.bytes / 8 * 4);
+    const rows = tiles * mma_rows;
+    // The A planes the caller quantised into hold `terms` fragments a 64-value K
+    // window, as `launchGroupedGemmInPlace` reads them.
+    assert(a_frag.raw.bytes >=
+        pack_nvfp4.activationFragmentWords(rows, hidden) * @sizeOf(u32) * terms);
+    assert(a_scale.raw.bytes >=
+        pack_nvfp4.activationScaleWords(rows, hidden) * @sizeOf(u32) * terms);
+    // The epilogue writes what `launchSiluQuantize` wrote: one fragment a
+    // 16-value window of `intermediate` per term, over the same rows.
+    assert(down_frag.raw.bytes >=
+        pack_nvfp4.activationFragmentWords(rows, intermediate) *
+            @sizeOf(u32) * terms);
+    assert(down_scale.raw.bytes >=
+        pack_nvfp4.activationScaleWords(rows, intermediate) *
+            @sizeOf(u32) * terms);
+    if (gate_up) |plane| {
+        // The plane is entered at the block's own row, so the last row tile's
+        // last column of the `up` half is the furthest write.
+        assert(plane.raw.bytes >=
+            @as(u64, rows) * intermediate * 2 * Buffer(f32).element_bytes);
+    }
+
+    var a_frag_pointer = a_frag.raw.pointer;
+    var a_scale_pointer = a_scale.raw.pointer;
+    var gate_weight_pointer = gate_weight.pointer;
+    var gate_scale_pointer = gate_scale.pointer;
+    var gate_scale2_pointer = gate_scale2.pointer;
+    var up_weight_pointer = up_weight.pointer;
+    var up_scale_pointer = up_scale.pointer;
+    var up_scale2_pointer = up_scale2.pointer;
+    var tile_expert_pointer = tile_expert.pointer;
+    var tile_base_pointer = tile_row_base.pointer;
+    var tile_live_pointer = tile_rows_live.pointer;
+    var gate_up_pointer = if (gate_up) |plane| plane.raw.pointer else null;
+    var down_frag_pointer = down_frag.raw.pointer;
+    var down_scale_pointer = down_scale.raw.pointer;
+    var columns: i32 = @intCast(intermediate);
+    var contraction: i32 = @intCast(hidden);
+    var term_count: i32 = @intCast(terms);
+    var arguments = [_]?*anyopaque{
+        &a_frag_pointer,
+        &a_scale_pointer,
+        &gate_weight_pointer,
+        &gate_scale_pointer,
+        &gate_scale2_pointer,
+        &up_weight_pointer,
+        &up_scale_pointer,
+        &up_scale2_pointer,
+        &tile_expert_pointer,
+        &tile_base_pointer,
+        &tile_live_pointer,
+        &gate_up_pointer,
+        &down_frag_pointer,
+        &down_scale_pointer,
+        &columns,
+        &contraction,
+        &term_count,
+    };
+    try kernels.grouped_gemm_inplace_pair.launch(
+        .{ intermediate / dense_columns, tiles, 1 },
         .{ tile_threads, 1, 1 },
         0,
         stream.handle,

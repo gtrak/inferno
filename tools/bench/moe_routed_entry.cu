@@ -366,6 +366,10 @@ struct Row {
     double flop;
     double ceiling;
     int blocks;
+    // Kernel launches one schedule entry costs under this rung. It is the
+    // column the engine's wall turned on: 5 launches an entry at 262 k measured
+    // +4,265 launches = 503 ms of wall against a 171 ms family saving.
+    int launches;
 };
 
 void report(const Row &row) {
@@ -382,6 +386,7 @@ void report(const Row &row) {
         1000.0 * entry_ms / static_cast<double>(row.blocks), useful / entry_ms / 1e9,
         100.0 * (useful / entry_ms / 1e9) / row.ceiling, row.ceiling, floor_ms,
         100.0 * floor_ms / row.gemm_ms);
+    std::printf("          %d launches an entry\n", row.launches);
 }
 
 }  // namespace
@@ -454,7 +459,7 @@ int main(int argc, char **argv) {
                     schedule.tile_live, nullptr, down_out, kHidden, kIntermediate, kHidden, 0);
             },
             samples, iterations);
-        report({"bf16", pair_ms + down_ms, 0.0, useful, kBf16Ceiling, tiles});
+        report({"bf16", pair_ms + down_ms, 0.0, useful, kBf16Ceiling, tiles, 2});
 
         // --- fp4: quantise the gathered rows, then three in-place GEMMs.
         for (int terms : {1, 2}) {
@@ -512,10 +517,30 @@ int main(int argc, char **argv) {
                 samples, iterations);
             const double ceiling = terms == 1 ? kFp4Ceiling : kFp4Ceiling / 2.0;
             report({terms == 1 ? "fp4x1" : "fp4x2", gate_ms + up_ms + inplace_down_ms,
-                    quantize_ms + silu_ms, useful, ceiling, tiles});
+                    quantize_ms + silu_ms, useful, ceiling, tiles, 5});
+            // The same entry with gate and up in **one** launch and
+            // `silu * up` quantised in its epilogue (`moe_grouped_gemm_inplace_pair`):
+            // the shipped three launches plus the quantiser, against the pair
+            // plus the quantiser. Launched last, so it overwrites the down
+            // operand the measurements above have already read.
+            const double fused_pair_ms = timeLaunch(
+                [&]() {
+                    moe_grouped_gemm_inplace_pair<<<dim3(kIntermediate / tile_n, tiles),
+                                                    inplace_threads>>>(
+                        a_frag, a_scale, tables.gate_weight, tables.gate_scale,
+                        tables.gate_scale2, tables.up_weight, tables.up_scale,
+                        tables.up_scale2, schedule.tile_expert, schedule.tile_base,
+                        schedule.tile_live, nullptr, down_frag, down_scale, kIntermediate,
+                        kHidden, terms);
+                },
+                samples, iterations);
+            report({terms == 1 ? "fp4x1pr" : "fp4x2pr",
+                    fused_pair_ms + inplace_down_ms, quantize_ms, useful, ceiling,
+                    tiles, 3});
             std::printf(
-                "          gate %.4f  up %.4f  down %.4f  quantise %.4f  silu %.4f ms\n",
-                gate_ms, up_ms, inplace_down_ms, quantize_ms, silu_ms);
+                "          gate %.4f  up %.4f  down %.4f  quantise %.4f  silu %.4f"
+                "  pair %.4f ms\n",
+                gate_ms, up_ms, inplace_down_ms, quantize_ms, silu_ms, fused_pair_ms);
             CHECK(cudaFree(a_frag));
             CHECK(cudaFree(a_scale));
             CHECK(cudaFree(down_frag));

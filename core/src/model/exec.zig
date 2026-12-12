@@ -6617,14 +6617,21 @@ pub const Model = struct {
     /// One batch of this layer's routed products through the grouped,
     /// block-scaled FP4 MMA, reading the slab tier's packed bytes **in place**.
     ///
-    /// Six launches serve every (token, expert) pair of the batch: the gather's
-    /// FP4 activation quantisation once (gate and up read the same operand),
-    /// gate, up, `silu(gate) * up` quantised straight into the down stage's
-    /// fragments, down, and the move of the down product from gathered rows
-    /// onto the combine rows. The row-batched GEMV issued four launches per
-    /// *expert* and did its arithmetic in scalar FFMA at ~0.5 TFLOP/s; this is
-    /// the tensor-core path over the same operand bytes (I-076 steps 1-2 hold
-    /// the in-place read to the fragment image bit for bit).
+    /// Three launches serve every (token, expert) pair of the batch: the
+    /// gather's FP4 activation quantisation once (gate and up read the same
+    /// operand), the gate/up pair whose epilogue quantises `silu(gate) * up`
+    /// straight into the down stage's fragments, and down - which writes the
+    /// product at the combine rows the route gave it. The row-batched GEMV
+    /// issued four launches per *expert* and did its arithmetic in scalar FFMA
+    /// at ~0.5 TFLOP/s; this is the tensor-core path over the same operand
+    /// bytes (I-076 steps 1-2 hold the in-place read to the fragment image bit
+    /// for bit).
+    ///
+    /// **The launch count is the number this path is judged by.** Five launches
+    /// were measured at 262 k as +4,265 launches, 503 ms of wall, against the
+    /// family's 171 ms saving - so gate and up are one launch
+    /// (`moe_grouped_gemm_inplace_pair`) and the second activation pass is gone
+    /// from the command stream entirely.
     ///
     /// Two things are the tier's, not this file's:
     /// `prepare`/`noteReads` bracket exactly as before, and the six `u64` bases
@@ -6863,52 +6870,40 @@ pub const Model = struct {
             &self.state.moe_a_scale,
             terms,
         );
-        // Gate at column 0 and up at `intermediate` of the same
-        // `2 * intermediate`-wide row: the layout `moe_silu_quantize` reads, and
-        // the one the GEMV path's `y_row_stride` wrote.
-        const halves = [2]struct {
-            weight: *const cuda_context.DeviceBuffer,
-            scale: *const cuda_context.DeviceBuffer,
-            scalar: *const cuda_context.DeviceBuffer,
-            first: u32,
-        }{
-            .{ .weight = &gate_weight, .scale = &gate_scale, .scalar = &scalars[0], .first = 0 },
-            .{ .weight = &up_weight, .scale = &up_scale, .scalar = &scalars[1], .first = intermediate },
-        };
-        for (halves) |half| {
-            try moe.launchGroupedGemmInPlace(
-                &self.moe_kernels,
-                stream,
-                &self.state.moe_a_frag,
-                &self.state.moe_a_scale,
-                half.weight,
-                half.scale,
-                half.scalar,
-                &tile_expert,
-                &tile_row_base,
-                &tile_rows_live,
-                null,
-                &self.state.moe_gate_up,
-                schedule.tiles,
-                intermediate,
-                hidden,
-                intermediate * 2,
-                half.first,
-                terms,
-            );
-        }
-        try self.dumpMoeGateUp(layer, intermediate);
-        try moe.launchSiluQuantize(
+        // Gate and up in one launch, and the down stage's operand quantised in
+        // its epilogue: the two projections read the same activation fragments,
+        // and `silu(gate) * up` is computed where the two products already are,
+        // so neither the second A read nor the `2 * intermediate`-wide f32 plane
+        // between the stages exists any more. That plane is entered only when
+        // `dumpMoeGateUp` is going to read it (`INFERNO_MOE_ACT_DUMP`).
+        const gate_up_capture: ?*const typed.Buffer(f32) =
+            if (!act_dump_done and actDumpDirectory() != null)
+                &self.state.moe_gate_up
+            else
+                null;
+        try moe.launchGroupedGemmInPlacePair(
             &self.moe_kernels,
             stream,
-            &self.state.moe_gate_up,
-            &index_rows,
-            sub_tiles,
-            intermediate,
+            &self.state.moe_a_frag,
+            &self.state.moe_a_scale,
+            &gate_weight,
+            &gate_scale,
+            &scalars[0],
+            &up_weight,
+            &up_scale,
+            &scalars[1],
+            &tile_expert,
+            &tile_row_base,
+            &tile_rows_live,
+            gate_up_capture,
             &self.state.moe_down_frag,
             &self.state.moe_down_scale,
+            schedule.tiles,
+            intermediate,
+            hidden,
             terms,
         );
+        try self.dumpMoeGateUp(layer, intermediate);
         // The down stage writes its gathered rows **straight at the combine
         // rows** the route gave them (`destination_rows`), which is what
         // `launchScatterRows` used to do as a second launch over the same

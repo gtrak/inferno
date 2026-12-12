@@ -1190,6 +1190,357 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
         k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
 }
 
+// ---------------------------------------------------------------------------
+// The gate/up pair over the in-place operands, with the down stage's operand
+// quantised in its epilogue: one launch where the shipped path spends three
+// (`moe_grouped_gemm_inplace` for gate, again for up, then `moe_silu_quantize`).
+//
+// The two projections read the **same** activation fragments and share nothing
+// else, so the block stages both experts' weight strips through one `cp.async`
+// group and multiplies each k tile's A fragment twice: 2x the MACs against the
+// bytes of one A read, and one launch instead of two. The second saving is the
+// epilogue - `silu(gate) * up` is computed where the two products already are,
+// so the f32 `[row][gate | up]` plane is never written and never read back. It
+// was 2 x `intermediate` f32 a row, written by the two launches and read once
+// by `moe_silu_quantize`.
+//
+// **The arithmetic is the three launches' arithmetic, not an approximation of
+// it.** A weight stage is the same bytes at the same addresses
+// (`prefetch_b_inplace`), each projection accumulates over the same k order with
+// the same MMA, the epilogue applies the same two per-tensor scales and the same
+// `silu`, and the quantiser runs the same rule `quantize_block` runs. What
+// changes is only *which lanes* run it: the accumulator spreads one 16-value
+// window over a quad of four lanes (two 8-column tiles, two columns a lane, rows
+// `lane / 4` and `lane / 4 + 8`), so the window's max and its two packed words
+// are two `shfl.bfly` steps away instead of one thread's serial loop over the
+// same sixteen values.
+// ---------------------------------------------------------------------------
+
+// The window's shared maximum across the quad that holds it. A quad is
+// `lane % 4` of one warp, so both butterflies stay inside it.
+__device__ __forceinline__ float quad_max(float value) {
+    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, 1));
+    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, 2));
+    return value;
+}
+
+__device__ __forceinline__ uint32_t quad_or(uint32_t value) {
+    value |= __shfl_xor_sync(0xffffffffu, value, 1);
+    value |= __shfl_xor_sync(0xffffffffu, value, 2);
+    return value;
+}
+
+// One 16-value window of the down stage's operand, quantised by
+// `quantize_block`'s rule from the four values one lane of the window's quad
+// holds, and written into the fragment at `(row, window)`.
+//
+// `values` arrives as the window's `j = 2 * quad`, `2 * quad + 1`,
+// `8 + 2 * quad`, `9 + 2 * quad` - the accumulator's own order - and leaves as
+// the residual of each, which is the second term's input. The packed words are
+// the first eight values in the first and the second eight in the second, so
+// this lane's four nibbles are at `4 * (2 * quad)` and `4 * (2 * quad + 1)` of
+// each, which is the `quantize_block` layout with the quad filling it.
+//
+// `store` is false for a row past the block's live count, and it gates the
+// **write**, not the arithmetic: the quad's butterflies need all four lanes, so
+// the quantisation runs and only its result is dropped. A row past `rows_live`
+// belongs to another block's expert - the block serves one expert's 32-row run,
+// and the next run starts where this one stopped - so writing it here would put
+// one expert's product in another's fragment, which is what the first cut of
+// this kernel did (and KLD 0.31191 against 0.05510 is what it measured like).
+template <int terms>
+__device__ __forceinline__ void quantize_window_quad(
+    uint32_t *__restrict__ frag, uint32_t *__restrict__ scales,
+    int frag_base, int scale_base, int row, int window, float values[4],
+    int quad, bool store) {
+    float largest = 0.f;
+    for (int index = 0; index < 4; ++index) {
+        largest = fmaxf(largest, fabsf(values[index]));
+    }
+    const float magnitude = quad_max(largest);
+    const float requested = magnitude > 0.f ? magnitude / 6.f : 1.f;
+    const uint32_t encoded = e4m3_encode(requested);
+    const float stored = e4m3_decode(encoded);
+    uint32_t codes[4];
+    uint32_t words[2] = {0u, 0u};
+    for (int index = 0; index < 4; ++index) {
+        codes[index] = e2m1_encode(values[index] / stored);
+        words[index >> 1] |= codes[index] << (4 * (2 * quad + (index & 1)));
+    }
+    words[0] = quad_or(words[0]);
+    words[1] = quad_or(words[1]);
+    if (quad == 0 && store) {
+        write_fragment(frag, scales, frag_base, scale_base, row, window, words,
+                       encoded);
+    }
+    if (terms < 2) {
+        return;
+    }
+    // The second term: what the first rounding left, by `e2m1_residual`'s rule
+    // and quantised by the same `quantize_block`.
+    for (int index = 0; index < 4; ++index) {
+        const float rounded = e2m1_magnitude(codes[index]) * stored;
+        values[index] -= (codes[index] & 8u) ? -rounded : rounded;
+    }
+    float second = 0.f;
+    for (int index = 0; index < 4; ++index) {
+        second = fmaxf(second, fabsf(values[index]));
+    }
+    const float residual_magnitude = quad_max(second);
+    const float residual_requested =
+        residual_magnitude > 0.f ? residual_magnitude / 6.f : 1.f;
+    const uint32_t residual_encoded = e4m3_encode(residual_requested);
+    const float residual_stored = e4m3_decode(residual_encoded);
+    uint32_t residual_words[2] = {0u, 0u};
+    for (int index = 0; index < 4; ++index) {
+        const uint32_t code = e2m1_encode(values[index] / residual_stored);
+        residual_words[index >> 1] |= code << (4 * (2 * quad + (index & 1)));
+    }
+    residual_words[0] = quad_or(residual_words[0]);
+    residual_words[1] = quad_or(residual_words[1]);
+    if (quad == 0 && store) {
+        write_fragment(frag, scales, frag_base + warp_size * omma_a_words,
+                       scale_base + warp_size, row, window, residual_words,
+                       residual_encoded);
+    }
+}
+
+// `gate_up` is the f32 `[row][gate | up]` product, or **null** when nothing
+// reads it: the engine's down stage reads the fragments this epilogue writes,
+// and the only caller that asks for the plane is the activation capture
+// (`INFERNO_MOE_ACT_DUMP`). The branch is uniform across the launch and costs
+// the quantised path one test a row.
+template <int terms>
+__device__ __forceinline__ void grouped_gemm_inplace_pair_body(
+    const uint32_t *__restrict__ a_frag,
+    const uint32_t *__restrict__ a_scale_frag,
+    const int64_t *__restrict__ gate_weight,
+    const int64_t *__restrict__ gate_scale,
+    const float *__restrict__ gate_scale2,
+    const int64_t *__restrict__ up_weight,
+    const int64_t *__restrict__ up_scale,
+    const float *__restrict__ up_scale2,
+    const int *__restrict__ tile_expert,
+    const int *__restrict__ tile_row_base,
+    const int *__restrict__ tile_rows_live, float *__restrict__ gate_up,
+    uint32_t *__restrict__ down_frag, uint32_t *__restrict__ down_scale_frag,
+    int intermediate, int hidden, uint32_t (*gate_stage)[b_stage_words],
+    uint32_t (*gate_scale_stage)[b_scale_stage_words],
+    uint32_t (*up_stage)[b_stage_words],
+    uint32_t (*up_scale_stage)[b_scale_stage_words]) {
+    const int thread = threadIdx.x;
+    const int lane = thread % warp_size;
+    const int warp = thread / warp_size;
+    // One tile-map entry per block, carrying the block's whole live row count:
+    // this warp's rows are its own 16-row half, and a block whose second half is
+    // padding still runs the pipeline and drops only the f32 product.
+    const int expert = tile_expert[blockIdx.y];
+    if (expert < 0) {
+        return;
+    }
+    const int rows_here = tile_rows_live[blockIdx.y] - warp * omma_m;
+    const int rows_live = rows_here > 0 ? rows_here : 0;
+    const int row_base = tile_row_base[blockIdx.y] + warp * omma_m;
+    const int k_tiles = hidden / omma_k;
+    const int n_tile0 = blockIdx.x * omma_n_tiles;
+
+    const char *gate_weight_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(gate_weight[expert]));
+    const char *gate_scale_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(gate_scale[expert]));
+    const char *up_weight_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(up_weight[expert]));
+    const char *up_scale_base =
+        reinterpret_cast<const char *>(static_cast<uintptr_t>(up_scale[expert]));
+    const float gate_scalar = gate_scale2[expert];
+    const float up_scalar = up_scale2[expert];
+    const b_inplace_offsets offsets =
+        b_inplace_lane_offsets(n_tile0, hidden, thread);
+    const int64_t a_tile_index =
+        static_cast<int64_t>(row_base / omma_m) * k_tiles * terms;
+    const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
+
+    // One commit a stage for **both** projections: the pipeline's depth is a
+    // count of groups, so a commit each would make `cp_async_wait<stages - 2>`
+    // land in the middle of a stage's copies.
+    for (int stage = 0; stage < stages - 1; ++stage) {
+        if (stage < k_tiles) {
+            prefetch_b_inplace(gate_stage[stage], gate_scale_stage[stage],
+                               gate_weight_base, gate_scale_base, offsets, stage,
+                               thread);
+            prefetch_b_inplace(up_stage[stage], up_scale_stage[stage],
+                               up_weight_base, up_scale_base, offsets, stage,
+                               thread);
+        }
+        cp_async_commit();
+    }
+
+    float gate_acc[omma_n_tiles][4];
+    float up_acc[omma_n_tiles][4];
+    for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+        for (int value = 0; value < 4; ++value) {
+            gate_acc[n_tile][value] = 0.f;
+            up_acc[n_tile][value] = 0.f;
+        }
+    }
+
+    for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
+        cp_async_wait<stages - 2>();
+        __syncthreads();
+        const int prefetch = k_tile + stages - 1;
+        if (prefetch < k_tiles) {
+            prefetch_b_inplace(gate_stage[prefetch % stages],
+                               gate_scale_stage[prefetch % stages],
+                               gate_weight_base, gate_scale_base, offsets,
+                               prefetch, thread);
+            prefetch_b_inplace(up_stage[prefetch % stages],
+                               up_scale_stage[prefetch % stages],
+                               up_weight_base, up_scale_base, offsets, prefetch,
+                               thread);
+        }
+        cp_async_commit();
+
+        const uint32_t *gate_words = &gate_stage[k_tile % stages][0];
+        const uint32_t *gate_scales = &gate_scale_stage[k_tile % stages][0];
+        const uint32_t *up_words = &up_stage[k_tile % stages][0];
+        const uint32_t *up_scales = &up_scale_stage[k_tile % stages][0];
+        for (int term = 0; term < terms; ++term) {
+            const int64_t tile = a_tile_index + k_tile * terms + term;
+            const int64_t a_tile_base =
+                a_base + static_cast<int64_t>(k_tile * terms + term) *
+                            (warp_size * omma_a_words);
+            uint32_t a[omma_a_words];
+            for (int word = 0; word < omma_a_words; ++word) {
+                a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
+            }
+            const uint32_t scale_a = a_scale_frag[tile * warp_size + lane];
+            for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+                const uint32_t gate_b0 = gate_words[n_tile * warp_size + lane];
+                const uint32_t gate_b1 = gate_words[(b_stage_words / 2) +
+                                                    n_tile * warp_size + lane];
+                const uint32_t gate_scale_b =
+                    gate_scales[n_tile * omma_n + lane / 4];
+                omma_nvfp4(gate_acc[n_tile], a, gate_b0, gate_b1, scale_a,
+                           gate_scale_b);
+                const uint32_t up_b0 = up_words[n_tile * warp_size + lane];
+                const uint32_t up_b1 =
+                    up_words[(b_stage_words / 2) + n_tile * warp_size + lane];
+                const uint32_t up_scale_b = up_scales[n_tile * omma_n + lane / 4];
+                omma_nvfp4(up_acc[n_tile], a, up_b0, up_b1, scale_a, up_scale_b);
+            }
+        }
+    }
+
+    // The f32 `[row][gate | up]` product, for the activation capture only.
+    // Indexed directly rather than through a pointer to the accumulators: an
+    // address taken of `gate_acc` would put sixty-four registers on the stack,
+    // and this branch must cost the quantised path nothing.
+    if (gate_up != nullptr) {
+        const int columns = blockIdx.x * tile_n + 2 * (lane % 4);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int row = half * 8 + lane / 4;
+            if (row >= rows_live) {
+                continue;
+            }
+            float *destination = gate_up +
+                static_cast<int64_t>(row_base + row) * (2 * intermediate) +
+                columns;
+#pragma unroll
+            for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
+                const int value = half * 2;
+                destination[n_tile * omma_n] =
+                    gate_acc[n_tile][value] * gate_scalar;
+                destination[n_tile * omma_n + 1] =
+                    gate_acc[n_tile][value + 1] * gate_scalar;
+                destination[n_tile * omma_n + intermediate] =
+                    up_acc[n_tile][value] * up_scalar;
+                destination[n_tile * omma_n + intermediate + 1] =
+                    up_acc[n_tile][value + 1] * up_scalar;
+            }
+        }
+    }
+
+    // The down stage's operand: `silu(gate) * up` quantised where it is
+    // computed. Each warp writes the rows it has live and no others: a row past
+    // `rows_live` is the next block's, so the guard is the f32 plane's guard and
+    // it is load-bearing.
+    const int quad = lane % 4;
+    const int windows = tile_n / nvfp4_block_k;
+    const int down_k_tiles = intermediate / omma_k;
+    const int64_t down_tile =
+        static_cast<int64_t>(row_base / omma_m) * down_k_tiles + blockIdx.x;
+    const int first_scale =
+        static_cast<int>(down_tile * terms) * warp_size;
+    // Every index into the accumulators here is a loop index, so the loops are
+    // unrolled: a dynamic index would put the sixty-four accumulator registers
+    // on the stack, which is what the first build of this eplogue did (168
+    // registers, a 256 B stack frame, and every product through local memory).
+#pragma unroll
+    for (int window = 0; window < windows; ++window) {
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float values[4];
+#pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+#pragma unroll
+                for (int column = 0; column < 2; ++column) {
+                    const int n_tile = 2 * window + pair;
+                    const int index = pair * 2 + column;
+                    const float gate_value =
+                        gate_acc[n_tile][half * 2 + column] * gate_scalar;
+                    const float up_value =
+                        up_acc[n_tile][half * 2 + column] * up_scalar;
+                    values[index] = silu(gate_value) * up_value;
+                }
+            }
+            const int row = half * 8 + lane / 4;
+            quantize_window_quad<terms>(
+                down_frag, down_scale_frag, first_scale * omma_a_words,
+                first_scale, row, window, values, quad, row < rows_live);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(inplace_threads)
+moe_grouped_gemm_inplace_pair(const uint32_t *__restrict__ a_frag,
+                              const uint32_t *__restrict__ a_scale_frag,
+                              const int64_t *__restrict__ gate_weight,
+                              const int64_t *__restrict__ gate_scale,
+                              const float *__restrict__ gate_scale2,
+                              const int64_t *__restrict__ up_weight,
+                              const int64_t *__restrict__ up_scale,
+                              const float *__restrict__ up_scale2,
+                              const int *__restrict__ tile_expert,
+                              const int *__restrict__ tile_row_base,
+                              const int *__restrict__ tile_rows_live,
+                              float *__restrict__ gate_up,
+                              uint32_t *__restrict__ down_frag,
+                              uint32_t *__restrict__ down_scale_frag,
+                              int intermediate, int hidden, int terms) {
+    // Two weight stages, the same 6,144 B each the single-projection block
+    // stages: 13,824 B of static shared, so two blocks a SM at 27,648 B
+    // (`AGENTS.md` rule 37's `smem x 2 <= 102,400`) and no dynamic carve.
+    __shared__ uint32_t gate_stage[stages][b_stage_words];
+    __shared__ uint32_t gate_scale_stage[stages][b_scale_stage_words];
+    __shared__ uint32_t up_stage[stages][b_stage_words];
+    __shared__ uint32_t up_scale_stage[stages][b_scale_stage_words];
+
+    if (terms >= fp4_terms_max) {
+        grouped_gemm_inplace_pair_body<fp4_terms_max>(
+            a_frag, a_scale_frag, gate_weight, gate_scale, gate_scale2,
+            up_weight, up_scale, up_scale2, tile_expert, tile_row_base,
+            tile_rows_live, gate_up, down_frag, down_scale_frag, intermediate,
+            hidden, gate_stage, gate_scale_stage, up_stage, up_scale_stage);
+        return;
+    }
+    grouped_gemm_inplace_pair_body<1>(
+        a_frag, a_scale_frag, gate_weight, gate_scale, gate_scale2, up_weight,
+        up_scale, up_scale2, tile_expert, tile_row_base, tile_rows_live,
+        gate_up, down_frag, down_scale_frag, intermediate, hidden, gate_stage,
+        gate_scale_stage, up_stage, up_scale_stage);
+}
+
 extern "C" __global__ void __launch_bounds__(threads_per_block)
 moe_grouped_gemm(const uint32_t *__restrict__ a_frag,
                  const uint32_t *__restrict__ a_scale_frag,
