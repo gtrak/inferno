@@ -903,3 +903,92 @@ missing, but I cannot name the kernel that carries `out_proj` (6,144 -> 2,560). 
 is 72 launches and 13.685 ms, and 4.64 TFLOP in 13.7 ms would be 339 TF, so that name is not it; the
 likely reading is a row-sharded out projection elsewhere in a name this table attributes to another
 family. It is 1.3 % of the family either way.
+
+## Arm 2 (projections): 23.2 TF is not a compute failure - the issued instruction's own ceiling is 54.33 TF, and the
+DRAM question is unsettled
+
+Steered here by the orchestrator: the projection half is 578 ms of GDN's 1,086 and 1.9x the recurrence's
+mass, so it is the bigger target. **Counted before building, and the count changes the framing twice.**
+
+### What they should cost
+
+The four input projections are `k = 2,560` against `n = 10,240 / 6,144 / 48 / 48`, one per layer, nine
+layers a rank at chunk 16,384: `42,188,800 MAC` a token a layer, **12.44 TFLOP**
+
+| roofline | TFLOP/s | ms | measured 558 ms is |
+|---|---:|---:|---|
+| `m8n8k16 s8` - **what the shipped path issues** (`IMMA.16816`) | **54.33** | **229** | **42.7 % of its own instruction's ceiling** |
+| `m16n8k32 s8` - the K-32 rung that already exists, bit-identical | 219.37 | 56.7 | 10.6 % |
+| the "~111 TF int8" figure this arm was framed against | 111 | 112 | 20.8 % |
+
+**The 4.8x headroom was measured against a ceiling the kernel does not issue.** `mma_family_rate.cu`
+(`.agents/tasks/dense-m16n8k32.md` section 1) prices `m8n8k16 s8` at 54.33 TF and `m16n8k32 s8` at
+219.37 TF. At 23.2 TF the projection half is **2.43x off the roofline of the instruction it actually
+issues**, and 9.8x off the K-32 instruction's. The instruction choice is therefore worth exactly what it
+was measured at - **-12.6 % on the kernel, -1.62 % on the four-card wall, bit-identical, both digests
+held, behind `INFERNO_DENSE_MMA=int8x32` and default off** - and no more, because the other 83 % of the
+kernel is not the MMA.
+
+### Where the other 83 % is, and the one number that decides it
+
+The K-32 lane's own decomposition is `T = S + L/4`: at K-16 the GDN dense term is 2,204.06 ms over 48
+layers, of which the MMA issue is **369 ms and staging + barriers + epilogue 1,835 ms (83 %)**. Its
+conclusion ("one 32-deep single-buffered stage, two barriers a block, arithmetic intensity 64 flops/byte")
+is a *traffic* conclusion, and the traffic is countable to the byte:
+
+| per block (64 output rows x 64 token rows, k = 2,560) | bytes |
+|---|---:|
+| weight tile, `uint4` a thread a stage | 163,840 |
+| activation plane, same | 163,840 |
+| both operands' per-block scales (64 x 80 x 4 x 2) | 40,960 |
+| **total** | **368,640 for 4,096 outputs x 2,560 MAC = 57 FLOP/B** |
+
+66,048 blocks a layer (qkv 40,960 + z 24,576 + b/a 512) x 9 layers x 368,640 B = **219 GB a chunk,
+489 ms at 448 GB/s** - against 558 ms measured, i.e. **88 % of that floor.** The kernel is consistent with
+being pure DRAM-bound.
+
+**But the other reading is equally consistent with the same 558 ms, and it is the one the L2 makes
+possible.** The qkv weight matrix is 26 MB of a 32 MB L2 and the launch dispatches `blockIdx.x` = output
+tile, x fastest, so the whole 26 MB is swept by one token tile's 160 blocks and re-swept by the next. If
+that sweep stays resident, weights cost 26 MB a *layer*, activations 42 MB, total 68 MB a layer = 612 MB a
+chunk = **1.4 ms of traffic**, and the kernel is compute-bound at the 229 ms floor with a 2.4x gap that
+is issue and staging. **The two worlds differ by 4x in what to build next and 558 ms does not separate
+them.**
+
+**One `ncu` metric does**, and it is the next lane's first action rather than a guess:
+`dram__bytes_read.sum` on `gemv_q8_rows_mma_staged` at the qkv shape (`kernels/gemv.zig`'s
+`INFERNO_BENCH=1 zig build test-gemm-gemv` already launches it at production shapes). Then:
+
+| if `dram__bytes_read` is | the term is | the arm, in order of what it buys |
+|---|---|---|
+| >= ~200 GB a chunk | DRAM bandwidth | **raise the token tile** 64 -> 128 (256 threads: `q8_mma_tokens * 32 == threads * 16` holds at 128 x 32 = 256 x 16) halves the weight bytes per output: 219 -> ~128 GB, 286 ms floor. Then 128 -> 256. Both **byte-identical** - the tile moves, per-output accumulation does not - so the gate is the digest pair |
+| <= ~10 GB a chunk | issue + staging | flip `INFERNO_DENSE_MMA=int8x32` (one line in `denseMmaSetting`, already -12.6 %/-1.62 % and gated), then the staged double buffer the doc above names |
+
+**Neither is a constant flip.** The token tile is tied to the block width by
+`static_assert(q8_mma_tokens * q8_mma_stage_k == q8_mma_threads * q8_mma_elements_per_thread)`, so
+64 -> 128 is 128 -> 256 threads and a warp-arrangement rework, not one number. Recording that so the
+next lane does not start from "it is a parameter".
+
+**Gate named before the arm**: tile and grid-order changes are **byte-identical** (the int32 accumulator
+is per 32-block and the fold is once per block, both untouched) - the digest pair `3817c4a7752d9132` /
+`fcb9ded94cf95932` plus the cheaper md5 of the kernel's own out/state buffers, which is what arm 1 was
+gated with. Nothing in this half owes KLD.
+
+**Not measured today**: the K-32 family arm (`INFERNO_DENSE_MMA=int8x32` on the same 162-line family
+table) is specified and was attempted twice; a co-tenant lane's engine held all four cards for the whole
+window both times (`gpu-lock: another lane held the GPU for 600s`). The -12.6 % on the kernel and
+-1.62 % on the wall are the recorded measurements from `dense-m16n8k32.md`, on the same kernel, and they
+stand; what is missing is this lane's own `gdn_ms` for it.
+
+### Arm 3's two routes, both refuted by the shared-memory arithmetic before building
+
+The recurrence's structural ceiling is 1 CTA of 16 warps: 100,608 B of shared and 128 registers x 512
+threads = the whole 65,536-entry register file. The orchestrator named two ways out:
+
+| route | arithmetic | verdict |
+|---|---|---|
+| **less shared**: value columns 64 -> 32 | state 16,896 + **key tile 33,792 + `row_out` 16,384** + vnew 8,448 + 512 = **76,032 B**, still > 51,200 for two CTAs | **refuted** - the two buffers that do not scale with the value columns are 50,176 B of the 76,032 |
+| **fewer threads, same work**: 256 threads, lanes 8 -> 32 columns | 192 blocks, same 76,032 B -> still 1 CTA/SM | **refuted**, and worse: the 64 x 64 dot matrix is per *block*, so halving the value columns **doubles** it - the 22 % phase becomes 44 % |
+
+So occupancy is reachable only by taking the dot matrix and/or the key tile *out* of the column blocks -
+which is the restructure, not a parameter. The numbers favour neither named route, and they now say why.
