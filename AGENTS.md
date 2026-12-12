@@ -170,3 +170,8 @@ Read this before dispatching or executing work.
     `smem x 2 <= 102,400 B` and `regs x threads x 2 <= 65,536` are the constraints, and a tile that breaks either
     loses more than the traffic it saves. This is why every "shape bigger" arm tonight failed and every
     "stride/alignment/occupancy preserved" arm won.
+    **Scope: kernels that drive the tensor pipe** (attention, hyper, moe, GDN's matmuls). It does **not** apply to
+    FFMA/reduction-bound kernels: the indexer has no tensor pipe, and occupancy measured flat within 2 % from 6 to
+    12 CTAs/SM. State which class a kernel is in before applying this rule - and check the intensity roofline too:
+    for the indexer it predicted memory-bound and the hot-address arm refuted it at -0.7 %, the kernel being
+    reduction-bound at 45.9 % of what remained.
