@@ -1146,3 +1146,39 @@ single-buffered stage, `gemv_q8_rows_mma32_staged` on the qkv shape is **22.944 
 68.9 % of 54.33 TF**, against `gemv_q8_rows_mma_staged`'s **26.102 ms = 32.91 TF = 60.6 %** on the same
 binary (40 iterations each). **-12.1 %** at this shape, which is the -13.4 % the family arm saw, and
 **68.9 % of the instruction's own ceiling is a much healthier place than the 61.1 %** the K-16 tile holds.
+
+## Final numbers: the shipped K-32 family is 971.6 ms, and the 30 % context penalty is **not** the slice size
+
+**Arm 1, confirmed in the forward** (family arm, chunk 16,384, `--past-tokens 0`, 6 samples, 162 kernel
+lines, 0 dropped, `forward: median 16,662.859 ms`):
+
+| rank 3 kernel | K-16 control | shipped K-32 |
+|---|---:|---:|
+| `gemv_q8_rows_mma32_staged` (the four projections) | 535.350 | **462.133** (-13.7 %) |
+| + its quantiser | 558.104 | **484.813** (-13.1 %) |
+| `gdn_prefill` (arm 1's win, untouched) | 421.636 | **379.010** |
+| **GDN family** | **1,087.753** | **971.569 (-10.7 %)** |
+| against the recorded `gdn_ms` | 1,086.3 | **971.6** |
+| projection rate | 23.2 TF | **26.9 TF** |
+
+So the two shipped arms together move GDN's phase bucket **1,086.3 -> 971.6 ms**: 421.6 -> 379.0 from
+the cum/beta reads and 535.4 -> 462.1 from the instruction, both byte-identical, both gated on the
+recorded digests.
+
+**Arm 2, the context penalty, is not the launch granularity.** The engine walks the chunk in four
+4,096-token slices, so the question was whether four launches pay more than one. They do not - the qkv
+shape across token counts is flat:
+
+| tokens in one launch | ms | TFLOP/s |
+|---:|---:|---:|
+| 4,096 | 5.749 | 37.36 |
+| 8,192 | 11.482 | 37.41 |
+| 16,384 | 22.934 | 37.46 |
+
+Four 4,096-token launches are 22.996 ms against one 16,384-token launch's 22.934 - **+0.3 %**, so the
+slice size is free and the ~130 ms is not it. **The penalty is what sits between two projections in the
+forward**: the same kernel runs at 37.44 TF isolated and **26.9 TF in the forward, 72 % of its own
+isolated rate**, and the arithmetic points at eviction - the qkv weight sweep is **26 MB against a 32 MB
+L2 per card**, and between one layer's projections and the next the engine pushes the recurrence's 2.4 GB
+of query/key/value and the MoE's slabs through that same cache. That is a **placement/scheduling** lever,
+worth ~130 ms of this family, and it belongs beside the placement work rather than in a kernel lane.
