@@ -733,6 +733,13 @@ const hyper_mma_preferred_tokens: u32 = 64;
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
 const hyper_mma_down_rows: u32 = 320;
 
+/// bf16 a staged slab row holds: `hyper_mma_tile_k` plus eight of padding, which
+/// is what spreads the eight rows a warp's B fragments read over eight disjoint
+/// four-bank windows. See the constant of the same name in `elementwise.cu` for
+/// the bank arithmetic; the padding is why `hyperMmaSharedBytes` is not
+/// `down_rows * tile_k * 2`.
+const hyper_mma_slab_stride: u32 = hyper_mma_tile_k + 8;
+
 /// Columns of `hidden` one `up` iteration covers across every stream, from the
 /// same kernel, and the warps that share one stream's window.
 const hyper_mma_up_columns: u32 = 64;
@@ -808,7 +815,7 @@ pub fn hyperMmaFits(shape: HyperShape) bool {
 /// the mean over the streams is an in-lane reduction.
 fn hyperMmaSharedBytes(shape: HyperShape) u32 {
     shape.check();
-    const weights = hyper_mma_down_rows * hyper_mma_tile_k * @sizeOf(u16);
+    const weights = hyper_mma_down_rows * hyper_mma_slab_stride * @sizeOf(u16);
     const scales = hyper_mma_tokens * shape.streams * @sizeOf(f32);
     const scratch = reduction_scratch * @sizeOf(f32);
     const activation = 2 * hyper_mma_tokens * hyper_mma_tile_k * @sizeOf(u16);

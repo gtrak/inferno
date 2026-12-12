@@ -305,11 +305,11 @@ __device__ __forceinline__ void ab_down(
                     hm_a_words(a_lo, tile_k, m, group, k_low, low[m]);
                 }
                 const __nv_bfloat16 *rows =
-                    b_tile + warp * hm_down_tiles * 8 * tile_k;
+                    b_tile + warp * hm_down_tiles * 8 * hm_slab_stride;
 #pragma unroll
                 for (int tile = 0; tile < hm_down_tiles; ++tile) {
                     const int n = tile * 8 + group;
-                    const __nv_bfloat16 *b_row = rows + n * tile_k;
+                    const __nv_bfloat16 *b_row = rows + n * hm_slab_stride;
                     uint32_t b0 = 0u;
                     uint32_t b1 = 0u;
                     if constexpr ((ABL & kNoPair) != 0) {
@@ -428,7 +428,7 @@ __device__ __forceinline__ void ab_up(
 #pragma unroll
                 for (int tile = 0; tile < hm_up_tiles; ++tile) {
                     const int n = tile * hm_up_columns + column0 + group;
-                    const __nv_bfloat16 *b_row = b_tile + n * tile_k;
+                    const __nv_bfloat16 *b_row = b_tile + n * hm_slab_stride;
                     uint32_t b0 = 0u;
                     uint32_t b1 = 0u;
                     if constexpr ((ABL & kNoPair) != 0) {
@@ -594,7 +594,7 @@ ab_hyper(const float *__restrict__ hyper_input,
     const int quad = lane % 4;
 
     float *const b_tile = shared;
-    float *const scales = b_tile + hm_b_rows * hm_tile_k / 2;
+    float *const scales = b_tile + hm_b_rows * hm_slab_stride / 2;
     float *const red = scales + hm_tokens * streams;
     __nv_bfloat16 *const a_hi =
         reinterpret_cast<__nv_bfloat16 *>(red + ew_scratch);
@@ -612,7 +612,7 @@ ab_hyper(const float *__restrict__ hyper_input,
         // writers are published, and uninitialised shared memory is where a NaN
         // bit pattern comes from.
         constexpr int floats =
-            (hm_down_rows * hm_tile_k * 2 + hm_tokens * kStreams * 4 +
+            (hm_down_rows * hm_slab_stride * 2 + hm_tokens * kStreams * 4 +
              ew_scratch * 4 + 2 * hm_tokens * hm_tile_k * 2 +
              2 * hm_tokens * kLowrank * 2 + 3) / 4;
         for (int i = static_cast<int>(threadIdx.x); i < floats;
@@ -694,7 +694,7 @@ double time_launches(void (*launch)(), int iterations) {
 }
 
 constexpr size_t kShippedShared =
-    static_cast<size_t>(hm_down_rows) * hm_tile_k * sizeof(uint16_t) +
+    static_cast<size_t>(hm_down_rows) * hm_slab_stride * sizeof(uint16_t) +
     hm_tokens * kStreams * sizeof(float) + ew_scratch * sizeof(float) +
     2 * hm_tokens * hm_tile_k * sizeof(uint16_t) +
     2 * hm_tokens * kLowrank * sizeof(uint16_t);

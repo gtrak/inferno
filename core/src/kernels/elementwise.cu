@@ -1523,8 +1523,32 @@ static constexpr int hm_b_rows = hm_down_rows;
 // Columns of the contraction the injection stages as f32, in the same buffer:
 // `hm_tokens * hm_inject_k` f32 is exactly `hm_b_rows * hm_tile_k` bf16.
 static constexpr int hm_inject_k = 320;
+// bf16 per staged slab row: `hm_tile_k` plus eight of padding, and the padding
+// is a bank arithmetic rather than a guess.
+//
+// A warp's B fragments are rows `tile * 8 + group` of its own five n8 tiles, and
+// the four lanes of a `quad` read four consecutive words of one row. At a
+// `hm_tile_k` stride a row is 64 B = **16 banks**, so rows 0, 2, 4 and 6 start at
+// bank 0 and their four words collide: a fixed **4-way conflict on every B
+// fragment read**, which is the `no B fragment reads` ablation's 0.905 ms
+// (11.3 % of the launch, `tools/bench/hyper_phases.cu`).
+//
+// At 40 bf16 a row is 80 B = 20 banks, so rows 0, 2, 4, 6 start at banks
+// 0, 8, 16, 24 and rows 1, 3, 5, 7 at 20, 28, 4, 12 - eight disjoint four-bank
+// windows, i.e. no conflict. Eight rather than four because `hm_store_slab`
+// writes with a 16 B `uint4` and a `STS.128` needs a 16 B-aligned address:
+// `4` bf16 is 8 B and faults, which is the same wall the GDN dense tile hit
+// (`.agents/tasks/compute-gap.md`, the double buffer refuted at build level).
+//
+// Cost is 5,120 B of shared: 48,420 B a block, still two resident blocks
+// (96,840 of 102,400). Nothing about the values moves, so the gate is the
+// digest pair rather than KLD.
+static constexpr int hm_slab_stride = hm_tile_k + 8;
 
-static_assert(hm_b_rows * hm_tile_k * 2 >= hm_tokens * hm_inject_k * 4,
+static_assert(hm_slab_stride >= hm_tile_k, "the slab row holds a whole k chunk");
+static_assert((hm_slab_stride * 2) % 16 == 0,
+              "a 16 B staged chunk lands on a 16 B boundary");
+static_assert(hm_b_rows * hm_slab_stride * 2 >= hm_tokens * hm_inject_k * 4,
               "the injection's f32 staging fits `down`'s weight slab");
 static_assert(hm_up_rows <= hm_b_rows, "one buffer stages both phases");
 static_assert((hm_b_rows * (hm_tile_k / 8)) % ew_threads == 0,
@@ -1599,7 +1623,7 @@ __device__ __forceinline__ void hm_store_slab(__nv_bfloat16 *__restrict__ b_tile
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
         const int row = chunk / per_row;
         const int offset = (chunk % per_row) * 8;
-        *reinterpret_cast<uint4 *>(b_tile + row * hm_tile_k + offset) =
+        *reinterpret_cast<uint4 *>(b_tile + row * hm_slab_stride + offset) =
             raw[step];
     }
 }
@@ -1760,7 +1784,7 @@ __device__ __forceinline__ void hm_stage_down(__nv_bfloat16 *b_tile,
          chunk < hm_down_rows * per_row; chunk += ew_threads) {
         const int row = chunk / per_row;
         const int offset = (chunk % per_row) * 8;
-        hm_copy_chunk(b_tile + row * hm_tile_k + offset,
+        hm_copy_chunk(b_tile + row * hm_slab_stride + offset,
                       mix_down + static_cast<long>(row0 + row) * hyper + kc +
                           offset);
     }
@@ -1784,7 +1808,7 @@ __device__ __forceinline__ void hm_stage_up(__nv_bfloat16 *b_tile,
         const int stream = row / hm_up_columns;
         const int column = h0 + row % hm_up_columns;
         hm_copy_chunk(
-            b_tile + row * hm_tile_k + offset,
+            b_tile + row * hm_slab_stride + offset,
             mix_up + (static_cast<long>(stream) * hidden + column) * lowrank +
                 kc + offset);
     }
@@ -1849,11 +1873,11 @@ __device__ __forceinline__ void hm_down(
                     hm_a_words(a_lo, hm_tile_k, m, group, k_low, low[m]);
                 }
                 const __nv_bfloat16 *rows = b_tile + warp * hm_down_tiles * 8 *
-                                                         hm_tile_k;
+                                                         hm_slab_stride;
 #pragma unroll
                 for (int tile = 0; tile < hm_down_tiles; ++tile) {
                     const int n = tile * 8 + group;
-                    const __nv_bfloat16 *b_row = rows + n * hm_tile_k;
+                    const __nv_bfloat16 *b_row = rows + n * hm_slab_stride;
                     // One B fragment, `hm_m_tiles` MMAs: that is the reuse the
                     // taller tile buys.
                     const uint32_t b0 = hm_pair(b_row, k_low);
@@ -1956,7 +1980,7 @@ __device__ __forceinline__ void hm_up(
                 for (int tile = 0; tile < hm_up_tiles; ++tile) {
                     // `tile` is the stream: its n8 tile of this warp's columns.
                     const int n = tile * hm_up_columns + column0 + group;
-                    const __nv_bfloat16 *b_row = b_tile + n * hm_tile_k;
+                    const __nv_bfloat16 *b_row = b_tile + n * hm_slab_stride;
                     const uint32_t b0 = hm_pair(b_row, k_low);
                     const uint32_t b1 = hm_pair(b_row, k_low + 8);
 #pragma unroll
@@ -2157,7 +2181,7 @@ extern "C" __global__ void __launch_bounds__(ew_threads, 2)
     // the injection, and `b_tile` is `down`'s weight slab or the injection's
     // f32 activation.
     float *const b_tile = shared;
-    float *const scales = b_tile + hm_b_rows * hm_tile_k / 2;
+    float *const scales = b_tile + hm_b_rows * hm_slab_stride / 2;
     float *const red = scales + hm_tokens * streams;
     __nv_bfloat16 *const a_hi =
         reinterpret_cast<__nv_bfloat16 *>(red + ew_scratch);
