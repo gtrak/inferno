@@ -115,6 +115,46 @@ fetch counts above are counts, not clocks, and a -33.5 % `moe` move with a 194-s
 behind it is not a contention artefact. A clean re-run of Arm 0 with the box to itself would settle
 the remaining ±5 % rows; it would not change the verdict.
 
+
+## The instrument was broken for three days, and that decides the placement question
+
+**Regression, found by a Debug link and a bisect-by-argument.** `std.debug.assert(slab < expert_slabs_per_rank)`
+where the constant is `layer_count * experts_per_rank` = **6,144 = 12 x 512**. A stage owning 14 layers owns
+**7,168** slabs, so its thirteenth local layer is slab 6,144 and the assert fires. **Trigger: any rank whose
+layer count != 12** - `balanced`, `9,21,35`, every custom table. Introduced by `3598a3e` (Dec 9 19:41); the
+Dec-9 measurement `ad6173b` (20,437 ms on `9,21,35`, 36,361 fetches) is its **ancestor**, so it is a confirmed
+regression, not a pre-existing condition. Fixed at five sites in `692cf9c`, and the comment in
+`expertSlabsPerRankFor` that called the two counts coincident "by coincidence worth leaning on" is deleted -
+they coincide only for `even`, which is why nobody saw it for three days.
+
+**Worse than the crash:** `hotSetFor`'s residency map was also 6,144 entries, so a 7,168-slab stage could never
+hold its **last two layers hot**. Non-`even` splits would have run with silently degraded residency even with
+the assert relaxed.
+
+**Consequence for the record: from `3598a3e` to `692cf9c`, only `12/12/12/12` could load, silently.**
+Every split decision in that window was made on a tree where the alternatives could not be measured -
+including **"even is optimal"**, which the placement work was built on. That conclusion needs re-deriving now
+that the alternatives load.
+
+## Placement is refuted by its own premise (Arm 0)
+
+Per-layer `moe` is **not additive**: measuring layers in their `even` context and summing does not predict
+their cost in a different set.
+
+| split | rank | layers | predicted | measured | error |
+|---|---|---:|---:|---:|---:|
+| `balanced` | 0-3 | 12/12/11/13 | 2,818 / 4,750 / 8,622 / 7,926 | 2,684 / 4,701 / 8,493 / 7,641 | -4.8 / -1.0 / -1.5 / -3.6 % |
+| `9,21,35` | 0 | 0-8 | 2,163 | 2,059 | -4.8 % |
+| | **1** | **9-20** | **4,113** | **2,737** | **-33.5 %** |
+| | 2 | 21-34 | 9,915 | 10,160 | +2.5 % |
+| | 3 | 35-47 | 7,926 | 7,606 | -4.0 % |
+
+The failing rank **fetched 194 slabs under `9,21,35` where `even` charged it thousands** - fetch and residency
+are properties of the *set*, not the layer. So the k=2 map's 1.08x spread is an artefact, and the hop-ring
+redesign is **not justified**: it would build transport for a map that does not deliver. One arm instead of a day.
+
+`LayerSet` (`22af09d`) stays: it is inert, it is a capability, and any future placement work needs it.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
