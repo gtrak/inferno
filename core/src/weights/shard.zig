@@ -1919,6 +1919,18 @@ pub fn plan(
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();
     const hop_depth = try hopDepthRequest();
+    // **The VRAM reserve is read once for the run and stated at load.** It is
+    // bytes of every card the plan is never told about, so the placement, the
+    // state carve and the pool are all sized against `free - reserve`; a plan
+    // that spent the last byte of the card is what took GPU1 down on
+    // 2026-11-24 (`placement.vram_reserve_default_mib`).
+    const vram_reserve = try placement.vramReserveBytes();
+    std.debug.print(
+        "shard plan: VRAM reserve {d} B a rank ({d} MiB from " ++
+            "INFERNO_VRAM_RESERVE_MIB, 320 by default, the peer engine's " ++
+            "figure); no rank plans past free - reserve\n",
+        .{ vram_reserve, vram_reserve / (1 << 20) },
+    );
     // The width is printed at load whether it was derived or pinned: the arena
     // bytes, the chunk and the reason are one statement, so a number in a
     // report can always be traced to the arm that produced it.
@@ -2080,6 +2092,7 @@ pub fn plan(
             subject,
             @intCast(index),
             vrams[index],
+            vram_reserve,
             modules[index],
             context_tokens,
             self.slab_bytes,
@@ -2435,6 +2448,7 @@ fn planRank(
     subject: *const manifest.Manifest,
     rank: u32,
     vram_bytes: u64,
+    reserve_bytes: u64,
     modules_bytes: u64,
     context_tokens: u32,
     slab_bytes_total: u64,
@@ -2471,6 +2485,7 @@ fn planRank(
     const page_pad = fixed_region - accounting.fixed_bytes;
     const record = try placement.placeMeasured(.{
         .vram_bytes = vram_bytes,
+        .reserve_bytes = reserve_bytes,
         .fixed_bytes = accounting.fixed_bytes,
         .slab_bytes = slab_bytes_total,
         .slab_count = accounting.slab_count,
@@ -2556,12 +2571,30 @@ fn planRank(
     const reserved = record.kv_bytes + record.state_bytes;
     assert(reserved > 0);
     const arena_bytes = state_offset + reserved;
-    if (arena_bytes + record.workspace_bytes > vram_bytes) {
-        // `placeMeasured` chose the hot set with the workspace already paid,
-        // so this cannot trip unless the arithmetic drifted.
+    if (arena_bytes + record.workspace_bytes > record.capacityBytes()) {
+        // `placeMeasured` chose the hot set with the workspace already paid and
+        // the reserve already taken off, so this cannot trip unless the
+        // arithmetic drifted.
+        std.debug.print(
+            "shard plan: rank {d} arena {d} B + workspace {d} B against {d} B " ++
+                "plannable ({d} B free less the {d} B reserve), short {d} B\n",
+            .{
+                rank,
+                arena_bytes,
+                record.workspace_bytes,
+                record.capacityBytes(),
+                vram_bytes,
+                reserve_bytes,
+                placement.shortfallBytes(
+                    arena_bytes + record.workspace_bytes,
+                    record.capacityBytes(),
+                ),
+            },
+        );
         return placement.PlacementError.rank_exceeds_vram;
     } else {
-        assert(arena_bytes + record.workspace_bytes <= vram_bytes);
+        assert(arena_bytes + record.workspace_bytes <=
+            record.capacityBytes());
     }
     var resident: u64 = 0;
     for (extents) |extent| {
@@ -2663,18 +2696,19 @@ fn renderRank(
     writer: anytype,
 ) !void {
     assert(rank.rank < rank_count);
-    assert(rank.arena_bytes <= rank.placement.vram_bytes);
+    assert(rank.arena_bytes <= rank.placement.capacityBytes());
 
     const record = &rank.placement;
     const accounting = &rank.accounting;
     try writer.print(
-        "  rank {d}: vram {d} B | arena {d} B | headroom {d} B | " ++
-            "{d} extents, {d} B copied\n",
+        "  rank {d}: vram {d} B | reserve {d} B | arena {d} B | " ++
+            "headroom {d} B | {d} extents, {d} B copied\n",
         .{
             rank.rank,
             record.vram_bytes,
+            record.reserve_bytes,
             rank.arena_bytes,
-            record.vram_bytes - record.device_bytes,
+            record.capacityBytes() - record.device_bytes,
             rank.extents.len,
             rank.resident_bytes,
         },
@@ -2730,7 +2764,7 @@ fn renderRank(
     // is sized by. Equal unless `INFERNO_MICRO_BATCH` pinned a narrower walk.
     try writer.print(
         "    chunk: {d} of {d} tokens the card affords ({s}; ceiling {d}), " ++
-            "scratch {d} B at a {d}-token walk, free {d} B\n",
+            "scratch {d} B at a {d}-token walk, plannable {d} B\n",
         .{
             record.chunk_tokens,
             record.chunk_tokens_fitting,
@@ -2741,7 +2775,7 @@ fn renderRank(
                 record.micro_batch_tokens,
             ),
             record.micro_batch_tokens,
-            record.vram_bytes,
+            record.capacityBytes(),
         },
     );
     try writer.print(

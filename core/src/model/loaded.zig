@@ -3050,13 +3050,15 @@ pub const Model = struct {
         try checkStateReservation(rank.kv_bytes, rank.state_bytes, reserved);
         std.debug.print(
             "loaded: plan context {d}; arena carries kv {d} + state {d} = " ++
-                "{d} B, {d} B of workspace free beside it\n",
+                "{d} B, {d} B of plannable room free beside it ({d} B reserved " ++
+                "from the driver)\n",
             .{
                 context_tokens,
                 rank.kv_bytes,
                 rank.state_bytes,
                 reserved,
-                rank.placement.vram_bytes - rank.arena_bytes,
+                rank.placement.capacityBytes() - rank.arena_bytes,
+                rank.placement.reserve_bytes,
             },
         );
         // A KV cache is `context_tokens` rows; the model's own position limit is
@@ -3175,6 +3177,10 @@ pub const Model = struct {
             // the same depth the gates run at, because the slot index is one
             // arithmetic on both sides of every edge.
             rank.placement.hop_depth,
+            // The bytes the plan kept off this card for the driver and the CUDA
+            // runtime, so the carve line can state the card's headroom beside
+            // the reservation's own fullness.
+            rank.placement.reserve_bytes,
         );
         // The one place the model learns which rank it is, **after**
         // `initLoaded` has assigned the whole model (an assignment before it is
@@ -4075,10 +4081,25 @@ pub const Model = struct {
         errdefer staging.down.free();
         const free = self.session.context.free_bytes() catch
             return BindError.Driver;
+        // **The reserve comes off this figure before the pool is sized.** It is
+        // the plan's own number (`RankPlacement.reserve_bytes`, from
+        // `INFERNO_VRAM_RESERVE_MIB`) and not a second reading of the
+        // environment: the arena and the pool spend one card, so a pool sized
+        // off the raw free bytes takes back the headroom the plan kept for the
+        // driver - which is the shape that took GPU1 down when the whole card
+        // was carved (`placement.vram_reserve_default_mib`).
+        const reserve = rank.placement.reserve_bytes;
+        const plannable = if (free > reserve) free - reserve else 0;
         std.debug.print(
-            "loaded: fetch pool sees {d} B free beside the arena, {d} B of it " ++
-                "one expert's staging\n",
-            .{ free, DeviceStaging.bytes(self.exec_model.config) },
+            "loaded: fetch pool sees {d} B plannable beside the arena " ++
+                "({d} B free less the {d} B VRAM reserve), {d} B of it one " ++
+                "expert's staging\n",
+            .{
+                plannable,
+                free,
+                reserve,
+                DeviceStaging.bytes(self.exec_model.config),
+            },
         );
         // The pinned DRAM arena: one pinned, device-mapped allocation of
         // assembled slab images, filled from the mapping on first touch and
@@ -4220,7 +4241,7 @@ pub const Model = struct {
         // measurement (`free`, which only the driver can answer) and the probe
         // below, which finds what the driver actually hands back.
         const sizing = placement.PoolSizing{
-            .free_bytes = free,
+            .free_bytes = plannable,
             .slab_stride_bytes = stride,
             .workspace_bytes = shard.workspace_bytes,
             .hot_split = split,
@@ -4229,8 +4250,9 @@ pub const Model = struct {
         const wanted = placement.poolSlabsFor(sizing) catch |err| switch (err) {
             error.pool_does_not_fit => {
                 std.debug.print(
-                    "loaded: {d} B free holds no {d} B slab; a cold expert cannot be fetched\n",
-                    .{ free, stride },
+                    "loaded: {d} B plannable ({d} B free less the {d} B reserve) " ++
+                        "holds no {d} B slab; a cold expert cannot be fetched\n",
+                    .{ plannable, free, reserve, stride },
                 );
                 return BindError.PoolDoesNotFit;
             },
@@ -4251,11 +4273,17 @@ pub const Model = struct {
             // pool's only bound is the VRAM the shrink returned; the driver is
             // the final authority below.
             std.debug.print(
-                "loaded: split: {d} B free beside the arena, {d} B kept for " ++
-                    "the tier's page mapping; the pool asks for {d} slabs\n",
-                .{ free, placement.pool_mapping_reserve_bytes, wanted },
+                "loaded: split: {d} B plannable beside the arena, {d} B kept for " ++
+                    "the tier's page mapping, {d} B reserved from the driver; " ++
+                    "the pool asks for {d} slabs\n",
+                .{
+                    plannable,
+                    placement.pool_mapping_reserve_bytes,
+                    reserve,
+                    wanted,
+                },
             );
-            assert(pool_bytes <= free);
+            assert(pool_bytes <= plannable);
         } else {
             // The plan paid this term inside `placeMeasured`, so the pool it
             // sized is inside the plan's own reservation as well: the equality

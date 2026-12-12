@@ -482,3 +482,54 @@ should assume the device may be gone and check `nvidia-smi` before blaming its k
 The two arms this lane owed — `routed_ms` and the wall at chunk 16,384 / past 49,152 / `INFERNO_MICRO_BATCH=4096`,
 reported **with hop wait beside the wall** — are waiting on that recovery. No 3-rank substitute was run: three ranks
 share one 4-rank pipeline, so its family and wall are not the numbers the ledger holds.
+
+### Cause and trigger are different findings: the walk was the trigger, **zero reserve** was the cause
+
+The paragraph above says "consistent, not proven" about the walk. That is the right label for the *trigger*, and it
+was the wrong question. The mechanism is in the tree and needs no arm to read:
+
+- **The planner had no reserve at all.** `mem/placement.zig` sized every rank to `free_bytes` exactly; there was no
+  `vram_reserve`, no `reserve_mib`, nothing anywhere in this tree that held a byte back from the driver.
+- **It asserts the exactness rather than tolerating it.** A reservation *equals* the sum of the allocations it takes
+  (`model/state.zig`'s carve, the `carved.cursor == …` assert; `placeMeasured`'s
+  `device_bytes + workspace + modules <= vram_bytes` bound). The plan is *built* to spend the card to the last byte,
+  so the last byte being spent is not an accident of the walk — it is the declared target of the arithmetic.
+- **The competitor never plans that byte.** It runs `--vram-reserve-mib 320 --peer-reserve-mib 320`: **320 MiB of every
+  card is never planned**, on either side of the link. Ours was `0 MiB`, on all four.
+- **So the failing configuration is not "a 16,384-token walk".** It is **any carve that reaches exactly full**, and the
+  walk was simply the only configuration in the campaign big enough to reach it. The arena at that walk was
+  9,951,932,416 B — large enough to close the last 320 MiB of a 16,311 MiB card. The same chunk walked at
+  `INFERNO_MICRO_BATCH=4096` sizes its arena at 2.92 GB instead (`weights/shard.zig`'s own figures: 9.93 GB at 16,384
+  against 2.92 GB at 4,096), so by that arithmetic it cannot close the same gap — which is why the standing rule reads
+  as if it works. **The rule's reason is the reserve, not the chunk size**, and that distinction is the whole point:
+  4,096 tokens was never *safe*, it was safe **by luck of arithmetic**, and any later term (a hop-ring slot, a wider
+  `INFERNO_CHUNK_TOKENS`, another rank's state) could have closed the gap at a narrow walk. Both figures are the
+  arena's own plan rather than an arm — the 16,384 one is the printed `forward arena` line above, 9,951,932,416 B.
+
+**The fix, landed in the planner rather than in the harness:**
+
+1. `INFERNO_VRAM_RESERVE_MIB`, default **320** (the competitor's figure), subtracted from each rank's measured free
+   VRAM **inside `placeMeasured`**, before the chunk search, the hot set, the state reservation and the pool. Every
+   term is sized against `vram - reserve`; `RankPlacement.capacityBytes()` is the one spelling of that bound.
+2. The pool (`loaded.openTier`) is sized from `free - reserve` too, using the plan's own `reserve_bytes` rather than a
+   second env read — the arena and the pool spend one card.
+3. **Refused at plan time, by name.** A configuration whose allocations exceed `vram - reserve` returns
+   `PlacementError.vram_reserve_short`, and the refusal prints the shortfall in bytes and the terms that asked for it
+   (`fixed`, `kv`, layer state, rope, forward arena, workspace, modules, reserve). A card too small at *any* reserve is
+   still `vram_below_resident_set`: two names, because the answers differ (lower the reserve vs shrink the model).
+4. **The success line now states the card, not only the reservation.** `loaded: forward open: X of X B carved` was
+   true and reassuring at the same time; it now reads `… , N B free on the card against a 320 MiB VRAM reserve`, and
+   says `BELOW THE RESERVE: this card is over-planned` when the free figure is under it. `renderRank`,
+   `shard.renderRank` and the ABI's `headroom_bytes` all report headroom against `capacity - reserve`.
+
+**Unit tests, no GPU** (`mem.placement.`, green in `zig build test-cpu`): the 320 MiB default and the env override
+(with a malformed value refused, not defaulted); the subtraction stated as a plan (a card 320 MiB larger *with* a
+320 MiB reserve is the same plan term for term); the refusal and its shortfall; and the no-op — at reserve 0 the plan
+is the pre-reserve plan, pinned at 120 hot slabs / a 963-token chunk / 15,550,216,928 B of device bytes for the
+16,660,430,848 B card. The same query with the default reserve gives 908 tokens of that chunk and the same 120 slabs.
+
+**`zig build test` is red on this box and it is not this change.** 128 tests fail, and the failure set is
+**byte-identical** to a clean `HEAD` worktree run against the same driver state (`243/391 passed, 128 failed` with the
+reserve against `239/387, 128 failed` without; the four extra passes are the four new reserve tests). They are all
+`driver_unknown_failure` / `cuInit` from the wedged card, including `hw.cuda_driver.test.query_devices enumerates this
+machine's GPUs`. The suite cannot be green until GPU1 is reset; the device-free shard (`zig build test-cpu`) is green.

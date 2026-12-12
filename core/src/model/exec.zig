@@ -1996,6 +1996,12 @@ pub const Model = struct {
     /// combine buffer carries — see `mem/placement.zig`'s `CombineLayout`, which
     /// is also the plan term the reservation spends, so the bound, the layout
     /// and the bytes are one decision and not three.
+    ///
+    /// `reserve_bytes` is what the plan kept off this card for the driver and
+    /// the CUDA runtime (`RankPlacement.reserve_bytes`, from
+    /// `INFERNO_VRAM_RESERVE_MIB`). It is reported beside the carve, because a
+    /// reservation spent to the last byte is correct and says nothing about
+    /// whether the *card* is full — which is the condition that lost GPU1.
     pub fn initLoaded(
         self: *Model,
         allocator: std.mem.Allocator,
@@ -2009,6 +2015,7 @@ pub const Model = struct {
         state_region: cuda_context.DeviceBuffer,
         scope: state_module.Scope,
         hop_depth: u32,
+        reserve_bytes: u64,
     ) !void {
         assert(config.num_hidden_layers > 0);
         assert(context_tokens > 0);
@@ -2126,11 +2133,37 @@ pub const Model = struct {
         // The carve is the one number that says whether the reservation is being
         // spent as intended: `cursor` of the region's bytes, for
         // `token_bound` tokens and `scope.count()` layer caches.
+        //
+        // **And the card's own free bytes beside it, which is the number this
+        // line was missing.** `cursor == buffer.bytes` means the reservation is
+        // spent exactly as planned, which is correct; it does not mean the card
+        // has room. On 2026-11-24 a 16,384-token walk printed
+        // `11,978,887,168 of 11,978,887,168 B carved` and the first full-chunk
+        // forward came back `driver_unknown_failure`, with the card unreadable
+        // afterwards. A reserve is kept off every rank
+        // (`INFERNO_VRAM_RESERVE_MIB`) so this cannot recur, and a free figure
+        // under it is printed as a finding rather than as a success.
         const carved = self.state.carve orelse @panic("a loaded state allocates");
+        // `try`, not a swallowed error: the card's free bytes are the other
+        // half of this line, and an unreadable figure is a driver finding at
+        // init rather than a zero the report would print as truth.
+        const free_after = try session.context.free_bytes();
         std.debug.print(
-            "loaded: forward open: {d} of {d} B carved, " ++
-                "{d} token bound, {d} layer cache(s)\n",
-            .{ carved.cursor, carved.buffer.bytes, token_bound, scope.count() },
+            "loaded: forward open: {d} of {d} B carved, {d} B free on the card " ++
+                "against a {d} B VRAM reserve{s}, {d} token bound, " ++
+                "{d} layer cache(s)\n",
+            .{
+                carved.cursor,
+                carved.buffer.bytes,
+                free_after,
+                reserve_bytes,
+                if (free_after >= reserve_bytes)
+                    ""
+                else
+                    " - BELOW THE RESERVE: this card is over-planned",
+                token_bound,
+                scope.count(),
+            },
         );
         assert(carved.cursor > 0);
         assert(carved.cursor <= carved.buffer.bytes);

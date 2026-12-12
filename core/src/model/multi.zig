@@ -5049,7 +5049,15 @@ pub const Ranks = struct {
             rank.* = try Rank.init(devices[0..device_count], @intCast(index));
         }
         ranks.peer_fallbacks = enablePeerAccess(ranks.ranks[0..]);
-        ranks.plan = try placement.plan(queriesFor(ranks.ranks[0..], options));
+        // The reserve is read once, before the plan is sized: the driver and the
+        // CUDA runtime allocate beside every rank, so no rank may plan past
+        // `free - reserve` (`placement.vram_reserve_default_mib`).
+        const reserve_bytes = try placement.vramReserveBytes();
+        ranks.plan = try placement.plan(queriesFor(
+            ranks.ranks[0..],
+            options,
+            reserve_bytes,
+        ));
         assert(ranks.plan.ranks.len == rank_count);
         return ranks;
     }
@@ -5099,10 +5107,12 @@ pub const Ranks = struct {
     }
 };
 
-/// One placement query per rank, each with that rank's measured free VRAM.
+/// One placement query per rank, each with that rank's measured free VRAM and
+/// the bytes of it the plan may not spend.
 fn queriesFor(
     ranks: []const Rank,
     options: Options,
+    reserve_bytes: u64,
 ) [rank_count]placement.RankQuery {
     assert(ranks.len == rank_count);
     assert(options.context_tokens > 0);
@@ -5111,6 +5121,7 @@ fn queriesFor(
     for (ranks, 0..) |*rank, index| {
         queries[index] = .{
             .vram_bytes = rank.free_bytes,
+            .reserve_bytes = reserve_bytes,
             .context_tokens = options.context_tokens,
             .hot_slab_count = options.hot_slab_count,
         };

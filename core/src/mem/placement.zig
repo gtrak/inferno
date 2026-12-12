@@ -34,6 +34,71 @@ pub const rank_count: u32 = 4;
 /// Smallest allocation granularity of the driver's device and pinned memory.
 pub const page_bytes: u64 = 4096;
 
+/// VRAM the planner is never told about, on every card: what the driver and the
+/// CUDA runtime allocate beside this process.
+///
+/// 320 MiB because that is what the peer engine runs with
+/// (`--vram-reserve-mib 320 --peer-reserve-mib 320`). This tree had **no**
+/// reserve at all, and the bill arrived on 2026-11-24: a 16,384-token walk
+/// carved `11,978,887,168 of 11,978,887,168 B` — exactly full — and the first
+/// full-chunk forward returned `driver_unknown_failure`, after which that card
+/// (`0000:06:00.0`, GPU1) was unreadable. The walk was the **trigger**; a plan
+/// that left the driver and the runtime nothing was the **cause**, and this is
+/// the headroom that keeps any configuration from repeating it.
+pub const vram_reserve_default_mib: u32 = 320;
+
+/// `INFERNO_VRAM_RESERVE_MIB`: the reserve above, in MiB, per card. `0` is the
+/// pre-reserve plan byte for byte, which is how the no-op is tested and how an
+/// arm that must reproduce an old number runs.
+pub const VramReserveError = error{VramReserveOverrideInvalid};
+
+const mib_bytes: u64 = 1 << 20;
+
+/// The reserve `text` (the variable's value, null when it is unset) asks for.
+/// Unset is the default; a value that is not a MiB count is a refusal rather
+/// than a silent 320, because a reserve nobody chose is a number nobody can
+/// attribute.
+pub fn vramReserveMibFrom(text: ?[]const u8) VramReserveError!u32 {
+    assert(mib_bytes == 1 << 20);
+    assert(vram_reserve_default_mib > 0);
+
+    const value = text orelse return vram_reserve_default_mib;
+    return std.fmt.parseInt(u32, value, 10) catch
+        error.VramReserveOverrideInvalid;
+}
+
+/// The configured reserve in MiB: `INFERNO_VRAM_RESERVE_MIB`, else the default.
+pub fn vramReserveMib() VramReserveError!u32 {
+    assert(mib_bytes > 0);
+    return vramReserveMibFrom(std.posix.getenv("INFERNO_VRAM_RESERVE_MIB"));
+}
+
+/// The configured reserve in bytes, which is what the planner subtracts from
+/// every rank's free VRAM before it sizes anything.
+pub fn vramReserveBytes() VramReserveError!u64 {
+    assert(mib_bytes > 0);
+    const mib = try vramReserveMib();
+    // A u32 MiB count cannot leave u64 once multiplied by a MiB, and the bound
+    // is asserted rather than trusted so a future u64 knob cannot wrap here.
+    assert(mib <= std.math.maxInt(u64) / mib_bytes);
+    return @as(u64, mib) * mib_bytes;
+}
+
+/// How far `demand` overshoots `capacity`, or zero when it fits.
+///
+/// The plan-time refusals print this number: a refusal that does not say the
+/// shortfall in bytes is not actionable, and "the card is full" is exactly the
+/// report that let an exactly-full carve read as success.
+pub fn shortfallBytes(demand: u64, capacity: u64) u64 {
+    assert(demand > 0);
+    if (demand > capacity) {
+        return demand - capacity;
+    } else {
+        assert(demand <= capacity);
+        return 0;
+    }
+}
+
 /// Context the KV arena is sized for unless the operator asks for less.
 pub const max_context_tokens: u32 = 262_144;
 
@@ -1777,11 +1842,22 @@ pub const RankQuery = struct {
     /// Slots in the layer split's hop ring; 1 is the single-buffer hop. See
     /// `MeasuredSet.hop_depth`.
     hop_depth: u32 = 1,
+    /// Bytes of `vram_bytes` the plan may not spend: the VRAM reserve
+    /// (`INFERNO_VRAM_RESERVE_MIB`, `vramReserveBytes`). 0 plans the whole card,
+    /// which is the pre-reserve arithmetic byte for byte.
+    reserve_bytes: u64 = 0,
 };
 
 /// What one rank ends up holding.
 pub const RankPlacement = struct {
+    /// Free device bytes the driver reported for this rank.
     vram_bytes: u64,
+    /// Bytes of `vram_bytes` the plan was not allowed to spend: the VRAM
+    /// reserve it was given. `device_bytes` is under
+    /// `vram_bytes - reserve_bytes`, and the difference is the headroom the
+    /// driver and the runtime have on the card. Reported beside the reserve so
+    /// an exactly-full carve is visibly alarming rather than reassuring.
+    reserve_bytes: u64 = 0,
     /// Device-resident weights, after the tier moved the cold experts out.
     weights_bytes: u64,
     kv_bytes: u64,
@@ -1826,6 +1902,17 @@ pub const RankPlacement = struct {
     /// forward's stage is sized from it, so the plan and the pipeline cannot
     /// disagree about the depth.
     hop_depth: u32 = 1,
+
+    /// The bytes of the card this plan may spend: measured free less the
+    /// reserve. Every `device_bytes` bound, every headroom the reports print
+    /// and the pool's own room are stated against this and never against
+    /// `vram_bytes`.
+    pub fn capacityBytes(self: RankPlacement) u64 {
+        assert(self.vram_bytes > 0);
+        assert(self.reserve_bytes <= self.vram_bytes);
+
+        return self.vram_bytes - self.reserve_bytes;
+    }
 };
 
 pub const PlacementError = error{
@@ -1846,6 +1933,14 @@ pub const PlacementError = error{
     vram_below_resident_set,
     hot_slab_count_too_large,
     hot_slab_count_zero,
+    /// The card holds the plan and the **reserve** is what does not: the
+    /// allocations asked for `capacity - reserve` plus a shortfall in bytes.
+    ///
+    /// Named separately from `vram_below_resident_set` because the answer is
+    /// different - this is a reserve to lower, not a card too small - and
+    /// because a configuration that fills the card must be refused here, at
+    /// plan time, rather than at a device call (`GPU1`, 2026-11-24).
+    vram_reserve_short,
     rank_exceeds_vram,
     dram_tier_required,
     ranks_disagree,
@@ -2231,6 +2326,42 @@ fn chosenHotSlabs(requested: u32, capacity: u32) PlacementError!u32 {
     }
 }
 
+/// A hot count the caller pinned, refused with the shortfall in **both** units.
+///
+/// With a reserve in place a count that fitted before can stop fitting because
+/// of it, so "too large" alone does not say which of the two is the answer:
+/// the print names the bytes, and the reserve beside them, in the same shape
+/// the resident-set refusal does.
+fn pinnedHotSlabs(
+    requested: u32,
+    hot_capacity: u32,
+    plannable_bytes: u64,
+    reserve_bytes: u64,
+    stride: u64,
+) PlacementError!u32 {
+    assert(requested > 0);
+    assert(stride > 0);
+
+    if (requested > hot_capacity and !builtin.is_test) {
+        const over = @as(u64, requested - hot_capacity);
+        std.debug.print(
+            "placement: refused: {d} hot slabs asked, {d} fit in {d} B plannable " ++
+                "({d} B reserve taken off), over by {d} slabs = {d} B\n",
+            .{
+                requested,
+                hot_capacity,
+                plannable_bytes,
+                reserve_bytes,
+                over,
+                over * stride,
+            },
+        );
+    } else {
+        assert(requested <= hot_capacity or builtin.is_test);
+    }
+    return chosenHotSlabs(requested, hot_capacity);
+}
+
 /// One rank's byte demand measured from the checkpoint itself rather than from
 /// the requantised placement table: `weights/shard.zig` reads the real dtypes
 /// (BF16 attention, NVFP4 experts) and fills this in, so the same budget rule
@@ -2238,6 +2369,16 @@ fn chosenHotSlabs(requested: u32, capacity: u32) PlacementError!u32 {
 pub const MeasuredSet = struct {
     /// Free device bytes the driver reports for this rank.
     vram_bytes: u64,
+    /// Bytes of `vram_bytes` the plan may not spend: the VRAM reserve
+    /// (`INFERNO_VRAM_RESERVE_MIB`, `vramReserveBytes`). It comes off the card
+    /// **before** the chunk search, the hot set and the state reservation, so
+    /// every term is sized against `vram_bytes - reserve_bytes`.
+    ///
+    /// A caller that names nothing plans the whole card, which is every plan
+    /// made before the reserve existed; the load paths (`weights/shard.zig`,
+    /// `model/multi.zig`) pass the configured value, and `0` reproduces the
+    /// pre-reserve plan byte for byte.
+    reserve_bytes: u64 = 0,
     /// Device weights that are not expert slabs: what the tier cannot move.
     fixed_bytes: u64,
     /// Bytes one (layer, expert) slab occupies in the checkpoint's layout.
@@ -2316,11 +2457,39 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     } else {
         assert(query.hop_depth >= 1 and query.hop_depth <= hop_depth_max);
     }
+    // **The reserve comes off before anything is sized.** The driver and the
+    // CUDA runtime allocate beside this process, so the planner is told only
+    // what the plan may spend, and every term below - the chunk search, the
+    // hot set, the state reservation, the pool the report hands on - is sized
+    // against `capacity` and never against the raw free figure. A reserve that
+    // leaves nothing to plan is its own refusal, not a plan of zero.
+    if (query.reserve_bytes >= query.vram_bytes) {
+        if (!builtin.is_test) {
+            std.debug.print(
+                "placement: refused: the {d} B VRAM reserve " ++
+                    "(INFERNO_VRAM_RESERVE_MIB) is not inside the {d} B the " ++
+                    "driver reports free, so nothing is plannable " ++
+                    "({d} B over the free figure)\n",
+                .{
+                    query.reserve_bytes,
+                    query.vram_bytes,
+                    shortfallBytes(query.reserve_bytes, query.vram_bytes),
+                },
+            );
+        }
+        return PlacementError.vram_reserve_short;
+    } else {
+        assert(query.reserve_bytes < query.vram_bytes);
+    }
+    const capacity = query.vram_bytes - query.reserve_bytes;
+    assert(capacity > 0);
+    assert(capacity + query.reserve_bytes == query.vram_bytes);
     const kv_bytes = kvBytesPerRankFor(query.context_tokens, query.range);
     const stride = slabStrideBytes(query.slab_bytes);
     // **The chunk comes from the card, not from a constant.** What is left of
-    // this rank's measured free VRAM after everything that does not move with
-    // the chunk — the fixed weights, KV, the layer schedule's caches, the mRoPE
+    // this rank's **plannable** VRAM - the measured free bytes less the reserve
+    // (`vramReserveBytes`) - after everything that does not move with the
+    // chunk — the fixed weights, KV, the layer schedule's caches, the mRoPE
     // tables, the measured workspace, the kernels, and the hot set the policy
     // prefers — is the room one forward may spend. `chunkForRoom` divides that
     // room by the arena's own plan and the PLE block's growth; the preferred
@@ -2343,9 +2512,9 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         @as(u64, preferred) * stride;
     const fitting = if (query.chunk_tokens > 0)
         query.chunk_tokens
-    else if (query.vram_bytes > immovable)
+    else if (capacity > immovable)
         chunkForRoom(
-            query.vram_bytes - immovable,
+            capacity - immovable,
             query.layout,
             query.micro_batch_tokens,
             query.hop_depth,
@@ -2392,7 +2561,7 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     // KV + state reservation beside them.
     const resident_bytes = query.fixed_bytes + kv_bytes + state_bytes +
         workspace + query.modules_bytes;
-    if (query.vram_bytes <= resident_bytes) {
+    if (capacity <= resident_bytes) {
         // An exact hot count that does not fit even at one token is that
         // request's own refusal; anything else is a card too small for the
         // resident set, which the tier cannot close.
@@ -2407,13 +2576,17 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         // runner, whose stderr is not an operator's console.
         if (!builtin.is_test) {
             std.debug.print(
-                "placement: vram {d} B against a resident set of {d} B " ++
+                "placement: refused: {d} B plannable (vram {d} B less the {d} B " ++
+                    "reserve) against a resident set of {d} B, short {d} B " ++
                     "(fixed {d}, kv {d}, layer state {d} at {d} tokens, rope {d}, " ++
                     "forward {d} at {d} tokens = {d} B/token, workspace {d}, " ++
                     "modules {d})\n",
                 .{
+                    capacity,
                     query.vram_bytes,
+                    query.reserve_bytes,
                     resident_bytes,
+                    shortfallBytes(resident_bytes, capacity),
                     query.fixed_bytes,
                     kv_bytes,
                     layerStateBytesFor(query.context_tokens, query.range),
@@ -2427,26 +2600,41 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
                 },
             );
         }
+        // A card that holds the resident set and only refuses it once the
+        // reserve is taken off is a **reserve** problem, not a small card:
+        // naming it separately is what tells an operator to lower
+        // `INFERNO_VRAM_RESERVE_MIB` instead of shrinking the model.
+        if (query.vram_bytes > resident_bytes) {
+            return PlacementError.vram_reserve_short;
+        } else {
+            assert(query.vram_bytes <= resident_bytes);
+        }
         return PlacementError.vram_below_resident_set;
     } else {
-        assert(query.vram_bytes > resident_bytes);
+        assert(capacity > resident_bytes);
     }
 
-    const capacity = expertSlabCapacity(
-        query.vram_bytes - resident_bytes,
+    const hot_capacity = expertSlabCapacity(
+        capacity - resident_bytes,
         stride,
         query.slab_count,
     );
     const hot = if (query.hot_slab_count > 0)
-        try chosenHotSlabs(query.hot_slab_count, capacity)
+        try pinnedHotSlabs(
+            query.hot_slab_count,
+            hot_capacity,
+            capacity,
+            query.reserve_bytes,
+            stride,
+        )
     else if (query.preferred_hot_slab_count > 0)
         // A preference is a policy, not a promise: the fetch pool is served
         // with a route's worth first and the hot set takes what is left, up to a
         // route and down to its share of the card (`policyHotSlabs`). Never a
         // refusal, either way.
-        policyHotSlabs(query.preferred_hot_slab_count, capacity)
+        policyHotSlabs(query.preferred_hot_slab_count, hot_capacity)
     else
-        try chosenHotSlabs(0, capacity);
+        try chosenHotSlabs(0, hot_capacity);
     const cold = query.slab_count - hot;
     assert(hot + cold == query.slab_count);
 
@@ -2454,11 +2642,13 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     const device_bytes = weights_bytes + kv_bytes + state_bytes;
     // The hot set shrank until the workspace and the modules fit beside the
     // whole resident set, which is what lets the caller hand out the full
-    // reservation and still load its kernels.
-    assert(device_bytes + workspace + query.modules_bytes <=
-        query.vram_bytes);
+    // reservation and still load its kernels. **The reserve is above this
+    // bound, not part of it**: the card always has `reserve_bytes` the plan
+    // never touched, which is what the driver and the runtime spend.
+    assert(device_bytes + workspace + query.modules_bytes <= capacity);
     return .{
         .vram_bytes = query.vram_bytes,
+        .reserve_bytes = query.reserve_bytes,
         .weights_bytes = weights_bytes,
         .kv_bytes = kv_bytes,
         .state_bytes = state_bytes,
@@ -2484,6 +2674,7 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
 
     return placeMeasured(.{
         .vram_bytes = query.vram_bytes,
+        .reserve_bytes = query.reserve_bytes,
         .fixed_bytes = fixedWeightBytesPerRank(),
         .slab_bytes = expertSlabBytes(),
         .slab_count = expert_slabs_per_rank,
@@ -2603,10 +2794,19 @@ pub fn verifyRanks(
     assert(ranks.len <= rank_count);
 
     for (ranks) |rank| {
-        if (rank.device_bytes > rank.vram_bytes) {
+        // The bound is the **plannable** bytes: measured free less the reserve.
+        // A rank that fits the card and not the reserve is a reserve to lower,
+        // and refusing it here is what keeps an exactly-full carve from
+        // reaching a device call (`vram_reserve_short`).
+        if (rank.device_bytes > rank.capacityBytes()) {
+            if (rank.device_bytes <= rank.vram_bytes) {
+                return PlacementError.vram_reserve_short;
+            } else {
+                assert(rank.device_bytes > rank.vram_bytes);
+            }
             return PlacementError.rank_exceeds_vram;
         } else {
-            assert(rank.device_bytes <= rank.vram_bytes);
+            assert(rank.device_bytes <= rank.capacityBytes());
         }
         if (dram_tier_enabled) {
             // The tier holds the cold slabs; the rank already fits.
@@ -2635,7 +2835,7 @@ fn renderRank(
     writer: anytype,
 ) !void {
     assert(rank_index < rank_count);
-    assert(rank.device_bytes <= rank.vram_bytes);
+    assert(rank.device_bytes <= rank.capacityBytes());
 
     const shard_first = rank_index * experts_per_rank;
     const shard_last = shard_first + experts_per_rank - 1;
@@ -2644,11 +2844,13 @@ fn renderRank(
         .{ rank_index, name },
     );
     try writer.print(
-        "    vram (measured free) {d} B | device {d} B | headroom {d} B\n",
+        "    vram (measured free) {d} B | reserve {d} B | device {d} B | " ++
+            "headroom {d} B\n",
         .{
             rank.vram_bytes,
+            rank.reserve_bytes,
             rank.device_bytes,
-            rank.vram_bytes - rank.device_bytes,
+            rank.capacityBytes() - rank.device_bytes,
         },
     );
     try writer.print(
@@ -3901,11 +4103,13 @@ test "the report names every rank and states the bytes it was sized from" {
     var line: [160]u8 = undefined;
     const stated = try std.fmt.bufPrint(
         line[0..],
-        "vram (measured free) {d} B | device {d} B | headroom {d} B",
+        "vram (measured free) {d} B | reserve {d} B | device {d} B | " ++
+            "headroom {d} B",
         .{
             first.vram_bytes,
+            first.reserve_bytes,
             first.device_bytes,
-            first.vram_bytes - first.device_bytes,
+            first.capacityBytes() - first.device_bytes,
         },
     );
     try std.testing.expect(std.mem.indexOf(u8, text, stated) != null);
@@ -4428,4 +4632,224 @@ test "the shipped pool is one route of slabs inside the loader's workspace" {
     const split_slots: u64 = ((4096 << 20) - pool_mapping_reserve_bytes) / stride;
     try std.testing.expectEqual(@as(u32, @intCast(split_slots)), try poolSlabsFor(split));
     try std.testing.expect((try poolBytesFor(split)) <= (4096 << 20));
+}
+
+// --- the VRAM reserve -------------------------------------------------------
+//
+// The four tests below are the whole contract of `INFERNO_VRAM_RESERVE_MIB`:
+// the default and the override, the subtraction itself, the plan-time refusal
+// with its shortfall in bytes, and the no-op at 0. They are the reason a
+// configuration that fills a card is now a *plan* finding rather than a device
+// call that comes back `driver_unknown_failure` (GPU1, 2026-11-24).
+
+test "the VRAM reserve is 320 MiB unless INFERNO_VRAM_RESERVE_MIB says otherwise" {
+    // 320 MiB is the peer engine's `--vram-reserve-mib 320`, and it is what a
+    // load gets when the operator says nothing.
+    try std.testing.expectEqual(@as(u32, 320), vram_reserve_default_mib);
+    try std.testing.expectEqual(@as(u32, 320), try vramReserveMibFrom(null));
+    try std.testing.expectEqual(
+        @as(u64, 320 << 20),
+        @as(u64, try vramReserveMibFrom(null)) * mib_bytes,
+    );
+    // The variable overrides it. `0` is a legal answer and not a missing one:
+    // it is the pre-reserve plan byte for byte, which is how an arm reproduces
+    // a number recorded before the reserve existed.
+    try std.testing.expectEqual(@as(u32, 512), try vramReserveMibFrom("512"));
+    try std.testing.expectEqual(@as(u32, 0), try vramReserveMibFrom("0"));
+    // Anything that is not a MiB count is a refusal rather than a silent 320.
+    for ([_][]const u8{ "320m", "", "-1", "1 024", "0x140" }) |text| {
+        try std.testing.expectError(
+            VramReserveError.VramReserveOverrideInvalid,
+            vramReserveMibFrom(text),
+        );
+    }
+    // The bytes the planner subtracts are the same function's answer, so the
+    // default cannot drift between the two spellings.
+    try std.testing.expectEqual(
+        @as(u64, try vramReserveMib()) * mib_bytes,
+        try vramReserveBytes(),
+    );
+}
+
+test "the planner subtracts the VRAM reserve before it sizes anything" {
+    // **The subtraction stated as a plan, not as an arithmetic.** A card 320 MiB
+    // larger with a 320 MiB reserve is the same card: the hot set, the chunk the
+    // card affords, the walk, the workspace, the KV and the state reservation are
+    // one plan term for term. If any one of them were sized from the raw free
+    // bytes, one of these equalities would break.
+    const reserve = @as(u64, 320) << 20;
+    const card: u64 = 16_660_430_848;
+    const plain = try place(.{
+        .vram_bytes = card,
+        .context_tokens = max_context_tokens,
+    });
+    const reserved = try place(.{
+        .vram_bytes = card + reserve,
+        .reserve_bytes = reserve,
+        .context_tokens = max_context_tokens,
+    });
+    try std.testing.expectEqual(card, reserved.capacityBytes());
+    try std.testing.expectEqual(plain.hot_slab_count, reserved.hot_slab_count);
+    try std.testing.expectEqual(plain.cold_slab_count, reserved.cold_slab_count);
+    try std.testing.expectEqual(plain.chunk_tokens, reserved.chunk_tokens);
+    try std.testing.expectEqual(
+        plain.chunk_tokens_fitting,
+        reserved.chunk_tokens_fitting,
+    );
+    try std.testing.expectEqual(
+        plain.micro_batch_tokens,
+        reserved.micro_batch_tokens,
+    );
+    try std.testing.expectEqual(plain.workspace_bytes, reserved.workspace_bytes);
+    try std.testing.expectEqual(plain.kv_bytes, reserved.kv_bytes);
+    try std.testing.expectEqual(plain.state_bytes, reserved.state_bytes);
+    try std.testing.expectEqual(plain.weights_bytes, reserved.weights_bytes);
+    try std.testing.expectEqual(plain.device_bytes, reserved.device_bytes);
+    try std.testing.expectEqual(plain.tier_bytes, reserved.tier_bytes);
+    // And the record says where the missing bytes went, so a report can print
+    // them beside the headroom instead of implying the card is the budget.
+    try std.testing.expectEqual(@as(u64, 0), plain.reserve_bytes);
+    try std.testing.expectEqual(reserve, reserved.reserve_bytes);
+    try std.testing.expectEqual(card, reserved.capacityBytes());
+}
+
+test "a plan that fills the card once the reserve is taken off is refused by name" {
+    // **The GPU1 configuration, as arithmetic.** A 1,024-token walk at full
+    // context is the resident set this table really costs, and the test asks for
+    // exactly it less half the reserve: the card holds the plan, the reserve is
+    // what does not fit. This is the request that must be refused here rather
+    // than at a device call, where it surfaced as `driver_unknown_failure` on the
+    // first full-chunk forward.
+    const layout = CombineLayout.forMode(.tensor_parallel);
+    const walk = chunk_tokens_optimum;
+    const resident = fixedWeightBytesPerRank() +
+        kvBytesPerRank(max_context_tokens) +
+        stateBytesPerRank(max_context_tokens, layout, walk) +
+        pleBlockGrowth(walk);
+    const reserve = @as(u64, 320) << 20;
+    try std.testing.expect(resident > reserve);
+    // The card this configuration is asked about: the resident set, plus room
+    // for every slab of it that has no reserve to pay.
+    const cardCapacity = resident + 2 * reserve;
+    try std.testing.expectError(
+        PlacementError.vram_reserve_short,
+        place(.{
+            .vram_bytes = resident + reserve / 2,
+            .reserve_bytes = reserve,
+            .context_tokens = max_context_tokens,
+            .layout = layout,
+            .chunk_tokens = walk,
+            .micro_batch_tokens = walk,
+        }),
+    );
+    // The shortfall it names is a number, in bytes: the resident set against
+    // what is plannable. A refusal without it reads as "the card is full",
+    // which is the report that made an exactly-full carve look like success.
+    try std.testing.expectEqual(
+        reserve / 2,
+        shortfallBytes(resident, resident - reserve / 2),
+    );
+    // A reserve that is not inside the free VRAM at all is the same finding,
+    // and it is stated before a single term is sized.
+    try std.testing.expectError(
+        PlacementError.vram_reserve_short,
+        place(.{
+            .vram_bytes = reserve,
+            .reserve_bytes = reserve,
+            .context_tokens = max_context_tokens,
+        }),
+    );
+    // A card that cannot hold the resident set at **any** reserve is the other
+    // finding: the answer is a smaller model, not a smaller reserve.
+    try std.testing.expectError(
+        PlacementError.vram_below_resident_set,
+        place(.{
+            .vram_bytes = resident / 2,
+            .context_tokens = max_context_tokens,
+            .layout = layout,
+            .chunk_tokens = walk,
+            .micro_batch_tokens = walk,
+        }),
+    );
+    // And the tier's own guard refuses a placement that spent the reserve: the
+    // record is the input, so the arithmetic cannot reach a caller unverified.
+    // Two reserves of room plans the same shape with one of slabs hot.
+    var held = try place(.{
+        .vram_bytes = resident + 2 * reserve,
+        .reserve_bytes = reserve,
+        .context_tokens = max_context_tokens,
+        .layout = layout,
+        .chunk_tokens = walk,
+        .micro_batch_tokens = walk,
+    });
+    try verifyRanks(&[_]RankPlacement{held}, true);
+    try std.testing.expect(held.device_bytes <= held.capacityBytes());
+    // **A pinned count that the reserve is what stops is the same finding.** The
+    // count fits the card and not `capacity`, so the refusal names the bytes and
+    // the reserve rather than leaving "too large" to be read as a small card.
+    const slab_stride = slabStrideBytes(expertSlabBytes());
+    const fits_without_reserve = (cardCapacity - resident) / slab_stride;
+    try std.testing.expect(fits_without_reserve > 0);
+    try std.testing.expectError(
+        PlacementError.hot_slab_count_too_large,
+        place(.{
+            .vram_bytes = resident + fits_without_reserve * slab_stride,
+            .reserve_bytes = reserve,
+            .context_tokens = max_context_tokens,
+            .layout = layout,
+            .chunk_tokens = walk,
+            .micro_batch_tokens = walk,
+            .hot_slab_count = @intCast(fits_without_reserve),
+        }),
+    );
+    // One byte into the reserve is the reserve's refusal, and one byte past the
+    // card is the card's: two names, because two different answers follow.
+    held.device_bytes = held.capacityBytes() + 1;
+    try std.testing.expectError(
+        PlacementError.vram_reserve_short,
+        verifyRanks(&[_]RankPlacement{held}, true),
+    );
+    held.device_bytes = held.vram_bytes + 1;
+    try std.testing.expectError(
+        PlacementError.rank_exceeds_vram,
+        verifyRanks(&[_]RankPlacement{held}, true),
+    );
+}
+
+test "a plan at reserve 0 is the pre-reserve plan byte for byte" {
+    // The no-op requirement: the reserve changes nothing but itself. The same
+    // query with the field omitted and with it set to 0 is one plan, and the
+    // whole card is plannable again - which is how `INFERNO_VRAM_RESERVE_MIB=0`
+    // reproduces a wall recorded before the reserve existed.
+    const card: u64 = 16_660_430_848;
+    const defaulted = try place(.{
+        .vram_bytes = card,
+        .context_tokens = max_context_tokens,
+    });
+    const zeroed = try place(.{
+        .vram_bytes = card,
+        .reserve_bytes = 0,
+        .context_tokens = max_context_tokens,
+    });
+    try std.testing.expectEqual(card, zeroed.capacityBytes());
+    try std.testing.expectEqual(defaulted.device_bytes, zeroed.device_bytes);
+    try std.testing.expectEqual(defaulted.hot_slab_count, zeroed.hot_slab_count);
+    try std.testing.expectEqual(defaulted.chunk_tokens, zeroed.chunk_tokens);
+    try std.testing.expectEqual(defaulted.state_bytes, zeroed.state_bytes);
+    // **The numbers this table produced before the reserve existed, pinned**:
+    // a change to any of them at reserve 0 is a change to something other than
+    // the reserve, and belongs in its own commit with its own measurement. (The
+    // same query with the default 320 MiB reserve plans against 16,324,886,528 B
+    // and answers 908 tokens of a 963-token chunk with the same 120 slabs hot:
+    // the reserve is taken off the chunk first, which is the order the design
+    // wants - slab residency is the policy's, the chunk is the card's.)
+    try std.testing.expectEqual(@as(u32, 0), zeroed.reserve_bytes);
+    try std.testing.expectEqual(card, zeroed.capacityBytes());
+    try std.testing.expectEqual(@as(u32, 120), zeroed.hot_slab_count);
+    try std.testing.expectEqual(@as(u32, 963), zeroed.chunk_tokens);
+    try std.testing.expectEqual(@as(u32, 963), zeroed.chunk_tokens_fitting);
+    try std.testing.expectEqual(@as(u32, 963), zeroed.micro_batch_tokens);
+    try std.testing.expectEqual(@as(u64, 7_146_676_224), zeroed.state_bytes);
+    try std.testing.expectEqual(@as(u64, 167_628_800), zeroed.workspace_bytes);
+    try std.testing.expectEqual(@as(u64, 15_550_216_928), zeroed.device_bytes);
 }

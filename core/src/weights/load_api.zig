@@ -530,7 +530,7 @@ pub export fn inferno_plan_rank(
         .context_tokens = plan.context_tokens,
         .dense_mode = @intFromEnum(plan.mode),
         .vram_bytes = record.vram_bytes,
-        .headroom_bytes = record.vram_bytes - record.device_bytes,
+        .headroom_bytes = record.capacityBytes() - record.device_bytes,
         .weights_bytes = record.weights_bytes,
         .fixed_bytes = shard_plan.accounting.fixed_bytes,
         .mapping_bytes = shard_plan.accounting.mapping_bytes,
