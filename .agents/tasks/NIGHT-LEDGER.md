@@ -339,3 +339,56 @@ selection gate green.
 which is arithmetic **and** collides with `test-attn-ew`'s exact `set_difference == 0` / `list_order 0` gates —
 the ones that caught `824022f`'s hardcoded head count. Spending quality margin and relaxing an exact correctness
 gate have to be decided together.
+
+## routed experts: the FP4 rung passes its KLD gate for the first time and still does not ship — 8x the MMA rate buys 1.6x because the kernel is operand-path bound, and the rung's 3 extra launches an entry cost more wall than its 17 % of family returns
+
+**Queue entry 5, priced then armed.** Two numbers, and the second one is a refusal with a mechanism.
+
+| | value | gate |
+|---|---:|---|
+| family, rank 3, past 0, control | **988.73** ms against the recorded 994 (−0.5 %) | family arm, 162 lines, 0 dropped |
+| **it is ONE mechanism** | pair 638.63 (64.6 %) + down 293.97 (29.7 %) + combine 56.13 (5.7 %) | the hidden-mechanism pattern is 3-for-5 |
+| roofline (19.33 TFLOP useful, 22.02 issued) | **347 ms** bf16 / **97 ms** fp4x2 | ours = 20.5 TF = 36.7 % of 55.73 |
+| bench `moe_routed_entry.cu`, us/block, flat in blocks | bf16 **12.22**, fp4x1 **6.84**, fp4x2 **7.73** | calibration: both arithmetics put the engine's entry at **54.4 blocks**, agreeing to 0.4 % |
+| **MMA share of the GEMM** | bf16 **40.4 %**, fp4x1 **11.0 %**, fp4x2 **20.5 %** | the operand path is ~6.4-7.3 us a block in both |
+| **`fp4x2` KLD — first ever spent** | **0.05510** vs bar 0.05568, control 0.05493 reproduces digit for digit | **+0.00017, 0.00058 of bar left, top-1 92.22 %** |
+| family with fp4x2 | 988.73 → **823.79** (−16.7 %) at past 0; 1,001.39 → **830.21** (−17.1 %) at past 49,152 | 5 launches an entry vs 2 |
+| **wall with fp4x2** | past 0 **16,409.685 → 16,351.467 (−0.35 %)**; **past 49,152 18,764.851 → 19,097.110 (+1.8 %)** | **rejected on the wall, not on quality** |
+
+**The GEMM floor is not the MMA.** 8x the instruction rate moved the kernel 1.6x, and the bench says why in one
+number: the MMA floor is 4.94 us of bf16's 12.22 us a block and 1.37 of fp4x2's 7.73, so ~6.4-7.3 us a block is
+staging that does not shrink when the MMA gets faster. The FP4 rung removes the dequant chain and halves the MMA
+issues and keeps the staging: 932.60 → 597.88 ms of GEMM (−35.9 %), which is exactly the bench's prediction.
+
+**The launch count is the wall.** The rung adds 3 launches an entry (quantise, the gate/up split, silu-quantise)
+= +4,265 on rank 3, and the measured price is **503 ms of wall against a 171 ms family win, ~118 us a launch** —
+and it is not a constant: the same +4,265 launches cost 107 ms at `past 0`, where the ranks are not fetch-paced.
+Rank 3's `compute` *fell* 89 ms while its hop wait rose 427: the pipeline is serial, so a stage that finishes
+earlier waits, and the extra launches are host work on the stage that gates the residual.
+
+**The three pieces that would bank it, priced.** To convert, the rung must launch 2 an entry: a pair form of
+`moe_grouped_gemm_inplace` (double the B stage, 6,144 → 12,288 B static — rule 37 holds, 1,425 launches ≈ 168 ms),
+the FP4 quantisation folded into the pair's `silu` epilogue (1,425 launches + 67.81 ms), and the gate/up operand
+quantised **once per slice on token rows** instead of once per gathered row — 40,960 gathered rows a slice means
+each token row is quantised 10x — by indexing the A fragments by token row, the pattern the int8 rung already
+uses (1,377 launches + ~93 of 102.16 ms). At 4 launches an entry it is still a loss; all three are needed.
+
+**Also priced, independent of FP4:** `inplace_m_tiles` 2 → 4 pairs 64 rows per staged weight block instead of 32
+at the same 6,144 B of shared and the same registers a thread (up to −22 % of the fp4x2 GEMM, −29 % of the bf16
+pair), and it is not a constant flip because `tile_rows` is shared with the bf16 dequant path, whose 45,056 B
+would go to 62,464 and drop it to one CTA a SM.
+
+**Verdict, recorded as the orchestrator's four points:** (1) the arithmetic is **proven and affordable** —
+400.43 TF through smem + `ldmatrix`, no requantisation, **KLD 0.05510**, 0.00017 of the 0.00075 margin spent — so
+it is *available*, not dead; (2) the wall still loses **1.77 %**, taken back by the two overheads that were never
+fetch-bound: the **activation quantiser** (466 ms on the one-card 48-layer arm; 169.57 ms here) and the
+**launch gaps** (770 ms on that arm; 503 ms of wall here from +4,265 launches, ~118 us each, and 107 ms of the
+same launches at `past 0`); (3) it pays only if **both** are addressed — fuse the quantiser into the producer and
+**group the launches the competitor's way** (`MMQ_GROUP`-style, device-side expert bounds, several experts a
+launch) — 466 + 770 against a 1,306 ms saving; (4) so it is the **next big item** on `moe` of the rank that paces
+the wall, not a closed axis. Handed on as one lane with a budget, not started here.
+
+**Standing correction to the premise:** the FP4 axis has been held closed all night on quality ("the checkpoint
+needs no requantisation" but "the KLD arm has never been spent"). It is now measured and **affordable at
++0.00017**. What holds it closed is the launch structure. And a −17 % family win is worth ~0 of wall at 262 k:
+report the wall beside the family for this family, always.

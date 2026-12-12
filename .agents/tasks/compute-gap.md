@@ -1640,3 +1640,241 @@ by spending quality margin *and* re-specifying an exact gate, and the two must b
 3. **Rule 37 does not bite on a shuffle-latency-bound kernel.** 2/4/8 rows at 12/10/8/6 CTAs a SM are within
    2 %, because there is no tensor pipe to keep fed and the shuffle pipe saturates per warp. The two-block rule
    is a statement about a pipe, not about tiles — the scope qualification now in `AGENTS.md`.
+
+## routed experts: 994 ms is ONE mechanism, the GEMM is at 40 % of its own ceiling, and the MMA is 41 % of it
+## — so the FP4 rung's 8x headroom buys 1.6x and 17 % of the family does not reach the wall
+
+Lane, 2026-12-12. Queue entry 5. Priced before the kernel was touched, then the two arms the entry
+asked for. **Two results, and the second one is the one that matters: the two-term FP4 rung is
+affordable on quality (KLD 0.05510 against a 0.05568 bar) and it still does not ship, because its
+−17 % of the family converts to −0.35 % of the wall at `past 0` and +1.8 % at the campaign shape.**
+
+### The roofline, from the config's constants
+
+`hidden` 2,560, `moe_intermediate` 640, 512 experts, top-10, all read from `kernels/moe.zig`. The arm
+is `--dense-mode layer-split`, so each rank owns **12 layers whole, all 512 experts** and therefore
+*all* of a layer's pairs: no expert-parallel division appears in this family's numbers.
+
+| quantity | value |
+|---|---:|
+| pairs a rank's layer takes (`16,384 x 10`) | **163,840** |
+| MAC a pair costs (`2 x 640 x 2560 + 2560 x 640`) | **4,915,200** |
+| useful FLOP, 12 layers | **19.33 TFLOP** |
+| issued FLOP, 12 layers (rows padded to 32, `planGroupedSchedule`'s `advance`) | **22.02 TFLOP** (1.139x) |
+| bf16 `m16n8k16` ceiling (`mma_family_rate.cu`) | **55.73 TF** |
+| `kind::mxf4nvf4` ceiling, one term, smem + `ldmatrix` | **400.43 TF** |
+| the same, two terms (2 MMAs per 64-value K window for one product) | **200.22 TF** |
+| weight bytes a chunk reads if each expert's slab is read once (48 slices x 512 x 2.76 MB) | **68.0 GB** |
+| the same at the measured **5.4 blocks an expert** (each staged pair re-reads the slab) | **193 GB** |
+| `t_memory`, compulsory | **152 ms** at 448 GB/s |
+| `t_memory`, issued | **431 ms** at 448 GB/s, **183 ms** at 2.35 TB/s L2 |
+| `t_compute` on issued FLOP (22.02 TFLOP) at 55.73 TF | **395 ms** |
+| the same at 200.22 TF (fp4x2's two-term rate) | **110 ms** |
+| **roofline** | **395 ms bf16 / 110 ms fp4x2** (347 / 97 on useful FLOP) |
+| ours | **994 ms = 20.5 TF useful, 36.7 % of 55.73; the GEMM alone is 932.6 ms = 42 % of its own floor** |
+
+**Bytes are not the term, and the sweep is what proves it rather than the arithmetic.** Issued traffic
+at DRAM rates would be 431 ms, which is not negligible — but the bench prices it exactly: going from 5
+blocks an expert to 15 cuts per-row DRAM by 3x and moved per-row cost from 424 to 389 ns, i.e. **the
+whole DRAM term is ~10 % of the kernel** and the re-reads are served from L2 (the entry's 10 slabs are
+27.6 MB against a 32 MB L2). So the family is arithmetic and staging, not bandwidth, and the 395 ms
+floor is the number to hold it against.
+
+### The buckets, and the family is ONE mechanism
+
+Rank 3, chunk 16,384, `--past-tokens 0`, `INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1`, 6 samples +
+2 warm-up, 162 kernel lines, 0 dropped: `routed_ms` **988.73** against the recorded **994** (−0.5 %,
+the control).
+
+| kernel | launches | ms | share |
+|---|---:|---:|---:|
+| `moe_grouped_dequant_hmma_pair` (gate+up+silu) | 1,400 | **638.63** | **64.6 %** |
+| `moe_grouped_dequant_hmma` (down) | 1,400 | **293.97** | **29.7 %** |
+| `model_moe_combine` | 48 | 56.13 | 5.7 % |
+| **total** | 2,848 | **988.73** | |
+
+**One mechanism, not two** — 94.3 % is two launches of one bf16 GEMM. The hidden-second-mechanism
+pattern is therefore 3-for-5: `gdn_ms` hid 51 % of projections, hyper hid a 1,024x amplification, the
+indexer hid nothing, and this family hides nothing either. No `moe_scatter_rows`, no activation
+quantiser, no gather: I-153's fusion and the epilogue row map already removed them.
+
+**And 1,400 launches for 48 layer-slices is 29.2 batches a slice, not the 35.4 the older census
+recorded** — the entry is a capacity-10 batch of a 4,096-token slice, so ~292 distinct experts a slice
+(a layer's four slices union to ~470, which the per-layer table's `experts=` column shows).
+
+### The bench, and what it says the dominant term is
+
+`tools/bench/moe_routed_entry.cu` (new) launches **the shipped entry points** over one schedule entry
+— no copied body, because a body copied into the harness is how the hyper lane's M=32 arm measured its
+instrument instead of its kernel. Sweep of the entry shape, 7 samples x 30 iterations, whole box
+locked, `-gencode arch=compute_120a,code=sm_120a`:
+
+| rung | blocks | GEMM ms | us/block | useful TF | % of *its* ceiling | MMA floor | MMA share of the kernel |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| bf16 (pair+down) | 50 | 0.6112 | **12.22** | 22.52 | 40.4 % of 55.73 | 0.2470 | **40.4 %** |
+| bf16 | 60 | 0.7422 | 12.37 | 23.31 | 41.8 % | 0.3105 | 41.8 % |
+| bf16 | 150 | 1.8062 | 12.04 | 25.25 | 45.3 % | 0.8185 | 45.3 % |
+| **fp4x1** | 50 | 0.3128 | **6.84** | 40.25 | 10.1 % of 400.43 | 0.0344 | **11.0 %** |
+| fp4x1 | 150 | 0.9405 | 6.71 | 45.31 | 11.3 % | 0.1139 | 12.1 % |
+| **fp4x2** | 50 | 0.3360 | **7.73** | 35.59 | 17.8 % of 200.22 | 0.0687 | **20.5 %** |
+| fp4x2 | 150 | 1.0092 | 7.52 | 40.43 | 20.2 % | 0.2278 | 22.6 % |
+
+**Calibration**: the cost is flat in blocks (12.0-12.4 us for bf16, 7.5-7.8 for fp4x2's GEMM across a
+3x range), and the engine's own per-entry figures — 0.6609 ms for bf16's pair+down and 0.4222 for
+fp4x2's GEMM — put its mean entry at **54.4 blocks** under *both* arithmetics, agreeing to 0.4 %. So
+the shape is the engine's. **The quantisers do not calibrate and are reported rather than hidden**:
+0.1208 ms an entry in the engine against 0.055 here, 2.2x, because `stream_in` is hot in the bench and
+is not in the engine.
+
+**The dominant term is the operand path, and it is the same cost in both arithmetics.** The MMA floor
+is 4.94 us of bf16's 12.22 us a block and 1.37 of fp4x2's 7.73, so ~6.4-7.3 us a block is staging: the
+expert's packed column strip and its scale word staged `tiles` times an entry, the two activation
+planes re-read from global per block, three pipeline stages and one barrier a k tile. **8x the MMA rate
+moved the kernel 1.6x**, which is the arithmetic of a kernel that is not MMA-bound: 40.4 % of a low
+ceiling looks worse than 17.8 % of a high one and means the opposite.
+
+### Arm 1: the FP4 rung's quality, measured for the first time — it passes
+
+`fp4x2` has existed behind `INFERNO_EXPERT_MMA` since I-119 and its **KLD arm had never been spent**
+(a wall wash did not justify one). The gate decides the mechanism, so it goes first. Control first, as
+this file's own correction demands:
+
+```bash
+INFERNO_GPU_LOCKED=1 INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 \
+  target/release/qualitygate --base /home/gary/opt/basalt/models/kld/flashnext-bf16-base.kld \
+  --chunks 100 --kld-t 512 --out /tmp/kld-control
+```
+
+| | recorded | this tree |
+|---|---:|---:|
+| KLD mean | 0.05493 | **0.05493** |
+| same top-1 | 92.20 % | **92.20 %** |
+| ln(PPL/base) | 0.00679 | **0.00679** |
+
+Digit for digit, so the invocation is the recorded one. Then the same command with
+`INFERNO_EXPERT_MMA=fp4x2`:
+
+| | control | **fp4x2** | delta |
+|---|---:|---:|---:|
+| KLD mean | 0.05493 | **0.05510** | **+0.00017** |
+| inside the 0.05568 bar by | 0.00075 | **0.00058** | |
+| same top-1 | 92.20 % | **92.22 %** | +0.02 |
+| ln(PPL/base) | 0.00679 | **0.00386** | better |
+| wall | 794 s | 785 s | |
+
+**It fits, with 0.00058 of the bar left**, and the two-term split costs 0.00017 KLD for ~8 bits of
+activation instead of 4 (the mechanism gate: `stream_in` 9.21 % -> 0.85 % rms, `silu*up` 8.80 % ->
+1.25 %). This is the first KLD number the rung has ever had, and it retires the open question: **the
+FP4 axis is affordable.** (The single-term rung's 0.09125 does not, and still does not.)
+
+### Arm 2: and it does not convert — the launch count is the wall
+
+Same family arm, same shape, `INFERNO_EXPERT_MMA=fp4x2`; then the same two arms at the campaign shape
+(`--past-tokens 49152 --samples 6 --warmup 12 INFERNO_LAYER_COST_SKIP=20`).
+
+| | control | fp4x2 |
+|---|---:|---:|
+| `moe_grouped_gemm_inplace` (gate, up, down) | — | **597.88** |
+| `moe_quantize_gathered_f32` | — | 102.16 |
+| `moe_silu_quantize` | — | 67.41 |
+| `moe_grouped_dequant_hmma_pair` | 638.63 | — |
+| `moe_grouped_dequant_hmma` | 293.97 | — |
+| `model_moe_combine` (both) | 56.13 | 56.33 |
+| **`routed_ms`, rank 3, past 0** | **988.73** | **823.79 (−16.7 %)** |
+| **`routed_ms`, rank 3, past 49,152** | **1,001.39** | **830.21 (−17.1 %)** |
+| launches per layer-slice | **2** | **5** (+4,265 on rank 3) |
+| wall, past 0 | 16,409.685 | **16,351.467 (−0.35 %)** |
+| **wall, past 49,152** | **18,764.851** | **19,097.110 (+1.8 %)** |
+| device total, rank 3 | 5,302.39 | 5,117.50 |
+
+So the GEMM itself does what the bench says: 932.60 -> 597.88 ms (**−35.9 %**), and the two quantisers
+hand back 169.57 of the 334.72, for **−17 % of the family**. And the wall takes it back and then some:
+**+332 ms at the shape the campaign actually runs**, with rank 3's own `compute` *falling* 89 ms while
+its hop wait rose 427 — the pipeline is serial across four ranks, so a rank that finishes its stage
+earlier waits, and 4,265 extra launches are host work on the stage that produces the residual.
+
+**The per-launch price is therefore the finding**: 503 ms of wall for 4,265 launches, ~118 us each,
+against a 171 ms family win. At `past 0`, where the ranks are not fetch-paced, the same 4,265 launches
+cost 107 ms and the arm is −0.35 %; **the launch cost is not a constant, it is a function of the
+regime**, and at 262 k it exceeds the family's saving. Nothing about the kernel changed between the two
+rows — only which term of the wall the rank is waiting on.
+
+**So the FP4 rung as it stands is rejected on the wall, not on quality**, and the entry's 8x-arithmetic
+premise is answered: the family is operand-path bound, so a faster MMA cannot carry it, and the rung's
+three extra launches per entry cannot be paid for out of a 171 ms saving.
+
+### The change that follows, priced
+
+To bank the −171 ms the rung must launch what bf16 launches: **2 per entry, not 5.** The three it adds
+are `moe_quantize_gathered_f32` (the gate/up operand), the split of gate and up into two in-place GEMM
+launches, and `moe_silu_quantize` (the down operand). Priced from the measurements above:
+
+| piece | today | the shape that removes it | worth |
+|---|---|---|---|
+| gate and up as two launches | 2 x `moe_grouped_gemm_inplace` at 10 blocks each | a pair form staging both projections in one block, as `moe_grouped_dequant_hmma_pair` does for bf16 (double the B stage: 6,144 -> 12,288 B static, **rule 37 holds** at 2 x 12,288 <= 102,400 and no register change) | **1,425 launches**, ~168 ms of wall |
+| `moe_silu_quantize` | a second pass over the pair's `[gate \| up]` output | the FP4 quantisation in the pair's own epilogue, where `silu(gate)*up` is already computed | 1,425 launches + 67.81 ms of device |
+| `moe_quantize_gathered_f32` | 40,960 gathered rows a slice, i.e. each token row quantised 10x | quantise the **token** rows once a slice and index the fragments by token row in the MMA's A load — the pattern the int8 rung already uses (`activation_rows`) | 1,377 launches + ~93 of 102.16 ms |
+
+All three are needed: at 4 launches an entry the launch cost is ~336 ms against the 171, still a loss.
+The second row is also the one that attacks the **operand path** the bench names, since it deletes a
+full pass over the activation.
+
+**And the tile lever the bench prices, which is smaller but independent of FP4:** the in-place kernel
+pairs **2** MMA row tiles per staged weight block (`inplace_m_tiles` 2, 64 threads). Cost is flat per
+block (7.73 us for fp4x2), so 4 tiles a block would serve 64 rows for ~the same stage — **worth up to
+−22 % of the fp4x2 GEMM and −29 % of the bf16 pair** — at 128 threads with the same 6,144 B of static
+shared and the same registers a thread, so rule 37 is satisfied with room (12,288 x 2 <= 102,400;
+~80 regs x 128 x 2 = 20,480 <= 65,536). It is **not** a one-line change: the schedule writes one map
+entry per block, and `tile_rows` is shared with the bf16 dequant path, whose shared memory would go
+45,056 -> 62,464 B and drop it to one CTA a SM. The in-place kernel needs its own pairing.
+
+### Verdict: the arithmetic is proven and affordable, the overheads are why it still loses
+
+Recorded as a **negative with a mechanism**, because it is the most useful kind and because it retires
+the standing reason this axis was left closed.
+
+1. **The arithmetic is proven and affordable.** `kind::mxf4nvf4` measures **400.43 TF** through the
+   smem + `ldmatrix` operand path this kernel uses (439.52 registers-only, `mma_family_rate.cu`), the
+   checkpoint needs **no requantisation** (its `U8 [N, K/2]` e2m1 nibbles + `F8_E4M3 [N, K/16]` per-16
+   scales are exactly the `4X`/`ue4m3` operand), and the two-term split measures **KLD 0.05510 against
+   a 0.05568 bar: 0.00017 spent of the 0.00075 margin.** That is the first arithmetic change of this
+   campaign that fits, and it stays on the record as **available**, not as dead.
+2. **The wall still loses 1.77 %** (18,764.851 -> 19,097.110 at the campaign shape), and what takes the
+   family's 171 ms back is the two overheads, neither of which was ever fetch-bound. **They are two and
+   they must be named separately**, because they have different fixes:
+   - **the activation quantiser** — 466 ms of device work on the one-card 16,384-token arm
+     (`NIGHT-PLAN.md`, 48 layers: `bf16` 3,118.8 ms of expert GEMM -> `fp4x2` 1,812.8, quantiser
+     ~466), and **169.57 ms** on this lane's own 12-layer rank-3 arm at 262 k
+     (`moe_quantize_gathered_f32` 102.16 + `moe_silu_quantize` 67.41). It is host/ALU work on an
+     operand the bf16 rung gets for free by rounding to bf16 in shared memory.
+   - **the launch gaps** — 770 ms on the same one-card arm from **+5,100 launches** over 48 layers;
+     **503 ms of wall net of the family win from +4,265 launches**, ~118 us a launch, on this lane's
+     four-rank arm at 262 k. The price is not a constant: the same +4,265 launches cost 107 ms at
+     `past 0`, so it is a function of which term the rank is already waiting on.
+   So the old "wall wash" verdict was **directionally right for a reason it had not measured**:
+   1,306 ms of GEMM saving against ~466 + ~770 ms of overhead, and the second term is what closes the
+   gap at 262 k where the first is hidden.
+3. **What would make it pay, and it is two coupled changes, not one.** Fuse the activation quantiser
+   into the producer that already exists (the bf16 pair computes `silu(gate)*up` in its epilogue, so
+   the half that is already fused is the half that is *not* the cost), and **group the launches the way
+   the competitor does** — `MMQ_GROUP`-style, device-side expert bounds, several experts per launch,
+   which is a scheduling change rather than three piecemeal fusions. Each has a measured size (466 and
+   770 ms against a 1,306 ms saving), so **the arithmetic closes only if both are addressed**; either
+   alone leaves it short. The three structural pieces priced in the previous section are the same
+   change seen from the kernel side.
+4. **It is the next big item on this family, not a dead axis.** −343 ms on `moe` of the rank that paces
+   the wall, with the quality already paid for. What it is not is a lane-sized edit: the quantiser
+   fusion and the launch grouping are coupled, which is why both are handed on together.
+
+### What this changes about the queue
+
+- **Entry 5 (−343 ms) is not reachable by the arithmetic route in the shape it exists.** The family's
+  own floor is 347 ms and its kernel is operand-path bound, so the deliverable is the launch structure
+  above, not a rung flip.
+- **The FP4 axis is no longer "unaffordable on quality"** — that was the standing reason not to spend
+  arms on it, and it is now false at +0.00017 with 0.00058 of bar left. What blocks it is the launch
+  count.
+- **A routed-experts family win of 17 % is worth ~0 of wall**, which is the same lesson the hyper and
+  indexer lanes measured from the other side: at 262 k the wall is paced by the fetch/hop term, so
+  device savings inside one rank's stage do not convert unless they shorten the stage that gates the
+  residual. Report the family number *and* the wall number for this family, always.
