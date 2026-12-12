@@ -1458,8 +1458,8 @@ measured `hyper_read` 732.08, i.e. **0.5 %**. The bench is the quotable instrume
 
 `tools/bench/hyper_phases.cu` reproduces the forward to **0.2 %**: `base` 8.640 ms a launch against the
 measured `hyper_read` 830.8 / 96 = 8.654, and after the tile work `shipped` 7.666 against 732.08 / 96 = 7.626,
-0.5 %. `tools/bench/indexer_scores_shape.cu` does the same for the indexer: 4.572 ms against 465.53 / 192 /
-(14,336/16,384) = 4.0 ms, ~1 %. **Both turn every hypothesis into a 100-launch isolated arm instead of a
+0.5 %. `tools/bench/indexer_scores_shape.cu` does the same for the indexer: `shipped` 2.836 ms at 16,384 blocks,
+which is 2.48 ms at the engine's mean block count, against 465.53 / 192 = 2.425 ms - **2.3 %**. **Both turn every hypothesis into a 100-launch isolated arm instead of a
 6-sample wall**, and both were built *before* an arm was spent. The pattern to copy: include the kernel's own
 `.cu`, call the real kernel for the reference row, write a templated copy whose default arm must reproduce it
 byte for byte, and keep a **hot-address** arm in the set because it is what distinguishes a bandwidth story
@@ -1520,11 +1520,11 @@ spent**.
 | | before | after |
 |---|---:|---:|
 | `indexer_block_scores`, 192 launches | **760.58** | **465.53** (−38.8 %) |
-| `indexer_ms`, rank 3 | **861.60** | **566.39** (**−35.5 %**) |
+| `indexer_ms`, rank 3 | **861.60** | **566.39** (**−34.3 %**) |
 | achieved TF | 0.949 | **1.550** |
 | `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
 | digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
-| wall | 19,355.08 | **18,831.10** (**−2.79 %**, p10 18,799.7 / p90 18,835.7) |
+| wall | 19,355.08 | **18,831.10** (**−2.71 %**, p10 18,826.8 / p90 18,849.7) |
 | family against theirs | 2.9× | **1.91×** |
 
 **The occupancy sweep, and why rule 37 does not bite here.** First cut was 138 registers — 3 CTAs a SM, twelve
