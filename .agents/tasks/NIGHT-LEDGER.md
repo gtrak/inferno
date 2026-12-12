@@ -269,6 +269,29 @@ launches per entry from 5 to ~2-3 by fusing `moe_quantize_gathered_f32` (104.38)
 serial, so an earlier-finishing stage waits longer. **A win on a non-pacing stage is charged back as wait.**
 Report wall and wait together, never a stage alone.
 
+
+### Correction after the reboot: the GPU1 loss was Xid 79, and the walk was innocent
+
+`~/gpu1-fault.txt` (captured before the reboot, because a reboot wipes it):
+
+```
+NVRM: Xid (PCI:0000:06:00): 79, GPU has fallen off the bus.
+NVRM: Xid 154 (0000:05/06/07/08): GPU recovery action changed from 0x0 (None) to 0x2 (OS Reboot)
+```
+
+**Xid 79 is a PCIe link failure - the card left the bus.** It is not an illegal-access class (13/31/43), so
+**the full-chunk carve did not cause it**; that run was simply in flight when the link dropped. The Xid 154s on
+the other three cards are the driver marking the whole device set for OS reboot, which is why only a restart
+recovered it and why a 3-card run afterwards would have been meaningless.
+
+**Consequences:**
+- The VRAM reserve (`6bb60d8`) is a good guard - an exactly-full carve is bad practice and the missing
+  `BELOW THE RESERVE` alarm was real - but it is **not** the fix for this incident. Do not record it as one.
+- **Xid 79 recurs.** Treat GPU1 as suspect for long arms; a repeat with the same slot and no illegal-access Xid
+  points at power or the PCIe link (riser/slot), not at the engine.
+- The standing rule stays for a different reason than first written: pass `INFERNO_MICRO_BATCH=4096` because the
+  recorded campaign numbers were taken at that shape, not because the full walk breaks cards.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
