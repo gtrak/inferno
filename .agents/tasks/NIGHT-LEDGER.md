@@ -242,6 +242,33 @@ five-stage floor** and is priced as a KLD decision.
 **Rule 37 does not bite here**: 2/4/8 rows at 12/10/8/6 CTAs are within 2 %. This kernel has no tensor pipe and is
 shuffle-latency-bound, so the pipe saturates per warp, not per SM - now scoped in `AGENTS.md`.
 
+
+## Routed experts / fp4: arithmetic available, launches not (`c1e9f39`-era, moe lane)
+
+**The family is one mechanism**: `moe_grouped_dequant_hmma_pair` 642.15 (64.1 %), the down pass
+`moe_grouped_dequant_hmma` 303.07 (30.3 %), `model_moe_combine` 56.17 (5.6 %). `routed_ms` 1,001.39
+(recorded 994, 0.7 % control).
+
+**fp4x2 brings the family down and the wall up**:
+
+| term | bf16 | fp4x2 |
+|---|---:|---:|
+| `routed_ms` | 1,001.39 | **830.21 (-17.1 %)** |
+| GEMM | 945.22 | **601.68 (-36.4 %)** |
+| activation quantiser (two kernels) | - | **+172.21** |
+| launches per entry | 2 | **5** (+4,265 launches = **503 ms**, ~118 us each) |
+| wall at the campaign shape | 18,764.9 | **19,097.1 (+1.77 %)** |
+| wall at `past 0` | 16,409.7 | 16,351.5 (-0.35 %) |
+| KLD | 0.05493 | **0.05510 (+0.00017 of the 0.00075 margin)** |
+
+**So the 400 TF rung is real and affordable, and the launches are what lose it.** To make it pay: take
+launches per entry from 5 to ~2-3 by fusing `moe_quantize_gathered_f32` (104.38) and `moe_silu_quantize`
+(67.83) into the existing entry, which is what the bf16 path already does with 2.
+
+**And the generalisable finding:** rank 3's `compute` fell 89 ms while its hop wait rose 427 - the pipeline is
+serial, so an earlier-finishing stage waits longer. **A win on a non-pacing stage is charged back as wait.**
+Report wall and wait together, never a stage alone.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
