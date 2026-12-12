@@ -1181,6 +1181,105 @@ pub const LayerRange = struct {
     }
 };
 
+/// The run a `LayerSet` does not use: a stage that owns one contiguous run
+/// writes `runs[1] = no_run`.
+pub const no_run = LayerRange{ .first = 0, .count = 0 };
+
+/// The layers one stage owns, as at most two contiguous runs.
+///
+/// Run 1 has `count == 0` when a stage owns a single run, which is every split
+/// the engine shipped before per-layer placement - so populating only run 0 is
+/// behaviour-preserving by construction. Runs are written in ascending layer
+/// order and are disjoint; `even`, `balanced` and `custom` fill run 0 alone.
+///
+/// A run list has no arithmetic spelling of its i-th layer, so a walk reads
+/// `layers()` - one stack array of `layer_count` entries filled once per stage.
+pub const LayerSet = struct {
+    runs: [2]LayerRange,
+
+    /// Layers owned across both runs.
+    pub fn count(self: LayerSet) u32 {
+        assert(self.runs[0].count <= layer_count);
+        assert(self.runs[1].count <= layer_count);
+
+        const total = self.runs[0].count + self.runs[1].count;
+        assert(total <= layer_count);
+        return total;
+    }
+
+    /// The owned layers in ascending order, expanded into `buf` and returned as
+    /// that slice.
+    pub fn layers(self: LayerSet, buf: *[layer_count]u32) []u32 {
+        assert(self.count() > 0);
+        if (self.runs[1].count > 0) {
+            assert(self.runs[0].count > 0);
+            assert(self.runs[0].last() < self.runs[1].first);
+        }
+
+        var filled: usize = 0;
+        for (self.runs) |run| {
+            if (run.count == 0) continue;
+            var layer = run.first;
+            while (layer < run.last()) : (layer += 1) {
+                assert(filled < buf.len);
+                buf[filled] = layer;
+                filled += 1;
+            }
+        }
+        assert(filled == self.count());
+        return buf[0..filled];
+    }
+
+    /// Whether either run holds `layer`.
+    pub fn contains(self: LayerSet, layer: u32) bool {
+        assert(self.count() > 0);
+
+        for (self.runs) |run| {
+            if (run.count > 0 and run.contains(layer)) return true;
+        }
+        return false;
+    }
+
+    /// Run 0's first layer: the accessor a single-range stage meant by `first`.
+    pub fn first(self: LayerSet) u32 {
+        assert(self.runs[0].count > 0);
+        return self.runs[0].first;
+    }
+
+    /// One past the highest owned layer - `LayerRange.last()`'s meaning for a
+    /// set: the last run's end when run 1 is populated, run 0's otherwise.
+    ///
+    /// It is what a stage is last on: the tail consumes the residual the stage
+    /// that owns the model's final layer produces.
+    pub fn end(self: LayerSet) u32 {
+        assert(self.count() > 0);
+
+        return if (self.runs[1].count > 0)
+            self.runs[1].last()
+        else
+            self.runs[0].last();
+    }
+
+    /// Whether this set is exactly `range` with no second run: the shape every
+    /// split that ships has, because `layersOf` names the first run.
+    pub fn isSingleRun(self: LayerSet, range: LayerRange) bool {
+        assert(range.count > 0);
+        if (self.runs[1].count != 0) return false;
+        assert(self.runs[0].count > 0);
+
+        return self.runs[0].first == range.first and
+            self.runs[0].count == range.count;
+    }
+};
+
+/// The set one contiguous range spells: run 0 is `range` and run 1 is empty.
+pub fn layerSetOf(range: LayerRange) LayerSet {
+    assert(range.count > 0);
+    assert(range.last() <= layer_count);
+
+    return .{ .runs = .{ range, no_run } };
+}
+
 /// Whether a walk over `range` is the deployment's **first stage**: the one that
 /// gathers the embedding and has nothing to receive.
 ///
@@ -2826,6 +2925,57 @@ test "both layer tables tile every layer and every expert" {
     setSplitRangesForTest(.balanced);
     try std.testing.expectEqual(balanced_ranges[3].count, layersOf(3).count);
     setSplitRangesForTest(null);
+}
+
+test "a LayerSet of one run is the range it was built from, and two runs expand in order" {
+    // **The inert form first**, because it is what every split that ships uses:
+    // run 1 empty, so `count`/`first`/`end`/`contains`/`layers` give the old
+    // range's answers one for one. That is the property the refactor that
+    // introduced the type rests on - a two-run set is the *same* walk over a
+    // longer list, not a second code path.
+    const range = layersOf(2);
+    const single = layerSetOf(range);
+    var buf: [layer_count]u32 = undefined;
+    try std.testing.expectEqual(range.count, single.count());
+    try std.testing.expectEqual(range.first, single.first());
+    try std.testing.expectEqual(range.last(), single.end());
+    try std.testing.expectEqual(@as(u32, 0), single.runs[1].count);
+    try std.testing.expect(single.isSingleRun(range));
+    try std.testing.expect(!single.isSingleRun(even_ranges[0]));
+    const one_run = single.layers(&buf);
+    try std.testing.expectEqual(range.count, @as(u32, @intCast(one_run.len)));
+    for (one_run, range.first..range.last()) |layer, expected| {
+        try std.testing.expectEqual(@as(u32, @intCast(expected)), layer);
+        try std.testing.expect(single.contains(layer));
+    }
+    try std.testing.expect(!single.contains(range.first - 1));
+    try std.testing.expect(!single.contains(range.last()));
+
+    // **The shape the type exists for**: the bounded-runs search's k=2 answer
+    // gives rank 0 two runs six layers wide, and `[rank_count]LayerRange`
+    // cannot express it at any setting. Expansion is in ascending layer order,
+    // which is what makes the walk's order the model's order.
+    const two = LayerSet{ .runs = .{
+        .{ .first = 0, .count = 6 },
+        .{ .first = 18, .count = 6 },
+    } };
+    try std.testing.expectEqual(@as(u32, 12), two.count());
+    try std.testing.expectEqual(@as(u32, 0), two.first());
+    try std.testing.expectEqual(@as(u32, 24), two.end());
+    try std.testing.expect(!two.isSingleRun(.{ .first = 0, .count = 6 }));
+    try std.testing.expect(!two.isSingleRun(.{ .first = 18, .count = 6 }));
+    const both = two.layers(&buf);
+    try std.testing.expectEqual(@as(u32, 12), @as(u32, @intCast(both.len)));
+    try std.testing.expectEqual(@as(u32, 0), both[0]);
+    try std.testing.expectEqual(@as(u32, 5), both[5]);
+    try std.testing.expectEqual(@as(u32, 18), both[6]);
+    try std.testing.expectEqual(@as(u32, 23), both[11]);
+    // A gap between the runs is a layer the stage does not own, and it is not
+    // an off-by-one: `contains` reads every layer of the model either way.
+    try std.testing.expect(two.contains(2));
+    try std.testing.expect(!two.contains(6));
+    try std.testing.expect(two.contains(20));
+    try std.testing.expect(!two.contains(24));
 }
 
 test "a custom table is the operator's three boundaries, and a typo is a refusal" {

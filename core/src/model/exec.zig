@@ -1707,27 +1707,22 @@ pub const Stage = struct {
 /// first and the last stage, which is what makes the single-rank path the same
 /// code as the default one.
 pub fn stageIsFirst(scope: state_module.Scope) bool {
-    assert(scope.count > 0);
+    assert(scope.count() > 0);
 
-    return placement.rangeIsFirstStage(scopeRange(scope));
+    return placement.rangeIsFirstStage(scope.set.runs[0]);
 }
 
 /// Whether a walk is the deployment's **last** stage, which is the one that runs
 /// the final mixer and the head.
 pub fn stageIsLast(scope: state_module.Scope, layers: u32) bool {
-    assert(scope.count > 0);
+    assert(scope.count() > 0);
     assert(layers > 0);
-    assert(scope.first + scope.count <= layers);
+    assert(scope.set.end() <= layers);
 
-    return placement.rangeIsLastStage(scopeRange(scope), layers);
-}
-
-/// The scope as the placement spells a range: one conversion, because the state
-/// carves a `Scope` and the placement sizes a `LayerRange`.
-fn scopeRange(scope: state_module.Scope) placement.LayerRange {
-    assert(scope.count > 0);
-
-    return .{ .first = scope.first, .count = scope.count };
+    // The highest layer the scope owns, which is the **last run's** end and not
+    // run 0's: a stage that owns two runs hands the residual on from its last
+    // one, and `range.last()` would name the first run's end instead.
+    return scope.set.end() == layers;
 }
 
 /// The contiguous expert range one rank owns, as the routed pair plan needs it.
@@ -2127,15 +2122,15 @@ pub const Model = struct {
         // (`release`, `reset`), which `ple_open` is the one statement of.
         try self.allocateHostScratch();
         assert(self.state.length == 0);
-        assert(self.state.scope.count == scope.count);
+        assert(self.state.scope.count() == scope.count());
         // The carve is the one number that says whether the reservation is being
         // spent as intended: `cursor` of the region's bytes, for
-        // `token_bound` tokens and `scope.count` layer caches.
+        // `token_bound` tokens and `scope.count()` layer caches.
         const carved = self.state.carve orelse @panic("a loaded state allocates");
         std.debug.print(
             "loaded: forward open: {d} of {d} B carved, " ++
                 "{d} token bound, {d} layer cache(s)\n",
-            .{ carved.cursor, carved.buffer.bytes, token_bound, scope.count },
+            .{ carved.cursor, carved.buffer.bytes, token_bound, scope.count() },
         );
         assert(carved.cursor > 0);
         assert(carved.cursor <= carved.buffer.bytes);
@@ -2829,8 +2824,8 @@ pub const Model = struct {
             self.id_stream.reset();
         } else {
             switch (self.weights) {
-                .fixture => assert(self.state.scope.count >= 0),
-                .loaded => assert(self.state.scope.count > 0),
+                .fixture => assert(self.state.scope.count() >= 0),
+                .loaded => assert(self.state.scope.count() > 0),
             }
         }
     }
@@ -3025,7 +3020,7 @@ pub const Model = struct {
     ) !void {
         assert(ids.len == tokens);
         assert(tokens > 0);
-        assert(self.state.scope.count > 0);
+        assert(self.state.scope.count() > 0);
 
         try self.uploadPositions(tokens, past);
         self.beginRouteStats(tokens);
@@ -3040,9 +3035,8 @@ pub const Model = struct {
             assert(!self.check_layers);
         }
         const recurrent_form = tokens == 1 and past > 0;
-        const first = self.state.scope.first;
-        const count = self.state.scope.count;
-        for (first..first + count) |index| {
+        var owned: [placement.layer_count]u32 = undefined;
+        for (self.state.scope.layers(&owned)) |index| {
             // The family table's row for this layer (`INFERNO_LAYER_COST`'s
             // per-family half): the launches below are filed under this layer
             // and the phase each block names, and everything outside the walk is
@@ -3111,17 +3105,18 @@ pub const Model = struct {
     /// reservation paid for. Both are refused here.
     pub fn attachStage(self: *Model, stage: Stage) !void {
         assert(stage.rank < placement.rank_count);
-        assert(self.state.scope.count > 0);
+        assert(self.state.scope.count() > 0);
         assert(self.stage == null);
 
         const layers = self.config.num_hidden_layers;
         const range = placement.layersOf(stage.rank);
-        if (self.state.scope.first != range.first or
-            self.state.scope.count != range.count)
-        {
+        // The stage's scope is the placement's own spelling of this rank's
+        // layers, with no second run: `layersOf` names the first run, and the
+        // split's tables still place one contiguous run a rank.
+        if (!self.state.scope.set.isSingleRun(range)) {
             return error.StageScopeMismatch;
         } else {
-            assert(self.state.scope.first == range.first);
+            assert(self.state.scope.set.isSingleRun(range));
         }
         if (stage.depth != self.state.hop_depth) {
             return error.StageDepthMismatch;
@@ -3291,13 +3286,18 @@ pub const Model = struct {
     }
 
     /// The layers this state walks, as the mask's initial value.
+    ///
+    /// Run 0 covers the whole scope for every split that ships (run 1 is empty
+    /// until per-layer placement populates it), so the mask is one contiguous
+    /// bit window; a two-run scope would need a bit per run and fails loudly
+    /// here rather than silently dropping a run's bits.
     fn scopeMask(self: *const Model) u64 {
         const scope = self.state.scope;
-        assert(scope.count > 0);
-        assert(scope.count < 64);
-        assert(scope.first + scope.count < 64);
+        assert(scope.count() > 0);
+        assert(scope.count() < 64);
+        assert(scope.set.runs[1].count == 0);
 
-        return ((@as(u64, 1) << @intCast(scope.count)) - 1) << @intCast(scope.first);
+        return ((@as(u64, 1) << @intCast(scope.count())) - 1) << @intCast(scope.first());
     }
 
     /// Seeds the device mask with every layer in scope set, so a layer's
@@ -3381,11 +3381,12 @@ pub const Model = struct {
     /// the refusal and the test cannot disagree.
     fn firstNonFiniteLayer(self: *const Model) ?u32 {
         const scope = self.state.scope;
-        assert(scope.count > 0);
+        assert(scope.count() > 0);
 
-        for (scope.first..scope.first + scope.count) |index| {
-            if (!self.layerFinite(@intCast(index))) {
-                return @intCast(index);
+        var owned: [placement.layer_count]u32 = undefined;
+        for (scope.layers(&owned)) |index| {
+            if (!self.layerFinite(index)) {
+                return index;
             }
         }
         return null;
@@ -3414,7 +3415,7 @@ pub const Model = struct {
         const tokens: u32 = @intCast(ids.len);
         try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
         try self.forwardLayers(ids, tokens, 0);
-        assert(self.state.scope.count > 0);
+        assert(self.state.scope.count() > 0);
     }
 
     /// The final mixer alone, over the hyper streams of `ids`'s embedding row:
@@ -11092,7 +11093,8 @@ fn guardWalkOver(
     model.check_layers = true;
     try model.beginFiniteness();
     const scope = model.state.scope;
-    for (scope.first..scope.first + scope.count) |index| {
+    var owned: [placement.layer_count]u32 = undefined;
+    for (scope.layers(&owned)) |index| {
         const scan = if (poisoned_layer) |layer|
             (if (layer == index) poisoned else source)
         else
@@ -11150,11 +11152,13 @@ test "the finiteness guard refuses the walk that scanned a non-finite layer, and
     try model.state.uploadF32(&poisoned_source, poisoned);
 
     const scope = model.state.scope;
-    assert(scope.count >= 3);
+    assert(scope.count() >= 3);
+    var owned: [placement.layer_count]u32 = undefined;
+    const walk = scope.layers(&owned);
     // A layer in the middle: the first layer would not tell "the layer that
     // scanned the poison" from "the first layer", and the last one from "the
     // last layer".
-    const poisoned_layer: u32 = scope.first + 2;
+    const poisoned_layer: u32 = walk[2];
 
     // 1. Every layer scans a finite residual: no refusal, every bit set.
     try std.testing.expectEqual(

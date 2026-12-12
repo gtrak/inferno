@@ -197,33 +197,55 @@ pub const Carve = struct {
     }
 };
 
-/// How many decoder layers a `State` builds caches for, and where they start.
+/// How many decoder layers a `State` builds caches for, and which they are.
 ///
 /// The plan's state reservation is sized for the design's TP=4 split
 /// (`stateBytesPerRank`); one rank holding every GDN layer's recurrent state is
 /// 113 MB and does not fit it. A forward that walks outside the scope is a
 /// `error.LayerNotCached` rather than a read of an unallocated cache.
+///
+/// The layers are a `LayerSet`, not one range: a stage owns at most two
+/// contiguous runs (`placement.LayerSet`). Every split this engine shipped
+/// before per-layer placement fills run 0 alone, so `first()` and `count()`
+/// mean what the two fields they replace meant.
 pub const Scope = struct {
-    first: u32 = 0,
-    count: u32 = 0,
+    set: placement.LayerSet,
 
-    pub fn contains(self: Scope, index: u32) bool {
-        assert(self.count > 0);
-        assert(index < 1024);
-
-        return index >= self.first and index < self.first + self.count;
+    /// The first layer of run 0: what the old `first` field meant.
+    pub fn first(self: Scope) u32 {
+        return self.set.first();
     }
 
-    pub fn check(self: Scope, layers: u32) void {
-        assert(self.count > 0);
-        assert(self.first + self.count <= layers);
+    /// Layers owned across every run.
+    pub fn count(self: Scope) u32 {
+        return self.set.count();
+    }
+
+    /// The owned layers in ascending order, expanded into `buf`.
+    pub fn layers(self: Scope, buf: *[placement.layer_count]u32) []u32 {
+        return self.set.layers(buf);
+    }
+
+    pub fn contains(self: Scope, index: u32) bool {
+        assert(self.count() > 0);
+        assert(index < 1024);
+
+        return self.set.contains(index);
+    }
+
+    pub fn check(self: Scope, model_layers: u32) void {
+        assert(self.count() > 0);
+        assert(self.set.end() <= model_layers);
     }
 
     /// The scope every layer of `config`.
     pub fn all(config: fixtures.RefConfig) Scope {
         assert(config.num_hidden_layers > 0);
 
-        return .{ .first = 0, .count = config.num_hidden_layers };
+        return .{ .set = placement.layerSetOf(.{
+            .first = 0,
+            .count = config.num_hidden_layers,
+        }) };
     }
 };
 
@@ -649,10 +671,11 @@ pub const State = struct {
         // (`DESIGN-layer-split.md` §4). The whole scope is `whole_range`, which
         // is what every deployment but a layer split passes, so the arithmetic
         // below is the single-rank one byte for byte.
-        const range = placement.LayerRange{
-            .first = scope.first,
-            .count = scope.count,
-        };
+        //
+        // Run 0 is the whole scope for every split that ships - run 1 is empty
+        // until per-layer placement populates it - and the reservation itself is
+        // sized from `layersOf`, which names the first run.
+        const range = scope.set.runs[0];
         if (carve) |reserved| {
             reserved.check();
             // The plan's reservation is what this carve spends, term for term:
@@ -801,8 +824,9 @@ pub const State = struct {
         // arena. A buffer added here without a claim fails on the first load
         // instead of under-reserving a reservation nobody re-measures.
         if (state.carve) |carved| {
+            var owned: [placement.layer_count]u32 = undefined;
             var layers: u64 = 0;
-            for (scope.first..scope.first + scope.count) |index| {
+            for (scope.layers(&owned)) |index| {
                 const kind: plan_module.BlockKind =
                     state.plan.layer(@intCast(index)).kind;
                 layers += cacheBytes(config, kind, arena_length);
@@ -958,7 +982,7 @@ pub const State = struct {
     /// stream for `Model.reset` to clear.
     pub fn resetLayer(self: *State, index: u32) !void {
         assert(index < self.layer_count);
-        assert(self.scope.count > 0);
+        assert(self.scope.count() > 0);
 
         if (!self.hasLayer(index)) {
             return error.LayerNotCached;
@@ -1307,17 +1331,18 @@ pub const State = struct {
 
         const scope = self.scope;
         scope.check(self.config.num_hidden_layers);
-        for (scope.first..scope.first + scope.count) |index| {
-            self.layers[index] = try self.allocateLayer(@intCast(index));
+        var owned: [placement.layer_count]u32 = undefined;
+        for (scope.layers(&owned)) |index| {
+            self.layers[index] = try self.allocateLayer(index);
             self.layer_count += 1;
         }
-        assert(self.layer_count == scope.count);
+        assert(self.layer_count == scope.count());
     }
 
     /// Whether this state holds a cache for decoder layer `index`; a forward
     /// outside the scope is a refusal, not a read of unallocated bytes.
     pub fn hasLayer(self: *const State, index: u32) bool {
-        assert(self.scope.count > 0);
+        assert(self.scope.count() > 0);
 
         return self.scope.contains(index);
     }
