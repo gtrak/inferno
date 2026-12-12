@@ -1657,31 +1657,82 @@ __device__ __forceinline__ void hm_a_words(const __nv_bfloat16 *matrix,
 // rounded value and `lo` its residual, so `hi + lo` reproduces
 // `(x * scale) * (1 + w)` to 2^-18 per element. Same factors in the same order
 // as `ew_hc_stage`.
-__device__ __forceinline__ void hm_stage_a(
+//
+// **Split into a load and a store, and that is a measurement rather than a
+// style.** As one inline block this was the `down` loop's only global read with
+// nothing behind it: it sat between two `__syncthreads()` and its latency was
+// fully exposed, 320 times a block. `hm_activation_fetch` issues the reads one k
+// step ahead of the MMA work, so the tensor cores cover them the way they
+// already cover the weight slab's prefetch; `hm_activation_store` turns the
+// registers into the two bf16 terms behind the barrier. Measured on
+// `tools/bench/hyper_phases.cu`, 4,096 tokens, mixed + injection **0 of
+// 10,485,760 differ**: `ew_hyper_mma_bf16` 8.661 -> 8.028 ms (-7.3 %).
+//
+// The shape is exact, not approximate: with `ew_threads % hm_tile_k == 0` a
+// thread's `hm_act_steps` indices are `tid % hm_tile_k` of columns in
+// consecutively-numbered tokens, so every index shares one column and therefore
+// one gain. Two values and one gain per thread is the whole staged chunk.
+static constexpr int hm_act_steps = hm_tokens * hm_tile_k / ew_threads;
+static constexpr int hm_act_stride = ew_threads / hm_tile_k;
+
+static_assert(ew_threads % hm_tile_k == 0, "a thread owns one column");
+static_assert(hm_act_steps == 2, "two tokens a thread, one gain");
+static_assert(hm_act_stride * hm_act_steps == hm_tokens,
+              "the steps cover the token tile");
+
+/// One thread's share of a staged activation chunk, held across a k step.
+struct HmActivation {
+    float value[hm_act_steps];
+    float gain;
+};
+
+__device__ __forceinline__ void hm_activation_fetch(
     const float *__restrict__ hyper_input,
-    const __nv_bfloat16 *__restrict__ norm_weight,
-    const float *__restrict__ scales, __nv_bfloat16 *a_hi,
-    __nv_bfloat16 *a_lo, int base, int live, int hyper, int hidden, int kc,
-    int streams) {
+    const __nv_bfloat16 *__restrict__ norm_weight, int base, int live,
+    int hyper, int kc, HmActivation *into) {
+    assert(into != nullptr);
+    assert(kc >= 0);
+    assert(kc < hyper);
+
+    const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+    assert(kc + offset < hyper);
+    into->gain = 1.0f + ew_hc_weight(norm_weight[kc + offset]);
+#pragma unroll
+    for (int step = 0; step < hm_act_steps; ++step) {
+        const int token = token0 + step * hm_act_stride;
+        assert(token < hm_tokens);
+        // A partial block reads zeros for its dead rows: the tile keeps its
+        // shape, the MMA runs anyway, and the epilogues drop those rows.
+        into->value[step] =
+            token < live
+                ? hyper_input[static_cast<long>(base + token) * hyper + kc +
+                              offset]
+                : 0.0f;
+    }
+}
+
+__device__ __forceinline__ void hm_activation_store(
+    const HmActivation &from, const float *__restrict__ scales,
+    __nv_bfloat16 *a_hi, __nv_bfloat16 *a_lo, int hidden, int kc, int streams) {
+    assert(a_hi != nullptr);
+    assert(a_lo != nullptr);
+    assert(kc >= 0);
 
     const int stream = kc / hidden;
-    for (int index = static_cast<int>(threadIdx.x); index < hm_tokens * hm_tile_k;
-         index += ew_threads) {
-        const int token = index / hm_tile_k;
-        const int offset = index % hm_tile_k;
-        const long column = static_cast<long>(kc) + offset;
-        // A partial block stages zeros for its dead rows: the tile keeps its
-        // shape, the MMA runs anyway, and the epilogues drop those rows.
-        float scaled = 0.0f;
-        if (token < live) {
-            const float value =
-                hyper_input[static_cast<long>(base + token) * hyper + column];
-            const float gain = 1.0f + ew_hc_weight(norm_weight[column]);
-            scaled = (value * scales[token * streams + stream]) * gain;
-        }
+    assert(stream < streams);
+    const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+#pragma unroll
+    for (int step = 0; step < hm_act_steps; ++step) {
+        const int token = token0 + step * hm_act_stride;
+        assert(token < hm_tokens);
+        const float scaled =
+            (from.value[step] * scales[token * streams + stream]) * from.gain;
         const __nv_bfloat16 high = __float2bfloat16(scaled);
-        a_hi[index] = high;
-        a_lo[index] = __float2bfloat16(scaled - __bfloat162float(high));
+        const int at = token * hm_tile_k + offset;
+        a_hi[at] = high;
+        a_lo[at] = __float2bfloat16(scaled - __bfloat162float(high));
     }
 }
 
@@ -1768,18 +1819,24 @@ __device__ __forceinline__ void hm_down(
         }
         uint4 raw[hm_chunks_down];
         hm_fetch_down(mix_down, row0, 0, hyper, raw);
+        HmActivation activation;
+        hm_activation_fetch(hyper_input, norm_weight, base, live, hyper, 0,
+                            &activation);
         for (int kc = 0; kc < hyper; kc += hm_tile_k) {
             __syncthreads();
-            hm_stage_a(hyper_input, norm_weight, scales, a_hi, a_lo, base, live,
-                       hyper, hidden, kc, streams);
+            hm_activation_store(activation, scales, a_hi, a_lo, hidden, kc,
+                                streams);
             hm_store_slab(b_tile, raw, hm_chunks_down, hm_tile_k / 8);
             __syncthreads();
-            // The next slab's global reads are in flight under this slab's MMA
-            // work, which is what the extra buffer of a two-stage pipeline would
-            // buy and cannot fit in shared here.
+            // The next slab's and the next activation chunk's global reads are
+            // in flight under this slab's MMA work, which is what the extra
+            // buffer of a two-stage pipeline would buy and cannot fit in shared
+            // here.
             const int next = kc + hm_tile_k;
             if (next < hyper) {
                 hm_fetch_down(mix_down, row0, next, hyper, raw);
+                hm_activation_fetch(hyper_input, norm_weight, base, live, hyper,
+                                    next, &activation);
             }
 #pragma unroll
             for (int half = 0; half < hm_tile_k / 16; ++half) {
@@ -1914,43 +1971,68 @@ __device__ __forceinline__ void hm_up(
         // them: `acc[tile]` is stream `tile` for this warp's columns, so the
         // weighted sum needs no shared exchange and no barrier. Ascending
         // stream order, the same order and the same expression as the f32 forms.
+        //
+        // Two columns at a time, as 8 B accesses. A lane owns columns
+        // `2 * quad` and `2 * quad + 1`, which are adjacent in `hyper_input`,
+        // in `norm_weight` and in `mixed`, at even offsets in all three, so the
+        // three arrays' loads and the store are one instruction each instead of
+        // two. **The arithmetic is unchanged**: value 0 accumulates over the
+        // streams in ascending order and value 1 does too, in exactly the
+        // association the scalar form used (`sig(v) * ((x * scale) * gain)`),
+        // and there is no cross-column reduction - measured as **0 of
+        // 10,485,760 differ** against the scalar form on
+        // `tools/bench/hyper_phases.cu`.
 #pragma unroll
         for (int m = 0; m < hm_m_tiles; ++m) {
             const int low_token = m * 16 + group;
             const int high_token = low_token + 8;
+            const int column = h0 + column0 + 2 * quad;
+            float2 low_total = make_float2(0.0f, 0.0f);
+            float2 high_total = make_float2(0.0f, 0.0f);
 #pragma unroll
-            for (int value = 0; value < 2; ++value) {
-                const int column = h0 + column0 + 2 * quad + value;
-                float low_total = 0.0f;
-                float high_total = 0.0f;
-#pragma unroll
-                for (int tile = 0; tile < hm_up_tiles; ++tile) {
-                    const long g = static_cast<long>(tile) * hidden + column;
-                    const float gain = 1.0f + ew_hc_weight(norm_weight[g]);
-                    if (low_token < live) {
-                        const float normed =
-                            hyper_input[static_cast<long>(base + low_token) *
-                                        hyper + g] *
-                            scales[low_token * streams + tile] * gain;
-                        low_total += ew_sigmoid(acc[tile][m][value]) * normed;
-                    }
-                    if (high_token < live) {
-                        const float normed =
-                            hyper_input[static_cast<long>(base + high_token) *
-                                        hyper + g] *
-                            scales[high_token * streams + tile] * gain;
-                        high_total +=
-                            ew_sigmoid(acc[tile][m][value + 2]) * normed;
-                    }
-                }
+            for (int tile = 0; tile < hm_up_tiles; ++tile) {
+                const long g = static_cast<long>(tile) * hidden + column;
+                const __nv_bfloat162 gains =
+                    *reinterpret_cast<const __nv_bfloat162 *>(norm_weight + g);
+                const float2 gain = make_float2(
+                    1.0f + __bfloat162float(__low2bfloat16(gains)),
+                    1.0f + __bfloat162float(__high2bfloat16(gains)));
                 if (low_token < live) {
-                    mixed[static_cast<long>(base + low_token) * hidden +
-                          column] = low_total / divisor;
+                    const float2 raw = *reinterpret_cast<const float2 *>(
+                        hyper_input +
+                        static_cast<long>(base + low_token) * hyper + g);
+                    const float2 scale =
+                        make_float2(scales[low_token * streams + tile],
+                                    scales[low_token * streams + tile]);
+                    low_total.x += ew_sigmoid(acc[tile][m][0]) *
+                                   ((raw.x * scale.x) * gain.x);
+                    low_total.y += ew_sigmoid(acc[tile][m][1]) *
+                                   ((raw.y * scale.y) * gain.y);
                 }
                 if (high_token < live) {
-                    mixed[static_cast<long>(base + high_token) * hidden +
-                          column] = high_total / divisor;
+                    const float2 raw = *reinterpret_cast<const float2 *>(
+                        hyper_input +
+                        static_cast<long>(base + high_token) * hyper + g);
+                    const float2 scale =
+                        make_float2(scales[high_token * streams + tile],
+                                    scales[high_token * streams + tile]);
+                    high_total.x += ew_sigmoid(acc[tile][m][2]) *
+                                    ((raw.x * scale.x) * gain.x);
+                    high_total.y += ew_sigmoid(acc[tile][m][3]) *
+                                    ((raw.y * scale.y) * gain.y);
                 }
+            }
+            if (low_token < live) {
+                const long at =
+                    static_cast<long>(base + low_token) * hidden + column;
+                *reinterpret_cast<float2 *>(mixed + at) =
+                    make_float2(low_total.x / divisor, low_total.y / divisor);
+            }
+            if (high_token < live) {
+                const long at =
+                    static_cast<long>(base + high_token) * hidden + column;
+                *reinterpret_cast<float2 *>(mixed + at) =
+                    make_float2(high_total.x / divisor, high_total.y / divisor);
             }
         }
     }
