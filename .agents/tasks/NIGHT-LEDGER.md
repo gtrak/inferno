@@ -221,6 +221,27 @@ The asymmetry was the lead, and the cause was a shared-memory bank conflict - a 
 amount of knob tuning could have found. It is the third shared-memory-alignment wall tonight (GDN double
 buffer, attention V ring, this), all three invisible to review and only visible when counted.
 
+
+## indexer: 861.60 -> 527.32 ms (-38.8 %), digest-clean, wall -2.99 % (`c1e9f39`, arm 2)
+
+Two mechanisms, found by ablation and by counting, both shipped without KLD:
+
+1. **Key reuse (38.8 % of 760.58)** - the key was loaded once per index *head* (4x at one address) *and* once per
+   row. `indexer_rows_per_cta` 4 with the key hoisted out of the head loop: `indexer_block_scores`
+   760.58 -> 465.53.
+2. **The dead broadcast** - the score is consumed by lane 0 alone, so `warp_sum`'s `SHFL.IDX` back to 32 lanes was
+   pure waste. `warp_sum_to_lane0` already existed with the same five stages: static SHFL 192 -> 160 (-16.7 %),
+   `indexer_block_scores` -> 426.79, `indexer_ms` -> 527.32, 1.690 TF = 7.25 % of the FFMA peak.
+
+**Costed and declined: the reduction itself.** SASS shows five live `SHFL.DOWN` stages; `lane_dim(pass, lane) =
+pass*64 + lane*2` over `idx_dim` 128 gives lane L the dims {2L, 2L+1, 64+2L, 64+2L+1} - 32 lanes x 4 dims = 128,
+every lane live. **Five stages is the floor for a 32-lane float sum**; the two-shuffle quad form reassigns which
+dims a lane sums, so it moves rounding and is arithmetic (KLD), not layout. The remaining **41 % (~175 ms) is the
+five-stage floor** and is priced as a KLD decision.
+
+**Rule 37 does not bite here**: 2/4/8 rows at 12/10/8/6 CTAs are within 2 %. This kernel has no tensor pipe and is
+shuffle-latency-bound, so the pipe saturates per warp, not per SM - now scoped in `AGENTS.md`.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
