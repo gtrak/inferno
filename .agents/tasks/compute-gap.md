@@ -1217,3 +1217,164 @@ per-layer table measured **with residency held fixed** (pool size, not per-layer
 eviction/placement lever the GDN result points at (26 MB sweep against a 32 MB L2), which needs no split at
 all.
 
+
+## hyper read: 830.8 → 732.08 ms (−11.9 %), and the term left is `1/M` — a VRAM decision, not a kernel one
+
+Lane, 2026-12-12. Queue entry 3 priced before the kernel was touched, then two arms, both byte-identical.
+**The mixer read path is not short of tensor-core work: it is short of M.** Every number below is a
+measurement on this box.
+
+### The roofline, from the kernel's own constants
+
+`ew_hyper_mma_bf16` (`core/src/kernels/elementwise.cu`): `hm_tokens` 16, `hm_tile_k` 32, `hm_down_rows`
+320, `hm_streams` 4, `hm_up_columns` 64, 256 threads. Production shape `hidden` 2,560, four streams,
+`lowrank` 320, so `hyper` = 10,240.
+
+| quantity | value |
+|---|---:|
+| MAC per token per hyper block (`down` 320×10,240 + `up` 10,240×320 + `inject` 4×10,240) | **6,594,560** |
+| issued FLOP per token per block — the `hi`/`lo` split doubles both matmuls | **26.215 M** |
+| hyper-block applications a chunk (12 layers × 2 hc blocks + the final mixer) | **25** |
+| issued FLOP per chunk on one rank (25 × 16,384 × 26.215 M) | **10.738 TFLOP** |
+| `t_compute` at **55.73 TF** | **192.7 ms** |
+| own weights a block stages (`mix_down` 6.5536 MB + `mix_up` 6.5536 MB) | **13.107 MB** |
+| weight reads issued per application (1,024 blocks of 16 tokens × 13.107 MB) | **13.42 GB** |
+| weight reads issued per chunk (×25) | **335.6 GB** |
+| compulsory weight bytes per chunk (×25, one read each) | **327.7 MB** — **amplification 1,024×** |
+| activation bytes per application (`hyper_input` read 3× + `mixed` written once) | 2.18 GB → 54.6 GB/chunk |
+| `t_memory` at 448 GB/s, issued set (335.6 + 54.6 GB) | **871 ms** |
+| issued arithmetic intensity (10.738 TFLOP / 335.6 GB) | **32 FLOP/B**; ridge 124 at HBM, **23.7** at 2.35 TB/s |
+
+**So the roofline is 192.7 ms per chunk and we ran at 12.93 TF, 23.2 % of it — 4.3× above our own floor.**
+The issued bytes would take 871 ms at DRAM rate, which is more than the family measured, and that is the
+first thing the accounting has to resolve: the 13.107 MB working set is broadcast to the 72 resident blocks
+and served from the 32 MB L2, so the weight sweep is an **L2** term, not a DRAM one. Measured, it is 196.8 ms
+— 2.35 TB/s.
+
+### The 830.8 ms in buckets, by ablation, summing to 830.8
+
+`tools/bench/hyper_phases.cu` (new) — one kernel, production buffers, `tools/gpu-lock.sh`, events, 100
+iterations a arm. Each arm compiles one term out and the cost of that term is `base − arm`; every arm
+computes a wrong answer on purpose. `base` is byte-identical to the shipped kernel (**0 of 10,485,760
+`mixed` values differ**), which is what licenses the rows. The three arms that read shared memory no warp
+stored to are made *finite* rather than tolerance-checked — `ew_sigmoid` asserts and a NaN aborted the
+harness on the first attempt.
+
+`base` 8.640 ms at a 4,096-token launch, which is the engine's own 830.8 / 96 = 8.654: **the isolated bench
+reproduces the forward to 0.2 %.**
+
+| bucket | term | ms/launch | share | of 830.8 ms |
+|---|---|---:|---:|---:|
+| **MMA** | `mma.sync` removed, operands still consumed | 0.519 | 6.0 % | **49.9** |
+| **non-MMA arithmetic** | epilogue sigmoid + accumulate 0.572, the norm pass 0.146 | 0.718 | 8.3 % | **69.1** |
+| **loads / stores** | weight slab's global reads 2.045 (**1.420 of it the addresses**, 0.625 the instructions) | | 23.7 % | 196.8 |
+| | B fragment shared reads 0.944 (the 4-way bank conflict, below) | | 10.9 % | 90.9 |
+| | the whole injection phase 0.908 | | 10.5 % | 87.4 |
+| | activation staging global reads 0.885 | | 10.2 % | 85.1 |
+| | epilogue global reads 0.358 + stores 0.146 | | 5.8 % | 48.6 |
+| | slab shared store 0.123 | | 1.4 % | 11.8 |
+| | **subtotal** | 5.409 | **62.6 %** | **520.6** |
+| **barriers + stall** | one of the two barriers per k step removed: 0.461, so 1,504 barriers 0.92 | 0.461 | 5.3 % | 44.4 |
+| | unattributed — the shared stalls several terms above have in common | 1.531 | 17.7 % | 146.8 |
+| | **subtotal** | | **23.0 %** | **191.2** |
+| **total** | | 8.640 | | **830.8** |
+
+**Two controls say the method is sound rather than lucky.** `no slab shared store` costs 2.168 ms against
+`no weight prefetch`'s 2.045 — they should be equal, because removing the store also kills the prefetch it
+consumes, and 0.123 is the store's own cost. And the structural arm was **thrown out**: `no up epilogue` reads
+as 3.251 ms, but SASS shows it took the `up` MMA loop with it (36 `HMMA` in the body → 20, exactly `up`'s 16),
+so it is not an epilogue measurement. Two smaller arms price the epilogue cleanly instead (0.572 + 0.358 +
+0.146). **`sum of ablations` reads 160 % because marginal costs overlap; the buckets above are the split that
+sums.**
+
+### The dominant term, and it is `1/M`
+
+**Loads are 62.6 % and the MMA is 6.0 %.** Inside loads, the largest single item is the staged weight slab's
+global re-read at 196.8 ms, and 1.420 of its 2.045 ms is the *addresses* — proved by an arm that keeps the
+same five `LDG.128` a k step but from one hot address: 1.420 ms of the 2.045 goes away and the instructions
+stay. That is the 1,024× amplification: **a block of 16 tokens streams all 13.107 MB of the mixer's weights,
+and there are 1,024 blocks an application.** M is the only axis the weights are amortised over, so this term
+is `1/M` by construction.
+
+### `hyper write` at 0.87× is a family-boundary artefact and says nothing about this path
+
+The lead was "same mixer, same data, opposite verdicts". **`hyper_write` contains no mixer.** Its kernels,
+from the same arm: `model_inject` 81.6 ms (96 launches) and `model_record_finite` 19.8 ms (48). `model_inject`
+is `hyper[idx] += block[idx] * weight` (`core/src/model/glue.cu:71`) — a residual update over
+16,384 × 4 × 2,560 f32, no weight matrix, no MMA, 377 MB of traffic a launch. The mixer's weight-side kernel
+is `ew_hyper_mma_bf16`, and it is the whole of `hyper_read`. **The two rows cannot be compared**, the same
+class of error as the earlier "routed walk vs routed GEMM" conflation.
+
+### Shipped: 830.8 → 732.08 ms, three changes, both digests held
+
+Rank 3, family arm, chunk 16,384, walk 4,096, `--past-tokens 0`, 6 samples + 2 warm-up,
+`INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=1`, 0 dropped on all four ranks, no
+void.
+
+| arm | change | isolated bench | `hyper_read` rank 3 | gate |
+|---|---|---:|---:|---|
+| — | recorded control | 8.654 | **830.8** | — |
+| 1 (`e19bf2c`) | activation staging prefetched one k step ahead; `up` epilogue as 8 B accesses | 8.654 → 8.096 (−6.5 %) | **774.15** (−6.8 %) | digests held ×2 each |
+| 2 (`cf743ea`) | staged slab row stride 32 → 40 bf16: a row was 16 banks, so rows 0/2/4/6 collided four ways on every B fragment read | 8.096 → 7.670 (−5.3 %) | **732.08** (−11.9 %) | digests held ×2 each |
+| | | 8.654 → 7.670 (**−11.4 %**) | **−98.7 ms** | |
+
+- **Why arm 1:** `hm_stage_a` was the `down` loop's only global read inside the barrier, 320 times a block,
+  with nothing in flight behind it. Smallest correct change: issue the two `hyper_input` values and the one
+  `norm_weight` value a thread needs for k step *i+1* before k step *i*'s MMA work. A thread's two indices
+  differ by eight tokens and share a column (`ew_threads % hm_tile_k == 0`), so it is two floats and one
+  gain. Measured cost of that pass: 0.885 ms, 10.2 %.
+- **Why arm 2:** the `no B fragment reads` ablation's 0.944 ms was not instruction count — ptxas already fuses
+  the two adjacent bf16 into one `LDS`. It was banks. At 40 bf16 a row is 80 B = 20 banks and the eight rows a
+  warp reads land on eight disjoint four-bank windows. Eight and not four because `STS.128` needs 16 B
+  alignment and 4 bf16 is 8 B — the wall the GDN dense double buffer already hit. After it, the same ablation
+  reads **0.418 ms**, so the mechanism confirms itself; cost 5,120 B of shared (48,420 B a block, still two
+  resident blocks) and ptxas is unchanged at 124 registers, 0 spills.
+- **Gate, named before the arms:** both are *where and when bytes move* changes, so byte-identity —
+  `3817c4a7752d9132` at 16,384 (×2) and `fcb9ded94cf95932` at 4,096 (×2), the recorded values. **No KLD was
+  spent** and none is owed: the accumulation order is untouched, and `mixed` differs in 0 of 10,485,760 values
+  against the pre-change block on the isolated bench.
+- **The wall:** `forward: median 16,490.386 ms` (p10 16,479.0 / p90 16,504.8) against the recorded `--past-tokens
+  0` control **16,662.859** = **−1.04 %**. All four ranks: `hyper_read` 735.78 / 733.36 / 729.42 / **732.08**,
+  and **no other family moved** — gdn 973.95 vs 972.03, hyper_write 101.36 vs 101.38, qsa_attn 819.35 vs
+  819.28, indexer 224.97 vs 224.35, router 74.11 vs 73.99. The 262,144-context wall (19,078.8 ms) was **not**
+  re-measured on this tree.
+- **One arm was voided and is reported as such:** the first run of arm 2 came back
+  `outcome=Void code=fingerprint-changed: load_average.one 2.350 -> 1.800`. Its device milliseconds
+  (731.96 rank 3) are attribution only. The clean re-run above agrees to 0.02 %, and the isolated bench — the
+  quotable instrument — agrees to 0.5 %.
+
+**Achieved now 14.68 TF, 26.3 % of 55.73 TF**, against a 192.7 ms floor. This is a **kernel** claim:
+upstreamable, not a differentiator.
+
+### The next arm, and why it needs a decision rather than a lane
+
+The accounting names exactly one lever with a measured double-digit number left: **raise M**. It is also the
+one that cannot be taken inside the kernel.
+
+| arm (`tools/bench/hyper_occupancy.cu`, tested ahead of this lane's work) | ms @4,096 | vs shipped 8.673 |
+|---|---:|---:|
+| `tokens 64 + k32`, `mixv` in a global scratch | **6.785** | **−21.8 %** |
+| `mixv` global alone at M=32 | 6.994 | −19.4 % |
+| `tokens 16 + k32`, `mixv` global, 4 blk/SM | 7.064 | −18.5 % |
+| shipped at the time (M=16, `mixv` shared) | 8.673 | — |
+
+**The blocker is shared memory, and it is `mixv`.** `mixv_hi/lo` is `2 × hm_tokens × lowrank × 2 B` = 40,960 B
+at M=16 — the single largest term of the block's 43,300 B. At M=32 it is 81,920 B and the block cannot be
+resident twice, so M>16 forces the low-rank vector into a caller-provided global region. At the campaign's
+walk of 4,096 tokens and M=32 that region is `2 × 128 blocks × 32 × 320 × 2 B` = **5.24 MB of VRAM**, against
+the **413 KB headroom** I-017a recorded. That is a VRAM decision, not a kernel one, and it touches
+`elementwise.zig`'s launcher and whatever allocates the hyper scratch.
+
+**Two ways forward, both priced, neither taken:**
+1. **M=32 with `mixv` in a global scratch** — measured −19 %, needs 5.24 MB of VRAM (or a smaller walk).
+2. **Halve `mixv` in shared by walking `lowrank` in two 160-wide passes.** `down` would run per half (its
+   `hm_down_rows` 320 becomes 160, so 4 warps × 5 tiles rather than 8), and `up`'s accumulator survives both
+   passes. The `up` k order stays ascending (`0…159` then `160…319` into the same accumulator), so this is
+   **byte-identical** and needs no VRAM — but it is a restructure of both phases' tile ownership, not a
+   constant. Expected to reach 3–4 blocks/SM, which the bench prices at −18.5 %.
+
+**And the term that will still be there afterwards:** the injection phase is 87.4 ms (10.5 %) of pure
+re-read — it recomputes exactly the `(x * scale) * (1 + w)` that `hm_stage_a` already computed on the same
+16,384 × 10,240 values. Fusing it into the staging pass removes a whole pass over the activation, and because
+it changes the per-lane partial sums of four dots it is an **arithmetic** change owing **KLD ≤ 0.05568**,
+with the control `0.05493 / 92.20 % / 0.00679` named in this file. Not started.
