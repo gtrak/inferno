@@ -32,6 +32,21 @@ the peer engine's 3,882. Every entry carries the number it was accepted on.
 - Device: **5,918 vs 1,951** ms per chunk (3.0×). QSA attention 1,888 (theirs 260), GDN 1,086 (417), hyper read 830 (166), indexer 863 (297), routed 994 (651).
 - Gates: digests `3817c4a7752d9132` / `fcb9ded94cf95932`; KLD control reproduces **0.05493 / 92.20 % / 0.00679**.
 
+
+## GDN closed (03:30)
+
+| item | number | gate |
+|---|---|---|
+| shipped K-32 dense tile (`7cedb3a`), family | **1,087.75 -> 971.57 ms (-10.7 %)** | digests x2 each |
+| four projections | 535.35 -> 462.13 (-13.7 %), 23.2 -> 26.9 TF | md5 / digests |
+| K-32 isolated at qkv shape | **37.44 TF = 68.9 %** of its 54.33 TF `m8n8k16` ceiling (K-16 60.6 %) | isolated bench |
+| context penalty | 37.44 TF isolated vs 26.9 TF in forward (72 %) | isolated bench |
+| context penalty is NOT slice size | 4,096/8,192/16,384 = 37.36/37.41/37.46 TF; four 4,096 = +0.3 % over one 16,384 | bench |
+| double buffer | **refuted at build**: `cp.async.cg` needs 16 B alignment, `q8_mma_row = 36` is 4 B -> misaligned address | runtime fault |
+
+The 72 % isolation ratio is **eviction** (26 MB weight sweep vs 32 MB L2, 2.4 GB recurrence traffic
+between projections) — a placement/scheduling lever, not a kernel one.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
