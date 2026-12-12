@@ -399,3 +399,38 @@ it stays ahead. **Expected wall chunk: ~2,500-3,000 ms** (from 9,770), i.e. **23
 against 591, well past the 900 bar. **If the wall does not land near that, the placement model is wrong rather
 than the assignment** - in particular if `hop wait` stays high while `hop: hand-off copy` stays flat, the
 pipeline is serialising on boundaries rather than paying transport, and that is the result.
+
+## The k=2 map needs a range-list type, not an env flag - the exact blocker, quantified
+
+**The split is already env-selectable** (`INFERNO_SPLIT_RANGES`, `SplitRanges { even, balanced, custom }`,
+`placement.zig:1240-1327`, with a `custom_ranges` table written by `selectSplitRanges`), so a flag is not the
+work. The work is that **the type is a single contiguous range per rank**:
+
+```zig
+pub fn layersOf(rank: u32) LayerRange   //  placement.zig:1423
+const range = splitRangesOf(split_ranges)[rank];   //  [rank_count]LayerRange
+```
+
+The k=2 map gives every rank **two** runs - `2x8 + 2x4`, `3x4 + 3x8`, `1x5 + 1x7`, `0x6 + 0x6` - so it cannot be
+expressed as `[rank_count]LayerRange` at any setting. **Quantified cost of the type change:**
+
+| assumption | call sites |
+|---|---:|
+| `placement.layersOf(...)`, `state.scope.first`, `state.scope.count` | **63** |
+| arithmetic that indexes a layer as `range.first + i` | **15** |
+| assertions that would fire on a run list | `loaded.zig:2486` binds `scope` to `layersOf(rank)`; `exec.zig:3143` asserts `stageIsLast(scope, layers)` |
+
+**~78 sites and three assertions.** That is a type refactor of the layer split, not an arm - and it is the honest
+answer to "if the state carve refuses, report the reservation that would fit": **the reservation is not the
+problem (7 boundaries = 1.17 GB at 167,772,160 B each, which fits); the `LayerRange` type is.**
+
+**What would make it cheap, and it is worth stating because it is the real design question:** the pipeline does
+not care *which* layers a stage owns, only that (a) the sequence is complete and in order across stages, (b) each
+stage's weight residency matches its layers, and (c) the hop ring carries one residual per boundary. A `LayerSet`
+of ≤ k runs satisfies all three, and the refactor is mechanical - `scope.first + i` becomes `scope.layers()[i]`,
+`scope.count` stays. **Two ranges per rank is a 1-bit widening of the existing type** (`[rank_count][2]LayerRange`
+with `count == 0` meaning "no second run"), which is the smallest form that expresses the map.
+
+**So: not built, and the reason is the type, not the memory, not the ring, and not the flag.** The map, the search
+method, the boundary arithmetic and the prediction are all recorded above; the next lane's first commit is the
+`[rank_count][2]LayerRange` widening and the 78 call sites that follow it.
