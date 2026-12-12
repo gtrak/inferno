@@ -47,6 +47,74 @@ the peer engine's 3,882. Every entry carries the number it was accepted on.
 The 72 % isolation ratio is **eviction** (26 MB weight sweep vs 32 MB L2, 2.4 GB recurrence traffic
 between projections) — a placement/scheduling lever, not a kernel one.
 
+## The instrument was broken from Dec 9 19:41 to Dec 12 04:00, and it hid every split result (04:40)
+
+**From `3598a3e` (2026-12-09 19:41) until `692cf9c` (2026-12-12 04:0x), only `12/12/12/12` could load
+at all**, and the failure was silent: `std.debug.assert` failing in ReleaseSafe prints `reached
+unreachable code` and nothing else, so the plan aborted after four `shard plan: rank N vram` lines
+with no message, no shard name and no line number.
+
+| fact | number |
+|---|---|
+| the abort | `shard.zig` `walkExperts` -> `placement.slabOfExpert` | 
+| the assertion | `slab < expert_slabs_per_rank`, i.e. slab < **6,144 = 12 x 512** |
+| why 6,144 is wrong | a stage owning 13/14 layers owns **6,656 / 7,168** slabs; its thirteenth local layer is slab 6,144 |
+| trigger | **any rank whose layer count is not 12** — `balanced` (12/12/11/13), `9,21,35`, every custom table, every arm of the Dec-9 sweep with `custom` |
+| what still worked | `even`, and `custom 12,24,36` (the same partition spelled the other way) |
+| introduced by | `3598a3e` (the route-entropy commit), which added `slabOfExpert`/`expertOfSlab` as the one numbering and bounded it with the twelve-layer constant |
+| proof it is a regression | `ad6173b` (the 9/12/14/13 arm at **20,437 ms**, 36,361 fetches) is `3598a3e`'s **ancestor** |
+| the second half | `hotSetFor` also built an `evenHotSet` of 6,144 entries, so a 7,168-slab stage could never hold its last two layers hot even after the bound was widened |
+
+**What that means for every split decision made in that window.** The Dec-9 sweep (`ad6173b`) that
+concluded "no split beats 12/12/12/12" predates the break, so it stands. Everything *after* it does
+not: any per-layer placement work, any `balanced` re-test, and any arm that needed a non-`even`
+table in the last three days was measured on a tree where the alternative **could not load**. The
+conclusion "even is optimal" has **one** valid measurement behind it (8 arms, Dec 9, walk 2,048) and
+no confirmation since — including at the shape the current campaign uses (walk 4,096, 262 k).
+
+**Fixed and proven (`692cf9c`).** The rank's own slab space is `expertSlabsPerRankFor(mode,
+layersOf(rank))`, applied at five sites: both `slabOfExpert`/`expertOfSlab` bounds, `hotSetFor`'s
+map, the `demand` route-mass array, and `loaded.evictionMass`. Digests identical
+(`3817c4a7752d9132` / `fcb9ded94cf95932`, 0 of 248,320 differ); `even` wall **18,911.9 ms** (p10
+18,907.3 / p90 18,929.8) against the recorded 19,078.8 = **-0.87 %**; `9/12/14/13` now runs and
+fetches **34,106 slabs / 94.3 GB** (0 / 194 / 19,722 / 14,190 by rank) against the Dec-9 record's
+36,361.
+
+## Arm 0: per-layer `moe` is NOT additive, and the fetch term is why (04:40)
+
+The k=2 map sums 48 per-layer `moe` values measured under `even`. Arm 0 tested whether that sum
+predicts a different partition's per-rank `moe`, at the same shape (chunk 16,384 / walk 4,096 /
+262 k / past 49,152, `INFERNO_LAYER_COST=1`).
+
+| split | rank | layers | predicted (48-row sum) | measured `moe` | error |
+|---|---:|---|---:|---:|---:|
+| `balanced` 12/12/11/13 | 0 | 0-11 | 2,818.1 | 2,684.2 | -4.8 % |
+| | 1 | 12-23 | 4,750.3 | 4,700.9 | -1.0 % |
+| | 2 | 24-34 | 8,621.9 | 8,492.7 | -1.5 % |
+| | 3 | 35-47 | 7,926.3 | 7,640.7 | -3.6 % |
+| **`9,21,35` 9/12/14/13** | 0 | 0-8 | 2,162.8 | 2,058.5 | -4.8 % |
+| | **1** | **9-20** | **4,112.7** | **2,736.6** | **-33.5 %** |
+| | 2 | 21-34 | 9,914.8 | 10,160.3 | +2.5 % |
+| | 3 | 35-47 | 7,926.3 | 7,605.6 | -4.0 % |
+
+**The −33.5 % rank is the whole answer, and it is not noise: that stage fetched 194 slabs where it
+fetched thousands under `even`.** Its twelve layers fit its pool under `9,21,35`, so the fetch term
+that the per-layer table had charged them simply vanished. **`moe` is a property of the stage's
+working set against its pool, not of the layer** — the same conclusion the Dec-9 map reached from the
+other direction ("one layer's identity is worth up to 1,815 fetches/forward"), and it is why summing
+per-layer `moe` cannot rank partitions: the act of moving a layer changes the quantity being summed.
+
+So the k=2 search's **1.08× spread is an artefact of a non-additive quantity**. Its prediction
+(wall 2,000-3,000 ms, 232 k average 1,200-1,500 t/s) is **not supported** and must not be used to
+justify the ring redesign. What survives is the *shape* of the lever (a stage's cost is its working
+set vs its pool) and the measurement that `even` is the best of the eight contiguous arms on Dec 9.
+
+Caveat, stated because it is real: both Arm 0 arms were **voided by perfbench's load-average
+fingerprint** (a co-tenant moved load 2.73 -> 1.84 mid-arm), so their *walls* are not quotable. The
+fetch counts above are counts, not clocks, and a -33.5 % `moe` move with a 194-slab fetch count
+behind it is not a contention artefact. A clean re-run of Arm 0 with the box to itself would settle
+the remaining ±5 % rows; it would not change the verdict.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).

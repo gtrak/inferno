@@ -1182,3 +1182,38 @@ isolated rate**, and the arithmetic points at eviction - the qkv weight sweep is
 L2 per card**, and between one layer's projections and the next the engine pushes the recurrence's 2.4 GB
 of query/key/value and the MoE's slabs through that same cache. That is a **placement/scheduling** lever,
 worth ~130 ms of this family, and it belongs beside the placement work rather than in a kernel lane.
+
+## The placement lever's instrument was broken for three days, and its premise does not hold (04:40)
+
+The GDN closure above names **placement** as the next lever (~130 ms of this family is eviction between
+projections). Two things have to be on the record before any placement arm is believed.
+
+**1. From 2026-12-09 19:41 (`3598a3e`) to 2026-12-12 (`692cf9c`), no split other than `12/12/12/12`
+could load.** `placement.slabOfExpert` bounded a rank's slab by `expert_slabs_per_rank` = **6,144 =
+12 x 512**, the slab space of a stage that owns *twelve* layers; a stage owning fourteen owns 7,168 and
+trips `assert(slab < expert_slabs_per_rank)` on its thirteenth local layer. That is `std.debug.assert` in
+ReleaseSafe, so the plan aborted printing **`reached unreachable code` and nothing else** - no shard, no
+line. `balanced` (the shipped selectable table), `9,21,35` and every custom table were dead, and the
+`even` spelling of the same partition (`custom 12,24,36`) worked, which is precisely why nobody saw it.
+The Dec-9 eight-arm sweep (`ad6173b`) is an **ancestor** of the break, so that sweep's result ("nothing
+beats 12/12/12/12") is the last valid split measurement; every split decision after it was made on a tree
+where the alternatives could not be measured. `hotSetFor` carried the same constant, so a 7,168-slab stage
+could never have held its last two layers hot either. Fixed at five sites by asking
+`expertSlabsPerRankFor(mode, layersOf(rank))`; digests unchanged, `even` wall **18,911.9 ms** against the
+recorded 19,078.8 (-0.87 %), and `9/12/14/13` now fetches **34,106 slabs / 94.3 GB**.
+
+**2. Per-layer `moe` is not additive, so the k=2 map's spread is an artefact.** Arm 0 summed the 48-row
+table over `9,21,35`'s ranges and compared it with the measured per-rank `moe` at the same shape:
+2,163 / **4,113** / 9,915 / 7,926 predicted against 2,059 / **2,737** / 10,160 / 7,606 measured. Rank 1 is
+**-33.5 %** because under `9,21,35` its twelve layers fit its pool and it fetched **194 slabs** where
+`even` charged it thousands. `moe` is a property of the stage's working set against its pool, so moving a
+layer changes the number that is being summed - the k=2 search optimised a quantity that does not transfer,
+and its 1.08x / 2,000-3,000 ms / 1,200-1,500 t/s prediction is **not supported**. The lever that survives
+is the *shape* of it (stage working set vs pool), which is what `split-residency-map.md` measured directly
+and what makes `9/12/14/13` 2.65x worse; the search that superposed per-layer costs does not.
+
+Consequence for this backlog: the next placement arm is not the ring redesign. It is either (a) a
+per-layer table measured **with residency held fixed** (pool size, not per-layer fetch counts), or (b) the
+eviction/placement lever the GDN result points at (26 MB sweep against a 32 MB L2), which needs no split at
+all.
+
