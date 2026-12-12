@@ -251,3 +251,24 @@ Remaining work is the **kernel queue**, in measured-mass order (per chunk of 12 
 **First target: `hyper read` (830.8 vs 166, 5.0x)** - and the lead is already inside our own tree:
 `hyper write` is **0.87x** theirs while `hyper read` is **5.0x** theirs. Same mixer, same data, opposite
 verdicts, so the read path does something the write path does not. Compare the two kernels directly.
+
+### Two corrections to the entry above, from the lane that measured it
+
+1. **The 11.9 % is three changes, not one.** `e19bf2c` took `hyper_read` 830.8 -> **774.15** (-6.8 %:
+   the activation staging prefetched one k step ahead, and the `up` epilogue as 8 B accesses), and `cf743ea`
+   took it 774.15 -> **732.08** (-5.4 %: the slab stride). The bank conflict is the *second* and larger single
+   item, not the whole delta; its isolated bench share is 8.438/8.654 -> 7.660/7.680 ms, and its own ablation
+   term fell 0.905 -> 0.418 ms. All three are byte-identical, and the individual shares do not compose
+   linearly (7.3 + 2.4 + 5.4 = 15.1 % against 11.9 % measured).
+2. **The `hyper_write` asymmetry did not lead to the bank conflict, and it is not a fact about this path.**
+   `hyper_write` holds `model_inject` (81.6 ms) and `model_record_finite` (19.8 ms) - **no hyper-connection
+   mixer at all**. `model_inject` is `hyper[idx] += block[idx] * weight` over 16,384 x 4 x 2,560 f32: no
+   weight matrix, no MMA, and the same 1.5 GB of traffic for both engines. So "same mixer, same data,
+   opposite verdicts" was a **family-boundary artefact**, the same class of error as conflating routed walk
+   with routed GEMM, and the 0.87x is not a lead. The bank conflict was found by ablating `ew_hyper_mma_bf16`
+   itself (`tools/bench/hyper_phases.cu`), not by comparing the two families.
+
+Also for the record: the mechanism was found by **counting, not profiling** - `ERR_NVGPUCTRPERM` still makes
+every counter unreadable to a lane, and the `no B fragment reads` ablation is what named it. The bank
+arithmetic then predicted the fix exactly (20 banks, eight disjoint four-bank windows), which is why the
+first attempt worked.
