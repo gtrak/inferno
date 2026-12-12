@@ -419,3 +419,66 @@ the wall, not a closed axis. Handed on as one lane with a budget, not started he
 needs no requantisation" but "the KLD arm has never been spent"). It is now measured and **affordable at
 +0.00017**. What holds it closed is the launch structure. And a −17 % family win is worth ~0 of wall at 262 k:
 report the wall beside the family for this family, always.
+
+## fp4 launched: 5 an entry -> **3**, byte-identical, KLD reproduced digit for digit — and 3 is a **wash**, so the win still needs the fourth launch removed (`8405546`)
+
+**What landed.** `moe_grouped_gemm_inplace_pair` stages both projections' weight strips through one `cp.async`
+group, multiplies each k tile's A fragment twice (2x the MACs against the bytes of one A read), and quantises
+`silu(gate) * up` in its **epilogue** — the value `moe_silu_quantize` used to read back out of a
+`2 * intermediate`-wide f32 plane that is now never written. The entry is three launches: the gathered
+activation quantiser, the pair, the down GEMM.
+
+| | before | after |
+|---|---:|---:|
+| launches per entry | 5 | **3** |
+| bench entry, engine shape (54.4 blocks, 7x30) | 0.3866 | **0.3625 ms (−6.2 %)** |
+| `moe_silu_quantize` device time, rank 3 | 67.41 | **0** |
+| byte-identity, 4 blocks / 3 experts / half-full last blocks / both terms | — | **0 of 122,880 product words, 0 of 15,360 code words, 0 of 3,840 scale words** |
+| **KLD** (control `0.05493 / 92.20 % / 0.00679` reproduced first) | 0.05510 | **0.05510 / 92.22 % / 0.00386** — identical, 0.00058 inside the bar |
+| digests, ×3 each | `3817c4a7752d9132` / `fcb9ded94cf95932` | **both** |
+| `ptxas` | 79 regs, 6,912 B static shared | **168 regs, 0 spills, 13,824 B** (2 blocks a SM = 27,648 B, rule 37 clear) |
+
+The fusion is therefore **arithmetic-neutral on this path** — the fp4x2 arm's own KLD digits, not a tolerance — and
+the bf16 default path is untouched (both digests held). The rung stays **available and gated**, `INFERNO_EXPERT_MMA`
+default off.
+
+**The finding that costs arms: the unit fixture was too weak and the engine caught it.** One expert in one block was
+byte-identical while **KLD came back 0.31191**: the epilogue wrote the fragment of every row in its 32-row block, and
+the rows past `rows_live` belong to the *next* block's expert, so two blocks raced on one tile. The fixture now spans
+the schedule's block structure — several blocks, several experts, the half-full last block — and the store is gated on
+the live row count, which is the f32 plane's own guard. A fusion fixture that does not contain the schedule's block
+structure cannot gate a fusion.
+
+**And 3 launches is a wash, priced rather than measured.** From this lane's own numbers: family ≈ 830.21 − 67.41
+(silu gone) − ~8 (pair faster) ≈ **755 ms**, launches +1,390 instead of +4,265, so the launch-gap term falls from
+503 ms to ~164 ms — wall ≈ 18,765 + 164 − 245 ≈ **−0.4 %**, i.e. nothing. **Labelled an estimate: the two 4-rank arms
+did not run** (see the GPU entry below). At 3 launches the arithmetic closes only if the launch price stays linear,
+and the recorded data has only two points on it.
+
+**The next change, named:** remove the **fourth** launch — `moe_quantize_gathered_f32` — by quantising the **token**
+rows once a slice and indexing the MMA's A fragments by token row (the int8 rung's `activation_rows` pattern:
+1,377 launches + ~93 of the 102.16 ms). That is the difference between −0.4 % and the 200–300 ms the axis was
+expected to be worth. It is a change to the A-load path, not to the epilogue, and it is not done.
+
+## The box lost GPU1 to a configuration the campaign had never run: a full-chunk walk, carve exactly full, then `driver_unknown_failure`
+
+`tools/longwall.sh` does **not** set `INFERNO_MICRO_BATCH`, so it does not by itself reproduce the recorded arms: that
+run took the whole 16,384-token chunk as one walk —
+
+```
+loaded: forward arena: 9,951,932,416 B at a 16384-token walk of a 16384-token chunk ... saturating: 690,909,184 B once
+loaded: forward open: 11,978,887,168 of 11,978,887,168 B carved     <- exactly full
+loaded: forward: driver_unknown_failure                            <- first full-chunk forward
+```
+
+— and `GPU1 (0000:06:00.0)` has been unreadable since ("Unable to determine the device handle for GPU1 ... Unknown
+Error", 6 polls a minute apart) while `lspci` still sees the device. GPUs 0/2/3 are healthy.
+
+**Consistent with the oversized walk taking the card down; not proven.** What would settle it: after recovery, run the
+same arm on GPU1 alone with the operator watching, first at `INFERNO_MICRO_BATCH=4096` (clean) and then without it.
+Until then: **every 4-rank arm must pass `INFERNO_MICRO_BATCH=4096`**, and a lane that sees `driver_unknown_failure`
+should assume the device may be gone and check `nvidia-smi` before blaming its kernel.
+
+The two arms this lane owed — `routed_ms` and the wall at chunk 16,384 / past 49,152 / `INFERNO_MICRO_BATCH=4096`,
+reported **with hop wait beside the wall** — are waiting on that recovery. No 3-rank substitute was run: three ranks
+share one 4-rank pipeline, so its family and wall are not the numbers the ledger holds.
