@@ -155,3 +155,9 @@ Read this before dispatching or executing work.
       - **precision per layer within a quality budget**: two-term fp4 is measured at 400 TF and 0.85 % error,
         and our KLD margin is 0.00053, so a per-layer allocation buys compute where it costs least quality.
     Do not pick one of these and call it "the thesis"; report which is being tested.
+
+36. **Never commit while another lane is measuring.** The harness fingerprints the tree; a commit from a second
+    lane voids the arm (`outcome=Void code=fingerprint-changed`). Tonight the split re-derivation's control arm
+    was voided by a concurrent kernel commit. Serialise: either the measuring lane has the tree to itself, or
+    the committing lane waits. This is the same class as "never build during a measurement" (rule 10) - the
+    measurement is a property of the whole tree, not of the process.
