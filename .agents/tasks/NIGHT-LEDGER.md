@@ -201,3 +201,30 @@ for the first time. Challengers to run with the identical command: `balanced` 12
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
+
+## Operator directive: knobs closed, kernels only
+
+All split / residency / placement / walk / scheduling work stops. The knob axes are refuted or withdrawn:
+
+| axis | verdict |
+|---|---|
+| placement (two-run, per-layer) | refuted - `moe` is not additive across sets (-33.5 % on one rank) |
+| residency (pinned DRAM tier) | refuted - monotone worse at 0/8/38 GiB; page cache is the best level |
+| partitioning (sequence-parallel) | refuted by arithmetic - bytes conserved, reduce 1,790 ms > family 1,552 ms |
+| scheduling (fill 47 % idle) | withdrawn by the operator |
+| split table | the only open knob, and it is worth <= 1 % unless a challenger beats 18,910.2 |
+
+Remaining work is the **kernel queue**, in measured-mass order (per chunk of 12 layers, rank 3):
+
+| family | ours | theirs | ratio | gap |
+|---|---:|---:|---:|---:|
+| QSA attention | 1,502-1,888 | 260 | 5.8-7.3x | -1,628 |
+| GDN | 971.6 (was 1,086) | 417 | 2.3x | -555 |
+| **hyper read** | **830.8** | **166** | **5.0x** | **-664** |
+| indexer | 863 | 297 | 2.9x | -566 |
+| routed experts | 994 | 651 | 1.5x | -343 |
+| QSA projections | 304 | 111 | 2.7x | -193 |
+
+**First target: `hyper read` (830.8 vs 166, 5.0x)** - and the lead is already inside our own tree:
+`hyper write` is **0.87x** theirs while `hyper read` is **5.0x** theirs. Same mixer, same data, opposite
+verdicts, so the read path does something the write path does not. Compare the two kernels directly.
