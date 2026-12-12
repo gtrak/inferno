@@ -1125,3 +1125,24 @@ the buffer two stages back. `ptxas`: **88 registers, 0 spills, 10,496 B smem**, 
 not to assume. Byte-identity is argued and unverified: the strips are copied verbatim and the MMA order
 is unchanged, so the expected gate is the digest pair, and the md5-on-out check below is the first thing
 to run on it.
+
+**The double buffer's first attempt is refuted at the build level, and the reason is worth keeping.** A
+16-byte `cp.async.cg` needs a **16-byte-aligned shared destination**, and `q8_mma_row = q8_mma_stage_k + 4
+= 36` is 4-byte aligned only: a stage into shared faults with `misaligned address` on the first launch
+(`ptxas` was clean - 88 registers, 0 spills, 10,496 B - so this is a runtime contract, not a compile one).
+The three ways out, priced:
+
+| fix | cost |
+|---|---|
+| 4-byte `cp.async.ca`, four per 16-byte strip | 8 copy instructions a thread a stage instead of 2, and the async overlap survives |
+| shared row stride 48 instead of 36 (16-byte aligned) | the eight rows a warp builds a fragment from land on `0,16,0,16,...` banks - the conflict the `+4` exists to avoid - and 1,536 extra shared bytes |
+| stage through registers (a synchronous copy one block ahead) | no overlap, because the load must complete before the store: this is the single-buffered schedule again |
+
+**Recorded so the next attempt starts at the 4-byte form.** The 16-byte one was written, compiled and
+faulted; nothing in this tree carries it.
+
+**One measured number from the attempt, and it is the K-32 rate isolated:** with the shipped
+single-buffered stage, `gemv_q8_rows_mma32_staged` on the qkv shape is **22.944 ms = 37.44 TFLOP/s =
+68.9 % of 54.33 TF**, against `gemv_q8_rows_mma_staged`'s **26.102 ms = 32.91 TF = 60.6 %** on the same
+binary (40 iterations each). **-12.1 %** at this shape, which is the -13.4 % the family arm saw, and
+**68.9 % of the instruction's own ceiling is a much healthier place than the 61.1 %** the K-16 tile holds.
