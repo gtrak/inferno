@@ -992,3 +992,46 @@ threads = the whole 65,536-entry register file. The orchestrator named two ways 
 
 So occupancy is reachable only by taking the dot matrix and/or the key tile *out* of the column blocks -
 which is the restructure, not a parameter. The numbers favour neither named route, and they now say why.
+
+## Arm 2a, measured: the K-32 rung on the GDN projections, -13.4 %, and it does not separate the two worlds
+
+The family arm with `INFERNO_DENSE_MMA=int8x32`, same shape as the control (`--past-tokens 0`, 162 lines,
+0 dropped):
+
+| | K-16 (control) | K-32 | delta |
+|---|---:|---:|---|
+| `gemv_q8_rows_mma_staged` / `gemv_q8_rows_mma32_staged` | 535.350 ms | **463.663 ms** | **-13.4 %** |
+| the quantiser `gemv_q8_quantize_rows_bf16` | 22.754 | 22.784 | 0 |
+| `gdn_prefill` (untouched, as it must be) | 421.636 | 380.373 | 0 (arm 1's win) |
+| **GDN family, rank 3** | **1,087.753** | **974.900** | **-10.3 %** |
+| projection TFLOP/s (12.44 TFLOP) | 23.2 | **26.8** = 49.4 % of 54.33, 12.2 % of 219.37 | |
+
+**-13.4 % against the recorded -12.6 %**, on the same kernel, so the rung behaves as documented and the
+family arm agrees with the isolated bench. Both `gdn_ms` figures are beside the recorded **1,086.3**:
+1,044.3 with arm 1 alone, **974.9 with arm 1 + this**.
+
+**And it is the third confirmation that the MMA is not the constraint.** Cutting the instruction count 4x
+bought 13 %, which is what `T = S + L/4` predicts when `S` is 83 %: `L` falls 369 -> 92 ms and `T` falls
+12.6 %. A kernel in which the MMA were the term would have moved ~75 %. **The other 83 % is still
+unlocated between DRAM and issue/staging, and this arm cannot tell them apart** - which is why the
+`dram__bytes_read` count below is the next action rather than another instruction-level arm.
+
+**Not captured: `dram__bytes_read`.** Attempted under `ncu --kernel-name gemv_q8_rows_mma_staged
+--launch-count 1 --metrics dram__bytes_read.sum,...` on the engine's first qkv launch (that is exactly the
+`k=2,560, n=10,240` shape), and the box was held by a co-tenant lane for 25 minutes straight - queued
+behind `tools/gpu-lock.sh` twice, `another lane held the GPU for 1500s` both times, and the fallback
+token-tile arm needs the same box. The command is written above so it is one invocation for whoever holds
+the lock next; the discriminator table in the previous section is unchanged.
+
+## Arm 2's open item, narrowed by the launch counts: b/a are the bf16 path, and out_proj is not in this family
+
+108 `gemv_q8_rows_mma_staged` launches for 36 layer-slices is **three** projections a slice (qkv, z, and
+one of the 48-wide pair), and 72 `gemv_bf16_rows_tiled` launches is **two** a slice - so `b` and `a` (n = 48,
+below the 64-row tile) take the plain bf16 GEMV, not the q8 tile. That is the earlier open item about
+`gemv_bf16_rows_tiled` answered: it is the two narrow gates, 13.6 ms for the pair.
+
+**Which leaves `out_proj` (6,144 -> 2,560) outside this family entirely.** The family closes to 1,087.8 ms
+with nothing missing, so out_proj is being attributed to whichever phase runs after `gdnBlock` returns -
+1.16 TFLOP if it is row-sharded a quarter per rank, i.e. **tens of milliseconds the GDN family figure does
+not contain**. Anyone comparing GDN's 1,086 against basalt's 417 should know the number is a floor for
+that reason too. Confirming it is a one-line grep of the phase seam around `gdnBlock`'s return, not an arm.
