@@ -1035,3 +1035,45 @@ with nothing missing, so out_proj is being attributed to whichever phase runs af
 1.16 TFLOP if it is row-sharded a quarter per rank, i.e. **tens of milliseconds the GDN family figure does
 not contain**. Anyone comparing GDN's 1,086 against basalt's 417 should know the number is a floor for
 that reason too. Confirming it is a one-line grep of the phase seam around `gdnBlock`'s return, not an arm.
+
+## Arm 2's discriminator, resolved without the counter: the projections are **not** DRAM-bound
+
+`ncu` **cannot be used on this box**: `ERR_NVGPUCTRPERM` - the user has no permission for GPU
+performance counters (`/usr/local/cuda-13.2/bin/ncu` exists, 2699 B wrapper; the driver refuses the
+counters). `dram__bytes_read` is therefore not capturable by a lane, and getting it needs an
+operator-side setting rather than an arm.
+
+**The isolated timing answers the same question, and sharply.** `tools/bench/gemv_qkv_shape.cu` (new,
+one shape, no checkpoint) launches exactly `in_proj_qkv` - `k 2,560, n 10,240, 16,384 token rows, grid
+160 x 256, 128 threads` - and times it under the lock:
+
+| | value |
+|---|---:|
+| one qkv launch, two runs | **25.909 / 25.815 ms** |
+| achieved | **33.2 TFLOP/s = 61.1 % of 54.33 TF** (`m8n8k16 s8`, its own instruction) |
+| **the launch's whole operand traffic at one block per 64x64 output tile** | 40,960 blocks x 368,640 B = **15.1 GB** |
+| **that traffic at 448 GB/s** | **33.7 ms** |
+
+**The launch measures 25.9 ms against a 33.7 ms all-DRAM floor - 23 % *below* it - so it is not reading
+those 15.1 GB from DRAM.** The weights (26 MB) and the activation plane's 42 MB are being served by the
+32 MB L2 across the 256 token tiles: the x-fastest dispatch makes the whole weight sweep one token tile's
+working set, and a token tile's 160 blocks read the *same* 163,840 B of activations. **World two:
+compute/staging-bound at the instruction it issues.** The 219 GB / 489 ms reading is refuted, and so is
+the fallback token-tile arm's premise: the reuse it would buy is already being taken from L2.
+
+**Two consequences, both priced.**
+
+1. **The K-32 flip is the arm this world implies, and it is already measured** (`Arm 2a` above): -13.4 %
+   on the kernel, -10.3 % on the family. The staged double buffer the K-32 lane names ("one 32-deep
+   single-buffered stage, two barriers a block") is the next piece, and it is now the *only* piece with
+   headroom: at 61 % of 54.33 TF isolated, the remaining 39 % is staging and barriers by elimination.
+2. **The engine pays 30 % for context that the isolated kernel does not.** The same kernel is
+   **23.2 TF inside the forward against 33.2 TF standalone** - 535 ms where 371 ms would do, i.e. **~165 ms
+   of the GDN family is L2 the forward does not get.** Nothing about the kernel changes between the two;
+   what changes is that 108 other launches sit between the projection calls. This is a *scheduling*
+   question (do the four input projections for a slice run back to back, and do they run before or after
+   the GDN kernels that stream 2.4 GB through the same L2?), and it is host-side, hence byte-identical.
+
+**The order this puts the work in** (kernel claims, all upstreamable, none of them the differentiator):
+engine context (-165 ms, cheapest, no kernel change) -> K-32 (-72 ms, built, gated) -> staged double
+buffer (the last 39 % of the instruction's own rate).
