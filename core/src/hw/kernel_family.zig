@@ -418,6 +418,57 @@ pub const Table = struct {
                 self.untimed,
             },
         );
+        self.printNames();
+    }
+
+    /// One line per kernel name inside a family: the device milliseconds and the
+    /// launch count that family is made of.
+    ///
+    /// The family columns say *which* family a layer's device time went to and
+    /// the seam table in the task doc says which kernels a family holds, but a
+    /// family of six kernels is not actionable until the split inside it is
+    /// printed - `gdn` holds four input projections beside `gdn_prefill`, and a
+    /// kernel target chosen from the family total can therefore be aimed at the
+    /// smaller half. The names are recorded by `noteName` on every recorded
+    /// launch already; this is the readout of that record, printed once with the
+    /// table and only when the table is on.
+    fn printNames(self: *const Table) void {
+        assert(self.printed);
+        assert(!self.recording);
+
+        var slot: usize = 0;
+        while (slot < family_count) : (slot += 1) {
+            const count = self.name_counts[slot];
+            assert(count <= names_per_family);
+            var index: u8 = 0;
+            while (index < count) : (index += 1) {
+                const entry = self.names[slot][index];
+                if (entry.launches == 0) continue;
+                std.debug.print(
+                    "layer cost kernel rank={d} family={s} name={s} " ++
+                        "launches={d} device_ms={d:.3}\n",
+                    .{
+                        self.rank,
+                        @tagName(@as(Family, @enumFromInt(slot))),
+                        std.mem.span(entry.name),
+                        entry.launches,
+                        @as(f64, @floatFromInt(entry.ns)) / 1e6,
+                    },
+                );
+            }
+            if (self.name_other_launches[slot] > 0) {
+                std.debug.print(
+                    "layer cost kernel rank={d} family={s} name=other " ++
+                        "launches={d} device_ms={d:.3}\n",
+                    .{
+                        self.rank,
+                        @tagName(@as(Family, @enumFromInt(slot))),
+                        self.name_other_launches[slot],
+                        @as(f64, @floatFromInt(self.name_other_ns[slot])) / 1e6,
+                    },
+                );
+            }
+        }
     }
 
     /// Nanoseconds one family cost this rank over every row, for the footer.
