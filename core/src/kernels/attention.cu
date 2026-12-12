@@ -833,6 +833,18 @@ extern "C" __global__ void indexer_pool_blocks(
 /// wrong reading - which is what the hot-address arm is for.
 constexpr int indexer_rows_per_cta = 4;
 
+/// Index heads the kernel unrolls for. The checkpoint runs four
+/// (`indexer_n_heads` in the config); the reference fixture model runs fewer,
+/// which is why the loop bound is the runtime `index_heads` and not this
+/// constant. Hardcoding `head < 4` was a real bug: it summed heads that do not
+/// exist and moved 2 of 70 selections against the HF golden, **and the digest
+/// pair could not see it** because the checkpoint always has four. The fixture
+/// shape is the only test that covers it.
+constexpr int indexer_heads_max = 4;
+
+static_assert(indexer_rows_per_cta > 0, "a CTA scores at least one row");
+static_assert(indexer_heads_max > 0, "a query has at least one index head");
+
 // `index_heads * 32` = 128 threads, eight CTAs a SM. Without the second bound
 // ptxas spent 138 registers, which is three CTAs and twelve warps of the SM's
 // 48 - occupancy bought back here for exactly the reason rule 37 gives, and the
@@ -864,11 +876,21 @@ extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
     for (int local = first + warp; local < last; local += warps) {
         const int block = first_block + local;
         const __nv_bfloat16* key = pooled + static_cast<long long>(block) * index_dim;
-        float partial[indexer_rows_per_cta][4];
+        // `index_heads` is a **runtime** bound and it is not always 4: the
+        // reference fixture model runs fewer heads than the checkpoint. The
+        // unrolled passes are therefore gated on loop-invariant predicates,
+        // which ptxas hoists out of the dim loop, so the four-head production
+        // shape pays nothing for the generality. Hardcoding `head < 4` here was
+        // a real bug - it summed heads that do not exist and moved 2 of 70
+        // selections against the HF golden, which the digest pair could not see
+        // because the checkpoint always has four.
+        const bool head_live[indexer_heads_max] = {
+            index_heads > 0, index_heads > 1, index_heads > 2, index_heads > 3};
+        float partial[indexer_rows_per_cta][indexer_heads_max];
 #pragma unroll
         for (int row = 0; row < indexer_rows_per_cta; ++row) {
 #pragma unroll
-            for (int head = 0; head < 4; ++head) {
+            for (int head = 0; head < indexer_heads_max; ++head) {
                 partial[row][head] = 0.0f;
             }
         }
@@ -880,30 +902,34 @@ extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
             const float2 b = load_bf16_pair(key, dim);
             if (dim + 1 < index_dim) {
 #pragma unroll
-                for (int head = 0; head < 4; ++head) {
+                for (int head = 0; head < indexer_heads_max; ++head) {
+                    if (head_live[head]) {
 #pragma unroll
-                    for (int row = 0; row < indexer_rows_per_cta; ++row) {
-                        if (row0 + row < rows) {
-                            const __nv_bfloat16* query = queries +
-                                (static_cast<long long>(row0 + row) * index_heads +
-                                 head) * index_dim;
-                            const float2 a = load_bf16_pair(query, dim);
-                            partial[row][head] += a.x * b.x + a.y * b.y;
+                        for (int row = 0; row < indexer_rows_per_cta; ++row) {
+                            if (row0 + row < rows) {
+                                const __nv_bfloat16* query = queries +
+                                    (static_cast<long long>(row0 + row) *
+                                     index_heads + head) * index_dim;
+                                const float2 a = load_bf16_pair(query, dim);
+                                partial[row][head] += a.x * b.x + a.y * b.y;
+                            }
                         }
                     }
                 }
             } else {
                 const float key_value = __bfloat162float(key[dim]);
 #pragma unroll
-                for (int head = 0; head < 4; ++head) {
+                for (int head = 0; head < indexer_heads_max; ++head) {
+                    if (head_live[head]) {
 #pragma unroll
-                    for (int row = 0; row < indexer_rows_per_cta; ++row) {
-                        if (row0 + row < rows) {
-                            const __nv_bfloat16* query = queries +
-                                (static_cast<long long>(row0 + row) * index_heads +
-                                 head) * index_dim;
-                            partial[row][head] +=
-                                __bfloat162float(query[dim]) * key_value;
+                        for (int row = 0; row < indexer_rows_per_cta; ++row) {
+                            if (row0 + row < rows) {
+                                const __nv_bfloat16* query = queries +
+                                    (static_cast<long long>(row0 + row) *
+                                     index_heads + head) * index_dim;
+                                partial[row][head] +=
+                                    __bfloat162float(query[dim]) * key_value;
+                            }
                         }
                     }
                 }
@@ -918,7 +944,10 @@ extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
             // scaled total: the shipped expression, one row at a time.
             float total = 0.0f;
 #pragma unroll
-            for (int head = 0; head < 4; ++head) {
+            for (int head = 0; head < indexer_heads_max; ++head) {
+                if (!head_live[head]) {
+                    continue;
+                }
                 const float dot = warp_sum(partial[row][head]);
                 total += dot > 0.0f ? dot : 0.0f;
             }

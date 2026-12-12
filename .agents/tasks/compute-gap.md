@@ -1458,7 +1458,7 @@ measured `hyper_read` 732.08, i.e. **0.5 %**. The bench is the quotable instrume
 
 `tools/bench/hyper_phases.cu` reproduces the forward to **0.2 %**: `base` 8.640 ms a launch against the
 measured `hyper_read` 830.8 / 96 = 8.654, and after the tile work `shipped` 7.666 against 732.08 / 96 = 7.626,
-0.5 %. `tools/bench/indexer_scores_shape.cu` does the same for the indexer: 4.572 ms against 455.01 / 192 /
+0.5 %. `tools/bench/indexer_scores_shape.cu` does the same for the indexer: 4.572 ms against 465.53 / 192 /
 (14,336/16,384) = 4.0 ms, ~1 %. **Both turn every hypothesis into a 100-launch isolated arm instead of a
 6-sample wall**, and both were built *before* an arm was spent. The pattern to copy: include the kernel's own
 `.cu`, call the real kernel for the reference row, write a templated copy whose default arm must reproduce it
@@ -1467,7 +1467,7 @@ from an instruction story. The hyper numbers this instrument settled: 327.7 MB c
 (**1,024×**), the four-bucket split summing to 830.8, and the M=32 refutation — whose sentence is the whole
 arm: **the slab saved 0.39 ms and the halved warp pool cost 2.48 ms.**
 
-## indexer: 861.60 → 555.65 ms (−35.5 %), byte-identical, and the family is ONE mechanism
+## indexer: 861.60 → 566.39 ms (−34.3 %), byte-identical, and the family is ONE mechanism
 
 Same method, shape of record (chunk 16,384, context 262,144, walk 4,096, **past 49,152**, rank 3), 6 samples +
 12 warm-up, 0 dropped, no void. Control: `indexer_ms` **861.60** against the recorded **863.3**, 0.2 %.
@@ -1491,7 +1491,7 @@ launches = 3 indexed layers × 4 slices × 16 row chunks × 1 group — against 
 | compulsory key bytes | 50 MB → ~3,600× |
 | issued intensity | 4 FLOP/B; ridge 124 at HBM, 9.9 at FFMA+L2 |
 | measured, before | 760.58 ms = **0.949 TF, 4.1 % of the FFMA peak** |
-| measured, after | 455.01 ms = **1.586 TF, 6.8 % of the FFMA peak** |
+| measured, after | 465.53 ms = **1.550 TF, 6.65 % of the FFMA peak** |
 
 **The intensity said memory-bound and the intensity was wrong.** The bench's hot-address arm — every block
 reading one key address, same instructions, same store — changed **−0.7 %**. The 1.1 GB of issued key reads a
@@ -1519,13 +1519,13 @@ spent**.
 
 | | before | after |
 |---|---:|---:|
-| `indexer_block_scores`, 192 launches | **760.58** | **455.01** (−40.2 %) |
-| `indexer_ms`, rank 3 | **861.60** | **555.65** (**−35.5 %**) |
-| achieved TF | 0.949 | **1.586** |
+| `indexer_block_scores`, 192 launches | **760.58** | **465.53** (−38.8 %) |
+| `indexer_ms`, rank 3 | **861.60** | **566.39** (**−35.5 %**) |
+| achieved TF | 0.949 | **1.550** |
 | `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
 | digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
-| wall | 19,355.08 | **18,814.59** (**−2.79 %**, p10 18,799.7 / p90 18,835.7) |
-| family against theirs | 2.9× | **1.87×** |
+| wall | 19,355.08 | **18,831.10** (**−2.79 %**, p10 18,799.7 / p90 18,835.7) |
+| family against theirs | 2.9× | **1.91×** |
 
 **The occupancy sweep, and why rule 37 does not bite here.** First cut was 138 registers — 3 CTAs a SM, twelve
 warps of 48 — and bounding it was the first thing the edit did. But the sweep says the trade is flat: 2 rows at
@@ -1544,3 +1544,22 @@ scores feed the selection, so **a moved selection is arithmetic even when the sc
 arm owes **KLD ≤ 0.05568** with this file's control (0.05493 / 92.20 % / 0.00679), and the bench already prices
 its ceiling: with the reduction removed the 4-row arm runs **2.719 → 1.526 ms**, i.e. ~2.8× on the kernel and
 ~590 ms of the family. **That is the next arm and it is the largest single number on this board.**
+
+### The bug the digest pair could not see, and the test that could
+
+The first cut of the reuse change hardcoded `head < 4` in the inner loops and dropped the runtime
+`index_heads` bound. **The checkpoint has `indexer_n_heads` 4, so both digests held** — `fcb9ded94cf95932` and
+`3817c4a7752d9132`, twice each — while the kernel was summing index heads that do not exist. It was caught by
+`zig build test-attn-ew`'s fixture-shaped gate, which runs a *smaller* head count:
+
+```
+layer2/attn/indexer/selected   entries 108, selected 70, set_difference 2, list_order 20
+expected 0, found 2
+```
+
+The fix gates the unrolled passes on loop-invariant predicates (`head_live[]`, hoisted out of the dim loop by
+ptxas, so four heads pay nothing for the generality) and costs **2.3 %** of the win: `indexer_block_scores`
+465.53 vs the buggy 455.01, `indexer_ms` 566.39 vs 555.65. **Recorded because it is a general lesson: a digest
+pair is a statement about one checkpoint's shape.** Where a change replaces a runtime shape constant with a
+compile-time one, the digest is not the gate; the fixture-shaped test is, and this is the third time tonight a
+gate that could not see the failure was the one being trusted.

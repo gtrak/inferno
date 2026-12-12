@@ -137,6 +137,11 @@ const select_threads: u32 = 1024;
 /// heads is -18.1 %, eight rows on top of that -26.4 %, sixteen -22.4 %.
 const indexer_rows_per_cta: u32 = 4;
 
+/// Index heads `indexer_block_scores` unrolls for, mirrored from `attention.cu`.
+/// The loop bound inside the kernel is the runtime `index_heads`; this is the
+/// compile-time ceiling the unrolling needs.
+const indexer_heads_max: u32 = 4;
+
 /// Selected slots the decode kernel holds in shared memory.
 const selected_slots_max: u32 = 2064;
 
@@ -890,6 +895,9 @@ pub const Attention = struct {
         assert(args.shapes.index_dim > 0);
 
         const shapes = args.shapes;
+        // The kernel unrolls `indexer_heads_max` passes and masks them against
+        // this runtime bound, so a shape above it would silently drop heads.
+        assert(shapes.index_heads <= indexer_heads_max);
         var queries = args.queries;
         var pooled = args.pooled;
         var scores = args.scores;

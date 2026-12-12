@@ -273,19 +273,19 @@ every counter unreadable to a lane, and the `no B fragment reads` ablation is wh
 arithmetic then predicted the fix exactly (20 banks, eight disjoint four-bank windows), which is why the
 first attempt worked.
 
-## indexer: 861.60 → 555.65 ms (−35.5 %), byte-identical — the key was re-read once per head *and* once per row
+## indexer: 861.60 → 566.39 ms (−34.3 %), byte-identical — the key was re-read once per head *and* once per row
 
 **`824022f`'s WIP is now gated.** Nothing in it was believed until the pair below held; both do.
 
 | | before | after |
 |---|---:|---:|
-| `indexer_block_scores`, 192 launches | 760.58 | **455.01** (−40.2 %) |
-| **`indexer_ms`, rank 3** | **861.60** (recorded 863.3) | **555.65** (−35.5 %) |
-| achieved TF (721.5 GFLOP/rank-chunk) | 0.949 = 4.1 % of the 23.3 TF FFMA peak | **1.586 = 6.8 %** |
+| `indexer_block_scores`, 192 launches | 760.58 | **465.53** (−38.8 %) |
+| **`indexer_ms`, rank 3** | **861.60** (recorded 863.3) | **566.39** (−34.3 %) |
+| achieved TF (721.5 GFLOP/rank-chunk) | 0.949 = 4.1 % of the 23.3 TF FFMA peak | **1.550 = 6.8 %** |
 | `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
 | digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
-| wall | 19,355.08 | **18,814.59** (−2.79 %) |
-| family vs theirs | 2.9× | **1.87×** |
+| wall | 19,355.08 | **18,831.10** (−2.71 %) |
+| family vs theirs | 2.9× | **1.91×** |
 
 **The family is one mechanism**: `indexer_block_scores` was 88.3 % of it (projections 7.9 %, `group_topk` 3.2 %).
 
