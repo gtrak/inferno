@@ -169,11 +169,14 @@ fn ownedLayers(mode: placement.DenseMode, rank: u32) placement.LayerRange {
 /// `[first, first + count)` set. It is `exec.scopeMask`'s arithmetic, restated
 /// here because the report is what compares against it, and a bit that leaks in
 /// from outside the scope would make every stage's `all_finite` false.
+///
+/// Run 0 covers the whole scope for every split that ships: a two-run scope
+/// needs a bit per run and is refused here rather than reported as non-finite.
 fn scopeMask(scope: state_module.Scope) u64 {
-    assert(scope.count > 0);
-    assert(scope.first + scope.count < 64);
+    assert(scope.count() > 0);
+    assert(scope.set.runs[1].count == 0);
 
-    return ((@as(u64, 1) << @intCast(scope.count)) - 1) << @intCast(scope.first);
+    return ((@as(u64, 1) << @intCast(scope.count())) - 1) << @intCast(scope.first());
 }
 
 /// Whether `rank` is the rank that owns the model's tail — `lm_head` and the
@@ -2484,12 +2487,13 @@ pub const Model = struct {
             };
         }
         const range = placement.layersOf(self.rank);
-        if (self.exec_model.state.scope.first != range.first or
-            self.exec_model.state.scope.count != range.count)
-        {
+        // The scope is the placement's own spelling of this rank's layers, with
+        // no second run: `layersOf` names the first run, and the split's tables
+        // still place one contiguous run a rank.
+        if (!self.exec_model.state.scope.set.isSingleRun(range)) {
             return BindError.WrongShape;
         } else {
-            assert(self.exec_model.state.scope.first == range.first);
+            assert(self.exec_model.state.scope.set.isSingleRun(range));
         }
         try self.exec_model.attachStage(.{
             .legs = legs,
@@ -3164,8 +3168,9 @@ pub const Model = struct {
             // GDN recurrent states, against the whole schedule's 12 and 36).
             // **Why a contiguous range:** the placement reserves KV and state as
             // a contiguous tail of the arena and the carve spends it in plan
-            // order, so the scope must be the same half-open interval.
-            .{ .first = range.first, .count = range.count },
+            // order, so the scope must be the same half-open interval. Run 1 is
+            // empty here, so the set is that interval and nothing else.
+            .{ .set = placement.layerSetOf(range) },
             // The hop ring the reservation paid for. The state must be carved for
             // the same depth the gates run at, because the slot index is one
             // arithmetic on both sides of every edge.
@@ -3178,8 +3183,8 @@ pub const Model = struct {
         // tables print it; a layer split's four models then print four.
         self.exec_model.rank = self.rank;
         self.forward_ready = true;
-        assert(self.exec_model.state.scope.count == range.count);
-        assert(self.exec_model.state.scope.first == range.first);
+        assert(self.exec_model.state.scope.set.isSingleRun(range));
+        assert(self.exec_model.state.scope.set.runs[1].count == 0);
     }
 
     /// Frees the buffers and the kernel module. The arena belongs to the load
@@ -7374,7 +7379,7 @@ pub const Model = struct {
             // The layers **this rank walked**: the whole model for every mode
             // but a layer split, whose stage reports its own range and whose
             // finiteness mask is its own scope's.
-            .layers = self.exec_model.state.scope.count,
+            .layers = self.exec_model.state.scope.count(),
             .next_token = next_token,
             .next_value = next_value,
             .layer_finite = bits,
@@ -7419,7 +7424,7 @@ pub const Model = struct {
             .handoff_ns = self.exec_model.timings.handoff_ns - handoff_before,
             .hop_wait_ns = self.exec_model.timings.hop_wait_ns - hop_wait_before,
         };
-        assert(report.layers == self.exec_model.state.scope.count);
+        assert(report.layers == self.exec_model.state.scope.count());
         assert(report.tokens == tokens);
     }
 
@@ -7455,12 +7460,8 @@ pub const Model = struct {
     ) void {
         assert(cost.enabled);
         assert(tokens > 0);
-        const first = self.exec_model.state.scope.first;
-        const count = self.exec_model.state.scope.count;
-        assert(count > 0 and first + count <= placement.layer_count);
-        var layer: u32 = @intCast(first);
-        const last: u32 = @intCast(first + count);
-        while (layer < last) : (layer += 1) {
+        var owned: [placement.layer_count]u32 = undefined;
+        for (self.exec_model.state.scope.layers(&owned)) |layer| {
             self.printLayerCostRow(cost, tier, provider, tokens, layer);
         }
     }
@@ -7558,14 +7559,13 @@ pub const Model = struct {
     ) void {
         assert(cost.enabled);
         assert(tokens > 0);
-        const first = self.exec_model.state.scope.first;
-        const count = self.exec_model.state.scope.count;
-        assert(count > 0);
+        const first = self.exec_model.state.scope.first();
+        assert(self.exec_model.state.scope.count() > 0);
+        var owned: [placement.layer_count]u32 = undefined;
         var total: u64 = 0;
         var moe: u64 = 0;
         var attention: u64 = 0;
-        var layer = first;
-        while (layer < first + count) : (layer += 1) {
+        for (self.exec_model.state.scope.layers(&owned)) |layer| {
             total += cost.total_ns[layer];
             moe += cost.moe_ns[layer];
             attention += cost.attention_ns[layer];
@@ -7575,7 +7575,7 @@ pub const Model = struct {
         // `forwardSlice` laps `embed_ns` across the embedding gather *or* the
         // residual receive, so on an interior stage that lap already contains
         // the hop and adding both counts it twice (it did: rank 2's footer read
-        // `hop 4,024` and `embed 4,024` for one receive). `scope.first != 0` is
+        // `hop 4,024` and `embed 4,024` for one receive). `scope.first() != 0` is
         // the identical test `stageIsFirst` makes, spelled here because the
         // stage is not attached on every deployment.
         const hop_inside_embed = first != 0;
@@ -7598,7 +7598,7 @@ pub const Model = struct {
                 "wall_ms={d:.2}\n",
             .{
                 self.rank,
-                count,
+                self.exec_model.state.scope.count(),
                 cost.slices,
                 @as(f64, @floatFromInt(total)) / 1e6,
                 @as(f64, @floatFromInt(moe)) / 1e6,
@@ -13644,7 +13644,7 @@ test "the state grid holds at every context, not at two endpoints" {
                 record.micro_batch_tokens,
                 bound,
                 layout,
-                .{ .first = 0, .count = placement.layer_count },
+                .{ .set = placement.layerSetOf(placement.whole_range) },
                 // One slot: this grid is the deployment's own reservation, and
                 // the hop ring is a layer split's (its own test covers it).
                 record.hop_depth,
