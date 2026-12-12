@@ -161,3 +161,12 @@ Read this before dispatching or executing work.
     was voided by a concurrent kernel commit. Serialise: either the measuring lane has the tree to itself, or
     the committing lane waits. This is the same class as "never build during a measurement" (rule 10) - the
     measurement is a property of the whole tree, not of the process.
+
+37. **On this box the tensor pipe needs 2 resident blocks per SM; one block cannot sustain it, whatever its ILP.**
+    Two independent kernels proved it the same night by the same experiment: attention `M=32` (+17 %, chains 2 -> 4
+    and still slower) and hyper `hm_tokens` 16 -> 32 (+22.7 %, weight slab -21 % and MMA x2.8). In both cases the
+    larger tile raised per-block work, pushed shared memory past the 2-block threshold, and the tensor-pipe bucket
+    *grew* - so the second block was what kept the pipe fed. Before trading occupancy for a larger tile, price it:
+    `smem x 2 <= 102,400 B` and `regs x threads x 2 <= 65,536` are the constraints, and a tile that breaks either
+    loses more than the traffic it saves. This is why every "shape bigger" arm tonight failed and every
+    "stride/alignment/occupancy preserved" arm won.
