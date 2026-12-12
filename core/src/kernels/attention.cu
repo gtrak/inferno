@@ -942,13 +942,27 @@ extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
             }
             // Ascending head order, `relu` per head, then the same clamp on the
             // scaled total: the shipped expression, one row at a time.
+            // `warp_sum_to_lane0`, not `warp_sum`: the score is consumed by
+            // lane 0 alone, so the broadcast back to all 32 lanes is a dead
+            // shuffle. It is a **layout** change and not an arithmetic one -
+            // lane 0's value after the five `SHFL.DOWN` stages is the total,
+            // and the broadcast only copies it - so the gate is the digest pair.
+            //
+            // Counted in the SASS before the edit: six `<SHFL>` a reduction,
+            // `DOWN` at 0x10/0x8/0x4/0x2/0x1 followed by one `IDX`, and **all
+            // five DOWN stages are live** because `lane_dim` spreads the 128
+            // dims over every lane (lane L owns `2L, 2L+1, 64+2L, 64+2L+1`).
+            // Five stages is therefore the floor for a 32-lane float sum, and a
+            // form that reduced inside a quad - the obvious 2-shuffle idea -
+            // would change which dims each lane sums, i.e. the rounding. That
+            // one owes KLD and this one does not.
             float total = 0.0f;
 #pragma unroll
             for (int head = 0; head < indexer_heads_max; ++head) {
                 if (!head_live[head]) {
                     continue;
                 }
-                const float dot = warp_sum(partial[row][head]);
+                const float dot = warp_sum_to_lane0(partial[row][head]);
                 total += dot > 0.0f ? dot : 0.0f;
             }
             const float scaled = total * scale;

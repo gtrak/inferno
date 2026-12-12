@@ -1467,7 +1467,7 @@ from an instruction story. The hyper numbers this instrument settled: 327.7 MB c
 (**1,024×**), the four-bucket split summing to 830.8, and the M=32 refutation — whose sentence is the whole
 arm: **the slab saved 0.39 ms and the halved warp pool cost 2.48 ms.**
 
-## indexer: 861.60 → 566.39 ms (−34.3 %), byte-identical, and the family is ONE mechanism
+## indexer, arm 1 of 2: 861.60 → 566.39 ms (−34.3 %), byte-identical — key reuse, and the family is ONE mechanism
 
 Same method, shape of record (chunk 16,384, context 262,144, walk 4,096, **past 49,152**, rank 3), 6 samples +
 12 warm-up, 0 dropped, no void. Control: `indexer_ms` **861.60** against the recorded **863.3**, 0.2 %.
@@ -1563,3 +1563,80 @@ ptxas, so four heads pay nothing for the generality) and costs **2.3 %** of the 
 pair is a statement about one checkpoint's shape.** Where a change replaces a runtime shape constant with a
 compile-time one, the digest is not the gate; the fixture-shaped test is, and this is the third time tonight a
 gate that could not see the failure was the one being trusted.
+
+## indexer, arm 2 of 2: the dead broadcast, 566.39 → 527.32 ms (−6.9 %) — counted before it was built
+
+The reduction owns 45.9 % of `indexer_block_scores`, so it was the next target. **The count decided the gate
+before the edit, and the count refuted the hypothesis it was given.**
+
+### The count: six shuffles a reduction, five of them live
+
+SASS of the shipped kernel, `cuobjdump -sass | grep SHFL`:
+
+```
+SHFL.DOWN PT, R24, R36, 0x10, 0x1f     <- stage 16
+SHFL.DOWN PT, R24, R20, 0x8,  0x1f     <- stage 8
+SHFL.DOWN PT, R24, R24, 0x4,  0x1f     <- stage 4
+SHFL.DOWN PT, R24, R24, 0x2,  0x1f     <- stage 2
+SHFL.DOWN PT, R24, R24, 0x1,  0x1f     <- stage 1
+SHFL.IDX  PT, R24, R24, RZ,   0x1f     <- the broadcast
+```
+
+**All five `DOWN` stages are live, and the broadcast is the only dead one**, because the partials are *not*
+held by four lanes. `lane_dim(pass, lane) = pass * 64 + lane * 2` over `index_dim` 128 in two passes gives lane
+L the dims `{2L, 2L+1, 64+2L, 64+2L+1}` — 32 lanes × 4 dims = 128, every lane live. **Five stages is the floor
+for a 32-lane float sum**, and the two-shuffle form (a reduction inside a quad) is not a shorter reduction of
+the same partials: it is a different *partition of the contraction*, so lane L would sum different dims and the
+rounding would move. That is arithmetic. The broadcast is not.
+
+### Arm 2, shipped: `warp_sum` → `warp_sum_to_lane0`
+
+The score is consumed by lane 0 alone (`if (lane == 0) scores[...] = ...`), so the broadcast back to all 32
+lanes is a dead shuffle. `warp_sum_to_lane0` already existed in this file for the decode kernel, with the same
+five stages; lane 0's value is bit-identical.
+
+| | arm 1 | **arm 2** | vs control |
+|---|---:|---:|---:|
+| static `<SHFL>` in the kernel | 192 | **160 (−16.7 %)** | |
+| static `<FADD>` | 188 | 172 | |
+| `indexer_block_scores`, 192 launches | 465.53 | **426.79** (−8.3 %) | **760.58 → 426.79, −43.9 %** |
+| **`indexer_ms`, rank 3** | 566.39 | **527.32** (−6.9 %) | **861.60 → 527.32, −38.8 %** |
+| achieved TF (721.5 GFLOP/rank-chunk) | 1.550 | **1.690** | **7.25 % of the 23.3 TF FFMA peak** |
+| `ptxas` | 47 regs, 0 spills | **47 regs, 0 spills** | |
+| gate | digest pair ×2 | **digest pair ×2** | **no KLD owed** |
+| wall | 18,831.10 | **18,777.30** (p10 18,763.9 / p90 18,806.0) | **19,355.08 → 18,777.30, −2.99 %** |
+| family vs theirs | 1.91× | **1.78×** | |
+
+**The 8.3 % is more than 16.7 % of the shuffle count predicts**, which says the broadcast was the expensive
+one: a `SHFL.IDX` result feeds the store immediately, so its latency is exposed, where a `SHFL.DOWN` stage sits
+behind the next one.
+
+### The form that was NOT built, and the gate collision that blocks it
+
+A quad reduction — 4 lanes a dot, 2 stages instead of 5 — is **2.5× fewer shuffles a dot**, and the remaining
+bucket is ~175 ms of 426.79 (41 %). It is not built, for two reasons and the second is not mine to decide:
+
+1. It reassigns which dims each lane sums, so it is **arithmetic** and owes **KLD ≤ 0.05568** against the
+   control `0.05493 / 92.20 % / 0.00679`.
+2. **It collides with a correctness gate that is exact by design.** `zig build test-attn-ew` asserts
+   `layer2/attn/indexer/selected … set_difference == 0` against the fp32 reference *and*
+   `indexer selection vs fp32 transcription … list_order 0`. A ~1e-7 relative move in the scores reorders ties
+   in `select_key`'s packed `(score bits, block index)`, so those gates would go red — and they are the gates
+   that caught `824022f`'s hardcoded head count. **Whether the indexer's fixture selection gates become
+   tolerance-based or KLD-gated is a policy change to a correctness gate, and it needs the orchestrator.**
+
+So the honest position: 38.8 % is landed and byte-identical; the last ~175 ms of the reduction is available only
+by spending quality margin *and* re-specifying an exact gate, and the two must be decided together.
+
+### Three reusable facts from this family
+
+1. **The indexer is ONE mechanism (88.3 %) — the hidden-second-mechanism pattern is 3-for-4, not 4-for-4.**
+   `gdn_ms` hid 51.3 % of projections, `hyper read` hid a 1,024× amplification inside one bucket, and the
+   indexer's `block_scores` is 88.3 % of its own family with nothing behind it. Checking still costs one
+   family arm and is still worth it; it no longer pays to assume.
+2. **Intensity said memory-bound and the hot-address arm refuted it at −0.7 %.** 4 FLOP/B issued, 180 GB of
+   key reads, a ridge of 124 — and pointing every block at one key address changed nothing measurable. The
+   kernel is reduction-bound. **An arithmetic-intensity roofline is a hypothesis, not a floor.**
+3. **Rule 37 does not bite on a shuffle-latency-bound kernel.** 2/4/8 rows at 12/10/8/6 CTAs a SM are within
+   2 %, because there is no tensor pipe to keep fed and the shuffle pipe saturates per warp. The two-block rule
+   is a statement about a pipe, not about tiles — the scope qualification now in `AGENTS.md`.
