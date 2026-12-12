@@ -30,6 +30,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <cuda_bf16.h>
@@ -62,17 +64,46 @@ int8_t *g_plane = nullptr;
 float *g_plane_scale = nullptr;
 __nv_bfloat16 *g_y = nullptr;
 
+bool g_wide = false;
+// Token rows the launch runs over: the engine walks a 16,384-token chunk in
+// 4,096-token slices, so the slice size is a variable this bench can hold fixed
+// or move, which is what tells a slice effect from an interference effect.
+int g_tokens = kTokens;
+
 void launch() {
-    gemv_q8_rows_mma_staged<<<dim3(kN / kTileRows, kTokens / kTileTokens, 1),
+    if (g_wide) {
+        gemv_q8_rows_mma32_staged<<<dim3(kN / kTileRows, g_tokens / kTileTokens, 1),
+                                    q8_mma_threads>>>(
+            g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, g_tokens,
+            nullptr, nullptr, 0);
+        return;
+    }
+    gemv_q8_rows_mma_staged<<<dim3(kN / kTileRows, g_tokens / kTileTokens, 1),
                               q8_mma_threads>>>(
-        g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, kTokens,
+        g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, g_tokens,
         nullptr, nullptr, 0);
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    const int iterations = argc > 1 ? std::atoi(argv[1]) : 20;
+    int iterations = 20;
+    const char *dump = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mma32") == 0) {
+            g_wide = true;
+        } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
+            g_tokens = std::atoi(argv[++i]);
+            if (g_tokens <= 0 or g_tokens > kTokens) {
+                std::fprintf(stderr, "qkv: --tokens must be 1..%d\n", kTokens);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+            dump = argv[++i];
+        } else {
+            iterations = std::atoi(argv[i]);
+        }
+    }
 
     // One f32 scale per 32-element block, per row: `int8_mma.launchQuantizeRows`'s
     // layout, which is what the kernel indexes.
@@ -86,18 +117,69 @@ int main(int argc, char **argv) {
     CHECK(cudaMalloc(&g_y, static_cast<size_t>(kTokens) * kN * sizeof(__nv_bfloat16)));
     CHECK(cudaMemset(g_w, 1, static_cast<size_t>(kN) * kK));
     CHECK(cudaMemset(g_plane, 1, static_cast<size_t>(kTokens) * kK));
-    CHECK(cudaMemset(g_w_scale, 0, w_scale_words * sizeof(float)));
-    CHECK(cudaMemset(g_plane_scale, 0, plane_scale_words * sizeof(float)));
+    // Non-zero scales and non-uniform codes: an all-zero plane makes the byte
+    // comparison vacuous, because every product would be zero whatever the tile.
+    // The same generator in both binaries means "identical inputs" is a fact.
+    std::vector<float> w_scale_host(w_scale_words);
+    std::vector<float> plane_scale_host(plane_scale_words);
+    uint32_t seed = 0x9e3779b9u;
+    auto next = [&seed]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return static_cast<float>(seed >> 8) * (1.0f / 16777216.0f) - 0.5f;
+    };
+    for (auto &value : w_scale_host) {
+        value = 0.01f + 0.001f * next();
+    }
+    for (auto &value : plane_scale_host) {
+        value = 0.02f + 0.001f * next();
+    }
+    CHECK(cudaMemcpy(g_w_scale, w_scale_host.data(),
+                     w_scale_words * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(g_plane_scale, plane_scale_host.data(),
+                     plane_scale_words * sizeof(float), cudaMemcpyHostToDevice));
+    {
+        std::vector<int8_t> w_host(static_cast<size_t>(kN) * kK);
+        std::vector<int8_t> plane_host(static_cast<size_t>(kTokens) * kK);
+        for (auto &value : w_host) {
+            value = static_cast<int8_t>(static_cast<int>(next() * 200.0f));
+        }
+        for (auto &value : plane_host) {
+            value = static_cast<int8_t>(static_cast<int>(next() * 200.0f));
+        }
+        CHECK(cudaMemcpy(g_w, w_host.data(), w_host.size(), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(g_plane, plane_host.data(), plane_host.size(),
+                         cudaMemcpyHostToDevice));
+    }
 
     const double bytes_per_launch =
         static_cast<double>(kN) * kK + static_cast<double>(kTokens) * kK * 2.0;
     std::printf("shape: k %d, n %d, tokens %d; grid %d x %d, %d threads\n", kK, kN,
-                kTokens, kN / kTileRows, kTokens / kTileTokens, q8_mma_threads);
+                g_tokens, kN / kTileRows, g_tokens / kTileTokens, q8_mma_threads);
     std::printf("compulsory traffic (weights int8 + plane int8 + out bf16): %.1f MB\n",
                 bytes_per_launch / 1e6);
 
     launch();
     CHECK(cudaDeviceSynchronize());
+
+    if (dump != nullptr) {
+        // The byte-identity arm: a tile-width change moves no arithmetic, so this
+        // buffer must be word for word what the previous kernel wrote.
+        const size_t words = static_cast<size_t>(kTokens) * kN;
+        std::vector<__nv_bfloat16> got(words);
+        CHECK(cudaMemcpy(got.data(), g_y, words * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        FILE *file = std::fopen(dump, "wb");
+        if (file == nullptr) {
+            std::fprintf(stderr, "qkv: cannot write %s\n", dump);
+            return 1;
+        }
+        std::fwrite(got.data(), sizeof(__nv_bfloat16), got.size(), file);
+        std::fclose(file);
+        std::printf("dump: %zu bf16 words written to %s\n", words, dump);
+        return 0;
+    }
 
     cudaEvent_t start, stop;
     CHECK(cudaEventCreate(&start));
@@ -114,8 +196,9 @@ int main(int argc, char **argv) {
     CHECK(cudaGetLastError());
 
     // 4,096 blocks x 2,560 MAC x 64 rows... one launch is n x k x tokens MAC.
-    const double flops = 2.0 * static_cast<double>(kN) * kK * kTokens;
-    std::printf("qkv launch: %.3f ms, %.2f TFLOP/s (%.1f % of 54.33 TF m8n8k16)\n",
+    const double flops = 2.0 * static_cast<double>(kN) * kK * g_tokens;
+    std::printf("%s launch: %.3f ms, %.2f TFLOP/s (%.1f %% of 54.33 TF m8n8k16)\n",
+                g_wide ? "mma32" : "mma16",
                 ms, flops / (ms * 1e9), 100.0 * (flops / (ms * 1e9)) / 54.33);
     return 0;
 }

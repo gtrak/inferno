@@ -710,6 +710,30 @@ experiment does not rediscover it.
 code. **The recommendation is a different attention design, not more arms on this one** - and the two measured
 refutations (chains, occupancy-with-barriers) are exactly the evidence such a design should be built against.
 
+## Instrument note, first, because every counter-based plan tonight assumed otherwise
+
+**`ERR_NVGPUCTRPERM`: a lane cannot read GPU performance counters on this box.** `ncu` runs, connects,
+and then refuses every metric:
+
+```
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU
+Performance Counters on the target device 0.
+```
+
+`dram__bytes_read`, `sm__pipe_tensor_cycles_active`, occupancy and stall-reason counters are all
+unavailable until someone sets `NVreg_RestrictProfilingToAdminUsers=0` (or runs as root). Two lanes'
+plans tonight - attention's and this one's - were written as if a counter pass were available. **Assume
+it is not.**
+
+**The workaround that worked, and it is now the preferred instrument:** an **isolated shape bench** -
+one kernel, production buffers, `tools/gpu-lock.sh`, events - gives the per-kernel rate *and* the
+roofline comparison with no counters at all, because the floors are arithmetic:
+`tools/bench/gemv_qkv_shape.cu` (new) priced `in_proj_qkv` at 25.9 ms / 33.2 TFLOP/s in three runs and
+settled a question `dram__bytes_read` was going to be spent on - it measures **23 % under** the 33.7 ms
+its own operand traffic would take at 448 GB/s, which rules the DRAM world out without ever reading a
+byte counter. `tools/bench/gdn_prefill_shape.cu` did the same for the recurrence by ablation. **A shape
+bench plus a floor is cheaper than a counter and it cannot be permission-blocked.**
+
 ## GDN: 1,086 ms is 53 % projection GEMM and 39 % recurrence - and the recurrence is latency-bound at 0.53 IPC
 
 Lane, 2026-12-12. The queue's entry 2, priced before any kernel was touched. **The entry's premise is
@@ -1077,3 +1101,27 @@ the fallback token-tile arm's premise: the reuse it would buy is already being t
 **The order this puts the work in** (kernel claims, all upstreamable, none of them the differentiator):
 engine context (-165 ms, cheapest, no kernel change) -> K-32 (-72 ms, built, gated) -> staged double
 buffer (the last 39 % of the instruction's own rate).
+
+## Shipped: the K-32 int8 tile is the dense default (`7cedb3a`), and the double buffer is built
+
+**The flip is shipped, not flagged.** `denseMmaSetting` returned `k16` when `INFERNO_DENSE_MMA` was
+unset; it now returns `k32`, with `int8x16` kept as the way back. The evidence is two measured arms
+(-12.6 % / -12.9 % per kernel and -1.62 % on the four-card wall in `dense-m16n8k32.md`; **-13.4 % on the
+GDN projection half and -10.3 % of the family here**) and the products are bit-identical, so the gate is
+the digest pair rather than a quality budget. **Re-gated on this tree after the flip**:
+
+| | before | after the flip |
+|---|---:|---:|
+| `ROW-DIGEST` 4,096 | `fcb9ded94cf95932` | **`fcb9ded94cf95932`** (2 runs) |
+| `ROW-DIGEST` 16,384 | `3817c4a7752d9132` | **`3817c4a7752d9132`** (2 runs) |
+| `gemv_q8_rows_mma32_staged` `ptxas` | - | **74 regs, 0 spills, 5,376 B smem** (K-16: 120) |
+
+**The staged double buffer is built** (`q8_mma_tile`'s plane path): two `Q8MmaTiles` buffers, the strip
+for k-block + 1 issued as `cp.async.cg` with a byte-count operand that zero-fills a padding row instead
+of branching, `cp.async.wait_group 1` before consuming, and **one barrier a k-block instead of two** -
+the barrier that used to follow the MMA is gone because the top-of-loop one now closes out the reads of
+the buffer two stages back. `ptxas`: **88 registers, 0 spills, 10,496 B smem**, 5 CTAs/SM (was 7 at
+74 regs / 5,376 B) - a fifth of the occupancy traded for the overlap, which is the trade to *measure*,
+not to assume. Byte-identity is argued and unverified: the strips are copied verbatim and the MMA order
+is unchanged, so the expected gate is the digest pair, and the md5-on-out check below is the first thing
+to run on it.
