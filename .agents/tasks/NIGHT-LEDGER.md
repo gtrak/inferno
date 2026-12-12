@@ -198,6 +198,29 @@ different config, and it sits 0.8 % under the recorded default-policy arm as exp
 for the first time. Challengers to run with the identical command: `balanced` 12/12/11/13,
 `9,21,35` 9/12/14/13, and one split placing the `moe`-heavy deep layers on the cheap ranks.
 
+
+## hyper read: a 4-way bank conflict, priced by ablation and fixed by a stride (`cf743ea`, `ee68aac`)
+
+**830.8 -> 732.1 ms (-11.9 %), byte-identical.** The mechanism:
+
+> A warp's B fragments are rows `tile*8 + group` of its five n8 tiles, and the four lanes of a quad read
+> four consecutive words of one row. At a `hm_tile_k` stride a row is **64 B = 16 banks**, so rows 0, 2, 4, 6
+> all start at bank 0 and their four words collide - a fixed **4-way bank conflict on every B fragment read**.
+> That was the `no B fragment reads` ablation's 0.905 ms = **11.3 % of the launch**.
+
+Fix: `hm_slab_stride = hm_tile_k + 8` = 40 bf16 = **80 B = 20 banks**, so rows start at 0/8/16/24 and
+20/28/4/12 - eight disjoint four-bank windows. Eight and not four because `hm_store_slab` writes a `uint4` and
+`STS.128` needs 16 B alignment (4 bf16 = 8 B faults - the same wall the GDN `cp.async` double buffer hit).
+Cost 5,120 B shared: 48,420 B/block, still 2 resident blocks; 124 regs, 0 spills.
+
+**Confirmed three ways:** isolated bench 8.438/8.654 -> 7.660/7.680 ms; the `no B fragment reads` term
+0.905 -> 0.418 ms; engine family 774.15 -> 731.96 ms on rank 3, all four ranks.
+
+**Why this matters beyond the number:** `hyper write` was already 0.87x theirs while `hyper read` was 5.0x.
+The asymmetry was the lead, and the cause was a shared-memory bank conflict - a defect of *layout*, which no
+amount of knob tuning could have found. It is the third shared-memory-alignment wall tonight (GDN double
+buffer, attention V ring, this), all three invisible to review and only visible when counted.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
