@@ -2096,8 +2096,8 @@ pub fn launchGemvQ8RowsMmaF32x(
 /// time the dense path ran at that precision.
 pub const dense_mma_variable = "INFERNO_DENSE_MMA";
 
-/// Which int8 MMA the dense tiles issue: the K-16 one that shipped, or the K-32
-/// one `dense_mma_variable` selects.
+/// Which int8 MMA the dense tiles issue: the K-32 one that ships, or the K-16 one
+/// `dense_mma_variable` restores.
 pub const DenseMma = enum { k16, k32 };
 
 /// Reads `dense_mma_variable` once per launch, the way every other dense arm
@@ -2108,8 +2108,20 @@ pub const DenseMma = enum { k16, k32 };
 /// it would be a new failure mode on every caller's error handling. The name it
 /// printed is the diagnosis; the code is the family's own.
 pub fn denseMmaSetting() kernel.KernelError!DenseMma {
-    const value = std.posix.getenv(dense_mma_variable) orelse return .k16;
-    if (value.len == 0) return .k16;
+    // **The K-32 tile is the shipped default**, on the strength of two measured
+    // arms rather than on the instruction count: -12.6 % on
+    // `gemv_q8_rows_mma_staged` and -12.9 % on `_staged_f32x` in one forward at
+    // chunk 16,384 (-1.62 % on the four-card wall, `.agents/tasks/dense-m16n8k32.md`),
+    // and -13.4 % / -10.3 % of the GDN family on this lane's own arm
+    // (`.agents/tasks/compute-gap.md`, Arm 2a). Both digests held for it
+    // (`3817c4a7752d9132` / `fcb9ded94cf95932`), because the products are
+    // bit-identical: the int32 accumulator is exact at both widths and the block's
+    // f32 scale is folded once per 32-element block either way.
+    //
+    // `int8x16` stays as the way back, and it is the arm a future lane needs if
+    // this one ever measures worse on a shape it did not test.
+    const value = std.posix.getenv(dense_mma_variable) orelse return .k32;
+    if (value.len == 0) return .k32;
     assert(value.len > 0);
     if (std.mem.eql(u8, value, "int8x16")) return .k16;
     if (std.mem.eql(u8, value, "int8x32")) return .k32;
