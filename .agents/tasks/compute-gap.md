@@ -1378,3 +1378,78 @@ re-read — it recomputes exactly the `(x * scale) * (1 + w)` that `hm_stage_a` 
 16,384 × 10,240 values. Fusing it into the staging pass removes a whole pass over the activation, and because
 it changes the per-lane partial sums of four dots it is an **arithmetic** change owing **KLD ≤ 0.05568**,
 with the control `0.05493 / 92.20 % / 0.00679` named in this file. Not started.
+
+## M=32 is +22.7 %, not −13 %: the `1/M` win is real, halves, and is spent twice over on occupancy
+
+Lane, 2026-12-12 (second sitting). The previous section named the next lever as "raise the token tile and let the
+slab amortise". **It was built, gated and measured — and it loses by 22.7 %.** The record below is the refutation
+and the mechanical reason, because the reason is what the next arm has to be built around.
+
+### The prediction, written before the edit
+
+`hm_tokens` 16 → 32, nothing else. Blocks/launch 256 → 128, so the weight bytes halve, i.e. the 196.8 ms bucket
+→ ~98 ms. Smem 48,420 → 71,204 B, so 2 resident blocks → 1 (8 warps of the SM's 48 instead of 16). Predicted
+**net −3 %** (732 → ~755 ms): the slab saving spent, then some, by a stall bucket that roughly doubles.
+
+### Measured
+
+`tools/bench/hyper_phases.cu`, whole box locked, 150 iterations, two runs each; and the digests. `base` is
+byte-identical to the shipped kernel at both tiles once the instrument was fixed (see the lesson at the end).
+
+| | M=16 | M=32 | |
+|---|---:|---:|---|
+| **`ew_hyper_mma_bf16`, per 4,096-token launch** | **7.666 / 7.673** | **9.404 / 9.411** | **+22.7 %** |
+| family, ×96 injection-carrying launches | **732.1** (measured) | **~903** (derived, 0.5 % calibration) | back past the 830.8 this family started at |
+| `no weight prefetch` (the slab term) | 1.865 | **1.475** | **−21 %** — the arm's only win |
+| `no mma` (the tensor pipe) | 0.550 | **1.528** | **×2.8** |
+| every other latency-exposed term | | +2.48 ms total | |
+| `ptxas` | 124 regs, 0 spills, 48,420 B, 2 blk/SM | **128 regs, 0 spills, 0 stack, 71,204 B, 1 blk/SM** | |
+| `ROW-DIGEST` 4,096 | `fcb9ded94cf95932` ×2 | **`fcb9ded94cf95932` ×2** | **the tile does not participate in the reduction** |
+
+**The slab saved 0.39 ms a launch and the halved warp pool cost 2.48 ms.** That is the whole arm in one line.
+
+**And the `1/M` model is directionally right but only ~40 % of the way right.** Halving the weight bytes
+recovered **21 %** of the term, not 50 %: at half the resident blocks the same loads cost more to hide, so the
+saving and the loss are entangled in the same bucket. The `no mma` term growing **×2.8** is the cleanest single
+symptom — a block that is 6.0 % MMA at two residents is 15 % MMA at one, which says the tensor pipe was being
+kept fed by *the other block* rather than by its own instruction-level parallelism. That is the same conclusion
+the attention lane reached from the other direction (`M=32` there was also +17 %, and also refuted the ILP
+reading).
+
+### `M x L` is the conserved product, and it decides every future tile arm
+
+The shared request is `80L + 4ML + 144M + 36` bytes, where `L` is how much of `lowrank` one pass stages. Two
+resident blocks allow 51,200 B, so:
+
+| M | L = 320 | L = 160 | L = 80 |
+|---:|---:|---:|---:|
+| 16 | **48,420 B — 2 blocks (today)** | 25,380 — 2 | 13,860 — 2 |
+| 32 | 71,204 — **1 block** | **37,924 — 2** | 21,284 — 2 |
+| 64 | 116,772 — **does not fit** | 63,012 — 1 | **36,132 — 2** |
+
+So **no wider tile is reachable at `L` = 320**, and `M` = 32 or 64 becomes reachable only by *also* tiling the
+contraction. The register file caps at two residents independently (124 × 256 × 2 = 63,488 of 65,536), so
+L-tiling alone at M=16 buys no extra occupancy — it only makes room for a wider tile later. This is the same
+shape as the partitioning result in this ledger: `layers × tokens` was the conserved product there, `M × L` is
+the conserved product here, and in both cases the axis that looks free is not.
+
+### Withdrawn: the address/instruction split of the weight-slab term
+
+The previous section reported the slab term as "2.045 ms, **1.420 of it the addresses**, 0.625 the
+instructions", from `weight prefetch, hot address`. **That split is not reproducible and is withdrawn.** Three
+M=16 runs of that arm give 1.420, 1.806 and 0.884 ms — a 2× spread — because pointing every block at one 16 B
+address does not remove bandwidth, it removes bandwidth *and* capacity *and* latency at once, and which of those
+dominated changed with the tree. The **total** (1.840 / 2.045 / 1.865 ms → ~196 ms of the family) is stable to
+±5 % and stays. The decomposition inside it does not exist with this instrument.
+
+### The instrument lesson, because it cost an arm
+
+The first M=32 run reported `base` differing from `shipped` on half of `mixed` — and the bug was **in the bench,
+not the kernel**: `hyper_phases.cu` carried its own copy of the activation prefetch with the two steps the M=16
+tile needs hardcoded, so at M=32 it under-staged the second m16 tile. Fixed by deleting the copy and calling the
+kernel's own `hm_activation_fetch` / `hm_activation_store`. **An instrument that duplicates the block must
+derive every tile-dependent constant from the block** — the same rule as the constants themselves, and the
+third time this family has been bitten by a duplicated invariant.
+
+Isolated bench ↔ forward calibration, unchanged and worth stating: `shipped` 7.666 ms × 96 = 735.9 against the
+measured `hyper_read` 732.08, i.e. **0.5 %**. The bench is the quotable instrument for this family.

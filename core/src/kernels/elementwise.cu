@@ -1489,9 +1489,50 @@ ew_hyper_gemm_bf16(const float *__restrict__ hyper_input,
 // the tail is ~130 ms of a prompt and the mask halves it.
 // Tokens one block owns: one m16 tile. The tile is also the axis a block's 13.1
 // MB of staged mix weights is amortised over, so a taller tile is cheaper in
-// staged bytes — and it was measured, not assumed: at 32 tokens the shared
-// request pins the block to one per SM, which costs more than the staging it
-// saves (the note at the top of this section has the table).
+// staged bytes — and 32 tokens was built, gated and **measured to lose**, which
+// is what sets this constant.
+//
+// Raising it to 32 halves the blocks a launch (256 -> 128) and therefore halves
+// the weight bytes it issues. It also doubles `mixv_hi/lo`, which is
+// `M x lowrank x 4 B`: the shared request goes 48,420 -> **71,204 B**, two blocks
+// would need 142,408 against 102,400, and the block runs **8 warps of the SM's 48
+// instead of 16**.
+//
+// **What the shared budget conserves is `M x L`**, where L is how much of
+// `lowrank` one pass stages. The request is `80L + 4ML + 144M + 36` bytes, so two
+// resident blocks (<= 51,200 B) hold `M x L <= 12,800` low-rank elements. Today's
+// shape is L = 320 and M = 16 - exactly on that line. M = 32 needs L <= 160
+// (37,924 B) and M = 64 needs L <= 80 (36,132 B); neither is reachable at
+// L = 320, where 64 tokens is 116,772 B against a 101,376 B block limit. So *no*
+// wider tile is reachable without also tiling the contract, which is a second
+// variable. The register file caps at two residents independently
+// (124 x 256 x 2 = 63,488 of 65,536), so L-tiling alone at M = 16 buys no extra
+// occupancy either - it would only make room for a wider tile later.
+//
+// Measured per 4,096-token launch, two runs each on
+// `tools/bench/hyper_phases.cu`, whole box locked, 150 iterations:
+//
+//   shipped kernel                      7.666 -> 9.404 ms   **+22.7 %**
+//   = family 732.1 -> ~898 ms, i.e. back past the 830.8 this family started at
+//   the weight-slab term (`no weight prefetch`)  1.865 -> 1.475 ms   -21 %
+//   the MMA term (`no mma`)                      0.550 -> 1.528 ms   x2.8
+//   everything else (latency-exposed)                      +2.48 ms total
+//   ------------------------------------------------------------------
+//   the slab saved 0.39 ms; the halved warp pool cost 2.48 ms.
+//
+// **The `1/M` model of the weight bucket is directionally right and only ~40 %
+// of the way right**: halving the bytes recovered 21 % of the term, because at
+// half the resident blocks the same loads cost more to hide. And the MMA term
+// growing x2.8 is the clearest single symptom — a block that is 6 % MMA at two
+// residents is 15 % MMA at one, so the tensor pipe was being kept fed by the
+// other block rather than by its own MLP.
+//
+// **The tile does not participate in the reduction**: both digests held at M=32
+// (`fcb9ded94cf95932`, two runs). So a future attempt is digest-gated and its
+// problem is the shared budget, not the arithmetic — it needs the `1/M` win
+// *without* giving up the second resident block: `mixv` off-chip (50,244 B, but
+// 5.24 MB of VRAM at a 4,096 walk) or walking `lowrank` in two 160-wide passes
+// (37,924 B, no VRAM). Either is a second variable and owes its own arm.
 static constexpr int hm_tokens = 16;
 static constexpr int hm_m_tiles = hm_tokens / 16;
 // Depth of one staged chunk. It sizes the weight slab and the register-resident
@@ -1548,8 +1589,9 @@ static constexpr int hm_slab_stride = hm_tile_k + 8;
 static_assert(hm_slab_stride >= hm_tile_k, "the slab row holds a whole k chunk");
 static_assert((hm_slab_stride * 2) % 16 == 0,
               "a 16 B staged chunk lands on a 16 B boundary");
-static_assert(hm_b_rows * hm_slab_stride * 2 >= hm_tokens * hm_inject_k * 4,
-              "the injection's f32 staging fits `down`'s weight slab");
+static_assert(hm_tokens % 16 == 0, "the injection stages whole m16 tiles");
+static_assert(hm_b_rows * hm_slab_stride * 2 >= 16 * hm_inject_k * 4,
+              "one 16-token tile of the injection's f32 staging fits the slab");
 static_assert(hm_up_rows <= hm_b_rows, "one buffer stages both phases");
 static_assert((hm_b_rows * (hm_tile_k / 8)) % ew_threads == 0,
               "the weight staging is a whole number of chunks per thread");
@@ -1700,8 +1742,7 @@ static constexpr int hm_act_steps = hm_tokens * hm_tile_k / ew_threads;
 static constexpr int hm_act_stride = ew_threads / hm_tile_k;
 
 static_assert(ew_threads % hm_tile_k == 0, "a thread owns one column");
-static_assert(hm_act_steps == 2, "two tokens a thread, one gain");
-static_assert(hm_act_stride * hm_act_steps == hm_tokens,
+static_assert(hm_act_steps * hm_act_stride == hm_tokens,
               "the steps cover the token tile");
 
 /// One thread's share of a staged activation chunk, held across a k step.

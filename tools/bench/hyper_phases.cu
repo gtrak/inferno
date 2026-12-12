@@ -216,44 +216,22 @@ __device__ __forceinline__ void ab_down(
         // instead of sitting behind the barrier. A thread's two indices are
         // `tid` and `tid + 256`, which differ by eight tokens and share a
         // column (`256 % hm_tile_k == 0`), so the gain is one load for both.
+        // The shipped helpers, not a copy of them. A copy that hardcoded the
+        // two activation steps the M=16 tile needs silently under-staged the
+        // second m16 tile at M=32 and made `base` disagree with `shipped` on
+        // half of `mixed` - a bug in this instrument, found the moment the tile
+        // moved. Anything that follows the tile must be the kernel's own code.
         constexpr bool act_prefetch = (ABL & (kNoActPrefetch | kNoAStage)) == 0;
-        float prefetch_value[2] = {0.0f, 0.0f};
-        float prefetch_gain = 0.0f;
+        HmActivation activation;
         if constexpr (act_prefetch) {
-            const int offset = static_cast<int>(threadIdx.x) % tile_k;
-            const int token = static_cast<int>(threadIdx.x) / tile_k;
-            prefetch_value[0] =
-                hyper_input[static_cast<long>(base + token) * hyper + offset];
-            prefetch_value[1] =
-                hyper_input[static_cast<long>(base + token + ew_warps) * hyper +
-                            offset];
-            prefetch_gain = 1.0f + ew_hc_weight(norm_weight[offset]);
+            hm_activation_fetch(hyper_input, norm_weight, base, live, hyper, 0,
+                                &activation);
         }
         for (int kc = 0; kc < hyper; kc += tile_k) {
             __syncthreads();
             if constexpr (act_prefetch) {
-                const int stream = kc / hidden;
-                const int token = static_cast<int>(threadIdx.x) / tile_k;
-                const int offset = static_cast<int>(threadIdx.x) % tile_k;
-                const float scale_low = scales[token * streams + stream];
-                const float scale_high =
-                    scales[(token + ew_warps) * streams + stream];
-                const int at = token * tile_k + offset;
-                const int at_high = (token + ew_warps) * tile_k + offset;
-                const __nv_bfloat16 high_low =
-                    __float2bfloat16(prefetch_value[0] * scale_low *
-                                     prefetch_gain);
-                const __nv_bfloat16 high_high =
-                    __float2bfloat16(prefetch_value[1] * scale_high *
-                                     prefetch_gain);
-                a_hi[at] = high_low;
-                a_lo[at] = __float2bfloat16(prefetch_value[0] * scale_low *
-                                            prefetch_gain -
-                                            __bfloat162float(high_low));
-                a_hi[at_high] = high_high;
-                a_lo[at_high] = __float2bfloat16(prefetch_value[1] * scale_high *
-                                                 prefetch_gain -
-                                                 __bfloat162float(high_high));
+                hm_activation_store(activation, scales, a_hi, a_lo, hidden, kc,
+                                    streams);
             } else if constexpr ((ABL & kNoActPrefetch) != 0) {
                 scalar_stage_a(hyper_input, norm_weight, scales, a_hi, a_lo,
                                base, live, hyper, hidden, kc, streams);
@@ -283,15 +261,8 @@ __device__ __forceinline__ void ab_down(
             if constexpr (act_prefetch) {
                 const int next = kc + tile_k;
                 if (next < hyper) {
-                    const int offset = static_cast<int>(threadIdx.x) % tile_k;
-                    const int token = static_cast<int>(threadIdx.x) / tile_k;
-                    prefetch_value[0] = hyper_input
-                        [static_cast<long>(base + token) * hyper + next + offset];
-                    prefetch_value[1] = hyper_input
-                        [static_cast<long>(base + token + ew_warps) * hyper +
-                         next + offset];
-                    prefetch_gain =
-                        1.0f + ew_hc_weight(norm_weight[next + offset]);
+                    hm_activation_fetch(hyper_input, norm_weight, base, live,
+                                        hyper, next, &activation);
                 }
             }
 #pragma unroll

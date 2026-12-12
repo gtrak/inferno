@@ -717,7 +717,12 @@ fn maxHyperGemmSharedBytes() u32 {
 }
 
 /// Tokens one `ew_hyper_mma_bf16` block owns: the M of one `m16n8k16`, mirrored
-/// from `elementwise.cu`. The block's warps divide the N side, not M.
+/// from `elementwise.cu`. The block's warps divide the N side, not M. It is also
+/// the axis a block's 13.107 MB of staged mix weights is amortised over, and the
+/// axis that sets the shared request — `mixv_hi/lo` is `M x lowrank x 4 B`, so 32
+/// tokens is 71,204 B and one resident block. Raising it was built and measured:
+/// the weight addresses halve but the halved warp pool costs 3x more, and the
+/// family goes 732.1 -> ~898 ms. See the constant's own note in the kernel.
 const hyper_mma_tokens: u32 = 16;
 
 /// Contraction depth of one staged chunk, from the same kernel.
