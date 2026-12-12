@@ -2029,7 +2029,10 @@ pub fn plan(
         }
         for (0..rank_count) |index| {
             const measured = try demandFor(allocator, mode, @intCast(index), prefix);
-            assert(measured.mass.len == placement.expert_slabs_per_rank);
+            assert(measured.mass.len == placement.expertSlabsPerRankFor(
+                mode,
+                placement.layersOf(@intCast(index)),
+            ));
             std.debug.print(
                 "shard plan: demand policy rank {d}: {d} route entries over {d} " ++
                     "forward(s) of {s}, covering {d} % of them takes {d} slabs\n",
@@ -2310,7 +2313,8 @@ fn hotPolicyRequest() !placement.HotPolicy {
 /// One rank's measured route mass and the pin it asks for. Built once, before
 /// any rank is sized, because the count is an input to `placeMeasured`.
 const DemandRank = struct {
-    /// Route entries per slab of this rank, `expert_slabs_per_rank` entries.
+    /// Route entries per slab of this rank: `expertSlabsPerRankFor` entries,
+    /// which is 6,144 only when the stage owns twelve layers.
     mass: []const u32,
     /// The pinned count the profile asks for, before the card clamps it.
     hot: u32,
@@ -2348,7 +2352,13 @@ fn demandFor(
         else => return err,
     };
     defer measured.deinit(allocator);
-    const mass = try allocator.alloc(u32, placement.expert_slabs_per_rank);
+    // This rank's own slab space, not the twelve-layer constant: the array is
+    // indexed by slab, so an uneven split needs 7,168 entries on a fourteen-layer
+    // stage and a 6,144-entry array is a refusal (or, worse, a misindexed one).
+    const mass = try allocator.alloc(
+        u32,
+        placement.expertSlabsPerRankFor(mode, placement.layersOf(rank)),
+    );
     errdefer allocator.free(mass);
     @memset(mass, 0);
     for (measured.counts, 0..) |count, index| {
@@ -2387,16 +2397,22 @@ fn hotSetFor(
     rank: u32,
     hot: u32,
     demand: ?DemandRank,
+    slab_count: u32,
 ) !placement.HotSet {
     assert(rank < rank_count);
     assert(hot > 0);
+    // **The map spans this rank's own slab space** (`expertSlabsPerRankFor`),
+    // not the twelve-layer constant: a stage that owns fourteen layers has 7,168
+    // slabs, and a map stopped at 6,144 can never hold its last two layers hot,
+    // which is a residency policy silently refusing to serve a third of them.
+    assert(slab_count >= hot);
 
     const set = if (demand) |measured|
         try placement.demandHotSet(allocator, measured.mass, hot)
     else
         try placement.evenHotSet(
             allocator,
-            placement.expert_slabs_per_rank,
+            slab_count,
             hot,
         );
     if (set.count() != hot) {
@@ -2507,7 +2523,16 @@ fn planRank(
     });
     // The residency map the loader fills and the tier admits, built from the
     // count the placement decided on: one number, one set.
-    const hot = try hotSetFor(allocator, rank, record.hot_slab_count, demand);
+    const hot = try hotSetFor(
+        allocator,
+        rank,
+        record.hot_slab_count,
+        demand,
+        placement.expertSlabsPerRankFor(
+            mode,
+            if (mode == .layer_split) placement.layersOf(rank) else placement.whole_range,
+        ),
+    );
     errdefer hot.deinit(allocator);
     const extents = try collectExtents(
         allocator,

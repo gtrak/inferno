@@ -1560,7 +1560,13 @@ pub fn slabOfExpert(
         const range = layersOf(rank);
         if (!range.contains(layer)) return null;
         const slab = (layer - range.first) * experts_total + expert;
-        assert(slab < expert_slabs_per_rank);
+        // **The bound is the rank's own space, not `expert_slabs_per_rank`.**
+        // `6,144` is `12 x 512`: the count a stage owns only when every stage
+        // owns twelve layers. A stage that owns fourteen owns 7,168 slabs, and
+        // bounding it by the twelve-layer constant aborted the whole plan in a
+        // bare assert - which is how every uneven split (`balanced`, the
+        // operator's `9,21,35`, every arm of the sweep) stopped loading.
+        assert(slab < expertSlabsPerRankFor(mode, range));
         return slab;
     }
     const first_expert = experts_per_rank * rank;
@@ -1576,7 +1582,7 @@ pub fn slabOfExpert(
 /// inverse, and the only reader of a slab number outside the walk.
 pub fn expertOfSlab(mode: DenseMode, rank: u32, slab: u32) ?ExpertRef {
     assert(rank < rank_count);
-    assert(slab < expert_slabs_per_rank);
+    assert(slab < expertSlabsPerRankFor(mode, layersOf(rank)));
 
     if (mode == .layer_split) {
         const range = layersOf(rank);
@@ -1730,10 +1736,13 @@ pub fn stateBytesPerRankFor(
 
 /// Slabs one rank owns under `mode`.
 ///
-/// A layer split owns every expert of the layers it holds, and the count is the
-/// same as the shard's by coincidence worth leaning on: `12 x 512` and
-/// `48 x 128` are both 6,144, so the tier's slab count, and therefore every
-/// expression sized from it, is unchanged.
+/// A layer split owns every expert of the layers it holds, so this is
+/// `range.count * 512` and it **moves with the table**: `12 x 512` and
+/// `48 x 128` are both 6,144 only for `even`, and leaning on that coincidence
+/// is what bounded a fourteen-layer stage by a twelve-layer constant and
+/// stopped every uneven split from loading. Everything sized or bounded per
+/// rank - the tier's address space, the residency map, the route-mass array -
+/// asks this function, never `expert_slabs_per_rank`.
 pub fn expertSlabsPerRankFor(mode: DenseMode, range: LayerRange) u32 {
     assert(range.count > 0);
     assert(range.last() <= layer_count);

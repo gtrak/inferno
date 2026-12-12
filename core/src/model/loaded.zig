@@ -4617,16 +4617,23 @@ pub const Model = struct {
     ) ![]u32 {
         // The tier's own slab count is the array's length: a deployment whose
         // tier addresses more slabs than the plan's per-rank count is one this
-        // policy has no measurement for.
-        if (addresses != placement.expert_slabs_per_rank) {
+        // policy has no measurement for. The count is the **rank's own**
+        // (`expertSlabsPerRankFor`): a fourteen-layer stage addresses 7,168
+        // slabs, and comparing it with the twelve-layer constant refused the
+        // policy on every uneven split.
+        const planned = placement.expertSlabsPerRankFor(
+            shards.mode,
+            placement.layersOf(self.rank),
+        );
+        if (addresses != planned) {
             std.debug.print(
                 "loaded: eviction mass: the tier addresses {d} slabs against the " ++
                     "plan's {d} per rank; a weight array is per rank's shard\n",
-                .{ addresses, placement.expert_slabs_per_rank },
+                .{ addresses, planned },
             );
             return BindError.OutOfRange;
         } else {
-            assert(addresses == placement.expert_slabs_per_rank);
+            assert(addresses == planned);
         }
         assert(owners > 0);
 
