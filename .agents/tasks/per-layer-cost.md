@@ -357,3 +357,45 @@ assignment spreads *worse* than contiguous (5.75x vs 3.99x). But that search was
 shape: with three runs a rank (11 boundaries, 1.8 GB) a proper search may well beat 3.99x, and **that is now the
 cheapest live arm** - a pure host-side assignment search against the 48-row table, no kernel, no ring, no
 residual change, priced at 1.8 GB.
+
+## The bounded-runs search: k=2 already reaches 1.08x spread at 1.17 GB - placement is affordable
+
+Local search over the 48 measured `moe` values (move/swap contiguous windows between ranks, counts held at 12
+a rank, runs per rank capped at k, 20 s a k from a contiguous start). Cross-checked against a shape-free greedy
+LPT.
+
+| k | per-rank `moe` (ms) | spread vs 1,222 mean | runs per rank | boundaries | residual | feasible (<= 2.5 GB) |
+|---:|---|---:|---|---:|---:|---|
+| **1 (control, contiguous `even`)** | 539 / 604 / 2,152 / 1,594 | **3.99x** | 1,1,1,1 | 3 | 0.50 GB | yes, and it is what ships today |
+| **2** | 1,233 / 1,255 / 1,167 / 1,234 | **1.08x** | 2,2,2,2 | **7** | **1.17 GB** | **yes** |
+| **3** | 1,226 / 1,215 / 1,227 / 1,221 | **1.01x** | 3,3,3,3 | 11 | 1.85 GB | yes |
+| greedy LPT, shape-free (cross-check) | 1,224 / 1,226 / 1,216 / 1,223 | 1.01x | - | - | - | n/a |
+
+**The two-block answer is not the greedy 5.75x that killed the idea - it is 1.08x.** The earlier attempt assigned
+whole 12-layer blocks *by weight*, which cannot interleave; the search instead splits each rank into two runs and
+interleaves the *runs*, which is enough: k=2 captures all but 7 % of the balance that free interleaving reaches,
+for 7 boundaries and **1.17 GB**.
+
+**k=2's map** (one character a layer, `0`-`3` the rank):
+
+```
+2 2 2 2 2 2 2 2 | 3 3 3 3 | 1 1 1 1 1 | 0 0 0 0 0 0 | 1 1 1 1 1 1 1 |
+2 2 2 2 | 0 0 0 0 0 0 | 3 3 3 3 3 3 3 3
+```
+
+runs: `2x8, 3x4, 1x5, 0x6, 1x7, 2x4, 0x6, 3x8` - eight runs, **seven boundaries**, every rank on exactly 12.
+
+**Correction recorded as asked:** `hyper_size = hc_count x hidden = 4 x 2,560 = 10,240` and `tokens_max = 4,096`
+(the walk), so `167,772,160 B` is **already one slice's residual** (`state.zig:370-379`, `exec.zig:3148`). The
+coincidence that `16,384 x 5,120 x 2` equals the same number is what produced my wrong 4x "over-allocation"
+reading; **that correction was wrong and is retracted**, and the cost is `boundaries x 167,772,160 B` as the
+table computes.
+
+**Prediction, stated before the arm.** With k=2 the slowest stage carries 1,255 ms of `moe` instead of 2,152 ms,
+so rank 3's wait should fall from 7,086 ms to roughly the sum of the *transport* it owes, not the upstream work.
+Seven boundaries over four walk slices is 28 residual transfers a chunk at 167.77 MB over P2P's measured
+**4.05 GB/s per rank** = ~41 ms each = **~1.15 s of hand-off copy**, which the pipeline hides behind compute if
+it stays ahead. **Expected wall chunk: ~2,500-3,000 ms** (from 9,770), i.e. **232 k average ~2,000-2,300 t/s**
+against 591, well past the 900 bar. **If the wall does not land near that, the placement model is wrong rather
+than the assignment** - in particular if `hop wait` stays high while `hop: hand-off copy` stays flat, the
+pipeline is serialising on boundaries rather than paying transport, and that is the result.
