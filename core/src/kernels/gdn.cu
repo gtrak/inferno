@@ -593,13 +593,32 @@ extern "C" __global__ void gdn_prefill(
     for (int chunk = 0; chunk < chunks; ++chunk) {
         const int start = chunk * gdn_chunk;
 
+        // The chunk's two per-row vectors. The 64 reads are one row a thread and
+        // the accumulation below is the same one thread it always was: thread 0
+        // walking `cum` in ascending order is the reference's order, and doing
+        // the reads this way only moves *when* they are issued.
+        //
+        // One thread reading them serially was 6.78 ms of a 49.3 ms launch at the
+        // production shape (13.8 %, ablation `no_keys` against `gdn_prefill` in
+        // `tools/bench/gdn_prefill_shape.cu`): `decay` and `beta` are 192 B apart
+        // across tokens, so every row is its own sector and the next row's read
+        // could not be issued until the previous one had been consumed - while the
+        // other 511 threads waited for it at the barrier below. The parallel form
+        // moves 4.88 ms of that 49.3 (9.9 %) with the outputs byte-identical.
+        if ((int)threadIdx.x < gdn_chunk) {
+            const int token = start + (int)threadIdx.x;
+            cum_shared[threadIdx.x] = (token < tokens)
+                ? decay[(long)token * num_v_heads + head] : 0.0f;
+            beta_shared[threadIdx.x] = (token < tokens)
+                ? beta[(long)token * num_v_heads + head] : 0.0f;
+        }
+        __syncthreads();
+
         if (threadIdx.x == 0) {
             float running = 0.0f;
             for (int row = 0; row < gdn_chunk; ++row) {
-                const int token = start + row;
-                running += (token < tokens) ? decay[(long)token * num_v_heads + head] : 0.0f;
+                running += cum_shared[row];
                 cum_shared[row] = running;
-                beta_shared[row] = (token < tokens) ? beta[(long)token * num_v_heads + head] : 0.0f;
             }
         }
         // Stage the chunk's keys, one token a row, zeros past the sequence: the
