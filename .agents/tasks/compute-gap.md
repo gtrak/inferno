@@ -1453,3 +1453,94 @@ third time this family has been bitten by a duplicated invariant.
 
 Isolated bench ↔ forward calibration, unchanged and worth stating: `shipped` 7.666 ms × 96 = 735.9 against the
 measured `hyper_read` 732.08, i.e. **0.5 %**. The bench is the quotable instrument for this family.
+
+## The instrument, stated once so the next kernel gets it first
+
+`tools/bench/hyper_phases.cu` reproduces the forward to **0.2 %**: `base` 8.640 ms a launch against the
+measured `hyper_read` 830.8 / 96 = 8.654, and after the tile work `shipped` 7.666 against 732.08 / 96 = 7.626,
+0.5 %. `tools/bench/indexer_scores_shape.cu` does the same for the indexer: 4.572 ms against 455.01 / 192 /
+(14,336/16,384) = 4.0 ms, ~1 %. **Both turn every hypothesis into a 100-launch isolated arm instead of a
+6-sample wall**, and both were built *before* an arm was spent. The pattern to copy: include the kernel's own
+`.cu`, call the real kernel for the reference row, write a templated copy whose default arm must reproduce it
+byte for byte, and keep a **hot-address** arm in the set because it is what distinguishes a bandwidth story
+from an instruction story. The hyper numbers this instrument settled: 327.7 MB compulsory → 335.6 GB issued
+(**1,024×**), the four-bucket split summing to 830.8, and the M=32 refutation — whose sentence is the whole
+arm: **the slab saved 0.39 ms and the halved warp pool cost 2.48 ms.**
+
+## indexer: 861.60 → 555.65 ms (−35.5 %), byte-identical, and the family is ONE mechanism
+
+Same method, shape of record (chunk 16,384, context 262,144, walk 4,096, **past 49,152**, rank 3), 6 samples +
+12 warm-up, 0 dropped, no void. Control: `indexer_ms` **861.60** against the recorded **863.3**, 0.2 %.
+
+**One mechanism, not two.** `indexer_block_scores` is **760.58 ms = 88.3 %** of the family; projections 68.49
+(7.9 %), `group_topk` 27.95 (3.2 %), the other five kernels 4.87 (0.6 %). Unlike `gdn_ms`, nothing is hiding.
+
+### The roofline, and the reading it got wrong
+
+Production shape from the constants: `indexer_row_chunk` 256 means **256 rows a launch**, not 4,096 — 192
+launches = 3 indexed layers × 4 slices × 16 row chunks × 1 group — against ~14,336 pooled blocks
+(`arena_length / compress_ratio`, walking 12,288 → 16,384). 512 MAC a (row, block) pair.
+
+| | value |
+|---|---:|
+| pairs per rank-chunk | 16,384 × 14,336 = 2.35e8 |
+| FLOP, 3 indexed layers | **721.5 GFLOP** |
+| `t_compute` at 55.73 TF (it is scalar FFMA — there is no MMA here) | **12.95 ms** |
+| `t_compute` at the 23.3 TF f32 FFMA peak | **30.97 ms** |
+| key bytes issued (256 B a pair) | 180.4 GB → **402 ms at 448 GB/s** |
+| compulsory key bytes | 50 MB → ~3,600× |
+| issued intensity | 4 FLOP/B; ridge 124 at HBM, 9.9 at FFMA+L2 |
+| measured, before | 760.58 ms = **0.949 TF, 4.1 % of the FFMA peak** |
+| measured, after | 455.01 ms = **1.586 TF, 6.8 % of the FFMA peak** |
+
+**The intensity said memory-bound and the intensity was wrong.** The bench's hot-address arm — every block
+reading one key address, same instructions, same store — changed **−0.7 %**. The 1.1 GB of issued key reads a
+launch is served without cost. This kernel is **instruction/dependency bound**, and the dominant term is a
+reduction.
+
+### The bucket table, summing to 760.6 ms
+
+`tools/bench/indexer_scores_shape.cu`, whole box locked, 40 iterations, every arm **0 of 4,194,304 `scores`
+differ** where it claims reuse:
+
+| bucket | cost | of 760.6 ms |
+|---|---:|---:|
+| **per-dot warp reduction** — 5 shuffle-and-add per 128-deep dot, ten instructions to combine four MACs a lane | 45.9 % | **~349** |
+| **key reuse** — re-read once per index head *and* once per row | 26.4 % | **~201** |
+| remainder: query loads, FMA, index arithmetic, stores | 42.1 % | ~320 |
+| key bytes from one address (discriminator, not a component) | −0.7 % | ~0 |
+
+### Shipped: reuse only, −35.5 %
+
+The key pair was loaded once per index head (4× at the same address) and once per row. `indexer_rows_per_cta`
+= 4 rows share one load and the key is hoisted out of the head loop; each dot still accumulates ascending in
+`dim` with the same `partial += a.x * b.x + a.y * b.y`, so **the gate is the digest pair and no KLD was owed or
+spent**.
+
+| | before | after |
+|---|---:|---:|
+| `indexer_block_scores`, 192 launches | **760.58** | **455.01** (−40.2 %) |
+| `indexer_ms`, rank 3 | **861.60** | **555.65** (**−35.5 %**) |
+| achieved TF | 0.949 | **1.586** |
+| `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
+| digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
+| wall | 19,355.08 | **18,814.59** (**−2.79 %**, p10 18,799.7 / p90 18,835.7) |
+| family against theirs | 2.9× | **1.87×** |
+
+**The occupancy sweep, and why rule 37 does not bite here.** First cut was 138 registers — 3 CTAs a SM, twelve
+warps of 48 — and bounding it was the first thing the edit did. But the sweep says the trade is flat: 2 rows at
+12 CTAs (40 regs, full 48 warps) 2.868 ms, **4 rows at 10 CTAs (48 regs) 2.846**, 4 rows at 8 CTAs (64 regs)
+2.836, 8 rows at 6 CTAs (80 regs) 2.893 — within 2 %. The attention and hyper tiles need two resident blocks
+because they have a **tensor pipe** to keep fed; this kernel has none and is shuffle-latency-bound, so the
+shuffle pipe saturates per warp rather than per SM. Ten CTAs was taken for its register margin over the arm it
+ties with.
+
+### What is left, and it owes KLD
+
+**The reduction is 45.9 % of the kernel and it cannot be removed byte-identically.** One warp per 128-deep dot
+spends ten shuffle-and-add instructions to combine four multiply-adds a lane; putting a dot on one lane removes
+the reduction entirely but sums in sequence instead of a tree, which changes the score's rounding — and the
+scores feed the selection, so **a moved selection is arithmetic even when the scores are "just" scores**. That
+arm owes **KLD ≤ 0.05568** with this file's control (0.05493 / 92.20 % / 0.00679), and the bench already prices
+its ceiling: with the reduction removed the 4-row arm runs **2.719 → 1.526 ms**, i.e. ~2.8× on the kernel and
+~590 ms of the family. **That is the next arm and it is the largest single number on this board.**

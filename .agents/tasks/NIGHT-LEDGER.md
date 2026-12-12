@@ -272,3 +272,36 @@ Also for the record: the mechanism was found by **counting, not profiling** - `E
 every counter unreadable to a lane, and the `no B fragment reads` ablation is what named it. The bank
 arithmetic then predicted the fix exactly (20 banks, eight disjoint four-bank windows), which is why the
 first attempt worked.
+
+## indexer: 861.60 → 555.65 ms (−35.5 %), byte-identical — the key was re-read once per head *and* once per row
+
+**`824022f`'s WIP is now gated.** Nothing in it was believed until the pair below held; both do.
+
+| | before | after |
+|---|---:|---:|
+| `indexer_block_scores`, 192 launches | 760.58 | **455.01** (−40.2 %) |
+| **`indexer_ms`, rank 3** | **861.60** (recorded 863.3) | **555.65** (−35.5 %) |
+| achieved TF (721.5 GFLOP/rank-chunk) | 0.949 = 4.1 % of the 23.3 TF FFMA peak | **1.586 = 6.8 %** |
+| `ptxas` | 48 regs, no `__launch_bounds__` | **48 regs, 0 spills, `__launch_bounds__(128, 10)`** |
+| digests | `fcb9ded94cf95932` / `3817c4a7752d9132` | **both, ×2 each** |
+| wall | 19,355.08 | **18,814.59** (−2.79 %) |
+| family vs theirs | 2.9× | **1.87×** |
+
+**The family is one mechanism**: `indexer_block_scores` was 88.3 % of it (projections 7.9 %, `group_topk` 3.2 %).
+
+**The change is reuse**, `indexer_rows_per_cta` 4 rows sharing one key load with the key hoisted out of the four
+index heads — 4× at one address and once per row before. Each dot still accumulates ascending in `dim`, so the
+gate is the digest pair and **no KLD was owed or spent**.
+
+**Two corrections to record.** (1) The arithmetic-intensity roofline said memory-bound — 4 FLOP/B, 180 GB of
+issued key reads — and the bench's **hot-address arm refuted it at −0.7 %**: the reads cost nothing, and the
+kernel is reduction-bound. (2) The first cut was **138 registers, 3 CTAs a SM**; bounding it was the first thing
+the edit did, but the sweep then showed occupancy is flat here (2/4/8 rows at 12/10/8/6 CTAs are within 2 %).
+**Rule 37 does not bite on this kernel** because it has no tensor pipe to feed — it is shuffle-latency-bound,
+so the shuffle pipe saturates per warp, not per SM. That contrast is worth keeping: rule 37's two-block rule is
+a statement about a pipe, not about tiles in general.
+
+**What is left, priced and KLD-gated:** the per-dot warp reduction is **45.9 %** of the kernel. Removing it is
+2.719 → 1.526 ms in the bench, ~2.8× and ~590 ms of the family, and it is not byte-identical because summing a
+dot on one lane is sequential rather than a tree — and the scores feed the selection, so a moved selection is
+arithmetic. That is the next arm.
