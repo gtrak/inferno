@@ -132,6 +132,11 @@ const scores_per_cta: u32 = 16;
 /// Threads per selection block.
 const select_threads: u32 = 1024;
 
+/// Rows one `indexer_block_scores` CTA scores at one key load, mirrored from
+/// `attention.cu`. Eight measured best: hoisting the key across the four index
+/// heads is -18.1 %, eight rows on top of that -26.4 %, sixteen -22.4 %.
+const indexer_rows_per_cta: u32 = 4;
+
 /// Selected slots the decode kernel holds in shared memory.
 const selected_slots_max: u32 = 2064;
 
@@ -901,8 +906,14 @@ pub const Attention = struct {
             @ptrCast(&block_count), @ptrCast(&first_block), @ptrCast(&score_capacity), @ptrCast(&index_heads),
             @ptrCast(&index_dim),   @ptrCast(&scale),
         };
+        // `indexer_rows_per_cta` rows share one key load, so the grid's y axis is
+        // rows / rows_per_cta rather than rows. The kernel masks the last CTA's
+        // dead rows, so any row count runs.
+        const row_blocks = (args.rows + indexer_rows_per_cta - 1) / indexer_rows_per_cta;
+        assert(row_blocks > 0);
+        assert(row_blocks * indexer_rows_per_cta >= args.rows);
         try self.kernels.indexer_block_scores.launch(
-            .{ chunks, args.rows, 1 },
+            .{ chunks, row_blocks, 1 },
             .{ shapes.index_heads * 32, 1, 1 },
             0,
             self.stream.handle,

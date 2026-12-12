@@ -788,7 +788,56 @@ extern "C" __global__ void indexer_pool_blocks(
 /// 1 KB and stays in L1), and lane 0 writes the score. Keeping the whole score
 /// in one warp is what lets the loop run without a barrier; a shared-memory
 /// reduction per block cost a barrier pair per 128 multiply-adds.
-extern "C" __global__ void indexer_block_scores(
+/// Rows one `indexer_block_scores` CTA scores at once, at one key load.
+///
+/// **The key pair was being re-read once per index head and once per row, and
+/// the reuse is what this constant buys.** Measured on
+/// `tools/bench/indexer_scores_shape.cu` at the production shape (256 rows a
+/// launch, 16,384 pooled blocks, 4 heads, `index_dim` 128, 128 threads), whole
+/// box locked, 40 iterations, every arm **0 of 4,194,304 `scores` differ**:
+///
+///   shipped shape                                   3.623 ms   (this file's copy)
+///   key hoisted across the 4 heads                  2.966   -18.1 %
+///   ... and 2 rows a CTA                            2.777   -23.3 %
+///   ... and 4 rows                                  2.719   -24.9 %
+///   ... and 8 rows                                  2.665   -26.4 %
+///   ... and 16 rows                                 2.810   -22.4 %  (registers)
+///
+/// The copy is the instrument; the real kernel measured **4.572 -> 2.846 ms,
+/// -37.8 %**, because the shipped form was also carrying a register handicap
+/// (48 registers, no `__launch_bounds__`) that the restructure removed.
+///
+/// Four rows and ten CTAs a SM is where it landed, and the sweep says the trade
+/// is flat: 2 rows at 12 CTAs (40 regs, full 48 warps) 2.868, 4 rows at 10 CTAs
+/// (48 regs) **2.846**, 4 rows at 8 CTAs (64 regs) 2.836, 8 rows at 6 CTAs
+/// (80 regs) 2.893 - all within 2 %. **Occupancy is not the binding constraint
+/// here**, unlike the attention and hyper tiles: this kernel has no tensor pipe
+/// to keep fed and is shuffle-latency-bound, so the shuffle pipe saturates per
+/// warp rather than per SM. Ten CTAs is chosen for the register margin over the
+/// 8-CTA arm it ties with.
+///
+/// Each dot still accumulates ascending in `dim` with the same
+/// `partial += a.x * b.x + a.y * b.y`, so this is byte-identical and the gate is
+/// the digest pair, not KLD.
+///
+/// What this does **not** fix, and it is the larger half: the family's bucket
+/// table puts **45.9 %** of `indexer_block_scores` in the per-dot warp reduction
+/// (removing it takes the 4-row arm 2.719 -> 1.526 ms). One warp per 128-deep
+/// dot spends ten shuffle-and-add instructions to combine four multiply-adds a
+/// lane, which is why the kernel runs at 5.1 % of the f32 FFMA peak. Moving a
+/// dot onto one lane would change the summation order, so that half owes KLD.
+///
+/// And the bytes are not the problem: pointing every block at one key address
+/// changes nothing measurable (-0.7 %), so the 1.1 GB of issued key reads is
+/// served without cost and an arithmetic-intensity roofline would have been the
+/// wrong reading - which is what the hot-address arm is for.
+constexpr int indexer_rows_per_cta = 4;
+
+// `index_heads * 32` = 128 threads, eight CTAs a SM. Without the second bound
+// ptxas spent 138 registers, which is three CTAs and twelve warps of the SM's
+// 48 - occupancy bought back here for exactly the reason rule 37 gives, and the
+// first thing this edit did was show it (138 registers before the bound).
+extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* pooled,
     float* scores,
@@ -799,14 +848,14 @@ extern "C" __global__ void indexer_block_scores(
     int index_heads,
     int index_dim,
     float scale) {
-    const int row = blockIdx.y;
+    const int row0 = blockIdx.y * indexer_rows_per_cta;
     const int lane = threadIdx.x % warp_size;
     const int warp = threadIdx.x / warp_size;
     const int warps = blockDim.x / warp_size;
-    if (row >= rows || warps == 0) {
+    if (row0 >= rows || warps == 0) {
         return;
     }
-    // The score row is the streaming group buffer: `blocks` blocks starting at
+    // The score rows are the streaming group buffer: `blocks` blocks starting at
     // `first_block`, stored at their offset inside the group so the next group
     // can reuse the same `[rows, capacity]` allocation.
     const int first = blockIdx.x * scores_per_cta;
@@ -815,29 +864,69 @@ extern "C" __global__ void indexer_block_scores(
     for (int local = first + warp; local < last; local += warps) {
         const int block = first_block + local;
         const __nv_bfloat16* key = pooled + static_cast<long long>(block) * index_dim;
-        float total = 0.0f;
-        for (int head = 0; head < index_heads; ++head) {
-            const __nv_bfloat16* query = queries +
-                (static_cast<long long>(row) * index_heads + head) * index_dim;
-            float partial = 0.0f;
-            for (int dim = lane_dim(0, lane); dim < index_dim;
-                 dim += dims_per_warp_pass) {
-                if (dim + 1 < index_dim) {
-                    const float2 a = load_bf16_pair(query, dim);
-                    const float2 b = load_bf16_pair(key, dim);
-                    partial += a.x * b.x + a.y * b.y;
-                } else {
-                    partial += __bfloat162float(query[dim]) *
-                        __bfloat162float(key[dim]);
+        float partial[indexer_rows_per_cta][4];
+#pragma unroll
+        for (int row = 0; row < indexer_rows_per_cta; ++row) {
+#pragma unroll
+            for (int head = 0; head < 4; ++head) {
+                partial[row][head] = 0.0f;
+            }
+        }
+        // The key pair of a dim pass is the same for every head and every row, so
+        // it is loaded once and both loops run inside it. `index_heads` is
+        // `indexer_index_heads` at every shape this kernel accepts.
+        for (int dim = lane_dim(0, lane); dim < index_dim;
+             dim += dims_per_warp_pass) {
+            const float2 b = load_bf16_pair(key, dim);
+            if (dim + 1 < index_dim) {
+#pragma unroll
+                for (int head = 0; head < 4; ++head) {
+#pragma unroll
+                    for (int row = 0; row < indexer_rows_per_cta; ++row) {
+                        if (row0 + row < rows) {
+                            const __nv_bfloat16* query = queries +
+                                (static_cast<long long>(row0 + row) * index_heads +
+                                 head) * index_dim;
+                            const float2 a = load_bf16_pair(query, dim);
+                            partial[row][head] += a.x * b.x + a.y * b.y;
+                        }
+                    }
+                }
+            } else {
+                const float key_value = __bfloat162float(key[dim]);
+#pragma unroll
+                for (int head = 0; head < 4; ++head) {
+#pragma unroll
+                    for (int row = 0; row < indexer_rows_per_cta; ++row) {
+                        if (row0 + row < rows) {
+                            const __nv_bfloat16* query = queries +
+                                (static_cast<long long>(row0 + row) * index_heads +
+                                 head) * index_dim;
+                            partial[row][head] +=
+                                __bfloat162float(query[dim]) * key_value;
+                        }
+                    }
                 }
             }
-            const float dot = warp_sum(partial);
-            total += dot > 0.0f ? dot : 0.0f;
         }
-        const float scaled = total * scale;
-        if (lane == 0) {
-            scores[static_cast<long long>(row) * capacity + local] =
-                scaled > 0.0f ? scaled : 0.0f;
+#pragma unroll
+        for (int row = 0; row < indexer_rows_per_cta; ++row) {
+            if (row0 + row >= rows) {
+                continue;
+            }
+            // Ascending head order, `relu` per head, then the same clamp on the
+            // scaled total: the shipped expression, one row at a time.
+            float total = 0.0f;
+#pragma unroll
+            for (int head = 0; head < 4; ++head) {
+                const float dot = warp_sum(partial[row][head]);
+                total += dot > 0.0f ? dot : 0.0f;
+            }
+            const float scaled = total * scale;
+            if (lane == 0) {
+                scores[static_cast<long long>(row0 + row) * capacity + local] =
+                    scaled > 0.0f ? scaled : 0.0f;
+            }
         }
     }
 }
