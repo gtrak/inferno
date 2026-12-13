@@ -503,9 +503,10 @@ pub fn pinnedSlabCount() !u32 {
 /// operator budgets in: the box has 62 GB of DDR4 for four ranks and a 132 GB
 /// checkpoint mapping whose page cache the arena competes with, so the number
 /// that has to be chosen is a byte budget and not a slab count. Deriving the
-/// count is where a hand conversion goes wrong - a slab stride is 2,768,384 B,
-/// so 37 GiB is 4,300 slabs a rank and not 13,600 - so the derivation is here,
-/// once, and it prints what it derived.
+/// count is where a hand conversion goes wrong - a slab stride is 2,613,248 B, so
+/// 37 GiB over four ranks is 3,800 slabs a rank and not the 15,201 a division of
+/// the whole budget would suggest - so the derivation is here, once, and it
+/// prints what it derived.
 ///
 /// **The budget is the process's, divided by the ranks in it**, because the
 /// ranks are threads in one process on one box: a per-rank GiB would be four
@@ -7061,36 +7062,62 @@ fn testCacheGeometry() SlabGeometry {
 }
 
 test "a covering arena is sized from the tier, and rounds up" {
+    // Every number here is derived from the stride and the tier. The two this test carried by hand
+    // - 64 GiB, and a 2,768,384 B stride in the prose - were arithmetic no version of this code
+    // produced: `placement`'s slab constants have given 2,613,248 B since `expertSlabBytes`
+    // existed (`git log -S` on any of the six constants is empty after `4cb52b3f`, the WIP commit
+    // the expectations arrived in), so the test was red from the day it landed and nothing ran it.
     const stride = placement.expertSlabStrideBytes();
-    // 6,144 slabs a rank over four ranks is 68,043,146,240 B = 63.4 GiB, so the
-    // covering arena is 64 GiB and not 63: a budget one GiB short is a partial
-    // arena, which is the mechanism the 8 GiB arm measured as a wall loss.
-    try std.testing.expectEqual(@as(u64, 64), coveringArenaGib(4, 6144, stride));
-    try std.testing.expectEqual(@as(u64, 16), coveringArenaGib(1, 6144, stride));
-    // It is a real budget question, and this box answers "no": 64 GiB of pinned
-    // DRAM does not fit a 62 GB box, which is why the refusal path exists.
-    try std.testing.expect(coveringArenaGib(4, 6144, stride) > resident_gib_max);
+    const tier_slabs = placement.expert_slabs_per_rank;
+    const ranks = placement.rank_count;
+    const total = @as(u64, ranks) * tier_slabs * stride;
+    const covering = coveringArenaGib(ranks, tier_slabs, stride);
+    // It covers the bytes it is sized from - a budget one GiB short is a partial arena, which is
+    // the mechanism the 8 GiB arm measured as a wall loss - and it rounds up, not further.
+    try std.testing.expect(covering * gib_bytes >= total);
+    try std.testing.expect((covering - 1) * gib_bytes < total);
+    // One rank over the same slab count rounds up on its own terms, so the one-rank GiB count is
+    // not a quarter of the four-rank one.
+    const single_slabs = @as(u64, tier_slabs) * stride;
+    const single = coveringArenaGib(1, tier_slabs, stride);
+    try std.testing.expect(single * gib_bytes >= single_slabs);
+    try std.testing.expect((single - 1) * gib_bytes < single_slabs);
+    // **The whole tier covered in host DRAM sits exactly on the budget cap**, which is why the
+    // refusal path exists: there is no headroom over `resident_gib_max` for the covering arena,
+    // and any growth in the stride (a per-16 scale, say) puts it past the cap and into a refusal.
+    try std.testing.expect(covering <= resident_gib_max);
+    try std.testing.expect(covering + 1 > resident_gib_max);
 }
 
 test "a GiB arena becomes slabs per rank, clamped to the tier" {
-    // 37 GiB over four ranks is 9.25 GiB a rank: 3,587 whole 2,768,384 B slabs,
-    // which is the number the operator's budget buys and not the 13,600 a
-    // straight GiB-to-slab division would suggest.
+    // 37 GiB over four ranks is how many whole slabs a rank, by the same division `residentSlabsFor`
+    // makes - not a number to type in. The "3,587 whole 2,768,384 B slabs" this test used to assert
+    // was against a stride this code has never had.
     const stride = placement.expertSlabStrideBytes();
-    const slabs = try residentSlabsFor(37, 4, stride, 6144);
-    try std.testing.expectEqual(@as(u32, 3587), slabs);
-    // An arena wider than the tier holds the tier: 60 GiB over one rank is
-    // 23,272 slabs against a 6,144-slab tier, so the extra is not allocated.
+    const tier_slabs = placement.expert_slabs_per_rank;
+    const ranks = placement.rank_count;
+    const per_rank_bytes = (@as(u64, 37) * gib_bytes) / ranks;
+    const expected = @as(u32, @intCast(per_rank_bytes / stride));
+    try std.testing.expect(expected > 0);
+    try std.testing.expectEqual(expected, try residentSlabsFor(37, ranks, stride, tier_slabs));
+    // A whole slab past the budget would be memory the operator did not ask for, so the derivation
+    // has to land between the last whole slab and the next one.
+    try std.testing.expect(@as(u64, expected) * stride <= per_rank_bytes);
+    try std.testing.expect((@as(u64, expected) + 1) * stride > per_rank_bytes);
+    // An arena wider than the tier holds the tier, and the clamp is not vacuous: the budget really
+    // is wider than the tier. (Asserted, because a clamp that is only clamped because the budget
+    // was already narrower tests nothing.)
+    try std.testing.expect((@as(u64, 60) * gib_bytes) / stride > tier_slabs);
     try std.testing.expectEqual(
-        @as(u32, 6144),
-        try residentSlabsFor(60, 1, stride, 6144),
+        tier_slabs,
+        try residentSlabsFor(60, 1, stride, tier_slabs),
     );
     // Zero is off: no allocation, no behaviour change.
-    try std.testing.expectEqual(@as(u32, 0), try residentSlabsFor(0, 4, stride, 6144));
+    try std.testing.expectEqual(@as(u32, 0), try residentSlabsFor(0, ranks, stride, tier_slabs));
     // A budget under one slab a rank is a refusal, never a silent zero arena.
     try std.testing.expectError(
         error.ResidentGibTooSmall,
-        residentSlabsFor(1, 4, gib_bytes, 6144),
+        residentSlabsFor(1, ranks, gib_bytes, tier_slabs),
     );
 }
 
