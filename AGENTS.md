@@ -63,7 +63,14 @@ Read this before dispatching or executing work.
 
 ## Correctness gates
 
-19. **Byte-identity is the gate for any change that does not alter arithmetic** — prefetch, walk,
+19. **Digests are an instrument, not a release gate (operator, 2026-12-13).** *Prefill throughput is the
+    objective; nothing about the model or the configuration has changed, so a digest that moves is not by itself a
+    reason to hold a speed change.* Keep running them — they are how tonight caught a write-write race (22,904
+    hazards, nondeterministic output) and a silently retired `head_dim 32` — but read them as *diagnosis of a bug*,
+    never as a veto on a faster kernel. Use the KLD gate (rule 20) as the quality check on anything that changes
+    arithmetic, record the number, and do not ask before spending it inside the margin.
+
+    Historical form, superseded: **byte-identity was the gate for any change that does not alter arithmetic** — prefetch, walk,
     fusion, residency, huge pages, thread counts, device order. The digests are
     `3817c4a7752d9132` at 16,384 and `fcb9ded94cf95932` at 4,096. A digest that moves is a
     stop-and-report correctness finding, never a tolerance.
