@@ -123,6 +123,15 @@ pub const copy_site_count: usize = @typeInfo(CopySite).@"enum".fields.len;
 /// the host blocked behind whatever the device still had queued (I-130). A
 /// site's copies can be small and its wait enormous, and that gap is exactly
 /// the difference between host work and device work the host is waiting for.
+///
+/// `copy_ns` is the other half of that gap and is printed beside `wait_ns`
+/// (`printCopySites`): the time inside the copy calls themselves, which is a
+/// transfer rate *only* of the bytes moved. The route readback is the site
+/// that needed the split - `route_ids` comes straight after the router top-k,
+/// so its wait is the device reaching that launch, while `route_pairs` and
+/// `grouped_schedule` one launch later are already-drained copies of the same
+/// order of size. One number for both is how a device wait gets read as host
+/// work.
 pub const CopySiteTally = struct {
     copies: u64 = 0,
     bytes: u64 = 0,
@@ -130,6 +139,8 @@ pub const CopySiteTally = struct {
     waits: u64 = 0,
     /// Host nanoseconds spent inside those synchronises.
     wait_ns: u64 = 0,
+    /// Host nanoseconds spent inside the copy calls, before the wait.
+    copy_ns: u64 = 0,
 };
 
 /// One attention layer's caches.
@@ -1597,12 +1608,15 @@ pub const State = struct {
             second_buffer,
         );
         // The barrier is the first site's, as it was when this loop called
-        // `synchronizeAt(first_site)` by hand.
+        // `synchronizeAt(first_site)` by hand, and the copy time goes with it:
+        // `moved.copy_ns` covers both halves, so attributing it to the other
+        // site would report a copy that site did not issue.
         self.recordMoved(first_site, .{
             .copies = 1,
             .bytes = first_bytes.len,
             .barriers = moved.barriers,
             .wait_ns = moved.wait_ns,
+            .copy_ns = moved.copy_ns,
         });
         self.recordMoved(second_site, .{
             .copies = 1,
@@ -1644,6 +1658,7 @@ pub const State = struct {
         tally.bytes += moved.bytes;
         tally.waits += moved.barriers;
         tally.wait_ns += moved.wait_ns;
+        tally.copy_ns += moved.copy_ns;
         self.host_copy_barriers += moved.barriers;
     }
 
@@ -1743,6 +1758,7 @@ pub const State = struct {
         var total: u64 = 0;
         var total_waits: u64 = 0;
         var total_wait_ns: u64 = 0;
+        var total_copy_ns: u64 = 0;
         inline for (std.meta.fields(CopySite)) |field| {
             const site: CopySite = @enumFromInt(field.value);
             const copies = self.copy_sites[field.value].copies -
@@ -1754,32 +1770,47 @@ pub const State = struct {
                     before[field.value].waits;
                 const wait_ns = self.copy_sites[field.value].wait_ns -
                     before[field.value].wait_ns;
+                const copy_ns = self.copy_sites[field.value].copy_ns -
+                    before[field.value].copy_ns;
+                // The copy and the wait, per copy. A site whose wait dwarfs its
+                // copy cost the host its *turn*, not its bytes: what it waited
+                // for was the device reaching that launch, and no change to the
+                // transfer can shorten it.
                 std.debug.print(
                     "    copy site {s}: {d} copies, {d} KiB, " ++
-                        "{d} per 1000 tokens, {d} barriers, host blocked " ++
-                        "{d} us ({d} us each, {d} us per 1000 tokens)\n",
+                        "{d} per 1000 tokens, {d} barriers, {d} us a copy " ++
+                        "({d} copy + {d} wait), {d} us blocked per 1000 tokens\n",
                     .{
                         @tagName(site),
                         copies,
                         bytes / 1024,
                         copies * 1000 / tokens,
                         waits,
-                        wait_ns / 1000,
-                        if (waits == 0) 0 else wait_ns / 1000 / waits,
-                        wait_ns / 1000 * 1000 / tokens,
+                        (copy_ns + wait_ns) / 1000 / copies,
+                        copy_ns / 1000 / copies,
+                        wait_ns / 1000 / copies,
+                        (copy_ns + wait_ns) / 1000 * 1000 / tokens,
                     },
                 );
                 total += copies;
                 total_waits += waits;
                 total_wait_ns += wait_ns;
+                total_copy_ns += copy_ns;
             } else {
                 assert(copies == 0);
             }
         }
         std.debug.print(
             "    copy sites total {d} copies, {d} barriers, host blocked {d} us " ++
-                "for {d} tokens\n",
-            .{ total, total_waits, total_wait_ns / 1000, tokens },
+                "({d} us in the copies, {d} us waiting) for {d} tokens\n",
+            .{
+                total,
+                total_waits,
+                (total_copy_ns + total_wait_ns) / 1000,
+                total_copy_ns / 1000,
+                total_wait_ns / 1000,
+                tokens,
+            },
         );
     }
 

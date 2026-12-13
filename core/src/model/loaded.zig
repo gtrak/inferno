@@ -7346,15 +7346,46 @@ pub const Model = struct {
             // The barrier count beside it is every `cuStreamSynchronize`
             // `State`'s host copies issued for this forward (I-125). It is the
             // number that says whether a prefill is barrier-per-token or
-            // barrier-per-layer: one per layer is 48 a chunk at any token count,
-            // one per token would be the chunk itself.
+            // barrier-per-layer.
+            //
+            // **The unit that is comparable across shapes is the copy, not the
+            // layer.** One readback is issued per (layer the rank owns x slice
+            // of the chunk), so a 16,384-token chunk walked at 4,096 is four
+            // copies a layer and an 8,192-token one is two: dividing by the
+            // model's 48 layers makes a four-slice forward read 2.25x a
+            // two-slice one at an identical per-copy cost. The copy count and
+            // the per-copy microseconds are printed so the two shapes cannot be
+            // compared by `us/layer` again; `us/layer` is now the rank's own
+            // layer count, not the model's.
+            const route_site = self.exec_model.state.copy_sites[
+                @intFromEnum(
+                    state_module.CopySite.route_ids,
+                )
+            ];
+            const route_prior = copy_sites_before[
+                @intFromEnum(
+                    state_module.CopySite.route_ids,
+                )
+            ];
+            const route_copies = route_site.copies - route_prior.copies;
+            const route_copy_ns = route_site.copy_ns - route_prior.copy_ns;
+            const route_wait_ns = route_site.wait_ns - route_prior.wait_ns;
+            const route_ns = self.exec_model.timings.route_ns - route_before;
+            const rank_layers = self.exec_model.state.scope.count();
             std.debug.print(
-                "host thread: route readback {d} us per forward ({d} us/layer), " ++
-                    "moe lap {d} us, {d} host copy barriers ({d} per 1000 tokens)\n",
+                "host thread: route readback {d} us per forward over {d} copies " ++
+                    "({d} us each, {d} us/layer over this rank's {d} layers x {d} " ++
+                    "slices: {d} copy + {d} wait), moe lap {d} us, {d} host copy " ++
+                    "barriers ({d} per 1000 tokens)\n",
                 .{
-                    (self.exec_model.timings.route_ns - route_before) / 1000,
-                    (self.exec_model.timings.route_ns - route_before) /
-                        1000 / placement.layer_count,
+                    route_ns / 1000,
+                    route_copies,
+                    if (route_copies == 0) 0 else route_ns / 1000 / route_copies,
+                    if (rank_layers == 0) 0 else route_ns / 1000 / rank_layers,
+                    rank_layers,
+                    self.exec_model.cost.slices,
+                    route_copy_ns / 1000 / @max(route_copies, 1),
+                    route_wait_ns / 1000 / @max(route_copies, 1),
                     (self.exec_model.timings.moe_ns - moe_before) / 1000,
                     self.exec_model.state.host_copy_barriers - barriers_before,
                     (self.exec_model.state.host_copy_barriers - barriers_before) *
