@@ -7024,17 +7024,23 @@ fn readDeviceSlot(tier: *const ExpertTier, device_slot: u32) ![]u8 {
 /// A fill source that writes one byte value per address and counts its calls:
 /// the cache tests need to know that a hit assembled nothing, which is a
 /// counter and not an inference from the wall.
+///
+/// The counters are atomic because **one slab is filled per worker thread** and
+/// a window runs on `slab_fill_workers` of them: a plain `+= 1` here lost a fill's
+/// increment in one run in six of `a fill window assembles concurrently`, which
+/// reads as a window that assembled seven slabs of eight - a harness defect that
+/// accuses the pool of the opposite of what it does.
 const FillCounter = struct {
-    fills: u32 = 0,
-    last: u32 = no_slot,
+    fills: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    last: std.atomic.Value(u32) = std.atomic.Value(u32).init(no_slot),
 
     fn fill(user: *anyopaque, address: SlabAddress, image: []u8) anyerror!void {
         assert(@intFromPtr(user) != 0);
         assert(image.len > 0);
 
         const self: *FillCounter = @ptrCast(@alignCast(user));
-        self.fills += 1;
-        self.last = address.index();
+        _ = self.fills.fetchAdd(1, .monotonic);
+        self.last.store(address.index(), .monotonic);
         @memset(image, slabFillValue(address));
     }
 
@@ -7152,21 +7158,21 @@ test "the pinned arena assembles a slab once, serves it, and evicts the LRU one"
     // assembles nothing at all - the property the whole arena exists for.
     const first = try cache.acquire(testAddress(0));
     try std.testing.expect(first.filled);
-    try std.testing.expectEqual(@as(u32, 1), counter.fills);
+    try std.testing.expectEqual(@as(u32, 1), counter.fills.load(.monotonic));
     try std.testing.expect(equalPattern(cache.hostBytes(first.slot), slabFillValue(testAddress(0))));
     const again = try cache.acquire(testAddress(0));
     try std.testing.expect(!again.filled);
     try std.testing.expectEqual(first.slot, again.slot);
-    try std.testing.expectEqual(@as(u32, 1), counter.fills);
+    try std.testing.expectEqual(@as(u32, 1), counter.fills.load(.monotonic));
 
     // Fill the second slot, then a third slab has to evict: the victim is the
     // LRU tail, which is slab 0 after slab 1 was touched.
     _ = try cache.acquire(testAddress(1));
-    try std.testing.expectEqual(@as(u32, 2), counter.fills);
+    try std.testing.expectEqual(@as(u32, 2), counter.fills.load(.monotonic));
     const third = try cache.acquire(testAddress(2));
     try std.testing.expect(third.filled);
     try std.testing.expectEqual(@as(u32, 1), cache.evictions);
-    try std.testing.expectEqual(@as(u32, 3), counter.fills);
+    try std.testing.expectEqual(@as(u32, 3), counter.fills.load(.monotonic));
     try std.testing.expect(equalPattern(cache.hostBytes(third.slot), slabFillValue(testAddress(2))));
     try std.testing.expectEqual(no_slot, cache.slot_of_slab[testAddress(0).index()]);
     try std.testing.expectEqual(@as(u64, 1), cache.hits);
@@ -7208,7 +7214,7 @@ test "a fill window assembles concurrently and publishes only whole slabs" {
     var wanted: [8]SlabAddress = undefined;
     for (&wanted, 0..) |*address, at| address.* = testAddress(@intCast(at));
     try cache.prefill(&wanted, pool);
-    try std.testing.expectEqual(@as(u32, 8), counter.fills);
+    try std.testing.expectEqual(@as(u32, 8), counter.fills.load(.monotonic));
     try std.testing.expectEqual(@as(u64, 8), cache.misses);
     try std.testing.expectEqual(@as(u64, 0), cache.hits);
 
@@ -7231,10 +7237,10 @@ test "a fill window assembles concurrently and publishes only whole slabs" {
     // chunk, which is the case the arena is built for. The window's own probe
     // is not an access (see `peek`), so the counters stay where they were and
     // the *copies* that follow report the hits.
-    const fills_before = counter.fills;
+    const fills_before = counter.fills.load(.monotonic);
     const misses_before = cache.misses;
     try cache.prefill(&wanted, pool);
-    try std.testing.expectEqual(fills_before, counter.fills);
+    try std.testing.expectEqual(fills_before, counter.fills.load(.monotonic));
     try std.testing.expectEqual(misses_before, cache.misses);
     const served = try cache.acquire(testAddress(3));
     try std.testing.expect(!served.filled);
