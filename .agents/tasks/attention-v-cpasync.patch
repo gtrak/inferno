@@ -1,0 +1,108 @@
+The V-tile `cp.async` change, measured and NOT shipped: -16.0 % on attn_prefill_mma at the
+engine's launch shape (rows 32, count 8,572: 0.922 -> 0.774 ms), +3.5 % at 256 rows
+(5.047 vs 5.0 us/token, `kernels.attention`'s prefill ceiling), byte-identical at both
+digests, wall 12,489.9 -> 12,260.0 ms. Apply with `git apply` only after V is converted
+once in the gather kernel so the PV registers do not have to do it - see NIGHT-LEDGER's
+"Attention, profiled with real counters" entry for the table and the reasoning.
+
+--- a/core/src/kernels/attention.cu
++++ b/core/src/kernels/attention.cu
+@@ -256,6 +256,18 @@
+         : "r"(shared));
+ }
+ 
++/// Converts one packed bf16 pair held in a fragment register to a packed fp16
++/// pair, in place. bf16 and fp16 are both 16 bits, so a fragment `ldmatrix`
++/// moved is the same 16-bit layout either way; only the interpretation differs,
++/// and the rounding is `__floats2half2_rn` - the same conversion, element for
++/// element and in the same positions, that the staging path used to apply.
++__device__ __forceinline__ unsigned int bf16_pair_to_f16(unsigned int packed) {
++    const __nv_bfloat162 pair = *reinterpret_cast<const __nv_bfloat162*>(&packed);
++    const __half2 converted =
++        __floats2half2_rn(__low2float(pair), __high2float(pair));
++    return *reinterpret_cast<const unsigned int*>(&converted);
++}
++
+ /// m16n8k16 bf16 x bf16 -> f32, folded into the accumulator.
+ __device__ __forceinline__ void mma_bf16(
+     float* accumulator,
+@@ -1591,7 +1603,10 @@
+     int* violations) {
+     __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
+     __shared__ __half tile_p[mma_rows][mma_p_row_elements];
+-    __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
++    // The V tile holds the gather's **bf16** bytes - `cp.async` moves them and
++    // the fragment conversion to fp16 happens in the PV registers - so its
++    // element type is the source's, not the product's.
++    __shared__ __nv_bfloat16 v_tile[mma_keys_per_tile][mma_v_row_elements];
+     // **The K ring: one warp's 16 keys of one k-step, two deep.** The QK loop
+     // used to load 16 B of K from global and issue its `mma.sync` on the result,
+     // sixteen times per key tile, so each step waited a full memory latency
+@@ -1703,27 +1718,18 @@
+             }
+             const __nv_bfloat16* source = gathered_v +
+                 static_cast<long long>(slot) * key_stride + head_offset + dim;
+-            // fp16 for the PV tensor core; a bf16 value is exact in fp16 for
+-            // every normal magnitude, so this is a width change, not a
+-            // rounding of the operand.
+-            __half* target = &v_tile[key_index][dim];
+-            const __nv_bfloat162 low =
+-                *reinterpret_cast<const __nv_bfloat162*>(source);
+-            const __nv_bfloat162 high =
+-                *reinterpret_cast<const __nv_bfloat162*>(source + 2);
+-            const __nv_bfloat162 low2 =
+-                *reinterpret_cast<const __nv_bfloat162*>(source + 4);
+-            const __nv_bfloat162 high2 =
+-                *reinterpret_cast<const __nv_bfloat162*>(source + 6);
+-            *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
+-                __low2float(low), __high2float(low));
+-            *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
+-                __low2float(high), __high2float(high));
+-            *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
+-                __low2float(low2), __high2float(low2));
+-            *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
+-                __low2float(high2), __high2float(high2));
++            // **The V tile is copied, not converted, on the way in.** bf16 and
++            // fp16 are both 16 bits, so the tile the PV product wants is a
++            // same-size in-place conversion of the bytes `cp.async` can move on
++            // its own: the copy runs under the QK product and the softmax, and
++            // the conversion below reads shared memory (a ~30-cycle dependency)
++            // instead of global memory (the isolated profile's 71 %
++            // `long_scoreboard`, `tools/bench/attention_shape.cu`). The bytes
++            // converted, their order and the fp16 rounding are unchanged, so
++            // this is a schedule change, not an arithmetic one.
++            copy_async_16(&v_tile[key_index][dim], source);
+         }
++        copy_async_commit();
+ 
+         // QK^T: warp `w` owns keys [w*16, w*16+16), two 8-key n-tiles of the
+         // same 16 query rows. A fragments come from registers holding the
+@@ -1858,6 +1864,11 @@
+             row_correction[soft_row] = correction;
+             running_sum[soft_row] = row_total;
+         }
++        // No wait of its own: the V copy was committed as the **first** group
++        // of this tile, so the QK loop's own `copy_async_wait<1>` at k-step 0
++        // already drained it, and every step after that only moved further
++        // ahead of it. The barrier publishes the tile with the P tile it
++        // already publishes.
+         __syncthreads();
+ 
+         const float correction0 = row_correction[lane / 4];
+@@ -1890,6 +1901,16 @@
+                     const int v_dim = dim_base + tile_index * 8;
+                     unsigned int b[2];
+                     ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
++                    // V is staged by `cp.async` as the bf16 bytes the gather
++                    // wrote, and converted here, once per element, in the
++                    // fragment registers the product consumes. A separate
++                    // conversion pass over the tile cost 64 KB of shared-memory
++                    // traffic a key tile and measured 15 % slower at a full
++                    // device (256 rows) while winning 10 % at the engine's
++                    // 48-block launch; this form keeps the win and deletes the
++                    // traffic.
++                    b[0] = bf16_pair_to_f16(b[0]);
++                    b[1] = bf16_pair_to_f16(b[1]);
+                     mma_f16(accumulator[tile_index], a, b);
+                 }
+             }

@@ -974,3 +974,93 @@ split's own two gates are not re-measured here; they stand on `d26b9ac`'s own re
 `3817c4a7752d9132` at 16,384, `fcb9ded94cf95932` at 4,096, and the four-stage walk). **Verdict: tier FULL is not green
 on this tree, for two reasons that predate and are independent of 17/11/9/11; the shipped split's evidence is unchanged
 and unrefuted.** No source was changed by this lane.
+
+## Attention, profiled with real counters at last: 71 % of the kernel is a global-load stall it can lose 16 % of, and **the union is 8,572 keys, not 2,051** — so a third of the 7.2x is masked-out arithmetic the model did not count. The 16 % is not shipped: it trips a full-device ceiling by 1 %.
+
+The counters work on this box (`RmProfilingAdminOnly: 0`, `ncu` at `/usr/local/cuda/bin/ncu`, `ERR_NVGPUCTRPERM`
+gone), so `attn_prefill_mma` was profiled instead of ablated. Instrument: **`tools/bench/attention_shape.cu`**
+(new) — the shipped kernel, included from `core/src/kernels/attention.cu`, at the engine's own launch shape
+(`grid(24, 2, 1) x 128` = 48 blocks, 16-row m-tile, `ptxas` 152 regs / 46,912 B, i.e. the same kernel the engine
+launches), production buffers, events, plus a `--bracketed` arm that times one launch the way the family
+instrument does (synchronise, 16 KiB upload, events around the launch).
+
+### The profile: issue/latency-bound, and the two stories it kills
+
+| metric (rows 32, count 4,088, before any change) | value |
+|---|---|
+| duration, caches cold (`--cache-control all`) / warm (events) | 836 µs / 445 µs |
+| **top stall: `long_scoreboard`** (L1TEX global-load dependency) | **71.2 %** of 17.8 cycles/instruction |
+| next | `wait` 11.6 %, `short_scoreboard` 4.7 % |
+| **`barrier`** | **0.64 %** — the 28 ns barrier constant stands, and M=32/128-key tiles stay dead |
+| `sm__pipe_tensor_cycles_active` | **7.96 %** of peak |
+| SM / L2 / **DRAM** throughput | 12.2 % / 21.6 % / **2.2 %** |
+| achieved occupancy | **11.11 %** (5.33 warps a SM), theoretical 16.67 % (smem: 2 blocks/SM) |
+| waves | **0.67** — 48 blocks on 36 SMs, which ncu names as the grid being too small to fill the device |
+
+**DRAM at 2.2 % ends the traffic argument for good** (a second time: the indexer's hot-address arm did it first),
+and L2 at 21.6 % ends it again. The kernel is short of warps and of independent work per warp, not of bandwidth.
+
+### The cause: the V tile was a synchronous global → register → shared chain
+
+Per key tile the V tile was staged as four dependent 32-bit loads → four `F2FP` → four 32-bit shared stores, 16
+times a thread, all of it ahead of the barrier PV waits behind. bf16 and fp16 are both 16 bits, so the tile PV wants
+is a **same-size in-place conversion of bytes `cp.async` can move by itself**. Built that way (one `cp.async.cg`
+group in the tile prologue, the conversion in the PV fragment registers), the counters move:
+
+| | before | after |
+|---|---:|---:|
+| duration, cold (`ncu --cache-control all`) | 836 µs | **527 µs (−37 %)** |
+| duration, warm (events) | 445 µs | **398 µs (−10.5 %)** |
+| `long_scoreboard` | 71.2 % | **41.0 %** |
+| `sm__pipe_tensor_cycles_active` | 7.96 % | **12.7 %** |
+| L1 global-load sectors | 23.67 M | **14.62 M** (−38 %) |
+| `ptxas` | 152 / 0 spills / 46,912 B | **152 / 0 / 46,912** (rule 37 clear) |
+| byte-identity | — | **`3817c4a7752d9132` @16,384 and `fcb9ded94cf95932` @4,096, x3 each, 0 of 248,320 differ** |
+| `qsa_attention` rank 0 | 2,315.99 ms | **2,162.53 ms (−6.6 %)**; `attn_prefill_mma` 985 → 910 µs a launch |
+| **wall** (6 samples + warm-up 12) | 12,489.9 ms | **12,260.0 ms (p10 12,255.4 / p90 12,264.0) = 1,336 t/s, −1.84 %** |
+
+### Why it is not shipped, measured rather than argued
+
+The change buys 16 % at the shape the engine launches (48 blocks) and **costs 3.5 % at 384 blocks**, and
+`kernels.attention`'s own ceiling (`prefill_micros_per_token_limit = 5.0 µs/token`, measured at 256 rows) catches it
+at **5.05**: the language gate is red, so the change is reverted, byte-identity notwithstanding. The two shapes, two
+runs each, agreeing to 0.1 %:
+
+| variant | rows 32, count 8,572 (the engine) | rows 256, count 2,048 (the gate) |
+|---|---:|---:|
+| **shipped** | **0.922 ms**, 7.31 TF | **1.248 ms**, 4.874 µs/token |
+| V `cp.async` + PV conversion | **0.774 ms, 8.71 TF (−16.0 %)** | **1.292 ms, 5.047 µs/token (+3.5 %)** |
+| V `cp.async` + a conversion pass over the tile | 0.834 ms (−9.6 %) | 1.321 ms, 5.16 µs/token (+5.8 %) |
+| the same conversion hoisted out of the MMA chain | 0.782 ms | 1.308 ms |
+| 16-byte V load + `STS.128` store (no async) | 0.919 ms (**neutral**: `ptxas` already emitted the wide store) | 1.249 ms (neutral) |
+
+The conversion is the same number of instructions in both placements (~3 a pair), so the +3.5 % is *placement*: at
+full occupancy the staging-loop conversions hide in stalls the kernel has anyway, and in the PV registers they sit on
+the tensor pipe's chain. **The edit that removes the trade entirely is to convert V once, in the gather kernel**:
+`gathered_value` becomes fp16, `v_tile` becomes a pure `cp.async` target, the attention kernel then carries *fewer*
+conversion instructions than the shipped one (it currently pays 128 conversions a thread a tile), and both shapes win.
+That touches `fetch`'s V pass, the two non-MMA attention kernels that read `gathered_v` as bf16, and the Zig fixtures
+that fill it — a lane, not an edit here. Also tried and reverted: hoisting Q's A-fragments into 64 registers (SASS
+confirms they leave the k-step loop, 0 spills, `long_scoreboard` 41.0 → 36.7 %) is **4 % slower at 48 blocks** —
+ptxas's own one-step-ahead schedule was already better.
+
+### The number the campaign had wrong, and it is bigger than the kernel
+
+**The union is 8,572 keys wide, not 2,051.** `copy site selection_index: 2048 copies, 68,576 KiB` = 34,288 B a batch
+= **8,572 i32**, against a per-row selection of 2,051 (`selection_lists` 33.6 MB = 4,096 rows x 2,051 x 4 B). So the
+union costs **4.2x the selected keys' arithmetic**, where `compute-gap.md` carries 1.47x from a probe of another
+tree. At that width the shipped kernel measures **0.834-0.922 ms a launch / 7.3 TFLOP/s (13 % of the 55.73 TF
+ceiling)** and the campaign's `2.63 TF` efficiency was computed over work 4.2x smaller than what is issued. Read the
+7.2x gap as **~4.2x masked-out arithmetic** (removable only by an arithmetic change — a KLD arm) and **~2.4x kernel
+rate** (7.3 of 19.03 TF), the second of which is 0.67 waves at 5.33 warps a SM.
+
+### Instrument notes worth keeping
+
+- **`ncu` cannot replay this kernel inside the engine**: `Failed to save memory for replay` (52 GB of mappings). The
+  isolated bench is how the counters get read here; profiling one launch in situ needs `--replay-mode application`.
+- **A `cp.async` copy of a *converted* tile is possible at the same size** — bf16 in, in-place fp16 out — because both
+  are 16 bits. The earlier note that "the V ring cannot use `cp.async`, the tile is converted, not copied" is right
+  about the conversion and wrong about the obstacle: the copy and the conversion can be separate passes over the
+  same bytes, and at 48 blocks that is already −10 %.
+- **`count` for this bench is 8,572, not 2,048.** A bench at 2,048 understates the engine's per-launch work by
+  4.2x and makes every kernel change look bigger than it is.
