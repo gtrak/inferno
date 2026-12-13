@@ -44,6 +44,13 @@
 //! bounds. Every scenario brackets its own stopwatch with the meter, so the
 //! window is the timed region and not the reset around it. The panel is printed
 //! as median [p10, p90] over the samples and written into the ledger line.
+//!
+//! A column the box cannot answer is `n/a`, never a refusal: the block names
+//! its absent columns on one line above the numbers, and the run's exit status
+//! is decided by the wall and the harness's guards alone. After kernel 7.0.0-48
+//! made RAPL's `energy_uj` root-only, every arm's CPU and total energy columns
+//! went absent while the wall was measured in full; that must never again cost
+//! a run or need an operator `chmod` to read our own result.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -360,6 +367,17 @@ fn print_panel(panel: Option<&EfficiencySummary>) {
         "efficiency (device {} {}, median [p10, p90] over {} windows):",
         panel.device_index, panel.device_name, panel.windows
     );
+    // Said before the numbers, not after them: a block whose CPU and total
+    // energy are absent is partial, and a reader who meets `n/a` in the energy
+    // line first will read the rest as measured. No column here can fail the
+    // run - a missing one is this line.
+    let unavailable = panel.unavailable_columns();
+    if !unavailable.is_empty() {
+        println!(
+            "  n/a       {} (auxiliary telemetry this box did not answer; the wall is measured)",
+            unavailable.join(", ")
+        );
+    }
     println!(
         "  energy    gpu {}  cpu {}  total {}",
         spread_text(panel.gpu_energy_j.as_ref(), "J"),

@@ -123,6 +123,11 @@ impl RunReport {
     }
 
     /// The process status this outcome calls for.
+    ///
+    /// Only the outcome decides it, and the outcome is decided by the samples,
+    /// the fingerprints, the watchdog and the caps. The efficiency panel never
+    /// enters it: a telemetry column the box cannot answer is `n/a`, not a
+    /// refusal (see [`crate::perf::efficiency`]).
     pub fn exit_code(&self) -> u8 {
         match self.record.outcome {
             Outcome::Reported => super::EXIT_REPORTED,
@@ -372,6 +377,13 @@ impl Harness {
             ));
         }
         record.efficiency = self.meter.summary();
+        // The panel stops here. Everything below decides the outcome, and not
+        // one term of it comes from the meter: a wall measured with the
+        // requested samples is reportable on a box whose RAPL package counter
+        // is root-only (kernel 7.0.0-48), on a card without an energy counter,
+        // or with no NVML at all. The missing columns print as `n/a` and are
+        // recorded in the ledger; they are not a reason to withhold a number
+        // the samples already produced.
 
         if killed.is_none() {
             killed = watch_report.breach.clone();
@@ -631,6 +643,7 @@ mod tests {
         delay: Duration,
         lock_to_observe: Option<std::path::PathBuf>,
         vram_requirement: Option<u64>,
+        fail_at: Option<usize>,
         prepare_calls: AtomicUsize,
         sample_calls: AtomicUsize,
         release_calls: AtomicUsize,
@@ -643,10 +656,18 @@ mod tests {
                 delay: Duration::ZERO,
                 lock_to_observe: None,
                 vram_requirement: None,
+                fail_at: None,
                 prepare_calls: AtomicUsize::new(0),
                 sample_calls: AtomicUsize::new(0),
                 release_calls: AtomicUsize::new(0),
             }
+        }
+
+        /// A source that returns an error on its `n`th sample, the way a
+        /// scenario whose forward is refused does: the run has no wall.
+        fn failing_on_sample(mut self, n: usize) -> FakeSource {
+            self.fail_at = Some(n);
+            self
         }
 
         fn with_delay(durations: Vec<Duration>, delay: Duration) -> FakeSource {
@@ -693,7 +714,10 @@ mod tests {
         }
 
         fn sample(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
-            self.sample_calls.fetch_add(1, Ordering::Relaxed);
+            let call = self.sample_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.fail_at == Some(call) {
+                return Err("the forward was refused".to_owned());
+            }
             let start = meter.begin();
             let started = std::time::Instant::now();
             if !self.delay.is_zero() {
@@ -935,6 +959,175 @@ mod tests {
                 .as_ref()
                 .and_then(|panel| panel.unavailable.clone())
         );
+    }
+
+    /// An efficiency source on a card whose GPU counter answers and whose CPU
+    /// package counter does not - this box since kernel 7.0.0-48 made RAPL's
+    /// `energy_uj` root-only. CPU-only: it reads no device.
+    struct NoPackageCounter {
+        energy_mj: u64,
+    }
+
+    impl crate::perf::EfficiencySource for NoPackageCounter {
+        fn device_index(&self) -> u32 {
+            0
+        }
+
+        fn device_name(&self) -> &str {
+            "no-package-counter"
+        }
+
+        fn read(&mut self) -> Result<crate::perf::EfficiencyReading, String> {
+            Ok(crate::perf::EfficiencyReading {
+                at: std::time::Instant::now(),
+                power_mw: 70_000,
+                sm_util_pct: 99,
+                mem_util_pct: 61,
+                sm_clock_mhz: 3_007,
+                mem_clock_mhz: 15_501,
+                pstate: 0,
+                throttle_reasons: 0,
+                vram_used_bytes: 16_766_140_416,
+                cpu_energy_uj: None,
+                cpu_wrap_uj: None,
+            })
+        }
+
+        fn energy_mj(&mut self) -> Result<u64, String> {
+            self.energy_mj = self.energy_mj.saturating_add(100);
+            Ok(self.energy_mj)
+        }
+
+        fn cpu_energy_unavailable(&self) -> Option<String> {
+            Some(
+                "cannot read /sys/class/powercap/intel-rapl:0/energy_uj: Permission denied \
+                 (os error 13)"
+                    .to_owned(),
+            )
+        }
+
+        fn duplicate(&mut self) -> Result<Box<dyn crate::perf::EfficiencySource>, String> {
+            Ok(Box::new(NoPackageCounter {
+                energy_mj: self.energy_mj,
+            }))
+        }
+    }
+
+    /// The tolerance, at the run level: an efficiency column the box cannot
+    /// answer is `n/a` in the printed block and in the ledger line, and the run
+    /// still reports its wall with exit 0. Nothing about the meter may decide
+    /// the outcome - the campaign lost a full four-GPU arm to a root-only sysfs
+    /// counter reading as `cpu_energy_j: 0 finite value(s)` beside a measured
+    /// eighteen-second wall.
+    #[test]
+    fn a_missing_efficiency_field_is_n_a_and_the_wall_still_reports() {
+        let directory = TempDirectory::new("partial-panel");
+        let fingerprint = sample_fingerprint();
+        let meter = Arc::new(crate::perf::EfficiencySampler::start(
+            Box::new(NoPackageCounter { energy_mj: 1_000 }),
+            Duration::from_millis(10),
+        ));
+        let harness = harness(
+            &directory,
+            config(MIN_SAMPLES),
+            fingerprint.clone(),
+            fingerprint,
+        )
+        .with_meter(Arc::clone(&meter) as Arc<dyn crate::perf::SampleMeter>);
+        let mut source = FakeSource::new((1..=6).map(Duration::from_millis).collect());
+        let report = harness.run(&mut source).expect("the run is recorded");
+
+        assert_eq!(Outcome::Reported, report.record.outcome);
+        assert_eq!(
+            crate::perf::EXIT_REPORTED,
+            report.exit_code(),
+            "a missing telemetry field is not a refusal"
+        );
+        assert_eq!(
+            Some((3.5, 1.5, 5.5)),
+            report.timing(),
+            "the wall is the measurement and it is still reported"
+        );
+        let panel = report.record.efficiency.expect("the panel is recorded");
+        assert_eq!(MIN_SAMPLES, panel.windows);
+        assert!(
+            panel.cpu_energy_j.is_none() && panel.total_energy_j.is_none(),
+            "the package-counter columns must be absent, not zero"
+        );
+        assert!(
+            panel.duration_s.is_some() && panel.gpu_energy_j.is_some(),
+            "the wall and the GPU counter are unaffected"
+        );
+        let unavailable = panel.unavailable_columns();
+        for column in [
+            "cpu_energy_j",
+            "total_energy_j",
+            "cpu_j_per_token",
+            "total_j_per_token",
+        ] {
+            assert!(
+                unavailable.contains(&column),
+                "the block names {column}: {unavailable:?}"
+            );
+        }
+        for column in ["duration_s", "gpu_energy_j", "avg_power_w"] {
+            assert!(
+                !unavailable.contains(&column),
+                "{column} does not need the package counter: {unavailable:?}"
+            );
+        }
+        // The ledger line carries the same partial panel, so the number and the
+        // columns it lacks are quotable together.
+        let records = ledger::read(&report.ledger_path).expect("the ledger reads back");
+        assert_eq!(1, records.len());
+        assert_eq!(Outcome::Reported, records[0].outcome);
+        assert_eq!(Some(3.5), records[0].median_ms);
+        let recorded = records[0]
+            .efficiency
+            .as_ref()
+            .expect("the ledger carries the panel");
+        assert!(recorded.cpu_energy_j.is_none());
+        assert_eq!(panel.unavailable_columns(), recorded.unavailable_columns());
+    }
+
+    /// The mirror: the tolerance is about *fields*, not about the wall. The same
+    /// partial panel with the samples cut short is still a failure with exit 2
+    /// and no timing - the refusal that keeps a number quotable stays loud.
+    #[test]
+    fn a_missing_wall_still_fails_the_run_with_the_panel_recorded() {
+        let directory = TempDirectory::new("partial-panel-no-wall");
+        let fingerprint = sample_fingerprint();
+        let meter = Arc::new(crate::perf::EfficiencySampler::start(
+            Box::new(NoPackageCounter { energy_mj: 1_000 }),
+            Duration::from_millis(10),
+        ));
+        let harness = harness(
+            &directory,
+            config(MIN_SAMPLES),
+            fingerprint.clone(),
+            fingerprint,
+        )
+        .with_meter(Arc::clone(&meter) as Arc<dyn crate::perf::SampleMeter>);
+        // Three good samples, then a refused forward: three of the six asked for.
+        let mut source =
+            FakeSource::new((1..=6).map(Duration::from_millis).collect()).failing_on_sample(4);
+        let report = harness.run(&mut source).expect("the failure is recorded");
+
+        assert_eq!(Outcome::Failed, report.record.outcome);
+        assert_eq!(Some("sample-failed".to_owned()), report.record.code);
+        assert_eq!(
+            crate::perf::EXIT_NOT_REPORTED,
+            report.exit_code(),
+            "a missing wall is a refusal and must stay one"
+        );
+        assert!(report.timing().is_none(), "three samples are not a median");
+        assert_eq!(3, report.record.samples_ms.len());
+        let panel = report
+            .record
+            .efficiency
+            .expect("the panel is still recorded");
+        assert_eq!(3, panel.windows);
+        assert!(panel.cpu_energy_j.is_none());
     }
 
     #[test]

@@ -93,6 +93,27 @@
 //! this user may not read (this box's `energy_uj` is mode `0400 root`) produces
 //! a named reason in the summary. It does not produce a zero: a panel that
 //! reads 0 J when the counter is unreadable is decoration.
+//!
+//! # An unavailable field is `n/a`, never a refusal
+//!
+//! Every column here is **auxiliary telemetry**, so a field the box cannot
+//! answer is reported and not enforced: the reason stays in
+//! [`EfficiencySummary::unavailable_fields`], the column is named by
+//! [`EfficiencySummary::unavailable_columns`], the printed block shows `n/a`
+//! where the number would be and says which columns those are above the
+//! numbers, and the run still reports its wall. The wall and the samples behind
+//! it are the measurement; the energy columns are what make it visible.
+//!
+//! The distinction earns its paragraph. After the 2026-12-03 reboot, kernel
+//! 7.0.0-48 made RAPL's `energy_uj` root-only (`-r-------- root root`, the
+//! PLATYPUS hardening), so every arm's CPU and total energy columns went
+//! absent - while the GPU counter answered and the wall was measured in full.
+//! Printing `cpu_energy_j: 0 finite value(s)` beside an eighteen-second wall
+//! made a complete engine result read like a broken run, and the only way to a
+//! quotable block was an operator `chmod`. Nothing in this module may decide a
+//! run's outcome: what refuses belongs to the harness, and what it refuses is a
+//! missing **wall** - too few samples, a `void`, a killed run - never a missing
+//! counter.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -983,6 +1004,59 @@ impl EfficiencySummary {
             energy_audit,
             unavailable_fields,
         }
+    }
+}
+
+impl EfficiencySummary {
+    /// Every numeric column of the panel, in the order the printed block lists
+    /// them, each with the spread this run produced for it.
+    ///
+    /// One list names the columns, so the `n/a` line the block prints above its
+    /// numbers cannot drift from the columns printed below it.
+    fn columns(&self) -> [(&'static str, Option<&Spread>); 24] {
+        [
+            ("duration_s", self.duration_s.as_ref()),
+            ("gpu_energy_j", self.gpu_energy_j.as_ref()),
+            ("cpu_energy_j", self.cpu_energy_j.as_ref()),
+            ("total_energy_j", self.total_energy_j.as_ref()),
+            ("avg_power_w", self.avg_power_w.as_ref()),
+            ("sampled_mean_power_w", self.sampled_mean_power_w.as_ref()),
+            ("peak_power_w", self.peak_power_w.as_ref()),
+            ("sm_util_mean_pct", self.sm_util_mean_pct.as_ref()),
+            ("sm_util_max_pct", self.sm_util_max_pct.as_ref()),
+            ("mem_util_mean_pct", self.mem_util_mean_pct.as_ref()),
+            ("mem_util_max_pct", self.mem_util_max_pct.as_ref()),
+            ("sm_clock_mean_mhz", self.sm_clock_mean_mhz.as_ref()),
+            ("mem_clock_mean_mhz", self.mem_clock_mean_mhz.as_ref()),
+            ("gpu_j_per_token", self.gpu_j_per_token.as_ref()),
+            ("cpu_j_per_token", self.cpu_j_per_token.as_ref()),
+            ("total_j_per_token", self.total_j_per_token.as_ref()),
+            ("bytes_per_token", self.bytes_per_token.as_ref()),
+            (
+                "achieved_bytes_per_second",
+                self.achieved_bytes_per_second.as_ref(),
+            ),
+            ("pct_of_hbm_roofline", self.pct_of_hbm_roofline.as_ref()),
+            ("pct_of_pcie_link", self.pct_of_pcie_link.as_ref()),
+            ("gpu_busy_seconds", self.gpu_busy_seconds.as_ref()),
+            ("vram_start_bytes", self.vram_start_bytes.as_ref()),
+            ("vram_end_bytes", self.vram_end_bytes.as_ref()),
+            ("vram_peak_bytes", self.vram_peak_bytes.as_ref()),
+        ]
+    }
+
+    /// The columns this run could not report, in block order - the one-line
+    /// `n/a` note the printed block puts above its numbers so a partial panel is
+    /// not read as an all-zero one. Empty when every column reported.
+    ///
+    /// This is a report, not a verdict: a column missing here has never made a
+    /// run fail, and never may (see the module docs).
+    pub fn unavailable_columns(&self) -> Vec<&'static str> {
+        self.columns()
+            .iter()
+            .filter(|(_, spread)| spread.is_none())
+            .map(|(name, _)| *name)
+            .collect()
     }
 }
 
@@ -1958,6 +2032,89 @@ mod tests {
         ));
         let summary = EfficiencySummary::build(&state, None);
         assert_eq!(100.0, summary.gpu_energy_j.expect("six windows").median);
+    }
+
+    /// The tolerance, at the field level: six windows whose CPU package counter
+    /// is unreadable - which is this box since kernel 7.0.0-48 made RAPL's
+    /// `energy_uj` root-only - must leave the timed column intact and the CPU
+    /// columns absent and named, and nothing else.
+    #[test]
+    fn a_window_without_a_package_counter_is_n_a_and_the_wall_survives() {
+        let mut state = MeterState::new(None, 0, "test".to_owned(), None);
+        for _ in 0..MIN_SAMPLES {
+            state.windows.push(EfficiencySample {
+                duration_s: 1.0,
+                readings: 2,
+                gpu_energy_j: 100.0,
+                // The box's package counter is unreadable, so there is no CPU
+                // energy, no total and no per-token pair - and no zero either.
+                cpu_energy_j: None,
+                total_energy_j: None,
+                avg_power_w: 100.0,
+                sampled_mean_power_w: Some(100.0),
+                peak_power_w: Some(101.0),
+                sm_util_mean_pct: Some(99.0),
+                sm_util_max_pct: Some(100.0),
+                mem_util_mean_pct: Some(61.0),
+                mem_util_max_pct: Some(70.0),
+                sm_clock_mean_mhz: Some(3_007.0),
+                mem_clock_mean_mhz: Some(15_501.0),
+                pstate_mode: Some(0),
+                pstate_histogram: [2; PSTATE_STATES],
+                throttle_reasons: 0,
+                vram_start_bytes: 1_000,
+                vram_end_bytes: 1_000,
+                vram_peak_bytes: 1_000,
+                tokens: 1,
+                engine_bytes: Some(1_000_000),
+                gpu_j_per_token: Some(100.0),
+                cpu_j_per_token: None,
+                total_j_per_token: None,
+                bytes_per_token: Some(1_000_000.0),
+                achieved_bytes_per_second: Some(1_000_000.0),
+                pct_of_hbm_roofline: Some(0.000_234_2),
+                pct_of_pcie_link: Some(0.014_17),
+                gpu_busy_seconds: Some(0.99),
+            });
+        }
+        let reason = "cannot read /sys/class/powercap/intel-rapl:0/energy_uj: Permission denied \
+                      (os error 13)"
+            .to_owned();
+        let summary = EfficiencySummary::build(&state, Some(reason.clone()));
+
+        assert_eq!(MIN_SAMPLES, summary.windows);
+        // The columns that need the package counter are absent, and say `n/a`.
+        assert!(summary.cpu_energy_j.is_none());
+        assert!(summary.total_energy_j.is_none());
+        assert!(summary.cpu_j_per_token.is_none());
+        assert!(summary.total_j_per_token.is_none());
+        // The wall and the GPU's own counter are untouched by it.
+        assert_eq!(1.0, summary.duration_s.expect("the timed column").median);
+        assert_eq!(100.0, summary.gpu_energy_j.expect("the GPU counter").median);
+        assert!(summary.gpu_j_per_token.is_some());
+        assert!(summary.bytes_per_token.is_some());
+        // Every absent column is named, in block order, and no present one is.
+        // These four are exactly what the package counter feeds, so this is the
+        // whole difference a root-only `energy_uj` makes: no zero, no refusal.
+        assert_eq!(
+            vec![
+                "cpu_energy_j",
+                "total_energy_j",
+                "cpu_j_per_token",
+                "total_j_per_token"
+            ],
+            summary.unavailable_columns()
+        );
+        // The reason survives beside the notes, so a reader knows why.
+        assert_eq!(Some(reason), summary.cpu_energy_unavailable);
+        assert!(
+            summary
+                .unavailable_fields
+                .iter()
+                .any(|note| note == "cpu_energy_j: 0 finite value(s), a median needs 6"),
+            "the note names the field and the shortfall: {:?}",
+            summary.unavailable_fields
+        );
     }
 
     #[test]
