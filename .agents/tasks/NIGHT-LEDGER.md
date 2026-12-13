@@ -807,3 +807,96 @@ is the pre-reserve plan, pinned at 120 hot slabs / a 963-token chunk / 15,550,21
 reserve against `239/387, 128 failed` without; the four extra passes are the four new reserve tests). They are all
 `driver_unknown_failure` / `cuInit` from the wedged card, including `hw.cuda_driver.test.query_devices enumerates this
 machine's GPUs`. The suite cannot be green until GPU1 is reset; the device-free shard (`zig build test-cpu`) is green.
+
+
+## The route readback is **2 us of copy and 48.3 ms of wait** — the "2.25x after the split" was an 8,192-token row compared against a 16,384-token one (`HEAD`+instrument, no arithmetic)
+
+**The claim under test.** That shipping `17/11/9/11` doubled the host's route readback (19,691 → 44,274 us/layer) and
+its barriers (660 → 1,694), i.e. that 2,125 ms of the 12,490 ms wall is host route readback and the split is what made
+it. Both halves are instrument artefacts, and the copy-vs-wait split that decides the question now prints.
+
+**Two numbers first, from one standard arm** (`copywait`, chunk 16,384 · walk 4,096 · 262,144 · past 49,152 · reserve 0 ·
+`mass` · 6 samples + warm-up 12): wall **12,495.959 ms** (p10 12,493.879 / p90 12,499.264), which reproduces the shipped
+12,489.9 to **+0.05 %**, i.e. the instrument costs nothing measurable. Its `host thread` line and copy-site table now
+carry the split, per rank:
+
+| rank | layers | copies | a copy | **copy call** | **wait** | barriers | per-(layer,slice) cycle | wait share |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 17 | 68 | 52,793 | **3** | 52,779 | 2,284 | 122.4 ms | 43 % |
+| 1 | 11 | 44 | 41,711 | **2** | 41,697 | 1,692 | 166.4 ms | 25 % |
+| 2 | 9 | 36 | 53,479 | **2** | 53,465 | 1,152 | 119.1 ms | 45 % |
+| 3 | 11 | 44 | 48,314 | **2** | 48,300 | 1,694 | 119.5 ms | 40 % |
+
+**The readback is a wait, not a transfer.** `route_pairs` is a *320 KiB* D2H issued one launch after `route_ids` in the
+same layer, when the device is already at that point: **49 us end to end** (5 copy + 49 wait in us). `route_ids` is
+160 KiB and costs 48,314 us. Three copies of the same order of size, one layer, 3 orders of magnitude apart. Deleting
+every transfer in the forward would save 44 x 2 us = **88 us of a 12,490 ms wall** on the pacing rank.
+
+**The mechanism, named.** The host queues a layer's launches faster than the device executes them, so it arrives at the
+router and blocks for the rest of the previous layer's tail plus this layer's router: 40-45 % of the per-(layer, slice)
+cycle on the three compute-bound ranks, 25 % on rank 1 where fetch waits already pace the host. It is **slack, not
+overhead** — rank 3's forward is 12,466 ms = 7,110 hop wait + 5,255 compute, and the cluster's 9.5 s of "readback" sits
+inside device time that has to happen anyway. The ids must be on the host before the tier plans its fetch (I-060), so
+the wait is only removable by running the router top-k **one slice ahead of its consumer** — a schedule change, not a
+readback change, and not attempted here.
+
+**Where the 2.25x came from: `copies = the rank's layers x the chunk's slices`, and the two rows compared had different
+slice counts.** The campaign's warm-up forwards are 8,192 tokens (2 slices) and its measured ones 16,384 (4 slices) — the
+ledger's own `layer_ms` trap, read this time on the readback. Within one arm and one rank the slice ratio is exact:
+rank 0's readback 1,246,009 → 2,491,267 us (**2.00x**) and its barriers 854 → 1,708 (**2.00x**); per copy is unchanged
+(52,752 → 52,793 us). The quoted 945,175 us / 660 barriers is a **2-slice** row; 2,125,158 / 1,694 is a **4-slice** one.
+
+**Like-for-like at 4 slices** (cell = readback us / barriers; the even arm is the 18,179.4 ms re-run, the shipped arm the
+12,489.9 ms one):
+
+| split | rank 0 | rank 1 | rank 2 | rank 3 | cluster |
+|---|---|---|---|---|---|
+| `even` 12/12/12/12 | 2,491,267 / 1,708 | 2,133,262 / 1,704 | 2,021,549 / 1,704 | 1,985,917 / 1,706 | 8,631,995 / **6,822** |
+| **`17/11/9/11`** | 3,588,707 / 2,284 | 1,833,530 / 1,692 | 1,917,957 / 1,152 | 2,125,158 / 1,694 | 9,465,352 / **6,822** |
+
+**Cluster barriers are identical — 6,822 — in both splits**, because the count is `48 route copies + indexed layers x
+slices x 128 union batches` and the split only redistributes the 12 indexed layers (17/11/9/11 gives rank 0 four and
+rank 2 two). Per rank the readback moves −14 % … +44 % with the layers that rank took; in total it is **+9.7 %**, not
++125 %. Neither number is a split cost. The old line printed `us/layer` divided by **the model's 48 layers**, which is
+what let a 2-slice forward read 19,691 and a 4-slice one read 44,274.
+
+**Verdict: nothing to take on this path, and the shipped split stays.** `17/11/9/11` at **12,489.9 ms / 1,312 t/s** is
+untouched; no copy was added, removed or batched by this lane (rank 3's 44 copies are its 11 layers x 4 slices). The
+fixed cost the next build has to attack is the shape the orchestrator named, and this lane's numbers sharpen it: the
+readback wait is 40 % of the cycle *because* the host has slack there, while ranks 2 and 3 idle 6,600-7,100 ms in the
+one-slot hop ring and rank 0's 8,321 ms of compute is the long pole.
+
+**Instrument change, kept on merit** (`core/src/model/state.zig`, `core/src/model/loaded.zig`): `CopySiteTally.copy_ns`
+— `Moved.copy_ns` has existed since I-098 with the comment "either a transfer or a wait and the two have different fixes"
+and was never printed — a per-site `N us a copy (X copy + Y wait)`, a copy-site total split into copy and wait, and a
+`host thread` line carrying the copy count, the per-copy microseconds, this rank's own layer count and the forward's
+slice count. Print/counting only, no arithmetic and no scheduling. Gates on the committed tree: `ROW-DIGEST`
+**`3817c4a7752d9132`** at 16,384 and **`fcb9ded94cf95932`** at 4,096, three forwards each, 0 differing.
+
+**The transferable lesson, not the number.** A host line divided by the model's layer count is not comparable across
+shapes: `slices=2` warm-up rows sit beside `slices=4` measured rows exactly as `layer_ms` does, and the readback
+percentage was an artefact of a mixed-token row. And a *wait* is host idle time that overlaps device work — it is not
+wall cost, however large it prints. The same mistake was made on `attn` this morning and written down, then repeated
+against a host line instead of a layer row.
+
+**What this leaves, and none of it is host-side.** The host thread is **40-45 % idle waiting on the device** during a
+forward, so the device stage is the whole story: rank 0's **8,321 ms of compute** of a 12,490 ms wall, ranks 2 and 3
+idle **6,600-7,100 ms** waiting on the one-slot hop ring, and a 17-layer stage that is simply the long pole. No change
+to the readback, the copy sites, the barrier count or the batching can touch any of those three numbers.
+
+**Pre-existing, and it blocks tier FULL: `zig build test-gemm-gemv` never returns.** Three runs, from two trees —
+`zig build test` on this lane's tree (15 min timeout, 949 lines) and on a `git stash`ed clean `HEAD` (10 min, 951
+lines), and the shard alone on the clean tree (7 min, 285 lines) — stop at the **same last line**: the final shape of
+`kernels.gemm.`'s I-122 pricing test, `M=128 N=1280 K=2560 gemm_nvfp4_mma`, after printing all three kernels of that
+shape. gemm.zig's I-122 is the file's last test and the loop's last entry, so the block is either its teardown
+(`Weights.deinit` / `Harness.close`) or the first test of the next file in the shard; the shard takes ~50 s normally.
+The device-free tier is green (`zig build test-cpu`), which is what `tools/lane-gate.sh` runs and what
+`tools/gate.sh`'s core step cannot get past — so **tier FULL cannot be green on this tree for any lane**, and a bare
+`zig build test` needs a `timeout` in front of it until that is fixed. Recorded as a finding, not re-run here: it is
+not this lane's change and it is not caused by the instrumentation (the clean-tree run differs by two lines and not by
+the last one).
+
+**And `tools/lane-gate.sh --tests <filter>` cannot work as written**: it runs `zig build test -Dtest-filter=…`, and
+`core/build.zig` defines no such option, so the step dies with `error: invalid option: -Dtest-filter` — the same class
+of defect plan.md §7b records for three earlier issues (a gate pointing at a step CI never invokes). The per-shard
+entry points (`zig build test-gemm-gemv`, `test-moe`, `test-multi-ranks`) are what exist.
