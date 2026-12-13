@@ -45,7 +45,22 @@ pub const page_bytes: u64 = 4096;
 /// (`0000:06:00.0`, GPU1) was unreadable. The walk was the **trigger**; a plan
 /// that left the driver and the runtime nothing was the **cause**, and this is
 /// the headroom that keeps any configuration from repeating it.
-pub const vram_reserve_default_mib: u32 = 320;
+///
+/// **Default 0, on measurement.** The reserve is not free: it shrinks every rank's
+/// expert pool, and the rank that sits on its residency threshold pays for all of
+/// it. Same kernel (7.0.0-48), same flags, chunk 16,384, walk 4,096:
+///
+/// ```text
+/// reserve   0  -> 18,235.6 ms   cold fetches 0 / 1,791 / 18,171 / 12,752
+/// reserve  64  -> 18,384.6 ms   (+0.8 %)   rank 1: 1,791 -> 3,488 fetches
+/// reserve 320  -> 19,514.4 ms   (+7.0 %)   rank 1: 1,791 -> 12,337 fetches, moe 3,146 -> 7,209
+/// ```
+///
+/// So the mechanism ships and the guard is available, but a default that costs up to
+/// 7 % of the wall for a hazard we have never observed (the one full-chunk failure was
+/// Xid 79, a PCIe link fault, not an allocation failure) is not a default this project
+/// should carry. Set `INFERNO_VRAM_RESERVE_MIB` to buy the headroom where it is wanted.
+pub const vram_reserve_default_mib: u32 = 0;
 
 /// `INFERNO_VRAM_RESERVE_MIB`: the reserve above, in MiB, per card. `0` is the
 /// pre-reserve plan byte for byte, which is how the no-op is tested and how an
@@ -60,7 +75,7 @@ const mib_bytes: u64 = 1 << 20;
 /// attribute.
 pub fn vramReserveMibFrom(text: ?[]const u8) VramReserveError!u32 {
     assert(mib_bytes == 1 << 20);
-    assert(vram_reserve_default_mib > 0);
+    // The default may be zero: it is a measured choice, see `vram_reserve_default_mib`.
 
     const value = text orelse return vram_reserve_default_mib;
     return std.fmt.parseInt(u32, value, 10) catch
@@ -4642,15 +4657,20 @@ test "the shipped pool is one route of slabs inside the loader's workspace" {
 // configuration that fills a card is now a *plan* finding rather than a device
 // call that comes back `driver_unknown_failure` (GPU1, 2026-11-24).
 
-test "the VRAM reserve is 320 MiB unless INFERNO_VRAM_RESERVE_MIB says otherwise" {
-    // 320 MiB is the peer engine's `--vram-reserve-mib 320`, and it is what a
-    // load gets when the operator says nothing.
-    try std.testing.expectEqual(@as(u32, 320), vram_reserve_default_mib);
-    try std.testing.expectEqual(@as(u32, 320), try vramReserveMibFrom(null));
+test "the VRAM reserve defaults to 0, and INFERNO_VRAM_RESERVE_MIB is what buys it" {
+    // **Measured, not assumed.** The reserve shrinks every rank's expert pool and the
+    // rank on its residency threshold pays for all of it: same kernel, same flags,
+    // reserve 0 -> 18,235.6 ms, 64 -> 18,384.6 (+0.8 %), 320 -> 19,514.4 (+7.0 %),
+    // with rank 1's cold fetches going 1,791 -> 3,488 -> 12,337. So a load that says
+    // nothing carries no reserve, and an arm that wants the headroom asks for it.
+    try std.testing.expectEqual(@as(u32, 0), vram_reserve_default_mib);
+    try std.testing.expectEqual(@as(u32, 0), try vramReserveMibFrom(null));
     try std.testing.expectEqual(
-        @as(u64, 320 << 20),
+        @as(u64, 0),
         @as(u64, try vramReserveMibFrom(null)) * mib_bytes,
     );
+    // The peer engine's 320 MiB stays reachable by name.
+    try std.testing.expectEqual(@as(u32, 320), try vramReserveMibFrom("320"));
     // The variable overrides it. `0` is a legal answer and not a missing one:
     // it is the pre-reserve plan byte for byte, which is how an arm reproduces
     // a number recorded before the reserve existed.
