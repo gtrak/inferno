@@ -3308,6 +3308,62 @@ test "a layer split's per-rank state is its own layers, and the four sum to the 
     );
 }
 
+test "every split a sweep can name sizes its own rank, not the twelve-layer rank" {
+    // **The guard for `3598a3e`-class bugs.** From that commit to `692cf9c` the loader
+    // bounded a slab by `expert_slabs_per_rank`, which is 6,144 = 12 x 512: the count a
+    // stage owns *only when every stage owns twelve layers*. Every uneven split
+    // (`balanced`, the operator's `9,21,35`, every arm of a sweep) aborted the whole plan
+    // in a bare assert, so for three days the only split that could load was `even` and
+    // "even is optimal" was a conclusion about an instrument that could only run even.
+    //
+    // So: name the splits a sweep will name, and check each rank against *its own* range.
+    // The load-bearing number is that the four ranks' slab counts sum to the checkpoint's
+    // 24,576 whatever the boundaries - the tier total is invariant, which is why the
+    // aggregate slab count never had to move while the per-rank one did.
+    const splits = [_][]const u8{
+        "12,24,36", // `even`, the only one that could load before the fix
+        "9,21,35", // basalt's own `--layer-split`, 9/12/14/13
+        "17,29,38", // the cost-optimal table: 17/12/9/10, measured from 48 layer rows
+    };
+    const saved = split_ranges;
+    const saved_custom = custom_ranges;
+    for (splits) |text| {
+        custom_ranges = try parseSplitBoundaries(text);
+        split_ranges = .custom;
+        var total: u64 = 0;
+        for (0..rank_count) |index| {
+            const range = layersOf(@intCast(index));
+            try std.testing.expect(range.count > 0);
+            // A rank owns every expert of every layer it holds - not the twelve-layer count.
+            try std.testing.expectEqual(
+                @as(u32, range.count * experts_total),
+                expertSlabsPerRankFor(.layer_split, range),
+            );
+            // The historical constant is exactly the twelve-layer answer, so the test only
+            // bites on a split that leaves it: state the coincidence rather than assume it.
+            if (range.count == 12) {
+                try std.testing.expectEqual(
+                    expert_slabs_per_rank,
+                    expertSlabsPerRankFor(.layer_split, range),
+                );
+            } else {
+                try std.testing.expect(
+                    expertSlabsPerRankFor(.layer_split, range) != expert_slabs_per_rank,
+                );
+            }
+            total += expertSlabsPerRankFor(.layer_split, range);
+        }
+        try std.testing.expectEqual(
+            @as(u64, layer_count * experts_total),
+            total,
+        );
+    }
+    // Leave the table as the tests after this one expect to find it: the module vars are
+    // process-wide, and a test that leaks `.custom` changes what every later test plans.
+    split_ranges = saved;
+    custom_ranges = saved_custom;
+}
+
 test "a layer split's reservation at 16k with a 4,096-token walk, and the handoff inside it" {
     // The two numbers the layer split's forward is judged on before it runs
     // (`DESIGN-layer-split.md` §3.2 and §4): what one stage reserves at the
