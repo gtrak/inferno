@@ -325,6 +325,53 @@ of the night (**+8.0 %**).
   `chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj`; **optional telemetry must not be able to block a
   measurement**, and that tolerance still wants implementing.
 
+
+## fp4x2 at three launches: 18,157.6 against 18,179.4. Do not ship it, and the reason is the important part
+
+Control and arm, chunk 16,384 · context 262,144 · past 49,152 · walk 4,096 · `mass` · 6 samples + warm-up 12,
+two independent control runs agreeing to 0.3 % (18,235.6 and 18,179.4):
+
+| | control (bf16) | `fp4x2` (3 launches) |
+|---|---:|---:|
+| **wall median** | **18,179.431 ms** | **18,157.607 ms** (**−0.120 %**) |
+| cold fetches | 0 / 1,791 / 18,171 / 12,752 | 0 / 1,899 / 18,258 / 12,701 |
+| rank `moe` | 2,600.75 / 2,982.30 / 9,119.75 / 6,959.00 | 2,434.70 / 2,880.75 / 9,121.55 / 6,941.55 |
+| **Δ moe** | — | **−6.38 % / −3.41 % / +0.02 % / −0.25 %** |
+| launches per routed entry | 2 | 3 |
+
+**It is 160 ms short of the 1 % bar and p10/p90 overlap. A wash, not a win** — so `INFERNO_EXPERT_MMA=fp4x2`
+stays available and default off. The rung no longer *costs* anything at three launches (the five-launch form
+charged ~503 ms of launch gap); it simply returns nothing.
+
+**The mechanism is worth more than the verdict: the wall is fetch-bound, and rank 3 proves it twice over.**
+fp4x2's saving tracks how compute-bound a stage is — rank 0, with **0 fetches**, takes **−6.4 %**; rank 2, the
+stage that sets the wall, carries **18,171 fetches** and moves **+0.02 %**; rank 3 (12,752 fetches) takes −0.25 %
+and its **hop wait rose 39 ms while its compute fell 50 ms**. A compute saving on a stage that waits on fetch is
+charged back as wait.
+
+That single mechanism explains three results that previously looked unrelated: the fp4 family win of 17 % that
+lost 1.77 % of the wall, why five kernels bought only 4.8 %, and why every effort to speed the bottleneck stage
+returned nothing. **Speed a stage that is waiting and you are measuring your own arithmetic.**
+
+**So the split's objective is not equal stage cost — it is `hot == slabs` on every rank.** Rank 0 holds 12 narrow
+layers, its pool covers its 6,144 slabs, and it fetches nothing. Rank 2 holds 12 wide deep layers, misses 18,171
+times, and sets the wall. The pool is route-sized (one token's route = 480 slabs reserved first). The split worth
+having is the one that leaves **no rank structurally cold**, which is what every later compute win needs to
+convert into wall.
+
+### Instrument lessons from this stretch, each of which cost a run
+- **`layer_ms` in a `layer cost` row is per-slice**, and a run contains `slices=2` warm-up rows beside
+  `slices=4` measured rows. Comparing across them makes *everything* look halved — including `attn`, which fp4x2
+  cannot touch. That was the tell, and it was nearly reported as a walk mismatch.
+- **An arm is ~34 forwards**, not the 18 that `warm-up 12 + samples 6` suggests, so every arm costs ~12-25 min.
+- **A stamp change in `core/src` makes every arm refuse with `stale-binary`**, which killed two arms in one
+  second after an uncommitted test was added. Rebuild after any edit there.
+- **`pkill -f "perfbench --scenario"` matched the invoking shell** (exit 143), left the arm alive, and a rebuild
+  then ran under a live measurement. Kill by exact pid from `pgrep -af`.
+- The run fingerprint is `git rev-parse HEAD`, `HEAD:core`, `HEAD:host` — **committed tree objects**. So an
+  uncommitted edit does not void an arm, a commit from any lane does, and the before-fingerprint is taken
+  *after warm-up*, so a commit during another arm's warm-up is safe.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
