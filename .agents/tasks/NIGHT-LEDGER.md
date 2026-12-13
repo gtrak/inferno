@@ -408,6 +408,61 @@ decision whose unit is *smaller than the engine's* — which 12 layers each rank
 it is a decision a general engine cannot express: basalt exposes one `--layer-split` chosen for a different
 topology, and re-deriving four boundaries from 48 measured rows on **this** box is rule 33's mechanism.
 
+
+## The capacity law: `width_sum + 318·L ≤ 7,826`, and the splits it explains
+
+Four splits measured on the same box, same shape (chunk 16,384, context 262,144, walk 4,096, reserve 0, `mass`):
+
+| split | layers | wall | t/s | cold fetches | stage `moe` |
+|---|---|---:|---:|---|---|
+| `even` 12/12/12/12 | 12 each | 18,235.6 | 898 | 0 / 1,791 / 18,171 / 12,752 | 2,603 / 2,992 / 9,168 / 7,028 |
+| `17,29,38` | 17/12/9/10 | 15,716.8 | 1,042 | 50 / 14,794 / 116 / 106 | 3,762 / 7,662 / 2,060 / 2,076 |
+| `19,29,38` | 19/10/9/10 | **15,378.8** | **1,065** | 9,158 / 422 / 116 / 106 | 7,073 / 2,160 / 2,065 / 2,082 |
+| `16,27,37` | 16/11/10/11 | — | — | predicted all < 500 | predicted ~220·L |
+
+**What those numbers mean.** Fetch is a **step function, not a gradient**: dropping a rank by two layers removed
+**97 %** of its catches (rank 1: 14,794 → 422), and those same two layers cost rank 0 **9,158** when it took
+them. Per-layer compute is flat at **208–229 ms/layer** on every *warm* rank, so essentially the entire
+18,000–34,000 ms spread was fetch.
+
+**The law, fitted to all eight warm/cold observations and tight to four units:**
+
+```text
+capacity(rank) = 7,826 − 318 × L        L = layers that rank owns
+warm  ⟺  width_sum(rank's layers) + 318·L  ≤  7,826
+```
+
+`width_sum` is the sum of routed-expert widths over the rank's layers, from the `experts` column of
+`.agents/tasks/per-layer-cost.md` (layer 0 routes to **72**, layer 29 to **455** — a 7× depth gradient):
+
+| | width + 318·L | verdict | measured fetches |
+|---|---:|---|---:|
+| rank 0, 17 layers | 7,824 | warm | 50 |
+| rank 0, 19 layers | 9,164 | cold | 9,158 |
+| rank 1, 10 layers | 7,006 | warm | 422 |
+| rank 1, 12 layers | 8,346 | cold | 14,794 |
+| rank 2, 9 layers | 6,854 | warm | 116 |
+| rank 2, 12 layers | 9,012 | cold | 18,171 |
+| rank 3, 10 layers | 6,371 | warm | 106 |
+| rank 3, 12 layers | 7,828 | cold | 12,752 (**over by two units**) |
+
+**So `even` was structurally cold by construction** — rank 2 scores 9,012 against a capacity of 7,826 — and no
+kernel, precision or residency knob could have fixed it: the stage was configured to fetch 18,171 times. That is
+the answer to "why did five kernel wins buy 4.8 %", and it is a *placement* defect, not a kernel one.
+
+Every layer a rank holds costs **318 units of its own pool** (its state carve), so a rank that takes more layers
+can hold *less* expert width. The min-max solution under the law is **`16,27,37` = 16/11/10/11**, scores
+**7,153 / 7,502 / 7,638 / 7,102** — all warm, 188 units of margin on the tightest.
+
+**Prediction for `16,27,37`, written before the run:** all four ranks under 500 cold fetches; `moe` ≈ 220 ms/layer
+→ 3,520 / 2,420 / 2,200 / 2,420, total ≈ **10,560 ms** against the control's 34,332; **wall < 9,000 ms →
+≥ 1,820 t/s**, falsified at ≥ 12,000.
+
+**If it holds, the night's arc is 832 → 898 (five kernels, −907 ms) → 1,042 → 1,065, with the last three steps
+coming from one decision whose unit is smaller than the engine's.** A general engine exposes one `--layer-split`;
+this box needs four boundaries derived from 48 measured rows and its own pool arithmetic, and re-derived when the
+model, the topology or the context changes.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
