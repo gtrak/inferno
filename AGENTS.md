@@ -175,3 +175,18 @@ Read this before dispatching or executing work.
     12 CTAs/SM. State which class a kernel is in before applying this rule - and check the intensity roofline too:
     for the indexer it predicted memory-bound and the hot-address arm refuted it at -0.7 %, the kernel being
     reduction-bound at 45.9 % of what remained.
+
+38. **Reduce terms; do not sweep knobs.** Write the governing equation and its term budget before choosing an arm,
+    then name which term the arm reduces or deletes. A knob moves a coefficient; a term is work you can remove,
+    spread or make cheap. The test is one question: **does this change lower `Σ(work)`, `max(work)`, or a constant —
+    or does it tune a parameter toward an asymptote?** If it tunes, it is a sweep, and it goes **last**, behind
+    whichever term sets that asymptote.
+    On this box the equation is the linear pipeline's transport:
+    `makespan = Σ(stage work)/N + (N−1)/N × max(stage work)`, `N = chunk / walk`, validated on four measured splits
+    to within 2.1 %. Its terms for the shipped `17/11/9/11` forward are `Σ = 25,237 ms` (moe 48 %, attn+rest 52 %),
+    `max = 8,321 ms` (rank 0 alone), and `fill = 6,241 ms`. So **the walk sweep is a knob sweep**: it raises `N`
+    toward an asymptote of `max = 8,321 ms`, and the term to attack is `max`, not `N`.
+    The night's record is the evidence: six knob axes returned 0-3 %, five kernels returned 4.8 %, and one decision
+    about which layers live on which card returned **31.5 %** — because it removed a term (14,000+ cold fetches per
+    chunk) rather than re-tuning one. A sweep that returns 3 % is not a small win, it is proof that the term it
+    tunes was never the one setting the wall.
