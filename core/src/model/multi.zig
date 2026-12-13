@@ -1355,17 +1355,32 @@ pub const SlabFillPool = struct {
     /// One worker: waits for a window, fills from the shared cursor until it is
     /// empty, then reports itself finished. It holds the mutex only around the
     /// two condition variables' own state, never across a fill.
+    ///
+    /// `seen` is the epoch **this** worker has already taken, and it is a local
+    /// for a reason: a worker that compared the published epoch against a fresh
+    /// read of it treated a window published before it reached the wait as one
+    /// it had already served, slept through the broadcast, and never counted
+    /// itself `finished`. That is the quad-rank deadlock of 2026-12-12, and it
+    /// is deterministic in `a fill window assembles concurrently`: `create`
+    /// spawns the workers and returns, then `fill` bumps `epoch` to 1 and
+    /// broadcasts while the workers are still starting, so none of them sees
+    /// the wake-up - `fill` waits on `done` for three completions, all three
+    /// workers wait on `start` for an epoch that already happened, and the
+    /// process sits on two futexes with no device busy and no CPU time burned.
+    /// `GatherPool` in `kernels/ple.zig` has the same protocol with the same
+    /// local; this is that shape.
     fn worker(pool: *SlabFillPool) void {
         assert(pool.worker_count > 0);
         assert(pool.width <= slab_fill_batch_max);
 
+        var seen: u64 = 0;
         while (true) {
             pool.mutex.lock();
-            const epoch = pool.epoch;
-            while (!pool.stopped and pool.epoch == epoch) {
+            while (!pool.stopped and pool.epoch == seen) {
                 pool.start.wait(&pool.mutex);
             }
             const stopped = pool.stopped;
+            seen = pool.epoch;
             pool.mutex.unlock();
             if (stopped) return;
             fillWindow(pool);
