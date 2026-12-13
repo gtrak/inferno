@@ -292,6 +292,39 @@ recovered it and why a 3-card run afterwards would have been meaningless.
 - The standing rule stays for a different reason than first written: pass `INFERNO_MICRO_BATCH=4096` because the
   recorded campaign numbers were taken at that shape, not because the full walk breaks cards.
 
+
+## After the reboot: the reserve is a cost, the kernel was a gift, and the control is 18,235.6 ms
+
+Same flags throughout (chunk 16,384, context 262,144, walk 4,096 via `INFERNO_MICRO_BATCH=4096`,
+`INFERNO_EVICT_POLICY=mass`, `INFERNO_LAYER_COST=1`, 6 samples + **warm-up 12**), all on the
+post-reboot kernel 7.0.0-48:
+
+| reserve | wall | cold fetches (r0/r1/r2/r3) | rank 1 `moe` |
+|---:|---:|---|---:|
+| **0** | **18,235.6 ms** | **0 / 1,791 / 18,171 / 12,752** (exactly the recorded shape) | 3,146 |
+| 64 MiB | 18,384.6 ms (+0.8 %) | 0 / 3,488 / 18,171 / 12,752 | — |
+| 320 MiB | 19,514.4 ms (+7.0 %) | 0 / 12,337 / 18,171 / 12,752 | 7,209 |
+
+**So the reserve is a mechanism, not a default**: it shrinks every rank's expert pool and the rank sitting on
+its residency threshold pays for all of it. `vram_reserve_default_mib` is now **0**, with the curve recorded
+beside it (`1c91b10`), and `INFERNO_VRAM_RESERVE_MIB` still buys 320 where it is wanted.
+
+**And the new kernel is faster:** the pre-reboot control was 18,764.9 ms, this one is **18,235.6 ms** (−2.8 %),
+with identical cold fetches — so it is not the engine.
+
+**The campaign's best single-chunk number is now 18,235.6 ms = 898 t/s at 262 k**, from **832** at the start
+of the night (**+8.0 %**).
+
+**Instrument lessons from this stretch, each of which cost a run:**
+- `longwall.sh` **hard-codes `CUDA_VISIBLE_DEVICES="0,1,2,3"`**, overriding any device order the caller passes.
+- With `WALL_WARMUP=2` the 5-minute load average is still rising, so the arm voids on
+  `load_average.five changed: 1.120 -> 2.050`. **Warm-up 12 is what makes a wall quotable** — the guard is
+  measuring our own ramp, not a co-tenant.
+- The reboot came with a new kernel, and **RAPL `energy_uj` is root-only on it** (`-r-------- root root`,
+  the PLATYPUS hardening), so `perfbench` exits 2 with `cpu_energy_j: 0 finite value(s)`. Fixed by
+  `chmod a+r /sys/class/powercap/intel-rapl:*/energy_uj`; **optional telemetry must not be able to block a
+  measurement**, and that tolerance still wants implementing.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
