@@ -465,7 +465,12 @@ model, the topology or the context changes.
 
 ## The split, settled: 17/11/9/11 ships — 12,489.9 ms, 1,312 t/s, −31.3 % — and no contiguous split can leave all four ranks warm
 
-Four arms, one shape (chunk 16,384, context 262,144, past 49,152, walk 4,096, reserve 0, `INFERNO_EVICT_POLICY=mass`,
+**This section supersedes the `width_sum + 318·L ≤ 7,826` law above: that fit was made on eight observations and a
+four-unit window, and `16,27,37` refuted it (it predicted all four ranks warm; rank 2 came back with 15,001
+fetches). The refit over twelve observations — `width_sum + 222·L` against a bound near 6,500 — is the one below,
+and it still predicts no fully warm contiguous split.**
+
+Five arms, one shape (chunk 16,384, context 262,144, past 49,152, walk 4,096, reserve 0, `INFERNO_EVICT_POLICY=mass`,
 `INFERNO_LAYER_COST=1`, 6 samples + warm-up 12). Wall is the median; segments are the per-rank `layer_ms` sums from
 the layer-cost footer; hop wait and cold fetches are per rank, medians over the samples.
 
