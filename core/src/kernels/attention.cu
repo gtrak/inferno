@@ -108,31 +108,52 @@ constexpr int scores_per_cta = 16;
 /// Query rows one prefill CTA attends to, and the bf16 MMA's m extent.
 constexpr int mma_rows = 16;
 
-/// Warps per prefill CTA: one 16-row m-tile shared by four warps, which split
+/// Warps per prefill CTA: one 16-row m-tile shared by all of them, which split
 /// the key tile for QK^T and the output dims for PV.
-constexpr int mma_warps = 4;
+///
+/// Four warps leave the CTA at 5.33 warps a SM at the engine's 48-block launch,
+/// which `ncu` measures as 71 % `long_scoreboard`: the block is short of warps,
+/// not of bandwidth (DRAM 2.2 %) or of tensor pipe (7.96 %). Eight warps double
+/// the warps a resident block contributes without touching shared memory
+/// (46,912 B) or the register budget a two-block SM allows
+/// (128 regs x 256 threads x 2 = 65,536), so rule 37's two-block threshold is
+/// unchanged. Every accumulation keeps its element and its k-order: warp `w`
+/// owns eight keys of the tile instead of sixteen (one n-tile instead of two)
+/// and 32 output dims instead of 64, and the softmax keeps its eight
+/// lanes a row, whose reduction tree is what the row sums depend on.
+#ifndef ATTN_MMA_WARPS
+#define ATTN_MMA_WARPS 8
+#endif
+constexpr int mma_warps = ATTN_MMA_WARPS;
 constexpr int mma_threads = mma_warps * warp_size;
 
 /// Keys one CTA iteration covers, and the keys one warp scores in it.
 constexpr int mma_keys_per_tile = 64;
-constexpr int mma_keys_per_warp = mma_keys_per_tile / mma_warps;  // 16
+constexpr int mma_keys_per_warp = mma_keys_per_tile / mma_warps;  // 16 or 8
+/// 8-key n-tiles one warp's slice of the key tile is. Each is one `mma.m16n8k16`.
+constexpr int mma_key_tiles_per_warp = mma_keys_per_warp / 8;  // 2 or 1
 
 /// bf16 MMA contraction depth, and the key steps one PV tile takes.
 constexpr int mma_k = 16;
 constexpr int mma_key_steps_pv = mma_keys_per_tile / mma_k;  // 4
 
-/// Output dims one warp accumulates, and the widest head the kernel takes.
-constexpr int mma_dims_per_warp = 64;
-constexpr int mma_dim_tiles = mma_dims_per_warp / 8;  // 8
-constexpr int mma_head_dim_max = mma_dims_per_warp * mma_warps;  // 256
+/// The widest head the kernel takes, the output dims one warp accumulates, and
+/// the 8-dim tiles they are made of.
+constexpr int mma_head_dim_max = 256;
+constexpr int mma_dims_per_warp = mma_head_dim_max / mma_warps;  // 64 or 32
+constexpr int mma_dim_tiles = mma_dims_per_warp / 8;  // 8 or 4
 
 /// Shared row strides, padded so the 16 B tile reads spread over the banks.
 constexpr int mma_p_row_elements = mma_keys_per_tile + 8;   // 72
 constexpr int mma_v_row_elements = mma_head_dim_max + 8;    // 264
 
-/// Query rows one prefill CTA's softmax loop assigns to one thread group.
+/// Query rows one prefill CTA's softmax loop assigns to one thread group, and
+/// the threads that phase uses: 16 rows x 8 threads is 128, so at eight warps
+/// the second half of the CTA idles through it rather than re-splitting the
+/// row, which would change the reduction tree the row sums are summed in.
 constexpr int mma_softmax_threads = 8;
 constexpr int mma_softmax_keys = mma_keys_per_tile / mma_softmax_threads;
+constexpr int mma_softmax_threads_used = mma_rows * mma_softmax_threads;
 
 /// Added to every radix key so that padding (0) sorts below every real key.
 constexpr unsigned long long key_offset = 1;
@@ -1560,7 +1581,16 @@ __device__ __forceinline__ void stage_k_slice(
     int count,
     int step,
     int lane) {
+    // Two lanes stage each key, 16 B apiece: the widest copy `cp.async.cg` has.
+    // At eight warps a warp owns eight keys, so lanes 16-31 own none and stage
+    // nothing. That half-idle warp was measured against the alternative that
+    // keeps every lane busy - an 8 B `cp.async.ca` per lane, four lanes a key -
+    // and the narrow copy is 7 % slower (0.896 against 0.815 ms a launch at the
+    // engine's shape), so the idle half-warp is the cheaper trade.
     const int local_key = lane / 2;
+    if (local_key >= mma_keys_per_warp) {
+        return;
+    }
     int slot = tile_first + warp * mma_keys_per_warp + local_key;
     if (slot >= count) {
         slot = count - 1;
@@ -1725,19 +1755,21 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
                 __low2float(high2), __high2float(high2));
         }
 
-        // QK^T: warp `w` owns keys [w*16, w*16+16), two 8-key n-tiles of the
-        // same 16 query rows. A fragments come from registers holding the
-        // query rows; B fragments are K's row-major pairs, which is exactly the
-        // col-major layout the instruction wants.
-        float scores[2][4];
+        // QK^T: warp `w` owns keys [w*mpw, w*mpw+mpw), `mma_key_tiles_per_warp`
+        // 8-key n-tiles of the same 16 query rows. A fragments come from
+        // registers holding the query rows; B fragments are K's row-major pairs,
+        // which is exactly the col-major layout the instruction wants.
+        float scores[mma_key_tiles_per_warp][4];
         scores[0][0] = 0.0f;
         scores[0][1] = 0.0f;
         scores[0][2] = 0.0f;
         scores[0][3] = 0.0f;
-        scores[1][0] = 0.0f;
-        scores[1][1] = 0.0f;
-        scores[1][2] = 0.0f;
-        scores[1][3] = 0.0f;
+        if (mma_key_tiles_per_warp > 1) {
+            scores[1][0] = 0.0f;
+            scores[1][1] = 0.0f;
+            scores[1][2] = 0.0f;
+            scores[1][3] = 0.0f;
+        }
         const int query_row0 = row_base + lane / 4 < rows ? row_base + lane / 4 : rows - 1;
         const int query_row1 = row_base + lane / 4 + 8 < rows ? row_base + lane / 4 + 8 : rows - 1;
         const __nv_bfloat16* query0 =
@@ -1778,7 +1810,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             a[3] = *reinterpret_cast<const unsigned int*>(
                 query1 + step * mma_k + offset + 8);
 #pragma unroll
-            for (int n_tile = 0; n_tile < 2; ++n_tile) {
+            for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
                 // B's fragment puts key `n = lane / 4` in this lane, so the key
                 // row differs per lane and only the contraction offset is
                 // uniform across the quad. The row is this warp's own staged
@@ -1795,7 +1827,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             }
         }
 #pragma unroll
-        for (int n_tile = 0; n_tile < 2; ++n_tile) {
+        for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
             const int column = warp * mma_keys_per_warp + n_tile * 8 + 2 * (lane % 4);
             tile_scores[lane / 4][column] = scores[n_tile][0] * scale;
             tile_scores[lane / 4][column + 1] = scores[n_tile][1] * scale;
@@ -1805,28 +1837,34 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
         __syncthreads();
 
         // Softmax over the 64-key tile: eight threads per query row, eight keys
-        // each, a half-warp reduction over the eight lanes of the row.
-        const int soft_row = tid / mma_softmax_threads;
-        const int soft_part = tid % mma_softmax_threads;
+        // each, a half-warp reduction over the eight lanes of the row. At eight
+        // warps that is half the CTA; the rest of it idles through this phase
+        // because splitting a row wider would change the tree its sum is
+        // reduced in, and that is arithmetic the PV product would see.
+        const bool soft_active = tid < mma_softmax_threads_used;
+        const int soft_row = soft_active ? tid / mma_softmax_threads : 0;
+        const int soft_part = soft_active ? tid % mma_softmax_threads : 0;
         float local_max = negative_infinity;
+        if (soft_active) {
 #pragma unroll
-        for (int item = 0; item < mma_softmax_keys; ++item) {
-            const int index = soft_part * mma_softmax_keys + item;
-            const int slot = tile_first + index;
-            const int key = tile_key[index];
-            const bool selected = slot < count && key >= 0 &&
-                static_cast<float>(key) <= row_position[soft_row] &&
-                ((tile_mask[soft_row][index / 32] >> (index % 32)) & 1u) != 0u;
-            const float score = selected
-                ? tile_scores[soft_row][index]
-                : negative_infinity;
-            tile_scores[soft_row][index] = score;
-            local_max = fmaxf(local_max, score);
-        }
-        for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
-            local_max = fmaxf(
-                local_max,
-                __shfl_xor_sync(0xffffffffu, local_max, offset));
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                const int slot = tile_first + index;
+                const int key = tile_key[index];
+                const bool selected = slot < count && key >= 0 &&
+                    static_cast<float>(key) <= row_position[soft_row] &&
+                    ((tile_mask[soft_row][index / 32] >> (index % 32)) & 1u) != 0u;
+                const float score = selected
+                    ? tile_scores[soft_row][index]
+                    : negative_infinity;
+                tile_scores[soft_row][index] = score;
+                local_max = fmaxf(local_max, score);
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_max = fmaxf(
+                    local_max,
+                    __shfl_xor_sync(0xffffffffu, local_max, offset));
+            }
         }
         // Every lane of the row now holds the tile maximum. The online update
         // is per-thread state (`row_max`), and one lane publishes the
@@ -1840,23 +1878,25 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
         row_max = combined;
 
         float local_sum = 0.0f;
+        if (soft_active) {
 #pragma unroll
-        for (int item = 0; item < mma_softmax_keys; ++item) {
-            const int index = soft_part * mma_softmax_keys + item;
-            const float score = tile_scores[soft_row][index];
-            const float weight = score > negative_infinity
-                ? expf(score - combined)
-                : 0.0f;
-            tile_p[soft_row][index] = __float2half(weight);
-            local_sum += weight;
-        }
-        for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
-            local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
-        }
-        row_total = row_total * correction + local_sum;
-        if (soft_part == 0) {
-            row_correction[soft_row] = correction;
-            running_sum[soft_row] = row_total;
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                const float score = tile_scores[soft_row][index];
+                const float weight = score > negative_infinity
+                    ? expf(score - combined)
+                    : 0.0f;
+                tile_p[soft_row][index] = __float2half(weight);
+                local_sum += weight;
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+            }
+            row_total = row_total * correction + local_sum;
+            if (soft_part == 0) {
+                row_correction[soft_row] = correction;
+                running_sum[soft_row] = row_total;
+            }
         }
         __syncthreads();
 

@@ -9978,6 +9978,12 @@ pub const Model = struct {
             @intCast(gathered.count),
             @as(u32, rows) * @as(u32, @intCast(slots)),
         );
+        self.union_probe.addMask(
+            self.union_mask[0 .. @as(usize, rows) * gathered.stride],
+            rows,
+            gathered.count,
+            gathered.stride,
+        );
 
         // The previous batch's launch reads `gather_index` and `selection_mask`
         // on the attention queue, and these uploads overwrite both.
@@ -10051,11 +10057,103 @@ pub const Model = struct {
         bound: u64 = 0,
         hist: [96]u32 = [_]u32{0} ** 96,
         layers: u32 = 0,
+        /// Union width a group of 1, 2, 4, 8 and 16 rows actually touches: the
+        /// arithmetic a finer row group could delete, which is a *reduction
+        /// order* change and therefore a KLD arm.
+        group_width: [5]u64 = [_]u64{0} ** 5,
+        /// 16-key contraction steps and 64-key tiles of an m-tile whose sixteen
+        /// rows select **no** key in them. These are the only deletions that
+        /// keep every surviving key's MMA grouping, so they are the exact share.
+        empty_steps: u64 = 0,
+        empty_tiles: u64 = 0,
+        steps_total: u64 = 0,
+        tiles_total: u64 = 0,
+        /// Rows and m-tiles the widths above were summed over, so each width
+        /// divides by the number of **groups** that produced it.
+        mask_rows: u64 = 0,
+        mask_tiles: u64 = 0,
 
         fn begin(self: *UnionProbe) void {
             if (!self.checked) {
                 self.checked = true;
                 self.enabled = std.posix.getenv("INFERNO_UNION_PROBE") != null;
+            }
+        }
+
+        /// Reads one batch's per-row bitmap and records what a finer row group
+        /// would cost, and what can be deleted without regrouping anything.
+        ///
+        /// The widths are `union(group of g rows)` for g = 1, 2, 4, 8, 16. The
+        /// engine scores its whole 64-key tile for all sixteen rows of an
+        /// m-tile, so "width(16)" is the work a block pays and "width(1)" is the
+        /// work the rows actually need; the ratio between them is the share of
+        /// the kernel that is masked-out zeros.
+        fn addMask(
+            self: *UnionProbe,
+            mask: []const u32,
+            rows: u32,
+            count: u32,
+            stride: u32,
+        ) void {
+            if (!self.enabled) return;
+            assert(rows > 0 and rows <= attention.prefill_mma_rows);
+            assert(mask.len >= @as(usize, rows) * stride);
+            assert(stride * 32 >= count);
+            self.mask_rows += rows;
+            self.mask_tiles += rows / attention.prefill_mma_tile_rows;
+            const groups = [_]u32{ 1, 2, 4, 8, 16 };
+            for (groups, 0..) |size, at| {
+                if (rows % size != 0) continue;
+                var total: u64 = 0;
+                var first: u32 = 0;
+                while (first < rows) : (first += size) {
+                    var word: u32 = 0;
+                    while (word < stride) : (word += 1) {
+                        var bits: u32 = 0;
+                        var row: u32 = 0;
+                        while (row < size) : (row += 1) {
+                            bits |= mask[@as(usize, first + row) * stride + word];
+                        }
+                        total += @popCount(bits);
+                    }
+                }
+                self.group_width[at] += total;
+            }
+            // The deletions that keep every surviving key in its own MMA
+            // grouping: a 16-key step or a 64-key tile that the m-tile's
+            // sixteen rows select nothing in. Slot-major, so one OR per slot.
+            var step_used = [_]u32{0} ** 160;
+            var tile_used = [_]u32{0} ** 48;
+            assert(count / 16 < step_used.len * 32);
+            assert(count / 64 < tile_used.len * 32);
+            var tile: u32 = 0;
+            while (tile < rows / attention.prefill_mma_tile_rows) : (tile += 1) {
+                @memset(&step_used, 0);
+                @memset(&tile_used, 0);
+                const first = tile * attention.prefill_mma_tile_rows;
+                var slot: u32 = 0;
+                while (slot < count) : (slot += 1) {
+                    var used = false;
+                    var row: u32 = 0;
+                    while (row < attention.prefill_mma_tile_rows) : (row += 1) {
+                        used = used or
+                            ((mask[@as(usize, first + row) * stride + slot / 32] >>
+                                @intCast(slot % 32)) & 1) != 0;
+                    }
+                    if (!used) continue;
+                    step_used[(slot / 16) / 32] |= @as(u32, 1) << @intCast((slot / 16) % 32);
+                    tile_used[(slot / 64) / 32] |= @as(u32, 1) << @intCast((slot / 64) % 32);
+                }
+                var word: u32 = 0;
+                while (word < (count / 16 + 31) / 32) : (word += 1) {
+                    self.empty_steps += @popCount(~step_used[word]);
+                }
+                word = 0;
+                while (word < (count / 64 + 31) / 32) : (word += 1) {
+                    self.empty_tiles += @popCount(~tile_used[word]);
+                }
+                self.steps_total += count / 16;
+                self.tiles_total += count / 64;
             }
         }
 
@@ -10106,6 +10204,45 @@ pub const Model = struct {
             self.sum = 0;
             self.bound = 0;
             @memset(&self.hist, 0);
+            // What a finer row group would cost: the union width a group of 1, 2,
+            // 4, 8 or 16 rows touches, as a mean per m-tile of sixteen rows.
+            const tiles = @max(self.mask_tiles, 1);
+            std.debug.print(
+                "union-width layer={d} selected={d} g1={d} g2={d} g4={d} g8={d} g16={d} keys a group touches\n",
+                .{
+                    self.layers - 1,
+                    self.group_width[0] / @max(self.mask_rows, 1),
+                    self.group_width[0] / (tiles * 16),
+                    self.group_width[1] / (tiles * 8),
+                    self.group_width[2] / (tiles * 4),
+                    self.group_width[3] / (tiles * 2),
+                    self.group_width[4] / tiles,
+                },
+            );
+            std.debug.print(
+                "union-delete layer={d} empty16keySteps={d}/{d} ({d:.1} percent) empty64keyTiles={d}/{d} ({d:.1} percent)\n",
+                .{
+                    self.layers - 1,
+                    self.empty_steps,
+                    self.steps_total,
+                    percent(self.empty_steps, self.steps_total),
+                    self.empty_tiles,
+                    self.tiles_total,
+                    percent(self.empty_tiles, self.tiles_total),
+                },
+            );
+            self.group_width = [_]u64{0} ** 5;
+            self.empty_steps = 0;
+            self.empty_tiles = 0;
+            self.steps_total = 0;
+            self.tiles_total = 0;
+            self.mask_rows = 0;
+            self.mask_tiles = 0;
+        }
+
+        fn percent(part: u64, whole: u64) f64 {
+            if (whole == 0) return 0.0;
+            return 100.0 * @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(whole));
         }
     };
 

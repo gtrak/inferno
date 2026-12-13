@@ -99,12 +99,25 @@ pub const prefill_union_rows: u32 = 16;
 /// 32 rows costs 1.63x less per 16-row batch, 256 rows 2.51x.
 pub const prefill_mma_rows: u32 = 32;
 
-/// Threads per tensor-core prefill block; mirrors `mma_threads`.
-const prefill_mma_threads: u32 = 128;
+/// Threads per tensor-core prefill block; mirrors `mma_threads`, which is eight
+/// warps of the kernel. Eight warps measured 3.7 % faster than four at the
+/// engine's 48-block launch (0.815 against 0.845 ms a launch, byte-identical),
+/// because a block's warps a SM is what hides the `long_scoreboard` stall the
+/// profile puts at 71 % - the block count is fixed by the shape, so the only
+/// lever on warps in flight is warps per block.
+const prefill_mma_threads: u32 = 256;
 
 /// Widest head dim the tensor-core prefill path handles; the V tile has to stay
 /// inside the static shared-memory budget.
 const prefill_mma_head_dim_max: u32 = 256;
+
+/// Narrowest head dim the tensor-core prefill path handles: every warp owns
+/// `head_dim / warps` output dims, and one eight-dim tile a warp is the fewest
+/// the PV product can be split by. At eight warps that is 64, and a head dim
+/// below it falls back to the warp-scalar kernel - `head_dim % 32 == 0` alone
+/// admitted 32, which at eight warps gives every warp **zero** dims and writes
+/// no output at all (found by `model.tiny_check`, whose head dim is 32).
+const prefill_mma_head_dim_min: u32 = 64;
 
 /// Fewest query rows the tensor-core path needs to pay for its 16-row m-tile.
 /// A single-row launch is a decode-shaped step and stays on the warp-scalar
@@ -1237,6 +1250,7 @@ pub fn prefillUsesMma(shapes: Shapes, rows: u32) bool {
     assert(rows > 0);
 
     return shapes.head_dim % 32 == 0 and
+        shapes.head_dim >= prefill_mma_head_dim_min and
         shapes.head_dim <= prefill_mma_head_dim_max and
         rows >= prefill_mma_min_rows;
 }

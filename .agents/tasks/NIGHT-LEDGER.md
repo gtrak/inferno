@@ -1044,15 +1044,89 @@ that fill it — a lane, not an edit here. Also tried and reverted: hoisting Q's
 confirms they leave the k-step loop, 0 spills, `long_scoreboard` 41.0 → 36.7 %) is **4 % slower at 48 blocks** —
 ptxas's own one-step-ahead schedule was already better.
 
-### The number the campaign had wrong, and it is bigger than the kernel
+### The number the campaign had wrong — **corrected below, and the correction matters**
 
-**The union is 8,572 keys wide, not 2,051.** `copy site selection_index: 2048 copies, 68,576 KiB` = 34,288 B a batch
-= **8,572 i32**, against a per-row selection of 2,051 (`selection_lists` 33.6 MB = 4,096 rows x 2,051 x 4 B). So the
-union costs **4.2x the selected keys' arithmetic**, where `compute-gap.md` carries 1.47x from a probe of another
-tree. At that width the shipped kernel measures **0.834-0.922 ms a launch / 7.3 TFLOP/s (13 % of the 55.73 TF
-ceiling)** and the campaign's `2.63 TF` efficiency was computed over work 4.2x smaller than what is issued. Read the
-7.2x gap as **~4.2x masked-out arithmetic** (removable only by an arithmetic change — a KLD arm) and **~2.4x kernel
-rate** (7.3 of 19.03 TF), the second of which is 0.67 waves at 5.33 warps a SM.
+The first reading of this entry was: **the union is 8,572 keys wide, not 2,051**, from
+`copy site selection_index: 2048 copies, 68,576 KiB` = 34,288 B a batch = 8,572 i32 against a per-row selection of
+2,051 (`selection_lists` 33.6 MB = 4,096 rows x 2,051 x 4 B), so the union costs **4.2x the selected keys'
+arithmetic** where `compute-gap.md` carries 1.47x from a probe of another tree.
+
+**That 4.2x is wrong, and so is the 1.47x it replaced.** 8,572 is one batch, not the population: the union is a
+per-batch, per-layer quantity and it moves with depth and rank. A probe over one full forward
+(`INFERNO_UNION_PROBE=1`, 504 batches, all four ranks, chunk 16,384 / past 49,152) measures
+**union(32 rows) mean 7,846, p50 7,652, p90 10,010, range 3,866-12,261**, with a per-row selection of **2,049**.
+So the term is a *range*, 1.9x to 6.0x, not one number — the 1.47x was measured on another tree and the 4.2x on one
+batch, and **four earlier arms (V-slice, M=32, 32-key tile, occupancy) were refuted because they were tuning the
+coefficient of a term whose size was unknown.** That is the lesson to carry: size the term before you tune it.
+
+### The union's size curve, and the size of the naive fix — measured, not estimated
+
+`selection_mask` costs nothing (`copy site selection_mask: 768 copies, 31,904 KiB, 0 us a copy (0 copy + 0 wait)`),
+so the mask is not the cost; the loop bounds are. Two numbers size the two possible fixes:
+
+| naive deletion (exact: no key changes tile or k-step) | layer 0 | layer 31 |
+|---|---:|---:|
+| 16-key contraction steps that no row of an m-tile selects | 5.6 % | 5.7 % |
+| 64-key tiles that no row of an m-tile selects | 21.4 % | 9.1 % |
+
+**A tile-level or k-step-level skip recovers 4-9 %, not 80 %.** The emptiness is not in the tile, it is in the
+*pairing*: the mask is per (query tile, key), and with a mean multiplicity of 32 x 2,049 / 7,846 = 8.4 rows a key,
+almost every key is needed by somebody. So "just skip the waste" is closed, and the union width is a **group-size
+choice**, measured as the keys a group of g rows touches (mean per m-tile of sixteen, `selected=2049`):
+
+| group | keys | m-tiles for 32 rows | key-rows of MMA work | per real row | vs g32 |
+|---|---:|---:|---:|---:|---:|
+| g1 (one row) | 2,049 | 32 | 25.2 M | 32,784 | 4.18x |
+| g2 | 2,755 | 16 | 16.9 M | 22,040 | 2.81x |
+| g4 | 3,715 | 8 | 11.4 M | 14,860 | 1.89x |
+| g8 | 5,165 | 4 | 7.9 M | 10,330 | 1.32x |
+| **g16 (one m-tile)** | **6,275** | **2** | **4.8 M** | **6,275** | **0.80x** |
+| g32 (today, two m-tiles) | 7,846 | 2 | 6.0 M | 7,846 | 1.00x |
+
+**A group of g rows still occupies a 16-row MMA tile, so work per real row is `16 x union(g) / g`, not `union(g)`**
+— which is why the arithmetic floor is **g16**, not g1. Timed in `tools/bench/attention_shape.cu` at the block count
+each group size requires, per 32 real rows: g32 **0.845 ms** (48 blocks), **g16 0.683 ms (0.81x)**, g8 1.046 ms
+(1.24x), g4 1.196 ms (1.42x), g2 1.750 ms (2.07x), g1 2.511 ms (2.97x). At a fixed grid the time is linear in the
+union — `0.845 x 6,275/7,846 = 0.676` against 0.683 measured, 1 % apart — so the union *is* the work and the finer
+groups buy back more M-waste than they save.
+
+### Compaction is a reassociation, not a free deletion — and its accounting kills it anyway
+
+Removing masked keys looks like it changes nothing, because a masked key contributes `exp(-inf) = 0` to every
+product. It is not nothing: **it changes which 64-key tile each surviving key lands in, and that is the PV fp32
+grouping.** Measured with the shipped kernel on the same data, same kernel, two key lists (`attention_shape.cu
+--compact-check`, values compared one by one):
+
+| arm | keys removed | time | differing values |
+|---|---:|---:|---:|
+| control (`--select 0`, nothing removed) | 0 | +0.0 % | **0 of 98,304** |
+| `--select 2051` (per-m-tile union) | 87 (1.01x) | −0.8 % | **1,379 and 1,506 of 98,304, worst 1 bf16 ulp (1.2e-4)** |
+| `--select 500` | 1.59x | −36.2 % | 1,907 and 2,028 |
+
+So the digest gate cannot hold for compaction; it is a KLD arm. And the KLD arm would not be worth it: the
+per-m-tile union is **0.80** of the batch union, so the kernel saves 20 %, but two gathers of union16 replace one of
+union32 and `gather` is **13.8 % of QSA on this tree** (`model_gather_bf16` 40.97 ms against `attn_prefill_mma`
+296.54 ms, rank 0, 768 launches) — `0.86 x 0.80 + 0.14 x 1.6 = 0.91`, i.e. **1.10x net on QSA, ~2 % on the wall, for
+a KLD arm and a rewrite of the union build.** A thesis stopped on its own accounting rather than on a hunch.
+
+### What actually limits the kernel: 2 blocks/SM is the throughput ceiling, and filling it is worth 1.50x
+
+Same kernel, same union (7,846), only the grid changes:
+
+| launch | blocks | ms | TFLOP/s | per 32-row batch |
+|---|---:|---:|---:|---:|
+| 16 rows | 24 | 0.823 | 4.10 | — |
+| 32 rows | 48 | 0.845 | 7.30 | 0.845 ms |
+| 48 rows | 72 | 0.845 | 10.96 | **0.563 ms (1.50x)** |
+| 96 rows | 144 | 1.845 | 10.84 | 0.615 ms |
+
+**A second resident block on an SM costs 0 % — 48 and 72 blocks take the same wall for 1.5x the work — and a third
+wave costs a full second wave (144 blocks = 2x the wall for 3x the work).** That is rule 37's ceiling measured
+directly rather than through a regression, for the first time on this box. The engine launches 48 blocks
+(24 heads x 2 m-tiles) and `smem x 2 = 93,824 <= 102,400` allows 72, so **1.50x is standing on the table**; it is
+reachable only by an arithmetic change (more rows per batch widens the union; splitting keys needs an
+online-softmax combine), so it is a KLD-arm decision, not an edit.
+
 
 ### Instrument notes worth keeping
 
@@ -1064,3 +1138,69 @@ rate** (7.3 of 19.03 TF), the second of which is 0.67 waves at 5.33 warps a SM.
   same bytes, and at 48 blocks that is already −10 %.
 - **`count` for this bench is 8,572, not 2,048.** A bench at 2,048 understates the engine's per-launch work by
   4.2x and makes every kernel change look bigger than it is.
+
+## Shipped: eight warps a prefill CTA — byte-identical, **−2.09 % on the wall**, and it is the *only* lever the measurements left that costs no arithmetic. The other two (compaction, the 72-block frontier) were priced first and stopped.
+
+The profile in the entry above says the kernel is **issue/latency-bound at 5.33 warps a SM** (`long_scoreboard` 71 %,
+DRAM 2.2 %, tensor pipe 7.96 %, 0.67 waves). The block count is fixed by the shape — 24 heads x 2 m-tiles = 48 blocks,
+and 48 blocks on 36 SMs is 1.33 blocks a SM — so the only lever on warps in flight that does **not** touch the
+arithmetic is **warps per block**. Four → eight doubles the warps a resident block contributes, and rule 37's
+two-block threshold is untouched: `smem x 2 = 93,824 <= 102,400` and `regs x threads x 2 = 110 x 256 x 2 = 56,320 <=
+65,536`, 0 spills (four warps is 152 / 46,912 B).
+
+**It is byte-identical, by construction and by measurement.** Warp `w` owns eight keys of the 64-key tile instead of
+sixteen (one `m16n8k16` n-tile instead of two) and 32 output dims instead of 64; every output element keeps its own
+accumulation and its own k-order, and the softmax keeps its **eight lanes a row** — at eight warps that phase uses
+half the CTA and the other half idles, because re-splitting a row (16 threads x 4 keys) would change the reduction
+tree the row sums are summed in, and that is arithmetic the PV product would see. Gate, on the shipped binary:
+
+| check | result |
+|---|---|
+| bench, same data, four warps against eight, values compared one by one | **0 of 196,608 differ**, rows 32 / union 7,846, and 0 of 98,304 at rows 16 / count 8, 64, 640 |
+| `compute-sanitizer --tool racecheck` | **0 hazards** |
+| `ROW-DIGEST` at 16,384, three invocations x three in-process repeats | **`3817c4a7752d9132`, 9 of 9** |
+| `ROW-DIGEST` at 4,096, likewise | **`fcb9ded94cf95932`, 9 of 9** |
+
+**Wall, and its control on the same tree state** (`tools/longwall.sh`, 6 samples + warm-up 12, chunk 16,384, walk
+4,096, past 49,152, split 17/11/9/11, `INFERNO_MICRO_BATCH=4096`, alone on the box):
+
+| arm | median | p10 / p90 | t/s | load at start |
+|---|---:|---|---:|---|
+| four warps (control, this tree) | **12,488.7 ms** | 12,485.5 / 12,492.6 | 1,312 | 1.12 |
+| **eight warps (shipped)** | **12,227.3 ms** | 12,218.5 / 12,233.7 | **1,340** | 1.50 |
+| delta | **−261.4 ms = −2.09 %** | 34x the p10-p90 spread | +2.1 % | — |
+
+The control reproduces the recorded 12,489.9 ms to 0.01 %, so the 2.09 % is attributable to the warp count alone
+(rule 16). The arm ran at the higher load and still won, so the number is conservative. Kernel-only, at the engine's
+launch shape: **0.8145 against 0.8486 ms a launch, −4.0 %**, 7.58 against 7.27 TFLOP/s.
+
+### Two things this cost, both worth recording
+
+- **A write-write race, found by `compute-sanitizer --tool racecheck` and not by the eye.** The D-fragment store loop
+  kept its old bound (`n_tile < 2`) while `scores` was sized by the new one, so at eight warps it read an
+  out-of-bounds `scores[1]` and wrote into the *next warp's* columns: 22,904 write-write hazards, output
+  nondeterministic (24,319 of 98,304 values moved between two identical runs) and 105,829 of 196,608 wrong against
+  the four-warp kernel. `--lineinfo` named the line in one run. **An 8-warp version that "looked right" and differed
+  by 2-3 % relative was a bug, not reassociation** — the sharp distinction is the compaction control above, where a
+  deliberate reassociation moved 1,379 values by 1 bf16 ulp. Any future shape change gets the value-by-value check
+  before it gets a wall.
+- **The narrow copy is a trap.** Keeping all 32 lanes busy with an 8-byte `cp.async.ca` per lane (four lanes a key)
+  instead of 16-byte `cp.async.cg` over two lanes (half a warp idle at eight warps) measured **0.896 against
+  0.815 ms — 7 % slower**. Same bytes, half the copy width, two thirds of the win gone.
+
+- **A shape change can silently retire a head dim, and the gate has to move with it.** Every warp owns
+  `head_dim / warps` output dims, and one 8-dim tile a warp is the fewest the PV product can split by, so eight
+  warps needs `head_dim >= 64`. `prefillUsesMma` admitted `head_dim % 32 == 0` — 32 qualifies — and at eight warps
+  that gives **every warp zero dims and writes no output at all**. The real checkpoint (head dim 256) never sees it;
+  `model.tiny_check` does (head dim 32), and it failed the quad-rank shard with wrong greedy ids while the digests at
+  16,384 and 4,096 held on the real model. Fixed with `prefill_mma_head_dim_min = 64` beside the existing `_max`, so
+  the gate the Zig side uses is the gate the kernel actually has. **A kernel constant that another language mirrors
+  is a two-sided contract, and only one of the two sides fails loudly.**
+
+### What is limiting the kernel now, and what is left on the table
+
+The kernel is still issue/latency-bound, not bandwidth- or tensor-pipe-bound: the profile's stall did not change
+class, it got 4 % cheaper. The remaining levers are both arithmetic and both need the operator's word:
+**the 72-block frontier (1.50x, measured above)** and **per-m-tile compaction (1.10x net, priced above)**. Neither is
+a shape tweak; the first needs more rows per batch or a key-split with an online-softmax combine, the second needs a
+KLD arm. Together they would compose to ~1.85x per row in the bench; alone, this lane bought 2.1 % of the wall.
