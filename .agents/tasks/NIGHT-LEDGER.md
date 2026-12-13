@@ -900,3 +900,77 @@ the last one).
 `core/build.zig` defines no such option, so the step dies with `error: invalid option: -Dtest-filter` — the same class
 of defect plan.md §7b records for three earlier issues (a gate pointing at a step CI never invokes). The per-shard
 entry points (`zig build test-gemm-gemv`, `test-moe`, `test-multi-ranks`) are what exist.
+
+## tier FULL on the shipped 17/11/9/11 is **blocked by two things that are not the split**, and the box's disk is 100 % full
+
+Command, exactly as run (the wrap is required — `tools/gate.sh:13` refuses without it):
+
+```
+timeout 5400 tools/gpu-lock.sh bash tools/gate.sh        # 11:38:53 -> killed 11:49:2x, 10 min 35 s, no verdict
+```
+
+**What the gate did get through, all green.** `zig fmt --check`; `zig build -Doptimize=ReleaseSafe` with nvcc; the same
+build with `INFERNO_MODEL_DIR` pointed at a path that does not exist; `zig build abi`; and then `zig build test` with
+`INFERNO_GUARD_BANDS=1` ran **all five single-device shards to completion — 962 lines, 0 FAIL, 0 panic** (moe,
+attn-ew, gemm-gemv, cpu, gpu-support), in 93 s on a warm cache.
+
+**Where it stopped, and it is a hang, not a slow test.** The sixth run of `zig build test` is the quad-rank group
+(`model.multi.` + `model.collective.`, `core/build.zig`'s `run_multi_tests`): pid 183402, binary
+`core/.zig-cache/o/1dfb6152…/test`, VmRSS 210 MB, **one CUDA context of 140 MiB on card 0 and 2-4 MiB on the other
+three, 0 % utilisation on all four cards**, main thread in `futex_do_wait` accumulating **one CPU tick per 15-20 s**.
+It sat there from 11:41:28 to the kill — 8 minutes at a point that normally takes seconds. Killed by exact pid (never
+`pkill -f`); all four cards returned to 2 MiB.
+
+**Reproduced alone, twice, and it is one named test.** `timeout 600 zig build test-multi-ranks` hung again (11:51:05,
+951 lines, then nothing). Running that binary directly (no `--listen`, so the runner prints each test name *before* it
+runs) names it — and the plain runner also shows two failures the build runner never printed, because the hang comes
+first in the file order:
+
+```
+36/41 model.multi.test.a covering arena is sized from the tier, and rounds up...expected 64, found 60
+37/41 model.multi.test.a GiB arena becomes slabs per rank, clamped to the tier...expected 3587, found 3800
+39/41 model.multi.test.a fill window assembles concurrently and publishes only whole slabs...   <- never returns
+```
+
+`timeout 300`'s SIGTERM did not take that process down; it needed `kill -9`. So: a **deterministic deadlock**, 3/3 runs
+(11:41 gate, 11:51 build step, 11:53 direct), not the intermittent shard flake line 887 recorded.
+
+**Neither failure is the split, and the arithmetic says so.** `core/src/model/multi.zig` has not been touched by
+`d26b9ac`/`2854775`/`c0cb782` at all — its last change is `6bb60d8` (2026-12-12, the VRAM reserve). `d26b9ac`'s
+`placement.zig` diff changes only the split tables and `expertSlabsPerRankFor`; `expertSlabBytes`, its six constants
+(`page_bytes` 4096, `expert_hidden` 2560, `expert_intermediate` 640, `expert_block_elements` 32, `expert_matrices` 3,
+`expert_tensor_scale_bytes` 4) and `residentSlabsFor`'s body are **byte-identical at `4cb52b3f`, `6de19c28`, `ad6173b`,
+`d26b9ac` and HEAD**. The two expectations are stale hand arithmetic against a **2,768,384 B** slab stride: HEAD's
+constants give packed 2,457,600 + scales 153,600 + 12 = 2,611,212 B, page-aligned to **2,613,248 B**, and
+`4 x 6,144 x 2,613,248` is 59.83 GiB (ceil **60**, not 64) while 9,931,043,840 / 2,613,248 is **3,800.1** (not 3,587).
+The fill-window test's geometry is `testCacheGeometry()` (8 slots, 4 KiB slabs, 4 experts a rank) and its pool is
+`slab_fill_workers` = 3 — split-independent constants.
+
+**They were born red and nothing could see it.** The two stale tests came in with `4cb52b3f` (2026-12-10) and
+`6de19c28` (2026-12-11); the last recorded tier-FULL-green run is `ad6173b`, **2026-12-09**, i.e. *before* either
+existed. Lanes since have run `tools/lane-gate.sh`, which is `zig build test-cpu` and does not include `model.multi.`.
+So no tree since 2026-12-10 has had a green tier FULL, and line 887's three reproductions (and the 2,100 s attempt on
+the split) are all this same group. **Do not fix them by hand under a validation lane**: supervisor's call for this run
+was "no source edits", and a fix buys nothing while #39 deadlocks.
+
+**Second, independent blocker, and it is the machine: `/` is 929 G with 15 M free (100 %).**
+`timeout 1500 cargo test --workspace --release` died at link on `inferno-host`'s `qualitygate` bin —
+`collect2: fatal error: ld terminated with signal 7 [Bus error]` — which is a write running out of space, not a code
+fault. The 68 G is `.agents/worktrees` (each with its own `target/`), 8.0 G `target/`, and 124 G `models/`. **Tier FULL
+cannot be green on this box until that is reclaimed**, whatever the code does; deleting worktrees is an operator
+decision and was not taken here.
+
+**What did validate the split, on this tree, after the gate gave up** (all under `tools/gpu-lock.sh`):
+
+| step | wall | result |
+|---|---|---|
+| `zig build test-gemm-gemv` alone (bounded 900 s) | **91 s** | exit 0, 287 lines — the shard line 887 recorded as hanging **does not hang now** |
+| `python3 tools/real_checkpoint_gate.py` | **8 min 51 s** | **exit 0**: core `cpu` 135/135; core `gpu-support` 132/135, 3 skipped; host `load_conformance` 4/4, `real_head_bands` 1/1, `real_layers` 1/1 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **1.06 s** | clean |
+| `cargo test --workspace --release` | 10 s | **link SIGBUS, disk full** — environmental |
+
+Note what the real-checkpoint step does **not** cover: it named-skips `real_layer_split` and `real_determinism`, so the
+split's own two gates are not re-measured here; they stand on `d26b9ac`'s own record (ROW-DIGEST
+`3817c4a7752d9132` at 16,384, `fcb9ded94cf95932` at 4,096, and the four-stage walk). **Verdict: tier FULL is not green
+on this tree, for two reasons that predate and are independent of 17/11/9/11; the shipped split's evidence is unchanged
+and unrefuted.** No source was changed by this lane.
