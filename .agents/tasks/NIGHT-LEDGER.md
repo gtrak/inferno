@@ -372,6 +372,42 @@ convert into wall.
   uncommitted edit does not void an arm, a commit from any lane does, and the before-fingerprint is taken
   *after warm-up*, so a commit during another arm's warm-up is safe.
 
+
+## THE SPLIT: 17/12/9/10 takes the wall from 18,235.6 to 15,716.8 ms — 1,042 t/s
+
+`INFERNO_SPLIT_RANGES=17,29,38`, everything else at the control's shape (chunk 16,384, context 262,144,
+walk 4,096, reserve 0, `mass`, 6 samples + warm-up 12):
+
+| | control `even` 12/12/12/12 | `17,29,38` |
+|---|---:|---:|
+| **wall median** | **18,235.628 ms** | **15,716.772 ms** (**−13.81 %**, −2,518.9 ms) |
+| t/s at 262 k | 898 | **1,042** |
+| stage `layer_ms` (slices=4) | 5,899 / 6,262 / 12,549 / 9,622 | 8,221 / 11,043 / 4,248 / 4,846 |
+| rank `moe` | 2,603 / 2,992 / 9,168 / 7,028 | 3,762 / 7,662 / 2,060 / 2,076 |
+| cold fetches | 0 / 1,791 / 18,171 / 12,752 | 50 / 14,794 / 116 / 106 |
+| rank forward | 7,764 / 10,998 / 15,772 / 18,196 | 9,803 / 13,277 / 14,397 / 15,679 |
+
+**The prediction written before the run was `< 16,400` (falsified at `≥ 17,300`). It landed at 15,716.8.**
+
+**The load-bearing finding is that the fetch burden MOVED rather than disappeared.** Total stage compute fell
+17 % (34,332 → 28,358 ms), but cold fetches went from rank 2 and rank 3 (18,171 + 12,752) to **rank 1 (14,794)**,
+because layers 24–28 moved into rank 1's range and its pool could not hold them. Rank 1 became the new cold rank
+and the new straggler (`moe` 2,992 → 7,662, forward 13,277).
+
+**And rank 0's cost matched its prediction to 0.1 %** (predicted 8,233, measured 8,221) while rank 1 missed by
+27 % (predicted 8,690, measured 11,043). The rule that falls out: **a per-layer cost model predicts a rank only
+while its residency status does not change.** Rank 0 stayed warm; rank 1 flipped warm → cold, and paid for it.
+
+The chain inverted too: the control was bounded at the back (rank 3: 9,640 compute + 8,546 wait); this split is
+bounded at the front (rank 3 now carries 2,085 of `moe` and **10,737 of wait**). So the next arm is not "more of
+the same" — it is a left-shift that takes layers *off* rank 1, since ranks 2 and 3 are now nearly idle
+(`moe` 2,060 / 2,076) and have the compute to absorb them.
+
+**This is also the thesis, finally paying in the wall.** Every kernel win tonight summed to −907 ms; one
+decision whose unit is *smaller than the engine's* — which 12 layers each rank owns — returned **−2,519 ms**, and
+it is a decision a general engine cannot express: basalt exposes one `--layer-split` chosen for a different
+topology, and re-deriving four boundaries from 48 measured rows on **this** box is rule 33's mechanism.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).
