@@ -463,6 +463,81 @@ coming from one decision whose unit is smaller than the engine's.** A general en
 this box needs four boundaries derived from 48 measured rows and its own pool arithmetic, and re-derived when the
 model, the topology or the context changes.
 
+## The split, settled: 17/11/9/11 ships — 12,489.9 ms, 1,312 t/s, −31.3 % — and no contiguous split can leave all four ranks warm
+
+Four arms, one shape (chunk 16,384, context 262,144, past 49,152, walk 4,096, reserve 0, `INFERNO_EVICT_POLICY=mass`,
+`INFERNO_LAYER_COST=1`, 6 samples + warm-up 12). Wall is the median; segments are the per-rank `layer_ms` sums from
+the layer-cost footer; hop wait and cold fetches are per rank, medians over the samples.
+
+| split | layers | wall ms | t/s | segments (layer_ms) | hop wait | cold fetches |
+|---|---:|---:|---:|---|---|---|
+| `even` (recorded control) | 12/12/12/12 | 18,235.6 | 898 | 5,899 / 6,262 / 12,549 / 9,622 | 1,764 / 4,605 / 3,109 / 8,458 | 0 / 1,791 / 18,171 / 12,752 |
+| `even` (re-run 06:00, same core) | 12/12/12/12 | 18,179.4 | 901 | 5,888 / 6,271 / 12,489 / 9,561 | 1,771 / 4,572 / 3,113 / 8,471 | 0 / 1,791 / 18,171 / 12,752 |
+| `17,29,38` | 17/12/9/10 | 15,716.8 | 1,042 | 8,217 / 11,046 / 4,246 / 4,851 | 1,483 / 2,121 / 9,982 / 10,664 | 50 / 14,794 / 116 / 106 |
+| `16,27,37` | 16/11/10/11 | 15,590.5 | 1,051 | 7,956 / 4,772 / 10,825 / 5,187 | 71 / 5,015 / 3,276 / 10,217 | 28 / 499 / 15,001 / 550 |
+| `19,29,38` | 19/10/9/10 | 15,378.8 | 1,065 | 11,369 / 5,661 / 4,252 / 4,852 | 71 / 7,125 / 9,643 / 10,342 | 9,158 / 422 / 116 / 106 |
+| **`17,28,37` (shipped)** | **17/11/9/11** | **12,489.9** | **1,312** | 8,212 / 7,277 / 4,276 / 5,186 | 86 / 2,571 / 6,653 / 7,120 | 50 / 4,934 / 166 / 550 |
+
+Every wall is reported with p10/p90 inside 0.1 % (the shipped arm 12,484.7 / 12,497.1), the arm is not void, and
+the two arms that were run on one binary are the ones quoted against each other. Against the 18,179.4 control the
+shipped table is **−5,689.5 ms, −31.3 %**; against the recorded 18,235.6 it is −31.5 %, i.e. **898 → 1,312 t/s**.
+
+**Predictions, written before each run, scored:**
+
+- `17,29,38`: rank 2 compute ≤ 9,500 (measured 4,334 ✓), rank 3 hop wait ≤ 6,500 (measured 10,664 ✗), wall
+  < 16,400 (measured 15,716.8 ✓), falsified at ≥ 17,300. Two of three; the one that missed is the mechanism.
+- `19,29,38`: total cold fetches < 4,000, Σ compute < 24,000, wall < 15,100. Measured fetches 9,802, Σ compute
+  26,401, wall **15,378.8** — a further −2.1 % and outside p10/p90 of the arm before it, but the fetch did not
+  disappear, it moved to rank 0.
+- `16,27,37` (not run at my request, run to test a capacity law): the law said all four ranks warm; rank 2 came
+  back with **15,001** fetches. The law, as fitted, was wrong.
+- `17,28,37`: law said warm on all four (all < 1,000 fetches); rank 1 came back **partially cold at 4,934** while the
+  other three are warm at 50 / 166 / 550. Wall predicted < 10,000 and the falsifier was 13,000; measured 12,489.9 —
+  below the falsifier but **2,490 ms above the point prediction**.
+
+**The mechanism, which is worth more than the wall.** A rank's cost is its expert working set against its own pool,
+and the pool is a **cliff**: warm ranks measured 208-229 us/layer (`moe` 2,084 on 9 layers, 2,447 on 11), cold ranks
+pay 3-4x. Capacity is `hot 480 + pool slots` and falls as a rank takes more layers (the arena grows), so moving a
+layer does not remove fetch, it relocates it — **in all five arms above exactly one rank is structurally cold**, and
+which rank that is sets the wall:
+
+```
+rank 0: warm at 17 layers (50)   cold at 19 (9,158)
+rank 1: warm at 10-11 (422, 493) cold at 12 (14,794)
+rank 2: warm at  9 (116, 166)    cold at 10 (15,001) and 12 (18,171)
+rank 3: warm at 10-11 (106, 550) cold at 12 (12,752)
+```
+
+Fitting a capacity law to those twelve warm/cold observations (`width_sum + 222·L` against a bound near 6,500,
+where `width_sum` sums the layers' routed-expert counts) classifies all twelve correctly and still has **no feasible
+contiguous four-way split**: at a bound of 6,446 and 6,500 the search finds zero, at 6,535 it finds exactly one
+(`17,28,37`) and that one's rank 1 is the partially cold rank the shipped arm measures. Routed width is clustered by
+depth (72 experts at layer 0, 455 at layer 29) and three ranks must each carry nine to eleven of the wide layers,
+so contiguous spans cannot spread it. **15,378.8 was the ceiling of this abstraction, and 12,489.9 is what the
+best member of the class can do when its cold rank is 4,934 fetches early in the chain rather than 15,001 in the
+middle of it.**
+
+**What this replaces.** `balanced_ranges` was 12/12/11/13 — chosen by *indexed-layer count* — and `even` was the
+default, on the strength of a Dec-9 sweep that ran on a tree where **no other table could load** (from `3598a3e` to
+`692cf9c` a slab was bounded by the twelve-layer constant). "Even is optimal" was a conclusion about an instrument
+with one setting; the same tree now measures it 5,690 ms slower than the shipped table. `INFERNO_SPLIT_RANGES`
+still overrides, and `even` is kept as the control every split number in this tree is quoted against.
+
+**Gates, both required and both green on the new default:** `ROW-DIGEST` **`3817c4a7752d9132`** at 16,384
+(`real_determinism`, three forwards, 0 of 248,320 values differ between runs) and **`fcb9ded94cf95932`** at 4,096;
+plus `real_layer_split` at chunk 4,096 — four ranks walking 17/11/9/11 = 48 layers, the head rank's top-1 equal to
+the single-device reference row for row. A split changes *where* a layer runs, never its arithmetic.
+
+**For the next lane, two structural options rather than a fifth arm** (the search is exhausted for contiguous
+ranges, and the wall has a fixed cost now: a three-point fit gives `wall ≈ 0.348 · Σstages + 6,274 ms`, so 6,274 ms
+of every chunk is not stage work):
+
+1. **Interleave instead of partition** — round-robin layer assignment spreads width across ranks, but turns the
+   4-stage chain into a many-hop graph and raises that fixed term. Likely a loss, and worth one arm to kill.
+2. **Raise the capacity** — capacity is pool *slabs*, so smaller slabs on the deep, wide layers buy warm ranks
+   directly. That is per-layer precision, the last untested axis, and this law is the first quantitative reason to
+   spend the 0.00058 of KLD margin on it.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).

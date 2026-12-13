@@ -1417,52 +1417,63 @@ pub fn layerKindAt(layer: u32) LayerKind {
 /// owns is a placement decision, and the tables are different placements, not
 /// spellings of one.**
 pub const SplitRanges = enum {
-    /// 12/12/11/13: rank 2 gives its last layer to rank 3.
+    /// **17/11/9/11, the measured cost optimum, and the default.** Rank 0 takes
+    /// the seventeen narrow early layers, and the thirty wide ones split
+    /// 11/9/11.
     ///
-    /// The even table gives every rank the same *layer count*, which is not the
-    /// same as the same *cost*: at chunk 16,384 / walk 2,048 the measured
-    /// per-stage compute was 6,003 / 5,675 / **6,235** / 5,525 ms for ranks 0-3,
-    /// with 0 / 1,037 / **2,748** / 0 cold fetches — equal counts and equal layer
-    /// kinds, 13 % apart, because a stage's cost here is its expert residency.
-    /// Moving one layer off the fetching stage is what those numbers say
-    /// (6,235 x 11/12 = 5,715, 5,525 x 13/12 = 5,985, both under the old
-    /// maximum).
+    /// Four contiguous tables were measured at the campaign shape (chunk
+    /// 16,384, context 262,144, walk 4,096, reserve 0, `INFERNO_EVICT_POLICY=mass`,
+    /// 6 samples + warm-up 12, `INFERNO_LAYER_COST=1`). The wall is the median;
+    /// the segments are the per-rank `layer_ms` sums; fetches are per rank.
     ///
-    /// **Measured, and it did not pay: 8,603 ms against the even table's
-    /// 8,554** (1,904 against 1,915 t/s, dev wall, chunk 16,384 / walk 2,048 /
-    /// depth 1). The prediction was right about the stage it moved work *off* —
-    /// rank 2 fell to 5,209 ms and its cold fetches from 2,748 to 933 — and
-    /// wrong about the stage it moved work *onto*: rank 3 went from 5,525 to
-    /// 6,479 ms and from 0 cold fetches to 1,293, because a 13-layer working set
-    /// is 512 slabs past what its pool holds and the pool is a cliff, not a
-    /// slope. So this table is the one to **retry after residency** (design
-    /// step 4): with the tier fixed, the term that decides a stage's cost is the
-    /// work it carries, and then this table is the arithmetic.
+    /// | table | wall ms | t/s | segments | cold fetches |
+    /// |---|---:|---:|---|---|
+    /// | `even` 12/12/12/12 | 18,179.4 | 901 | 5,888 / 6,271 / 12,489 / 9,561 | 0 / 1,791 / 18,171 / 12,752 |
+    /// | 17/12/9/10 | 15,716.8 | 1,042 | 8,217 / 11,046 / 4,246 / 4,851 | 50 / 14,794 / 116 / 106 |
+    /// | 16/11/10/11 | 15,590.5 | 1,051 | 7,956 / 4,772 / 10,825 / 5,187 | 28 / 499 / 15,001 / 550 |
+    /// | 19/10/9/10 | 15,378.8 | 1,065 | 11,369 / 5,661 / 4,252 / 4,852 | 9,158 / 422 / 116 / 106 |
+    /// | **17/11/9/11** | **12,489.9** | **1,312** | 8,212 / 7,277 / 4,276 / 5,186 | 50 / 4,934 / 166 / 550 |
     ///
-    /// **Retried 2026-12-09 on the boundary tree, and it still does not pay:
-    /// 7,726.7 ms against the even table's 7,698.3** at chunk 16,384 / walk
-    /// 2,048 / depth 1, 6 samples, warm-up 12 (p10/p90 7,723.5/7,729.6 against
-    /// 7,696.0/7,703.2). Rank 3's thirteenth layer needs ~5,331 slabs of
-    /// working set against the 4,038 its pool holds — the last stage is the one
-    /// with the smallest pool on the machine, because its arena carries the
-    /// head — so it pays 1,293 fetches/forward. The cliff did not move; the
-    /// measured map of it, and the six splits that lose to the even table, are
-    /// in `.agents/tasks/split-residency-map.md`.
+    /// **A rank's cost is its expert working set against its own pool, and the
+    /// pool is a cliff.** Moving layers between ranks does not remove the fetch
+    /// burden, it relocates it: in every arm above exactly one rank is
+    /// structurally cold, and each arm's wall is set by where that rank sits in
+    /// the chain. The capacity law the four arms fit — `width_sum + 222 * L`
+    /// against a bound of ~6,500, where `width_sum` is the sum of the layers'
+    /// routed-expert counts — has no contiguous four-way split of these 48
+    /// layers that leaves all four ranks warm, because routed width is
+    /// clustered by depth (72 experts at layer 0, 455 at layer 29) and three
+    /// ranks must each carry nine to eleven of the wide layers. So this table is
+    /// the best of the class, not an optimum with margin: it is the split whose
+    /// single cold rank sits cheapest in the chain.
+    ///
+    /// **What this replaces, and why the old answer was wrong.** The previous
+    /// version of this table was 12/12/11/13, chosen by *indexed-layer count*,
+    /// and the previous default was `even`. `even` was recorded as "the fastest
+    /// arm measured on this machine" on the strength of a Dec-9 sweep — which
+    /// ran on a tree where **nothing else could load**: from `3598a3e` to
+    /// `692cf9c` the loader bounded a slab by `expert_slabs_per_rank`, the
+    /// twelve-layer constant, so any table with a rank that did not own exactly
+    /// twelve layers aborted at plan time in a bare assert. "Even is optimal"
+    /// was a conclusion about an instrument with one setting, and it cost
+    /// 5,690 ms of wall.
     balanced,
-    /// The even 12/12/12/12 table `DESIGN-layer-split.md` §2 assumed, and the
-    /// **default**: it is the fastest arm measured on this machine, because
-    /// twelve layers each is what each rank's expert pool actually holds.
+    /// The even 12/12/12/12 table `DESIGN-layer-split.md` §2 assumed, and what
+    /// the measurements above are stated against: **18,179.4 ms**, the slowest
+    /// of the five. It is kept because it is the control every split number in
+    /// this tree is quoted against, not because it is a candidate — its rank 2
+    /// carries a 5,196-slab working set into a 3,716-slot pool and is
+    /// structurally cold.
     even,
     /// Boundaries spelled by the operator, `INFERNO_SPLIT_RANGES=a,b,c`: rank 0
     /// owns `[0, a)`, rank 1 `[a, b)`, rank 2 `[b, c)` and rank 3 `[c, 48)`.
     ///
-    /// This is basalt's `--layer-split 9,21,35` in our own spelling, and it
-    /// exists because the two named tables are two points on a curve nobody has
-    /// mapped: a stage's cost is its expert residency, and residency moves in
-    /// **steps** as a range crosses what that rank's hot set holds. A sweep
-    /// needs to name the ranges it swept rather than add a table per arm;
-    /// `custom_ranges` holds the one this mode means, and `selectSplitRanges`
-    /// is its only writer.
+    /// This is basalt's `--layer-split 9,21,35` in our own spelling, and it is
+    /// how the measured table above was found: a stage's cost is its expert
+    /// residency, and residency moves in **steps** as a range crosses what that
+    /// rank's pool holds, so a sweep has to name the ranges it swept rather than
+    /// add a table per arm. `custom_ranges` holds the one this mode means, and
+    /// `selectSplitRanges` is its only writer.
     custom,
 };
 
@@ -1471,10 +1482,10 @@ pub const SplitRanges = enum {
 /// is the last layer, or the walk loads a layer twice (double VRAM) or not at all
 /// (a forward reading unbound bytes).
 pub const balanced_ranges = [rank_count]LayerRange{
-    .{ .first = 0, .count = 12 }, // layers 0..11, 3 indexed
-    .{ .first = 12, .count = 12 }, // layers 12..23, 3 indexed
-    .{ .first = 24, .count = 11 }, // layers 24..34, 2 indexed, 9 linear
-    .{ .first = 35, .count = 13 }, // layers 35..47, 4 indexed, 9 linear
+    .{ .first = 0, .count = 17 }, // layers 0..16, 4 indexed, the narrow ones
+    .{ .first = 17, .count = 11 }, // layers 17..27, 3 indexed
+    .{ .first = 28, .count = 9 }, // layers 28..36, 2 indexed
+    .{ .first = 37, .count = 11 }, // layers 37..47, 3 indexed, carries the head
 };
 
 /// The even split, with the remainder given to the earliest ranks.
@@ -1490,6 +1501,12 @@ pub const even_ranges = [rank_count]LayerRange{
 /// table so that a reader which ran first cannot see an untiled one.
 var custom_ranges: [rank_count]LayerRange = even_ranges;
 
+/// The table a process plans with when `INFERNO_SPLIT_RANGES` is unset: the
+/// measured cost optimum. One spelling, read by `split_ranges`' initialiser,
+/// `selectSplitRanges` and `setSplitRangesForTest`, because a second one is how
+/// a test and a load plan two different splits.
+pub const default_split_ranges: SplitRanges = .balanced;
+
 /// The table this process plans with, resolved once from
 /// `INFERNO_SPLIT_RANGES` at load (`selectSplitRanges`) and read by every
 /// `layersOf` call after it.
@@ -1499,7 +1516,7 @@ var custom_ranges: [rank_count]LayerRange = even_ranges;
 /// check and the placement's own sizing all ask `layersOf` - and a second
 /// spelling of it is how a plan that loads twelve layers meets a forward that
 /// walks thirteen. `selectSplitRanges` is the one writer.
-var split_ranges: SplitRanges = .even;
+var split_ranges: SplitRanges = default_split_ranges;
 
 /// The table in force.
 pub fn currentSplitRanges() SplitRanges {
@@ -1525,15 +1542,15 @@ pub fn splitRangesOf(mode: SplitRanges) [rank_count]LayerRange {
     return table;
 }
 
-/// Reads `INFERNO_SPLIT_RANGES` (`even` or `balanced`) and makes it the table
-/// this process plans with. Unset is `even`, the measured-fast arm; a malformed
-/// value is a refusal, never a silent default, because the two tables place
-/// **different weights on different cards** and a typo would silently serve the
-/// other one.
+/// Reads `INFERNO_SPLIT_RANGES` (`balanced` or `even`) and makes it the table
+/// this process plans with. Unset is `balanced`, the measured cost optimum; a
+/// malformed value is a refusal, never a silent default, because the tables
+/// place **different weights on different cards** and a typo would silently
+/// serve another one.
 pub fn selectSplitRanges() SplitRangesError!SplitRanges {
     const text = std.posix.getenv("INFERNO_SPLIT_RANGES") orelse {
-        split_ranges = .even;
-        return .even;
+        split_ranges = default_split_ranges;
+        return default_split_ranges;
     };
     const mode = if (std.mem.eql(u8, text, "balanced"))
         SplitRanges.balanced
@@ -1595,7 +1612,7 @@ fn parseSplitBoundaries(text: []const u8) SplitRangesError![rank_count]LayerRang
 
 /// Overrides the table for a test; `null` returns to the module default.
 pub fn setSplitRangesForTest(mode: ?SplitRanges) void {
-    split_ranges = mode orelse .even;
+    split_ranges = mode orelse default_split_ranges;
 }
 
 /// The one spelling of "which layers rank `r` owns", from the table in force.
@@ -3103,10 +3120,9 @@ test "both layer tables tile every layer and every expert" {
             layers_total += range.count;
             indexed_total += range.countOf(.indexed_attention);
             linear_total += range.countOf(.linear_attention);
-            // Each rank owns every expert of its own layers. `12 x 512` and
-            // `48 x 128` are both 6,144, and the balanced table keeps the
-            // slab count inside a tier's arithmetic: 11-13 layers is 5,632 to
-            // 6,656 slabs, against 6,144 for the even table.
+            // Each rank owns every expert of its own layers, which is what
+            // `expertSlabsPerRankFor` answers - the historical `12 x 512 ==
+            // 48 x 128` coincidence holds only for `even`.
             try std.testing.expectEqual(
                 range.count * experts_total,
                 expertSlabsPerRankFor(.layer_split, range),
@@ -3116,12 +3132,12 @@ test "both layer tables tile every layer and every expert" {
         try std.testing.expectEqual(layer_count, layers_total);
         try std.testing.expectEqual(full_attention_layers, indexed_total);
         try std.testing.expectEqual(gdn_layers, linear_total);
-        // **The even table divides the two kinds evenly; the balanced one cannot
+        // **The even table divides the two kinds evenly; the measured one cannot
         // and does not try.** Three indexed layers per rank needs a boundary at
-        // every fourth layer, so any table that moves a single layer gives one
-        // rank four and another two. That is the trade the balanced table makes
-        // deliberately: it balances *measured cost*, and on this machine a
-        // stage's cost is its expert residency, not its layer kinds.
+        // every fourth layer, so any table that moves one layer gives one rank a
+        // different count. That is the trade the measured table makes
+        // deliberately: it balances *expert residency*, and on this machine a
+        // stage's cost is its residency, not its layer kinds.
         if (mode == .even) {
             for (0..rank_count) |index| {
                 const range = table[index];
@@ -3136,20 +3152,25 @@ test "both layer tables tile every layer and every expert" {
                 );
             }
         } else {
-            try std.testing.expectEqual(@as(u32, 13), table[3].count);
-            try std.testing.expectEqual(@as(u32, 11), table[2].count);
-            try std.testing.expectEqual(@as(u32, 4), table[3].countOf(.indexed_attention));
+            // 17/11/9/11, the measured table: seventeen narrow early layers on
+            // rank 0, the wide ones 11/9/11.
+            try std.testing.expectEqual(@as(u32, 17), table[0].count);
+            try std.testing.expectEqual(@as(u32, 11), table[1].count);
+            try std.testing.expectEqual(@as(u32, 9), table[2].count);
+            try std.testing.expectEqual(@as(u32, 11), table[3].count);
+            try std.testing.expectEqual(@as(u32, 4), table[0].countOf(.indexed_attention));
             try std.testing.expectEqual(@as(u32, 2), table[2].countOf(.indexed_attention));
         }
     }
     setSplitRangesForTest(null);
-    try std.testing.expectEqual(SplitRanges.even, currentSplitRanges());
+    try std.testing.expectEqual(SplitRanges.balanced, currentSplitRanges());
     // And `layersOf` reads the table in force, which is what every sizing
-    // function and the walk use: the tables are two placements, so a silicon
-    // default that disagreed with `splitRangesOf` would be a second spelling.
-    try std.testing.expectEqual(even_ranges[3].count, layersOf(3).count);
-    setSplitRangesForTest(.balanced);
+    // function and the walk use: the tables are different placements, so a
+    // silicon default that disagreed with `splitRangesOf` would be a second
+    // spelling.
     try std.testing.expectEqual(balanced_ranges[3].count, layersOf(3).count);
+    setSplitRangesForTest(.even);
+    try std.testing.expectEqual(even_ranges[3].count, layersOf(3).count);
     setSplitRangesForTest(null);
 }
 

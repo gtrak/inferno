@@ -4195,8 +4195,12 @@ test "a scoped slab index addresses local layers and knows their global index" {
     defer synthetic.deinit(allocator);
 
     const range = placement.layersOf(2);
-    try std.testing.expectEqual(@as(u32, 24), range.first);
-    try std.testing.expectEqual(@as(u32, 12), range.count);
+    // The table is whatever is in force: this test's subject is the scoped
+    // index, so it reads the range rather than restating it. (It used to pin
+    // rank 2 at `[24, 36)`, which was the even default and stopped being true
+    // when the measured table became the default.)
+    try std.testing.expect(range.count > 0);
+    try std.testing.expect(range.last() <= placement.layer_count);
     var index = try buildSlabIndex(
         allocator,
         &synthetic.loaded,
@@ -4206,7 +4210,7 @@ test "a scoped slab index addresses local layers and knows their global index" {
         range.count,
     );
     defer index.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 12) * 2, index.slabs.len);
+    try std.testing.expectEqual(@as(usize, range.count) * 2, index.slabs.len);
     try std.testing.expectEqual(range.first, index.first_layer);
     try std.testing.expectEqual(range.count, index.layers);
 
@@ -4240,10 +4244,11 @@ test "a scoped slab index addresses local layers and knows their global index" {
     }
 }
 
-test "the real checkpoint's layer-split plan gives each rank its own twelve layers" {
+test "the real checkpoint's layer-split plan gives each rank its own layers" {
     // The assumption this mode changes: the four ranks were equal by
     // construction. Under a layer split each rank sizes itself for its own
-    // twelve layers, and the last rank carries the head and the mixer.
+    // range - nineteen, eleven, nine or eleven layers, never a constant - and
+    // the last rank carries the head and the mixer.
     //
     // **No device**: the two inputs a plan needs from the machine are the
     // measured free VRAM and the measured modules term, and both are passed as
@@ -4282,15 +4287,17 @@ test "the real checkpoint's layer-split plan gives each rank its own twelve laye
     var fixed: [rank_count]u64 = undefined;
     for (&plan_shards.ranks) |*rank| {
         const range = placement.layersOf(rank.rank);
-        // The KV is this rank's indexed layers only: three of its twelve.
+        // The KV is this rank's indexed layers only.
         try std.testing.expectEqual(
             placement.kvBytesPerRankFor(16_384, range),
             rank.kv_bytes,
         );
-        // The tier addresses this rank's own layers, 512 experts each, and the
-        // count is the shard's by the `12 x 512 == 48 x 128` coincidence.
+        // The tier addresses this rank's own layers, 512 experts each. The
+        // count is the range's, not `expert_slabs_per_rank`: the historical
+        // `12 x 512 == 48 x 128` coincidence holds only for a rank that owns
+        // twelve layers, and the measured table gives rank 0 seventeen.
         try std.testing.expectEqual(
-            placement.expert_slabs_per_rank,
+            placement.expertSlabsPerRankFor(.layer_split, range),
             rank.accounting.slab_count,
         );
         fixed[rank.rank] = rank.accounting.fixed_bytes;

@@ -61,10 +61,10 @@ const PROMPT_A: [u32; 16] = [
 const BAND: u32 = 66;
 
 /// Layers the checkpoint has. **Not** how many one rank owns: the split's table
-/// is a placement decision (`placement.balanced_ranges` is 12/12/11/13 and
+/// is a placement decision (`placement.balanced_ranges` is 17/11/9/11 and
 /// `INFERNO_SPLIT_RANGES=even` is 12/12/12/12), so this test asserts that the
 /// four ranks' counts *tile* the model rather than that they are equal — it is
-/// the same test at either table, which is what makes it range-agnostic.
+/// the same test at any table, which is what makes it range-agnostic.
 const LAYERS_TOTAL: u32 = 48;
 
 /// The chunk both phases are scored at.
@@ -354,10 +354,9 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
             report.layer_finite
         );
         assert!(
-            (10..=14).contains(&report.layers),
-            "layer-split: rank {rank} walked {} layers, which is neither of the \
-             two tables' counts",
-            report.layers
+            report.layers > 0,
+            "layer-split: rank {rank} walked no layer at all; the split's table \
+             must give every stage work, and 17/11/9/11 is not 12/12/12/12"
         );
         assert_eq!(chunk, report.tokens, "layer-split: rank {rank} tokens");
         eprintln!(
