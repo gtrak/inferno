@@ -1317,3 +1317,51 @@ order (ascending slot, compacted out of a mask) is not the per-row order (the in
 **Open, and the supervisor's to take:** spend the 0.00059, or make the order match the union's (ascending)
 and expect it back. Matching costs a per-row sort of the block list in `indexer_expand`; the traversal itself
 would also be more cache-friendly.
+
+
+## The arena, audited: 1,226 MB a card reclaimed, and what the peak actually is (2026-12-14)
+
+Two decisions, both measured at the shipped shape (16,384 chunk / 4,096 walk / 17-11-9-11 / `mass` policy, 6 samples, 12 warm-up):
+
+| | arena rank 3 | forward arena | pool r1 | cold fetches r0/r1/r2/r3 | wall |
+|---|---:|---:|---:|---|---:|
+| control (before) | 8,127,438,848 | 2,964,492,288 | 3,273 | 60 / 3,991 / 168 / 473 | 9,149.9 ms |
+| packer on (`alias_lifetimes`) | 7,038,459,904 | 1,875,513,344 | 3,667 | 36 / 265 / 0 / 150 | 9,110.730 ms |
+| + the GDN chain claimed | 6,901,096,448 | 1,738,149,888 | 3,716 | 35 / 238 / 0 / 132 | 9,113.030 ms |
+
+KLD **0.05552** mean / 0.01201 median / top-1 92.20 % / ln(PPL/base) 0.00512 on 25,500 scored rows, **identical in all three trees**, and the
+same 1,362,946 cold fetches across the 100-chunk gate. `hit=` stayed 2.6-11.3 % throughout and that is structural: it is the **480-slab pinned
+arena's** share, the pin is one route's worth by policy, so pool capacity cannot move it. Do not budget against `hit=`; budget against
+*moved* and against **exposed** fetch time.
+
+**The exchange rate, so residency is never budgeted against the wrong number again** (this supersedes the 0.384 ms/fetch that was inferred
+from a `moe` delta): 4,241 fewer fetches removed **513.6 ms** of the four ranks' `moe` stage work and bought **39 ms** of wall = **0.119 ms of
+stage work per fetch, ~0.009 ms of wall per fetch, ~70 % of every fetch already overlapped behind compute**. The control's exposed fetch was
+65.5 ms on rank 1 plus ~1-3 on rank 3, and the wall took 39 of it. Per GB of arena: none of it is worth 40 ms unless it closes a pool cliff —
+`mass` vs `recency` on one tree was 1,842 vs 8,073 fetches, and 1.089 GB here took rank 1 from 1,842 to 265 because the pool finally held the
+working set. **A second GB at the same slab-per-fetch ratio would not repeat that.**
+
+**The arena is not one thing.** Rank 3's 6.90 GB today = 1.81 GB own dense weights + 1.33 GB 480-slab hot set + 1.61 GB KV + 0.41 GB layer
+state + 1.74 GB forward. Only the last is addressable, and it is **68 claims** — 1.23 GB of the reclaim came from the packer sharing bytes
+between claims whose phase lifetimes are disjoint, 137 MB from claiming the GDN block's chain on its real phases instead of the block's span.
+
+**Three falsifications.**
+1. Splitting `gather` into gate_up/act/down sub-phases is worth **0 bytes** — the MoE family (452,428,800) already sits inside the block
+   family's live set (1,574,322,688 = GDN 879,755,264 + attn/index 694,567,424). **The peak is the block family.** Worse, gate_up and act
+   cannot alias pairwise: the silu kernel reads gate_up *while writing* act, i.e. an in-place corruption, and the safe 3-group colouring
+   (−82.5 MB) is invisible to the peak.
+2. `moe_slots` is **correct as-is** (host-written constant read by every combine; its whole-forward claim is what keeps it out of the
+   epoch registry's blind spot), and `dense_q8_plane`/`moe_shared_*`/`moe_indices`/`moe_weights` are never in the peak's live set.
+3. **A 5.5 GB peak is unreachable by packing.** Rank 3's non-forward terms are 5,162,946,560 and the forward arena's floor with the block
+   family aliased to *zero* is **1,014,644,224** (`moe_expert_out` 419.4 MB + `hyper` 167.8 + `logits` 65.6 + four 41.9 MB stream planes +
+   gathered K/V 67.2 + `index_scores` 33.6 + `dense_q8_plane` 28.3). **Arena floor 6,177,590,784 (5.75 GiB)** — the per-token terms, not the
+   lifetimes, are what set it.
+
+**The limit of the mechanism, stated so nobody re-derives it:** the 1.57 GB block family cannot be aliased across layer kinds, because `gdn_*`
+and `attn_*` are each written once per layer — 36 and 12 times, interleaved — so over a per-forward phase axis their intervals cover the whole
+forward *by construction*. Removing it needs a **loop-local repeated-schedule axis** in the allocator (a claim's ordinal within one layer
+iteration), a new concept rather than a table edit, and at 0.009 ms of wall a fetch the ~955 MB it buys is ~7 ms of wall.
+
+**For the MoE lane, not built here:** `moe_expert_out` is `[top_k][walk_tokens][hidden]` f32 = 419.4 MB at the 4,096-token walk and it is
+per-token only because the combine runs after every gather tile. Tile-scoping it to `moe_tile_tokens` (2,048) is **−209.7 MB**, arithmetic-
+neutral, and belongs with the work that is inside that loop anyway (the 0.757 ms/token against 0.2071 in the isolated GEMM).
