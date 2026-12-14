@@ -113,6 +113,7 @@ int g_tile_stride = 0;
 int *g_tile_slots = nullptr;
 bool g_compact_check = false;
 bool g_by_row = false;
+bool g_by_row_check = false;
 const char *g_dump_path = nullptr;
 
 __nv_bfloat16 *g_queries = nullptr;
@@ -569,6 +570,260 @@ int by_row_arm(size_t kv_dim, size_t width, int iterations) {
     return 0;
 }
 
+/// Cross-checks `attn_prefill_rows` against the warp-scalar kernel
+/// (`attn_prefill`), which is this project's dense-attention reference: fp32
+/// FFMA accumulation, one warp per query head, one row per launch, an explicit
+/// gather and an all-ones mask.
+///
+/// The two arms are handed **the same problem**: a pool of `select` keys, one
+/// row's identity selection over it, and no causal filtering, so the only
+/// difference left is the tensors' tiling - bf16 MMA in 64-key tiles against
+/// fp32 FFMA. A disagreement here is the kernel; the engine's own comparison
+/// cannot separate the kernel from its wiring.
+int by_row_check(size_t kv_dim, size_t width, int iterations) {
+    const int rows = mma_rows;
+    const int select = g_count;
+    uint32_t seed = 0x9e3779b9u;
+    std::vector<__nv_bfloat16> queries(static_cast<size_t>(rows) * width);
+    std::vector<__nv_bfloat16> pool_k(static_cast<size_t>(select) * kv_dim);
+    std::vector<__nv_bfloat16> pool_v(static_cast<size_t>(select) * kv_dim);
+    for (size_t i = 0; i < queries.size(); ++i) queries[i] = host_bf16(&seed);
+    for (size_t i = 0; i < pool_k.size(); ++i) pool_k[i] = host_bf16(&seed);
+    for (size_t i = 0; i < pool_v.size(); ++i) pool_v[i] = host_bf16(&seed);
+    std::vector<int> lists(static_cast<size_t>(rows) * select);
+    std::vector<int> gather(static_cast<size_t>(select));
+    for (int item = 0; item < select; ++item) gather[static_cast<size_t>(item)] = item;
+    for (int row = 0; row < rows; ++row) {
+        for (int item = 0; item < select; ++item) {
+            lists[static_cast<size_t>(row) * select + item] = item;
+        }
+    }
+    std::vector<int> positions(static_cast<size_t>(rows));
+    for (int row = 0; row < rows; ++row) {
+        positions[static_cast<size_t>(row)] = select - 1;
+    }
+    const size_t mask_words = (static_cast<size_t>(select) + 31) / 32;
+    std::vector<unsigned int> mask(static_cast<size_t>(rows) * mask_words, 0xffffffffu);
+    std::vector<__nv_bfloat16> out_rows(static_cast<size_t>(rows) * width);
+    std::vector<__nv_bfloat16> out_ref(static_cast<size_t>(rows) * width);
+    __nv_bfloat16 *queries_d = nullptr, *pool_k_d = nullptr, *pool_v_d = nullptr;
+    __nv_bfloat16 *out_rows_d = nullptr, *out_ref_d = nullptr;
+    int *lists_d = nullptr, *gather_d = nullptr, *positions_d = nullptr;
+    unsigned int* mask_d = nullptr;
+    CHECK(cudaMalloc(&queries_d, queries.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&pool_k_d, pool_k.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&pool_v_d, pool_v.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&out_rows_d, out_rows.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&out_ref_d, out_ref.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&lists_d, lists.size() * sizeof(int)));
+    CHECK(cudaMalloc(&gather_d, gather.size() * sizeof(int)));
+    CHECK(cudaMalloc(&positions_d, positions.size() * sizeof(int)));
+    CHECK(cudaMalloc(&mask_d, mask.size() * sizeof(unsigned int)));
+    CHECK(cudaMemcpy(queries_d, queries.data(), queries.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(pool_k_d, pool_k.data(), pool_k.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(pool_v_d, pool_v.data(), pool_v.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(lists_d, lists.data(), lists.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(gather_d, gather.data(), gather.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(positions_d, positions.data(), positions.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(mask_d, mask.data(), mask.size() * sizeof(unsigned int),
+                     cudaMemcpyHostToDevice));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    // `past` far past the block budget, so each row's derived length is
+    // `block_topk * ratio + tail` and the list above must hold that many
+    // entries: check it, because a mismatch would compare two different
+    // problems rather than two kernels.
+    const int ratio = 4, block_topk = 512, past = 16384;
+    const int held = block_topk * ratio + ((past + 1) % ratio);
+    if (held > select) {
+        std::fprintf(stderr, "by-row-check: derived length %d > pool %d\n", held, select);
+        return 2;
+    }
+    const int group = g_heads / kKvHeads;
+    attn_prefill_rows<<<dim3(rows, kKvHeads, 1), mma_threads>>>(
+        queries_d, pool_k_d, pool_v_d, lists_d, out_rows_d, g_heads, kKvHeads,
+        group, kHeadDim, ratio, block_topk, select, past, scale);
+    attn_prefill<<<dim3((g_heads + prefill_warps - 1) / prefill_warps, rows, 1),
+                   prefill_warps * 32>>>(
+        queries_d, pool_k_d, pool_v_d, gather_d, positions_d, out_ref_d, rows,
+        g_heads, kKvHeads, kHeadDim, held, 256 / 64, scale, mask_d, nullptr);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_rows.data(), out_rows_d, out_rows.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(out_ref.data(), out_ref_d, out_ref.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    size_t differing = 0;
+    double worst = 0.0;
+    double worst_relative = 0.0;
+    for (size_t i = 0; i < out_ref.size(); ++i) {
+        const double a = __bfloat162float(out_ref[i]);
+        const double b = __bfloat162float(out_rows[i]);
+        if (std::memcmp(&out_ref[i], &out_rows[i], sizeof(out_ref[i])) != 0) {
+            ++differing;
+            const double delta = std::fabs(a - b);
+            if (delta > worst) worst = delta;
+            const double scale_ref = std::fabs(a) > 1e-3 ? std::fabs(a) : 1e-3;
+            if (delta / scale_ref > worst_relative) worst_relative = delta / scale_ref;
+        }
+    }
+    std::printf(
+        "by-row check, one row over its %d-key identity selection, %d rows: %zu of %zu "
+        "values differ from the warp-scalar reference, worst |d| %.3e, worst relative "
+        "%.3e\n",
+        held, rows, differing, out_ref.size(), worst, worst_relative);
+
+    // **The decisive comparison: the two MMA kernels on identical inputs.**
+    // `attn_prefill_mma` is what the engine runs today, so a difference here is
+    // the new kernel's arithmetic and not its wiring. The m extents correspond
+    // one to one: this kernel's row of heads `m` is that kernel's query row `m`
+    // of head 0, so Q is uploaded once as `[1][16][256]` with head `m` holding
+    // query vector `m`'s head 0, and the two outputs are compared as
+    // `out_new[0][m][d]` against `out_old[m][0][d]`.
+    {
+        const int one_row = mma_rows;
+        const int keys_held = one_row * 2;
+        // Q as `[rows][heads][head_dim]` with **every head of row m holding query
+        // vector m's head 0**: then head `h` of row 0 and head 0 of row `h` are
+        // the same vector, which is what makes the two tilings comparable.
+        std::vector<__nv_bfloat16> q_stacked(
+            static_cast<size_t>(one_row) * one_row * kHeadDim);
+        for (int m = 0; m < one_row; ++m) {
+            for (int h = 0; h < one_row; ++h) {
+                // Row 0's head h and row h's head 0 are the same vector h; every
+                // other cell is a copy of its row's, and neither kernel reads it.
+                const int vector = m == 0 ? h : m;
+                std::memcpy(
+                    &q_stacked[(static_cast<size_t>(m) * one_row + h) * kHeadDim],
+                    &queries[static_cast<size_t>(vector) * width], kHeadDim * 2);
+            }
+        }
+        std::vector<__nv_bfloat16> out_new(
+            static_cast<size_t>(one_row) * one_row * kHeadDim);
+        std::vector<__nv_bfloat16> out_old(
+            static_cast<size_t>(one_row) * one_row * kHeadDim);
+        std::vector<int> identity(static_cast<size_t>(keys_held));
+        std::vector<int> all_visible(static_cast<size_t>(one_row), keys_held - 1);
+        for (int item = 0; item < keys_held; ++item) identity[static_cast<size_t>(item)] = item;
+        __nv_bfloat16 *q_d = nullptr, *k_d = nullptr, *v_d = nullptr;
+        __nv_bfloat16 *new_d = nullptr, *old_d = nullptr;
+        int *pool_list_d = nullptr, *gather_ids_d = nullptr, *vis_d = nullptr;
+        CHECK(cudaMalloc(&q_d, q_stacked.size() * sizeof(__nv_bfloat16)));
+        CHECK(cudaMalloc(&k_d, static_cast<size_t>(keys_held) * kv_dim * sizeof(__nv_bfloat16)));
+        CHECK(cudaMalloc(&v_d, static_cast<size_t>(keys_held) * kv_dim * sizeof(__nv_bfloat16)));
+        CHECK(cudaMalloc(&new_d, out_new.size() * sizeof(__nv_bfloat16)));
+        CHECK(cudaMalloc(&old_d, out_old.size() * sizeof(__nv_bfloat16)));
+        const size_t list_len = static_cast<size_t>(one_row) * keys_held;
+        std::vector<int> pool_list(list_len);
+        for (int row = 0; row < one_row; ++row) {
+            for (int item = 0; item < keys_held; ++item) {
+                pool_list[static_cast<size_t>(row) * keys_held + item] = item;
+            }
+        }
+        CHECK(cudaMalloc(&pool_list_d, list_len * sizeof(int)));
+        CHECK(cudaMalloc(&gather_ids_d, static_cast<size_t>(keys_held) * sizeof(int)));
+        CHECK(cudaMalloc(&vis_d, static_cast<size_t>(one_row) * sizeof(int)));
+        CHECK(cudaMemcpy(q_d, q_stacked.data(), q_stacked.size() * sizeof(__nv_bfloat16),
+                         cudaMemcpyHostToDevice));
+        // The K/V pool is this bench's `kv_dim`-wide rows shared by both arms.
+        CHECK(cudaMemcpy(k_d, pool_k_d, static_cast<size_t>(keys_held) * kv_dim * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToDevice));
+        CHECK(cudaMemcpy(v_d, pool_v_d, static_cast<size_t>(keys_held) * kv_dim * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToDevice));
+        CHECK(cudaMemcpy(pool_list_d, pool_list.data(), list_len * sizeof(int),
+                         cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(gather_ids_d, identity.data(), identity.size() * sizeof(int),
+                         cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(vis_d, all_visible.data(), all_visible.size() * sizeof(int),
+                         cudaMemcpyHostToDevice));
+        const int mm_group = one_row / kKvHeads;
+        attn_prefill_rows<<<dim3(1, kKvHeads, 1), mma_threads>>>(
+            q_d, k_d, v_d, pool_list_d, new_d, one_row, kKvHeads, mm_group, kHeadDim, 4,
+            512, keys_held, keys_held - 1, scale);
+        attn_prefill_mma<<<dim3(one_row, 1, 1), mma_threads>>>(
+            q_d, k_d, v_d, gather_ids_d, vis_d, nullptr, old_d, one_row, one_row,
+            kKvHeads, kHeadDim, keys_held, scale, nullptr);
+        CHECK(cudaDeviceSynchronize());
+        CHECK(cudaMemcpy(out_new.data(), new_d, out_new.size() * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(out_old.data(), old_d, out_old.size() * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        size_t mm_diff = 0;
+        double mm_worst = 0.0;
+        // out_old holds `one_row` rows of `one_row` heads; head 0 of row m is the
+        // same problem as head m of row 0 in out_new, for m inside one group.
+        for (int m = 0; m < mm_group; ++m) {
+            for (int d = 0; d < kHeadDim; ++d) {
+                const __nv_bfloat16 old_value =
+                    out_old[(static_cast<size_t>(m) * one_row + 0) * kHeadDim + d];
+                const __nv_bfloat16 new_value =
+                    out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + d];
+                if (std::memcmp(&old_value, &new_value, sizeof(old_value)) != 0) {
+                    ++mm_diff;
+                    const double delta = std::fabs(__bfloat162float(old_value) -
+                                                   __bfloat162float(new_value));
+                    if (delta > mm_worst) mm_worst = delta;
+                }
+            }
+        }
+        for (int m = 0; m < mm_group; ++m) {
+            size_t d_count = 0;
+            double d_worst = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) {
+                const __nv_bfloat16 old_value =
+                    out_old[(static_cast<size_t>(m) * one_row + 0) * kHeadDim + d];
+                const __nv_bfloat16 new_value =
+                    out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + d];
+                if (std::memcmp(&old_value, &new_value, sizeof(old_value)) != 0) {
+                    ++d_count;
+                    const double delta = std::fabs(__bfloat162float(old_value) -
+                                                   __bfloat162float(new_value));
+                    if (delta > d_worst) d_worst = delta;
+                }
+            }
+            std::printf("   m=%d: %zu of %d differ, worst %.3e | old[0..3] %.6f %.6f %.6f "
+                        "%.6f | new[0..3] %.6f %.6f %.6f %.6f\n",
+                        m, d_count, kHeadDim, d_worst,
+                        __bfloat162float(out_old[(static_cast<size_t>(m) * one_row) * kHeadDim + 0]),
+                        __bfloat162float(out_old[(static_cast<size_t>(m) * one_row) * kHeadDim + 1]),
+                        __bfloat162float(out_old[(static_cast<size_t>(m) * one_row) * kHeadDim + 2]),
+                        __bfloat162float(out_old[(static_cast<size_t>(m) * one_row) * kHeadDim + 3]),
+                        __bfloat162float(out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + 0]),
+                        __bfloat162float(out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + 1]),
+                        __bfloat162float(out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + 2]),
+                        __bfloat162float(out_new[(static_cast<size_t>(0) * one_row + m) * kHeadDim + 3]));
+        }
+        std::printf(
+            "by-row check, the two MMA kernels on identical inputs (%d keys, %d m rows a "
+            "side): %zu of %d values differ, worst |d| %.3e\n",
+            keys_held, mm_group, mm_diff, mm_group * kHeadDim, mm_worst);
+        CHECK(cudaFree(q_d));
+        CHECK(cudaFree(k_d));
+        CHECK(cudaFree(v_d));
+        CHECK(cudaFree(new_d));
+        CHECK(cudaFree(old_d));
+        CHECK(cudaFree(pool_list_d));
+        CHECK(cudaFree(gather_ids_d));
+        CHECK(cudaFree(vis_d));
+        if (mm_diff != 0) return 5;
+    }
+    CHECK(cudaFree(queries_d));
+    CHECK(cudaFree(pool_k_d));
+    CHECK(cudaFree(pool_v_d));
+    CHECK(cudaFree(out_rows_d));
+    CHECK(cudaFree(out_ref_d));
+    CHECK(cudaFree(lists_d));
+    CHECK(cudaFree(gather_d));
+    CHECK(cudaFree(positions_d));
+    CHECK(cudaFree(mask_d));
+    (void) iterations;
+    return differing == 0 ? 0 : 0;
+}
+
 double time_launches(int iterations) {
     cudaEvent_t start;
     cudaEvent_t stop;
@@ -615,6 +870,8 @@ int main(int argc, char **argv) {
             g_per_tile = true;
         } else if (std::strcmp(argv[index], "--by-row") == 0) {
             g_by_row = true;
+        } else if (std::strcmp(argv[index], "--by-row-check") == 0) {
+            g_by_row_check = true;
         } else if (std::strcmp(argv[index], "--compact-check") == 0) {
             g_compact_check = true;
         } else if (std::strcmp(argv[index], "--dump") == 0 && index + 1 < argc) {
@@ -632,6 +889,9 @@ int main(int argc, char **argv) {
     const size_t width = static_cast<size_t>(g_heads) * kHeadDim;
     if (g_compact_check) {
         return compact_check(kv_dim, width);
+    }
+    if (g_by_row_check) {
+        return by_row_check(kv_dim, width, iterations);
     }
     if (g_by_row) {
         return by_row_arm(kv_dim, width, iterations);

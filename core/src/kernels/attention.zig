@@ -386,6 +386,7 @@ pub const Kernels = struct {
     attn_prefill: kernel.Function,
     attn_prefill_mma: kernel.Function,
     attn_prefill_mma_lists: kernel.Function,
+    attn_prefill_rows: kernel.Function,
     attn_decode: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
@@ -415,6 +416,7 @@ pub const Kernels = struct {
             .attn_prefill = try module.function("attn_prefill"),
             .attn_prefill_mma = try module.function("attn_prefill_mma"),
             .attn_prefill_mma_lists = try module.function("attn_prefill_mma_lists"),
+            .attn_prefill_rows = try module.function("attn_prefill_rows"),
             .attn_decode = try module.function("attn_decode"),
         };
     }
@@ -561,6 +563,29 @@ pub const PrefillArgs = struct {
     tile_slots: ?cuda_driver.DevicePtr = null,
     /// Entries in each m-tile's key list, or 0 for the shared order.
     tile_stride: u32 = 0,
+    shapes: Shapes,
+};
+
+/// Arguments of `attn_prefill_rows`: one query row per block, the m extent being
+/// the query heads a KV head feeds.
+pub const PrefillRowsArgs = struct {
+    /// bf16 `[rows, heads, head_dim]`, already normed and rotated.
+    queries: cuda_driver.DevicePtr,
+    /// bf16 `[slots, kv_heads, head_dim]`: the KV cache itself. A selected cell
+    /// is an address here, so this shape needs no gather ahead of it.
+    keys: cuda_driver.DevicePtr,
+    /// bf16 `[slots, kv_heads, head_dim]`: the value cache.
+    values: cuda_driver.DevicePtr,
+    /// int32 `[rows, slots]`: each row's own indexer selection, ascending blocks
+    /// then the tail, padded with `-1` - the layout `indexer_expand` writes.
+    selected: cuda_driver.DevicePtr,
+    /// bf16 `[rows, heads, head_dim]` out.
+    out: cuda_driver.DevicePtr,
+    rows: u32,
+    /// Absolute position of row 0, so a block derives its own visible count
+    /// (and therefore its own selection length) the way `indexer_expand` did.
+    past: u32,
+    slots: u32,
     shapes: Shapes,
 };
 
@@ -1191,6 +1216,60 @@ pub const Attention = struct {
         );
     }
 
+    /// One query row per block, the m extent being the heads a KV head feeds.
+    ///
+    /// This is the prefill shape that needs no union and no mask: the sixteen
+    /// rows of the MMA tile are sixteen **heads of one query**, so the key set is
+    /// that query's own indexer selection (see `attn_prefill_rows` in the device
+    /// file). One launch covers the whole chunk - the grid is `(rows, kv_heads)`
+    /// and a block derives its selection length from its own position - which is
+    /// what removes the per-batch host round trip the union needed.
+    pub fn prefillRows(self: *const Attention, args: PrefillRowsArgs) !void {
+        assert(args.rows > 0);
+        assert(args.slots > 0);
+        args.shapes.validate();
+        assert(prefillRowsUsesMma(args.shapes));
+
+        const shapes = args.shapes;
+        var queries = args.queries;
+        var keys = args.keys;
+        var values = args.values;
+        var selected = args.selected;
+        var out = args.out;
+        var heads: u32 = shapes.heads;
+        var kv_heads: u32 = shapes.kv_heads;
+        var group: u32 = shapes.group();
+        var head_dim: u32 = shapes.head_dim;
+        var ratio: u32 = shapes.compress_ratio;
+        var block_topk: u32 = shapes.blockTopk();
+        var slots: u32 = args.slots;
+        var past: u32 = args.past;
+        var scale: f32 = attentionScale(shapes);
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&queries),
+            @ptrCast(&keys),
+            @ptrCast(&values),
+            @ptrCast(&selected),
+            @ptrCast(&out),
+            @ptrCast(&heads),
+            @ptrCast(&kv_heads),
+            @ptrCast(&group),
+            @ptrCast(&head_dim),
+            @ptrCast(&ratio),
+            @ptrCast(&block_topk),
+            @ptrCast(&slots),
+            @ptrCast(&past),
+            @ptrCast(&scale),
+        };
+        try self.kernels.attn_prefill_rows.launch(
+            .{ args.rows, shapes.kv_heads, 1 },
+            .{ prefill_mma_threads, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
     /// The warp-scalar prefill: one warp per query head, one row per block.
     fn prefillScalar(self: *const Attention, args: PrefillArgs) !void {
         assert(!prefillUsesMma(args.shapes, args.rows));
@@ -1329,6 +1408,18 @@ pub fn prefillUsesMma(shapes: Shapes, rows: u32) bool {
         shapes.head_dim >= prefill_mma_head_dim_min and
         shapes.head_dim <= prefill_mma_head_dim_max and
         rows >= prefill_mma_min_rows;
+}
+
+/// Whether `attn_prefill_rows` can take this geometry: the m extent is the query
+/// heads one KV head feeds, and it must fit the kernel's sixteen-row tile.
+pub fn prefillRowsUsesMma(shapes: Shapes) bool {
+    assert(shapes.head_dim > 0);
+    assert(shapes.kv_heads > 0);
+
+    return shapes.head_dim % 32 == 0 and
+        shapes.head_dim >= prefill_mma_head_dim_min and
+        shapes.head_dim <= prefill_mma_head_dim_max and
+        shapes.group() <= prefill_mma_tile_rows;
 }
 
 /// Host-side tripwire for the indexer's causal guarantee (issue I-008 §1a).

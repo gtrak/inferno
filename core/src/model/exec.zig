@@ -9680,30 +9680,65 @@ pub const Model = struct {
         assert(self.state.index_scores.bytes > 0);
     }
 
-    /// Attention for every row of this step, in launches of up to
-    /// `attention.prefill_mma_rows` rows when the rows can share one gather.
+    /// Attention for every row of this step: **one launch over the whole step**.
     ///
-    /// The gathers run on the attention module's queue, not the executor's,
-    /// because their output is the *next* launch's input: `gathered_key` and
-    /// `gathered_value` are one buffer pair, so the next gather overwrites what
-    /// the previous prefill is reading. On one queue the next gather cannot
-    /// start before that prefill finished, and the loop needs no host fence at
-    /// all. The single fence before it is the row-independent hand-over: the KV
-    /// append the executor queued, which every row reads.
+    /// Past the nesting window each row's QSA selection is its own - two rows of
+    /// a chunk select different blocks - so a batch of query rows in one m-tile
+    /// only shares a key set by unioning them, and the 16-row union is 6,736 keys
+    /// where one row selects 2,049. `attn_prefill_rows` removes the union by
+    /// taking its m extent from the **heads one KV head feeds** instead: one
+    /// block per (query row, kv head), that row's own selection, no mask, and no
+    /// gather (a selected cell is an address in the linear KV cache). The grid is
+    /// `(tokens, kv_heads)`, so the whole step is one launch and there is no host
+    /// round trip in it at all - the union needed a download of the layer's
+    /// lists, a CPU union build, two uploads and a fence per sixteen rows.
     ///
-    /// **Row batching is what makes the tensor cores reachable.**
-    /// `prefillUsesMma` refuses a launch narrower than eight rows, so a
-    /// one-row-per-launch loop left every prefill chunk on the warp-scalar
-    /// kernel (I-081: 5,376 launches per 448-token chunk, 11.2 % of the chunk).
-    /// A batch shares one gather, and the per-row attention that batch computes
-    /// is exact only while the rows' selections nest, which
-    /// `selectionsNest` decides. Outside that window — past 2,051 visible tokens
-    /// on this checkpoint — the batch shares the **union** of its selections
-    /// with a per-row bitmap (`attendUnion`), which is the same arithmetic at
-    /// one launch per sixteen rows instead of one per row. A batch whose union
-    /// does not fit, and a remainder narrower than the MMA's m-tile, keep the
-    /// one-row launch this loop always ran.
+    /// A geometry whose m extent cannot come from the head group - `head_dim`
+    /// below the MMA's, or more than sixteen heads a KV head - keeps the loop
+    /// this file has always run: batches that nest share one gather
+    /// (`attendBatch`), the window past them shares the union of their selections
+    /// with a per-row bitmap (`attendUnion`), and one row keeps one launch. That
+    /// is `model.tiny_check`'s geometry, and it is why the union code is still
+    /// here rather than deleted.
     fn attend(
+        self: *Model,
+        tokens: u32,
+        past: u32,
+        cache: *const state_module.AttentionCache,
+    ) !void {
+        assert(tokens > 0);
+        assert(tokens <= self.state.tokens_max);
+
+        const shapes = self.attentionShapes();
+        // The KV rows this step attends to were appended on the executor's
+        // queue, and the selections were written by `indexer`, which fences the
+        // attention queue before it returns.
+        try self.ple.stream.synchronize();
+        if (tokens > 1 and attention.prefillRowsUsesMma(shapes)) {
+            const slots: u32 = shapes.slots();
+            assert(self.state.index_selected.bytes >=
+                @as(u64, tokens) * slots * 4);
+            try self.attention.prefillRows(.{
+                .queries = self.state.attn_query_bf16.pointer,
+                .keys = cache.key.pointer,
+                .values = cache.value.pointer,
+                .selected = self.state.index_selected.pointer,
+                .out = self.state.attn_out.pointer,
+                .rows = tokens,
+                .past = past,
+                .slots = slots,
+                .shapes = shapes,
+            });
+            try self.attention.stream.synchronize();
+            return;
+        }
+        try self.attendByBatch(tokens, past, cache);
+    }
+
+    /// The pre-`attn_prefill_rows` loop: batches of up to `prefill_mma_rows` rows
+    /// sharing one gather, then the union past the nesting window, then one row
+    /// per launch. Kept for the geometries `attn_prefill_rows` cannot express.
+    fn attendByBatch(
         self: *Model,
         tokens: u32,
         past: u32,
@@ -9716,8 +9751,6 @@ pub const Model = struct {
         const block_topk: u32 = self.config.indexer_block_topk();
         const kv_dim: u32 =
             self.config.num_key_value_heads * self.config.head_dim;
-        // The KV rows this loop gathers were appended on the executor's queue.
-        try self.ple.stream.synchronize();
         // The union gather reads its batch's selection lists on the host, so it
         // is a host round trip per m-tile unless the chunk's tail is read once.
         // `unionFirstRow` names the first row whose batch takes the union, and
