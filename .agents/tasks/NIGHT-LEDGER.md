@@ -543,6 +543,46 @@ of every chunk is not stage work):
    directly. That is per-layer precision, the last untested axis, and this law is the first quantitative reason to
    spend the 0.00058 of KLD margin on it.
 
+
+## g16 grouping: 12,069.8 ms (1,357.5 t/s) — and the win is NOT the kernel
+
+The union-grouping change (16 m-tiles per CTA, union 6,275 instead of 8,803) measured **12,069.8 ms (p10
+12,067.5), −157.5 ms on the 12,227.3 warps8 control**. The bench had priced the kernel at **0.81×** on that shape.
+In situ it was **not** a kernel win, and the discrepancy is fully explained:
+
+| | warps8 | g16 | Δ |
+|---|---:|---:|---:|
+| rank 0 layer 11 `attn_ms` | 843.78 | 853.30 | **+1.1 % (worse)** |
+| rank 1 `moe` | 3,806.87 | 3,444.35 | **−362.5** |
+| rank 1 cold fetches | 4,934 | **3,991** | **−19 %** |
+| rank 1 `layer_ms` | 7,000.51 | 6,439.07 | −561 |
+| arena / reserved | 8,127,438,848 / identical | identical | **unchanged** |
+
+**So the wall gain is a fetch term that vanished, not attention that got faster.** At `∂wall/∂rank1 = 0.25` the
+`moe` saving alone is −91 ms; adding rank 1's attn (−200 → −50), rank 0's (−67 → −67) and rank 3's (−78 → −19.5)
+predicts **−227 ms against −157.5 measured** — same order, the shortfall being the overlap that non-max-rank
+savings always lose.
+
+**And the pool did not grow** — arena and reserved are byte-identical between the two runs — so this is not the
+capacity channel either. With identical memory and identical routing, the only thing that changed is **when each
+rank issues its fetches**: the g16 kernel finishes a layer's attention sooner, which re-phases rank 1's expert
+fetches against the resources it *shares* with the other three ranks (one 62 GB page cache for a 68 GB tier, and
+four PCIe links). Its miss rate fell **19 %** as a side effect.
+
+**That is the mechanism behind two results that had none.** It is why the per-layer additivity test failed (fetch
+is a property of the *set and its timing*, not of a layer), and why every residency arm was non-monotone. **The
+fetch term is a shared-resource scheduling property, which is rule 35's *scheduling* axis** — the one marked
+withdrawn because concurrency degraded the working set. This is not concurrency across requests; it is intra-forward
+pacing, and it is worth a measurement of its own.
+
+**Open, and this is the next arm:** rank 1 still carries **3,991** fetches ≈ **−383 ms of wall** if they go to
+zero (0.384 ms a fetch, `0.25` leverage). So: does deliberately staggering the four ranks' fetch phases reproduce
+this without the kernel change? If it does, it is a **controller** — a paced prefetch schedule — not a kernel, and
+it is exactly the kind of decision no general engine exposes.
+
+**Also recorded, as an unanswered discrepancy rather than a finding:** the naive tile-skip recovered only 4–9 % of
+an 83 %-masked union. The emptiness-test *granularity* (tile versus row within tile) has not been ruled out.
+
 ## Phase 2 queue (after placement)
 
 1. hyper read 830 vs 166 (5.0×) · 2. indexer 863 vs 297 · 3. fp4 routed 994 vs 651 (400 TF, KLD-gated).

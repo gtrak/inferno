@@ -11,3 +11,6 @@ core/src/kernels/generated_cubins.zig
 
 # I-047 measurement harness state: one ledger and one lock, never committed.
 .agents/perf/
+
+# Bench binaries are built by hand from tools/bench/*.cu, never committed.
+tools/bench/attention_shape

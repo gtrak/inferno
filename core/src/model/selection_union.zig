@@ -179,6 +179,44 @@ fn mark(
     return highest;
 }
 
+/// How many slots `groupSlots` would emit for the same mask rows, without
+/// emitting them.
+///
+/// A caller that must place several lists at one stride has to know the widest
+/// of them - and whether all of them fit - before it can place any, so the choice
+/// between the list layout and the shared order is made on this arithmetic
+/// rather than on a buffer it has already written into.
+pub fn groupWidth(mask: []const u32, rows: u32, stride: u32, count: u32) u32 {
+    assert(rows > 0);
+    assert(stride > 0);
+    assert(count > 0);
+    assert(mask.len >= @as(usize, rows) * stride);
+    assert(stride * 32 >= count);
+
+    var total: u32 = 0;
+    var word: u32 = 0;
+    while (word < stride) : (word += 1) {
+        var bits: u32 = 0;
+        var row: u32 = 0;
+        while (row < rows) : (row += 1) {
+            bits |= mask[@as(usize, row) * stride + word];
+        }
+        // The last word can carry padding bits past `count`, and those are not
+        // slots: `groupSlots` stops there, so this must too.
+        const remaining: u32 = count - word * 32;
+        total += if (remaining >= 32) @popCount(bits) else @popCount(bits & maskLow(remaining));
+    }
+    return total;
+}
+
+/// The low `bits` bits of a word, `bits` in `1..31`.
+fn maskLow(bits: u32) u32 {
+    assert(bits > 0);
+    assert(bits < 32);
+
+    return (@as(u32, 1) << @intCast(bits)) - 1;
+}
+
 /// Writes the slots **any** of `rows` masks has set, ascending, into `out`, and
 /// returns how many there are.
 ///
@@ -201,7 +239,11 @@ pub fn groupSlots(
     assert(count > 0);
     assert(mask.len >= @as(usize, rows) * stride);
     assert(stride * 32 >= count);
-    assert(out.len >= count);
+    // Sized for **this group's** width, not for the union: a caller that lays
+    // several groups out back to back knows the total only from `groupWidth`, so
+    // `out` is the region this group may fill and the assert below is the check
+    // that the two agree rather than a bound the caller has to over-reserve.
+    assert(out.len > 0);
 
     var written: u32 = 0;
     var word: u32 = 0;
@@ -216,6 +258,7 @@ pub fn groupSlots(
             if (at >= count) {
                 break;
             }
+            assert(written < out.len);
             out[written] = @intCast(at);
             written += 1;
             bits &= bits - 1;

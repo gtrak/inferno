@@ -9969,7 +9969,6 @@ pub const Model = struct {
         else
             0;
         const index_len: u32 = gathered.count + tiles * tile_stride;
-
         // The previous batch's launch reads `gather_index` and `selection_mask`
         // on the attention queue, and these uploads overwrite both.
         try self.attention.stream.synchronize();
@@ -10051,34 +10050,54 @@ pub const Model = struct {
         assert(tiles <= attention.prefill_mma_tiles_max);
         assert(gathered.mask.len == @as(usize, rows) * gathered.stride);
 
-        // Back to back first, so one walk per tile produces its list and its
-        // width together: the lists are re-laid at the widest stride below.
-        const room = self.union_index.len - gathered.count;
-        var base = gathered.count;
+        // Sizes first, and the fit decided before anything is written: the lists
+        // and the union share one upload, so the layout is `count + tiles *
+        // widest` entries of the reservation. Past it the batch keeps the union's
+        // own order - a narrower launch, not a wider buffer (the reservation is a
+        // constant the plan carries, and a deep-context union is the case that
+        // reaches it).
+        // The lists and the union share one upload, so the layout is
+        // `count + tiles * widest` entries of the gather's reservation: what is
+        // left of it after the union is the room the lists have.
+        const room: u32 = @intCast(self.union_index.len - gathered.count);
         var widths: [attention.prefill_mma_tiles_max]u32 = undefined;
         var widest: u32 = 0;
         var tile: u32 = 0;
         while (tile < tiles) : (tile += 1) {
             const first = tile * tile_rows;
             const held = @min(tile_rows, rows - first);
-            const width = selection_union.groupSlots(
+            const width = selection_union.groupWidth(
+                gathered.mask[@as(usize, first) * gathered.stride ..],
+                held,
+                gathered.stride,
+                gathered.count,
+            );
+            assert(width > 0);
+            assert(width <= gathered.count);
+            widths[tile] = width;
+            widest = @max(widest, width);
+        }
+        assert(widest > 0);
+        if (@as(u64, widest) * tiles > room) return 0;
+
+        // Emit the lists back to back behind the union, then re-lay them at
+        // `widest` each.
+        var base: u32 = gathered.count;
+        tile = 0;
+        while (tile < tiles) : (tile += 1) {
+            const first = tile * tile_rows;
+            const held = @min(tile_rows, rows - first);
+            const written = selection_union.groupSlots(
                 gathered.mask[@as(usize, first) * gathered.stride ..],
                 held,
                 gathered.stride,
                 gathered.count,
                 self.union_index[base..],
             );
-            assert(width > 0);
-            assert(width <= gathered.count);
-            widths[tile] = width;
-            widest = @max(widest, width);
-            base += width;
+            assert(written == widths[tile]);
+            base += written;
         }
-        assert(base - gathered.count <= room);
-        // `count + tiles * widest` is one upload's worth of the reservation.
-        // Past it the batch keeps the union's own order: a narrower launch, not
-        // a wider buffer (the reservation is a constant the plan carries).
-        if (@as(u64, widest) * tiles + gathered.count > self.union_index.len) return 0;
+        assert(base <= self.union_index.len);
 
         // Re-lay at `widest` per tile. The lists were written ascending, so
         // moving from the last tile backwards cannot overwrite a list that has
