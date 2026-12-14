@@ -308,6 +308,179 @@ ple_project_bf16_rows_tiled(const float *__restrict__ x,
 // `hidden_size`-sized groups (`group_size=hidden_size`), so each stream is its
 // own group and is handled in turn; `1 + weight` is the reference's RMSNorm
 // spelling.
+// --- the block-tiled projection -------------------------------------------
+//
+// **Why a second projection body exists.** `ple_project_tiled_body` reads each
+// weight element once per `ple_row_tile` (4) token rows, so the PLE layer's two
+// projections - 65.5 MB of bf16 - are read `rows / 4` times per launch. At the
+// shipping chunk that is 268 GB of weight traffic for 65.5 MB of distinct
+// weights, and the device region was measured at **559.2 ms**, i.e. 480 GB/s:
+// the launch was sweeping its own weights out of GDDR7, not computing (a
+// 1.07 TFLOP product whose FFMA roofline is 45 ms).
+//
+// The traffic is `(rows / tile_rows) * weight_bytes`, so the fix is the tile and
+// only the tile: a block of `ple_block_warp_rows x ple_block_warp_cols` warps
+// stages a `tile_rows x stage` activation tile and a `tile_cols x stage` weight
+// tile in shared memory, and every warp reuses both. `tile_rows` is 8x the old
+// row tile and the block covers `ple_block_tile_rows` of them, which is what
+// takes the weight traffic from 4,096 passes to `rows / tile_rows`.
+//
+// **The tile is measured, not chosen** (`tools/bench/ple_project_shape.cu`, the
+// layer's two projections at rows 1,024 x 16 tiles = the 16,384-token chunk,
+// 5 iterations after 3 warm-ups, every arm bit-identical to the shipped form):
+//
+// | arm | tile | device ms | vs shipped | weight traffic |
+// |---|---|---:|---:|---:|
+// | shipped | 4 rows a warp | 558.4 | 1.00x | 268 GB |
+// | 32x16, stage 128 | 32 x 16 | 281.3 | 1.99x | 33.5 GB |
+// | 64x16, stage 256 | 64 x 16 | 260.4 | 2.14x | 16.8 GB |
+// | **32x32, stage 256** | **32 x 32** | **253.5** | **2.20x** | **33.5 GB** |
+// | 64x32, stage 128 | 64 x 32 | 1,113.2 | 0.50x | 16.8 GB |
+// | 128x16, stage 128 | 128 x 16 | 1,217.2 | 0.46x | 8.4 GB |
+//
+// The last two spill their accumulators, which is why the tile stops at 32 rows
+// a warp block: `tile_rows x tile_cols` is bounded by the accumulator registers
+// (a lane-strided sum costs `RT x CT` floats a thread, so a block of 16 warps
+// holds at most 64 x 16 x 32 outputs before it spills). What is left is not
+// bandwidth but **shared-memory instructions**: 16 loads feed 64 fmas here and a
+// load issues at a quarter of the fma pipe's rate, so the accumulate loop is
+// load-bound at 8.3 TF; the staging phase is 80 ms of the 253 ms and does not
+// yet overlap it, which is the remaining term.
+//
+// **The arithmetic is unchanged, and that is a constraint, not a claim.** Each
+// lane still accumulates `i = lane, lane + 32, ...` in increasing order and each
+// output still ends with the same `ple_warp`-wide `__shfl_down` tree, so every
+// product is bit-identical to `ple_project_tiled_body`'s - the tile changes
+// which rows and columns a warp holds, never the order of a sum. Both properties
+// are checked host-side (`ple.zig`, "the block-tiled projection is bit-identical
+// to the lane-strided order") and in `tools/bench/ple_project_shape.cu`.
+static constexpr int ple_block_rows = 8;       // rows one warp owns
+static constexpr int ple_block_cols = 8;       // columns one warp owns
+static constexpr int ple_block_warp_rows = 4;  // warps stacked over rows
+static constexpr int ple_block_warp_cols = 4;  // warps side by side over columns
+static constexpr int ple_block_stage = 256;    // k elements one stage holds
+static constexpr int ple_block_threads =
+    ple_warp * ple_block_warp_rows * ple_block_warp_cols;
+
+// `out[row][col] = sum_i x[row][i] * weight[col][i]` over a block tile.
+//
+// `RT x CT` is the warp's tile (its accumulator count), `WR x WC` the warps in
+// the block, `STAGE` the k-depth of one shared-memory stage. One float of slack
+// per shared row makes the strided read conflict free: lane `l` hits bank
+// `(base + l) % 32` because the stride is odd.
+template <typename Weight, int RT, int CT, int WR, int WC, int STAGE>
+__device__ __forceinline__ void ple_project_block_body(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
+    constexpr int threads = ple_warp * WR * WC;
+    constexpr int tile_rows = WR * RT;
+    constexpr int tile_cols = WC * CT;
+    constexpr int stride = STAGE + 1;
+    __shared__ float xs[tile_rows][stride];
+    __shared__ float ws[tile_cols][stride];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % ple_warp;
+    const int warp = tid / ple_warp;
+    const int warp_row0 = (warp / WC) * RT;
+    const int warp_col0 = (warp % WC) * CT;
+    const int row_base = static_cast<int>(blockIdx.y) * tile_rows;
+    const int col_base = static_cast<int>(blockIdx.x) * tile_cols;
+
+    float acc[RT][CT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    for (int k0 = 0; k0 < in_features; k0 += STAGE) {
+        // Both stages are read by every warp, so they are filled once per block.
+        // Out-of-range rows and columns are zeroed instead of skipped: the
+        // accumulate loop is unrolled and unpredicated, and a zero times any
+        // weight is the identity, so a partial tile costs work and not a branch.
+        for (int index = tid; index < tile_rows * STAGE; index += threads) {
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            const int row = row_base + r;
+            const bool live = row < rows && k0 + i < in_features;
+            xs[r][i] = live ? x[static_cast<size_t>(row) * in_features + k0 + i]
+                            : 0.0f;
+        }
+        for (int index = tid; index < tile_cols * STAGE; index += threads) {
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            const int col = col_base + c;
+            const bool live = col < out_features && k0 + i < in_features;
+            ws[c][i] = live
+                           ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                        in_features + k0 + i])
+                           : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < STAGE / ple_warp; ++j) {
+            const int i = j * ple_warp + lane;
+            float wv[CT];
+            #pragma unroll
+            for (int c = 0; c < CT; ++c) {
+                wv[c] = ws[warp_col0 + c][i];
+            }
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                const float xv = xs[warp_row0 + r][i];
+                #pragma unroll
+                for (int c = 0; c < CT; ++c) {
+                    acc[r][c] = fmaf(xv, wv[c], acc[r][c]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            float total = acc[r][c];
+            for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            const int row = row_base + warp_row0 + r;
+            const int col = col_base + warp_col0 + c;
+            if (lane == 0 && row < rows && col < out_features) {
+                out[static_cast<size_t>(row) * out_row_stride + out_first + col] =
+                    total;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ple_block_threads)
+ple_project_block(const float *__restrict__ x, const float *__restrict__ weight,
+                  float *__restrict__ out, int rows, int in_features,
+                  int out_features) {
+    ple_project_block_body<float, ple_block_rows, ple_block_cols,
+                           ple_block_warp_rows, ple_block_warp_cols,
+                           ple_block_stage>(x, weight, out, rows, in_features,
+                                            out_features, out_features, 0);
+}
+
+extern "C" __global__ void __launch_bounds__(ple_block_threads)
+ple_project_bf16_block(const float *__restrict__ x,
+                       const __nv_bfloat16 *__restrict__ weight,
+                       float *__restrict__ out, int rows, int in_features,
+                       int out_features) {
+    ple_project_block_body<__nv_bfloat16, ple_block_rows, ple_block_cols,
+                           ple_block_warp_rows, ple_block_warp_cols,
+                           ple_block_stage>(x, weight, out, rows, in_features,
+                                            out_features, out_features, 0);
+}
+
 extern "C" __global__ void __launch_bounds__(ple_threads)
 ple_gate(const float *__restrict__ key, const float *__restrict__ hidden,
          const float *__restrict__ norm_key,

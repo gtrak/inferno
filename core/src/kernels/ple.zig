@@ -109,7 +109,33 @@ pub fn capacityFor(tokens: u32) u32 {
 /// weight traffic (I-149).
 const project_row_tile: u32 = 4;
 
+/// The block-tiled projection's shape (`ple.cu`'s `ple_block_*`), asserted
+/// against the device file by the kernels' own launch bounds: `block_rows` rows
+/// and `block_cols` columns a warp, `block_warp_rows x block_warp_cols` warps a
+/// block, `block_stage` k elements a shared-memory stage.
+const block_rows: u32 = 8;
+const block_cols: u32 = 8;
+const block_warp_rows: u32 = 4;
+const block_warp_cols: u32 = 4;
+const block_stage: u32 = 256;
+
+/// Rows one block tile covers: the row tile the weight traffic is divided by.
+/// Below it a launch would pay the tile for fewer rows than it holds, so it
+/// takes `project_row_tile`'s form instead.
+pub const block_tile_rows: u32 = block_rows * block_warp_rows;
+
+/// Columns one block tile covers.
+const block_tile_cols: u32 = block_cols * block_warp_cols;
+
+/// Threads a block-tiled launch runs; mirrors `ple_block_threads`.
+const block_threads: u32 = 32 * block_warp_rows * block_warp_cols;
+
 const conv_threads: u32 = 256;
+
+/// Lanes of the warp every projection sum is reduced across (`ple.cu`'s
+/// `ple_warp`). The order is part of the arithmetic: lane `l` accumulates
+/// `i = l, l + 32, ...` and the lanes are folded by a halving tree.
+const warp_width: u32 = 32;
 
 /// Bytes one device allocation rounds up to (`cuMemAlloc` granularity).
 const allocation_granularity: u64 = 4096;
@@ -913,6 +939,8 @@ pub const Kernels = struct {
     project_tiled: kernel.Function,
     project_bf16: kernel.Function,
     project_bf16_tiled: kernel.Function,
+    project_block: kernel.Function,
+    project_bf16_block: kernel.Function,
     project_bf16_rows_tiled: kernel.Function,
     project_bf16_rows: kernel.Function,
     gate: kernel.Function,
@@ -936,6 +964,8 @@ pub const Kernels = struct {
             .project_bf16 = try module.function("ple_project_bf16"),
             .project_tiled = try module.function("ple_project_tiled"),
             .project_bf16_tiled = try module.function("ple_project_bf16_tiled"),
+            .project_block = try module.function("ple_project_block"),
+            .project_bf16_block = try module.function("ple_project_bf16_block"),
             .project_bf16_rows_tiled = try module.function("ple_project_bf16_rows_tiled"),
             .project_bf16_rows = try module.function("ple_project_bf16_rows"),
             .gate = try module.function("ple_gate"),
@@ -1147,11 +1177,17 @@ pub const Ple = struct {
         );
     }
 
-    /// `out = x @ weight^T` in f32, one warp per output column.
+    /// `out = x @ weight^T` in f32.
     ///
     /// `args.weights` names the weight matrix's element format; the activation
     /// and the product are f32 either way, so the two dtypes are one kernel
     /// body (`ple.cu`) and one launch.
+    ///
+    /// A launch covering at least one `block_tile_rows` row tile takes the
+    /// block-tiled kernel, which stages both operands in shared memory and reads
+    /// the weight matrix `rows / block_tile_rows` times instead of
+    /// `rows / project_row_tile`; anything smaller takes the per-column form.
+    /// The two are bit-identical, so the choice is cost.
     pub fn project(self: *const Ple, args: ProjectArgs) !void {
         assert(args.rows > 0);
         assert(args.out_features > 0);
@@ -1163,6 +1199,46 @@ pub const Ple = struct {
         var rows: u32 = args.rows;
         var in_features: u32 = args.in_features;
         var out_features: u32 = args.out_features;
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&x),    @ptrCast(&weight),      @ptrCast(&out),
+            @ptrCast(&rows), @ptrCast(&in_features), @ptrCast(&out_features),
+        };
+        // **The block-tiled form is the default, and the row tile is the whole
+        // reason it exists.** Its weight traffic is `(rows / block_tile_rows)`
+        // passes over the weight matrix against `project_row_tile`'s `rows / 4`,
+        // which at the PLE layer's 65.5 MB is the difference between 8.4 GB and
+        // 268 GB a chunk. Both forms are bit-identical (`ple.cu`), so this is a
+        // cost dispatch and not a numerics one; the fallbacks stay for the
+        // shapes the tile does not cover - a decode step's one row, and the
+        // golden fixture's six-wide weight matrix.
+        if (args.rows >= block_tile_rows and args.in_features >= 32 and
+            args.out_features >= 32)
+        {
+            const columns: u32 = @intCast(std.math.divCeil(
+                u64,
+                args.out_features,
+                block_tile_cols,
+            ) catch unreachable);
+            const row_tiles: u32 = @intCast(std.math.divCeil(
+                u64,
+                args.rows,
+                block_tile_rows,
+            ) catch unreachable);
+            assert(columns > 0);
+            assert(row_tiles > 0);
+            const block = switch (args.weights) {
+                .f32 => &self.kernels.project_block,
+                .bf16 => &self.kernels.project_bf16_block,
+            };
+            try block.launch(
+                .{ columns, row_tiles, 1 },
+                .{ block_threads, 1, 1 },
+                0,
+                self.stream.handle,
+                arguments[0..],
+            );
+            return;
+        }
         // Eight warps per block, i.e. eight output columns.
         const columns: u32 = @intCast(std.math.divCeil(
             u64,
@@ -1175,10 +1251,6 @@ pub const Ple = struct {
             project_row_tile,
         ) catch unreachable);
         assert(row_tiles > 0);
-        const arguments = [_]?*anyopaque{
-            @ptrCast(&x),    @ptrCast(&weight),      @ptrCast(&out),
-            @ptrCast(&rows), @ptrCast(&in_features), @ptrCast(&out_features),
-        };
         // A row tile is only worth paying for when `rows` fills one: the slot
         // loop is unrolled and predicated, so a one-row launch would pay
         // `project_row_tile` times the instructions for one row's arithmetic.
@@ -3302,6 +3374,139 @@ test "a bf16 projection is the same product as its widened f32 copy" {
         if (value != 0.0) non_zero += 1;
     }
     try std.testing.expect(non_zero > 0);
+}
+
+/// `out[row][col] = sum_i x[row][i] * weight[col][i]` in the order every
+/// projection kernel in `ple.cu` uses: lane `l` accumulates `i = l, l + 32, ...`
+/// with a fused multiply-add, and the 32 lanes are then folded by the same
+/// halving tree `__shfl_down_sync` performs.
+///
+/// This is the property the block-tiled kernel rests on, written once as
+/// arithmetic instead of as a second device path: it is what makes "the tile
+/// changes which rows and columns a warp holds, never the order of a sum" a fact
+/// a test can see.
+fn laneStridedProject(
+    x: []const f32,
+    weight: []const f32,
+    out: []f32,
+    rows: u32,
+    in_features: u32,
+    out_features: u32,
+) void {
+    assert(x.len == rows * in_features);
+    assert(weight.len == out_features * in_features);
+    assert(out.len == rows * out_features);
+
+    for (0..rows) |row| {
+        for (0..out_features) |column| {
+            var partial: [warp_width]f32 = [_]f32{0.0} ** warp_width;
+            for (0..in_features) |i| {
+                const lane = i % warp_width;
+                partial[lane] = @mulAdd(
+                    f32,
+                    x[row * in_features + i],
+                    weight[column * in_features + i],
+                    partial[lane],
+                );
+            }
+            var width: usize = warp_width / 2;
+            while (width > 0) : (width /= 2) {
+                for (0..width) |lane| {
+                    partial[lane] += partial[lane + width];
+                }
+            }
+            out[row * out_features + column] = partial[0];
+        }
+    }
+}
+
+test "the block-tiled projection is bit-identical to the lane-strided order" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open(allocator);
+    defer harness.close();
+
+    // One row tile and a bit more (the partial tile is part of the kernel's
+    // contract), a column count that is not a multiple of the block tile's, and
+    // a k that is a whole number of stages so the zero padding never enters a
+    // sum. The f32 and the bf16 arms run the same shape, so the dtype and the
+    // tile are both priced against one reference.
+    const rows: u32 = block_tile_rows + 6;
+    const in_features: u32 = 2 * block_stage;
+    const out_features: u32 = 2 * block_tile_cols + 8;
+    assert(rows * in_features <= 1 << 16);
+
+    const x = try allocator.alloc(f32, rows * in_features);
+    defer allocator.free(x);
+    const weights = try allocator.alloc(f32, out_features * in_features);
+    defer allocator.free(weights);
+    const expected = try allocator.alloc(f32, rows * out_features);
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(f32, rows * out_features);
+    defer allocator.free(actual);
+
+    // Values with 8 mantissa bits and a bounded exponent: exact in bf16, so the
+    // widened and the narrow arms feed the kernel the same numbers.
+    var random = std.Random.DefaultPrng.init(0x9E37_79B9);
+    for (x) |*value| value.* = random.random().float(f32) * 1.5 - 0.75;
+    for (weights) |*value| {
+        const quarters: i32 = @intCast(random.random().uintLessThan(u32, 33));
+        value.* = @as(f32, @floatFromInt(quarters - 16)) * 0.125;
+    }
+    laneStridedProject(x, weights, expected, rows, in_features, out_features);
+
+    // The bf16 bytes: the high half of each f32 word, the format the checkpoint
+    // stores and the only thing the narrow arm changes.
+    const bf16_bytes = try allocator.alloc(u8, weights.len * 2);
+    defer allocator.free(bf16_bytes);
+    for (weights, 0..) |value, index| {
+        const high: u16 = @truncate(@as(u32, @bitCast(value)) >> 16);
+        std.mem.writeInt(u16, bf16_bytes[index * 2 ..][0..2], high, .little);
+        try std.testing.expectEqual(value, @as(f32, @bitCast(@as(u32, high) << 16)));
+    }
+
+    const x_device = try harness.uploadF32(x[0..]);
+    const wide_device = try harness.uploadF32(weights[0..]);
+    const narrow_device = try harness.upload(bf16_bytes[0..]);
+    const out_device = try harness.allocate(rows * out_features * 4);
+
+    for ([_]WeightDtype{ .f32, .bf16 }) |format| {
+        try harness.ple.project(.{
+            .x = x_device,
+            .weight = if (format == .f32) wide_device else narrow_device,
+            .out = out_device,
+            .rows = rows,
+            .in_features = in_features,
+            .out_features = out_features,
+            .weights = format,
+        });
+        try harness.ple.stream.synchronize();
+        try harness.downloadF32(out_device, actual[0..]);
+        var moved: u32 = 0;
+        for (expected, actual) |reference, got| {
+            const bits = @as(u32, @bitCast(reference));
+            const read = @as(u32, @bitCast(got));
+            if (bits != read) {
+                moved += 1;
+                std.debug.print(
+                    "block project ({s}): {e:.9} against {e:.9}\n",
+                    .{ @tagName(format), reference, got },
+                );
+            } else {
+                assert(bits == read);
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 0), moved);
+    }
+    // Non-vacuity: a kernel that wrote nothing would agree with a reference that
+    // summed nothing, so the reference must be a product of non-zero rows and
+    // columns and every element must be reachable - the first and the last.
+    var non_zero: u32 = 0;
+    for (expected) |value| {
+        if (value != 0.0) non_zero += 1;
+    }
+    try std.testing.expect(non_zero > rows * out_features / 2);
+    try std.testing.expect(expected[0] != 0.0);
+    try std.testing.expect(expected[expected.len - 1] != 0.0);
 }
 
 test "the row-batched bf16 projection is bit-identical to one launch per row" {
