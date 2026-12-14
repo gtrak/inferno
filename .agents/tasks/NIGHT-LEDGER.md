@@ -750,7 +750,7 @@ activation quantiser, the pair, the down GEMM.
 | byte-identity, 4 blocks / 3 experts / half-full last blocks / both terms | — | **0 of 122,880 product words, 0 of 15,360 code words, 0 of 3,840 scale words** |
 | **KLD** (control `0.05493 / 92.20 % / 0.00679` reproduced first) | 0.05510 | **0.05510 / 92.22 % / 0.00386** — identical, 0.00058 inside the bar |
 | digests, ×3 each | `3817c4a7752d9132` / `fcb9ded94cf95932` | **both** |
-| `ptxas` | 79 regs, 6,912 B static shared | **168 regs, 0 spills, 13,824 B** (2 blocks a SM = 27,648 B, rule 37 clear) |
+| `ptxas` | 79 regs, 6,912 B static shared | **168 regs, 0 spills, 13,824 B static, no dynamic carve** -> **6 resident blocks a SM**, reg-bound (**CORRECTED 2026-12-14**: this cell read "2 blocks a SM = 27,648 B, rule 37 clear", which is the smem side of the condition and was read as the achieved occupancy; `cuOccupancyMaxActiveBlocksPerMultiprocessor` at 64 threads and 0 dynamic says six) |
 
 The fusion is therefore **arithmetic-neutral on this path** — the fp4x2 arm's own KLD digits, not a tolerance — and
 the bf16 default path is untouched (both digests held). The rung stays **available and gated**, `INFERNO_EXPERT_MMA`
@@ -1425,9 +1425,13 @@ Geometry of one entry (measured off `planGroupedSchedule` against the family's l
 ~135 distinct experts a slice (**92-449 by depth** - `experts=` on the `layer cost` rows), `capacity` 10
 experts a batch, ~300 rows an expert, **one entry per (batch, gather tile) is one (10-expert batch, whole row
 span)** = 100 tile-map slots; grid `(n_cols/128, tiles)` of 128-thread blocks = 1,000 (`pair`) and 2,000
-(`down`) blocks a launch. Registers/shared are the priced constants: **72 regs, 45,056 B dynamic shared, 2
+(`down`) blocks a launch. Registers/shared are the priced constants **of the bf16 dequant rung, not of the fp4x2 pair this section's
+header names**: **72 regs, 45,056 B dynamic shared, 2
 blocks a SM** (`dequant_shared_bytes`; rule 37 is satisfied and is why the tile is one stage), i.e. 8 warps of
-48 = 16.7 % occupancy. Achieved rate: pair **24.9 TF**, down **28.2 TF**, against this part's 55.73 TF
+48 = 16.7 % occupancy. **CORRECTED 2026-12-14:** the shipped fp4x2 `inplace_pair` is 168 regs and 13,824 B
+static with **no** dynamic carve, and measures **6 blocks/SM, 12 warps, reg-bound**
+(`tools/bench/occupancy_probe.cu`) - so the "2 blocks a SM / 8 warps" reading belongs to the dequant rung
+alone and must not be carried onto the fp4x2 pair. Achieved rate: pair **24.9 TF**, down **28.2 TF**, against this part's 55.73 TF
 `m16n8k16` ceiling - **45-51 %**, and `expert-tile-decomposition.md` prices the ceiling of that shape at
 **44.4 TF** (63 % of the block is MMA issue and 0.417 ms of it is shared-memory latency no single term owns).
 So the shipped bf16 path had **1.59x** left in it and the rung just took 1.8x of that in one commit.
