@@ -1784,3 +1784,73 @@ rather than hill-climb.
 is.** The GDN tile had an 8x sector-granularity waste hiding in a stream the ablation could not see (a `4 B`
 scale per 320 B row); hyper had 1.07x traffic and a broadcast artifact that read as an address cost; the
 indexer had no multiplier at all. The instrument that separates them is `ncu`, which works here now.
+
+## The indexer is **instruction-bound at 88 % of the SOL**, not byte-bound: its ratio is 0.25, and its floor is 2.31 ms against 2.657 shipped (2026-12-14)
+
+Same method as the GDN tile: ablate to find the term, then a sector ratio to decide whether the term is *traffic*.
+`tools/bench/indexer_scores_shape.cu`, shipped `indexer_block_scores`, one launch:
+
+| counter | value | reading |
+|---|---:|---|
+| `l1tex__t_sectors_..._global_op_ld.sum` | 142,606,336 = **4.563 GB** of L1 requests | the key re-read once per row, 4.1x through L1 |
+| `l1tex__t_sector_hit_rate` | **93.88 %** | the L1 *does* filter it — this is reuse, not traffic |
+| `lts__t_sectors_op_read.sum` | 8,740,208 = **0.280 GB** | **L2 sees a quarter of a gigabyte** |
+| `dram__bytes_op_read.sum` / `dram__throughput` | 4.49 MB / **0.69 %** | DRAM is asleep |
+| `lts__throughput` | **6.08 %** | the memory system is idle |
+| **`l1tex__throughput` = `sm__throughput`** | **87.93 %** | **the SOL resource, and it is the L1 request pipe** |
+| `sm__warps_active` | 78.83 % | not starvation |
+| `smsp__inst_executed.sum` | **880,541,696** | 3.07 warp-inst a clock a SM of 4 = **77 % of issue** |
+| ALU / FMA / LSU pipe utilisation | 25.3 / 25.8 / 22.0 % | no arithmetic pipe is the wall |
+
+**Bytes required ÷ bytes moved: 0.28 GB from L2 against a 1.1 GB key working set read once = 0.25x, i.e. the
+ratio is *below* 1 because the L1 is serving the reuse.** So there is no multiplier to cut here — cutting one
+would be cutting a resource that is 6 % utilised. The region is **instruction-bound**: 880.5M warp-instructions
+at 77 % of the issue slots, an L1 request pipe at 88 %, and the instruction count is what has to come down.
+
+**The floor, in ms.** At perfect issue (4 warp-inst a clock a SM, 36 SMs, 2.647 GHz) 880.5M instructions are
+**2.31 ms** against the shipped **2.657 ms** — 13 % of headroom, and it is not reachable, because the
+instructions are the work: the bench's own reduction arm puts **1.141 ms of 2.657 (43 %) in the FFMA reduction
+chain** and 1.516 ms in the loads plus launch. Both of the levers that would cut the instruction count are
+already refuted on this bench, each byte-identical: **key hoisted across heads +11.6 %, 2 / 4 / 8 / 16 rows a CTA
++4.0 / +2.0 / +0.1 / +5.6 %** (no reuse factor pays), and **key from one hot address +2.9 %** — so the traffic
+is not the mechanism at any granularity. What is left is a *different reduction* (warp-cooperative, or the
+tensor cores on the dot), which is rule 39's "replace, do not hill-climb", and it is a lane of its own.
+
+**Indexer: retired.** 2,189.7 ms of Σ (13.9 %) at 88 % of the SOL and 77 % of issue — there is no coefficient
+left in the current mechanism.
+
+## The method this week actually used, and the closure list
+
+**The method, in four steps, because it is what made the difference between a night of arms and one win:**
+1. **Ablate to find the term** (`tools/bench/*_phases.cu` style: compile one term out, the cost is `base − arm`).
+   Marginals overlap — they sum to 147 % on hyper and 160 % on an earlier family — so this narrows, it never decides.
+2. **A sector ratio to decide whether the term is traffic.** `ncu` now works on this box (`RmProfilingAdminOnly: 0`);
+   it did not when most of this campaign was measured. `bytes moved ÷ bytes required` is the number:
+   **2.00x on the GDN tile (cut it → −25.4 % of the kernel, −413 ms of wall), 1.07x on hyper read, 0.25x on the
+   indexer.** Only one of the three was a traffic problem, and no ablation could have told them apart.
+3. **Cut the largest multiplier, and only that.** The GDN tile's was an 8x sector waste on a stream the ablation
+   could not see: a 4 B scale per 320 B row, 13.42 GB of sectors to deliver 1.68 GB.
+4. **Wall, then the digest.** `longwall.sh` for the number, `real_determinism` for the identity, and the digests
+   *checked against the tree before the change* because the recorded pair is stale.
+
+**Closed, with the number that closes it — do not reopen any of these:**
+
+| avenue | closed by |
+|---|---|
+| **occupancy** — five kernels driver-verified | `moe_grouped_gemm_inplace_pair` **6 blocks**/SM (regs 168, no dyn carve), `inplace` down **12**, `gemv_q8_rows_mma32_staged` **7**, `ew_hyper_mma_bf16` **2**, `gdn_prefill` **1**; the one-block kernel benched at two blocks is **2.13x slower and byte-identical** (`a99d416`, `b649cd6`) |
+| **the datatype family** (fp4 on a dense region) | fp4 is **1.99x** int8's pipe, not 8x (the 8x divides by the `m8n8k16` rate); 4-bit dense **weights** cost **+0.0326 KLD** (0.05568 → 0.08825) against a 0.00078 room; two-term activations cannot restore a two-term weight (1.10x *slower* than int8) (`f494ffd`) |
+| **hyper read** | traffic **1.07x** required, ALU **4 %**, highest pipe **26 %**; the "0.888 ms of addresses" arm is a broadcast artifact (`c643297`) |
+| **the indexer** | **0.25x** traffic, **88 %** of the L1/issue SOL, reuse refuted at every factor (0.1–5.6 %) — needs a different reduction (`c643297`, above) |
+| **the arena** | ~**36 ms of wall per GB** with a measured floor; the 1,226 MB packed was +2.3 ms of wall and 1.089 GB bought 39 ms only by closing a pool cliff |
+| **`gdn_prefill`'s one-block regime** | benched at two blocks: **+113.3 %, byte-identical** (~2.13x). Its remaining route is a smaller chunk, which reassociates the solve → a KLD arm, not a structural one |
+| **prefetch / `cp.async`** on the int8 tile | two-buffer prefetch **+1 %** over one buffer, whole rewrite **7 % slower** than register staging; the synchronous loop is a red herring there |
+
+### A pre-existing red in the full gate at HEAD, so nobody blames their own change
+
+`tools/gate.sh` fails on `host/tests/real_layers.rs:1373`, **`the_staged_layers_bind_real_bytes_and_match_the_f32_oracle`**
+— the *routed expert* assertion ("the tier served this token's route from a slab that does not hold those
+weights"), which is the MoE tier's residency, not the dense path. **It fails identically on `7370190`'s kernels
+with this lane's change checked out and rebuilt**, so it is not the int8 tile: it is the tier flake class the
+ledger already records (two arms, same shape and pool, 3,991 against 8,073 cold fetches on the victim policy
+alone). The dense-path evidence that does pass on this tree: `zig build test-gemm-gemv` exit 0,
+`real_determinism` `ROW-DIGEST 5615d2b8a42c59f4` before and after, and the 8,117.337 ms wall.
