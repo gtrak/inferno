@@ -2092,3 +2092,211 @@ in-place/fragment 0.8784 / 0.8857 / 0.9040 / 0.9353 against its 0.85 floor, `too
 the MoE down stage (611.1) are the two largest regions with a *known* bound and no shipped fix: the down stage's
 is a performance gate at a shape the engine never runs, and that is a decision for the orchestrator, not a
 worker.
+
+## The split is **not under-tuned, it is constrained by residency**, and residency is at its floor — plus the MoE `down` perf gate named to a line, and the small regions closed by floor test (2026-12-14)
+
+Three jobs: finish the ratio table on the small regions, unblock the one multiplier a gate stopped, and
+re-derive the split against **per-rank device time**. **The third one's answer is negative and it is the
+result**: the shipped `17/11/9/11` is the min-max-device contiguous split *under the residency
+constraint*, and every split that balances device better needs 0.6-0.7 GB of arena on two ranks that
+does not exist. The whole device-balance lever is worth at most **-16.6 %** of this wall and today it is
+worth **0 %**, because the constraint binds before the objective does.
+
+### 0. What this lane could measure, and the two collisions that bound it
+
+| | |
+|---|---|
+| **the arm** | `INFERNO_MICRO_BATCH=4096 INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=90 tools/longwall.sh split-base` — one recorded forward, 7,932 / 7,905 / 7,112 / 7,348 launches on the four ranks, `dropped=0 untimed=0`, every launch inside a named row |
+| **voided** | `outcome=Void code=fingerprint-changed: git.head d9dbffe -> 9dc1a01`. **The orchestrator committed a rule while this arm was sampling**, which is exactly what rule 36 forbids. Its wall (rank 3's forward 8,036.9 ms against the recorded 8,053.3) is therefore **not quoted**; the *device table* it produced is used below as arithmetic input and is labelled as such. |
+| **no arm after it** | the tree went stale under a **live second lane editing `core/src/kernels/ple.cu` and `ple.zig`** (+153 / +215 uncommitted, plus `tools/bench/ple_project_shape.cu`), and `perfbench` refuses an arm from a tree whose `core/src` stamp has moved (`e3677031…` vs `0835a423…`). That lane owns the PLE row and its diagnosis — "559.2 ms at 480 GB/s, the launch is sweeping its own weights out of GDDR7" — and **this lane did not duplicate it, did not build over its work, and did not open a second worktree.** |
+| **counters on the five remaining regions: not run** | `ncu` cannot kernel-replay a 4-rank process: `Failed to save memory for replay` (61 GiB of weights a rank). `--replay-mode application` works but costs **one full application run per kernel per pass** (load ≈ 2 min + forward), i.e. > 25 min for the eleven kernels at one pass each. The instrument is named in §4 rather than faked. |
+
+### 1. The split, re-derived against per-rank **device** time
+
+**Per-rank device on this tree** (the family footer of the recorded forward — device time, not the
+forward and not the hop wait, which is the error `DEVICE-REGIONS.md` §2 already corrected once):
+
+| rank | layers (lin + idx) | device ms | per layer | width_sum | pool | hot + pool | width ÷ capacity |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 0 | 17 (13+4) | **5,450.7** | 320.6 | 2,466 | 3,177 | 3,657 | 0.674 |
+| 1 | 11 (8+3) | 3,302.8 | 300.3 | 4,070 | 3,716 | 4,196 | **0.970** |
+| 2 | 9 (7+2) | 2,701.6 | 300.2 | 4,004 | 4,011 | 4,491 | 0.892 |
+| 3 | 11 (8+3) | 3,397.8 | 308.9 | 3,597 | 3,453 | 3,933 | 0.914 |
+| | Σ | **14,852.8** | | | | | |
+
+`width_sum` is the sum of the layers' distinct routed experts on this prompt; the pool column is the
+count each rank **loaded** (`the pool asks for N slabs`). **Rank 0 is the device-heaviest rank** — the
+premise that rank 3 is ~8.4 s of device work was the lap-nesting error, and rank 3's 8.0 s forward is
+4.6 s of hop wait.
+
+**The per-layer table the derivation runs on** — device ms and (distinct routed experts) a layer, all 48,
+from the one recorded forward. Every family's per-layer cost is flat with depth to ±3 % except routed
+experts, which tracks width: a linear layer is 219-243 ms, an indexed layer 485-507 ms, and the twelve
+indexed layers are 25 % of the layers and **40 % of the device** (5,920.1 of 14,802.3 ms).
+
+```text
+  L 0  218.8 ( 72)  L 1  798.3 ( 69)  L 2  219.7 ( 63)  L 3  485.2 ( 73)  L 4  220.1 ( 84)  L 5  220.6 ( 85)  L 6  220.5 ( 81)  L 7  485.0 ( 82)
+  L 8  220.9 ( 82)  L 9  222.5 (116)  L10  223.9 (132)  L11  491.0 (183)  L12  225.6 (175)  L13  229.5 (243)  L14  229.2 (235)  L15  499.8 (337)
+  L16  237.2 (354)  L17  230.4 (398)  L18  226.0 (308)  L19  486.4 (384)  L20  233.0 (408)  L21  231.1 (385)  L22  226.2 (299)  L23  482.9 (318)
+  L24  227.2 (309)  L25  234.2 (401)  L26  234.2 (420)  L27  491.2 (440)  L28  239.6 (439)  L29  241.6 (454)  L30  242.6 (455)  L31  505.9 (448)
+  L32  241.9 (448)  L33  243.1 (465)  L34  240.3 (431)  L35  506.9 (450)  L36  239.7 (414)  L37  236.7 (414)  L38  235.3 (374)  L39  499.7 (386)
+  L40  238.2 (388)  L41  236.8 (405)  L42  232.5 (334)  L43  500.8 (415)  L44  233.1 (331)  L45  229.5 (269)  L46  222.1 (143)  L47  485.3 (138)
+```
+
+L1 carries the PLE (578.9 of its 798.3) and L47 carries the head (20.4) — both fixed to rank 0 and rank 3
+by design, so they are part of the arithmetic and not a term a split can move.
+
+**The law, and why device balance is a layer-count question.** Capacity (hot 480 + pool) is a linear
+function of the layers a rank owns, and so is its device time; the two slopes have opposite sign in the
+binding constraint and the same sign in the objective. Fitted to the four loaded ranks and **reproducing
+all four pool counts exactly**:
+
+```text
+arena(L, idx) = 3,120.6 + 119.7·L + 578.5·idx (+728.3 on rank 3: the head)   MB
+plannable(r)  = 17,105.4 − (834.5 on rank 0, else 640.2) − arena             MB
+pool(r)       = (plannable + 10.3) / 2.7725                                  slabs
+```
+
+**(a) The device optimum is `even` and it cannot be loaded.** Enumeration of all 16,215 contiguous 4-way
+splits of the 48 measured layers against this model:
+
+| split | max device ms | rank ratios (width ÷ capacity) | verdict |
+|---|---:|---|---|
+| **12/12/12/12** | **4,027** | 0.275 / **0.926** / **1.243** / **1.031** | the device optimum; rank 2 is 24 % over capacity → cold (`even` measured 18,179.4 ms, 18,171 and 12,752 fetches) |
+| 12/14/10/12 | 4,027 | 0.275 / **1.120** / **1.050** / **1.031** | same max, three ranks over |
+| **14/12/10/12** | **4,482** | 0.385 / 0.996 / **1.050** / **1.031** | the best split that needs *only* a 3-5 % capacity gain |
+| 15/11/10/12 | 4,711 | 0.449 / 0.930 / **1.050** / **1.031** | |
+| 16/11/9/12 | 5,211 | 0.571 / 0.904 / 0.941 / **1.031** | one rank over, by 3 % |
+| **17/11/9/11 (shipped)** | **5,448** | 0.674 / 0.970 / 0.892 / 0.914 | **the min-max point of the feasible set** |
+
+**(b) The gap is 0.6-0.7 GB of arena on two ranks, and it is the head plus nothing else.** Rank 3's
+capacity at twelve layers is 3,890 against rank 1's 4,153 for the same twelve — a difference of
+**263 slabs = 729 MB, which is exactly the 728.3 MB head it carries.** Rank 2 needs **+211 slabs
+(585 MB)** to hold layers 26-35. So the two splits that buy -8…-9 % of wall need **1.3 GB** of VRAM that
+is not there, and the only ways to buy it are:
+
+| route to the capacity | price |
+|---|---|
+| **smaller slabs on the deep, wide layers** (per-layer precision, L3) | dense 4-bit costs **+0.0326 KLD against the 0.00078 of room = 42x the budget** (`f494ffd`) |
+| **reclaim more arena** | the arena is at its measured floor: 6.81 GB a card, 1.01 GB of it the per-token terms, and **~36 ms of wall per GB** — and the -8 % needs the *slab* count, not the bytes |
+| **move the head off the last rank** | +263 slabs on rank 3, but every rank carries the head's 728.3 MB somewhere; it is a redistribution, not a gain |
+
+**That closes the split as a lever with numbers**, and it also closes the *residency path to a better
+split*: residency is at its floor, the constraint binds 24 % before the objective, and the mechanism that
+would relax it (smaller slabs) is 42x outside the quality budget.
+
+**(c) The ceiling of the lever, for the record.** With `N = chunk / walk = 4` slices and the pipeline law
+`makespan = Σ(stage)/N + (N-1)/N · max(stage)`, calibrated on the shipped arm by one constant (Σ family
+14,852.8, max device 5,499 ⇒ 7,837, and the 216 ms that is not stage work — host serial time and the
+copies the family table excludes — reproduces **8,053.3 measured** exactly):
+
+| | max device ms | predicted makespan | t/s |
+|---|---:|---:|---:|
+| shipped `17/11/9/11` | 5,499 | **8,053** (measured) | 2,034 |
+| `14/12/10/12` (needs 1.3 GB) | 4,530 | 7,327 | 2,236 (-9.0 %) |
+| **perfect balance** (Σ/4 = 3,713) | 3,713 | 6,714 | 2,440 (**-16.6 %**) |
+
+So **device balance is worth at most -16.6 % of this wall and -0 % is reachable today**; the reachable
+part is gated on residency, not on the placement decision.
+
+**(d) The one arm this leaves, for the next lane, with its prediction written down before the run.** It
+prices the *cliff*, not the split — whether the residency model above is conservative (a rank 3-5 % over
+capacity fetches, but the fetch is 70-100 % overlapped as it is on rank 1 today at 0.970) or hard:
+
+```bash
+INFERNO_MICRO_BATCH=4096 INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=90 \
+  tools/gpu-lock.sh tools/longwall.sh split-14-12-10-12 INFERNO_SPLIT_RANGES=14,26,36
+```
+
+`INFERNO_SPLIT_RANGES` takes **boundaries**: `14,26,36` is `14/12/10/12` (layers [0,14) [14,26) [26,36)
+[36,48)). **Prediction: ~7,330 ms / 2,236 t/s (-9.0 %) if the cliff is past capacity ratio 1.05;
+falsified at ≥ 9,000 ms**, which is where a rank at 1.03-1.05 thrashes as `even`'s rank 2 did at 1.243.
+Even if it lands, **it does not ship**: it runs two ranks 3-5 % over capacity, so the win would be a
+property of this prompt's route set rather than of the configuration.
+
+### 2. The MoE `routed — down` stage: the perf gate, named
+
+**The gate is `core/src/kernels/moe.zig:6493`** —
+`try std.testing.expect(gated_worst > minimum_ratio and gated_best < 1.03)` — with
+`minimum_ratio = 0.85` at `:6033` and the shape it measures fixed at `:6024-6026`,
+`ab_rows = tiles_per_block × mma_rows = 32`. It compares the in-place packed-slab MMA's TFLOPS against
+the fragment-image path's at **one row block per column strip** (`gridDim.y = 1`: 40 blocks for the down
+stage's 2,560 columns), 200 launches a sample, 9 samples, and asserts the ratio stays above 0.85 **and**
+below 1.03.
+
+**What it blocks.** The one multiplier left on the down stage: its scale stream is fetched one k tile at
+a time — 4 B per column at a `K/16` = 40 B column stride — so it requests **8x the sectors it needs and
+the L2 tag pipe is the binding resource** (`lts__t_tag_requests` 92.6 % before the A-fragment fix, 1.3x at
+L2 after it). The fix already exists in the tree, on the gate/up pair beside it: `prefetch_scale_group`
+(`moe.cu:1066`) fetches **eight k tiles a fetch**, 32 B a column, one fully-used sector. Applied to the
+down stage it is **-5.7 % of that kernel at the shipped shape** (`0.1025 → 0.0968 ms` an entry) — and it
+takes the gate's own measurement from **8 µs to 12 µs**, i.e. the ratio from 0.88-0.94 to **0.61-0.69
+against the 0.85 floor.**
+
+**Why the change cannot pass the gate, stated precisely (rule 19's case, and it is a finding):**
+
+1. **The gate measures a shape the engine never runs, and at that shape the kernel is prologue-bound.**
+   At `ab_rows = 32` the whole launch is 8 µs (40 blocks — one row block a column strip — of which the
+   MMA issue is well under a microsecond), so 90 % of what the instrument times is prologue, launch and
+   memory latency. A staging strategy that fetches a *group* upfront buys sector efficiency and pays
+   prologue depth; with that little arithmetic to hide it, the instrument ranks variants by **prologue
+   depth**. The engine's down-stage launch is `gridDim.y ≈ 45-50` (ten experts × ~5 row blocks, 54.4
+   blocks an entry), where the same kernel is **tag-pipe-bound** and the instrument ranks by **sector
+   count**. The two shapes order the two variants **oppositely**, so the gate
+   is not measuring the property the change improves.
+2. **There is no version of the fix that passes at both shapes** except a shape-dependent second staging
+   path inside one kernel (selected on `gridDim.y > 1`), which is two code paths to keep bit-identical and
+   is a knob in rule 38's sense — it should come last, behind the term it tunes, and the term here
+   (0.2 % of the wall: the down stage is 611.1 ms of 15,756 device and rank 3's share of a -5.7 % kernel
+   win is ~8 ms) is not worth one.
+3. **Moving or relaxing the gate is not a worker's decision** (plan.md §8.3: no gate may be weakened to
+   make it pass). The honest close is to **retire the row as "blocked by a named gate", not as
+   "unmeasured"**: the kernel's remaining multiplier is 1.3x at L2 on the down stage, the fix's price is
+   measured on both sides of the gate, and the gate's shape is the reason it cannot ship.
+
+### 3. The remaining regions, by floor test
+
+The counter names every row below would need are in §4; what is measured here is the **device time** (the
+family table, one recorded forward, 100 % of 30,297 launches attributed) and what is arithmetic is the
+**bytes the region cannot avoid moving**. `bytes ÷ measured ms` is a floor test: a region at ≥ 75 % of the
+card's 448 GB/s cannot be helped by any staging change, only by moving fewer bytes.
+
+| region | device, Σ cluster (**this tree**) | per layer a rank | bytes required | achieved | % of 448 GB/s | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| **MoE combine** | **225.8** | 4.70 | **1.846 GB** = `moe_expert_out` [10][16,384][2,560] f32 read (1.677) + `stream_out` write (0.168) | 393 GB/s | **88 %** | **retired — at its byte floor.** The ten route rows a token is the traffic; the only lever is the shape of `moe_expert_out`, and that is the arena's (tile-scoping it to 2,048 tokens is −209.7 MB of *arena*, not of traffic) |
+| **hyper write** (`model_inject` ×2 a layer + `model_record_finite`) | **406.8** | 8.47 | **3.188 GB** = 2 × (block read 167.8 + hyper read-modify-write 2 × 671.1) + the finiteness read 167.8 | 376 GB/s | **84 %** | **retired — at its byte floor**, and 2 of its 3.19 GB are the **f32 read-modify-write of four 2,560-wide hyper streams**. The only lever is a bf16 hyper state: a numerics change (KLD arm), not a kernel one |
+| **MoE router** (`moe_dense_f32_gemm` + `moe_router_topk`) | 305.3 | 6.35 | 0.238 GB (stream_in read 0.168, logits 2 × 0.034, weights 0.003) | 37 GB/s | 8 % | **not traffic-bound.** 42.9 GFLOP a layer at 6.8 TFLOP/s = **25 % of the 27.5 TF FFMA peak** — an exact-FFMA GEMM (`moe_dense_f32_gemm` dequantises bf16 weights in the body) whose next step is the tensor pipe, not a staging change |
+| **shared expert** (`gemv_q8_rows_mma32_staged_f32x` ×2 + quantise + `moe_silu_mul`) | 248.2 | 5.17 | 0.540 GB (stream_in read twice 0.336, act 0.021, stream_out 0.168) | 105 GB/s | 23 % | **not traffic-bound**, and **1.17x of its own arithmetic by construction**: the shard is 160 intermediate columns, which is three 64-column tiles = 192, so **17 % of the gate/up MMA is dead columns** the epilogue drops |
+| **MoE down** | 611.1 | 12.7 | — | — | — | **blocked by a named perf gate** — §2 |
+| MoE quantise | 326.7 | 6.81 | — | — | — | **retired by the recorded counters** (`5cea614`'s lane): `sm__throughput` **53.8 %**, `lts` 18.6 % — ALU-bound, and the roll is per *gathered* row = 10x a token |
+| MoE gate+up pair | 1,336 (1,427.4 − 7.6 %) | 27.8 | — | — | — | **retired**: the scale stream was cut x8 (`5cea614`), tag 88.1 → 68.1 %, 1.60x at L2 |
+| GDN conv · gate+norm | 251.6 · 87.9 | 1.31 · 0.46 | — | — | — | **not reached** (1.6 % + 0.6 % of device between them, and the kernels are untouched by every fix since the table was taken). Instrument: §4 |
+| **PLE** | 578.8 | 34.1 | — | — | — | **another lane's, and it is already diagnosed there**: 559.2 ms of it in `ple_project_bf16_tiled` at 480 GB/s — a projection sweeping its own weights out of GDDR7, fixed by the tile. Not duplicated here |
+
+Two rows move because the tree moved under `DEVICE-REGIONS.md`, and the correction matters for anyone
+reading that table: **the GDN family is now 3,531.6 not 4,058.9** (−13 %, the int8 dense tile's
+batched-scale fix) and **the routed family 2,499.8 not 2,591.0** (−3.5 %, the pair's x8 scale fetch),
+which is what the family footer on this tree sums to.
+
+### 4. What this lane did not reach, and the instrument each needs
+
+- **Counters on combine, hyper write, router, shared, GDN conv and gate+norm.** `ncu` kernel-replay is
+  impossible on a 4-rank process (`Failed to save memory for replay`; 61 GiB of weights a rank), and
+  `--replay-mode application` needs one whole application run per kernel per pass. The per-kernel
+  instrument that *would* work is `tools/bench/<region>_shape.cu` — include the shipped `.cu`, launch at
+  the engine's own shape, `ncu --set full` on it — which is what closed the scan, the dense tile, the pair
+  and the hyper read. The floor test in §3 narrows the two rows that are worth that bench (router, shared);
+  combine and hyper write do not need it.
+- **The cliff arm in §1(d).** Not run: the tree went stale under the PLE lane's uncommitted edit and the
+  box was in use. Its command and prediction are written above so it is one command.
+- **Nothing here is a KLD or digest arm** — no arithmetic changed, no engine file was touched, and the one
+  engine claim (the `down` stage's fix) is not applied.
+
+### Provenance
+
+| arm / instrument | command | result |
+|---|---|---|
+| device table (uses) | `INFERNO_MICRO_BATCH=4096 INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=90 tools/gpu-lock.sh tools/longwall.sh split-base` | **void** (`fingerprint-changed`, `9dc1a01` landed mid-run); per-layer and per-family device rows used as arithmetic input, its wall not quoted |
+| the split enumeration | all 16,215 contiguous 4-way splits × the 48 measured rows × the arena/pool model | pool model reproduces 3,177 / 3,716 / 4,011 / 3,453 exactly |
+| gate, named | `core/src/kernels/moe.zig:6493` (`> 0.85`, `:6033`), shape `:6024-6026`; the fix `moe.cu:1066` (`prefetch_scale_group`) | −5.7 % at the shipped shape, 8 → 12 µs at the gate's shape |
+| counters attempted, not run | `ncu --launch-count 1 --metrics …` on the forward | `Failed to save memory for replay`; application replay = one app run per kernel per pass |
