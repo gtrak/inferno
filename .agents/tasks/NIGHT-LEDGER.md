@@ -1444,3 +1444,124 @@ competitor's shape (quantise **token rows once**, index A fragments by token row
 depth - a per-layer entry width, not a global one; (3) their **device-side plan** (`plan_blocks_kernel` +
 `rebase` + `plan`, one 1-block kernel each, so a whole layer is 5 launches: gu, rebase+plan+quantise, down),
 which is the same unit the audit's rule-35 axis names.
+
+## FP4 on the dense regions is falsified **before it was built**: fp4 is **1.99x** int8 not 8x, the GDN tile reaches **14.9 %** of its own instruction's ceiling, and 4-bit dense weights cost **+0.0326 KLD** (2026-12-14)
+
+A lane was dispatched to move GDN projections (2,131.3 ms, 13.5 %) and hyper read (2,944.1 ms, 18.7 %)
+onto the routed experts' two-term FP4 block-scaled MMA, on the premise that it is "the only datatype change
+on this box that is faster *and* better, and it is already shipped once". **It stopped at the premise. No
+engine change, no wall arm, one control bench run.** Five facts, each checkable in-tree, and four of them
+make the arm unshippable independently of the other three.
+
+### F1 · fp4's ceiling is **1.99x int8's**, not 8x — the 8x uses the wrong int8 instruction
+
+`.agents/tasks/experiment-0-mma-family-rate.md` (one RTX 5060 Ti, 36 SMs, 4 warps, 8 chains, medians of 7,
+SM clock 2,647 MHz, reproduced at three loop lengths):
+
+| family | instruction | TFLOP/s | MAC/instr |
+|---|---|---:|---:|
+| bf16 | `m16n8k16.bf16.bf16.f32` | **55.73** | 2,048 |
+| int8 | `m16n8k32.s8.s8.s32` | **220.72** | 4,096 |
+| fp8 | `m16n8k32.e4m3.e4m3.f32` | 111.01 | 4,096 |
+| fp4 block-scaled | `mxf4nvf4…4X…ue4m3 m16n8k64` | **439.53** | 8,192 |
+| fp4, with its operand path | same, `ldmatrix.x4` + `ld.shared` | **400.43** | 8,192 |
+| mixed W4A8 | `mxf8f6f4…1X…ue8m0 m16n8k32` | 219.78 | 4,096 |
+
+The "8x int8" figure is 439.53 / **54.33**, and **54.33 TF is the `m8n8k16` rate** (`gemv.cu:2724`,
+`mma_family_rate.cu`). Against the instruction these regions actually issue — `m16n8k32` at **220.72** —
+fp4 is **1.99x** the pipe, and only **1.81x** with the operand path a real tile pays. A "free 8x" is
+really a hard-won 1.99x, and the whole pricing of the arm moves by 4x.
+
+### F2 · GDN projections issue `m16n8k32` and reach **14.9 %** of its ceiling — arithmetic is not the limiter
+
+`gemv_q8_rows_mma32_staged` is `q8_mma_tile<Q8MmaPlane, __nv_bfloat16, /*Wide=*/true>`
+(`core/src/kernels/gemv.cu:3246-3260`), i.e. `mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32`.
+The brief's ceiling column for this row reads "int8 `m8k16`, 54.33 TF; 26.9 TF = 68.9 %" — that is the
+wrong instruction's ceiling and the wrong fraction.
+
+Control re-run by this lane (`tools/bench/gemv_qkv_shape.cu` rebuilt, production shape k 2,560 / n 10,240 /
+16,384 tokens, 20 iterations, `tools/gpu-lock.sh`, whole box free, load 0.87):
+
+**26.144 ms, 32.86 TFLOP/s = 14.9 % of 220.72 TF** (recorded 25.9 ms; reproduces inside 1 %).
+
+So the region has **85 % of its own instruction's throughput unclaimed before any datatype is touched**, and
+a datatype change cannot reach a limit that is not the pipe. The next term is whichever of staging, load
+sectors or output traffic owns the other 85 %.
+
+### F3 · the MoE precedent does not transfer, because it changed only the **activation** operand
+
+The routed-experts arm (`fa4a563`) replaced the `.bf16` dequant-HMMA rung with `.fp4x2`. **Both rungs
+multiplied the same NVFP4 checkpoint weights**; the quarter that changed was the activation's precision
+(bf16 → two 4-bit terms), so the rung moved a **55.73 TF** path to a 400 TF one and won 7x on the pipe —
+which is why it was faster *and* more accurate.
+
+A dense projection has no 4-bit weights to begin with: GDN's are **int8 + one f32 scale per 32**
+(`weights/dense_int8.zig`), hyper's are **bf16**. Moving either to 4 bits is a **weight**-precision change,
+and two 4-bit activation terms do not restore a 4-bit weight. On the pipe, per 64 contracted values per
+16x8 tile:
+
+| scheme | MMA issues | MAC | at | ns / 64-k window |
+|---|---:|---:|---:|---:|
+| int8 `m16n8k32` (shipped) | 2 | 8,192 | 220.72 TF | **0.0371** |
+| fp4 weights 1-term + 2-term activation (the MoE rung) | 2 | 16,384 | 400.43 TF | 0.0409 (**1.10x slower**) |
+| fp4 2-term weights + 2-term activation | 4 | 32,768 | 400.43 TF | 0.0818 (**2.20x slower**) |
+
+**Against the kernel GDN projections already ship, the shipped MoE rung is 10 % slower, not 8x faster.**
+The one thing it would buy is bytes (0.5625 B/param against int8's 1.125), and F2 says bytes are not what
+this kernel is short of.
+
+### F4 · 4-bit **dense weights** cost **+0.0326 KLD = 42x the margin**, so the arm was doomed before it was slow
+
+`/home/gary/opt/basalt/models/PACK-COMPARISON.md` — the peer engine's own pack table, one flag set, same
+base, 100 chunks of wikitext-2:
+
+| pack | dense format | PLE | KLD mean | top-1 |
+|---|---|---|---:|---:|
+| **NVFP4-DQ8** (served, and our bar) | **Q8_0** | Q8_0 170 B/row | **0.05568** | 92.26 % |
+| **FP4Local.v2** | **NVFP4** | NVFP4 90 B/row | **0.08825** | 90.33 % |
+
++0.0326 KLD for the 4-bit dense pack, against our **0.00078** room under the 0.05568 bar (current 0.05490).
+Our own datapoint agrees in sign and magnitude: **E4M3 dense measures 0.06815** against int8 dense's
+0.05490 (`dense_int8.zig:1-30`), i.e. a 3-bit mantissa costs +0.0133. The fp4x2 activation trick is worth
+**~0.0006** (it bought 0.05552 → 0.05490 on MoE) — **2 % of the deficit**. No 4-bit dense *weight* arm can
+clear the bar, whatever the kernel does.
+
+### F5 · hyper read is load-bound, and its MMA is **6.0 %** of the wall
+
+`compute-gap.md`'s `tools/bench/hyper_phases.cu` ablation, base 8.640 ms per 4,096-token launch reproducing
+the forward to 0.2 %:
+
+| bucket | ms/launch | share | of 830.8 ms |
+|---|---:|---:|---:|
+| **MMA** | 0.519 | **6.0 %** | 49.9 |
+| non-MMA arithmetic | 0.718 | 8.3 % | 69.1 |
+| loads / stores | 5.409 | 62.6 % | 520.6 |
+| barriers + stall | 1.992 | 23.0 % | 191.2 |
+
+The datatype lever on hyper read is the MMA bucket and the weight bytes, and the largest single load term —
+the staged slab's global re-read at 196.8 ms of 830.8 — is **1.420 ms of addresses**, which fp4 does not
+reduce. Ceiling on the whole datatype change there is the MMA bucket: **~6 % of 2,944.1 ms, ~-180 ms**, not
+the -880…-1,470 that was predicted.
+
+### What the five together say, and what they cost
+
+The arm's stated prize was -1,700…-2,750 ms of Σ (wall 7,100-7,700 ms) from an 8x ceiling against an
+operator that does not issue that instruction, on a weight precision the KLD gate forbids. **Falsified on
+quality before it was falsified on speed** — worth recording in that order, because the next person to see
+"fp4 has 8x the ceiling" will otherwise re-derive all five.
+
+The surviving field, both arithmetic-preserving and therefore KLD-free: **GDN projections, 2,131.3 ms at
+14.9 % of its instruction's ceiling** — the largest measured headroom in the tree — and **hyper read's
+load/staging terms, 62.6 % of 2,944.1 ms**.
+
+### Provenance
+
+| arm | command | result |
+|---|---|---|
+| control (this lane) | `nvcc -arch=sm_120a -gencode arch=compute_120a,code=sm_120a -D__CUDA_ARCH_SPECIFIC__=1 -O3 -o gemv_qkv_shape gemv_qkv_shape.cu; tools/gpu-lock.sh ./gemv_qkv_shape 20` | 26.144 ms, 32.86 TF, 14.9 % of 220.72 |
+| F1/F3 | read: `experiment-0-mma-family-rate.md`, `mma_family_rate.cu` | 55.73 / 220.72 / 439.53 / 400.43 TF |
+| F4 | read: `/home/gary/opt/basalt/models/PACK-COMPARISON.md`, `weights/dense_int8.zig` | 0.05568 vs 0.08825; 0.06815 vs 0.05490 |
+| F5 | read: `compute-gap.md` §hyper read, `tools/bench/hyper_phases.cu` | MMA 6.0 %, loads 62.6 % |
+
+No wall arm, no KLD arm, no engine change: every number above is either a recorded measurement with its
+provenance, or one control bench run. The GPU was otherwise idle (load 0.87, all four cards 2 MiB).
