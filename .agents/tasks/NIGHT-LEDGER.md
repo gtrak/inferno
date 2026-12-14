@@ -1565,3 +1565,76 @@ load/staging terms, 62.6 % of 2,944.1 ms**.
 
 No wall arm, no KLD arm, no engine change: every number above is either a recorded measurement with its
 provenance, or one control bench run. The GPU was otherwise idle (load 0.87, all four cards 2 MiB).
+
+## GDN projections decomposed: **62 % of the wall is global load bytes**, the MMA is **1 %**, and the stage's *latency* is not the term (2026-12-14)
+
+Instrument: `tools/bench/gemv_mma32_pipe.cu` (new). Production shape k 2,560 / n 10,240 / 16,384 token
+rows (the family's `in_proj_qkv`), `tools/gpu-lock.sh`, whole box, 20 iterations.
+
+**Control: the shipped `gemv_q8_rows_mma32_staged` reads 25.069 ms = 34.26 TF = 15.5 % of the 220.72 TF
+`m16n8k32` ceiling** (the sibling bench's recorded 25.9 ms reproduces inside 3 %). So 84 % of the
+instruction's throughput is unclaimed, and the ablation below is where it is.
+
+The harness's copy of the shipped body is **byte-identical to it** - 167,772,160 bf16 words, `cmp`, two
+runs of each, both deterministic - at the same **72 regs / 5,376 B / 7 blocks a SM / 28 warps**, and
+runs 6.8 % slower, so every share is quoted against the copy (`ship`, 26.886 ms) and each arm differs
+from it in exactly one term. The absolute control stays the shipped number.
+
+| arm | ms | marginal share of `ship` |
+|---|---:|---:|
+| `ship` - the shipped body | 26.886 | — |
+| `noload` - the two global reads removed, addresses and stores kept | 10.199 | **62 %** |
+| `nostore` - the eight shared stores removed, loads kept | 20.580 | 23 % |
+| `nofold` - the fold's two `fmul`s removed | 24.753 | 8 % |
+| `nomma` - the MMA issue removed, fragments still consumed | 26.556 | **1 %** |
+| `nostage` - the whole copy removed | 8.620 | 68 % |
+| `hoist` - the 4 activation scales a lane needs in registers (16 `LDS` -> 4) | 26.717 | **0 %** |
+
+Marginal costs overlap and do not sum - the caveat `hyper_phases.cu` records. What they say, in one
+line: **the kernel is byte-bound, not arithmetic-bound, not latency-bound and not fold-bound.**
+
+**The volume is arithmetic and the geometry caps it.** At a 64x64 tile the operand traffic is
+`M x N x k x (1/64 + 1/64)` = **13.4 GB**, which the 16.7 ms the loads own puts at 802 GB/s. The lever
+is that number and nothing else: a 128x64 tile is -25 %, a 128x128 tile -50 % **but 128x128 with 4 warps
+is 4x the accumulator registers and with 16 warps is 512 threads x 72 regs = 1 block a SM**, which rule
+37 forbids outright. So the region's ceiling is about **-30 %**, and one safe step (128 tokens, 8 warps,
+256 threads, 24 warps a SM against 28) is about **-15 %**.
+
+### Three mechanisms refuted on the way, each with its number
+
+- **Prefetch, and the "the loop is synchronous" diagnosis with it.** A two-buffer `cp.async` prefetch of
+  stage i+1 is **28.09 ms against 22.99** and **+1 %** over the same tile with one buffer (28.36 ->
+  28.09). The stage's round trip is not exposed, so the synchronous loop is a red herring here. The
+  cp.async form also needs a 16 B-aligned shared row (48 B stride, not 36) and is 7 % slower than
+  register staging even before the prefetch.
+- **Packed f32 for the fold.** `mul.rn.f32x2` / `add.rn.f32x2` assemble on sm_120a and ptxas lowers
+  them to two scalar `FMUL`/`FADD` (`cuobjdump -sass`): there is no packed FP32 pipe to buy.
+- **Hoisting the activation scales** (16 `LDS` a stage a warp -> 4) measures **-0 % and costs a resident
+  block** (80 regs, 6 blocks a SM, 24 warps). It is not the term either.
+
+### The prediction this falsifies, stated so it stays falsified
+
+The region was predicted at **-1,000...-1,100 ms (-47...-52 %)** by attacking its largest term. It is
+**-15 % at best in one step and -30 % at the geometry's ceiling**, because the largest term is bytes at a
+fixed tile and the tile cannot grow without breaking rule 37's occupancy floor. **No wall arm was run:
+no kernel change was made.** `hyper read` (the 2,944.1 ms region, loads 62.6 % of it) was **not reached**.
+
+### A bench bug found on the way, which invalidates any byte comparison made with the sibling file
+
+`tools/bench/gemv_qkv_shape.cu` passes **`y_row_stride = 0`**, and the staged entry point addresses its
+destination as `y + token * y_row_stride + ...`, so **every token row writes row 0** and rows 1..M are
+never written at all. Its `--dump` arm is therefore vacuous, and the shipped kernel reads
+*nondeterministic* there (4,607 and 4,625 differing words at row 0 across two runs of the same binary).
+Its **timing** arms are what `compute-gap.md` quotes and are unaffected in kind. No gate used that dump
+(`grep` over `.zig`/`.sh`/`.md`: only `compute-gap.md` names the file, and only for timing). The fix is
+one argument - pass `n` - which is what `gemv_mma32_pipe.cu` does, and without it the byte gate above
+could not have been run at all.
+
+### Provenance
+
+| arm | command | result |
+|---|---|---|
+| control | `./gemv_mma32_pipe base 20` | 25.069 ms, 34.26 TF, 15.5 % of 220.72 |
+| decomposition | `./gemv_mma32_pipe {ship,noload,nostore,nofold,nomma,nostage,hoist} 20` | table above |
+| byte gate | `base --dump a; ship --dump b; cmp a b` x2 | identical, 167,772,160 words, deterministic |
+| regs/occupancy | `cudaFuncGetAttributes` + `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | base/ship 72 regs, 5,376 B, 7 blocks; hoist 80 regs, 6 blocks |
