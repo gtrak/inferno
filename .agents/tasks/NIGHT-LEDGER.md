@@ -1973,6 +1973,9 @@ left in the current mechanism.
 | **the arena** | ~**36 ms of wall per GB** with a measured floor; the 1,226 MB packed was +2.3 ms of wall and 1.089 GB bought 39 ms only by closing a pool cliff |
 | **`gdn_prefill`'s one-block regime** | benched at two blocks: **+113.3 %, byte-identical** (~2.13x). Its remaining route is a smaller chunk, which reassociates the solve → a KLD arm, not a structural one |
 | **prefetch / `cp.async`** on the int8 tile | two-buffer prefetch **+1 %** over one buffer, whole rewrite **7 % slower** than register staging; the synchronous loop is a red herring there |
+| **`gdn_prefill` as a *multiplier*** | DRAM **1.007x** (890.29 MB moved against 884 MB required) and the SOL is `sm__inst_executed_pipe_lsu` at **82.5 %**, not any memory resource — an *instruction* bound with 1.746e9 LSU warp-instructions, closed at 127/128 registers and 100,608/102,400 B of shared (`5cea614`'s lane; §"The scan") |
+| **the dense staged tile (GDN projections, qkv/o, shared expert)** | **1.003x** its byte floor: `lts` reads 15.15 GB against 15.10 GB required after the batched-scale fix, top resource `lts__t_tag_requests` **70.5 %**, tensor **21.3 %**. Only the store path is left (1.29 GB for 0.336 GB, **3.84x**, ~6 % of traffic) |
+| **the MoE *down* stage's scale stream** | the group fetch is **-5.7 %** at the shipped shape (0.1025 → 0.0968 ms an entry) and **refused by `I-076`'s M=32 floor**: 8 µs → 12 µs there, in-place/fragment 0.88-0.94 → 0.61-0.69 against 0.85 |
 
 ### A pre-existing red in the full gate at HEAD, so nobody blames their own change
 
@@ -1983,3 +1986,107 @@ with this lane's change checked out and rebuilt**, so it is not the int8 tile: i
 ledger already records (two arms, same shape and pool, 3,991 against 8,073 cold fetches on the victim policy
 alone). The dense-path evidence that does pass on this tree: `zig build test-gemm-gemv` exit 0,
 `real_determinism` `ROW-DIGEST 5615d2b8a42c59f4` before and after, and the 8,117.337 ms wall.
+
+## The remaining regions, by ratio: the scan is instruction-bound, the dense tile is at its floor, and the **MoE pair** was the one multiplier left — **−64.0 ms of wall** (`5cea614`)
+
+The GDN template (ablate → sector ratio → cut the multiplier → wall → digest) run over the regions
+`DEVICE-REGIONS.md` named next, largest first. **Deliberately not re-derived:** the method, the closure
+list, and every avenue already closed. `INFERNO_MICRO_BATCH=4096` in every arm; `tools/gpu-lock.sh`
+around every measurement; `ncu` at each kernel's own launch site.
+
+### The ratio table, which is the deliverable
+
+| region | Σ device | bytes moved ÷ bytes required | SOL resource, and its share | verdict |
+|---|---:|---|---|---|
+| **`gdn_prefill` scan** | 1,578.0 | **1.007x at DRAM** (890.29 MB vs 884 MB); 4.31x at L2 and 8.44x at L1, both cache-served and both idle (L2 5.3 %) | `sm__inst_executed_pipe_lsu` **82.5 %**; `l1tex__throughput` = `sm__throughput` 73.4 %; tensor 6.9 %; warps_active 33 % | **retired** — an instruction bound, not traffic |
+| **MoE routed — gate+up pair** | 1,427.4 | **3.04x at L1**, **2.10x at L2**, DRAM 1.0x | **`lts__t_tag_requests` 88.1 %**; tensor 20.7 %; DRAM 17.8 % | **cut ×8 on the scale stream** → 1.60x at L2, tag **68.1 %**, kernel **−7.6 %**, wall **−64.0 ms** |
+| GDN projections residual **and** dense qkv/o (one kernel, three launchers) | ~1,600 + 1,213.7 | **1.003x at L2** (15.15 GB vs 15.10 GB); stores **3.84x** | `lts__t_tag_requests` **70.5 %**, `l1tex__throughput` 71.9 %, tensor 21.3 %, LSU 49.0 % | **retired** — at its byte floor; the store path is the only multiplier left and it is ~6 % of traffic |
+| MoE routed — down | 611.1 | 1.3x at L2 after the A-fragment fix; tag 92.6 % before it | `lts__t_tag_requests` **92.6 %** | **closed by a perf gate** — the same fix is −5.7 % at the shipped shape and refused at M=32 |
+| MoE routed — quantise / combine | 326.7 / 225.8 | not reached | quantise: `sm__throughput` **53.8 %**, `lts` 18.6 %, and it is ALU-bound (`smsp__inst_executed` 7.7e6 a launch) | not reached — named next |
+
+### The scan (`gdn_prefill`, 1,578.0 ms, 10.0 % of Σ): the ablation's "bytes" was the wrong instrument
+
+`tools/bench/gdn_prefill_shape.cu` reproduces the shipped launch at **44.349 ms** (recorded 44.61, −0.6 %),
+1 block/SM, 512 threads, 100,608 B. `ncu` on it:
+
+| counter | value | reading |
+|---|---:|---|
+| `l1tex__t_sectors_..._global_op_ld.sum` | **179,404,800** = 5.741 GB | 6.31 sectors a request |
+| `lts__t_sectors_op_read.sum` | 91,621,979 = **2.93 GB** | the L1 serves only half the reuse (hit rate 54.3 %) |
+| `dram__bytes.sum` | **890.29 MB** | required at this launch **884 MB** → **1.007x** |
+| `lts__throughput` / `dram__throughput` | **5.33 %** / 3.64 % | the memory system is idle |
+| **`sm__inst_executed_pipe_lsu` = `sm__throughput`** | **82.5 %** (73.4 % on the repeat) | **the SOL is the LSU issue pipe** |
+| `smsp__inst_executed.sum` | **8.72e9** (1.746e9 of them LSU) | 2.06 warp-inst a clock a SM = 51.5 % of issue |
+
+**And the 5.74 GB of L1 requests is fully explained by the block mapping, to 0.4 %.** Per chunk of 64 tokens
+a block reads its k-head's key tile (32 KB, perfect), its k-head's query rows **three times** — twice in the
+MMA stage, once per column half, plus once in the dot stage (3 × 32 KB, and the MMA form is 2x on sector
+granularity) — its own 64 value columns (16 KB, 2x), and the two per-row vectors (4 KB, 8x on 4 B reads).
+That is 232,704 B a chunk a block, × 256 chunks × 96 blocks = **5.72 GB against 5.741 GB measured**. So there
+is no hidden multiplier: the multiplier is the *arithmetic's own reuse*, and every byte of it is a load
+instruction, in a kernel whose binding resource is the load pipe.
+
+Three consequences, and none of them is a kernel tweak:
+
+- **The one-block regime was already priced** (`a99d416`: two blocks/SM is **+113.3 %**, byte-identical) and
+  the register file is at **127 of 128**, the shared at 100,608 of 102,400 — there is no room to buy fewer
+  instructions with either.
+- **The tail is structural**: grid 96 = 48 v-heads × 2 column splits, one block a SM on 36 SMs = **2.67 waves**,
+  `SM Active Cycles / Elapsed` = **88.9 %** — 11 % of the launch is the partial wave. A third split would make
+  it 144 blocks = 4 exact waves and raise the query/key stream 1.5x, which is the wrong direction in an
+  instruction-bound kernel.
+- **The bytes do not move**: 1.007x at DRAM. Cutting the query duplication or a sector waste in this kernel is
+  cutting an idle resource; the only lever left is a *different reduction* (the tensor cores on the dot, or a
+  smaller chunk that reassociates the solve → a KLD arm). That is rule 39's "replace, do not hill-climb", and
+  it is a lane of its own.
+
+### The MoE pair: what the fix was, and why one of the two multipliers bought nothing
+
+The pair's binding resource was the **L2 tag pipe at 88.1 % of peak**, and two streams were feeding it at 8x
+and 4x their required sectors. The 8x was the **weight scale stream** (`cp.async` of 4 B at a 160 B column
+stride, three pipeline stages apart, so the L1 could not hold the sector between them) and cutting it is worth
+**−7.6 % of the kernel and −64.0 ms of wall**. The 4x was the **A fragment** (four scalar `LDG.E` at a 16 B
+lane stride — SASS-verified, no `LDG.E.128`) and one 16 B vector load removes **43.9 % of the kernel's L1
+request sectors for −0.6 % of its time**, because those four loads hit the *same sector*: the L1 was serving
+the waste.
+
+**That is the second time this week an ablation-shaped number turned out to be a cache artifact** (hyper read's
+0.888 ms "address" arm was the first). The instrument that separates them is still `ncu`, and the number that
+decides is the one at the *binding* level — `lts__t_tag_requests` here, `l1tex__t_sectors` for the indexer,
+`sm__inst_executed_pipe_lsu` for the scan. **Sectors a warp asks for are not traffic when a cache answers them,
+and a resource at 42 % is not the one to cut.**
+
+### Wall, and the digest
+
+| | ms | t/s | p10 / p90 |
+|---|---:|---:|---|
+| shipped before (`755b071` + `dd25229`) | 8,117.337 | 2,018 | 8,115.969 / 8,117.856 |
+| **this lane (`5cea614`)** | **8,053.296** | **2,034** | **8,051.383 / 8,056.775** |
+
+**−64.0 ms, −0.79 %, +0.8 % t/s**, and the bands do not overlap. That is −64 of the −110 ms the kernel win
+predicts: rank 3's forward is 4,837 ms of hop wait, so a device saving on ranks 0-2 lands on the wall only in
+part. `ROW-DIGEST 5615d2b8a42c59f4` before and after, `zig build test-moe` exit 0 (22 tests), `I-076`
+in-place/fragment 0.8784 / 0.8857 / 0.9040 / 0.9353 against its 0.85 floor, `tools/lane-gate.sh` passed.
+
+### Provenance
+
+| arm | command | result |
+|---|---|---|
+| scan control | `tools/gpu-lock.sh tools/bench/gdn_prefill_shape 5` | 44.349 ms (recorded 44.61) |
+| scan counters | `ncu --kernel-name regex:^gdn_prefill$ --launch-count 1 --set full` | 1.007x DRAM, LSU 82.5 % |
+| pair counters, before | `ncu ... --kernel-name regex:^moe_grouped_gemm_inplace_pair$ --launch-skip 6` on `tools/bench/moe_routed_entry 1 1` | 13,129,000 sectors, tag 88.1 % |
+| pair counters, after | same on the rebuilt bench | 8,009,000 sectors, tag 68.1 % |
+| pair timing | `tools/bench/moe_routed_entry 5 10`, rows/expert 140 | pair 0.2268 → **0.2096** ms, fp4x2pr GEMM 0.3293 → **0.3121** |
+| dense tile counters | `ncu ... --kernel-name regex:gemv_q8_rows_mma32_batched` on `gemv_mma32_pipe batch 1` | 15.15 GB L2 read, tag 70.5 %, stores 3.84x |
+| gate | `cd core && zig build -Doptimize=ReleaseSafe test-moe` | exit 0, 22 tests |
+| digest | `cargo test --release --test real_determinism` | `5615d2b8a42c59f4`, unchanged |
+| wall | `INFERNO_MICRO_BATCH=4096 tools/longwall.sh moe-scale-group` | **8,053.296 ms**, 2,034 t/s |
+
+### What this lane did not reach
+
+`PLE` (578.8), `hyper write` (406.8), the shared expert (329.7), the router (305.2), `moe combine` (225.8) and
+`quantise` (326.7) have **no ratio row** — each needs an instrument it does not have, and the two that share one
+(`shared` runs the dense staged tile, already at 1.003x) are the cheap next reads. `QSA attention` (1,125.4) and
+the MoE down stage (611.1) are the two largest regions with a *known* bound and no shipped fix: the down stage's
+is a performance gate at a shape the engine never runs, and that is a decision for the orchestrator, not a
+worker.
