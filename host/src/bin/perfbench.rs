@@ -758,6 +758,71 @@ impl CheckpointScenario {
         Ok(reports)
     }
 
+    /// Whether the per-rank fetch attribution was asked for. The core's own
+    /// switch is `INFERNO_FETCH_AUDIT` (its presence, not its value), and the
+    /// curve reads the same one so a curve run without it prints exactly what
+    /// the recorded curves printed.
+    fn fetch_audit_asked() -> bool {
+        std::env::var_os("INFERNO_FETCH_AUDIT").is_some()
+    }
+
+    /// One line per rank: the forward's wall, its own MoE time, the residual
+    /// hop's move and wait, its compute, and the tier's fetch terms.
+    ///
+    /// **Every rank's own numbers**, because a pipeline's wall is the slowest
+    /// stage's and the question a depth asks is *which* stage that is and how
+    /// much of it is waiting. A four-rank split that does not speed up needs
+    /// this line: `compute` is the forward minus the residual hop, `hop` is
+    /// the rendezvous plus the copy, and `wait` is the part of the hop that
+    /// was blocked on a ring slot or on a peer's publish.
+    fn print_rank_reports(reports: &[(u32, ForwardReport)]) {
+        for (rank, report) in reports {
+            // The hop's two terms are disjoint by construction
+            // (`model/exec.zig`'s `Timings`): `handoff_ns` moves the bytes,
+            // `hop_wait_ns` waits for a ring slot or a peer's publish.
+            let wait = report.hop_wait_ns.min(report.elapsed_ns);
+            let hop = report
+                .handoff_ns
+                .saturating_add(wait)
+                .min(report.elapsed_ns);
+            // The tier's own terms, per rank: the bytes this rank moved, the
+            // rate that is those bytes over the device-measured fetch span, and
+            // the part of the span the compute stream waited for. The rate is
+            // the same ratio the ledger's `notes` line reports for the slowest
+            // rank, so a rank's line and the summary are one arithmetic - and
+            // `fan_out` (the wall) minus each rank's `exposed` is what a supply
+            // mechanism would have to remove to matter. `assemble` is the host
+            // thread's share of the same span: a slab the pool keeps elsewhere
+            // is rebuilt from the checkpoint mapping here, and it is the reason
+            // a streamed walk was assembly-bound rather than link-bound.
+            let fetch_bytes = report.cold_fetch_bytes as f64;
+            let fetch_rate = if report.fetch_span_ns == 0 {
+                0.0
+            } else {
+                fetch_bytes / report.fetch_span_ns as f64
+            };
+            eprintln!(
+                "perfbench: rank {rank}: forward {:.1} ms, moe {:.1} ms, hop {:.1} ms \
+                 (move {:.1} ms, wait {:.1} ms), compute {:.1} ms, cold fetches {}, \
+                 fetch {:.3} GB at {:.2} GB/s over {:.1} ms span, assemble {:.1} ms, \
+                 exposed {:.1} ms, overlapped {:.1} ms",
+                report.elapsed_ns as f64 / 1e6,
+                report.moe_ns as f64 / 1e6,
+                hop as f64 / 1e6,
+                hop.saturating_sub(wait) as f64 / 1e6,
+                wait as f64 / 1e6,
+                report.elapsed_ns.saturating_sub(hop) as f64 / 1e6,
+                report.cold_fetches,
+                fetch_bytes / 1e9,
+                fetch_rate,
+                report.fetch_span_ns as f64 / 1e6,
+                report.assemble_ns as f64 / 1e6,
+                report.fetch_exposed_ns as f64 / 1e6,
+                report.fetch_overlapped_ns as f64 / 1e6,
+            );
+        }
+    }
+
     /// The long-prompt curve: the ids cycled to `--prompt-tokens`, walked one
     /// chunk at a time **from an empty context**, each chunk timed and printed.
     ///
@@ -796,11 +861,12 @@ impl CheckpointScenario {
         let mut index: usize = 0;
         for part in prompt.chunks(chunk) {
             let at = Instant::now();
-            if self.models.len() > 1 {
+            let reports: Vec<(u32, ForwardReport)> = if self.models.len() > 1 {
                 let reports = Self::forward_four_ranks(&mut self.models, part)?;
                 // The split's own completion check: a forward that was not
                 // finite is a wrong curve, not a slow one.
                 assert_eq!(reports.len(), self.models.len());
+                reports
             } else {
                 let report = self
                     .models
@@ -809,7 +875,8 @@ impl CheckpointScenario {
                     .forward_ids(part)
                     .map_err(|error| format!("chunk {} failed: {error}", index + 1))?;
                 assert_eq!(report.tokens as usize, part.len());
-            }
+                vec![(0, report)]
+            };
             let ms = at.elapsed().as_secs_f64() * 1e3;
             context += part.len();
             index += 1;
@@ -818,6 +885,15 @@ impl CheckpointScenario {
                 part.len(),
                 part.len() as f64 * 1e3 / ms
             );
+            // The chunk's own wall decomposes into `exposed` (the tier's
+            // fetch blocking this rank), `hop` (the residual handoff and the
+            // wait for a peer) and the rest (compute). Fresh tokens and a warm
+            // repeat differ in the tier's terms, and this is the only place
+            // the curve's per-chunk reports are in hand to say which one moved.
+            if Self::fetch_audit_asked() {
+                eprintln!("perfbench: curve chunk={index} context={context} ranks:");
+                Self::print_rank_reports(&reports);
+            }
         }
         let elapsed = started.elapsed();
         let seconds = elapsed.as_secs_f64();
@@ -914,53 +990,7 @@ impl CheckpointScenario {
         // The wall is the slowest rank's: a four-rank step is only as fast as
         // its last member, and every rank agrees on the token, so the counters
         // of the slowest one are the honest per-token terms.
-        // **Every rank's own numbers**, because a pipeline's wall is the slowest
-        // stage's and the question a depth asks is *which* stage that is and how
-        // much of it is waiting. A four-rank split that does not speed up needs
-        // this line: `compute` is the forward minus the residual hop, `hop` is
-        // the rendezvous plus the copy, and `wait` is the part of the hop that
-        // was blocked on a ring slot or on a peer's publish.
-        for (rank, report) in &reports {
-            // The hop's two terms are disjoint by construction
-            // (`model/exec.zig`'s `Timings`): `handoff_ns` moves the bytes,
-            // `hop_wait_ns` waits for a ring slot or a peer's publish.
-            let wait = report.hop_wait_ns.min(report.elapsed_ns);
-            let hop = report
-                .handoff_ns
-                .saturating_add(wait)
-                .min(report.elapsed_ns);
-            // The tier's own terms, per rank: the bytes this rank moved, the
-            // rate that is those bytes over the device-measured fetch span, and
-            // the part of the span the compute stream waited for. The rate is
-            // the same ratio the ledger's `notes` line reports for the slowest
-            // rank, so a rank's line and the summary are one arithmetic - and
-            // `fan_out` (the wall) minus each rank's `exposed` is what a supply
-            // mechanism would have to remove to matter.
-            let fetch_bytes = report.cold_fetch_bytes as f64;
-            let fetch_rate = if report.fetch_span_ns == 0 {
-                0.0
-            } else {
-                fetch_bytes / report.fetch_span_ns as f64
-            };
-            eprintln!(
-                "perfbench: rank {rank}: forward {:.1} ms, moe {:.1} ms, hop {:.1} ms \
-                 (move {:.1} ms, wait {:.1} ms), compute {:.1} ms, cold fetches {}, \
-                 fetch {:.3} GB at {:.2} GB/s over {:.1} ms span, exposed {:.1} ms, \
-                 overlapped {:.1} ms",
-                report.elapsed_ns as f64 / 1e6,
-                report.moe_ns as f64 / 1e6,
-                hop as f64 / 1e6,
-                hop.saturating_sub(wait) as f64 / 1e6,
-                wait as f64 / 1e6,
-                report.elapsed_ns.saturating_sub(hop) as f64 / 1e6,
-                report.cold_fetches,
-                fetch_bytes / 1e9,
-                fetch_rate,
-                report.fetch_span_ns as f64 / 1e6,
-                report.fetch_exposed_ns as f64 / 1e6,
-                report.fetch_overlapped_ns as f64 / 1e6,
-            );
-        }
+        Self::print_rank_reports(&reports);
         let slowest = reports
             .iter()
             .max_by_key(|(_, report)| report.elapsed_ns)
