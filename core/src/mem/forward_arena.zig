@@ -247,21 +247,57 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .head, .last = .head }, // argmax_value
     .{ .first = .qkv, .last = .out }, // violations
     .{ .first = .head, .last = .head }, // head_bf16
-    .{ .first = .qkv, .last = .out }, // gdn_qkv
-    .{ .first = .qkv, .last = .out }, // gdn_z
-    .{ .first = .qkv, .last = .out }, // gdn_a
-    .{ .first = .qkv, .last = .out }, // gdn_b
-    .{ .first = .qkv, .last = .out }, // gdn_beta
-    .{ .first = .qkv, .last = .out }, // gdn_decay
-    .{ .first = .qkv, .last = .out }, // gdn_conv_in
-    .{ .first = .qkv, .last = .out }, // gdn_conv_out
-    .{ .first = .qkv, .last = .out }, // gdn_query
-    .{ .first = .qkv, .last = .out }, // gdn_key
-    .{ .first = .qkv, .last = .out }, // gdn_value
-    .{ .first = .qkv, .last = .out }, // gdn_core
-    .{ .first = .qkv, .last = .out }, // gdn_gate
-    .{ .first = .qkv, .last = .out }, // gdn_normed
-    .{ .first = .qkv, .last = .out }, // gdn_normed_f32
+    // **The GDN block's chain, read off the launches, not off the block's span.**
+    // `gdnBlockLoaded` (`model/exec.zig`) and the fixture's `gdnBlockFixture`
+    // run the same order: `in_proj_qkv` -> conv -> `gdnPrepare` -> `gdnDecay` ->
+    // the scan -> `gateNorm` -> `out_proj`. Claimed over the whole `[.qkv, .out]`
+    // that chain is 879,755,264 B of a 4,096-token walk that never has more than
+    // ~350 MB of it live; on the real intervals it is 137,363,456 B cheaper
+    // (1,875,513,344 -> 1,738,149,888 packed). Six of these are *sequence* facts,
+    // not taste:
+    //   * `gdn_conv_in` is dead when `conv` returns (its only reader),
+    //   * `gdn_conv_out` is written and read inside `conv` (`gdnPrepare`),
+    //   * `gdn_query`/`key`/`value`, `gdn_beta`/`decay` are written in `conv` and
+    //     read by the scan in `core`,
+    //   * `gdn_core`/`gdn_normed` are written in `core` and read by `out_proj`,
+    //   * `gdn_a`/`gdn_b` are read by `gdnDecay` in `conv`,
+    //   * `gdn_qkv`/`gdn_z` are the **fixture's** f32 projections: written in
+    //     `qkv` and read by the cast that fills `gdn_conv_in`/`gdn_gate` in
+    //     `conv`. The loaded path never touches them, so their window is the
+    //     fixture's and the pair is 268 MB of the reclaim,
+    //   * `gdn_normed_f32` is not a fixture buffer at all (its declaration says
+    //     it is): it is the **attention block's K/V norm scratch**, written and
+    //     read inside `conv` on both the k and v paths.
+    // `gdn_gate` stays `[.qkv, .core]` because the loaded path writes it from
+    // `proj_z` in `qkv` while the fixture writes it in `conv`, and `gdn_core`
+    // stays to `.out` because the recurrent form hands it to `out_proj`.
+    // `gdn_stage_bf16` is two phases (`in_proj_b`/`a` then `out_proj`) and keeps
+    // the block's span.
+    //
+    // **The attention and indexer buffers keep `[.qkv, .out]`, deliberately.**
+    // Their chain is the same shape and worth a further ~88 MB, but three of
+    // them are shared with paths this lane did not walk end to end:
+    // `attn_out_f32` is the q-norm's destination on the loaded path *and* the
+    // fixture's f32 attention product, and `gathered_key`/`gathered_value`/
+    // `gather_index`/`selection_mask` are live only in `attendByBatch`, the
+    // pre-`attn_prefill_rows` loop `model.tiny_check` still runs. 88 MB is
+    // ~0.3 ms of wall by this campaign's own 0.009 ms-a-fetch figure; it is not
+    // worth a claim this lane cannot prove from the launches.
+    .{ .first = .qkv, .last = .conv }, // gdn_qkv
+    .{ .first = .qkv, .last = .conv }, // gdn_z
+    .{ .first = .qkv, .last = .conv }, // gdn_a
+    .{ .first = .qkv, .last = .conv }, // gdn_b
+    .{ .first = .conv, .last = .core }, // gdn_beta
+    .{ .first = .conv, .last = .core }, // gdn_decay
+    .{ .first = .qkv, .last = .conv }, // gdn_conv_in
+    .{ .first = .conv, .last = .conv }, // gdn_conv_out
+    .{ .first = .conv, .last = .core }, // gdn_query
+    .{ .first = .conv, .last = .core }, // gdn_key
+    .{ .first = .conv, .last = .core }, // gdn_value
+    .{ .first = .core, .last = .out }, // gdn_core
+    .{ .first = .qkv, .last = .core }, // gdn_gate
+    .{ .first = .core, .last = .out }, // gdn_normed
+    .{ .first = .conv, .last = .conv }, // gdn_normed_f32
     // **Two phases, not one.** This buffer is the bf16 staging of the GDN
     // block's loaded products: `in_proj_b`/`in_proj_a` write it in `.qkv` (a row
     // per token, widened to f32 immediately) and `out_proj` writes it again in
@@ -1044,12 +1080,12 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     // turned on** (`alias_lifetimes`), i.e. -2,752,962,560 B at this chunk and
     // -1,088,978,944 B at the shipped 4,096-token walk; the sum this region used
     // to be is what the test beside this one prints.
-    try std.testing.expectEqual(@as(u64, 7_198_969_856), arena);
+    try std.testing.expectEqual(@as(u64, 6_649_516_032), arena);
     // Pinned exactly rather than bounded: the pair must fit the
     // 10,283,792,640 B the load's own terms leave, and it does with
     // 2,905,794,816 B to spare - a change that spends that margin should have
     // to say so here, not inside a loose bound.
-    try std.testing.expectEqual(@as(u64, 7_377_997_824), pair);
+    try std.testing.expectEqual(@as(u64, 6_828_544_000), pair);
     try std.testing.expect(pair <= 10_283_792_640);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);

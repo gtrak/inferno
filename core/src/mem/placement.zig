@@ -1015,8 +1015,10 @@ pub fn chunkForRoom(
 /// pinned (0 = no pin).
 ///
 /// **The forward arena is sized by this, not by the chunk.** The arena's
-/// per-token term is ~570 KB, so it is 9.93 GB at a 16,384-token chunk and 2.92 GB
-/// at a 4,096-token walk; it is live for exactly as many tokens as one walk of
+/// per-token term is ~401 KB with the GDN chain claimed (~570 KB un-aliased, 434
+/// KB with the packer alone), so it is 6.65 GB at a 16,384-token chunk and
+/// 1.74 GB at a 4,096-token walk; it is live for exactly as many tokens as one
+/// walk of
 /// the layer stack covers, and walking the chunk in micro-batches sizes it to the
 /// walk (`DESIGN-layer-split.md` §6, PLAN v2 item 2). Everything the chunk
 /// *means* is unchanged, because the KV append, the mRoPE row and the GDN
@@ -3842,10 +3844,10 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
         // planes per quantised operand, and an arm is chosen at run time, so a
         // buffer sized for the arm a run did *not* select cannot hold the one it
         // did. `terms == 1` writes the same bytes into the same addresses.
-        .{ .walk = chunk, .arena = 7_198_969_856 },
-        .{ .walk = 8_192, .arena = 3_649_998_848 },
-        .{ .walk = 4_096, .arena = 1_875_513_344 },
-        .{ .walk = 2_752, .arena = 1_293_258_752 },
+        .{ .walk = chunk, .arena = 6_649_516_032 },
+        .{ .walk = 8_192, .arena = 3_375_271_936 },
+        .{ .walk = 4_096, .arena = 1_738_149_888 },
+        .{ .walk = 2_752, .arena = 1_200_967_680 },
     };
     for (arms) |arm| {
         try std.testing.expectEqual(arm.walk, try microBatchFor(chunk, arm.walk));
@@ -3859,8 +3861,8 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     // actually buys.
     const whole = arms[0].arena;
     try std.testing.expect(whole / arms[2].arena >= 3);
-    try std.testing.expect((whole - arms[2].arena) > 5_300_000_000);
-    try std.testing.expect((whole - arms[3].arena) > 5_900_000_000);
+    try std.testing.expect((whole - arms[2].arena) > 4_900_000_000);
+    try std.testing.expect((whole - arms[3].arena) > 5_400_000_000);
     // **The slope no longer falls with the walk, and that is the packed shape's
     // property, not a regression.** Un-aliased it was 925,696 B/token at 1,024
     // against 569,344 at 4,096, because the fixed part (the logits window, the
@@ -3869,9 +3871,9 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     // `~97-100 MB once + 434,176 B/token` from 448 tokens up: the slope is the
     // block's own scratch and the constant is everything the block does not
     // touch.
-    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 1_024));
-    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 4_096));
-    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 448));
+    try std.testing.expectEqual(@as(u64, 401_408), forwardPerToken(layout, 1_024));
+    try std.testing.expectEqual(@as(u64, 401_408), forwardPerToken(layout, 4_096));
+    try std.testing.expectEqual(@as(u64, 401_408), forwardPerToken(layout, 448));
 
     // **The walk rules.** A request wider than the chunk walks the chunk (no
     // window cost), and a walk below the head's logits window is refused by name
@@ -4942,19 +4944,18 @@ test "a plan at reserve 0 is the pre-reserve plan byte for byte" {
     try std.testing.expectEqual(card, zeroed.capacityBytes());
     // **The forward arena's packing moved the chunk, and these are the packed
     // numbers.** The un-aliased plan answered 963 tokens of chunk with the same
-    // 120 slabs hot and `state_bytes` 7,146,676,224; the packed region is
-    // 1,088,978,944 B smaller at the same walk, and the room it gives back is
-    // spent on the chunk first (963 -> **1,017**, `micro_batch_tokens` with it,
-    // and `state_bytes` 7,146,676,224 -> 7,133,192,192 while `device_bytes`
-    // falls 15,550,216,928 -> 15,536,732,896 because 3,400,000,000 B of the
-    // reclaimed arena went into the chunk instead). The reserve no longer moves
-    // the chunk because `vram_reserve_default_mib` is 0, so `defaulted` and
-    // `zeroed` agree on every field, which is the no-op this test is about.
+    // 120 slabs hot and `state_bytes` 7,146,676,224. Packing (-1,088,978,944 B
+    // at the walk) then the GDN chain (-137,363,456 B) give the room back, and
+    // the chunk takes it first: 963 -> 1,017 -> **1,023** tokens, with
+    // `micro_batch_tokens` following and `state_bytes` 7,146,676,224 ->
+    // 7,132,942,336. The reserve no longer moves the chunk because
+    // `vram_reserve_default_mib` is 0, so `defaulted` and `zeroed` agree on
+    // every field, which is the no-op this test is about.
     try std.testing.expectEqual(@as(u32, 120), zeroed.hot_slab_count);
-    try std.testing.expectEqual(@as(u32, 1_017), zeroed.chunk_tokens);
-    try std.testing.expectEqual(@as(u32, 1_017), zeroed.chunk_tokens_fitting);
-    try std.testing.expectEqual(@as(u32, 1_017), zeroed.micro_batch_tokens);
-    try std.testing.expectEqual(@as(u64, 7_133_192_192), zeroed.state_bytes);
-    try std.testing.expectEqual(@as(u64, 177_721_344), zeroed.workspace_bytes);
-    try std.testing.expectEqual(@as(u64, 15_536_732_896), zeroed.device_bytes);
+    try std.testing.expectEqual(@as(u32, 1_023), zeroed.chunk_tokens);
+    try std.testing.expectEqual(@as(u32, 1_023), zeroed.chunk_tokens_fitting);
+    try std.testing.expectEqual(@as(u32, 1_023), zeroed.micro_batch_tokens);
+    try std.testing.expectEqual(@as(u64, 7_132_942_336), zeroed.state_bytes);
+    try std.testing.expectEqual(@as(u64, 178_843_648), zeroed.workspace_bytes);
+    try std.testing.expectEqual(@as(u64, 15_536_483_040), zeroed.device_bytes);
 }
