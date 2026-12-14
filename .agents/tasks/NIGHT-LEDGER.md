@@ -1365,3 +1365,78 @@ iteration), a new concept rather than a table edit, and at 0.009 ms of wall a fe
 **For the MoE lane, not built here:** `moe_expert_out` is `[top_k][walk_tokens][hidden]` f32 = 419.4 MB at the 4,096-token walk and it is
 per-token only because the combine runs after every gather tile. Tile-scoping it to `moe_tile_tokens` (2,048) is **−209.7 MB**, arithmetic-
 neutral, and belongs with the work that is inside that loop anyway (the 0.757 ms/token against 0.2071 in the isolated GEMM).
+
+## Shipped: the routed experts run the two-term FP4 block-scaled MMA by default — **−578.6 ms (−6.35 %, 1,920 t/s) and KLD *better***, 0.05552 → 0.05490 (2026-12-14)
+
+**It is not a quality trade; it is better on both axes.** The rung was held closed all campaign on two
+objections - that FP4 costs accuracy, and that its launch structure eats its kernel win. Neither survives
+measurement on the shipped shape (chunk 16,384 / walk 4,096 / split `17/11/9/11` / `mass`, 6 samples + 12
+warm-ups, `INFERNO_MICRO_BATCH=4096`):
+
+| arm | wall | t/s | KLD mean | ln(PPL/base) | top-1 |
+|---|---:|---:|---:|---:|---:|
+| control, dequant-HMMA (`bf16`) | **9,109.838 ms** (p10 9,108.270 / p90 9,110.535) | 1,798 | **0.05552** | 0.00512 | 92.20 % |
+| **fp4x2, `INFERNO_EXPERT_MMA=fp4x2`** | **8,531.235 ms** (8,529.540 / 8,538.362) | **1,920** | **0.05490** | **0.00465** | — |
+| **fp4x2 as the default, committed tree** | **8,530.377 ms** (8,529.829 / 8,532.214) | 1,920 | — | — | — |
+
+The control reproduces the recorded 9,110.7 to **0.01 %** and the recorded KLD **digit for digit (0.05552,
+ln PPL 0.00512)**, so both deltas are attributable (rules 16, 17). **The reassociation improved the KLD by
+0.00062** - we were paying 578 ms of wall for precision the model did not need, because two FP4 activation
+terms approximate the routed product more accurately than one bf16 rounding of it does. The margin to the
+0.05568 bar moves **0.00016 → 0.00078**, which re-opens per-layer precision (the audit's last untested
+specificity axis) after a night of being blocked on 0.00016. `tools/qualitygate --chunks 100 --kld-t 512`
+both arms, same base, no `--context`, `INFERNO_SHARD_LOAD=1`.
+
+Digests: **not taken for this arm and not a gate here** - the arithmetic changed, so rule 20's KLD is the
+gate, and rule 19 keeps the digests as a diagnostic of a bug rather than a veto on a faster kernel. The
+`fp4x2` kernel is byte-identical to the `bf16` one *given the same activation* (`8405546`); what moved the
+output is the activation's precision, and that is what the KLD above prices.
+
+### The family, decomposed, on the same forward (rank 0, 8,192 tokens, `INFERNO_LAYER_FAMILY=1`)
+
+| | launches | ms | launches | ms |
+|---|---:|---:|---|---:|
+| `moe_grouped_dequant_hmma_pair` | 459 | 386.33 | `moe_quantize_gathered_f32` | 473 / 49.59 |
+| `moe_grouped_dequant_hmma` (down) | 459 | 170.27 | `moe_grouped_gemm_inplace_pair` | 473 / 209.37 |
+| `model_moe_combine` | 34 | 40.10 | `moe_grouped_gemm_inplace` (down) | 473 / 98.16 |
+| **routed total** | | **596.70** | **routed total** | **397.25 (−33.4 %)** |
+
+GEMM only: **556.6 → 307.5 ms (−44.7 %)**; the per-gathered-row quantiser the rung needs costs 49.6 ms, a
+quarter of the 199.5 ms the family saves. Σ device over four ranks **8,252.3 → 7,714.9 ms** a forward, and the
+wall takes **0.54 of it** (578.6 of 1,075) - the pipeline's overlap factor, as the makespan model predicts.
+
+### Two corrections this lane measured, both about the *instrument*
+
+1. **`moe_ms` is 96 % route readback, and the "MoE is 65 % of Σ" reading was that readback counted twice.**
+   Rank 0's timed forward: `moe 3,764.34` of which **`route readback 3,603.88` → MoE work 160.46 ms**, against
+   `attn 1,858.44` and `rest 511.96`. The readback is a `cuStreamSynchronize` inside the MoE lap that waits on
+   *the layer's own* GDN/QSA/hyper device time, which those laps already contain. Per device time, MoE is
+   **26.2 % of Σ** (routed 3,478.6 + router 305.9 + shared 317.6 of 16,504.6), behind GDN (24.6 %) and the
+   attention band (25.1 %) and ahead of hyper read (17.8 %). There is no order-of-magnitude term in this
+   forward; the four are within 8 points of each other.
+2. **There is no launch-gap term in this tree.** Rank 0's `device_ms` is **3,032.40 of a 3,102.93 ms forward
+   (97.7 % device-resident)**. The +503 ms/+118 µs-a-launch penalty that refused this rung in `684` was a
+   property of the fetch-paced pipeline of that era, not of the launch count: at three launches an entry the
+   rung now *wins*, and the extra 14 launches a layer cost nothing measurable.
+
+### The bucket inventory the next lane inherits (fp4x2 shipped, rank 0, 8,192 tokens)
+
+Geometry of one entry (measured off `planGroupedSchedule` against the family's launch counts): a layer routes
+~135 distinct experts a slice (**92-449 by depth** - `experts=` on the `layer cost` rows), `capacity` 10
+experts a batch, ~300 rows an expert, **one entry per (batch, gather tile) is one (10-expert batch, whole row
+span)** = 100 tile-map slots; grid `(n_cols/128, tiles)` of 128-thread blocks = 1,000 (`pair`) and 2,000
+(`down`) blocks a launch. Registers/shared are the priced constants: **72 regs, 45,056 B dynamic shared, 2
+blocks a SM** (`dequant_shared_bytes`; rule 37 is satisfied and is why the tile is one stage), i.e. 8 warps of
+48 = 16.7 % occupancy. Achieved rate: pair **24.9 TF**, down **28.2 TF**, against this part's 55.73 TF
+`m16n8k16` ceiling - **45-51 %**, and `expert-tile-decomposition.md` prices the ceiling of that shape at
+**44.4 TF** (63 % of the block is MMA issue and 0.417 ms of it is shared-memory latency no single term owns).
+So the shipped bf16 path had **1.59x** left in it and the rung just took 1.8x of that in one commit.
+
+What is left, in the order this lane would rank it: (1) the **quantiser**, 49.59 ms of the 397.25 = 12.5 %,
+one launch an entry over *gathered* rows - 10x redundant per token, and `expert_fused.cpp` shows the
+competitor's shape (quantise **token rows once**, index A fragments by token row); (2) the **entry count**,
+13.5 a layer on rank 0 but **33-42 on ranks 1-3** where the route is wider and each entry is 2-2.5x cheaper
+(0.39 against 0.84 ms), so the launch *unit* is still batch-of-10 while the work per entry varies 2.5x with
+depth - a per-layer entry width, not a global one; (3) their **device-side plan** (`plan_blocks_kernel` +
+`rebase` + `plan`, one 1-block kernel each, so a whole layer is 5 launches: gu, rebase+plan+quantise, down),
+which is the same unit the audit's rule-35 axis names.

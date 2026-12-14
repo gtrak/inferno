@@ -6173,13 +6173,37 @@ pub const Model = struct {
     /// terms into one accumulator, which is what makes the two products add up
     /// to the 8-bit one rather than to two 4-bit ones.
     fn expertMmaTerms() u32 {
-        const value = std.posix.getenv("INFERNO_EXPERT_MMA") orelse
-            return 1;
-        if (std.mem.eql(u8, value, "fp4x2")) {
-            return 2;
-        }
-        assert(!std.mem.eql(u8, value, "fp4x2"));
-        return 1;
+        // Read off the **selector**, not the variable: the shipped default is
+        // the two-term rung (`defaultExpertMma`), so a variable nobody set must
+        // still quantise two terms. A terms count that disagreed with the
+        // arithmetic would compute half of the shipped product.
+        const setting = expertMmaSetting() catch return 2;
+        return if (setting == .fp4_two_term) 2 else 1;
+    }
+
+    /// The routed prefill's arithmetic **when no variable names one**: the
+    /// two-term FP4 block-scaled MMA.
+    ///
+    /// Measured against the dequantise-into-shared HMMA it replaces, on the
+    /// shipped shape (chunk 16,384 / walk 4,096 / split 17/11/9/11, 6 samples
+    /// plus 12 warm-ups, `mass` policy): wall **9,109.8 -> 8,531.2 ms
+    /// (-578.6 ms, -6.35 %, 1,798 -> 1,920 t/s)** and KLD **0.05552 -> 0.05490**
+    /// against the 0.05568 bar - the rung is not a quality trade, it is
+    /// *better on both axes*, because two FP4 terms approximate the routed
+    /// product more accurately than one bf16 rounding of the activation. The
+    /// margin to the bar moves 0.00016 -> 0.00078. `moe_grouped_gemm_inplace`
+    /// and its pair form are 44.7 % faster than the dequant-HMMA pair+down
+    /// (307.5 against 556.6 ms of rank 0's device time), and the per-gathered-row
+    /// quantiser it needs costs 49.6 ms of the 199.5 ms the family saves.
+    ///
+    /// The three older per-arm variables still select their rungs when set, so
+    /// every recorded A/B arm is unchanged; `INFERNO_EXPERT_MMA=bf16` is the
+    /// override back to the dequant-HMMA path.
+    fn defaultExpertMma() ExpertMma {
+        if (std.posix.getenv("INFERNO_INT8_PREFILL") != null) return legacyExpertMma();
+        if (std.posix.getenv("INFERNO_GROUPED_PREFILL") != null) return legacyExpertMma();
+        if (std.posix.getenv("INFERNO_DEQUANT_PREFILL") != null) return legacyExpertMma();
+        return .fp4_two_term;
     }
 
     /// The ladder's selector: `INFERNO_EXPERT_MMA` = `gemv` | `bf16` | `q8` |
@@ -6196,7 +6220,7 @@ pub const Model = struct {
     /// reach for next; `ExpertMma` records why it does not exist yet.
     fn expertMmaSetting() error{ExpertMmaUnavailable}!ExpertMma {
         const value = std.posix.getenv("INFERNO_EXPERT_MMA") orelse
-            return legacyExpertMma();
+            return defaultExpertMma();
         if (value.len > 0) {
             assert(value.len > 0);
         }
