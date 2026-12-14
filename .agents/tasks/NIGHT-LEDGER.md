@@ -1723,3 +1723,64 @@ are therefore diagnostics, not a gate. A lane that gates against `3817c4a7752d91
 | byte gate | `base --dump a; batch --dump b; cmp a b` | identical, 167,772,160 words |
 | model digest | `cargo test --release --test real_determinism` on `dd25229` **and** on `7370190`'s kernels | `5615d2b8a42c59f4` both |
 | wall | `INFERNO_MICRO_BATCH=4096 tools/longwall.sh gdn-scales` | **8,117.337 ms**, p10 8,115.969 / p90 8,117.856, 2,018 t/s |
+
+## The other two named regions are measured and **not** the same shape of problem: hyper read's traffic is already 1.07x, and the indexer's is a reduction, not a multiplier (2026-12-14)
+
+Both were re-priced with `ncu` on their own instruments rather than ablated again, and both come back negative
+for reasons different from the GDN tile's. Recorded so the next lane does not spend a night on either.
+
+### hyper read — **the "addresses" term does not exist as a resource**, and its traffic is 1.07x
+
+`tools/bench/hyper_phases.cu` re-timed at **7.664 ms** a 4,096-token launch (recorded 7.670, 0.1 %), and its
+ablation still reads `no weight prefetch` **1.870 ms (23.7 %)** with `weight prefetch, hot address` **0.888 ms
+(11.3 %)** — which reads as "the address arithmetic is worth 11.6 % of the region", and that reading is wrong.
+On the shipped kernel at the same launch:
+
+| counter | value |
+|---|---:|
+| `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum` | 130,744,320 = **4.184 GB** moved |
+| weight slab + activation, required at this launch | 3.356 GB + 0.545 GB = **3.901 GB** → **1.07x** |
+| `lts__t_sector_hit_rate` / `lts__throughput` / `dram__throughput` | 83.62 % / **21.5 %** / 16.7 % |
+| **`sm__throughput` = `sm__pipe_tensor_cycles_active`** | **26.4 %** — and it is the highest counter on the box |
+| `smsp__inst_executed_pipe_alu` / `pipe_lsu` | **4.08 %** / 5.92 % |
+| shared-load bank conflicts | 215.0M on 286.4M wavefronts (0.75 a wavefront) |
+
+So **nothing is above 27 % of any pipe**, the ALU — where address arithmetic lives — is at **4 %**, and the
+global traffic is within 7 % of what the kernel must move. The `hot address` arm's 0.888 ms is a *broadcast*
+artifact, not an address cost: it replaces 256 blocks' streaming of a 13.107 MB working set with one hot line,
+which is why the same arm on the GDN tile also went *faster* while its ALU was provably idle. **The -400…-550 ms
+prediction for hyper read is withdrawn on this evidence.** What is left in the region is the `1/M` amplification
+its own roofline names (13.107 MB staged per 16-token block, 256 blocks a launch = 256x), and `hm_tokens`
+16 -> 32 is already refuted at +22.7 % with the second resident block lost (rule 37).
+
+### indexer — reuse is refuted at every factor and **43 % is the reduction chain**
+
+`tools/bench/indexer_scores_shape.cu` (its own arms, all byte-identical to the shipped kernel, nothing re-run
+here beyond the suite):
+
+| arm | ms | vs shipped 2.657 |
+|---|---:|---:|
+| shipped | 2.657 | — |
+| key hoisted across heads | 2.965 | +11.6 % |
+| 2 / 4 / 8 / 16 rows a CTA | 2.764 / 2.711 / **2.659** / 2.806 | +4.0 / +2.0 / +0.1 / +5.6 % |
+| 4 rows, key from one address | 2.734 | +2.9 % |
+| **4 rows, reduction removed** | **1.516** | **-42.9 %** |
+
+Every key-reuse arm loses or ties, and reading the key from one address buys nothing — so the region is not a
+bandwidth or multiplier problem at all. **1.141 ms of 2.657 (43 %) is the FFMA reduction**, at 1.62 TF = 7 % of
+the 23.3 TF f32 FFMA peak and 2.9 % of the bf16 tensor ceiling. That is a *mechanism* change (a different
+reduction, or the tensor cores on the dot), not a kernel tweak, and it is the class rule 39 says to replace
+rather than hill-climb.
+
+### What the three regions together now say
+
+| region | Σ device | verdict | where the time is |
+|---|---:|---|---|
+| **GDN projections** | 2,131.3 (13.5 %) | **-25.4 % banked**, wall **-413 ms** | was 2.00x bytes; now 13.42 GB of data reads at a 64x64 tile, L2 65 %, top resource 66 % |
+| hyper read | 2,944.1 (18.7 %) | finished: traffic 1.07x, ALU 4 %, top pipe 26 % | `1/M`, and the tile axis is closed by occupancy |
+| indexer | 2,189.7 (13.9 %) | finished: reuse refuted, 43 % reduction | a different reduction mechanism, not a kernel |
+
+**The lesson worth carrying: two of the three look like "memory traffic" from an ablation and only one of them
+is.** The GDN tile had an 8x sector-granularity waste hiding in a stream the ablation could not see (a `4 B`
+scale per 320 B row); hyper had 1.07x traffic and a broadcast artifact that read as an address cost; the
+indexer had no multiplier at all. The instrument that separates them is `ncu`, which works here now.
