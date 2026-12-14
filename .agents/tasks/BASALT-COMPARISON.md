@@ -99,3 +99,34 @@ the split, per-row attention, fp4x2, the arena reclaim and every kernel fix, so 
   GDN 2.1×, indexer 1.8× — see the table above, still real and arithmetic-certain);
 - if our steady state decays well above 250, the lever is **cross-chunk overlap**, worth up to 1.7× with no kernel
   change at all.
+
+## The 232k curve (fresh tokens): 591 t/s — and the 2,117 we quote is a warm-repeat number
+
+Measured with `--scenario curve` (new tokens every chunk, walked from an empty context), walk 4,096:
+
+| chunk | chunks | ms | µs/token | t/s |
+|---:|---:|---:|---:|---:|
+| 8,192 | 29 | 393,006 | **1,690** | **591** |
+| 512 (walk 1,024) | 454 | 343,750 | 1,479 | 587 |
+
+Per-chunk decay at 8,192: chunk 1 (cold) **23,414 ms**; chunk 2 **1,217 µs/token**; chunk 28 **1,964 µs/token**.
+
+**Chunk size is not the term.** A 16× range in chunk (512 → 8,192) moves the average by 0.7 % (587 → 591). An earlier claim
+that chunk size was worth 2.6–3.4× was wrong and is withdrawn.
+
+**The 3.6× is between the two scenarios, not between configurations.** `--scenario forward` (the wall arm) calls
+`forward_ids(&self.ids)` with **the same ids on every sample** (`host/src/bin/perfbench.rs`), so samples 2–6 repeat a
+warm expert pool and fetch 36–230 slabs. The curve feeds fresh tokens and fetches cold.
+
+```
+warm repeat   (wall arm, same ids x6)      472 us/token   2,117 t/s
+fresh tokens  (curve, new ids per chunk)  1,690 us/token     591 t/s
+                                                        -> 72 % of the long-read wall
+```
+
+So the headline 2,117 t/s is the engine's rate on a chunk it has already seen. **591 t/s on fresh tokens is the
+product number**, and 72 % of the long-read wall is expert-residency cost. That is the same mechanism basalt built
+`--expert-cache auto`, the 256/384-slot prefetch ring and `--pool-workers` for.
+
+**Also found:** pinning `INFERNO_CHUNK_TOKENS=16384` on the curve crashes the forward with `stage_timeout`
+(rank 1/2/3 `inferno_model_forward_loaded: Kernel`, `host/src/bin/perfbench.rs:618`). Open defect.
