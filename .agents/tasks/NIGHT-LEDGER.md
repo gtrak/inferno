@@ -1444,6 +1444,135 @@ competitor's shape (quantise **token rows once**, index A fragments by token row
 depth - a per-layer entry width, not a global one; (3) their **device-side plan** (`plan_blocks_kernel` +
 `rebase` + `plan`, one 1-block kernel each, so a whole layer is 5 launches: gu, rebase+plan+quantise, down),
 which is the same unit the audit's rule-35 axis names.
+## The `moe` lap, reconciled **per rank**: 94 % of it is one stream synchronisation, the device is **99.5 % busy inside it**, and the only removable term is 1,017 ms of kernels on the max rank (2026-12-14)
+**The question, and the two branches it decides between.** Rank 0's `moe` is 3,502.7 ms of a 5,908.4 ms
+forward and its own kernels are 1,016.8 of that, so 71 % of the lap is outside every kernel timer. Either
+that gap is **device work nobody measured** (operand staging, the MMA gather, a wait on the quantise ring) -
+worth up to 2,485 ms of wall at leverage 1 - or the lap's timer **spans the host's own loop** and the gap is
+the device executing *other families'* kernels while the host is parked. The two branches have opposite
+consequences: one is a 2,300+ t/s build, the other is "do not build anything".
+**Verdict: the second.** `moe_ms` is a host wall clock around a region that contains a
+`cuStreamSynchronize`, and that sync is **93.8 % of the four ranks' `moe` sum**. During it the device is not
+idle: it is **99.5 % occupied** (two independent instruments, below). There is no unmeasured device work in
+the moe region and no 2,485 ms to recover; the recoverable term is the moe kernels themselves, **1,016.8 ms
+on rank 0 = 11.9 % of the wall**.
+### The table (shipped tree `fa4a563`, chunk 16,384 / walk 4,096 / split `17/11/9/11` / 262,144 / `mass`, timed forward, `INFERNO_LAYER_COST=1`)
+| rank | layers | **moe lap** | route readback | copy (a copy) | **wait** | moe work (host issue) | host blocked, *all* sites | wall |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 17 | **3,502.7** | **3,336.8** (95.3 %) | 2 us | 3,336.8 | 165.9 | 3,418.3 | 5,908.4 |
+| 1 | 11 | 2,171.5 | 1,981.7 (91.3 %) | 2 us | 1,981.7 | 189.8 | 2,048.2 | 6,826.1 |
+| 2 | 9 | 1,901.8 | 1,798.2 (94.6 %) | 2 us | 1,798.2 | 103.6 | 1,865.5 | 7,575.5 |
+| 3 | 11 | 2,202.5 | 2,056.6 (93.4 %) | 2 us | 2,056.6 | 145.9 | 2,137.9 | 8,504.5 |
+| **Σ** | 48 | **9,778.5** | **9,173.3** (93.8 %) | 192 copies | 9,173.3 | 605.2 | 9,469.9 | cluster **8,530.4** |
+
+`route readback` is `CopySite.route_ids`: a 160 KiB D2H issued on the compute stream, then
+`cuStreamSynchronize` on that same stream (`hw/staging.zig:228-234`, `state.zig:1715-1741`). The transfer is
+**2 us a layer-slice**; the wait is **49,070 us**. The `host blocked, all sites` column is every host barrier
+in the whole forward (7 copy sites), so the moe lap is **96.9 % of all host parking in the forward**. The next
+largest site on rank 0 is `finite_mask_read` at **59.5 ms** a forward (four 14.9 ms waits, one a slice), then
+`embedding_rows` **11.7 ms**, `grouped_schedule` 4.4, `route_pairs` 3.5, `positions` 2.7 - **2.4 % of the
+parking between them**. There is no second hidden wait to find: the instrument that enumerates host barriers
+already enumerates all of them, and the biggest one after the readback is 56x smaller.
+
+### Why `moe − kernels` is not a residual: the kernels are *inside* the wait
+
+The subtraction that produced the 2,747 ms treats two things as disjoint that are not. The readback is queued
+**after** the router and top-k and returns when the device reaches that marker, so the work it waits on is
+everything queued since the previous marker: **the previous layer-slice's own moe kernels** (shared expert,
+gather, both GEMMs, combine) *plus* this slice's dense block *plus* this slice's router. Measured per
+layer-slice on rank 0 (recorded forward, 8,192 tokens): device **83.3 ms**, host **83.8 ms** of which
+**35.1 active and 48.7 parked**. The device is the constraint, the host runs ahead by the difference, and the
+parking is that deficit. So a moe kernel is charged to the *next* lap's readback, and per rank:
+```
+moe lap 3,502.7  =  readback wait 3,336.8  +  host issue 165.9
+readback wait    =  device work drained inside it: moe kernels 1,016.8 + dense families
+```
+The 2,485 ms residual at the shipped state (and the 2,747 quoted from the pre-`fp4x2` 3,764 ms lap) is the
+readback with the moe kernels subtracted from it while they are *part* of it. Same error as the 3,764 itself:
+the ledger's own footer has printed `moe X of which route readback Y -> moe work Z` since `6673b8b`.
+
+### The device was executing: three instruments, one answer
+
+| rank | device time, all families, recorded forward (8,192 tok) | layer lap | **device / lap** | device / lap at the shipped 16,384-token shape (x2) |
+|---:|---:|---:|---:|---:|
+| 0 | 2,832.8 | 2,850.3 | **99.4 %** | 98.5 % |
+| 1 | 1,705.3 | 1,666.7 | 102.3 % | 98.4 % |
+| 2 | 1,406.0 | 1,363.6 | 103.1 % | 100.1 % |
+| 3 | 1,770.8 | 1,696.2 | 104.4 % | 100.3 % |
+
+The `x2` on the last column is the one extrapolation in this note: the family arm recorded an 8,192-token
+forward (34 router launches) and the shipped chunk is 16,384 tokens over four 4,096-token slices, i.e. **twice
+the launches at half the rows each**, so a launch's fixed cost is *not* halved and x2 is a **lower bound** on
+the chunk's kernel time. Everything else below is measured, not scaled.
+
+1. **CUDA event pairs inside the region** (`INFERNO_LAYER_FAMILY=1`, coverage 3,993 of 3,993 launches, 0
+dropped, 0 untimed): device time sums to the layer lap on every rank. Above 100 % is the event pair's own
+cost (1-2 us a launch) and the carry-over of a queue that is still draining from the previous forward -
+both point the same way, that the host is *behind* nothing and the device is saturated.
+2. **NVML, entirely independent**: rank 0's `gpu_busy_seconds` **5.8777 s** against a forward wall of
+**5.9084 s** = **99.5 %** (ledger entry for `fa4a563`). The 212 ms between that and the event sum is
+inter-kernel waterfall on one stream, which is why the event sum is a lower bound.
+3. **The cycle arithmetic**: 83.3 ms of device time a layer-slice against an 83.8 ms host cycle. If the
+device had slack, the readback would return without parking; it parks **58 % of every cycle**.
+
+So the parked 9,173 ms of Σ is device-busy time. It is overlap, not cost, and no staging change can remove
+a millisecond of it.
+
+### The named device consumers of the moe region, priced (ms a 16,384-token forward, x2 the recorded 8,192-token forward)
+
+| kernel | rank 0 | rank 1 | rank 2 | rank 3 | role |
+|---|---:|---:|---:|---:|---|
+| `moe_grouped_gemm_inplace_pair` | **418.7** | 350.6 | 322.3 | 340.3 | gate+up, `OMMA.SF` fp4x2, silu-quantise in the epilogue |
+| `moe_grouped_gemm_inplace` (down) | **196.3** | 145.5 | 127.1 | 144.4 | down, same MMA |
+| `moe_dense_f32_gemm` | 100.5 | 62.7 | 53.2 | 64.6 | router logits |
+| `moe_quantize_gathered_f32` | 99.2 | 80.1 | 70.6 | 88.2 | A quantise, **per gathered row** (10x redundant a token) |
+| `model_moe_combine` | 80.3 | 51.5 | 42.3 | 51.6 | combine |
+| `gemv_q8_rows_mma32_staged_f32x` | 87.7 | 55.1 | 47.0 | 56.4 | shared expert's two GEMMs |
+| `gemv_q8_quantize_rows_f32` (shared) | 21.7 | 35.9 | 11.6 | 14.0 | shared quantise |
+| `moe_router_topk` | 8.6 | 5.5 | 4.6 | 5.6 | top-k |
+| `moe_silu_mul` | 3.8 | 2.4 | 2.0 | 2.5 | shared silu |
+| **moe total** | **1,016.8** | 789.2 | 680.7 | 767.6 | **Σ 3,254.3** |
+
+Rank 0's moe **kernels** are **18.0 % of its own device time**, 17.2 % of its own forward and **11.9 % of
+the cluster wall** - not 65 %, and not 73 %. The other 82 % of that rank's device is GDN **1,482 (26.2 %)**, hyper read
+**1,044 (18.4 %)**, indexer **612 (10.8 %)**, PLE **579 (10.2 %)**, QSA projections **406 (7.2 %)**, QSA
+attention **378 (6.7 %)**: four families within 9 points of each other, as `684` said. GDN alone is **1.46x
+the whole moe family** on the max rank.
+
+### The next lever, and the leverage that prices it
+
+**Do not build against staging.** The device is saturated on all four ranks, so the levers are orderings of
+device work, and there are exactly three on the board:
+
+1. **The moe kernels on rank 0, 1,016.8 ms.** `inplace_pair` is 41 % of them and is staging-bound at 24.9 TF
+   against a 44.4 TF ceiling for its shape (72 regs / 45,056 B smem / 2 blocks an SM, rule 37 closed). The
+   cheapest term inside it is not the MMA: the **quantiser** is 99.2 ms at 10x redundancy a token, and the
+   previous section already prices it (49.6 of 397.3 at the 8,192 walk = 12.5 % of the family).
+2. **The dense block on rank 0, 4,649 ms** (the other 82 %) - GDN 1,482 is the largest family in the engine
+   and is 1.46x the whole moe family.
+3. **Ranks 2 and 3 idle 4,704 and 4,924 ms** in the one-slot hop ring: 58 % of rank 3's forward the device
+   does nothing at all. That is a scheduling unit (hop depth), not a kernel, and it is the one place the
+   makespan model's `max` term is idle rather than the sum.
+
+**Leverage, stated because two different ones are in play.** For a change confined to **rank 0** the wall
+moves 1:1 with rank 0's device time (wall = 4x stage 0 + stage 1 + 2 + 3; rank 0 is `max` at 1,438 ms a slice
+against 866 / 702 / 883, so 4 x ds0 = d(total)). For a change that cuts **all four ranks' Σ device** by the same
+amount the wall takes **0.54** of it, which is what the `fp4x2` arm measured (578.6 of 1,075) and is the right
+number for a *dense* lever. Pricing a rank-0 kernel change at 0.54 understates it by 1.85x.
+
+### Provenance, and what this lane did not do
+
+**No code change, no arm, no GPU.** Every number above is read from the two arms that already exist on
+`fa4a563`: the shipped wall (`/tmp/longwall-moe-ship-fp4x2.log`, median **8,530.377 ms**, p10 8,529.829 /
+p90 8,532.214 - identical to the ledger's quoted 8,530.3768, rank 0 cold fetches **36**, KLD **0.05490**) and
+the family arm (`/tmp/longwall-moe-fp4x2.log`, median **8,531.235 ms**, +0.01 %). Both ran the
+`INFERNO_LAYER_COST=1` table to **6,552 rows**, which is the row count that says the shape is the quoted one.
+So the control reproduces by identity and a confirming arm would have been ritual (rule 12 is about voids,
+not about re-measuring a tree nobody edited). The instrumentation the brief asked for **already exists** -
+`moe_ms`, `route_ms`, the `host thread` copy/wait split, the seven-site barrier table and the 12-family event
+table - and the one number it did not print, device-busy *per rank*, is a two-line join of the family table to
+the layer lap, computed here rather than built. Had the answer been hypothesis 1 the instrument would have
+been worth building; it is not (rule 38: no term, no build).
 
 ## FP4 on the dense regions is falsified **before it was built**: fp4 is **1.99x** int8 not 8x, the GDN tile reaches **14.9 %** of its own instruction's ceiling, and 4-bit dense weights cost **+0.0326 KLD** (2026-12-14)
 
