@@ -130,3 +130,26 @@ product number**, and 72 % of the long-read wall is expert-residency cost. That 
 
 **Also found:** pinning `INFERNO_CHUNK_TOKENS=16384` on the curve crashes the forward with `stage_timeout`
 (rank 1/2/3 `inferno_model_forward_loaded: Kernel`, `host/src/bin/perfbench.rs:618`). Open defect.
+
+## Correction: the ring and the stream already exist, and `exposed` says the fetch is not the 72 %
+
+The plan drafted on the fresh-token number ("72 % of the long-read wall is cold-expert fetch, build a prefetch ring") was
+an inference from a **counter**. `.agents/tasks/BACKLOG.md` already carries the measurements that refute it, and the
+mechanisms exist behind flags:
+
+- **`INFERNO_PREFETCH_RING=derived` (64/128 slabs) is built** (`core/src/model/multi.zig`). Measured at 262 k / walk
+  16,384: **30,372.4 ms against 29,525.5 ms off**, cold-fetch counts identical rank for rank. That shape has one slice
+  (`N = 1`) where the wall is stage serialisation — **the ring has not been tested at the shipped shape** (walk 4,096,
+  chunk 16,384), so it is not yet a fair veto.
+- **`INFERNO_EXPERT_STREAM=on` is built and byte-identical** (digests `fcb9ded94cf95932` at 4,096 and
+  `3817c4a7752d9132` at 16,384), but a streamed walk rebuilds each slab from the checkpoint mapping — **assembly 23.90 s
+  of a 27.84 s forward (86 %) at 2.84 GB/s**, 12 memcpys a slab, against a copy that is hidden behind it.
+- **The fetch is at link rate** (6.55–6.76 GB/s against 6.62 measured) and **`exposed` was 1,843.5 ms of the wall rank's
+  19,684.8 ms = 9.4 %** at 262 k / walk 4,096. A count says how many trips, never how long anyone waited.
+- **The context growth is the indexer, the attention it feeds and the row gather**: kernel audit 16 k → 262 k gives
+  indexer **4.62×** (`indexer_block_scores` 7.28×), attention **2.01×**, row gather **2.60×**; everything chunk-only is
+  flat to 1.2× and routed MoE *falls* (0.92×). That is 37 % of device time at 262 k and 79 % of the device-time growth.
+
+**So the fresh-vs-warm penalty (1,690 vs 472 µs/token) is not yet decomposed.** It is 2.5× per token and the slice count
+accounts for only ~7 % (measured: walk 8,192 against walk 4,096 at 262 k, 21,213 vs 19,753 ms). The next measurement is
+`exposed` per chunk on a fresh-token curve — which the curve scenario does not print today.
