@@ -1244,3 +1244,5 @@ class, it got 4 % cheaper. The remaining levers are both arithmetic and both nee
 **the 72-block frontier (1.50x, measured above)** and **per-m-tile compaction (1.10x net, priced above)**. Neither is
 a shape tweak; the first needs more rows per batch or a key-split with an online-softmax combine, the second needs a
 KLD arm. Together they would compose to ~1.85x per row in the bench; alone, this lane bought 2.1 % of the wall.
+
+**Mechanism inventory (2026-12-13, read-only):** `.agents/tasks/MECHANISM-AUDIT.md` — every mechanism both engines have, ours against theirs with `file:line` on both sides, the three verdicts, and the two to ditch first ranked by expected wall: **attention's batch union (m sourced from 16 query rows) ≈ −1.74…−1.99 s**, then **MoE dispatch (per-entry launches) ≈ −0.3…−0.6 s**. It explains the 72-block frontier below as an m-source problem rather than a grid problem: at m = 12 heads the union does not exist, and the g1 arm's 2.97x is a property of m = query rows.
