@@ -2292,10 +2292,12 @@ fn chunkRequest() !u32 {
 /// the chunk walks the chunk; a value below the head's logits window is refused
 /// by `placement.microBatchFor`, because the head runs over the final walk.
 ///
-/// It exists because the arena's per-token term (~570 KB) is the largest single
-/// item on the card's forward budget: 9.93 GB at a 16,384-token chunk against
-/// 2.92 GB for a 4,096-token walk, and every byte of the difference is expert
-/// residency (`DESIGN-layer-split.md` §6, PLAN v2 item 2).
+/// It exists because the arena's per-token term (~434 KB packed, ~570 KB
+/// un-aliased) is the largest single item on the card's forward budget: 7.20 GB
+/// at a 16,384-token chunk against 1.88 GB for a 4,096-token walk (9.95 GB and
+/// 2.96 GB before `forward_arena.alias_lifetimes` was turned on), and every byte
+/// of the difference is expert residency (`DESIGN-layer-split.md` §6, PLAN v2
+/// item 2).
 fn microBatchRequest() !u32 {
     const text = std.posix.getenv("INFERNO_MICRO_BATCH") orelse return 0;
     const value = std.fmt.parseInt(u32, text, 10) catch

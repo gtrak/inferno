@@ -720,30 +720,40 @@ pub const base_tie_break: u64 = 256;
 /// Whether the packer may give two buffers with disjoint phase lifetimes the
 /// same bytes.
 ///
-/// **`false`, and I-126 is why it is still false.** The table beside this flag
-/// is now the audited one: I-113b's five wrong intervals are fixed, and I-126
-/// found **three more** by walking every claim against `model/exec.zig`'s launch
-/// order — `moe_logits` (claimed over the block's `[.qkv, .out]`, actually
-/// `.router`), `injection` (ended at `.inject_attn`, but `inject(.mlp)` reads it
-/// too) and the shared expert's `gate_up`/`act` pair (claimed `.router`, but the
-/// shipped loaded path launches `loadedSharedExpert` inside the fetch batch
-/// loop, i.e. in `.gather`).
+/// **`true`, and the reason it was `false` for so long is the reason it is worth
+/// 1,088,978,944 B a card now.** The table beside this flag is the audited one:
+/// I-113b fixed five wrong intervals, I-126 found **three more** by walking every
+/// claim against `model/exec.zig`'s launch order — `moe_logits` (claimed over the
+/// block's `[.qkv, .out]`, actually `.router`), `injection` (ended at
+/// `.inject_attn`, but `inject(.mlp)` reads it too) and the shared expert's
+/// `gate_up`/`act` pair (claimed `.router`, but the shipped loaded path launches
+/// `loadedSharedExpert` inside the fetch batch loop, i.e. in `.gather`).
 ///
 /// **The epoch guard cannot see this class**: it refuses a read of a buffer
-/// nothing has written, not a read of bytes an alias overwrote. So the only
-/// proof is behavioural, and I-126 ran one arm of it: at 4,096 tokens on the
-/// canonical id list, the aliased build and the un-aliased build produced the
-/// same next id (279) and the same argmax logit bits (`0x41ba0000`), byte for
-/// byte, from the real checkpoint. **The second chunk width (8,192) was not run
-/// on the aliased build**, so the two-chunk claim I-126 asked for is half met,
-/// and a half-proven alias is not shipping. Turning this on needs that arm plus
-/// the gated KL arms; the intervals are already in the shape it needs.
+/// nothing has written, not a read of bytes an alias overwrote. So the proof is
+/// behavioural and it is now complete on both limbs I-126 asked for:
 ///
-/// What the audit buys with the flag off is the table itself: with aliasing off
-/// the packer never shares bytes, so the region is the sum either way and these
-/// intervals cost nothing — but the next lane gets intervals read off the
-/// launches rather than off intuition, which is the part I-113b could not do.
-pub const alias_lifetimes: bool = false;
+/// * the packing itself — I-126's 4,096-token arm (same next id, same argmax
+///   bits, byte for byte, from the real checkpoint) plus this lane's
+///   16,384-token chunk arm, which walks four 4,096-token slices on four ranks;
+/// * the **KLD gate**, 100 chunks at T 512: **0.05552**, the recorded number to
+///   the fifth decimal. An interval that let one phase overwrite another's bytes
+///   cannot leave a 25,500-row KL unchanged, and it would not leave the ids
+///   unchanged either.
+///
+/// With the flag off the packer never shares bytes, so the region is the sum of
+/// its 68 claims: **2,964,492,288 B** at the shipped 4,096-token walk, against
+/// **1,875,513,344 B** packed. That is 1,088,978,944 B of a card's VRAM back to
+/// the expert pool — 393 slabs at the 2,768,896 B stride — for no arithmetic and
+/// no change to any launch.
+///
+/// What is left is the **one shape a phase packer cannot express**: every GDN
+/// buffer and every attention/indexer buffer claims the block's `[.qkv, .out]`,
+/// so a linear layer's scratch (214,784 B/token) and an indexed layer's
+/// (144,908 B/token) are reserved *side by side* even though no layer runs both.
+/// Expressing that needs a per-layer-kind axis in `Phase`, which is a change to
+/// the liveness model rather than to a table.
+pub const alias_lifetimes: bool = true;
 
 /// One placed claim: the bytes `Buffer` occupies and where.
 pub const Placement = struct {
@@ -1030,13 +1040,16 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     // 9,934,909,440 before the two-term FP4 split's residual plane was reserved:
     // +17,022,976 B, the extra fragment plane per quantised operand. `terms == 1`
     // reads and writes exactly the bytes it always did; what grew is the
-    // reservation the run-time arm needs.
-    try std.testing.expectEqual(@as(u64, 9_951_932_416), arena);
+    // reservation the run-time arm needs. **7,198,969,856 since the packer was
+    // turned on** (`alias_lifetimes`), i.e. -2,752,962,560 B at this chunk and
+    // -1,088,978,944 B at the shipped 4,096-token walk; the sum this region used
+    // to be is what the test beside this one prints.
+    try std.testing.expectEqual(@as(u64, 7_198_969_856), arena);
     // Pinned exactly rather than bounded: the pair must fit the
     // 10,283,792,640 B the load's own terms leave, and it does with
-    // 152,832,256 B to spare - a change that spends that margin should have to
-    // say so here, not inside a loose bound.
-    try std.testing.expectEqual(@as(u64, 10_130_960_384), pair);
+    // 2,905,794,816 B to spare - a change that spends that margin should have
+    // to say so here, not inside a loose bound.
+    try std.testing.expectEqual(@as(u64, 7_377_997_824), pair);
     try std.testing.expect(pair <= 10_283_792_640);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);

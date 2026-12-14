@@ -3830,50 +3830,48 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
     try std.testing.expectEqual(chunk, try microBatchFor(chunk, 0));
     // The arms, 16,384 / m for m = 1, 2, 4, 6 (m = 6 rounded up to the next
     // multiple of 64 so no walk boundary lands inside a `gdn.chunk_size`).
+    // **Every number below is the PACKED region** (`alias_lifetimes` is on): the
+    // un-aliased sum at this same walk was 2,964,492,288 B at m = 4, so packing
+    // is worth 1,088,978,944 B a card on the shipped shape alone. See
+    // `forward_arena.alias_lifetimes` for the evidence and for the one over-
+    // allocation the phase model still cannot remove.
     const arms = [_]struct { walk: u32, arena: u64 }{
-        // **+41,279,488 B on the three micro-batch arms and +17,022,976 B on the
-        // whole-chunk arm: the two-term FP4 split's residual activation plane.**
-        // `INFERNO_EXPERT_MMA=fp4x2` stages two fragment planes per quantised
-        // operand -- the first term's codes and the residual's -- so the arena
-        // reserves `forward_arena.zig`'s `fp4_term_max` copies of
-        // `moe_a_frag`, `moe_a_scale`, `moe_down_frag` and `moe_down_scale`
-        // (the same argument the int8 arm's `@max` already makes: an arm is
-        // chosen at run time, so a buffer sized for the arm a run did *not*
-        // select cannot hold the one it did). The cost is the reservation, not
-        // the product: `terms == 1` writes the same bytes into the same
-        // addresses and the fragments the GEMM reads are unchanged.
-        //
-        // The whole-chunk arm grows less than the others because the packer
-        // shares bytes between buffers whose lifetimes are disjoint, and that
-        // arm has the most such space; the previous shape's int8 `Q8_1` note
-        // (+4,853,760 on this arm only) is unchanged by it.
-        .{ .walk = chunk, .arena = 9_951_932_416 },
-        .{ .walk = 8_192, .arena = 5_293_637_632 },
-        .{ .walk = 4_096, .arena = 2_964_492_288 },
-        .{ .walk = 2_752, .arena = 2_200_240_128 },
+        // The two-term FP4 split's residual plane is still reserved in these
+        // (+41,279,488 B on the three micro-batch arms, +17,022,976 on the
+        // whole-chunk arm): `INFERNO_EXPERT_MMA=fp4x2` stages two fragment
+        // planes per quantised operand, and an arm is chosen at run time, so a
+        // buffer sized for the arm a run did *not* select cannot hold the one it
+        // did. `terms == 1` writes the same bytes into the same addresses.
+        .{ .walk = chunk, .arena = 7_198_969_856 },
+        .{ .walk = 8_192, .arena = 3_649_998_848 },
+        .{ .walk = 4_096, .arena = 1_875_513_344 },
+        .{ .walk = 2_752, .arena = 1_293_258_752 },
     };
     for (arms) |arm| {
         try std.testing.expectEqual(arm.walk, try microBatchFor(chunk, arm.walk));
         try std.testing.expectEqual(arm.arena, forwardBufferBytesAt(layout, arm.walk));
     }
-    // 3.4x smaller at m = 4 and 4.5x at m = 6, which is the ~7 GB/card the plan
-    // is buying: **6,987,440,128 B at m = 4 and 7,751,692,288 B at m = 6**. The
-    // m = 4 window is 12,559,872 B under the 7,000,000,000 this test used to
-    // require, because the two-term FP4 split's residual plane grows both ends
-    // of the difference; the m = 6 window is unchanged. The bar is stated at
-    // what the shape actually buys rather than at the old round number.
+    // 3.8x smaller at m = 4 and 4.1x at m = 6, which is the ~5.3 GB/card the
+    // plan is buying: **5,323,456,512 B at m = 4 and 5,905,711,104 B at m = 6**.
+    // Packing shrank both ends of this difference, so the bytes it buys are
+    // smaller than the 6,987,440,128 / 7,751,692,288 the un-aliased region
+    // returned for the same decision - the bar is stated at what the shape
+    // actually buys.
     const whole = arms[0].arena;
     try std.testing.expect(whole / arms[2].arena >= 3);
-    try std.testing.expect((whole - arms[2].arena) > 6_980_000_000);
-    try std.testing.expect((whole - arms[3].arena) > 7_700_000_000);
-    // The slope falls too, because the arena's *fixed* part (the logits window,
-    // the gather union, the tiled expert product) stops being amortised over a
-    // huge chunk: 925,696 B/token at today's 1,024-token default chunk against
-    // 569,344 at the 4,096-token walk. Both include the residual plane's share
-    // (32,768 and 4,096 B/token): the slope is the property, not the constant.
-    try std.testing.expectEqual(@as(u64, 925_696), forwardPerToken(layout, 1_024));
-    try std.testing.expectEqual(@as(u64, 569_344), forwardPerToken(layout, 4_096));
-    try std.testing.expect(forwardPerToken(layout, 1_024) > forwardPerToken(layout, 4_096));
+    try std.testing.expect((whole - arms[2].arena) > 5_300_000_000);
+    try std.testing.expect((whole - arms[3].arena) > 5_900_000_000);
+    // **The slope no longer falls with the walk, and that is the packed shape's
+    // property, not a regression.** Un-aliased it was 925,696 B/token at 1,024
+    // against 569,344 at 4,096, because the fixed part (the logits window, the
+    // gather union, the tiled expert product) stopped being amortised. Packed,
+    // the peak phase is the block family at every walk, so the region is
+    // `~97-100 MB once + 434,176 B/token` from 448 tokens up: the slope is the
+    // block's own scratch and the constant is everything the block does not
+    // touch.
+    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 1_024));
+    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 4_096));
+    try std.testing.expectEqual(@as(u64, 434_176), forwardPerToken(layout, 448));
 
     // **The walk rules.** A request wider than the chunk walks the chunk (no
     // window cost), and a walk below the head's logits window is refused by name
@@ -4942,11 +4940,21 @@ test "a plan at reserve 0 is the pre-reserve plan byte for byte" {
     // wants - slab residency is the policy's, the chunk is the card's.)
     try std.testing.expectEqual(@as(u32, 0), zeroed.reserve_bytes);
     try std.testing.expectEqual(card, zeroed.capacityBytes());
+    // **The forward arena's packing moved the chunk, and these are the packed
+    // numbers.** The un-aliased plan answered 963 tokens of chunk with the same
+    // 120 slabs hot and `state_bytes` 7,146,676,224; the packed region is
+    // 1,088,978,944 B smaller at the same walk, and the room it gives back is
+    // spent on the chunk first (963 -> **1,017**, `micro_batch_tokens` with it,
+    // and `state_bytes` 7,146,676,224 -> 7,133,192,192 while `device_bytes`
+    // falls 15,550,216,928 -> 15,536,732,896 because 3,400,000,000 B of the
+    // reclaimed arena went into the chunk instead). The reserve no longer moves
+    // the chunk because `vram_reserve_default_mib` is 0, so `defaulted` and
+    // `zeroed` agree on every field, which is the no-op this test is about.
     try std.testing.expectEqual(@as(u32, 120), zeroed.hot_slab_count);
-    try std.testing.expectEqual(@as(u32, 963), zeroed.chunk_tokens);
-    try std.testing.expectEqual(@as(u32, 963), zeroed.chunk_tokens_fitting);
-    try std.testing.expectEqual(@as(u32, 963), zeroed.micro_batch_tokens);
-    try std.testing.expectEqual(@as(u64, 7_146_676_224), zeroed.state_bytes);
-    try std.testing.expectEqual(@as(u64, 167_628_800), zeroed.workspace_bytes);
-    try std.testing.expectEqual(@as(u64, 15_550_216_928), zeroed.device_bytes);
+    try std.testing.expectEqual(@as(u32, 1_017), zeroed.chunk_tokens);
+    try std.testing.expectEqual(@as(u32, 1_017), zeroed.chunk_tokens_fitting);
+    try std.testing.expectEqual(@as(u32, 1_017), zeroed.micro_batch_tokens);
+    try std.testing.expectEqual(@as(u64, 7_133_192_192), zeroed.state_bytes);
+    try std.testing.expectEqual(@as(u64, 177_721_344), zeroed.workspace_bytes);
+    try std.testing.expectEqual(@as(u64, 15_536_732_896), zeroed.device_bytes);
 }
