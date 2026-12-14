@@ -157,6 +157,13 @@ __device__ __forceinline__ void cp_async16_pred(void *smem, const void *gmem,
                  "l"(gmem), "r"(bytes));
 }
 
+__device__ __forceinline__ void cp_async8(void *smem, const void *gmem) {
+    const uint32_t address =
+        static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(address),
+                 "l"(gmem));
+}
+
 __device__ __forceinline__ void cp_async4(void *smem, const void *gmem) {
     const uint32_t address =
         static_cast<uint32_t>(__cvta_generic_to_shared(smem));
@@ -926,6 +933,24 @@ __device__ __forceinline__ void prefetch_b(uint32_t *dst, uint32_t *dst_scale,
     cp_async4(&dst_scale[lane + warp_size], &src_scale[scale_base + lane + warp_size]);
 }
 
+// The A fragment's four words are one 16 B run per lane (`write_fragment`'s
+// layout: lane `l` owns words `4l .. 4l+3`), so they are one vector load.
+//
+// This is a *request* count and not an arithmetic change: the four words are the
+// same four words. Loading them one at a time is 4 B a lane at a 16 B lane
+// stride, which reaches 16 sectors to deliver 128 B - 4x the traffic the stream
+// requires, measured on the fp4x2 pair at 10,240 of its 26,258 sectors a block.
+__device__ __forceinline__ void load_a_fragment(uint32_t a[omma_a_words],
+                                               const uint32_t *frag,
+                                               int64_t base, int lane) {
+    const uint4 words =
+        *reinterpret_cast<const uint4 *>(frag + base + lane * omma_a_words);
+    a[0] = words.x;
+    a[1] = words.y;
+    a[2] = words.z;
+    a[3] = words.w;
+}
+
 // The in-place B stage: the checkpoint's packed bytes for one 64-column block
 // and one k tile, copied verbatim into the word layout the MMA reads.
 //
@@ -987,6 +1012,89 @@ __device__ __forceinline__ void prefetch_b_inplace(
     // column's offset from `n_first`, so no permutation applies here at all.
     const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
     cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
+}
+
+// The pair's weights only: its scales come a group of eight k tiles at a time
+// (`prefetch_scale_group`), because it is the kernel the engine runs at 54 blocks
+// an entry and the scale stream is 8x its required sectors there. The single
+// projection keeps the per-stage copy above, and the reason is measured rather
+// than stylistic: at the M=32 shape `I-076` gates, twenty blocks run one a SM, no
+// warp hides a stretched instruction stream, and the group fetch's extra work
+// cost it 8 us -> 12 us while the pair gains 7.6 % at the shipped shape.
+__device__ __forceinline__ void prefetch_b_weights(
+    uint32_t *dst, const char *weight_base, const b_inplace_offsets &offsets,
+    int k_tile, int thread) {
+    const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
+    for (int index = 0; index < inplace_m_tiles; ++index) {
+        cp_async16(&dst[offsets.word[index]],
+                   weight_base + offsets.weight[index] + k_byte);
+    }
+}
+
+// Scale staging granularity: **eight** k tiles a fetch, not one.
+//
+// A column's per-16-block scales are four contiguous bytes a k tile, so eight
+// tiles are 32 B - exactly one L2 sector - and one tile's 4 B at a 160 B column
+// stride is one sector of which 4 B are used. Fetching a word a stage reaches
+// that sector eight times, three pipeline stages apart each time, so the L1 does
+// not hold it: measured on the fp4x2 pair, the scale stream requested 163,840 B
+// of sectors a block to deliver the 20,480 B it needs.
+//
+// That matters because the binding resource on this kernel is the **L2 tag
+// pipe**, not the tensor pipe: `lts__t_tag_requests` 88.1 % of peak against
+// `sm__pipe_tensor_cycles_active` 20.7 % (`ncu` on the shipped fp4x2 pair). The
+// scale stream is 5,120 of the pair's 17,900 L2 sectors a block.
+constexpr int scale_group = 8;
+// Two groups in flight: a group is fetched eight stages before it is read, and
+// the next group's fetch lands while the current one is being consumed.
+constexpr int scale_banks = 2;
+
+// One group's scale words, copied **asynchronously** into the bank its group
+// owns: the global bytes are contiguous per column, so the copy is 8 B a chunk
+// straight into that column's eight words.
+//
+// Asynchronous, and that is load-bearing rather than incidental. A plain load
+// whose result is then stored to shared stalls the issuing warp for the memory
+// latency, and at the M=32 shape `I-076` gates (ten blocks, one a SM) there is no
+// other warp to hide it: 8 us became 12 us. Issued as `cp.async` it joins the
+// weight stage's own commit group, and the barrier eight stages later is all the
+// visibility it needs.
+//
+// The 8 B form is alignment: a column's scale row is `k_cols / 16` bytes
+// (`hidden` 2,560 -> 160 B, the down stage's 640 -> 40 B), both multiples of 8,
+// and an odd tail word is one 4 B copy.
+__device__ __forceinline__ void prefetch_scale_group(
+    uint32_t (*stage)[inplace_threads * scale_group], int bank,
+    const char *scale_base,
+    const b_inplace_offsets &offsets, int64_t scale_row_bytes, int first,
+    int words_here, int thread) {
+    const char *src = scale_base + offsets.scale +
+        static_cast<int64_t>(first) * (omma_k / nvfp4_block_k);
+    uint32_t *dst = &stage[bank][thread * scale_group];
+    if ((scale_row_bytes & 7) == 0) {
+        for (int index = 0; 2 * index + 1 < words_here; ++index) {
+            cp_async8(&dst[2 * index], src + 8 * index);
+        }
+        if ((words_here & 1) != 0) {
+            cp_async4(&dst[words_here - 1], src + 4 * (words_here - 1));
+        }
+        return;
+    }
+    for (int index = 0; index < words_here; ++index) {
+        cp_async4(&dst[index], src + 4 * index);
+    }
+}
+
+// Where a column's scale word for `k_tile` lives: inside its group's bank, a
+// column owns `scale_group` words, one a k tile.
+__device__ __forceinline__ int scale_offset(int column, int k_tile) {
+    return column * scale_group + (k_tile % scale_group);
+}
+
+// The bank a k tile's group is read from. The next group's fetch writes the
+// other bank, so a fetch never overwrites a word a later stage still needs.
+__device__ __forceinline__ int scale_bank(int k_tile) {
+    return (k_tile / scale_group) % scale_banks;
 }
 
 // `terms` is a **template parameter**, not the runtime argument the launch
@@ -1095,9 +1203,7 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
                 a_base + static_cast<int64_t>(k_tile * terms + term) *
                             (warp_size * omma_a_words);
             uint32_t a[omma_a_words];
-            for (int word = 0; word < omma_a_words; ++word) {
-                a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
-            }
+            load_a_fragment(a, a_frag, a_tile_base, lane);
             const uint32_t scale_a = a_scale_frag[tile * warp_size + lane];
             for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
                 const uint32_t b0 = b_words[n_tile * warp_size + lane];
@@ -1325,9 +1431,9 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
     const int *__restrict__ tile_rows_live, float *__restrict__ gate_up,
     uint32_t *__restrict__ down_frag, uint32_t *__restrict__ down_scale_frag,
     int intermediate, int hidden, uint32_t (*gate_stage)[b_stage_words],
-    uint32_t (*gate_scale_stage)[b_scale_stage_words],
+    uint32_t (*gate_scale_stage)[inplace_threads * scale_group],
     uint32_t (*up_stage)[b_stage_words],
-    uint32_t (*up_scale_stage)[b_scale_stage_words]) {
+    uint32_t (*up_scale_stage)[inplace_threads * scale_group]) {
     const int thread = threadIdx.x;
     const int lane = thread % warp_size;
     const int warp = thread / warp_size;
@@ -1360,16 +1466,24 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
         static_cast<int64_t>(row_base / omma_m) * k_tiles * terms;
     const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
 
+    // Group 0's scales land before the loop and the later groups are fetched
+    // eight stages ahead of their first use, so the barrier at each stage is all
+    // the visibility they need (`prefetch_scale_group`).
+    const int64_t scale_row_bytes = hidden / nvfp4_block_k;
+    const int first_group_words = min(scale_group, k_tiles);
+    prefetch_scale_group(gate_scale_stage, 0, gate_scale_base, offsets,
+                         scale_row_bytes, 0, first_group_words, thread);
+    prefetch_scale_group(up_scale_stage, 0, up_scale_base, offsets,
+                         scale_row_bytes, 0, first_group_words, thread);
+
     // One commit a stage for **both** projections: the pipeline's depth is a
     // count of groups, so a commit each would make `cp_async_wait<stages - 2>`
     // land in the middle of a stage's copies.
     for (int stage = 0; stage < stages - 1; ++stage) {
         if (stage < k_tiles) {
-            prefetch_b_inplace(gate_stage[stage], gate_scale_stage[stage],
-                               gate_weight_base, gate_scale_base, offsets, stage,
-                               thread);
-            prefetch_b_inplace(up_stage[stage], up_scale_stage[stage],
-                               up_weight_base, up_scale_base, offsets, stage,
+            prefetch_b_weights(gate_stage[stage], gate_weight_base, offsets,
+                               stage, thread);
+            prefetch_b_weights(up_stage[stage], up_weight_base, offsets, stage,
                                thread);
         }
         cp_async_commit();
@@ -1389,43 +1503,52 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
         __syncthreads();
         const int prefetch = k_tile + stages - 1;
         if (prefetch < k_tiles) {
-            prefetch_b_inplace(gate_stage[prefetch % stages],
-                               gate_scale_stage[prefetch % stages],
-                               gate_weight_base, gate_scale_base, offsets,
-                               prefetch, thread);
-            prefetch_b_inplace(up_stage[prefetch % stages],
-                               up_scale_stage[prefetch % stages],
-                               up_weight_base, up_scale_base, offsets, prefetch,
-                               thread);
+            prefetch_b_weights(gate_stage[prefetch % stages],
+                               gate_weight_base, offsets, prefetch, thread);
+            prefetch_b_weights(up_stage[prefetch % stages], up_weight_base,
+                               offsets, prefetch, thread);
+        }
+        if (k_tile % scale_group == 0) {
+            const int group = k_tile / scale_group + 1;
+            const int first = group * scale_group;
+            if (first < k_tiles) {
+                prefetch_scale_group(gate_scale_stage, group % scale_banks,
+                                     gate_scale_base, offsets, scale_row_bytes,
+                                     first, min(scale_group, k_tiles - first),
+                                     thread);
+                prefetch_scale_group(up_scale_stage, group % scale_banks,
+                                     up_scale_base, offsets, scale_row_bytes,
+                                     first, min(scale_group, k_tiles - first),
+                                     thread);
+            }
         }
         cp_async_commit();
 
         const uint32_t *gate_words = &gate_stage[k_tile % stages][0];
-        const uint32_t *gate_scales = &gate_scale_stage[k_tile % stages][0];
+        const uint32_t *gate_scales = gate_scale_stage[scale_bank(k_tile)];
         const uint32_t *up_words = &up_stage[k_tile % stages][0];
-        const uint32_t *up_scales = &up_scale_stage[k_tile % stages][0];
+        const uint32_t *up_scales = up_scale_stage[scale_bank(k_tile)];
         for (int term = 0; term < terms; ++term) {
             const int64_t tile = a_tile_index + k_tile * terms + term;
             const int64_t a_tile_base =
                 a_base + static_cast<int64_t>(k_tile * terms + term) *
                             (warp_size * omma_a_words);
             uint32_t a[omma_a_words];
-            for (int word = 0; word < omma_a_words; ++word) {
-                a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
-            }
+            load_a_fragment(a, a_frag, a_tile_base, lane);
             const uint32_t scale_a = a_scale_frag[tile * warp_size + lane];
             for (int n_tile = 0; n_tile < omma_n_tiles; ++n_tile) {
                 const uint32_t gate_b0 = gate_words[n_tile * warp_size + lane];
                 const uint32_t gate_b1 = gate_words[(b_stage_words / 2) +
                                                     n_tile * warp_size + lane];
-                const uint32_t gate_scale_b =
-                    gate_scales[n_tile * omma_n + lane / 4];
+                const uint32_t gate_scale_b = gate_scales[scale_offset(
+                    n_tile * omma_n + lane / 4, k_tile)];
                 omma_nvfp4(gate_acc[n_tile], a, gate_b0, gate_b1, scale_a,
                            gate_scale_b);
                 const uint32_t up_b0 = up_words[n_tile * warp_size + lane];
                 const uint32_t up_b1 =
                     up_words[(b_stage_words / 2) + n_tile * warp_size + lane];
-                const uint32_t up_scale_b = up_scales[n_tile * omma_n + lane / 4];
+                const uint32_t up_scale_b = up_scales[scale_offset(
+                    n_tile * omma_n + lane / 4, k_tile)];
                 omma_nvfp4(up_acc[n_tile], a, up_b0, up_b1, scale_a, up_scale_b);
             }
         }
@@ -1519,12 +1642,14 @@ moe_grouped_gemm_inplace_pair(const uint32_t *__restrict__ a_frag,
                               uint32_t *__restrict__ down_scale_frag,
                               int intermediate, int hidden, int terms) {
     // Two weight stages, the same 6,144 B each the single-projection block
-    // stages: 13,824 B of static shared, so two blocks a SM at 27,648 B
-    // (`AGENTS.md` rule 37's `smem x 2 <= 102,400`) and no dynamic carve.
+    // stages, plus two scale banks of 2,048 B a projection: 20,480 B of static
+    // shared, so 40,960 B at two blocks a SM against `AGENTS.md` rule 37's
+    // 102,400 B and no dynamic carve. Registers bind first: 169 x 64 x 2.6 is six
+    // blocks, which is what the driver reports and what it reported before.
     __shared__ uint32_t gate_stage[stages][b_stage_words];
-    __shared__ uint32_t gate_scale_stage[stages][b_scale_stage_words];
+    __shared__ uint32_t gate_scale_stage[scale_banks][inplace_threads * scale_group];
     __shared__ uint32_t up_stage[stages][b_stage_words];
-    __shared__ uint32_t up_scale_stage[stages][b_scale_stage_words];
+    __shared__ uint32_t up_scale_stage[scale_banks][inplace_threads * scale_group];
 
     if (terms >= fp4_terms_max) {
         grouped_gemm_inplace_pair_body<fp4_terms_max>(
@@ -1604,9 +1729,7 @@ moe_grouped_gemm(const uint32_t *__restrict__ a_frag,
         const int64_t a_tile_base =
             a_base + static_cast<int64_t>(k_tile) * (warp_size * omma_a_words);
         uint32_t a[omma_a_words];
-        for (int word = 0; word < omma_a_words; ++word) {
-            a[word] = a_frag[a_tile_base + lane * omma_a_words + word];
-        }
+        load_a_fragment(a, a_frag, a_tile_base, lane);
         const uint32_t scale_a =
             a_scale_frag[(a_tile_index + k_tile) * warp_size + lane];
 
