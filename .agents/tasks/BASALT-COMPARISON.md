@@ -150,6 +150,13 @@ mechanisms exist behind flags:
   indexer **4.62×** (`indexer_block_scores` 7.28×), attention **2.01×**, row gather **2.60×**; everything chunk-only is
   flat to 1.2× and routed MoE *falls* (0.92×). That is 37 % of device time at 262 k and 79 % of the device-time growth.
 
+**Provenance of every number in that section, which I first failed to state: they were all taken BEFORE the layer split.**
+That tree measured **19,685 ms on the wall (832 t/s)** and rank 3 fetched **12,752 slabs a chunk** (35 GB at 6.76 GB/s).
+The shipped tree is **7,739 ms (2,117 t/s)** with fetches of **36 / 230 / 16**. So the exposed share, the ring arm and the
+stream assembly figure describe a supply term three orders of magnitude larger in trips than the one we have now, on a
+wall 2.5x longer. They are history: **do not use them to veto the ring, the stream, or a supply hypothesis on today's
+tree** - re-measure, and if a number here disagrees with a measurement on the current tree, the measurement wins.
+
 **So the fresh-vs-warm penalty (1,690 vs 472 µs/token) is not yet decomposed.** It is 2.5× per token and the slice count
 accounts for only ~7 % (measured: walk 8,192 against walk 4,096 at 262 k, 21,213 vs 19,753 ms). The next measurement is
 `exposed` per chunk on a fresh-token curve — which the curve scenario does not print today.
