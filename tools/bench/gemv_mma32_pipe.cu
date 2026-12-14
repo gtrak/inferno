@@ -433,8 +433,13 @@ void launch(int arm) {
                 g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, kTokens,
                 nullptr, nullptr, kN);
             return;
-        default:
+        case 7:
             q8_abl_rows<Term::NoStore><<<grid, q8_mma_threads>>>(
+                g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, kTokens,
+                nullptr, nullptr, kN);
+            return;
+        default:
+            gemv_q8_rows_mma32_batched<<<grid, q8_mma_threads>>>(
                 g_w, g_w_scale, g_plane, g_plane_scale, g_y, kN, kK, kTokens,
                 nullptr, nullptr, kN);
             return;
@@ -460,14 +465,14 @@ void report(const char *name, Kernel kernel) {
 }  // namespace
 
 int main(int argc, char **argv) {
-    const char *names[8] = {"base", "ship", "hoist",  "nostage",
-                            "nomma", "nofold", "noload", "nostore"};
+    const char *names[9] = {"base",  "ship",  "hoist", "nostage", "nomma",
+                            "nofold", "noload", "nostore", "batch"};
     int arm = 0;
     int iterations = 20;
     const char *dump = nullptr;
     for (int i = 1; i < argc; ++i) {
         bool matched = false;
-        for (int candidate = 0; candidate < 8; ++candidate) {
+        for (int candidate = 0; candidate < 9; ++candidate) {
             if (std::strcmp(argv[i], names[candidate]) == 0) {
                 arm = candidate;
                 matched = true;
@@ -539,6 +544,7 @@ int main(int argc, char **argv) {
     report("base", gemv_q8_rows_mma32_staged);
     report("ship", q8_abl_rows<Term::None>);
     report("hoist", q8_abl_rows<Term::Hoist>);
+    report("batch", gemv_q8_rows_mma32_batched);
 
     launch(arm);
     CHECK(cudaDeviceSynchronize());
