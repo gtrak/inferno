@@ -96,6 +96,45 @@ The rows sum to the family footer **exactly** on every rank (no `name=other` ove
 
 ### Registers, shared memory, occupancy of the rows that decide a target
 
+**CORRECTED 2026-12-14: this table's occupancy column was not measured and two of its rows are wrong, and
+`gdn_prefill`'s shared-memory figure (42,816 B) is wrong everywhere it appears - the launcher passes
+`prefillSharedBytes(shape)`, which is 100,608 B at the production shape, and the driver agrees.**
+The cells were computed as `floor(102,400 / (static+dynamic))` capped by
+`floor(65,536 / (regs x threads))` from `ptxas` plus *this table's own guess at each launcher's dynamic
+request*, not from the driver. Querying `cuOccupancyMaxActiveBlocksPerMultiprocessor` on the shipped cubins at
+the launchers' real block sizes and real dynamic-smem requests (`tools/bench/occupancy_probe.cu`, which carries each row's launch site) gives this:
+
+| region | kernel | regs | smem B (static + dynamic) | threads | **blocks/SM this table claimed** | **blocks/SM measured** | warps of 48 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MoE gate+up | `moe_grouped_gemm_inplace_pair` | 168 | 13,824 + **0** | **64** | 1 (smem: 58,880) | **6 (regs)** | 12 |
+| MoE down | `moe_grouped_gemm_inplace` | 79 | 6,912 + **0** | **64** | 1 (smem) | **12** | 24 |
+| GDN — projections | `gemv_q8_rows_mma32_staged` | 72 | 5,376 + 0 | 128 | 7 (regs) | 7 (regs) | 28 |
+| hyper read | `ew_hyper_mma_bf16` | 124 | 0 + 48,384 | 256 | 2 (regs) | 2 (regs) | 16 |
+| **GDN — scan** | **`gdn_prefill`** | **127** | 0 + **100,608** | **512** | **1** | **1 (smem and regs)** | **16** |
+| QSA attention | `attn_prefill_rows` | 108 | 46,720 + 0 | 256 | 2 (smem) | 2 (smem) | 16 |
+
+The rows that were right are the ones whose dynamic request happened to be zero. The two that were
+wrong are the MoE pair and the MoE down stage, and both were wrong the same way: **`dequant_shared_bytes`
+(45,056 B) is the dequant-HMMA rung's carve, and neither fp4x2 kernel requests any dynamic shared memory at
+all.** `moe_grouped_gemm_inplace_pair` is declared `__launch_bounds__(inplace_threads)` with
+`inplace_threads = inplace_m_tiles * warp_size = 64` (`core/src/kernels/moe.cu:1506`, `moe.zig:107`), and
+`moe.zig:2104` launches it with `.src = 0`. So it is 13,824 B, 64 threads and **six** resident blocks -
+reg-bound at 168 registers, not smem-bound at 58,880 B - and the MoE family was never in the one-block regime.
+
+The consequence for anything built on this table: **the "three largest regions are in the one-block regime, 60.9 %
+of device time between them" reading is withdrawn.** Of the three heaviest rows, only `gdn_prefill` is at one
+block/SM. `gemv_q8_rows_mma32_staged` (GDN projections, 13.5 %) is at 7 blocks and 28 warps - it has no
+occupancy constraint to apply - and the MoE pair (9.1 %) is at 6 blocks and 12 warps. `ew_hyper_mma_bf16`'s 2
+blocks/SM is real and is already rule 37's condition satisfied.
+
+`NIGHT-LEDGER.md:753`'s "168 regs, 0 spills, 13,824 B (2 blocks a SM = 27,648 B, rule 37 clear)" is the smem
+side of the condition and reads as though two blocks were the achieved figure; the measured figure is six. It is
+not edited here because that file carries another lane's uncommitted work.
+
+Original cells, kept so the error is legible. **The `blocks/SM` and `smem` columns below are superseded by the
+measured table above** for the MoE pair and the MoE down stage (13,824 + 0 B at 64 threads = 6 blocks, and
+6,912 + 0 B at 64 threads = 12 blocks); the other rows reproduce.
+
 `ptxas -v` at the build's own flags (`-arch=sm_120a --cubin -O3 -lineinfo`), cross-checked against
 the launcher's block size and dynamic-smem request. `blocks/SM = floor(102,400 / (static+dynamic))`
 capped by `floor(65,536 / (regs × threads))`, on this part's 102,400 B smem and 65,536 reg file.
@@ -103,7 +142,7 @@ capped by `floor(65,536 / (regs × threads))`, on this part's 102,400 B smem and
 | region | kernel | regs | smem B (static + dynamic) | threads | **blocks/SM** | warps of 48 |
 |---|---|---:|---:|---:|---:|---:|
 | GDN — projections | `gemv_q8_rows_mma32_staged` | 72 | 5,376 + dyn | 128 | 7 (regs) | 28 |
-| GDN — scan | **`gdn_prefill`** | **127** | 0 + 42,816 | **512** | **1 (regs: 65,024 of 65,536)** | **16** |
+| GDN — scan | **`gdn_prefill`** | **127** | 0 + **100,608** | **512** | **1 (smem and regs: 65,024 of 65,536)** | **16** |
 | GDN — conv | `gdn_conv` | 37 | 1,408 | 32 × 8 = 256 | 6 (regs) | 48* |
 | hyper read | `ew_hyper_mma_bf16` | 124 | 0 | 256 (`__launch_bounds__(256,2)`) | **2 (regs)** | 16 |
 | MoE gate+up | `moe_grouped_gemm_inplace_pair` | **168** | 13,824 + 45,056 | 128 | **1 (smem: 58,880)** | 4 |
@@ -119,13 +158,17 @@ capped by `floor(65,536 / (regs × threads))`, on this part's 102,400 B smem and
 | head | `gemv_q8_rows_tiled_f32` | 148 | 64 | 128 | 3 (regs) | 12 |
 
 \* `gdn_conv`'s block is `(32, tile=8)`, so 256 threads and the *tile* is the parallel dimension.
-Two cells contradict what the ledger records and are worth a decision later, not now: the **fp4x2
-MoE pair compiles to 168 regs and 13,824 B static** (the ledger's "72 regs / 45,056 B / 2 blocks a
-SM" is the dequant-HMMA rung), and with the launcher's own `dequant_shared_bytes` that is **58,880 B
-a block — one block a SM, four warps**, i.e. rule 37's two-resident-block condition is *not*
-satisfied on the shipped rung. `gdn_prefill` likewise runs **one 512-thread block a SM at 99.2 % of
-the register file**, and it is an FFMA/reduction kernel (rule 37's other class), so 16 warps is a
-statement about ILP, not about the tensor pipe.
+Two cells in the table above contradicted what the ledger records, and **the correction is that the ledger was
+right and this table was wrong** (measured 2026-12-14, the corrected table is at the top of this section): the
+fp4x2 MoE pair does compile to 168 regs and 13,824 B static, but the `dequant_shared_bytes` carve belongs to the
+**dequant-HMMA** rung and the pair never asks for it, so the pair is **six resident blocks at 64 threads**, not
+one. The MoE family is not in the one-block regime. `gdn_prefill` is: **one 512-thread block a SM on both of
+rule 37's counts** - 100,608 B of dynamic shared against 51,200 for two blocks, and 127 regs x 512 threads =
+65,024 of the 65,536-byte file. It is an FFMA/reduction kernel (rule 37's other class), so 16 warps is a
+statement about ILP, not about the tensor pipe, and `tools/bench/gdn_prefill_shape.cu` now prices the one-block
+regime directly: removing the 33,792 B staged key tile and halving the block reaches 2 blocks/SM and is
+**+113.3 % slower, byte-identical** - the tile is what the dot stage buys, and the register ceiling for two
+blocks (128 regs at 256 threads) does not fit the tile plus the 64-entry per-thread dot array.
 
 ---
 
@@ -227,7 +270,7 @@ difference is at the unit we would have to change:
 | chunk of the delta rule | **64 tokens**, UT transform held in shared | **16 tokens** |
 | arithmetic unit | **FFMA**, 8 lanes cooperating on one output column's reduction | **TF32 / BF16 MMA** (`I + L)^-1 solve, prediction `K S` and history `Q S` on the tensor cores |
 | block | 512 threads, **1 block/SM** at 127 regs | 256 threads, 2 kernels (prepare + carry) |
-| state | fp32 `[key][value head][value]` in shared, 42,816 B | fp32, carried across chunks by the second kernel |
+| shared tile | fp32, **100,608 B** total (key tile 33,792 + UT matrix 16,384 + state 33,280 + v_new 16,640 + 512) | fp32, carried across chunks by the second kernel |
 
 That is rule 39's case **for** the change and not against it: GDN is an FFMA/reduction kernel on
 this box while theirs runs the same rule on the tensor pipe, and it is 25.8 % of our device at the
@@ -243,7 +286,7 @@ exactly the class that moved `attn_prefill` 0.00059.
 
 **`gdn_prefill` — the GDN scan, 1,578.0 ms of cluster device (10.0 %) in 144 launches, an
 FFMA chunk-64 UT transform at one 512-thread block a SM (127 regs, 99.2 % of the register file,
-42,816 B shared), against a competitor that runs the same rule in 16-token chunks on the tensor
+100,608 B shared), against a competitor that runs the same rule in 16-token chunks on the tensor
 cores at 1.8–2.4× our per-layer rate — and it is inside the largest family on the max rank, where
 the wall has leverage 1.0.**
 
@@ -255,6 +298,22 @@ mechanism at a worse coefficient: hyper read's remaining term is already known t
 decision, not a kernel one (`compute-gap.md:1221`) — and the indexer's 2.0× is the same one-block
 threshold search it already runs, with the select/score split still unpriced. Price those two
 before spending a lane on either.
+
+### The one-block regime on this kernel is priced, and it is not what the kernel is paying for (2026-12-14)
+
+`tools/bench/gdn_prefill_shape.cu` now carries a variant (`gdn_prefill_l2`) that reaches **2 blocks/SM**:
+32 value columns, 256 threads, the 33,792 B staged key tile read from L1/L2 instead of shared, 128 regs,
+42,752 B. It **reproduces the shipped kernel's `out` and `state` bit for bit** (0 of 100,663,296 words,
+0 of 786,432) and it is **+113.3 % slower**: 44.61 → 95.15 ms for the 48-value-head, 16,384-token launch
+(2.72 → 5.81 us/token/layer). Two arms, same numbers.
+
+So the conclusion this section's caveat (a) asked for is in: the scan's 1 block/SM **is** a configuration
+fact, and undoing it costs 2.13x, because the 16 extra warps are bought with the locality that the dot
+stage's 64-rows-a-step reads depend on. The register ceiling is the second wall: two blocks at 256 threads
+is exactly 128 regs a thread, which the tile *plus* the 64-entry per-thread dot array does not fit inside.
+The only remaining route to two blocks is a smaller chunk - `dots[chunk]`, the key tile and the UT matrix
+all scale with it - and that reassociates the solve, i.e. it is a KLD arm (rule 20) and not a structural one.
+**Occupancy is not the term to attack on `gdn_prefill`.**
 
 ---
 
@@ -271,9 +330,10 @@ before spending a lane on either.
   would mean running their engine, which is a separate arm. The GDN ratio therefore rests on their
   per-chunk family totals plus an assumption about their card's linear-layer count, and it is
   quoted as the bound **1.8–2.4×** rather than as a point.
-- **The occupancy cells contradict two ledger entries** (the fp4x2 pair, the "2 blocks a SM" claim).
-  They are reported, not reconciled: reconciling them is a measurement of `cuOccupancyMaxActiveBlocks`
-  at the launch site, which is the instrumentation this table does not have.
+- **The occupancy cells are now reconciled** (2026-12-14, section 1's corrected table): the driver was
+  asked, and the fp4x2 pair is six resident blocks at 64 threads with no dynamic carve. The instrumentation
+  this table lacked was `cuOccupancyMaxActiveBlocksPerMultiprocessor` at the launch site, and
+  `tools/bench/occupancy_probe.cu` is now that instrument.
 - **Nothing here is a KLD or digest arm** — no arithmetic changed, in the engine or in the instrument.
 
 ## Provenance
@@ -283,5 +343,5 @@ before spending a lane on either.
 | control | `/tmp/longwall-moe-ship-fp4x2.log` | — |
 | the table | `/tmp/longwall-regions2.log` (median 8,534.965 ms) | `INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=90 INFERNO_MICRO_BATCH=4096` |
 | the void arm | `/tmp/longwall-regions.log` (18,815.372 ms) | same, **without** `INFERNO_MICRO_BATCH` |
-| occupancy | `/tmp/ptxas-verbose.txt` (`nvcc -arch=sm_120a --cubin -O3 -lineinfo -Xptxas -v` per `.cu`) | — |
+| occupancy | `/tmp/ptxas-verbose.txt` (`nvcc -arch=sm_120a --cubin -O3 -lineinfo -Xptxas -v` per `.cu`), **superseded 2026-12-14 by `tools/bench/occupancy_probe.cu`** (`cuOccupancyMaxActiveBlocksPerMultiprocessor` at each launcher's block size and dynamic request) | — |
 | 4-device SM utilisation | `/tmp/smutil-regions2.csv` (`nvidia-smi -lms 500`, four devices) | used only to confirm rank 0's busy fraction against NVML; 500 ms polling is too coarse to quote for ranks 1–3 |
