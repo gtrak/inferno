@@ -2063,7 +2063,8 @@ and a resource at 42 % is not the one to cut.**
 | shipped before (`755b071` + `dd25229`) | 8,117.337 | 2,018 | 8,115.969 / 8,117.856 |
 | **this lane (`5cea614`)** | **8,053.296** | **2,034** | **8,051.383 / 8,056.775** |
 
-**−64.0 ms, −0.79 %, +0.8 % t/s**, and the bands do not overlap. That is −64 of the −110 ms the kernel win
+**−66.3 ms, −0.82 %, +0.8 % t/s** against the control re-run on this machine (8,119.582 ms), and
+the bands do not overlap: 8,051.4–8,056.8 against 8,115.8–8,125.3. That is −64 of the −110 ms the kernel win
 predicts: rank 3's forward is 4,837 ms of hop wait, so a device saving on ranks 0-2 lands on the wall only in
 part. `ROW-DIGEST 5615d2b8a42c59f4` before and after, `zig build test-moe` exit 0 (22 tests), `I-076`
 in-place/fragment 0.8784 / 0.8857 / 0.9040 / 0.9353 against its 0.85 floor, `tools/lane-gate.sh` passed.
@@ -2081,6 +2082,7 @@ in-place/fragment 0.8784 / 0.8857 / 0.9040 / 0.9353 against its 0.85 floor, `too
 | gate | `cd core && zig build -Doptimize=ReleaseSafe test-moe` | exit 0, 22 tests |
 | digest | `cargo test --release --test real_determinism` | `5615d2b8a42c59f4`, unchanged |
 | wall | `INFERNO_MICRO_BATCH=4096 tools/longwall.sh moe-scale-group` | **8,053.296 ms**, 2,034 t/s |
+| **control, re-run on this machine an hour later** | `git checkout e173a1f -- core/src/kernels/moe.cu`, rebuild, `tools/longwall.sh moe-control` | **8,119.582 ms** (p10 8,115.774 / p90 8,125.294) against the recorded 8,117.337 = **+0.03 %**, so rule 16 is satisfied and the −0.82 % is the change and not a drift |
 
 ### What this lane did not reach
 
