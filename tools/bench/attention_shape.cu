@@ -634,6 +634,7 @@ int by_row_check(size_t kv_dim, size_t width, int iterations) {
     CHECK(cudaMemcpy(mask_d, mask.data(), mask.size() * sizeof(unsigned int),
                      cudaMemcpyHostToDevice));
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    const int group = g_heads / kKvHeads;
     // `past` far past the block budget, so each row's derived length is
     // `block_topk * ratio + tail` and the list above must hold that many
     // entries: check it, because a mismatch would compare two different
@@ -644,17 +645,72 @@ int by_row_check(size_t kv_dim, size_t width, int iterations) {
         std::fprintf(stderr, "by-row-check: derived length %d > pool %d\n", held, select);
         return 2;
     }
-    const int group = g_heads / kKvHeads;
+    // **Order, with the set held fixed.** The engine's union path walks a row's
+    // keys in ascending slot order (it compacts them out of a mask) while the
+    // per-row path walks them in the order the indexer wrote them, which is
+    // score order. Same multiset, different 64-key tiling, so this arm asks how
+    // much of the engine's A/B difference is that regroup and nothing else:
+    // the same kernel, the same keys, two orders.
+    std::vector<int> shuffled(static_cast<size_t>(rows) * select);
+    for (int row = 0; row < rows; ++row) {
+        for (int item = 0; item < select; ++item) {
+            // A stride coprime with `slots` permutes the list without changing
+            // its set, so every key keeps its partners' count and loses its
+            // neighbours - the worst case a real selection order produces.
+            const int moved = (item * 37 + row * 11) % select;
+            shuffled[static_cast<size_t>(row) * select + item] = moved;
+        }
+    }
+    int* shuffled_d = nullptr;
+    std::vector<__nv_bfloat16> out_shuffled(static_cast<size_t>(rows) * width);
+    __nv_bfloat16* out_shuffled_d = nullptr;
+    CHECK(cudaMalloc(&shuffled_d, shuffled.size() * sizeof(int)));
+    CHECK(cudaMalloc(&out_shuffled_d, out_shuffled.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMemcpy(shuffled_d, shuffled.data(), shuffled.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    attn_prefill_rows<<<dim3(rows, kKvHeads, 1), mma_threads>>>(
+        queries_d, pool_k_d, pool_v_d, shuffled_d, out_shuffled_d, g_heads, kKvHeads,
+        group, kHeadDim, ratio, block_topk, select, past, scale);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_shuffled.data(), out_shuffled_d,
+                     out_shuffled.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
     attn_prefill_rows<<<dim3(rows, kKvHeads, 1), mma_threads>>>(
         queries_d, pool_k_d, pool_v_d, lists_d, out_rows_d, g_heads, kKvHeads,
         group, kHeadDim, ratio, block_topk, select, past, scale);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_rows.data(), out_rows_d, out_rows.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    {
+        size_t order_diff = 0;
+        double order_worst = 0.0;
+        double order_worst_relative = 0.0;
+        double magnitude = 0.0;
+        for (size_t i = 0; i < out_rows.size(); ++i) {
+            const double a = __bfloat162float(out_rows[i]);
+            const double b = __bfloat162float(out_shuffled[i]);
+            if (std::fabs(a) > magnitude) magnitude = std::fabs(a);
+            if (std::memcmp(&out_rows[i], &out_shuffled[i], sizeof(out_rows[i])) != 0) {
+                ++order_diff;
+                const double delta = std::fabs(a - b);
+                if (delta > order_worst) order_worst = delta;
+                const double base = std::fabs(a) > 1e-3 ? std::fabs(a) : 1e-3;
+                if (delta / base > order_worst_relative) order_worst_relative = delta / base;
+            }
+        }
+        std::printf(
+            "order arm, same keys two orders, %d rows x %d keys: %zu of %zu values "
+            "differ, worst |d| %.3e, worst relative %.3e, largest |out| %.3f\n",
+            rows, select, order_diff, out_rows.size(), order_worst, order_worst_relative,
+            magnitude);
+        CHECK(cudaFree(shuffled_d));
+        CHECK(cudaFree(out_shuffled_d));
+    }
     attn_prefill<<<dim3((g_heads + prefill_warps - 1) / prefill_warps, rows, 1),
                    prefill_warps * 32>>>(
         queries_d, pool_k_d, pool_v_d, gather_d, positions_d, out_ref_d, rows,
         g_heads, kKvHeads, kHeadDim, held, 256 / 64, scale, mask_d, nullptr);
     CHECK(cudaDeviceSynchronize());
-    CHECK(cudaMemcpy(out_rows.data(), out_rows_d, out_rows.size() * sizeof(__nv_bfloat16),
-                     cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(out_ref.data(), out_ref_d, out_ref.size() * sizeof(__nv_bfloat16),
                      cudaMemcpyDeviceToHost));
     size_t differing = 0;
