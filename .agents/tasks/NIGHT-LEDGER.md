@@ -1246,3 +1246,74 @@ a shape tweak; the first needs more rows per batch or a key-split with an online
 KLD arm. Together they would compose to ~1.85x per row in the bench; alone, this lane bought 2.1 % of the wall.
 
 **Mechanism inventory (2026-12-13, read-only):** `.agents/tasks/MECHANISM-AUDIT.md` — every mechanism both engines have, ours against theirs with `file:line` on both sides, the three verdicts, and the two to ditch first ranked by expected wall: **attention's batch union (m sourced from 16 query rows) ≈ −1.74…−1.99 s**, then **MoE dispatch (per-entry launches) ≈ −0.3…−0.6 s**. It explains the 72-block frontier below as an m-source problem rather than a grid problem: at m = 12 heads the union does not exist, and the g1 arm's 2.97x is a property of m = query rows.
+
+## Shipped: the union is gone — one block per (query row, kv head), **−24.2 % on the wall (1,791 t/s)**, at KLD 0.00016 inside the bar
+
+**Why it was there, in one line:** the union existed because we put sixteen **query rows** in the MMA's m
+extent, and past the nesting window two rows select different indexer block sets — so a 16-row tile unions
+them to 6,736 keys where one row selects 2,049, and 71 % of the score and PV arithmetic landed on keys that
+row never selected.
+
+**It is not the profile/selection feature and it cannot be deleted.** The selection is the model's own QSA
+indexer (`indexer_expand`, `attention.cu`, writing `index_selected` per row; `selectionCount` is the same
+rule on the host), and `attendUnion` was entered only when `selectionsNest` failed — i.e. when
+`visible / ratio > block_topk`, 2,051 visible tokens on this checkpoint. `INFERNO_PREFILL_UNION` was only
+ever the control side. What *was* removable is the union, and the thing that makes it removable is where the
+m extent comes from.
+
+**Their source says where they get it** (`qsa_prompt_attn.cu`, the **prefill** path — `qsa.cu`'s
+`kv_gather`+`qsa_attend` is the **decode** path, one token, scalar FFMA): `qi = blockIdx.x`, `kvh =
+blockIdx.y`, `q += qi*n_head*HD + kvh*G*HD`, `ids += qi*cap`, `n = steps[qi].width`. Twelve query **heads of
+one query** in a sixteen-row tile, one query's cells, gathered from the pool into shared memory per block,
+and no mask anywhere. `M` comes from the head dimension, not from batching rows. The selection is per row
+in both engines; only what we put in `M` differed.
+
+**Shipped** (`attn_prefill_rows`): grid `(tokens, kv_heads)`, one launch per step, each block derives its
+own selection length from its position, K/V read straight out of the linear KV cache (a selected cell is an
+address — the gather disappears, ours is not paged), the shipped MMA shape / K ring / softmax / PV
+unchanged. The union, its CPU build, its bitmap upload, the per-batch download and fence are all off the
+hot path; `attendByBatch` survives only for the geometry this cannot express (`group > 16`, `head_dim < 64`
+— `model.tiny_check`).
+
+| arm | wall (6 samples, warm-up 12) | t/s | rank 1 fetches | rank 1 moe |
+|---|---:|---:|---:|---:|
+| g16 (2328ed3) | 12,069.8 ms | 1,357.5 | 3,991 | 3,451 |
+| **per-row (bf6b4a0 + fd15c1c)** | **9,149.9 ms** | **1,791.0** | **1,842** | **2,704** |
+
+−2,919.9 ms = −24.2 %, p10 9,147.0 / p90 9,151.9. Kernel-only in the bench at the engine's shape:
+**0.2104 ms per 32 rows against 0.8425 (4.0x)**, regs 108 / smem 46,720 B / 2 blocks/SM / 0 spills /
+14.2 warps a SM at 64 blocks, 16.0 at 512 (the shipped kernel: 116 / 46,912 / 2 blocks/SM).
+
+### Task 1 (the g16 repro) — the effect is real, the ledger entry stands
+
+Same binary, same flags, one arm: wall **12,084.8 ms** against 12,069.8 recorded (+0.12 %, p10-p90 spread
+18.5 ms), and rank 1's **cold fetches 3,991 in all seven timed runs** — exactly the recorded 3,991, against
+4,934 before g16. Rank 1's moe 3,448-3,469 against 3,444 recorded. No correction needed.
+
+### The KLD price, and why it is not zero
+
+| | KLD mean | top-1 | ln(PPL/base) |
+|---|---:|---:|---:|
+| recorded control (union) | 0.05493 | 92.20 % | 0.00679 |
+| per-row, 100 chunks, T 512 | **0.05552** | **92.20 %** | **0.00512** |
+| bar | 0.05568 | 92.26 % | 0.00491 |
+
+0.00016 inside the bar; delta against the control **+0.00059**. Top-1 identical, PPL error *better* — a
+reassociation, not a fidelity loss. The argument that a masked key contributes exactly zero and therefore a
+regroup cannot cost anything is right about the arithmetic and wrong about the rounding, and the instrument
+below is the proof:
+
+- the two MMA kernels on identical inputs and identical order: **0 of 2,048 values differ** (so the new
+  kernel computes exactly what the shipped one does);
+- the same kernel, the same key **multiset**, two orders: **74 % of 98,304 values move, worst |d| 9.155e-04**
+  on outputs of magnitude 0.020;
+- the same kernel against the warp-scalar fp32 reference: worst |d| 5.493e-04.
+
+Reordering the same keys moves it as much as the entire distance between it and the fp32 reference. Per-key
+**fp16 P** plus the online-softmax rescale make the 64-key grouping load-bearing at 5e-4, and the union's
+order (ascending slot, compacted out of a mask) is not the per-row order (the indexer's score order). The
+5-chunk / 1,275-row sample that first showed +0.0038 is not the gate and must not be quoted as one.
+
+**Open, and the supervisor's to take:** spend the 0.00059, or make the order match the union's (ascending)
+and expect it back. Matching costs a per-row sort of the block list in `indexer_expand`; the traversal itself
+would also be more cache-friendly.
