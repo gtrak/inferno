@@ -197,3 +197,20 @@ Read this before dispatching or executing work.
     about which layers live on which card returned **31.5 %** — because it removed a term (14,000+ cold fetches per
     chunk) rather than re-tuning one. A sweep that returns 3 % is not a small win, it is proof that the term it
     tunes was never the one setting the wall.
+
+39. **When our mechanism is worse than the competitor's, ditch it — do not hill-climb it (operator, 2026-12-13).**
+    The question is not "how do we make our version faster" but **"how does basalt not suffer from this at all"**, and
+    it applies *exactly in the case where their mechanism is better*. Then the answer is replacement, not tuning.
+    Corollary, and the reason this rule exists: **a hill-climb that returns 2-4 % is evidence the mechanism is bad**,
+    not evidence that it needs one more arm. Tonight's record, mechanically:
+      - attention over an **8,803-key union** masked down to ~2,049 selected keys — 83 % of score/PV arithmetic on
+        zeros, which they do not have because `kv_gather` compacts the selection and `qsa_attend` runs dense over it.
+        Two arms of tile/warp/grouping tuning returned **2 % and 4 %**; the mechanism was the problem.
+      - a **pinned DRAM tier** (refuted, monotone worse), an **arena** that duplicated what the page cache already held
+        (refuted), and a **global residency knob** where residency is a per-rank budget (unusable at that granularity).
+    The inverse also holds and must be respected: **where our mechanism is genuinely finer than theirs, that is the
+    thesis and it gets hill-climbed with everything we have.** Per-layer placement returned **-31.5 %** in one decision
+    because their config surface exposes one `--layer-split`; that is a better unit, not a worse mechanism.
+    So the test before any optimisation arm: **is our mechanism better than theirs in kind, or only in tuning?** In kind →
+    optimise. Only in tuning → replace. And an inventory of our mechanisms against theirs, with the ones we should ditch
+    named, is worth more than any kernel arm.
