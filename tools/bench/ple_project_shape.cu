@@ -180,6 +180,429 @@ __global__ void __launch_bounds__(32 * WR * WC) ple_project_block(
     }
 }
 
+// `ple_project_block` with both shared tiles **transposed**, so a thread's 8 rows
+// and 8 columns are each 8 contiguous words and come in as 2 x `lds.128` instead
+// of 8 x `lds.32`: 16 loads a step become 4.
+//
+// The price is on the store side, and it is structural: a 16-byte-aligned shared
+// row needs a stride that is a multiple of 4 words, which pins every bank index to
+// a multiple of 4, so a store whose lanes differ in the row index is 4-way
+// conflicted (lanes i and i+8 land in the same bank group). A stride that would
+// make the store conflict-free is odd, and an odd stride cannot hold a `float4`.
+// So the staging write gets 4x more expensive per instruction while the accumulate
+// read gets 4x fewer instructions - which is why this is measured rather than
+// argued.
+template <typename Weight, int RT, int CT, int WR, int WC, int STAGE, int MODE = 0>
+__global__ void __launch_bounds__(32 * WR * WC) ple_project_block_v4(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
+    constexpr int THREADS = 32 * WR * WC;
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    static_assert(RT % 4 == 0 && CT % 4 == 0, "a vectorised tile is 4-wide");
+    constexpr int XS = BM + 4;   // words in one xs row, 16-byte aligned
+    constexpr int WS = BN + 4;
+    __shared__ float xs[STAGE][XS];
+    __shared__ float ws[STAGE][WS];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int warp_row0 = (warp / WC) * RT;
+    const int warp_col0 = (warp % WC) * CT;
+    const int row_base = static_cast<int>(blockIdx.y) * BM;
+    const int col_base = static_cast<int>(blockIdx.x) * BN;
+
+    float acc[RT][CT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    for (int k0 = 0; k0 < in_features; k0 += STAGE) {
+        if (MODE != 2 || k0 == 0) {
+        for (int index = tid; index < BM * STAGE; index += THREADS) {
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            const int row = row_base + r;
+            const bool live = row < rows && k0 + i < in_features;
+            xs[i][r] = live ? x[static_cast<size_t>(row) * in_features + k0 + i]
+                            : 0.0f;
+        }
+        for (int index = tid; index < BN * STAGE; index += THREADS) {
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            const int col = col_base + c;
+            const bool live = col < out_features && k0 + i < in_features;
+            ws[i][c] = live
+                           ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                        in_features + k0 + i])
+                           : 0.0f;
+        }
+        }
+        __syncthreads();
+
+        if (MODE != 1) {
+        #pragma unroll
+        for (int j = 0; j < STAGE / 32; ++j) {
+            const int i = j * 32 + lane;
+            const float4 xa = *reinterpret_cast<const float4 *>(&xs[i][warp_row0]);
+            const float4 xb =
+                *reinterpret_cast<const float4 *>(&xs[i][warp_row0 + 4]);
+            const float4 wa = *reinterpret_cast<const float4 *>(&ws[i][warp_col0]);
+            const float4 wb =
+                *reinterpret_cast<const float4 *>(&ws[i][warp_col0 + 4]);
+            const float xv[RT] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const float wv[CT] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                #pragma unroll
+                for (int c = 0; c < CT; ++c) {
+                    acc[r][c] = fmaf(xv[r], wv[c], acc[r][c]);
+                }
+            }
+        }
+        } else {
+            acc[0][0] += xs[0][warp_row0] + ws[0][warp_col0];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            float total = acc[r][c];
+            for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            const int row = row_base + warp_row0 + r;
+            const int col = col_base + warp_col0 + c;
+            if (lane == 0 && row < rows && col < out_features) {
+                out[static_cast<size_t>(row) * out_row_stride + out_first + col] =
+                    total;
+            }
+        }
+    }
+}
+
+// `ple_project_block_v4` with the **store** vectorised too.
+//
+// The transposed store is what the measure caught: staging went 80.3 -> 139.3 ms
+// when the layout was transposed, because a scalar `sts.32` has 32 lanes in one
+// phase and needs 32 distinct bank indices, which a 16-byte-aligned row stride
+// (a multiple of 4 words, so every index is a multiple of 4) cannot give - lanes
+// i and i+8 collide, 4-way. A `sts.128` only has **8 lanes a phase**, so the same
+// stride is conflict-free, and one instruction moves four columns' worth of an
+// xs row: the four values are four *rows* of the global matrix at the same k, so
+// the global side stays coalesced (lanes cover consecutive k).
+template <typename Weight, int RT, int CT, int WR, int WC, int STAGE, int MODE = 0>
+__global__ void __launch_bounds__(32 * WR * WC) ple_project_block_v4s(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
+    constexpr int THREADS = 32 * WR * WC;
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    constexpr int XS = BM + 4;
+    constexpr int WS = BN + 4;
+    constexpr int XGROUPS = BM / 4;
+    constexpr int WGROUPS = BN / 4;
+    __shared__ float xs[STAGE][XS];
+    __shared__ float ws[STAGE][WS];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int warp_row0 = (warp / WC) * RT;
+    const int warp_col0 = (warp % WC) * CT;
+    const int row_base = static_cast<int>(blockIdx.y) * BM;
+    const int col_base = static_cast<int>(blockIdx.x) * BN;
+
+    float acc[RT][CT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    for (int k0 = 0; k0 < in_features; k0 += STAGE) {
+        if (MODE != 2 || k0 == 0) {
+        // One `sts.128` per four columns of an xs row; lanes cover consecutive k.
+        for (int index = tid; index < XGROUPS * STAGE; index += THREADS) {
+            const int g = index / STAGE;
+            const int i = index % STAGE;
+            const int r0 = g * 4;
+            float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (k0 + i < in_features) {
+                const size_t column = static_cast<size_t>(k0 + i);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int row = row_base + r0 + q;
+                    const float loaded =
+                        row < rows
+                            ? x[static_cast<size_t>(row) * in_features + column]
+                            : 0.0f;
+                    (&value.x)[q] = loaded;
+                }
+            }
+            *reinterpret_cast<float4 *>(&xs[i][r0]) = value;
+        }
+        for (int index = tid; index < WGROUPS * STAGE; index += THREADS) {
+            const int g = index / STAGE;
+            const int i = index % STAGE;
+            const int c0 = g * 4;
+            float4 value = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (k0 + i < in_features) {
+                const size_t column = static_cast<size_t>(k0 + i);
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int col = col_base + c0 + q;
+                    const float loaded =
+                        col < out_features
+                            ? ple_proj_weight(
+                                  weight[static_cast<size_t>(col) * in_features +
+                                         column])
+                            : 0.0f;
+                    (&value.x)[q] = loaded;
+                }
+            }
+            *reinterpret_cast<float4 *>(&ws[i][c0]) = value;
+        }
+        }
+        __syncthreads();
+
+        if (MODE != 1) {
+        #pragma unroll
+        for (int j = 0; j < STAGE / 32; ++j) {
+            const int i = j * 32 + lane;
+            const float4 xa = *reinterpret_cast<const float4 *>(&xs[i][warp_row0]);
+            const float4 xb =
+                *reinterpret_cast<const float4 *>(&xs[i][warp_row0 + 4]);
+            const float4 wa = *reinterpret_cast<const float4 *>(&ws[i][warp_col0]);
+            const float4 wb =
+                *reinterpret_cast<const float4 *>(&ws[i][warp_col0 + 4]);
+            const float xv[RT] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const float wv[CT] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                #pragma unroll
+                for (int c = 0; c < CT; ++c) {
+                    acc[r][c] = fmaf(xv[r], wv[c], acc[r][c]);
+                }
+            }
+        }
+        } else {
+            acc[0][0] += xs[0][warp_row0] + ws[0][warp_col0];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            float total = acc[r][c];
+            for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            const int row = row_base + warp_row0 + r;
+            const int col = col_base + warp_col0 + c;
+            if (lane == 0 && row < rows && col < out_features) {
+                out[static_cast<size_t>(row) * out_row_stride + out_first + col] =
+                    total;
+            }
+        }
+    }
+}
+
+// `ple_project_block_v4` with the staging **prefetched one slab ahead**: the
+// global loads for slab n+1 are issued into registers before slab n is
+// accumulated, and only stored into shared memory after the accumulate's
+// `__syncthreads`. The load latency then hides behind arithmetic instead of being
+// paid between two barriers, and no second shared buffer is needed - the register
+// file pays for the overlap instead, `(BM + BN) * STAGE / threads` floats a
+// thread.
+//
+// `PX` / `PW` choose which tile is prefetched, which is the only knob that matters
+// when the register budget is tight: the activation tile is `(N / BN)` passes over
+// 168 MB (53.8 GB at a 32-column tile) against the weight tile's 33.5 GB, so it is
+// the one worth hiding first.
+template <typename Weight, int RT, int CT, int WR, int WC, int STAGE, bool PX,
+          bool PW>
+__global__ void __launch_bounds__(32 * WR * WC) ple_project_block_pipe(
+    const float *__restrict__ x, const Weight *__restrict__ weight,
+    float *__restrict__ out, int rows, int in_features, int out_features,
+    int out_row_stride, int out_first) {
+    constexpr int THREADS = 32 * WR * WC;
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    constexpr int XS = BM + 4;
+    constexpr int WS = BN + 4;
+    constexpr int XCOUNT = PX ? (BM * STAGE) / THREADS : 1;
+    constexpr int WCOUNT = PW ? (BN * STAGE) / THREADS : 1;
+    __shared__ float xs[STAGE][XS];
+    __shared__ float ws[STAGE][WS];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % 32;
+    const int warp = tid / 32;
+    const int warp_row0 = (warp / WC) * RT;
+    const int warp_col0 = (warp % WC) * CT;
+    const int row_base = static_cast<int>(blockIdx.y) * BM;
+    const int col_base = static_cast<int>(blockIdx.x) * BN;
+
+    float xpre[XCOUNT];
+    float wpre[WCOUNT];
+    float acc[RT][CT];
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    // One slab loader, used for the prologue and for whichever tile is not
+    // prefetched (zero-filled outside the matrix, as the accumulate is
+    // unpredicated).
+    auto load_x = [&](int k0) {
+        for (int index = tid; index < BM * STAGE; index += THREADS) {
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            const int row = row_base + r;
+            const bool live = row < rows && k0 + i < in_features;
+            xs[i][r] = live ? x[static_cast<size_t>(row) * in_features + k0 + i]
+                            : 0.0f;
+        }
+    };
+    auto load_w = [&](int k0) {
+        for (int index = tid; index < BN * STAGE; index += THREADS) {
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            const int col = col_base + c;
+            const bool live = col < out_features && k0 + i < in_features;
+            ws[i][c] = live
+                           ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                        in_features + k0 + i])
+                           : 0.0f;
+        }
+    };
+    auto fetch_x = [&](int k0) {
+        #pragma unroll
+        for (int t = 0; t < XCOUNT; ++t) {
+            const int index = tid + t * THREADS;
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            const int row = row_base + r;
+            const bool live = row < rows && k0 + i < in_features;
+            xpre[t] = live ? x[static_cast<size_t>(row) * in_features + k0 + i]
+                           : 0.0f;
+        }
+    };
+    auto fetch_w = [&](int k0) {
+        #pragma unroll
+        for (int t = 0; t < WCOUNT; ++t) {
+            const int index = tid + t * THREADS;
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            const int col = col_base + c;
+            const bool live = col < out_features && k0 + i < in_features;
+            wpre[t] = live ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                     in_features + k0 + i])
+                           : 0.0f;
+        }
+    };
+    auto store_x = [&]() {
+        #pragma unroll
+        for (int t = 0; t < XCOUNT; ++t) {
+            const int index = tid + t * THREADS;
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            xs[i][r] = xpre[t];
+        }
+    };
+    auto store_w = [&]() {
+        #pragma unroll
+        for (int t = 0; t < WCOUNT; ++t) {
+            const int index = tid + t * THREADS;
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            ws[i][c] = wpre[t];
+        }
+    };
+
+    load_x(0);
+    load_w(0);
+    __syncthreads();
+
+    for (int k0 = 0; k0 < in_features; k0 += STAGE) {
+        const bool next = k0 + STAGE < in_features;
+        // Issued before the accumulate and consumed after it: the latency of the
+        // next slab's global loads is spent doing this slab's fmas.
+        if (PX && next) fetch_x(k0 + STAGE);
+        if (PW && next) fetch_w(k0 + STAGE);
+
+        #pragma unroll
+        for (int j = 0; j < STAGE / 32; ++j) {
+            const int i = j * 32 + lane;
+            const float4 xa = *reinterpret_cast<const float4 *>(&xs[i][warp_row0]);
+            const float4 xb =
+                *reinterpret_cast<const float4 *>(&xs[i][warp_row0 + 4]);
+            const float4 wa = *reinterpret_cast<const float4 *>(&ws[i][warp_col0]);
+            const float4 wb =
+                *reinterpret_cast<const float4 *>(&ws[i][warp_col0 + 4]);
+            const float xv[RT] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const float wv[CT] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            #pragma unroll
+            for (int r = 0; r < RT; ++r) {
+                #pragma unroll
+                for (int c = 0; c < CT; ++c) {
+                    acc[r][c] = fmaf(xv[r], wv[c], acc[r][c]);
+                }
+            }
+        }
+        __syncthreads();
+        // Only now may the buffers be overwritten.
+        if (next) {
+            if (PX) {
+                store_x();
+            } else {
+                load_x(k0 + STAGE);
+            }
+            if (PW) {
+                store_w();
+            } else {
+                load_w(k0 + STAGE);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RT; ++r) {
+        #pragma unroll
+        for (int c = 0; c < CT; ++c) {
+            float total = acc[r][c];
+            for (int offset = ple_warp / 2; offset > 0; offset /= 2) {
+                total += __shfl_down_sync(0xffffffffu, total, offset);
+            }
+            const int row = row_base + warp_row0 + r;
+            const int col = col_base + warp_col0 + c;
+            if (lane == 0 && row < rows && col < out_features) {
+                out[static_cast<size_t>(row) * out_row_stride + out_first + col] =
+                    total;
+            }
+        }
+    }
+}
+
 // The shipped dispatch: `columns = ceil(out / 8)` blocks by `ceil(rows / 4)`.
 void launch_shipped(bool key, int rows) {
     const int out_features = key ? kKeyOut : kValueOut;
@@ -243,6 +666,105 @@ __global__ void __launch_bounds__(512) fma_rate(const float *__restrict__ source
     }
 }
 
+// **Is the accumulate loop bound by shared-memory instructions or by shared-memory
+// bytes?** The block kernel's inner step is 16 loads feeding 64 fmas, and the two
+// ways to relieve that are opposite: vectorising the loads (4 x 128-bit instead of
+// 16 x 32-bit, same bytes) helps only if the limiter is *instruction count*, and it
+// buys exactly nothing if the limiter is the bank/byte throughput - which is what a
+// `16 LDS -> 4` hoist bought on `gemv_q8_rows_mma32_staged` (0 %), because that
+// kernel was bandwidth-bound and its instructions were free.
+//
+// Same ratio as the kernel (8 words, 32 fmas), same bytes in both arms, and the
+// only difference is 8 conflict-free 32-bit loads against 2 conflict-free 128-bit
+// loads.
+template <int VEC>
+__global__ void __launch_bounds__(512) lds_rate(float *__restrict__ out,
+                                                int iterations) {
+    __shared__ float scal[1024];
+    __shared__ float4 vecs[64];
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    float acc[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        acc[i] = static_cast<float>(threadIdx.x + i) * 1e-6f;
+    }
+    for (int i = static_cast<int>(threadIdx.x); i < 1024; i += 512) {
+        scal[i] = 1.0f + 1e-7f * static_cast<float>(i);
+    }
+    if (threadIdx.x < 64) {
+        vecs[threadIdx.x] = make_float4(1.0f, 1.0f + 1e-7f, 1.0f + 2e-7f,
+                                        1.0f + 3e-7f);
+    }
+    __syncthreads();
+    const int phase = lane + warp * 32;
+    for (int step = 0; step < iterations; ++step) {
+        float t[8];
+        if (VEC) {
+            const float4 a = vecs[(lane + step) & 31];
+            const float4 b = vecs[(lane + step + 32) & 63];
+            t[0] = a.x; t[1] = a.y; t[2] = a.z; t[3] = a.w;
+            t[4] = b.x; t[5] = b.y; t[6] = b.z; t[7] = b.w;
+        } else {
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                t[q] = scal[(phase + q * 32 + step) & 1023];
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[q * 4 + i] = fmaf(acc[q * 4 + i], t[q], 1e-9f);
+            }
+        }
+    }
+    float total = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        total += acc[i];
+    }
+    if (threadIdx.x == 0) {
+        out[blockIdx.x] = total;
+    }
+}
+
+void report_lds_rate(int iterations) {
+    float *out = nullptr;
+    CHECK(cudaMalloc(&out, 4 * 72));
+    constexpr int blocks = 72;
+    const double flops = 2.0 * blocks * 512.0 * 32.0 * iterations;
+    for (int vec = 0; vec < 2; ++vec) {
+        if (vec == 0) {
+            lds_rate<0><<<blocks, 512>>>(out, iterations);
+        } else {
+            lds_rate<1><<<blocks, 512>>>(out, iterations);
+        }
+        CHECK(cudaDeviceSynchronize());
+        cudaEvent_t start, stop;
+        CHECK(cudaEventCreate(&start));
+        CHECK(cudaEventCreate(&stop));
+        CHECK(cudaEventRecord(start));
+        if (vec == 0) {
+            lds_rate<0><<<blocks, 512>>>(out, iterations);
+        } else {
+            lds_rate<1><<<blocks, 512>>>(out, iterations);
+        }
+        CHECK(cudaEventRecord(stop));
+        CHECK(cudaEventSynchronize(stop));
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, start, stop));
+        std::printf("%-22s %9.3f %8.1f TF  %.2f words a cycle a SM\n",
+                    vec ? "8 words, 2 x lds.128" : "8 words, 8 x lds.32", ms,
+                    flops / (ms * 1e9),
+                    blocks * 512.0 * 32.0 * iterations / 32.0 /
+                        (ms * 1e-3) / 36.0 / 2.8e9);
+        CHECK(cudaEventDestroy(start));
+        CHECK(cudaEventDestroy(stop));
+    }
+    CHECK(cudaFree(out));
+}
+
 // 23.7 TFLOP/s is the card's f32-FFMA peak (4,608 lanes at 2.57 GHz), and it
 // counts an FMA as two FLOP.
 void report_fma_rate(int iterations) {
@@ -281,6 +803,42 @@ void report_fma_rate(int iterations) {
     }
     CHECK(cudaFree(source));
     CHECK(cudaFree(out));
+}
+
+template <int RT, int CT, int WR, int WC, int STAGE, int MODE = 0>
+void launch_block_v4(bool key, int rows) {
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    const int out_features = key ? kKeyOut : kValueOut;
+    const dim3 grid((out_features + BN - 1) / BN, (rows + BM - 1) / BM);
+    ple_project_block_v4<__nv_bfloat16, RT, CT, WR, WC, STAGE, MODE>
+        <<<grid, 32 * WR * WC>>>(g_x, key ? g_key : g_value,
+                                 key ? g_key_target : g_value_target, rows, kIn,
+                                 out_features, out_features, 0);
+}
+
+template <int RT, int CT, int WR, int WC, int STAGE, bool PX, bool PW>
+void launch_block_pipe(bool key, int rows) {
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    const int out_features = key ? kKeyOut : kValueOut;
+    const dim3 grid((out_features + BN - 1) / BN, (rows + BM - 1) / BM);
+    ple_project_block_pipe<__nv_bfloat16, RT, CT, WR, WC, STAGE, PX, PW>
+        <<<grid, 32 * WR * WC>>>(g_x, key ? g_key : g_value,
+                                 key ? g_key_target : g_value_target, rows, kIn,
+                                 out_features, out_features, 0);
+}
+
+template <int RT, int CT, int WR, int WC, int STAGE, int MODE = 0>
+void launch_block_v4s(bool key, int rows) {
+    constexpr int BM = WR * RT;
+    constexpr int BN = WC * CT;
+    const int out_features = key ? kKeyOut : kValueOut;
+    const dim3 grid((out_features + BN - 1) / BN, (rows + BM - 1) / BM);
+    ple_project_block_v4s<__nv_bfloat16, RT, CT, WR, WC, STAGE, MODE>
+        <<<grid, 32 * WR * WC>>>(g_x, key ? g_key : g_value,
+                                 key ? g_key_target : g_value_target, rows, kIn,
+                                 out_features, out_features, 0);
 }
 
 // --- timing ---------------------------------------------------------------
@@ -420,6 +978,20 @@ int main(int argc, char **argv) {
         {"64x16 ablate stage", launch_block<8, 8, 8, 2, 256, 1>, 64, 16},
         {"64x16 ablate acc", launch_block<8, 8, 8, 2, 256, 2>, 64, 16},
         {"block 32x32 k256", launch_block<8, 8, 4, 4, 256>, 32, 32},
+        {"v4 32x32 k256", launch_block_v4<8, 8, 4, 4, 256>, 32, 32},
+        {"v4 32x32 k128", launch_block_v4<8, 8, 4, 4, 128>, 32, 32},
+        {"v4 64x16 k256", launch_block_v4<8, 8, 8, 2, 256>, 64, 16},
+        {"v4 32x32 k256 ab stage", launch_block_v4<8, 8, 4, 4, 256, 1>, 32, 32},
+        {"v4 32x32 k256 ab acc", launch_block_v4<8, 8, 4, 4, 256, 2>, 32, 32},
+        {"v4s 32x32 k256", launch_block_v4s<8, 8, 4, 4, 256>, 32, 32},
+        {"v4s 32x32 k256 ab stage", launch_block_v4s<8, 8, 4, 4, 256, 1>, 32, 32},
+        {"v4s 32x32 k256 ab acc", launch_block_v4s<8, 8, 4, 4, 256, 2>, 32, 32},
+        {"v4s 32x32 k128", launch_block_v4s<8, 8, 4, 4, 128>, 32, 32},
+        {"v4s 64x16 k256", launch_block_v4s<8, 8, 8, 2, 256>, 64, 16},
+        {"pipe 32x32 k128 xw", launch_block_pipe<8, 8, 4, 4, 128, true, true>, 32, 32},
+        {"pipe 32x32 k128 x", launch_block_pipe<8, 8, 4, 4, 128, true, false>, 32, 32},
+        {"pipe 32x32 k256 x", launch_block_pipe<8, 8, 4, 4, 256, true, false>, 32, 32},
+        {"pipe 64x16 k256 x", launch_block_pipe<8, 8, 8, 2, 256, true, false>, 64, 16},
         {"block 64x16 rt16 ct8", launch_block<16, 8, 4, 2, 256>, 64, 16},
         {"block 64x8 rt8 ct8", launch_block<8, 8, 8, 1, 256>, 64, 8},
         {"32x32 ablate no-w-lds", launch_block<8, 8, 4, 4, 128, 3>, 32, 32},
@@ -430,7 +1002,10 @@ int main(int argc, char **argv) {
     // Correctness first, and for every arm: a faster wrong answer is not a
     // result. The shipped form is its own reference.
     for (const Arm &arm : arms) {
-        if (std::strstr(arm.name, "ablate") != nullptr) continue;
+        if (std::strstr(arm.name, "ablate") != nullptr ||
+            std::strstr(arm.name, " ab ") != nullptr) {
+            continue;
+        }
         const long long moved = check_bits(arm.launch, arm.name);
         if (moved != 0) {
             std::printf("  ABORT: %s moves %lld of %lld words\n", arm.name, moved,
@@ -475,6 +1050,7 @@ int main(int argc, char **argv) {
         2.0 * kRows * kTilesPerChunk * kIn * (kKeyOut + kValueOut) / 2.0 / 11.85e12 * 1e3);
 
     report_fma_rate(20000);
+    report_lds_rate(20000);
     CHECK(cudaFree(g_x));
     CHECK(cudaFree(g_key));
     CHECK(cudaFree(g_value));

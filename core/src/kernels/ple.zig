@@ -117,7 +117,7 @@ const block_rows: u32 = 8;
 const block_cols: u32 = 8;
 const block_warp_rows: u32 = 4;
 const block_warp_cols: u32 = 4;
-const block_stage: u32 = 256;
+const block_stage: u32 = 128;
 
 /// Rows one block tile covers: the row tile the weight traffic is divided by.
 /// Below it a launch would pay the tile for fewer rows than it holds, so it

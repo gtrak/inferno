@@ -341,11 +341,27 @@ ple_project_bf16_rows_tiled(const float *__restrict__ x,
 // The last two spill their accumulators, which is why the tile stops at 32 rows
 // a warp block: `tile_rows x tile_cols` is bounded by the accumulator registers
 // (a lane-strided sum costs `RT x CT` floats a thread, so a block of 16 warps
-// holds at most 64 x 16 x 32 outputs before it spills). What is left is not
-// bandwidth but **shared-memory instructions**: 16 loads feed 64 fmas here and a
-// load issues at a quarter of the fma pipe's rate, so the accumulate loop is
-// load-bound at 8.3 TF; the staging phase is 80 ms of the 253 ms and does not
-// yet overlap it, which is the remaining term.
+// holds at most 64 x 16 x 32 outputs before it spills). What was left was not
+// bandwidth but **shared-memory instructions**, and the second table is that
+// term's three arms - every one twice-checked, all bit-identical to the shipped
+// form, and the same bench:
+//
+// | arm | device ms | accumulate only | staging only |
+// |---|---:|---:|---:|
+// | 32x32, stage 256, row-major shared | 253.5 | 131.8 | 80.3 |
+// | **+ transposed tiles, 2 x `lds.128` a step** | **222.7** | **98.2** | 139.3 |
+// | + the staging prefetched one stage ahead, **shipped** | **215.7** | - | - |
+//
+// Transposing the tiles cuts the loads a step from 16 to 4 and the accumulate from
+// 131.8 to 98.2 ms, but the transposed *store* costs the staging 80.3 -> 139.3 ms,
+// and that cost is not the store instructions: vectorising them too (`sts.128`,
+// conflict free inside each 8-lane phase) measures **145.7 ms**, no better. What
+// is left is the staging's own global traffic being issued between two barriers,
+// which is why the prefetch above is worth 7 ms and not the 60 the split suggests:
+// it hides latency, not traffic. The accumulate at 98.2 ms is 10.9 TF against a
+// measured 26.1 TF register-only ceiling, which is the shared-memory/fma balance
+// point of this tile (4 loads a step, 16 phases of shared traffic, 16 fma cycles a
+// warp).
 //
 // **The arithmetic is unchanged, and that is a constraint, not a claim.** Each
 // lane still accumulates `i = lane, lane + 32, ...` in increasing order and each
@@ -358,16 +374,33 @@ static constexpr int ple_block_rows = 8;       // rows one warp owns
 static constexpr int ple_block_cols = 8;       // columns one warp owns
 static constexpr int ple_block_warp_rows = 4;  // warps stacked over rows
 static constexpr int ple_block_warp_cols = 4;  // warps side by side over columns
-static constexpr int ple_block_stage = 256;    // k elements one stage holds
+static constexpr int ple_block_stage = 128;    // k elements one stage holds
 static constexpr int ple_block_threads =
     ple_warp * ple_block_warp_rows * ple_block_warp_cols;
 
 // `out[row][col] = sum_i x[row][i] * weight[col][i]` over a block tile.
 //
 // `RT x CT` is the warp's tile (its accumulator count), `WR x WC` the warps in
-// the block, `STAGE` the k-depth of one shared-memory stage. One float of slack
-// per shared row makes the strided read conflict free: lane `l` hits bank
-// `(base + l) % 32` because the stride is odd.
+// the block, `STAGE` the k-depth of one shared-memory stage.
+//
+// **Both tiles are stored transposed**, `xs[i][r]` and `ws[i][c]`, so the eight
+// values a thread needs for its rows (and for its columns) are eight *contiguous*
+// words: the inner step is 2 x `lds.128` a tile, four loads for 64 fmas, where the
+// row-major layout needs sixteen `lds.32`. That is worth 131.8 -> 98.2 ms of
+// accumulate on its own (see the table above), because this kernel is bound by
+// **shared-memory instruction count**, not by shared-memory bytes: measured on
+// this part, eight conflict-free `lds.32` feed 32 fmas at 13.4 TF and two
+// conflict-free `lds.128` feed the same 32 fmas at **21.0 TF**, same bytes. (The
+// contrast that makes it a measurement rather than a preference: the same
+// 16-loads-to-4 hoist bought 0 % on `gemv_q8_rows_mma32_staged`, because that
+// kernel is bandwidth-bound and its instructions are free.)
+//
+// **The staging is prefetched one stage ahead.** The next stage's global loads are
+// issued into `xpre`/`wpre` *before* this stage is accumulated and stored into
+// shared memory only after the accumulate's `__syncthreads`, so the load latency
+// is spent doing arithmetic instead of parked between two barriers. It costs
+// `(tile_rows + tile_cols) * STAGE / threads` floats a thread and no second shared
+// buffer, and it is worth 222.7 -> 215.7 ms.
 template <typename Weight, int RT, int CT, int WR, int WC, int STAGE>
 __device__ __forceinline__ void ple_project_block_body(
     const float *__restrict__ x, const Weight *__restrict__ weight,
@@ -376,9 +409,19 @@ __device__ __forceinline__ void ple_project_block_body(
     constexpr int threads = ple_warp * WR * WC;
     constexpr int tile_rows = WR * RT;
     constexpr int tile_cols = WC * CT;
-    constexpr int stride = STAGE + 1;
-    __shared__ float xs[tile_rows][stride];
-    __shared__ float ws[tile_cols][stride];
+    // Four words of slack a row: a row start stays 16-byte aligned (the stride is
+    // a multiple of 4), and the 8-lane phases a `lds.128` is split into each hit
+    // eight distinct bank groups because lane `l` reads row `base + l`, i.e. bank
+    // `(4 * l) % 32`.
+    constexpr int stride_rows = tile_rows + 4;
+    constexpr int stride_cols = tile_cols + 4;
+    constexpr int prefetch_rows = (tile_rows * STAGE) / threads;
+    constexpr int prefetch_cols = (tile_cols * STAGE) / threads;
+    static_assert(RT % 4 == 0 && CT % 4 == 0, "a vectorised tile is 4-wide");
+    static_assert(tile_rows * STAGE % threads == 0, "the stage splits the block");
+    static_assert(tile_cols * STAGE % threads == 0, "the stage splits the block");
+    __shared__ float xs[STAGE][stride_rows];
+    __shared__ float ws[STAGE][stride_cols];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid % ple_warp;
@@ -388,6 +431,8 @@ __device__ __forceinline__ void ple_project_block_body(
     const int row_base = static_cast<int>(blockIdx.y) * tile_rows;
     const int col_base = static_cast<int>(blockIdx.x) * tile_cols;
 
+    float xpre[prefetch_rows];
+    float wpre[prefetch_cols];
     float acc[RT][CT];
     #pragma unroll
     for (int r = 0; r < RT; ++r) {
@@ -397,46 +442,93 @@ __device__ __forceinline__ void ple_project_block_body(
         }
     }
 
+    // Both stages are read by every warp of the block, so they are filled once.
+    // Out-of-range rows and columns are zeroed instead of skipped: the accumulate
+    // loop is unrolled and unpredicated, and a zero times any weight is the
+    // identity, so a partial tile costs work and not a branch.
+    for (int index = tid; index < tile_rows * STAGE; index += threads) {
+        const int r = index / STAGE;
+        const int i = index % STAGE;
+        const int row = row_base + r;
+        const bool live = row < rows && i < in_features;
+        xs[i][r] = live ? x[static_cast<size_t>(row) * in_features + i] : 0.0f;
+    }
+    for (int index = tid; index < tile_cols * STAGE; index += threads) {
+        const int c = index / STAGE;
+        const int i = index % STAGE;
+        const int col = col_base + c;
+        const bool live = col < out_features && i < in_features;
+        ws[i][c] = live ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                  in_features + i])
+                        : 0.0f;
+    }
+    __syncthreads();
+
     for (int k0 = 0; k0 < in_features; k0 += STAGE) {
-        // Both stages are read by every warp, so they are filled once per block.
-        // Out-of-range rows and columns are zeroed instead of skipped: the
-        // accumulate loop is unrolled and unpredicated, and a zero times any
-        // weight is the identity, so a partial tile costs work and not a branch.
-        for (int index = tid; index < tile_rows * STAGE; index += threads) {
-            const int r = index / STAGE;
-            const int i = index % STAGE;
-            const int row = row_base + r;
-            const bool live = row < rows && k0 + i < in_features;
-            xs[r][i] = live ? x[static_cast<size_t>(row) * in_features + k0 + i]
-                            : 0.0f;
+        const int next = k0 + STAGE;
+        const bool more = next < in_features;
+        if (more) {
+            #pragma unroll
+            for (int t = 0; t < prefetch_rows; ++t) {
+                const int index = tid + t * threads;
+                const int r = index / STAGE;
+                const int i = index % STAGE;
+                const int row = row_base + r;
+                const int column = next + i;
+                xpre[t] = (row < rows && column < in_features)
+                              ? x[static_cast<size_t>(row) * in_features + column]
+                              : 0.0f;
+            }
+            #pragma unroll
+            for (int t = 0; t < prefetch_cols; ++t) {
+                const int index = tid + t * threads;
+                const int c = index / STAGE;
+                const int i = index % STAGE;
+                const int col = col_base + c;
+                const int column = next + i;
+                wpre[t] = (col < out_features && column < in_features)
+                              ? ple_proj_weight(
+                                    weight[static_cast<size_t>(col) * in_features +
+                                           column])
+                              : 0.0f;
+            }
         }
-        for (int index = tid; index < tile_cols * STAGE; index += threads) {
-            const int c = index / STAGE;
-            const int i = index % STAGE;
-            const int col = col_base + c;
-            const bool live = col < out_features && k0 + i < in_features;
-            ws[c][i] = live
-                           ? ple_proj_weight(weight[static_cast<size_t>(col) *
-                                                        in_features + k0 + i])
-                           : 0.0f;
-        }
-        __syncthreads();
 
         #pragma unroll
         for (int j = 0; j < STAGE / ple_warp; ++j) {
             const int i = j * ple_warp + lane;
-            float wv[CT];
-            #pragma unroll
-            for (int c = 0; c < CT; ++c) {
-                wv[c] = ws[warp_col0 + c][i];
-            }
+            const float4 xa = *reinterpret_cast<const float4 *>(&xs[i][warp_row0]);
+            const float4 xb =
+                *reinterpret_cast<const float4 *>(&xs[i][warp_row0 + 4]);
+            const float4 wa = *reinterpret_cast<const float4 *>(&ws[i][warp_col0]);
+            const float4 wb =
+                *reinterpret_cast<const float4 *>(&ws[i][warp_col0 + 4]);
+            const float xv[RT] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            const float wv[CT] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
             #pragma unroll
             for (int r = 0; r < RT; ++r) {
-                const float xv = xs[warp_row0 + r][i];
                 #pragma unroll
                 for (int c = 0; c < CT; ++c) {
-                    acc[r][c] = fmaf(xv, wv[c], acc[r][c]);
+                    acc[r][c] = fmaf(xv[r], wv[c], acc[r][c]);
                 }
+            }
+        }
+        __syncthreads();
+        // Only now may the buffers be overwritten by the prefetched stage.
+        if (more) {
+            #pragma unroll
+            for (int t = 0; t < prefetch_rows; ++t) {
+                const int index = tid + t * threads;
+                const int r = index / STAGE;
+                const int i = index % STAGE;
+                xs[i][r] = xpre[t];
+            }
+            #pragma unroll
+            for (int t = 0; t < prefetch_cols; ++t) {
+                const int index = tid + t * threads;
+                const int c = index / STAGE;
+                const int i = index % STAGE;
+                ws[i][c] = wpre[t];
             }
         }
         __syncthreads();
