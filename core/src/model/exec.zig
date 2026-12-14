@@ -115,17 +115,35 @@ pub const LayerCost = struct {
     moe_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
     attention_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
     total_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
+    /// **Of `moe_ns`: the router's synchronous route readback.** The MoE lap
+    /// starts before the router because the fetch is planned from the ids, and
+    /// the ids cannot be read until the router kernel and everything queued
+    /// behind it on the compute stream has completed - so the lap's first term
+    /// is a `cuStreamSynchronize` that waits for **this layer's own dense
+    /// projections**, which belong to `attention_ns` or to `rest_ms`.
+    ///
+    /// It is therefore not MoE work and it is not dispatch overhead: it is the
+    /// layer's GDN / hyper-connection / QSA device time, waited on inside the
+    /// MoE lap. Measured on rank 0 at an 8,192-token walk with a warm tier
+    /// (`INFERNO_LAYER_COST=1`): `moe_ms` 2,550 over 17 layers, of which this
+    /// column is **1,392 ms** - 55 % of the lap, and 40 % of that rank's whole
+    /// forward wall. `moe_ms - route_ms` is the term a dispatch change can
+    /// move; `moe_ms` on its own is not, which is why the campaign read the
+    /// MoE family as 65 % of `S` when its kernels were 24 % of its device time.
+    route_ns: [layer_cost_rows]u64 = [_]u64{0} ** layer_cost_rows,
 
     /// Zeroes the rows for a new forward. `enabled` is the caller's, so a
     /// disabled table stays disabled rather than being re-read here.
     fn begin(self: *LayerCost, enabled: bool) void {
         assert(self.moe_ns.len == layer_cost_rows);
         assert(self.attention_ns.len == layer_cost_rows);
+        assert(self.route_ns.len == layer_cost_rows);
         self.enabled = enabled;
         self.slices = 0;
         self.moe_ns = [_]u64{0} ** layer_cost_rows;
         self.attention_ns = [_]u64{0} ** layer_cost_rows;
         self.total_ns = [_]u64{0} ** layer_cost_rows;
+        self.route_ns = [_]u64{0} ** layer_cost_rows;
     }
 };
 
@@ -5268,7 +5286,11 @@ pub const Model = struct {
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
             .route_ids,
         );
-        if (route_timer) |*timer| self.timings.route_ns += timer.read();
+        if (route_timer) |*timer| {
+            const lap = timer.read();
+            self.timings.route_ns += lap;
+            if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
+        }
         if (self.route_audit.enabled and tokens == 1) {
             try self.noteRouteReadback(layer.index, copy_before, wait_before);
         } else {

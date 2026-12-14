@@ -4434,25 +4434,34 @@ pub const Model = struct {
                 arena_slot,
             );
         }
-        // **The pool's replacement policy, when the operator asked for the
-        // measured one** (`INFERNO_EVICT_POLICY=mass`). It changes which
-        // resident slab a fetch displaces, never how many are resident:
-        // `setWeights` borrows the mass array, so it lives beside the tier.
+        // **The pool's replacement policy** (`INFERNO_EVICT_POLICY`, `mass` by
+        // default since the policy was measured to move 910 ms of wall). It
+        // changes which resident slab a fetch displaces, never how many are
+        // resident: `setWeights` borrows the mass array, so it lives beside the
+        // tier.
         const policy = multi.evictionPolicy() catch |err| {
             std.debug.print("loaded: INFERNO_EVICT_POLICY: {s}\n", .{@errorName(err)});
             return BindError.OutOfRange;
         };
-        if (policy == .mass and streaming) {
-            // A stream displaces by arithmetic (`multi.streamDisplaced`), so a
-            // measured victim policy beside it would install weights nothing
-            // reads - a knob that silently does nothing is a trap.
+        // A stream displaces by arithmetic (`multi.streamDisplaced`), so a
+        // measured victim policy beside it would install weights nothing reads -
+        // a knob that silently does nothing is a trap. It is now the **default**
+        // policy that meets a stream, so the stream wins by name and says so
+        // rather than refusing a deployment whose operator asked for neither.
+        const victim_policy: multi.EvictionPolicy = if (streaming and policy == .mass)
+            .recency
+        else
+            policy;
+        if (streaming and policy == .mass) {
             std.debug.print(
-                "loaded: INFERNO_EVICT_POLICY has no victim to choose under " ++
-                    "INFERNO_EXPERT_STREAM; unset one of them\n",
+                "loaded: INFERNO_EXPERT_STREAM displaces by arithmetic, so the " ++
+                    "victim policy is recency, not mass\n",
                 .{},
             );
-            return BindError.OutOfRange;
-        } else if (policy == .mass) {
+        } else {
+            assert(!streaming or policy != .mass);
+        }
+        if (victim_policy == .mass) {
             // **The live counter when no profile is named** (`INFERNO_ROUTE_PROFILE`
             // unset): the operator's placement is learned online, so the mass the
             // victim rule reads is this process's own route counts and not a file.
@@ -4472,7 +4481,7 @@ pub const Model = struct {
                 tier.swap.setWeights(weight);
             }
         } else {
-            assert(policy == .recency);
+            assert(victim_policy == .recency);
         }
         if (streaming) {
             // **Nothing to verify, because nothing is planned.** A stream's swap
@@ -4579,7 +4588,7 @@ pub const Model = struct {
         // rule reads `weight[slab]` at each eviction, so one install is enough
         // and the policy follows the route counts **without a re-weight call** -
         // the array it reads is the counter itself.
-        if (policy == .mass and std.posix.getenv(route_profile.variable) == null) {
+        if (victim_policy == .mass and std.posix.getenv(route_profile.variable) == null) {
             // The live counter is per **rank's own shard** (6,144 slabs under a
             // layer split), and a weight array has to be one entry per slab of
             // *this tier's* address space. A replica deployment's tier is the
@@ -4605,7 +4614,7 @@ pub const Model = struct {
                 );
             }
         } else {
-            assert(policy != .mass or std.posix.getenv(route_profile.variable) != null);
+            assert(victim_policy != .mass or std.posix.getenv(route_profile.variable) != null);
         }
         assert(self.exec_model.expert_provider != null);
         std.debug.print(
@@ -7183,6 +7192,14 @@ pub const Model = struct {
         else
             0;
         const fetch_bytes_before = if (self.tier) |tier| tier.fetch_bytes else 0;
+        const hot_before = if (self.forward_provider) |provider|
+            provider.hot_selected
+        else
+            0;
+        const cold_before = if (self.forward_provider) |provider|
+            provider.cold_selected
+        else
+            0;
         const assemble_before = if (self.tier) |tier| tier.assemble_ns else 0;
         const span_before = if (self.tier) |tier| tier.fetch_span_ns else 0;
         const exposed_before = if (self.tier) |tier| tier.fetch_exposed_ns else 0;
@@ -7292,6 +7309,57 @@ pub const Model = struct {
                 );
             } else {
                 assert(tier.cache == null);
+            }
+            // **The residency term, per rank and per forward, on one line.**
+            // Every wall this project has quoted rests on this number and none
+            // of it was printed: the same tree, the same shape and the same pool
+            // ran **3,991** cold fetches in one arm and **8,073** in another, a
+            // 910 ms difference of wall, because the *victim policy* decided it
+            // (`INFERNO_EVICT_POLICY`; `mass` 1,842 fetches, `recency` 8,073 on
+            // this tree). A wall quoted without the hit rate is a number whose
+            // main input is invisible, so the line is unconditional on every
+            // audit flag, rank-tagged, and one line a forward.
+            //
+            // `hit` is the share of the router's selections served **in place**
+            // from the arena (`hot_selected`): the peer engine's `hit=expert
+            // cache`. A selection the arena does not hold is `pcie` - the
+            // tier's pool or the mapping - whether or not it has to be moved
+            // this forward, so `pcie_slabs` is the selections and `moved` the
+            // copies they actually issued (`cold_fetched`).
+            if (self.forward_provider) |provider| {
+                const hot: u64 = provider.hot_selected - hot_before;
+                const cold: u64 = provider.cold_selected - cold_before;
+                const selections = hot + cold;
+                const moved: u64 = provider.cold_fetched - fetches_before;
+                const bytes: u64 = tier.fetch_bytes - fetch_bytes_before;
+                std.debug.print(
+                    "tier rank={d}: hit={d:.1} % ({d} of {d} selections) " ++
+                        "pcie={d} slabs moved, {d:.2} GB this forward; " ++
+                        "resident {d} hot + {d} pool of {d} tier slabs, " ++
+                        "miss rate {d:.1} % of the pool\n",
+                    .{
+                        self.rank,
+                        if (selections == 0)
+                            0.0
+                        else
+                            100.0 * @as(f64, @floatFromInt(hot)) /
+                                @as(f64, @floatFromInt(selections)),
+                        hot,
+                        selections,
+                        moved,
+                        @as(f64, @floatFromInt(bytes)) / 1e9,
+                        tier.hot_slot_count,
+                        provider.pool_slots,
+                        tier.geometry.slab_count,
+                        if (provider.pool_slots == 0)
+                            0.0
+                        else
+                            100.0 * @as(f64, @floatFromInt(moved)) /
+                                @as(f64, @floatFromInt(provider.pool_slots)),
+                    },
+                );
+            } else {
+                assert(self.forward_provider == null);
             }
             // The ring's own counter, when it is on: how many of this forward's
             // slabs the walk never had to ask for behind time. Silence is the
@@ -7506,7 +7574,7 @@ pub const Model = struct {
     /// has to equalise.
     const layer_cost_columns =
         "layer cost rank={d} layer={d} kind={s} tokens={d} slices={d} " ++
-        "total_ms={d:.2} moe_ms={d:.2} attn_ms={d:.2} rest_ms={d:.2} " ++
+        "total_ms={d:.2} moe_ms={d:.2} route_ms={d:.2} attn_ms={d:.2} rest_ms={d:.2} " ++
         "fetches={d} fetch_mb={d:.2} exposed_ms={d:.2} experts={d}/{d}";
 
     /// The twelve families `INFERNO_LAYER_FAMILY` attributes a layer to, named
@@ -7553,7 +7621,13 @@ pub const Model = struct {
         const moe = cost.moe_ns[layer];
         const attention = cost.attention_ns[layer];
         const total = cost.total_ns[layer];
+        const route = cost.route_ns[layer];
         assert(moe + attention <= total);
+        // The readback is inside the MoE lap by construction (`moeBlock` starts
+        // that lap before the router) - asserted rather than assumed, because a
+        // `route_ms` larger than `moe_ms` would mean the two laps came from
+        // different clocks and `moe_ms - route_ms` would be meaningless.
+        assert(route <= moe);
         const slab_bytes = if (tier) |t| t.geometry.slab_bytes else 0;
         const row = if (tier) |t| t.layers[layer] else multi.LayerFetch{};
         const fetch_mb = @as(f64, @floatFromInt(row.moves * slab_bytes)) / 1e6;
@@ -7570,6 +7644,7 @@ pub const Model = struct {
                 cost.slices,
                 @as(f64, @floatFromInt(total)) / 1e6,
                 @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(route)) / 1e6,
                 @as(f64, @floatFromInt(attention)) / 1e6,
                 @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
                 row.moves,
@@ -7599,6 +7674,7 @@ pub const Model = struct {
                 cost.slices,
                 @as(f64, @floatFromInt(total)) / 1e6,
                 @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(route)) / 1e6,
                 @as(f64, @floatFromInt(attention)) / 1e6,
                 @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
                 row.moves,
@@ -7630,13 +7706,16 @@ pub const Model = struct {
         var owned: [placement.layer_count]u32 = undefined;
         var total: u64 = 0;
         var moe: u64 = 0;
+        var route: u64 = 0;
         var attention: u64 = 0;
         for (self.exec_model.state.scope.layers(&owned)) |layer| {
             total += cost.total_ns[layer];
             moe += cost.moe_ns[layer];
+            route += cost.route_ns[layer];
             attention += cost.attention_ns[layer];
         }
         assert(moe + attention <= total);
+        assert(route <= moe);
         // **The hop is inside the pre-stage lap on every stage but the first.**
         // `forwardSlice` laps `embed_ns` across the embedding gather *or* the
         // residual receive, so on an interior stage that lap already contains
@@ -7659,7 +7738,8 @@ pub const Model = struct {
         assert(total > 0);
         std.debug.print(
             "layer cost rank={d} total: layers={d} slices={d} layer_ms={d:.2} " ++
-                "(moe {d:.2}, attn {d:.2}, rest {d:.2}), embed_or_receive_ms={d:.2}, " ++
+                "(moe {d:.2} of which route readback {d:.2} -> moe work {d:.2}, " ++
+                "attn {d:.2}, rest {d:.2}), embed_or_receive_ms={d:.2}, " ++
                 "of which hop_ms={d:.2}, head_ms={d:.2}, unattributed_ms={d:.2}, " ++
                 "wall_ms={d:.2}\n",
             .{
@@ -7668,6 +7748,8 @@ pub const Model = struct {
                 cost.slices,
                 @as(f64, @floatFromInt(total)) / 1e6,
                 @as(f64, @floatFromInt(moe)) / 1e6,
+                @as(f64, @floatFromInt(route)) / 1e6,
+                @as(f64, @floatFromInt(moe - route)) / 1e6,
                 @as(f64, @floatFromInt(attention)) / 1e6,
                 @as(f64, @floatFromInt(total - moe - attention)) / 1e6,
                 @as(f64, @floatFromInt(embed_ns)) / 1e6,

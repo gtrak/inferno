@@ -46,7 +46,12 @@ cd "$tree" || exit 1
     echo "EXIT $?"
 } 2>&1 | tee "$log" >/dev/null
 
-sed -n '/=== LONG WALL/,$p' "$log" | grep -E "^(===|forward: median|EXIT)|rank |moe |exposed|buff" | head -40
+# The rank lines carry the fetch and the wall; `tier rank` carries the number
+# they rest on - the hot-set hit rate and the PCIe volume a forward moved. A
+# wall quoted without it is a number whose main input is invisible (two arms on
+# this tree, same shape and pool, ran 3,991 and 8,073 cold fetches and differed
+# by 910 ms of wall on the victim policy alone).
+sed -n '/=== LONG WALL/,$p' "$log" | grep -E "^(===|forward: median|EXIT)|rank |moe |exposed|buff|^tier rank" | head -40
 grep -E "^forward: median" "$log" >/dev/null || {
     echo "longwall: FAILED"; tail -5 "$log"; exit 1; }
 python3 - "$log" "$chunk" <<'PY'

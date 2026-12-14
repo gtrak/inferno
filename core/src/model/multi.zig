@@ -2443,17 +2443,32 @@ pub const window_routes_default: u32 = 0;
 
 /// `INFERNO_EVICT_POLICY`: which resident slab a fetch displaces.
 ///
-/// `recency` (the default, and every number before this arm) is the LRU tail.
-/// `mass` is `SwapSet.setWeights`'s measured rule: the least recently used
-/// resident slab whose route mass is below the fetched slab's. It is a *choice*
-/// inside the same pool - the capacity a rank holds does not move - which is
-/// what makes it a policy rather than a knob.
+/// `mass` (**the default from 2026-12-14**) is `SwapSet.setWeights`'s measured
+/// rule: the least recently used resident slab whose route mass is below the
+/// fetched slab's - the peer engine's own placement rule (`expert_source.cpp`:
+/// "the expert profile, hottest first", placed by rank under a budget). It is a
+/// *choice* inside the same pool - the capacity a rank holds does not move -
+/// which is what makes it a policy rather than a knob.
+///
+/// **Why the default moved.** The same tree, shape, pool and routing measured
+/// **1,842** cold fetches under `mass` and **8,073** under `recency` in one
+/// night, which is 22.32 GB against 5.58 GB over the link and **910 ms of wall**
+/// (10,059.9 against ~9,150). The losses were never attributable: the ledger's
+/// shipped numbers were all taken on `mass` ("the flag every challenger must
+/// use"), and every arm that omitted it silently ran a different engine. A
+/// miss count that doubles on a policy the operator cannot see is not a
+/// property of the hardware, and it is not a number anyone can reproduce.
+///
+/// The weight array is the named offline profile when `INFERNO_ROUTE_PROFILE`
+/// gives one and this process's own route counts otherwise.
+///
+/// `recency` remains the A/B arm ("every number before this arm").
 pub const EvictionPolicy = enum { recency, mass };
 
 /// The one reader of `INFERNO_EVICT_POLICY`. A malformed value is a refusal: an
 /// input that silently falls back to a default is a measurement of the default.
 pub fn evictionPolicy() !EvictionPolicy {
-    const text = std.posix.getenv("INFERNO_EVICT_POLICY") orelse return .recency;
+    const text = std.posix.getenv("INFERNO_EVICT_POLICY") orelse return .mass;
     if (std.mem.eql(u8, text, "recency")) {
         return .recency;
     } else if (std.mem.eql(u8, text, "mass")) {
