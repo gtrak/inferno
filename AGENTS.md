@@ -214,3 +214,14 @@ Read this before dispatching or executing work.
     So the test before any optimisation arm: **is our mechanism better than theirs in kind, or only in tuning?** In kind →
     optimise. Only in tuning → replace. And an inventory of our mechanisms against theirs, with the ones we should ditch
     named, is worth more than any kernel arm.
+
+40. **The priority order is fixed; a new observation does not reorder it (operator, 2026-12-14).** In order:
+    1. **Beat basalt on prefill.** 2. **Then a decode optimisation campaign.** 3. **Then everything that makes a
+    production engine** — prefix/conversation caching, the agentic turn (cold and warm experts, decode↔prefill
+    switching), the rest.
+    A finding, a measurement or a late steer can *inform* the current item; it does not promote item 3 above item 1.
+    The failure this rule exists to stop: three times in one session the newest statement became the top priority,
+    and each time the prefill work that was actually being won got displaced — once by the agentic regime, once by
+    an incremental-prefill curve we already knew the shape of, once by cold-expert/switch harness work that belongs
+    to phase 3. **Write the discovery down, park it against the phase it belongs to, and keep working the current
+    item.** If the operator wants the order changed they will say so in those terms; a new fact is not that.
