@@ -112,6 +112,7 @@ int g_tile_list = 0;
 int g_tile_stride = 0;
 int *g_tile_slots = nullptr;
 bool g_compact_check = false;
+bool g_by_row = false;
 const char *g_dump_path = nullptr;
 
 __nv_bfloat16 *g_queries = nullptr;
@@ -137,6 +138,44 @@ void launch_prefill() {
         g_queries, g_gathered_k, g_gathered_v, g_index, g_positions, g_mask,
         g_out, g_rows, g_heads, kKvHeads, kHeadDim, g_count, scale,
         g_violations);
+}
+
+/// Reports the launch geometry a timing depends on: registers, static shared
+/// memory, the blocks a multiprocessor admits, and the warps those put in
+/// flight for this grid.
+///
+/// Every kernel number in this file is quoted with this line. An earlier arm
+/// shipped a 4 % change against a 40 % estimate because the benches reported a
+/// time and not the geometry that time came from (rule 37: two resident blocks
+/// per SM is the tensor pipe's requirement, so `regs x threads x 2 <= 65,536`
+/// and `smem x 2 <= 102,400` are the two tests a shape has to pass).
+template <typename Kernel>
+void report_geometry(const char *name, Kernel kernel, int threads, long long blocks) {
+    cudaFuncAttributes attributes{};
+    CHECK(cudaFuncGetAttributes(&attributes, kernel));
+    int per_sm = 0;
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, 0));
+    int device = 0;
+    CHECK(cudaGetDevice(&device));
+    cudaDeviceProp properties{};
+    CHECK(cudaGetDeviceProperties(&properties, device));
+    const double resident =
+        static_cast<double>(blocks) / static_cast<double>(properties.multiProcessorCount);
+    const double per_block = static_cast<double>(threads) / 32.0;
+    const double warps_per_sm =
+        (resident < per_sm ? resident : static_cast<double>(per_sm)) * per_block;
+    const double warps_max =
+        static_cast<double>(properties.maxThreadsPerMultiProcessor) / 32.0;
+    std::printf(
+        "  geometry %s: regs=%d smem=%zu B, occupancy %d blocks/SM "
+        "(regs x threads x 2 = %d, smem x 2 = %d), %lld blocks on %d SMs = "
+        "%.2f/SM resident, %.1f warps/SM of %.0f (%.0f %%)\n",
+        name, attributes.numRegs,
+        static_cast<size_t>(attributes.sharedSizeBytes), per_sm,
+        attributes.numRegs * threads * 2,
+        static_cast<int>(attributes.sharedSizeBytes) * 2, blocks,
+        properties.multiProcessorCount, resident, warps_per_sm, warps_max,
+        100.0 * warps_per_sm / warps_max);
 }
 
 /// Times one launch the way the engine's family instrument does: the events
@@ -424,6 +463,112 @@ int compact_check(size_t kv_dim, size_t width) {
     return 0;
 }
 
+/// The per-row arm: one block per (query row, kv head), each row's **own**
+/// compact selection, no union and no mask - the structure the peer engine's
+/// prefill attention uses (`qsa_prompt_attn.cu`: `qi = blockIdx.x`, `kvh =
+/// blockIdx.y`, `n = steps[qi].width`). Run against the shipped shape at the
+/// same row count, so the difference is the work and the grid, not the batch.
+///
+/// The pool is the union's width and every row selects `slots` of it, strided,
+/// so each row reads the whole working set rather than a prefix of it: the same
+/// bytes the shipped arm's gather holds, with no masked key in it. `past` is
+/// past the block budget, so each row's derived length is `block_topk` complete
+/// blocks plus its tail - the engine's shipped width.
+int by_row_arm(size_t kv_dim, size_t width, int iterations) {
+    const int ratio = 4;
+    const int block_topk = 512;
+    const int past = 16384;
+    const int slots = 2064;
+    const int group = g_heads / kKvHeads;
+    const int rows = g_rows;
+    if (group > mma_rows) {
+        std::fprintf(stderr, "by-row: %d heads a KV head does not fit %d m rows\n",
+                     group, mma_rows);
+        return 2;
+    }
+    uint32_t seed = 0x9e3779b9u;
+    std::vector<__nv_bfloat16> queries(static_cast<size_t>(rows) * width);
+    std::vector<__nv_bfloat16> pool_k(static_cast<size_t>(g_count) * kv_dim);
+    std::vector<__nv_bfloat16> pool_v(static_cast<size_t>(g_count) * kv_dim);
+    for (size_t i = 0; i < queries.size(); ++i) queries[i] = host_bf16(&seed);
+    for (size_t i = 0; i < pool_k.size(); ++i) pool_k[i] = host_bf16(&seed);
+    for (size_t i = 0; i < pool_v.size(); ++i) pool_v[i] = host_bf16(&seed);
+    std::vector<int> lists(static_cast<size_t>(rows) * slots);
+    for (int row = 0; row < rows; ++row) {
+        for (int item = 0; item < slots; ++item) {
+            lists[static_cast<size_t>(row) * slots + item] =
+                static_cast<int>(static_cast<long long>(item) * g_count / slots);
+        }
+    }
+    std::vector<__nv_bfloat16> out(static_cast<size_t>(rows) * width);
+    __nv_bfloat16 *queries_d = nullptr, *pool_k_d = nullptr, *pool_v_d = nullptr;
+    __nv_bfloat16 *out_d = nullptr;
+    int* lists_d = nullptr;
+    CHECK(cudaMalloc(&queries_d, queries.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&pool_k_d, pool_k.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&pool_v_d, pool_v.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMalloc(&lists_d, lists.size() * sizeof(int)));
+    CHECK(cudaMalloc(&out_d, out.size() * sizeof(__nv_bfloat16)));
+    CHECK(cudaMemcpy(queries_d, queries.data(), queries.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(pool_k_d, pool_k.data(), pool_k.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(pool_v_d, pool_v.data(), pool_v.size() * sizeof(__nv_bfloat16),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(lists_d, lists.data(), lists.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    CHECK(cudaMemset(out_d, 0, out.size() * sizeof(__nv_bfloat16)));
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    auto launch = [&]() {
+        attn_prefill_rows<<<dim3(rows, kKvHeads, 1), mma_threads>>>(
+            queries_d, pool_k_d, pool_v_d, lists_d, out_d, g_heads, kKvHeads,
+            group, kHeadDim, ratio, block_topk, slots, past, scale);
+    };
+    launch();
+    CHECK(cudaDeviceSynchronize());
+    cudaEvent_t start, stop;
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&stop));
+    CHECK(cudaEventRecord(start));
+    for (int iteration = 0; iteration < iterations; ++iteration) launch();
+    CHECK(cudaEventRecord(stop));
+    CHECK(cudaEventSynchronize(stop));
+    float total = 0.0f;
+    CHECK(cudaEventElapsedTime(&total, start, stop));
+    const double ms = static_cast<double>(total) / iterations;
+    CHECK(cudaEventDestroy(start));
+    CHECK(cudaEventDestroy(stop));
+    // Only the keys each row actually selected are arithmetic now: the union's
+    // masked-out rows are not scored, so this is useful FLOPs where the shipped
+    // arm's figure counts the whole union.
+    double selected = 0.0;
+    for (int row = 0; row < rows; ++row) {
+        const int visible = past + row + 1;
+        const int complete = visible / ratio;
+        const int tail = visible - complete * ratio;
+        const int take = complete < block_topk ? complete : block_topk;
+        selected += static_cast<double>(take * ratio + tail);
+    }
+    const double flops = 2.0 * 2.0 * selected * g_heads * kHeadDim;
+    std::printf(
+        "attn_prefill_rows rows=%d pool=%d heads=%d (group %d) blocks=%d: "
+        "%.4f ms a launch, %.3f us a row, %.1f keys a row, %.2f useful TFLOP/s\n",
+        rows, g_count, g_heads, group, rows * kKvHeads, ms,
+        ms * 1000.0 / rows, selected / rows, flops / (ms * 1.0e-3) / 1.0e12);
+    report_geometry("attn_prefill_rows", attn_prefill_rows, mma_threads,
+                    static_cast<long long>(rows) * kKvHeads);
+    const int row_blocks = (rows + mma_rows - 1) / mma_rows;
+    report_geometry("attn_prefill_mma", attn_prefill_mma, mma_threads,
+                    static_cast<long long>(g_heads) * row_blocks);
+    CHECK(cudaFree(queries_d));
+    CHECK(cudaFree(pool_k_d));
+    CHECK(cudaFree(pool_v_d));
+    CHECK(cudaFree(lists_d));
+    CHECK(cudaFree(out_d));
+    return 0;
+}
+
 double time_launches(int iterations) {
     cudaEvent_t start;
     cudaEvent_t stop;
@@ -468,6 +613,8 @@ int main(int argc, char **argv) {
         } else if (std::strcmp(argv[index], "--tile-list") == 0 && index + 1 < argc) {
             g_tile_list = std::atoi(argv[++index]);
             g_per_tile = true;
+        } else if (std::strcmp(argv[index], "--by-row") == 0) {
+            g_by_row = true;
         } else if (std::strcmp(argv[index], "--compact-check") == 0) {
             g_compact_check = true;
         } else if (std::strcmp(argv[index], "--dump") == 0 && index + 1 < argc) {
@@ -485,6 +632,9 @@ int main(int argc, char **argv) {
     const size_t width = static_cast<size_t>(g_heads) * kHeadDim;
     if (g_compact_check) {
         return compact_check(kv_dim, width);
+    }
+    if (g_by_row) {
+        return by_row_arm(kv_dim, width, iterations);
     }
     // `--dump PATH`: one realistic problem, built from the fixed seed, run once
     // and written out raw. Two builds of the kernel fed the same bytes and

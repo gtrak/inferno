@@ -2121,6 +2121,334 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists
         violations, tile_stride, tile_slots);
 }
 
+// ---------------------------------------------------------------------------
+// Per-row prefill attention: the m extent is the heads a KV head feeds.
+// ---------------------------------------------------------------------------
+
+/// One CTA per (query row, kv head), so every row of the MMA's m extent is a
+/// **head of the same query** and the key set is one selection rather than the
+/// union of sixteen.
+///
+/// This is the peer engine's prefill structure, read off its source:
+/// `qsa_prompt_attn.cu` takes `qi = blockIdx.x`, `kvh = blockIdx.y`, both `q` and
+/// `attn` at `qi * n_head * head_dim + kvh * G * head_dim`, and
+/// `n = steps[qi].width` - twelve query heads in a sixteen-row tile, one query's
+/// cells, gathered from its pool straight into shared memory, and no mask
+/// anywhere in the kernel.
+///
+/// Ours batched sixteen **query rows** instead, and that is what needs the
+/// union: past the nesting window two rows select different block sets, a 16-row
+/// tile unions them to 6,736 keys where one row selects 2,049, and the 71 % of
+/// the score and PV arithmetic that lands on keys a row never selected is the
+/// price of that choice - not of the model, which selects per row in both
+/// engines. It also costs a host round trip per batch (`attendUnion`: one
+/// download of the layer's lists, one union build on the CPU, two uploads and a
+/// fence, 1,024 batches a 16 K chunk).
+///
+/// Reading the KV cache directly is what removes the gather too: our cache is
+/// one linear `[slots][kv_dim]` buffer, so a selected cell is an address. The
+/// peer engine needs `kv_gather_kernel` in front of its attend only because its
+/// pool is paged.
+///
+/// One launch covers the whole chunk: the grid is `(rows, kv_heads)` and each
+/// block derives its own selection length from its position, which is the rule
+/// `indexer_expand` wrote the list with. Below the block budget that length is
+/// the whole prefix, so this same shape is also the nesting window `attendBatch`
+/// served and the union tail `attendUnion` served.
+extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* keys,
+    const __nv_bfloat16* values,
+    const int* selected,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int group,
+    int head_dim,
+    int ratio,
+    int block_topk,
+    int slots,
+    int past,
+    float scale) {
+    __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
+    __shared__ __half tile_p[mma_rows][mma_p_row_elements];
+    __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
+    __shared__ __half k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
+    __shared__ int tile_key[mma_keys_per_tile];
+    __shared__ float running_sum[mma_rows];
+    __shared__ float row_correction[mma_rows];
+
+    const int tid = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+    const int row = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int kv_dim = kv_heads * head_dim;
+    const int head_offset = kv_head * head_dim;
+    const __nv_bfloat16* query_base = queries +
+        (static_cast<long long>(row) * heads + kv_head * group) * head_dim;
+
+    // This row's own selection: `min(complete blocks, block_topk)` complete
+    // blocks of `ratio` tokens, then the incomplete tail - the count
+    // `indexer_expand` filled the list to, derived here so one launch covers
+    // rows of different widths and no host value has to be per row.
+    const int visible = past + row + 1;
+    const int complete = visible / ratio;
+    const int tail = visible - complete * ratio;
+    const int take = complete < block_topk ? complete : block_topk;
+    const int held = take * ratio + tail;
+    const int position = visible - 1;
+    const int* list = selected + static_cast<long long>(row) * slots;
+
+    const int dim_tiles = (head_dim / mma_warps) / 8;
+    const int dim_base = warp * (head_dim / mma_warps);
+    const int k_steps = head_dim / mma_k;
+
+    for (int index = tid; index < mma_rows; index += blockDim.x) {
+        running_sum[index] = 0.0f;
+        row_correction[index] = 0.0f;
+    }
+    __syncthreads();
+
+    float accumulator[mma_dim_tiles][4];
+#pragma unroll
+    for (int tile = 0; tile < mma_dim_tiles; ++tile) {
+        accumulator[tile][0] = 0.0f;
+        accumulator[tile][1] = 0.0f;
+        accumulator[tile][2] = 0.0f;
+        accumulator[tile][3] = 0.0f;
+    }
+
+    float row_max = negative_infinity;
+    float row_total = 0.0f;
+
+    const int tiles = (held + mma_keys_per_tile - 1) / mma_keys_per_tile;
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int tile_first = tile * mma_keys_per_tile;
+        for (int index = tid; index < mma_keys_per_tile; index += blockDim.x) {
+            const int at = tile_first + index;
+            const int slot = at < held ? list[at] : -1;
+            // A selected cell is inside the row's own prefix by construction;
+            // the bound stays because it is one compare and it is the check the
+            // per-row bitmap used to carry.
+            tile_key[index] = slot >= 0 && slot <= position ? slot : -1;
+        }
+        __syncthreads();
+
+        const int chunks = head_dim / 8;
+        for (int index = tid; index < mma_keys_per_tile * chunks;
+             index += blockDim.x) {
+            const int key_index = index / chunks;
+            const int dim = (index % chunks) * 8;
+            const int key = tile_key[key_index];
+            const int slot = key < 0 ? 0 : key;
+            const __nv_bfloat16* source = values +
+                static_cast<long long>(slot) * kv_dim + head_offset + dim;
+            __half* target = &v_tile[key_index][dim];
+            const __nv_bfloat162 low =
+                *reinterpret_cast<const __nv_bfloat162*>(source);
+            const __nv_bfloat162 high =
+                *reinterpret_cast<const __nv_bfloat162*>(source + 2);
+            const __nv_bfloat162 low2 =
+                *reinterpret_cast<const __nv_bfloat162*>(source + 4);
+            const __nv_bfloat162 high2 =
+                *reinterpret_cast<const __nv_bfloat162*>(source + 6);
+            *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
+                __low2float(low), __high2float(low));
+            *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
+                __low2float(high), __high2float(high));
+            *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
+                __low2float(low2), __high2float(low2));
+            *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
+                __low2float(high2), __high2float(high2));
+        }
+
+        float scores[mma_key_tiles_per_warp][4];
+        scores[0][0] = 0.0f;
+        scores[0][1] = 0.0f;
+        scores[0][2] = 0.0f;
+        scores[0][3] = 0.0f;
+        if (mma_key_tiles_per_warp > 1) {
+            scores[1][0] = 0.0f;
+            scores[1][1] = 0.0f;
+            scores[1][2] = 0.0f;
+            scores[1][3] = 0.0f;
+        }
+        // A's rows are the group's query heads. Rows past the group repeat the
+        // last head so no address leaves the tile; their outputs are discarded
+        // at the store, which is where the peer engine's four zero rows go too.
+        const int head_row0 = lane / 4 < group ? lane / 4 : group - 1;
+        const int head_row1 = lane / 4 + 8 < group ? lane / 4 + 8 : group - 1;
+        const __nv_bfloat16* query0 = query_base + head_row0 * head_dim;
+        const __nv_bfloat16* query1 = query_base + head_row1 * head_dim;
+        const int staged_key = tile_key[warp * mma_keys_per_warp + lane / 2];
+        const int staged_slot = staged_key < 0 ? 0 : staged_key;
+        stage_k_slice(
+            &k_ring[warp][0][0][0], keys, kv_dim, head_offset, staged_slot, 0,
+            lane);
+        copy_async_commit();
+        for (int step = 0; step < k_steps; ++step) {
+            const int buffer = step & 1;
+            __syncwarp();
+            if (step + 1 < k_steps) {
+                stage_k_slice(
+                    &k_ring[warp][buffer ^ 1][0][0], keys, kv_dim,
+                    head_offset, staged_slot, step + 1, lane);
+            }
+            copy_async_commit();
+            copy_async_wait<1>();
+            __syncwarp();
+
+            const int offset = 2 * (lane % 4);
+            unsigned int a[4];
+            a[0] = *reinterpret_cast<const unsigned int*>(
+                query0 + step * mma_k + offset);
+            a[1] = *reinterpret_cast<const unsigned int*>(
+                query1 + step * mma_k + offset);
+            a[2] = *reinterpret_cast<const unsigned int*>(
+                query0 + step * mma_k + offset + 8);
+            a[3] = *reinterpret_cast<const unsigned int*>(
+                query1 + step * mma_k + offset + 8);
+#pragma unroll
+            for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
+                const __half* ring_row =
+                    &k_ring[warp][buffer][n_tile * 8 + lane / 4][0];
+                unsigned int b[2];
+                b[0] = *reinterpret_cast<const unsigned int*>(ring_row + offset);
+                b[1] = *reinterpret_cast<const unsigned int*>(
+                    ring_row + offset + 8);
+                mma_bf16(scores[n_tile], a, b);
+            }
+        }
+#pragma unroll
+        for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
+            const int column =
+                warp * mma_keys_per_warp + n_tile * 8 + 2 * (lane % 4);
+            tile_scores[lane / 4][column] = scores[n_tile][0] * scale;
+            tile_scores[lane / 4][column + 1] = scores[n_tile][1] * scale;
+            tile_scores[lane / 4 + 8][column] = scores[n_tile][2] * scale;
+            tile_scores[lane / 4 + 8][column + 1] = scores[n_tile][3] * scale;
+        }
+        __syncthreads();
+
+        const bool soft_active = tid < mma_softmax_threads_used;
+        const int soft_row = soft_active ? tid / mma_softmax_threads : 0;
+        const int soft_part = soft_active ? tid % mma_softmax_threads : 0;
+        float local_max = negative_infinity;
+        if (soft_active) {
+#pragma unroll
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                // No bitmap and no position test: the tile's key list already
+                // holds padding as `-1`, so one compare is the whole mask.
+                const float score = tile_key[index] >= 0
+                    ? tile_scores[soft_row][index]
+                    : negative_infinity;
+                tile_scores[soft_row][index] = score;
+                local_max = fmaxf(local_max, score);
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_max = fmaxf(
+                    local_max,
+                    __shfl_xor_sync(0xffffffffu, local_max, offset));
+            }
+        }
+        const float combined = fmaxf(row_max, local_max);
+        const float correction = row_max > negative_infinity
+            ? expf(row_max - combined)
+            : 0.0f;
+        row_max = combined;
+
+        float local_sum = 0.0f;
+        if (soft_active) {
+#pragma unroll
+            for (int item = 0; item < mma_softmax_keys; ++item) {
+                const int index = soft_part * mma_softmax_keys + item;
+                const float score = tile_scores[soft_row][index];
+                const float weight = score > negative_infinity
+                    ? expf(score - combined)
+                    : 0.0f;
+                tile_p[soft_row][index] = __float2half(weight);
+                local_sum += weight;
+            }
+            for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
+                local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+            }
+            row_total = row_total * correction + local_sum;
+            if (soft_part == 0) {
+                row_correction[soft_row] = correction;
+                running_sum[soft_row] = row_total;
+            }
+        }
+        __syncthreads();
+
+        const float correction0 = row_correction[lane / 4];
+        const float correction1 = row_correction[lane / 4 + 8];
+#pragma unroll
+        for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
+            if (tile_index < dim_tiles) {
+                accumulator[tile_index][0] *= correction0;
+                accumulator[tile_index][1] *= correction0;
+                accumulator[tile_index][2] *= correction1;
+                accumulator[tile_index][3] *= correction1;
+            }
+        }
+
+        for (int step = 0; step < mma_key_steps_pv; ++step) {
+            const int p_row = lane & 15;
+            const int p_column = step * mma_k + (lane >= 16 ? 8 : 0);
+            unsigned int a[4];
+            ldmatrix_x4(a, &tile_p[p_row][p_column]);
+#pragma unroll
+            for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
+                if (tile_index < dim_tiles) {
+                    const int v_key = step * mma_k + (lane & 15);
+                    const int v_dim = dim_base + tile_index * 8;
+                    unsigned int b[2];
+                    ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
+                    mma_f16(accumulator[tile_index], a, b);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int head_index0 = lane / 4;
+    const int head_index1 = lane / 4 + 8;
+    const float inverse0 =
+        running_sum[head_index0] > 0.0f ? 1.0f / running_sum[head_index0] : 0.0f;
+    const float inverse1 =
+        running_sum[head_index1] > 0.0f ? 1.0f / running_sum[head_index1] : 0.0f;
+#pragma unroll
+    for (int tile_index = 0; tile_index < mma_dim_tiles; ++tile_index) {
+        if (tile_index < dim_tiles) {
+            const int dim = dim_base + tile_index * 8 + 2 * (lane % 4);
+            if (head_index0 < group) {
+                __nv_bfloat16* target = out +
+                    (static_cast<long long>(row) * heads + kv_head * group +
+                     head_index0) * head_dim;
+                store_bf16_pair(
+                    target,
+                    dim,
+                    make_float2(
+                        accumulator[tile_index][0] * inverse0,
+                        accumulator[tile_index][1] * inverse0));
+            }
+            if (head_index1 < group) {
+                __nv_bfloat16* target = out +
+                    (static_cast<long long>(row) * heads + kv_head * group +
+                     head_index1) * head_dim;
+                store_bf16_pair(
+                    target,
+                    dim,
+                    make_float2(
+                        accumulator[tile_index][2] * inverse1,
+                        accumulator[tile_index][3] * inverse1));
+            }
+        }
+    }
+}
+
 /// Dense single-token decode: one query head per block, `decode_warps` wide.
 ///
 /// Three phases over the dense working set: the query/key dot of every selected
