@@ -17,6 +17,40 @@
 // Build: nvcc -arch=sm_120a -O3 -o gdn_prefill_shape gdn_prefill_shape.cu
 // Run  : tools/gpu-lock.sh .../gdn_prefill_shape [iterations] [--control]
 //
+// # Result: the one-block regime is not what `gdn_prefill` is paying for (2026-12-14)
+//
+// The shipped kernel is 1 block/SM on **both** of rule 37's counts - 100,608 B of
+// dynamic shared (twice is 201,216 B of the SM's 102,400) and 127 regs at 512
+// threads (65,024 B of the 65,536-byte file) - and it is 25.8 % of cluster
+// device time in its family, so it was the one kernel the occupancy story had a
+// subject for. Variant A (`gdn_prefill_l2` below) removes the block's 33,792 B
+// staged key tile, halves the value columns and the block, and reaches
+// **2 blocks/SM at 128 regs / 42,752 B with 0 spills**: inside both constraints.
+//
+// | | shipped | variant A |
+// |---|---:|---:|
+// | threads / value columns | 512 / 64 | 256 / 32 |
+// | regs | 127 | 128 (0 spills, `__launch_bounds__(256,2)`) |
+// | dynamic shared | 100,608 B | 42,752 B |
+// | blocks/SM | 1 | **2** |
+// | warps/SM | 16 of 48 | **16 of 48** (2 blocks x 8) |
+// | launch, 48 v-heads x 16,384 tokens | **44.61 ms** | **95.15 ms (+113.3 %)** |
+// | us/token/layer | 2.72 | 5.81 |
+// | out / state words differing | - | **0 of 100,663,296, 0 of 786,432** |
+//
+// Two resident blocks with the same 16 warps and byte-identical output is
+// **2.13x slower**, and the reason is the tile: the dot stage reads 64 rows of
+// the chunk's keys per dim step, so the staged tile is 64 shared loads a step
+// against 64 L1/L2 loads a step, and shared bandwidth is what the stage was
+// buying. So the answer to "is `gdn_prefill` occupancy-bound" is **no**: it is
+// trading warps for locality and locality wins, and the 64-entry per-thread dot
+// array (`dots[gdn_chunk]`) makes any thread count that keeps the tile
+// register-bound at one block anyway (128 regs at 256 threads is the *ceiling*
+// for two blocks, and the tile plus 64 dot accumulators does not fit under it).
+// The remaining route to two blocks is a smaller chunk - `dots[chunk]`, the key
+// tile and the UT matrix all scale with it - which reassociates the solve and is
+// a KLD arm, not a structural one.
+//
 // The launch geometry, the shared-memory formula and the head sizes are
 // `core/src/kernels/gdn.zig`'s, repeated here because a bench that asks the engine
 // for them would need the engine.
@@ -57,13 +91,53 @@ constexpr double kLaunchFlops =
 // `gdn.zig`'s `prefillSharedBytes`, in floats and then in the bytes a launch takes:
 // the third `<<<>>>` argument is bytes, and passing the float count is a launch
 // with a quarter of the shared memory the kernel indexes (found the hard way).
+// The last term is `cum` and `beta`, two `chunk` vectors - it read `4 * kChunk`
+// until 2026-12-14, 512 B more than the kernel indexes.
 constexpr size_t kSharedFloats =
     static_cast<size_t>(kHead) * (kVCols + 1) +
     kChunk * (kHead + prefill_key_pad) +
     kChunk * (kVCols + 1) +
     kChunk * kVCols +
-    4 * kChunk;
+    2 * kChunk;
 constexpr size_t kSharedBytes = kSharedFloats * sizeof(float);
+
+// ---------------------------------------------------------------------------
+// Variant A: the same arithmetic at 32 value columns and 256 threads, with the
+// chunk's keys read from L2 instead of staged in shared memory.
+//
+// The question it answers is whether `gdn_prefill`'s one-block-per-SM regime is
+// worth buying at the price of the staged key tile. The shipped block is
+// 100,608 B of dynamic shared - the key tile is 33,792 B of it - and 127 regs at
+// 512 threads (65,024 of the 65,536-byte register file), so it is one block per
+// SM on **both** counts. Dropping the tile and halving the value columns leaves
+// 42,240 B and 127 regs at 256 threads: 85,632 B and 65,024 regs for two blocks,
+// i.e. inside `AGENTS.md` rule 37's two constraints with nothing to spare.
+//
+// Nothing else moves. The dot stage still sums the same dims in the same
+// ascending order per lane and still reduces eight lanes with the same
+// butterfly; the chunk's 64 dot columns are covered in two passes of 32 because
+// a 256-thread block has 32 columns of threads, and each pass writes different
+// entries of the same matrix. The inter-chunk MMA covers the 32 value columns
+// with eight warps (two products x four row bands) rather than sixteen. So the
+// control is the shipped kernel's own output bytes, compared word for word.
+constexpr int vx_threads = 256;
+constexpr int vx_v_cols = 32;
+constexpr int vx_columns = vx_threads / prefill_lanes;  // 32 dot columns a pass
+static_assert(vx_columns == vx_v_cols, "a block's dot columns are its value columns");
+constexpr int vx_dot_passes = (gdn_chunk + vx_columns - 1) / vx_columns;  // 2
+constexpr int vx_splits = (kHead + vx_v_cols - 1) / vx_v_cols;            // 4
+constexpr int vx_blocks = kValueHeads * vx_splits;                        // 192
+constexpr int vx_warps = vx_threads / 32;                                 // 8
+// Two resident blocks is the whole point of variant A, so the register file has
+// to be divided rather than taken: 128 regs at 256 threads is exactly 65,536 B
+// for two blocks. A block that cannot fit spills, which is a result, not a knob.
+
+constexpr size_t vxSharedFloats =
+    static_cast<size_t>(kHead) * (vx_v_cols + 1) +
+    kChunk * (vx_v_cols + 1) +
+    kChunk * kChunk +
+    4 * kChunk;
+constexpr size_t vxSharedBytes = vxSharedFloats * sizeof(float);
 
 void check(cudaError_t status, const char *what, int line) {
     if (status != cudaSuccess) {
@@ -98,8 +172,353 @@ float *g_state_reference = nullptr;
 __nv_bfloat16 *g_out = nullptr;
 __nv_bfloat16 *g_out_reference = nullptr;
 
+// The chunk's key rows as one strided view, so a row's element is
+// `base[row * stride + dim]` - the address arithmetic the staged tile had, with a
+// 64-bit base. A row past the sequence reads as zero, which is what the shipped
+// kernel stages into `key_shared` for that row, so a padding row contributes
+// nothing either way.
+struct VxKeys {
+    const float *base;
+    int stride;
+
+    __device__ __forceinline__ float at(int row, int dim) const {
+        return base[(long)row * stride + dim];
+    }
+};
+
+extern "C" __global__ void __launch_bounds__(vx_threads, 2) gdn_prefill_l2(
+    const float *__restrict__ query,
+    const float *__restrict__ key,
+    const float *__restrict__ value,
+    const float *__restrict__ beta,
+    const float *__restrict__ decay,
+    float *__restrict__ state,
+    __nv_bfloat16 *__restrict__ out,
+    int tokens,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head,
+    int v_head) {
+    extern __shared__ float shared[];
+
+    const int splits = (v_head + vx_v_cols - 1) / vx_v_cols;
+    const int head = (int)blockIdx.x / splits;
+    const int split = (int)blockIdx.x - head * splits;
+    const int column_base = split * vx_v_cols;
+    const int v_cols = min(vx_v_cols, v_head - column_base);
+
+    const int state_stride = v_cols + 1;
+    const int vnew_stride = v_cols + 1;
+    const int ut_stride = max(v_cols, gdn_chunk);
+
+    float *state_shared = shared;                             // [k_head][v_cols]
+    float *vnew_shared = state_shared + k_head * state_stride;  // [chunk][v_cols]
+    float *row_out = vnew_shared + gdn_chunk * vnew_stride;     // [chunk][ut_stride]
+    float *cum_shared = row_out + gdn_chunk * ut_stride;        // [chunk]
+    float *beta_shared = cum_shared + gdn_chunk;                // [chunk]
+
+    const int group = num_v_heads / num_k_heads;
+    const int key_head = head / group;
+    const long state_base = (long)head * k_head * v_head + column_base;
+
+    const int column = (int)threadIdx.x / prefill_lanes;
+    const int lane = (int)threadIdx.x % prefill_lanes;
+    const int part = lane;
+    const bool column_valid = column < v_cols;
+    const int safe_column = column_valid ? column : v_cols - 1;
+
+    for (int index = (int)threadIdx.x; index < k_head * v_cols; index += vx_threads) {
+        const int dim = index / v_cols;
+        const int col = index - dim * v_cols;
+        state_shared[dim * state_stride + col] = state[state_base + (long)dim * v_head + col];
+    }
+    __syncthreads();
+
+    const int chunks = (tokens + gdn_chunk - 1) / gdn_chunk;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int start = chunk * gdn_chunk;
+
+        if ((int)threadIdx.x < gdn_chunk) {
+            const int token = start + (int)threadIdx.x;
+            cum_shared[threadIdx.x] = (token < tokens)
+                ? decay[(long)token * num_v_heads + head] : 0.0f;
+            beta_shared[threadIdx.x] = (token < tokens)
+                ? beta[(long)token * num_v_heads + head] : 0.0f;
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            float running = 0.0f;
+            for (int row = 0; row < gdn_chunk; ++row) {
+                running += cum_shared[row];
+                cum_shared[row] = running;
+            }
+        }
+        __syncthreads();
+
+        const float chunk_decay = expf(cum_shared[gdn_chunk - 1]);
+
+        // This chunk's keys as a row view, and the rows that are real: the
+        // staged tile held zeros past the sequence, so every read past
+        // `live_rows` is a zero select here rather than a shared load.
+        const VxKeys chunk_keys{
+            key + ((long)start * num_k_heads + key_head) * k_head,
+            num_k_heads * k_head,
+        };
+        const int live_rows = min(gdn_chunk, tokens - start);
+
+        // The inter-chunk read and the reduced right-hand side of the solve:
+        // two products x four row bands of eight warps, 32 value columns each.
+        {
+            const int warp = (int)threadIdx.x / 32;
+            const int lane32 = (int)threadIdx.x % 32;
+            const int product = warp >> 2;                 // 0: q . S, 1: k beta e^cum . S
+            const int band = warp & 3;                     // which 16-row band
+            const int quad = (lane32 & 3) * 2;
+            const int group32 = lane32 >> 2;
+            const int row_low = band * mma_m + group32;
+            const int row_high = row_low + 8;
+            const int token_low = start + row_low;
+            const int token_high = start + row_high;
+
+            const int read_low = min(token_low, tokens - 1);
+            const int read_high = min(token_high, tokens - 1);
+            float scale_low = 0.0f;
+            float scale_high = 0.0f;
+            if (product == 0) {
+                scale_low = (token_low < tokens) ? expf(cum_shared[row_low]) : 0.0f;
+                scale_high = (token_high < tokens) ? expf(cum_shared[row_high]) : 0.0f;
+            } else {
+                scale_low = (token_low < tokens)
+                    ? beta_shared[row_low] * expf(cum_shared[row_low]) : 0.0f;
+                scale_high = (token_high < tokens)
+                    ? beta_shared[row_high] * expf(cum_shared[row_high]) : 0.0f;
+            }
+            // Both products read their A side from global memory, and a padding
+            // row reads the last real token: its scale is exactly zero, so the
+            // products it contributes are zero the same way the staged zero row's
+            // were.
+            const int row_low_read = min(row_low, live_rows - 1);
+            const int row_high_read = min(row_high, live_rows - 1);
+            const float *a_low = (product == 0)
+                ? query + ((long)read_low * num_k_heads + key_head) * k_head
+                : chunk_keys.base + (long)row_low_read * chunk_keys.stride;
+            const float *a_high = (product == 0)
+                ? query + ((long)read_high * num_k_heads + key_head) * k_head
+                : chunk_keys.base + (long)row_high_read * chunk_keys.stride;
+
+            float acc[vx_v_cols / mma_n][4];
+            #pragma unroll
+            for (int n = 0; n < vx_v_cols / mma_n; ++n) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    acc[n][v] = 0.0f;
+                }
+            }
+
+            for (int k = 0; k < k_head; k += mma_k) {
+                uint32_t a_hi[4];
+                uint32_t a_lo[4];
+                gdn_split_pair(a_low[k + quad], a_low[k + quad + 1], &a_hi[0], &a_lo[0]);
+                gdn_split_pair(a_high[k + quad], a_high[k + quad + 1], &a_hi[1], &a_lo[1]);
+                gdn_split_pair(a_low[k + quad + 8], a_low[k + quad + 9], &a_hi[2], &a_lo[2]);
+                gdn_split_pair(a_high[k + quad + 8], a_high[k + quad + 9], &a_hi[3], &a_lo[3]);
+                #pragma unroll
+                for (int n = 0; n < vx_v_cols / mma_n; ++n) {
+                    const int col = n * mma_n + group32;
+                    const int safe = min(col, v_cols - 1);
+                    uint32_t b_hi0, b_lo0, b_hi1, b_lo1;
+                    gdn_split_pair(state_shared[(k + quad) * state_stride + safe],
+                                   state_shared[(k + quad + 1) * state_stride + safe],
+                                   &b_hi0, &b_lo0);
+                    gdn_split_pair(state_shared[(k + quad + 8) * state_stride + safe],
+                                   state_shared[(k + quad + 9) * state_stride + safe],
+                                   &b_hi1, &b_lo1);
+                    gdn_mma(acc[n], a_hi, b_hi0, b_hi1);
+                    gdn_mma(acc[n], a_hi, b_lo0, b_lo1);
+                    gdn_mma(acc[n], a_lo, b_hi0, b_hi1);
+                }
+            }
+
+            #pragma unroll
+            for (int n = 0; n < vx_v_cols / mma_n; ++n) {
+                const int col = n * mma_n + quad;
+                if (col < v_cols) {
+                    if (product == 0) {
+                        row_out[row_low * ut_stride + col] = acc[n][0] * scale_low;
+                        row_out[row_low * ut_stride + col + 1] = acc[n][1] * scale_low;
+                        row_out[row_high * ut_stride + col] = acc[n][2] * scale_high;
+                        row_out[row_high * ut_stride + col + 1] = acc[n][3] * scale_high;
+                    } else {
+                        const long low_base = ((long)token_low * num_v_heads + head) * v_head +
+                            column_base + col;
+                        const long high_base = ((long)token_high * num_v_heads + head) * v_head +
+                            column_base + col;
+                        float scaled_low0 = 0.0f, scaled_low1 = 0.0f;
+                        float scaled_high0 = 0.0f, scaled_high1 = 0.0f;
+                        if (token_low < tokens) {
+                            scaled_low0 = value[low_base] * beta_shared[row_low];
+                            scaled_low1 = value[low_base + 1] * beta_shared[row_low];
+                        }
+                        if (token_high < tokens) {
+                            scaled_high0 = value[high_base] * beta_shared[row_high];
+                            scaled_high1 = value[high_base + 1] * beta_shared[row_high];
+                        }
+                        vnew_shared[row_low * vnew_stride + col] =
+                            scaled_low0 - acc[n][0] * scale_low;
+                        vnew_shared[row_low * vnew_stride + col + 1] =
+                            scaled_low1 - acc[n][1] * scale_low;
+                        vnew_shared[row_high * vnew_stride + col] =
+                            scaled_high0 - acc[n][2] * scale_high;
+                        vnew_shared[row_high * vnew_stride + col + 1] =
+                            scaled_high1 - acc[n][3] * scale_high;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // This thread's slice of the chunk's output, in registers for the whole
+        // row loop, loaded before the dot matrix overwrites `row_out`.
+        float row_acc[gdn_chunk / prefill_lanes];
+        #pragma unroll
+        for (int slot = 0; slot < gdn_chunk / prefill_lanes; ++slot) {
+            const int ahead = lane + prefill_lanes * slot;
+            row_acc[slot] = column_valid ? row_out[ahead * ut_stride + column] : 0.0f;
+        }
+        __syncthreads();
+
+        // The whole intra-chunk dot matrix, 32 dot columns a pass. Each pass
+        // reads the same fused row of `key` for its own `dot`, so the two passes
+        // together visit exactly the 64 columns the shipped block's 64 columns of
+        // threads do, with the same eight-lane partial sums.
+        for (int pass = 0; pass < vx_dot_passes; ++pass) {
+            const int dot = column + pass * vx_columns;
+            float dots[gdn_chunk];
+            #pragma unroll
+            for (int row = 0; row < gdn_chunk; ++row) {
+                dots[row] = 0.0f;
+            }
+            const bool live_dot = start + dot < tokens;
+            for (int step = 0; step < prefill_register_dims; ++step) {
+                const int dim = lane + prefill_lanes * step;
+                if (dim >= k_head) {
+                    continue;
+                }
+                const float second_key = (dot < live_rows)
+                    ? chunk_keys.at(dot, dim) : 0.0f;
+                const float second_query = live_dot
+                    ? query[((long)(start + dot) * num_k_heads + key_head) * k_head + dim]
+                    : 0.0f;
+                #pragma unroll
+                for (int row = 0; row < gdn_chunk; ++row) {
+                    const float against = (row < live_rows)
+                        ? chunk_keys.at(row, dim) : 0.0f;
+                    const float other = (dot < row) ? second_key : second_query;
+                    dots[row] += against * other;
+                }
+            }
+            #pragma unroll
+            for (int row = 0; row < gdn_chunk; ++row) {
+                dots[row] = gdn_sum_lanes(dots[row]);
+            }
+            if (part == 0) {
+                #pragma unroll
+                for (int row = 0; row < gdn_chunk; ++row) {
+                    row_out[row * ut_stride + dot] = (dot < row)
+                        ? beta_shared[row] * dots[row] *
+                              expf(cum_shared[row] - cum_shared[dot])
+                        : dots[row] * expf(cum_shared[dot] - cum_shared[row]);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int row = 0; row < gdn_chunk; ++row) {
+            float total = (lane == 0) ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
+            for (int inner = lane; inner < row; inner += prefill_lanes) {
+                total -= row_out[row * ut_stride + inner] *
+                         vnew_shared[inner * vnew_stride + safe_column];
+            }
+            total = gdn_sum_lanes(total);
+            if (lane == 0 && column_valid) {
+                vnew_shared[row * vnew_stride + column] = total;
+            }
+            __syncwarp(0xffffffffu);
+
+            const float fresh = vnew_shared[row * vnew_stride + safe_column];
+            if (column_valid) {
+                #pragma unroll
+                for (int slot = 0; slot < gdn_chunk / prefill_lanes; ++slot) {
+                    const int ahead = lane + prefill_lanes * slot;
+                    if (ahead >= row) {
+                        row_acc[slot] += row_out[row * ut_stride + ahead] * fresh;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int slot = 0; slot < gdn_chunk / prefill_lanes; ++slot) {
+            const int row = lane + prefill_lanes * slot;
+            const int token = start + row;
+            if (token < tokens && column_valid) {
+                out[((long)token * num_v_heads + head) * v_head + column_base + column] =
+                    __float2bfloat16_rn(row_acc[slot]);
+            }
+        }
+
+        {
+            float total[prefill_register_dims];
+            #pragma unroll
+            for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                const int dim = lane + prefill_lanes * slot;
+                total[slot] = 0.0f;
+                if (dim < k_head) {
+                    total[slot] = state_shared[dim * state_stride + safe_column] * chunk_decay;
+                }
+            }
+            const float last_decay = cum_shared[gdn_chunk - 1];
+            for (int row = 0; row < gdn_chunk; ++row) {
+                const int token = start + row;
+                if (token < tokens) {
+                    const float fresh = vnew_shared[row * vnew_stride + safe_column];
+                    const float decayed = expf(last_decay - cum_shared[row]) * fresh;
+                    #pragma unroll
+                    for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                        const int dim = lane + prefill_lanes * slot;
+                        if (dim < k_head) {
+                            total[slot] += chunk_keys.at(row, dim) * decayed;
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int slot = 0; slot < prefill_register_dims; ++slot) {
+                const int dim = lane + prefill_lanes * slot;
+                if (dim < k_head && column_valid) {
+                    state_shared[dim * state_stride + column] = total[slot];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int index = (int)threadIdx.x; index < k_head * v_cols; index += vx_threads) {
+        const int dim = index / v_cols;
+        const int col = index - dim * v_cols;
+        state[state_base + (long)dim * v_head + col] = state_shared[dim * state_stride + col];
+    }
+}
+
 void launch_prefill() {
     gdn_prefill<<<kBlocks, kThreads, kSharedBytes>>>(
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, kTokens,
+        kKeyHeads, kValueHeads, kHead, kHead);
+}
+
+void launch_variant() {
+    gdn_prefill_l2<<<vx_blocks, vx_threads, vxSharedBytes>>>(
         g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, kTokens,
         kKeyHeads, kValueHeads, kHead, kHead);
 }
@@ -271,5 +690,77 @@ int main(int argc, char **argv) {
     print_rate("gdn_prefill (shipped)", shipped_ms);
     std::printf("chunk: 36 layers -> %.1f ms per 16,384-token forward\n",
                 shipped_ms * 36.0);
+
+    // Variant A: 32 value columns, 256 threads, the key tile read from L2.
+    CHECK(cudaFuncSetAttribute(gdn_prefill_l2,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(vxSharedBytes)));
+    int vx_blocks_per_sm = 0;
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &vx_blocks_per_sm, gdn_prefill_l2, vx_threads,
+        static_cast<int>(vxSharedBytes)));
+    std::printf(
+        "variant A: grid %d x %d threads, %zu B shared (was %zu), "
+        "%d blocks/SM => %.2f waves at two blocks; %d blocks/SM for the shipped\n",
+        vx_blocks, vx_threads, vxSharedBytes, kSharedBytes, vx_blocks_per_sm,
+        static_cast<double>(vx_blocks) /
+            (properties.multiProcessorCount * std::max(1, vx_blocks_per_sm)),
+        blocks_per_sm);
+
+    // The control: the shipped kernel's own `out` and `state`, word for word.
+    // The variant must reproduce them exactly - every change here is structural.
+    {
+        CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        launch_variant();
+        CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> out_got(out_words);
+        std::vector<float> state_got(state_words);
+        CHECK(cudaMemcpy(out_got.data(), g_out,
+                         out_words * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(state_got.data(), g_state,
+                         state_words * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        // The shipped reference has to be the one this call is compared with, so
+        // it is recomputed here from the same initial state rather than reused
+        // from whatever the timing loop above left in `g_out`.
+        CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        launch_prefill();
+        CHECK(cudaDeviceSynchronize());
+        std::vector<__nv_bfloat16> out_ref2(out_words);
+        std::vector<float> state_ref2(state_words);
+        CHECK(cudaMemcpy(out_ref2.data(), g_out,
+                         out_words * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(state_ref2.data(), g_state,
+                         state_words * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        size_t out_mismatch = 0;
+        for (size_t i = 0; i < out_words; ++i) {
+            if (__bfloat16_as_ushort(out_got[i]) != __bfloat16_as_ushort(out_ref2[i])) {
+                ++out_mismatch;
+            }
+        }
+        size_t state_mismatch = 0;
+        for (size_t i = 0; i < state_words; ++i) {
+            if (std::memcmp(&state_got[i], &state_ref2[i], sizeof(float)) != 0) {
+                ++state_mismatch;
+            }
+        }
+        std::printf("control: variant vs shipped, %zu of %zu out words differ, "
+                    "%zu of %zu state words differ\n",
+                    out_mismatch, out_words, state_mismatch, state_words);
+    }
+
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    const double variant_ms = time_launches(launch_variant, iterations);
+    print_rate("gdn_prefill (variant A)", variant_ms);
+    std::printf("chunk: 36 layers -> %.1f ms per 16,384-token forward "
+                "(%+.1f %% vs shipped)\n",
+                variant_ms * 36.0,
+                100.0 * (variant_ms - shipped_ms) / shipped_ms);
     return 0;
 }
