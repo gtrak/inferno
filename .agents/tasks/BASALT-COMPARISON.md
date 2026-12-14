@@ -75,3 +75,27 @@ Our like-for-like: **472 µs/token = 2,117 t/s** on a 16,384-token chunk at 262,
    residency, the device optimum `12/12/12/12` needs rank 2 at 1.243× capacity, and the best alternative needs
    **1.3 GB of arena that does not exist**. Route: smaller slabs, which costs dense-4-bit KLD **+0.0326** against
    **0.00078** of room. See the split-derivation section of `NIGHT-LEDGER.md`.
+
+## Metric discipline — the comparison I was making was a mix, and it inflated the gap
+
+| measure | theirs | ours | ratio |
+|---|---:|---:|---:|
+| **single cold chunk**, per token | **425 µs** (2,354 t/s at 12,288 tokens) | **472 µs** (7,739.3 ms at 16,384) | **1.11×** |
+| their **205k read, average** | 254 µs (3,934 t/s) | — not measured on the current engine | — |
+| their **205k read, steady** | **210 µs** (4,767 t/s) | — not measured on the current engine | — |
+
+**Quoting "1.83×" compared their long-read *average* against our *single chunk*.** Like-for-like on a cold chunk we
+are **1.11× behind**, not 1.83×. Their own notes warn about exactly this trap
+("Do not compare 2354 against prefill64k 2699 … the legitimate comparison is 3934 avg / 4767 steady"), and the same
+care applies to anyone comparing *our* chunk to *their* average.
+
+**The real structural difference is mid-stream**: they are **1.70× faster per token** in steady state than on a cold
+chunk (425 → 210 µs), which is **cross-chunk overlap** — chunk *k+1*'s stages starting while chunk *k* finishes. Our
+long-read behaviour on the current engine is **unmeasured**; the pre-lift figure (577 t/s average at 232k) predates
+the split, per-row attention, fp4x2, the arena reclaim and every kernel fix, so it must not be quoted.
+
+**So there are two candidate levers and one measurement decides between them:**
+- if our steady state is ≈250 µs/token, we are at parity mid-stream and the lever is **per-region rates** (hyper 3.0×,
+  GDN 2.1×, indexer 1.8× — see the table above, still real and arithmetic-certain);
+- if our steady state decays well above 250, the lever is **cross-chunk overlap**, worth up to 1.7× with no kernel
+  change at all.
