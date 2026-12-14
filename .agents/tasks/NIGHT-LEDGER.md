@@ -1638,3 +1638,88 @@ could not have been run at all.
 | decomposition | `./gemv_mma32_pipe {ship,noload,nostore,nofold,nomma,nostage,hoist} 20` | table above |
 | byte gate | `base --dump a; ship --dump b; cmp a b` x2 | identical, 167,772,160 words, deterministic |
 | regs/occupancy | `cudaFuncGetAttributes` + `cudaOccupancyMaxActiveBlocksPerMultiprocessor` | base/ship 72 regs, 5,376 B, 7 blocks; hoist 80 regs, 6 blocks |
+
+## The int8 dense tile moved **2.000x its own bytes**: the scale stream was the multiplier, and fixing it is **8,530.4 -> 8,117.3 ms (+5.1 %)** (2026-12-14)
+
+The ablation could only say "bytes". The counters now say which bytes, because **`ncu` works on this box**
+(`RmProfilingAdminOnly: 0`; the tree still records `ERR_NVGPUCTRPERM` from the era when it did not, and that
+line has cost two re-derivations). `gemv_q8_rows_mma32_staged`, k 2,560 / n 10,240 / 16,384 tokens, grid
+160 x 256, 80 stages, on the shipped cubin:
+
+| counter | value | what it settles |
+|---|---:|---|
+| `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum` | **52,428,800** | 4 a warp a stage x 4 warps x 80 stages x 40,960 blocks — exact |
+| `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum` | **838,860,800** | **16.0 sectors a request**, so the data loads are perfectly coalesced and move the 13.42 GB they must |
+| `l1tex__t_sector_hit_rate` / `lts__t_sector_hit_rate` | 4.55 % / 98.09 % | the L1 filters nothing; every byte is an L2 request |
+| `lts__t_sectors_op_read.sum` | 837,687,887 | 26.8 GB of L2 reads for 13.42 GB of data |
+| **`lts__throughput`** | **89.0 % of peak** | **the kernel saturates L2 on its own over-fetch** |
+| `dram__throughput` | 5.67 % | it is not DRAM; it is L2 |
+| `l1tex__t_sectors_..._op_st.sum` | 41,943,040 | 1.342 GB of write sectors for a 0.336 GB output = **4.00x** |
+
+**The multiplier is 2.000x and it is entirely the scale stream.** A scale is one f32 at `scales[row][block]`,
+rows are `k / 32` floats apart, so a stage's 64 row scales are **64 separate 32 B sectors to deliver 256 B**:
+13.42 GB of sectors for 1.68 GB of scales, 8x waste on the scale reads, 2.00x on the kernel, exact to the digit.
+
+**The fix, and it needs no new arithmetic.** Eight consecutive blocks of one row's scales are 32 contiguous
+bytes — one whole sector — so a group of eight stages fetches all 64 activation and 64 weight rows' scales
+with 128 threads x two 16 B loads. Measured on the same launch: load sectors **838,860,800 -> 524,288,000**,
+`lts__t_sectors_op_read` **26.8 -> 15.1 GB (0.564x)**, `lts__throughput` **89.0 -> 65.1 %**, L1 hit rate
+4.55 -> 15.98 %.
+
+| | shipped | batched scales |
+|---|---:|---:|
+| isolated launch (k 2,560 / n 10,240 / 16,384 tok) | **25.069 ms** | **18.706 ms (-25.4 %)** |
+| µs/token | 1.531 | **1.142** |
+| TFLOP/s (% of the 220.72 TF `m16n8k32` ceiling) | 34.26 (15.5 %) | **45.92 (20.8 %)** |
+| regs / static smem / blocks a SM / warps | 72 / 5,376 B / 7 / 28 | **72 / 8,960 B / 7 / 28** |
+| L2 read bytes | 26.8 GB | 15.1 GB |
+
+The fetch costs 80 registers on its own and loses the seventh resident block; `__launch_bounds__(128, 7)`
+holds 72 with no spills and is worth 1.5 ms (20.16 -> 18.71). That is the third time on this kernel that an
+extra register costs a block, after `hoist` and the cp.async variant.
+
+**Wall, and the gate for it.** `INFERNO_MICRO_BATCH=4096`, chunk 16,384, walk 4,096, context 262,144, past
+49,152, split `17/11/9/11`, 6 samples + 12 warm-ups: **8,117.3 ms = 2,018 t/s** (p10 8,115.969 / p90
+8,117.856) against the shipped **8,530.4 ms = 1,920 t/s** — **-413.1 ms, -4.8 %, +5.1 % t/s**. Larger than
+GDN projections' 2,131.3 ms alone would allow, because both staged launchers take the batched entry points:
+GDN projections, the qkv/o dense projections (1,213.7 ms) and the shared expert (329.7 ms) are ~3,675 ms of Σ
+between them.
+
+**Arithmetic does not move, and the digest gate is the one that answers it.** The kernel is byte-identical to
+the shipped one on identical inputs (`gemv_mma32_pipe batch --dump` against `base --dump`: 167,772,160 bf16
+words, `cmp`, both deterministic), and `the K-32 int8 tile is bit-identical to the K-16 one` now compares the
+batched tile against the K-16 form at three shapes, including k = 640 whose 20 blocks exercise the group
+fetch's scalar fallback. `zig build test-gemm-gemv`: exit 0. At the model level, `host/tests/
+real_determinism` gives **`ROW-DIGEST 5615d2b8a42c59f4`** on this tree **and on the tree before it** (checked
+out `7370190`'s kernels, rebuilt, re-ran): identical, so there is no KLD arm to run — the arithmetic is the
+same arithmetic.
+
+**And `AGENTS.md`'s digests are stale, which is a trap for the next lane.** Rule 19 says "the digests are
+`3817c4a7752d9132` at 16,384 and `fcb9ded94cf95932` at 4,096". Neither is what this tree produces: at chunk
+16,384 with `INFERNO_MICRO_BATCH=4096` it is **`5615d2b8a42c59f4`**, and it was already that before this
+change. The recorded pair predates `fa4a563`, whose own message says the arithmetic changed and the digests
+are therefore diagnostics, not a gate. A lane that gates against `3817c4a7752d9132` today reads a false red.
+
+### Where the region stands, and what is left in it
+
+- **MMA: hidden** (removing it makes the kernel slower). **Instruction count: irrelevant** (`hoist` bought
+  0 %). **Load latency: not exposed** (a two-buffer `cp.async` prefetch is +1 % over one buffer and the
+  whole cp.async rewrite is 7 % slower than register staging). **The int8 pipe ceiling is unreachable by
+  ~6x** and always was: 220.72 TF is the instruction's rate, not this kernel's regime.
+- **What is left is 13.42 GB of data reads and 1.34 GB of write sectors.** The data reads are
+  `M·N·k·(1/64 + 1/64)` at a 64x64 tile: a 128x64 tile is -25 %, a 128x128 tile -50 %, and both are refused
+  by the register file (4 warps at 72 regs is the 32x32-per-warp shape; 16 warps is 1 block a SM, rule 37).
+- **The store path is 4.00x wasteful** (1.342 GB for 0.336 GB) and is worth ~4 % of the traffic: each lane
+  writes 4 B of a token's 16 B run per `ni`, so the same 32 B sector is written twice by adjacent `ni`s. A
+  fix needs the C-fragment's column mapping, which the MMA fixes; not attempted.
+
+### Provenance
+
+| arm | command | result |
+|---|---|---|
+| counters, shipped | `ncu --launch-count 1 --metrics l1tex__t_sectors…,… ./gemv_mma32_pipe base 1` | 2.000x, `lts__throughput` 89.0 %, L1 hit 4.55 % |
+| counters, batched | same, `batch` | 0.564x L2 read, `lts__throughput` 65.1 % |
+| kernel timing | `./gemv_mma32_pipe {base,batch} 20` | 25.069 -> 18.706 ms, 1.531 -> 1.142 µs/token |
+| byte gate | `base --dump a; batch --dump b; cmp a b` | identical, 167,772,160 words |
+| model digest | `cargo test --release --test real_determinism` on `dd25229` **and** on `7370190`'s kernels | `5615d2b8a42c59f4` both |
+| wall | `INFERNO_MICRO_BATCH=4096 tools/longwall.sh gdn-scales` | **8,117.337 ms**, p10 8,115.969 / p90 8,117.856, 2,018 t/s |
