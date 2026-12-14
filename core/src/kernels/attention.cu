@@ -1559,11 +1559,27 @@ extern "C" __global__ void attn_prefill(
 /// fragment), V is staged into shared memory and read with `ldmatrix.trans`,
 /// and P is written to shared memory as bf16 between the two products.
 ///
-/// Exact QSA needs a per-row mask over a shared union gather: `selection_mask`
-/// is `[rows, ceil(count / 32)]` u32 bits, bit `slot` set when the row selected
-/// the gathered row. A row past the query, a `-1` gather slot, a slot past
-/// `count` and a cleared bit all score `-inf`; the union gather itself is
-/// untouched. `selection_mask == nullptr` keeps the causal-only mask.
+/// Exact QSA needs a per-row mask over a union gather: `selection_mask` is
+/// `[rows, ceil(count / 32)]` u32 bits, bit `slot` set when the row selected the
+/// gathered row. A row past the query, a `-1` gather slot, a slot past `count`
+/// and a cleared bit all score `-inf`; the union gather itself is untouched.
+/// `selection_mask == nullptr` keeps the causal-only mask.
+///
+/// **`tile_slots` gives a block its own key list, in one shared gather.** A block
+/// scores the keys *its* sixteen rows selected — about **6,275** of the **7,846**
+/// keys a thirty-two-row batch selects together — and the other 1,571 are exact
+/// zeros in its softmax (`exp(-inf)`). `tile_slots[blockIdx.y * tile_stride ..]`
+/// is that tile's list of slots into the same gather, ascending and padded with
+/// `-1`; `tile_stride == 0` iterates the gather's own slots in order, which is
+/// the older shape the nesting batch still uses and the one a shape change is
+/// measured against.
+///
+/// **The list, not a copy of it.** Giving every m-tile its own gathered segment
+/// instead measured 0.873 ms per 48-row launch against 0.666 ms for the list at
+/// the same per-block work: three segments is 38.6 MB of keys live at once
+/// against 12.9 MB, and the L2 that hides the 12 heads a KV head feeds stops
+/// holding it (`tools/bench/attention_shape.cu --per-tile` against the same arm
+/// without it). The gather stays one buffer, one launch and `count` rows.
 ///
 /// The head dim must be a multiple of 32 and at most 256; `prefill` falls back
 /// to `attn_prefill` otherwise. `head_dim <= 256` keeps the V tile in the 48 KB
@@ -1571,14 +1587,32 @@ extern "C" __global__ void attn_prefill(
 /// Stages one warp's 16 keys of one k-step of K into its ring buffer: 16 keys
 /// x 16 dims x 2 B = 512 B, one 16-byte async copy per lane, so two lanes serve
 /// one key (8 halfs each).
+/// The shared gather's slot of one compacted key position, or `position` itself
+/// when the launch iterates the gather's own order. A negative entry is a key
+/// list's padding: it names no key.
+template <bool kLists>
+__device__ __forceinline__ int listed_slot(
+    const int* tile_slots,
+    long long list_base,
+    int position) {
+    if constexpr (kLists) {
+        return tile_slots[list_base + position];
+    } else {
+        return position;
+    }
+}
+
+/// `slot` is this lane's key, already resolved through the tile's key list: it is
+/// the same key for all `k_steps` of the tile, so resolving it once outside the
+/// step loop is what keeps the list out of the ring's address chain. Left inside,
+/// the list's load sits between the ring's issue and its `cp.async` sixteen times
+/// a tile and measured 57 % of the kernel.
 __device__ __forceinline__ void stage_k_slice(
     __half* plane,
     const __nv_bfloat16* gathered_k,
     long long key_stride,
     int head_offset,
-    int tile_first,
-    int warp,
-    int count,
+    int slot,
     int step,
     int lane) {
     // Two lanes stage each key, 16 B apiece: the widest copy `cp.async.cg` has.
@@ -1591,20 +1625,26 @@ __device__ __forceinline__ void stage_k_slice(
     if (local_key >= mma_keys_per_warp) {
         return;
     }
-    int slot = tile_first + warp * mma_keys_per_warp + local_key;
-    if (slot >= count) {
-        slot = count - 1;
-    }
-    if (slot < 0) {
-        slot = 0;
-    }
     const int dim = step * mma_k + (lane % 2) * 8;
     const __nv_bfloat16* source = gathered_k + slot * key_stride + head_offset + dim;
     __half* target = plane + local_key * (mma_k + 8) + (lane % 2) * 8;
     copy_async_16(target, source);
 }
 
-extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
+/// The prefill body, compiled once per shape: `kLists` false iterates the
+/// gather's own order and is the launch `attendBatch` makes inside the nesting
+/// window, true iterates the block's key list and is every launch past it.
+///
+/// **Two entry points, not one runtime flag.** The flag costs the other shape
+/// 18.6 %: at 256 rows over 2,048 keys the shared launch is 1.1837 ms alone and
+/// 1.4038 ms with the list branch compiled in, at identical `ptxas` counts (114
+/// against 104 registers, no spills, 46,912 B of shared memory either way) - so
+/// it is not occupancy but the code ptxas emits for the tile prologue, which is
+/// where a key tile is staged. `kernels.attention`'s prefill ceiling (5.0
+/// us/token at 256 rows) is measured on the shared shape, so the two are kept
+/// apart rather than measured as one.
+template <bool kLists>
+__device__ __forceinline__ void attn_prefill_body(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* gathered_k,
     const __nv_bfloat16* gathered_v,
@@ -1618,7 +1658,9 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     int head_dim,
     int count,
     float scale,
-    int* violations) {
+    int* violations,
+    int tile_stride,
+    const int* tile_slots) {
     __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
     __shared__ __half tile_p[mma_rows][mma_p_row_elements];
     __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
@@ -1659,6 +1701,12 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     const int kv_head = head / group;
     const int key_stride = kv_heads * head_dim;
     const int head_offset = kv_head * head_dim;
+    // This block's own key list: its m-tile's slots into the shared gather, or
+    // the gather's own order when the launch has no list.
+    const long long list_base = kLists
+        ? static_cast<long long>(blockIdx.y) * tile_stride
+        : 0;
+    const int held = kLists ? tile_stride : count;
     const int dim_tiles = (head_dim / mma_warps) / 8;
     const int dim_base = warp * (head_dim / mma_warps);
     const int k_steps = head_dim / mma_k;
@@ -1671,7 +1719,9 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
         row_correction[row] = 0.0f;
     }
     // One CTA tallies the gathered rows past the chunk horizon, so the counter
-    // counts gathered rows exactly once per launch, not once per head.
+    // counts every gathered row exactly once per launch, not once per head. It
+    // reads the shared gather, which is the same rows whether or not the blocks
+    // iterate it through their own lists.
     if (head == 0 && row_base == 0 && violations != nullptr) {
         const int horizon = positions[rows - 1];
         for (int slot = tid; slot < count; slot += blockDim.x) {
@@ -1697,35 +1747,74 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     float row_max = negative_infinity;
     float row_total = 0.0f;
 
-    const int tiles = (count + mma_keys_per_tile - 1) / mma_keys_per_tile;
+    const int tiles = (held + mma_keys_per_tile - 1) / mma_keys_per_tile;
     for (int tile = 0; tile < tiles; ++tile) {
         const int tile_first = tile * mma_keys_per_tile;
         for (int index = tid; index < mma_keys_per_tile; index += blockDim.x) {
-            const int slot = tile_first + index;
-            tile_key[index] = slot < count ? gather_index[slot] : -1;
+            const int at = tile_first + index;
+            const int listed = at < held
+                ? listed_slot<kLists>(tile_slots, list_base, at)
+                : -1;
+            tile_key[index] = listed < 0 ? -1 : gather_index[listed];
         }
-        for (int index = tid; index < mma_rows * 2; index += blockDim.x) {
-            const int local_row = index / 2;
-            const int word = index % 2;
-            const int global_row = row_base + local_row < rows
-                ? row_base + local_row
-                : rows - 1;
-            const int slot_word = tile * 2 + word;
-            unsigned int bits = 0xffffffffu;
-            if (selection_mask != nullptr) {
-                bits = slot_word < mask_words
-                    ? selection_mask[static_cast<long long>(global_row) * mask_words + slot_word]
-                    : 0u;
+        if constexpr (kLists) {
+            // The mask is the **shared** gather's, one bit per gathered row, so
+            // this tile's compacted window has to be gathered out of it: bit
+            // `item` of a row's 32-bit word is the bit of the slot this tile's
+            // list names at that position. One `__ballot_sync` a (row, word)
+            // pair lays the word in a single instruction - lane `item` reads its
+            // own slot - where a per-thread loop over the 32 positions measured
+            // **40 % of the kernel** (0.714 against 1.046 ms per 48-row launch at
+            // the same per-block work).
+            for (int pair = warp; pair < mma_rows * 2; pair += mma_warps) {
+                const int local_row = pair / 2;
+                const int word = pair % 2;
+                const int global_row = row_base + local_row < rows
+                    ? row_base + local_row
+                    : rows - 1;
+                unsigned int bit = 0u;
+                if (selection_mask != nullptr) {
+                    const int at = tile_first + word * 32 + lane;
+                    if (at < held) {
+                        const int listed = tile_slots[list_base + at];
+                        if (listed >= 0) {
+                            const unsigned int* row_mask = selection_mask +
+                                static_cast<long long>(global_row) * mask_words;
+                            bit = (row_mask[listed / 32] >> (listed % 32)) & 1u;
+                        }
+                    }
+                }
+                const unsigned int bits = __ballot_sync(0xffffffffu, bit != 0u);
+                if (lane == 0) {
+                    tile_mask[local_row][word] =
+                        selection_mask != nullptr ? bits : 0xffffffffu;
+                }
             }
-            tile_mask[local_row][word] = bits;
+        } else {
+            for (int index = tid; index < mma_rows * 2; index += blockDim.x) {
+                const int local_row = index / 2;
+                const int word = index % 2;
+                const int global_row = row_base + local_row < rows
+                    ? row_base + local_row
+                    : rows - 1;
+                const int slot_word = tile * 2 + word;
+                unsigned int bits = 0xffffffffu;
+                if (selection_mask != nullptr) {
+                    bits = slot_word < mask_words
+                        ? selection_mask[static_cast<long long>(global_row) * mask_words + slot_word]
+                        : 0u;
+                }
+                tile_mask[local_row][word] = bits;
+            }
         }
         const int chunks = head_dim / 8;
         for (int index = tid; index < mma_keys_per_tile * chunks;
              index += blockDim.x) {
             const int key_index = index / chunks;
             const int dim = (index % chunks) * 8;
-            int slot = tile_first + key_index;
-            if (slot >= count) {
+            const int at = tile_first + key_index;
+            int slot = at < held ? listed_slot<kLists>(tile_slots, list_base, at) : -1;
+            if (slot < 0) {
                 slot = count - 1;
             }
             if (slot < 0) {
@@ -1776,10 +1865,23 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             queries + (static_cast<long long>(query_row0) * heads + head) * head_dim;
         const __nv_bfloat16* query1 =
             queries + (static_cast<long long>(query_row1) * heads + head) * head_dim;
+        // This lane's key, resolved once for the tile: `stage_k_slice` stages it
+        // on every k-step, and a key list would otherwise be re-read sixteen
+        // times in the ring's address chain.
+        const int stage_at = tile_first + warp * mma_keys_per_warp + lane / 2;
+        int stage_slot = stage_at < held
+            ? listed_slot<kLists>(tile_slots, list_base, stage_at)
+            : -1;
+        if (stage_slot < 0) {
+            stage_slot = count - 1;
+        }
+        if (stage_slot < 0) {
+            stage_slot = 0;
+        }
         // The ring's prologue: this warp's 16 keys of k-step 0.
         stage_k_slice(
             &k_ring[warp][0][0][0], gathered_k, key_stride, head_offset,
-            tile_first, warp, count, 0, lane);
+            stage_slot, 0, lane);
         copy_async_commit();
         for (int step = 0; step < k_steps; ++step) {
             const int buffer = step & 1;
@@ -1789,7 +1891,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             if (step + 1 < k_steps) {
                 stage_k_slice(
                     &k_ring[warp][buffer ^ 1][0][0], gathered_k, key_stride,
-                    head_offset, tile_first, warp, count, step + 1, lane);
+                    head_offset, stage_slot, step + 1, lane);
             }
             // Always a group, empty in the tail, so the count below is the
             // number of slices rather than the number of steps left.
@@ -1969,6 +2071,54 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
             }
         }
     }
+}
+
+/// The launch inside the nesting window: one gather every block reads, in the
+/// gather's own order, with the causal mask doing the selection.
+extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations) {
+    attn_prefill_body<false>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations, 0, nullptr);
+}
+
+/// The launch past the nesting window: a per-row bitmap over one gather, and one
+/// key list per m-tile.
+extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations,
+    int tile_stride,
+    const int* tile_slots) {
+    attn_prefill_body<true>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations, tile_stride, tile_slots);
 }
 
 /// Dense single-token decode: one query head per block, `decode_warps` wide.

@@ -110,27 +110,7 @@ pub fn build(
     assert(index_out.len >= slots);
     assert(mask_out.len >= @as(usize, rows) * maskWords(cap));
 
-    @memset(seen, 0);
-    var highest: u32 = 0;
-    for (0..rows) |row| {
-        const count = counts[row];
-        if (count > slots) {
-            return Error.CountOutOfRange;
-        }
-        for (0..count) |item| {
-            const position = lists[row * slots + item];
-            if (position < 0) {
-                return Error.PositionOutOfRange;
-            }
-            const at: u32 = @intCast(position);
-            if (at >= @as(u32, @intCast(seen.len * 32)) or at >= slot_of.len) {
-                return Error.PositionOutOfRange;
-            }
-            setBit(seen, at);
-            highest = @max(highest, at + 1);
-        }
-    }
-
+    const highest = try mark(lists, counts, rows, slots, seen, slot_of.len);
     const count = try scatter(seen, highest, slot_of, index_out, cap);
     const stride = maskWords(count);
     assert(stride <= maskWords(@intCast(index_out.len)));
@@ -155,6 +135,94 @@ pub fn build(
         .mask = mask,
         .stride = stride,
     };
+}
+
+/// Sets the bit of every position the `rows` lists select, and returns the
+/// highest position plus one.
+///
+/// `limit` bounds a listed position: the bitmap's bits and the `slot_of` map's
+/// entries are both indexed by position, so a list that names one past either is
+/// refused rather than read.
+fn mark(
+    lists: []const i32,
+    counts: []const u32,
+    rows: u32,
+    slots: u32,
+    seen: []u32,
+    limit: usize,
+) Error!u32 {
+    assert(rows > 0);
+    assert(slots > 0);
+    assert(seen.len > 0);
+    assert(limit > 0);
+
+    @memset(seen, 0);
+    var highest: u32 = 0;
+    for (0..rows) |row| {
+        const count = counts[row];
+        if (count > slots) {
+            return Error.CountOutOfRange;
+        }
+        for (0..count) |item| {
+            const position = lists[row * slots + item];
+            if (position < 0) {
+                return Error.PositionOutOfRange;
+            }
+            const at: u32 = @intCast(position);
+            if (at >= @as(u32, @intCast(seen.len * 32)) or at >= limit) {
+                return Error.PositionOutOfRange;
+            }
+            setBit(seen, at);
+            highest = @max(highest, at + 1);
+        }
+    }
+    return highest;
+}
+
+/// Writes the slots **any** of `rows` masks has set, ascending, into `out`, and
+/// returns how many there are.
+///
+/// A mask is one row's bits over a union (`build`'s `Union.mask`), so this is the
+/// union of a *group* of rows within a union the whole batch already gathered -
+/// the engine's per-m-tile key list. Sixteen rows of a thirty-two-row batch
+/// select about 6,275 of its 7,846 keys (measured, `INFERNO_UNION_PROBE`), and
+/// those 1,571 others are exact zeros in the group's softmax: `exp(-inf) = 0` for
+/// all sixteen, so dropping them from the *iteration* changes only which 64-key
+/// tile each survivor lands in, i.e. the PV product's fp32 grouping.
+pub fn groupSlots(
+    mask: []const u32,
+    rows: u32,
+    stride: u32,
+    count: u32,
+    out: []i32,
+) u32 {
+    assert(rows > 0);
+    assert(stride > 0);
+    assert(count > 0);
+    assert(mask.len >= @as(usize, rows) * stride);
+    assert(stride * 32 >= count);
+    assert(out.len >= count);
+
+    var written: u32 = 0;
+    var word: u32 = 0;
+    while (word < stride) : (word += 1) {
+        var bits: u32 = 0;
+        var row: u32 = 0;
+        while (row < rows) : (row += 1) {
+            bits |= mask[@as(usize, row) * stride + word];
+        }
+        while (bits != 0) {
+            const at = word * 32 + @ctz(bits);
+            if (at >= count) {
+                break;
+            }
+            out[written] = @intCast(at);
+            written += 1;
+            bits &= bits - 1;
+        }
+    }
+    assert(written <= count);
+    return written;
 }
 
 /// Writes every set position of `seen[0..highest]` ascending into `index_out`,
@@ -208,6 +276,20 @@ fn hasBit(bits: []const u32, at: u32) bool {
     assert(at < bits.len * 32);
 
     return (bits[at / 32] >> @intCast(at % 32)) & 1 != 0;
+}
+
+test "a row group's slots are the union of its bits, and no other row's" {
+    // Two tiles of two rows over a six-entry union. Row 0 marks {0, 2}, row 1
+    // {0, 3, 5}, row 2 {1}, row 3 nothing: tile 0's list is {0, 2, 3, 5} and tile
+    // 1's is {1}, which is exactly what each group's softmax can see.
+    const mask = [_]u32{ 0b000101, 0b100101, 0b000010, 0b000000 };
+    var out: [6]i32 = undefined;
+    const first = groupSlots(&mask, 2, 1, 6, &out);
+    try std.testing.expectEqual(@as(u32, 4), first);
+    try std.testing.expectEqualSlices(i32, &[_]i32{ 0, 2, 3, 5 }, out[0..first]);
+    const second = groupSlots(mask[2..], 2, 1, 6, &out);
+    try std.testing.expectEqual(@as(u32, 1), second);
+    try std.testing.expectEqualSlices(i32, &[_]i32{1}, out[0..second]);
 }
 
 test "a union of nested rows is the last row's list, in ascending order" {

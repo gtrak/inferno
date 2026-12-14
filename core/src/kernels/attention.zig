@@ -97,7 +97,24 @@ pub const prefill_union_rows: u32 = 16;
 /// warps an SM holds, 8.3 % occupancy - and 0.118 of its 0.1966 ms is ramp.
 /// Measured on the production shape (24 heads, 2 kv, head_dim 256, count 2,051):
 /// 32 rows costs 1.63x less per 16-row batch, 256 rows 2.51x.
+///
+/// **The batch width is a separate lever from the key lists.** 32 rows is
+/// `grid(24, 2)` = 48 blocks on 36 SMs = 1.33 blocks an SM, and the smem
+/// (46,912 B, so 2 x 46,912 = 93,824 <= 102,400) and the registers
+/// (116 x 256 x 2 = 59,392 <= 65,536) both allow two: 48 rows is
+/// `grid(24, 3)` = 72 blocks = one full wave at two a SM, and measured in
+/// `tools/bench/attention_shape.cu` at a fixed union 48 rows and 72 blocks take
+/// 1.5x the work in the same wall, while 144 blocks pay a full second wave
+/// (1.845 ms, 2x the wall for 3x the work). It is *not* free in the union it
+/// gathers - 48 rows select about 9,400 keys against 32 rows' 7,846 - which is
+/// why the width is set together with the per-m-tile key lists
+/// (`exec.tileLists`): a block then iterates its own sixteen rows' keys and the
+/// union's width stops costing the kernel anything.
 pub const prefill_mma_rows: u32 = 32;
+
+/// m-tiles one prefill batch spans: the launch's y extent, and the most segments
+/// a per-tile union layout holds.
+pub const prefill_mma_tiles_max: u32 = prefill_mma_rows / prefill_mma_tile_rows;
 
 /// Threads per tensor-core prefill block; mirrors `mma_threads`, which is eight
 /// warps of the kernel. Eight warps measured 3.7 % faster than four at the
@@ -368,6 +385,7 @@ pub const Kernels = struct {
     indexer_expand: kernel.Function,
     attn_prefill: kernel.Function,
     attn_prefill_mma: kernel.Function,
+    attn_prefill_mma_lists: kernel.Function,
     attn_decode: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
@@ -396,6 +414,7 @@ pub const Kernels = struct {
             .indexer_expand = try module.function("indexer_expand"),
             .attn_prefill = try module.function("attn_prefill"),
             .attn_prefill_mma = try module.function("attn_prefill_mma"),
+            .attn_prefill_mma_lists = try module.function("attn_prefill_mma_lists"),
             .attn_decode = try module.function("attn_decode"),
         };
     }
@@ -528,6 +547,20 @@ pub const PrefillArgs = struct {
     selection_mask: ?cuda_driver.DevicePtr = null,
     rows: u32,
     count: u32,
+    /// Optional int32: the batch's **per-m-tile key lists**, laid out
+    /// `tiles * tile_stride` entries back to back.
+    ///
+    /// A block scores the keys *its* sixteen rows selected - about 6,275 of the
+    /// 7,846 a thirty-two-row batch selects together - and the rest are exact
+    /// zeros in its softmax. Entry `blockIdx.y * tile_stride + i` is the shared
+    /// gather's slot of the tile's `i`-th key, ascending, padded with `-1` to the
+    /// widest tile; a block iterates that list instead of the gather's own
+    /// order. Null (with `tile_stride` 0) keeps the shared order, which is what
+    /// the nesting batch uses and what a batch whose lists did not fit the
+    /// reservation falls back to.
+    tile_slots: ?cuda_driver.DevicePtr = null,
+    /// Entries in each m-tile's key list, or 0 for the shared order.
+    tile_stride: u32 = 0,
     shapes: Shapes,
 };
 
@@ -1070,6 +1103,13 @@ pub const Attention = struct {
     fn prefillMma(self: *const Attention, args: PrefillArgs) !void {
         assert(prefillUsesMma(args.shapes, args.rows));
         assert(prefill_mma_threads % 32 == 0);
+        // A key list names slots into the shared gather, so it can hold at most
+        // as many entries as the gather has rows; zero is the shared order.
+        assert((args.tile_slots == null) == (args.tile_stride == 0));
+        assert(args.tile_stride == 0 or args.tile_stride <= args.count);
+        if (args.tile_slots) |_| {
+            assert(args.selection_mask != null);
+        }
 
         const shapes = args.shapes;
         var queries = args.queries;
@@ -1086,7 +1126,47 @@ pub const Attention = struct {
         var count: u32 = args.count;
         var scale: f32 = attentionScale(shapes);
         var violations: cuda_driver.DevicePtr = args.violations orelse 0;
-        const arguments = [_]?*anyopaque{
+        var tile_stride: u32 = args.tile_stride;
+        var tile_slots: cuda_driver.DevicePtr = args.tile_slots orelse 0;
+        // The grid's y count is m-tiles, not batches: `prefill_mma_rows` is how
+        // many rows the caller gathered for, `prefill_mma_tile_rows` is what one
+        // block computes.
+        const row_blocks = (args.rows + prefill_mma_tile_rows - 1) / prefill_mma_tile_rows;
+        // Two compiled shapes of one kernel, because the key-list branch costs
+        // the shared shape 18.6 % when it is present as a runtime flag (see
+        // `attn_prefill_body` in the device file).
+        if (args.tile_slots) |lists| {
+            assert(args.tile_stride > 0);
+            tile_slots = lists;
+            const listed = [_]?*anyopaque{
+                @ptrCast(&queries),
+                @ptrCast(&gathered_k),
+                @ptrCast(&gathered_v),
+                @ptrCast(&gather_index),
+                @ptrCast(&positions),
+                @ptrCast(&selection_mask),
+                @ptrCast(&out),
+                @ptrCast(&rows),
+                @ptrCast(&heads),
+                @ptrCast(&kv_heads),
+                @ptrCast(&head_dim),
+                @ptrCast(&count),
+                @ptrCast(&scale),
+                @ptrCast(&violations),
+                @ptrCast(&tile_stride),
+                @ptrCast(&tile_slots),
+            };
+            try self.kernels.attn_prefill_mma_lists.launch(
+                .{ shapes.heads, row_blocks, 1 },
+                .{ prefill_mma_threads, 1, 1 },
+                0,
+                self.stream.handle,
+                listed[0..],
+            );
+            return;
+        }
+        assert(args.tile_stride == 0);
+        const shared = [_]?*anyopaque{
             @ptrCast(&queries),
             @ptrCast(&gathered_k),
             @ptrCast(&gathered_v),
@@ -1102,16 +1182,12 @@ pub const Attention = struct {
             @ptrCast(&scale),
             @ptrCast(&violations),
         };
-        // The grid's y count is m-tiles, not batches: `prefill_mma_rows` is how
-        // many rows the caller gathered for, `prefill_mma_tile_rows` is what one
-        // block computes.
-        const row_blocks = (args.rows + prefill_mma_tile_rows - 1) / prefill_mma_tile_rows;
         try self.kernels.attn_prefill_mma.launch(
             .{ shapes.heads, row_blocks, 1 },
             .{ prefill_mma_threads, 1, 1 },
             0,
             self.stream.handle,
-            arguments[0..],
+            shared[0..],
         );
     }
 
@@ -5288,6 +5364,169 @@ fn checkRowSelectionExactness(
     try std.testing.expect(largest > 4.0e-3);
 }
 
+/// Runs the kernel with the batch's **per-m-tile key lists** - every block
+/// iterates its own sixteen rows' keys, as slots into the one shared gather
+/// (`tile_slots`) - and asserts that each row's output is the masked softmax over
+/// the slots **that row selected**, computed in fp32.
+///
+/// This is the gate for the reassociation. A tile's list drops the union's keys
+/// that none of its sixteen rows selected, which moves the survivors into
+/// different 64-key tiles and therefore different fp32 PV groupings; nothing else
+/// may move. A dropped key a row did select, a `-1` pad entry that leaks weight, a
+/// list one tile out of step, or a mask row landing on the wrong query row all
+/// show up here as a difference far larger than the bf16 output's own rounding.
+fn checkPerTileExactness(
+    harness: *Harness,
+    shapes: Shapes,
+    rows: u32,
+    selected_per_row: u32,
+    seed: u64,
+) !void {
+    assert(rows >= prefill_mma_tile_rows);
+    assert(selected_per_row > 0);
+    assert(selected_per_row <= shapes.budget);
+
+    const allocator = harness.allocator;
+    const count = shapes.budget;
+    const kv_dim = @as(usize, shapes.kv_heads) * shapes.head_dim;
+    const row_elements = @as(usize, shapes.heads) * shapes.head_dim;
+    const positions = try allocator.alloc(i32, rows);
+    defer allocator.free(positions);
+    const gather_index = try allocator.alloc(i32, count);
+    defer allocator.free(gather_index);
+    const gathered_k = try randomValues(allocator, @as(usize, count) * kv_dim, seed);
+    defer allocator.free(gathered_k);
+    const gathered_v = try randomValues(allocator, @as(usize, count) * kv_dim, seed + 1);
+    defer allocator.free(gathered_v);
+    const queries = try randomValues(
+        allocator,
+        @as(usize, rows) * row_elements,
+        seed + 2,
+    );
+    defer allocator.free(queries);
+    roundTripBf16(gathered_k);
+    roundTripBf16(gathered_v);
+    roundTripBf16(queries);
+    for (gather_index, 0..) |*slot, at| slot.* = @intCast(at);
+    @memset(positions, @intCast(count - 1));
+
+    // Each row selects a deterministic subset of the union; a tile's list is the
+    // slots any of its sixteen rows chose, in ascending order.
+    const mask_words = (count + 31) / 32;
+    const mask = try allocator.alloc(u32, @as(usize, rows) * mask_words);
+    defer allocator.free(mask);
+    @memset(mask, 0);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    for (0..rows) |row| {
+        var picked: u32 = 0;
+        while (picked < selected_per_row) {
+            const slot = random.uintLessThan(u32, count);
+            const word = row * mask_words + slot / 32;
+            const bit: u32 = @as(u32, 1) << @intCast(slot % 32);
+            if (mask[word] & bit != 0) continue;
+            mask[word] |= bit;
+            picked += 1;
+        }
+    }
+
+    const tiles: u32 = (rows + prefill_mma_tile_rows - 1) / prefill_mma_tile_rows;
+    const lists = try allocator.alloc(i32, @as(usize, tiles) * count);
+    defer allocator.free(lists);
+    const widths = try allocator.alloc(u32, tiles);
+    defer allocator.free(widths);
+    var widest: u32 = 1;
+    for (0..tiles) |tile| {
+        const first = tile * prefill_mma_tile_rows;
+        const held = @min(prefill_mma_tile_rows, rows - first);
+        widths[tile] = selection_union.groupSlots(
+            mask[@as(usize, first) * mask_words ..],
+            held,
+            mask_words,
+            count,
+            lists[@as(usize, tile) * count ..],
+        );
+        widest = @max(widest, widths[tile]);
+    }
+
+    // The engine's upload: each list padded to the widest tile with `-1`, which
+    // names no key. The mask stays the union's, one bit per gathered row.
+    const tile_slots = try allocator.alloc(i32, @as(usize, widest) * tiles);
+    defer allocator.free(tile_slots);
+    for (0..tiles) |tile| {
+        const target = tile_slots[@as(usize, tile) * widest ..][0..widest];
+        @memcpy(target[0..widths[tile]], lists[@as(usize, tile) * count ..][0..widths[tile]]);
+        @memset(target[widths[tile]..], -1);
+    }
+
+    const encoded_positions = try allocator.alloc(i32, rows);
+    defer allocator.free(encoded_positions);
+    for (positions, 0..) |position, row| encoded_positions[row] = position;
+    const device_out = try harness.allocate(@as(u64, queries.len) * 2);
+    try harness.attention.prefill(.{
+        .queries = try harness.uploadBf16(queries),
+        .gathered_k = try harness.uploadBf16(gathered_k),
+        .gathered_v = try harness.uploadBf16(gathered_v),
+        .gather_index = try harness.uploadI32(gather_index),
+        .positions = try harness.uploadI32(encoded_positions),
+        .out = device_out,
+        .violations = null,
+        .selection_mask = try harness.upload(std.mem.sliceAsBytes(mask)),
+        .rows = rows,
+        .count = count,
+        .tile_slots = try harness.uploadI32(tile_slots),
+        .tile_stride = widest,
+        .shapes = shapes,
+    });
+    const actual = try allocator.alloc(f32, queries.len);
+    defer allocator.free(actual);
+    try harness.downloadBf16(device_out, actual);
+
+    // Reference: each row's own masked softmax over the slots it selected.
+    const expected = try allocator.alloc(f32, queries.len);
+    defer allocator.free(expected);
+    const sub_k = try allocator.alloc(f32, @as(usize, selected_per_row) * kv_dim);
+    defer allocator.free(sub_k);
+    const sub_v = try allocator.alloc(f32, @as(usize, selected_per_row) * kv_dim);
+    defer allocator.free(sub_v);
+    const sub_index = try allocator.alloc(i32, selected_per_row);
+    defer allocator.free(sub_index);
+    for (0..rows) |row| {
+        var written: u32 = 0;
+        for (0..count) |slot| {
+            const word = row * mask_words + slot / 32;
+            if ((mask[word] >> @intCast(slot % 32)) & 1 == 0) continue;
+            @memcpy(
+                sub_k[written * kv_dim ..][0..kv_dim],
+                gathered_k[slot * kv_dim ..][0..kv_dim],
+            );
+            @memcpy(
+                sub_v[written * kv_dim ..][0..kv_dim],
+                gathered_v[slot * kv_dim ..][0..kv_dim],
+            );
+            sub_index[written] = @intCast(slot);
+            written += 1;
+        }
+        try std.testing.expectEqual(selected_per_row, written);
+        const query = queries[row * row_elements ..][0..row_elements];
+        try attendOracle(
+            allocator,
+            query,
+            sub_k,
+            sub_v,
+            sub_index,
+            @as([]const u32, &.{count - 1}),
+            expected[row * row_elements ..][0..row_elements],
+            shapes,
+        );
+    }
+    std.debug.print(
+        "per-tile rows={d} tiles={d} widest={d} union={d} selected/row={d}\n",
+        .{ rows, tiles, widest, count, selected_per_row },
+    );
+    try reportError("per-tile key lists vs per-row oracle", actual, expected, 4.0e-3);
+}
+
 /// The indexer's selection at multiple row counts, against
 /// `src/ref/attention.zig` itself with `PooledDtype.cache_dtype`: the reference
 /// runs on the same bf16 index keys, bf16 roped queries and bf16 pooled block
@@ -5736,6 +5975,18 @@ test "the per-row bitmap makes prefill exactly QSA at rows above one" {
     // production one; each row keeps a 64-token slice of the 2048-token union.
     for ([_]u32{ 1, 64, 256 }) |rows| {
         try checkRowSelectionExactness(&harness, Shapes.real, rows, 64, 0x51ce_0e00 + rows);
+    }
+}
+
+test "a per-tile union gives every row exactly its own selection" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The shipped layout: one union per m-tile, padded to the widest, with
+    // `count` and the mask stride launch-wide. A batch is three m-tiles
+    // (`prefill_mma_rows`), so one m-tile and two are the widths either side.
+    for ([_]u32{ prefill_mma_tile_rows, 2 * prefill_mma_tile_rows, prefill_mma_rows }) |rows| {
+        try checkPerTileExactness(&harness, Shapes.real, rows, 64, 0x711e_0000 + rows);
     }
 }
 

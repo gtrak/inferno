@@ -9898,24 +9898,24 @@ pub const Model = struct {
     /// Past 2,051 visible tokens the indexer drops blocks by score, so the rows
     /// of a batch no longer share one selection list: the last row's list is not
     /// the batch's union, and the kernel's own causal mask is not each row's QSA
-    /// selection. The gather becomes the union of the rows' selections and
+    /// selection. The gather becomes a union of the rows' selections and
     /// `selection_mask` becomes the per-row bitmap over it, which both prefill
     /// kernels score as `-inf` for a cleared bit. The keys a row attends to are
     /// then exactly the keys it selected — the only difference from the per-row
     /// launch is the order the union walks them in.
     ///
     /// Returns `false` when the union does not fit the gather buffers, which is
-    /// the one case the rows' selections are wider than
-    /// `slots + (rows - 1) * ratio`; the caller then runs the batch one row per
-    /// launch, the arithmetic this loop ran before the batch shared a gather.
+    /// the one case the rows' selections are wider than the reservation;
+    /// the caller then runs the batch one row per launch, the arithmetic this
+    /// loop ran before the batch shared a gather.
     ///
-    /// The host round trip is what this costs: one download of the batch's
-    /// `rows * slots` selection words, one upload of the union and its bitmap,
-    /// and a fence so the previous batch's launch is finished before the
-    /// uploads overwrite the buffers it reads. A device-side builder would keep
-    /// the fence out of the loop but still needs the union count on the host
-    /// before `attn_prefill_mma` can be launched, because `count` is a launch
-    /// argument.
+    /// The host round trip is what this costs: one download of the layer's
+    /// selection lists ahead of its first batch, then per batch one build of the
+    /// union, one upload of the union and its bitmap, and a fence so the
+    /// previous batch's launch is finished before the uploads overwrite the
+    /// buffers it reads. A device-side builder would keep the fence out of the
+    /// loop but still needs the union count on the host before
+    /// `attn_prefill_mma` can be launched, because `count` is a launch argument.
     fn attendUnion(
         self: *Model,
         first: u32,
@@ -9959,31 +9959,16 @@ pub const Model = struct {
         assert(self.union_selected.len >=
             (@as(usize, first - self.union_lists_first) + rows) * slots);
         const lists = self.union_selected[@as(usize, first - self.union_lists_first) * slots ..][0..words];
-        const gathered = selection_union.build(
-            lists,
-            counts[0..rows],
-            rows,
-            slots,
-            self.union_seen,
-            self.union_slot_of,
-            self.union_index,
-            self.union_mask,
-        ) catch |err| switch (err) {
-            error.UnionOverflow => return false,
-            else => return err,
-        };
+        const gathered = (try self.buildUnion(lists, counts[0..rows], rows, slots)) orelse
+            return false;
         assert(gathered.count > 0);
-        assert(gathered.count <= self.union_index.len);
-        self.union_probe.add(
-            @intCast(gathered.count),
-            @as(u32, rows) * @as(u32, @intCast(slots)),
-        );
-        self.union_probe.addMask(
-            self.union_mask[0 .. @as(usize, rows) * gathered.stride],
-            rows,
-            gathered.count,
-            gathered.stride,
-        );
+        assert(gathered.mask.len == @as(usize, rows) * gathered.stride);
+        const tile_stride = try self.tileLists(gathered, rows);
+        const tiles: u32 = if (tile_stride > 0)
+            (rows + attention.prefill_mma_tile_rows - 1) / attention.prefill_mma_tile_rows
+        else
+            0;
+        const index_len: u32 = gathered.count + tiles * tile_stride;
 
         // The previous batch's launch reads `gather_index` and `selection_mask`
         // on the attention queue, and these uploads overwrite both.
@@ -9991,28 +9976,22 @@ pub const Model = struct {
         const index = state_module.view(
             &self.state.gather_index,
             0,
-            @as(u64, gathered.count) * 4,
+            @as(u64, index_len) * 4,
         );
         const mask = state_module.view(
             &self.state.selection_mask,
             0,
-            @as(u64, rows) * gathered.stride * 4,
+            @as(u64, gathered.mask.len) * 4,
         );
         // Both uploads under one barrier: the launch below reads both, so one
         // synchronise serves the pair and the bytes that land are the same two
         // copies in the same order (I-129).
-        const index_bytes = std.mem.sliceAsBytes(
-            self.union_index[0..gathered.count],
-        );
-        const mask_bytes = std.mem.sliceAsBytes(
-            self.union_mask[0 .. @as(usize, rows) * gathered.stride],
-        );
         try self.state.uploadRawPairAt(
             &index,
-            index_bytes,
+            std.mem.sliceAsBytes(self.union_index[0..index_len]),
             .selection_index,
             &mask,
-            mask_bytes,
+            std.mem.sliceAsBytes(gathered.mask),
             .selection_mask,
         );
         try self.gatherRow(cache, index, gathered.count, kv_dim);
@@ -10039,9 +10018,125 @@ pub const Model = struct {
             .violations = self.state.violations.pointer,
             .rows = rows,
             .count = gathered.count,
+            .tile_stride = tile_stride,
+            // The lists sit behind the union in the buffer just uploaded, so a
+            // block's list is `index + union.count`; with no lists the kernel
+            // iterates the union's own order.
+            .tile_slots = if (tile_stride > 0)
+                index.pointer + @as(u64, gathered.count) * 4
+            else
+                null,
             .shapes = shapes,
         });
         return true;
+    }
+
+    /// Lays out the batch's per-m-tile key lists behind its union in
+    /// `union_index`, and returns the launch's `tile_stride` - `0` when the
+    /// lists do not fit the reservation, which leaves the blocks on the union's
+    /// own order.
+    ///
+    /// Each list is the shared union's slots that **any** of the m-tile's
+    /// sixteen rows marked, ascending, padded with `-1` to the widest tile. The
+    /// padding names no key (`tile_key` is `-1` there, which the softmax scores
+    /// `-inf`), so a narrow tile costs only the loop positions it cannot fill.
+    fn tileLists(self: *Model, gathered: selection_union.Union, rows: u32) !u32 {
+        assert(gathered.count > 0);
+        assert(rows > 0);
+        assert(rows <= attention.prefill_mma_rows);
+
+        const tile_rows: u32 = attention.prefill_mma_tile_rows;
+        const tiles: u32 = (rows + tile_rows - 1) / tile_rows;
+        assert(tiles >= 1);
+        assert(tiles <= attention.prefill_mma_tiles_max);
+        assert(gathered.mask.len == @as(usize, rows) * gathered.stride);
+
+        // Back to back first, so one walk per tile produces its list and its
+        // width together: the lists are re-laid at the widest stride below.
+        const room = self.union_index.len - gathered.count;
+        var base = gathered.count;
+        var widths: [attention.prefill_mma_tiles_max]u32 = undefined;
+        var widest: u32 = 0;
+        var tile: u32 = 0;
+        while (tile < tiles) : (tile += 1) {
+            const first = tile * tile_rows;
+            const held = @min(tile_rows, rows - first);
+            const width = selection_union.groupSlots(
+                gathered.mask[@as(usize, first) * gathered.stride ..],
+                held,
+                gathered.stride,
+                gathered.count,
+                self.union_index[base..],
+            );
+            assert(width > 0);
+            assert(width <= gathered.count);
+            widths[tile] = width;
+            widest = @max(widest, width);
+            base += width;
+        }
+        assert(base - gathered.count <= room);
+        // `count + tiles * widest` is one upload's worth of the reservation.
+        // Past it the batch keeps the union's own order: a narrower launch, not
+        // a wider buffer (the reservation is a constant the plan carries).
+        if (@as(u64, widest) * tiles + gathered.count > self.union_index.len) return 0;
+
+        // Re-lay at `widest` per tile. The lists were written ascending, so
+        // moving from the last tile backwards cannot overwrite a list that has
+        // not moved yet (`widest` is at least every width).
+        var left = tiles;
+        while (left > 0) {
+            left -= 1;
+            const width = widths[left];
+            const source = self.union_index[base - width ..][0..width];
+            base -= width;
+            const target = self.union_index[gathered.count + left * widest ..][0..widest];
+            std.mem.copyBackwards(i32, target[0..width], source);
+            @memset(target[width..], -1);
+        }
+        assert(base == gathered.count);
+        return widest;
+    }
+
+    /// Builds the batch's union - one gather every m-tile of the launch reads -
+    /// or `null` when it is wider than the reservation, which is the case the
+    /// caller answers with one row per launch.
+    fn buildUnion(
+        self: *Model,
+        lists: []const i32,
+        counts: []const u32,
+        rows: u32,
+        slots: u32,
+    ) !?selection_union.Union {
+        assert(rows > 0);
+        assert(rows <= attention.prefill_mma_rows);
+        assert(counts.len >= rows);
+
+        const gathered = selection_union.build(
+            lists,
+            counts,
+            rows,
+            slots,
+            self.union_seen,
+            self.union_slot_of,
+            self.union_index,
+            self.union_mask,
+        ) catch |err| switch (err) {
+            error.UnionOverflow => return null,
+            else => return err,
+        };
+        assert(gathered.count > 0);
+        assert(gathered.count <= self.union_index.len);
+        self.union_probe.add(
+            @intCast(gathered.count),
+            rows * slots,
+        );
+        self.union_probe.addMask(
+            self.union_mask[0 .. @as(usize, rows) * gathered.stride],
+            rows,
+            gathered.count,
+            gathered.stride,
+        );
+        return gathered;
     }
 
     /// One single-row prefill launch: gather this row's own selection and

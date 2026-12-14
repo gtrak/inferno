@@ -12,7 +12,22 @@
 //
 //   rows 32    the engine's batch: grid(24, 2) = 48 blocks on 36 SMs
 //   rows 256   grid(24, 16) = 384 blocks: the same per-row work at a full device
-//   count N    the gathered union's width. **8,572** is the measured mean at the
+//   count N    the gathered union's width.
+//   --per-tile every m-tile iterates its **own key list** into the one gather
+//              (`attn_prefill_mma_lists`), which is the engine's shipped layout:
+//              16 rows select ~6,275 of the 7,846 keys a 32-row batch selects
+//              between them, and the block reads only those. `--tile-list N`
+//              sets the list length (`--per-tile` alone keeps all `count`), and
+//              the entries are strided across the gather so the arm reads the
+//              whole working set rather than a prefix of it.
+//
+//              The alternative - a **gathered segment per m-tile** rather than a
+//              list into one - was built and measured first: 0.873 ms per 48-row
+//              launch against 0.666 ms for the list at identical per-block work,
+//              because three segments of 6,275 keys is 38.6 MB live at once
+//              against 12.9 MB, which the L2 that has to hold it for the 12
+//              heads a KV head feeds does not. That is why this bench models the
+//              list and not the segment. **8,572** is the measured mean at the
 //              shipped shape (chunk 16,384, past 49,152: `selection_index`
 //              uploads 34,288 B a batch = 8,572 i32, against a per-row
 //              selection of 2,051, i.e. the union costs 4.2x the selected
@@ -89,6 +104,13 @@ int g_heads = kHeads;
 // always used, which is the arithmetic upper bound (no masked-out work at all).
 int g_select = 0;
 int g_hot = 0;
+// Whether every m-tile reads its own `count`-row segment of the gather
+// (`attn_prefill_mma`'s `tile_stride`), which is the engine's shipped layout.
+// Off: one shared gather, the shape that layout replaced.
+bool g_per_tile = false;
+int g_tile_list = 0;
+int g_tile_stride = 0;
+int *g_tile_slots = nullptr;
 bool g_compact_check = false;
 const char *g_dump_path = nullptr;
 
@@ -104,6 +126,13 @@ int *g_violations = nullptr;
 void launch_prefill() {
     const int row_blocks = (g_rows + mma_rows - 1) / mma_rows;
     const float scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+    if (g_tile_slots != nullptr) {
+        attn_prefill_mma_lists<<<dim3(g_heads, row_blocks, 1), mma_threads>>>(
+            g_queries, g_gathered_k, g_gathered_v, g_index, g_positions, g_mask,
+            g_out, g_rows, g_heads, kKvHeads, kHeadDim, g_count, scale,
+            g_violations, g_tile_stride, g_tile_slots);
+        return;
+    }
     attn_prefill_mma<<<dim3(g_heads, row_blocks, 1), mma_threads>>>(
         g_queries, g_gathered_k, g_gathered_v, g_index, g_positions, g_mask,
         g_out, g_rows, g_heads, kKvHeads, kHeadDim, g_count, scale,
@@ -433,6 +462,12 @@ int main(int argc, char **argv) {
             g_select = std::atoi(argv[++index]);
         } else if (std::strcmp(argv[index], "--hot") == 0 && index + 1 < argc) {
             g_hot = std::atoi(argv[++index]);
+        } else if (std::strcmp(argv[index], "--per-tile") == 0) {
+            // One key list per m-tile: the engine's shipped layout.
+            g_per_tile = true;
+        } else if (std::strcmp(argv[index], "--tile-list") == 0 && index + 1 < argc) {
+            g_tile_list = std::atoi(argv[++index]);
+            g_per_tile = true;
         } else if (std::strcmp(argv[index], "--compact-check") == 0) {
             g_compact_check = true;
         } else if (std::strcmp(argv[index], "--dump") == 0 && index + 1 < argc) {
@@ -481,11 +516,18 @@ int main(int argc, char **argv) {
         return 0;
     }
     const size_t mask_words = (static_cast<size_t>(g_count) + 31) / 32;
-
+    // One gather, and - with `--per-tile` - one key list per m-tile into it.
+    const int tiles = static_cast<int>(g_rows / mma_rows);
+    if (g_per_tile) {
+        g_tile_stride = g_tile_list > 0 && g_tile_list < g_count ? g_tile_list : g_count;
+    }
     std::vector<__nv_bfloat16> queries(static_cast<size_t>(g_rows) * width);
     std::vector<__nv_bfloat16> gathered_k(static_cast<size_t>(g_count) * kv_dim);
     std::vector<__nv_bfloat16> gathered_v(static_cast<size_t>(g_count) * kv_dim);
     std::vector<int> index(static_cast<size_t>(g_count));
+    std::vector<int> tile_slots(g_per_tile
+        ? static_cast<size_t>(g_tile_stride) * static_cast<size_t>(tiles)
+        : 0);
     std::vector<int> positions(static_cast<size_t>(g_rows));
     std::vector<unsigned int> mask(static_cast<size_t>(g_rows) * mask_words);
     std::vector<__nv_bfloat16> out(static_cast<size_t>(g_rows) * width);
@@ -498,8 +540,18 @@ int main(int argc, char **argv) {
     // Ascending absolute positions inside the query's window, which is what a
     // real gather holds: every gathered row is causally visible.
     const int visible = g_count;
-    for (int slot = 0; slot < g_count; ++slot) {
-        index[static_cast<size_t>(slot)] = slot;
+    for (size_t slot = 0; slot < index.size(); ++slot) {
+        index[slot] = static_cast<int>(slot);
+    }
+    // Each tile's list is strided across the whole gather, so an arm with a
+    // short list reads the same working set the engine's scattered selection
+    // does rather than a compacted prefix of it.
+    for (int tile = 0; tile < tiles; ++tile) {
+        for (int item = 0; item < g_tile_stride; ++item) {
+            const long long slot = static_cast<long long>(item) * g_count / g_tile_stride;
+            tile_slots[static_cast<size_t>(tile) * g_tile_stride + item] =
+                static_cast<int>(slot);
+        }
     }
     for (int row = 0; row < g_rows; ++row) {
         positions[static_cast<size_t>(row)] = visible + row;
@@ -529,6 +581,11 @@ int main(int argc, char **argv) {
     CHECK(cudaMemcpy(g_mask, mask.data(), mask.size() * sizeof(unsigned int),
                      cudaMemcpyHostToDevice));
     CHECK(cudaMemset(g_violations, 0, sizeof(int)));
+    if (g_per_tile) {
+        CHECK(cudaMalloc(&g_tile_slots, tile_slots.size() * sizeof(int)));
+        CHECK(cudaMemcpy(g_tile_slots, tile_slots.data(),
+                         tile_slots.size() * sizeof(int), cudaMemcpyHostToDevice));
+    }
 
     const double ms = bracketed ? time_bracketed(iterations)
                                 : time_launches(iterations);
