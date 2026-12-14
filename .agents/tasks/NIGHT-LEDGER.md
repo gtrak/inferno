@@ -2178,7 +2178,7 @@ is not there, and the only ways to buy it are:
 | route to the capacity | price |
 |---|---|
 | **smaller slabs on the deep, wide layers** (per-layer precision, L3) | dense 4-bit costs **+0.0326 KLD against the 0.00078 of room = 42x the budget** (`f494ffd`) |
-| **reclaim more arena** | the arena is at its measured floor: 6.81 GB a card, 1.01 GB of it the per-token terms, and **~36 ms of wall per GB** — and the -8 % needs the *slab* count, not the bytes |
+| **reclaim more arena** | the arena is close to its measured floor: rank 3 ships 6.90 GB against a **6.18 GB floor** (5.75 GiB, of which 1.01 GB is the per-token terms), and the remaining 0.72 GB needs a *loop-local repeated-schedule axis* in the allocator — a new concept, worth ~7 ms of wall by that audit's own estimate — and it is arena bytes, not pool slabs. The measured exchange rate is **~36 ms of wall per GB**; the -8 % needs **slabs**, not bytes |
 | **move the head off the last rank** | +263 slabs on rank 3, but every rank carries the head's 728.3 MB somewhere; it is a redistribution, not a gain |
 
 **That closes the split as a lever with numbers**, and it also closes the *residency path to a better
