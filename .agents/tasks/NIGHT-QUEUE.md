@@ -124,3 +124,28 @@ structural: 8 keys a lane over two warps (<64 regs), then the append-rank fix, t
 (~40 µs a launch, ≈3.5×, if both hold). Nothing wired to the engine.
 
 **Wall now: 6,097.499 ms = 2,687 t/s.**
+
+## 09:05 — the router landed; wall 5,997.545 ms = 2,732 t/s
+
+**+ router on the bf16 tensor tile (default since `bdee801`, numbers `6fe9ba3`)**: `moe_dense_f32_gemm`
+(1.4856 ms = 7.23 TF = 31 % of the f32 FFMA peak) → `moe_router_logits` (0.3453 ms = 31.1 TF = 94.5 % of
+the bf16 probe peak) + cast 0.1383 + top-k 0.1236. Engine: router 6.35 → **2.42 ms/layer** (**6.37× →
+2.42×** vs basalt), Σ 304.4 → **116.1 ms**, wall **6,096.488 → 5,997.545 ms (−98.9 ms, −1.62 %)**.
+**KLD 0.05491 → 0.05456** (margin 0.00077 → 0.00112; top-1 92.35 → 92.22 %, ln(PPL/base) 0.00474 →
+0.00434). Decode keeps the one-row kernel — no decode arm owed. `INFERNO_ROUTER_HMMA=0` escape hatch.
+
+**Closed 08:00–09:00:**
+- **the balance term**: `14,26,36` (= 14/12/10/12) **+54.46 %** (9,415.820 vs 6,096.050 ms) — rank 2 cold,
+  12,728 fetches, 35.2 GB, 2,327.7 ms exposed; **the cliff is between 0.92 and 0.98 of selection-ratio to
+  pool** (0.35/0.87/0.92/0.98 → 0/603/778/12,728). `17/11/9/11` is the residency optimum for contiguous
+  splits; a layer shuffle cannot lower the max rank (`.agents/tasks/split-14-12-10-12.md`).
+- **GDN projections** at their floor: 48.07 TF = 21.9 % of the 219.37 TF int8 rung, MIO 34 %, fold+convert
+  57.3 % of the stream, tile variants +0.2 %…+20.8 %, the one ≥1.5× route (fold-free accumulation) prices
+  1.25–1.35× with a KLD arm owed — not built (`dd8a3b3`).
+- **MoE launches**: the per-launch tail is 3.64 µs (1.06×) — the brief's premise refuted; the term is the
+  **10× gathered quantise** (745.7 µs vs 140.3 µs for the same rows); **(b)** (index the pair by token row)
+  refuted (+10.2 %, L1 sectors +59 %, tag 70.5 → 83.9 %); **(a)** built behind `INFERNO_MOE_TOKEN_FRAG` on
+  `lane-moe-launches`, scale-index fix at `51c158d`, **unconfirmed** (`zig build test-moe` not yet re-run).
+
+**Wall ladder tonight: 7,713.065 → 7,459.127 → 7,190.918 → 6,296.675 → 6,097.499 → 5,997.545 ms
+(2,117 → 2,732 t/s, −22.2 %).** KLD 0.05490 → 0.05456 (margin 0.00078 → 0.00112).
