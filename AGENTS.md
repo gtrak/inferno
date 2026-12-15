@@ -225,3 +225,11 @@ Read this before dispatching or executing work.
     an incremental-prefill curve we already knew the shape of, once by cold-expert/switch harness work that belongs
     to phase 3. **Write the discovery down, park it against the phase it belongs to, and keep working the current
     item.** If the operator wants the order changed they will say so in those terms; a new fact is not that.
+
+41. **A token budget is an escalation trigger, not a kill switch (operator, 2026-12-14).** The number exists to make
+    me look at a lane, and what I do when it is crossed is **judge whether the lane is still doing plausible work** —
+    a written prediction, a gate, a green step, an arm in flight, a file it just wrote. If it is, **resume the same
+    context** (it keeps the hypotheses, the dead ends and the files) and lift the budget; do not relaunch fresh and do
+    not cut it off mid-arm. A lane is cut only for the failures the budget was standing in for: drifting, no arm, no
+    number, changing the hypothesis every turn. Both component lanes were cut off once on the number alone while
+    mid-build — that was the wrong reason to stop them.
