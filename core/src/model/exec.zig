@@ -8751,6 +8751,44 @@ pub const Model = struct {
         return plane;
     }
 
+    /// The same plane out of a **BF16** activation row set, for the GDN
+    /// projections whose source is `stream_bf16`: `launchQ8Bf16Staged`'s
+    /// first half. The F32 form reads `x` as f32 and refuses a bf16 buffer on
+    /// its own byte assert; the two quantisers differ only in the dtype of the
+    /// rows they read, and the codes and scales they write are the same layout.
+    fn quantizeQ8PlaneBf16(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+    ) !Q8Plane {
+        assert(tokens > 0);
+        assert(shape.k > 0);
+        assert(shape.k % gemv.q8_mma_stage_k == 0);
+        assert(self.q8PlaneFits(shape, tokens));
+
+        const codes_bytes = gemv.q8PlaneCodesBytes(shape, tokens);
+        const scale_bytes = gemv.q8PlaneScaleBytes(shape, tokens);
+        const plane = Q8Plane{
+            .codes = state_module.view(&self.state.dense_q8_plane, 0, codes_bytes),
+            .scales = state_module.view(
+                &self.state.dense_q8_plane,
+                codes_bytes,
+                scale_bytes,
+            ),
+        };
+        try gemv.launchQ8QuantizeRowsBf16(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            x,
+            &plane.codes,
+            &plane.scales,
+            shape.k,
+            tokens,
+        );
+        return plane;
+    }
+
     /// Whether the staged tile is the one `launchQ8F32x` would pick for this
     /// shape at this token count - the same predicate, spelled once so the
     /// plane-sharing loop cannot cover a launch the selector would have sent
@@ -11529,7 +11567,7 @@ pub const Model = struct {
         )) {
             return false;
         }
-        const plane = try self.quantizeQ8PlaneF32(
+        const plane = try self.quantizeQ8PlaneBf16(
             &self.state.stream_bf16.raw,
             .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
             tokens,

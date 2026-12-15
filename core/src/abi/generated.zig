@@ -668,8 +668,8 @@ pub fn verify() void {
     assert(@offsetOf(loaded.ForwardReport, "hop_wait_ns") == 128);
     assert(fieldIs(loaded.ForwardReport, "hop_wait_ns", "u64"));
 
-    // loaded.PrefillLimits: 16 bytes, align 4.
-    assert(@sizeOf(loaded.PrefillLimits) == 16);
+    // loaded.PrefillLimits: 20 bytes, align 4.
+    assert(@sizeOf(loaded.PrefillLimits) == 20);
     assert(@alignOf(loaded.PrefillLimits) == 4);
     assert(@offsetOf(loaded.PrefillLimits, "chunk_tokens") == 0);
     assert(fieldIs(loaded.PrefillLimits, "chunk_tokens", "u32"));
@@ -679,6 +679,8 @@ pub fn verify() void {
     assert(fieldIs(loaded.PrefillLimits, "vocab", "u32"));
     assert(@offsetOf(loaded.PrefillLimits, "chunk_tokens_max") == 12);
     assert(fieldIs(loaded.PrefillLimits, "chunk_tokens_max", "u32"));
+    assert(@offsetOf(loaded.PrefillLimits, "walk_tokens") == 16);
+    assert(fieldIs(loaded.PrefillLimits, "walk_tokens", "u32"));
 
     // loaded.SequenceOpenReport: 40 bytes, align 8.
     assert(@sizeOf(loaded.SequenceOpenReport) == 40);

@@ -578,6 +578,11 @@ pub struct PrefillLimits {
     /// The widest forward the plan runs: a chunk of this many tokens is
     /// accepted and its rows come back in `chunk_tokens`-row bands.
     pub chunk_tokens_max: u32,
+    /// Tokens one forward **walks**: the slice the forward arena is sized by.
+    /// Equal to `chunk_tokens_max` unless the plan pinned a micro-batch
+    /// (`INFERNO_MICRO_BATCH`, shipped default 2,048). `head_band` indexes the
+    /// last walk's rows, so a chunk wider than the walk must subtract this.
+    pub walk_tokens: u32,
 }
 
 /// What one chunked prefill did, assembled from the per-chunk `ForwardReport`s

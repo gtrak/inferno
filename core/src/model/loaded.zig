@@ -531,6 +531,15 @@ pub const PrefillLimits = extern struct {
     /// `inferno_model_forward_logits_loaded` does. This field was the record's
     /// explicit padding, so the ABI's size and offsets are unchanged.
     chunk_tokens_max: u32,
+    /// Tokens one forward **walks**: the slice the forward arena is sized by
+    /// (`State.tokens_max`). Equal to `chunk_tokens_max` unless the plan pinned
+    /// a micro-batch (`INFERNO_MICRO_BATCH`; the shipped default is 2,048, not
+    /// the whole chunk). The head's band surface
+    /// (`inferno_model_head_band_loaded`) indexes the **last walk's** rows, so a
+    /// caller that bands a chunk needs this number to find the band's offset;
+    /// `host/tests/real_determinism.rs` reads the last band of a 16,384-token
+    /// chunk through it.
+    walk_tokens: u32,
 };
 
 /// What opening a loaded sequence did: the prompt it prefilled (one chunk per
@@ -13451,6 +13460,7 @@ pub export fn inferno_model_prefill_limits_loaded(
         .context_tokens = self.exec_model.state.arena_length,
         .vocab = self.vocab,
         .chunk_tokens_max = self.exec_model.chunk_tokens,
+        .walk_tokens = self.exec_model.state.tokens_max,
     };
     if (limits.chunk_tokens == 0 or limits.context_tokens == 0 or
         limits.vocab == 0 or limits.chunk_tokens_max < limits.chunk_tokens)

@@ -415,13 +415,14 @@ abi_record!(crate::load::ffi::ForwardReport, 136, 8, {
     hop_wait_ns: u64 = 128,
 });
 
-// loaded.PrefillLimits: 16 bytes, align 4.
+// loaded.PrefillLimits: 20 bytes, align 4.
 #[rustfmt::skip]
-abi_record!(crate::load::ffi::PrefillLimits, 16, 4, {
+abi_record!(crate::load::ffi::PrefillLimits, 20, 4, {
     chunk_tokens: u32 = 0,
     context_tokens: u32 = 4,
     vocab: u32 = 8,
     chunk_tokens_max: u32 = 12,
+    walk_tokens: u32 = 16,
 });
 
 // loaded.SequenceOpenReport: 40 bytes, align 8.

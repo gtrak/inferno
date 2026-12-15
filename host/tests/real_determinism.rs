@@ -238,12 +238,12 @@ fn two_forwards_of_one_chunk_agree_to_the_byte() {
     assert!(ids.iter().all(|id| *id < limits.vocab));
 
     let band = limits.chunk_tokens;
-    let walk = match std::env::var("INFERNO_MICRO_BATCH") {
-        Ok(text) => text
-            .parse::<u32>()
-            .expect("INFERNO_MICRO_BATCH is a token count"),
-        Err(_) => chunk,
-    };
+    // The plan's own walk, not a re-derivation of the env: the shipped default
+    // is a 2,048-token walk (the whole chunk only when `INFERNO_MICRO_BATCH=0`),
+    // and `head_band` indexes the last walk's rows, so a wrong guess here is an
+    // OutOfRange on the band rather than a wrong answer.
+    let walk = limits.walk_tokens;
+    assert!(walk >= band && walk <= chunk);
     eprintln!("determinism: the walk is {walk} tokens of the {chunk}-token chunk");
     let runs = match std::env::var("INFERNO_DET_RUNS") {
         Ok(text) => text.parse::<usize>().expect("INFERNO_DET_RUNS is a count"),
