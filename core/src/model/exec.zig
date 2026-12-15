@@ -5973,7 +5973,18 @@ pub const Model = struct {
         // `INFERNO_MOE_TOKEN_FRAG`: the slice's token rows quantised **once**,
         // into the plane every entry's gather reads - before the batch loop, so
         // the cost is one pass a layer-slice instead of one pass a group.
-        const token_fragment = path == .fp4_mma and tokenFragmentEnabled();
+        //
+        // The plane is addressed in **MMA row tiles** (16 rows a block), so it
+        // is defined on a slice that is a whole number of them. A ragged slice
+        // is an ordinary shape - a prompt's last chunk is one whenever its
+        // length is not a multiple of 16, and the head-band fixture's 66-token
+        // forward is one - so it runs the per-entry quantise instead, which is
+        // exactly the arithmetic this arm replaced. Rounding the pass up over
+        // the tail instead would quantise `stream_in` rows this forward never
+        // wrote, and the two-term quantiser's residual path asserts on the
+        // magnitude it finds there.
+        const token_fragment = path == .fp4_mma and tokenFragmentEnabled() and
+            tokens % moe.mma_rows == 0;
         if (token_fragment) {
             try self.prepareTokenFragment(tokens);
         } else {
@@ -6259,6 +6270,11 @@ pub const Model = struct {
     /// the gather the kernel applies is the identity, so this is the same kernel,
     /// the same fragment layout and the same rule - one pass instead of one pass
     /// per expert group. 140.3 us a layer-slice measured, against 27 x 63 us.
+    ///
+    /// `tokens` is a whole number of MMA row tiles, one block each; a ragged
+    /// slice never reaches here (`moeRoutedSlab` sends it down the per-entry
+    /// quantise rather than rounding this pass over rows the forward never
+    /// wrote), so the asserts below are the invariant and not a hope.
     fn prepareTokenFragment(self: *Model, tokens: u32) !void {
         assert(tokens > 0);
         assert(tokens % moe.mma_rows == 0);
@@ -6403,10 +6419,10 @@ pub const Model = struct {
 
     /// Whether a chunk's routed experts read a **token-major** activation
     /// fragment: the slice's token rows quantised once, and each entry's rows
-    /// gathered out of that plane (`moe_gather_frag`). **Off by default; this
-    /// is the A/B arm.**
+    /// gathered out of that plane (`moe_gather_frag`). **On by default**;
+    /// `INFERNO_MOE_TOKEN_FRAG=0` is the A/B arm.
     ///
-    /// The gathered quantiser is the moved-cheapest term left in the routed
+    /// The gathered quantiser was the cheapest movable term left in the routed
     /// family, and the mechanism is not its launch: `tools/bench/moe_quantize_shape`
     /// measures the per-launch tail at **3.64 us of a 57-63 us launch** (1.06x
     /// for deleting all 5,189 of them), and the memory term at 4.14 us. What the
@@ -6419,23 +6435,16 @@ pub const Model = struct {
     /// quantiser's 57-63) is **2.9x on the family, -1.9 % on the wall**.
     ///
     /// Byte-identical **by construction** - the gather moves `write_fragment`'s
-    /// own words and touches no value - so the gate is the digest pair and no
-    /// KLD is owed. `.agents/tasks/MOE-LAUNCHES.md` §5.
+    /// own words and touches no value - so the only gate the numbers owe is the
+    /// one that says so: `test-moe`'s identity arm is **0 of 51,200** words
+    /// differing. No KLD is owed. `.agents/tasks/MOE-LAUNCHES.md` §5.
+    ///
+    /// The plane is addressed in MMA row tiles, so `moeRoutedSlab` takes it only
+    /// for a slice that is a whole number of them; a ragged slice keeps the
+    /// per-entry quantise.
     fn tokenFragmentEnabled() bool {
-        // **On by default.** Measured byte-identical (`test-moe` identity 0 of
-        // 51,200; digest pair held) with wall 6,097.563 -> 5,987.390 ms
-        // (−110.2 ms = −1.81 %): the slice's token rows are quantised once and
-        // each entry's gather reads them (`moe_gather_frag`), removing the 10×
-        // gathered-row redundancy. `INFERNO_MOE_TOKEN_FRAG=0` restores the
-        // per-entry quantise, which is the A/B arm.
-        // **Off by default** until the 1,024-token chunk path is fixed: with the
-        // flag on, `real_head_bands` (chunk 1,024) panics `reached unreachable
-        // code` in the token-fragment path; the 16,384-token wall arm and
-        // `test-moe` (0 of 51,200) are green. The arm is green at the shipped
-        // shape (6,097.563 -> 5,987.390 ms, -110.2 ms = -1.81 %);
-        // `INFERNO_MOE_TOKEN_FRAG=1` selects it.
         const value = std.posix.getenv("INFERNO_MOE_TOKEN_FRAG") orelse
-            return false;
+            return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
