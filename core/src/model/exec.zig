@@ -1353,6 +1353,42 @@ fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
     };
 }
 
+/// `first` and `second` as **one** BF16 matrix when the load left their slots
+/// adjacent, else null.
+///
+/// The Gated DeltaNet gates `in_proj_a` and `in_proj_b` are the same shape,
+/// `[heads, hidden]` BF16, and `weights/shard.zig`'s `walkAttention` emits one
+/// after the other into the fixed region with nothing between them, so `second`'s
+/// slot starts where `first`'s ends (`alignment_bytes` 16, and each matrix
+/// 245,760 B). One 96-row launch is three blocks of 32 rows a token pass where
+/// two 48-row launches are four, so the pair costs a quarter fewer blocks and one
+/// launch instead of two - `gemv_bf16_rows_tiled` is 288 launches at 192 us for
+/// 2.0 GFLOP a layer-slice (`.agents/tasks/compute-gap.md` §3).
+///
+/// The adjacency is **checked**, not assumed: a load layout that stops placing
+/// the two next to each other answers null, and the caller runs the two launches
+/// it shipped. The rows of the result are `first`'s then `second`'s.
+fn combineBf16Rows(first: Weight, second: Weight) ?Weight {
+    const left = switch (first) {
+        .bf16 => |matrix| matrix,
+        .fp8, .q8 => return null,
+    };
+    const right = switch (second) {
+        .bf16 => |matrix| matrix,
+        .fp8, .q8 => return null,
+    };
+    if (left.cols != right.cols) return null;
+    if (right.data.pointer != left.data.pointer + left.data.bytes) return null;
+    return .{ .bf16 = .{
+        .data = .{
+            .pointer = left.data.pointer,
+            .bytes = left.data.bytes + right.data.bytes,
+        },
+        .rows = left.rows + right.rows,
+        .cols = left.cols,
+    } };
+}
+
 /// BF16 bytes to f32 values. Exact: BF16 is the high half of an f32, so this
 /// widens and never rounds — the only rounding in the path is the kernel's own
 /// BF16 output, which is what the checkpoint's dtype asks for.
@@ -4505,6 +4541,7 @@ pub const Model = struct {
                 hidden,
                 tokens,
                 hidden,
+                0,
                 &self.state.hyper,
                 self.config.hyper_size(),
                 @as(u32, @intCast(stream)) * hidden,
@@ -11037,12 +11074,27 @@ pub const Model = struct {
             self.state.stream_bf16.raw.pointer,
             tokens * hidden,
         );
-        try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
-        try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
-        try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
-        try self.widenStage(tokens, heads, &self.state.gdn_b);
-        try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
-        try self.widenStage(tokens, heads, &self.state.gdn_a);
+        // `in_proj_qkv` and `in_proj_z` read the same `stream_bf16` rows over the
+        // same `k`, so the staged int8 tile's plane is quantised once for the two
+        // (`projectGdnQkvZ`); the gates `b` and `a` are the same shape and the
+        // load leaves their slots adjacent, so they are one launch
+        // (`combineBf16Rows`).
+        if (!try self.projectGdnQkvZ(qkv, z, tokens, conv_dim, value_dim)) {
+            try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
+            try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+        }
+        if (combineBf16Rows(a, b)) |gates| {
+            try self.projectBf16Rows(gates, tokens, &self.state.gdn_stage_bf16, hidden);
+            // The load emits `in_proj_a` then `in_proj_b` into adjacent slots, so
+            // the combined launch's rows 0..heads-1 are `a` and the rest `b`.
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
+            try self.widenStage(tokens, heads, heads, &self.state.gdn_b);
+        } else {
+            try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
+            try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_b);
+        }
 
         try gdn.launchConv(
             &self.gdn_kernels,
@@ -11165,6 +11217,7 @@ pub const Model = struct {
             out.matrix.rows(),
             tokens,
             hidden,
+            0,
             &self.state.stream_out,
             hidden,
             out.first_row,
@@ -11397,19 +11450,22 @@ pub const Model = struct {
         }
     }
 
-    /// Widens the first `width` bf16 values of every `gdn_stage_bf16` row into
-    /// `target` (f32, one `width`-wide row per token) in one launch: the source
-    /// rows are `hidden` wide and the target's are `width`, which is the whole
-    /// reason the widen takes a stride instead of a count.
+    /// Widens `width` bf16 values of every `gdn_stage_bf16` row, starting at
+    /// column `source_first`, into `target` (f32, one `width`-wide row per
+    /// token) in one launch: the source rows are `hidden` wide and the target's
+    /// are `width`, which is the whole reason the widen takes a stride instead of
+    /// a count. `source_first` is the second gate of a concatenated pair - rows
+    /// `heads..2 * heads - 1` of the one `in_proj_a`/`in_proj_b` product.
     fn widenStage(
         self: *Model,
         tokens: u32,
         width: u32,
+        source_first: u32,
         target: *const cuda_context.DeviceBuffer,
     ) !void {
         assert(tokens > 0);
         assert(width > 0);
-        assert(width <= self.config.hidden_size);
+        assert(source_first + width <= self.config.hidden_size);
         assert(target.bytes >= @as(u64, tokens) * width * 4);
         try moe.launchConvertF32Rows(
             &self.moe_kernels,
@@ -11418,9 +11474,111 @@ pub const Model = struct {
             width,
             tokens,
             self.config.hidden_size,
+            source_first,
             target,
             width,
             0,
+        );
+    }
+
+    /// `in_proj_qkv` and `in_proj_z` out of **one** activation plane, when both
+    /// are `q8` weights the staged int8 tile serves; returns whether it did.
+    ///
+    /// Both projections read `stream_bf16` over the same `k = hidden` rows and
+    /// the staged tile quantises the whole plane before its own reads, so
+    /// `projectBf16Rows` twice quantised one buffer twice: 144 of a forward's
+    /// quantiser launches - 0.109 ms a layer-slice, **-15.7 ms of Sigma**
+    /// (`.agents/tasks/compute-gap.md` §3) - for no second answer.
+    ///
+    /// The hoist is byte-identical: the plane is the one `launchQ8Bf16Staged`
+    /// would have written for either call, and both tiles read it in the order
+    /// they read it before (`tools/bench/gemv_gdn_projections.cu`'s `ship` /
+    /// `share` pair dump the same 77,594,624 bf16 words, md5
+    /// `a5da58caee6052514aae96fb12115030` both). A pair the staged tile does not
+    /// serve - a BF16 weight, or a shape at another token count - answers false
+    /// and the caller runs the two projections it shipped.
+    fn projectGdnQkvZ(
+        self: *Model,
+        qkv: Weight,
+        z: Weight,
+        tokens: u32,
+        conv_dim: u32,
+        value_dim: u32,
+    ) !bool {
+        assert(tokens > 0);
+        assert(conv_dim > 0 and value_dim > 0);
+        assert(self.config.hidden_size > 0);
+
+        const qkv_matrix = switch (qkv) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8 => return false,
+        };
+        const z_matrix = switch (z) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8 => return false,
+        };
+        // One plane serves both only when both contract over the same `k`, which
+        // is the whole premise: two different `k`s would be two quantisations.
+        if (qkv_matrix.cols != z_matrix.cols) return false;
+        if (!self.q8StagedTileServes(
+            .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
+            tokens,
+        ) or !self.q8StagedTileServes(
+            .{ .n = z_matrix.rows, .k = z_matrix.cols },
+            tokens,
+        )) {
+            return false;
+        }
+        const plane = try self.quantizeQ8PlaneF32(
+            &self.state.stream_bf16.raw,
+            .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
+            tokens,
+        );
+        try self.projectQ8Bf16RowsPlane(
+            qkv_matrix,
+            plane,
+            tokens,
+            &self.state.gdn_conv_in,
+            conv_dim,
+        );
+        try self.projectQ8Bf16RowsPlane(
+            z_matrix,
+            plane,
+            tokens,
+            &self.state.gdn_gate,
+            value_dim,
+        );
+        return true;
+    }
+
+    /// One `q8` weight's BF16 product out of a plane the caller already
+    /// quantised: `launchQ8Bf16Staged`'s tile, argument for argument, with the
+    /// quantise left to the caller that shares its plane with a second tile.
+    fn projectQ8Bf16RowsPlane(
+        self: *Model,
+        matrix: Q8Matrix,
+        plane: Q8Plane,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+    ) !void {
+        assert(tokens >= gemv.q8_mma_tokens);
+        assert(row_width >= matrix.rows);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
+        matrix.check();
+
+        try gemv.launchGemvQ8RowsMmaStaged(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &matrix.codes,
+            &matrix.scales,
+            &plane.codes,
+            &plane.scales,
+            destination,
+            null,
+            row_width,
+            .{ .n = matrix.rows, .k = matrix.cols },
+            tokens,
         );
     }
 

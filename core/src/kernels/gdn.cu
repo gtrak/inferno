@@ -28,7 +28,8 @@
 //                  `tile` is 8 for a prefill and 1 for a decode step
 //   gdn_prefill    grid (num_v_heads * v_splits, 1, 1)  block (256, 1, 1)
 //   gdn_decode     grid (num_v_heads, 1, 1)           block (1024, 1, 1)
-//   gdn_gate_norm  grid (rows, 1, 1)                  block (128, 1, 1)
+//   gdn_gate_norm  grid (ceil(rows / gate_norm_rows_per_block), 1, 1)
+//                                                   block (128, 1, 1)
 //
 // Shared memory: `gdn_conv` uses a fixed static tile, the other three take a
 // dynamic allocation that `gdn.zig` sizes exactly (the formulas are repeated
@@ -36,7 +37,7 @@
 //   gdn_prefill     (k_head * (v_cols + 1) + chunk * (k_head + 4) +
 //                     chunk * (v_cols + 1) + 4 * chunk) f32, v_cols <= 64
 //   gdn_decode      (k_head * v_head + 2 * k_head + v_head + 32) f32
-//   gdn_gate_norm   (width + 32) f32
+//   gdn_gate_norm   (gate_norm_rows_per_block * gate_norm_row_warps) f32
 
 #include <cstdint>
 
@@ -95,6 +96,33 @@ constexpr int conv_kernel = 4;
 constexpr int conv_history = conv_kernel - 1;
 constexpr int conv_channels_per_block = 32;
 constexpr int conv_token_tile_max = 8;
+
+// `gdn_gate_norm` geometry: one **row group** of
+// `gate_norm_threads_per_row` threads holds `gate_norm_rows_per_block` rows in
+// registers at once. The row width is a value head, bounded by `head_dim_max`,
+// so a group is one value a thread and the reduction is a butterfly inside each
+// of the row's four warps - the shipped per-row geometry one group down, and the
+// same tree, because a row's operands are paired as the block-wide sum paired
+// them (`gdn_row_fold`).
+//
+// The rows a group holds are what the counters asked for. The one-row geometry
+// ran 196,608 blocks of 128 threads for a 4,096-token slice at 250 GB/s of the
+// 448 GB/s byte floor, and its stall profile said why: `long_scoreboard` 15.1 of
+// the 26 cycles a warp waits, i.e. one global load in flight a thread and
+// nothing else. Holding six rows in registers gives six independent loads a
+// thread and one barrier for the six reductions; measured on this box at the
+// production shape, `tools/bench/gdn_gate_norm_shape.cu`: 0.6052 ms -> 0.3730 ms
+// (**-38.4 %, 250 -> 405 GB/s of the floor**), the block's bytes the same and
+// the digest of the output unchanged.
+constexpr int gate_norm_threads_per_row = 128;
+constexpr int gate_norm_rows_per_block = 6;
+constexpr int gate_norm_threads = gate_norm_threads_per_row;
+// Floats of scratch one row's cross-warp fold needs in that kernel: one per warp
+// of a row group.
+constexpr int gate_norm_row_warps = gate_norm_threads_per_row / 32;
+// The same for `gdn_decode`, whose row group is its whole 1024-thread block (32
+// warps); its own scratch is sized by this one.
+constexpr int gate_norm_decode_warps = 32;
 
 // Values of `activation`, matching the order of `Activation` in
 // `core/src/ref/ops.zig`.
@@ -167,43 +195,59 @@ __device__ __forceinline__ float gdn_round_bf16(float value) {
     return __bfloat162float(__float2bfloat16_rn(value));
 }
 
-// Sum of `value` over every thread of the block, delivered to all of them.
-//
-// `scratch` holds `reduction_scratch_floats` floats; the caller must be at a
-// point where every thread reaches this call.
-// `scratch` holds one float per warp, and the block of `gdn_decode` is 1024
-// threads wide (32 warps), which is what sizes `reduction_scratch_floats` on the
-// host side.
-__device__ __forceinline__ float gdn_block_sum(float value, float *scratch) {
-    const unsigned mask = 0xffffffffu;
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int warps = (blockDim.x + 31) >> 5;
-
+// Sum of `value` over every lane of one warp: the shipped block-wide sum's
+// first stage, unchanged. Only lane 0 ends with the warp's partial.
+__device__ __forceinline__ float gdn_warp_sum(float value) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        value += __shfl_down_sync(mask, value, offset);
+        value += __shfl_down_sync(0xffffffffu, value, offset);
     }
-    if (lane == 0) {
-        scratch[warp] = value;
-    }
-    __syncthreads();
+    return value;
+}
+
+// Fold of one row's warp partials, as the shipped block-wide sum folded them:
+// lane `i` of the calling warp takes partial `i` for `i < warps` and zero past
+// them, then the same `shfl_down` walk (`16, 8, 4, 2, 1`) that the block-wide
+// form walked over its warp partials. Every warp of the row group calls this on
+// the same partials and broadcasts the result from lane 0, which is why one
+// barrier is enough and why the pairing - (p0 + p2) + (p1 + p3) for a row of four
+// warps - is bit for bit the shipped one.
+__device__ __forceinline__ float gdn_row_fold(const float *partial,
+                                              int local_tid,
+                                              int local_threads) {
+    const unsigned mask = 0xffffffffu;
+    const int lane = local_tid & 31;
+    const int warps = (local_threads + 31) >> 5;
 
     float total = 0.0f;
-    if (threadIdx.x < warps) {
-        total = scratch[threadIdx.x];
+    if (lane < warps) {
+        total = partial[lane];
     }
-    if (warp == 0) {
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            total += __shfl_down_sync(mask, total, offset);
-        }
-        if (lane == 0) {
-            scratch[0] = total;
-        }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        total += __shfl_down_sync(mask, total, offset);
+    }
+    return __shfl_sync(mask, total, 0);
+}
+
+// Sum of `value` over one **row group** of `local_threads` threads, delivered to
+// every thread of it: the butterfly, one float a warp in `partial`, one barrier,
+// the fold. `gdn_decode`'s fused norm is its one caller.
+//
+// `partial` holds `(local_threads + 31) / 32` floats owned by the group. The
+// barrier is block-wide, so every thread of the block reaches it.
+__device__ __forceinline__ float gdn_row_sum(float value, float *partial,
+                                             int local_tid,
+                                             int local_threads) {
+    const int lane = local_tid & 31;
+    const int warp = local_tid >> 5;
+
+    value = gdn_warp_sum(value);
+    if (lane == 0) {
+        partial[warp] = value;
     }
     __syncthreads();
-    return scratch[0];
+    return gdn_row_fold(partial, local_tid, local_threads);
 }
 
 // `RMSNormGated(values, gate)` over one head row held in shared memory.
@@ -215,6 +259,12 @@ __device__ __forceinline__ float gdn_block_sum(float value, float *scratch) {
 // bf16 activation buffer before the norm; the normalised value itself is *not*
 // re-rounded, because the oracle does not and the extra bf16 step would only
 // add a rounding that the reference does not model.
+//
+// `gdn_decode`'s fused norm: the row is the block's own, `local_threads` wide
+// from `local_tid` 0, because that kernel has one value head a block and 1024
+// threads. `gdn_gate_norm` reads bf16 rows instead and needs neither the
+// staging nor the rounding - the round of a bf16 value is that value - so it
+// keeps its own body and shares only the reduction.
 __device__ __forceinline__ void gdn_gate_norm_row(
     float *values,
     const __nv_bfloat16 *gate,
@@ -223,20 +273,22 @@ __device__ __forceinline__ void gdn_gate_norm_row(
     int width,
     float epsilon,
     int activation,
-    float *scratch) {
-    for (int index = threadIdx.x; index < width; index += blockDim.x) {
+    float *partial,
+    int local_tid,
+    int local_threads) {
+    for (int index = local_tid; index < width; index += local_threads) {
         values[index] = gdn_round_bf16(values[index]);
     }
     __syncthreads();
 
     float squares = 0.0f;
-    for (int index = threadIdx.x; index < width; index += blockDim.x) {
+    for (int index = local_tid; index < width; index += local_threads) {
         squares += values[index] * values[index];
     }
-    const float total = gdn_block_sum(squares, scratch);
+    const float total = gdn_row_sum(squares, partial, local_tid, local_threads);
     const float scale = rsqrtf(total / (float)width + epsilon);
 
-    for (int index = threadIdx.x; index < width; index += blockDim.x) {
+    for (int index = local_tid; index < width; index += local_threads) {
         const float normed = values[index] * scale;
         const float gated = gdn_activate(__bfloat162float(gate[index]), activation);
         out[index] = __float2bfloat16_rn(weight[index] * normed * gated);
@@ -333,36 +385,71 @@ extern "C" __global__ void gdn_conv(
     }
 }
 
-// `RMSNormGated(out, z)`: one block per `(token, value head)` row.
+// `RMSNormGated(out, z)`: one row group of `gate_norm_rows_per_block` rows.
 //
-// `values`, `gate` and `out` are `[rows][width]` and `weight` is `[width]`.
-extern "C" __global__ void gdn_gate_norm(
+// `values`, `gate` and `out` are `[rows][width]` and `weight` is `[width]`. The
+// width is a value head and a group is one value a thread, so the whole row is
+// in registers: no staged copy, no rounding (the input is bf16, and the round
+// of a bf16 value is that value), one barrier for every row's warp partials and
+// the fold read by every warp of the block.
+//
+// A row past the end of the tensor reads the last row and writes nothing: the
+// arithmetic it throws away is cheaper than a branch between a thread and the
+// barrier.
+extern "C" __global__ void __launch_bounds__(gate_norm_threads)
+gdn_gate_norm(
     const __nv_bfloat16 *__restrict__ values,
     const __nv_bfloat16 *__restrict__ gate,
     const float *__restrict__ weight,
     __nv_bfloat16 *__restrict__ out,
+    int rows,
     int width,
     float epsilon,
     int activation) {
     extern __shared__ float shared[];
-    float *row = shared;
-    float *scratch = shared + width;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool element = tid < width;
+    const int first =
+        static_cast<int>(blockIdx.x) * gate_norm_rows_per_block;
 
-    const long base = (long)blockIdx.x * width;
-    for (int index = threadIdx.x; index < width; index += blockDim.x) {
-        row[index] = __bfloat162float(values[base + index]);
+    float item[gate_norm_rows_per_block];
+    float squares[gate_norm_rows_per_block];
+    long base[gate_norm_rows_per_block];
+    bool live[gate_norm_rows_per_block];
+    #pragma unroll
+    for (int row = 0; row < gate_norm_rows_per_block; ++row) {
+        const int index = first + row;
+        live[row] = index < rows;
+        base[row] = static_cast<long>(live[row] ? index : rows - 1) * width;
+        item[row] = element ? __bfloat162float(values[base[row] + tid]) : 0.0f;
+    }
+    #pragma unroll
+    for (int row = 0; row < gate_norm_rows_per_block; ++row) {
+        squares[row] = gdn_warp_sum(item[row] * item[row]);
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int row = 0; row < gate_norm_rows_per_block; ++row) {
+            shared[row * gate_norm_row_warps + warp] = squares[row];
+        }
     }
     __syncthreads();
 
-    gdn_gate_norm_row(
-        row,
-        gate + base,
-        weight,
-        out + base,
-        width,
-        epsilon,
-        activation,
-        scratch);
+    #pragma unroll
+    for (int row = 0; row < gate_norm_rows_per_block; ++row) {
+        const float total = gdn_row_fold(shared + row * gate_norm_row_warps, tid,
+                                         gate_norm_threads_per_row);
+        const float scale = rsqrtf(total / (float)width + epsilon);
+        const float normed = item[row] * scale;
+        if (live[row] && element) {
+            const float gated =
+                gdn_activate(__bfloat162float(gate[base[row] + tid]), activation);
+            out[base[row] + tid] =
+                __float2bfloat16_rn(weight[tid] * normed * gated);
+        }
+    }
 }
 
 // Recurrent gated delta rule for one token, with the gated RMSNorm folded in.
@@ -456,7 +543,9 @@ extern "C" __global__ void gdn_decode(
         v_head,
         epsilon,
         activation,
-        scratch);
+        scratch,
+        static_cast<int>(threadIdx.x),
+        static_cast<int>(blockDim.x));
     __syncthreads();
 
     for (int index = threadIdx.x; index < k_head * v_head; index += blockDim.x) {
