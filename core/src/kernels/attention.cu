@@ -97,6 +97,26 @@ constexpr int select_topk_max = 512;
 /// plus one group's top-k.
 constexpr int merge_keys_max = 2 * select_topk_max;
 
+/// Bits of the packed key the compact selection resolves at a time, the bins one
+/// digit spans, and the shift of the first digit.
+///
+/// 11 bits is not a tuning knob: the boundary group - the keys sharing the digit
+/// the `take`-th largest falls in - has to fit the candidate buffer below, and on
+/// the recorded 262k score rows that count is 470 on average and 983 at worst at
+/// 11 bits against 1,412 / 1,647 at 10 (`.agents/tasks/indexer-topk.md`).
+constexpr int compact_digit_bits = 11;
+constexpr int compact_digit_bins = 1 << compact_digit_bits;
+constexpr int compact_digit_top = 64 - compact_digit_bits;  // 53
+
+/// Keys the boundary group may hold: one shared candidate buffer's worth, and
+/// the point past which a row hands itself to the eight-digit radix.
+constexpr int compact_capacity = 1024;
+
+/// Threads the compact selection runs with. 512 puts two blocks a SM at 28 KB of
+/// shared memory, i.e. the same 32 warps the shipped radix gets, while leaving
+/// the survivor sort to one warp's register network.
+constexpr int compact_threads = 512;
+
 /// Blocks one CTA scores: the per-block work is 128 multiply-adds, so a CTA per
 /// block leaves the GPU scheduling 65 536 near-empty CTAs at the context limit.
 constexpr int scores_per_cta = 16;
@@ -1441,6 +1461,196 @@ extern "C" __global__ void indexer_select(
     }
 }
 
+/// The bin where a descending suffix count first reaches `rank` in a
+/// `compact_digit_bins`-wide histogram, and how many entries sit strictly above
+/// it: `select_bin` for the compact digits, warp 0 again, one lane per 64 bins.
+__device__ __forceinline__ void select_wide_bin(
+    const int* histogram,
+    int rank,
+    int* chosen,
+    int* above) {
+    constexpr int bins_per_lane = compact_digit_bins / warp_size;
+    const int lane = threadIdx.x % warp_size;
+    const int first = (warp_size - 1 - lane) * bins_per_lane;
+    int local = 0;
+    for (int index = 0; index < bins_per_lane; ++index) {
+        local += histogram[first + index];
+    }
+    int gathered = local;
+    for (int offset = 1; offset < warp_size; offset <<= 1) {
+        const int other = __shfl_up_sync(0xffffffffu, gathered, offset);
+        if (lane >= offset) {
+            gathered += other;
+        }
+    }
+    gathered -= local;
+    int found = -1;
+    if (gathered < rank) {
+        for (int index = bins_per_lane - 1; index >= 0; --index) {
+            const int bin = first + index;
+            if (gathered + histogram[bin] >= rank) {
+                found = bin;
+                break;
+            }
+            gathered += histogram[bin];
+        }
+    }
+    if (found >= 0) {
+        *chosen = found;
+        *above = gathered;
+    }
+}
+
+/// One digit of the compact selection: the histogram of the keys whose resolved
+/// bits equal `prefix`, taken from the score row or from a packed key buffer.
+///
+/// `candidates` non-null reads the packed keys already in shared memory, which is
+/// how the boundary group is finished without touching the score row again.
+__device__ __forceinline__ void compact_histogram(
+    const float* row_scores,
+    const unsigned long long* candidates,
+    int count,
+    int first_block,
+    int shift,
+    unsigned long long prefix,
+    int* histogram) {
+    const unsigned long long high_mask = (shift + compact_digit_bits >= 64)
+        ? 0ull
+        : (~0ull << (shift + compact_digit_bits));
+    const int tid = threadIdx.x;
+    const int digit_mask = compact_digit_bins - 1;
+    for (int bin = tid; bin < compact_digit_bins; bin += blockDim.x) {
+        histogram[bin] = 0;
+    }
+    __syncthreads();
+    for (int at = tid; at < count; at += blockDim.x) {
+        const unsigned long long key = candidates != nullptr
+            ? candidates[at]
+            : select_key(row_scores[at], first_block + at);
+        if ((key & high_mask) == prefix) {
+            atomicAdd(&histogram[static_cast<int>((key >> shift) & digit_mask)], 1);
+        }
+    }
+    __syncthreads();
+}
+
+/// Resolves the digits of the boundary group the `take`-th largest key falls in.
+///
+/// Returns the rank still owed from inside that group; `*prefix` is left holding
+/// the group's resolved bits, `*cut` the shift below which the group is not
+/// resolved (0 = fully), and `*all_taken` says every key in the group is needed,
+/// which is the one case where no further digit can change the set.
+///
+/// `stop_when_small` is the whole point of the kernel: the row is scanned once
+/// per digit, so the loop stops as soon as the group fits the candidate buffer
+/// and the remaining digits are resolved in shared memory instead of over the
+/// score row.
+__device__ __forceinline__ int compact_resolve(
+    const float* row_scores,
+    const unsigned long long* candidates,
+    int count,
+    int first_block,
+    int take,
+    int shift_start,
+    unsigned long long* prefix_in,
+    int stop_when_small,
+    int* cut,
+    int* all_taken,
+    int* histogram,
+    int* cursor) {
+    const int tid = threadIdx.x;
+    unsigned long long prefix = *prefix_in;
+    int rank = take;
+    int shift = shift_start;
+    *all_taken = 0;
+    while (shift >= 0) {
+        compact_histogram(
+            row_scores, candidates, count, first_block, shift, prefix, histogram);
+        if (tid < warp_size) {
+            select_wide_bin(histogram, rank, &cursor[0], &cursor[1]);
+        }
+        __syncthreads();
+        prefix |= static_cast<unsigned long long>(cursor[0]) << shift;
+        rank -= cursor[1];
+        const int held = histogram[cursor[0]];
+        *cut = shift;
+        shift = shift <= 0 ? -1 : shift - compact_digit_bits;
+        if (shift < 0 && *cut > 0) {
+            shift = 0;
+        }
+        *all_taken = held == rank;
+        const int small = stop_when_small && held <= compact_capacity;
+        if (*all_taken || small) {
+            break;
+        }
+        if (shift < 0) {
+            break;
+        }
+        __syncthreads();
+    }
+    *prefix_in = prefix;
+    return rank;
+}
+
+/// Sorts the `select_topk_max` packed keys in shared memory descending.
+///
+/// The network is the same 45-stage bitonic `bitonic_sort_descending` runs - the
+/// order is identical key for key - but no stage is a barrier: lane `l` holds
+/// keys `r * warp_size + l` in sixteen registers, so a stage of stride 32 or more
+/// is a register pair and a stage of stride under 32 is one `__shfl_xor_sync`.
+/// Measured on 256 rows: 7.6 us a launch against 59.2 for the barrier form, and
+/// 0 of 131,072 keys differ from it.
+__device__ __forceinline__ void sort_survivors(unsigned long long* keys) {
+    if (threadIdx.x >= warp_size) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    unsigned long long held[16];
+#pragma unroll
+    for (int at = 0; at < 16; ++at) {
+        held[at] = keys[at * warp_size + lane];
+    }
+#pragma unroll
+    for (int width = 2; width <= select_topk_max; width <<= 1) {
+#pragma unroll
+        for (int stride = width >> 1; stride > 0; stride >>= 1) {
+            if (stride >= warp_size) {
+#pragma unroll
+                for (int at = 0; at < 16; ++at) {
+                    const int partner = at ^ (stride / warp_size);
+                    const bool descending =
+                        (((at * warp_size + lane) & width) == 0);
+                    if (partner > at) {
+                        const unsigned long long mine = held[at];
+                        const unsigned long long other = held[partner];
+                        const unsigned long long high = mine > other ? mine : other;
+                        const unsigned long long low = mine > other ? other : mine;
+                        held[at] = descending ? high : low;
+                        held[partner] = descending ? low : high;
+                    }
+                }
+            } else {
+                const bool mine_lower = (lane & stride) == 0;
+#pragma unroll
+                for (int at = 0; at < 16; ++at) {
+                    const bool descending =
+                        (((at * warp_size + lane) & width) == 0);
+                    const unsigned long long mine = held[at];
+                    const unsigned long long other =
+                        __shfl_xor_sync(0xffffffffu, mine, stride);
+                    const unsigned long long high = mine > other ? mine : other;
+                    const unsigned long long low = mine > other ? other : mine;
+                    held[at] = (descending == mine_lower) ? high : low;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int at = 0; at < 16; ++at) {
+        keys[at * warp_size + lane] = held[at];
+    }
+}
+
 /// Merges one bounded score group into the running per-row partial top-k.
 ///
 /// The streaming indexer holds at most `capacity` score columns per row; this
@@ -1508,6 +1718,174 @@ extern "C" __global__ void indexer_group_topk(
     // The result decreases to the padding floor and then rises: a bitonic
     // sequence, which the log2 merge sorts for a tenth of the stages a full
     // sort would need.
+    for (int slot = tid; slot < take; slot += blockDim.x) {
+        merged[merge_keys_max - take + slot] = group_keys[take - 1 - slot];
+    }
+    for (int slot = block_topk + tid; slot < merge_keys_max - take;
+         slot += blockDim.x) {
+        merged[slot] = 0;
+    }
+    __syncthreads();
+    bitonic_merge_descending(merged, merge_keys_max);
+
+    for (int slot = tid; slot < block_topk; slot += blockDim.x) {
+        partial[static_cast<long long>(row) * block_topk + slot] = merged[slot];
+    }
+}
+
+/// Merges one bounded score group into the running per-row partial top-k, one
+/// histogram pass over the score row instead of one a digit.
+///
+/// Same selection, same order, same merge as `indexer_group_topk`; the difference
+/// is how the group's top-k is found. The shipped radix re-scans the whole row
+/// for every 8-bit digit (four digits plus one collect, 65 us a launch at the
+/// recorded 13,312 blocks) and sorts its survivors with 45 barriers (59 us). Here
+/// one 11-bit digit over the score resolves the boundary group, a second pass
+/// compacts that group - 470 keys on average, 983 at worst - into shared memory,
+/// the remaining digits run over that buffer, and the sort is one warp's register
+/// network. The eight-digit radix is kept as the fallback for a boundary group
+/// that does not fit (`compact_capacity`), which on the recorded rows is none.
+extern "C" __global__ void indexer_group_topk_compact(
+    const float* scores,
+    const int* positions,
+    unsigned long long* partial,
+    int rows,
+    int capacity,
+    int first_block,
+    int group_blocks,
+    int ratio,
+    int block_topk) {
+    __shared__ int histogram[compact_digit_bins];
+    __shared__ unsigned long long candidates[compact_capacity];
+    __shared__ unsigned long long group_keys[select_topk_max];
+    __shared__ unsigned long long merged[merge_keys_max];
+    __shared__ int cursor[2];
+    __shared__ int counts[2];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const int visible = positions[row] + 1;
+    const int complete = visible / ratio;
+    int visible_in_group = complete - first_block;
+    if (visible_in_group < 0) {
+        visible_in_group = 0;
+    }
+    if (visible_in_group > group_blocks) {
+        visible_in_group = group_blocks;
+    }
+    const int take = visible_in_group < block_topk
+        ? visible_in_group
+        : block_topk;
+    const float* row_scores = scores + static_cast<long long>(row) * capacity;
+    int compacted = 0;
+    if (take > 0) {
+        unsigned long long prefix = 0;
+        int cut = 0;
+        int all_taken = 0;
+        const int rank = compact_resolve(
+            row_scores,
+            nullptr,
+            visible_in_group,
+            first_block,
+            take,
+            compact_digit_top,
+            &prefix,
+            1,
+            &cut,
+            &all_taken,
+            histogram,
+            cursor);
+
+        // One pass writes the survivors the group has already settled into
+        // `group_keys` and the boundary group into the candidate buffer, which
+        // is what makes the remaining digits free of the score row.
+        if (tid == 0) {
+            counts[0] = 0;
+            counts[1] = 0;
+        }
+        __syncthreads();
+        const unsigned long long boundary = prefix >> cut;
+        for (int at = tid; at < visible_in_group; at += blockDim.x) {
+            const unsigned long long key =
+                select_key(row_scores[at], first_block + at);
+            const unsigned long long seen = key >> cut;
+            if (seen > boundary) {
+                const int slot = atomicAdd(&counts[0], 1);
+                if (slot < select_topk_max) {
+                    group_keys[slot] = key + key_offset;
+                }
+            } else if (seen == boundary) {
+                const int slot = atomicAdd(&counts[1], 1);
+                if (slot < compact_capacity) {
+                    candidates[slot] = key;
+                }
+            }
+        }
+        __syncthreads();
+        const int held = counts[1];
+        compacted = held <= compact_capacity;
+        if (!compacted) {
+            // A boundary group larger than the candidate buffer is the one shape
+            // this form cannot finish in shared memory; the eight-digit radix
+            // selects the row into `group_keys` already sorted instead.
+            select_topk_keys(
+                row_scores,
+                visible_in_group,
+                take,
+                first_block,
+                histogram,
+                group_keys,
+                cursor);
+        } else if (rank > 0) {
+            unsigned long long inner = prefix;
+            int inner_cut = cut;
+            if (!all_taken) {
+                compact_resolve(
+                    nullptr,
+                    candidates,
+                    held,
+                    0,
+                    rank,
+                    cut,
+                    &inner,
+                    0,
+                    &inner_cut,
+                    &all_taken,
+                    histogram,
+                    cursor);
+            }
+            if (tid == 0) {
+                cursor[0] = counts[0];
+            }
+            __syncthreads();
+            for (int at = tid; at < held; at += blockDim.x) {
+                if (candidates[at] >= inner) {
+                    const int slot = atomicAdd(&cursor[0], 1);
+                    if (slot < select_topk_max) {
+                        group_keys[slot] = candidates[at] + key_offset;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int slot = tid; slot < block_topk; slot += blockDim.x) {
+        merged[slot] = first_block == 0
+            ? 0ull
+            : partial[static_cast<long long>(row) * block_topk + slot];
+    }
+    if (take > 0 && compacted != 0) {
+        for (int slot = take + tid; slot < select_topk_max; slot += blockDim.x) {
+            group_keys[slot] = 0ull;
+        }
+        __syncthreads();
+        sort_survivors(group_keys);
+        __syncthreads();
+    }
     for (int slot = tid; slot < take; slot += blockDim.x) {
         merged[merge_keys_max - take + slot] = group_keys[take - 1 - slot];
     }
