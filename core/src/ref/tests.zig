@@ -385,6 +385,7 @@ const Harness = struct {
                 &self.model.cache.layers[index],
                 &self.scratch.layer,
                 table,
+                .f32,
                 config,
                 recurrent_form,
                 &self.probe_storage.probe,

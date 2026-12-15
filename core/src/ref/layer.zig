@@ -425,6 +425,7 @@ pub fn forward(
     state: *State,
     scratch: *Scratch,
     table: attention.Rope,
+    operand: moe.RouterOperand,
     config: *const fixtures.RefConfig,
     recurrent_form: bool,
     probe: ?*Probe,
@@ -446,7 +447,7 @@ pub fn forward(
         recurrent_form,
         probe,
     );
-    forward_mlp_half(hyper, tokens, weights, scratch, config);
+    forward_mlp_half(hyper, tokens, weights, scratch, operand, config);
     assert(hyper.len == tokens * config.hyper_size());
 }
 
@@ -548,6 +549,7 @@ fn forward_mlp_half(
     tokens: u32,
     weights: *const Weights,
     scratch: *Scratch,
+    operand: moe.RouterOperand,
     config: *const fixtures.RefConfig,
 ) void {
     assert(tokens > 0);
@@ -562,6 +564,7 @@ fn forward_mlp_half(
         &weights.moe,
         &scratch.moe_scratch,
         config,
+        operand,
     );
     forward_inject(
         hyper,

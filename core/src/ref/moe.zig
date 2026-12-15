@@ -504,9 +504,11 @@ test "the bf16 router operand rounds the activation once" {
     exact[0] = 1.0;
     exact[1] = 2.0;
     forward_route(&exact, 1, &weights, &scratch, &config, .f32);
-    const whole = scratch.topk_indices[0..2].*;
+    try std.testing.expectEqual(@as(u32, 1), scratch.topk_indices[0]);
+    try std.testing.expectEqual(@as(u32, 0), scratch.topk_indices[1]);
     forward_route(&exact, 1, &weights, &scratch, &config, .bf16);
-    try std.testing.expectEqual(whole, scratch.topk_indices[0..2].*);
+    try std.testing.expectEqual(@as(u32, 1), scratch.topk_indices[0]);
+    try std.testing.expectEqual(@as(u32, 0), scratch.topk_indices[1]);
 }
 
 /// All-null weight set, so a test can fill in only what it exercises.

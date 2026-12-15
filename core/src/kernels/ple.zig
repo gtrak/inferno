@@ -2651,6 +2651,7 @@ const Oracle = struct {
             &self.model.cache.layers[0],
             &self.scratch.layer,
             table,
+            .f32,
             config,
             recurrent,
             null,

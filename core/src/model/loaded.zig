@@ -9069,7 +9069,7 @@ pub const Model = struct {
             &config,
             operand,
         );
-        var selected = try self.selectedUnion(ids, arena, widened);
+        var selected = try self.selectedUnion(ids, arena, widened, operand);
         defer selected.deinit(allocator);
         try self.dequantSelected(
             report.layer,
@@ -9305,6 +9305,7 @@ pub const Model = struct {
         ids: []const u32,
         arena: *LayerArena,
         widened: *const WidenedLayer,
+        operand: ref_moe.RouterOperand,
     ) !SelectionUnion {
         assert(ids.len > 0);
         assert(arena.moe_input.len > 0);
@@ -9328,17 +9329,19 @@ pub const Model = struct {
         // reference layer will compute for itself.
         var scratch = try ref_moe.Scratch.init(allocator, &config);
         defer scratch.deinit(allocator);
-        // Both reference routes stay f32 on purpose: the device's own route is
-        // already in `flat`, and a superset that carries the f32 route too
-        // covers a device that rounds its router activation as well as one that
-        // does not. A missing expert here is a read of an empty slot.
+        // The three routes are read at the device's own router precision: the
+        // device's route is already in `flat`, and both reference routes are
+        // asked at `operand` so the set that fills the expert arena is the set
+        // `ref/layer.forward` will read. `ref/layer.forward` is handed the same
+        // operand for the same reason - a reference that routed differently
+        // from the device would be a different model's layer, not a tolerance.
         ref_moe.forward_route(
             arena.moe_input,
             tokens,
             &widened.weights.moe,
             &scratch,
             &config,
-            .f32,
+            operand,
         );
         for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
             count = addDistinct(flat, count, expert);
@@ -9350,7 +9353,7 @@ pub const Model = struct {
             &widened.weights.moe,
             &scratch,
             &config,
-            .f32,
+            operand,
         );
         for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
             count = addDistinct(flat, count, expert);
@@ -9468,6 +9471,7 @@ pub const Model = struct {
             &state,
             &scratch,
             .{ .cos = &.{}, .sin = &.{} },
+            self.routerOperand(report.layer, tokens),
             &config,
             false,
             null,
@@ -9786,10 +9790,9 @@ pub const Model = struct {
         return out;
     }
 
-    /// The router's fp32 oracle: `ref/moe.forward_route` over the router's own
-    /// bf16 bytes widened, fed the same residual the kernel read.
     /// The precision the device's router multiplies at on this layer and token
-    /// count, which is the precision the router oracle multiplies at too.
+    /// count, which is the precision every router oracle here multiplies at
+    /// too.
     ///
     /// The loaded forward's router is a bf16 tensor-core tile on a prefill
     /// (`exec.Model.routerRunsBf16`), so its activation is rounded once before
@@ -9797,7 +9800,8 @@ pub const Model = struct {
     /// different top-k on the rows where that rounding moves the order, and
     /// every route comparison against the device - `RouteDisagreement`, the
     /// layer-total route check - would report the device's chosen precision as
-    /// a bug. `.f32` is the FFMA path and leaves this oracle exactly as it was.
+    /// a bug. `.f32` is the FFMA path and leaves the oracles exactly as they
+    /// were.
     fn routerOperand(
         self: *const Model,
         layer: u32,
@@ -9806,11 +9810,17 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(layer < self.exec_model.plan.layer_count);
 
-        const bound = self.exec_model.loaded.layer(layer) orelse return .f32;
+        const loaded = switch (self.exec_model.weights) {
+            .loaded => |bound| bound,
+            else => return .f32,
+        };
+        const bound = loaded.layer(layer) orelse return .f32;
         const router = bound.findKind(.router) orelse return .f32;
         return if (exec.Model.routerRunsBf16(router, tokens)) .bf16 else .f32;
     }
 
+    /// The router's fp32 oracle: `ref/moe.forward_route` over the router's own
+    /// bf16 bytes widened, fed the same residual the kernel read.
     fn routerOracle(
         self: *Model,
         tokens: u32,
@@ -9859,6 +9869,8 @@ pub const Model = struct {
             &weights,
             &scratch,
             &config,
+            // Layer 0's router bytes are the ones widened above, so layer 0's
+            // device router is the one this oracle has to match.
             self.routerOperand(0, tokens),
         );
         const logits = allocator.alloc(f32, @as(usize, tokens) * experts) catch

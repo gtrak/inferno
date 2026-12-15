@@ -288,6 +288,7 @@ pub const Model = struct {
                 &self.cache.layers[index],
                 &scratch.layer,
                 table,
+                .f32,
                 &self.config,
                 recurrent_form,
                 null,
