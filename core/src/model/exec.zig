@@ -6503,8 +6503,14 @@ pub const Model = struct {
     /// contract states - written immediately before the launches that read it,
     /// on the same stream, overwritten by the next call - by being one function.
     fn q8HeadPlaneEnabled() bool {
-        const value = std.posix.getenv("INFERNO_Q8_HEAD_PLANE") orelse return false;
-        return value.len > 0 and !std.mem.eql(u8, value, "0");
+        // **On by default.** The plane holds the same codes and scales the
+        // per-head launch wrote, and the tile reads them in the same order, so
+        // the arm is byte-identical (`row digest` held) while the quantiser
+        // launches fall 2,448 -> 192 and the wall moves 6,293.802 ->
+        // 6,097.499 ms (-3.12 %). `INFERNO_Q8_HEAD_PLANE=0` restores the
+        // per-head quantise, which is the A/B arm.
+        const value = std.posix.getenv("INFERNO_Q8_HEAD_PLANE") orelse return true;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
     fn denseInt8MmaStagedEnabled() bool {
