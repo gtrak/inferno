@@ -2041,3 +2041,162 @@ same hoist.
 | digest | `cargo test --release --test real_determinism -- --nocapture`, `INFERNO_SHARD_LOAD=1 INFERNO_MICRO_BATCH=4096`, flag off and on, 3 runs each | `9e23cdefc73f3b2f` both |
 | gate | `tools/lane-gate.sh` under the lock | passed |
 | reservations | load 0.8–2.0, `buff/cache` 60.5 GB, whole box locked for every arm | co-tenant seen: `core/src/kernels/attention.cu` was modified by another lane at 06:23, **after** this lane's wall arms and its binary build; the digest arms at 06:23–06:33 both ran the same rebuilt binary |
+
+## The GDN projections, 2026-12-15: instruction pressure again (MIO 34 %, issue 40 %, tensor 21 %), the `q8HeadPlane` class is real here but worth **1.0 %**, and the tile is at its optimum at the production token count
+
+Lane: the GDN projections, **1,611.60 ms of Σ and 33.6 ms a card-layer** the largest
+remaining region in the tree. Control tree: the shipped default, wall **6,097.499 ms**, KLD 0.05491
+(`257d671`). **No engine change was made**: the one defect of the `q8HeadPlane` class this region has
+prices at **1.0 % of the region / 0.06 % of the wall** and a byte-identical wall arm could not have
+resolved it (the shipped wall's own p10–p90 spread is 22 ms), so it is reported, not built
+(rule 14: the result could not be wrong). Everything below is measured on this box under the lock.
+
+### 0. The target reproduces, and the token count is 4,096
+
+`tools/bench/gemv_gdn_projections.cu` (new) launches the **shipped** kernels —
+`gemv_q8_rows_mma32_batched` (BF16 out) and `gemv_q8_quantize_rows_bf16` — at the checkpoint's
+three projection shapes and the 4,096-token micro-batch the forward runs them at
+(`conv_dim` 10,240, `value_dim` 6,144, hidden 2,560), 3 warm-ups + 20 iterations each:
+
+| launch | n | k | quantise ms | tile ms | TFLOP/s | % of 219.37 |
+|---|---:|---:|---:|---:|---:|---:|
+| `in_proj_qkv` | 10,240 | 2,560 | 0.109 | **4.631** | 46.38 | 21.1 |
+| `in_proj_z` | 6,144 | 2,560 | 0.110 | **2.646** | 48.70 | 22.2 |
+| `out_proj` | 2,560 | 6,144 | 0.357 | **2.551** | 50.50 | 23.0 |
+| **layer-slice** | | | 0.576 | **9.828** | **48.07** | 21.9 |
+| **forward (144 layer-slices, 432 tile launches)** | | | **83.0** | **1,415.2** | | |
+
+**Against the engine's own attribution: tile 1,417.86 recorded vs 1,415.2 here (−0.19 %, rule 16),
+quantiser 92.80 vs 83.0 (the bench's quantiser is 12 % cheaper at the same shape — clock, not
+shape).** The projection half of the family is 1,415.2 + 83.0 + 55.4 (`gemv_bf16_rows_tiled`, the
+48-wide `b`/`a`) + 45.6 (`moe_convert_f32_rows` + `model_cast_f32_bf16`) = **1,599**, against the
+recorded 1,611.60. So the region is understood launch for launch, and 432 launches of 3,282 µs
+average is three shapes at 4,096 tokens, not one shape at 16,384.
+
+### 1. The roofline, from the kernel's own counters at the GDN qkv shape
+
+`ncu --kernel-name regex:gemv_q8_rows_mma32_batched --launch-count 1`, one launch, grid 160x64,
+128 threads, 4,096 tokens. (The harness header that says `ncu` is unavailable predates
+`RmProfilingAdminOnly: 0`; it works.)
+
+| counter | value | reading |
+|---|---:|---|
+| executed instructions | **788,070,400** | exactly ¼ of the QSA shape's 3.152e9 at ¼ the tokens |
+| issue (issued / 144 schedulers / cycles) | **0.395** | 40 %; eligible warps 1.2 of 12 |
+| pipe split: FMA / ALU / LSU / tensor | **346.8 / 209.9 / 120.6 / 26.2 e6** | 44.0 / 26.6 / 15.3 / **3.3 %** |
+| fold + convert | **451.7e6 = 57.3 %** | FMA 346.8 (2 mul + add a block a output) + I2F 104.9 |
+| `l1tex__throughput` / `lts__throughput` | **71.21 % / 69.54 %** | the two busy pipes |
+| compute (SM) / tensor pipe | 48.32 % / **21.08 %** | |
+| L2 sectors / DRAM | 128.5e6 (4.11 GB) / **8.24 %, 40.3 GB/s** | not a DRAM kernel |
+| occupancy | **27.77 warps of 48** (58.3 %), 7 blocks/SM | register-capped (72 regs, 64 of them accumulators) |
+| own instruction floor | **2.07 ms** (788.07e6 / 144 / 2.64 GHz) | against 4.63 measured = **2.24× off** |
+
+Stalls, per issued instruction (17.53 cycles between issues):
+
+| stall | cycles | share |
+|---|---:|---:|
+| **MIO throttle** (shared-memory / special-op queue full) | **5.96** | **34.0 %** |
+| long scoreboard (global load latency) | 3.11 | 17.7 % |
+| **barrier** (`__syncthreads` once a stage, 80 stages) | 2.31 | 13.2 % |
+| not selected | 2.05 | 11.7 % |
+| short scoreboard (fragment `LDS`) | 1.14 | 6.5 % |
+| selected / wait / math pipe / lg throttle | 1.00 / 0.97 / 0.33 / 0.15 | 14 % |
+
+Shared wavefronts: 147.8e6 `LDS` (52.6e6 bank-conflicted) and 63.3e6 `STS` (33.8e6 conflicted) out of
+82.3e6 + 29.5e6 shared instructions, on an LSU pipe that issues 120.6e6 in total — **this kernel's
+shared traffic costs 1.75 wavefronts an LSU instruction** because of those conflicts, and that is
+what fills the MIO queue.
+
+**The limiter, named: the stage round trip's synchronous shared-memory machinery at 28-of-48 warps.**
+MIO throttle + barrier + short scoreboard is **53.5 %** of the inter-issue gap; the tensor pipe is
+21 % and the MMA 3.3 % of the stream, so no datatype argument reaches this kernel (the ledger's
+`f494ffd` already closed fp4 dense at +0.0326 KLD). The fold's 57 % of the stream matters not
+because those instructions take 57 % of the time — the predecessor's ablations price two of its four
+ops at 8 % (`nofold`) and the whole tensor pipe at 1.5 % (`nomma`) — but because it is why 64 of the
+72 registers are accumulators, which is why occupancy is 28 warps and not 40.
+
+### 2. The tile is at its optimum at the production token count — the 16k table does not transfer
+
+`tools/bench/gemv_mma32_tile.cu --tokens 4096`, same shape, 20 iterations. The tile table in §3 of
+the previous section was measured at 16,384 tokens, where `t64r128` was worth **+6.2 %**; at 4,096 —
+the token count the engine actually launches — **every arm is worse than the shipped tile**:
+
+| arm | traffic | blocks/SM | ms | vs ship |
+|---|---|---:|---:|---:|
+| `ship` | 3.77 GB | 7 (28 warps) | **4.659** | — |
+| `t64r64` (control copy) | 3.77 | 6 (24) | 4.950 | +6.2 % |
+| `t64r128` | 2.83 (−25 %) | 3 (24) | 4.669 | **+0.2 %** |
+| `t128r64` | 2.83 (−25 %) | 3 (24) | 4.840 | +3.9 % |
+| `t128r128` | 1.89 (−50 %) | 1 (16) | 5.628 | +20.8 % |
+| `t256r64` | 2.36 (−37 %) | 1 (16) | 6.802 | +46.0 % |
+| `sts128` (one `STS.128` an operand) | 3.77 | 7 | 4.882 | +4.8 %, spills |
+| `foldfma` / `noi2f` (3-op fold / no convert) | 3.77 | 7 | 4.906 / 4.911 | +5.3 % / +5.4 % |
+
+The copy arm's own +6.2 % against `ship` is this harness's control noise, so read every row as
+"inside the band or worse". **The best traffic arm buys nothing at 4,096 tokens, and the fold's form
+is not the term.** Rule 37 holds throughout: every arm that halves traffic halves occupancy, and
+loses by more than it saves.
+
+### 3. The `q8HeadPlane` class: present, byte-identical, and worth **1.0 %**
+
+The GDN analogue is real. The block quantises `stream_bf16` (`k = 2,560`) once for `in_proj_qkv` and
+again, unchanged, for `in_proj_z` — the same rows, the same `k` — while `out_proj` reads a different
+plane (`gdn_normed`, `k = 6,144`) and keeps its own. `share` in the new harness is exactly that
+hoist and nothing else:
+
+| | quantiser launches a layer-slice | quantise ms | region Σ (tile + quantise) |
+|---|---:|---:|---:|
+| `ship` (one quantise a launch) | 3 | 0.576 | 1,559.9 ms / 10.833 a layer-slice |
+| `share` (one for qkv + z) | 2 | 0.467 | 1,544.2 ms / 10.687 a layer-slice |
+| **delta** | **−144 launches a forward** | **−0.109 a layer-slice = −15.7 ms of Σ** | **−1.0 % of the region** |
+
+Byte gate: `ship` and `share` dump the same 77,594,624 bf16 words, `cmp` clean,
+`md5 a5da58caee6052514aae96fb12115030` both. **Not built.** At 1.0 % of the region it is 0.06 % of
+the wall — 4 ms of a rank's device — which is inside the shipped wall's 22 ms p10–p90 spread, so no
+wall arm could have distinguished it and no number could have been quoted (rule 14). It is the one
+change here that costs nothing and risks nothing; it needs a wall arm only as part of a batch of
+savings large enough to leave the noise.
+
+Two more of the same *class* — launch-count redundancy, not arithmetic — for the record:
+`gemv_bf16_rows_tiled` is 288 launches × 192 µs = **55.36 ms (3.4 %)** for 2.0 GFLOP a layer-slice at
+**5.2 TFLOP/s**, i.e. pure small-shape cost for the 48-wide `b`/`a` pair; they read the same plane
+and could be one launch if the two weights were concatenated at load (a weight-layout change, ~27 ms,
+1.7 %). And the region is **1,728 launches a forward — 5.7 % of all 30,297** — of which 864 are
+quantiser/convert launches around 432 tiles.
+
+### 4. What a ≥1.5× would have to be, and its price
+
+The only structure that removes a term rather than tuning one is a **fold-free accumulation**: a
+per-output-row weight scale and a per-token activation scale let the int32 accumulator run the whole
+`k` (2,560 × 127² = 4.1e7, exactly representable) and fold **once** an output instead of 80 times.
+That deletes the fold's 57 % of the instruction stream *and* the 32 int32 block-sum registers, which
+is 72 → 40 registers and 7 blocks/SM → the shared-memory cap of 10 (40 warps of 48).
+
+Priced from this lane's own numbers, and it does not reach the bar:
+
+- the arithmetic side, **~1.15×**: 8 % for two of the fold's four ops (`nofold`), 5.3 % for the fold's
+  form at 4,096 tokens (this section's `foldfma`), and the stream is 57 % fold — instruction count in
+  this kernel converts at a fraction of its share, which is the whole lesson of the QSA lane.
+- the occupancy side, **~1.10×**: the tile table's occupancy curve is the one monotone column
+  (28 warps 4.659, 24 warps 4.950 = +6.2 %, 16 warps 5.628 = +20.8 %), read upwards.
+- **together ≈ 1.25–1.35× on the tile**, i.e. 1,415 → ~1,080 ms of Σ and the region to ~1,270 ms,
+  against a competitor whose *entire* GDN family (proj + scan + conv + gate) is 417 ms a stage =
+  **34.75 ms a card-layer — what our projections alone cost (33.6)**.
+
+And it is not a kernel change: per-row weight scales are a coarser quantisation than the per-32 blocks
+we ship, so it needs the offline dense requant, a new weight format in the loader, the kernel, and a
+KLD arm against 0.05491 with 0.00078 of margin. **Recommendation: do not spend the margin on a
+1.3× that our own ablations bound; if the projections are to be replaced rather than tuned, that is a
+quantisation decision for the operator, and the number to beat is 34.75 ms a card-layer for the whole
+family.**
+
+### Provenance
+
+| arm | command | result |
+|---|---|---|
+| control reproduction | `tools/gpu-lock.sh ./tools/bench/gemv_gdn_projections ship 20` | 1,415.2 ms of tile / 83.0 quantise; 10.833 ms a layer-slice |
+| the hoist | `... share 20` | 1,544.2 ms of region, −1.0 %, byte-identical |
+| byte gate | `... ship 1 --dump` / `... share 1 --dump` + `cmp` | `md5 a5da58caee6052514aae96fb12115030` both |
+| counters | `ncu --kernel-name regex:gemv_q8_rows_mma32_batched --launch-count 1 --section SpeedOfLight,WarpStateStats,Occupancy,InstructionStats,MemoryWorkloadAnalysis` + pipe/stall metric runs | tables §1 |
+| tile at production tokens | `./tools/bench/gemv_mma32_tile all --tokens 4096 --iterations 20` | table §2 |
+| clocks/state | SM 2.64 GHz, DRAM 15.29 GHz, load 0.75–0.85, `buff/cache` 55 GB, box whole-locked for every arm, no co-tenant | |
