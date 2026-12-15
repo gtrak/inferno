@@ -279,3 +279,28 @@ wrong walk**: at the shipped shape it is worth 3 %.
 3. **The context growth (565 -> 841 µs/token) is the indexer family**, unchanged from the kernel audit, and their
    steady-state 210 µs is cross-chunk overlap — a different lever, worth up to 1.7x on their own numbers, and one the
    operator has not opened.
+
+## 2026-12-15 17:00 — the per-region table on tonight's tree (walk 2,048, split 17/11/9/11, Σ device 10,828)
+
+Source: `/tmp/longwall-route2048fam.log` (INFERNO_LAYER_FAMILY=1, walk 2,048, balanced split, hyper
+single-term default `ef5e0e2`; ranks 3,703 / 2,470 / 2,129 / 2,526). Theirs = the per-12-layer-stage numbers
+from `DEVICE-REGIONS.md` §4 (their `--prefill-profile`). Ours/4 = the 12-layer equivalent.
+
+| region | theirs (ms) | ours Σ4 | ours /stage | ratio | gap /stage |
+|---|---:|---:|---:|---:|---:|
+| **GDN** (proj+scan+conv+gate) | 417 | 3,029.3 | **757** | **1.82×** | +340 |
+| **hyper** (read 1,643.3 + write 416.5) | 282 | 2,059.8 | **515** | **1.83×** | +233 |
+| **routed MoE + GEMM** | 651 | 2,881.0 | 720 | 1.11× | +69 |
+| **QSA proj + attn** | 371 | 619 + 1,119 = 1,737.9 | 435 | 1.17× | +64 |
+| router | 12 | 120.0 | 30 | 2.50× | +18 |
+| shared | 47 | 252.6 | 63 | 1.34× | +16 |
+| PLE | 43 | 233.9 | 58 | 1.36× | +15 |
+| **indexer** | 297 | 491.1 | **123** | **0.41× — we win** | −174 |
+| inputs | 96 | 2.4 | 0.6 | 0.01× — we win | — |
+| other (head) | — | 20.4 | 5 | — | — |
+| **total** | **1,952** | **10,828.3** | **2,707** | **1.39×** | **+755** |
+
+**Wall on that table: 4,787.655 ms (3,422 t/s)**; with `INFERNO_SPLIT_RANGES=14,26,36` at the same walk,
+**4,197.752 ms = 3,903 t/s** (Σ 11,057, max rank 0 3,054 vs 3,749 at balanced). Basalt: 3,934 avg / 4,767
+steady / 5,500 tail. The per-region ratio is now **1.39×** (was 1.9× at 7,739 ms) and the whole of the
+remaining gap is GDN (+340) + hyper (+233) + MoE (+69) + QSA (+64) + crumbs.
