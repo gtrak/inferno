@@ -976,19 +976,26 @@ fn hyperMmaSingleEnabled() kernel.KernelError!bool {
 
 /// Whether `ew_hyper_mma_single_layout_bf16` is the bound entry point: the
 /// one-term block with the conflict-free row strides and the four-column
-/// injection staging. **Off by default** — `INFERNO_HYPER_LAYOUT=1` binds it.
+/// injection staging. **The shipped default** (unset); `INFERNO_HYPER_LAYOUT=0`
+/// runs the previous entry point.
 ///
 /// It is the shipped block's own arithmetic: no value moves, so the gate is the
-/// digest pair and no KL is spent. Priced at the walk-2,048 launch
-/// (`tools/bench/hyper_single_phases.cu`, 12 warm-up + 6 x 50 iterations,
-/// byte-identical 0 of 5,242,880 `mixed` and 0 of 8,192 `injection` values):
-/// the shipped entry point 2.191 ms, the strides alone 2.046, the staging alone
-/// 1.905, both 1.786 (-19.0 %).
+/// digest (0 of 248,320 logits values differ, `ROW-DIGEST 0291bead54de443d`
+/// either way at 16,384 / walk 2,048) and no KL is spent. Priced at the
+/// walk-2,048 launch (`tools/bench/hyper_single_phases.cu`, 12 warm-up + 6 x 50
+/// iterations, byte-identical 0 of 5,242,880 `mixed` and 0 of 8,192 `injection`
+/// values): the previous entry point 2.191 ms, the strides alone 2.046, the
+/// staging alone 1.905, both 1.786 (-19.0 % = 1.231x).
+///
+/// Engine: wall 4,172.265 -> **4,056.948 ms** (p10 4,055.003 / p90 4,059.178) at
+/// walk 2,048 + split 14/12/10/12, 3,903 -> **4,039 t/s**; Sigma 10,996.5 ->
+/// 10,688.8 ms.
 fn hyperMmaSingleLayoutEnabled() bool {
     assert(hyper_mma_layout_variable.len > 0);
 
-    const value = std.posix.getenv(hyper_mma_layout_variable) orelse return false;
-    if (value.len == 0) return false;
+    const value = std.posix.getenv(hyper_mma_layout_variable) orelse return true;
+    if (value.len == 0) return true;
+    if (std.mem.eql(u8, value, "0")) return false;
     return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
         std.mem.eql(u8, value, "true");
 }
