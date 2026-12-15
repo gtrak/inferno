@@ -257,3 +257,55 @@ forward: median 5,896.945 ms  (p10 5,895.960 / p90 5,906.381)   outcome=reported
 Ladder tonight: 7,713.065 → 7,459.127 (hyper geometry) → 7,190.918 (GDN tensor) → 6,296.675 (indexer
 tensor) → 6,097.499 (projection head plane) → 5,997.545 (router bf16) → **5,896.945 ms (MoE token
 fragment) = 2,117 → 2,779 t/s, −23.5 %**; KLD 0.05490 → 0.05456 (margin 0.00078 → 0.00112).
+
+## 14:50 — the walk depth: **walk 2,048 (N=8) is the optimum, −12.08 %**; the model holds to N=8 and fails past it
+
+Same shipped shape throughout (chunk 16,384, context 262,144, past 49,152, `17/11/9/11`,
+`INFERNO_EVICT_POLICY=mass`, `INFERNO_LAYER_COST=1`, 6 samples + 12 warm-up). Three arms plus a
+control re-run on the same binary, one engine at a time through `tools/gpu-lock.sh`.
+Full numbers: `.agents/tasks/walk-depth-2026-12-15.md`.
+
+| N | walk | wall median | p10 / p90 | t/s | vs shipped 5,465.994 | Σ compute | max (r0) | readback Σ |
+|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 4 | 4,096 | 5,462.556 | 5,461.592 / 5,469.127 | 2,997 | — (control, −0.06 %) | 10,271.5 | 3,646.6 | 6,422.3 |
+| **8** | **2,048** | **4,805.787** | 4,805.362 / 4,806.145 | **3,409** | **−12.08 %** | 10,946.3 | 3,762.9 | 6,961.5 |
+| 16 | 1,024 | 4,993.635 | 4,991.314 / 4,996.810 | 3,281 | −8.64 % | 13,216.8 | 4,304.2 | 8,401.7 |
+
+Per rank (compute / hop wait ms, cold fetches):
+
+```
+N=4   r0 3,646.6 /   70.6  45   r1 2,335.7 / 1,892.7 241   r2 1,935.0 / 2,799.6   0   r3 2,354.2 / 2,990.8 184
+N=8   r0 3,762.9 /   82.6  37   r1 2,510.4 / 1,565.2  96   r2 2,144.2 / 2,213.0   0   r3 2,528.7 / 2,160.4  89
+N=16  r0 4,304.2 /   88.8  35   r1 3,109.9 / 1,392.3  72   r2 2,742.4 / 1,936.5   0   r3 3,060.2 / 1,819.5  40
+```
+
+Arena **1,738,166,272 / 919,597,056 / 510,312,448 B** (401,408 B/token); pool slabs r0..r3
+**3,177/3,716/4,011/3,453 → 3,473/4,011/4,307/3,748 → 3,620/4,160/4,455/3,896** (+296 then +443
+slabs every rank per halving); cold fetches **470 → 222 → 147** at ≤0.9 ms exposed and 0.51 GB
+through the wall rank — the fetch was already ~0 exposed at N=4, so residency bought nothing here.
+
+**Two conclusions.**
+
+1. **The makespan model `wall = Σ/N + (N−1)/N·max` holds to N=8 and fails past it.** With each arm's
+   own terms it is accurate to 3 % (+159.7 / +145.0 / +132.3 ms residual), but the terms are
+   functions of N: from N=4 to N=8 depth alone is worth −828.2 ms and Σ growth (+674.8, i.e. 84.4
+   under the averaging term) plus rank 0's growth (116.3 × 7/8 = 101.8) give back 171 → measured
+   −656.8. From N=8 to N=16 depth alone is worth −449.0 ms and Σ growth (+2,270.5 → 141.9) plus max
+   growth (541.3 × 15/16 = 507.5) turn it into **+187.8 ms — a loss.** The engine is now priced by
+   `max`, and 63 % of every rank's compute is the **MoE route readback**, a per-slice host round
+   trip with ~1.7 ms fixed + 7.8 µs/row (33.7 → 17.7 → 10.5 ms a copy at 4,096/2,048/1,024 rows),
+   so Σ_readback rises 6,422 → 6,962 → 8,402 ms as slices double.
+2. **Walk 2,048 is the optimum on today's tree at −12.08 %** (4,805.787 ms, 3,409 t/s), and walk
+   1,024 is +3.9 % behind it on every rank's compute.
+
+**The walk is an env knob in the standard arm, not a code default.** `walk = INFERNO_MICRO_BATCH`
+and `microBatchRequest` (`core/src/weights/shard.zig`) returns **0 when unset, so the walk is the
+chunk (N=1)**; `tools/longwall.sh` does not set it and every quotable wall passes it explicitly.
+"Shipping" walk 2,048 therefore means updating the standard arm command in this file and in
+`BACKLOG.md`/`DEVICE-REGIONS.md` where 4,096 is pinned as the shape — no source change, and nothing
+was flipped by this lane.
+
+**Not done, and next:** the 232k curve at walk 2,048 (the old-tree figure at walk 4,096 was
+1,413 t/s) — skipped because the GDN lane held the lock with `gdn-prep2`. After that, the walk
+should be re-asked once the readback is pipelined: with its fixed part removed the same arithmetic
+puts the three walks at 5,134 / 4,523 / 4,478 ms, i.e. the knee moves back toward N=16.
