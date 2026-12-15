@@ -105,3 +105,22 @@ slice's distinct selections vs pool — 4,799 vs 3,680); `17,28,37` is `balanced
 QSA projections 2.99× (1,213.7 Σ) and GDN projections 2,131.3 Σ (the same `gemv_q8_rows_mma32_staged*`
 kernel at 26.8 TF = 49.4 % of its instruction rate); router 6.37×; MoE launches (3 × 5,189 = 51 % of all
 30,297, quantize 63 µs each, 11.3 µs per-launch remainder).
+
+## 06:45 — projections landed, top-k not yet
+
+**+ projections `q8HeadPlane` (default since `b1a5c92`, code `4f69de5`, numbers `39b478e`)**: the `q_proj`
+head loop re-quantised the same 4,096×2,560 activation plane per head (2,448 quantiser launches, 401.66 ms Σ)
+→ quantise once, 48 head launches read it (192 launches, 41.52 ms). **Wall 6,293.802 → 6,097.499 ms
+(−3.12 %), byte-identical.** QSA projections Σ 994.24 → 603.06 (20.71 → 12.56 ms/card-layer vs basalt's
+9.25 = 2.24× → **1.36×**). Roofline: 3.152e9 instructions, 40 % issue, L1/TEX 72 %, L2 70.5 %, tensor
+21.3 %; **53 % of the stream is the per-32-block scale fold, 3.3 % MMA**; −25 % bytes buys 1.6 %,
+−50 % costs 12 %, `nomma` 1.5 %, occupancy at its ceiling — the limiter is instruction/wavefront pressure.
+
+**`indexer_group_topk` (`72a052a`, `75f1c24`): not a win.** Shipped 142.1 µs a launch = 4 digits 65.0 +
+512-key bitonic sort 59.2 + merge 12.1. A **register sort is exact and 7.6 µs vs 59.2** (45 stages, zero
+barriers, 0 of 131,072 keys differ), but the compact 11-bit select needs 128 regs → 1 CTA/SM → 1 warp
+sorting per SM → **1.00× (142.33 vs 142.07)** and its **ids are wrong** (34,175 of 131,072 differ). Next is
+structural: 8 keys a lane over two warps (<64 regs), then the append-rank fix, then the ids-exact pair
+(~40 µs a launch, ≈3.5×, if both hold). Nothing wired to the engine.
+
+**Wall now: 6,097.499 ms = 2,687 t/s.**
