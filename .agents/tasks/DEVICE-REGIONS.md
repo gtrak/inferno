@@ -446,6 +446,103 @@ for digit with `INFERNO_SHARD_LOAD=1` and no `--context`. **Owed: one KLD arm at
 - Route (1)'s VRAM (2.95 MB against 413 KB) is a placement decision for the orchestrator.
 - No re-measurement of the 262,144-context wall on this tree.
 
+## 7a. The owed one-term arm: built, priced on its own entry point, and **held** — 0.00004 inside the bar
+
+Lane, 2026-12-15. §7 owed one KLD arm at `kernels/elementwise.cu` single-term, `mixv` shared,
+M = 32. It is built (`ew_hyper_mma_single_bf16`, selected by `INFERNO_HYPER_SINGLE=1`, default
+off, shipped source unchanged) and the arm passes the gate. **It is held, not adopted**: it
+spends 95 % of what the project has left, and the indexer arm wants margin too. The decision is
+an allocation, not a verdict.
+
+### What it costs and what it buys, on the kernel the engine can bind
+
+`tools/bench/hyper_occupancy.cu` now launches the engine's own entry points as well as the
+parameterised copies, so these rows are the kernel and not a port of it — whole box locked, one
+card, 150 iterations, `hidden` 2,560, four streams, `lowrank` 320, a 4,096-token launch, load
+2.77 1.90 1.75 at the run. **`buff/cache` is not recorded for this arm**: the script's
+`/proc/meminfo` key was `Mem:`, which this kernel does not emit (`MemTotal:`), so the field
+printed empty — `tools/longwall.sh` has the same bug, so every wall log on this box that carries
+an empty `buff/cache` is missing it rather than zero. The block streams its own 13.1 MB weight
+set per application, so its cache warmth is not what the launch time rests on.
+
+| row | shared | blk/SM | ms a 4,096-token launch | issued TF | vs the shipped kernel |
+|---|---:|---:|---:|---:|---|
+| `ew_hyper_mma_bf16` (shipped, two-term, M=16) | 48,420 B | 2 | **6.440** | 8.39 | — |
+| `ew_hyper_mma_single_bf16` (the arm, M=32) | **48,676 B** | **2** | **4.305** | 12.55 | **-33.2 %** |
+
+`ptxas -v` on `elementwise.cu` at the engine's flags (`-arch=sm_120a --cubin -O3 -lineinfo`):
+**126 registers, 0 spill stores, 0 spill loads** (the shipped kernel is unchanged at 118). The
+register file is what caps the second resident block — `126 x 256 x 2 = 64,512` of 65,536 — and
+the shared request is the sizing: `2 x 48,676 = 97,352` of 102,400.
+
+The control rows of the same run reproduce §7's table to 0.1 % (shipped shape 6.412, M32 `mixv`
+shared 8.169, M32 single-term copy 4.530 against the recorded 4.524), so the harness is
+calibrated and the 4.305 is the same shape it priced, on the real entry point.
+
+The arithmetic difference is the one §7 measured, reproduced exactly: **10,479,503 of 10,485,760
+`mixed` values differ, worst |Delta| 9.35e-5**, and the `injection` phase is **0 of 2,048
+different** (it is f32 in both forms — see the per-layer note below).
+
+### The KLD gate: 0.05564 against 0.05568
+
+Recorded condition: `--chunks 100 --kld-t 512`, no `--context`, `INFERNO_SHARD_LOAD=1`, exclusive
+lock, busiest card 2 MiB at acquisition, load 1.2-2.9 (`buff/cache` not captured — see the note
+above). Tree `3119581` plus the arm; the control is the same tree with the arm off.
+
+| arm | KLD mean | median | p99 | max | top-1 | ln(PPL/base) |
+|---|---:|---:|---:|---:|---:|---:|
+| control (two-term, shipped) | **0.05490** | 0.01216 | 0.6524 | 9.2478 | **92.35 %** | 0.00465 |
+| single-term M=32 | **0.05564** | 0.01218 | 0.6504 | 13.2608 | **92.20 %** | 0.00387 |
+| bar | 0.05568 | | | | 92.26 % | 0.00491 |
+
+The control reproduces `/tmp/kld-gdn-control.log` digit for digit (that is where the 0.05490
+figure on record comes from; §7's 0.05493 / 92.20 % / 0.00679 pair is an earlier tree). So the
+arm costs **+0.00074 of KLD** and moves top-1 by -0.15 pp, and it leaves **0.00004 of the
+0.00078 margin** — 95 % of it. `ln(PPL/base)` improves slightly (0.00465 -> 0.00387), which is
+why the number is not readable as "worse model by this much": the arm's GDN-relative KLD and its
+PPL move in opposite directions at this size, and the gate is KLD.
+
+**Held, not rejected.** Two arithmetic changes cannot both spend 0.00074 of a 0.00078 budget; the
+indexer's block score is the larger term (Σ 2,189.7, 2.02x, context-linear) and its KLD has not
+landed yet. The lever below is how the margin would be *allocated* rather than spent whole.
+
+Provenance: `/tmp/hs/hold1.log` (bench), `/tmp/kld-hyper-control.log`, `/tmp/kld-hyper-single.log`.
+
+### The next lever if the margin is to be allocated: per-layer, and it is additive on the speed side
+
+**The speed side separates cleanly and linearly, because every application has the same shape.**
+The hyper block is 2,560-wide with four streams and a 320 low-rank in all 48 layers and in both
+the attention and the MLP block, so one application is one launch of the same geometry: k of 96
+applications on the single-term form buys k/96 of the 2.135 ms a 4,096-token launch that the arm
+saves. That is decision granularity a general engine cannot express (rule 35) and it costs no
+extra shared memory or VRAM, only a per-launch predicate.
+
+**The quality side does not separate by the same fraction, and two of the three candidates the
+brief named are already settled.** The `injection` term is computed in f32 in both forms — 0 of
+2,048 values differ — so it carries none of the cost and a "single-term injection" does not
+exist. Of the two rounds that do carry it, the activation round and the `mixv` round are both
+2^-9 on their operand, but only one of them is separable *at two resident blocks*: keeping the
+activation split and dropping the `mixv` split is `48,676 + 2,048 = 50,724 B`, still inside
+51,200, while keeping the `mixv` split is 69,156 B and one block. That variant is priced by
+arithmetic rather than measured: 1.5x the issued MACs of the arm, which interpolates between the
+two measured endpoints at ~5.35 ms against 4.305 — half the speed for, if the two errors add in
+quadrature, ~0.7 of the KLD, i.e. ~0.0554. It is the cheapest candidate **if** the activation and
+`mixv` rounds are near-independent, which nothing has measured.
+
+Which layers dominate is **not separable without measurement, and not predictable from the
+depth argument either**. The perturbation does not enter the residual stream as a 1e-4 nudge to a
+smooth output: it enters a 512-expert router with top-10 whose selection is discontinuous, so the
+KLD is dominated by *selection flips* rather than by the perturbation's own size — an early
+layer's flip propagates through more nonlinearity, a late one lands closer to the logits, and
+which of those is larger is a property of this checkpoint's routing margins, not of the
+mechanism. One arm tests it and the instrument is not KLD per layer: a per-layer mask
+(`INFERNO_HYPER_SINGLE=layers:<list>`) run twice — the first 24 applications, then the last 24 —
+against the control, reading **router top-k agreement per layer** from the engine's own
+`route_ids` readback (the localiser of §7f) with KLD as the grader on the two runs. If the
+flips concentrate, the mask buys the same k/96 of the speed for less than k/96 of the KLD and the
+margin is allocatable; if they are flat, the arm is all-or-nothing at 0.00074 and only the
+`mixv`-split variant above is worth a run.
+
 ## Provenance
 
 | arm | log | env beyond the shipped shape |
