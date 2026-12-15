@@ -84,14 +84,18 @@ construction* and whose blocked/MMA form reassociates the solve, and (ii) the th
 is the precision the 2^-18 split buys. Both are KLD arms (`gdn-tensor-core.md` §2c already says so: *"a
 blocked tensor-core solve reassociates it further and is a second KLD arm"*).
 
-**3c. The one structural term left in the scan does not reach 1.5× either.** The 64×64 UT matrix
+**3c. The one structural term left in the scan does not reach 1.5× either — and it was priced out
+rather than built.** The 64×64 UT matrix
 (`row_out`) of a chunk depends only on `(key_head, chunk)`, and **six blocks recompute it** — 3
-v-heads × 2 column splits per key head — so 5/6 of it is redundant. Dividing it out needs a prepare
-kernel and a global scratch (16 k-heads × 64 chunks × 16 KB = **17 MB** at the 4,096-token slice), and
-it is byte-identical (the same numbers, read from global instead of shared). Its price, from two
-measured arms plus the recorded FFMA ablation: the FFMA dot phase is 10.82 ms, the tensor form saves a
+v-heads × 2 column splits per key head — so 5/6 of it is redundant. Its price, from two measured
+arms plus the recorded FFMA ablation: the FFMA dot phase is 10.82 ms and the tensor form saves a
 measured **6.74 ms** (`mma_state` 36.581 → `mma` 29.842), so the tensor dot costs **4.08 ms** and 5/6
-of it is **3.40 ms → 29.86 → 26.5 ms = 1.13×**. Below the bar for a new kernel plus an arena buffer.
+of it is **3.40 ms**. Against that: the matrix is 16 KB a (key-head, chunk), so the consumer reads
+6 × 16 KB per (key, chunk) = **393 MB a 16,384-token launch**, and the producer is a launch of its own.
+At the engine's 4,096-token slice the scratch is 16.8 MB (L2-resident, ~0.3 ms) with a ~1.0 ms
+prepare kernel → net **−2.1 ms = 1.08×**; at a whole 16,384-token launch the scratch is 68 MB and the
+reads come from DRAM (~0.9 ms) → **1.05×**. Below the bar for a new entry point, a new arena buffer
+and its sizing tests. Not built, deliberately: this is the item the lane was pointed at first.
 
 **3d. The byte-identical crumbs, priced and unbuilt** (both found by earlier lanes, neither built):
 the `q8HeadPlane` hoist (one quantise for `in_proj_qkv` + `in_proj_z` instead of two, byte-identical,
@@ -116,17 +120,86 @@ against this margin could not distinguish pass from fail**, so no KLD arm in thi
 until either the bar moves or margin comes back from somewhere else. That is an operator decision, not
 a lane decision, and it is the reason this lane stops at the price.
 
-## 5. Recommendation, in the order the prices put them
+## 5. Built: the byte-bound half's biggest kernel, `model_gdn_prepare` (measured, byte-identical)
 
-1. **Ask for the margin decision before any further GDN work** (§4). The family's only ≥1.5× term is a
-   dense-weight format change and it cannot be judged on a 0.00004 margin.
-2. If the answer is "byte-identical only": take the **conv/prepare + gate+norm geometry repack** (1.87×
-   and 1.83× off their byte floors, ~1 % of the wall, byte-identical if the l2-norm reduction tree is
-   preserved — 128 threads a row, warp butterflies then four partials in order), then the two crumbs in
-   §3d. Do **not** build the §3c dedup at 1.13× for a new kernel and 17 MB.
-3. Leave the scan alone until the solve or the precision pack is on the table: it is at 2.33× of its
-   *instruction* floor with 34 % of that stream in address arithmetic, and every structural cut from
-   here is a KLD arm.
+`model_gdn_prepare` was 4.29 ms a layer against a 2.25 ms byte floor, and the cause was the block
+shape rather than the traffic: **256 threads for a 128-wide row** (half of every block had no element)
+and **a block a row** — 327,680 blocks for a 4,096-token slice, each moving 768 B across two barriers.
+
+The change: a block is now `prepare_rows_per_block` (4) row groups of `prepare_threads_per_row` (128)
+threads, which is the shipped per-row geometry one group down — a value a thread, a butterfly a
+row-warp, one thread summing the row's four partials in ascending order. (The old 8-entry scratch added
+four zero partials to that sum; `x + 0.0f` is exact for the non-negative sum of squares, so the tree is
+the same tree.) Both barriers are outside every predicate, because `2 * tokens * k_heads` is not always
+divisible by 4 and a block can hold a query row beside a value row.
+
+`tools/bench/gdn_prepare_shape.cu` (new) is the A/B and includes `glue.cu`, so
+`-DGDN_PREPARE_ONE_ROW_A_BLOCK` builds the geometry this replaces **from the same header**. Production
+shape, 4,096 tokens, 20 iterations, exclusive lock, one build an arm:
+
+| arm | launch | achieved | q / k / v digest |
+|---|---:|---:|---|
+| shipped (`a block a row`, 256 threads) | **1.0693 ms** | 235.3 GB/s | `7a6e5bb896da40f5` / `6c31de221e177986` / `7af556d346425705` |
+| **packed (4 × 128)** | **0.7730 ms** | **325.6 GB/s** | `7a6e5bb896da40f5` / `6c31de221e177986` / `7af556d346425705` |
+
+**−27.7 % = 1.383×**, same bytes from both builds, and the kernel now runs at 73 % of the 448 GB/s floor
+against 53 %. Arithmetic unchanged, so the gate is byte identity, and it was taken twice:
+
+- **engine**: `real_determinism` on the real checkpoint prints `ROW-DIGEST e618d9778d7560f1` at 16,384
+  tokens **on both trees** (the shipped kernel and this one, separate builds, separate runs).
+- **engine device table** (one recorded forward, `INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1`, rank 0,
+  per 16,384-token chunk, 52 launches): `model_gdn_prepare` **55.778 → 41.030 ms (−14.748 ms, −26.4 %,
+  the isolated −27.7 % confirmed at engine scale)**. Every neighbour is flat, which is the control that
+  the run is attributable: `gdn_conv` 35.2 → 35.268, `gdn_gate_norm` 32.1 → 32.084.
+
+**The wall**, `tools/longwall.sh`, 6 samples + 12 warm-ups, chunk 16,384 / walk 4,096 / context 262,144 /
+past 49,152 / split `17/11/9/11` / mass, whole box locked, `dropped=0 untimed=0` on all four ranks,
+load 1.85 / 2.31 / 2.10 before:
+
+| arm | wall median | p10 / p90 | t/s |
+|---|---:|---|---:|
+| shipped (`ef5e0e2`, recorded) | 5,465.994 ms | — | 2,997 |
+| **this tree** | **5,441.539 ms** | 5,440.404 / 5,443.931 | **3,011** |
+| delta | **−24.455 ms = −0.45 %** | arm's p90 is 22.1 ms below the control's median | +0.47 % |
+
+Σ: the family loses **−57.4 ms of cluster Σ** (55.778 → 41.030 on rank 0 at 13 of 48 layers, ×48/13),
+and the wall keeps −24.455 of it, i.e. the saving on the max rank lands at leverage 1.0 and the last
+stage's wait gives back nothing measurable at this size — the opposite of the scan's arm, where the
+pipeline carried 78 ms of wait with it. Two wall arms before this one were **voided** and are not
+quoted: `gdn-prep2` on `fingerprint-changed: git.head 2ca4a096… -> 117da1e7…` (another lane's docs
+commit landing mid-run) and `gdn-prep3` on `load_average.one 1.400 -> 1.960`.
+
+One core red stands on this tree and it is **not** this change: `kernels.elementwise.test.the MMA
+prefill block tracks the fused hyper-connection to the split bound` (`mma_tolerance` 1.0e-4), the
+`ef5e0e2` hyper single-term flip's red that `walk-depth-2026-12-15.md` records from its 13:49 gate.
+`zig build test` is otherwise 378/397 passed, 18 skipped, and the GDN and glue suites are green.
+
+## 6. Owed to the operator: the two arithmetic arms, blocked on margin
+
+Recorded here so the next reader knows exactly what the 0.00004 margin is costing.
+
+| arm | price | why it cannot be run today |
+|---|---:|---|
+| **fold-free accumulation on the GDN projections** — per-output-row weight scale + per-token activation scale, one int32 accumulation over the whole `k`, fold once | **1.25–1.35× = −400 ms of Σ** (1,415 → ~1,080 ms of tile), plus 7 blocks/SM → the shared-memory cap of 10 (28 → 40 warps) | a coarser weight quantisation: needs the offline dense requant, a new weight format in the loader, and a **KLD arm against 0.05568 with 0.05564 shipped** |
+| **the scan's serial 64-row solve on a blocked / tensor-core form**, or **dropping the hi/lo third pass** | the phase is 7.68 ms of the launch (FFMA ablation); an MMA solve is the largest single remaining term in the scan | both reassociate the arithmetic; the same 0.00004 margin |
+| the bar itself | — | 0.05568 − 0.05564 = **0.00004** against a control whose own two runs read 0.05490 and 0.05493 |
+
+## 7. Recommendation, in the order the prices put them
+
+
+1. **`gdn_gate_norm` next, and it is the last kernel repack of the same class**: 32.084 ms a recorded
+   forward on rank 0, 1.83× its 1.35 ms-a-layer byte floor, same disease (a block a token, 128 threads,
+   `gdn_block_sum`'s block-wide tree). It is the same edit as §5 with a row-group-scoped block sum and
+   one caveat: `gdn_gate_norm_row` is shared with `gdn_decode`, whose block is 1,024 threads, so the
+   row-scoped form has to take `local_tid` / `local_threads` and decode keeps passing the block's own.
+   Priced at ~−0.7 ms a layer = −9 ms on rank 0 = −33 ms of Σ.
+2. **The two crumbs in §3d** (−42.7 ms of Σ, both byte-identical, both already proven by the lane that
+   found them: the `q8HeadPlane` hoist's md5 pair, and the 48-wide `b`/`a` concatenation at load).
+3. **Do not build** the §3c scan dedup (1.05–1.08× for a new entry point and 16.8–68 MB of scratch).
+4. **The margin decision (§6) gates the family's only ≥1.5× term.** Until it is answered, the GDN
+   projections cannot be replaced, only tuned, and rule 39 says tuning a worse mechanism is not the win.
+5. Leave the scan alone otherwise: 2.33× of its *instruction* floor with 34 % of that stream in address
+   arithmetic, and every structural cut from here is a KLD arm.
 
 ## Provenance
 
@@ -138,7 +211,8 @@ a lane decision, and it is the reason this lane stops at the price.
 | benches already in tree | `tools/bench/gemv_gdn_projections`, `gemv_mma32_tile`, `gdn_prefill_shape` | the projection rates and the tile table |
 | clocks / state | SM 2.64–3.0 GHz, DRAM 15.30 GHz, `buff/cache` 58 GB, load 1.5–2.2, whole box locked per arm | |
 
-**One run was voided and is not quoted:** the family instrument (`INFERNO_LAYER_COST=1
+**Two wall runs were voided and are not quoted** (`gdn-prep2` `fingerprint-changed: git.head`, `gdn-prep3`
+`load_average.one 1.400 -> 1.960`), and **one family instrument run was voided** and is not quoted: the family instrument (`INFERNO_LAYER_COST=1
 INFERNO_LAYER_FAMILY=1`) came back `outcome=Void code=fingerprint-changed: load_average.one changed
 2.200 -> 1.570` — another lane's process ended mid-run — so its layer rows describe a co-tenant and
 its wall is not a number.
