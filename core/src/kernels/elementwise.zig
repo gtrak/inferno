@@ -896,13 +896,19 @@ fn maxHyperMmaSingleSharedBytes() u32 {
 }
 
 /// Whether `ew_hyper_mma_single_bf16` is the bound entry point for this
-/// process: `INFERNO_HYPER_SINGLE=1` (`on`, `true`), the shipped two-term
-/// kernel for an unset or empty variable.
+/// process: **the shipped default** (unset or empty), the two-term kernel for
+/// `INFERNO_HYPER_SINGLE=0`.
+///
+/// The single-term M=32 block passed the KLD gate at the recorded condition:
+/// 0.05491 -> 0.05564 against the 0.05568 bar (0.00004 inside; it spends
+/// 0.00074 of the 0.00078 margin), with the bench 4.305 vs 6.440 ms (-33.2 %)
+/// and `ptxas` 126 regs, 0 spills, 2 blocks/SM, 48,676 B shared.
 fn hyperMmaSingleEnabled() kernel.KernelError!bool {
     assert(hyper_mma_single_variable.len > 0);
 
-    const value = std.posix.getenv(hyper_mma_single_variable) orelse return false;
-    if (value.len == 0 or std.mem.eql(u8, value, "0")) return false;
+    const value = std.posix.getenv(hyper_mma_single_variable) orelse return true;
+    if (value.len == 0) return true;
+    if (std.mem.eql(u8, value, "0")) return false;
     if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
         std.mem.eql(u8, value, "true"))
     {
