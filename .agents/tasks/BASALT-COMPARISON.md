@@ -160,3 +160,122 @@ tree** - re-measure, and if a number here disagrees with a measurement on the cu
 **So the fresh-vs-warm penalty (1,690 vs 472 µs/token) is not yet decomposed.** It is 2.5× per token and the slice count
 accounts for only ~7 % (measured: walk 8,192 against walk 4,096 at 262 k, 21,213 vs 19,753 ms). The next measurement is
 `exposed` per chunk on a fresh-token curve — which the curve scenario does not print today.
+
+## MEASURED 2026-12-15: the 2.5x was a split confound, and the fresh wall is pipeline wait, not fetch
+
+The curve scenario now prints every rank's attribution per chunk (`INFERNO_FETCH_AUDIT=1`,
+commit `c9a6b42`), which is the instrument the last section asked for. With it the fresh-vs-warm penalty decomposes.
+
+**Provenance for the whole section, because it is not the tree's HEAD.** Every arm here ran the host binary built at
+`c9a6b42` against core stamp **`b0973817a6156350`**, with `INFERNO_ALLOW_STALE=1`, while the component lanes' working
+files (`core/src/kernels/gdn.cu`, `gdn.zig`, `elementwise.cu`, the `tools/bench` arms, the `kld-t-sweep.sh` edit) were
+dirty and are **not in the binary**. A fresh build would have put another lane's in-progress kernels into the engine
+and destroyed the only comparability we have — the shipped arms below were taken on this same core. Any arm here that
+counts as a wall also carries its shape: **chunk 16,384 pinned, walk 4,096, split `balanced` 17/11/9/11**.
+
+### 1. The 591 t/s curve was measured on the WRONG SPLIT — superseded
+
+`INFERNO_SPLIT_RANGES=even` (`12/12/12/12`) was named explicitly for the 232 k curve, and the shipped default is
+`balanced` (`17/11/9/11`), which is what the 7,739.289 ms wall arm uses. The plan line says it for each run
+(`shard plan: layer ranges ...`). **So "fresh 1,690 vs warm 472 µs/token" compared a fresh chunk on `even` against a
+warm arm on `balanced`.** It is not a freshness measurement, and the 591 t/s figure is withdrawn as such.
+
+### 2. At the shipped split the fresh penalty is 1.28x, not 2.5x
+
+`--scenario curve --prompt-tokens 65536 --context 262144`, curve chunks 8,192 (the pinned 16,384-token chunk is
+prefilled in halves so no measured forward carries the audited chunk's token count), arena line
+`1,738,149,888 B at a 4096-token walk of a 16384-token chunk`:
+
+| arm | µs/token | t/s |
+|---|---:|---:|
+| warm repeat, same ids x6 (`--scenario forward`, chunk 16,384 = 4 slices) | **472** | **2,117** |
+| **fresh tokens**, shipped split (`--scenario curve`, chunk 8,192 = 2 slices), 6 samples, median 39,670.148 ms | **605** | **1,652** |
+| ratio | 1.28x | |
+
+`outcome=reported`, p10 39,660.4 / p90 39,751.4 ms. The residual 1.28x is **slice count, not supply**: the curve's
+chunk is 8,192 tokens = 2 slices against the wall arm's 16,384 = 4, and `makespan = Σ/N + (N-1)/N × max` with
+N = 2 instead of N = 4. That is the same term the walk sweeps were tuning, and it is why the two scenarios were never
+comparable per token.
+
+### 3. The decomposition, per rank, with the counters printed
+
+Chunk 8 at 65 k context (steady, 8,192 tokens, 2 slices), last sample:
+
+| rank | forward ms | hop ms (move / **wait**) | compute ms | cold fetches | assemble ms | **exposed ms** |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 2,620.3 | 23.6 (0.0 / 23.6) | 2,596.7 | 19 | 3.9 | **0.0** |
+| 1 | 3,493.8 | 1,806.4 (47.1 / 1,759.3) | 1,687.4 | 97 | 12.4 | **0.0** |
+| 2 | 4,203.3 | 2,836.3 (47.0 / 2,789.3) | 1,367.0 | 0 | 0.0 | **0.0** |
+| 3 (wall) | **5,081.3** | **3,378.6** (47.0 / **3,331.6**) | 1,702.6 | 50 | 6.8 | **0.0** |
+
+Same shape at 229 k context (chunk 28): rank 3 forward **6,857.8** = hop 4,495.9 (**wait 4,449.0**) + compute 2,361.9,
+cold fetches 30, assemble 3.4, **exposed 0.0**. The 50-97 cold slabs a chunk move 0.14 GB at 5.4 GB/s = a 25.8 ms span.
+
+**So on a fresh chunk `exposed` is zero and the wall is `hop_wait`: 66 % of the wall rank's forward at both 65 k and
+229 k.** The tier's supply is not the term. What the wall is made of is the layer split at two slices — rank 3 waits
+3,331 ms for ranks 0-2 to finish, and only 1,703 ms of its 5,081 is its own compute. The fresh penalty the campaign was
+chasing was never fetch on this tree; it was the split, and then slices.
+
+**The cold chunk is the one arm where supply matters, and it is a cold-start term only.** Chunk 1 of the first sample:
+rank 3 forward 20,829.2 = hop 14,292.7 (wait 14,239.0) + compute 6,536.5, **assemble 5,204.4 ms**, exposed 110.6 ms,
+3,292 cold slabs (9.1 GB at 1.71 GB/s); rank 0 assemble 3,424.2 ms. The host assembler rebuilds each slab from the
+checkpoint mapping and that is four times the link, at 0.24-1.71 GB/s against a 6.62 GB/s wire. It is paid **once**,
+on a pool with nothing in it, and it is 25 % of the cold chunk's wall (5.2 of 20.8 s on the wall rank), not 76 %: the
+other 69 % of that chunk is still hop wait.
+
+### 4. The 232 k long read at the shipped split: 1,413 t/s average
+
+`--prompt-tokens 232448` (29 chunks of 8,192), same shape, `--warmup 0`, 6 samples:
+
+| chunk | context | ms | µs/token | t/s |
+|---:|---:|---:|---:|---:|
+| 1 (cold) | 8,192 | 14,049.1 (sample 1; 5,553 on warm samples) | 1,715 (678) | 583 (1,475) |
+| 2 | 16,384 | 4,629.0 | **565** | **1,770** |
+| 8 | 65,536 | 5,119.9 | 625 | 1,600 |
+| 14 | 114,688 | 5,542.9 | 677 | 1,478 |
+| 20 | 163,840 | 6,112.9 | 746 | 1,340 |
+| 28 | 229,376 | 6,886.5 | **841** | **1,190** |
+| **average** | 232,448 | **164,502** | **708** | **1,413** |
+
+`outcome=void code=fingerprint-changed: git.head changed 53aafb0 -> a31e19e`, **stated beside the number rather than
+hiding it**: the intervening commit is the orchestrator's docs-only rule-41 commit (`AGENTS.md`, no `core/` or `host/`
+tree change), and the six samples agree to **0.1 %** (164,496 / 164,536 / 164,527 / 164,478 / 164,502 / 164,619 ms).
+The void is the guard seeing a git head move during a 17-minute arm; it is not a perturbed measurement, and the
+samples are quoted with the code so a reader can decide otherwise.
+
+**Against basalt's whole-read numbers this is 1.78x slower on average (708 vs 254 µs/token at their 3,934) and 4.0x in
+their steady state (841 vs 210)**, with the caveat both engines keep: our 8,192-token chunks give 2 slices where their
+12,288 give a deeper pipeline, and their steady number is cross-chunk overlap we do not do. The honest reading is that
+our early chunks are near parity (**1,770 vs their 1,970 t/s at the first 30 k = 0.90x**) and our cost then *grows*
+565 -> 841 µs/token with context while theirs *falls* 425 -> 210. The growth is the indexer, the attention it feeds and
+the row gather (4.62x / 2.01x / 2.60x from 16 k to 262 k, already in the BACKLOG); the fall is overlap we do not have.
+
+### 5. The ring at the shipped shape, tested for the first time: -3.05 %
+
+The prefetch ring had only ever been measured at walk 16,384, which is **one slice**, where the wall is stage
+serialisation and a supply mechanism cannot show (30,372.4 against 29,525.5 ms, identical cold-fetch counts). At the
+shipped shape (`tools/longwall.sh`, chunk 16,384, walk 4,096, past 49,152, `WALL_SAMPLES=6 WALL_WARMUP=24`,
+`INFERNO_PREFETCH_RING=derived`, `INFERNO_EVICT_POLICY=mass`, `INFERNO_LAYER_COST=1`):
+
+| arm | median | p10 / p90 | t/s |
+|---|---:|---|---:|
+| shipped, ring off (`7,713.065` after the PLE project change, `3af8939`; `7,739.289` before it) | — | — | 2,117 |
+| **ring `derived`** | **7,477.968 ms** | 7,466.1 / 7,481.6 | **2,191** |
+| delta | **-235.1 ms = -3.05 %** against 7,713.065 (and -261.3 = -3.38 % against 7,739.289) | | +3.1 % |
+
+`outcome=reported`, 6 samples, spread 0.2 %. **Disclosed:** a co-tenant lane ran an unlocked arm for ~86 s during this
+arm's *warm-up* phase (warm-ups 6-8 of 24, killed at 00:36); no measured sample overlapped it and the fingerprint
+passed, but the pool's warmth at sample time was set by a warm-up that was not isolated, so this is a first
+measurement to be confirmed rather than a settled arm. **"The ring does not help" is now a pre-split statement at the
+wrong walk**: at the shipped shape it is worth 3 %.
+
+### What this changes in the plan
+
+1. **Nothing about the fresh penalty is supply on this tree.** `exposed` is 0.0 ms on every fresh chunk and 110 ms on
+   the one cold chunk; `assemble` is a 5.2 s cold-start term paid once. The next supply build is not worth it.
+2. **The term that owns the fresh wall is `hop_wait` (66 %)**, i.e. slices: 2 in every curve chunk against 4 in the
+   wall arm. That is the `N` term of rule 38's equation, and the way to raise `N` without a 16,384-token forward is a
+   deeper hop ring (`INFERNO_HOP_DEPTH`), not a deeper fetch ring.
+3. **The context growth (565 -> 841 µs/token) is the indexer family**, unchanged from the kernel audit, and their
+   steady-state 210 µs is cross-chunk overlap — a different lever, worth up to 1.7x on their own numbers, and one the
+   operator has not opened.
