@@ -2322,6 +2322,516 @@ extern "C" __global__ void __launch_bounds__(ew_threads, 2)
     }
 }
 
+// ---------------------------------------------------------------------------
+// The one-term arm of the same block: a single bf16 round for both f32
+// operands, at M = 32.
+//
+// `ew_hyper_mma_bf16` splits each f32 operand into `hi = bf16(v)` and
+// `lo = bf16(v - hi)` and accumulates two MMAs per n-tile, because one bf16
+// round of the normalised activation or of the low-rank vector is 2^-9 per
+// element, ~1.4e-3 on the dot, against the block's 1e-5 gate. The split is also
+// what puts the block's issued-FLOPs roofline at 192.7 ms a chunk a rank —
+// above basalt's measured 166, so parity is arithmetically unreachable with it
+// (`DEVICE-REGIONS.md` §7). Without it the floor is 96.4 ms.
+//
+// It is also the term that blocks M = 32. One term frees 20,480 B of `mixv` and
+// 2,048 B of activation, which is exactly what lets `M x lowrank` — the
+// quantity the shared budget conserves — fit two resident blocks with the
+// low-rank vector still in shared memory:
+//
+//   b_tile             25,600 B   320 rows x `hm_tile_k` 32, padded to 40
+//   mixv               20,480 B   32 tokens x 320, one bf16 term
+//   a                   2,048 B   one staged activation chunk, one term
+//   scales + scratch      548 B
+//
+// 48,676 B, against the 51,200 B a second resident block may have. The split
+// form at the same M needs 71,204 B and runs one resident block (measured,
+// +22.7 %).
+//
+// **The split is a quality decision, not a kernel one.** The one-term form
+// rounds the same products differently: `tools/bench/hyper_occupancy.cu`
+// measures its worst |Delta| against `ew_hyper_mma_bf16` at 9.35e-5 over
+// 10.5 M of 10.5 M `mixed` values. So this entry point is gated by KLD (bar
+// 0.05568 against a recorded control 0.05490) and is selected by
+// `INFERNO_HYPER_SINGLE=1` in `kernels/elementwise.zig`, never by default.
+//
+// Measured on the same harness, per 4,096-token launch: this shape 4.524 ms
+// against 6.412 ms for the split form at M = 16, -29.5 %.
+static constexpr int hs_tokens = 32;
+static constexpr int hs_m_tiles = hs_tokens / 16;
+// One thread's share of a staged activation chunk: `hs_tokens` columns x
+// `hm_tile_k`, spread over the block so every index a thread owns shares one
+// column and therefore one gain, exactly as `hm_act_steps` does.
+static constexpr int hs_act_steps = hs_tokens * hm_tile_k / ew_threads;
+static constexpr int hs_act_stride = ew_threads / hm_tile_k;
+
+static_assert(ew_threads % hm_tile_k == 0, "a thread owns one column");
+static_assert(hs_act_steps * hs_act_stride == hs_tokens,
+              "the steps cover the token tile");
+static_assert((hs_tokens * hm_tile_k) % ew_threads == 0,
+              "the activation staging is a whole number of elements per thread");
+static_assert(hs_tokens % 16 == 0, "the injection stages whole m16 tiles");
+static_assert(hs_tokens * hm_streams % ew_warps == 0,
+              "one warp per (token, stream) pair in the scale phase");
+static_assert(16 * hm_inject_k * 4 <= hm_b_rows * hm_slab_stride * 2,
+              "one 16-token tile of the injection's f32 staging fits the slab");
+
+/// One thread's share of a staged activation chunk, held across a k step.
+struct HsActivation {
+    float value[hs_act_steps];
+    float gain;
+};
+
+__device__ __forceinline__ void hs_activation_fetch(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight, int base, int live,
+    int hyper, int kc, HsActivation *into) {
+    assert(into != nullptr);
+    assert(kc >= 0);
+    assert(kc < hyper);
+
+    const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+    into->gain = 1.0f + ew_hc_weight(norm_weight[kc + offset]);
+#pragma unroll
+    for (int step = 0; step < hs_act_steps; ++step) {
+        const int token = token0 + step * hs_act_stride;
+        // A partial block reads zeros for its dead rows: the tile keeps its
+        // shape, the MMA runs anyway, and the epilogues drop those rows.
+        into->value[step] =
+            token < live
+                ? hyper_input[static_cast<long>(base + token) * hyper + kc +
+                              offset]
+                : 0.0f;
+    }
+}
+
+// Stages one k chunk of the normalised stream as a single bf16 term: the same
+// three factors in the same order as `ew_hc_stage`, rounded once.
+__device__ __forceinline__ void hs_activation_store(
+    const HsActivation &from, const float *__restrict__ scales,
+    __nv_bfloat16 *a, int hidden, int kc, int streams) {
+    assert(a != nullptr);
+    assert(kc >= 0);
+
+    const int stream = kc / hidden;
+    assert(stream < streams);
+    const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+#pragma unroll
+    for (int step = 0; step < hs_act_steps; ++step) {
+        const int token = token0 + step * hs_act_stride;
+        const float scaled =
+            (from.value[step] * scales[token * streams + stream]) * from.gain;
+        a[token * hm_tile_k + offset] = __float2bfloat16(scaled);
+    }
+}
+
+// `down`: the low-rank vector of the block's 32 tokens, one MMA per n-tile and
+// k step (the activation is one bf16 term and the weights need no round at
+// all), silu at the end, and the result rounded once into the bf16 vector `up`
+// reads. `mixv` never leaves shared.
+__device__ __forceinline__ void hs_down(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ mix_down, __nv_bfloat16 *a,
+    __nv_bfloat16 *b_tile, __nv_bfloat16 *mixv, const float *scales, int base,
+    int live, int hyper, int hidden, int streams, int lowrank, int warp,
+    int group, int quad) {
+    assert(mixv != nullptr);
+    assert(lowrank % hm_down_rows == 0);
+    assert(live > 0);
+
+    const float divisor = static_cast<float>(streams);
+    for (int row0 = 0; row0 < lowrank; row0 += hm_down_rows) {
+        float acc[hm_down_tiles][hs_m_tiles][4];
+#pragma unroll
+        for (int tile = 0; tile < hm_down_tiles; ++tile) {
+#pragma unroll
+            for (int m = 0; m < hs_m_tiles; ++m) {
+#pragma unroll
+                for (int value = 0; value < 4; ++value) {
+                    acc[tile][m][value] = 0.0f;
+                }
+            }
+        }
+        uint4 raw[hm_chunks_down];
+        hm_fetch_down(mix_down, row0, 0, hyper, raw);
+        HsActivation activation;
+        hs_activation_fetch(hyper_input, norm_weight, base, live, hyper, 0,
+                            &activation);
+        for (int kc = 0; kc < hyper; kc += hm_tile_k) {
+            __syncthreads();
+            hs_activation_store(activation, scales, a, hidden, kc, streams);
+            hm_store_slab(b_tile, raw, hm_chunks_down, hm_tile_k / 8);
+            __syncthreads();
+            // The next slab's and the next activation chunk's global reads are
+            // in flight under this slab's MMA work.
+            const int next = kc + hm_tile_k;
+            if (next < hyper) {
+                hm_fetch_down(mix_down, row0, next, hyper, raw);
+                hs_activation_fetch(hyper_input, norm_weight, base, live, hyper,
+                                    next, &activation);
+            }
+#pragma unroll
+            for (int half = 0; half < hm_tile_k / 16; ++half) {
+                const int k_low = half * 16 + 2 * quad;
+                uint32_t words[hs_m_tiles][4];
+#pragma unroll
+                for (int m = 0; m < hs_m_tiles; ++m) {
+                    hm_a_words(a, hm_tile_k, m, group, k_low, words[m]);
+                }
+                const __nv_bfloat16 *rows = b_tile + warp * hm_down_tiles * 8 *
+                                                         hm_slab_stride;
+#pragma unroll
+                for (int tile = 0; tile < hm_down_tiles; ++tile) {
+                    const int n = tile * 8 + group;
+                    const __nv_bfloat16 *b_row = rows + n * hm_slab_stride;
+                    const uint32_t b0 = hm_pair(b_row, k_low);
+                    const uint32_t b1 = hm_pair(b_row, k_low + 8);
+#pragma unroll
+                    for (int m = 0; m < hs_m_tiles; ++m) {
+                        hm_mma(acc[tile][m], words[m], b0, b1);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int tile = 0; tile < hm_down_tiles; ++tile) {
+            const int column = warp * hm_down_tiles * 8 + tile * 8 + 2 * quad;
+#pragma unroll
+            for (int m = 0; m < hs_m_tiles; ++m) {
+                const int low_token = m * 16 + group;
+                const int high_token = low_token + 8;
+#pragma unroll
+                for (int value = 0; value < 2; ++value) {
+                    const int at = column + value;
+                    assert(at < lowrank);
+                    const float first = ew_activate(
+                        acc[tile][m][value] / divisor, activation_silu);
+                    const float second = ew_activate(
+                        acc[tile][m][value + 2] / divisor, activation_silu);
+                    if (low_token < live) {
+                        mixv[low_token * lowrank + at] =
+                            __float2bfloat16(first);
+                    }
+                    if (high_token < live) {
+                        mixv[high_token * lowrank + at] =
+                            __float2bfloat16(second);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// `up` and the mean over the streams: one window of `hidden` at a time, each
+// warp one stream's slice of it, one MMA per n-tile and k step, and the sigmoid
+// mix weights left in shared memory. `mixed` is the weighted mean of the same
+// window of the normalised stream divided by the stream count — the f32 forms'
+// own expression.
+__device__ __forceinline__ void hs_up(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ mix_up, float *__restrict__ mixed,
+    const __nv_bfloat16 *mixv, __nv_bfloat16 *b_tile, const float *scales,
+    int base, int live, int hyper, int hidden, int streams, int lowrank,
+    int warp, int group, int quad) {
+    assert(mixed != nullptr);
+    assert(live > 0);
+    assert(live <= hs_tokens);
+    assert(hidden % hm_up_columns == 0);
+    assert(streams == hm_up_tiles);
+
+    const int column0 = warp * hm_up_width;
+    const float divisor = static_cast<float>(streams);
+    for (int h0 = 0; h0 < hidden; h0 += hm_up_columns) {
+        float acc[hm_up_tiles][hs_m_tiles][4];
+#pragma unroll
+        for (int tile = 0; tile < hm_up_tiles; ++tile) {
+#pragma unroll
+            for (int m = 0; m < hs_m_tiles; ++m) {
+#pragma unroll
+                for (int value = 0; value < 4; ++value) {
+                    acc[tile][m][value] = 0.0f;
+                }
+            }
+        }
+        uint4 raw[hm_chunks_up];
+        hm_fetch_up(mix_up, h0, 0, hidden, lowrank, raw);
+        for (int kc = 0; kc < lowrank; kc += hm_tile_k) {
+            __syncthreads();
+            hm_store_slab(b_tile, raw, hm_chunks_up, hm_tile_k / 8);
+            __syncthreads();
+            const int next = kc + hm_tile_k;
+            if (next < lowrank) {
+                hm_fetch_up(mix_up, h0, next, hidden, lowrank, raw);
+            }
+#pragma unroll
+            for (int half = 0; half < hm_tile_k / 16; ++half) {
+                const int k_low = half * 16 + 2 * quad;
+                uint32_t words[hs_m_tiles][4];
+#pragma unroll
+                for (int m = 0; m < hs_m_tiles; ++m) {
+                    hm_a_words(mixv, lowrank, m, group, kc + k_low, words[m]);
+                }
+#pragma unroll
+                for (int tile = 0; tile < hm_up_tiles; ++tile) {
+                    // `tile` is the stream: its n8 tile of this warp's columns.
+                    const int n = tile * hm_up_columns + column0 + group;
+                    const __nv_bfloat16 *b_row = b_tile + n * hm_slab_stride;
+                    const uint32_t b0 = hm_pair(b_row, k_low);
+                    const uint32_t b1 = hm_pair(b_row, k_low + 8);
+#pragma unroll
+                    for (int m = 0; m < hs_m_tiles; ++m) {
+                        hm_mma(acc[tile][m], words[m], b0, b1);
+                    }
+                }
+            }
+        }
+        // The mean over the streams, in the lane that accumulated all four of
+        // them: `acc[tile]` is stream `tile` for this warp's columns. Ascending
+        // stream order and the scalar form's own association, two adjacent
+        // columns at a time as 8 B accesses.
+#pragma unroll
+        for (int m = 0; m < hs_m_tiles; ++m) {
+            const int low_token = m * 16 + group;
+            const int high_token = low_token + 8;
+            const int column = h0 + column0 + 2 * quad;
+            float2 low_total = make_float2(0.0f, 0.0f);
+            float2 high_total = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int tile = 0; tile < hm_up_tiles; ++tile) {
+                const long g = static_cast<long>(tile) * hidden + column;
+                const __nv_bfloat162 gains =
+                    *reinterpret_cast<const __nv_bfloat162 *>(norm_weight + g);
+                const float2 gain = make_float2(
+                    1.0f + __bfloat162float(__low2bfloat16(gains)),
+                    1.0f + __bfloat162float(__high2bfloat16(gains)));
+                if (low_token < live) {
+                    const float2 raw = *reinterpret_cast<const float2 *>(
+                        hyper_input +
+                        static_cast<long>(base + low_token) * hyper + g);
+                    const float2 scale =
+                        make_float2(scales[low_token * streams + tile],
+                                    scales[low_token * streams + tile]);
+                    low_total.x += ew_sigmoid(acc[tile][m][0]) *
+                                   ((raw.x * scale.x) * gain.x);
+                    low_total.y += ew_sigmoid(acc[tile][m][1]) *
+                                   ((raw.y * scale.y) * gain.y);
+                }
+                if (high_token < live) {
+                    const float2 raw = *reinterpret_cast<const float2 *>(
+                        hyper_input +
+                        static_cast<long>(base + high_token) * hyper + g);
+                    const float2 scale =
+                        make_float2(scales[high_token * streams + tile],
+                                    scales[high_token * streams + tile]);
+                    high_total.x += ew_sigmoid(acc[tile][m][2]) *
+                                    ((raw.x * scale.x) * gain.x);
+                    high_total.y += ew_sigmoid(acc[tile][m][3]) *
+                                    ((raw.y * scale.y) * gain.y);
+                }
+            }
+            if (low_token < live) {
+                const long at =
+                    static_cast<long>(base + low_token) * hidden + column;
+                *reinterpret_cast<float2 *>(mixed + at) =
+                    make_float2(low_total.x / divisor, low_total.y / divisor);
+            }
+            if (high_token < live) {
+                const long at =
+                    static_cast<long>(base + high_token) * hidden + column;
+                *reinterpret_cast<float2 *>(mixed + at) =
+                    make_float2(high_total.x / divisor, high_total.y / divisor);
+            }
+        }
+    }
+}
+
+// The per-stream injection: four dots over the same normalised stream, one warp
+// each, in f32 — four output rows against `up`'s 10,240 is not worth a bf16
+// round, so this phase stays exact and is `hm_inject` at this arm's token
+// width. The activation is staged into the buffer `up`'s weights used, as f32.
+__device__ __forceinline__ void hs_inject(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ inject_weight,
+    float *__restrict__ injection, float *a_tile, const float *scales,
+    int base, int live, int hyper, int hidden, int streams) {
+    assert(injection != nullptr);
+    assert(live > 0);
+    assert(a_tile != nullptr);
+    assert(hyper % hm_inject_k == 0);
+
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    for (int m = 0; m < hs_tokens; m += 16) {
+        float total[16];
+#pragma unroll
+        for (int token = 0; token < 16; ++token) {
+            total[token] = 0.0f;
+        }
+        for (int kc = 0; kc < hyper; kc += hm_inject_k) {
+            __syncthreads();
+            for (int index = static_cast<int>(threadIdx.x);
+                 index < 16 * hm_inject_k; index += ew_threads) {
+                const int token = m + index / hm_inject_k;
+                const int offset = index % hm_inject_k;
+                const long column = static_cast<long>(kc) + offset;
+                const int stream = static_cast<int>(column / hidden);
+                float staged = 0.0f;
+                if (token < live) {
+                    staged =
+                        hyper_input[static_cast<long>(base + token) * hyper +
+                                    column] *
+                        scales[token * streams + stream] *
+                        (1.0f + ew_hc_weight(norm_weight[column]));
+                }
+                a_tile[index] = staged;
+            }
+            __syncthreads();
+            if (warp < streams) {
+                const __nv_bfloat16 *weights =
+                    inject_weight + static_cast<long>(warp) * hyper + kc;
+#pragma unroll
+                for (int step = 0; step < hm_inject_k / ew_warp; ++step) {
+                    const int k = step * ew_warp + lane;
+                    const float weight = ew_hc_weight(weights[k]);
+#pragma unroll
+                    for (int token = 0; token < 16; ++token) {
+                        total[token] += a_tile[token * hm_inject_k + k] * weight;
+                    }
+                }
+            }
+        }
+        if (warp < streams) {
+#pragma unroll
+            for (int token = 0; token < 16; ++token) {
+                const float reduced = ew_warp_sum(total[token]);
+                if (lane == 0 && m + token < live) {
+                    injection[static_cast<long>(base + m + token) * streams +
+                              warp] =
+                        2.0f *
+                        ew_sigmoid(reduced / static_cast<float>(streams));
+                }
+            }
+        }
+    }
+}
+
+// One block of the one-term mixer at M = 32. `-1` means "take the runtime
+// argument", exactly as `hm_block` does, so the production geometry folds and
+// every other geometry the assertions accept still runs.
+template <int HIDDEN, int STREAMS, int LOWRANK>
+__device__ __forceinline__ void hs_block(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ mix_down,
+    const __nv_bfloat16 *__restrict__ mix_up,
+    const __nv_bfloat16 *__restrict__ inject_weight, float *__restrict__ mixed,
+    float *__restrict__ injection, float *shared, int tokens, int hidden_rt,
+    int streams_rt, int lowrank_rt, float eps) {
+    assert(shared != nullptr);
+    assert(hidden_rt > 0);
+    assert(streams_rt == hm_streams);
+    assert(tokens > 0);
+    const int hidden = HIDDEN > 0 ? HIDDEN : hidden_rt;
+    const int streams = STREAMS > 0 ? STREAMS : streams_rt;
+    const int lowrank = LOWRANK > 0 ? LOWRANK : lowrank_rt;
+    assert(hidden % hm_tile_k == 0);
+    assert(hidden % hm_up_columns == 0);
+    assert(lowrank % hm_tile_k == 0);
+    assert(lowrank % hm_down_rows == 0);
+
+    const int hyper = streams * hidden;
+    const int base = static_cast<int>(blockIdx.x) * hs_tokens;
+    const int live = ew_min_int(hs_tokens, tokens - base);
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int group = lane / 4;
+    const int quad = lane % 4;
+    assert(live > 0);
+    assert(base + live <= tokens);
+    assert(hyper % hm_inject_k == 0);
+    assert(group < 8);
+
+    // The same layout as `hm_block`'s, one term shorter: `b_tile` is `down`'s
+    // weight slab or the injection's f32 activation, `a` is one staged chunk of
+    // the normalised stream, `mixv` is the low-rank vector of the 32 tokens.
+    float *const b_tile = shared;
+    float *const scales = b_tile + hm_b_rows * hm_slab_stride / 2;
+    float *const red = scales + hs_tokens * streams;
+    __nv_bfloat16 *const a =
+        reinterpret_cast<__nv_bfloat16 *>(red + ew_scratch);
+    __nv_bfloat16 *const mixv = a + hs_tokens * hm_tile_k;
+
+    // One scale per stream of each token, one warp per (token, stream) pair.
+    for (int round = 0; round < hs_tokens * streams / ew_warps; ++round) {
+        const int pair = round * ew_warps + warp;
+        const int token = pair / streams;
+        const int stream = pair % streams;
+        assert(token < hs_tokens);
+        float sum_squares = 0.0f;
+        if (token < live) {
+            const float *row = hyper_input +
+                               static_cast<long>(base + token) * hyper +
+                               static_cast<long>(stream) * hidden;
+            for (int i = lane; i < hidden; i += ew_warp) {
+                const float value = row[i];
+                sum_squares += value * value;
+            }
+        }
+        const float total = ew_warp_sum(sum_squares);
+        const float mean = total / static_cast<float>(hidden);
+        if (lane == 0) {
+            scales[token * streams + stream] = 1.0f / sqrtf(mean + eps);
+        }
+    }
+    __syncthreads();
+
+    hs_down(hyper_input, norm_weight, mix_down, a,
+            reinterpret_cast<__nv_bfloat16 *>(b_tile), mixv, scales, base,
+            live, hyper, hidden, streams, lowrank, warp, group, quad);
+    hs_up(hyper_input, norm_weight, mix_up, mixed, mixv,
+          reinterpret_cast<__nv_bfloat16 *>(b_tile), scales, base, live, hyper,
+          hidden, streams, lowrank, warp, group, quad);
+    if (inject_weight != nullptr) {
+        assert(injection != nullptr);
+        hs_inject(hyper_input, norm_weight, inject_weight, injection, b_tile,
+                  scales, base, live, hyper, hidden, streams);
+    }
+}
+
+// The one-term form of `ew_hyper_mma_bf16`: same arguments, same block size,
+// 32 tokens a block instead of 16, one bf16 term instead of two. It is selected
+// by `INFERNO_HYPER_SINGLE=1` and owes a KLD arm; see the note above.
+extern "C" __global__ void __launch_bounds__(ew_threads, 2)
+ew_hyper_mma_single_bf16(const float *__restrict__ hyper_input,
+                         const __nv_bfloat16 *__restrict__ norm_weight,
+                         const __nv_bfloat16 *__restrict__ mix_down,
+                         const __nv_bfloat16 *__restrict__ mix_up,
+                         const __nv_bfloat16 *__restrict__ inject_weight,
+                         float *__restrict__ mixed,
+                         float *__restrict__ injection, int tokens, int hidden,
+                         int streams, int lowrank, float eps) {
+    extern __shared__ float shared[];
+    assert(hidden > 0);
+    assert(streams == hm_streams);
+    assert(tokens > 0);
+    if (hidden == hm_prod_hidden && streams == hm_prod_streams &&
+        lowrank == hm_prod_lowrank) {
+        hs_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank>(
+            hyper_input, norm_weight, mix_down, mix_up, inject_weight, mixed,
+            injection, shared, tokens, hidden, streams, lowrank, eps);
+    } else {
+        hs_block<-1, -1, -1>(hyper_input, norm_weight, mix_down, mix_up,
+                             inject_weight, mixed, injection, shared, tokens,
+                             hidden, streams, lowrank, eps);
+    }
+}
+
 // The decode split of `ew_hyper_mix_bf16`, one kernel per phase. The fused
 // kernel is one block per token, so a single-token step streams the mix
 // weights (two 6.55 MB matrices) through one SM; at the production shape that
