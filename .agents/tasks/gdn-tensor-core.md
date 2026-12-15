@@ -218,8 +218,62 @@ The gate's own engine run is a second, independent speed datum: **616 → 595 s 
 -3.4 %**, on 100 chunks of T=512. That is larger than the -2.5 % a rank-0 projection from the
 bench gives (`DEVICE-REGIONS.md` §1: rank 0's scan 579.0 ms × 29.812/44.452 = 388.3 ms, i.e.
 -190.7 ms of a 7,713 ms wall at leverage 1.0), because at T=512 the MoE pays more per token and
-GDN is therefore a larger share of the forward. **Both are consistent; neither is the four-card
-wall at chunk 16,384, which was not run for this arm.**
+GDN is therefore a larger share of the forward. **Both are consistent; the four-card wall at chunk
+16,384 has since been run and is §2e: -268.1 ms = -3.594 %.**
+
+## 2e. The wall, measured (2026-12-15 01:44–02:09, exclusive lock, box idle, load 1.18 / 1.11 / 1.31
+at the control and 1.30 / 1.71 / 1.70 at the arm, buff/cache 58 GB both, `forward: median` printed
+for both, `outcome=reported`, fingerprint unchanged inside each run, 0 dropped launches)
+
+The measurement §3b and `DEVICE-REGIONS.md` §1 both deferred, at the shipped shape and with its own
+control (`WALL_SAMPLES=6 WALL_WARMUP=12 INFERNO_MICRO_BATCH=4096 INFERNO_LAYER_COST=1
+INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=13 INFERNO_EVICT_POLICY=mass`, chunk 16,384 / walk
+4,096 / context 262,144 / past 49,152 / split `17/11/9/11`, one process an arm, only
+`INFERNO_GDN_MMA` differing):
+
+```
+tools/gpu-lock.sh env WALL_SAMPLES=6 ... INFERNO_EVICT_POLICY=mass [INFERNO_GDN_MMA=tensor] \
+  tools/longwall.sh gdn-tensor-{control,wall}
+```
+
+| arm | wall median | p10 / p90 | t/s at chunk 16,384 |
+|---|---:|---|---:|
+| control (`ffma`, shipped) | **7,458.987 ms** | 7,454.535 / 7,466.145 | 2,197 |
+| **`tensor`** | **7,190.918 ms** | 7,184.836 / 7,196.341 | **2,278** |
+| delta | **-268.069 ms = -3.594 %** | no p10/p90 overlap | +3.7 % |
+
+**The control is this tree's shipped wall, and that had to be established before the delta means
+anything.** It reproduces `DEVICE-REGIONS.md`'s recorded **7,459.127** to 0.14 ms (0.002 %), with two
+instrument variables that run did not have (`INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=13`, which
+puts the event-pair attribution on recorded forward #14 — the second timed sample — instead of on the
+cold first forward, whose half-shape table the hypershape log shows). The instrument is therefore
+free at this shape, and the 3.29 % between 7,458.987 and the older **7,713.065** is the hyper-read
+geometry change, not this environment.
+
+**The GDN family and the scan, per rank** (device ms, one recorded forward, launch counts identical
+in both arms so the delta is arithmetic and not a shape change):
+
+| rank | GDN family ctl | arm | Δ | `gdn_prefill` ctl | `gdn_prefill_mma` | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 1,291.1 | 1,100.9 | -190.2 | **579.0** | **389.3** | **-189.8 (-32.8 %)** |
+| 1 | 763.4 | 653.7 | -109.7 | 340.3 | 229.5 | -110.7 (-32.5 %) |
+| 2 | 693.1 | 592.8 | -100.3 | 309.9 | 209.1 | -100.8 (-32.5 %) |
+| 3 | 789.9 | 673.1 | -116.7 | 352.2 | 237.1 | -115.1 (-32.7 %) |
+| **Σ** | **3,537.5** | **3,020.4** | **-517.0 (-14.6 %)** | **1,581.4** | **1,065.0** | **-516.4 (-32.65 %)** |
+
+The control's scan reproduces `DEVICE-REGIONS.md` §1's 579.0 / 339.7 / 308.2 / 351.1 within 0.5 %,
+and the per-rank -32.5 to -32.8 % is the isolated bench's **-32.9 %** (§2d) confirmed at engine scale
+with the same 52 launches on rank 0. Nothing in the family other than the scan moved: the projections
+are 517.6 → 517.2 ms on rank 0, i.e. flat.
+
+**Why the wall took 268 ms when the record predicted 190.** The prediction was `rank 0's scan ×
+29.812/44.452 = -190.7 ms at leverage 1.0`, and its premise is wrong: rank 0 is not the max rank
+here, rank 3 is (7,429.5 ms against rank 0's 5,048.7). The wall follows the max stage, and that
+stage took **-270.1 ms** (7,429.5 → 7,159.4): compute **-111.0 ms** (its own scan -115.1) plus
+the hop **wait** 4,072.2 → 3,913.2 = **-159.0 ms**, because the three stages upstream of it are
+faster, so the last stage waits less. The single-rank figure was a lower bound missing the wait term
+- the arm removed work from the term that sets the makespan (`max`, rule 38), and the pipeline
+carried the rest of the saving to the last stage for free.
 
 ## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
 
