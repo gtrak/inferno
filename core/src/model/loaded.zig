@@ -6983,6 +6983,7 @@ pub const Model = struct {
             &provider.oracle_weights,
             &provider.oracle_scratch,
             &provider.oracle_config,
+            self.routerOperand(layer, tokens),
         );
         self.exec_model.runLoadedMoe(layer, tokens, provider.interfaceStaged()) catch |err|
             {
@@ -9059,12 +9060,14 @@ pub const Model = struct {
         defer moe_scratch.deinit(allocator);
         // The reference route on the device's input: the same route the
         // combine's weights name, and the set the per-phase MoE oracle reads.
+        const operand = self.routerOperand(report.layer, tokens);
         ref_moe.forward_route(
             arena.moe_input,
             tokens,
             &widened.weights.moe,
             &moe_scratch,
             &config,
+            operand,
         );
         var selected = try self.selectedUnion(ids, arena, widened);
         defer selected.deinit(allocator);
@@ -9081,6 +9084,7 @@ pub const Model = struct {
             &widened.weights.moe,
             &moe_scratch,
             &config,
+            operand,
         );
         // The device's route and the reference's must agree on this input; a
         // disagreement would make the per-phase compare read a different
@@ -9324,12 +9328,17 @@ pub const Model = struct {
         // reference layer will compute for itself.
         var scratch = try ref_moe.Scratch.init(allocator, &config);
         defer scratch.deinit(allocator);
+        // Both reference routes stay f32 on purpose: the device's own route is
+        // already in `flat`, and a superset that carries the f32 route too
+        // covers a device that rounds its router activation as well as one that
+        // does not. A missing expert here is a read of an empty slot.
         ref_moe.forward_route(
             arena.moe_input,
             tokens,
             &widened.weights.moe,
             &scratch,
             &config,
+            .f32,
         );
         for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
             count = addDistinct(flat, count, expert);
@@ -9341,6 +9350,7 @@ pub const Model = struct {
             &widened.weights.moe,
             &scratch,
             &config,
+            .f32,
         );
         for (scratch.topk_indices[0 .. ids.len * top_k]) |expert| {
             count = addDistinct(flat, count, expert);
@@ -9778,6 +9788,29 @@ pub const Model = struct {
 
     /// The router's fp32 oracle: `ref/moe.forward_route` over the router's own
     /// bf16 bytes widened, fed the same residual the kernel read.
+    /// The precision the device's router multiplies at on this layer and token
+    /// count, which is the precision the router oracle multiplies at too.
+    ///
+    /// The loaded forward's router is a bf16 tensor-core tile on a prefill
+    /// (`exec.Model.routerRunsBf16`), so its activation is rounded once before
+    /// the product. An oracle that kept the whole f32 row would pick a
+    /// different top-k on the rows where that rounding moves the order, and
+    /// every route comparison against the device - `RouteDisagreement`, the
+    /// layer-total route check - would report the device's chosen precision as
+    /// a bug. `.f32` is the FFMA path and leaves this oracle exactly as it was.
+    fn routerOperand(
+        self: *const Model,
+        layer: u32,
+        tokens: u32,
+    ) ref_moe.RouterOperand {
+        assert(tokens > 0);
+        assert(layer < self.exec_model.plan.layer_count);
+
+        const bound = self.exec_model.loaded.layer(layer) orelse return .f32;
+        const router = bound.findKind(.router) orelse return .f32;
+        return if (exec.Model.routerRunsBf16(router, tokens)) .bf16 else .f32;
+    }
+
     fn routerOracle(
         self: *Model,
         tokens: u32,
@@ -9820,7 +9853,14 @@ pub const Model = struct {
         var scratch = ref_moe.Scratch.init(allocator, &config) catch
             return BindError.OutOfMemory;
         defer scratch.deinit(allocator);
-        ref_moe.forward_route(input, tokens, &weights, &scratch, &config);
+        ref_moe.forward_route(
+            input,
+            tokens,
+            &weights,
+            &scratch,
+            &config,
+            self.routerOperand(0, tokens),
+        );
         const logits = allocator.alloc(f32, @as(usize, tokens) * experts) catch
             return BindError.OutOfMemory;
         errdefer allocator.free(logits);

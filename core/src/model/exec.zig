@@ -5070,14 +5070,40 @@ pub const Model = struct {
     /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
     /// arithmetic the step needs, so no decode arm is owed.
     fn routerHmmaEnabled() bool {
-        // **Off by default until the oracle matches this precision.** With the
-        // flag on, `real_layers` fails `RouteDisagreement` (the bf16 logits pick
-        // a different top-10 on some rows than the f32 oracle the test compares
-        // against), before the ledger's pre-existing tier red. Green on both
-        // other gates: KLD 0.05491 -> 0.05456, wall 6,096.488 -> 5,997.545 ms
-        // (-98.9 ms = -1.62 %). `INFERNO_ROUTER_HMMA=1` selects it.
-        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return false;
+        // `INFERNO_ROUTER_HMMA=0` selects the FFMA arm. The oracle rounds its
+        // own router activation on the same branch (`ref_moe.RouterOperand`,
+        // asked through `routerRunsBf16`), so the device's route and the
+        // oracle's are compared at one precision: `real_layers`'
+        // `RouteDisagreement` is a finding about the kernels, not about the
+        // rounding this tile deliberately takes.
+        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
+    /// Whether a **prefilling** router (`tokens > 1`) whose bound matrix is
+    /// `router` multiplies a bf16-rounded activation - the branch `loadedRouter`
+    /// takes, asked here so the oracle can ask it too.
+    ///
+    /// Decode is never on this path: `loadedRouter` keeps the one-row kernel
+    /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
+    /// arithmetic the step needs. A router that is not bound bf16 (or not bound
+    /// at all) also answers false, because the tile reads the checkpoint's own
+    /// bf16 rows.
+    pub fn routerRunsBf16(router: Weight, tokens: u32) bool {
+        assert(tokens > 0);
+        assert(router.rows() > 0);
+
+        if (tokens == 1) {
+            return false;
+        } else {
+            assert(tokens > 1);
+        }
+        if (!routerHmmaEnabled()) {
+            return false;
+        } else {
+            assert(routerHmmaEnabled());
+        }
+        return std.meta.activeTag(router) == .bf16;
     }
 
     /// The MoE block's router logits on a loaded layer (the shared-expert and
@@ -5103,7 +5129,7 @@ pub const Model = struct {
                 &self.state.moe_logits,
                 1.0,
             );
-        } else if (routerHmmaEnabled() and std.meta.activeTag(router) == .bf16) {
+        } else if (routerRunsBf16(router, tokens)) {
             // The bf16 tile's operand is the checkpoint's own weight rows, and
             // the activation is the residual stream rounded once - the cast the
             // linear-attention and indexed blocks already take at their own

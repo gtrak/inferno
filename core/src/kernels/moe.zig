@@ -4713,7 +4713,7 @@ test "the router matches the oracle on random and tied logits" {
         try downloadSlice(&harness.stream, weights, &stage.router_weights);
 
         var router = routeWeights(fixture.gate);
-        ref_moe.forward_route(fixture.x_f32, tokens, &router, &scratch, &config);
+        ref_moe.forward_route(fixture.x_f32, tokens, &router, &scratch, &config, .f32);
 
         var worst_relative: f64 = 0;
         for (0..@as(usize, tokens) * top_k_total) |index| {
@@ -4796,7 +4796,7 @@ test "the router matches the oracle on random and tied logits" {
     defer allocator.free(logits);
     try downloadSlice(&harness.stream, logits, &stage.logits);
     var router = routeWeights(fixture.gate);
-    ref_moe.forward_route(fixture.x_f32, tokens, &router, &scratch, &config);
+    ref_moe.forward_route(fixture.x_f32, tokens, &router, &scratch, &config, .f32);
     const logit_comparison = compareOutput(
         logits[0 .. @as(usize, tokens) * stage.n_padded],
         scratch.router_logits[0 .. @as(usize, tokens) * experts_total],
@@ -5207,6 +5207,7 @@ const Session = struct {
             &router,
             &session.scratch,
             &session.config,
+            .f32,
         );
         var worst: f64 = 0;
         for (0..@as(usize, tokens) * top_k_total) |index| {
@@ -5335,6 +5336,7 @@ const Session = struct {
             &original_weights,
             &session.scratch,
             &session.config,
+            .f32,
         );
         ref_moe.forward_experts(
             session.fixture.x_f32,
@@ -5473,6 +5475,7 @@ const Session = struct {
             &weights,
             &session.scratch,
             &session.config,
+            .f32,
         );
         ref_moe.forward_experts(
             session.fixture.x_f32,

@@ -17,6 +17,19 @@ const assert = std.debug.assert;
 /// Most experts any layer may have (the real checkpoint uses 512).
 pub const experts_max: u32 = 512;
 
+/// The precision the router's **activation** is rounded to before its product.
+///
+/// The fixture router multiplies the residual stream whole (`f32`), which is the
+/// FFMA path (`moe_dense_f32_gemm`). The real checkpoint's prefill router runs
+/// `moe_router_logits` (`bf16_gemm_tile<1>`) instead: its weights are the
+/// checkpoint's own bf16 rows and its activation goes through
+/// `model_cast_f32_bf16`, i.e. one round-to-nearest-even to bf16. An oracle that
+/// compares **routes** against that device has to multiply the same operand, or
+/// the first difference it reports is the precision the device deliberately
+/// chose and not a bug - `INFERNO_ROUTER_HMMA` reproduced exactly that, a top-10
+/// disagreement on rows whose logits differ by 1e-3.
+pub const RouterOperand = enum { f32, bf16 };
+
 /// Weights of one sparse MoE block.
 pub const Weights = struct {
     /// `mlp.gate.weight`, `[num_experts, hidden]`.
@@ -40,6 +53,9 @@ pub const Weights = struct {
 /// Per-token buffers for one block.
 pub const Scratch = struct {
     router_logits: []f32,
+    /// The router's activation under `RouterOperand.bf16`, so the rounding does
+    /// not have to touch the caller's input. Untouched on the `f32` path.
+    router_input: []f32,
     probs: []f32,
     topk_values: []f32,
     topk_indices: []u32,
@@ -74,6 +90,8 @@ pub const Scratch = struct {
 
         const router_logits = try allocator.alloc(f32, tokens * experts);
         errdefer allocator.free(router_logits);
+        const router_input = try allocator.alloc(f32, tokens * hidden);
+        errdefer allocator.free(router_input);
         const probs = try allocator.alloc(f32, tokens * experts);
         errdefer allocator.free(probs);
         const topk_values = try allocator.alloc(f32, tokens * top_k);
@@ -97,6 +115,7 @@ pub const Scratch = struct {
 
         return .{
             .router_logits = router_logits,
+            .router_input = router_input,
             .probs = probs,
             .topk_values = topk_values,
             .topk_indices = topk_indices,
@@ -128,6 +147,7 @@ pub const Scratch = struct {
         allocator.free(self.topk_indices);
         allocator.free(self.topk_values);
         allocator.free(self.probs);
+        allocator.free(self.router_input);
         allocator.free(self.router_logits);
     }
 };
@@ -140,12 +160,13 @@ pub fn forward(
     weights: *const Weights,
     scratch: *Scratch,
     config: *const fixtures.RefConfig,
+    operand: RouterOperand,
 ) void {
     assert(tokens > 0);
     assert(input.len == tokens * config.hidden_size);
     assert(output.len == tokens * config.hidden_size);
 
-    forward_route(input, tokens, weights, scratch, config);
+    forward_route(input, tokens, weights, scratch, config, operand);
     forward_experts(input, tokens, weights, scratch, config);
     forward_shared(input, tokens, weights, scratch, config);
     const hidden: usize = config.hidden_size;
@@ -156,21 +177,38 @@ pub fn forward(
 }
 
 /// Softmaxes the router logits and keeps the top-k probabilities.
+///
+/// `operand` is the precision the device rounds the activation to before this
+/// product; `.f32` multiplies the input whole.
 pub fn forward_route(
     input: []const f32,
     tokens: u32,
     weights: *const Weights,
     scratch: *Scratch,
     config: *const fixtures.RefConfig,
+    operand: RouterOperand,
 ) void {
     assert(tokens > 0);
     assert(weights.router.len == config.num_experts * config.hidden_size);
+    assert(input.len >= tokens * config.hidden_size);
+    assert(scratch.router_input.len >= tokens * config.hidden_size);
 
     const experts: usize = config.num_experts;
     const top_k: usize = config.num_experts_per_tok;
+    const activation_count: usize = tokens * config.hidden_size;
+    const activation: []const f32 = switch (operand) {
+        .f32 => input,
+        .bf16 => rounded: {
+            const buffer = scratch.router_input[0..activation_count];
+            for (buffer, input[0..activation_count]) |*value, source| {
+                value.* = ops.round_bf16(source);
+            }
+            break :rounded buffer;
+        },
+    };
 
     ops.matmul(
-        input,
+        activation,
         weights.router,
         scratch.router_logits[0 .. tokens * experts],
         .{
@@ -421,7 +459,7 @@ test "the router renormalises its top-k probabilities" {
     var input: [128]f32 = [_]f32{0.0} ** 128;
     input[0] = 3.0;
     input[1] = 1.0;
-    forward_route(&input, 1, &weights, &scratch, &config);
+    forward_route(&input, 1, &weights, &scratch, &config, .f32);
     try std.testing.expectEqual(@as(u32, 0), scratch.topk_indices[0]);
     try std.testing.expectEqual(@as(u32, 1), scratch.topk_indices[1]);
     const values = scratch.topk_values[0..2];
@@ -431,6 +469,44 @@ test "the router renormalises its top-k probabilities" {
         1e-6,
     );
     try std.testing.expect(values[0] > values[1]);
+}
+
+test "the bf16 router operand rounds the activation once" {
+    const config = try fixtures.load_config(std.testing.allocator);
+    var scratch = try Scratch.init(std.testing.allocator, &config);
+    defer scratch.deinit(std.testing.allocator);
+
+    var router: [4 * 128]f32 = [_]f32{0.0} ** (4 * 128);
+    // Expert e reads hidden dim e only, so the two logits are the two inputs.
+    for (0..4) |e| {
+        router[e * 128 + e] = 1.0;
+    }
+    var weights = empty_weights();
+    weights.router = &router;
+    // 1.0 is bf16-exact and 1.0 + 2^-10 is not: the second is a quarter of a
+    // bf16 step below the midpoint, so rounding sends it to 1.0 and the two
+    // experts tie, which `topk_descending` resolves towards the lower index.
+    var input: [128]f32 = [_]f32{0.0} ** 128;
+    input[0] = 1.0;
+    input[1] = 1.0 + 0x1p-10;
+    forward_route(&input, 1, &weights, &scratch, &config, .f32);
+    try std.testing.expectEqual(@as(u32, 1), scratch.topk_indices[0]);
+    try std.testing.expectEqual(@as(u32, 0), scratch.topk_indices[1]);
+    // The rounded path ties, so expert 0 comes first; the caller's input is the
+    // buffer the rounding must not touch.
+    forward_route(&input, 1, &weights, &scratch, &config, .bf16);
+    try std.testing.expectEqual(@as(u32, 0), scratch.topk_indices[0]);
+    try std.testing.expectEqual(@as(u32, 1), scratch.topk_indices[1]);
+    try std.testing.expectEqual(@as(f32, 1.0 + 0x1p-10), input[1]);
+    // On an input that is already bf16-exact the two operands are one route,
+    // which is the equivalence `kernels/moe.zig`'s router gate reads.
+    var exact: [128]f32 = [_]f32{0.0} ** 128;
+    exact[0] = 1.0;
+    exact[1] = 2.0;
+    forward_route(&exact, 1, &weights, &scratch, &config, .f32);
+    const whole = scratch.topk_indices[0..2].*;
+    forward_route(&exact, 1, &weights, &scratch, &config, .bf16);
+    try std.testing.expectEqual(whole, scratch.topk_indices[0..2].*);
 }
 
 /// All-null weight set, so a test can fill in only what it exercises.
