@@ -51,6 +51,38 @@
 // tile and the UT matrix all scale with it - which reassociates the solve and is
 // a KLD arm, not a structural one.
 //
+// # Result: the shared-memory bank pads are flat, so conflicts are not the limiter (2026-12-15)
+//
+// The tensor form's own `ncu` pass counts **642.9e6 redundant shared wavefronts** on
+// loads (61.3e6 on stores) against 1,487.9e6 shared wavefronts, i.e. the operand
+// reads of the three `m16n8k16` stages take 1.9x the wavefronts they need. The
+// fragment pattern is `stride * row + column` with eight rows and four columns two
+// floats apart inside a warp, so `vnew_stride = v_cols + 1` (65) puts those 32 lanes
+// on 14 of the 32 banks, `ut_stride = 64` puts the `row_out` stores on 4, and
+// `state_stride = 65` is the same arithmetic as `vnew`.
+//
+// Repadding them is **flat**, so the conflicts are costing latency the warps are
+// already hiding and not throughput. `tools/bench/gdn_prefill_shape.cu` with
+// `prefill_vnew_pad` / `prefill_ut_pad` patched into `gdn.cu`'s body (20 iterations,
+// `--tokens 16384`, exclusive lock, one build an arm):
+//
+// | arm | shared B | `gdn_prefill_mma` | vs ship |
+// |---|---:|---:|---:|
+// | ship (`vnew +1`, `ut +0`) | 100,608 | **29.842** | - |
+// | `vnew +2` (stride 66) | 100,864 | 29.825 | -0.06 % |
+// | `vnew +4` (stride 68, conflict-free by hand) | 101,376 | 29.825 | -0.06 % |
+// | `ut +2` (stride 66) | 101,120 | 30.110 | **+0.90 %** |
+//
+// The three strides cannot all be padded anyway: 101,376 B is the per-block
+// dynamic limit and the shipped kernel already asks 100,608, so only 768 B (192
+// floats) is free - exactly `vnew +4`. A 768 B arm that buys 0.06 % closes the
+// "the state update's operand layout is the next arm" reading of the tensor-form
+// lane. The counters say why: the tensor form is **instruction-issue bound**, not
+// shared-bandwidth bound - 4.875e9 instructions at 0.38 issue per scheduler-cycle,
+// with `smsp__average_warps_issue_stalled_short_scoreboard` 2.33 of 9.31 cycles,
+// `mio_throttle` 1.33, `math_pipe_throttle` 1.16, and the pipe split ALU 1,646e6 /
+// FMA 1,378e6 / LSU 834e6 / XU 388e6 / tensor 94e6.
+//
 // The launch geometry, the shared-memory formula and the head sizes are
 // `core/src/kernels/gdn.zig`'s, repeated here because a bench that asks the engine
 // for them would need the engine.
