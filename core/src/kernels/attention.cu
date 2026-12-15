@@ -1745,7 +1745,8 @@ extern "C" __global__ void indexer_group_topk(
 /// the remaining digits run over that buffer, and the sort is one warp's register
 /// network. The eight-digit radix is kept as the fallback for a boundary group
 /// that does not fit (`compact_capacity`), which on the recorded rows is none.
-extern "C" __global__ void indexer_group_topk_compact(
+extern "C" __global__ void __launch_bounds__(compact_threads, 1)
+indexer_group_topk_compact(
     const float* scores,
     const int* positions,
     unsigned long long* partial,
