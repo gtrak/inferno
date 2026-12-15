@@ -295,6 +295,13 @@ pub fn launchSigmoidMul(
     );
 }
 
+/// Row groups one `model_gdn_prepare` block holds, and the threads a row group
+/// has. The row group is the shipped kernel's per-row geometry (`glue.cu`'s
+/// `prepare_rows_per_block` / `prepare_threads_per_row`); the width bound is the
+/// model's 128, so one value a thread and the per-row reduction tree unchanged.
+const gdn_prepare_rows_per_block: u32 = 4;
+const gdn_prepare_threads_per_row: u32 = 128;
+
 /// Launches `model_gdn_prepare`.
 pub fn launchGdnPrepare(
     kernels: *const Kernels,
@@ -321,6 +328,8 @@ pub fn launchGdnPrepare(
     assert(k_head > 0);
     assert(v_head > 0);
     assert(eps > 0);
+    assert(k_head <= gdn_prepare_threads_per_row);
+    assert(v_head <= gdn_prepare_threads_per_row);
 
     var conv = conv_out;
     var q = query;
@@ -340,9 +349,10 @@ pub fn launchGdnPrepare(
         @ptrCast(&scale),       @ptrCast(&epsilon),
     };
     const rows = tokens * (2 * k_heads + v_heads);
+    const blocks = (rows + gdn_prepare_rows_per_block - 1) / gdn_prepare_rows_per_block;
     try kernels.gdn_prepare.launch(
-        .{ rows, 1, 1 },
-        .{ glue_threads, 1, 1 },
+        .{ blocks, 1, 1 },
+        .{ gdn_prepare_rows_per_block * gdn_prepare_threads_per_row, 1, 1 },
         0,
         stream,
         arguments[0..],

@@ -23,6 +23,15 @@ namespace {
 constexpr int glue_threads = 256;
 constexpr int glue_warp = 32;
 
+// `model_gdn_prepare`'s block: `prepare_rows_per_block` row groups of
+// `prepare_threads_per_row` threads. The row width is `k_head` or `v_head`, both
+// of them bounded by the model's 128, so a group is one value a thread and the
+// head family's `head_dim_max` is exactly this number
+// (`glue.zig`'s `launchGdnPrepare` asserts the widths against it).
+constexpr int prepare_threads_per_row = 128;
+constexpr int prepare_rows_per_block = 4;
+constexpr int prepare_threads = prepare_threads_per_row * prepare_rows_per_block;
+
 __device__ __forceinline__ float glue_sigmoid(float value) {
     return 1.0f / (1.0f + expf(-value));
 }
@@ -154,20 +163,35 @@ model_sigmoid_mul(const float *__restrict__ values,
 // Gated DeltaNet preprocessing: split the token-major conv output into q/k/v,
 // l2-normalise q and k, scale q by `q_scale`, and cast v to f32.
 //
-// One block per output row. Row `t * k_heads + h` is a query head,
-// `tokens * k_heads + t * k_heads + h` a key head, and the tail a value head,
-// which mirrors `ref/gdn.zig`'s `forward_split`/`load_head` pair.
-extern "C" __global__ void __launch_bounds__(glue_threads)
+// One **row group** of `prepare_threads_per_row` threads per output row and
+// `prepare_rows_per_block` row groups per block. Row `t * k_heads + h` is a
+// query head, `tokens * k_heads + t * k_heads + h` a key head, and the tail a
+// value head, which mirrors `ref/gdn.zig`'s `forward_split`/`load_head` pair.
+//
+// The per-row geometry is the shipped one and is what keeps the output
+// byte-identical: a row of at most `prepare_threads_per_row` values has one
+// value a thread, so the sum of squares is the same tree - a butterfly inside
+// each of the row's four warps, then one thread adding those four partials in
+// ascending order - and the four zero partials the old 8-entry scratch summed
+// are no-ops on a non-negative sum. What changes is the block: at the
+// production 128-wide head the old launch ran 256 threads a row and half of
+// them had no element, so it issued twice the warps it needed and launched
+// `tokens * (2 * k_heads + v_heads)` blocks - 327,680 of them at 4,096 tokens,
+// each 768 B of traffic and two barriers.
+extern "C" __global__ void __launch_bounds__(prepare_threads)
 model_gdn_prepare(const __nv_bfloat16 *__restrict__ conv_out,
                   float *__restrict__ query, float *__restrict__ key,
                   float *__restrict__ value, int tokens, int k_heads,
                   int v_heads, int k_head, int v_head, float q_scale,
                   float eps) {
-    __shared__ float partial[glue_threads / glue_warp];
-    __shared__ float norm;
+    __shared__ float partial[prepare_rows_per_block][prepare_threads_per_row / glue_warp];
+    __shared__ float norm[prepare_rows_per_block];
     const int k_rows = tokens * k_heads;
-    const int row = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
+    const int total_rows = 2 * k_rows + tokens * v_heads;
+    const int group = static_cast<int>(threadIdx.x) / prepare_threads_per_row;
+    const int tid = static_cast<int>(threadIdx.x) - group * prepare_threads_per_row;
+    const int row = static_cast<int>(blockIdx.x) * prepare_rows_per_block + group;
+    const bool live = row < total_rows;
     const int key_dim = k_heads * k_head;
     const int value_dim = v_heads * v_head;
     const int conv_dim = 2 * key_dim + value_dim;
@@ -180,7 +204,10 @@ model_gdn_prepare(const __nv_bfloat16 *__restrict__ conv_out,
     // Only the query is scaled by `1/sqrt(k_head)`; the reference l2-normalises
     // the key without it (`ref/gdn.zig`'s `load_head`).
     float scale = 1.0f;
-    if (row < k_rows) {
+    if (!live) {
+        // A short final block: the group contributes nothing and must not read
+        // its own `norm` slot, which no group wrote.
+    } else if (row < k_rows) {
         token = row / k_heads;
         head = row % k_heads;
         source = conv_out + static_cast<long long>(token) * conv_dim +
@@ -210,8 +237,8 @@ model_gdn_prepare(const __nv_bfloat16 *__restrict__ conv_out,
     }
 
     float squares = 0.0f;
-    if (normalise) {
-        for (int column = tid; column < width; column += glue_threads) {
+    if (live && normalise) {
+        for (int column = tid; column < width; column += prepare_threads_per_row) {
             const float item = __bfloat162float(source[column]);
             squares += item * item;
         }
@@ -219,22 +246,28 @@ model_gdn_prepare(const __nv_bfloat16 *__restrict__ conv_out,
             squares += __shfl_down_sync(0xffffffffu, squares, offset);
         }
         if (tid % glue_warp == 0) {
-            partial[tid / glue_warp] = squares;
+            partial[group][tid / glue_warp] = squares;
         }
-        __syncthreads();
-        if (tid == 0) {
-            float total = 0.0f;
-            for (int warp = 0; warp < glue_threads / glue_warp; ++warp) {
-                total += partial[warp];
-            }
-            norm = rsqrtf(total + eps);
-        }
-        __syncthreads();
     }
+    // Both barriers are outside every predicate: a block can hold a query row
+    // and a value row (only the class boundaries' divisibility by
+    // `prepare_rows_per_block` decides) and the value rows must not skip them.
+    __syncthreads();
+    if (live && normalise && tid == 0) {
+        float total = 0.0f;
+        for (int warp = 0; warp < prepare_threads_per_row / glue_warp; ++warp) {
+            total += partial[group][warp];
+        }
+        norm[group] = rsqrtf(total + eps);
+    }
+    __syncthreads();
 
-    for (int column = tid; column < width; column += glue_threads) {
-        const float item = __bfloat162float(source[column]);
-        destination[column] = normalise ? item * norm * scale : item;
+    if (live) {
+        const float row_norm = normalise ? norm[group] : 0.0f;
+        for (int column = tid; column < width; column += prepare_threads_per_row) {
+            const float item = __bfloat162float(source[column]);
+            destination[column] = normalise ? item * row_norm * scale : item;
+        }
     }
 }
 
