@@ -100,6 +100,20 @@ gathered rows a layer-slice against 4,096 distinct ones, **10×**.
 
 ### (a) Quantise the token rows once, gather the fragment per entry — **2.6×, byte-identical**
 
+**STATUS 08:10, and it is not green.** `moe_gather_frag` is in `moe.cu`, its
+launcher and identity test in `moe.zig`, the token plane (`moe_token_frag`,
+`moe_token_scale`, `moe_token_rows`) in the arena and the state, and the flag
+(`INFERNO_MOE_TOKEN_FRAG`, default off) wires the once-a-slice pass and the
+per-entry gather in `exec.zig`. The tree builds and `zig build test-moe` is
+**21/23 with 1 skipped and 1 failed — the failure is this lane's identity test:
+5,039 of 51,200 words differ.** The first run of it caught a real addressing
+defect in the gather (a register offset scaled by `omma_a_words` where it is a
+word offset); that is fixed and the count fell from 30,720, so the remaining
+5,039 is a second, narrower disagreement. `tools/bench/moe_gather_check.cu`
+decodes it to `(row tile, k window, lane, reg) -> (row, k_block)` in one run and
+had not run when the box was taken. **Do not enable the flag until that test is
+0 of 51,200.**
+
 At the start of each layer-slice, quantise the slice's 4,096 token rows into a **token-major**
 fragment (`moe_quantize_gathered_f32` with an identity row index — no new quantiser at all, 256
 tiles, **140.3 µs**). Then each group's launch becomes a **fragment gather**: an 8 B word-pair copy
@@ -138,13 +152,52 @@ of Σ, ≈ −162 ms of wall, −2.7 %, and the launch count falls 5,189 → 192
 trades a certain 3.6 µs tail for an unpriced 4× on the pair's binding resource, and this lane's
 price list does not contain a measurement of that.
 
+## 5b. (b) is refuted, with its counter: bit-identical and **+10.2 %**
+
+Built as `moe_grouped_gemm_inplace_pair_rows` (the same body with the A operand
+addressed through `row_index` into the token-major plane) and priced against the
+shipped pair at the engine's entry shape — 10 experts x 140 rows = 50 blocks,
+1,440 rows, terms 2, `tools/bench/moe_pair_a_index.cu`, whole box locked, 7 x 50
+median. The pass/fail was written down before the arm: **(b)'s quantiser saving
+of 299.8 ms of Σ beats (a)'s 213 ms only while the pair's rise stays under 87 ms
+of Σ = 6.1 %.**
+
+| | shipped | rows-indexed | |
+|---|---:|---:|---|
+| pair, ms | **0.2028** | **0.2235** | **+10.2 %** — **FAIL** |
+| product: words / scale bytes differing | — | **0 of 230,400 / 0 of 57,600** | the re-index is exactly right |
+| `l1tex__t_sectors_pipe_lsu_mem_global_op_ld` | 8,009,000 | 12,765,000 | **+59 %** |
+| `lts__t_tag_requests` | 5,918,512 | 7,604,968 | **+28.5 %** |
+| `lts__throughput` (% of peak) | 70.46 | **83.86** | the binding resource |
+| `sm__pipe_tensor_cycles_active` (% of peak) | 22.61 | 20.83 | the MMA is not the cost |
+
+So the mechanism works and cannot be afforded: the A operand's own layout gives a
+lane sixteen bytes spanning rows `j` and `j + 8`, which in a token-major plane are
+two unrelated tokens, and the four scattered word reads put **a third of the tag
+pipe back** on the one kernel the ledger had just rescued from it (88.1 -> 68.1 %
+on the x8 scale-group fix). Not rescued with a second variant.
+
+Calibration, which is what makes the row credible: the shipped arm's 8,009,000
+sectors reproduce `5cea614`'s recorded post-fix 8,009,000 exactly, so this bench
+is the engine's shape and not a harness of its own.
+
+**The variant's source was lost, and that is a finding about this night's tree
+policy rather than about the kernel.** At 07:01 a concurrent `git` operation in
+the main tree (a split-lane wall arm and a `lane-gate.sh` were running; a router
+lane held an uncommitted `exec.zig` diff) removed the `moe.cu` edits — the gather
+kernel and the pair-rows variant — while this lane was reverting a temporary
+stash of its own two files so the other lanes' gate could build. It was not
+rebuildable in place: reinstating it would have broken the other lanes' gate a
+second time. What is left is the measurement above, the bench that produced it
+(`tools/gpu-lock.sh /tmp/moe-pair-a-index`), and the addressing rule, which is
+`moe_gather_frag`'s in reverse. **Nothing here should be rebuilt**: the row is
+closed as measured-and-refuted, not as unmeasured.
+
 ## 6. What this lane did not do
 
 - **No engine change.** Nothing is behind a flag and no wall is quoted: the shipped wall stands at
   **6,097.499 ms** and this lane did not move it.
-- **Not measured: the pair with token-major A addressing** (§5b). The instrument it needs is an arm
-  in `tools/bench/moe_routed_entry.cu` carrying the modified `load_a_fragment` at the engine's
-  54.4-block shape with `ncu` on `lts__t_tag_requests`.
+- **Measured and refuted: the pair with token-major A addressing** (§5b, +10.2 % with its counter).
 - **Not measured: a coalesced fragment gather** (§5a's second 10–15 %).
 - **Not re-opened**, per the brief: the `down` stage's variant gate (`moe.zig:6493`), the pair's
   scale grouping (`prefetch_scale_group`, `moe.cu:1066`), `moe_slots` narrowing.
@@ -161,3 +214,5 @@ price list does not contain a measurement of that.
 | the engine's per-launch figures | `DEVICE-REGIONS.md` §1, one recorded forward, 30,297 launches, 100 % attributed | quantise 326.7 / 5,189 = 63.0 µs |
 | the group geometry | `exec.zig:6542` (`planGroupedSchedule`), `exec.zig:6973` (the gathered quantise launch), `moe.zig:54–105` (shapes), `:61` (`grouped_threads`) | 27 entries a layer-slice, 109 blocks an entry |
 | box state for the arm | `nvidia-smi` 2 MiB a card, load average 0.23; `gpu-lock: acquired whole box` / `released (status 0)` | no co-tenant, no build during the arm |
+| (b) the pair arm | `tools/gpu-lock.sh /tmp/moe-pair-a-index 7 50` | shipped 0.2028, rows-indexed 0.2235 (+10.2 %), product identical |
+| (b) the counter | `tools/gpu-lock.sh ncu --kernel-name regex:moe_grouped_gemm_inplace_pair(_rows)?$ --launch-count 1 --metrics lts__t_tag_requests.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,lts__throughput.avg.pct_of_peak_sustained_elapsed,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed /tmp/moe-pair-a-index 1 1` | sectors 8,009,000 -> 12,765,000; tags 5,918,512 -> 7,604,968; `lts` 70.46 -> 83.86 % |

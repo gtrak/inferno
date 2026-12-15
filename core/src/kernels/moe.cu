@@ -902,6 +902,79 @@ moe_quantize_gathered_f32(const float *__restrict__ x,
     quantize_gathered_body(x, row_index, k_cols, frag, scale_frag, terms);
 }
 
+// The **gather** that stands in for the gathered quantisation once a slice's
+// token rows are quantised **once** (`.agents/tasks/MOE-LAUNCHES.md` §5a).
+//
+// A route's gathered rows are up to 10x a token's rows - a token is quantised
+// once per expert it routes to - and the quantiser's price is strictly
+// proportional to gathered rows (measured: 22,672 rows cost 5.31x what 4,096
+// distinct rows cost, the row ratio to 4 %). So the same fragment is produced by
+// quantising each token row once into a **token-major** plane and moving the
+// words a gathered tile needs: one warp a (16-row tile, 64-K window), two steps
+// of 32 lanes, an 8 B word pair a (row, k block) at `write_fragment`'s own index
+// for the source token row and for the destination gathered row.
+//
+// Nothing here touches a value - no rounding, no scale, no reassociation - so
+// the fragment it leaves is the quantiser's, byte for byte, and the products
+// that read it are unchanged. `moe.zig`'s "the fragment gather leaves the
+// quantiser's own words" is that claim as a test.
+extern "C" __global__ void __launch_bounds__(warp_size)
+moe_gather_frag(const uint32_t *__restrict__ source_frag,
+                const uint32_t *__restrict__ source_scale,
+                const uint32_t *__restrict__ row_index, int k_cols, int terms,
+                uint32_t *__restrict__ frag, uint32_t *__restrict__ scale_frag) {
+    const int lane = threadIdx.x;
+    const int k_tile = blockIdx.x;
+    const int m_tile = blockIdx.y;
+    const int k_tiles = k_cols / omma_k;
+    const int64_t tile_words = warp_size * omma_a_words;
+    const int64_t tile_index = static_cast<int64_t>(m_tile) * k_tiles + k_tile;
+    for (int step = 0; step < 2; ++step) {
+        const int block = lane + step * warp_size;
+        const int row = block / nvfp4_scale_bytes;
+        const int k_block = block % nvfp4_scale_bytes;
+        const uint32_t token = row_index[m_tile * omma_m + row];
+        const bool live = token != row_invalid;
+        // Where `write_fragment` put this block in the **token's** own tile:
+        // lane `4 * (row % 8) + 2 * (k block % 2)` holds the low word and the
+        // next lane the high one, at register `(k block / 2) * 2 + row / 8`.
+        const int64_t source_tile =
+            static_cast<int64_t>(token / omma_m) * k_tiles * terms;
+        const int source_lane = 4 * (token % 8) + 2 * (k_block % 2);
+        const int source_reg = (k_block / 2) * 2 + (token % 16) / 8;
+        const int64_t source_base = source_tile * tile_words +
+            source_lane * omma_a_words + source_reg;
+        for (int term = 0; term < terms; ++term) {
+            uint32_t words[2] = {0u, 0u};
+            // A padding lane's fragment must multiply as zero, which is the
+            // scale of 1 the quantiser writes for it.
+            uint32_t scale_byte = e4m3_encode(1.f);
+            if (live) {
+                const uint32_t *source = source_frag + source_base +
+                    (static_cast<int64_t>(k_tile) * terms + term) * tile_words;
+                // The block's two words are one lane apart in `write_fragment`'s
+                // layout, at the same register.
+                words[0] = source[0];
+                words[1] = source[omma_a_words];
+                // The token's scale word for this (K window, term): the tile
+                // index already carries `terms`, so only the window and the
+                // term are added here.
+                const int64_t source_scale_tile =
+                    source_tile + static_cast<int64_t>(k_tile) * terms + term;
+                const uint8_t *scale_bytes =
+                    reinterpret_cast<const uint8_t *>(source_scale);
+                scale_byte = scale_bytes[
+                    (source_scale_tile * warp_size + 4 * (token % 8) +
+                     (token % 16) / 8) * 4 + k_block];
+            }
+            const int destination_scale =
+                static_cast<int>((tile_index * terms + term) * warp_size);
+            write_fragment(frag, scale_frag, destination_scale * omma_a_words,
+                           destination_scale, row, k_block, words, scale_byte);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 6. Grouped NVFP4 GEMM.
 //

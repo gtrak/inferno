@@ -584,6 +584,14 @@ pub const State = struct {
     /// for the down stage.
     moe_a_frag: typed.Buffer(typed.Fp4Pair),
     moe_a_scale: typed.Buffer(typed.Ue4m3),
+    /// The slice's token rows quantised **once** (`INFERNO_MOE_TOKEN_FRAG`),
+    /// and the identity row map that quantisation reads. See
+    /// `.agents/tasks/MOE-LAUNCHES.md` §5a: the gathered quantiser pays for a
+    /// token's row once per expert it routes to, and this plane is what lets
+    /// `moe_gather_frag` move an entry's rows out of a plane paid for once.
+    moe_token_frag: typed.Buffer(typed.Fp4Pair),
+    moe_token_scale: typed.Buffer(typed.Ue4m3),
+    moe_token_rows: cuda_context.DeviceBuffer,
     moe_down_frag: typed.Buffer(typed.Fp4Pair),
     moe_down_scale: typed.Buffer(typed.Ue4m3),
     /// f32 `[grouped_rows, hidden]`: the down projection in gathered row order,
@@ -813,6 +821,9 @@ pub const State = struct {
             .moe_gemv_groups = undefined,
             .moe_a_frag = undefined,
             .moe_a_scale = undefined,
+            .moe_token_frag = undefined,
+            .moe_token_scale = undefined,
+            .moe_token_rows = undefined,
             .moe_down_frag = undefined,
             .moe_down_scale = undefined,
             .moe_down_out = undefined,
@@ -830,6 +841,10 @@ pub const State = struct {
         // combine's slot pattern: `reset` restores the same thing after it
         // zeroes the buffers.
         try state.fillCombineSlots();
+        // Same statement for the token-major quantisation's identity map, and
+        // after the claims for the same reason: it is a copy through the
+        // staging window, which the claims above are what size.
+        try state.fillTokenRows();
         // With a carve, the region's cursor is the plan's own total, term for
         // term: this scope's layer caches, the mRoPE tables and the forward
         // arena. A buffer added here without a claim fails on the first load
@@ -969,6 +984,27 @@ pub const State = struct {
     /// (`0..top_k` in order) and never changes, which is why it lives here and
     /// not in a forward: a forward that had to remember it is a forward that
     /// can forget.
+    /// Writes the identity row map the token-major quantisation reads: row `i`
+    /// of the slice is row `i` of `stream_in`.
+    ///
+    /// A constant, like `fillCombineSlots`, and for the same reason: a forward
+    /// that had to remember it is a forward that can forget. The quantiser's
+    /// `row_index` exists because the *routed* rows are gathered; over a slice's
+    /// own rows the map is the identity.
+    pub fn fillTokenRows(self: *State) !void {
+        assert(self.tokens_max > 0);
+        assert(self.moe_token_rows.bytes >= @as(u64, self.tokens_max) * 4);
+        const count: usize = self.tokens_max;
+        const rows = self.allocator.alloc(u32, count) catch
+            return error.OutOfMemory;
+        defer self.allocator.free(rows);
+        for (rows, 0..) |*entry, index| {
+            assert(index < count);
+            entry.* = @intCast(index);
+        }
+        try self.uploadRaw(&self.moe_token_rows, std.mem.sliceAsBytes(rows));
+    }
+
     pub fn fillCombineSlots(self: *State) !void {
         assert(self.tokens_max > 0);
         assert(self.config.num_experts_per_tok > 0);
@@ -1148,6 +1184,9 @@ pub const State = struct {
         self.moe_down_out = try self.claimTyped(f32, .moe_down_out);
         self.moe_a_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_a_frag);
         self.moe_a_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_a_scale);
+        self.moe_token_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_token_frag);
+        self.moe_token_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_token_scale);
+        self.moe_token_rows = try self.claim(.moe_token_rows);
         self.moe_down_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_down_frag);
         self.moe_down_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_down_scale);
         self.moe_grouped_schedule = try self.claim(.moe_grouped_schedule);
