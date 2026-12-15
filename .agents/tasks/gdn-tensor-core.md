@@ -326,9 +326,59 @@ another lane's uncommitted `core/src/kernels/attention.cu/.zig` edits, so its 3 
 attributable to this change, and one of them is the I-041 class failure `issue-101` documents as
 present on both trees. That run printed `chunked prefill: recurrent state max|d| 2.400e-3 against
 max|state| 1.233e-3` in its buffer; per `issue-101` a failure's message is the accumulated stderr of
-the tests before it, so that line is not evidence of a failure — but it is 4 orders larger than the
+the tests before it, so that line is not evidence of a failure - but it is 4 orders larger than the
 1.4e-05 / 2.6e-05 relative the arm's reassociation measures, so a clean-tree suite run is owed before
-anyone treats the core suite as a gate on this default.
+anyone treats the core suite as a gate on this default. **It was run, and it was red: §3e.**
+
+## 3e. The default was launched at shapes it was not built for, and the fix is a shape gate
+
+The suite the flip was owed came back with three red GDN tests, all of them the same mistake:
+`prefillEntryName` returned `gdn_prefill_mma` for **every** shape, and the tiny fixture is not the
+production geometry - it is 2 key heads of 16 and 6 value heads of 16 (`tests/golden/tiny/config.json`,
+`linear_num_key_heads` 2 / `linear_key_head_dim` 16 / `linear_num_value_heads` 6 /
+`linear_value_head_dim` 16), against the checkpoint's 16 x 128 and 48 x 128. The state update runs
+`M = 128` key dimensions as eight m-tiles and **writes every one of them**, and a block owns 64 value
+columns, so at the fixture's shape it wrote outside its own state tile.
+
+**The gate is the geometry, and deliberately not the length.** `prefillServes` now requires
+`k_head == 128`, `v_head == 128`, 16 key heads and 48 value heads; `prefillEntry` returns the
+asked-for arm when the shape is its own and `gdn_prefill` otherwise - the same selection
+`attention.zig` makes for `indexer_block_scores_tc`. The length is out of the gate because it was
+**measured** rather than assumed: `tools/bench/gdn_prefill_shape.cu --control --tokens N` compares the
+tensor form's `out` and `state` against the FFMA form's own bytes at the production heads, and at
+1, 12, 63 and 64 tokens the state agrees to **1.8e-05 of max|state|** with no non-finite word (the
+chunk remainder is masked exactly as the FFMA form masks it). So a real prompt that is not a multiple
+of 64 keeps the tensor form, which a length-shaped gate would have silently taken away.
+`test "the tensor-pipe prefill serves the checkpoint's geometry and no other"` pins the condition.
+
+**The gate run, `tools/gpu-lock.sh bash tools/gate.sh` at `c2532c1`:** `zig fmt`, both core builds,
+`zig build abi`, `zig build test` with guard bands (**164 s, every shard green** - the three GDN
+tests included), `cargo fmt`, `cargo build`, `cargo clippy -D warnings`, and `cargo test
+--workspace --release` **138 passed / 0 failed**. The one red is
+`host/tests/real_layers.rs:1373 the_staged_layers_bind_real_bytes_and_match_the_f32_oracle`, the
+routed-expert tier assertion - and it **reproduces identically with `INFERNO_GDN_MMA=ffma` on the same
+binary** (rel_rms 1.000e-2 against 1.011e-2, same line, same message), so it is independent of the GDN
+kernel. It is the red `NIGHT-LEDGER.md` already records under "A pre-existing red in the full gate at
+HEAD, so nobody blames their own change", and `real_checkpoint_gate.py`'s own docstring records the
+same test as 3-of-5 under concurrency (I-043's free-VRAM class).
+
+**The config layer, so nobody re-opens it:** `INFERNO_GDN_MMA` needs no `FOREIGN_VARIABLES` entry,
+because `prefillArm` reads it with a literal `getenv("INFERNO_GDN_MMA")` and `host/build.rs` scans for
+exactly that pattern into the generated `CORE_VARIABLES`, which `config.rs` unions in - the "single
+landing" its own comment promises. `INFERNO_INDEXER_MMA` does need one (it is read through
+`scores_variable`, so the scan cannot see it) and is registered in the same commit; the foreign-variable
+test passes on the run above.
+
+**The production path is unchanged, and the wall was not re-taken.** A KLD on the shape-gated default
+at the recorded invocation (binary 05:03:20, core stamp `6cf50f5972015c3b`, `INFERNO_GDN_MMA` unset)
+reads **KLD mean 0.05491**, median 0.01193, p99 0.6508, max 12.1438, same top-1 92.35 %, mean |dlogp|
+0.11176, ln(PPL/base) 0.00465, 1,363,009 cold expert fetches - every digit the recorded arm's - and its
+family table prints **`name=gdn_prefill_mma`**, i.e. the gate selects the same entry point for the
+production shape that the 7,190.918 ms wall and the 0.05491 KLD were taken with. The wall itself was
+**refused rather than re-taken**: by then the indexer's default flip had landed in `core/src`, so
+`perfbench` stopped at `stale-binary: this binary was built from core stamp 6cf50f5972015c3b, but
+core/src is now f44f901b9074c95c`, and `INFERNO_ALLOW_STALE` is never for a number that will be
+reported. **7,190.918 ms stands as this shape's wall**; the re-wall belongs to the next relink.
 
 ## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
 
