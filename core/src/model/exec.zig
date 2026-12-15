@@ -11037,8 +11037,13 @@ pub const Model = struct {
             self.state.stream_bf16.raw.pointer,
             tokens * hidden,
         );
-        try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
-        try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+        // `in_proj_qkv` and `in_proj_z` read the same `stream_bf16` rows over the
+        // same `k`, so the staged int8 tile's plane is quantised once for the two
+        // (`projectGdnQkvZ`).
+        if (!try self.projectGdnQkvZ(qkv, z, tokens, conv_dim, value_dim)) {
+            try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
+            try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
+        }
         try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
         try self.widenStage(tokens, heads, &self.state.gdn_b);
         try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
@@ -11421,6 +11426,107 @@ pub const Model = struct {
             target,
             width,
             0,
+        );
+    }
+
+    /// `in_proj_qkv` and `in_proj_z` out of **one** activation plane, when both
+    /// are `q8` weights the staged int8 tile serves; returns whether it did.
+    ///
+    /// Both projections read `stream_bf16` over the same `k = hidden` rows and
+    /// the staged tile quantises the whole plane before its own reads, so
+    /// `projectBf16Rows` twice quantised one buffer twice: 144 of a forward's
+    /// quantiser launches - 0.109 ms a layer-slice, **-15.7 ms of Sigma**
+    /// (`.agents/tasks/compute-gap.md` §3) - for no second answer.
+    ///
+    /// The hoist is byte-identical: the plane is the one `launchQ8Bf16Staged`
+    /// would have written for either call, and both tiles read it in the order
+    /// they read it before (`tools/bench/gemv_gdn_projections.cu`'s `ship` /
+    /// `share` pair dump the same 77,594,624 bf16 words, md5
+    /// `a5da58caee6052514aae96fb12115030` both). A pair the staged tile does not
+    /// serve - a BF16 weight, or a shape at another token count - answers false
+    /// and the caller runs the two projections it shipped.
+    fn projectGdnQkvZ(
+        self: *Model,
+        qkv: Weight,
+        z: Weight,
+        tokens: u32,
+        conv_dim: u32,
+        value_dim: u32,
+    ) !bool {
+        assert(tokens > 0);
+        assert(conv_dim > 0 and value_dim > 0);
+        assert(self.config.hidden_size > 0);
+
+        const qkv_matrix = switch (qkv) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8 => return false,
+        };
+        const z_matrix = switch (z) {
+            .q8 => |matrix| matrix,
+            .bf16, .fp8 => return false,
+        };
+        // One plane serves both only when both contract over the same `k`, which
+        // is the whole premise: two different `k`s would be two quantisations.
+        if (qkv_matrix.cols != z_matrix.cols) return false;
+        if (!self.q8StagedTileServes(
+            .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
+            tokens,
+        ) or !self.q8StagedTileServes(
+            .{ .n = z_matrix.rows, .k = z_matrix.cols },
+            tokens,
+        )) {
+            return false;
+        }
+        const plane = try self.quantizeQ8PlaneF32(
+            &self.state.stream_bf16.raw,
+            .{ .n = qkv_matrix.rows, .k = qkv_matrix.cols },
+            tokens,
+        );
+        try self.projectQ8Bf16RowsPlane(
+            qkv_matrix,
+            plane,
+            tokens,
+            &self.state.gdn_conv_in,
+            conv_dim,
+        );
+        try self.projectQ8Bf16RowsPlane(
+            z_matrix,
+            plane,
+            tokens,
+            &self.state.gdn_gate,
+            value_dim,
+        );
+        return true;
+    }
+
+    /// One `q8` weight's BF16 product out of a plane the caller already
+    /// quantised: `launchQ8Bf16Staged`'s tile, argument for argument, with the
+    /// quantise left to the caller that shares its plane with a second tile.
+    fn projectQ8Bf16RowsPlane(
+        self: *Model,
+        matrix: Q8Matrix,
+        plane: Q8Plane,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+    ) !void {
+        assert(tokens >= gemv.q8_mma_tokens);
+        assert(row_width >= matrix.rows);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
+        matrix.check();
+
+        try gemv.launchGemvQ8RowsMmaStaged(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &matrix.codes,
+            &matrix.scales,
+            &plane.codes,
+            &plane.scales,
+            destination,
+            null,
+            row_width,
+            .{ .n = matrix.rows, .k = matrix.cols },
+            tokens,
         );
     }
 
