@@ -171,6 +171,24 @@ All four arms are on the committed tree **`a2813af`** (`HEAD:core` `a1cf0a1…`,
 arm `3119581` included, so the control is the shipped 0.05490/0.05491 tree), one engine on the box
 at a time through `tools/gpu-lock.sh`, blocking, `buff/cache` and load reported beside every wall.
 
+Provenance, so a later lane can re-derive rather than trust: the binaries are
+`target/release/{perfbench,qualitygate}` built at **03:26:35**, i.e. from `a2813af`'s `core/src`;
+`3ce719f` (03:26:59) is docs-only and does not move the stamp. Every arm held
+`gpu-lock: acquired whole box` with the busiest card at 2 MiB in use, and the arms are
+`tools/longwall.sh <name> INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=4
+INFERNO_MICRO_BATCH=4096` with `WALL_CONTEXT`/`WALL_PAST` per context and
+`INFERNO_INDEXER_MMA=tensor` only on the arm.
+
+| arm | wall median [p10, p90] | load at start |
+|---|---:|---|
+| 262k control | 7,190.538 [7,187.220, 7,192.787] ms | 1.42 1.56 1.55 |
+| 262k arm | 6,291.252 [6,290.477, 6,291.916] ms | 0.61 1.14 1.43 |
+| 16k control | 6,407.782 [6,406.923, 6,414.076] ms | 2.38 2.04 1.78 |
+| 16k arm | 6,225.833 [6,225.207, 6,229.014] ms | 1.60 1.65 1.62 |
+
+The p10–p90 spread is under 0.3 % on all four, so the 899 ms of the 262k pair is 15× the
+spread, and the 182 ms of the 16k pair is 7× it.
+
 ### 5a. The kernel, isolated (`tools/bench/indexer_scores_tc.cu`, 20 iterations an arm, whole box)
 
 Same inputs, same score buffer, both kernels, 256 rows a launch:
@@ -266,6 +284,16 @@ and the rank totals come from different forwards (the table is the one recorded 
 share-of-device arithmetic is quoted from the family totals only.
 
 ### 5e. What is not done
+
+- **`tools/gate.sh` is red on three GDN tests on this tree, and none of them is this change:**
+  `kernels.gdn.test.gdn kernels match the CPU reference at every tested length`,
+  `kernels.gdn.test.one gdn_prefill and repeated gdn_decode agree at every position` and
+  `model.tiny_check.test.a chunked prefill lands at absolute positions and carries the recurrence`
+  (gdn at the model's head dimensions). 373/394 tests pass; every attention and indexer test does
+  (the indexer's own oracle rows print `set_difference 0`, `list_order 0`). The failures are in
+  `gdn.cu`/`gdn.zig`/`tiny_check`, which this lane did not touch, and they predate its commit. They
+  are reported, not fixed here: the GDN lane owns that code and the tree cannot go green until it
+  looks.
 
 - **The arm is not the default.** It clears its gate and is 24× faster on the term, but shipping a
   default needs the orchestrator's call, not this lane's: the flag stays `ffma` and the shipped
