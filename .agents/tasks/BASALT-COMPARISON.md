@@ -304,3 +304,41 @@ from `DEVICE-REGIONS.md` §4 (their `--prefill-profile`). Ours/4 = the 12-layer 
 **4,197.752 ms = 3,903 t/s** (Σ 11,057, max rank 0 3,054 vs 3,749 at balanced). Basalt: 3,934 avg / 4,767
 steady / 5,500 tail. The per-region ratio is now **1.39×** (was 1.9× at 7,739 ms) and the whole of the
 remaining gap is GDN (+340) + hyper (+233) + MoE (+69) + QSA (+64) + crumbs.
+
+## 2026-12-15 21:30 — the 232k long read on the shipped tree: **3,123 t/s average** (was 1,413)
+
+Command: `INFERNO_CHUNK_TOKENS=16384 INFERNO_EVICT_POLICY=mass INFERNO_SHARD_LOAD=1
+target/release/perfbench --scenario curve --dense-mode layer-split --context 262144
+--prompt-tokens 232448 --warmup 1 --samples 6` on `159b406` (walk 2,048, split 14/12/10/12,
+hyper layout, GDN repacks). Curve chunk is `chunk_tokens_max/2` = 8,192 = 4 slices at walk 2,048;
+`outcome=reported`, exit 0, `median 74,435.342 ms` (p10 74,390.838 / p90 74,477.972) over 6 samples.
+
+| chunk | context | tokens | median ms | t/s |
+|---:|---:|---:|---:|---:|
+| 1 (warm sample) | 8,192 | 8,192 | 2,885.7 | 2,839 |
+| 2 | 16,384 | 8,192 | 2,543.0 | 3,221 |
+| 4 | 32,768 | 8,192 | 2,530.1 | **3,238** (peak) |
+| 8 | 65,536 | 8,192 | 2,542.2 | 3,222 |
+| 12 | 98,304 | 8,192 | 2,560.6 | 3,199 |
+| 16 | 131,072 | 8,192 | 2,595.1 | 3,157 |
+| 20 | 163,840 | 8,192 | 2,617.8 | 3,129 |
+| 24 | 196,608 | 8,192 | 2,641.0 | 3,102 |
+| 28 | 229,376 | 8,192 | 2,658.0 | 3,082 |
+| 29 | 232,448 | 3,072 | 1,670.6 | 1,839 (remainder) |
+| **average** | 232,448 | 29 chunks | **74,435.3** | **3,123** |
+
+**Against the old number**: 164,502 ms / 1,413 t/s at the 2026-12-14 shape (walk 4,096, even split,
+no indexer tensor, hyper two-term) → **+121 %**. **The decay is gone**: 3,221 → 3,082 t/s from 16 k to
+229 k = **−4.3 %** (was 565 → 841 µs/token = +49 %). The cold first chunk (sample 1, before warm-up)
+is 12,509 ms = 655 t/s.
+
+**Against basalt** (their 205k read: 3,934 avg / 4,767 steady / 5,500 tail): **0.79× their average,
+0.65× their steady, 0.56× their tail**. We are still behind on max throughput, and the remaining gap
+is the steady-state term: their pipeline speeds up with context (4,767 steady) where ours holds
+~3,100 flat.
+
+**Two instrument notes**: (a) `--warmup 0` voids the curve on `devices[0].memory_used_bytes` because
+the before-fingerprint is taken before the model is loaded — `--warmup 1` is the reported form;
+(b) pinning `INFERNO_CHUNK_TOKENS=16384` with `--warmup 0` at this shape was seen to fail once with
+`stage_timeout` (the 30 s rendezvous) and then ran clean on retries — the 12.5 s cold first chunk sits
+close enough to that watchdog that it can trip.
