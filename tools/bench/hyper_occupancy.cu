@@ -680,6 +680,14 @@ constexpr size_t kShippedShared =
     2 * hm_tokens * hm_tile_k * sizeof(uint16_t) +
     2 * hm_tokens * kLowrank * sizeof(uint16_t);
 
+// `ew_hyper_mma_single_bf16`'s request, arithmetic identical to
+// `hyperMmaSingleSharedBytes` in `kernels/elementwise.zig`.
+constexpr size_t kSingleShared =
+    static_cast<size_t>(hm_down_rows) * hm_slab_stride * sizeof(uint16_t) +
+    hs_tokens * kStreams * sizeof(float) + ew_scratch * sizeof(float) +
+    hs_tokens * hm_tile_k * sizeof(uint16_t) +
+    hs_tokens * kLowrank * sizeof(uint16_t);
+
 // The same launch with the injection phase switched off, so the phase that
 // differs between the two kernels can be found rather than guessed.
 void launch_shipped_noinject() {
@@ -702,28 +710,18 @@ struct Report {
     double ms;
 };
 
-template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS, bool SPLIT = true>
-Report run_variant(const char *name, int iterations) {
-    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>;
-    auto launch = [] {
-        constexpr int blocks = (kTokens + G::tokens - 1) / G::tokens;
-        hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>
-            <<<blocks, ew_threads, G::shared>>>(
-                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
-                g_inject_out, g_mixv_global, kTokens);
-    };
-    const bool needs_opt_in = G::shared > 48 * 1024;
-    if (needs_opt_in) {
-        CHECK(cudaFuncSetAttribute(
-            hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(G::shared)));
-    }
-    // Correctness first: same products, same order, so this is an equality.
-    CHECK(cudaMemset(g_mixed_out, 0, sizeof(float) * kTokens * kHidden));
-    CHECK(cudaMemset(g_inject_out, 0, sizeof(float) * kTokens * kStreams));
-    launch();
-    CHECK(cudaDeviceSynchronize());
+// How a row's output compares with the reference row's: a byte count, and the
+// largest |Delta| among the values that differ. A row whose arithmetic is the
+// shipped kernel's own must read `0 differ`; a row that rounds differently
+// owes a number here (`DEVICE-REGIONS.md` §7 quotes 9.35e-5 for the one-term
+// form).
+struct Compare {
+    size_t differ;
+    double worst;
+    size_t inject_differ;
+};
+
+Compare compare_outputs() {
     std::vector<float> ref(static_cast<size_t>(kTokens) * kHidden);
     std::vector<float> out(ref.size());
     CHECK(cudaMemcpy(ref.data(), g_mixed_ref, ref.size() * sizeof(float),
@@ -751,6 +749,32 @@ Report run_variant(const char *name, int iterations) {
             ++inject_differ;
         }
     }
+    return Compare{differ, worst, inject_differ};
+}
+
+template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS, bool SPLIT = true>
+Report run_variant(const char *name, int iterations) {
+    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>;
+    auto launch = [] {
+        constexpr int blocks = (kTokens + G::tokens - 1) / G::tokens;
+        hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>
+            <<<blocks, ew_threads, G::shared>>>(
+                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
+                g_inject_out, g_mixv_global, kTokens);
+    };
+    const bool needs_opt_in = G::shared > 48 * 1024;
+    if (needs_opt_in) {
+        CHECK(cudaFuncSetAttribute(
+            hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(G::shared)));
+    }
+    // Correctness first: same products, same order, so this is an equality.
+    CHECK(cudaMemset(g_mixed_out, 0, sizeof(float) * kTokens * kHidden));
+    CHECK(cudaMemset(g_inject_out, 0, sizeof(float) * kTokens * kStreams));
+    launch();
+    CHECK(cudaDeviceSynchronize());
+    const Compare compared = compare_outputs();
 
     int blocks_per_sm = 0;
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -763,8 +787,40 @@ Report run_variant(const char *name, int iterations) {
         "%6.2f TF  mixed %zu differ (worst %.3g)  inject %zu differ\n",
         name, G::tokens, G::tile_k, SPLIT ? "split " : "single",
         MIXV_GLOBAL ? "global" : "shared",
-        G::shared, blocks_per_sm, ms, kLaunchFlops / (ms * 1e9), differ, worst,
-        inject_differ);
+        G::shared, blocks_per_sm, ms, kLaunchFlops / (ms * 1e9), compared.differ,
+        compared.worst, compared.inject_differ);
+    return Report{name, blocks_per_sm, ms};
+}
+
+// An entry point of `elementwise.cu` itself, launched exactly as
+// `kernels/elementwise.zig` launches it: `ceil(tokens / tile)` blocks, 256
+// threads, its own dynamic shared request. The rows above price a shape through
+// a parameterised copy; these rows are the kernels the engine can bind, so
+// their `ms` is the number an arm changes and their `worst` is the arithmetic
+// difference a KLD arm is reading.
+template <typename Entry, typename Launch>
+Report run_real(const char *name, Entry entry, int shared, Launch launch,
+                 int iterations) {
+    if (shared > 48 * 1024) {
+        CHECK(cudaFuncSetAttribute(entry,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   shared));
+    }
+    CHECK(cudaMemset(g_mixed_out, 0, sizeof(float) * kTokens * kHidden));
+    CHECK(cudaMemset(g_inject_out, 0, sizeof(float) * kTokens * kStreams));
+    launch();
+    CHECK(cudaDeviceSynchronize());
+    const Compare compared = compare_outputs();
+
+    int blocks_per_sm = 0;
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, entry,
+                                                       ew_threads, shared));
+    const double ms = time_launches(launch, iterations);
+    std::printf(
+        "%-24s kernel                       shared %6d B  %d blk/SM  %8.3f "
+        "ms  %6.2f TF  mixed %zu differ (worst %.3g)  inject %zu differ\n",
+        name, shared, blocks_per_sm, ms, kLaunchFlops / (ms * 1e9),
+        compared.differ, compared.worst, compared.inject_differ);
     return Report{name, blocks_per_sm, ms};
 }
 
@@ -924,6 +980,31 @@ int main(int argc, char **argv) {
     run_variant<16, 32, false, 2, false>("M16 single term", iterations);
     run_variant<32, 32, false, 2, false>("M32 single term", iterations);
     run_variant<32, 32, true, 3, false>("M32 single term + glob", iterations);
+
+    // The one-term arm as a kernel the engine can bind (`INFERNO_HYPER_SINGLE`),
+    // priced through its own entry point rather than the copy above. The shipped
+    // kernel runs first so the arm's `worst` is against a reference re-timed on
+    // this run and not against a number from an earlier one.
+    {
+        auto launch_mma = [] {
+            constexpr int blocks = (kTokens + hm_tokens - 1) / hm_tokens;
+            ew_hyper_mma_bf16<<<blocks, ew_threads, kShippedShared>>>(
+                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
+                g_inject_out, kTokens, kHidden, kStreams, kLowrank, kEps);
+        };
+        run_real("two-term kernel (shipped)", ew_hyper_mma_bf16,
+                 static_cast<int>(kShippedShared), launch_mma, iterations);
+    }
+    {
+        auto launch_single = [] {
+            constexpr int blocks = (kTokens + hs_tokens - 1) / hs_tokens;
+            ew_hyper_mma_single_bf16<<<blocks, ew_threads, kSingleShared>>>(
+                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
+                g_inject_out, kTokens, kHidden, kStreams, kLowrank, kEps);
+        };
+        run_real("one-term kernel (arm)", ew_hyper_mma_single_bf16,
+                 static_cast<int>(kSingleShared), launch_single, iterations);
+    }
 
     // The shipped kernel a second time, at the end, so a first-arm penalty
     // (clock ramp, carveout decision) cannot be mistaken for a code difference.

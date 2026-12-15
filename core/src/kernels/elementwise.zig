@@ -53,6 +53,7 @@ const name_hyper_mix_bf16 = "ew_hyper_mix_bf16";
 const name_hyper_mix_bf16_tiled = "ew_hyper_mix_bf16_tiled";
 const name_hyper_gemm_bf16 = "ew_hyper_gemm_bf16";
 const name_hyper_mma_bf16 = "ew_hyper_mma_bf16";
+const name_hyper_mma_single_bf16 = "ew_hyper_mma_single_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
@@ -355,6 +356,7 @@ pub const Kernels = struct {
     hyper_mix_bf16_tiled: kernel.Function,
     hyper_gemm_bf16: kernel.Function,
     hyper_mma_bf16: kernel.Function,
+    hyper_mma_single_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -388,6 +390,7 @@ pub const Kernels = struct {
             .hyper_mix_bf16_tiled = entry.hyper_mix_bf16_tiled,
             .hyper_gemm_bf16 = entry.hyper_gemm_bf16,
             .hyper_mma_bf16 = entry.hyper_mma_bf16,
+            .hyper_mma_single_bf16 = entry.hyper_mma_single_bf16,
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
@@ -407,6 +410,9 @@ pub const Kernels = struct {
         );
         try kernels.hyper_mma_bf16.setDynamicSharedBytes(
             maxHyperMmaSharedBytes(),
+        );
+        try kernels.hyper_mma_single_bf16.setDynamicSharedBytes(
+            maxHyperMmaSingleSharedBytes(),
         );
         assert(kernels.module.handle != null);
         return kernels;
@@ -435,6 +441,7 @@ const EntryPoints = struct {
     hyper_mix_bf16_tiled: kernel.Function,
     hyper_gemm_bf16: kernel.Function,
     hyper_mma_bf16: kernel.Function,
+    hyper_mma_single_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -462,6 +469,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_mix_bf16_tiled = try module.function(name_hyper_mix_bf16_tiled),
         .hyper_gemm_bf16 = try module.function(name_hyper_gemm_bf16),
         .hyper_mma_bf16 = try module.function(name_hyper_mma_bf16),
+        .hyper_mma_single_bf16 = try module.function(
+            name_hyper_mma_single_bf16,
+        ),
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
@@ -734,6 +744,22 @@ const hyper_mma_tile_k: u32 = 32;
 /// last chunk keeps the tiled form it was measured at (`hyperMmaPreferred`).
 const hyper_mma_preferred_tokens: u32 = 64;
 
+/// Tokens one `ew_hyper_mma_single_bf16` block owns, from the same kernel: two
+/// m16 tiles, which is the M the one-term form can carry two resident blocks
+/// at. The one-term form frees 20,480 B of `mixv` and 2,048 B of activation,
+/// which is exactly what lets `M x lowrank` fit 48,676 B of shared against the
+/// 51,200 B a second resident block may have.
+const hyper_mma_single_tokens: u32 = 32;
+
+/// Selects the one-term hyper-connection block. The `hi`/`lo` split is what
+/// puts the block's issued-FLOPs floor above basalt's measured rate, and it is
+/// also what blocks `M = 32`; one term halves the issued FLOPs and frees the
+/// shared memory, at the price of one bf16 round per operand (~9.35e-5 worst
+/// |Delta| on `mixed`, `DEVICE-REGIONS.md` §7). That is a quality decision, so
+/// it is an arm: `INFERNO_HYPER_SINGLE=1` runs `ew_hyper_mma_single_bf16` and
+/// an unset or empty variable runs the shipped two-term kernel, unchanged.
+const hyper_mma_single_variable = "INFERNO_HYPER_SINGLE";
+
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
 const hyper_mma_down_rows: u32 = 320;
@@ -839,6 +865,55 @@ fn maxHyperMmaSharedBytes() u32 {
         .streams = hyper_mma_streams,
         .lowrank = 320,
     });
+}
+
+/// Bytes of dynamic shared memory `ew_hyper_mma_single_bf16` needs, in the
+/// order the kernel lays them out: the staged weight slab (or the injection's
+/// f32 activations), the per-token scales, the reduction scratch, one bf16 term
+/// of the staged activation and one of the low-rank vector. There is no `lo`
+/// term and therefore no sigmoid window either.
+fn hyperMmaSingleSharedBytes(shape: HyperShape) u32 {
+    shape.check();
+    const weights = hyper_mma_down_rows * hyper_mma_slab_stride * @sizeOf(u16);
+    const scales = hyper_mma_single_tokens * shape.streams * @sizeOf(f32);
+    const scratch = reduction_scratch * @sizeOf(f32);
+    const activation = hyper_mma_single_tokens * hyper_mma_tile_k * @sizeOf(u16);
+    const mixv = hyper_mma_single_tokens * shape.lowrank * @sizeOf(u16);
+    const bytes = weights + scales + scratch + activation + mixv;
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Largest `ew_hyper_mma_single_bf16` shared request, production shape.
+fn maxHyperMmaSingleSharedBytes() u32 {
+    assert(hyper_mma_single_tokens > 0);
+    return hyperMmaSingleSharedBytes(.{
+        .tokens = hyper_mma_single_tokens,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    });
+}
+
+/// Whether `ew_hyper_mma_single_bf16` is the bound entry point for this
+/// process: `INFERNO_HYPER_SINGLE=1` (`on`, `true`), the shipped two-term
+/// kernel for an unset or empty variable.
+fn hyperMmaSingleEnabled() kernel.KernelError!bool {
+    assert(hyper_mma_single_variable.len > 0);
+
+    const value = std.posix.getenv(hyper_mma_single_variable) orelse return false;
+    if (value.len == 0 or std.mem.eql(u8, value, "0")) return false;
+    if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
+        std.mem.eql(u8, value, "true"))
+    {
+        return true;
+    }
+    std.debug.print(
+        "{s}: {s} is not an arm; takes 1 | 0 " ++
+            "(.agents/tasks/DEVICE-REGIONS.md §7)\n",
+        .{ hyper_mma_single_variable, value },
+    );
+    return kernel.KernelError.invalid_value;
 }
 
 /// Launches `ew_rmsnorm_grouped` over `shape`.
@@ -1339,6 +1414,11 @@ pub fn launchHyperMixGemm(
 /// same products in a different summation order — its output tracks the f32
 /// forms to the split's ~2e-6 and is not bit-identical, which is what the test
 /// beside it measures rather than asserts.
+///
+/// `INFERNO_HYPER_SINGLE=1` binds the one-term form of the same block instead:
+/// 32 tokens a block, one bf16 round per operand, two resident blocks. It is a
+/// different arithmetic and owes its own KLD arm, which is why it is not the
+/// default.
 pub fn launchHyperMixMma(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -1354,6 +1434,23 @@ pub fn launchHyperMixMma(
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
     assert(arguments.len == 12);
+    if (try hyperMmaSingleEnabled()) {
+        const blocks = std.math.divCeil(
+            u32,
+            shape.tokens,
+            hyper_mma_single_tokens,
+        ) catch unreachable;
+        assert(blocks > 0);
+        assert(blocks * hyper_mma_single_tokens >= shape.tokens);
+        try kernels.hyper_mma_single_bf16.launch(
+            .{ blocks, 1, 1 },
+            .{ norm_threads, 1, 1 },
+            hyperMmaSingleSharedBytes(shape),
+            stream,
+            arguments[0..],
+        );
+        return;
+    }
     const blocks = std.math.divCeil(u32, shape.tokens, hyper_mma_tokens) catch
         unreachable;
     assert(blocks > 0);
