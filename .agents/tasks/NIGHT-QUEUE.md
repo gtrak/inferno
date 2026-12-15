@@ -40,3 +40,38 @@ Byte-identity over everything; KLD only where activation arithmetic changes; no 
 `buff/cache` quoted with any wall; 6 samples and warm-up 12 for anything quotable; perfbench voided runs are
 re-run alone, never quoted; and **no number measured on a non-reproducible forward** — the rule that found the
 nondeterminism bug.
+
+## QUEUE 2026-12-15 (night of the component push) — the ledger is the plan
+
+Target: **5,500 t/s** (2,979 ms per 16,384-token chunk = 182 µs/token). The arithmetic that reaches it, from
+`DEVICE-REGIONS.md` §1 and the makespan model:
+
+```
+now                                        wall 7,459 ms  Σ 15,756  max 5,841  fill 3,520  = 2,196 t/s
+components at their per-layer rate         wall ~3,688    Σ  7,808  max ~2,894             = 4,443 t/s
+  + even split (max = Σ/4 = 1,952)         wall ~3,123    fill ~1,171                         = 5,246 t/s
+  + fill 0.60 -> 0.50 of max               wall ~2,928                                              = 5,595
+  (if our Σ beats theirs by 1.15x)         wall ~2,686                                              = 6,100
+```
+
+Order of work — components first, the balance term second, and **do not tune the walk until the components land**:
+
+| # | item | state | committed / lane |
+|---|---|---|---|
+| 1 | hyper read geometry fold (byte-identical, bench −16.2 %) | **done** | `9caf52b`, `29b60c2`; wall 7,459.127 vs 7,713.065 = −3.29 % |
+| 2 | GDN tensor-pipe scan (`INFERNO_GDN_MMA=tensor`, −32.9 %, KLD +0.00001) | **done, wall arm in flight** | `e06e03b`, `3119581`; control 7,458.987 ms |
+| 3 | hyper single-term bf16 + M=32 (bench 4.524 vs 6.412 = −29.5 %), KLD arm owed | **in flight** | lane `7b92f6e2` |
+| 4 | **indexer** — 2,189.7 Σ, 2.02×, **the context-linear term** (7.28× 16k→262k); tensor-core block score (their `qsa_block_scores_tc` 3×TF32) or one-lane-per-dot | **in flight** | lane `18dd3862` |
+| 5 | **the split / fill** — 47 % of the wall is rank 0's 5,841 vs Σ/4 3,939; re-derive the capacity law in today's regime (`exposed 0`) | **in flight** | lane `413041dd` |
+| 6 | **QSA projections** — 1,213.7 Σ, 2.99×, `gemv_q8_rows_mma32_staged_f32x` 2,448 launches × 285 µs | next | — |
+| 7 | **router** — 305.2 Σ, 6.37× per layer | next | — |
+| 8 | **MoE launches** — 3 kernels × 5,189 launches = 51 % of all 30,297; quantize 63 µs each; 11.3 µs per-launch remainder | next | — |
+
+**Two columns to sort by**: total ms (what the component lanes target) and **launches** (where the fixed cost and
+the fusion opportunity live — `moe_quantize_gathered_f32` 5,189 × 63 µs, `indexer_block_scores` 768 × 2.3 ms,
+`gdn_prefill` 144 × 10.96 ms, `ew_hyper_mma_bf16` 388 × 7.59 ms).
+
+**Standing discipline for every lane**: one engine at a time through `tools/gpu-lock.sh`, blocking; `timeout` on
+everything; kill by exact pid from `pgrep -af` (never `pkill -f`); never build during an arm; byte-identity for a
+pure move, KLD ≤ 0.05568 for anything that changes arithmetic (control 0.05493 / 92.20 % / 0.00679); a written
+prediction before every arm; `buff/cache` and load average beside any wall; a voided arm reported with its code.
