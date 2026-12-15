@@ -27,7 +27,7 @@ model_dir="${INFERNO_MODEL_DIR:-$HOME/models/qwen38-flash-next-nvfp4}"
 run_one() {
     local t="$1" out="$out_root/T$t"
     rm -rf "$out"
-    INFERNO_MODEL_DIR="$model_dir" INFERNO_GPU_LOCKED=1 \
+    INFERNO_MODEL_DIR="$model_dir" INFERNO_SHARD_LOAD=1 INFERNO_GPU_LOCKED=1 \
     target/release/qualitygate --base "$base" --chunks "$chunks" --kld-t "$t" --out "$out" \
         > "$out.log" 2>&1
     local status=$?
