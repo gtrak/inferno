@@ -207,7 +207,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 61] = [
+const FOREIGN_VARIABLES: [(&str, &str); 62] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -237,6 +237,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 61] = [
         "hyper_single",
         "core/kernels/elementwise.zig: the one-term M=32 hyper-connection block \
          (shipped default since ef5e0e2, read through `hyper_mma_single_variable`)",
+    ),
+    (
+        "hyper_layout",
+        "core/kernels/elementwise.zig: the one-term block on its conflict-free \
+         layout (default off, read through `hyper_mma_layout_variable`)",
     ),
     (
         "expert_mma",
