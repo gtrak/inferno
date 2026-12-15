@@ -1184,6 +1184,7 @@ pub const Kernels = struct {
     build_tiles: kernel.Function,
     quantize_gathered: kernel.Function,
     quantize_gathered_f32: kernel.Function,
+    gather_frag: kernel.Function,
     grouped_gemm: kernel.Function,
     grouped_gemm_inplace: kernel.Function,
     grouped_gemm_inplace_pair: kernel.Function,
@@ -1216,6 +1217,7 @@ pub const Kernels = struct {
             .build_tiles = try module.function("moe_build_tiles"),
             .quantize_gathered = try module.function("moe_quantize_gathered"),
             .quantize_gathered_f32 = try module.function("moe_quantize_gathered_f32"),
+            .gather_frag = try module.function("moe_gather_frag"),
             .grouped_gemm = try module.function("moe_grouped_gemm"),
             .grouped_gemm_inplace = try module.function("moe_grouped_gemm_inplace"),
             .grouped_gemm_inplace_pair = try module.function("moe_grouped_gemm_inplace_pair"),
@@ -1611,6 +1613,10 @@ test "the routed quantisers and both grouped MMAs keep their dtype tags" {
     expectTaggedParameter(launchQuantizeGatheredF32, 2, f32);
     expectTaggedParameter(launchQuantizeGatheredF32, 6, typed.Fp4Pair);
     expectTaggedParameter(launchQuantizeGatheredF32, 7, typed.Ue4m3);
+    expectTaggedParameter(launchGatherFragment, 2, typed.Fp4Pair);
+    expectTaggedParameter(launchGatherFragment, 3, typed.Ue4m3);
+    expectTaggedParameter(launchGatherFragment, 8, typed.Fp4Pair);
+    expectTaggedParameter(launchGatherFragment, 9, typed.Ue4m3);
     expectTaggedParameter(launchGroupedGemm, 2, typed.Fp4Pair);
     expectTaggedParameter(launchGroupedGemm, 3, typed.Ue4m3);
     expectTaggedParameter(launchGroupedGemm, 10, f32);
@@ -1626,6 +1632,155 @@ test "the routed quantisers and both grouped MMAs keep their dtype tags" {
     expectTaggedParameter(launchSiluQuantize, 7, typed.Ue4m3);
     expectTaggedParameter(launchScatterRows, 2, f32);
     expectTaggedParameter(launchScatterRows, 6, f32);
+}
+
+test "the fragment gather leaves the quantiser's own words" {
+    // The claim the mechanism rests on: quantising a slice's token rows **once**
+    // and gathering a entry's rows out of that plane produces the fragment the
+    // gathered quantiser writes - every word, every scale byte, at the same
+    // index - so the products that read it are unchanged and the change owes
+    // byte-identity rather than a tolerance (`MOE-LAUNCHES.md`).
+    const allocator = std.testing.allocator;
+    var harness = try Harness.open();
+    defer harness.close();
+
+    const tokens: u32 = 64;
+    const k_cols: u32 = hidden_size;
+    const terms: u32 = 2;
+    const tiles: u32 = 4;
+    const rows: u32 = tiles * mma_rows;
+    assert(tokens % mma_rows == 0);
+
+    const source = try allocator.alloc(f32, @as(usize, tokens) * k_cols);
+    defer allocator.free(source);
+    var gen = Generator.init(input_seed ^ 0x51ed_2701);
+    for (source) |*value| {
+        value.* = gen.signed();
+    }
+    const plane = try allocateElements(f32, source.len);
+    defer plane.raw.free();
+    try uploadF32(&harness.stream, &plane.raw, source);
+
+    // The slice's token rows in order, and one entry's gather out of them: a
+    // gathered index repeats rows and skips others, exactly as a route does.
+    const identity = try allocator.alloc(u32, tokens);
+    defer allocator.free(identity);
+    const gathered = try allocator.alloc(u32, rows);
+    defer allocator.free(gathered);
+    for (identity, 0..) |*entry, index| {
+        entry.* = @intCast(index);
+    }
+    for (gathered, 0..) |*entry, index| {
+        entry.* = @intCast((7 * index + 3) % tokens);
+    }
+    const identity_index = try allocate(@as(u64, tokens) * @sizeOf(u32));
+    defer identity_index.free();
+    const gathered_index = try allocate(@as(u64, rows) * @sizeOf(u32));
+    defer gathered_index.free();
+    try uploadAt(&harness.stream, &identity_index, 0, std.mem.sliceAsBytes(identity));
+    try uploadAt(&harness.stream, &gathered_index, 0, std.mem.sliceAsBytes(gathered));
+
+    const token_frag = try allocateTypedBytes(
+        typed.Fp4Pair,
+        pack_nvfp4.activationFragmentWords(tokens, k_cols) * 4 * terms,
+    );
+    defer token_frag.raw.free();
+    const token_scale = try allocateTypedBytes(
+        typed.Ue4m3,
+        pack_nvfp4.activationScaleWords(tokens, k_cols) * 4 * terms,
+    );
+    defer token_scale.raw.free();
+    const direct_frag = try allocateTypedBytes(
+        typed.Fp4Pair,
+        pack_nvfp4.activationFragmentWords(rows, k_cols) * 4 * terms,
+    );
+    defer direct_frag.raw.free();
+    const direct_scale = try allocateTypedBytes(
+        typed.Ue4m3,
+        pack_nvfp4.activationScaleWords(rows, k_cols) * 4 * terms,
+    );
+    defer direct_scale.raw.free();
+    const moved_frag = try allocateTypedBytes(
+        typed.Fp4Pair,
+        pack_nvfp4.activationFragmentWords(rows, k_cols) * 4 * terms,
+    );
+    defer moved_frag.raw.free();
+    const moved_scale = try allocateTypedBytes(
+        typed.Ue4m3,
+        pack_nvfp4.activationScaleWords(rows, k_cols) * 4 * terms,
+    );
+    defer moved_scale.raw.free();
+
+    // Once a slice, over the slice's own rows ...
+    try launchQuantizeGatheredF32(
+        &harness.kernels,
+        &harness.stream,
+        &plane,
+        &identity_index,
+        tokens / mma_rows,
+        k_cols,
+        &token_frag,
+        &token_scale,
+        terms,
+    );
+    // ... against the gathered quantisation of the same rows, which is what the
+    // engine runs today ...
+    try launchQuantizeGatheredF32(
+        &harness.kernels,
+        &harness.stream,
+        &plane,
+        &gathered_index,
+        tiles,
+        k_cols,
+        &direct_frag,
+        &direct_scale,
+        terms,
+    );
+    // ... and the gather that is meant to stand in for it.
+    try launchGatherFragment(
+        &harness.kernels,
+        &harness.stream,
+        &token_frag,
+        &token_scale,
+        tokens,
+        &gathered_index,
+        tiles,
+        k_cols,
+        &moved_frag,
+        &moved_scale,
+        terms,
+    );
+    try harness.stream.synchronize();
+
+    const frag_words: usize =
+        @intCast(pack_nvfp4.activationFragmentWords(rows, k_cols) * terms);
+    const scale_words: usize =
+        @intCast(pack_nvfp4.activationScaleWords(rows, k_cols) * terms);
+    const direct_frag_words = try allocator.alloc(u32, frag_words);
+    defer allocator.free(direct_frag_words);
+    const moved_frag_words = try allocator.alloc(u32, frag_words);
+    defer allocator.free(moved_frag_words);
+    try downloadSlice(&harness.stream, direct_frag_words, &direct_frag.raw);
+    try downloadSlice(&harness.stream, moved_frag_words, &moved_frag.raw);
+    const direct_scale_words = try allocator.alloc(u32, scale_words);
+    defer allocator.free(direct_scale_words);
+    const moved_scale_words = try allocator.alloc(u32, scale_words);
+    defer allocator.free(moved_scale_words);
+    try downloadSlice(&harness.stream, direct_scale_words, &direct_scale.raw);
+    try downloadSlice(&harness.stream, moved_scale_words, &moved_scale.raw);
+
+    // Bit-identity, word for word: a moved word that differs is a wrong
+    // address, not a rounding.
+    var differing: usize = 0;
+    for (direct_frag_words, moved_frag_words) |expected, actual| {
+        if (expected != actual) differing += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), differing);
+    differing = 0;
+    for (direct_scale_words, moved_scale_words) |expected, actual| {
+        if (expected != actual) differing += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), differing);
 }
 
 /// Launches the gathered activation quantiser over **bf16** activation rows:
@@ -1734,6 +1889,68 @@ fn launchQuantizeGatheredWith(
         &term_count,
     };
     try function.launch(
+        .{ k_cols / nvfp4_k, tiles, 1 },
+        .{ grouped_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// The **gather** that stands in for `launchQuantizeGatheredF32` when a slice's
+/// token rows are quantised once (`MOE-LAUNCHES.md`): it reads a **token-major**
+/// fragment and writes the gathered one, moving `write_fragment`'s own words.
+///
+/// A pure move, so it owes byte-identity and no tolerance: the words, the scale
+/// bytes and their positions are the ones the quantiser wrote, which is what the
+/// identity test below holds it to. `source_rows` is the token-major plane's
+/// depth - the slice's token count - and bounds the rows `row_index` may name.
+pub fn launchGatherFragment(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    source_frag: *const Buffer(typed.Fp4Pair),
+    source_scale: *const Buffer(typed.Ue4m3),
+    source_rows: u32,
+    row_index: *const cuda_context.DeviceBuffer,
+    tiles: u32,
+    k_cols: u32,
+    frag: *const Buffer(typed.Fp4Pair),
+    scales: *const Buffer(typed.Ue4m3),
+    terms: u32,
+) KernelError!void {
+    assert(tiles > 0);
+    assert(k_cols % nvfp4_k == 0);
+    assert(terms == 1 or terms == 2);
+    assert(source_rows > 0 and source_rows % mma_rows == 0);
+    const rows = tiles * mma_rows;
+    assert(rows > 0);
+    assert(row_index.bytes >= @as(u64, rows) * @sizeOf(u32));
+    assert(source_frag.raw.bytes >=
+        pack_nvfp4.activationFragmentWords(source_rows, k_cols) * 4 * terms);
+    assert(source_scale.raw.bytes >=
+        pack_nvfp4.activationScaleWords(source_rows, k_cols) * 4 * terms);
+    assert(frag.raw.bytes >=
+        pack_nvfp4.activationFragmentWords(rows, k_cols) * 4 * terms);
+    assert(scales.raw.bytes >=
+        pack_nvfp4.activationScaleWords(rows, k_cols) * 4 * terms);
+
+    var source_pointer = source_frag.raw.pointer;
+    var source_scale_pointer = source_scale.raw.pointer;
+    var row_pointer = row_index.pointer;
+    var frag_pointer = frag.raw.pointer;
+    var scale_pointer = scales.raw.pointer;
+    var contraction: i32 = @intCast(k_cols);
+    var term_count: i32 = @intCast(terms);
+    var arguments = [_]?*anyopaque{
+        &source_pointer,
+        &source_scale_pointer,
+        &row_pointer,
+        &contraction,
+        &term_count,
+        &frag_pointer,
+        &scale_pointer,
+    };
+    try kernels.gather_frag.launch(
         .{ k_cols / nvfp4_k, tiles, 1 },
         .{ grouped_threads, 1, 1 },
         0,

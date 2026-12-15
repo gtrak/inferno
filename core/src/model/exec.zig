@@ -5867,6 +5867,15 @@ pub const Model = struct {
         } else {
             assert(path != .int8_mma);
         }
+        // `INFERNO_MOE_TOKEN_FRAG`: the slice's token rows quantised **once**,
+        // into the plane every entry's gather reads - before the batch loop, so
+        // the cost is one pass a layer-slice instead of one pass a group.
+        const token_fragment = path == .fp4_mma and tokenFragmentEnabled();
+        if (token_fragment) {
+            try self.prepareTokenFragment(tokens);
+        } else {
+            assert(!token_fragment);
+        }
         // The ring's first tranche, before the walk asks for anything: the
         // layer's whole route is already on the host, so the depth is spent
         // here rather than one batch at a time.
@@ -5929,6 +5938,7 @@ pub const Model = struct {
                         tokens,
                         top_k,
                         path,
+                        token_fragment,
                     );
                     entry += 1;
                 }
@@ -6139,6 +6149,38 @@ pub const Model = struct {
         };
     }
 
+    /// Quantises the slice's **token** rows once, into the token-major plane
+    /// every entry's gather reads (`INFERNO_MOE_TOKEN_FRAG`).
+    ///
+    /// The shipped quantiser with the identity row map: over a slice's own rows
+    /// the gather the kernel applies is the identity, so this is the same kernel,
+    /// the same fragment layout and the same rule - one pass instead of one pass
+    /// per expert group. 140.3 us a layer-slice measured, against 27 x 63 us.
+    fn prepareTokenFragment(self: *Model, tokens: u32) !void {
+        assert(tokens > 0);
+        assert(tokens % moe.mma_rows == 0);
+        assert(tokens <= self.state.tokens_max);
+        assert(self.state.moe_token_rows.bytes >=
+            @as(u64, tokens) * @sizeOf(u32));
+
+        const rows = state_module.view(
+            &self.state.moe_token_rows,
+            0,
+            @as(u64, tokens) * @sizeOf(u32),
+        );
+        try moe.launchQuantizeGatheredF32(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.stream_in,
+            &rows,
+            tokens / moe.mma_rows,
+            self.config.hidden_size,
+            &self.state.moe_token_frag,
+            &self.state.moe_token_scale,
+            expertMmaTerms(),
+        );
+    }
+
     /// Which arithmetic the routed experts run at this shape.
     ///
     /// **A single token is decode and never takes a prefill GEMM**: its
@@ -6254,6 +6296,32 @@ pub const Model = struct {
             assert(dequantPrefillEnabled());
         }
         return .bf16;
+    }
+
+    /// Whether a chunk's routed experts read a **token-major** activation
+    /// fragment: the slice's token rows quantised once, and each entry's rows
+    /// gathered out of that plane (`moe_gather_frag`). **Off by default; this
+    /// is the A/B arm.**
+    ///
+    /// The gathered quantiser is the moved-cheapest term left in the routed
+    /// family, and the mechanism is not its launch: `tools/bench/moe_quantize_shape`
+    /// measures the per-launch tail at **3.64 us of a 57-63 us launch** (1.06x
+    /// for deleting all 5,189 of them), and the memory term at 4.14 us. What the
+    /// quantiser pays for is that its rows are **gathered**: a token's row is
+    /// quantised once per expert it routes to, 40,960 gathered rows a
+    /// layer-slice against 4,096 distinct ones, and the price is strictly
+    /// proportional to the gathered count (22,672 rows cost 5.31x what 4,096
+    /// cost, the row ratio to 4 %). Quantising the slice once (140.3 us) and
+    /// gathering each entry's rows out of it (16.7 us an entry against the
+    /// quantiser's 57-63) is **2.9x on the family, -1.9 % on the wall**.
+    ///
+    /// Byte-identical **by construction** - the gather moves `write_fragment`'s
+    /// own words and touches no value - so the gate is the digest pair and no
+    /// KLD is owed. `.agents/tasks/MOE-LAUNCHES.md` §5.
+    fn tokenFragmentEnabled() bool {
+        const value = std.posix.getenv("INFERNO_MOE_TOKEN_FRAG") orelse
+            return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
     /// Whether a chunk's routed experts run the **int8 prefill GEMM**
@@ -6760,6 +6828,7 @@ pub const Model = struct {
         tokens: u32,
         top_k: u32,
         path: RoutedPrefillPath,
+        token_fragment: bool,
     ) !void {
         assert(provider.purpose == .slab);
         assert(layer < self.plan.layer_count);
@@ -6970,17 +7039,34 @@ pub const Model = struct {
         // the one the row GEMV reads and every other MoE operand is in - so the
         // f32 entry point is the one this caller can hand them to.
         try self.dumpMoeActivation(layer, hidden);
-        try moe.launchQuantizeGatheredF32(
-            &self.moe_kernels,
-            stream,
-            &self.state.stream_in,
-            &index_rows,
-            sub_tiles,
-            hidden,
-            &self.state.moe_a_frag,
-            &self.state.moe_a_scale,
-            terms,
-        );
+        if (token_fragment) {
+            assert(path == .fp4_mma);
+            try moe.launchGatherFragment(
+                &self.moe_kernels,
+                stream,
+                &self.state.moe_token_frag,
+                &self.state.moe_token_scale,
+                tokens,
+                &index_rows,
+                sub_tiles,
+                hidden,
+                &self.state.moe_a_frag,
+                &self.state.moe_a_scale,
+                terms,
+            );
+        } else {
+            try moe.launchQuantizeGatheredF32(
+                &self.moe_kernels,
+                stream,
+                &self.state.stream_in,
+                &index_rows,
+                sub_tiles,
+                hidden,
+                &self.state.moe_a_frag,
+                &self.state.moe_a_scale,
+                terms,
+            );
+        }
         // Gate and up in one launch, and the down stage's operand quantised in
         // its epilogue: the two projections read the same activation fragments,
         // and `silu(gate) * up` is computed where the two products already are,
