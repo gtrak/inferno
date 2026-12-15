@@ -5029,7 +5029,8 @@ pub const Model = struct {
 
     /// Whether a prefill router's logits come from the **bf16 tensor-core tile**
     /// (`moe_router_logits`, `bf16_gemm_tile<1>`) instead of the f32 FFMA exact
-    /// path (`moe_dense_f32_gemm`). **Off by default; this is the A/B arm.**
+    /// path (`moe_dense_f32_gemm`). **On by default**; `INFERNO_ROUTER_HMMA=0`
+    /// restores the FFMA path, which is the A/B arm.
     ///
     /// The router is 6.37 ms a layer against the peer engine's 1.00 - the largest
     /// per-layer ratio left in the ledger - and 5.85 of that 6.37 is the GEMM.
@@ -5043,8 +5044,14 @@ pub const Model = struct {
     ///
     /// | arm | logits | + cast + top-k | x4 slices, a layer | vs FFMA |
     /// |---|---:|---:|---:|---:|
-    /// | FFMA (shipped) | 1.4856 | 1.6091 | 6.4366 ms | 1.00x |
-    /// | bf16 HMMA | 0.3453 | 0.6069 | **2.4276 ms** | **2.65x** |
+    /// | FFMA (`INFERNO_ROUTER_HMMA=0`) | 1.4856 | 1.6091 | 6.4366 ms | 1.00x |
+    /// | bf16 HMMA (shipped) | 0.3453 | 0.6069 | **2.4276 ms** | **2.65x** |
+    ///
+    /// **Measured on the engine, not just the bench.** The router family's
+    /// per-layer device time is 6.41-6.43 -> **2.43-2.44 ms** in the layer-cost
+    /// table, cluster Σ **304.4 -> 116.1 ms** (rank 3 69.8 -> 26.6, i.e. 6.35 ->
+    /// 2.42 ms a layer against basalt's 1.00: **6.37x -> 2.42x**), and the wall
+    /// **6,096.488 -> 5,997.545 ms** (-98.9 ms, -1.62 %, 2,687 -> 2,732 t/s).
     ///
     /// The arithmetic does change, so the gate is KLD and not identity: the
     /// weights are bf16 in the checkpoint either way, and the one new term is
@@ -5053,9 +5060,17 @@ pub const Model = struct {
     /// logit** (3.01e-2 absolute). The repo already gates exactly this operand
     /// precision: `moe.zig`'s `the router matches the oracle on random and tied
     /// logits` runs `launchRouterLogits` over an input rounded to bf16 and
-    /// asserts the **selected ids are exact** against the f32 oracle.
+    /// asserts the **selected ids are exact** against the f32 oracle. The KLD
+    /// pair at the recorded gate condition (100 chunks, T 512, `
+    /// INFERNO_SHARD_LOAD=1`) is **0.05491 -> 0.05456**, i.e. the rounding is not
+    /// a cost: top-1 92.35 -> 92.22 % (base 92.26), ln(PPL/base) 0.00474 ->
+    /// 0.00434, margin to the 0.05568 bar 0.00077 -> **0.00112**.
+    ///
+    /// Decode is not on this path: `loadedRouter` keeps the one-row kernel
+    /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
+    /// arithmetic the step needs, so no decode arm is owed.
     fn routerHmmaEnabled() bool {
-        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return false;
+        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return true;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
