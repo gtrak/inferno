@@ -298,6 +298,38 @@ shape, 52 launches a rank), the split, the walk, any other kernel, and any defau
 family. The digests are not the gate here (rule 19): the arithmetic moved, and the KLD is the
 number that judged it.
 
+### Verified on the default path (2026-12-15 03:12–03:26, exclusive lock, binary rebuilt after the
+flip at 03:13, `INFERNO_GDN_MMA` **not set**)
+
+`tools/gdn-mma-kld.sh`'s tensor arm run, with `INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1
+INFERNO_LAYER_COST_SKIP=13` added so the bound entry point is printed:
+
+| | arm via `INFERNO_GDN_MMA=tensor` (§3b) | **default, variable unset** |
+|---|---:|---:|
+| KLD mean | 0.05491 | **0.05491** |
+| KLD median / p99 / max | 0.01193 / 0.6508 / 12.1438 | **0.01193 / 0.6508 / 12.1438** |
+| same top-1 | 92.35 % | **92.35 %** |
+| mean \|dlogp\| of the base top-1 | 0.11176 | **0.11176** |
+| ln(PPL/base) / PPL | 0.00465 / 3.2885 | **0.00465 / 3.2885** |
+| cold expert fetches | 1,363,009 | **1,363,009** |
+| kernel bound | `gdn_prefill_mma` | **`gdn_prefill_mma`** (family table, rank 0) |
+| verdict | AT OR ABOVE THE BAR, 0.00077 inside | AT OR ABOVE THE BAR, 0.00077 inside |
+
+Every scored row, the fetch count and the entry point are the arm's, digit for digit: the flip
+selects the kernel the gates judged, and does not merely resemble it. One number here is **not**
+quotable and must not be: this run's scored prefill is 607 s against the arm's 595 s, because it
+carries the per-launch event-pair instrument on one forward. The wall for the default is
+**7,190.918 ms** from §3c, taken without that instrument.
+
+**Not re-run after the flip: `zig build test`.** The one attempt compiled a tree that also carried
+another lane's uncommitted `core/src/kernels/attention.cu/.zig` edits, so its 3 failures are not
+attributable to this change, and one of them is the I-041 class failure `issue-101` documents as
+present on both trees. That run printed `chunked prefill: recurrent state max|d| 2.400e-3 against
+max|state| 1.233e-3` in its buffer; per `issue-101` a failure's message is the accumulated stderr of
+the tests before it, so that line is not evidence of a failure — but it is 4 orders larger than the
+1.4e-05 / 2.6e-05 relative the arm's reassociation measures, so a clean-tree suite run is owed before
+anyone treats the core suite as a gate on this default.
+
 ## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
 
 `gemv_q8_rows_mma32_staged` carries the four GDN input projections and is the largest *sub-region*
