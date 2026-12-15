@@ -1862,6 +1862,18 @@ const ulp_tolerance: f64 = 0.5;
 /// default flip is decided on; the f32 forms keep `value_tolerance`.
 const mma_tolerance: f64 = 1.0e-4;
 
+/// The bound the **one-term** tensor-core block is held to, relative to the
+/// tensor's largest magnitude. It rounds each operand once to bf16 instead of
+/// splitting it `hi + lo`: a product carries ~2^-8, and the dot's relative error
+/// is ~2^-8/sqrt(K) — measured **4.614e-4** worst on `mixed` at this test's
+/// 32-token fixture (and 9.35e-5 on a real layer's `mixed`, 0 of 2,048 on
+/// `injection`; `DEVICE-REGIONS.md` §7a). It is the shipped
+/// `INFERNO_HYPER_SINGLE=1` default, so the `.mma` form a test binds is this
+/// arithmetic when the variable is unset. A wrong tile, stride or transposed
+/// operand scores 1e-1 and worse — two orders of magnitude above this bound, so
+/// the test still separates a wrong kernel from the one-term rounding.
+const hyper_mma_single_tolerance: f64 = 1.0e-3;
+
 /// xorshift64* stream for the fixtures; the kernels never see the generator.
 const Random = struct {
     state: u64,
@@ -3769,17 +3781,23 @@ test "the MMA prefill block tracks the fused hyper-connection to the split bound
         .{ mma_mixed, mma_injection },
         .{ .fused, .mma },
     );
-    // Not bit-identity: the split reorders each output's sum, so this is the
-    // bound `mma_tolerance` states, printed as the observed number.
+    // Not bit-identity: the form's arithmetic is not the fused block's, so this
+    // is the bound the form in force states, printed as the observed number:
+    // `mma_tolerance` for the two-term split, `hyper_mma_single_tolerance` for
+    // the one-term default.
+    const mma_bound = if (try hyperMmaSingleEnabled())
+        hyper_mma_single_tolerance
+    else
+        mma_tolerance;
     try expectWithin(
         "hc mma mixed",
         compare(fused_mixed, mma_mixed),
-        mma_tolerance,
+        mma_bound,
     );
     try expectWithin(
         "hc mma inject",
         compare(fused_injection, mma_injection),
-        mma_tolerance,
+        mma_bound,
     );
 
     // A masked tail: 17 tokens is one whole tile and one of one live row, which
@@ -3826,12 +3844,12 @@ test "the MMA prefill block tracks the fused hyper-connection to the split bound
     try expectWithin(
         "hc mma tail",
         compare(tail_fused, tail_mma),
-        mma_tolerance,
+        mma_bound,
     );
     try expectWithin(
         "hc mma tail inject",
         compare(tail_fused_injection, tail_mma_injection),
-        mma_tolerance,
+        mma_bound,
     );
 }
 

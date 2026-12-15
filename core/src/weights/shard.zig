@@ -2280,10 +2280,11 @@ fn chunkRequest() !u32 {
     return value;
 }
 
-/// `INFERNO_MICRO_BATCH`: how many tokens one forward **walk** covers, when a
-/// measurement needs a micro-batched arena.
+/// `INFERNO_MICRO_BATCH`: how many tokens one forward **walk** covers.
 ///
-/// Unset (or `0`) walks the whole chunk, which is the shape every plan before
+/// Unset is `default_micro_batch_tokens` = 2,048 (the measured optimum of walk
+/// 4,096 / 2,048 / 1,024 on the 2026-12-15 tree: 5,462.556 / 4,805.787 /
+/// 4,993.635 ms at the balanced split). `0` walks the whole chunk, which is the shape every plan before
 /// the micro-batched arena had and is still the default: the arena is then
 /// `forwardBufferBytesAt(chunk)`. `N` sizes the arena — and the state
 /// reservation — to a walk of `N` tokens and leaves the chunk alone: the KV
@@ -2298,8 +2299,10 @@ fn chunkRequest() !u32 {
 /// before `forward_arena.alias_lifetimes` was turned on), and every byte of the
 /// difference is expert residency (`DESIGN-layer-split.md` §6, PLAN v2
 /// item 2).
+pub const default_micro_batch_tokens: u32 = 2048;
+
 fn microBatchRequest() !u32 {
-    const text = std.posix.getenv("INFERNO_MICRO_BATCH") orelse return 0;
+    const text = std.posix.getenv("INFERNO_MICRO_BATCH") orelse return default_micro_batch_tokens;
     const value = std.fmt.parseInt(u32, text, 10) catch
         return error.MicroBatchOverrideInvalid;
     return value;

@@ -1419,9 +1419,19 @@ pub fn layerKindAt(layer: u32) LayerKind {
 /// owns is a placement decision, and the tables are different placements, not
 /// spellings of one.**
 pub const SplitRanges = enum {
-    /// **17/11/9/11, the measured cost optimum, and the default.** Rank 0 takes
-    /// the seventeen narrow early layers, and the thirty wide ones split
-    /// 11/9/11.
+    /// **14/12/10/12, the measured cost optimum at the shipped walk 2,048,
+    /// and the default** (boundaries 14,26,36: wall 4,197.752 ms = 3,903 t/s
+    /// against 4,787.655 ms for the 17/11/9/11 table at the same walk, and the
+    /// warm optimum of all 16,215 contiguous splits per `tools/split-quick.py`).
+    ///
+    /// The 17/11/9/11 table below is the same optimum at walk 4,096: the walk
+    /// moves the arena and so every rank's pool (+296 slabs at 2,048), which is
+    /// what moves the boundary from 17 to 14. One table per question, chosen by
+    /// the walk the plan runs at; a direct split question is one forward's
+    /// per-layer table, not an arm (`tools/split-quick.py`).
+    ///
+    /// Rank 0 takes the fourteen narrow early layers, and the rest split
+    /// 12/10/12.
     ///
     /// Four contiguous tables were measured at the campaign shape (chunk
     /// 16,384, context 262,144, walk 4,096, reserve 0, `INFERNO_EVICT_POLICY=mass`,
@@ -1484,10 +1494,10 @@ pub const SplitRanges = enum {
 /// is the last layer, or the walk loads a layer twice (double VRAM) or not at all
 /// (a forward reading unbound bytes).
 pub const balanced_ranges = [rank_count]LayerRange{
-    .{ .first = 0, .count = 17 }, // layers 0..16, 4 indexed, the narrow ones
-    .{ .first = 17, .count = 11 }, // layers 17..27, 3 indexed
-    .{ .first = 28, .count = 9 }, // layers 28..36, 2 indexed
-    .{ .first = 37, .count = 11 }, // layers 37..47, 3 indexed, carries the head
+    .{ .first = 0, .count = 14 }, // layers 0..13, 3 indexed
+    .{ .first = 14, .count = 12 }, // layers 14..25, 3 indexed
+    .{ .first = 26, .count = 10 }, // layers 26..35, 3 indexed
+    .{ .first = 36, .count = 12 }, // layers 36..47, 3 indexed, carries the head
 };
 
 /// The even split, with the remainder given to the earliest ranks.
@@ -3154,14 +3164,15 @@ test "both layer tables tile every layer and every expert" {
                 );
             }
         } else {
-            // 17/11/9/11, the measured table: seventeen narrow early layers on
-            // rank 0, the wide ones 11/9/11.
-            try std.testing.expectEqual(@as(u32, 17), table[0].count);
-            try std.testing.expectEqual(@as(u32, 11), table[1].count);
-            try std.testing.expectEqual(@as(u32, 9), table[2].count);
-            try std.testing.expectEqual(@as(u32, 11), table[3].count);
-            try std.testing.expectEqual(@as(u32, 4), table[0].countOf(.indexed_attention));
-            try std.testing.expectEqual(@as(u32, 2), table[2].countOf(.indexed_attention));
+            // 14/12/10/12, the measured table at walk 2,048: the fourteen narrow
+            // early layers on rank 0, the rest split 12/10/12, three indexed
+            // layers each.
+            try std.testing.expectEqual(@as(u32, 14), table[0].count);
+            try std.testing.expectEqual(@as(u32, 12), table[1].count);
+            try std.testing.expectEqual(@as(u32, 10), table[2].count);
+            try std.testing.expectEqual(@as(u32, 12), table[3].count);
+            try std.testing.expectEqual(@as(u32, 3), table[0].countOf(.indexed_attention));
+            try std.testing.expectEqual(@as(u32, 3), table[2].countOf(.indexed_attention));
         }
     }
     setSplitRangesForTest(null);
