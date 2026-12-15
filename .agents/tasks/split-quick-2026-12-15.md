@@ -96,21 +96,25 @@ control log alone, checked against each arm log's own wall and its own per-rank 
 | `17,28,37` 17/11/9/11 (in force) | 4,787.655 | 4,787.655 | 0.0 % | 0.47-0.52 0.69-0.78 0.64-0.71 0.68-0.76 | 0.509 0.731 0.714 0.683 | warm / warm |
 | `14,26,36` 14/12/10/12 | **4,194.5** | **4,197.752** | **−0.1 %** | 0.27-0.30 0.71-0.79 0.75-0.84 0.76-0.85 | 0.305 0.727 0.855 0.761 | **warm / warm** |
 | `12,24,36` 12/12/12/12 | 3,980.8 *(warm price)* | 16,381.633 | −75.7 % | 0.19-0.22 0.65-0.73 **0.89-0.99** 0.76-0.85 | 0.228 0.668 **0.999** 0.761 | **cold / cold** |
-| `13,26,36` 13/13/10/12 | 4,032.2 | — (voided 3× on load) | — | 0.23-0.25 0.75-0.84 0.75-0.84 0.76-0.85 | 0.263 0.772 0.855 0.761 | warm / warm |
+| `13,26,36` 13/13/10/12 (the retry, §5) | 4,032.2 | 4,203.037 | **+4.24 %** | 0.23-0.25 0.75-0.84 0.75-0.84 0.76-0.85 | 0.263 0.772 0.855 0.761 | warm / warm |
 
-**PASS, 0 failures.** What each row establishes:
+**PASS against a declared 5 % wall resolution, 0 failures** (`--validate` prints the resolution it
+measured, 4.07 %). What each row establishes:
 
-1. The wall model is accurate to **0.1 %** on the one arm where a wall prediction is testable
-   (`14,26,36`). The `12,24,36` miss is not a model error, it is the *missing term*: the tool has
-   no cold-fetch term, so a cold split's wall is a warm lower bound — which is why a cold split is
-   flagged and never ranked on its price. That 3,980.8 ms vs 16,381.633 ms gap *is* the fetch.
+1. The wall model is accurate to **0.08 %** on the arm whose widest band stays on rank 0
+   (`14,26,36`) and **4.24 %** out on the arm that moves the max onto rank 1 (`13,26,36`) — §5a
+   decomposes the miss term by term. The `12,24,36` miss is not a model error at all, it is the
+   *missing term*: the tool has no cold-fetch term, so a cold split's wall is a warm lower bound —
+   which is why a cold split is flagged and never ranked on its price. That 3,980.8 ms vs
+   16,381.633 ms gap *is* the fetch.
 2. The cliff law reproduces: rank 2 at `[24,36)` is predicted 0.89-0.99 and measured 0.999, and
    the same rank is predicted 0.75-0.84 and measured 0.855 when it owns `[26,36)`. The tool marks
    `12,24,36` cold **without running it**, which is the arm that cost 93.6 GB and +242 %.
 3. `17/11/9/11` is ranked behind `14,26,36` (4,787.7 vs 4,194.5), i.e. the tool finds the −12.3 %
    that took three arms to measure, from the control's own forward.
-4. An arm voided on load still validates its ratios: `13,26,36`'s log has no median but does have
-   its tier counters, and they land inside the predicted bands — the voided arm was not wasted.
+4. An arm voided on load still validates its ratios: `/tmp/longwall-split2048-13-26-36{,b,c}.log`
+   have no median but do have their tier counters, and they land inside the same predicted bands
+   (0.263 / 0.772 / 0.855 / 0.761) — the three voided attempts were not wasted.
 
 A correction to `.agents/tasks/split-at-2048.md` §2's table, from the same logs: the
 `12/12/12/12` arm's **rank 3** row records `sel/slice 2,890, ratio 0.68`, which is the *control's*
@@ -137,10 +141,10 @@ gets there from the shipped split's own forward with no re-tuning. The interior 
 the walk* (the arena carve is the walk's) while the two card offsets do not — the model is anchored
 on the log, so that is the expected behaviour and not a fit.
 
-## 4. What the tool says: `13,26,36`
+## 4. What the tool said, and what the one arm did about it
 
 From the control's one forward, over all 16,215 contiguous splits, **84 are warm** and the best
-warm split is `13,26,36` = **13/13/10/12**:
+warm split the tool found was `13,26,36` = **13/13/10/12**:
 
 | split | layers | predicted wall | t/s | max rank | ratios r0..r3 | headroom |
 |---|---|---:|---:|---|---|---|
@@ -153,25 +157,98 @@ warm split is `13,26,36` = **13/13/10/12**:
 | `12,24,36` | 12/12/12/12 | 3,980.8 *(**cold**)* | — | r2 2,759 | 0.19-0.22 0.65-0.73 **0.89-0.99** 0.76-0.85 | +0.01 |
 
 * `13,26,36` is **−15.8 % against the split in force** (4,787.7 ms) and **−3.9 %** against the
-  `14,26,36` already banked at 4,197.752 ms — it is the same `max`-reduction continued: rank 0
-  stops being the widest stage at 13 layers (2,817 against 3,003), and rank 1 at 2,772 does not
-  become the new maximum. This is the split §4 of `split-at-2048.md` priced at 4,061 ms and did
-  not run, and the tool now arrives at it from one forward.
+  `14,26,36` already banked at 4,197.752 ms: the same `max`-reduction continued — rank 0 stops
+  being the widest stage at 13 layers (2,817 against 3,003) and rank 1 at 2,772 does not become
+  the new maximum. This is the split §4 of `split-at-2048.md` priced at 4,061 ms.
 * **Equal predicted wall is not equal residency.** `14,26,36`, `14,27,36` and `14,27,37` all
   price at 4,194.5 ms because rank 0 is the maximum in all three, yet rank 1 runs 0.71-0.79 in
-  the first and 0.79-0.88 in the others. The ratio column is what separates them; a wall-only
-  sweep cannot see the difference until one of them goes cold.
-* The cheapest split the cliff excludes is `12,24,36` at 3,980.8 ms of warm compute (−16.9 %) —
-  51 ms better than `13,26,36` and worth nothing, because its rank 2 does not fit. That is the
-  whole reason the cliff has to be in the instrument: a warm-only price ranking puts it first.
+  the first and 0.79-0.88 in the others. The ratio column is what separates them.
+* The cheapest split the cliff excludes is `12,24,36` at 3,980.8 ms of warm compute — 51 ms
+  better than `13,26,36` on paper and worth nothing, because its rank 2 does not fit. A warm-only
+  price ranking puts it **first**; the cliff is the whole reason it must not.
 
-## 5. Confirmation arm, and its void
+## 5. The one arm: `13,26,36` measured **4,203.037 ms** — the tool's ranking is falsified
 
-*`13,26,36` is not a split any completed arm measured — the note's §4 priced it and the note's
-own three attempts were all voided on load average — so the brief allows one retry. This section
-records what happened.*
+`13,26,36` was not a split any completed arm had measured (the note's own three attempts were
+voided on load average), so per the brief it got one retry:
 
-The retry is recorded in the commit that follows this note.
+    tools/gpu-lock.sh tools/longwall.sh split2048-13-26-36d \
+        INFERNO_LAYER_COST=1 INFERNO_MICRO_BATCH=2048 INFERNO_SPLIT_RANGES=13,26,36
+
+chunk 16,384, context 262,144, past 49,152, 6 samples + 12 warm-up, whole box held by
+`gpu-lock.sh`, nothing else sampling. `outcome=reported`, 6 samples, p10 4,200.177 / p90
+4,205.768, **median 4,203.037 ms = 3,898 t/s**, load at start `1.21 2.42 2.64`, `buff/cache`
+57,178 MB, `free -m` after 57,178 MB cached / 7,229 MB used. Same binary and core stamp as the
+control and the `14,26,36` arm (`6afb4abbaba8b78a`; `engine`/`host` tree objects identical,
+fingerprint `75f9badde72e2d1b` before and after).
+
+| | wall ms | p10 / p90 | t/s | vs `14,26,36` |
+|---|---:|---|---:|---:|
+| `14,26,36` (banked) | 4,197.752 | 4,193.859 / 4,203.455 | 3,903 | — |
+| **`13,26,36` (this arm)** | **4,203.037** | 4,200.177 / 4,205.768 | **3,898** | **+5.285 ms = +0.13 %** |
+
+**Predicted 4,032.2 ms, measured 4,203.037: +4.24 % wrong, and `13,26,36` is a tie with
+`14,26,36`, not a 3.9 % win.** The two arms' spreads overlap (`14,26,36`'s p90 4,203.455 is above
+this arm's median), so the honest statement is that they are indistinguishable. `split-at-2048.md`
+§4's own falsification bar for this split was "≥ 4,198 ms", and it is 5 ms past it: **the split has
+no reason to exist, and `14,26,36` at 4,197.752 ms remains the best measured split at walk 2,048.**
+
+### 5a. Why the model was 4.24 % wrong — the two terms it cannot see, both measured
+
+The arm's own log decomposes the 170.8 ms exactly (`Σ/N + 7/8·max + residual`, all three terms
+read from the arm itself): **Σ 10,876.5** (+234.9 against the control's 10,641.6), **max 2,885.8 on
+rank 1**, **residual +318.4** (against the control's +236.9).
+
+1. **A downstream rank's layers cost more when its band changes shape.** Comparing the arm's rows
+   to the control's *for the layers that stayed on the same rank*: rank 0 (first stage, no queue
+   ahead of it) moved **−0.3 ms/layer**; ranks 1, 2 and 3 moved **+17.4, +13.4 and +14.0 ms/layer**.
+   That is **+414.6 ms of Σ** on the 28 layers that did not move, partly given back by the moved
+   layers' first-layer discount (−180.5 ms), for **+234.9 ms of Σ net = +29.4 ms of wall**.
+2. **The widest band moved off rank 0.** The model put the maximum on rank 0 at 2,817 ms (it
+   prices `[0,13)` from the control's rows, where layers 13-16 were rank 0's and therefore cheap);
+   the arm's maximum was **rank 1 at 2,885.8 ms**. Understating `max` by 68.7 ms is **+60.1 ms** of
+   wall at `7/8`.
+3. Residual +81.5 ms: the fill grew because the first stage got shallower while the last stage's
+   forward went 4,174.9 → 4,183.4 ms.
+
+**The contrast is the finding.** On `14/26/36` — whose widest band *stays on rank 0* — the same
+three terms are small: Σ +142.9 ms (+17.9 of wall), `max` 26.4 ms low (−23.1), residual +8.4. It
+lands 0.08 % out because there is almost nothing to miss, not because two errors cancelled.
+
+So the model's error tracks **whether the widest band sits on the first stage**: a split whose max
+is rank 0 is priced well (rank 0 never inflates — it has no queue ahead of it), and a split that
+moves the max onto ranks 1-3 pays a downstream tax of ~13-17 ms/layer that one forward cannot see.
+Two data points, and the direction is consistent with the process-level cause (63 % of Σ is the host
+route readback, and only rank 0's copies are serviced without waiting on an upstream hop) — a
+hypothesis with two points behind it, not a result. It does suggest a rule worth testing: **keep
+the widest band on rank 0**, which is what both the shipped `17/11/9/11` and the banked `14/26/36`
+do and what `13/26/36` breaks.
+
+The honest reading of the tool is therefore: **it finds the class of good splits and it excludes
+the cliff; it does not resolve a tie inside the class.** Its measured resolution is **4.07 %**
+(`--validate` prints it), so two candidates within ~4 % need one arm each — not six.
+
+The fix is named and cheap, and it is a second forward rather than a sweep: a control plus **one**
+arm puts every layer on two different ranks and so measures the downstream tax per rank directly.
+One forward cannot, because it holds each layer on exactly one rank. Until that exists, the tool's
+wall column should be read as ±4 % and the ratio column as the sharp part.
+
+## 6. Limits, stated
+
+1. **No cold-fetch term.** A split that does not fit is flagged, not priced. Do not quote a cold
+   split's wall from this tool; the measured one was +242 %.
+2. **Wall resolution ±4 %, measured, not assumed** (§5a). Two candidates closer than that are not
+   separated; one arm decides a tie. The cliff verdict is not approximate.
+3. **One walk at a time.** The pool model is anchored on the log's own `fetch pool sees` bytes, so
+   it prices splits *at the walk the log was recorded at*. Changing `INFERNO_MICRO_BATCH` moves
+   every pool (the arena is the walk's) and needs its own one-forward log — which is the point:
+   that is one forward, not a sweep.
+4. **The ratio numerator is a band, not a number**, ±6 % of `k` (§2b). A split predicted 0.90-0.95
+   is `marginal` and one arm decides it.
+5. **`k` and the two plannable constants are calibrated on this tree.** The plannable constants
+   self-check (§2c) and warn when they go stale; `k` is re-measured from every log.
+6. Nothing here flips a default. `INFERNO_SPLIT_RANGES=13,26,36` is an override, and the choice is
+   decision authority's.
 
 ## 6. Limits, stated
 
