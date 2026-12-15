@@ -841,6 +841,10 @@ pub const State = struct {
         // combine's slot pattern: `reset` restores the same thing after it
         // zeroes the buffers.
         try state.fillCombineSlots();
+        // Same statement for the token-major quantisation's identity map, and
+        // after the claims for the same reason: it is a copy through the
+        // staging window, which the claims above are what size.
+        try state.fillTokenRows();
         // With a carve, the region's cursor is the plan's own total, term for
         // term: this scope's layer caches, the mRoPE tables and the forward
         // arena. A buffer added here without a claim fails on the first load
@@ -1183,7 +1187,6 @@ pub const State = struct {
         self.moe_token_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_token_frag);
         self.moe_token_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_token_scale);
         self.moe_token_rows = try self.claim(.moe_token_rows);
-        try self.fillTokenRows();
         self.moe_down_frag = try self.claimTypedBytes(typed.Fp4Pair, .moe_down_frag);
         self.moe_down_scale = try self.claimTypedBytes(typed.Ue4m3, .moe_down_scale);
         self.moe_grouped_schedule = try self.claim(.moe_grouped_schedule);

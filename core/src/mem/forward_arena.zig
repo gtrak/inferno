@@ -581,9 +581,11 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         ),
         // The token-major plane is `tokens` rows deep, not `moe_rows`: it holds
         // the **slice's** token rows, and the gather reads it for every entry.
-        .moe_token_frag => groupedFragmentBytes(tokens, @intCast(geo.hidden)) *
+        // `fragmentRows` rounds, because `perToken` evaluates the plan at
+        // `tokens - 1` and the fragment layout is one 16-row tile a block.
+        .moe_token_frag => groupedFragmentBytes(fragmentRows(tokens), @intCast(geo.hidden)) *
             fp4_term_max,
-        .moe_token_scale => groupedScaleBytes(tokens, @intCast(geo.hidden)) *
+        .moe_token_scale => groupedScaleBytes(fragmentRows(tokens), @intCast(geo.hidden)) *
             fp4_term_max,
         .moe_token_rows => t * @sizeOf(u32),
         // The int8 arm's `Q8_1` scale planes are one f32 per
@@ -712,6 +714,15 @@ fn groupedScheduleRows(geo: Geometry, tokens: u32) u32 {
 /// two-term split (`INFERNO_EXPERT_MMA=fp4x2`) writes the first term's codes and
 /// the residual's, one fragment tile each, so the planes are two deep.
 pub const fp4_term_max: u64 = 2;
+
+/// `rows` rounded up to the MMA row tile. `perToken` measures the plan's slope
+/// between `tokens` and `tokens - 1`, so a buffer sized by the token bound must
+/// accept a row count the fragment layout cannot express.
+fn fragmentRows(rows: u32) u32 {
+    assert(rows > 0);
+    const moe = @import("../kernels/moe.zig");
+    return (rows + moe.mma_rows - 1) / moe.mma_rows * moe.mma_rows;
+}
 
 /// Bytes `rows` gathered rows' FP4 activation fragments occupy for `width`.
 pub fn groupedFragmentBytes(rows: u32, width: u32) u64 {
