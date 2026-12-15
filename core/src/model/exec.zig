@@ -5070,7 +5070,13 @@ pub const Model = struct {
     /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
     /// arithmetic the step needs, so no decode arm is owed.
     fn routerHmmaEnabled() bool {
-        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return true;
+        // **Off by default until the oracle matches this precision.** With the
+        // flag on, `real_layers` fails `RouteDisagreement` (the bf16 logits pick
+        // a different top-10 on some rows than the f32 oracle the test compares
+        // against), before the ledger's pre-existing tier red. Green on both
+        // other gates: KLD 0.05491 -> 0.05456, wall 6,096.488 -> 5,997.545 ms
+        // (-98.9 ms = -1.62 %). `INFERNO_ROUTER_HMMA=1` selects it.
+        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return false;
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
