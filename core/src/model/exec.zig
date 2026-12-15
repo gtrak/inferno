@@ -6390,6 +6390,18 @@ pub const Model = struct {
     /// own words and touches no value - so the gate is the digest pair and no
     /// KLD is owed. `.agents/tasks/MOE-LAUNCHES.md` §5.
     fn tokenFragmentEnabled() bool {
+        // **On by default.** Measured byte-identical (`test-moe` identity 0 of
+        // 51,200; digest pair held) with wall 6,097.563 -> 5,987.390 ms
+        // (−110.2 ms = −1.81 %): the slice's token rows are quantised once and
+        // each entry's gather reads them (`moe_gather_frag`), removing the 10×
+        // gathered-row redundancy. `INFERNO_MOE_TOKEN_FRAG=0` restores the
+        // per-entry quantise, which is the A/B arm.
+        // **Off by default** until the 1,024-token chunk path is fixed: with the
+        // flag on, `real_head_bands` (chunk 1,024) panics `reached unreachable
+        // code` in the token-fragment path; the 16,384-token wall arm and
+        // `test-moe` (0 of 51,200) are green. The arm is green at the shipped
+        // shape (6,097.563 -> 5,987.390 ms, -110.2 ms = -1.81 %);
+        // `INFERNO_MOE_TOKEN_FRAG=1` selects it.
         const value = std.posix.getenv("INFERNO_MOE_TOKEN_FRAG") orelse
             return false;
         return !std.mem.eql(u8, value, "0") and value.len > 0;

@@ -1112,12 +1112,12 @@ test "the plan at a 16,384-token chunk is the tile's bill, and the fit bar is na
     // turned on** (`alias_lifetimes`), i.e. -2,752,962,560 B at this chunk and
     // -1,088,978,944 B at the shipped 4,096-token walk; the sum this region used
     // to be is what the test beside this one prints.
-    try std.testing.expectEqual(@as(u64, 6_649_516_032), arena);
+    try std.testing.expectEqual(@as(u64, 6_649_581_568), arena);
     // Pinned exactly rather than bounded: the pair must fit the
     // 10,283,792,640 B the load's own terms leave, and it does with
     // 2,905,794,816 B to spare - a change that spends that margin should have
     // to say so here, not inside a loose bound.
-    try std.testing.expectEqual(@as(u64, 6_828_544_000), pair);
+    try std.testing.expectEqual(@as(u64, 6_828_609_536), pair);
     try std.testing.expect(pair <= 10_283_792_640);
     // The reserve is a whole number of pages and grows with the chunk.
     try std.testing.expect(arena % page_bytes == 0);

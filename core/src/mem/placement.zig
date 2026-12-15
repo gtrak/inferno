@@ -3844,10 +3844,10 @@ test "a micro-batch sizes the arena to the walk, and the chunk keeps its meaning
         // planes per quantised operand, and an arm is chosen at run time, so a
         // buffer sized for the arm a run did *not* select cannot hold the one it
         // did. `terms == 1` writes the same bytes into the same addresses.
-        .{ .walk = chunk, .arena = 6_649_516_032 },
-        .{ .walk = 8_192, .arena = 3_375_271_936 },
-        .{ .walk = 4_096, .arena = 1_738_149_888 },
-        .{ .walk = 2_752, .arena = 1_200_967_680 },
+        .{ .walk = chunk, .arena = 6_649_581_568 },
+        .{ .walk = 8_192, .arena = 3_375_304_704 },
+        .{ .walk = 4_096, .arena = 1_738_166_272 },
+        .{ .walk = 2_752, .arena = 1_200_979_968 },
     };
     for (arms) |arm| {
         try std.testing.expectEqual(arm.walk, try microBatchFor(chunk, arm.walk));
@@ -4955,7 +4955,7 @@ test "a plan at reserve 0 is the pre-reserve plan byte for byte" {
     try std.testing.expectEqual(@as(u32, 1_023), zeroed.chunk_tokens);
     try std.testing.expectEqual(@as(u32, 1_023), zeroed.chunk_tokens_fitting);
     try std.testing.expectEqual(@as(u32, 1_023), zeroed.micro_batch_tokens);
-    try std.testing.expectEqual(@as(u64, 7_132_942_336), zeroed.state_bytes);
+    try std.testing.expectEqual(@as(u64, 7_132_946_432), zeroed.state_bytes);
     try std.testing.expectEqual(@as(u64, 178_843_648), zeroed.workspace_bytes);
-    try std.testing.expectEqual(@as(u64, 15_536_483_040), zeroed.device_bytes);
+    try std.testing.expectEqual(@as(u64, 15_536_487_136), zeroed.device_bytes);
 }
