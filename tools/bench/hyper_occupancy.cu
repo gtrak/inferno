@@ -142,10 +142,20 @@ __nv_bfloat16 to_bf16(float value) { return __float2bfloat16(value); }
 // live in global memory instead of shared.
 // ---------------------------------------------------------------------------
 
-template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS>
+// `tile_k` is the staged k depth; `slab` is the row stride in bf16, which the
+// shipped kernel pads to `tile_k + 8` so eight rows a warp land on eight
+// disjoint four-bank windows. The control row must carry the pad, or it
+// reproduces the pre-fix kernel and not the one that ships.
+//
+// `SPLIT` is the two-term (`hi` + residual) activation and low-rank vector.
+// `HALVES` is the low-rank walk: 1 is one pass over `lowrank`, 2 stages half of
+// it at a time (`mixv` shared halves, and `down` runs twice on half the warps).
+template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS, bool SPLIT = true>
 struct Geo {
     static constexpr int tokens = TOKENS;
     static constexpr int tile_k = TILE_K;
+    static constexpr int slab = TILE_K + 8;
+    static constexpr int terms = SPLIT ? 2 : 1;
     static constexpr int m_tiles = TOKENS / 16;
     static constexpr int down_tiles = 5;
     static constexpr int down_rows = ew_warps * down_tiles * 8; // 320
@@ -157,20 +167,23 @@ struct Geo {
     static constexpr int inject_k = 320;
     static constexpr int chunks_down = down_rows * (tile_k / 8) / ew_threads;
     static constexpr int chunks_up = up_rows * (tile_k / 8) / ew_threads;
+    static constexpr int chunks_max =
+        chunks_down > chunks_up ? chunks_down : chunks_up;
 
     // The shared layout, in bytes, in the order the kernel lays it out.
-    static constexpr int weights = b_rows * tile_k * 2;
+    static constexpr int weights = b_rows * slab * 2;
     static constexpr int scales = TOKENS * kStreams * 4;
     static constexpr int scratch = ew_scratch * 4;
-    static constexpr int activation = 2 * TOKENS * tile_k * 2;
-    static constexpr int mixv = MIXV_GLOBAL ? 0 : 2 * TOKENS * kLowrank * 2;
+    static constexpr int activation = terms * TOKENS * tile_k * 2;
+    static constexpr int mixv = MIXV_GLOBAL ? 0 : terms * TOKENS * kLowrank * 2;
     static constexpr int shared = weights + scales + scratch + activation + mixv;
 
     static_assert(TOKENS % 16 == 0, "the M of the tile is whole m16 tiles");
     static_assert(TILE_K % 16 == 0, "two MMA k steps per staged chunk");
+    static_assert(ew_threads % TILE_K == 0, "a thread owns whole columns");
+    static_assert((TOKENS * TILE_K) % ew_threads == 0);
     static_assert(down_rows * (tile_k / 8) % ew_threads == 0);
     static_assert(up_rows * (tile_k / 8) % ew_threads == 0);
-    static_assert((TOKENS * tile_k) % ew_threads == 0);
     static_assert(kLowrank % down_rows == 0);
     static_assert(kHidden % up_columns == 0);
     static_assert(kHyper % inject_k == 0);
@@ -179,16 +192,25 @@ struct Geo {
                   "the injection's f32 staging fits the weight slab");
 };
 
+// The error a `SPLIT == false` arm prints has no reference row of its own: the
+// one-term form rounds the activation once instead of hi + residual, so it is a
+// different arithmetic and owes KLD. This harness only prices it.
+
 // One warp's five n8 tiles of one `down` row group, or one stream's slice of an
-// `up` window, staged for one k chunk.
+// `up` window, staged for one k chunk. `row_count * per_row` need not divide the
+// block, so the last slot of a prefetch is guarded rather than sized away.
 template <class G>
 __device__ __forceinline__ void fetch_chunks(const __nv_bfloat16 *__restrict__ src,
                                              int row_stride, int row0, int kc,
                                              int row_count, int h0, int hidden,
                                              uint4 *raw) {
     constexpr int per_row = G::tile_k / 8;
-    for (int step = 0; step < row_count * per_row / ew_threads; ++step) {
+#pragma unroll
+    for (int step = 0; step < G::chunks_max; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
+        if (chunk >= row_count * per_row) {
+            continue;
+        }
         const int row = chunk / per_row;
         const int offset = (chunk % per_row) * 8;
         const long at = h0 < 0
@@ -203,12 +225,15 @@ template <class G>
 __device__ __forceinline__ void store_chunks(__nv_bfloat16 *__restrict__ b_tile,
                                             const uint4 *raw, int row_count) {
     constexpr int per_row = G::tile_k / 8;
-    for (int step = 0; step < row_count * per_row / ew_threads; ++step) {
+#pragma unroll
+    for (int step = 0; step < G::chunks_max; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
+        if (chunk >= row_count * per_row) {
+            continue;
+        }
         const int row = chunk / per_row;
         const int offset = (chunk % per_row) * 8;
-        *reinterpret_cast<uint4 *>(b_tile + row * G::tile_k + offset) =
-            raw[step];
+        *reinterpret_cast<uint4 *>(b_tile + row * G::slab + offset) = raw[step];
     }
 }
 
@@ -230,28 +255,51 @@ __device__ __forceinline__ void a_words(const __nv_bfloat16 *matrix, int stride,
     words[3] = pair_at(high, k + 8);
 }
 
+// One thread's share of a staged activation chunk, held across a k step so the
+// global reads of chunk i+1 are in flight under chunk i's MMA work. This is the
+// shipped kernel's `HmActivation`, at the arm's token width.
+static constexpr int kActSlots = 64 * 32 / ew_threads + 1;
 template <class G>
-__device__ __forceinline__ void stage_activation(
+__device__ __forceinline__ void act_fetch(
     const float *__restrict__ hyper_input,
-    const __nv_bfloat16 *__restrict__ norm_weight,
-    const float *__restrict__ scales, __nv_bfloat16 *a_hi,
-    __nv_bfloat16 *a_lo, int base, int live, int kc) {
+    const __nv_bfloat16 *__restrict__ norm_weight, int base, int live, int kc,
+    float *value, float *gain) {
+    constexpr int steps = G::tokens * G::tile_k / ew_threads;
+    constexpr int stride = ew_threads / G::tile_k;
+    const int offset = static_cast<int>(threadIdx.x) % G::tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / G::tile_k;
+    *gain = 1.0f + ew_hc_weight(norm_weight[kc + offset]);
+#pragma unroll
+    for (int step = 0; step < steps; ++step) {
+        const int token = token0 + step * stride;
+        value[step] =
+            token < live
+                ? hyper_input[static_cast<long>(base + token) * SHAPE_HYPER +
+                              kc + offset]
+                : 0.0f;
+    }
+}
+
+template <class G>
+__device__ __forceinline__ void act_store(const float *value, float gain,
+                                          const float *__restrict__ scales,
+                                          __nv_bfloat16 *a_hi, __nv_bfloat16 *a_lo,
+                                          int kc) {
+    constexpr int steps = G::tokens * G::tile_k / ew_threads;
+    constexpr int stride = ew_threads / G::tile_k;
     const int stream = kc / SHAPE_HIDDEN;
-    for (int index = static_cast<int>(threadIdx.x);
-         index < G::tokens * G::tile_k; index += ew_threads) {
-        const int token = index / G::tile_k;
-        const int offset = index % G::tile_k;
-        const long column = static_cast<long>(kc) + offset;
-        float scaled = 0.0f;
-        if (token < live) {
-            const float value =
-                hyper_input[static_cast<long>(base + token) * SHAPE_HYPER + column];
-            const float gain = 1.0f + ew_hc_weight(norm_weight[column]);
-            scaled = (value * scales[token * kStreams + stream]) * gain;
-        }
+    const int offset = static_cast<int>(threadIdx.x) % G::tile_k;
+    const int token0 = static_cast<int>(threadIdx.x) / G::tile_k;
+#pragma unroll
+    for (int step = 0; step < steps; ++step) {
+        const int token = token0 + step * stride;
+        const float scaled = (value[step] * scales[token * kStreams + stream]) * gain;
         const __nv_bfloat16 high = __float2bfloat16(scaled);
-        a_hi[index] = high;
-        a_lo[index] = __float2bfloat16(scaled - __bfloat162float(high));
+        const int at = token * G::tile_k + offset;
+        a_hi[at] = high;
+        if (G::terms == 2 && a_lo != nullptr) {
+            a_lo[at] = __float2bfloat16(scaled - __bfloat162float(high));
+        }
     }
 }
 
@@ -276,18 +324,22 @@ __device__ __forceinline__ void variant_down(
                 }
             }
         }
-        uint4 raw[G::chunks_down];
+        uint4 raw[G::chunks_max];
+        float act_value[kActSlots];
+        float act_gain = 1.0f;
         fetch_chunks<G>(mix_down, SHAPE_HYPER, row0, 0, G::down_rows, -1, 0, raw);
+        act_fetch<G>(hyper_input, norm_weight, base, live, 0, act_value, &act_gain);
         for (int kc = 0; kc < SHAPE_HYPER; kc += G::tile_k) {
             __syncthreads();
-            stage_activation<G>(hyper_input, norm_weight, scales, a_hi, a_lo,
-                                base, live, kc);
+            act_store<G>(act_value, act_gain, scales, a_hi, a_lo, kc);
             store_chunks<G>(b_tile, raw, G::down_rows);
             __syncthreads();
             const int next = kc + G::tile_k;
             if (next < SHAPE_HYPER) {
                 fetch_chunks<G>(mix_down, SHAPE_HYPER, row0, next, G::down_rows, -1,
                                 0, raw);
+                act_fetch<G>(hyper_input, norm_weight, base, live, next, act_value,
+                             &act_gain);
             }
 #pragma unroll
             for (int half = 0; half < G::tile_k / 16; ++half) {
@@ -297,20 +349,24 @@ __device__ __forceinline__ void variant_down(
 #pragma unroll
                 for (int m = 0; m < G::m_tiles; ++m) {
                     a_words(a_hi, G::tile_k, m, group, k_low, high[m]);
-                    a_words(a_lo, G::tile_k, m, group, k_low, low[m]);
+                    if (G::terms == 2) {
+                        a_words(a_lo, G::tile_k, m, group, k_low, low[m]);
+                    }
                 }
                 const __nv_bfloat16 *rows =
-                    b_tile + warp * G::down_tiles * 8 * G::tile_k;
+                    b_tile + warp * G::down_tiles * 8 * G::slab;
 #pragma unroll
                 for (int tile = 0; tile < G::down_tiles; ++tile) {
                     const __nv_bfloat16 *b_row =
-                        rows + (tile * 8 + group) * G::tile_k;
+                        rows + (tile * 8 + group) * G::slab;
                     const uint32_t b0 = pair_at(b_row, k_low);
                     const uint32_t b1 = pair_at(b_row, k_low + 8);
 #pragma unroll
                     for (int m = 0; m < G::m_tiles; ++m) {
                         hm_mma(acc[tile][m], high[m], b0, b1);
-                        hm_mma(acc[tile][m], low[m], b0, b1);
+                        if (G::terms == 2) {
+                            hm_mma(acc[tile][m], low[m], b0, b1);
+                        }
                     }
                 }
             }
@@ -334,13 +390,19 @@ __device__ __forceinline__ void variant_down(
                     const __nv_bfloat16 second_high = __float2bfloat16(second);
                     if (low_token < live) {
                         mixv_hi[low_token * SHAPE_LOWRANK + at] = first_high;
-                        mixv_lo[low_token * SHAPE_LOWRANK + at] = __float2bfloat16(
-                            first - __bfloat162float(first_high));
+                        if (G::terms == 2) {
+                            mixv_lo[low_token * SHAPE_LOWRANK + at] =
+                                __float2bfloat16(first -
+                                                 __bfloat162float(first_high));
+                        }
                     }
                     if (high_token < live) {
                         mixv_hi[high_token * SHAPE_LOWRANK + at] = second_high;
-                        mixv_lo[high_token * SHAPE_LOWRANK + at] = __float2bfloat16(
-                            second - __bfloat162float(second_high));
+                        if (G::terms == 2) {
+                            mixv_lo[high_token * SHAPE_LOWRANK + at] =
+                                __float2bfloat16(second -
+                                                 __bfloat162float(second_high));
+                        }
                     }
                 }
             }
@@ -371,7 +433,7 @@ __device__ __forceinline__ void variant_up(
                 }
             }
         }
-        uint4 raw[G::chunks_up];
+        uint4 raw[G::chunks_max];
         fetch_chunks<G>(mix_up, SHAPE_LOWRANK, 0, 0, G::up_rows, h0, SHAPE_HIDDEN, raw);
         for (int kc = 0; kc < SHAPE_LOWRANK; kc += G::tile_k) {
             __syncthreads();
@@ -390,18 +452,23 @@ __device__ __forceinline__ void variant_up(
 #pragma unroll
                 for (int m = 0; m < G::m_tiles; ++m) {
                     a_words(mixv_hi, SHAPE_LOWRANK, m, group, kc + k_low, high[m]);
-                    a_words(mixv_lo, SHAPE_LOWRANK, m, group, kc + k_low, low[m]);
+                    if (G::terms == 2) {
+                        a_words(mixv_lo, SHAPE_LOWRANK, m, group, kc + k_low,
+                                low[m]);
+                    }
                 }
 #pragma unroll
                 for (int tile = 0; tile < G::up_tiles; ++tile) {
                     const int n = tile * G::up_columns + column0 + group;
-                    const __nv_bfloat16 *b_row = b_tile + n * G::tile_k;
+                    const __nv_bfloat16 *b_row = b_tile + n * G::slab;
                     const uint32_t b0 = pair_at(b_row, k_low);
                     const uint32_t b1 = pair_at(b_row, k_low + 8);
 #pragma unroll
                     for (int m = 0; m < G::m_tiles; ++m) {
                         hm_mma(acc[tile][m], high[m], b0, b1);
-                        hm_mma(acc[tile][m], low[m], b0, b1);
+                        if (G::terms == 2) {
+                            hm_mma(acc[tile][m], low[m], b0, b1);
+                        }
                     }
                 }
             }
@@ -510,7 +577,7 @@ __device__ __forceinline__ void variant_inject(
     }
 }
 
-template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS>
+template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS, bool SPLIT>
 __global__ void __launch_bounds__(ew_threads, BLOCKS)
 hyper_variant(const float *__restrict__ hyper_input,
               const __nv_bfloat16 *__restrict__ norm_weight,
@@ -519,7 +586,7 @@ hyper_variant(const float *__restrict__ hyper_input,
               const __nv_bfloat16 *__restrict__ inject_weight,
               float *__restrict__ mixed, float *__restrict__ injection,
               __nv_bfloat16 *__restrict__ mixv_scratch, int tokens) {
-    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS>;
+    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>;
     extern __shared__ float shared[];
 
     const int base = static_cast<int>(blockIdx.x) * G::tokens;
@@ -530,12 +597,13 @@ hyper_variant(const float *__restrict__ hyper_input,
     const int quad = lane % 4;
 
     float *const b_tile = shared;
-    float *const scales = b_tile + G::b_rows * G::tile_k / 2;
+    float *const scales = b_tile + G::b_rows * G::slab / 2;
     float *const red = scales + G::tokens * kStreams;
     __nv_bfloat16 *const a_hi =
         reinterpret_cast<__nv_bfloat16 *>(red + ew_scratch);
     __nv_bfloat16 *const a_lo = a_hi + G::tokens * G::tile_k;
-    __nv_bfloat16 *const shared_mixv_hi = a_lo + G::tokens * G::tile_k;
+    __nv_bfloat16 *const shared_mixv_hi =
+        a_hi + G::terms * G::tokens * G::tile_k;
     __nv_bfloat16 *const shared_mixv_lo =
         shared_mixv_hi + G::tokens * SHAPE_LOWRANK;
     __nv_bfloat16 *const mixv_hi =
@@ -607,7 +675,7 @@ double time_launches(void (*launch)(), int iterations) {
 }
 
 constexpr size_t kShippedShared =
-    static_cast<size_t>(hm_down_rows) * hm_tile_k * sizeof(uint16_t) +
+    static_cast<size_t>(hm_down_rows) * hm_slab_stride * sizeof(uint16_t) +
     hm_tokens * kStreams * sizeof(float) + ew_scratch * sizeof(float) +
     2 * hm_tokens * hm_tile_k * sizeof(uint16_t) +
     2 * hm_tokens * kLowrank * sizeof(uint16_t);
@@ -634,12 +702,12 @@ struct Report {
     double ms;
 };
 
-template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS>
+template <int TOKENS, int TILE_K, bool MIXV_GLOBAL, int BLOCKS, bool SPLIT = true>
 Report run_variant(const char *name, int iterations) {
-    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS>;
+    using G = Geo<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>;
     auto launch = [] {
         constexpr int blocks = (kTokens + G::tokens - 1) / G::tokens;
-        hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS>
+        hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>
             <<<blocks, ew_threads, G::shared>>>(
                 g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
                 g_inject_out, g_mixv_global, kTokens);
@@ -647,7 +715,7 @@ Report run_variant(const char *name, int iterations) {
     const bool needs_opt_in = G::shared > 48 * 1024;
     if (needs_opt_in) {
         CHECK(cudaFuncSetAttribute(
-            hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS>,
+            hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(G::shared)));
     }
@@ -686,13 +754,15 @@ Report run_variant(const char *name, int iterations) {
 
     int blocks_per_sm = 0;
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &blocks_per_sm, hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS>,
-        ew_threads, static_cast<int>(G::shared)));
+        &blocks_per_sm,
+        hyper_variant<TOKENS, TILE_K, MIXV_GLOBAL, BLOCKS, SPLIT>, ew_threads,
+        static_cast<int>(G::shared)));
     const double ms = time_launches(launch, iterations);
     std::printf(
-        "%-22s T=%-3d K=%-3d mixv=%-6s shared %6d B  %d blk/SM  %8.3f ms  "
+        "%-24s T=%-3d K=%-3d %s mixv=%-6s shared %6d B  %d blk/SM  %8.3f ms  "
         "%6.2f TF  mixed %zu differ (worst %.3g)  inject %zu differ\n",
-        name, G::tokens, G::tile_k, MIXV_GLOBAL ? "global" : "shared",
+        name, G::tokens, G::tile_k, SPLIT ? "split " : "single",
+        MIXV_GLOBAL ? "global" : "shared",
         G::shared, blocks_per_sm, ms, kLaunchFlops / (ms * 1e9), differ, worst,
         inject_differ);
     return Report{name, blocks_per_sm, ms};
@@ -834,19 +904,26 @@ int main(int argc, char **argv) {
         const double ms = time_launches(launch_shipped_noinject, iterations);
         std::printf("shipped, no inject    %8.3f ms\n", ms);
     }
-    run_variant<32, 64, false, 1>("control", iterations);
-    run_variant<32, 64, true, 1>("mixv global, 1 blk", iterations);
-    run_variant<32, 64, false, 2>("regs only", iterations);
-    run_variant<32, 64, true, 2>("mixv global", iterations);
-    run_variant<32, 32, true, 2>("mixv global + k32", iterations);
-    run_variant<32, 32, true, 3>("mixv global + k32, 3", iterations);
-    run_variant<16, 32, false, 2>("tokens 16 + k32", iterations);
-    run_variant<16, 32, true, 3>("tokens 16 + k32 glob", iterations);
-    run_variant<16, 32, true, 4>("tokens 16 + k32 glob 4", iterations);
-    run_variant<32, 32, true, 4>("mixv global + k32, 4", iterations);
-    run_variant<48, 32, true, 2>("tokens 48 + k32", iterations);
-    run_variant<64, 32, true, 2>("tokens 64 + k32", iterations);
-    run_variant<64, 32, true, 1>("tokens 64 + k32, 1", iterations);
+    // The control: today's shipped shape through the parameterised body. Must be
+    // `0 differ` against the reference row above, which is what licenses the
+    // rest of the matrix.
+    run_variant<16, 32, false, 2>("control (shipped shape)", iterations);
+    // Where the 20,480 B of `mixv` goes, at today's token tile.
+    run_variant<16, 32, true, 2>("M16 mixv global, 2 blk", iterations);
+    run_variant<16, 32, true, 4>("M16 mixv global, 4 blk", iterations);
+    // M=32: the `1/M` lever. Shared cannot hold it (71,204 B, one resident
+    // block); the global scratch can, at 5.24 MB of VRAM at a 4,096 walk.
+    run_variant<32, 32, false, 2>("M32 mixv shared (1 blk)", iterations);
+    run_variant<32, 32, true, 2>("M32 mixv global, 2 blk", iterations);
+    run_variant<32, 32, true, 4>("M32 mixv global, 4 blk", iterations);
+    run_variant<64, 32, true, 2>("M64 mixv global, 2 blk", iterations);
+    // The hi/lo split priced: one term halves the issued FLOPs *and* halves
+    // `mixv` and the activation staging, which is what makes M=32 fit two
+    // resident blocks without a global scratch. It is a different arithmetic
+    // and owes KLD; this row only says what it is worth.
+    run_variant<16, 32, false, 2, false>("M16 single term", iterations);
+    run_variant<32, 32, false, 2, false>("M32 single term", iterations);
+    run_variant<32, 32, true, 3, false>("M32 single term + glob", iterations);
 
     // The shipped kernel a second time, at the end, so a first-arm penalty
     // (clock ramp, carveout decision) cannot be mistaken for a code difference.

@@ -1761,12 +1761,10 @@ __device__ __forceinline__ void hm_activation_fetch(
 
     const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
     const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
-    assert(kc + offset < hyper);
     into->gain = 1.0f + ew_hc_weight(norm_weight[kc + offset]);
 #pragma unroll
     for (int step = 0; step < hm_act_steps; ++step) {
         const int token = token0 + step * hm_act_stride;
-        assert(token < hm_tokens);
         // A partial block reads zeros for its dead rows: the tile keeps its
         // shape, the MMA runs anyway, and the epilogues drop those rows.
         into->value[step] =
@@ -1791,7 +1789,6 @@ __device__ __forceinline__ void hm_activation_store(
 #pragma unroll
     for (int step = 0; step < hm_act_steps; ++step) {
         const int token = token0 + step * hm_act_stride;
-        assert(token < hm_tokens);
         const float scaled =
             (from.value[step] * scales[token * streams + stream]) * from.gain;
         const __nv_bfloat16 high = __float2bfloat16(scaled);
@@ -2137,7 +2134,6 @@ __device__ __forceinline__ void hm_inject(
             const int offset = index % hm_inject_k;
             const long column = static_cast<long>(kc) + offset;
             const int stream = static_cast<int>(column / hidden);
-            assert(stream < streams);
             float staged = 0.0f;
             if (token < live) {
                 staged =
@@ -2155,7 +2151,6 @@ __device__ __forceinline__ void hm_inject(
 #pragma unroll
             for (int step = 0; step < hm_inject_k / ew_warp; ++step) {
                 const int k = step * ew_warp + lane;
-                assert(k < hm_inject_k);
                 const float weight = ew_hc_weight(weights[k]);
 #pragma unroll
                 for (int token = 0; token < 16; ++token) {
@@ -2183,19 +2178,45 @@ __device__ __forceinline__ void hm_inject(
 // caps the register file at 128 a thread; at `1` it spent 238 registers on a
 // block that could not have a second resident, and the same source at 176 runs
 // 1.32x faster at one block per SM (measured, note above).
-extern "C" __global__ void __launch_bounds__(ew_threads, 2)
- ew_hyper_mma_bf16(const float *__restrict__ hyper_input,
-                   const __nv_bfloat16 *__restrict__ norm_weight,
-                   const __nv_bfloat16 *__restrict__ mix_down,
-                   const __nv_bfloat16 *__restrict__ mix_up,
-                   const __nv_bfloat16 *__restrict__ inject_weight,
-                   float *__restrict__ mixed, float *__restrict__ injection,
-                   int tokens, int hidden, int streams, int lowrank,
-                   float eps) {
-    extern __shared__ float shared[];
-    assert(hidden > 0);
-    assert(streams == hm_streams);
+// The production geometry, as compile-time constants. `hidden` and `lowrank`
+// reach every activation address and the `up` A-fragment stride, and
+// `hyper = streams * hidden` is the row stride of the whole activation; as
+// kernel parameters they are re-derived per access, as template arguments they
+// fold away. Taken from the config (`maxHyperMmaSharedBytes` in
+// `kernels/elementwise.zig` carries the same two numbers for the same reason).
+static constexpr int hm_prod_hidden = 2560;
+static constexpr int hm_prod_streams = hm_streams;
+static constexpr int hm_prod_lowrank = 320;
+
+// One block of the mixer, at a geometry that may be compile-time. `-1` means
+// "take the runtime argument", so a single body serves both the production
+// instantiation and any geometry the assertions accept — the tiny-model
+// fixtures keep the general form instead of failing.
+//
+// **Measured, and this is why the template exists.** `tools/bench/hyper_occupancy.cu`
+// carries this same block as a template whose geometry comes from compile-time
+// constants, and its control row is byte-identical to this kernel (`0 of
+// 10,485,760` mixed values differ, `0` of the injection). At `-DNDEBUG`, per
+// 4,096-token launch: shipped 7.357 ms, that copy 6.312 ms — **14.2 %**, with
+// no arithmetic change. The difference is the runtime geometry alone.
+template <int HIDDEN, int STREAMS, int LOWRANK>
+__device__ __forceinline__ void hm_block(
+    const float *__restrict__ hyper_input,
+    const __nv_bfloat16 *__restrict__ norm_weight,
+    const __nv_bfloat16 *__restrict__ mix_down,
+    const __nv_bfloat16 *__restrict__ mix_up,
+    const __nv_bfloat16 *__restrict__ inject_weight, float *__restrict__ mixed,
+    float *__restrict__ injection, float *shared, int tokens, int hidden_rt,
+    int streams_rt, int lowrank_rt, float eps) {
+    assert(shared != nullptr);
+    assert(hidden_rt > 0);
+    assert(streams_rt == hm_streams);
     assert(tokens > 0);
+    // A fixed geometry is checked where the instantiation is chosen; the
+    // assertions below are the runtime form's contract.
+    const int hidden = HIDDEN > 0 ? HIDDEN : hidden_rt;
+    const int streams = STREAMS > 0 ? STREAMS : streams_rt;
+    const int lowrank = LOWRANK > 0 ? LOWRANK : lowrank_rt;
     assert(hidden % hm_tile_k == 0);
     assert(hidden % hm_up_columns == 0);
     assert(lowrank % hm_tile_k == 0);
@@ -2270,6 +2291,34 @@ extern "C" __global__ void __launch_bounds__(ew_threads, 2)
         assert(injection != nullptr);
         hm_inject(hyper_input, norm_weight, inject_weight, injection, b_tile,
                   scales, base, live, hyper, hidden, streams);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads, 2)
+ ew_hyper_mma_bf16(const float *__restrict__ hyper_input,
+                   const __nv_bfloat16 *__restrict__ norm_weight,
+                   const __nv_bfloat16 *__restrict__ mix_down,
+                   const __nv_bfloat16 *__restrict__ mix_up,
+                   const __nv_bfloat16 *__restrict__ inject_weight,
+                   float *__restrict__ mixed, float *__restrict__ injection,
+                   int tokens, int hidden, int streams, int lowrank,
+                   float eps) {
+    extern __shared__ float shared[];
+    assert(hidden > 0);
+    assert(streams == hm_streams);
+    assert(tokens > 0);
+    // The production geometry takes the folded instantiation; every other
+    // geometry keeps the runtime form, so this is a dispatch and not a
+    // restriction. The branch is uniform across the block.
+    if (hidden == hm_prod_hidden && streams == hm_prod_streams &&
+        lowrank == hm_prod_lowrank) {
+        hm_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank>(
+            hyper_input, norm_weight, mix_down, mix_up, inject_weight, mixed,
+            injection, shared, tokens, hidden, streams, lowrank, eps);
+    } else {
+        hm_block<-1, -1, -1>(hyper_input, norm_weight, mix_down, mix_up,
+                             inject_weight, mixed, injection, shared, tokens,
+                             hidden, streams, lowrank, eps);
     }
 }
 
