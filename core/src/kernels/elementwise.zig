@@ -54,6 +54,8 @@ const name_hyper_mix_bf16_tiled = "ew_hyper_mix_bf16_tiled";
 const name_hyper_gemm_bf16 = "ew_hyper_gemm_bf16";
 const name_hyper_mma_bf16 = "ew_hyper_mma_bf16";
 const name_hyper_mma_single_bf16 = "ew_hyper_mma_single_bf16";
+const name_hyper_mma_single_layout_bf16 =
+    "ew_hyper_mma_single_layout_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
@@ -357,6 +359,7 @@ pub const Kernels = struct {
     hyper_gemm_bf16: kernel.Function,
     hyper_mma_bf16: kernel.Function,
     hyper_mma_single_bf16: kernel.Function,
+    hyper_mma_single_layout_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -391,6 +394,7 @@ pub const Kernels = struct {
             .hyper_gemm_bf16 = entry.hyper_gemm_bf16,
             .hyper_mma_bf16 = entry.hyper_mma_bf16,
             .hyper_mma_single_bf16 = entry.hyper_mma_single_bf16,
+            .hyper_mma_single_layout_bf16 = entry.hyper_mma_single_layout_bf16,
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
@@ -413,6 +417,9 @@ pub const Kernels = struct {
         );
         try kernels.hyper_mma_single_bf16.setDynamicSharedBytes(
             maxHyperMmaSingleSharedBytes(),
+        );
+        try kernels.hyper_mma_single_layout_bf16.setDynamicSharedBytes(
+            maxHyperMmaSingleLayoutSharedBytes(),
         );
         assert(kernels.module.handle != null);
         return kernels;
@@ -442,6 +449,7 @@ const EntryPoints = struct {
     hyper_gemm_bf16: kernel.Function,
     hyper_mma_bf16: kernel.Function,
     hyper_mma_single_bf16: kernel.Function,
+    hyper_mma_single_layout_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -471,6 +479,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_mma_bf16 = try module.function(name_hyper_mma_bf16),
         .hyper_mma_single_bf16 = try module.function(
             name_hyper_mma_single_bf16,
+        ),
+        .hyper_mma_single_layout_bf16 = try module.function(
+            name_hyper_mma_single_layout_bf16,
         ),
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
@@ -760,6 +771,13 @@ const hyper_mma_single_tokens: u32 = 32;
 /// an unset or empty variable runs the shipped two-term kernel, unchanged.
 const hyper_mma_single_variable = "INFERNO_HYPER_SINGLE";
 
+/// Selects the conflict-free layout of the one-term block: `a` and `mixv` rows
+/// carry the eight bf16 of padding their bank arithmetic needs, and the
+/// injection stages four columns a thread rather than one. Both are layout and
+/// issue changes — the values and their order are the shipped block's — so it
+/// is byte-identical and needs the digest pair, not KL.
+const hyper_mma_layout_variable = "INFERNO_HYPER_LAYOUT";
+
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
 const hyper_mma_down_rows: u32 = 320;
@@ -895,6 +913,40 @@ fn maxHyperMmaSingleSharedBytes() u32 {
     });
 }
 
+/// bf16 of padding one staged row of the conflict-free layout carries; the
+/// kernel's `hs_pad`, and the step a 16 B shared access already requires.
+const hyper_mma_single_pad: u32 = 8;
+
+/// Bytes of dynamic shared memory `ew_hyper_mma_single_layout_bf16` needs: the
+/// same layout as `hyperMmaSingleSharedBytes` with `hyper_mma_single_pad` bf16
+/// added to every row of the staged activation and of the low-rank vector, so
+/// the eight rows a warp's A fragments read land on eight disjoint four-bank
+/// windows instead of colliding four and eight ways.
+fn hyperMmaSingleLayoutSharedBytes(shape: HyperShape) u32 {
+    shape.check();
+    const weights = hyper_mma_down_rows * hyper_mma_slab_stride * @sizeOf(u16);
+    const scales = hyper_mma_single_tokens * shape.streams * @sizeOf(f32);
+    const scratch = reduction_scratch * @sizeOf(f32);
+    const activation = hyper_mma_single_tokens *
+        (hyper_mma_tile_k + hyper_mma_single_pad) * @sizeOf(u16);
+    const mixv = hyper_mma_single_tokens *
+        (shape.lowrank + hyper_mma_single_pad) * @sizeOf(u16);
+    const bytes = weights + scales + scratch + activation + mixv;
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
+/// Largest `ew_hyper_mma_single_layout_bf16` shared request, production shape.
+fn maxHyperMmaSingleLayoutSharedBytes() u32 {
+    assert(hyper_mma_single_tokens > 0);
+    return hyperMmaSingleLayoutSharedBytes(.{
+        .tokens = hyper_mma_single_tokens,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    });
+}
+
 /// Whether `ew_hyper_mma_single_bf16` is the bound entry point for this
 /// process: **the shipped default** (unset or empty), the two-term kernel for
 /// `INFERNO_HYPER_SINGLE=0`.
@@ -920,6 +972,25 @@ fn hyperMmaSingleEnabled() kernel.KernelError!bool {
         .{ hyper_mma_single_variable, value },
     );
     return kernel.KernelError.invalid_value;
+}
+
+/// Whether `ew_hyper_mma_single_layout_bf16` is the bound entry point: the
+/// one-term block with the conflict-free row strides and the four-column
+/// injection staging. **Off by default** — `INFERNO_HYPER_LAYOUT=1` binds it.
+///
+/// It is the shipped block's own arithmetic: no value moves, so the gate is the
+/// digest pair and no KL is spent. Priced at the walk-2,048 launch
+/// (`tools/bench/hyper_single_phases.cu`, 12 warm-up + 6 x 50 iterations,
+/// byte-identical 0 of 5,242,880 `mixed` and 0 of 8,192 `injection` values):
+/// the shipped entry point 2.191 ms, the strides alone 2.046, the staging alone
+/// 1.905, both 1.786 (-19.0 %).
+fn hyperMmaSingleLayoutEnabled() bool {
+    assert(hyper_mma_layout_variable.len > 0);
+
+    const value = std.posix.getenv(hyper_mma_layout_variable) orelse return false;
+    if (value.len == 0) return false;
+    return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
+        std.mem.eql(u8, value, "true");
 }
 
 /// Launches `ew_rmsnorm_grouped` over `shape`.
@@ -1421,10 +1492,12 @@ pub fn launchHyperMixGemm(
 /// forms to the split's ~2e-6 and is not bit-identical, which is what the test
 /// beside it measures rather than asserts.
 ///
-/// `INFERNO_HYPER_SINGLE=1` binds the one-term form of the same block instead:
-/// 32 tokens a block, one bf16 round per operand, two resident blocks. It is a
-/// different arithmetic and owes its own KLD arm, which is why it is not the
-/// default.
+/// `INFERNO_HYPER_SINGLE` selects the one-term form of the same block: 32
+/// tokens a block, one bf16 round per operand, two resident blocks. It is a
+/// different arithmetic, passed the KLD gate at 0.05564 against the 0.05568 bar
+/// and is the shipped default; `INFERNO_HYPER_SINGLE=0` restores the two-term
+/// kernel. `INFERNO_HYPER_LAYOUT=1` binds the same one-term block on its
+/// conflict-free layout, which is byte-identical and off by default.
 pub fn launchHyperMixMma(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -1441,19 +1514,13 @@ pub fn launchHyperMixMma(
     const arguments = parameters.arguments();
     assert(arguments.len == 12);
     if (try hyperMmaSingleEnabled()) {
-        const blocks = std.math.divCeil(
-            u32,
-            shape.tokens,
-            hyper_mma_single_tokens,
-        ) catch unreachable;
-        assert(blocks > 0);
-        assert(blocks * hyper_mma_single_tokens >= shape.tokens);
-        try kernels.hyper_mma_single_bf16.launch(
-            .{ blocks, 1, 1 },
-            .{ norm_threads, 1, 1 },
-            hyperMmaSingleSharedBytes(shape),
+        try launchHyperMixMmaSingle(
+            kernels,
             stream,
-            arguments[0..],
+            tensors,
+            shape,
+            epsilon,
+            hyperMmaSingleLayoutEnabled(),
         );
         return;
     }
@@ -1467,6 +1534,75 @@ pub fn launchHyperMixMma(
         hyperMmaSharedBytes(shape),
         stream,
         arguments[0..],
+    );
+}
+
+/// Launches the one-term block: `ew_hyper_mma_single_bf16`, or its
+/// conflict-free layout `ew_hyper_mma_single_layout_bf16` when `layout` is set.
+/// Both own 32 tokens a block and take the same arguments; the layout one puts
+/// `hs_pad` bf16 on every row of the staged activation and of the low-rank
+/// vector and stages the injection four columns a thread. **Every value it
+/// writes is the shipped block's own byte** — the test beside it compares them,
+/// so the gate is the digest pair rather than KL.
+fn launchHyperMixMmaSingle(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    layout: bool,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(tensors.weights == .bf16);
+    assert(hyperMmaFits(shape));
+
+    var parameters = hyperParameters(tensors, shape, epsilon);
+    const arguments = parameters.arguments();
+    assert(arguments.len == 12);
+    const blocks = std.math.divCeil(
+        u32,
+        shape.tokens,
+        hyper_mma_single_tokens,
+    ) catch unreachable;
+    assert(blocks > 0);
+    assert(blocks * hyper_mma_single_tokens >= shape.tokens);
+    if (layout) {
+        try kernels.hyper_mma_single_layout_bf16.launch(
+            .{ blocks, 1, 1 },
+            .{ norm_threads, 1, 1 },
+            hyperMmaSingleLayoutSharedBytes(shape),
+            stream,
+            arguments[0..],
+        );
+        return;
+    }
+    try kernels.hyper_mma_single_bf16.launch(
+        .{ blocks, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        hyperMmaSingleSharedBytes(shape),
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `ew_hyper_mma_single_layout_bf16` directly, whatever the
+/// environment would bind: the arm's own entry point for a check that has to
+/// name it.
+pub fn launchHyperMixMmaLayout(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+) kernel.KernelError!void {
+    try launchHyperMixMmaSingle(
+        kernels,
+        stream,
+        tensors,
+        shape,
+        epsilon,
+        true,
     );
 }
 
@@ -3220,7 +3356,7 @@ fn reportRms(label: []const u8, actual: []const f32, expected: []const f32) void
 /// `dispatched` is `launchHyperMixBf16`, which picks a block form from `shape`;
 /// the other three name a form directly, so a check can pin one form whatever
 /// the dispatch would choose.
-const BlockForm = enum { dispatched, fused, tiled, gemm, mma };
+const BlockForm = enum { dispatched, fused, tiled, gemm, mma, mma_single, mma_layout };
 
 /// Launches one form of the block over one uploaded fixture.
 fn launchBlockForm(
@@ -3265,6 +3401,21 @@ fn launchBlockForm(
             epsilon,
         ),
         .mma => try launchHyperMixMma(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+        ),
+        .mma_single => try launchHyperMixMmaSingle(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            false,
+        ),
+        .mma_layout => try launchHyperMixMmaLayout(
             kernels,
             stream,
             tensors,
@@ -3850,6 +4001,67 @@ test "the MMA prefill block tracks the fused hyper-connection to the split bound
         "hc mma tail inject",
         compare(tail_fused_injection, tail_mma_injection),
         mma_bound,
+    );
+}
+
+test "the conflict-free hyper layout is bit-identical to the shipped one-term block" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // Two whole one-term blocks and a five-token tail: the form's unit is 32
+    // tokens and the tail is a prompt's last chunk, so the masked rows are
+    // compared as well as the full blocks.
+    const shape = HyperShape{
+        .tokens = 2 * hyper_mma_single_tokens + 5,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    };
+    try std.testing.expect(hyperMmaFits(shape));
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, 0x6a_2, 1.0);
+    const shipped_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(shipped_mixed);
+    const shipped_injection =
+        try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(shipped_injection);
+    const layout_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(layout_mixed);
+    const layout_injection =
+        try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(layout_injection);
+
+    var weights = try Bf16Weights.init(allocator, shape, 0x6a_1);
+    defer weights.deinit(allocator);
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    try runBothBlockForms(
+        &harness,
+        &weights,
+        shape,
+        input,
+        true,
+        config.rms_norm_eps,
+        .{ shipped_mixed, shipped_injection },
+        .{ layout_mixed, layout_injection },
+        .{ .mma_single, .mma_layout },
+    );
+    // Bit-identity, not a tolerance: the layout moves where the row strides put
+    // the bytes, and the injection staging moves how many columns a thread
+    // reads at once. Neither moves a value or the order of any accumulation.
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(shipped_mixed),
+        std.mem.sliceAsBytes(layout_mixed),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(shipped_injection),
+        std.mem.sliceAsBytes(layout_injection),
     );
 }
 
