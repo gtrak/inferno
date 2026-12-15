@@ -219,9 +219,9 @@ The gate's own engine run is a second, independent speed datum: **616 → 595 s 
 bench gives (`DEVICE-REGIONS.md` §1: rank 0's scan 579.0 ms × 29.812/44.452 = 388.3 ms, i.e.
 -190.7 ms of a 7,713 ms wall at leverage 1.0), because at T=512 the MoE pays more per token and
 GDN is therefore a larger share of the forward. **Both are consistent; the four-card wall at chunk
-16,384 has since been run and is §2e: -268.1 ms = -3.594 %.**
+16,384 has since been run and is §3c: -268.1 ms = -3.594 %.**
 
-## 2e. The wall, measured (2026-12-15 01:44–02:09, exclusive lock, box idle, load 1.18 / 1.11 / 1.31
+## 3c. The wall, measured (2026-12-15 01:44–02:09, exclusive lock, box idle, load 1.18 / 1.11 / 1.31
 at the control and 1.30 / 1.71 / 1.70 at the arm, buff/cache 58 GB both, `forward: median` printed
 for both, `outcome=reported`, fingerprint unchanged inside each run, 0 dropped launches)
 
@@ -274,6 +274,29 @@ the hop **wait** 4,072.2 → 3,913.2 = **-159.0 ms**, because the three stages u
 faster, so the last stage waits less. The single-rank figure was a lower bound missing the wait term
 - the arm removed work from the term that sets the makespan (`max`, rule 38), and the pipeline
 carried the rest of the saving to the last stage for free.
+
+## 3d. The default is the tensor form (operator decision 2026-12-15, rule 19 as amended)
+
+Both gates reported, so `INFERNO_GDN_MMA=tensor` is what the engine binds when nothing asks for a
+particular kernel. The change is three lines in `core/src/kernels/gdn.zig`'s `prefillEntryName`:
+unset or empty now selects `gdn_prefill_mma`, `ffma` still selects the FFMA kernel the arm replaced
+and is the escape hatch kept for a bisect, and `state` is untouched (the state update alone, which
+no gate shipped). A value that is none of those still refuses with the error it always did.
+
+`tools/gdn-mma-kld.sh` now passes **`ffma` explicitly** for its control arm. An empty value no longer
+means the old kernel, so the script as it stood would have compared the arm against itself and
+reported 0.05491 against 0.05491 as if it were a control (rule 16's failure mode, silently).
+
+**The new control for the next lane, and it must not be lost:** the shipped wall is **7,190.918 ms**
+(p10 7,184.836 / p90 7,196.341) = **2,278 t/s at chunk 16,384**, `outcome=reported`, with the
+invocation in §3c and the only difference from that table's arm row being that `INFERNO_GDN_MMA` is
+not set. The FFMA form it replaced reads 7,458.987 ms on the same tree, shape, split and policy, so
+any later wall that lands on 7,459 has measured the escape hatch and not the default.
+
+What this does **not** change: the kernel itself (identical cubin entry point, identical launch
+shape, 52 launches a rank), the split, the walk, any other kernel, and any default of any other
+family. The digests are not the gate here (rule 19): the arithmetic moved, and the KLD is the
+number that judged it.
 
 ## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
 
