@@ -162,3 +162,120 @@ arm, only `INFERNO_INDEXER_MMA` differing. Bar **KLD ≤ 0.05568**.
 Then the family at **both 16k and 262k context** (`INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1`),
 because the claim is that this is the growth term: the win has to appear in the 262k column, not
 only at 16k adjacent.
+
+---
+
+## 5. The measurements
+
+All four arms are on the committed tree **`a2813af`** (`HEAD:core` `a1cf0a1…`, the GDN tensor-pipe
+arm `3119581` included, so the control is the shipped 0.05490/0.05491 tree), one engine on the box
+at a time through `tools/gpu-lock.sh`, blocking, `buff/cache` and load reported beside every wall.
+
+### 5a. The kernel, isolated (`tools/bench/indexer_scores_tc.cu`, 20 iterations an arm, whole box)
+
+Same inputs, same score buffer, both kernels, 256 rows a launch:
+
+| arm | 16,384 blocks a launch (262k) | 4,096 blocks (16k) |
+|---|---:|---:|
+| `indexer_block_scores` (shipped) | 2.560 / 2.591 ms | 0.643 / 0.643 ms |
+| `indexer_block_scores_tc` | **0.102 / 0.102 ms** | **0.031 / 0.031 ms** |
+| ratio | **25.07×** | **21.02×** |
+| the 77.1 / 19.3 µs MMA floor | 76 % of 55.73 TF | 62 % |
+
+The prediction was 0.20–0.40 ms a launch at 16,384 blocks and a possible miss at 4,096; both arms
+beat it, so the wave-count tail I flagged was not there. **The kernel reaches 76 % of the bf16
+MMA instruction rate**, which is why the arm is 4× better than the 6–14× I predicted: the operand
+path is 8 ldmatrix + 32 `mma` per 16-block × 8-row × 4-head tile, i.e. the tensor pipe is fed and
+the key traffic (1.07 GB → 16.8 MB a launch) never becomes a term.
+
+Numerics, on the same 4,194,304 scores at 16,384 blocks: **2,340,088 differ (55.8 %), worst
+|a−b| 7.15e-07 against a mean score of 0.533 (1.34e-06 of the mean, 3.9e-07 relative to its own
+score), and 0 of 264,430 exact zeros moved.** Reassociation moves the last two bits and never
+crosses the relu boundary — which is the KLD risk priced in §3, measured before the gate ran.
+
+### 5b. The gate: KLD (`tools/indexer-mma-kld.sh`, `--chunks 100 --kld-t 512`, no `--context`,
+`INFERNO_SHARD_LOAD=1`, 25,500 scored rows, one process an arm, exclusive lock, only
+`INFERNO_INDEXER_MMA` differing)
+
+| | control (`ffma`) | arm (`tensor`) |
+|---|---:|---:|
+| **KLD mean** | **0.05491** | **0.05491** |
+| KLD median / p99 / max | 0.01193 / 0.6508 / 12.1438 | 0.01191 / 0.6508 / 12.1438 |
+| same top-1 | 92.35 % | 92.35 % |
+| ln(PPL/base) | 0.00465 | 0.00474 |
+| PPL | 3.2885 | 3.2888 |
+| scored prefill | 602 s | 600 s |
+| wall | 775 s | 774 s |
+
+The gate is **0.05491 against the 0.05568 bar, 0.00077 inside, and the mean is identical to the
+control digit for digit** — inside the reference's own two-run noise (the GDN arm moved
+0.05490 → 0.05491; this arm moves 0.05491 → 0.05491). The median is *lower* (0.01193 → 0.01191),
+top-1 is unmoved, and `ln(PPL/base)` moves +0.00009 while still inside their 0.00491. Predicted
+≤ 0.0553; measured equal.
+
+**The gate's own wall is not the speed claim and must not be read as one** (602 → 600 s): its chunk
+is 512 tokens, where the prefill is dominated by weight traffic — 1,363,009 cold expert fetches
+over 100 chunks — and the indexer is a low-single-digit share. A KLD run at T=512 is a quality
+instrument. The speed instrument is 5a and 5c.
+
+### 5c. The family at both contexts (6 samples + 12 warm-ups, `INFERNO_LAYER_COST` recording one
+forward, `dropped=0 untimed=0` on every rank)
+
+`layer cost kernel` per name, summed over the four ranks, one recorded forward:
+
+| | 262k context, past 49,152 | | 16k context, past 0 | |
+|---|---:|---:|---:|---:|
+| | control | **arm** | control | **arm** |
+| `indexer_block_scores` | 582.36 ms | **23.85** | 318.64 | **17.24** |
+| launches (4 ranks) | 384 | 384 | 768 | 768 |
+| **per launch** | 1,516.6 µs | **62.1 µs** | 414.9 µs | **22.4 µs** |
+| **ratio** | | **24.42×** | | **18.49×** |
+| `indexer_project_tiled` | 142.3 | 142.0 | 284.8 | 284.5 |
+| `indexer_group_topk` | 48.7 | 48.5 | 79.6 | 79.6 |
+| `indexer_expand` etc. | 5.4 | 5.3 | 10.8 | 10.8 |
+| **indexer family** | **778.7** | **219.7** | **693.9** | **392.1** |
+| **family ratio** | | **3.54×** | | **1.77×** |
+
+**And the wall**, `tools/longwall.sh` chunk 16,384, 6 samples + 12 warm-ups, same shape both arms:
+
+| | control | arm | delta |
+|---|---:|---:|---:|
+| 262k context, past 49,152 | 7,190.5 ms (2,279 t/s) | **6,291.3 ms (2,604 t/s)** | **−12.5 %** |
+| 16k context, past 0 | 6,407.8 ms (2,557 t/s) | **6,225.8 ms (2,632 t/s)** | **−2.8 %** |
+
+The wall saving at 262k (899 ms) is *larger* than the family's device saving (559 ms), so the arm
+is not only cheaper, it is off the critical path sooner; the arm that gains 2.8 % at 16k gains
+12.5 % at 262k, which is the shape the thesis predicted — **the win is in the growth term.**
+
+### 5d. The growth column, stated as its own number
+
+Per launch, the shipped kernel goes **414.9 → 1,516.6 µs (3.66×)** from the 16k arm to the 262k
+arm and the tensor kernel goes **22.4 → 62.1 µs (2.77×)**. The arm grows *sublinearly* because
+its 16k arm is wave-limited (128 CTAs) while its 262k arm is 512, so the fixed dispatch cost that
+dominates the small shape is amortised at the large one. The shipped kernel's 3.66× is the term
+this lane exists to remove, and at 262k it is now 62 µs a launch against a 24.4× larger
+competitor-of-ours gap.
+
+**Caveats, stated because they bound the claim.** (a) The two contexts are not one variable
+apart: the 16k arms report `slices=4` and the 262k arms `slices=2`, so the launch counts differ
+(768 against 384) — the comparison that is controlled is control-vs-arm *within* a context, and
+the 16k↔262k columns are two different arm shapes, as the brief asked for and not a
+single-variable experiment. (b) The 262k pair's starting loads were 0.61 and 1.42; a 12.5 % wall
+difference is outside that, but the loads are recorded rather than argued. (c) The family table
+and the rank totals come from different forwards (the table is the one recorded forward), so the
+share-of-device arithmetic is quoted from the family totals only.
+
+### 5e. What is not done
+
+- **The arm is not the default.** It clears its gate and is 24× faster on the term, but shipping a
+  default needs the orchestrator's call, not this lane's: the flag stays `ffma` and the shipped
+  launch is byte-identical.
+- The 262k arm's 62.1 µs a launch is measured over launches whose block count *walks* (12,288 → the
+  group's last) rather than the bench's fixed 16,384, so its floor is not the bench's 77.1 µs and
+  the two must not be divided; what the pair says consistently is the ratio to the shipped kernel
+  (24.4× in the engine, 25.1× in the bench). The remaining term inside the arm is the score
+  **store** (16.78 MB a launch at the bench shape, 4-sector wavefronts) and the two
+  `__syncthreads()` a tile, neither of which is priced here.
+- `indexer_group_topk` (48.7 ms at 262k, 114.6 ms cluster in the shipped 768-launch table) is
+  untouched and is now **2×** `indexer_block_scores` in the same family — it is the next kernel in
+  this term, not a knob on this one.
