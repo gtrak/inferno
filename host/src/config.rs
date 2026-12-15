@@ -207,7 +207,7 @@ include!(concat!(env!("OUT_DIR"), "/core_variables.rs"));
 /// The generated half above cannot take a name away from this one, so the
 /// hand-maintained list shrinks only when a name's reader stops being spelled
 /// as a bare `getenv` call in `core/src`.
-const FOREIGN_VARIABLES: [(&str, &str); 59] = [
+const FOREIGN_VARIABLES: [(&str, &str); 60] = [
     ("alloc_debug", "core/testing_alloc.zig"),
     ("allow_stale", "host/perf/freshness.rs (I-086 escape hatch)"),
     ("bench", "core/kernels/{gemv,moe}.zig benchmark switch"),
@@ -223,6 +223,11 @@ const FOREIGN_VARIABLES: [(&str, &str); 59] = [
     (
         "gemm_fixture",
         "core/src/ref/tests.zig: the off-the-shelf GEMM oracle fixture (I-138)",
+    ),
+    (
+        "indexer_mma",
+        "core/kernels/attention.zig: read through `scores_variable`, so not a bare getenv \
+         (the tensor-pipe block-score arm)",
     ),
     (
         "int8_prefill",

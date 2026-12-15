@@ -119,7 +119,25 @@ const name_gate_norm = "gdn_gate_norm";
 /// tensor-pipe form is the shipped default** since both gates reported (KLD
 /// 0.05490 -> 0.05491 and the four-card wall -3.594 %, `gdn-tensor-core.md` §3c,
 /// §3d), and `ffma` is the escape hatch that still binds the old kernel.
-const prefill_variable = "INFERNO_GDN_MMA";
+///
+/// **It serves one geometry**, which `prefillServes` states: the two contractions
+/// are compiled for `k_head` and the value columns, and any other shape runs the
+/// FFMA kernel inside the same launch. The variable is named by `prefillArm`'s own
+/// `getenv` literal, which is where `host/build.rs` finds it: a switch read through
+/// a `const` is invisible to that scan and the server refuses it as an unknown key.
+/// Key dimension `gdn_prefill_mma`'s state update is compiled for: `M = 128` key
+/// dimensions as eight m-tiles of 16, every one of them written.
+const prefill_mma_k_head: u32 = head_dim_max;
+
+/// Value dimension that makes a block's `prefill_v_cols_max` columns the head's
+/// own rather than a masked remainder: two whole column halves.
+const prefill_mma_v_head: u32 = 2 * prefill_v_cols_max;
+
+/// Key heads the checkpoint has, i.e. the geometry the arm was measured at.
+const prefill_mma_k_heads: u32 = 16;
+
+/// Value heads the checkpoint has (`linear_num_value_heads`), three per key head.
+const prefill_mma_v_heads: u32 = 48;
 
 /// Shapes of one layer's delta rule.
 pub const DeltaShape = struct {
@@ -211,11 +229,22 @@ pub const GateNormTensors = struct {
     }
 };
 
-/// The four kernel entry points of one loaded `gdn` module.
+/// The kernel entry points of one loaded `gdn` module: two `gdn_prefill`s, because
+/// which one serves a launch depends on its shape (`prefillEntry`).
 pub const Kernels = struct {
     module: kernel.Module,
     conv: kernel.Function,
+    /// The FFMA `gdn_prefill`, which serves every shape.
     prefill: kernel.Function,
+    /// `gdn_prefill_mma`: the tensor-pipe form (`.agents/tasks/gdn-tensor-core.md`),
+    /// loaded always and launched only for the shape it is compiled for.
+    prefill_mma: kernel.Function,
+    /// `gdn_prefill_mma_state`: the state update alone on the tensor pipe, an arm
+    /// that ships no default and is reachable only through `INFERNO_GDN_MMA=state`.
+    prefill_mma_state: kernel.Function,
+    /// Which `gdn_prefill` this process asked for; `prefillEntry` is what turns it
+    /// into a function, gated on the launch's shape.
+    prefill_arm: PrefillArm,
     decode: kernel.Function,
     gate_norm: kernel.Function,
 
@@ -230,15 +259,20 @@ pub const Kernels = struct {
         const module = try kernel.Module.load(image);
         errdefer module.unload();
 
-        const entry = try loadEntryPoints(module, try prefillEntryName());
+        const entry = try loadEntryPoints(module);
         const kernels = Kernels{
             .module = module,
             .conv = entry.conv,
             .prefill = entry.prefill,
+            .prefill_mma = entry.prefill_mma,
+            .prefill_mma_state = entry.prefill_mma_state,
+            .prefill_arm = try prefillArm(),
             .decode = entry.decode,
             .gate_norm = entry.gate_norm,
         };
         try kernels.prefill.setDynamicSharedBytes(maxPrefillSharedBytes());
+        try kernels.prefill_mma.setDynamicSharedBytes(maxPrefillSharedBytes());
+        try kernels.prefill_mma_state.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.decode.setDynamicSharedBytes(maxDecodeSharedBytes());
         assert(kernels.module.handle != null);
         return kernels;
@@ -253,45 +287,145 @@ pub const Kernels = struct {
     }
 };
 
-/// The four entry points, looked up together so a partial load can be undone by
+/// The kernel entry points, looked up together so a partial load can be undone by
 /// the caller's `errdefer`.
 const EntryPoints = struct {
     conv: kernel.Function,
     prefill: kernel.Function,
+    prefill_mma: kernel.Function,
+    prefill_mma_state: kernel.Function,
     decode: kernel.Function,
     gate_norm: kernel.Function,
 };
 
-/// `gdn_prefill`'s entry point for this process: `tensor` (the shipped default) when
-/// `INFERNO_GDN_MMA` is unset or empty, `ffma` for the FFMA kernel the arm
-/// replaced, `state` for the tensor-pipe state update alone.
-fn prefillEntryName() kernel.KernelError![:0]const u8 {
-    assert(prefill_variable.len > 0);
+/// Which `gdn_prefill` this process asked for. `tensor` is the shipped default
+/// (`gdn-tensor-core.md` §3d); `ffma` is the kernel it replaced.
+const PrefillArm = enum { ffma, state, tensor };
 
-    const value = std.posix.getenv(prefill_variable) orelse return name_prefill_mma;
-    if (value.len == 0 or std.mem.eql(u8, value, "tensor")) return name_prefill_mma;
-    if (std.mem.eql(u8, value, "ffma")) return name_prefill;
-    if (std.mem.eql(u8, value, "state")) return name_prefill_mma_state;
+/// Reads `INFERNO_GDN_MMA`: unset or empty is `tensor`, `ffma` is the FFMA form
+/// the tensor-pipe arm replaced, `state` is the state update alone on the tensor
+/// pipe. A value that is none of those refuses at load rather than silently
+/// running some other kernel.
+fn prefillArm() kernel.KernelError!PrefillArm {
+    const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .tensor;
+    if (value.len == 0 or std.mem.eql(u8, value, "tensor")) return .tensor;
+    if (std.mem.eql(u8, value, "ffma")) return .ffma;
+    if (std.mem.eql(u8, value, "state")) return .state;
     std.debug.print(
-        "{s}: {s} is not an arm; takes ffma | state | tensor " ++
+        "INFERNO_GDN_MMA: {s} is not an arm; takes ffma | state | tensor " ++
             "(.agents/tasks/gdn-tensor-core.md)\n",
-        .{ prefill_variable, value },
+        .{value},
     );
     return kernel.KernelError.invalid_value;
 }
 
+/// Whether the tensor-pipe form serves `shape`.
+///
+/// Both `gdn_prefill_mma` entries are the chunk-64 rule with two contractions on
+/// the tensor pipe, and those contractions are compiled for one geometry, not for
+/// any shape the FFMA form takes:
+///
+/// - the **state update** runs `M = 128` key dimensions as eight m-tiles of 16
+///   (`m_tile = warp >> 1`) and writes every one of them, so a `k_head` below 128
+///   would write past the state tile and read past the staged key row, which holds
+///   only `prefill_key_pad` floats of pad;
+/// - it stages **64 value columns a block** (`prefill_mma_cols` x two halves), so
+///   `v_head` must be a whole multiple of `prefill_v_cols_max` for a block's
+///   columns to be the head's rather than a masked remainder.
+///
+/// Its heads are the checkpoint's 16 key / 48 value, and **its length is free**: a
+/// last chunk narrower than 64 is masked the way the FFMA form masks it, measured
+/// word for word against that form at 1, 12, 63 and 64 tokens (max |d| 1.8e-05 of
+/// max|state|). Any other geometry runs `gdn_prefill`, folded into the same launch
+/// shape, because the tensor form is an arithmetic change and not a general one.
+fn prefillServes(shape: DeltaShape) bool {
+    assert(shape.tokens > 0);
+    assert(shape.num_v_heads % shape.num_k_heads == 0);
+
+    return shape.k_head == prefill_mma_k_head and
+        shape.v_head == prefill_mma_v_head and
+        shape.num_k_heads == prefill_mma_k_heads and
+        shape.num_v_heads == prefill_mma_v_heads;
+}
+
+/// The `gdn_prefill` entry point one launch uses: the asked-for arm when the shape
+/// is its own, and the FFMA kernel otherwise (`.agents/tasks/indexer-tensor-core.md`'s
+/// selection, same reason).
+fn prefillEntry(kernels: *const Kernels, shape: DeltaShape) kernel.Function {
+    assert(kernels.module.handle != null);
+    assert(shape.k_head > 0);
+
+    if (!prefillServes(shape)) return kernels.prefill;
+    return switch (kernels.prefill_arm) {
+        .ffma => kernels.prefill,
+        .state => kernels.prefill_mma_state,
+        .tensor => kernels.prefill_mma,
+    };
+}
+
 /// Looks every kernel up by its `extern "C"` name.
-fn loadEntryPoints(module: kernel.Module, prefill_name: [:0]const u8) !EntryPoints {
+fn loadEntryPoints(module: kernel.Module) !EntryPoints {
     assert(module.handle != null);
     assert(name_conv.len > 0);
-    assert(prefill_name.len > 0);
+    assert(name_prefill_mma.len > 0);
 
     return .{
         .conv = try module.function(name_conv),
-        .prefill = try module.function(prefill_name),
+        .prefill = try module.function(name_prefill),
+        .prefill_mma = try module.function(name_prefill_mma),
+        .prefill_mma_state = try module.function(name_prefill_mma_state),
         .decode = try module.function(name_decode),
         .gate_norm = try module.function(name_gate_norm),
     };
+}
+
+test "the tensor-pipe prefill serves the checkpoint's geometry and no other" {
+    // The shape the arm's KLD and wall were measured at: 16 key heads of 128 and
+    // 48 value heads of 128.
+    const production = DeltaShape{
+        .tokens = 16_384,
+        .num_k_heads = prefill_mma_k_heads,
+        .num_v_heads = prefill_mma_v_heads,
+        .k_head = prefill_mma_k_head,
+        .v_head = prefill_mma_v_head,
+    };
+    try std.testing.expect(prefillServes(production));
+
+    // The length is not part of the gate: the last chunk is masked the way the
+    // FFMA form masks it, measured word for word at 1, 12, 63 and 64 tokens.
+    var shortest = production;
+    shortest.tokens = 1;
+    try std.testing.expect(prefillServes(shortest));
+    var remainder = production;
+    remainder.tokens = 63;
+    try std.testing.expect(prefillServes(remainder));
+
+    // The tiny fixture the suite walks -- 2 key heads of 16 and 6 value heads of
+    // 16 -- is what the ungated entry point was launched at.
+    const fixture_shape = DeltaShape{
+        .tokens = 12,
+        .num_k_heads = 2,
+        .num_v_heads = 6,
+        .k_head = 16,
+        .v_head = 16,
+    };
+    try std.testing.expect(!prefillServes(fixture_shape));
+
+    // Each geometry term on its own sends the launch to the FFMA form: the state
+    // update writes all 128 key dimensions, and a block owns 64 value columns.
+    var short_key = production;
+    short_key.k_head = 64;
+    try std.testing.expect(!prefillServes(short_key));
+    var short_value = production;
+    short_value.v_head = 64;
+    try std.testing.expect(!prefillServes(short_value));
+    var fewer_key_heads = production;
+    fewer_key_heads.num_k_heads = 8;
+    fewer_key_heads.num_v_heads = 24;
+    try std.testing.expect(!prefillServes(fewer_key_heads));
+    var more_value_heads = production;
+    more_value_heads.num_v_heads = 96;
+    try std.testing.expect(!prefillServes(more_value_heads));
 }
 
 /// The `gdn` cubin image, or null when the build embedded no such kernel.
@@ -498,7 +632,7 @@ pub fn launchPrefill(
     };
     assert(parameters.len == 12);
 
-    try kernels.prefill.launch(
+    try prefillEntry(kernels, shape).launch(
         .{ prefillGrid(shape), 1, 1 },
         .{ prefill_threads, 1, 1 },
         prefillSharedBytes(shape),
