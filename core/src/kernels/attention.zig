@@ -203,16 +203,16 @@ const scores_tc_threads: u32 = scores_tc_warps * 32;
 /// reports (`.agents/tasks/indexer-tensor-core.md`).
 const scores_variable = "INFERNO_INDEXER_MMA";
 
-/// Whether this process asked for the tensor-pipe block scores: `ffma` (the
-/// shipped default) when `INFERNO_INDEXER_MMA` is unset or empty, `tensor` for
-/// `indexer_block_scores_tc`.
+/// Whether this process asked for the tensor-pipe block scores: `tensor` (the
+/// shipped default) when `INFERNO_INDEXER_MMA` is unset or empty, `ffma` for
+/// the older FFMA kernel (the escape hatch).
 fn scoresArm() kernel.KernelError!bool {
     assert(scores_variable.len > 0);
     assert(scores_tc_heads == indexer_heads_max);
 
-    const value = std.posix.getenv(scores_variable) orelse return false;
-    if (value.len == 0 or std.mem.eql(u8, value, "ffma")) return false;
-    if (std.mem.eql(u8, value, "tensor")) return true;
+    const value = std.posix.getenv(scores_variable) orelse return true;
+    if (value.len == 0 or std.mem.eql(u8, value, "tensor")) return true;
+    if (std.mem.eql(u8, value, "ffma")) return false;
     std.debug.print(
         "{s}: {s} is not an arm; takes ffma | tensor " ++
             "(.agents/tasks/indexer-tensor-core.md)\n",
