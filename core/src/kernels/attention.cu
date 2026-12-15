@@ -995,6 +995,196 @@ extern "C" __global__ void __launch_bounds__(128, 10) indexer_block_scores(
     }
 }
 
+/// Query rows one `indexer_block_scores_tc` warp holds resident, and the
+/// `index_dim` it is specialised for.
+///
+/// The resident operand is the **query**: a warp keeps 8 rows x 4 heads = 32
+/// vectors, 128 dims each, spread four k-values a lane per k-step, which is 64
+/// registers. That is only possible because the block index is the MMA's `m`
+/// extent and the query its `n`: a C fragment's lane then holds
+/// `(block = lane / 4, column = 2 * (lane % 4))`, so the four heads are four
+/// fragments over the *same* `(block, column)` and `sum_heads relu(.)` is a
+/// register add in one lane - **no shuffle and no barrier**, which is the term
+/// the FFMA kernel spends 45.9 % of its time in.
+constexpr int scores_tc_rows = 8;
+constexpr int scores_tc_warps = 8;
+constexpr int scores_tc_rows_per_cta = scores_tc_rows * scores_tc_warps;
+/// Blocks one staged key tile scores, and the m extent of `mma_bf16`.
+constexpr int scores_tc_blocks = 16;
+constexpr int scores_tc_heads = indexer_heads_max;
+constexpr int scores_tc_dim = 128;
+constexpr int scores_tc_steps = scores_tc_dim / mma_k;
+constexpr int scores_tc_threads = scores_tc_warps * warp_size;
+/// bf16 per staged key row: `index_dim` padded so one lane's 16 B `ldmatrix`
+/// read per row walks the banks (`136` elements = 68 words, `68 % 32 == 4`).
+constexpr int scores_tc_row_elements = scores_tc_dim + 8;
+/// Threads that stage one key row of the tile: 128 dims / 8 a thread.
+constexpr int scores_tc_stage_threads = scores_tc_dim / 8;
+/// Blocks one `indexer_block_scores_tc` CTA walks, so the grid is
+/// `count / this` block slices x `rows / 64` row groups: 128 x 4 = 512 CTAs at
+/// a 262,144-token context's 16,384-block group (72 resident on 36 SMs) and 128
+/// at the 4,096 a 16k context has, so neither arm runs a fractional wave.
+constexpr int scores_tc_blocks_per_cta = 128;
+
+static_assert(warp_size / 4 == scores_tc_rows,
+    "one query vector a quad: the n extent of m16n8k16 is the rows a warp holds");
+static_assert(2 * scores_tc_heads * scores_tc_steps * 2 ==
+        scores_tc_rows * scores_tc_heads * scores_tc_dim / warp_size,
+    "the resident fragment is one vector's every dim, four values a lane a step");
+static_assert(scores_tc_blocks * scores_tc_stage_threads == scores_tc_threads,
+    "one thread stages eight dims of one block row");
+static_assert(scores_tc_dim % mma_k == 0, "the k steps must cover index_dim");
+
+/// `sum_heads relu(q . pooled) / sqrt(index_dim)` on the bf16 tensor pipe.
+///
+/// **Same formula, same output buffer, same clamp, different summation order**,
+/// and that is the whole point: both operands are already bf16, so an
+/// `m16n8k16.bf16.bf16.f32` product is the same exact product set the FFMA path
+/// computes and the accumulator is the same f32 - only the tree the 128 terms
+/// are added in moves. Arithmetic changed, so the gate is KLD (0.05568) and not
+/// the digest pair; `.agents/tasks/indexer-tensor-core.md` carries the price
+/// (a 77.1 us floor against the FFMA kernel's 2.307 ms a launch) and the
+/// prediction (0.20-0.40 ms).
+///
+/// One CTA is `scores_tc_rows_per_cta` query rows x one staged tile of
+/// `scores_tc_blocks` blocks, so its eight warps share one key tile and each
+/// reads the same A fragment; the key traffic that arrangement buys is
+/// `count * 256 B * rows / 64`, i.e. 16.8 MB at the production shape against
+/// the FFMA kernel's 1.07 GB.
+///
+/// Serves `index_heads == 4 && index_dim == 128` only; `attention.zig` keeps the
+/// shipped kernel for every other shape, so the golden fixture is untouched.
+extern "C" __global__ void __launch_bounds__(scores_tc_threads, 2)
+indexer_block_scores_tc(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* pooled,
+    float* scores,
+    int rows,
+    int blocks,
+    int first_block,
+    int capacity,
+    int index_heads,
+    int index_dim,
+    float scale) {
+    // The padded key tile: rows are the m extent (blocks), columns the k extent.
+    __shared__ __nv_bfloat16 key_tile[scores_tc_blocks][scores_tc_row_elements];
+    if (index_dim != scores_tc_dim || index_heads != scores_tc_heads) {
+        return;
+    }
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    const int row0 = blockIdx.y * scores_tc_rows_per_cta + warp * scores_tc_rows;
+    // Every thread reaches every barrier, so a warp past the last row zeroes its
+    // operand and skips its stores instead of returning.
+    const bool live = row0 < rows;
+    // This lane's B fragment is column `lane / 4` - one query vector - and the
+    // four k values `2 * (lane % 4)`, `+1`, `+8`, `+9` of each k step. Read once
+    // for the whole block range: it is loop-invariant.
+    const int slot_rows = lane / 4;
+    const int slot_dim = 2 * (lane % 4);
+    unsigned int held[scores_tc_heads][scores_tc_steps][2];
+#pragma unroll
+    for (int head = 0; head < scores_tc_heads; ++head) {
+#pragma unroll
+        for (int step = 0; step < scores_tc_steps; ++step) {
+            const bool use = live && row0 + slot_rows < rows;
+            const long long at =
+                (static_cast<long long>(row0 + slot_rows) * index_heads + head) *
+                    scores_tc_dim +
+                step * mma_k + slot_dim;
+            held[head][step][0] = use
+                ? *reinterpret_cast<const unsigned int*>(queries + at)
+                : 0u;
+            held[head][step][1] = use
+                ? *reinterpret_cast<const unsigned int*>(queries + at + 8)
+                : 0u;
+        }
+    }
+    // The CTA's slice of this streaming group. Every CTA takes a contiguous run
+    // so a tile read is one coalesced 4 KB block of `pooled`.
+    const int per_cta = (blocks + gridDim.x - 1) / gridDim.x;
+    const int first = blockIdx.x * per_cta;
+    const int last = first + per_cta < blocks ? first + per_cta : blocks;
+    const int stage_row = threadIdx.x / scores_tc_stage_threads;
+    const int stage_dim = (threadIdx.x % scores_tc_stage_threads) * 8;
+    for (int tile = first; tile < last; tile += scores_tc_blocks) {
+        const int held_blocks = last - tile < scores_tc_blocks
+            ? last - tile
+            : scores_tc_blocks;
+        // A block past the group's last is zeroed rather than left stale: it
+        // lands in a column this launch never stores, and a reader should not
+        // have to know that.
+        uint4 staged;
+        staged.x = 0u;
+        staged.y = 0u;
+        staged.z = 0u;
+        staged.w = 0u;
+        if (stage_row < held_blocks) {
+            const __nv_bfloat16* source =
+                pooled +
+                static_cast<long long>(first_block + tile + stage_row) *
+                    scores_tc_dim +
+                stage_dim;
+            staged = *reinterpret_cast<const uint4*>(source);
+        }
+        *reinterpret_cast<uint4*>(&key_tile[stage_row][stage_dim]) = staged;
+        __syncthreads();
+        float dot[scores_tc_heads][4];
+#pragma unroll
+        for (int head = 0; head < scores_tc_heads; ++head) {
+#pragma unroll
+            for (int slot = 0; slot < 4; ++slot) {
+                dot[head][slot] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int step = 0; step < scores_tc_steps; ++step) {
+            // One key tile serves every head: A is the pooled block, which does
+            // not depend on the head. Four 8x8 tiles in m16n8k16 A order -
+            // rows 0-7, rows 8-15, then the same two at k + 8.
+            const int quadrant = lane / 8;
+            const int tile_row = (quadrant & 1) * 8 + lane % 8;
+            const int tile_dim = (quadrant >> 1) * 8 + step * mma_k;
+            unsigned int key[4];
+            ldmatrix_x4(key, &key_tile[tile_row][tile_dim]);
+#pragma unroll
+            for (int head = 0; head < scores_tc_heads; ++head) {
+                mma_bf16(dot[head], key, held[head][step]);
+            }
+        }
+        // Column `2 * (lane % 4)` and `+1` are two query rows; rows `lane / 4`
+        // and `lane / 4 + 8` are two blocks. The head sum is here, in one lane.
+        const int out_row = row0 + 2 * (lane % 4);
+        const int local = tile + lane / 4;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int block = local + half * 8;
+            if (block >= last || out_row >= rows) {
+                continue;
+            }
+            const long long at =
+                static_cast<long long>(out_row) * capacity + block;
+            float total = 0.0f;
+            float total_next = 0.0f;
+#pragma unroll
+            for (int head = 0; head < scores_tc_heads; ++head) {
+                const float first = dot[head][half * 2];
+                const float second = dot[head][half * 2 + 1];
+                total += first > 0.0f ? first : 0.0f;
+                total_next += second > 0.0f ? second : 0.0f;
+            }
+            const float scaled = total * scale;
+            scores[at] = scaled > 0.0f ? scaled : 0.0f;
+            if (out_row + 1 < rows) {
+                const float next_scaled = total_next * scale;
+                scores[at + capacity] =
+                    next_scaled > 0.0f ? next_scaled : 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 /// Key ordering used by the selection: (score bits, block index), descending.
 ///
 /// Every score is non-negative, so its bit pattern is monotone as an unsigned

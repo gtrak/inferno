@@ -172,6 +172,55 @@ const indexer_rows_per_cta: u32 = 4;
 /// compile-time ceiling the unrolling needs.
 const indexer_heads_max: u32 = 4;
 
+/// `index_dim` `indexer_block_scores_tc` is specialised for, mirrored from
+/// `attention.cu`'s `scores_tc_dim`. The resident query fragment is one
+/// vector's every dim in registers, so that extent is compile-time there; any
+/// other shape keeps the shipped kernel.
+const scores_tc_dim: u32 = 128;
+
+/// Index heads `indexer_block_scores_tc` requires: the head sum is four
+/// register adds in one lane, one accumulator a head.
+const scores_tc_heads: u32 = 4;
+
+/// Blocks one `indexer_block_scores_tc` CTA walks, mirrored from
+/// `attention.cu`'s `scores_tc_blocks_per_cta`.
+const scores_tc_blocks_per_cta: u32 = 128;
+
+/// Query rows one `indexer_block_scores_tc` CTA holds, mirrored from
+/// `attention.cu`: eight warps x eight rows a warp.
+const scores_tc_rows_per_cta: u32 = 64;
+
+/// Threads one `indexer_block_scores_tc` CTA runs: eight warps of 32, the same
+/// shape `attention.cu` bounds the kernel with.
+const scores_tc_warps: u32 = 8;
+const scores_tc_threads: u32 = scores_tc_warps * 32;
+
+/// Selects which block-score kernel the engine binds: `attention.cu`'s second
+/// entry point runs the same `sum_heads relu(q . pooled)` on the bf16 tensor
+/// pipe, which is the same product set in the same f32 accumulator and a
+/// different summation order. Arithmetic changed, so it is gated by KLD and not
+/// by the digests and the shipped FFMA form stays the default until that gate
+/// reports (`.agents/tasks/indexer-tensor-core.md`).
+const scores_variable = "INFERNO_INDEXER_MMA";
+
+/// Whether this process asked for the tensor-pipe block scores: `ffma` (the
+/// shipped default) when `INFERNO_INDEXER_MMA` is unset or empty, `tensor` for
+/// `indexer_block_scores_tc`.
+fn scoresArm() kernel.KernelError!bool {
+    assert(scores_variable.len > 0);
+    assert(scores_tc_heads == indexer_heads_max);
+
+    const value = std.posix.getenv(scores_variable) orelse return false;
+    if (value.len == 0 or std.mem.eql(u8, value, "ffma")) return false;
+    if (std.mem.eql(u8, value, "tensor")) return true;
+    std.debug.print(
+        "{s}: {s} is not an arm; takes ffma | tensor " ++
+            "(.agents/tasks/indexer-tensor-core.md)\n",
+        .{ scores_variable, value },
+    );
+    return kernel.KernelError.invalid_value;
+}
+
 /// Selected slots the decode kernel holds in shared memory.
 const selected_slots_max: u32 = 2064;
 
@@ -380,6 +429,7 @@ pub const Kernels = struct {
     indexer_append_key: kernel.Function,
     indexer_pool_blocks: kernel.Function,
     indexer_block_scores: kernel.Function,
+    indexer_block_scores_tc: kernel.Function,
     indexer_select: kernel.Function,
     indexer_group_topk: kernel.Function,
     indexer_expand: kernel.Function,
@@ -409,6 +459,9 @@ pub const Kernels = struct {
             .indexer_pool_blocks = try module.function("indexer_pool_blocks"),
             .indexer_block_scores = try module.function(
                 "indexer_block_scores",
+            ),
+            .indexer_block_scores_tc = try module.function(
+                "indexer_block_scores_tc",
             ),
             .indexer_select = try module.function("indexer_select"),
             .indexer_group_topk = try module.function("indexer_group_topk"),
@@ -991,6 +1044,32 @@ pub const Attention = struct {
         const row_blocks = (args.rows + indexer_rows_per_cta - 1) / indexer_rows_per_cta;
         assert(row_blocks > 0);
         assert(row_blocks * indexer_rows_per_cta >= args.rows);
+        // The tensor-pipe entry point serves the checkpoint's own shape only:
+        // its head sum is one accumulator a head held in a lane's registers and
+        // its query fragment is one vector's every dim in registers, which fixes
+        // `index_heads` 4 and `index_dim` 128 at compile time. The golden fixture
+        // runs neither, so it keeps the shipped kernel here and is untouched by
+        // construction.
+        if (try scoresArm()) {
+            if (shapes.index_heads == scores_tc_heads and
+                shapes.index_dim == scores_tc_dim)
+            {
+                const slices = (count + scores_tc_blocks_per_cta - 1) /
+                    scores_tc_blocks_per_cta;
+                const row_ctas = (args.rows + scores_tc_rows_per_cta - 1) /
+                    scores_tc_rows_per_cta;
+                assert(slices > 0);
+                assert(row_ctas > 0);
+                try self.kernels.indexer_block_scores_tc.launch(
+                    .{ slices, row_ctas, 1 },
+                    .{ scores_tc_threads, 1, 1 },
+                    0,
+                    self.stream.handle,
+                    arguments[0..],
+                );
+                return;
+            }
+        }
         try self.kernels.indexer_block_scores.launch(
             .{ chunks, row_blocks, 1 },
             .{ shapes.index_heads * 32, 1, 1 },
