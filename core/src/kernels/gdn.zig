@@ -59,7 +59,10 @@ const head_dim_max: u32 = 128;
 const conv_channels_per_block: u32 = 32;
 const conv_token_tile_max: u32 = 8;
 
-/// Floats of scratch the block-wide reduction in `gdn.cu` needs.
+/// Floats of scratch a row group's reduction in `gdn.cu` needs: one per warp
+/// the group can have. `gdn_decode`'s group is its whole 1024-thread block (32
+/// warps); `gdn_gate_norm`'s is four, and its own scratch is
+/// `gate_norm_row_warps` a row.
 const reduction_scratch_floats: u32 = 32;
 
 /// Dynamic shared memory one block may opt into on this GPU: 99 KiB, read from
@@ -70,7 +73,15 @@ const dynamic_shared_bytes_max: u32 = 99 * 1024;
 
 /// Block widths, mirrored from `gdn.cu`.
 const prefill_threads: u32 = 4 * head_dim_max;
-const gate_norm_threads: u32 = head_dim_max;
+/// `gdn_gate_norm` is one row group of `gate_norm_threads_per_row` threads
+/// (the row width is a value head, bounded by `head_dim_max`, so a group is one
+/// value a thread) holding `gate_norm_rows_per_block` rows at once.
+const gate_norm_threads_per_row: u32 = head_dim_max;
+const gate_norm_rows_per_block: u32 = 6;
+const gate_norm_threads: u32 = gate_norm_threads_per_row;
+/// Warps of a `gdn_gate_norm` row group, i.e. the floats its cross-warp fold
+/// needs each row.
+const gate_norm_row_warps: u32 = gate_norm_threads_per_row / 32;
 
 /// Value columns one `gdn_prefill` block owns (`gdn.cu`'s
 /// `prefill_v_cols_max`). The production 128-wide value head is split across two
@@ -509,12 +520,15 @@ fn decodeSharedBytes(shape: DeltaShape) u32 {
     return bytes;
 }
 
-/// Dynamic shared bytes `gdn_gate_norm` needs for one row of `width`.
+/// Dynamic shared bytes `gdn_gate_norm` needs for `gate_norm_rows_per_block`
+/// rows: one reduction scratch a row. The row itself is a register a thread, so
+/// nothing is staged.
 fn gateNormSharedBytes(width: u32) u32 {
     assert(width > 0);
     assert(width <= head_dim_max);
 
-    return (width + reduction_scratch_floats) * @sizeOf(f32);
+    const floats = gate_norm_rows_per_block * gate_norm_row_warps;
+    return floats * @sizeOf(f32);
 }
 
 /// Largest `gdn_prefill` shared request, for the production head dimensions.
@@ -697,7 +711,8 @@ pub fn launchDecode(
     );
 }
 
-/// Launches `gdn_gate_norm` over `rows` rows of `width` values.
+/// Launches `gdn_gate_norm` over `rows` rows of `width` values,
+/// `gate_norm_rows_per_block` rows to a block.
 pub fn launchGateNorm(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -716,6 +731,7 @@ pub fn launchGateNorm(
     var gate = tensors.gate;
     var weight = tensors.weight;
     var out = tensors.out;
+    var row_count: i32 = @intCast(rows);
     var row_width: i32 = @intCast(width);
     var variance_epsilon = epsilon;
     var gate_activation = activation;
@@ -724,14 +740,19 @@ pub fn launchGateNorm(
         @ptrCast(&gate),
         @ptrCast(&weight),
         @ptrCast(&out),
+        @ptrCast(&row_count),
         @ptrCast(&row_width),
         @ptrCast(&variance_epsilon),
         @ptrCast(&gate_activation),
     };
-    assert(parameters.len == 7);
+    assert(parameters.len == 8);
 
     try kernels.gate_norm.launch(
-        .{ rows, 1, 1 },
+        .{
+            std.math.divCeil(u32, rows, gate_norm_rows_per_block) catch unreachable,
+            1,
+            1,
+        },
         .{ gate_norm_threads, 1, 1 },
         gateNormSharedBytes(width),
         stream,
