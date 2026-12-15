@@ -45,13 +45,18 @@ THE MODEL
    own wall minus the same expression on the log's own split -- so the constant
    terms the per-layer table does not carry (init, the last hop, the sampler
    tail) are accounted rather than fitted. On the walk-2,048 control it is
-   +231.0 ms, and it held to 1 ms between the control and the 14/12/10/12 arm.
+   +236.9 ms.
 
    **What the model does not have is a cold-fetch term.** A split that does not
    fit its pool is *flagged* below, not priced: the 12/12/12/12 arm paid
    +242.2 % of wall for 93.6 GB of fetch and 6.4 s of exposed time, and nothing
    in a warm forward's per-layer table predicts that. A cold split's wall here
    is its *warm* price, i.e. a lower bound that will not be paid.
+
+   **And its resolution is about 4 %, measured rather than assumed**: a layer's
+   `total_ms` is not fully placement-invariant (RESOLUTION below), so this model
+   resolves a *class* of splits and not a tie inside one. The cliff term in 2. is
+   the part that is not approximate.
 
 2. Residency, the cliff. A rank is warm while one slice's distinct selections
    fit `pool + hot`; it is cold when they do not, and the cost is not
@@ -599,6 +604,13 @@ def evaluate(rec, model, args):
         )
     else:
         print("predicted best: none warm — every split below puts a rank past the cliff")
+    print(
+        "resolution: the wall term re-sums one forward's per-layer rows, and a layer costs\n"
+        "            13-17 ms more on a downstream rank when that rank's band changes shape -\n"
+        "            which one forward cannot see. Measured error -0.08 % and +4.24 % on two\n"
+        "            arms, so two candidates within ~4 % are NOT separated here. The ratio\n"
+        "            column and the cliff verdict are; --validate prints the arms behind this."
+    )
     print_split_list(f"top {args.top} warm splits by predicted wall", warm, model, args.top)
     if cold:
         cheapest = cold[0]
@@ -646,6 +658,15 @@ def validate(rec, model, arm_paths):
     warm_errors = []
     for path in arm_paths:
         arm = parse(path, require_wall=False)
+        if (arm.walk, arm.chunk, arm.slices) != (rec.walk, rec.chunk, rec.slices):
+            # The model is anchored on this log's pools, and the pools are the
+            # walk's: an arm at another walk is not a test of it (limit 3).
+            print(f"  {path}")
+            print(
+                f"    skipped: shape walk {arm.walk} / chunk {arm.chunk} / N={arm.slices} against "
+                f"this log's {rec.walk} / {rec.chunk} / N={rec.slices}"
+            )
+            continue
         bounds = tuple(arm.own[rank][0] for rank in (1, 2, 3))
         split = model.split(bounds)
         measured_ratios = observed_ratios(arm)
