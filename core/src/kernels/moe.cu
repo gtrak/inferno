@@ -956,13 +956,16 @@ moe_gather_frag(const uint32_t *__restrict__ source_frag,
                 // layout, at the same register.
                 words[0] = source[0];
                 words[1] = source[omma_a_words];
-                // The scale word is the same four k-block bytes a
-                // `(row % 8, row / 8)` of the token's tile.
+                // The token's scale word for this (K window, term): the tile
+                // index already carries `terms`, so only the window and the
+                // term are added here.
+                const int64_t source_scale_tile =
+                    source_tile + static_cast<int64_t>(k_tile) * terms + term;
                 const uint8_t *scale_bytes =
                     reinterpret_cast<const uint8_t *>(source_scale);
                 scale_byte = scale_bytes[
-                    ((source_tile * terms + term) * warp_size +
-                     4 * (token % 8) + (token % 16) / 8) * 4 + k_block];
+                    (source_scale_tile * warp_size + 4 * (token % 8) +
+                     (token % 16) / 8) * 4 + k_block];
             }
             const int destination_scale =
                 static_cast<int>((tile_index * terms + term) * warp_size);
