@@ -242,3 +242,18 @@ is how it already read at 10:20.
 
 **Shipped wall is now 5,986.626 ms = 2,737 t/s** (was 6,097.499 = 2,687).
 
+
+## 13:20 — both arms merged and shipped; wall 5,896.945 ms = 2,779 t/s
+
+`lane-moe-frag-default` merged (`b5a3ce2`): the ragged-slice fallback (`tokens % mma_rows != 0` →
+per-entry quantise, the 66-token logits window was the trap, not the 1,024 chunk) + default on.
+Gate on the merged tree (`tools/gate.sh`, 900 s): green except the pre-existing `real_layers.rs:1373`
+red (rel_rms 1.011e-2, red before both arms). Confirmation wall, both defaults on, walk 4,096, 6 samples:
+
+```
+forward: median 5,896.945 ms  (p10 5,895.960 / p90 5,906.381)   outcome=reported   2,779 t/s
+```
+
+Ladder tonight: 7,713.065 → 7,459.127 (hyper geometry) → 7,190.918 (GDN tensor) → 6,296.675 (indexer
+tensor) → 6,097.499 (projection head plane) → 5,997.545 (router bf16) → **5,896.945 ms (MoE token
+fragment) = 2,117 → 2,779 t/s, −23.5 %**; KLD 0.05490 → 0.05456 (margin 0.00078 → 0.00112).
