@@ -100,19 +100,21 @@ gathered rows a layer-slice against 4,096 distinct ones, **10×**.
 
 ### (a) Quantise the token rows once, gather the fragment per entry — **2.6×, byte-identical**
 
-**STATUS 08:10, and it is not green.** `moe_gather_frag` is in `moe.cu`, its
-launcher and identity test in `moe.zig`, the token plane (`moe_token_frag`,
-`moe_token_scale`, `moe_token_rows`) in the arena and the state, and the flag
-(`INFERNO_MOE_TOKEN_FRAG`, default off) wires the once-a-slice pass and the
-per-entry gather in `exec.zig`. The tree builds and `zig build test-moe` is
-**21/23 with 1 skipped and 1 failed — the failure is this lane's identity test:
-5,039 of 51,200 words differ.** The first run of it caught a real addressing
-defect in the gather (a register offset scaled by `omma_a_words` where it is a
-word offset); that is fixed and the count fell from 30,720, so the remaining
-5,039 is a second, narrower disagreement. `tools/bench/moe_gather_check.cu`
-decodes it to `(row tile, k window, lane, reg) -> (row, k_block)` in one run and
-had not run when the box was taken. **Do not enable the flag until that test is
-0 of 51,200.**
+**STATUS 12:30 — built, green and the shipped default.** `moe_gather_frag` is in
+`moe.cu`, its launcher and identity test in `moe.zig` (the identity arm is
+**0 of 51,200 words differ**, and it was the arm that found the gather's first
+defect: a register offset scaled by `omma_a_words` where it is a word offset),
+the token plane (`moe_token_frag`, `moe_token_scale`, `moe_token_rows`) in the
+arena and the state, and the flag (`INFERNO_MOE_TOKEN_FRAG`, **default on**, `=0`
+is the A/B arm) wires the once-a-slice pass and the per-entry gather in
+`exec.zig`. Wall 6,096.634 -> 5,986.626 ms (-110.008 ms, -1.80 %) on the shipped
+shape; `.agents/tasks/NIGHT-QUEUE.md` 12:30 carries the arms and the gate line.
+
+The plane is addressed in 16-row MMA tiles, so a slice that is **not** a whole
+number of them (a prompt's ragged last chunk, the head-band fixture's 66-token
+forward) takes the per-entry quantise instead: that ragged shape is what panicked
+`real_head_bands` as `reached unreachable code` while the flag was held off, and
+it is a shape, not a chunk (`07320a3`).
 
 At the start of each layer-slice, quantise the slice's 4,096 token rows into a **token-major**
 fragment (`moe_quantize_gathered_f32` with an identity row index — no new quantiser at all, 256

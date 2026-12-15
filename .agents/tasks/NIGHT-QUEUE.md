@@ -168,3 +168,44 @@ panic in the token-fragment path** (`prepareTokenFragment` / `moe_gather_frag` /
 
 **Shipped wall (defaults off): 6,097.499 ms = 2,687 t/s**, gate green except the pre-existing
 `real_layers` tier red. With both held arms turned on the wall would be ~5,887 ms ≈ 2,783 t/s.
+
+## 12:30 — the MoE token fragment is the shipped default (the 1,024 panic fixed)
+
+**The panic was a shape, not the chunk.** `prepareTokenFragment` asserts `tokens % moe.mma_rows == 0` because the
+token-major plane is addressed in 16-row MMA tiles, and `real_head_bands` runs a **66-token** forward (the 66-row
+logits window) before its 512-token one. 66 % 16 = 2, so the assert trapped (`reached unreachable code`) right
+after `loaded: tier addresses`, before any product. The same forward traps at every chunk — the 16,384-token arms
+were green only because every slice they run is 4,096 tokens — so the brief's "1,024 path" was the fixture's
+chunk, and the chunk had nothing to do with it. `launchGatherFragment`'s `source_rows % mma_rows` assert was the
+second trap on the same path.
+
+A ragged slice is an ordinary shape, not a fixture shape: a prompt's last chunk is ragged whenever its length is
+not a multiple of 16. So `moeRoutedSlab` takes the token-major plane only for `tokens % 16 == 0` and sends a
+ragged slice down the per-entry gathered quantise — the arithmetic the arm replaced, unchanged — rather than
+rounding the once-a-slice pass over `stream_in` rows the forward never wrote (the two-term quantiser's residual
+path asserts on the magnitude it would find there). `07320a3`, default flipped to on
+(`INFERNO_MOE_TOKEN_FRAG=0` is the A/B arm).
+
+**Wall, `tools/longwall.sh` (chunk 16,384 / walk 4,096 = 4 slices / context 262,144 / past 49,152), 6 samples +
+12 warm-ups, whole box locked, `buff/cache` 59.7 GB:**
+
+| arm | median | p10 | p90 | t/s |
+|---|---:|---:|---:|---:|
+| control (`INFERNO_MOE_TOKEN_FRAG=0`) | **6,096.634 ms** | 6,096.120 | 6,098.056 | 2,687 |
+| on (shipped default) | **5,986.626 ms** | 5,986.186 | 6,002.444 | 2,737 |
+
+**−110.008 ms = −1.80 %**, bands disjoint (on's p90 is 94 ms below the control's p10). The control reproduces the
+recorded 6,097.499 ms to 0.9 ms, so this is the same shape and the same tree as the recorded arm. One arm was
+thrown away first: `fragon1` voided on `fingerprint-changed: load_average.one 1.670 -> 2.180` — another lane's
+process, not this one; its log is in `/tmp/longwall-fragon1.log` and it is not quoted.
+
+**Gate (`tools/gate.sh` under `tools/gpu-lock.sh`, guard bands on, 791 s): green except the pre-existing
+`real_layers` red.** `zig fmt`, both core builds, `abi`, `zig build test` (135/135 cpu, 134/137 gpu-support with
+3 named skips), `cargo fmt`/`build`/`clippy`/`test --workspace --release`, `load_conformance` 4/4,
+**`real_head_bands` pass (81 s, with the arm ON at chunk 1,024 — the arm that used to panic)**, `test-moe` 0 of
+51,200 words differing in the fragment-identity test. `real_layers` still fails at `real_layers.rs:1373` with
+"the routed product read the wrong expert's bytes (rel_rms 1.011e-2 > 2.0e-3)", the same pre-existing tier red
+`router-hmma.md` records — unchanged by this patch, and the gate aborts there before its probe/drift steps, which
+is how it already read at 10:20.
+
+**Shipped wall is now 5,986.626 ms = 2,737 t/s** (was 6,097.499 = 2,687).
