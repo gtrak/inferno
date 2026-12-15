@@ -1,0 +1,219 @@
+# GDN scan: the roofline, the tensor-core price, and the arm it implies
+
+2026-12-14, lane `gdn-tensor-core`. Target: `gdn_prefill`, the chunked (UT-transform) gated
+delta rule. Measured at 1,578.0 ms of cluster device (10.0 %) and **579.0 ms on rank 0 = 44.5 ms
+per linear layer**, 2.72 µs/token/layer (`DEVICE-REGIONS.md` §1, §5). Against basalt's 34.75 ms a
+layer for their whole GDN family, ours is 81.86 ms a layer → the bound **1.8-2.4×**.
+
+Nothing in this file is a decision. It is (1) the arithmetic the kernel's own cost has to be
+compared against, (2) the price of the formulation our competitor runs, and (3) the arm that price
+implies, with the number it has to beat written down before it is built (AGENTS.md rule 14).
+
+---
+
+## 1. The roofline of the shipped kernel, from its own issue counts
+
+Shape: 16,384 tokens, 16 key heads × 128, 48 value heads × 128, chunk 64, 256 chunks, 96 blocks
+(48 value heads × 2 column splits of 64), 512 threads, 100,608 B dynamic shared, 127 regs, 1
+block/SM. Measured 44.61 ms a launch (`tools/bench/gdn_prefill_shape.cu`, 48 v-heads, 16,384
+tokens) = 2.72 µs/token/layer.
+
+MAC the launch issues, per (value head, chunk), from `core/src/kernels/gdn.cu`:
+
+| stage | MAC | pipe |
+|---|---:|---|
+| stage D: `q e^cum . S` and `k beta e^cum . S` | 2 × 64×128×128 = 2,097,152 | tensor, **×3 hi/lo passes** = 6,291,456 |
+| intra-chunk dot matrix `k_j.k_m` / `q_i.k_j` (both column blocks) | 2 × 64×64×128 = 1,048,576 | FFMA |
+| forward substitution (64 rows, unit lower) | 258,048 | FFMA, **serial** |
+| intra-chunk output | 2 × 133,120 = 266,240 | FFMA |
+| state update `k_decayed^T v_new` | 2 × 128×64×64 = 1,048,576 | FFMA |
+| **logical total** | **4,718,592** | |
+
+Per layer (48 value heads × 256 chunks) and per token:
+
+| | FLOP a layer | FLOP/token/layer | floor | achieved |
+|---|---:|---:|---:|---:|
+| FFMA pipe (dot, solve, intra out, state) | 64.4 GF | 3.93 M | **2.72 ms** @ 23.7 TF | 1.44 TF = **6.1 %** |
+| tensor pipe (stage D, 3 passes) | 154.6 GF | 9.44 M | **2.77 ms** @ 55.73 TF | 3.47 TF = **6.2 %** |
+| logical (no hi/lo passes) | 116.0 GF | 7.08 M | - | 2.60 TF |
+| both, perfectly overlapped | - | - | **2.77 ms** | **6.2 %** |
+| **measured** | | | **44.61 ms** | **16.1× the floor** |
+
+Bytes, per layer:
+
+| traffic | bytes | at 448 GB/s |
+|---|---:|---:|
+| compulsory DRAM (query 134.2 + key 134.2 + value 402.7 + out bf16 201.3 + state 3.1 + beta/decay 6.3) | **881.8 MB** | **1.97 ms** |
+| L2-level (query and key are each read by 6 blocks: 3 value heads × 2 splits) | 2.22 GB | 4.95 ms |
+| shared memory (52,224 warp-LDS/block-chunk × 24,576 block-chunks × 128 B) | **145 GB** | **10.5 ms** (36 SM × 128 B/cy × 2.99 GHz = 13.8 TB/s) |
+
+**One line: `gdn_prefill` is FFMA-throughput-bound at 6.1 % of the pipe, bytes-bound at 4.4 % of a
+448 GB/s run, and 4.2× above its shared-memory floor — so it is neither. It is
+shared-memory-issue/latency bound: 0.53 warp-instructions a cycle of 4, 4 warps a scheduler, and the
+operand it re-reads 64 times (the chunk's key tile, once per value column) is the thing MMA reads
+once.**
+
+That is the same conclusion `compute-gap.md:737` reached from the ablation (`state update` 35.3 %,
+`dot matrix` 22.0 %, `substitution + intra out` 15.6 %, `cum/beta + tile` 13.8 %, `stage D` 11.3 %)
+and the same one the `gdn_prefill_l2` arm reached from the other side: buying 16 more warps by
+halving the block and reading the tile from L2 instead of shared is **2.13× slower**, because the
+tile in shared memory is what the dot stage was buying. The term is *redundant operand reads*,
+and the fix is an arithmetic unit that reads each operand once.
+
+---
+
+## 2. The price of the tensor-core formulation
+
+### 2a. The chunk is not the lever (so the 16-token chunk is not what to copy)
+
+MAC per token per value head, asymptotically, for the chunked delta rule at chunk `c`:
+
+| term | c = 64 (ours) | c = 16 (theirs) |
+|---|---:|---:|
+| inter-chunk read `q . S_prev` | 16,384 | 16,384 |
+| prediction `k beta . S_prev` | 16,384 | 16,384 |
+| state update `k^T v_new` | 16,384 | 16,384 |
+| dot matrix (`k.k^T` + `q.k^T`) | 8,192 | 2,048 |
+| intra-chunk output | 4,160 | 260 |
+| substitution | 32 | 8 |
+| **total** | **61,536** | **51,468** |
+
+The three terms that hold 95 % of the work are **per token, not per chunk** - they are the state's
+own 128×128 contraction and neither the solve nor the dot matrix. Going 64 → 16 buys **16.4 %** of
+the MAC and costs **4×** the chunk passes: 4× the `cum`/`beta` reads, 4× the barriers, 4× the
+serial solve steps, and - if the state is carried through global memory between the two kernels the
+way a prepare/carry split must - 4× the state traffic: 48 heads × 64 KiB = 3.1 MB a pass, so
+1.6 GB a layer at chunk 64 and **6.4 GB** at chunk 16, i.e. +3.3 ms against +14.3 ms at 448 GB/s.
+**The 16 % MAC saving is worth 0.9 ms; the state carrying costs 11 ms.** Reported as one line: the
+chunk size is not the mechanism, the arithmetic unit is, and chunk 64 is the cheaper place to run
+an MMA formulation.
+
+### 2b. The price, at the rate this kernel's own tensor stage already achieves
+
+Stage D is a measured control for the converted form: it is the same operand pattern (an f32 tile
+split into bf16 hi/lo pairs as the fragments are built, three `mma.m16n8k16` passes), it runs in
+this kernel's block, and its ablation prices it at **5.56 ms for 154.6 GFLOP = 27.8 TF**, 50 % of
+the 55.73 TF ceiling. Every converted phase below is priced at that in-situ 27.8 TF, not at the
+ceiling.
+
+| phase | today (ms) | as MMA (GFLOP @ 3 passes) | predicted (ms) | saves |
+|---|---:|---:|---:|---:|
+| stage D (already tensor) | 5.56 | 154.6 | 5.56 | 0 |
+| **state update** | **17.40** | 77.3 | **2.78** | **14.62** |
+| **intra-chunk dot matrix** | **10.82** | 154.6 (two products: `k.k^T` and `q.k^T`, both triangles) | **5.56** | **5.26** |
+| substitution + intra out | 7.68 | - (solve stays serial) | 7.68 | 0 |
+| cum/beta + staged key tile | 6.78 | - | 6.78 | 0 |
+| remainder | 1.04 | - | 1.04 | 0 |
+| **launch** | **44.61** | | **29.34** | **1.52×** |
+
+**PREDICTION, written before the arm ran (2026-12-14 23:40 UTC):**
+
+- **state update alone: 44.61 → 30.0 ms (1.49×), the phase 17.40 → 2.78 ms.**
+- **state update + dot matrix: 44.61 → 24.7 ms (1.80×), 1.51 µs/token/layer.**
+- The scan reaches 24.7 ms a layer against basalt's 34.75 ms a *whole GDN family*, and the family's
+  2.36× per-layer gap closes to 1.65× of theirs against the model's own 81.86 ms a layer
+  (81.86 - 19.9 = 61.9 ms).
+
+Success criterion for the arm, stated so it can fail: **the state update's MMA form must land under
+8.0 ms, i.e. at least 2.2× on the phase.** A result between 8 and 17.4 ms is a partial win that
+does not clear the 1.5× bar on the launch and gets reported as such; above 17.4 ms the tensor pipe
+cannot be fed in this kernel's 16-warp, 1-block shape and the conclusion is that the formulation
+needs the 2-block shape before it needs the chunk.
+
+### 2c. What is *not* claimed
+
+- The dot matrix as MMA computes both products in full (the triangle is not expressible in an
+  `m16n8k16` tile), so it does 2.97× the MACs the shipped select does per block. Skipping the six
+  fully-one-sided 16×16 tiles of each product would cut that to 20 of 32 tiles, i.e. 3.5 ms instead
+  of 5.56 - left out of the prediction so it cannot flatter it.
+- `(I+L)^-1` is not solved as MMA here. The substitution is linear in `c` and the shipped form
+  already folds the reference's two solves into one; a blocked tensor-core solve reassociates it
+  further and is a second KLD arm, not this one.
+- No claim about the family's other 51 %: GDN's projections are 2,131.3 ms of cluster device and are
+  priced separately (section 4).
+
+---
+
+## 2d. Measured (2026-12-15 00:14, exclusive lock, box idle, load 1.38 / 1.62 / 1.69,
+buff/cache 54 GB, 20 iterations, `tools/bench/gdn_prefill_shape.cu`, 48 v-heads x 16,384 tokens)
+
+| arm | launch ms | us/token/layer | vs shipped | predicted |
+|---|---:|---:|---:|---|
+| shipped `gdn_prefill` (control) | **44.452** | **2.71** | - | recorded 44.61, reproduces to 0.4 % |
+| variant A (2 blocks/SM, tile from L2) | 95.012 | 5.80 | +113.7 % | recorded +113.3 %, reproduces |
+| **`gdn_prefill_mma_state`** | **36.518** | **2.23** | **-17.8 % (1.22x)** | 30.0 ms (1.49x) - **missed** |
+| **`gdn_prefill_mma`** (state + dot) | **29.812** | **1.82** | **-32.9 % (1.49x)** | 24.7 ms (1.80x) - **missed by 0.8 ms** |
+
+Both controls reproduce their recorded figures, so the invocation is confirmed and the two arms are
+attributable against them.
+
+**Numerics, and why they have to be read at two chunks.** At `--tokens 128` the state arm reproduces
+chunk 0's output **word for word** (0 of 393,216 words in tokens 0-63, i.e. the intra-chunk path is
+untouched), and the state after two chunks differs by 5.02e-2 = **1.449e-05 of max |state|**; the
+full arm by **2.599e-05**, with 2,976 words of chunk 0 moved by the dot matrix's own reassociation.
+That is the 2^-18 hi/lo class stage D already runs at, twice compounded - i.e. the conversions are
+arithmetically right.
+
+At the production 16,384 tokens the bench's **synthetic signal overflows**: the state grows from
+0.1 to a max of 3,466 in two chunks and reaches `inf` over 256 in *both* kernels, so the
+word-for-word control is not a numerics test at that length and the earlier `inf` deltas are the
+recurrence's conditioning, not a kernel defect. The 44.61 / 44.45 ms timings are still valid - they
+are the same shape the recorded control was taken at - but nothing about precision may be read off
+them. **Correctness for this arm comes from `--tokens 128` and from the engine's KLD gate.**
+
+**What the miss is and where it points.** The state update converted to 9.46 ms, not the 2.78 the
+price predicted: 77.3 GFLOP at **8.1 TF, 3.4x worse than stage D's own 27.8 TF in the same block**.
+The dot matrix landed at 6.71 ms against a predicted 5.56 (fine). So the deviation is entirely in
+the one phase whose fragment pattern differs from stage D's: it reads **both** operands transposed
+out of shared (`key_shared[row][dim]` as A, `vnew_shared[row][col]` as B) against stage D's one
+operand transposed, and its B reads are 2- to 4-way bank conflicted at `vnew_stride = v_cols + 1`.
+Per rule 25 that is a bug report about *this implementation* before it is a verdict on the tensor
+pipe: stage D proves 27.8 TF is reachable in this 16-warp, 1-block shape, so the next arm is the
+state update's operand layout (a transposed `vnew` stage, or a padded `vnew_stride`), not the idea.
+
+## 3. The arm
+
+`gdn_prefill` + a second entry point `gdn_prefill_mma` in the same cubin, chosen by
+`INFERNO_GDN_MMA` (default off), on the shipped chunk-64 shape.
+
+- **state update**: `S = S * e^cum[63] + k_decayed^T v_new` as `m16n8k16` bf16 hi/lo, M = 128 key
+  dims, N = 64 value columns, K = 64 chunk rows, 16 warps as 8 m-tiles × 2 column halves. The row
+  scale `e^(cum[63]-cum[row])` moves to the A side (it is a per-row scalar on the key tile), and
+  the per-thread `expf` that recomputed it 512 times a row is hoisted to a 64-entry table.
+- **dot matrix**: `k.k^T` and `q.k^T` as two accumulators over the same B (the key tile
+  transposed), then the same triangular select and the same two `expf` row/column scalings the
+  shipped epilogue applies, so `row_out` holds the same 4,096 numbers.
+- **gate**: arithmetic changes → **KLD ≤ 0.05568** (rule 20), control 0.05493 / 92.20 % / 0.00679,
+  shipped 0.05490, margin 0.00078. The substitution and the intra-chunk output are untouched, so
+  the two reassociated contractions are the only source of movement.
+
+## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
+
+`gemv_q8_rows_mma32_staged` carries the four GDN input projections and is the largest *sub-region*
+of the family: 2,131.3 ms over four ranks, 3.66 µs/token/layer, 779.7 ms on rank 0.
+
+- **It is not GEMV-shaped.** It issues an int8 `mma.m16n8k32` (`IMMA`) over a 64-output-row ×
+  64-token tile with an int32 accumulator per 32-block, 7 blocks/SM at 72 regs and 28 warps
+  (`DEVICE-REGIONS.md` §1's measured occupancy table). Its shape is a GEMM.
+- **Its rate is 26.8 TFLOP/s** (12.44 TFLOP over the 9 GDN layers a rank at chunk 16,384, arm 2a of
+  `compute-gap.md`), which is **49.4 % of the 54.33 TF its own instruction can issue** and 12.2 % of
+  the `m16n8k32` rung's 219.37 TF that is now the default.
+- **It is not DRAM-bound**: the isolated launch of exactly this shape measures **25.9 ms against a
+  33.7 ms all-DRAM floor** for its own 15.1 GB of operand traffic - 23 % *below* the floor, so the
+  32 MB L2 is serving the weight sweep (`compute-gap.md`, "Arm 2's discriminator").
+- The one measured gap left in it is **context, not the kernel**: the same kernel runs at 33.2 TF
+  standalone and 23.2 TF inside the forward, i.e. **~165 ms of the family is L2 the forward does not
+  get** because 108 other launches sit between the projection calls. That is a scheduling question
+  and it is host-side.
+
+So the projections are **1.7× off their own instruction's ceiling, not 2× off their roofline**, and
+the arm that plain numbers call for is the one `compute-gap.md` already named (the staged double
+buffer, which is built). No arm is spent here.
+
+## Provenance
+
+Roofline from `core/src/kernels/gdn.cu`'s own issue counts and the ceilings already measured on this
+box (23.7 TF f32 FFMA, 55.73 TF bf16 `m16n8k16`, 448 GB/s, 13.8 TB/s shared). Phase shares from
+`compute-gap.md:737`'s ablation; stage-D's in-situ 27.8 TF from the same table (154.5 GFLOP /
+5.56 ms). The projection rates are `compute-gap.md`'s two measured arms. No counter was read: the
+box refuses `ncu` (`ERR_NVGPUCTRPERM`).

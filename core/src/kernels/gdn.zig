@@ -105,8 +105,19 @@ const cubin_name = "gdn";
 /// Kernel names, which are the `extern "C"` symbols inside the cubin.
 const name_conv = "gdn_conv";
 const name_prefill = "gdn_prefill";
+const name_prefill_mma = "gdn_prefill_mma";
+const name_prefill_mma_state = "gdn_prefill_mma_state";
 const name_decode = "gdn_decode";
 const name_gate_norm = "gdn_gate_norm";
+
+/// Selects which `gdn_prefill` the engine binds. `gdn.cu`'s second and third
+/// entry points are the same chunk-64 rule with its two largest FFMA
+/// contractions - the state update and the intra-chunk dot matrix, 63.3 % of the
+/// launch's measured phase time - on the tensor pipe instead
+/// (`.agents/tasks/gdn-tensor-core.md` carries the price and the arm). They are
+/// arithmetic changes, so they are gated by KLD and not by the digests; the
+/// shipped FFMA form stays the default until that gate reports.
+const prefill_variable = "INFERNO_GDN_MMA";
 
 /// Shapes of one layer's delta rule.
 pub const DeltaShape = struct {
@@ -217,7 +228,7 @@ pub const Kernels = struct {
         const module = try kernel.Module.load(image);
         errdefer module.unload();
 
-        const entry = try loadEntryPoints(module);
+        const entry = try loadEntryPoints(module, try prefillEntryName());
         const kernels = Kernels{
             .module = module,
             .conv = entry.conv,
@@ -249,14 +260,33 @@ const EntryPoints = struct {
     gate_norm: kernel.Function,
 };
 
+/// `gdn_prefill`'s entry point for this process: `ffma` (the shipped default) when
+/// `INFERNO_GDN_MMA` is unset or empty, `state` for the tensor-pipe state update
+/// alone, `tensor` for the state update and the dot matrix.
+fn prefillEntryName() kernel.KernelError![:0]const u8 {
+    assert(prefill_variable.len > 0);
+
+    const value = std.posix.getenv(prefill_variable) orelse return name_prefill;
+    if (value.len == 0 or std.mem.eql(u8, value, "ffma")) return name_prefill;
+    if (std.mem.eql(u8, value, "state")) return name_prefill_mma_state;
+    if (std.mem.eql(u8, value, "tensor")) return name_prefill_mma;
+    std.debug.print(
+        "{s}: {s} is not an arm; takes ffma | state | tensor " ++
+            "(.agents/tasks/gdn-tensor-core.md)\n",
+        .{ prefill_variable, value },
+    );
+    return kernel.KernelError.invalid_value;
+}
+
 /// Looks every kernel up by its `extern "C"` name.
-fn loadEntryPoints(module: kernel.Module) !EntryPoints {
+fn loadEntryPoints(module: kernel.Module, prefill_name: [:0]const u8) !EntryPoints {
     assert(module.handle != null);
     assert(name_conv.len > 0);
+    assert(prefill_name.len > 0);
 
     return .{
         .conv = try module.function(name_conv),
-        .prefill = try module.function(name_prefill),
+        .prefill = try module.function(prefill_name),
         .decode = try module.function(name_decode),
         .gate_norm = try module.function(name_gate_norm),
     };

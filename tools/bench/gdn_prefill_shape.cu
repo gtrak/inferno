@@ -511,16 +511,121 @@ extern "C" __global__ void __launch_bounds__(vx_threads, 2) gdn_prefill_l2(
     }
 }
 
+// Tokens every launch covers; `--tokens` overrides it so a single chunk can be
+// run in isolation, which is what separates the state update's own output from
+// everything the intra-chunk path produces.
+int g_tokens = kTokens;
+
 void launch_prefill() {
     gdn_prefill<<<kBlocks, kThreads, kSharedBytes>>>(
-        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, kTokens,
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
         kKeyHeads, kValueHeads, kHead, kHead);
 }
 
 void launch_variant() {
     gdn_prefill_l2<<<vx_blocks, vx_threads, vxSharedBytes>>>(
-        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, kTokens,
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
         kKeyHeads, kValueHeads, kHead, kHead);
+}
+
+// The two tensor-pipe arms: the state update only, and the state update with the
+// intra-chunk dot matrix. Same geometry, same shared request as the shipped
+// kernel - the difference is the arithmetic unit of two contractions, so their
+// control is a relative-error report against the shipped kernel's own output and
+// not word identity (`gdn.cu`'s header note says why).
+void launch_mma_state() {
+    gdn_prefill_mma_state<<<kBlocks, kThreads, kSharedBytes>>>(
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
+        kKeyHeads, kValueHeads, kHead, kHead);
+}
+
+void launch_mma() {
+    gdn_prefill_mma<<<kBlocks, kThreads, kSharedBytes>>>(
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
+        kKeyHeads, kValueHeads, kHead, kHead);
+}
+
+// Largest absolute difference and its size relative to the reference's own
+// largest magnitude, for the two buffers a change to this kernel can move.
+void report_difference(const char *name, void (*launch)(),
+                       const std::vector<float> &state_start,
+                       const std::vector<float> &out_ref,
+                       const std::vector<float> &state_ref,
+                       size_t out_words, size_t state_words) {
+    CHECK(cudaMemcpy(g_state, state_start.data(), state_start.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    launch();
+    CHECK(cudaDeviceSynchronize());
+    std::vector<__nv_bfloat16> out_got(out_words);
+    std::vector<float> state_got(state_words);
+    CHECK(cudaMemcpy(out_got.data(), g_out, out_words * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(state_got.data(), g_state, state_words * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+    double out_scale = 1e-30, state_scale = 1e-30;
+    for (size_t i = 0; i < out_words; ++i) {
+        out_scale = std::max(out_scale, std::fabs((double)__bfloat162float(out_ref[i])));
+    }
+    for (size_t i = 0; i < state_words; ++i) {
+        state_scale = std::max(state_scale, std::fabs((double)state_ref[i]));
+    }
+    double out_max = 0.0, state_max = 0.0;
+    size_t out_diff = 0, state_diff = 0;
+    size_t out_nonfinite = 0, state_nonfinite = 0;
+    size_t ref_nonfinite = 0;
+    for (size_t i = 0; i < out_words; ++i) {
+        const double g = (double)__bfloat162float(out_got[i]);
+        const double r = (double)__bfloat162float(out_ref[i]);
+        if (!std::isfinite(r)) {
+            ++ref_nonfinite;
+        }
+        if (!std::isfinite(g)) {
+            ++out_nonfinite;
+        }
+        const double d = std::fabs(g - r);
+        if (d != 0.0) {
+            ++out_diff;
+        }
+        if (std::isfinite(d)) {
+            out_max = std::max(out_max, d);
+        }
+    }
+    for (size_t i = 0; i < state_words; ++i) {
+        if (!std::isfinite((double)state_got[i])) {
+            ++state_nonfinite;
+        }
+        const double d = std::fabs((double)state_got[i] - (double)state_ref[i]);
+        if (d != 0.0) {
+            ++state_diff;
+        }
+        if (std::isfinite(d)) {
+            state_max = std::max(state_max, d);
+        }
+    }
+    // Which part of the sequence moved: `out` of a chunk depends on the state the
+    // previous chunk left, and on nothing else across chunk boundaries.
+    const size_t value_row_words = (size_t)kValueHeads * kHead;
+    size_t band_diff[3] = {0, 0, 0};
+    const size_t band_start[3] = {0, 64, (size_t)g_tokens - 64};
+    for (int band = 0; band < 3; ++band) {
+        for (size_t token = band_start[band]; token < band_start[band] + 64; ++token) {
+            for (size_t w = 0; w < value_row_words; ++w) {
+                const size_t i = token * value_row_words + w;
+                if (__bfloat16_as_ushort(out_got[i]) != __bfloat16_as_ushort(out_ref[i])) {
+                    ++band_diff[band];
+                }
+            }
+        }
+    }
+    std::printf(
+        "%-28s out %zu/%zu words differ (max |d| %.3e of max|out| %.3e), "
+        "non-finite got %zu ref %zu; state %zu/%zu differ (max |d| %.3e, "
+        "%.3e of max|state| %.3e), non-finite %zu\n"
+        "%-28s   tokens 0-63 %zu, 64-127 %zu, %d-%d %zu\n",
+        name, out_diff, out_words, out_max, out_scale, out_nonfinite, ref_nonfinite,
+        state_diff, state_words, state_max, state_max / state_scale, state_scale,
+        state_nonfinite, "", band_diff[0], band_diff[1], (int)(g_tokens - 64),
+        (int)(g_tokens - 1), band_diff[2]);
 }
 
 double time_launches(void (*launch)(), int iterations) {
@@ -561,6 +666,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
             control = true;
+        } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
+            g_tokens = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
             dump = argv[++i];
         } else {
@@ -762,5 +869,63 @@ int main(int argc, char **argv) {
                 "(%+.1f %% vs shipped)\n",
                 variant_ms * 36.0,
                 100.0 * (variant_ms - shipped_ms) / shipped_ms);
+
+    // ---- the tensor-pipe arms --------------------------------------------
+    CHECK(cudaFuncSetAttribute(gdn_prefill_mma_state,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSharedBytes)));
+    CHECK(cudaFuncSetAttribute(gdn_prefill_mma,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSharedBytes)));
+    int mma_state_blocks = 0;
+    int mma_blocks = 0;
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mma_state_blocks,
+                                                       gdn_prefill_mma_state, kThreads,
+                                                       static_cast<int>(kSharedBytes)));
+    CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mma_blocks, gdn_prefill_mma,
+                                                       kThreads,
+                                                       static_cast<int>(kSharedBytes)));
+    std::printf("tensor-pipe arms: %d blocks/SM (state), %d blocks/SM (state + dot), "
+                "both %zu B shared\n",
+                mma_state_blocks, mma_blocks, kSharedBytes);
+
+    // The shipped kernel's own output from the same starting state is the
+    // reference the two arms are measured against.
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    launch_prefill();
+    CHECK(cudaDeviceSynchronize());
+    {
+        std::vector<__nv_bfloat16> out_words_ref(out_words);
+        std::vector<float> state_words_ref(state_words);
+        CHECK(cudaMemcpy(out_words_ref.data(), g_out,
+                         out_words * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(state_words_ref.data(), g_state, state_words * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        std::vector<float> out_ref_f(out_words);
+        for (size_t i = 0; i < out_words; ++i) {
+            out_ref_f[i] = __bfloat162float(out_words_ref[i]);
+        }
+        report_difference("gdn_prefill_mma_state", launch_mma_state, state, out_ref_f,
+                          state_words_ref, out_words, state_words);
+        report_difference("gdn_prefill_mma", launch_mma, state, out_ref_f,
+                          state_words_ref, out_words, state_words);
+    }
+
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    const double mma_state_ms = time_launches(launch_mma_state, iterations);
+    print_rate("gdn_prefill (tensor state)", mma_state_ms);
+    std::printf("  vs shipped %+.1f %%  (per layer: %.2f -> %.2f us/token)\n",
+                100.0 * (mma_state_ms - shipped_ms) / shipped_ms,
+                shipped_ms * 1000.0 / kTokens, mma_state_ms * 1000.0 / kTokens);
+
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    const double mma_ms = time_launches(launch_mma, iterations);
+    print_rate("gdn_prefill (tensor both)", mma_ms);
+    std::printf("  vs shipped %+.1f %%  (per layer: %.2f -> %.2f us/token)\n",
+                100.0 * (mma_ms - shipped_ms) / shipped_ms,
+                shipped_ms * 1000.0 / kTokens, mma_ms * 1000.0 / kTokens);
     return 0;
 }
