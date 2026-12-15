@@ -149,3 +149,22 @@ the bf16 probe peak) + cast 0.1383 + top-k 0.1236. Engine: router 6.35 → **2.4
 
 **Wall ladder tonight: 7,713.065 → 7,459.127 → 7,190.918 → 6,296.675 → 6,097.499 → 5,997.545 ms
 (2,117 → 2,732 t/s, −22.2 %).** KLD 0.05490 → 0.05456 (margin 0.00078 → 0.00112).
+
+## 10:20 — two arms stand green on their own gates but are HELD (defaults reverted)
+
+**Router bf16 tile (`INFERNO_ROUTER_HMMA=1`, code `574ef64`/`bdee801`, numbers `6fe9ba3`)**: KLD 0.05491 →
+0.05456, wall 6,096.488 → 5,997.545 ms (−98.9 ms, −1.62 %), router 6.37× → 2.42× per layer — **but with
+it on `real_layers` fails `RouteDisagreement`** (`loaded.zig:6868`: the bf16 logits pick a different top-10
+on some rows than the f32 oracle the test compares against), before the ledger's pre-existing tier red.
+Default reverted to ffma (`362d8a1`). **To unblock: the oracle rounds its activation to bf16 the way the
+device does** (the lane's own bench says 3,674 of 4,096 rows disagree in top-10 on random data — it knows).
+
+**MoE token-major fragment (`INFERNO_MOE_TOKEN_FRAG=1`, `lane-moe-launches` merged, `96eb0b8`)**: test-moe
+identity 0 of 51,200, wall 6,097.563 → 5,987.390 ms (−110.2 ms, −1.81 %), 10× gathered-quantise
+redundancy removed — **but with it on `real_head_bands` (chunk 1,024) panics `reached unreachable code`**
+(the 16,384-token arm is green; the 1,024 path is not). Default kept off; arena-size test constants updated
+for the token-fragment buffers (+65,536 B at 16,384; state +4,096 at 448). **To unblock: find the 1,024
+panic in the token-fragment path** (`prepareTokenFragment` / `moe_gather_frag` / `tokenRows` sizing).
+
+**Shipped wall (defaults off): 6,097.499 ms = 2,687 t/s**, gate green except the pre-existing
+`real_layers` tier red. With both held arms turned on the wall would be ~5,887 ms ≈ 2,783 t/s.
