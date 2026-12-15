@@ -114,7 +114,7 @@ ceiling.
   2.36× per-layer gap closes to 1.65× of theirs against the model's own 81.86 ms a layer
   (81.86 - 19.9 = 61.9 ms).
 
-Success criterion for the arm, stated so it can fail: **the state update's MMA form must land under
+Success criterion for the arm, stated so it can fail (and it did fail this one - see 2d): **the state update's MMA form must land under
 8.0 ms, i.e. at least 2.2× on the phase.** A result between 8 and 17.4 ms is a partial win that
 does not clear the 1.5× bar on the launch and gets reported as such; above 17.4 ms the tensor pipe
 cannot be fed in this kernel's 16-warp, 1-block shape and the conclusion is that the formulation
@@ -186,6 +186,40 @@ state update's operand layout (a transposed `vnew` stage, or a padded `vnew_stri
 - **gate**: arithmetic changes → **KLD ≤ 0.05568** (rule 20), control 0.05493 / 92.20 % / 0.00679,
   shipped 0.05490, margin 0.00078. The substitution and the intra-chunk output are untouched, so
   the two reassociated contractions are the only source of movement.
+
+## 3b. The gate: KLD passes, and by one unit in the fifth decimal
+
+`tools/gdn-mma-kld.sh` (new), the recorded invocation — `--chunks 100 --kld-t 512`, no
+`--context`, `INFERNO_SHARD_LOAD=1`, base `flashnext-bf16-base.kld`, 25,500 scored rows, one
+process an arm, exclusive lock — differs only in `INFERNO_GDN_MMA`.
+
+| | control (`ffma`, shipped) | arm (`tensor`) | delta |
+|---|---:|---:|---:|
+| **KLD mean** | **0.05490** | **0.05491** | **+0.00001** |
+| KLD median | 0.01216 | 0.01193 | -0.00023 (better) |
+| KLD p99 | 0.6524 | 0.6508 | -0.0016 (better) |
+| KLD max | 9.2478 | 12.1438 | +2.896 |
+| same top-1 | **92.35 %** | **92.35 %** | 0 |
+| ln(PPL/base) | 0.00465 | 0.00465 | 0 |
+| PPL | 3.2885 | 3.2885 | 0 |
+| mean \|dlogp\| of the base top-1 | 0.11152 | 0.11176 | +0.00024 |
+| scored prefill wall | 616 s | **595 s** | **-3.4 %** |
+| scored, at 7.25 s/chunk | 725 s | 705 s | -2.8 % |
+| cold expert fetches | 1,362,836 | 1,363,009 | +173 |
+
+**The control reproduces the recorded shipped 0.05490 digit for digit**, so the two arms are
+attributable (rules 16, 17), and the arm's cost is **0.00001 against a 0.00078 margin** — the bar
+is 0.05568 and the arm sits 0.00077 inside it. `top-1` and `ln(PPL/base)` are unchanged; the
+median and the p99 of the per-row KL are both *better*; only the single worst row moved. So the
+reassociation of the state update and the dot matrix is quality-neutral at the resolution this
+harness can see, which is what §2b's 1.4e-05 / 2.6e-05 relative predicted.
+
+The gate's own engine run is a second, independent speed datum: **616 → 595 s of scored prefill,
+-3.4 %**, on 100 chunks of T=512. That is larger than the -2.5 % a rank-0 projection from the
+bench gives (`DEVICE-REGIONS.md` §1: rank 0's scan 579.0 ms × 29.812/44.452 = 388.3 ms, i.e.
+-190.7 ms of a 7,713 ms wall at leverage 1.0), because at T=512 the MoE pays more per token and
+GDN is therefore a larger share of the forward. **Both are consistent; neither is the four-card
+wall at chunk 16,384, which was not run for this arm.**
 
 ## 4. The other half of the family: the projections (2,131.3 ms of cluster device, 13.5 %)
 
