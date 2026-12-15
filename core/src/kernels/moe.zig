@@ -2937,13 +2937,14 @@ pub fn launchConvertF32Rows(
     count: u32,
     rows: u32,
     x_row_stride: u32,
+    x_first: u32,
     out: *const cuda_context.DeviceBuffer,
     out_row_stride: u32,
     out_first: u32,
 ) KernelError!void {
     assert(count > 0);
     assert(rows > 0);
-    assert(x_row_stride >= count);
+    assert(x_row_stride >= x_first + count);
     assert(out_row_stride >= out_first + count);
     assert(x.bytes >= @as(u64, rows) * x_row_stride * 2);
     assert(out.bytes >= @as(u64, rows) * out_row_stride * 4);
@@ -2953,6 +2954,7 @@ pub fn launchConvertF32Rows(
     var elements: i32 = @intCast(count);
     var row_count: i32 = @intCast(rows);
     var source_stride: i32 = @intCast(x_row_stride);
+    var source_first: i32 = @intCast(x_first);
     var target_stride: i32 = @intCast(out_row_stride);
     var first: i32 = @intCast(out_first);
     var arguments = [_]?*anyopaque{
@@ -2960,6 +2962,7 @@ pub fn launchConvertF32Rows(
         &elements,
         &row_count,
         &source_stride,
+        &source_first,
         &out_pointer,
         &target_stride,
         &first,
@@ -7138,6 +7141,7 @@ fn checkConvertF32RowsAgree(harness: *Harness, width: u32, rows: u32) !void {
         width,
         rows,
         in_stride,
+        0,
         &batched,
         out_stride,
         first,

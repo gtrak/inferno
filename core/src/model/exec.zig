@@ -1353,6 +1353,42 @@ fn bf16MatrixOf(weight: Weight) !Bf16Matrix {
     };
 }
 
+/// `first` and `second` as **one** BF16 matrix when the load left their slots
+/// adjacent, else null.
+///
+/// The Gated DeltaNet gates `in_proj_a` and `in_proj_b` are the same shape,
+/// `[heads, hidden]` BF16, and `weights/shard.zig`'s `walkAttention` emits one
+/// after the other into the fixed region with nothing between them, so `second`'s
+/// slot starts where `first`'s ends (`alignment_bytes` 16, and each matrix
+/// 245,760 B). One 96-row launch is three blocks of 32 rows a token pass where
+/// two 48-row launches are four, so the pair costs a quarter fewer blocks and one
+/// launch instead of two - `gemv_bf16_rows_tiled` is 288 launches at 192 us for
+/// 2.0 GFLOP a layer-slice (`.agents/tasks/compute-gap.md` §3).
+///
+/// The adjacency is **checked**, not assumed: a load layout that stops placing
+/// the two next to each other answers null, and the caller runs the two launches
+/// it shipped. The rows of the result are `first`'s then `second`'s.
+fn combineBf16Rows(first: Weight, second: Weight) ?Weight {
+    const left = switch (first) {
+        .bf16 => |matrix| matrix,
+        .fp8, .q8 => return null,
+    };
+    const right = switch (second) {
+        .bf16 => |matrix| matrix,
+        .fp8, .q8 => return null,
+    };
+    if (left.cols != right.cols) return null;
+    if (right.data.pointer != left.data.pointer + left.data.bytes) return null;
+    return .{ .bf16 = .{
+        .data = .{
+            .pointer = left.data.pointer,
+            .bytes = left.data.bytes + right.data.bytes,
+        },
+        .rows = left.rows + right.rows,
+        .cols = left.cols,
+    } };
+}
+
 /// BF16 bytes to f32 values. Exact: BF16 is the high half of an f32, so this
 /// widens and never rounds — the only rounding in the path is the kernel's own
 /// BF16 output, which is what the checkpoint's dtype asks for.
@@ -4505,6 +4541,7 @@ pub const Model = struct {
                 hidden,
                 tokens,
                 hidden,
+                0,
                 &self.state.hyper,
                 self.config.hyper_size(),
                 @as(u32, @intCast(stream)) * hidden,
@@ -11039,15 +11076,25 @@ pub const Model = struct {
         );
         // `in_proj_qkv` and `in_proj_z` read the same `stream_bf16` rows over the
         // same `k`, so the staged int8 tile's plane is quantised once for the two
-        // (`projectGdnQkvZ`).
+        // (`projectGdnQkvZ`); the gates `b` and `a` are the same shape and the
+        // load leaves their slots adjacent, so they are one launch
+        // (`combineBf16Rows`).
         if (!try self.projectGdnQkvZ(qkv, z, tokens, conv_dim, value_dim)) {
             try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
             try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
         }
-        try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
-        try self.widenStage(tokens, heads, &self.state.gdn_b);
-        try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
-        try self.widenStage(tokens, heads, &self.state.gdn_a);
+        if (combineBf16Rows(a, b)) |gates| {
+            try self.projectBf16Rows(gates, tokens, &self.state.gdn_stage_bf16, hidden);
+            // The load emits `in_proj_a` then `in_proj_b` into adjacent slots, so
+            // the combined launch's rows 0..heads-1 are `a` and the rest `b`.
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
+            try self.widenStage(tokens, heads, heads, &self.state.gdn_b);
+        } else {
+            try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
+            try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
+            try self.widenStage(tokens, heads, 0, &self.state.gdn_b);
+        }
 
         try gdn.launchConv(
             &self.gdn_kernels,
@@ -11170,6 +11217,7 @@ pub const Model = struct {
             out.matrix.rows(),
             tokens,
             hidden,
+            0,
             &self.state.stream_out,
             hidden,
             out.first_row,
@@ -11402,19 +11450,22 @@ pub const Model = struct {
         }
     }
 
-    /// Widens the first `width` bf16 values of every `gdn_stage_bf16` row into
-    /// `target` (f32, one `width`-wide row per token) in one launch: the source
-    /// rows are `hidden` wide and the target's are `width`, which is the whole
-    /// reason the widen takes a stride instead of a count.
+    /// Widens `width` bf16 values of every `gdn_stage_bf16` row, starting at
+    /// column `source_first`, into `target` (f32, one `width`-wide row per
+    /// token) in one launch: the source rows are `hidden` wide and the target's
+    /// are `width`, which is the whole reason the widen takes a stride instead of
+    /// a count. `source_first` is the second gate of a concatenated pair - rows
+    /// `heads..2 * heads - 1` of the one `in_proj_a`/`in_proj_b` product.
     fn widenStage(
         self: *Model,
         tokens: u32,
         width: u32,
+        source_first: u32,
         target: *const cuda_context.DeviceBuffer,
     ) !void {
         assert(tokens > 0);
         assert(width > 0);
-        assert(width <= self.config.hidden_size);
+        assert(source_first + width <= self.config.hidden_size);
         assert(target.bytes >= @as(u64, tokens) * width * 4);
         try moe.launchConvertF32Rows(
             &self.moe_kernels,
@@ -11423,6 +11474,7 @@ pub const Model = struct {
             width,
             tokens,
             self.config.hidden_size,
+            source_first,
             target,
             width,
             0,

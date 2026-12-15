@@ -2205,13 +2205,16 @@ moe_convert_f32(const __nv_bfloat16 *__restrict__ x, int count,
 }
 
 // The row-strided widening: `rows` bf16 rows of `count` elements, read from a
-// `x_row_stride`-wide source and written to an `out_row_stride`-wide one
-// `out_first` elements in. One launch replaces the per-token `moe_convert_f32`
-// at a caller whose rows are slices of a wider accumulator (the GDN block's
-// b/a gates and its output projection); each element is the same single widen.
+// `x_row_stride`-wide source at column `x_first` and written to an
+// `out_row_stride`-wide one `out_first` elements in. One launch replaces the
+// per-token `moe_convert_f32` at a caller whose rows are slices of a wider
+// accumulator (the GDN block's b/a gates and its output projection); each element
+// is the same single widen. `x_first` is the second gate of a concatenated pair -
+// one `in_proj_a`/`in_proj_b` product whose two halves the block reads back into
+// two buffers.
 extern "C" __global__ void __launch_bounds__(256)
 moe_convert_f32_rows(const __nv_bfloat16 *__restrict__ x, int count, int rows,
-                     int x_row_stride, float *__restrict__ out,
+                     int x_row_stride, int x_first, float *__restrict__ out,
                      int out_row_stride, int out_first) {
     const int64_t total = static_cast<int64_t>(rows) * count;
     for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2219,7 +2222,7 @@ moe_convert_f32_rows(const __nv_bfloat16 *__restrict__ x, int count, int rows,
         const int row = static_cast<int>(index / count);
         const int column = static_cast<int>(index % count);
         out[static_cast<int64_t>(row) * out_row_stride + out_first + column] =
-            bf16_to_f32(x[static_cast<int64_t>(row) * x_row_stride + column]);
+            bf16_to_f32(x[static_cast<int64_t>(row) * x_row_stride + x_first + column]);
     }
 }
 
