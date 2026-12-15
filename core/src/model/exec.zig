@@ -5027,6 +5027,38 @@ pub const Model = struct {
     /// something else.
     const ExpertMma = enum { gemv, bf16, q8, fp4, fp4_two_term };
 
+    /// Whether a prefill router's logits come from the **bf16 tensor-core tile**
+    /// (`moe_router_logits`, `bf16_gemm_tile<1>`) instead of the f32 FFMA exact
+    /// path (`moe_dense_f32_gemm`). **Off by default; this is the A/B arm.**
+    ///
+    /// The router is 6.37 ms a layer against the peer engine's 1.00 - the largest
+    /// per-layer ratio left in the ledger - and 5.85 of that 6.37 is the GEMM.
+    /// At the production shape (M 4,096 tokens, N 512 experts, K 2,560 hidden,
+    /// 192 launches a forward) `tools/bench/router_shape` measures the FFMA path
+    /// at **1.4856 ms a launch = 7.23 TF = 31 % of the 23.3 TF f32 FFMA peak**,
+    /// and `moe_router_logits` at **0.3453 ms = 31.1 TF = 94.5 % of the 32.9 TF
+    /// bf16 probe peak**. The cast the bf16 operand needs is 0.1383 ms a launch,
+    /// because the engine's residual stream is f32 and the checkpoint's router
+    /// rows are bf16.
+    ///
+    /// | arm | logits | + cast + top-k | x4 slices, a layer | vs FFMA |
+    /// |---|---:|---:|---:|---:|
+    /// | FFMA (shipped) | 1.4856 | 1.6091 | 6.4366 ms | 1.00x |
+    /// | bf16 HMMA | 0.3453 | 0.6069 | **2.4276 ms** | **2.65x** |
+    ///
+    /// The arithmetic does change, so the gate is KLD and not identity: the
+    /// weights are bf16 in the checkpoint either way, and the one new term is
+    /// the f32 -> bf16 rounding of the **activation**, which
+    /// `tools/bench/router_shape` measures at **1.354e-3 of the tile's largest
+    /// logit** (3.01e-2 absolute). The repo already gates exactly this operand
+    /// precision: `moe.zig`'s `the router matches the oracle on random and tied
+    /// logits` runs `launchRouterLogits` over an input rounded to bf16 and
+    /// asserts the **selected ids are exact** against the f32 oracle.
+    fn routerHmmaEnabled() bool {
+        const value = std.posix.getenv("INFERNO_ROUTER_HMMA") orelse return false;
+        return !std.mem.eql(u8, value, "0") and value.len > 0;
+    }
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -5049,6 +5081,30 @@ pub const Model = struct {
                 router,
                 &self.state.moe_logits,
                 1.0,
+            );
+        } else if (routerHmmaEnabled() and std.meta.activeTag(router) == .bf16) {
+            // The bf16 tile's operand is the checkpoint's own weight rows, and
+            // the activation is the residual stream rounded once - the cast the
+            // linear-attention and indexed blocks already take at their own
+            // start, repeated here because this launch must not depend on
+            // another block having left `stream_bf16` current.
+            const matrix = router.bf16;
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.stream_in.raw.pointer,
+                self.state.stream_bf16.raw.pointer,
+                tokens * hidden,
+            );
+            try moe.launchRouterLogits(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &self.state.stream_bf16.raw,
+                &matrix.data,
+                &self.state.moe_logits,
+                tokens,
+                self.config.num_experts,
+                hidden,
             );
         } else {
             try self.denseF32(
