@@ -164,3 +164,47 @@ Two pre-existing conditions met on this lane and worth naming:
   `moe_grouped_gemm_inplace_pair_rows`, a token-major quantise) which did not compile at one point
   (`moe.cu:964`, `source_scale` used as a pointer). This lane stashed it to gate its own change and
   left it in the working tree for its owner; it was default-off and never executed here.
+
+## 7. Shipped as the default (2026-12-15 12:30): the oracle routes at the device's precision
+
+The one thing holding this arm out of the default was never a number — it was `real_layers`'
+`RouteDisagreement` (`loaded.zig:6868`, `routerWeight` returning null). The device's bf16 router logits
+pick a different top-10 on some rows than an oracle that multiplies the whole f32 residual, and the
+test read that as a kernel finding. It is the precision this tile deliberately takes, so the fix is
+the oracle, not the tile: `ref/moe.zig`'s `RouterOperand` (`f32` | `bf16`) rounds the activation once,
+`exec.Model.routerRunsBf16` is the single predicate both sides ask, and `loaded.Model.routerOperand`
+answers it for a given layer and token count.
+
+| what routes | when | operand |
+|---|---|---|
+| `ref/moe.forward_route` / `forward` | every caller | explicit `RouterOperand` |
+| `ref/layer.forward` (the layer oracle) | threaded from `loaded.zig` | the device's, same layer |
+| `loaded.Model.routerOracle` (logits) | layer 0's router bytes | layer 0's device router |
+| `loaded.Model.selectedUnion` (expert set) | third route = `ref/layer`'s own | the device's |
+| `kernels/moe.zig` oracle tests, `ref/model.zig`, `ref/tests.zig`, `kernels/ple.zig` | fixtures, f32 abs/rel gates | `.f32` |
+
+**`.bf16` is not a tolerance, it is the same operand the device multiplies.** `__float2bfloat16_rn`
+and `ref/ops.zig`'s `round_bf16` are one rounding, and a bf16 x bf16 product is exact in the f32
+accumulator, so the oracle and the tile differ only by accumulation order.
+
+`real_layers` on the real checkpoint (`INFERNO_SHARD_LOAD=1`, 5 tokens, layer 0), control vs shipped:
+
+| | `INFERNO_ROUTER_HMMA=0` | default (bf16 tile) |
+|---|---:|---:|
+| route agreement (`RouteDisagreement`) | pass | **pass** (was the blocker) |
+| router logits, `runMoeRouted` rel_rms | 8.012e-7 | **2.533e-6** |
+| layer total rel_rms | 4.449e-3 | 4.462e-3 |
+| routed per token | 1.011e-2 / 8.229e-3 | 1.011e-2 / 8.228e-3 |
+| first failure | `real_layers.rs:1373` (tier) | `real_layers.rs:1373` (tier) |
+
+The routes agree on this data — the bf16 rounding moves the logits by 2.5e-6 and no expert — so the
+arm's cost stays where the KLD pair put it: **0.05491 → 0.05456**, which is the number for the
+default as shipped (the flag selected the same code path).
+
+**Gate (default on, `tools/gpu-lock.sh bash tools/gate.sh`):** every step green — `zig fmt`,
+`zig build` (both directions), `zig build abi`, `zig build test` with guard bands
+(111.7 s), `cargo fmt`/`build`/`clippy`/`test --workspace --release` (23.4 s) — except the
+**pre-existing** `real_layers` tier red at `:1373` (rel_rms 1.011e-2 > 2.0e-3, recorded in §6 and
+red at `574ef64^` too). `real_head_bands` and `load_conformance` in the same suite pass (82.4 s /
+38.4 s) with the bf16 router on. Gate wall 729.7 s, `buff/cache` 53 GB, load average 2.24 before the
+run. `INFERNO_ROUTER_HMMA=0` remains the FFMA A/B arm.

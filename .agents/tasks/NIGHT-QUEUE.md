@@ -168,3 +168,36 @@ panic in the token-fragment path** (`prepareTokenFragment` / `moe_gather_frag` /
 
 **Shipped wall (defaults off): 6,097.499 ms = 2,687 t/s**, gate green except the pre-existing
 `real_layers` tier red. With both held arms turned on the wall would be ~5,887 ms ≈ 2,783 t/s.
+
+## 12:30 — the router bf16 tile is SHIPPED as the default (its blocker was the oracle)
+
+The 10:20 block's router paragraph is closed. `RouteDisagreement` was never a kernel finding: the
+oracle multiplied the whole f32 residual while the tile rounds its activation once, so it named the
+device's chosen precision as a bug. `ref/moe.zig` now carries `RouterOperand` (`f32` | `bf16`),
+`exec.Model.routerRunsBf16` is the one predicate both sides ask, and `loaded.Model.routerOperand`
+threads it into every oracle route (`routerOracle`, `measureMoEDetails`, `selectedUnion`,
+`ref/layer.forward`). `.f32` is what every fixture/f32 gate still passes, so nothing else moved.
+
+| `real_layers`, layer 0, 5 tokens | ffma (`INFERNO_ROUTER_HMMA=0`) | bf16 tile (default) |
+|---|---:|---:|
+| `RouteDisagreement` | pass | **pass** |
+| router logits rel_rms (`runMoeRouted`) | 8.012e-7 | 2.533e-6 |
+| layer total rel_rms | 4.449e-3 | 4.462e-3 |
+| routed per token (token 0 / token 3) | 1.011e-2 / 8.229e-3 | 1.011e-2 / 8.228e-3 |
+| first failure | `:1373` tier red | `:1373` tier red |
+
+The bf16 rounding moves the logits 2.5e-6 and **no expert** on this data, so the arm's cost is
+unchanged: **KLD 0.05491 → 0.05456** (margin 0.00077 → 0.00112), wall **6,096.488 → 5,997.545 ms**
+(−98.9 ms, −1.62 %, 2,687 → 2,732 t/s), router **6.37× → 2.42×** per layer. Numbers and the gate line:
+`.agents/tasks/router-hmma.md` §7.
+
+**Gate (default on):** every step green except the pre-existing `real_layers` tier red at `:1373`
+(1.011e-2 > 2.0e-3). `real_head_bands` (82.4 s) and `load_conformance` (38.4 s) pass with the bf16
+router on. Gate wall 729.7 s, `buff/cache` 53 GB, load 2.24 before the run.
+
+**Still held: the MoE token-major fragment.** `real_head_bands` at chunk 1,024 panics
+`reached unreachable code` with `INFERNO_MOE_TOKEN_FRAG=1`; default stays off until the 1,024 path is
+fixed (`prepareTokenFragment` / `moe_gather_frag` / `tokenRows` sizing). The `kernels/moe.zig` lines in
+the banked WIP `8c8c4b7` were only the `forward_route` operand argument, not that lane's work.
+
+**Shipped wall: 5,997.545 ms = 2,732 t/s.** With the token fragment on it would be ~5,887 ms ≈ 2,783 t/s.
