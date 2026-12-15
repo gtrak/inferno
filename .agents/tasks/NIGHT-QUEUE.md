@@ -75,3 +75,33 @@ the fusion opportunity live — `moe_quantize_gathered_f32` 5,189 × 63 µs, `in
 everything; kill by exact pid from `pgrep -af` (never `pkill -f`); never build during an arm; byte-identity for a
 pure move, KLD ≤ 0.05568 for anything that changes arithmetic (control 0.05493 / 92.20 % / 0.00679); a written
 prediction before every arm; `buff/cache` and load average beside any wall; a voided arm reported with its code.
+
+## RESULT 2026-12-15 05:25 — the component push, as far as it got
+
+| arm | wall | delta | gate |
+|---|---:|---:|---|
+| night's start (before the components) | 7,713.065 ms | — | — |
+| + hyper read geometry folded (`9caf52b`, `29b60c2`) | 7,459.127 ms | −3.29 % | byte-identical `5615d2b8a42c59f4` |
+| + **GDN scan on the tensor pipe** (`e06e03b`,`3119581`,`4297982`,`4879dfb`,`c2532c1`,`affee0c`) | 7,190.918 ms | −3.59 % | KLD 0.05490 → 0.05491 |
+| + **indexer block scores on the bf16 tensor pipe** (`a2813af`,`3589c28`,`d2a8181`,`d3fafa9`) | **6,296.675 ms** | **−3.8 %** at 262k | **KLD 0.05491 → 0.05491 (Δ 0.00000)** |
+| **shipped default now** (`outcome=reported`, p10 6,296.1 / p90 6,298.0) | **6,296.675 ms = 2,602 t/s** | **−18.4 % from the night's start** | gate: only the pre-existing `real_layers` red |
+
+Numbers behind the last row: `indexer_block_scores` rank 0 at 262k context 196.398 → 8.063 ms (24.4×);
+at 16k 106.681 → 5.855 ms (18.2×); isolated 25.07× / 21.02× (76 % of the 55.73 TF MMA rate); key traffic
+1.07 GB → 16.8 MB a launch; the wall at 262k −899.3 ms (−12.5 %), at 16k −181.9 ms (−2.8 %) — the
+context-linear term is gone.  GDN: scan 44.452 → 29.812 ms (−32.9 %); engine-scale 1,581.4 → 1,065.0
+(−32.65 %); the tensor form serves only the checkpoint geometry (`16×128 / 48×128`), FFMA serves the rest
+(the tiny fixture's 2×16 / 6×16 was the shape-gate defect).
+
+**Held, not adopted**: hyper single-term + M=32 (bench 4.305 vs 6.440 ms = −33.2 %, KLD **0.05564**,
+0.00004 inside the bar, spends 0.00074 of the 0.00078 margin).  A decode arm is owed with the indexer flip
+(`attentionBlockLoaded` also serves a 1-token step; estimated ~88 vs ~265 µs a layer, unmeasured).
+
+**Rejected**: even split `12,24,36` (rank 2 cold: 18,204 fetches, 50.3 GB, 3.06 s exposed; the law is one
+slice's distinct selections vs pool — 4,799 vs 3,680); `17,28,37` is `balanced` in another spelling;
+`14,12,10,12` priced only (wall 6,400–6,900 if a 5 % excess is affordable).
+
+**Next by the ledger**: `indexer_group_topk` is now 2× the block scores (48.7 vs 23.85 ms at 262k);
+QSA projections 2.99× (1,213.7 Σ) and GDN projections 2,131.3 Σ (the same `gemv_q8_rows_mma32_staged*`
+kernel at 26.8 TF = 49.4 % of its instruction rate); router 6.37×; MoE launches (3 × 5,189 = 51 % of all
+30,297, quantize 63 µs each, 11.3 µs per-launch remainder).
