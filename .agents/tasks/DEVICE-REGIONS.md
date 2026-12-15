@@ -336,6 +336,116 @@ all scale with it - and that reassociates the solve, i.e. it is a KLD arm (rule 
   `tools/bench/occupancy_probe.cu` is now that instrument.
 - **Nothing here is a KLD or digest arm** — no arithmetic changed, in the engine or in the instrument.
 
+## 7. hyper read: both M routes are closed, the geometry was the term (-16.2 %), and the hi/lo split is the decision that decides parity
+
+Lane, 2026-12-15. The brief was to take the two-160-wide-lowrank-pass route and price the
+hi/lo split. **Both priced M routes are now closed, one by measurement and one by arithmetic,
+and the term that was actually there is a different one: the block was re-deriving its own
+geometry on every address.** Every number below is a locked arm.
+
+### Route (2) — two 160-wide lowrank passes — is not buildable, and the reason is `up`'s accumulator
+
+`mixv` is the interface between the phases and `up` needs all 320 columns inside one window
+iteration, so halving `mixv` in shared requires splitting the contraction. That works in
+`down` (4 warps x 5 n8 tiles = 160 rows, two passes) and **cannot work in `up`**:
+
+- `up`'s output is `sum_streams sigmoid(dot_stream) * normed / 4`, so each stream's dot must be
+  **complete over all 320 k** before its sigmoid. The accumulator is four values per
+  (token, output column), one per stream — 32 floats a thread at M=32 for **one** window.
+- Making the half the outer loop therefore needs that state live across both halves for **all
+  40 windows**: 1,280 floats a thread, or 4 x (M x hidden) f32 = **1.31 MB a block** in global
+  (168 MB a launch at a 4,096 walk). Neither exists.
+- So `up` can only walk both halves inside one window iteration, which means both halves of
+  `mixv` are resident, which means `mixv` is 320 wide: the split saves nothing.
+- And at M=16 the split buys no occupancy anyway — the register file caps at two residents
+  (124 x 256 x 2 = 63,488 of 65,536), so L-tiling only makes room for a wider tile later.
+
+### Route (1) — M=32 with `mixv` in a global scratch — works, and the VRAM is smaller than priced
+
+`tools/bench/hyper_occupancy.cu`, 100 iterations, whole box locked, every arm **0 of 10,485,760
+`mixed` values differ**. Its control row now carries the shipped kernel's own shape (slab row
+stride `tile_k + 8`, the activation prefetch split into fetch/store, `kShippedShared` derived
+from `hm_slab_stride`) and is byte-identical to the kernel and agrees with it in time to 0.3 %:
+
+| arm | shared | blk/SM | ms @ 4,096 tokens |
+|---|---:|---:|---:|
+| shipped kernel, before this lane | 48,420 | 2 | 7.675 |
+| **control** (M16, k32, split, `mixv` shared) | 48,420 | 2 | **6.412** |
+| M16, `mixv` global | 27,940 | 2 / 3 | 8.053 / 7.094 |
+| M32, `mixv` shared | 71,204 | **1** | 8.169 (the +22.7 % shape, reproduced) |
+| M32, `mixv` global | 30,244 | 2 / 3 | **6.641** / 8.394 |
+| M64, `mixv` global | 34,852 | 2 | 6.600 |
+| M16, single term | 37,156 | 2 | 5.649 |
+| **M32, single term, `mixv` shared** | **48,676** | **2** | **4.524** |
+| M32, single term, `mixv` global | 28,196 | 3 | 4.941 |
+
+So M=32 is worth **-13.5 %** against the pre-change kernel but **+3.6 % against today's** — the
+`1/M` slab saving at M=32 is spent on the global `mixv` round trip and the wider activation,
+exactly the entanglement the M=32 refutation described. The VRAM ask is smaller than the 5.24 MB
+on record: 5.24 MB is one region a block of the walk, and only **2 blocks/SM x 36 SMs = 72
+blocks are ever resident**, so a slot pool sized by `cudaOccupancyMaxActiveBlocksPerMultiprocessor
+x multiProcessorCount` needs **2.95 MB, walk-independent** (block dispatch is in order, so
+resident tickets span at most the pool width and a monotonic ticket mod pool is collision-free).
+That is still **7x the 413 KB headroom** I-017a recorded. A placement decision, not a kernel one.
+
+### What landed instead: the geometry was the term — 7.675 -> 6.431 ms, byte-identical
+
+The control row being 14.2 % faster than the kernel at identical bytes (`-DNDEBUG`, 7.357 ->
+6.312 ms) named it: `hidden`, `lowrank` and `hyper = streams * hidden` arrive as kernel
+parameters and are re-derived on every activation address and on `up`'s A-fragment stride.
+`hm_block<HIDDEN, STREAMS, LOWRANK>` now folds the production shape (2,560 / 4 / 320) and `-1`
+keeps the runtime form for any other geometry, so the tiny-model fixtures still run it. The
+asserts in the per-chunk staging loops were worth **4.1 %** on their own (7.675 -> 7.357 at
+`-DNDEBUG`) and are dropped, as `hm_pair` already documents for its own loop.
+
+| | value |
+|---|---|
+| isolated bench, 4,096 tokens, 150 iterations, locked | 7.675 -> **6.431 ms (-16.2 %)** |
+| `ptxas` | 118 registers, 0 spills (was 124), shared unchanged, 2 blk/SM |
+| **`ROW-DIGEST` 16,384, `INFERNO_MICRO_BATCH=4096`, x3** | **`5615d2b8a42c59f4`** — unchanged, and the value this tree records (the `3817c4a7752d9132` pair in AGENTS.md predates the layer split) |
+| family, rank 3, `ew_hyper_mma_bf16` | **291.14 ms over 46 launches = 6.329 ms a launch**, against the bench's 6.431 (1.5 %) |
+| family, cluster | 435.17 + 271.24 + 229.72 + 291.14 = **1,227.34 ms** |
+| wall, `tools/longwall.sh` chunk 16,384 / past 49,152 / 6 samples + 12 warm-up | **7,459.127 ms** (p10 7,455.496 / p90 7,467.350), 0 dropped on all four ranks, EXIT 0, `gpu-lock: acquired whole box`, load 1.65 1.63 1.68 |
+| against the recorded 7,713.065 | **-3.29 %** |
+
+**Three caveats, stated because they bound the claim.** (a) The 7,713.065 control's env is not
+recorded in its log and this arm ran `INFERNO_MICRO_BATCH=4096`, so the wall carries one
+uncontrolled variable; the quotable instrument for this family is the isolated bench, which
+calibrates to 0.5 %. (b) The cluster 1,227.34 ms cannot be set against the 2,944.1 ms on record
+for the same kernel — that arm's launch count and slice shape differ — so it is reported as an
+absolute and not as a ratio. (c) The first wall arm of this lane was **voided** (it ran co-tenant;
+it produced no `forward: median` and none of its numbers appear here).
+
+### The hi/lo split, priced: with it our floor is above their measured rate
+
+| quantity | with the split | without |
+|---|---:|---:|
+| issued FLOP a token a block | 26.215 M | 13.107 M |
+| issued TFLOP a chunk a rank (25 applications) | 10.738 | 5.369 |
+| **roofline at 55.73 TF** | **192.7 ms** | **96.4 ms** |
+| theirs, measured, 12 layers | **166 ms** | — |
+| measured, isolated bench | 6.412 ms | **5.649 ms (-11.9 %)** |
+| measured, M=32, `mixv` shared, 2 blk/SM | does not fit (71,204 B -> 1 blk) | **4.524 ms (-29.5 %)** |
+
+**So parity is arithmetically unreachable with the split and reachable without it**: at 192.7 ms
+of floor against their 166 ms, no kernel work closes the hyper gap; halving the issued FLOPs puts
+the floor at 96.4 ms, which is the first shape in this ledger where it is below their number.
+And the split is what blocks M=32: one term frees 20,480 B of `mixv` and 2,048 B of activation,
+which is exactly what makes `M x lowrank` fit two resident blocks without a VRAM scratch.
+
+That is a quality decision and it is not this lane's: no KLD was spent. The size of what a KLD
+arm would test is measured — the single-term arm's worst |Delta| on `mixed` is **9.35e-5**
+against the two-term form, on 10.5 M of 10.5 M values — and the gate is `KLD <= 0.05568` against
+the recorded control **0.05493 / top-1 92.20 % / ln(PPL/base) 0.00679**, which reproduces digit
+for digit with `INFERNO_SHARD_LOAD=1` and no `--context`. **Owed: one KLD arm at
+`kernels/elementwise.cu` single-term, `mixv` shared, M=32.** Not run here.
+
+### Not reached
+- The M=32 + single-term shape is priced but **not built in the kernel** — it is an arithmetic
+  change and needs the KLD arm above.
+- Route (1)'s VRAM (2.95 MB against 413 KB) is a placement decision for the orchestrator.
+- No re-measurement of the 262,144-context wall on this tree.
+
 ## Provenance
 
 | arm | log | env beyond the shipped shape |
