@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # The GDN tensor-pipe arm's quality gate. Two runs, same invocation, only the
-# kernel entry point differs: `INFERNO_GDN_MMA` unset is the shipped FFMA form.
+# kernel entry point differs: `ffma` is the FFMA form the arm replaced, and an
+# empty value is the shipped default, which is the tensor-pipe form since both
+# its gates reported (`gdn-tensor-core.md` §3c, §3d). Passing `ffma` explicitly
+# for the control is deliberate: an empty value no longer means the old kernel,
+# so the script would otherwise compare the arm against itself.
 #
 # Recorded condition for the 0.05490 figure (NIGHT-LEDGER, fp4x2 arm):
 # `--chunks 100 --kld-t 512`, no `--context`, `INFERNO_SHARD_LOAD=1`.
@@ -29,6 +33,6 @@ run_one() {
 }
 
 echo "chunks=$chunks kld_t=$kld_t  buff/cache_kB $(awk '/^Mem:/{print $6}' /proc/meminfo)  load $(cut -d' ' -f1-3 /proc/loadavg)"
-run_one control ""
-run_one tensor tensor
+run_one control ffma
+run_one default ""
 echo "after: load $(cut -d' ' -f1-3 /proc/loadavg)"

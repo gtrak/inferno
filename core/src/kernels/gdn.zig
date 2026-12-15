@@ -115,8 +115,10 @@ const name_gate_norm = "gdn_gate_norm";
 /// contractions - the state update and the intra-chunk dot matrix, 63.3 % of the
 /// launch's measured phase time - on the tensor pipe instead
 /// (`.agents/tasks/gdn-tensor-core.md` carries the price and the arm). They are
-/// arithmetic changes, so they are gated by KLD and not by the digests; the
-/// shipped FFMA form stays the default until that gate reports.
+/// arithmetic changes, so they are gated by KLD and not by the digests; **the
+/// tensor-pipe form is the shipped default** since both gates reported (KLD
+/// 0.05490 -> 0.05491 and the four-card wall -3.594 %, `gdn-tensor-core.md` §3c,
+/// §3d), and `ffma` is the escape hatch that still binds the old kernel.
 const prefill_variable = "INFERNO_GDN_MMA";
 
 /// Shapes of one layer's delta rule.
@@ -260,16 +262,16 @@ const EntryPoints = struct {
     gate_norm: kernel.Function,
 };
 
-/// `gdn_prefill`'s entry point for this process: `ffma` (the shipped default) when
-/// `INFERNO_GDN_MMA` is unset or empty, `state` for the tensor-pipe state update
-/// alone, `tensor` for the state update and the dot matrix.
+/// `gdn_prefill`'s entry point for this process: `tensor` (the shipped default) when
+/// `INFERNO_GDN_MMA` is unset or empty, `ffma` for the FFMA kernel the arm
+/// replaced, `state` for the tensor-pipe state update alone.
 fn prefillEntryName() kernel.KernelError![:0]const u8 {
     assert(prefill_variable.len > 0);
 
-    const value = std.posix.getenv(prefill_variable) orelse return name_prefill;
-    if (value.len == 0 or std.mem.eql(u8, value, "ffma")) return name_prefill;
+    const value = std.posix.getenv(prefill_variable) orelse return name_prefill_mma;
+    if (value.len == 0 or std.mem.eql(u8, value, "tensor")) return name_prefill_mma;
+    if (std.mem.eql(u8, value, "ffma")) return name_prefill;
     if (std.mem.eql(u8, value, "state")) return name_prefill_mma_state;
-    if (std.mem.eql(u8, value, "tensor")) return name_prefill_mma;
     std.debug.print(
         "{s}: {s} is not an arm; takes ffma | state | tensor " ++
             "(.agents/tasks/gdn-tensor-core.md)\n",
