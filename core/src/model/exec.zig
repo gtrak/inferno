@@ -6481,6 +6481,32 @@ pub const Model = struct {
     /// reaches with its activation reads removed.
     ///
     /// Off by default, its own variable, and independent of the inline arm's.
+    /// Whether `projectQHeads` quantises its activation plane **once** for the
+    /// whole head loop instead of once a launch. Default **off**: the shipped
+    /// path is unchanged, and this is the A/B arm.
+    ///
+    /// The measured reason, on the shipped tree at chunk 16,384 / walk 4,096:
+    /// `q_proj` is the checkpoint's interleaved `[(query, gate) per head]`
+    /// matrix, so the block issues **two launches a head** (24 heads, 48
+    /// launches) and each of them went through `launchQ8F32xStaged`, which
+    /// quantises the whole `[tokens][hidden]` activation plane before its tile
+    /// reads it. All 48 read the *same* rows with the same `k`, so 47 of the 48
+    /// quantisations compute the same buffer and throw it away: rank 0's QSA
+    /// projection family is 51 `gemv_q8_rows_mma32_batched_f32x` launches at
+    /// 197 us and 51 `gemv_q8_quantize_rows_f32` launches at 164 us a
+    /// layer-slice - **401.7 ms of 994.2 ms of the family, 3.4 % of the device
+    /// sum, is one conversion of one buffer repeated 51 times**.
+    ///
+    /// The products are bit-identical: the plane this holds is the codes and
+    /// scales `launchQ8F32xStaged` would have written, and the tile reads them
+    /// in the same order. `projectQHeadsPlane` keeps the lifetime the staged
+    /// contract states - written immediately before the launches that read it,
+    /// on the same stream, overwritten by the next call - by being one function.
+    fn q8HeadPlaneEnabled() bool {
+        const value = std.posix.getenv("INFERNO_Q8_HEAD_PLANE") orelse return false;
+        return value.len > 0 and !std.mem.eql(u8, value, "0");
+    }
+
     fn denseInt8MmaStagedEnabled() bool {
         // **On by default.** The plane holds the same `Q8_1` codes and the same
         // scales as the inline tile, computed once per token tile instead of
@@ -8429,6 +8455,99 @@ pub const Model = struct {
         );
     }
 
+    /// The arena's `Q8_1` plane as the two buffers a launch takes: the codes and
+    /// the scales `launchQ8F32xStaged` hands its tile, named so a caller that
+    /// covers **several** launches can hold them across its own loop.
+    const Q8Plane = struct {
+        codes: cuda_context.DeviceBuffer,
+        scales: cuda_context.DeviceBuffer,
+    };
+
+    /// `launchQ8F32xStaged`'s first half without its second: the `Q8_1` codes
+    /// and scales of this call's activation rows, in the arena's plane.
+    fn quantizeQ8PlaneF32(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        shape: gemv.Shape,
+        tokens: u32,
+    ) !Q8Plane {
+        assert(tokens > 0);
+        assert(shape.k > 0);
+        assert(shape.k % gemv.q8_mma_stage_k == 0);
+        assert(self.q8PlaneFits(shape, tokens));
+
+        const codes_bytes = gemv.q8PlaneCodesBytes(shape, tokens);
+        const scale_bytes = gemv.q8PlaneScaleBytes(shape, tokens);
+        const plane = Q8Plane{
+            .codes = state_module.view(&self.state.dense_q8_plane, 0, codes_bytes),
+            .scales = state_module.view(
+                &self.state.dense_q8_plane,
+                codes_bytes,
+                scale_bytes,
+            ),
+        };
+        try gemv.launchQ8QuantizeRowsF32(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            x,
+            &plane.codes,
+            &plane.scales,
+            shape.k,
+            tokens,
+        );
+        return plane;
+    }
+
+    /// Whether the staged tile is the one `launchQ8F32x` would pick for this
+    /// shape at this token count - the same predicate, spelled once so the
+    /// plane-sharing loop cannot cover a launch the selector would have sent
+    /// somewhere else.
+    fn q8StagedTileServes(self: *Model, shape: gemv.Shape, tokens: u32) bool {
+        assert(tokens > 0);
+        assert(shape.n > 0 and shape.k > 0);
+
+        return denseInt8MmaStagedEnabled() and tokens >= gemv.q8_mma_tokens and
+            shape.n % gemv.q8_mma_rows == 0 and
+            shape.k % gemv.q8_mma_stage_k == 0 and
+            self.q8PlaneFits(shape, tokens);
+    }
+
+    /// One int8 block's product out of a plane the caller already quantised.
+    /// The launcher is `launchQ8F32x`'s staged arm, argument for argument; only
+    /// the quantise is the caller's.
+    fn projectQ8BlockPlane(
+        self: *Model,
+        block: WeightBlock,
+        plane: Q8Plane,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+        first_row: u32,
+    ) !void {
+        assert(block.kind == .q8);
+        assert(block.rows > 0);
+        assert(block.cols > 0);
+        assert(tokens > 0);
+        assert(row_width >= first_row + block.rows);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
+
+        const weight = block.weightBuffer();
+        const block_scale = block.scaleBuffer();
+        try gemv.launchGemvQ8RowsMmaStagedF32x(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &weight,
+            &block_scale,
+            &plane.codes,
+            &plane.scales,
+            destination,
+            null,
+            row_width,
+            first_row,
+            .{ .n = block.rows, .k = block.cols },
+            tokens,
+        );
+    }
     /// The staged tile over a **BF16** activation plane: the GDN projections'
     /// half of the dense int8 family (`gemv_q8_rows_mma`), quantised once per
     /// call by `gemv_q8_quantize_rows_bf16`.
@@ -9316,6 +9435,38 @@ pub const Model = struct {
         const query = &self.state.attn_query;
         const gate = &self.state.attn_gate;
         switch (weight) {
+            .q8 => {
+                if (q8HeadPlaneEnabled() and
+                    self.q8StagedTileServes(.{ .n = head_dim, .k = hidden }, tokens))
+                {
+                    const plane = try self.quantizeQ8PlaneF32(
+                        &self.state.stream_in.raw,
+                        .{ .n = head_dim, .k = hidden },
+                        tokens,
+                    );
+                    for (0..heads) |head| {
+                        const start: u32 = @intCast(head * 2 * head_dim);
+                        const first: u32 = @intCast(head * head_dim);
+                        try self.projectQ8BlockPlane(
+                            weight.block(start, head_dim),
+                            plane,
+                            tokens,
+                            query,
+                            width,
+                            first,
+                        );
+                        try self.projectQ8BlockPlane(
+                            weight.block(start + head_dim, head_dim),
+                            plane,
+                            tokens,
+                            gate,
+                            width,
+                            first,
+                        );
+                    }
+                    return;
+                }
+            },
             .fp8 => |matrix| if (tokens == 1) {
                 assert(tokens == 1);
                 try gemv.launchGemvFp8QSplitF32x(
@@ -9331,7 +9482,7 @@ pub const Model = struct {
                 );
                 return;
             },
-            .bf16, .q8 => {},
+            .bf16 => {},
         }
         // One launch per head and half over every token: the per-token form
         // issued 2 launches per (token, head) - 21,504 per layer at a 448-token
