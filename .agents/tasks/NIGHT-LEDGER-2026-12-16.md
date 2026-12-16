@@ -112,3 +112,17 @@ Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall 
   layer (48 = `projectQHeads`' per-head Q8 blocks; the one-launch fp8 branch is never reached on a
   Q8 checkpoint), 697 µs/layer at 76 GB/s vs the GDN sibling's 343 GB/s → parity ≈ −5.5 ms/token.
   New lane L9 `e710a9cf` (slot-16) on that pacer.
+
+- 04:45 — **L6 fold-free dense-int8 arm is DEAD on quality**: 100-chunk T=512 with
+  `INFERNO_DENSE_INT8_FOLDFREE=1 EXPERT_MMA=bf16 HYPER_SINGLE_TWO_TERM=0..11` reads **KLD mean
+  0.06359** (top-1 91.29 %, ln(PPL/base) 0.01145) — the same config without fold-free is 0.05464,
+  so fold-free costs **+0.00895 KLD** (+0.00791 outside the bar). Per-row scales cannot carry the
+  per-32-block Q8_1 precision. The Q8_1 fold (57.3 % of the instruction stream, 64 of 72 registers)
+  is the price of the scale precision — the GDN projection family stays where it is. Flag stays
+  default-off; note being committed by the revived lane.
+- 04:45 — **split re-priced on the fresh layer table** (48 rows from the 04:20 layer-cost run;
+  rank overheads calibrated to the 04:13 wall's per-rank compute 2,899.9/2,608.9/2,398.9/2,630.4):
+  the model ranks **13,25,36 (13/12/11/12) at 3,838.9 ms (−155 ms)**, then 13,25,37, 12,25,36,
+  12,24,36. The model's own resolution is ±4 % (13,26,36 predicted −100 and measured a tie), so this
+  is one wall arm (`INFERNO_SPLIT_RANGES=13,25,36`) when the box is quiet — to be taken by the
+  parent. The split was closed "until the kernels change"; the kernels have changed tonight.
