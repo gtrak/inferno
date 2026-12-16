@@ -1085,18 +1085,21 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
     return offsets;
 }
 
-// One stage of the in-place B pipeline: the k tile moves each of the thread's
-// addresses by 32 packed bytes (or four scale bytes), so a stage is one add per
-// chunk and nothing more.
-__device__ __forceinline__ void prefetch_b_inplace(
-    uint32_t *dst, uint32_t *dst_scale, const char *weight_base,
-    const char *scale_base, const b_inplace_offsets &offsets, int k_tile,
-    int thread) {
-    const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
-    for (int index = 0; index < inplace_m_tiles; ++index) {
-        cp_async16(&dst[offsets.word[index]],
-                   weight_base + offsets.weight[index] + k_byte);
-    }
+// The single projection's **scale** copy, one stage: the k tile moves the
+// thread's scale address by four bytes, so a stage is one add and one 4 B
+// async copy. The weights are no longer copied here - they go through
+// `load_b_weight_chunks` / `store_b_weight_chunks`, the register copy the pair
+// took (`pair_stages`' comment): a lane's 16 B `cp.async.cg` is half a 32 B
+// sector, so the down stage's own weight stream was 2.00x its bytes in L2
+// sector requests.
+//
+// The scales stay `cp.async` and stay `stages` deep: 64 columns' 4 B at a 40 B
+// (`k_cols` 640) row stride is one sector a column whatever the copy form, so
+// there is no copy-form term to remove here, and the async group is what hides
+// that stream's latency.
+__device__ __forceinline__ void prefetch_b_inplace_scale(
+    uint32_t *dst_scale, const char *scale_base,
+    const b_inplace_offsets &offsets, int k_tile, int thread) {
     // One scale word per column, in column order: the stage's index *is* the
     // column's offset from `n_first`, so no permutation applies here at all.
     const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
@@ -1139,6 +1142,9 @@ __device__ __forceinline__ void prefetch_b_weights(
 // (`pair_stages`) hold what `stages` held for `cp.async`, which is 4,096 B of
 // static shared back.
 constexpr int pair_stages = 2;
+// The single projection's weight ring is the same two stages, for the same
+// reason: the register holding the next tile is the third pipeline stage.
+constexpr int inplace_stages = 2;
 
 struct b_weight_chunks {
     uint4 chunk[inplace_m_tiles];
@@ -1323,10 +1329,19 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
         static_cast<int64_t>(row_base / omma_m) * k_tiles * terms;
     const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
 
+    // Tile 0's weights reach their stage through registers before the loop and
+    // tile 1's are already in flight in the chunks the loop stores at its first
+    // iteration. The **scales** are still `cp.async`, still `stages` deep.
+    b_weight_chunks chunks;
+    load_b_weight_chunks(chunks, weight_base, offsets, 0);
+    store_b_weight_chunks(&b_stage[0][0], chunks, offsets);
+    if (k_tiles > 1) {
+        load_b_weight_chunks(chunks, weight_base, offsets, 1);
+    }
     for (int stage = 0; stage < stages - 1; ++stage) {
         if (stage < k_tiles) {
-            prefetch_b_inplace(b_stage[stage], b_scale_stage[stage],
-                               weight_base, scale_base, offsets, stage, thread);
+            prefetch_b_inplace_scale(b_scale_stage[stage], scale_base, offsets,
+                                     stage, thread);
         }
         cp_async_commit();
     }
@@ -1341,15 +1356,24 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
         cp_async_wait<stages - 2>();
         __syncthreads();
-        const int prefetch = k_tile + stages - 1;
+        const int prefetch = k_tile + 1;
         if (prefetch < k_tiles) {
-            prefetch_b_inplace(b_stage[prefetch % stages],
-                               b_scale_stage[prefetch % stages], weight_base,
-                               scale_base, offsets, prefetch, thread);
+            store_b_weight_chunks(&b_stage[prefetch % inplace_stages][0],
+                                  chunks, offsets);
+        }
+        const int next = k_tile + inplace_stages;
+        if (next < k_tiles) {
+            load_b_weight_chunks(chunks, weight_base, offsets, next);
+        }
+        const int scale_prefetch = k_tile + stages - 1;
+        if (scale_prefetch < k_tiles) {
+            prefetch_b_inplace_scale(b_scale_stage[scale_prefetch % stages],
+                                     scale_base, offsets, scale_prefetch,
+                                     thread);
         }
         cp_async_commit();
 
-        const uint32_t *b_words = &b_stage[k_tile % stages][0];
+        const uint32_t *b_words = &b_stage[k_tile % inplace_stages][0];
         const uint32_t *b_scales = &b_scale_stage[k_tile % stages][0];
         for (int term = 0; term < terms; ++term) {
             // The **same** weight stage multiplies both activation terms: the
@@ -1437,8 +1461,11 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
                          int c_row_stride, int c_first, int tiles, int terms) {
-    __shared__ uint32_t b_stage[stages][b_stage_words];
-    __shared__ uint32_t b_scale_stage[stages][b_scale_stage_words];
+    // The weight ring is two stages (the register chunks are the third) and the
+    // scale ring still three: 4,096 + 768 B of static shared, so the block stays
+    // register-limited at twelve a SM as it was at 6,912 B.
+    __shared__ alignas(16) uint32_t b_stage[inplace_stages][b_stage_words];
+    __shared__ alignas(16) uint32_t b_scale_stage[stages][b_scale_stage_words];
 
     // `fp4_terms_max` terms at most (`forward_arena.zig`'s `fp4_term_max`), and
     // the one-term instantiation is the pre-split kernel: same tile index, same
@@ -1472,7 +1499,7 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
 //
 // **The arithmetic is the three launches' arithmetic, not an approximation of
 // it.** A weight stage is the same bytes at the same addresses
-// (`prefetch_b_inplace`), each projection accumulates over the same k order with
+// (`load_b_weight_chunks`), each projection accumulates over the same k order with
 // the same MMA, the epilogue applies the same two per-tensor scales and the same
 // `silu`, and the quantiser runs the same rule `quantize_block` runs. What
 // changes is only *which lanes* run it: the accumulator spreads one 16-value
