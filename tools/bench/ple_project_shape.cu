@@ -878,6 +878,19 @@ double time_arm(void (*launch)(bool, int), int iterations, int warmups) {
     return static_cast<double>(ms) / iterations;
 }
 
+// The engine's shipped kernel: `ple_project_bf16_block` itself, from `ple.cu`,
+// on a row-tile-fastest grid (`blockIdx.x` walks the rows, so the blocks in
+// flight share one weight column tile). Every other arm in this file is a copy
+// of that body, kept for the ablations; this one is the thing the engine runs.
+void launch_engine_block(bool key, int rows) {
+    const int out_features = key ? kKeyOut : kValueOut;
+    const dim3 grid(rows / (ple_block_rows * ple_block_warp_rows),
+                    out_features / (ple_block_cols * ple_block_warp_cols));
+    ple_project_bf16_block<<<grid, ple_block_threads>>>(
+        g_x, key ? g_key : g_value, key ? g_key_target : g_value_target, rows, kIn,
+        out_features);
+}
+
 // Runs the shipped form and `launch` on the same rows and compares every word.
 long long check_bits(void (*launch)(bool, int), const char *name) {
     auto run = [](void (*fn)(bool, int), float *key_out, float *value_out) {
@@ -965,6 +978,7 @@ int main(int argc, char **argv) {
     };
     const Arm arms[] = {
         {"shipped (4 rows/warp)", launch_shipped, 4, 8},
+        {"engine block 32x32", launch_engine_block, 32, 32},
         {"block 32x8 rt4 ct8", launch_block<4, 8, 8, 1, 128>, 32, 8},
         {"block 32x16 rt8 ct8", launch_block<8, 8, 4, 2, 128>, 32, 16},
         {"block 64x16 rt8 ct8", launch_block<8, 8, 8, 2, 128>, 64, 16},
