@@ -798,11 +798,13 @@ const hyper_mma_single_variable = "INFERNO_HYPER_SINGLE";
 /// issue changes — the values and their order are the shipped block's — so it
 /// is byte-identical and needs the digest pair, not KL.
 const hyper_mma_layout_variable = "INFERNO_HYPER_LAYOUT";
-/// `INFERNO_HYPER_READ_FUSED=1` binds `ew_hyper_mma_single_fused_bf16`: the
+/// `INFERNO_HYPER_READ_FUSED` selects `ew_hyper_mma_single_fused_bf16`: the
 /// one-term layout block with its scale pass folded into the `down` staging
 /// loop, so the activation is read twice a launch instead of three times.
-/// Default off (the shipped layout block is unchanged); the fused form is a
-/// reassociation of the same products, so it is a KLD arm, not a digest gate.
+/// **Default on since 2026-12-16** (bench 1.558 → 1.362 ms = 1.144×; KLD T=512
+/// 100 chunks 0.05505 → 0.05425, −0.00080 better — the reassociation is also a
+/// better rounding here); `=0` restores the layout block, `=pf` the epilogue-
+/// prefetch variant (byte-identical to fused, loads only).
 const hyper_mma_read_fused_variable = "INFERNO_HYPER_READ_FUSED";
 
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
@@ -1039,22 +1041,22 @@ fn hyperMmaSingleLayoutEnabled() bool {
 }
 
 /// Whether `ew_hyper_mma_single_fused_bf16` is the bound one-term entry point:
-/// `INFERNO_HYPER_READ_FUSED=1` binds the fused form, `=pf` its epilogue-
-/// prefetch variant (byte-identical to the fused form; loads only). Unset, an
-/// empty value or `0` keeps the shipped layout block. The fused form fuses the
-/// scale pass into the `down` staging loop and is a reassociation, so it is an
-/// arm gated by KLD.
+/// unset or `1`/`on`/`true` binds the fused form (default since 2026-12-16),
+/// `=pf` its epilogue-prefetch variant (byte-identical to the fused form;
+/// loads only), `=0`/empty/`off` the layout block it replaced. The fused form
+/// folds the scale pass into the `down` staging loop and is a reassociation
+/// gated by KLD (0.05505 → 0.05425 at T=512, 100 chunks).
 const HyperSingleFusedArm = enum { off, plain, prefetch };
 
 fn hyperMmaSingleFusedArm() HyperSingleFusedArm {
     assert(hyper_mma_read_fused_variable.len > 0);
 
     const value = std.posix.getenv(hyper_mma_read_fused_variable) orelse
-        return .off;
-    if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
-        std.mem.eql(u8, value, "true")) return .plain;
+        return .plain;
+    if (value.len == 0 or std.mem.eql(u8, value, "0") or
+        std.mem.eql(u8, value, "off")) return .off;
     if (std.mem.eql(u8, value, "pf")) return .prefetch;
-    return .off;
+    return .plain;
 }
 
 /// Launches `ew_rmsnorm_grouped` over `shape`.
