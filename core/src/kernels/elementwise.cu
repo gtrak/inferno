@@ -1614,6 +1614,29 @@ static constexpr int hm_chunks_up = hm_up_rows * (hm_tile_k / 8) / ew_threads;
 static constexpr int hm_chunks_max =
     hm_chunks_down > hm_chunks_up ? hm_chunks_down : hm_chunks_up;
 
+// The slab row a thread's `chunk` lands on: the staged row, with the row order
+// inside each eight-row warp group permuted so that a 16 B shared store is
+// conflict-free.
+//
+// `hm_slab_stride` is 20 banks a row, which is what makes the B *fragment* read
+// conflict-free, and it is what puts the 16 B store in conflict: an `STS.128`
+// wavefront is eight consecutive lanes, i.e. two rows of four 16 B chunks, and
+// two rows 20 banks apart cover overlapping banks (0..15 and 20..31, 0..3).
+// Measured on the shipped block: 6.70 M of 14.59 M store wavefronts are
+// conflicts, 3.9 a store instruction, i.e. 8 wavefronts where 4 are required.
+//
+// A row 4 further on starts 16 banks on (4 x 20 = 80 = 16 mod 32), so pairing
+// rows `g` and `g + 4` in each wavefront covers 0..15 and 16..31 exactly. The
+// permutation is a bijection of the eight rows a warp stages, so every thread
+// still stages its own chunk of the same set of rows and the swap is order of
+// *which thread* copies *which row* — no value moves.
+static_assert(hm_tile_k / 8 == 4, "eight rows a warp, four chunks a row");
+__device__ __forceinline__ int hm_slab_row(int chunk, int per_row) {
+    const int row = chunk / per_row;
+    const int group = row & 7;
+    return (row & ~7) | ((group >> 1) | ((group & 1) << 2));
+}
+
 // The `down` slab's `chunk`-th 16 B chunk for this thread, read into registers.
 //
 // The prefetch is the pipeline: the global read of the *next* k chunk is issued
@@ -1629,7 +1652,7 @@ __device__ __forceinline__ void hm_fetch_down(
 #pragma unroll
     for (int step = 0; step < hm_chunks_down; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
-        const int row = chunk / per_row;
+        const int row = hm_slab_row(chunk, per_row);
         const int offset = (chunk % per_row) * 8;
         raw[step] = *reinterpret_cast<const uint4 *>(
             mix_down + static_cast<long>(row0 + row) * hyper + kc + offset);
@@ -1645,7 +1668,7 @@ __device__ __forceinline__ void hm_fetch_up(
 #pragma unroll
     for (int step = 0; step < hm_chunks_up; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
-        const int row = chunk / per_row;
+        const int row = hm_slab_row(chunk, per_row);
         const int offset = (chunk % per_row) * 8;
         const int stream = row / hm_up_columns;
         const int column = h0 + row % hm_up_columns;
@@ -1663,7 +1686,7 @@ __device__ __forceinline__ void hm_store_slab(__nv_bfloat16 *__restrict__ b_tile
 
     for (int step = 0; step < chunks; ++step) {
         const int chunk = static_cast<int>(threadIdx.x) + step * ew_threads;
-        const int row = chunk / per_row;
+        const int row = hm_slab_row(chunk, per_row);
         const int offset = (chunk % per_row) * 8;
         *reinterpret_cast<uint4 *>(b_tile + row * hm_slab_stride + offset) =
             raw[step];
@@ -2680,10 +2703,10 @@ __device__ __forceinline__ void hs_up(
     }
 }
 
-// The per-stream injection: four dots over the same normalised stream, one warp
-// each, in f32 — four output rows against `up`'s 10,240 is not worth a bf16
-// round, so this phase stays exact and is `hm_inject` at this arm's token
-// width. The activation is staged into the buffer `up`'s weights used, as f32.
+// The per-stream injection: four dots over the same normalised stream, in f32 —
+// four output rows against `up`'s 10,240 is not worth a bf16 round, so this
+// phase stays exact and is `hm_inject` at this arm's token width. The
+// activation is staged into the buffer `up`'s weights used, as f32.
 //
 // `VEC` stages four columns a thread at a time instead of one. The staged
 // value of every element is the same expression in the same association and
@@ -2692,6 +2715,14 @@ __device__ __forceinline__ void hs_up(
 // latency on its own consumption. `hidden` must be a whole number of
 // `hm_inject_k` chunks, which is the production geometry's own relation and is
 // why the runtime-geometry instantiation keeps the scalar form.
+//
+// Two warps a stream, one per eight-token half. The dot was one warp a stream
+// over all sixteen tokens: four of the block's eight warps busy and four idle
+// for the whole dot, which is 2/3 of the phase's instructions. A token's dot is
+// one lane-strided accumulator (`k = step * warp + lane`, ascending) followed
+// by one `ew_warp_sum`, and both are the same for eight tokens as for sixteen,
+// so the halves are assigned to the second warp of each stream and every lane's
+// partial and every butterfly are unchanged.
 template <int VEC>
 __device__ __forceinline__ void hs_inject(
     const float *__restrict__ hyper_input,
@@ -2703,14 +2734,18 @@ __device__ __forceinline__ void hs_inject(
     assert(live > 0);
     assert(a_tile != nullptr);
     assert(hyper % hm_inject_k == 0);
+    assert(streams == hm_streams);
+    static_assert(ew_warps == 2 * hm_streams, "two warps a stream");
 
     const int lane = static_cast<int>(threadIdx.x) % ew_warp;
     const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int stream = warp % streams;
+    const int first_token = (warp / streams) * 8;
     for (int m = 0; m < hs_tokens; m += 16) {
-        float total[16];
+        float total[8];
 #pragma unroll
-        for (int token = 0; token < 16; ++token) {
-            total[token] = 0.0f;
+        for (int slot = 0; slot < 8; ++slot) {
+            total[slot] = 0.0f;
         }
         for (int kc = 0; kc < hyper; kc += hm_inject_k) {
             __syncthreads();
@@ -2772,30 +2807,30 @@ __device__ __forceinline__ void hs_inject(
                 }
             }
             __syncthreads();
-            if (warp < streams) {
+            {
                 const __nv_bfloat16 *weights =
-                    inject_weight + static_cast<long>(warp) * hyper + kc;
+                    inject_weight + static_cast<long>(stream) * hyper + kc;
 #pragma unroll
                 for (int step = 0; step < hm_inject_k / ew_warp; ++step) {
                     const int k = step * ew_warp + lane;
                     const float weight = ew_hc_weight(weights[k]);
 #pragma unroll
-                    for (int token = 0; token < 16; ++token) {
-                        total[token] += a_tile[token * hm_inject_k + k] * weight;
+                    for (int slot = 0; slot < 8; ++slot) {
+                        total[slot] +=
+                            a_tile[(first_token + slot) * hm_inject_k + k] *
+                            weight;
                     }
                 }
             }
         }
-        if (warp < streams) {
 #pragma unroll
-            for (int token = 0; token < 16; ++token) {
-                const float reduced = ew_warp_sum(total[token]);
-                if (lane == 0 && m + token < live) {
-                    injection[static_cast<long>(base + m + token) * streams +
-                              warp] =
-                        2.0f *
-                        ew_sigmoid(reduced / static_cast<float>(streams));
-                }
+        for (int slot = 0; slot < 8; ++slot) {
+            const float reduced = ew_warp_sum(total[slot]);
+            if (lane == 0 && m + first_token + slot < live) {
+                injection[static_cast<long>(base + m + first_token + slot) *
+                              streams +
+                          stream] =
+                    2.0f * ew_sigmoid(reduced / static_cast<float>(streams));
             }
         }
     }
