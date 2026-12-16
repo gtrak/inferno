@@ -354,6 +354,11 @@ pub const Kernels = struct {
     /// a time. Byte-identical products; 0.56x the L2 read traffic.
     q8_rows_mma32_batched_f32x: kernel.Function,
     q8_rows_mma32_batched: kernel.Function,
+    /// The f32 tile over a **group of heads of one parity** - the interleaved
+    /// `q_proj`'s query (or gate) blocks of `n / head_rows` consecutive heads in
+    /// one launch, weight rows `head_rows` apart. Byte-identical products; a
+    /// 512-block grid instead of a 128-block one.
+    q8_rows_mma32_headgroup_batched_f32x: kernel.Function,
     /// The **fold-free** arm: one int32 accumulator over the whole `k` and one
     /// scale multiply at the end, over the per-row layout
     /// (`dense_int8.foldfreeEnabled`). It changes the dense weights' arithmetic
@@ -417,6 +422,7 @@ pub const Kernels = struct {
             .q8_rows_mma32_staged = try module.function("gemv_q8_rows_mma32_staged"),
             .q8_rows_mma32_batched_f32x = try module.function("gemv_q8_rows_mma32_batched_f32x"),
             .q8_rows_mma32_batched = try module.function("gemv_q8_rows_mma32_batched"),
+            .q8_rows_mma32_headgroup_batched_f32x = try module.function("gemv_q8_rows_mma32_headgroup_batched_f32x"),
             .q8_rows_foldfree_batched_f32x = try module.function("gemv_q8_rows_foldfree_batched_f32x"),
             .q8_rows_foldfree_batched = try module.function("gemv_q8_rows_foldfree_batched"),
             .q8_quantize_rows_foldfree_bf16 = try module.function("gemv_q8_quantize_rows_foldfree_bf16"),
@@ -2471,6 +2477,87 @@ pub fn launchGemvQ8RowsMma32StagedF32x(
     assert(parameters.len == 12);
 
     try kernels.q8_rows_mma32_batched_f32x.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_mma32_headgroup_batched_f32x`:
+/// `launchGemvQ8RowsMma32StagedF32x`'s tile over a **group of heads of one
+/// parity** of the interleaved `q_proj`, whose output rows are contiguous in
+/// the `[tokens][width]` accumulator while the weight rows are `head_rows`
+/// apart (the other parity's block sits between one head and the next).
+///
+/// `weight` and `block_scale` are the **group's** buffers: row `head_rows` of
+/// the launch's `shape.n` output rows is weight row `head_rows` of this view,
+/// which is the first head's second block. `head_rows` is `head_dim`.
+///
+/// The products are `launchGemvQ8RowsMma32StagedF32x`'s word for word - the
+/// same tile, the same fold, a different weight row per block - and the test in
+/// this file asserts that rather than a bound. It exists because the interleaved
+/// `q_proj` is otherwise one launch a head: `n` 256 is a 4 x 32 = 128-block grid
+/// over 36 SMs at a 7-block/SM limit, and the launch sequence measures
+/// 3.292 -> 2.771 ms (1.188x) at 2,048 tokens with four heads a launch
+/// (`tools/bench/gemv_qsa_projections.cu`).
+pub fn launchGemvQ8RowsMma32HeadGroupF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+    head_rows: u32,
+) kernel.KernelError!void {
+    assert(rows >= q8_mma_tokens);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    assert(head_rows >= q8_mma_rows and head_rows % q8_mma_rows == 0);
+    assert(shape.n % head_rows == 0);
+    assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
+    assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, .f32);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var head_rows_arg: c_int = @intCast(head_rows);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+        @ptrCast(&head_rows_arg),
+    };
+    assert(parameters.len == 13);
+
+    try kernels.q8_rows_mma32_headgroup_batched_f32x.launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -5986,6 +6073,170 @@ test "the K-32 int8 tile is bit-identical to the K-16 one" {
     try checkQ8Mma32StagedAgree(&harness, .{ .n = 640, .k = 2560 }, q8_mma_tokens);
     try checkQ8Mma32StagedAgree(&harness, .{ .n = 2560, .k = 640 }, q8_mma_tokens + 7);
     try checkQ8Mma32StagedAgree(&harness, .{ .n = q8_mma_rows, .k = 6144 }, q8_mma_tokens + 5);
+}
+
+/// The **head-grouped** `q_proj` launch against the per-head launches it
+/// replaces, word for word: `gemv_q8_rows_mma32_headgroup_batched_f32x` reads
+/// the same tile at a weight row that skips the other parity's head block, so a
+/// word that differs means the row mapping is off and the arm is a numerics
+/// change rather than the speed switch it is claimed to be.
+fn checkQ8HeadGroupAgree(
+    harness: *Harness,
+    head_rows: u32,
+    group: u32,
+    tokens: u32,
+) !void {
+    const allocator = std.testing.allocator;
+    assert(head_rows % q8_mma_rows == 0);
+    assert(group >= 2);
+    assert(tokens >= q8_mma_tokens);
+
+    // Two grouped launches' worth of heads, so a group boundary is inside the
+    // comparison and the second launch's weight offset is exercised.
+    const heads: u32 = 2 * group;
+    const width: u32 = heads * head_rows;
+    const shape: Shape = .{ .n = 2 * width, .k = 1280 };
+    const out_rows: u32 = head_rows * group;
+    const span: u32 = head_rows * (2 * group - 1);
+
+    var weights_random = std.Random.DefaultPrng.init(0x0149_0000 + head_rows);
+    var activation_random = std.Random.DefaultPrng.init(0x0149_4000 + head_rows);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const columns: usize = shape.k;
+    const blocks: usize = columns / dense_int8.block_elements;
+    const plane_codes = try allocator.alloc(i8, @as(usize, tokens) * columns);
+    defer allocator.free(plane_codes);
+    const plane_scales = try allocator.alloc(f32, @as(usize, tokens) * blocks);
+    defer allocator.free(plane_scales);
+    fillQ8Plane(prepared.activation, shape, tokens, plane_codes, plane_scales);
+    const plane_code_bytes = std.mem.sliceAsBytes(plane_codes).len;
+    const plane_host = try allocator.alloc(
+        u8,
+        plane_code_bytes + std.mem.sliceAsBytes(plane_scales).len,
+    );
+    defer allocator.free(plane_host);
+    @memcpy(plane_host[0..plane_code_bytes], std.mem.sliceAsBytes(plane_codes));
+    @memcpy(plane_host[plane_code_bytes..], std.mem.sliceAsBytes(plane_scales));
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const plane = try upload(&harness.stream, plane_host);
+    defer plane.free();
+    const plane_code_view = viewAfter(plane, 0);
+    const plane_scale_view = viewAfter(plane, plane_code_bytes);
+    const out_bytes = @as(u64, tokens) * width * f32_bytes;
+    const per_head = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer per_head.free();
+    const grouped = try cuda_context.DeviceBuffer.allocate(out_bytes);
+    defer grouped.free();
+
+    const blocks_per_row: u64 = dense_int8.blocksPerRow(shape.k);
+    for (0..heads) |head| {
+        const start: u32 = @as(u32, @intCast(head)) * 2 * head_rows;
+        const first: u32 = @intCast(@as(u64, head) * head_rows);
+        for (0..2) |half| {
+            const row: u32 = start + @as(u32, @intCast(half)) * head_rows;
+            const weight = cuda_context.DeviceBuffer{
+                .pointer = weights.pointer + @as(u64, row) * columns,
+                .bytes = @as(u64, head_rows) * columns,
+            };
+            const scales = cuda_context.DeviceBuffer{
+                .pointer = weights.pointer + prepared.codes_bytes +
+                    @as(u64, row) * blocks_per_row * f32_bytes,
+                .bytes = @as(u64, head_rows) * blocks_per_row * f32_bytes,
+            };
+            try launchGemvQ8RowsMma32StagedF32x(
+                &harness.kernels,
+                &harness.stream,
+                &weight,
+                &scales,
+                &plane_code_view,
+                &plane_scale_view,
+                &per_head,
+                null,
+                width,
+                first,
+                .{ .n = head_rows, .k = shape.k },
+                tokens,
+            );
+        }
+    }
+    var head: u32 = 0;
+    while (head < heads) : (head += group) {
+        const start: u32 = head * 2 * head_rows;
+        const first: u32 = head * head_rows;
+        for (0..2) |half| {
+            const row: u32 = start + @as(u32, @intCast(half)) * head_rows;
+            const weight = cuda_context.DeviceBuffer{
+                .pointer = weights.pointer + @as(u64, row) * columns,
+                .bytes = @as(u64, span) * columns,
+            };
+            const scales = cuda_context.DeviceBuffer{
+                .pointer = weights.pointer + prepared.codes_bytes +
+                    @as(u64, row) * blocks_per_row * f32_bytes,
+                .bytes = @as(u64, span) * blocks_per_row * f32_bytes,
+            };
+            try launchGemvQ8RowsMma32HeadGroupF32x(
+                &harness.kernels,
+                &harness.stream,
+                &weight,
+                &scales,
+                &plane_code_view,
+                &plane_scale_view,
+                &grouped,
+                null,
+                width,
+                first,
+                .{ .n = out_rows, .k = shape.k },
+                tokens,
+                head_rows,
+            );
+        }
+    }
+    try harness.stream.synchronize();
+
+    const elements: usize = @as(usize, tokens) * width;
+    const reference_host = try allocator.alloc(f32, elements);
+    defer allocator.free(reference_host);
+    try download(&harness.stream, &per_head, std.mem.sliceAsBytes(reference_host));
+    const grouped_host = try allocator.alloc(f32, elements);
+    defer allocator.free(grouped_host);
+    try download(&harness.stream, &grouped, std.mem.sliceAsBytes(grouped_host));
+    var differing: usize = 0;
+    for (reference_host, grouped_host) |expected, got| {
+        if (@as(u32, @bitCast(expected)) != @as(u32, @bitCast(got))) differing += 1;
+    }
+    std.debug.print(
+        "  int8 head group {d} x {d} rows, m={d}: {d}/{d} words differ from " ++
+            "the per-head launches\n",
+        .{ group, head_rows, tokens, differing, elements },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+}
+
+test "the head-grouped int8 tile matches the per-head launches word for word" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_mma32_headgroup_batched_f32x",
+        std.mem.span(harness.kernels.q8_rows_mma32_headgroup_batched_f32x.name),
+    );
+    try std.testing.expect(harness.kernels.q8_rows_mma32_headgroup_batched_f32x.handle !=
+        harness.kernels.q8_rows_mma32_batched_f32x.handle);
+
+    // The q_proj's own geometry (`head_dim` 256 = four 64-row tiles), and a
+    // partial token tile so the last tile's dead rows are covered.
+    try checkQ8HeadGroupAgree(&harness, 256, 4, q8_mma_tokens + 3);
+    try checkQ8HeadGroupAgree(&harness, 128, 2, q8_mma_tokens);
 }
 
 /// The **fold-free** tile's reference: one int32 accumulator over the whole row
