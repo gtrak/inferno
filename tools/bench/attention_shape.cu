@@ -562,6 +562,32 @@ int by_row_arm(size_t kv_dim, size_t width, int iterations) {
     const int row_blocks = (rows + mma_rows - 1) / mma_rows;
     report_geometry("attn_prefill_mma", attn_prefill_mma, mma_threads,
                     static_cast<long long>(g_heads) * row_blocks);
+    // The output is this kernel's whole result, so its digest is what makes a
+    // change to the kernel's staging comparable value by value: two builds fed
+    // the same problem must print the same digest, and `--dump PATH` also
+    // writes the bytes for a `cmp`. FNV-1a, the same hash the union arm prints.
+    {
+        std::vector<__nv_bfloat16> snapshot(out.size());
+        CHECK(cudaMemcpy(snapshot.data(), out_d, out.size() * sizeof(__nv_bfloat16),
+                         cudaMemcpyDeviceToHost));
+        unsigned long long digest = 0xcbf29ce484222325ull;
+        for (size_t at = 0; at < snapshot.size(); ++at) {
+            const unsigned char *bytes = reinterpret_cast<const unsigned char *>(&snapshot[at]);
+            for (int byte = 0; byte < 2; ++byte) {
+                digest = (digest ^ bytes[byte]) * 0x100000001b3ull;
+            }
+        }
+        std::printf("by-row digest %016llx over %zu values\n", digest, snapshot.size());
+        if (g_dump_path != nullptr) {
+            FILE *file = std::fopen(g_dump_path, "wb");
+            if (file == nullptr) {
+                std::fprintf(stderr, "attention-shape: cannot open %s\n", g_dump_path);
+                return 4;
+            }
+            std::fwrite(snapshot.data(), sizeof(snapshot[0]), snapshot.size(), file);
+            std::fclose(file);
+        }
+    }
     CHECK(cudaFree(queries_d));
     CHECK(cudaFree(pool_k_d));
     CHECK(cudaFree(pool_v_d));
