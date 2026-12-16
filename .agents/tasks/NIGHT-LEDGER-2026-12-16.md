@@ -53,3 +53,26 @@ compute, or ~17 % off rank 0 alone.
   quality parity costs ~+450 ms and beating basalt's 3,934 avg needs ~+900 ms of perf wins on top.
   Queued: the four quarter-group KLD arms on the shipped base (`hm0_def..hm3_def`) to pick the
   cheapest layers.
+
+- 03:39 — **the 30-min timeout caps at 3600000 ms (not 5400000):** L4/L5/L6 were killed at 30 min
+  while queued behind my KLD arm on the GPU lock; their persistent slots (16/17/18) kept every byte
+  (slot-18: 6 files, +986/-46; slot-16/17: clean at base). All three were revived with
+  `subagent resume` in place. Lesson: keep KLD arms off the lock while lanes are measuring, and any
+  GPU queue ≤ ~10 min.
+- 03:46 — **L2 attention commit `2115860` in slot-15**: `attn_prefill_rows` V tile staged with
+  cp.async after the score phase, bf16 V held in the cache and converted in the PV fragment —
+  bench 92.168 → 79.528 ms (1.159×), byte-identical digest `65899561ef5310e9`. Per-rank kernel table
+  says `attn_prefill_rows` ≈ 122 ms per rank per 16k forward (from the layer-cost run) → expect
+  ≈ −50 ms wall. Its wall arm was VOIDED (load_average 3.41 → 2.28: other lanes building); the
+  clean 16k arm is owed to the parent.
+- 03:48 — **L6 fold-free dense-int8 arm committed in slot-18 `f700e93`** behind
+  `INFERNO_DENSE_INT8_FOLDFREE` (default off): per-row FP32 scale layout + per-token quantiser +
+  `gemv_q8_rows_foldfree_batched{,_f32x}` (72 → 56 regs, 9,984 → 6,400 B shared); bench + KLD arm
+  pending.
+- 03:50 — parent layer-cost run (INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1, same shape, wall
+  4,054.7 ms ≈ the 4,070 arm): per-rank kernel device time (×2 for slices=8) rank 0 = 2,898 ms;
+  top kernels rank 0: `gemv_q8_rows_mma32_batched` 449, `ew_hyper_mma_single_layout_bf16` 390,
+  `moe_grouped_gemm_inplace_pair` 353, `gdn_prefill_mma` 330, `attn_prefill_rows` 244,
+  `ple_project_bf16_block` 213, `moe_grouped_gemm_inplace` 174, `gemv_q8_rows_mma32_batched_f32x`
+  171. The `route readback` line in that instrument is host-wait (the device is busy 97 % of rank
+  0's forward; SM util 69.65 % of the whole wall window = 2,835 ms gpu busy) — not a win.
