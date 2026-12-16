@@ -228,3 +228,26 @@ Lanes restarted in the four slots (all at `af6ed3f`, 60-min budget):
 | 16 | `d605c5df` | QSA family after the 1.159× attention cut — next ncu term, `qsh` 1.173×, the `f32x` projections |
 | 17 | `0f08efe7` | MoE pair after `4ac754e` — scale copy 4 lanes/column, down-stage 2× weight stream |
 | 18 | `57f59ea3` | decode after 30.04 t/s — Q8 k/v fallback, `indexer_project` 35 GB/s, MTP wiring plan |
+
+## 12:05 — quality default flipped; wall 4,185.457 ms = 3,914 t/s with quality INSIDE the bar
+
+- **T=66 gate for `HYPER_SINGLE_TWO_TERM=0..11`**: **KLD mean 0.05461** (top-1 92.24 %,
+  ln(PPL/base) 0.00569) — **0.00107 inside the 0.05568 bar** (all-one-term 0.05613, 0.00045 out).
+  Better than the full revert 0.05475. Committed as the default (`3e1bb2c` + note `3a5e244`):
+  `hyperSingleForLayer` returns false (two-term) for layers 0..11 when the env is unset; the env
+  replaces the list; `INFERNO_HYPER_SINGLE=0` still forces two-term everywhere.
+- Merged the second wind's kernel wins: `a080e5c` hyper read (batched exposed global loads in
+  `hs_up`'s epilogue and `hs_inject`'s staging — bench 1.702 → 1.611 ms = 1.056×, byte-identical) and
+  `c5f8270` MoE pair (weight stream by LDG.128+STS.128, 2-stage ring → 6 blocks/SM, 16 B scale copy
+  — bench 0.1207 → 0.1144 ms/batch = 1.055×; schedule table in the commit: occupancy lever exhausted
+  at 5 blocks, `scale_group` 2 is 0.996×, 16 B copy alone 0.928×).
+- **Wall (`tools/longwall.sh q-default`, 6 samples + 12 warmup, load 1.91): 4,185.457 ms = 3,914
+  t/s** (p10 4,184.024 / p90 4,188.723) with quality inside the bar. vs basalt: **0.995×** their
+  3,934 avg, 0.821× steady, 0.712× tail. The quality default costs ~+270 ms gross; the two kernel
+  wins took ~−20 ms of it back.
+- Lanes at 12:00 all timed out (60 min) after the KLD arm had held the lock 40 min: L10 (MoE) and
+  L11 (hyper) had committed; L12 left its analysis note (`qsa-attn-next-term-2026-12-16.md`: the
+  K-copy serial latency chain, 16 waits a tile, with arms `direct` / `ring3` / `f2f` / `qsh` defined
+  and predicted, none measured); L13 (decode) has the k/v Q8 work uncommitted — measured after-run
+  `decode: median 2,077.631 ms` = **32.46 ms/token = 30.81 t/s** (was 33.286 / 30.04). Revived to
+  commit it.
