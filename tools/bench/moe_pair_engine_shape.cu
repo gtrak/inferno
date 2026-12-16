@@ -8,13 +8,16 @@
 // 600 at rank 0's 175, 200 at rank 2's 53 - and each batch's 18.4 MB of expert
 // weights is **cold** (the 14:14 layer-cost run's 444 fetches a layer).
 //
-// This bench is the same kernel with `kCapacity = 4` and a rotating slab window,
-// so the two variables the engine actually runs under can be priced: the hot arm
-// reads one batch's slabs (L2-resident), the cold arm rotates the batch offset
-// over 32 slabs (236 MB, i.e. DRAM every iteration). Measured 2026-12-16: 80
-// blocks hot 0.0477 ms a batch, cold 0.0659 ms = 1.38x, which is the ratio that
+// This bench is that launch with a rotating slab window, so the two variables
+// the engine actually runs under can be priced: the hot arm reads one batch's
+// slabs (L2-resident), the cold arm rotates the batch offset over 12 batches of
+// 10 slabs (236 MB, i.e. DRAM every iteration). With the 32-row tile the ratio
+// was hot 0.0477 -> cold 0.0659 ms at 80 blocks (1.38x), which is what
 // calibrates `moe_pair_shape.cu`'s hot numbers against the engine's per-launch
 // device time (`.agents/tasks/routed-experts-accounting-2026-12-16.md`).
+//
+// `kCapacity = 10` is the engine's batch (`provider.capacity`), so a run at
+// `rows` = 71 / 53 / 175 / 81 is rank 1 / 2 / 0 / 3's own launch.
 //
 // Build: nvcc -gencode arch=compute_120a,code=sm_120a -O3 -std=c++17 \
 //            -o /tmp/moe-pair-engine tools/bench/moe_pair_engine_shape.cu
@@ -37,7 +40,7 @@ namespace {
 
 constexpr int kHidden = 2560;
 constexpr int kIntermediate = 640;
-constexpr int kCapacity = 4;
+constexpr int kCapacity = 10;
 constexpr int kShardExperts = 128;
 constexpr int kTokens = 2048;
 
@@ -116,14 +119,18 @@ struct Cut {
     int rows;
 };
 
-// `planGroupedSchedule`'s cut: `tile_rows` = 32, and a last block of 16 when 16
-// or fewer rows are left.
+// `planGroupedSchedule`'s cut: a block of `tile_rows` gathered rows and a last
+// block of 16 when 16 or fewer rows are left. `tile_rows` is the kernel's own
+// block (one MMA row tile a warp, `inplace_m_tiles` warps), read from its
+// constant so a 64-row block would be priced without editing the bench.
+constexpr int tile_rows = inplace_m_tiles * omma_m;
+
 Cut cutRows(int rows) {
     Cut cut{0, 0};
     int remaining = rows;
     while (remaining > 0) {
-        const int live = std::min(remaining, 2 * omma_m);
-        cut.rows += live > omma_m ? 2 * omma_m : omma_m;
+        const int live = std::min(remaining, tile_rows);
+        cut.rows += live > omma_m ? tile_rows : omma_m;
         remaining -= live;
         cut.tiles += 1;
     }
@@ -150,8 +157,8 @@ Entry makeEntry(int rows_per_expert) {
         const int base = cursor;
         int remaining = rows_per_expert;
         for (int block = 0; block < cut.tiles; ++block) {
-            const int live = std::min(remaining, 2 * omma_m);
-            const int advance = live > omma_m ? 2 * omma_m : omma_m;
+            const int live = std::min(remaining, tile_rows);
+            const int advance = live > omma_m ? tile_rows : omma_m;
             entry.tile_expert.push_back(expert);
             entry.tile_base.push_back(base);
             entry.tile_live.push_back(live);
@@ -254,7 +261,7 @@ int main(int argc, char **argv) {
     const int iterations = argc > 2 ? std::atoi(argv[2]) : 50;
     const int rows_per_expert = argc > 3 ? std::atoi(argv[3]) : 44;
     const int terms = argc > 4 ? std::atoi(argv[4]) : 2;
-    const int batches = argc > 5 ? std::atoi(argv[5]) : 32;  // slabs a rotation
+    const int batches = argc > 5 ? std::atoi(argv[5]) : 12;  // slabs a rotation
     const Cut cut = cutRows(rows_per_expert);
     const int entries = cut.tiles * kCapacity;
     std::printf("pair-engine: %d experts x %d rows = %d entries, grid (%d, %d)"

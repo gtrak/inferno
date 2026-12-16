@@ -110,14 +110,18 @@ struct Cut {
     int rows;
 };
 
-// `planGroupedSchedule`'s cut: `tile_rows` = 32, and a last block of 16 when 16
-// or fewer rows are left.
+// `planGroupedSchedule`'s cut: a block of `tile_rows` gathered rows and a last
+// block of 16 when 16 or fewer rows are left. `tile_rows` is the kernel's own
+// block (one MMA row tile a warp, `inplace_m_tiles` warps), read from its
+// constant so a 64-row block would be priced without editing the bench.
+constexpr int tile_rows = inplace_m_tiles * omma_m;
+
 Cut cutRows(int rows) {
     Cut cut{0, 0};
     int remaining = rows;
     while (remaining > 0) {
-        const int live = std::min(remaining, 2 * omma_m);
-        cut.rows += live > omma_m ? 2 * omma_m : omma_m;
+        const int live = std::min(remaining, tile_rows);
+        cut.rows += live > omma_m ? tile_rows : omma_m;
         remaining -= live;
         cut.tiles += 1;
     }
@@ -144,8 +148,8 @@ Entry makeEntry(int rows_per_expert) {
         const int base = cursor;
         int remaining = rows_per_expert;
         for (int block = 0; block < cut.tiles; ++block) {
-            const int live = std::min(remaining, 2 * omma_m);
-            const int advance = live > omma_m ? 2 * omma_m : omma_m;
+            const int live = std::min(remaining, tile_rows);
+            const int advance = live > omma_m ? tile_rows : omma_m;
             entry.tile_expert.push_back(expert);
             entry.tile_base.push_back(base);
             entry.tile_live.push_back(live);

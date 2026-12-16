@@ -1,0 +1,232 @@
+diff --git a/core/src/kernels/moe.cu b/core/src/kernels/moe.cu
+index 7aadbc6..d5915ec 100644
+--- a/core/src/kernels/moe.cu
++++ b/core/src/kernels/moe.cu
+@@ -75,21 +75,36 @@ constexpr int omma_n_tiles = tile_n / omma_n;
+ constexpr int threads_per_block = warp_size;
+ constexpr int stages = 3;
+ 
+-// The **in-place** grouped GEMM's block: two MMA row tiles (32 gathered rows) of
+-// one expert against one 64-column strip, two warps, and **one** weight stage
+-// shared by both.
++// The **in-place** grouped GEMM's block: four MMA row tiles (64 gathered rows) of
++// one expert against one 64-column strip, four warps, and **one** weight stage
++// shared by all four.
+ //
+ // The weight stage is what a block pays for and the row tile is what it earns
+-// against it: at a 448-token chunk an expert serves ~23 rows, so a 16-row block
+-// fetches its 64-column strip of the expert's packed slab for 16 rows' worth of
+-// MMA and the second 16 rows fetch it again. Sharing the stage doubles the
+-// arithmetic per byte fetched and puts two warps on the MMA pipe instead of one,
+-// which is the difference between a GEMV's arithmetic intensity and a GEMM's.
+-// The tile is 32 rather than 64 because the rows are what the *router* gives an
+-// expert: padding 23 rows to 64 would spend 2.8x the MMA to save bytes the
+-// stage already amortises.
+-constexpr int inplace_m_tiles = 2;
++// against it: the block streams the expert's 64-column strip of its packed slab
++// once and every warp multiplies its own 16 rows against it. One warp a block
++// fetched that strip for 16 rows; two warps took it to 32 rows; **four warps
++// take it to 64**, which halves the staged weight bytes a gathered row carries
++// at the engine's own route widths (`routed-experts-accounting-2026-12-16.md`:
++// 53-175 rows an expert at a 2,048-token walk, so `ceil(rows/64)` entries
++// against `ceil(rows/32)` - 3 -> 2 at rank 1, 2 -> 1 at rank 2, 6 -> 3 at
++// rank 0).
++//
++// The price is the padding the *router* forces: an expert's last partial tile
++// advances by the whole 64 rows whenever more than 16 of its rows are live, so
++// an expert with 17 rows allocates 64 (the A fragment, which every one of the
++// launch's 10 column blocks reads, is what pays). That is why the 64-row tile
++// is the right unit only where the route is wide: the accumulated-read term it
++// removes is the weight stream, at `ceil(rows/tile_rows)` re-reads an expert,
++// and at the engine's wall shape the route is 53-175 rows an expert.
++constexpr int inplace_m_tiles = 4;
+ constexpr int inplace_threads = inplace_m_tiles * warp_size;
++// 16 B weight chunks one thread copies a stage. The stage's 128 chunks (64
++// columns' two 16 B halves) are the block's threads, one each: a warp covers 16
++// columns' two halves (lanes 0..15 one half, 16..31 the other), so four warps
++// cover the 64-column strip. It is a *copy* geometry only - the bytes, the
++// shared destinations and the MMA's shared reads are the ones the two-warp form
++// wrote.
++constexpr int inplace_chunks = 1;
+ 
+ // B fragment words one 64-column block consumes per 64-deep k step.
+ constexpr int b_stage_words = omma_n_tiles * warp_size * omma_b_words;
+@@ -126,10 +141,12 @@ static_assert(b_chunks == threads_per_block * 4,
+               "four 16 B chunks per thread per stage");
+ static_assert(b_scale_stage_words == threads_per_block * 2,
+               "two scale words per thread per stage");
+-static_assert(b_chunks == inplace_threads * 2,
+-              "two 16 B weight chunks per thread per in-place stage");
+-static_assert(b_scale_stage_words == inplace_threads,
+-              "one scale word per thread per in-place stage");
++static_assert(b_chunks == inplace_threads * inplace_chunks,
++              "one 16 B weight chunk per thread per in-place stage");
++static_assert(inplace_chunks == 1,
++              "a 64-column strip's 128 chunks are the block's 128 threads");
++static_assert(b_scale_stage_words == tile_n,
++              "one scale word per column per in-place stage");
+ static_assert(nvfp4_scale_bytes == 4, "one ue4m3 x4 scale word per lane");
+ static_assert(router_warps * warp_size == router_threads, "router block size");
+ static_assert(bf16_slab_chunks == 2 * router_threads,
+@@ -1038,10 +1055,10 @@ __device__ __forceinline__ void load_a_fragment(uint32_t a[omma_a_words],
+ // Requires `k_cols % 32 == 0` (16 B-aligned packed rows) and `k_cols % 64 == 0`
+ // (4 B-aligned scale rows); `moe.zig`'s launcher asserts both.
+ struct b_inplace_offsets {
+-    // Packed byte offset of each of the thread's two 16 B chunks, and the shared
+-    // memory word each lands in.
+-    int64_t weight[2];
+-    int32_t word[2];
++    // Packed byte offset of the thread's 16 B chunk, and the shared memory word
++    // it lands in. One chunk a thread: `inplace_chunks`.
++    int64_t weight[inplace_chunks];
++    int32_t word[inplace_chunks];
+     // The same for the thread's one scale word, whose stage index is the
+     // column's offset from the block's first column.
+     int64_t scale;
+@@ -1073,15 +1090,25 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
+     const int warp = thread / warp_size;
+     const int lane = thread % warp_size;
+     const int half = lane / 16;
+-    for (int index = 0; index < inplace_m_tiles; ++index) {
+-        const int column = warp * 16 + (lane % 16) + index * 32;
++    // One warp covers 16 columns a pass, so the block covers
++    // `(inplace_threads / warp_size) * 16` = the whole 64-column strip in
++    // `inplace_chunks` passes.
++    constexpr int columns_per_pass = (inplace_threads / warp_size) * 16;
++    static_assert(columns_per_pass * inplace_chunks == tile_n,
++                  "the block's warps copy the whole 64-column strip");
++    for (int index = 0; index < inplace_chunks; ++index) {
++        const int column = warp * 16 + (lane % 16) + index * columns_per_pass;
+         offsets.weight[index] =
+             static_cast<int64_t>(n_first + column) * packed_row_bytes +
+             half * 16;
+         offsets.word[index] = half * (b_stage_words / 2) + column * 4;
+     }
++    // The scales are one word a **column**, so threads `0..tile_n-1` copy them
++    // and the rest of the block does not (`prefetch_*scale*` guard on it): the
++    // scale stage is `tile_n` words and its index is the column offset.
+     const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
+-    offsets.scale = static_cast<int64_t>(n_first + thread) * scale_row_bytes;
++    offsets.scale =
++        static_cast<int64_t>(n_first + (thread % tile_n)) * scale_row_bytes;
+     return offsets;
+ }
+ 
+@@ -1101,6 +1128,11 @@ __device__ __forceinline__ void prefetch_b_inplace_scale(
+     const b_inplace_offsets &offsets, int k_tile, int thread) {
+     // One scale word per column, in column order: the stage's index *is* the
+     // column's offset from `n_first`, so no permutation applies here at all.
++    // The scale stage is a word a column, so the block's threads past the
++    // 64-column strip copy nothing.
++    if (thread >= tile_n) {
++        return;
++    }
+     const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
+     cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
+ }
+@@ -1117,7 +1149,7 @@ __device__ __forceinline__ void prefetch_b_weights(
+     uint32_t *dst, const char *weight_base, const b_inplace_offsets &offsets,
+     int k_tile, int thread) {
+     const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
+-    for (int index = 0; index < inplace_m_tiles; ++index) {
++    for (int index = 0; index < inplace_chunks; ++index) {
+         cp_async16(&dst[offsets.word[index]],
+                    weight_base + offsets.weight[index] + k_byte);
+     }
+@@ -1135,7 +1167,7 @@ __device__ __forceinline__ void prefetch_b_weights(
+ // `LDG` does, in the LSU's own coalescer, and a register is the only place a
+ // load result can sit before the `STS` that puts it in the stage.
+ //
+-// The register cost is one k tile of two projections - two `uint4` a
++// The register cost is one k tile of two projections - a `uint4` a
+ // projection, and ptxas found room for it in the registers it already used (165
+ // -> 167) - and it buys the pipeline a *shallower* stage ring: the load for tile
+ // k+2 is issued at iteration k and stored at k+1, so two shared stages
+@@ -1171,14 +1203,14 @@ constexpr int inplace_stages = 2;
+ constexpr int inplace_register_copy_min_blocks = 72;
+ 
+ struct b_weight_chunks {
+-    uint4 chunk[inplace_m_tiles];
++    uint4 chunk[inplace_chunks];
+ };
+ 
+ __device__ __forceinline__ void load_b_weight_chunks(
+     b_weight_chunks &chunks, const char *weight_base,
+     const b_inplace_offsets &offsets, int k_tile) {
+     const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
+-    for (int index = 0; index < inplace_m_tiles; ++index) {
++    for (int index = 0; index < inplace_chunks; ++index) {
+         chunks.chunk[index] = __ldg(
+             reinterpret_cast<const uint4 *>(weight_base + offsets.weight[index] +
+                                             k_byte));
+@@ -1188,7 +1220,7 @@ __device__ __forceinline__ void load_b_weight_chunks(
+ __device__ __forceinline__ void store_b_weight_chunks(
+     uint32_t *dst, const b_weight_chunks &chunks,
+     const b_inplace_offsets &offsets) {
+-    for (int index = 0; index < inplace_m_tiles; ++index) {
++    for (int index = 0; index < inplace_chunks; ++index) {
+         *reinterpret_cast<uint4 *>(&dst[offsets.word[index]]) = chunks.chunk[index];
+     }
+ }
+@@ -1209,7 +1241,7 @@ __device__ __forceinline__ void store_b_weight_chunks(
+ //
+ // **Four, not eight, because the bank's size is the pair's occupancy cap**
+ // (measured 2026-12-16, `.agents/tasks/moe-pair-term-2026-12-16.md`). The stage
+-// is `scale_banks(2) x inplace_threads(64) x scale_group x 4 B` a projection, so
++// is `scale_banks(2) x tile_n(64) x scale_group x 4 B` a projection, so
+ // at eight it is 8,192 B of the pair's 20,480 B - and 20,480 + 1,024 driver =
+ // 21,504 B a block is **four resident blocks a SM** on the 102,400 B part
+ // (registers limit it to four as well at 169). At four the stage is 4,096 B a
+@@ -1240,10 +1272,15 @@ constexpr int scale_banks = 2;
+ // (`hidden` 2,560 -> 160 B, the down stage's 640 -> 40 B), both multiples of 8,
+ // and an odd tail word is one 4 B copy.
+ __device__ __forceinline__ void prefetch_scale_group(
+-    uint32_t (*stage)[inplace_threads * scale_group], int bank,
++    uint32_t (*stage)[tile_n * scale_group], int bank,
+     const char *scale_base,
+     const b_inplace_offsets &offsets, int64_t scale_row_bytes, int first,
+     int words_here, int thread) {
++    // A group's words belong to a **column**, so the 64-column strip's threads
++    // fetch them and the block's other threads copy nothing.
++    if (thread >= tile_n) {
++        return;
++    }
+     const char *src = scale_base + offsets.scale +
+         static_cast<int64_t>(first) * (omma_k / nvfp4_block_k);
+     uint32_t *dst = &stage[bank][thread * scale_group];
+@@ -1678,9 +1715,9 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
+     const int *__restrict__ tile_rows_live, float *__restrict__ gate_up,
+     uint32_t *__restrict__ down_frag, uint32_t *__restrict__ down_scale_frag,
+     int intermediate, int hidden, uint32_t (*gate_stage)[b_stage_words],
+-    uint32_t (*gate_scale_stage)[inplace_threads * scale_group],
++    uint32_t (*gate_scale_stage)[tile_n * scale_group],
+     uint32_t (*up_stage)[b_stage_words],
+-    uint32_t (*up_scale_stage)[inplace_threads * scale_group]) {
++    uint32_t (*up_scale_stage)[tile_n * scale_group]) {
+     const int thread = threadIdx.x;
+     const int lane = thread % warp_size;
+     const int warp = thread / warp_size;
+@@ -1908,10 +1945,10 @@ moe_grouped_gemm_inplace_pair(const uint32_t *__restrict__ a_frag,
+     // blocks, which is what the driver reports and what it reported before.
+     __shared__ alignas(16) uint32_t gate_stage[pair_stages][b_stage_words];
+     __shared__ alignas(16) uint32_t
+-        gate_scale_stage[scale_banks][inplace_threads * scale_group];
++        gate_scale_stage[scale_banks][tile_n * scale_group];
+     __shared__ alignas(16) uint32_t up_stage[pair_stages][b_stage_words];
+     __shared__ alignas(16) uint32_t
+-        up_scale_stage[scale_banks][inplace_threads * scale_group];
++        up_scale_stage[scale_banks][tile_n * scale_group];
+ 
+     if (terms >= fp4_terms_max) {
+         grouped_gemm_inplace_pair_body<fp4_terms_max>(
+@@ -2512,8 +2549,8 @@ static_assert(dq_row_elements % 8 == 0, "16 B alignment of a bf16 weight row");
+ static_assert(dq_k_stage == dq_k_steps * hmma_k);
+ static_assert(dq_scale_blocks == 4, "one ue4m3 scale word per column per stage");
+ static_assert(dq_a_chunks == 4 * dq_threads, "four 16 B activation chunks per thread");
+-static_assert(dq_rows == inplace_m_tiles * omma_m,
+-              "the block's rows are the in-place grouped GEMM's two MMA row tiles");
++static_assert(dq_rows == 2 * omma_m,
++              "the dequantising block keeps its own two MMA row tiles");
+ 
+ // The **fused gate/up block** (I-153): the same 32 rows, the same two row tiles,
+ // the same 45,056 B of shared and therefore the same two resident blocks, but
