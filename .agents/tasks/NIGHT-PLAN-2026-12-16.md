@@ -47,8 +47,13 @@ is rank 3's forward (12 layers, hop wait 1,268.9 ms, compute 2,682.9 ms); Σ com
   uses **all four cards** (7.4 GB per card) — never start one beside a wall arm, and never beside
   another qualitygate. KLD arms are ~11 min each (100 chunks, T=512), 4-chunk probes ~100 s.
 - No commits while an arm samples (rule 36); no builds during an arm (rule 10); `timeout` everywhere.
-- Worktrees: lanes work in their own worktree (`worktree: true`), never in the shared tree; the
-  shared tree is the parent's to build and measure.
+- **Worktrees: the 4 persistent slots `.agents/worktrees/slot-15|16|17|18`** (git worktrees at the
+  current HEAD), never pi-subagents `worktree: true` — a managed worktree is DELETED on timeout
+  cleanup and that is how a lane's tree was lost twice on 2026-12-16 (its patch alone survived in
+  the run's `worktree-diffs/`). Dispatch with `cwd: /home/gary/dev/inferno/.agents/worktrees/slot-N`
+  and `worktree: false`; one lane per slot; reset a slot to HEAD (`git -C <slot> reset --hard <HEAD>`
+  + `git -C <slot> clean -fd`) before handing it to a new lane. The shared tree is the parent's to
+  build and measure.
 - Disk is 34 GB free — don't leave worktrees or big /tmp trees behind.
 - Every arithmetic change is a KLD arm; every non-arithmetic change holds the digest.
 - Commit every green step immediately, code and the note that carries its numbers separately.
