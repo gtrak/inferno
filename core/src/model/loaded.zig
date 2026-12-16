@@ -2080,6 +2080,14 @@ pub const Model = struct {
     /// at. A layer split has no `head_cluster`: nothing is gathered or summed,
     /// and `lm_head` and the final mixer are whole on the last stage.
     stage_cluster: ?StageCluster = null,
+    /// The overlapped hop's resources, open exactly while this rank receives
+    /// at a ring depth ≥ 2: the copy stream and the per-slot copy-done and
+    /// slice-done events `exec.Stage` holds pointers to. `forward` at depth 1
+    /// or on rank 0 touches none of them.
+    hop_overlap_open: bool = false,
+    hop_copy_stream: cuda_context.Stream = undefined,
+    hop_copy_done: [placement.hop_depth_max]cuda_context.Event = undefined,
+    hop_slice_done: [placement.hop_depth_max]cuda_context.Event = undefined,
 
     /// Binds this rank's view of the real checkpoint.
     ///
@@ -2504,12 +2512,26 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.state.scope.set.isSingleRun(range));
         }
+        // A depth ≥ 2 ring lets the receiver overlap the hop with its own
+        // compute; that needs a second stream for the copy and the per-slot
+        // events that order it. Rank 0 only publishes and depth 1 keeps the
+        // landed single-stream hop, so neither opens them.
+        const overlapped = depth >= 2 and self.rank > 0;
+        if (overlapped) {
+            try self.openHopOverlap();
+            errdefer self.closeHopOverlap();
+        } else {
+            assert(depth < 2 or self.rank == 0);
+        }
         try self.exec_model.attachStage(.{
             .legs = legs,
             .rank = self.rank,
             .gates = &stage_gates,
             .stream = &self.exec_model.ple.stream,
             .depth = depth,
+            .copy_stream = if (overlapped) &self.hop_copy_stream else null,
+            .copy_done = if (overlapped) &self.hop_copy_done else null,
+            .slice_done = if (overlapped) &self.hop_slice_done else null,
         });
         std.debug.print(
             "loaded: rank {d} joined the layer-split stage: layers [{d}, {d}), " ++
@@ -2531,6 +2553,48 @@ pub const Model = struct {
                 ),
             },
         );
+    }
+
+    /// Opens the overlapped hop's copy stream and per-slot events on this
+    /// rank's context. The context must be made current here because
+    /// `inferno_model_connect_loaded` does not require a current one, and both
+    /// creates name the calling thread's context.
+    fn openHopOverlap(self: *Model) !void {
+        assert(!self.hop_overlap_open);
+        assert(self.rank > 0 and self.rank < placement.rank_count);
+
+        try setCurrent(self.session);
+        self.hop_copy_stream = try cuda_context.Stream.create();
+        errdefer self.hop_copy_stream.destroy();
+        var copy_created: usize = 0;
+        var slice_created: usize = 0;
+        errdefer {
+            for (0..copy_created) |slot| self.hop_copy_done[slot].destroy();
+            for (0..slice_created) |slot| self.hop_slice_done[slot].destroy();
+        }
+        while (copy_created < placement.hop_depth_max) : (copy_created += 1) {
+            self.hop_copy_done[copy_created] = try cuda_context.Event.create();
+        }
+        while (slice_created < placement.hop_depth_max) : (slice_created += 1) {
+            self.hop_slice_done[slice_created] = try cuda_context.Event.create();
+        }
+        self.hop_overlap_open = true;
+        assert(self.hop_overlap_open);
+    }
+
+    /// Releases the overlapped hop's stream and events; a no-op when they were
+    /// never opened (rank 0, or a depth-1 ring).
+    fn closeHopOverlap(self: *Model) void {
+        if (!self.hop_overlap_open) return;
+        assert(self.hop_overlap_open);
+
+        setCurrent(self.session) catch {};
+        for (0..placement.hop_depth_max) |slot| {
+            self.hop_copy_done[slot].destroy();
+            self.hop_slice_done[slot].destroy();
+        }
+        self.hop_copy_stream.destroy();
+        self.hop_overlap_open = false;
     }
 
     /// Enables this rank's context to read `peer`'s memory, after checking the
@@ -3230,6 +3294,7 @@ pub const Model = struct {
                 assert(stage_cluster_peers != null);
             }
             self.exec_model.stage = null;
+            self.closeHopOverlap();
             self.stage_cluster = null;
         } else {
             assert(self.stage_cluster == null);
