@@ -90,3 +90,14 @@ compute, or ~17 % off rank 0 alone.
   staged-slab `STS.128` was 2-way conflicted (6.70 M of 14.59 M store wavefronts), row permutation
   + two warps a stream in the injection dot → conflicts 6.70 M → 0.21 M, bench 1.787 → 1.703 ms =
   **1.050×**, 0 values differ.
+
+## 04:18 — lanes for the rest of the night
+
+| slot | lane | target | state |
+|---|---|---|---|
+| 15 | L7 `e8c5a883` | PLE family (213 ms rank 0, 1.36×) + crumbs (shared 1.34×, router 2.50×) | just dispatched |
+| 16 | L4 `714cc7b0` | decode: event conversion committed, per-layer device split (indexed vs GDN) | running |
+| 17 | L8 `48926546` | routed MoE pair (527 ms rank 0 = 18 %) | just dispatched |
+| 18 | L6 `4e7af05c` | GDN fold-free dense-int8 arm (`f700e93`, default off) — KLD arm in flight | running |
+
+Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall **3,993.634 ms = 4,103 t/s**.
