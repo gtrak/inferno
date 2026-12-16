@@ -68,6 +68,11 @@ constexpr size_t kSingleLayoutShared =
     hs_tokens * (hm_tile_k + hs_pad) * sizeof(uint16_t) +
     hs_tokens * (kLowrank + hs_pad) * sizeof(uint16_t);
 
+// `ew_hyper_mma_single_fused_bf16`'s request is the layout block's: its
+// injection running sum lives in the `injection` output, so no shared is added
+// (a second buffer would break the 2-block occupancy bound of 50,176 B).
+constexpr size_t kSingleFusedShared = kSingleLayoutShared;
+
 // The pad both arms use, and the reason it is eight: a `STS.128` and a 16 B
 // shared load need a 16 B boundary, and 4 bf16 is 8 B, so the stride step is
 // eight bf16 (16 B). `hm_slab_stride` is `hm_tile_k + 8` for the same reason.
@@ -88,6 +93,10 @@ float *g_mixed_ref = nullptr;
 float *g_mixed_out = nullptr;
 float *g_inject_ref = nullptr;
 float *g_inject_out = nullptr;
+// The fused arm's outputs, kept host-side so the prefetch arm can be checked
+// byte against them (the prefetch moves loads only).
+std::vector<float> g_fused_mixed_keep;
+std::vector<float> g_fused_inject_keep;
 
 void check(cudaError_t status, const char *what, int line) {
     if (status != cudaSuccess) {
@@ -98,6 +107,42 @@ void check(cudaError_t status, const char *what, int line) {
 }
 
 #define CHECK(call) check((call), #call, __LINE__)
+
+void keep_fused_outputs() {
+    g_fused_mixed_keep.resize(static_cast<size_t>(kTokens) * kHidden);
+    g_fused_inject_keep.resize(static_cast<size_t>(kTokens) * kStreams);
+    CHECK(cudaMemcpy(g_fused_mixed_keep.data(), g_mixed_out,
+                     g_fused_mixed_keep.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(g_fused_inject_keep.data(), g_inject_out,
+                     g_fused_inject_keep.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+}
+
+void compare_against_fused(const char *label) {
+    std::vector<float> mixed(g_fused_mixed_keep.size());
+    std::vector<float> inject(g_fused_inject_keep.size());
+    CHECK(cudaMemcpy(mixed.data(), g_mixed_out, mixed.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(inject.data(), g_inject_out,
+                     inject.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    size_t mixed_differ = 0;
+    size_t inject_differ = 0;
+    for (size_t i = 0; i < mixed.size(); ++i) {
+        if (std::memcmp(&mixed[i], &g_fused_mixed_keep[i], sizeof(float)) !=
+            0) {
+            mixed_differ += 1;
+        }
+    }
+    for (size_t i = 0; i < inject.size(); ++i) {
+        if (std::memcmp(&inject[i], &g_fused_inject_keep[i], sizeof(float)) !=
+            0) {
+            inject_differ += 1;
+        }
+    }
+    std::printf("%-26s vs fused: mixed %zu differ, inject %zu differ\n", label,
+                mixed_differ, inject_differ);
+}
 
 uint32_t next(uint32_t *state) {
     uint32_t x = *state;
@@ -1032,6 +1077,67 @@ int main(int argc, char **argv) {
                     "ew_hyper_mma_single_layout_bf16", kSingleLayoutShared,
                     blocks_per_sm, ms, kLaunchFlops / (ms * 1e9),
                     compared.differ, compared.worst, compared.inject_differ);
+    }
+
+    // The fused-read arm (`INFERNO_HYPER_READ_FUSED=1`): the scale pass folded
+    // into the `down` staging loop. A reassociation, so it reports its own
+    // differing values against the reference rather than claiming identity.
+    {
+        CHECK(cudaFuncSetAttribute(ew_hyper_mma_single_fused_bf16,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSingleFusedShared)));
+        int blocks_per_sm = 0;
+        CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, ew_hyper_mma_single_fused_bf16, ew_threads,
+            static_cast<int>(kSingleFusedShared)));
+        auto launch = [&] {
+            ew_hyper_mma_single_fused_bf16<<<blocks, ew_threads,
+                                             kSingleFusedShared>>>(
+                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
+                g_inject_out, kTokens, kHidden, kStreams, kLowrank, kEps);
+        };
+        CHECK(cudaMemset(g_mixed_out, 0, sizeof(float) * kTokens * kHidden));
+        CHECK(cudaMemset(g_inject_out, 0, sizeof(float) * kTokens * kStreams));
+        launch();
+        CHECK(cudaDeviceSynchronize());
+        const Compare compared = compare_outputs(g_mixed_ref, g_mixed_out);
+        const double ms = time_launches(launch, iterations);
+        std::printf("%-26s shared %6zu B  %d blk/SM  %8.3f ms  %6.2f TF  "
+                    "mixed %zu differ (worst %.3g)  inject %zu differ\n",
+                    "ew_hyper_mma_single_fused_bf16", kSingleFusedShared,
+                    blocks_per_sm, ms, kLaunchFlops / (ms * 1e9), compared.differ,
+                    compared.worst, compared.inject_differ);
+        keep_fused_outputs();
+    }
+
+    // The fused-read block with `hs_up`'s epilogue loads prefetched at the top
+    // of each window (byte-identical to the fused arm above).
+    {
+        CHECK(cudaFuncSetAttribute(ew_hyper_mma_single_fused_pf_bf16,
+                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(kSingleFusedShared)));
+        int blocks_per_sm = 0;
+        CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, ew_hyper_mma_single_fused_pf_bf16, ew_threads,
+            static_cast<int>(kSingleFusedShared)));
+        auto launch = [&] {
+            ew_hyper_mma_single_fused_pf_bf16<<<blocks, ew_threads,
+                                                kSingleFusedShared>>>(
+                g_input, g_norm, g_down, g_up, g_inject, g_mixed_out,
+                g_inject_out, kTokens, kHidden, kStreams, kLowrank, kEps);
+        };
+        CHECK(cudaMemset(g_mixed_out, 0, sizeof(float) * kTokens * kHidden));
+        CHECK(cudaMemset(g_inject_out, 0, sizeof(float) * kTokens * kStreams));
+        launch();
+        CHECK(cudaDeviceSynchronize());
+        const Compare compared = compare_outputs(g_mixed_ref, g_mixed_out);
+        const double ms = time_launches(launch, iterations);
+        std::printf("%-26s shared %6zu B  %d blk/SM  %8.3f ms  %6.2f TF  "
+                    "mixed %zu differ (worst %.3g)  inject %zu differ\n",
+                    "ew_hyper_mma_single_fused_pf_bf16", kSingleFusedShared,
+                    blocks_per_sm, ms, kLaunchFlops / (ms * 1e9), compared.differ,
+                    compared.worst, compared.inject_differ);
+        compare_against_fused("ew_hyper_mma_single_fused_pf_bf16");
     }
 
     run_arm<0, 0, 0>("base (same block)", iterations);
