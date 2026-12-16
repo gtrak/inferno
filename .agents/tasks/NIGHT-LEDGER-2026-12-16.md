@@ -76,3 +76,17 @@ compute, or ~17 % off rank 0 alone.
   `ple_project_bf16_block` 213, `moe_grouped_gemm_inplace` 174, `gemv_q8_rows_mma32_batched_f32x`
   171. The `route readback` line in that instrument is host-wait (the device is busy 97 % of rank
   0's forward; SM util 69.65 % of the whole wall window = 2,835 ms gpu busy) — not a win.
+
+- 04:13 — **merged + walled: attention `2115860` + hyper `bcd918d`** (main tree merges `14fc431`,
+  `ecffc5a`; `cargo build --release` at 04:12). `tools/longwall.sh attn-hyper` (6 samples, 12 warmup,
+  load 1.56 at start, 16k chunk, walk 2,048, split 14/12/10/12):
+  **3,993.634 ms = 4,103 t/s** (p10 3,992.417 / p90 3,998.195) — **−76.6 ms** vs the 4,070.265 ms
+  baseline. Per-rank compute 2,899.9 / 2,608.9 / 2,398.9 / 2,630.4 (Σ 10,538.1, was 10,755.5).
+  Attention was predicted ≈ −50 ms; hyper read's conflict-free slab store is the rest (~−25 ms).
+  vs basalt: 1.043× their 3,934 avg, 0.860× steady (4,767), 0.746× tail (5,500).
+- 04:10 — L5 hyper read note (`3c2eea2`): ncu names the term — the block reads the same 84 MB
+  activation from global **four times** (1.282 GB of load sectors), long_scoreboard 29 %, MIO
+  throttle 24.4 %; fusing the four reads is a reassociation (KLD arm). The byte-identical cut landed:
+  staged-slab `STS.128` was 2-way conflicted (6.70 M of 14.59 M store wavefronts), row permutation
+  + two warps a stream in the injection dot → conflicts 6.70 M → 0.21 M, bench 1.787 → 1.703 ms =
+  **1.050×**, 0 values differ.
