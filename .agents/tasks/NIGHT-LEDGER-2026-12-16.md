@@ -556,3 +556,19 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   `blocked`, `=blocked_col` the arm — the parent flips after a wall arm).
 - All three 21:00 lanes (GDN col, pipeline `d913c8ea`, routed `9d28157c`) hit their 60-min timeout
   during the lock queue and were resumed (rule 1): pipeline `4715dcff`, routed `94069d7a`, GDN `adf998c5`.
+
+## 23:05 — depth-2 hop overlap: −91.6 ms at same reserve, but bit-exactness FAILS at depth 2
+
+- **hop2 (depth 2, `INFERNO_VRAM_RESERVE_MIB=128`) longwall: 3,744.956 ms = 4,375 t/s** (p10
+  3,737.838 / p90 3,748.522); **hop1 same-reserve control: 3,836.516 ms = 4,271 t/s** (p10
+  3,828.951 / p90 3,840.602) → **depth 2 gains −91.6 ms** (vs the 3,813.750 baseline at reserve 0).
+  The 80 MiB hop ring + reserve 128 pushes the pool ask into the tier reserve at reserve 0
+  (rank 0 left 76 KB short of the 2 MiB mapping reserve) — pre-existing cliff, recorded.
+- **`real_layer_split` control: depth 1 PASSES** (rank-3 top-1 248046 = replica, test ok, 210 s);
+  **depth 2 FAILS** (rank-3 top-1 248045 vs 248046) → a real correctness bug in the depth-2
+  overlap path (not pre-existing). Lane `4715dcff` resumed (`fd7e526c`) to debug it; default depth
+  stays 1 until it passes.
+- Merged + rebuilt main: hyper ldmatrix/L2 prefetch (`7cdb49f`), routed `tile_n=32` (`ba0263c`),
+  GDN `blocked_col` as default (`1ee90f6`, digest **`9d89cb410d9a9f00`**, verified ×2 on the merged
+  tree), and the I-076 band fix (`5fc7123`: tile_n 32 made the in-place gate/up path 1.2229× the
+  fragment reference, above the test's old 1.03 ceiling; bit-identity unchanged).
