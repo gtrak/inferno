@@ -258,3 +258,27 @@ Read this before dispatching or executing work.
     HEAD (`git -C <slot> reset --hard <HEAD> && git -C <slot> clean -fd`) and clear its caches (rule 42)
     before a new lane takes it. Commit green steps in the slot immediately — the slot survives the
     lane, but only committed work is cheap to carry.
+
+44. **No incremental hill-climbing until a component is within ~10 % of its target — spend the GPU on swings (operator, 2026-12-16).**
+    The failure this rule exists to stop: after the shape was set, four "kernel component" lanes each
+    returned a byte-identical 1.03–1.06× bench win (a shared stride, a copy form, a batched load, a
+    small-kernel rewrite) — hours of four-card GPU queue time — and the wall moved 3,968.8 → 3,938.7 ms
+    (−0.8 %). Meanwhile the terms that *are* the gap (GDN's Q8_1 fold and serial solve, hyper's two
+    activation reads, MoE's weight re-read) sat untouched, because each needs a KLD arm.
+    * **Price before an arm.** Write the predicted wall change: `term_Σ × (1 − 1/ratio)` times the
+      wall leverage (a cut on the max rank's band pays ≈ 1:1, any other rank ≈ 1/8 until it becomes
+      the max). If it cannot plausibly move the wall by ≥ ~10 % of the remaining gap to the target
+      (or < ~50 ms at this scale), it is a hill-climb and is not dispatched — however clean the
+      1.05× bench looks.
+    * **Hill-climbing is the endgame.** 1.03–1.06× per kernel, stride/pad tweaks, launch counts and
+      tile knobs are right only once the component is within ~10 % of the target rate; then they
+      close the last few percent. A component at 1.76× (GDN) needs a swing; one at 1.12× (PLE) may be
+      hill-climbed.
+    * **Swings are** a different algorithmic formulation (a blocked / tensor-core solve), a scale or
+      weight-format change that deletes the dominant instruction (coarser block scales, fold-free),
+      a precision budget spent per layer instead of globally, a different unit of decision, a
+      mechanism the competitor's config cannot express. Each is priced *before* the build — term
+      share × achievable ratio → predicted wall delta, plus its KLD cost against the measured margin
+      — and is a KLD arm by default (rule 20).
+    * **If no swing exists at a component, say so** in the ledger with the term accounting and stop;
+      do not fill the gap with 1 % arms.
