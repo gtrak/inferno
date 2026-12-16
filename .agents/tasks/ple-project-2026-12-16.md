@@ -57,8 +57,18 @@ Bench: `tools/bench/ple_project_shape.cu` shape — 16 × 1,024-token tiles, key
 | + row-tile-fastest grid | 189.786 (min 189.493) | 1.133× |
 | + unpredicated staging for a full tile (shipped) | **175.466** (min 175.266) | **1.226×** |
 
+Reproducible from the tree bench, which now carries an arm for the engine's own
+kernel (`engine block 32x32`, plus the previous body as `pipe 32x32 k128 xw`):
+
+| tree bench arm | ms | TFLOPS | vs previous body |
+|---|---:|---:|---:|
+| `pipe 32x32 k128 xw` (the previous shipped body) | 215.795 | 4.976 | 1.000× |
+| `engine block 32x32` (shipped) | **176.106** | 6.097 | **1.225×** |
+| `32x32 ablate acc` (staging loaded once) | 131.761 | 8.149 | staging is 84 ms of it |
+
 All three produce byte-identical output: 52,428,800 bytes (`cmp`) over the key and
-value buffers of one 1,024-row tile.
+value buffers of one 1,024-row tile, and the tree bench's own `check_bits` passes for
+the engine arm against the per-column form.
 
 Engine check: `INFERNO_MODEL_DIR=… INFERNO_SHARD_LOAD=1 INFERNO_DET_RUNS=2 cargo test
 --release --test real_determinism -- --nocapture` → `ROW-DIGEST 58d29f013e3f87df` twice
