@@ -510,3 +510,25 @@ re-read) sat untouched.
     registers, no shuffles / no per-row shared round-trip / no syncwarp, ~10× fewer warp
     instructions; predicted 1.15–1.20× on the scan, ~30–38 ms wall) behind a flag, bench then KLD
     gate (4-chunk, then 100 chunks T=512 vs control 0.05425).
+
+## 21:35 — the quality-budget ledger answers the GDN buyback question: **no**
+
+Lane `538478e5` (slot-19) — `.agents/tasks/quality-budget-2026-12-16.md`, `38248af`, merged `043cd25`.
+- **Instrument floor 0.02017** (`qualitygate --self`, base vs itself) — 37 % of the 0.054 headline,
+  carried by basalt's 0.05568 too; checkpoint weight formats (NVFP4 experts, Q8_0 dense, PLE FP8)
+  ≈0.033 above it; **our whole arithmetic axis ≈0.001–0.002**. Shipped T=66 confirmed **0.05482**.
+- Format axis: BF16 dense +0.00022 (basalt's paired DQ8 dense-vs-BF16 is −0.0014); dense E4M3 probe
+  +0.01805; PLE/experts have no higher-precision source on disk; KV bf16 (basalt's int8/fp16 are
+  lossless). None of it reaches 0.009.
+- Arithmetic axis: our shipped choices are already on the better side — fused hyper −0.00080 & −44 ms;
+  blocked GDN solve −0.00054 & −81 ms; router bf16 −0.00042 & −99 ms; dense int8 MMA / dense HMMA /
+  indexer tensor = 0.00000; GDN FFMA −0.00087 in variance & 1.8× slower.
+- **Only buybacks left**: expert bf16 −0.00028 for +823 ms; hyper two-term layers 6–47 ~−0.0002–0.0003
+  for ~+300 ms → ~0.0005 KLD at +600–1,100 ms — **18× short of 0.00895 and 5–10× the 110 ms gain**.
+  Basalt's own "all roundings off" arm is 0.05308 (only 0.0012–0.0017 below us). **Verdict: no** —
+  ≥0.009 KLD buyback is not available at any wall price; the fold-free gain stays unaffordable.
+- Extra finding: the merged `INFERNO_DENSE_INT8_FOLDFREE` flag is broken on HEAD (probe KLD 10.68) —
+  `a8f2abc`'s QSA `q_proj` head-group kernel has no fold-free branch; the recorded +0.00895 stands
+  for the `c9aac4e` tree.
+- Consequence (operator's alternative): the faster-GDN-without-quality-trade route is the live one —
+  slot-15's one-thread-per-column diagonal solve (term 5.071 ms = 1.259× on the scan).
