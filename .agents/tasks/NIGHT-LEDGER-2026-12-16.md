@@ -411,3 +411,13 @@ re-read) sat untouched.
   **Swing 2 approved and under way (slot-15)**: a blocked/recursive tensor-core solve — 16-row
   blocks, `U_{b,<b} v_{<b}` on the tensor pipe, diagonal 16×16 solve still serial → 4× fewer serial
   steps — a KLD arm (4-chunk T=512 probe then 100 chunks; margin 0.00073 at T=66).
+
+- 17:12 — **GDN projections swing (blocked fold) REFUTED by bench** (`90c5815` + note `e717294`,
+  merged `09662e6`). A coarser shared block scale (one int8 scale per B elements, B = 64/128/256)
+  benchmarks **0.79–0.92×** — slower than the shipped B=32 (4.730 ms control): an intermediate B
+  needs both the int32 and the f32 accumulators live across the fold group, keeping the 72-register
+  wall and spilling 40–88 B at the 7-block bound. Only fold-free (3.728 ms = 1.268×) is faster,
+  and it is the +0.00895 KLD route (dead); the E4M3 alternative is already answered (KLD 0.06815 vs
+  0.05457). So **the GDN projections' fold is the price of the scale precision — excluded for
+  quality**, and the projection family stands at 1.73× (49.3 % of it is the fold-capped tile).
+  Kernels committed unreachable from any launcher, no default flipped.
