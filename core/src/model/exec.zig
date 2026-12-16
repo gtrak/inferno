@@ -3892,7 +3892,34 @@ pub const Model = struct {
             try bf16MatrixOf(inject_weight),
             tokens,
             mixed,
+            try self.hyperSingleForLayer(layer.index),
         );
+    }
+
+    /// Whether a layer's hyper-connection read runs the one-term block.
+    ///
+    /// `INFERNO_HYPER_SINGLE` is the global arm (`0`/`off`/`false` = the two-term
+    /// kernel everywhere; unset or `1`/`on`/`true` = the shipped one-term
+    /// block). Its KLD price is paid per layer read (0.00066 across the 96 reads
+    /// measured in `PLAN-quality-perf-2026-12-16` §2) and its wall saving per
+    /// launch, so `INFERNO_HYPER_SINGLE_TWO_TERM` is a comma-separated list of
+    /// layer indices (0..47) that keep the two-term kernel on both reads of the
+    /// layer — the per-layer allocation the quality margin is bought with.
+    /// `index == null` is the final mixer, which is not a layer.
+    fn hyperSingleForLayer(self: *Model, index: ?u32) !bool {
+        _ = self;
+        const value = std.posix.getenv("INFERNO_HYPER_SINGLE") orelse "";
+        if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off") or
+            std.mem.eql(u8, value, "false")) return false;
+        const layer_index = index orelse return true;
+        const list = std.posix.getenv("INFERNO_HYPER_SINGLE_TWO_TERM") orelse
+            return true;
+        var it = std.mem.tokenizeAny(u8, list, ", ");
+        while (it.next()) |token| {
+            const listed = std.fmt.parseInt(u32, token, 10) catch continue;
+            if (listed == layer_index) return false;
+        }
+        return true;
     }
 
     /// One bf16 hyper-connection launch over `x` into `mixed`.
@@ -3907,6 +3934,7 @@ pub const Model = struct {
         inject_weights: ?Bf16Matrix,
         tokens: u32,
         mixed: *const cuda_context.DeviceBuffer,
+        single: bool,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
@@ -3986,12 +4014,13 @@ pub const Model = struct {
                 elementwise.hyperMmaPreferred(shape) and
                 elementwise.hyperMmaFits(shape))
             {
-                try elementwise.launchHyperMixMma(
+                try elementwise.launchHyperMixMmaForm(
                     &self.elementwise_kernels,
                     self.ple.stream.handle,
                     tensors,
                     shape,
                     self.config.rms_norm_eps,
+                    single,
                 );
             } else if (hyperFormSetting() != .tiled and
                 elementwise.hyperGemmFits(shape))
@@ -4103,6 +4132,7 @@ pub const Model = struct {
                 null,
                 tokens,
                 &self.state.mixed,
+                try self.hyperSingleForLayer(null),
             ),
             .fixture => {
                 assert(self.fixture().mixer.inject == null);

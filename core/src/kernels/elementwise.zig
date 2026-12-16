@@ -1512,6 +1512,30 @@ pub fn launchHyperMixMma(
     shape: HyperShape,
     epsilon: f32,
 ) kernel.KernelError!void {
+    return launchHyperMixMmaForm(
+        kernels,
+        stream,
+        tensors,
+        shape,
+        epsilon,
+        try hyperMmaSingleEnabled(),
+    );
+}
+
+/// `launchHyperMixMma` with the one-term/two-term choice already made by the
+/// caller, so a caller that owns a per-layer precision budget can keep the
+/// two-term kernel on the layers where the KLD margin is cheapest
+/// (`INFERNO_HYPER_SINGLE_TWO_TERM` in `model/exec.zig`). `single == true` is
+/// the shipped one-term block (`ew_hyper_mma_single_bf16` or its layout form);
+/// `false` is the two-term kernel.
+pub fn launchHyperMixMmaForm(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    single: bool,
+) kernel.KernelError!void {
     tensors.check();
     shape.check();
     assert(tensors.weights == .bf16);
@@ -1520,7 +1544,7 @@ pub fn launchHyperMixMma(
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
     assert(arguments.len == 12);
-    if (try hyperMmaSingleEnabled()) {
+    if (single) {
         try launchHyperMixMmaSingle(
             kernels,
             stream,
