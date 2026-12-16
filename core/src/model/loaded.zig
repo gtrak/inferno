@@ -3424,7 +3424,7 @@ pub const Model = struct {
                 } };
             },
             .q8 => blk: {
-                const blocks = rows * (tensor.cols / dense_int8.block_elements);
+                const blocks = rows * dense_int8.blocksPerRow(tensor.cols);
                 const scales = blocks * @sizeOf(f32);
                 if (tensor.view.bytes != codes + scales) {
                     return BindError.WrongShape;
@@ -12378,7 +12378,7 @@ fn q8ViewOf(
     } else {
         assert(rows <= std.math.maxInt(u32));
     }
-    const blocks: u64 = cols / dense_int8.block_elements;
+    const blocks: u64 = dense_int8.blocksPerRow(cols);
     const codes = rows * cols;
     const scales = rows * blocks * @sizeOf(f32);
     if (extent.slot_bytes != codes + scales) {

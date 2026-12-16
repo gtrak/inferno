@@ -129,7 +129,7 @@ pub fn q8PlaneCodesBytes(shape: Shape, rows: u32) u64 {
 pub fn q8PlaneScaleBytes(shape: Shape, rows: u32) u64 {
     assert(shape.k % dense_int8.block_elements == 0);
     assert(rows > 0);
-    return @as(u64, rows) * (shape.k / dense_int8.block_elements) * f32_bytes;
+    return @as(u64, rows) * dense_int8.blocksPerRow(shape.k) * f32_bytes;
 }
 
 /// Threads per block of the HMMA tile (`fp8_hmma_threads` in `kernels/gemv.cu`):
@@ -276,15 +276,16 @@ pub const Shape = struct {
         return total;
     }
 
-    /// Bytes of int8 weights with one FP32 scale per 32 contracted elements:
-    /// the layout `weights/dense_int8.zig` produces for a whitelisted dense
-    /// tensor.
+    /// Bytes of int8 weights with one FP32 scale per **scale group** - one per
+    /// 32 contracted elements in the shipped layout, one per output row when
+    /// `dense_int8.foldfreeEnabled`. It is the layout `weights/dense_int8.zig`
+    /// produces for a whitelisted dense tensor.
     pub fn q8RowsBytes(shape: Shape) u64 {
         assert(shape.n > 0);
         assert(shape.k > 0);
         assert(shape.k % dense_int8.block_elements == 0);
 
-        const blocks = shape.k / dense_int8.block_elements;
+        const blocks = dense_int8.blocksPerRow(shape.k);
         return @as(u64, shape.n) * shape.k + @as(u64, shape.n) * blocks * f32_bytes;
     }
 
@@ -352,6 +353,16 @@ pub const Kernels = struct {
     /// a time. Byte-identical products; 0.56x the L2 read traffic.
     q8_rows_mma32_batched_f32x: kernel.Function,
     q8_rows_mma32_batched: kernel.Function,
+    /// The **fold-free** arm: one int32 accumulator over the whole `k` and one
+    /// scale multiply at the end, over the per-row layout
+    /// (`dense_int8.foldfreeEnabled`). It changes the dense weights' arithmetic
+    /// and owes a KLD arm; `INFERNO_DENSE_INT8_FOLDFREE` is the switch.
+    q8_rows_foldfree_batched_f32x: kernel.Function,
+    q8_rows_foldfree_batched: kernel.Function,
+    /// The per-row activation quantisers those two tiles' plane comes from: one
+    /// FP32 scale a row instead of one a 32-element block.
+    q8_quantize_rows_foldfree_bf16: kernel.Function,
+    q8_quantize_rows_foldfree_f32: kernel.Function,
     q8_quantize_rows_bf16: kernel.Function,
     q8_quantize_rows_f32: kernel.Function,
     bf16: kernel.Function,
@@ -404,6 +415,10 @@ pub const Kernels = struct {
             .q8_rows_mma32_staged = try module.function("gemv_q8_rows_mma32_staged"),
             .q8_rows_mma32_batched_f32x = try module.function("gemv_q8_rows_mma32_batched_f32x"),
             .q8_rows_mma32_batched = try module.function("gemv_q8_rows_mma32_batched"),
+            .q8_rows_foldfree_batched_f32x = try module.function("gemv_q8_rows_foldfree_batched_f32x"),
+            .q8_rows_foldfree_batched = try module.function("gemv_q8_rows_foldfree_batched"),
+            .q8_quantize_rows_foldfree_bf16 = try module.function("gemv_q8_quantize_rows_foldfree_bf16"),
+            .q8_quantize_rows_foldfree_f32 = try module.function("gemv_q8_quantize_rows_foldfree_f32"),
             .q8_quantize_rows_bf16 = try module.function("gemv_q8_quantize_rows_bf16"),
             .q8_quantize_rows_f32 = try module.function("gemv_q8_quantize_rows_f32"),
             .bf16 = try module.function("gemv_bf16"),
@@ -1758,7 +1773,7 @@ fn checkQ8RowsBuffers(
     assert(x.pointer % vector_alignment == 0);
     assert(weight.bytes >= @as(u64, shape.n) * shape.k);
     assert(block_scale.bytes >=
-        @as(u64, shape.n) * (shape.k / dense_int8.block_elements) * f32_bytes);
+        @as(u64, shape.n) * dense_int8.blocksPerRow(shape.k) * f32_bytes);
     assert(x.bytes >= @as(u64, rows) * shape.k * activation_bytes);
 }
 
@@ -2235,7 +2250,13 @@ pub fn launchGemvQ8RowsMmaStagedF32x(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    // **Any row count, not a whole tile of them.** The tile masks a partial one
+    // (`rows_live` stages zeros past `m`, the epilogue writes only `token < m`),
+    // and the fold-free head arm calls this with `logits_rows` rows (50) - below
+    // the 64-row tile. The shipped selector still only reaches this at 64 or
+    // more (`launchQ8F32x`'s predicate), so relaxing the contract moves no
+    // shipped launch.
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(shape.k % q8_mma_stage_k == 0);
     // The plane is `[rows][k]` int8 and `[rows][k / 32]` f32, which is
@@ -2272,6 +2293,29 @@ pub fn launchGemvQ8RowsMmaStagedF32x(
         @ptrCast(&first_arg),
     };
     assert(parameters.len == 12);
+
+    // The **fold-free** arm first, and one branch ahead of the instruction-width
+    // selector: it is not a width, it is a different scale layout and a
+    // different arithmetic (one int32 accumulator over the whole `k`), so a
+    // `int8x16` rung must not be able to route around it into a tile that would
+    // read the per-row scales as per-block ones.
+    if (dense_int8.foldfreeEnabled()) {
+        try launchGemvQ8RowsFoldfreeBatchedF32x(
+            kernels,
+            stream,
+            weight,
+            block_scale,
+            plane_codes,
+            plane_scales,
+            y,
+            y_rows,
+            y_row_stride,
+            y_first,
+            shape,
+            rows,
+        );
+        return;
+    }
 
     // The K-32 selector, one branch ahead of the launch it changes. Both arms
     // have passed the same contract above, so this is a choice of instruction
@@ -2374,6 +2418,87 @@ pub fn launchGemvQ8RowsMma32StagedF32x(
     );
 }
 
+/// Launches `gemv_q8_rows_foldfree_batched_f32x`: `launchGemvQ8RowsMma32StagedF32x`'s
+/// argument list over the **per-row** scale layout - one FP32 weight scale an
+/// output row and one an activation row - with an int32 accumulator over the
+/// whole contraction and one fold at the end.
+///
+/// It is reached exactly when `dense_int8.foldfreeEnabled`, and the layout, the
+/// plane quantiser and this tile are one decision: the tile reads
+/// `w_scale[row]` and `plane_scale[token]`, which is only the pointer's meaning
+/// when the load wrote one scale a row.
+///
+/// The int32 accumulator does not saturate: the deepest dense contraction is
+/// 6,144 elements, so `|acc| <= 6,144 * 127 * 127 = 9.9e7` against an int32's
+/// 2.1e9. Asserted here so a shape that could saturate is refused rather than
+/// silently clipped (`satfinite`).
+///
+/// **`rows` may be any count, not a tile of them.** The `lm_head` band is
+/// `forward_arena.logits_rows` (50) rows - below the 64-row tile - and the tile
+/// masks a partial one: `rows_live` stages zeros past `m` and the epilogue
+/// writes only `token < m`. The shipped FFMA head has no tile at all, which is
+/// why that path never needed to say so.
+fn launchGemvQ8RowsFoldfreeBatchedF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    y_first: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(rows > 0);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    assert(@as(u64, shape.k) * 127 * 127 < 2_147_483_648);
+    assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
+    assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, .f32);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var first_arg: c_int = @intCast(y_first);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+        @ptrCast(&first_arg),
+    };
+    assert(parameters.len == 12);
+
+    try kernels.q8_rows_foldfree_batched_f32x.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
 /// Launches `gemv_q8_quantize_rows_bf16`: one `Q8_1` plane from a BF16 activation
 /// plane, row by row. The same schedule as `int8_mma.launchQuantizeRows`, over
 /// the dtype the GDN projections hold.
@@ -2390,9 +2515,10 @@ pub fn launchQ8QuantizeRowsBf16(
     rows: u32,
 ) kernel.KernelError!void {
     assert(rows > 0);
-    assert(columns % (dense_int8.block_elements * q8_quantize_warps) == 0);
     assert(source.bytes >= @as(u64, rows) * columns * bf16_bytes);
     assert(values.bytes >= @as(u64, rows) * columns);
+    assert(scales.bytes >=
+        @as(u64, rows) * dense_int8.blocksPerRow(columns) * f32_bytes);
 
     var source_arg = source.pointer;
     var values_arg = values.pointer;
@@ -2408,6 +2534,19 @@ pub fn launchQ8QuantizeRowsBf16(
     };
     assert(parameters.len == 5);
 
+    if (dense_int8.foldfreeEnabled()) {
+        // One block a row, the amax reduced over the whole row by the block's
+        // four warps: the plane `gemv_q8_rows_foldfree_batched` reads.
+        try kernels.q8_quantize_rows_foldfree_bf16.launch(
+            .{ rows, 1, 1 },
+            .{ q8_quantize_threads, 1, 1 },
+            0,
+            stream.handle,
+            parameters[0..],
+        );
+        return;
+    }
+    assert(columns % (dense_int8.block_elements * q8_quantize_warps) == 0);
     try kernels.q8_quantize_rows_bf16.launch(
         .{ gridRows(rows * (columns / dense_int8.block_elements), q8_quantize_warps), 1, 1 },
         .{ q8_quantize_threads, 1, 1 },
@@ -2437,14 +2576,14 @@ pub fn launchQ8QuantizeRowsF32(
     rows: u32,
 ) kernel.KernelError!void {
     assert(rows > 0);
-    assert(columns % (dense_int8.block_elements * q8_quantize_warps) == 0);
     assert(source.bytes >= @as(u64, rows) * columns * f32_bytes);
     assert(values.bytes >= @as(u64, rows) * columns);
-    // **One f32 scale per `dense_int8.block_elements`**, the projection the tile
-    // folds after its int32 accumulator. A view sized for the expert path's
+    // **One f32 scale per scale group**, the projection the tile folds after
+    // its int32 accumulator: `dense_int8.block_elements` (32) in the shipped
+    // layout, the whole row when fold-free. A view sized for the expert path's
     // 16-wide grid is short by half and trips here, which is the whole point.
     assert(scales.bytes >=
-        @as(u64, rows) * (columns / dense_int8.block_elements) * f32_bytes);
+        @as(u64, rows) * dense_int8.blocksPerRow(columns) * f32_bytes);
 
     var source_arg = source.pointer;
     var values_arg = values.pointer;
@@ -2460,6 +2599,17 @@ pub fn launchQ8QuantizeRowsF32(
     };
     assert(parameters.len == 5);
 
+    if (dense_int8.foldfreeEnabled()) {
+        try kernels.q8_quantize_rows_foldfree_f32.launch(
+            .{ rows, 1, 1 },
+            .{ q8_quantize_threads, 1, 1 },
+            0,
+            stream.handle,
+            parameters[0..],
+        );
+        return;
+    }
+    assert(columns % (dense_int8.block_elements * q8_quantize_warps) == 0);
     try kernels.q8_quantize_rows_f32.launch(
         .{ gridRows(rows * (columns / dense_int8.block_elements), q8_quantize_warps), 1, 1 },
         .{ q8_quantize_threads, 1, 1 },
@@ -2486,7 +2636,9 @@ pub fn launchGemvQ8RowsMmaStaged(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    // The row-count contract is `launchGemvQ8RowsMmaStagedF32x`'s: the tile masks
+    // a partial one and the shipped selector only reaches this at 64 or more.
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
     assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
@@ -2518,6 +2670,26 @@ pub fn launchGemvQ8RowsMmaStaged(
     };
     assert(parameters.len == 11);
 
+    // The fold-free arm, one branch ahead of the instruction-width selector for
+    // the reason `launchGemvQ8RowsMmaStagedF32x` records: the layout, not the
+    // width, is what this flag changes.
+    if (dense_int8.foldfreeEnabled()) {
+        try launchGemvQ8RowsFoldfreeBatched(
+            kernels,
+            stream,
+            weight,
+            block_scale,
+            plane_codes,
+            plane_scales,
+            y,
+            y_rows,
+            y_row_stride,
+            shape,
+            rows,
+        );
+        return;
+    }
+
     if (try denseMmaSetting() == .k32) {
         try launchGemvQ8RowsMma32Staged(
             kernels,
@@ -2536,6 +2708,66 @@ pub fn launchGemvQ8RowsMmaStaged(
     }
 
     try kernels.q8_rows_mma_staged.launch(
+        .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
+        .{ q8_mma_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_rows_foldfree_batched`: `launchGemvQ8RowsFoldfreeBatchedF32x`'s
+/// sibling argument for argument, into BF16 products - the GDN projections' form.
+fn launchGemvQ8RowsFoldfreeBatched(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    row_scale: *const cuda_context.DeviceBuffer,
+    plane_codes: *const cuda_context.DeviceBuffer,
+    plane_scales: *const cuda_context.DeviceBuffer,
+    y: *const cuda_context.DeviceBuffer,
+    y_rows: ?cuda_context.DeviceBuffer,
+    y_row_stride: u32,
+    shape: Shape,
+    rows: u32,
+) kernel.KernelError!void {
+    assert(rows > 0);
+    assert(shape.n % q8_mma_rows == 0);
+    assert(shape.k % q8_mma_stage_k == 0);
+    assert(@as(u64, shape.k) * 127 * 127 < 2_147_483_648);
+    assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
+    assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
+    assert(weight.bytes >= @as(u64, shape.n) * shape.k);
+    assert(row_scale.bytes >= @as(u64, shape.n) * f32_bytes);
+    checkQ8OutExtent(y, y_rows, y_row_stride, 0, shape, rows, .bf16);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = row_scale.pointer;
+    var plane_arg = plane_codes.pointer;
+    var plane_scale_arg = plane_scales.pointer;
+    var y_arg = y.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var rows_arg: c_int = @intCast(rows);
+    var x_rows_arg: u64 = 0;
+    var y_rows_arg: u64 = if (y_rows) |table| table.pointer else 0;
+    var stride_arg: c_int = @intCast(y_row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&plane_arg),
+        @ptrCast(&plane_scale_arg),
+        @ptrCast(&y_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&x_rows_arg),
+        @ptrCast(&y_rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 11);
+
+    try kernels.q8_rows_foldfree_batched.launch(
         .{ gridRows(shape.n, q8_mma_rows), gridRows(rows, q8_mma_tokens), 1 },
         .{ q8_mma_threads, 1, 1 },
         0,
@@ -4564,10 +4796,14 @@ fn prepareQ8(
     var squares: f64 = 0.0;
     for (0..shape.n) |row| {
         const blocks: usize = converted.blocks;
+        // The bound is the scale group's half step: `block_elements` wide in the
+        // shipped layout, the whole row when the fold-free layout is on, and
+        // `prepareQ8` reads it from the same answer the quantiser wrote.
+        const group: usize = dense_int8.groupElements(shape.k);
         for (0..shape.k) |column| {
             const index = row * @as(usize, shape.k) + column;
             row_values[column] = restore[index];
-            const scale = converted.scales[row * blocks + column / dense_int8.block_elements];
+            const scale = converted.scales[row * blocks + column / group];
             const bound = dense_int8.elementBound(scale);
             const error_absolute = @abs(restore[index] - original[index]);
             conversion.worst_ratio = @max(conversion.worst_ratio, error_absolute / bound);
@@ -5689,6 +5925,298 @@ test "the K-32 int8 tile is bit-identical to the K-16 one" {
     try checkQ8Mma32StagedAgree(&harness, .{ .n = 640, .k = 2560 }, q8_mma_tokens);
     try checkQ8Mma32StagedAgree(&harness, .{ .n = 2560, .k = 640 }, q8_mma_tokens + 7);
     try checkQ8Mma32StagedAgree(&harness, .{ .n = q8_mma_rows, .k = 6144 }, q8_mma_tokens + 5);
+}
+
+/// The **fold-free** tile's reference: one int32 accumulator over the whole row
+/// of codes and one fold, `q * (weight_row_scale * activation_row_scale)`,
+/// where `dotQ8MmaRow` folds once per 32-element block. The factor order is the
+/// kernel's, so the comparison is an identity and not a bound.
+fn dotQ8FoldfreeRow(
+    activation_codes: []const i8,
+    row_activation_scale: f32,
+    codes: []const i8,
+    row_weight_scale: f32,
+) f32 {
+    assert(codes.len == activation_codes.len);
+    assert(codes.len > 0);
+
+    var partial: i32 = 0;
+    for (codes, activation_codes) |code, activation| {
+        partial += @as(i32, code) * @as(i32, activation);
+    }
+    const total = @as(f32, @floatFromInt(partial)) *
+        (row_weight_scale * row_activation_scale);
+    assert(total == total);
+    return total;
+}
+
+/// `rows` f32 activation rows quantised to int8 on one scale a row, the way
+/// `gemv_q8_quantize_rows_foldfree_f32` does it: `scale = amax / 127` (or 1 for a
+/// zero row), `round(x / scale)` half away from zero, saturated at +-127.
+fn quantizeRowsFoldfree(
+    codes: []i8,
+    scales: []f32,
+    source: []const f32,
+    columns: u32,
+    rows: u32,
+) void {
+    assert(codes.len == @as(usize, rows) * columns);
+    assert(scales.len == rows);
+    assert(source.len == codes.len);
+
+    for (0..rows) |row| {
+        const at = row * columns;
+        var widest: f32 = 0.0;
+        for (source[at..][0..columns]) |value| {
+            widest = @max(widest, @abs(value));
+        }
+        const scale = dense_int8.blockScale(widest);
+        scales[row] = scale;
+        for (0..columns) |column| {
+            codes[at + column] = dense_int8.encodeQuotient(source[at + column] / scale);
+        }
+    }
+}
+
+test "the fold-free int8 tile matches its own reference word for word" {
+    var harness = try Harness.open();
+    defer harness.close();
+    defer dense_int8.setFoldfreeForTest(null);
+
+    // The four fold-free entry points resolved, and each distinct from the
+    // per-block twin it replaces: a missed export would leave the flag's arm
+    // running the shipped kernel and measuring nothing.
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_foldfree_batched_f32x",
+        std.mem.span(harness.kernels.q8_rows_foldfree_batched_f32x.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_q8_rows_foldfree_batched",
+        std.mem.span(harness.kernels.q8_rows_foldfree_batched.name),
+    );
+    try std.testing.expect(harness.kernels.q8_rows_foldfree_batched_f32x.handle !=
+        harness.kernels.q8_rows_mma32_batched_f32x.handle);
+    try std.testing.expect(harness.kernels.q8_rows_foldfree_batched.handle !=
+        harness.kernels.q8_rows_mma32_batched.handle);
+    try std.testing.expectEqualStrings(
+        "gemv_q8_quantize_rows_foldfree_f32",
+        std.mem.span(harness.kernels.q8_quantize_rows_foldfree_f32.name),
+    );
+    try std.testing.expectEqualStrings(
+        "gemv_q8_quantize_rows_foldfree_bf16",
+        std.mem.span(harness.kernels.q8_quantize_rows_foldfree_bf16.name),
+    );
+
+    const allocator = std.testing.allocator;
+    const shape: Shape = .{ .n = 256, .k = 128 };
+    const tokens: u32 = 128;
+    var weights_random = std.Random.DefaultPrng.init(0x00d2_00f1);
+    var activation_random = std.Random.DefaultPrng.init(0x00d2_00f2);
+
+    // The shipped quantisation first, as the control: the fold-free grid has to
+    // be a different set of codes on the same bytes or the flag is not doing
+    // anything and every assertion below would pass on the shipped path.
+    dense_int8.setFoldfreeForTest(false);
+    var shipped = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer shipped.deinit();
+
+    dense_int8.setFoldfreeForTest(true);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        tokens,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+    try std.testing.expect(prepared.conversion.worst_ratio <=
+        1.0 + dense_int8.bound_slack);
+    try std.testing.expectEqual(@as(usize, shape.n), prepared.scales.len);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        shipped.blob[0 .. @as(usize, shape.n) * shape.k],
+        prepared.blob[0 .. @as(usize, shape.n) * shape.k],
+    ));
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const row_scale = viewAfter(weights, prepared.codes_bytes);
+
+    // A `Q8_1` plane the fold-free quantiser writes: one scale a token.
+    const plane_codes_values = try allocator.alloc(i8, @as(usize, tokens) * shape.k);
+    defer allocator.free(plane_codes_values);
+    const plane_scale_values = try allocator.alloc(f32, tokens);
+    defer allocator.free(plane_scale_values);
+    quantizeRowsFoldfree(
+        plane_codes_values,
+        plane_scale_values,
+        prepared.activation,
+        shape.k,
+        tokens,
+    );
+    const plane_codes = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, tokens) * shape.k),
+    );
+    defer plane_codes.free();
+    const plane_scales = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, tokens) * f32_bytes),
+    );
+    defer plane_scales.free();
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    try launchQ8QuantizeRowsF32(
+        &harness.kernels,
+        &harness.stream,
+        &x,
+        &plane_codes,
+        &plane_scales,
+        shape.k,
+        tokens,
+    );
+    try harness.stream.synchronize();
+
+    // The quantiser's own bytes against its reference: the tile below must not
+    // be judged on codes the CPU model never computed.
+    const measured_codes = try allocator.alloc(i8, plane_codes_values.len);
+    defer allocator.free(measured_codes);
+    try download(&harness.stream, &plane_codes, std.mem.sliceAsBytes(measured_codes));
+    const measured_scales = try allocator.alloc(f32, tokens);
+    defer allocator.free(measured_scales);
+    try download(&harness.stream, &plane_scales, std.mem.sliceAsBytes(measured_scales));
+    var code_differences: u64 = 0;
+    for (plane_codes_values, measured_codes) |expected, got| {
+        if (expected != got) code_differences += 1;
+    }
+    var scale_differences: u64 = 0;
+    for (plane_scale_values, measured_scales) |expected, got| {
+        if (expected != got) scale_differences += 1;
+    }
+    std.debug.print(
+        "  foldfree quantise {d}x{d} m={d}: {d} codes, {d} scales differ\n",
+        .{ shape.n, shape.k, tokens, code_differences, scale_differences },
+    );
+    try std.testing.expectEqual(@as(u64, 0), code_differences);
+    try std.testing.expectEqual(@as(u64, 0), scale_differences);
+
+    // The **f32** product: one int32 accumulator over the whole `k`, one fold.
+    const y = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, tokens) * shape.n * f32_bytes),
+    );
+    defer y.free();
+    try launchGemvQ8RowsMmaStagedF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &row_scale,
+        &plane_codes,
+        &plane_scales,
+        &y,
+        null,
+        shape.n,
+        0,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+    const measured = try allocator.alloc(f32, @as(usize, tokens) * shape.n);
+    defer allocator.free(measured);
+    try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+    var differing: u64 = 0;
+    var magnitude: f32 = 0.0;
+    for (0..tokens) |token| {
+        for (0..shape.n) |row| {
+            const expected = dotQ8FoldfreeRow(
+                plane_codes_values[token * shape.k ..][0..shape.k],
+                plane_scale_values[token],
+                @as([*]const i8, @ptrCast(prepared.blob.ptr))[row * shape.k ..][0..shape.k],
+                prepared.scales[row],
+            );
+            const got = measured[token * shape.n + row];
+            magnitude = @max(magnitude, @abs(expected));
+            if (got != expected) differing += 1;
+        }
+    }
+    std.debug.print(
+        "  foldfree f32 {d}x{d} m={d}: {d}/{d} differ from the fold-free reference\n",
+        .{ shape.n, shape.k, tokens, differing, @as(usize, tokens) * shape.n },
+    );
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expectEqual(@as(u64, 0), differing);
+
+    // The **BF16** product through the same path - the GDN projections' form,
+    // whose plane comes from the BF16 quantiser.
+    const activation_bits = try allocator.alloc(u16, prepared.activation.len);
+    defer allocator.free(activation_bits);
+    for (prepared.activation, activation_bits) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+    const x_bf16 = try upload(&harness.stream, std.mem.sliceAsBytes(activation_bits));
+    defer x_bf16.free();
+    try launchQ8QuantizeRowsBf16(
+        &harness.kernels,
+        &harness.stream,
+        &x_bf16,
+        &plane_codes,
+        &plane_scales,
+        shape.k,
+        tokens,
+    );
+    try harness.stream.synchronize();
+    const bf16_plane_codes = try allocator.alloc(i8, plane_codes_values.len);
+    defer allocator.free(bf16_plane_codes);
+    try download(&harness.stream, &plane_codes, std.mem.sliceAsBytes(bf16_plane_codes));
+    const bf16_plane_scales = try allocator.alloc(f32, tokens);
+    defer allocator.free(bf16_plane_scales);
+    try download(&harness.stream, &plane_scales, std.mem.sliceAsBytes(bf16_plane_scales));
+
+    const y_bf16 = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, tokens) * shape.n * bf16_bytes),
+    );
+    defer y_bf16.free();
+    try launchGemvQ8RowsMmaStaged(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &row_scale,
+        &plane_codes,
+        &plane_scales,
+        &y_bf16,
+        null,
+        shape.n,
+        shape,
+        tokens,
+    );
+    try harness.stream.synchronize();
+    const bf16_words = try allocator.alloc(u16, @as(usize, tokens) * shape.n);
+    defer allocator.free(bf16_words);
+    try download(&harness.stream, &y_bf16, std.mem.sliceAsBytes(bf16_words));
+
+    var bf16_differing: u64 = 0;
+    for (0..tokens) |token| {
+        for (0..shape.n) |row| {
+            const expected = dotQ8FoldfreeRow(
+                bf16_plane_codes[token * shape.k ..][0..shape.k],
+                bf16_plane_scales[token],
+                @as([*]const i8, @ptrCast(prepared.blob.ptr))[row * shape.k ..][0..shape.k],
+                prepared.scales[row],
+            );
+            if (quant.f32_to_bf16(expected) != bf16_words[token * shape.n + row]) {
+                bf16_differing += 1;
+            }
+        }
+    }
+    std.debug.print(
+        "  foldfree bf16 {d}x{d} m={d}: {d}/{d} differ from the fold-free reference\n",
+        .{ shape.n, shape.k, tokens, bf16_differing, @as(usize, tokens) * shape.n },
+    );
+    try std.testing.expectEqual(@as(u64, 0), bf16_differing);
 }
 
 /// The int8 dense tiles a throughput comparison runs on one operand set.

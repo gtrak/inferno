@@ -375,14 +375,17 @@ pub const Fp8Matrix = struct {
 };
 
 /// One **int8 block-scaled** weight matrix as the loader left it at its slot:
-/// `rows * cols` signed bytes, then one FP32 scale per 32 contracted elements.
+/// `rows * cols` signed bytes, then its FP32 scales - one per 32 contracted
+/// elements in the shipped layout, one per output row when
+/// `dense_int8.foldfreeEnabled`.
 ///
 /// This is `weights/dense_int8.zig`'s Q8_0 layout (`INFERNO_DENSE_INT8`), and
-/// the two ranges are `dense_int8.Resident`'s: codes first, then the block
-/// scales, `cols / 32` per output row, in the order `hw/load_session.zig`'s
-/// `copyConvertedQ8` writes them. The kernel applies each block's scale at
-/// accumulation, once per 32 contracted elements, so a view whose scale count is
-/// not `rows * cols / 32` is not this layout and `check` refuses it.
+/// the two ranges are `dense_int8.Resident`'s: codes first, then the scales,
+/// `dense_int8.blocksPerRow(cols)` per output row, in the order
+/// `hw/load_session.zig`'s `copyConvertedQ8` writes them. The kernel folds each
+/// scale after its accumulator - once per 32 contracted elements, or once for
+/// the whole contraction - so a view whose scale count is not
+/// `rows * blocksPerRow(cols)` is not this layout and `check` refuses it.
 pub const Q8Matrix = struct {
     /// int8 codes, one per element, row-major: `rows * cols` bytes.
     codes: cuda_context.DeviceBuffer,
@@ -402,11 +405,12 @@ pub const Q8Matrix = struct {
         assert(self.scales.bytes == @as(u64, self.rows) * per_row * f32_bytes);
     }
 
-    /// FP32 scales one output row carries.
+    /// FP32 scales one output row carries: `dense_int8.blocksPerRow`'s answer for
+    /// this matrix's contraction, which is the layout's own and not a constant.
     pub fn blocks(self: Q8Matrix) u32 {
         assert(self.cols > 0);
 
-        return self.cols / dense_int8.block_elements;
+        return dense_int8.blocksPerRow(self.cols);
     }
 };
 
@@ -450,7 +454,7 @@ pub const Weight = union(enum) {
             .bf16 => out_rows * width * bf16_bytes,
             .fp8 => out_rows * width + out_rows * f32_bytes,
             .q8 => out_rows * width +
-                out_rows * (width / dense_int8.block_elements) * f32_bytes,
+                out_rows * dense_int8.blocksPerRow(@intCast(width)) * f32_bytes,
         };
     }
 
@@ -526,8 +530,7 @@ pub const Weight = union(enum) {
             },
             .q8 => |matrix| {
                 if (matrix.codes.bytes != out_rows * width or
-                    matrix.scales.bytes != out_rows *
-                        (width / dense_int8.block_elements) * f32_bytes)
+                    matrix.scales.bytes != out_rows * matrix.blocks() * f32_bytes)
                 {
                     std.debug.print(
                         "loaded: q8 view {d} x {d} in {d} B codes + {d} B " ++
@@ -586,7 +589,7 @@ const WeightBlock = struct {
         const per_row: u64 = switch (self.kind) {
             .bf16 => 0,
             .e4m3 => 1,
-            .q8 => self.cols / dense_int8.block_elements,
+            .q8 => dense_int8.blocksPerRow(self.cols),
         };
         return .{
             .pointer = self.scales,
@@ -4388,7 +4391,48 @@ pub const Model = struct {
                     band,
                 );
             },
-            .q8 => |matrix| if (band >= gemv.tile_tokens) {
+            .q8 => |matrix| if (dense_int8.foldfreeEnabled()) {
+                // The head is the one q8 launch that does not reach
+                // `launchQ8F32x`: it reads its activation rows as BF16 straight
+                // out of `stream_bf16`. Under the fold-free layout its weights
+                // carry one scale a row, which no FFMA form reads, so the band
+                // takes the same two launches every other q8 matrix takes - the
+                // per-row plane quantiser and the fold-free tile - with `target`
+                // as the strided f32 destination the head writes.
+                //
+                // The arithmetic is therefore the fold-free arm's everywhere:
+                // per-token int8 activations and per-row int8 weights, one int32
+                // accumulator, one fold. It changes the head's product too, which
+                // is the KLD arm's to price (`dense_int8.foldfree_variable`).
+                const shape = gemv.Shape{ .n = rows, .k = cols };
+                if (rows % gemv.q8_mma_rows != 0 or
+                    cols % gemv.q8_mma_stage_k != 0 or
+                    !self.q8PlaneFits(shape, band))
+                {
+                    std.debug.print(
+                        "exec: q8 fold-free needs the staged mma tile (n {d}, " ++
+                            "k {d}, tokens {d})\n",
+                        .{ shape.n, shape.k, band },
+                    );
+                    return error.Q8FoldfreeNeedsTile;
+                }
+                matrix.check();
+                const plane = try self.quantizeQ8PlaneBf16(&activations, shape, band);
+                try gemv.launchGemvQ8RowsMmaStagedF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &plane.codes,
+                    &plane.scales,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    shape,
+                    band,
+                );
+            } else if (band >= gemv.tile_tokens) {
                 try gemv.launchGemvQ8RowsTiledF32(
                     &self.gemv_kernels,
                     &self.ple.stream,
@@ -9006,6 +9050,19 @@ pub const Model = struct {
             );
             return;
         }
+        // The fold-free layout is one FP32 weight scale per output row and one
+        // per token, which only the fold-free tile reads: no FFMA form and no
+        // per-block MMA tile can read those bytes as per-block scales. A shape
+        // the tile does not serve is therefore a refusal rather than a quiet
+        // wrong product (`dense_int8.foldfree_variable`).
+        if (dense_int8.foldfreeEnabled()) {
+            std.debug.print(
+                "exec: q8 fold-free needs the staged mma tile (n {d}, k {d}, " ++
+                    "tokens {d})\n",
+                .{ shape.n, shape.k, tokens },
+            );
+            return error.Q8FoldfreeNeedsTile;
+        }
         if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
             shape.n % gemv.q8_mma_rows == 0 and
             shape.k % gemv.q8_mma_stage_k == 0)
@@ -11572,6 +11629,16 @@ pub const Model = struct {
                         tokens,
                         row_width,
                     );
+                } else if (dense_int8.foldfreeEnabled()) {
+                    // The per-row scale layout is the fold-free tile's alone; a
+                    // shape it does not serve refuses rather than reading those
+                    // scales as per-block ones.
+                    std.debug.print(
+                        "exec: q8 fold-free needs the staged mma tile (n {d}, " ++
+                            "k {d}, tokens {d})\n",
+                        .{ shape.n, shape.k, tokens },
+                    );
+                    return error.Q8FoldfreeNeedsTile;
                 } else if (denseInt8MmaEnabled() and tokens >= gemv.q8_mma_tokens and
                     shape.n % gemv.q8_mma_rows == 0 and
                     shape.k % gemv.q8_mma_stage_k == 0)

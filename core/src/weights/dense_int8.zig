@@ -70,6 +70,18 @@ pub const enable_variable = "INFERNO_DENSE_INT8";
 /// tensor-core path.
 pub const block_elements: u32 = 32;
 
+/// Environment variable that selects the **fold-free** layout: one int8 scale
+/// per output row instead of one per `block_elements` contracted elements, so a
+/// kernel can accumulate one int32 over the whole contraction and fold once.
+///
+/// **Off by default, and it is a quality arm, not a speed switch.** The codes
+/// the per-row grid produces are not the per-block grid's, so this changes the
+/// dense weights' arithmetic and owes a KLD number (`.agents/tasks/gdn-
+/// family-term-2026-12-16.md` §2: the per-32-block fold is 57.3 % of
+/// `gemv_q8_rows_mma32_batched`'s instruction stream and owns 64 of its 72
+/// registers, which is the occupancy cap the fold-free kernel removes).
+pub const foldfree_variable = "INFERNO_DENSE_INT8_FOLDFREE";
+
 /// Largest magnitude the code grid holds, in both directions.
 pub const max_magnitude: f32 = 127.0;
 
@@ -92,6 +104,9 @@ pub const bound_slack: f32 = 1.0e-4;
 
 /// Test override; `null` means "follow `enable_variable`".
 var override_enabled: ?bool = null;
+
+/// Test override for the fold-free layout; `null` follows `foldfree_variable`.
+var override_foldfree: ?bool = null;
 
 /// Whether the int8 dense set is asked for.
 ///
@@ -138,6 +153,62 @@ pub fn setEnabledForTest(value: ?bool) void {
     override_enabled = value;
 }
 
+/// Whether the fold-free layout is asked for: one FP32 scale per output row,
+/// per row of an activation plane, instead of one per 32-element block.
+///
+/// Absent, empty or `0` is off - the shipped layout - and any other value is on,
+/// which is the reading `dense_fp8`'s switch uses. It is read per call for the
+/// same reason `enabled` is: the flag is the arm, not a build option.
+pub fn foldfreeEnabled() bool {
+    assert(foldfree_variable.len > 0);
+
+    if (override_foldfree) |value| {
+        return value;
+    } else {
+        assert(override_foldfree == null);
+    }
+    const value = std.posix.getenv(foldfree_variable) orelse return false;
+    return value.len > 0 and !std.mem.eql(u8, value, "0");
+}
+
+/// Overrides `foldfreeEnabled` for tests; pass `null` to follow the environment.
+pub fn setFoldfreeForTest(value: ?bool) void {
+    assert(@sizeOf(?bool) == 2);
+    override_foldfree = value;
+}
+
+/// FP32 scales one row of `cols` elements carries **in the layout this process
+/// is running**: one per `block_elements` block, or one for the whole row when
+/// `foldfreeEnabled`.
+///
+/// Every sizing, fill and read of a q8 matrix or `Q8_1` plane asks here, so the
+/// arena cannot be sized from one granularity and filled in the other.
+pub fn blocksPerRow(cols: u32) u32 {
+    assert(cols > 0);
+    assert(cols % block_elements == 0);
+
+    if (foldfreeEnabled()) {
+        assert(cols >= block_elements);
+        return 1;
+    } else {
+        assert(blockCount(cols) * block_elements == cols);
+        return blockCount(cols);
+    }
+}
+
+/// Contracted elements one scale of this layout covers: `cols` when fold-free,
+/// `block_elements` otherwise. The width one quantiser pass measures its amax
+/// over.
+pub fn groupElements(cols: u32) u32 {
+    assert(cols > 0);
+    assert(cols % block_elements == 0);
+
+    const group = cols / blocksPerRow(cols);
+    assert(group * blocksPerRow(cols) == cols);
+    assert(group >= block_elements);
+    return group;
+}
+
 /// Block scales one row of `cols` elements carries.
 pub fn blockCount(cols: u32) u32 {
     assert(cols > 0);
@@ -172,7 +243,7 @@ pub fn residentSlice(rows: u64, cols: u32) Resident {
     assert(rows > 0);
     assert(cols > 0);
 
-    const blocks: u64 = blockCount(cols);
+    const blocks: u64 = blocksPerRow(cols);
     return .{
         .codes = rows * cols * code_bytes,
         .scales = rows * blocks * f32_bytes,
@@ -284,28 +355,32 @@ pub fn quantiseRow(
 ) !void {
     assert(cols > 0);
     assert(codes.len == cols);
-    assert(scales.len == blockCount(cols));
+    assert(scales.len == blocksPerRow(cols));
     assert(source_row.len == @as(usize, cols) * 2);
 
+    // One scale per group: a 32-element block in the shipped layout, the whole
+    // row in the fold-free one. The quantiser below is the same arithmetic
+    // either way, at the width the layout's scale covers.
+    const group = groupElements(cols);
     var start: u32 = 0;
-    while (start < cols) : (start += block_elements) {
+    while (start < cols) : (start += group) {
         var widest: f32 = 0.0;
-        for (start..start + block_elements) |column| {
+        for (start..start + group) |column| {
             const value = bf16At(source_row, column);
             if (!std.math.isFinite(value)) return error.not_finite;
             widest = @max(widest, @abs(value));
         }
         const scale = blockScale(widest);
-        // One reciprocal per block instead of a division per element; a tie is
+        // One reciprocal per group instead of a division per element; a tie is
         // half a step from both neighbours, so the extra ulp this can add at an
         // exact tie stays inside `bound_slack`.
         const inverse = 1.0 / scale;
-        scales[start / block_elements] = scale;
-        for (start..start + block_elements) |column| {
+        scales[start / group] = scale;
+        for (start..start + group) |column| {
             codes[column] = encodeQuotient(bf16At(source_row, column) * inverse);
         }
     }
-    assert(scales.len == blockCount(cols));
+    assert(scales.len == blocksPerRow(cols));
 }
 
 /// Quantises `rows` BF16 rows: the serial body every other form here reduces to.
@@ -319,11 +394,11 @@ pub fn quantiseRows(
     assert(rows > 0);
     assert(cols > 0);
     assert(codes.len == @as(usize, rows) * cols);
-    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(scales.len == @as(usize, rows) * blocksPerRow(cols));
     assert(source.len == @as(usize, rows) * cols * 2);
 
     const row_bytes: usize = @as(usize, cols) * 2;
-    const blocks: usize = blockCount(cols);
+    const blocks: usize = blocksPerRow(cols);
     for (0..rows) |row| {
         try quantiseRow(
             codes[row * cols ..][0..cols],
@@ -332,7 +407,7 @@ pub fn quantiseRows(
             cols,
         );
     }
-    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(scales.len == @as(usize, rows) * blocksPerRow(cols));
 }
 
 /// Rows per worker below which a split is not worth a thread: one thread's share
@@ -360,7 +435,7 @@ pub fn quantiseRowsParallel(
     assert(rows > 0);
     assert(cols > 0);
     assert(codes.len == @as(usize, rows) * cols);
-    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(scales.len == @as(usize, rows) * blocksPerRow(cols));
     assert(source.len == @as(usize, rows) * cols * 2);
 
     const cores = std.Thread.getCpuCount() catch 1;
@@ -375,7 +450,7 @@ pub fn quantiseRowsParallel(
     }
 
     const row_bytes: u64 = @as(u64, cols) * 2;
-    const blocks: u64 = blockCount(cols);
+    const blocks: u64 = blocksPerRow(cols);
     var threads: [worker_count_max]std.Thread = undefined;
     var spawned: u32 = 0;
     var failure = std.atomic.Value(bool).init(false);
@@ -411,7 +486,7 @@ pub fn quantiseRowsParallel(
     } else {
         assert(!failure.load(.monotonic));
     }
-    assert(scales.len == @as(usize, rows) * blockCount(cols));
+    assert(scales.len == @as(usize, rows) * blocksPerRow(cols));
 }
 
 /// One worker's contiguous row range.
@@ -479,7 +554,7 @@ pub fn quantise(
     assert(cols > 0);
     assert(source.len == @as(usize, rows) * cols * 2);
 
-    const blocks = blockCount(cols);
+    const blocks = blocksPerRow(cols);
     const weights = try allocator.alloc(i8, @as(usize, rows) * cols);
     errdefer allocator.free(weights);
     const scales = try allocator.alloc(f32, @as(usize, rows) * blocks);
@@ -495,13 +570,14 @@ pub fn dequantise(converted: Converted, rows: u32, cols: u32, out: []f32) void {
     assert(rows > 0);
     assert(cols > 0);
     assert(out.len == @as(usize, rows) * cols);
-    assert(converted.blocks == blockCount(cols));
+    assert(converted.blocks == blocksPerRow(cols));
 
+    const group: usize = groupElements(cols);
     const blocks: usize = converted.blocks;
     for (0..rows) |row| {
         for (0..cols) |column| {
             const index = row * cols + column;
-            const scale = converted.scales[row * blocks + column / block_elements];
+            const scale = converted.scales[row * blocks + column / group];
             out[index] = decodeValue(converted.weights[index], scale);
         }
     }
@@ -679,6 +755,9 @@ test "the quantiser is exact on a block whose values sit on its grid" {
 test "the resident bytes are the codes plus one scale per 32 elements" {
     // The shipped GDN `in_proj_qkv` shape and the head's own slice: the two
     // numbers the arena is sized from, against the E4M3 layout's.
+    setFoldfreeForTest(false);
+    defer setFoldfreeForTest(null);
+
     const cases = [_]struct { rows: u64, cols: u32 }{
         .{ .rows = 10_240, .cols = 2_560 },
         .{ .rows = 95_000, .cols = 2_560 },
@@ -714,4 +793,59 @@ test "the switch is on unless the variable says zero" {
     try std.testing.expectEqual(false, switchTextDefaultOn("0"));
     try std.testing.expectEqual(true, switchTextDefaultOn("1"));
     try std.testing.expectEqual(true, switchTextDefaultOn("yes"));
+}
+
+test "the fold-free layout is one scale a row and its grid still bounds the row" {
+    const allocator = std.testing.allocator;
+    setFoldfreeForTest(null);
+    defer setFoldfreeForTest(null);
+    // Absent is off: the shipped layout is the per-32-block one, so a silent
+    // flip of this default fails here rather than in a KLD arm.
+    try std.testing.expectEqual(false, foldfreeEnabled());
+
+    setFoldfreeForTest(true);
+    const cols: u32 = 256;
+    try std.testing.expectEqual(@as(u32, 1), blocksPerRow(cols));
+    try std.testing.expectEqual(cols, groupElements(cols));
+    // The arena is sized from the same answer the fill writes: one f32 a row.
+    const resident = residentSlice(4, cols);
+    try std.testing.expectEqual(@as(u64, 4) * f32_bytes, resident.scales);
+    try std.testing.expectEqual(
+        @as(u64, 4) * cols + @as(u64, 4) * f32_bytes,
+        resident.total(),
+    );
+
+    // A row whose blocks differ in magnitude by 100x: on the per-row grid every
+    // element of the row is inside `row_max / 254`, which is the bound that
+    // makes this a KLD arm rather than a free change - the shipped per-32 grid
+    // bounds each block by its own maximum instead.
+    const rows: u32 = 3;
+    const source = try allocator.alloc(u8, @as(usize, rows) * cols * 2);
+    defer allocator.free(source);
+    const bits = std.mem.bytesAsSlice(u16, source);
+    for (0..rows) |row| {
+        for (0..cols) |column| {
+            const magnitude: f32 = if (column < cols / 2) 1.0 else 0.01;
+            const sign: f32 = if ((row + column) % 2 == 0) 1.0 else -1.0;
+            bits[row * cols + column] = quant.f32_to_bf16(sign * magnitude);
+        }
+    }
+
+    var converted = Converted{};
+    try quantise(allocator, source, rows, cols, &converted);
+    defer converted.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 1), converted.blocks);
+    try std.testing.expectEqual(@as(usize, rows), converted.scales.len);
+
+    const restored = try allocator.alloc(f32, @as(usize, rows) * cols);
+    defer allocator.free(restored);
+    dequantise(converted, rows, cols, restored);
+    for (0..rows) |row| {
+        const bound = elementBound(converted.scales[row]);
+        for (0..cols) |column| {
+            const index = row * cols + column;
+            const original = bf16At(source, index);
+            try std.testing.expect(@abs(restored[index] - original) <= bound);
+        }
+    }
 }

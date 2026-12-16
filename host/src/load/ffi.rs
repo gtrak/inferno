@@ -1428,8 +1428,9 @@ pub fn quantise_rows(
     Ok((codes, scales))
 }
 
-/// The int8 codes and FP32 block scales the quantiser produces for `rows` BF16
-/// rows of `source`, i.e. one f32 per 32 contracted elements.
+/// The int8 codes and FP32 scales the quantiser produces for `rows` BF16 rows of
+/// `source`, i.e. one f32 per 32 contracted elements - or one per row when
+/// [`q8_scales_per_row`] says the fold-free layout is on.
 ///
 /// The arithmetic is `dense_int8.quantiseRows`'s — the function the copy applies
 /// to fill a q8 slot — so a comparison against this is a comparison against the
@@ -1452,7 +1453,7 @@ pub fn quantise_rows_q8(
     if !cols.is_multiple_of(Q8_BLOCK_ELEMENTS) {
         return Err(LoadError::InvalidArgument);
     }
-    let blocks = cols / Q8_BLOCK_ELEMENTS;
+    let blocks = q8_scales_per_row(cols as u64)?;
     let mut codes = vec![0u8; cols * count];
     let mut scales = vec![0f32; blocks * count];
     // SAFETY: `source` holds `rows * row_bytes` bytes and both output buffers are
@@ -1467,6 +1468,39 @@ pub fn quantise_rows_q8(
         )
     })?;
     Ok((codes, scales))
+}
+
+/// FP32 scales one output row of a q8 matrix carries **in the layout the core is
+/// running**: one per 32 contracted elements, or one for the whole row when
+/// `INFERNO_DENSE_INT8_FOLDFREE` selects the per-row layout.
+///
+/// `core/src/weights/dense_int8.zig`'s `blocksPerRow` is the producer's answer
+/// and this is the verifier's copy of the same reading of the same switch: the
+/// load's byte comparison sizes its buffer and its scale offset from here, so it
+/// cannot ask the core for `rows * cols / 32` f32 and then compare that slice
+/// with a per-row write.
+pub fn q8_scales_per_row(cols: u64) -> Result<usize, LoadError> {
+    if !cols.is_multiple_of(Q8_BLOCK_ELEMENTS as u64) {
+        return Err(LoadError::InvalidArgument);
+    }
+    if foldfree_enabled() {
+        return Ok(1);
+    }
+    let blocks =
+        usize::try_from(cols / Q8_BLOCK_ELEMENTS as u64).map_err(|_| LoadError::OutOfRange)?;
+    if blocks == 0 {
+        return Err(LoadError::InvalidArgument);
+    }
+    Ok(blocks)
+}
+
+/// The fold-free switch, read the way `dense_int8.foldfreeEnabled` reads it:
+/// absent, empty or `0` is off, anything else is on.
+fn foldfree_enabled() -> bool {
+    matches!(
+        std::env::var("INFERNO_DENSE_INT8_FOLDFREE"),
+        Ok(value) if !value.is_empty() && value != "0"
+    )
 }
 
 /// Contracted elements sharing one int8 block scale (`dense_int8.block_elements`).

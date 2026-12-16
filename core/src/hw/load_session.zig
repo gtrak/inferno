@@ -468,8 +468,9 @@ fn copyConverted(
 }
 
 /// Fills one **int8 block-scaled** extent: every source row is quantised into
-/// `cols` int8 codes, which land at `dst_offset`, and `cols / 32` FP32 block
-/// scales, which land after all the codes.
+/// `cols` int8 codes, which land at `dst_offset`, and its scales, which land
+/// after all the codes - `cols / 32` FP32 block scales a row in the shipped
+/// layout, one per row when `dense_int8.foldfreeEnabled`.
 ///
 /// The arithmetic is `dense_int8.quantiseRows`'s, so a resident set built by this
 /// copy is byte-identical to the one the module's own tests measure — that
@@ -494,7 +495,7 @@ fn copyConvertedQ8(
         assert(cols % dense_int8.block_elements == 0);
     }
     const rows: u64 = extent.len / extent.row_bytes;
-    const blocks: u64 = cols / dense_int8.block_elements;
+    const blocks: u64 = dense_int8.blocksPerRow(cols);
     const codes_bytes: u64 = rows * cols;
     const scales_bytes: u64 = rows * blocks * @sizeOf(f32);
     if (codes_bytes + scales_bytes != extent.dst_len) {
