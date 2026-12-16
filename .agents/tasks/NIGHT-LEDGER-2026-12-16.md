@@ -421,3 +421,25 @@ re-read) sat untouched.
   0.05457). So **the GDN projections' fold is the price of the scale precision — excluded for
   quality**, and the projection family stands at 1.73× (49.3 % of it is the fold-capped tile).
   Kernels committed unreachable from any launcher, no default flipped.
+
+## 18:00 — GDN scan blocked solve lands as the default: wall **3,857.817 ms = 4,247 t/s**
+
+- **Lane `744d64b8` (slot-15) swing 2** (`c961485` + note `6175e1b`, merged `7983340`):
+  `gdn_prefill_mma_body<kTensorDot, kBlockedSolve>` — forward substitution in four 16-row blocks
+  (only the diagonal 16×16 stays serial; the off-block product `U[b,<b]·v_<b` on the tensor pipe,
+  3-pass hi/lo) and the intra-chunk output as one `m16n8k16` contraction over the solved `v`.
+  128 → 96 registers, 0 spills, 100,608 B shared unchanged. **Bench 29.811 → 24.552 ms = 1.214×**
+  on the scan (FFMA 44.423 → 1.81×).
+  **KLD T=512, 100 chunks: control 0.05559 → blocked 0.05505 (−0.00054, better)** — median
+  0.01214→0.01196, top-1 92.16→92.18 %, ln(PPL/base) 0.00468→0.00345 (p99 0.6477→0.6525, worst row
+  14.55→16.64 worse). It does not spend the 0.00073 T=66 margin, it buys ~0.0005 of it.
+- **Default flipped to `blocked`** (`ce5f0bd`, `core/src/kernels/gdn.zig` `prefillArm` unset/empty →
+  `blocked`; `INFERNO_GDN_MMA=tensor` is the A/B arm). Because the solve is reassociated the digest
+  moves: **the shipped digest is now `8473ed70e359a5d4`** (2 runs, 0 of 248,320 logits differ;
+  `607a6925aca5728f` was the tensor-solve tree, `58d29f013e3f87df` the all-one-term one).
+- **Wall arm `gdn-blocked`** (6 samples + 12 warmup, load 0.94): **3,857.817 ms = 4,247 t/s**
+  (p10 3,853.851 / p90 3,861.376) — **−80.9 ms** vs 3,938.672. Per-rank compute (voided first run)
+  2,598.3 / 2,707.4 / 2,276.4 / 2,516.9. vs basalt: **1.080× their 3,934 avg**, 0.891× steady
+  (4,767), 0.772× tail (5,500).
+- **Worker model switch (operator):** worker dispatches now use `opencode-go/deepseek-v4.1-flash`
+  (provider `opencode-go`, thinking xhigh) — recorded in AGENTS.md under Delegation rule 4.
