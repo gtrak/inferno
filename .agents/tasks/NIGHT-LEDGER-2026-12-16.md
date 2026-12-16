@@ -572,3 +572,18 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   GDN `blocked_col` as default (`1ee90f6`, digest **`9d89cb410d9a9f00`**, verified ×2 on the merged
   tree), and the I-076 band fix (`5fc7123`: tile_n 32 made the in-place gate/up path 1.2229× the
   fragment reference, above the test's old 1.03 ceiling; bit-identity unchanged).
+
+## 23:45 — depth-2 hop overlap fixed, and the wall drops to **3,599.244 ms = 4,552 t/s**
+
+- **Fix `4993687` (lane `fd7e526c`)**: the depth-2 prefetch pump could overwrite `hyper_ring[k % 2]`
+  while the downstream stage was still reading slice `k-2`; `Gate.copiedAtLeast` now gates the
+  prefetch (`copied >= next - depth + 1`), busy slot retried at the next layer. Depth-2
+  `real_layer_split` now PASSES bit-for-bit (top-1 248046 = replica, 16,389,120 values identical).
+  Wall at reserve 128: hop2fix 3,749.820 ms (4,369 t/s) vs hop1-res128 3,836.516 → −86.7 ms.
+- **Planner cliff fixed + default flipped (`cca1156`)**: `pool_mapping_reserve_bytes` 2 → 8 MiB (the
+  2 MiB figure left rank 0 76 KB short of the tier mapping once the 80 MiB depth-2 ring took its
+  slice) and `INFERNO_HOP_DEPTH` default 1 → 2. Digest on the merged tree **`9d89cb410d9a9f00`** ×2.
+- **Wall arm `q-d2`** (shipped shape, defaults = depth 2, reserve 0, 6 + 12, load 1.89):
+  **3,599.244 ms = 4,552 t/s** (p10 3,596.209 / p90 3,621.711) — **−214.5 ms** vs the 3,813.750 ms
+  baseline. Per-rank compute 2,563.6 / 2,681.0 / 2,294.8 / 2,507.6.
+  **vs basalt: 1.093× their 3,934 avg, 0.956× steady (4,767), 0.826× tail (5,500).**
