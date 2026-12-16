@@ -2654,37 +2654,51 @@ __device__ __forceinline__ void hs_up(
             const int column = h0 + column0 + 2 * quad;
             float2 low_total = make_float2(0.0f, 0.0f);
             float2 high_total = make_float2(0.0f, 0.0f);
+            // Every stream's global read is issued before the first of them is
+            // consumed. The four reads are independent and the accumulation
+            // over them is not, so interleaving them with the arithmetic left
+            // one exposed L2 latency per stream: the two `raw * scale`
+            // multiplies hold 18,230 of the walk-2,048 launch's stall samples
+            // (`--section SourceCounters`), the largest exposed-load term in
+            // the block. Same factors, same order, same accumulation order, so
+            // the values are unchanged.
+            float2 raw_low[hm_up_tiles];
+            float2 raw_high[hm_up_tiles];
+            float2 gain[hm_up_tiles];
 #pragma unroll
             for (int tile = 0; tile < hm_up_tiles; ++tile) {
                 const long g = static_cast<long>(tile) * hidden + column;
                 const __nv_bfloat162 gains =
                     *reinterpret_cast<const __nv_bfloat162 *>(norm_weight + g);
-                const float2 gain = make_float2(
+                gain[tile] = make_float2(
                     1.0f + __bfloat162float(__low2bfloat16(gains)),
                     1.0f + __bfloat162float(__high2bfloat16(gains)));
                 if (low_token < live) {
-                    const float2 raw = *reinterpret_cast<const float2 *>(
+                    raw_low[tile] = *reinterpret_cast<const float2 *>(
                         hyper_input +
                         static_cast<long>(base + low_token) * hyper + g);
-                    const float2 scale =
-                        make_float2(scales[low_token * streams + tile],
-                                    scales[low_token * streams + tile]);
-                    low_total.x += ew_sigmoid(acc[tile][m][0]) *
-                                   ((raw.x * scale.x) * gain.x);
-                    low_total.y += ew_sigmoid(acc[tile][m][1]) *
-                                   ((raw.y * scale.y) * gain.y);
                 }
                 if (high_token < live) {
-                    const float2 raw = *reinterpret_cast<const float2 *>(
+                    raw_high[tile] = *reinterpret_cast<const float2 *>(
                         hyper_input +
                         static_cast<long>(base + high_token) * hyper + g);
-                    const float2 scale =
-                        make_float2(scales[high_token * streams + tile],
-                                    scales[high_token * streams + tile]);
+                }
+            }
+#pragma unroll
+            for (int tile = 0; tile < hm_up_tiles; ++tile) {
+                if (low_token < live) {
+                    const float scale = scales[low_token * streams + tile];
+                    low_total.x += ew_sigmoid(acc[tile][m][0]) *
+                                   ((raw_low[tile].x * scale) * gain[tile].x);
+                    low_total.y += ew_sigmoid(acc[tile][m][1]) *
+                                   ((raw_low[tile].y * scale) * gain[tile].y);
+                }
+                if (high_token < live) {
+                    const float scale = scales[high_token * streams + tile];
                     high_total.x += ew_sigmoid(acc[tile][m][2]) *
-                                    ((raw.x * scale.x) * gain.x);
+                                    ((raw_high[tile].x * scale) * gain[tile].x);
                     high_total.y += ew_sigmoid(acc[tile][m][3]) *
-                                    ((raw.y * scale.y) * gain.y);
+                                    ((raw_high[tile].y * scale) * gain[tile].y);
                 }
             }
             if (low_token < live) {
@@ -2751,21 +2765,45 @@ __device__ __forceinline__ void hs_inject(
             __syncthreads();
             if (VEC != 0) {
                 assert(hidden % hm_inject_k == 0);
-                for (int quad_index = static_cast<int>(threadIdx.x);
-                     quad_index < 16 * hm_inject_k / 4;
-                     quad_index += ew_threads) {
+                static_assert((16 * hm_inject_k / 4) % ew_threads == 0,
+                              "a chunk is a whole number of quads a thread");
+                constexpr int quads = 16 * hm_inject_k / 4 / ew_threads;
+                // Every quad's global read is issued before the first of them
+                // is consumed. The five are independent and the staging of each
+                // is not, so the shipped interleaving exposed one L2 latency
+                // per quad: `raw.x * gain` holds 11,796 of the walk-2,048
+                // launch's stall samples, the largest single line in the block.
+                // Same factors, same order, same values.
+                float4 raw[quads];
+#pragma unroll
+                for (int step = 0; step < quads; ++step) {
+                    const int quad_index =
+                        static_cast<int>(threadIdx.x) + step * ew_threads;
                     const int element = quad_index * 4;
                     const int token = m + element / hm_inject_k;
                     const int offset = element % hm_inject_k;
                     const long column = static_cast<long>(kc) + offset;
-                    const int stream = static_cast<int>(column / hidden);
-                    float4 staged = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    raw[step] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (token < live) {
-                        const float4 raw = *reinterpret_cast<const float4 *>(
+                        raw[step] = *reinterpret_cast<const float4 *>(
                             hyper_input +
                             static_cast<long>(base + token) * hyper + column);
+                    }
+                }
+#pragma unroll
+                for (int step = 0; step < quads; ++step) {
+                    const int quad_index =
+                        static_cast<int>(threadIdx.x) + step * ew_threads;
+                    const int element = quad_index * 4;
+                    const int token = m + element / hm_inject_k;
+                    const int offset = element % hm_inject_k;
+                    const long column = static_cast<long>(kc) + offset;
+                    const int column_stream =
+                        static_cast<int>(column / hidden);
+                    float4 staged = raw[step];
+                    if (token < live) {
                         const float gain =
-                            scales[token * streams + stream];
+                            scales[token * streams + column_stream];
                         const __nv_bfloat162 low_gain =
                             *reinterpret_cast<const __nv_bfloat162 *>(
                                 norm_weight + column);
@@ -2773,16 +2811,16 @@ __device__ __forceinline__ void hs_inject(
                             *reinterpret_cast<const __nv_bfloat162 *>(
                                 norm_weight + column + 2);
                         staged.x =
-                            raw.x * gain *
+                            raw[step].x * gain *
                             (1.0f + ew_hc_weight(__low2bfloat16(low_gain)));
                         staged.y =
-                            raw.y * gain *
+                            raw[step].y * gain *
                             (1.0f + ew_hc_weight(__high2bfloat16(low_gain)));
                         staged.z =
-                            raw.z * gain *
+                            raw[step].z * gain *
                             (1.0f + ew_hc_weight(__low2bfloat16(high_gain)));
                         staged.w =
-                            raw.w * gain *
+                            raw[step].w * gain *
                             (1.0f + ew_hc_weight(__high2bfloat16(high_gain)));
                     }
                     *reinterpret_cast<float4 *>(a_tile + element) = staged;
