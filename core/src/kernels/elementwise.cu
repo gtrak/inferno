@@ -2677,12 +2677,95 @@ __device__ __forceinline__ void hs_down(
     }
 }
 
+// Shared-memory address of `address`, the form `ldmatrix` takes. Assertion-free
+// for the reason `hm_pair` gives: the `hs_ldm_*` helpers below are the k loop's
+// innermost loads, and an assertion there (a branch to `__assertfail`) costs
+// the block its registers: with entry assertions in these helpers
+// `ew_hyper_mma_single_fused_bf16` spilled 104 B of stack / 192 B of stores;
+// without them 24 B / 36 B — the shipped block's own 36 B / 20 B loads.
+// (A bench arm whose helper copies were written assertion-free measured 1.159 ms
+// against the shipped 1.350 ms; the same code with the assertions measured
+// 1.490 ms.)
+__device__ __forceinline__ unsigned int hs_shared_address(const void *address) {
+    return static_cast<unsigned int>(__cvta_generic_to_shared(address));
+}
+
+/// Loads four 8x8 bf16 tiles in MMA A/B fragment order (`ldmatrix.x4`).
+__device__ __forceinline__ void hs_ldmatrix_x4(uint32_t registers[4],
+                                               const void *address) {
+    const unsigned int shared = hs_shared_address(address);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+        "{%0, %1, %2, %3}, [%4];\n"
+        : "=r"(registers[0]), "=r"(registers[1]), "=r"(registers[2]),
+          "=r"(registers[3])
+        : "r"(shared));
+}
+
+/// Loads two 8x8 bf16 tiles in MMA fragment order (`ldmatrix.x2`).
+__device__ __forceinline__ void hs_ldmatrix_x2(uint32_t registers[2],
+                                               const void *address) {
+    const unsigned int shared = hs_shared_address(address);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(registers[0]), "=r"(registers[1])
+        : "r"(shared));
+}
+
+// The fragment loads of both k loops through `ldmatrix`: one shared-memory
+// instruction a warp in place of four `LDS.32` (`hm_pair`/`hm_a_words`), with
+// the same 128 B wavefronts and the same registers, so the MMA operands and
+// every value are unchanged — layout and issue, not arithmetic.
+//
+// `ldmatrix` needs each row address 16 B aligned. `a` and `mixv` carry the
+// `hs_pad` row stride (80 B and 656 B, both multiples of 16), the k offsets are
+// multiples of eight bf16 (16 B), and `hs_block_fused` starts both arrays on a
+// 16 B boundary; the `ew_scratch` gap `hs_block` keeps would put them at 4.
+
+// The A fragment of one m16k16 block: rows 0-7, rows 8-15, then the same two
+// at k + 8, in the order `mma.sync.m16n8k16` takes it.
+__device__ __forceinline__ void hs_ldm_a(const __nv_bfloat16 *matrix, int stride,
+                                         int m_tile, int lane, int k,
+                                         uint32_t words[4]) {
+    const int quadrant = lane / 8;
+    const int row = m_tile * 16 + (quadrant & 1) * 8 + lane % 8;
+    const int col = k + (quadrant >> 1) * 8;
+    hs_ldmatrix_x4(words, matrix + row * stride + col);
+}
+
+// The B fragments of two adjacent n8 tiles of `b_tile` at k = half * 16: tile
+// `tile` occupies rows `base_row + tile * row_step .. + 7`. The four matrices
+// are (tile 0, k), (tile 0, k + 8), (tile 1, k), (tile 1, k + 8), so the
+// registers are the two tiles' `b0`/`b1` pairs.
+__device__ __forceinline__ void hs_ldm_b(const __nv_bfloat16 *b_tile,
+                                         int base_row, int row_step, int lane,
+                                         int half, uint32_t b[4]) {
+    const int quadrant = lane / 8;
+    const int tile = quadrant >> 1;
+    const int koff = (quadrant & 1) * 8;
+    const int n = base_row + tile * row_step + (lane & 7);
+    hs_ldmatrix_x4(b, b_tile + n * hm_slab_stride + half * 16 + koff);
+}
+
+// A single n8 tile's two matrices: `b0` at k, `b1` at k + 8. Only lanes 0-15
+// supply addresses to `ldmatrix.x2`; the rest carry a duplicate of one of them.
+__device__ __forceinline__ void hs_ldm_b_last(const __nv_bfloat16 *rows,
+                                              int row0, int lane, int half,
+                                              uint32_t b[2]) {
+    const int koff = ((lane >> 3) & 1) * 8;
+    const int n = row0 + (lane & 7);
+    hs_ldmatrix_x2(b, rows + n * hm_slab_stride + half * 16 + koff);
+}
+
 // `up` and the mean over the streams: one window of `hidden` at a time, each
 // warp one stream's slice of it, one MMA per n-tile and k step, and the sigmoid
 // mix weights left in shared memory. `mixed` is the weighted mean of the same
 // window of the normalised stream divided by the stream count — the f32 forms'
-// own expression. `PAD` is `mixv`'s row stride, as in `hs_down`.
-template <int PAD, int PF = 0>
+// own expression. `PAD` is `mixv`'s row stride, as in `hs_down`. `LDM` loads
+// the MMA fragments through `ldmatrix` (16 B aligned layout only); `PF2`
+// prefetches the window's epilogue activation lines into L2 while the k loop
+// runs — a cache hint and a different load instruction, no value moves.
+template <int PAD, int PF = 0, int LDM = 0, int PF2 = 0>
 __device__ __forceinline__ void hs_up(
     const float *__restrict__ hyper_input,
     const __nv_bfloat16 *__restrict__ norm_weight,
@@ -2696,6 +2779,7 @@ __device__ __forceinline__ void hs_up(
     assert(hidden % hm_up_columns == 0);
     assert(streams == hm_up_tiles);
 
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
     const int column0 = warp * hm_up_width;
     const float divisor = static_cast<float>(streams);
     const int mv_stride = PAD != 0 ? lowrank + hs_pad : lowrank;
@@ -2754,6 +2838,26 @@ __device__ __forceinline__ void hs_up(
         }
         uint4 raw[hm_chunks_up];
         hm_fetch_up(mix_up, h0, 0, hidden, lowrank, raw);
+        if constexpr (PF2 != 0) {
+            // The epilogue reads 32 tokens x 4 streams x 64 columns of the f32
+            // activation at the end of this window, and every line is a DRAM
+            // miss: 84 MB per launch against a 32 MB L2. One 128 B line a
+            // thread covers the whole read (32 tokens x 4 streams x 2 lines =
+            // 256 threads), issued here so the k loop's MMA work covers the
+            // fill. A hint only: the epilogue's values and loads are unchanged.
+            const int line_token = static_cast<int>(threadIdx.x) / 8;
+            const int line_stream =
+                (static_cast<int>(threadIdx.x) / 2) % hm_streams;
+            const int line_half = static_cast<int>(threadIdx.x) % 2;
+            if (line_token < live) {
+                const float *line =
+                    hyper_input +
+                    static_cast<long>(base + line_token) * hyper +
+                    static_cast<long>(line_stream) * hidden + h0 +
+                    line_half * 32;
+                asm volatile("prefetch.global.L2 [%0];\n" ::"l"(line));
+            }
+        }
         for (int kc = 0; kc < lowrank; kc += hm_tile_k) {
             __syncthreads();
             hm_store_slab(b_tile, raw, hm_chunks_up, hm_tile_k / 8);
@@ -2764,22 +2868,46 @@ __device__ __forceinline__ void hs_up(
             }
 #pragma unroll
             for (int half = 0; half < hm_tile_k / 16; ++half) {
-                const int k_low = half * 16 + 2 * quad;
-                uint32_t words[hs_m_tiles][4];
-#pragma unroll
-                for (int m = 0; m < hs_m_tiles; ++m) {
-                    hm_a_words(mixv, mv_stride, m, group, kc + k_low, words[m]);
-                }
-#pragma unroll
-                for (int tile = 0; tile < hm_up_tiles; ++tile) {
-                    // `tile` is the stream: its n8 tile of this warp's columns.
-                    const int n = tile * hm_up_columns + column0 + group;
-                    const __nv_bfloat16 *b_row = b_tile + n * hm_slab_stride;
-                    const uint32_t b0 = hm_pair(b_row, k_low);
-                    const uint32_t b1 = hm_pair(b_row, k_low + 8);
+                if constexpr (LDM != 0) {
+                    uint32_t words[hs_m_tiles][4];
 #pragma unroll
                     for (int m = 0; m < hs_m_tiles; ++m) {
-                        hm_mma(acc[tile][m], words[m], b0, b1);
+                        hs_ldm_a(mixv, mv_stride, m, lane, kc + half * 16,
+                                 words[m]);
+                    }
+                    uint32_t b01[4];
+                    uint32_t b23[4];
+                    hs_ldm_b(b_tile, column0, hm_up_columns, lane, half, b01);
+                    hs_ldm_b(b_tile, 2 * hm_up_columns + column0,
+                             hm_up_columns, lane, half, b23);
+#pragma unroll
+                    for (int m = 0; m < hs_m_tiles; ++m) {
+                        hm_mma(acc[0][m], words[m], b01[0], b01[1]);
+                        hm_mma(acc[1][m], words[m], b01[2], b01[3]);
+                        hm_mma(acc[2][m], words[m], b23[0], b23[1]);
+                        hm_mma(acc[3][m], words[m], b23[2], b23[3]);
+                    }
+                } else {
+                    const int k_low = half * 16 + 2 * quad;
+                    uint32_t words[hs_m_tiles][4];
+#pragma unroll
+                    for (int m = 0; m < hs_m_tiles; ++m) {
+                        hm_a_words(mixv, mv_stride, m, group, kc + k_low,
+                                   words[m]);
+                    }
+#pragma unroll
+                    for (int tile = 0; tile < hm_up_tiles; ++tile) {
+                        // `tile` is the stream: its n8 tile of this warp's
+                        // columns.
+                        const int n = tile * hm_up_columns + column0 + group;
+                        const __nv_bfloat16 *b_row =
+                            b_tile + n * hm_slab_stride;
+                        const uint32_t b0 = hm_pair(b_row, k_low);
+                        const uint32_t b1 = hm_pair(b_row, k_low + 8);
+#pragma unroll
+                        for (int m = 0; m < hs_m_tiles; ++m) {
+                            hm_mma(acc[tile][m], words[m], b0, b1);
+                        }
                     }
                 }
             }
@@ -3142,26 +3270,28 @@ __device__ __forceinline__ void hs_down_fused(
             hs_activation_fetch(hyper_input, norm_weight, base, live, hyper,
                                 next, &activation);
         }
+        const __nv_bfloat16 *rows =
+            b_tile + warp * hm_down_tiles * 8 * hm_slab_stride;
 #pragma unroll
         for (int half = 0; half < hm_tile_k / 16; ++half) {
-            const int k_low = half * 16 + 2 * quad;
             uint32_t words[hs_m_tiles][4];
 #pragma unroll
             for (int m = 0; m < hs_m_tiles; ++m) {
-                hm_a_words(a, A_STRIDE, m, group, k_low, words[m]);
+                hs_ldm_a(a, A_STRIDE, m, lane, half * 16, words[m]);
             }
-            const __nv_bfloat16 *rows =
-                b_tile + warp * hm_down_tiles * 8 * hm_slab_stride;
+            uint32_t b01[4];
+            uint32_t b23[4];
+            uint32_t b4[2];
+            hs_ldm_b(b_tile, warp * hm_down_tiles * 8, 8, lane, half, b01);
+            hs_ldm_b(b_tile, warp * hm_down_tiles * 8 + 16, 8, lane, half, b23);
+            hs_ldm_b_last(rows, 32, lane, half, b4);
 #pragma unroll
-            for (int tile = 0; tile < hm_down_tiles; ++tile) {
-                const int n = tile * 8 + group;
-                const __nv_bfloat16 *b_row = rows + n * hm_slab_stride;
-                const uint32_t b0 = hm_pair(b_row, k_low);
-                const uint32_t b1 = hm_pair(b_row, k_low + 8);
-#pragma unroll
-                for (int m = 0; m < hs_m_tiles; ++m) {
-                    hm_mma(acc[tile][m], words[m], b0, b1);
-                }
+            for (int m = 0; m < hs_m_tiles; ++m) {
+                hm_mma(acc[0][m], words[m], b01[0], b01[1]);
+                hm_mma(acc[1][m], words[m], b01[2], b01[3]);
+                hm_mma(acc[2][m], words[m], b23[0], b23[1]);
+                hm_mma(acc[3][m], words[m], b23[2], b23[3]);
+                hm_mma(acc[4][m], words[m], b4[0], b4[1]);
             }
         }
         if (kc % hidden == hidden - hm_tile_k) {
@@ -3303,9 +3433,13 @@ __device__ __forceinline__ void hs_block_fused(
     constexpr int a_stride = hm_tile_k + hs_pad;
     float *const b_tile = shared;
     float *const scales = b_tile + hm_b_rows * hm_slab_stride / 2;
-    float *const red = scales + hs_tokens * streams;
+    // `a` and `mixv` start where `scales` ends: 26,112 B and 28,672 B into the
+    // request, both 16 B aligned, which is the alignment `ldmatrix` requires
+    // and what the `ew_scratch` gap `hs_block` keeps (36 B, putting both at 4)
+    // would break. Neither array uses the scratch, and 49,664 B is inside the
+    // 49,700 B request the launcher makes. Layout only: no value moves.
     __nv_bfloat16 *const a =
-        reinterpret_cast<__nv_bfloat16 *>(red + ew_scratch);
+        reinterpret_cast<__nv_bfloat16 *>(scales + hs_tokens * streams);
     __nv_bfloat16 *const mixv = a + hs_tokens * a_stride;
 
     hs_down_fused<a_stride, 1>(hyper_input, norm_weight, mix_down,
@@ -3313,14 +3447,27 @@ __device__ __forceinline__ void hs_block_fused(
                                reinterpret_cast<__nv_bfloat16 *>(b_tile), mixv,
                                scales, base, live, hyper, hidden, streams,
                                lowrank, eps, warp, group, quad);
-    hs_up<1, PF>(hyper_input, norm_weight, mix_up, mixed, mixv,
-                 reinterpret_cast<__nv_bfloat16 *>(b_tile), scales, base, live,
-                 hyper, hidden, streams, lowrank, warp, group, quad);
+    hs_up<1, PF, 1, 1>(hyper_input, norm_weight, mix_up, mixed, mixv,
+                       reinterpret_cast<__nv_bfloat16 *>(b_tile), scales, base,
+                       live, hyper, hidden, streams, lowrank, warp, group,
+                       quad);
 }
 
 // The fused-read one-term block (`INFERNO_HYPER_READ_FUSED=1`): the layout
 // entry point with the scale pass folded into the `down` staging loop. See
 // `hs_down_fused` for the identity it keeps and the reassociation it spends.
+//
+// Two byte-identical cuts sit on top, both in `hs_block_fused`'s own block and
+// none in the fallback: the MMA fragments load through `ldmatrix` (one shared
+// instruction a warp in place of four `LDS.32`, four times fewer per k chunk)
+// and the `up` epilogue's activation read is L2-prefetched at the top of each
+// window (`hs_up`'s `PF2`), one 128 B line a thread covering the block's whole
+// window read while the k loop's MMA work runs. `tools/bench/hyper_single_
+// phases.cu` (walk-2,048 shape, card-3 screening session): 1.350 -> 1.159 ms =
+// **1.165x**, 0 of 5,242,880 `mixed` and 0 of 8,192 `injection` values differ
+// from the shipped fused block. The digest pair is the gate; 36 B spill stores
+// / 20 B spill loads, 128 registers, 2 blocks/SM, 49,664 B shared (inside the
+// 49,700 B request the launcher makes).
 extern "C" __global__ void __launch_bounds__(ew_threads, 2)
 ew_hyper_mma_single_fused_bf16(const float *__restrict__ hyper_input,
                                const __nv_bfloat16 *__restrict__ norm_weight,
