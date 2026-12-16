@@ -197,6 +197,19 @@ pub const Gate = struct {
         assert(self.published > self.copied);
     }
 
+    /// Whether slice `slice` has been published, without waiting: the hop
+    /// prefetch's question, asked between layers. Locked like every other read
+    /// of the pair so it cannot see a torn count.
+    pub fn isPublished(self: *Gate, slice: u32) bool {
+        assert(slice < std.math.maxInt(u32));
+        assert(self.depth >= 1);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(self.copied <= self.published);
+        return self.published > slice;
+    }
+
     /// Consumer: the copy out of slot `copied % depth` has landed, so that slot
     /// may be written again.
     pub fn markCopied(self: *Gate) !void {
@@ -903,8 +916,11 @@ test "the edge's depth is how many slices the producer may run ahead" {
 
         // The producer's first `depth` slices need no room from the consumer.
         for (0..depth) |slice| {
+            try std.testing.expect(!gate.isPublished(@intCast(slice)));
             try gate.awaitRoom();
             try gate.publish();
+            try std.testing.expect(gate.isPublished(@intCast(slice)));
+            try std.testing.expect(!gate.isPublished(@intCast(slice + 1)));
             try std.testing.expectEqual(@as(u32, @intCast(slice + 1)), gate.inFlight());
         }
         try std.testing.expectEqual(depth, gate.inFlight());

@@ -1741,6 +1741,27 @@ pub const Stage = struct {
     /// process and the ring slot is this counter's remainder, so a counter that
     /// restarted would address slots its neighbours have not published.
     slice: u32 = 0,
+    /// The overlapped hop's copy queue: a second stream of this rank's context
+    /// the incoming peer copy is issued on, so the copy runs beside the compute
+    /// stream instead of on it. Null at depth 1 and on rank 0, where the landed
+    /// single-buffer hop keeps the copy on `stream` exactly as it was.
+    copy_stream: ?*const cuda_context.Stream = null,
+    /// One event per ring slot, recorded on `copy_stream` after that slot's
+    /// copy is enqueued; the compute stream waits on it before the slice's
+    /// first kernel reads the slot. Non-null exactly with `copy_stream`.
+    copy_done: ?*const [placement.hop_depth_max]cuda_context.Event = null,
+    /// One event per ring slot, recorded on the compute stream when a slice
+    /// has enqueued its last kernel; a prefetch into that slot waits on it so
+    /// the copy cannot overwrite a residual the device is still reading.
+    slice_done: ?*const [placement.hop_depth_max]cuda_context.Event = null,
+    /// Incoming slices whose copy has been enqueued, monotone like the gate's
+    /// counters: `gates[rank - 1].copied <= issued <= published`. A slice's
+    /// copy is issued during the previous slice (the prefetch) or at the top
+    /// of its own slice; the event wait is what makes the kernel order exact.
+    issued: u32 = 0,
+    /// The width of the next slice in this forward, or 0 on the last slice:
+    /// the prefetch pump's bound, set per slice by `forwardSlice`.
+    next_tokens: u32 = 0,
 
     /// The ring slot slice `index` of this stage occupies.
     pub fn slotOf(self: *const Stage, index: u32) u32 {
@@ -3001,7 +3022,13 @@ pub const Model = struct {
         while (done < tokens) {
             const width: u32 = @min(walk, tokens - done);
             assert(width >= 1 and width <= walk);
-            try self.forwardSlice(ids[done..][0..width], width);
+            // The next slice's width, or zero on the last slice: the hop
+            // prefetch may copy the next residual but never past the forward.
+            const next_width: u32 = if (done + width < tokens)
+                @min(walk, tokens - done - width)
+            else
+                0;
+            try self.forwardSlice(ids[done..][0..width], width, next_width);
             last_width = width;
             done += width;
             self.cost.slices += 1;
@@ -3039,13 +3066,17 @@ pub const Model = struct {
     /// One **walk** of the graph over at most `state.tokens_max` tokens: the
     /// embedding gather, every decoder layer, the final mixer, and the advance of
     /// `State.length`. `forward` calls it once per micro-batch of a chunk.
-    fn forwardSlice(self: *Model, ids: []const i64, tokens: u32) !void {
+    fn forwardSlice(self: *Model, ids: []const i64, tokens: u32, next_tokens: u32) !void {
         const past = self.state.length;
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
         assert(ids.len == tokens);
+        assert(next_tokens <= self.state.tokens_max);
 
         var timer = try std.time.Timer.start();
+        // The hop prefetch's bound for this slice: the next slice's width, or
+        // zero when this slice is the forward's last.
+        if (self.stage) |*joined| joined.next_tokens = next_tokens;
         // A rank that hands its residual downstream may not write a ring slot
         // again until the hop out of it has landed, and this slice walks the slot
         // its index names.
@@ -3067,6 +3098,21 @@ pub const Model = struct {
         }
         self.timings.embed_ns += timer.lap();
         try self.forwardLayers(ids, tokens, past);
+        if (self.stage) |*joined| {
+            if (joined.rank > 0 and joined.depth >= 2) {
+                // This slice's last kernel is enqueued: the incoming copy that
+                // landed into its slot is spent, so retire it and record the
+                // slice-done edge a later prefetch into the slot waits on. The
+                // retire waits on the copy's event only, never the compute
+                // stream's tail.
+                try retireIncoming(joined, joined.slice + 1, true);
+                const done = joined.slice_done orelse
+                    return error.StageCopyEventsMissing;
+                try done[joined.slotOf(joined.slice)].record(joined.stream);
+            } else {
+                assert(joined.rank == 0 or joined.depth < 2);
+            }
+        }
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
         // One slice of the pipeline consumed. Every stage counts the same slices
@@ -3159,6 +3205,10 @@ pub const Model = struct {
         const recurrent_form = tokens == 1 and past > 0;
         var owned: [placement.layer_count]u32 = undefined;
         for (self.state.scope.layers(&owned)) |index| {
+            // The hop's next slice may have been published while the previous
+            // layer ran; issuing its copy here, between layers, is what lets
+            // it move on the copy stream beside this slice's compute.
+            try self.pumpIncomingHop();
             // The family table's row for this layer (`INFERNO_LAYER_COST`'s
             // per-family half): the launches below are filed under this layer
             // and the phase each block names, and everything outside the walk is
@@ -3254,6 +3304,28 @@ pub const Model = struct {
                 assert(stage.gates[edge].depth == stage.depth);
             }
         }
+        // The overlapped hop needs its copy queue and its per-slot events; the
+        // single-buffer hop and rank 0 (which only publishes) must not carry
+        // them, because a copy stream with no receiver is a queue nothing
+        // drains and a depth-1 slice has nowhere to prefetch to.
+        const overlapped = stage.depth >= 2 and stage.rank > 0;
+        if (overlapped) {
+            if (stage.copy_stream == null or stage.copy_done == null or
+                stage.slice_done == null)
+            {
+                return error.StageCopyEventsMissing;
+            } else {
+                assert(stage.copy_stream != null);
+            }
+        } else {
+            if (stage.copy_stream != null or stage.copy_done != null or
+                stage.slice_done != null or stage.issued != 0)
+            {
+                return error.StageCopyEventsMissing;
+            } else {
+                assert(stage.copy_stream == null and stage.issued == 0);
+            }
+        }
         // The ranges tile [0, layers), so "the last range" is the last stage; a
         // deployment whose last stage is not the one that owns `lm_head` would
         // hand the residual to nobody.
@@ -3332,25 +3404,57 @@ pub const Model = struct {
     /// Takes the previous stage's residual into this rank's `state.hyper`.
     ///
     /// The receiver **pulls**: the producer's buffer is peer memory, so the copy
-    /// is one `cuMemcpyPeerAsync` issued on this rank's own compute stream once
-    /// the producer has published the slice. Pushing would need a second device
+    /// is one `cuMemcpyPeerAsync` issued in this rank's context once the
+    /// producer has published the slice. Pushing would need a second device
     /// buffer and would save nothing - one boundary moves the same bytes either
     /// way and at most one edge is in flight at a time.
+    ///
+    /// **At depth 1 the copy is on the compute stream and the host waits for
+    /// it**, which is the single-buffer hop. **At depth ≥ 2 it is overlapped**:
+    /// the pump issued it during the previous slice on `copy_stream`, and here
+    /// the compute stream is only *ordered* behind it with an event wait - the
+    /// host never waits for the DMA. If the pump did not get there first (the
+    /// producer published late, or this is a forward's first slice) the copy is
+    /// issued here, still asynchronously, and the same event wait orders it.
     fn receiveResidual(self: *Model, tokens: u32) !void {
         const stage = if (self.stage) |*joined| joined else return error.LayerSplitStageMissing;
         assert(stage.rank > 0);
         const gate = &stage.gates[stage.rank - 1];
         const slot = stage.slotOf(stage.slice);
-        // The edge's counters are this stage's slice count: this stage is about
-        // to copy slice `slice`, so exactly `slice` of them have been copied, and
-        // a mismatch means the two stages disagree about which slice is in flight.
-        assert(gate.copied == stage.slice);
         const source = stage.legs[stage.rank - 1].residual(slot);
         const own = stage.legs[stage.rank].residual(slot);
         const moved = stage.bytes(tokens, self.config.hyper_size());
         if (own.bytes < moved) return error.handoff_buffer_too_small;
         // The ring has already rotated this stage's `hyper` to `slot`.
         assert(own.pointer == self.state.hyper.pointer);
+        if (stage.depth >= 2) {
+            // A pump may have prefetched this slice during the previous one and
+            // retired it once it landed, so `copied` is `slice` or one ahead -
+            // never behind, because the previous slice's end retired through
+            // `slice`. `issued` is `slice` (not prefetched) or `slice + 1`.
+            assert(gate.copied >= stage.slice and gate.copied <= stage.slice + 1);
+            assert(stage.issued <= stage.slice or stage.issued == stage.slice + 1);
+            if (stage.issued == stage.slice) {
+                assert(gate.copied == stage.slice);
+                var wait = try std.time.Timer.start();
+                try gate.awaitPublished();
+                self.timings.hop_wait_ns += wait.read();
+                try self.issueIncomingCopy(stage, stage.slice, tokens);
+            } else {
+                assert(stage.issued == stage.slice + 1);
+            }
+            // The first kernel of this slice reads the copied residual; the
+            // event wait puts it after the copy without a host round trip.
+            const done = stage.copy_done orelse return error.StageCopyEventsMissing;
+            try stage.stream.wait_event(&done[slot]);
+            assert(self.state.hyper.bytes > 0);
+            return;
+        }
+        // Depth 1 retires each copy before the next slice starts, so the edge's
+        // counters are exactly this stage's slice count: this stage is about to
+        // copy slice `slice`, and a mismatch means the two stages disagree
+        // about which slice is in flight.
+        assert(gate.copied == stage.slice);
         var wait = try std.time.Timer.start();
         try gate.awaitPublished();
         self.timings.hop_wait_ns += wait.read();
@@ -3371,6 +3475,110 @@ pub const Model = struct {
         try gate.markCopied();
         self.timings.handoff_ns += timer.read();
         assert(self.state.hyper.bytes > 0);
+    }
+
+    /// Retires incoming copies through `target`: `gates[rank - 1].copied`
+    /// reaches `target` as each slice's copy-done event completes.
+    ///
+    /// `markCopied` asserts the copy out of the producer's slot has landed, so
+    /// the event is the only fact this waits for. `block` names whether a copy
+    /// that has not landed yet is waited for (`true`) or left for a later pump
+    /// (`false`).
+    fn retireIncoming(stage: *Stage, target: u32, block: bool) !void {
+        assert(stage.rank > 0);
+        assert(stage.rank < placement.rank_count);
+        assert(stage.depth >= 2);
+        const done = stage.copy_done orelse return error.StageCopyEventsMissing;
+        const gate = &stage.gates[stage.rank - 1];
+        assert(gate.copied <= stage.issued);
+        assert(stage.issued <= gate.published);
+        while (gate.copied < target) {
+            assert(gate.copied < stage.issued);
+            const event = &done[stage.slotOf(gate.copied)];
+            if (block) {
+                try event.synchronize();
+            } else if (!try event.completed()) {
+                break;
+            }
+            try gate.markCopied();
+        }
+        assert(gate.copied <= stage.issued);
+        if (block) {
+            // A prefetch of the following slice may already have landed and
+            // been retired, so the counter is at or past the target.
+            assert(gate.copied >= target);
+        } else {
+            assert(gate.copied <= target);
+        }
+    }
+
+    /// Enqueues slice `index`'s incoming peer copy on `copy_stream` and records
+    /// the slot's copy-done event; `index` is the slice `issued` counts next.
+    ///
+    /// The source is the producer's slot `index % depth`, which its publish has
+    /// synchronized. The destination is this rank's own slot `index % depth`;
+    /// when that slot was used by slice `index - depth`, the copy waits on the
+    /// slot's `slice_done` event so it cannot overwrite a residual the device
+    /// is still reading.
+    fn issueIncomingCopy(self: *Model, stage: *Stage, index: u32, tokens: u32) !void {
+        assert(stage.rank > 0);
+        assert(stage.rank < placement.rank_count);
+        assert(stage.depth >= 2);
+        assert(tokens > 0);
+        assert(index == stage.issued);
+        const copy_stream = stage.copy_stream orelse return error.StageCopyEventsMissing;
+        const done = stage.copy_done orelse return error.StageCopyEventsMissing;
+        const compute_done = stage.slice_done orelse return error.StageCopyEventsMissing;
+        const slot = stage.slotOf(index);
+        const source = stage.legs[stage.rank - 1].residual(slot);
+        const own = stage.legs[stage.rank].residual(slot);
+        const moved = stage.bytes(tokens, self.config.hyper_size());
+        if (own.bytes < moved) return error.handoff_buffer_too_small;
+        // This rank's own leg is its ring: the slot copied into is the slot the
+        // slice will walk, not a second buffer under the same name.
+        assert(own.pointer == self.state.hyper_ring[slot].pointer);
+        var timer = try std.time.Timer.start();
+        if (index >= stage.depth) {
+            // The slot's previous slice has to have finished reading it.
+            try copy_stream.wait_event(&compute_done[slot]);
+        } else {
+            assert(index < stage.depth);
+        }
+        try cuda_context.Stream.copy_peer(
+            copy_stream,
+            &own,
+            stage.legs[stage.rank].context,
+            &source,
+            stage.legs[stage.rank - 1].context,
+            moved,
+        );
+        try done[slot].record(copy_stream);
+        stage.issued = index + 1;
+        // The host time this rank spent issuing the hop; the bytes move on the
+        // copy stream, and the compute stream's event wait is what pays any
+        // part of the copy that did not hide.
+        self.timings.handoff_ns += timer.read();
+        assert(stage.issued == index + 1);
+    }
+
+    /// Issues the next slice's incoming copy as soon as the producer has
+    /// published it, and retires copies that have landed. Called between the
+    /// layers of a walk: the copy then runs on `copy_stream` beside this
+    /// slice's compute instead of between two slices, and every ordering edge
+    /// is an event on the streams, never a host wait on the DMA.
+    fn pumpIncomingHop(self: *Model) !void {
+        const stage = if (self.stage) |*joined| joined else return;
+        if (stage.rank == 0 or stage.depth < 2) return;
+        assert(stage.rank < placement.rank_count);
+        assert(stage.depth <= placement.hop_depth_max);
+        if (stage.next_tokens == 0) return;
+        const gate = &stage.gates[stage.rank - 1];
+        try retireIncoming(stage, stage.issued, false);
+        if (stage.issued != stage.slice + 1) return;
+        const next = stage.slice + 1;
+        if (!gate.isPublished(next)) return;
+        try self.issueIncomingCopy(stage, next, stage.next_tokens);
+        assert(stage.issued == next + 1);
     }
 
     /// Hands this slice's residual to the next stage, and returns without
@@ -5539,6 +5747,10 @@ pub const Model = struct {
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
             .route_ids,
         );
+        // The readback just blocked the host while the device ran this layer;
+        // if the next slice is published by now its hop copy can move beside
+        // the rest of the layer, so ask the pump before queueing the products.
+        try self.pumpIncomingHop();
         if (route_timer) |*timer| {
             const lap = timer.read();
             self.timings.route_ns += lap;
