@@ -2526,6 +2526,40 @@ gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
     target[(block >> 1) * head_dim + within] = row.total;
 }
 
+// The **pair** form of the int8 f32-activation family: two different Q8 weight
+// matrices over one activation row in one launch - `gemv_fp8_pair_f32x`'s grid,
+// half selector and store over a Q8 weight's int8 codes and per-block scales.
+//
+// Why it exists: `exec.zig`'s `denseF32RowPair` has a one-launch arm for an E4M3
+// checkpoint's `k`/`v` (and the shared expert's `gate`/`up`) only, so on the
+// shipped Q8 checkpoint the decode step still issued two launches for the two
+// 512x2560 attention projections that read the same activation row and nothing
+// orders against each other. Both halves are the single-matrix launch's own
+// grid, so a row's word is that launch's word for the row: the arithmetic is
+// `gemv_q8_row_acc_f32x`'s unchanged
+// (`the paired int8 f32x gemv is bit-identical to two single-matrix launches`).
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
+                  const float *__restrict__ s_first,
+                  float *__restrict__ y_first,
+                  const int8_t *__restrict__ w_second,
+                  const float *__restrict__ s_second,
+                  float *__restrict__ y_second,
+                  const float *__restrict__ x,
+                  int n, int k) {
+    const bool second = blockIdx.y != 0;
+    const int8_t *w = second ? w_second : w_first;
+    const float *w_scale = second ? s_second : s_first;
+    float *y = second ? y_second : y_first;
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane == 0) {
+        y[row.slot.row] = row.total;
+    }
+}
+
 // Body of the token-tiled f32-activation entry point: the weight row set on the
 // grid, the token in the inner loop, the block scale applied per unit as the
 // row-batched form does.

@@ -8601,14 +8601,15 @@ pub const Model = struct {
     }
 
     /// Two one-row products that nothing orders against each other, in **one**
-    /// launch: `gemv_fp8_pair_f32x`'s two halves.
+    /// launch: `gemv_fp8_pair_f32x`'s two halves for an E4M3 checkpoint and
+    /// `gemv_q8_pair_f32x`'s for the shipped int8 one.
     ///
-    /// The pair has to be E4M3 on both sides and equal in shape, which is what
-    /// makes one grid's two `blockIdx.y` halves cover them; otherwise this is the
-    /// two calls it replaces, in the same order. Nothing else about the products
-    /// moves: both read `x` and write a contiguous `weight.rows()`-long row, and
-    /// each destination is the caller's view (the shared expert's `[gate | up]`
-    /// halves are two such views of one buffer).
+    /// The pair has to be one converted family on both sides and equal in shape,
+    /// which is what makes one grid's two `blockIdx.y` halves cover them;
+    /// otherwise this is the two calls it replaces, in the same order. Nothing
+    /// else about the products moves: both read `x` and write a contiguous
+    /// `weight.rows()`-long row, and each destination is the caller's view (the
+    /// shared expert's `[gate | up]` halves are two such views of one buffer).
     fn denseF32RowPair(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
@@ -8647,7 +8648,27 @@ pub const Model = struct {
                     },
                     .bf16, .q8 => {},
                 },
-                .bf16, .q8 => {},
+                .q8 => |left| switch (second) {
+                    .q8 => |right| {
+                        assert(left.rows == right.rows);
+                        assert(left.cols == right.cols);
+                        try gemv.launchGemvQ8PairF32x(
+                            &self.gemv_kernels,
+                            &self.ple.stream,
+                            &left.codes,
+                            &left.scales,
+                            first_out,
+                            &right.codes,
+                            &right.scales,
+                            second_out,
+                            x,
+                            .{ .n = left.rows, .k = left.cols },
+                        );
+                        return;
+                    },
+                    .bf16, .fp8 => {},
+                },
+                .bf16 => {},
             }
         }
         try self.denseF32Row(x, first, first_out, 1.0);
@@ -9740,8 +9761,8 @@ pub const Model = struct {
         try self.projectQHeads(q_weight, tokens);
         // `k` and `v` are one launch on the decode step: same activation row,
         // same destination width, nothing ordering one against the other before
-        // the norms read them (`launchGemvFp8PairF32x`). The multi-token and
-        // BF16 cases keep the two calls.
+        // the norms read them (`launchGemvFp8PairF32x`, `launchGemvQ8PairF32x`).
+        // The multi-token and BF16 cases keep the two calls.
         if (tokens == 1 and k_weight.rows() == v_weight.rows()) {
             assert(k_weight.rows() == kv_dim);
             try self.denseF32RowPair(
