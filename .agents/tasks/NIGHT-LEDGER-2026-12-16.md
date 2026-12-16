@@ -388,3 +388,12 @@ re-read) sat untouched.
   registers): a coarser shared block scale (B = 64/128/256) or per-row × per-block split that keeps
   local precision while cutting the fold count 2–8× (fold-free was 1.223× at KLD +0.00895 → dead as
   built); bench + KLD curve.
+
+- 17:00 — **crumbs lane done (`de2b253` + note `13f6ede`), merged.** Shared expert: one Q8_1 plane
+  for gate and up (`gemv_q8_quantize_rows_f32` 156 → 104 launches, 7.755 → 4.172 ms) →
+  **shared_expert 1.38× → 1.23×** (Σ4 246.3 → 218.4, −11.3 %); the int8 tile itself is 43.4 TF
+  (3.71 ms/layer) vs basalt's 3.92 — meets it. **Router 2.52× excluded**: `moe_router_logits` is
+  58.5 % of the family at 28.6 TF = 87 % of the 32.9 TF bf16 probe peak (1.31 ms/layer floor = 1.31×
+  basalt at 100 % of peak) — parity needs a lower-precision router operand → KLD arm against the
+  0.00073 margin, not taken. **PLE 1.12×**: all crumbs are 19.7 ms of 193.5, so PLE cannot reach
+  1.0× through them. Digest `607a6925aca5728f` ×2 with and without the change.
