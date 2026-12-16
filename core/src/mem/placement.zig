@@ -1494,8 +1494,14 @@ pub const SplitRanges = enum {
 /// is the last layer, or the walk loads a layer twice (double VRAM) or not at all
 /// (a forward reading unbound bytes).
 pub const balanced_ranges = [rank_count]LayerRange{
-    .{ .first = 0, .count = 14 }, // layers 0..13, 3 indexed
-    .{ .first = 14, .count = 12 }, // layers 14..25, 3 indexed
+    // 13/13/10/12 since 2026-12-16 13:49: after the night's kernel cuts and the
+    // hyper two-term default (which costs rank 0, the owner of layers 0..11,
+    // most) the 14-layer band made rank 0 the max rank again; 13/13/10/12
+    // measured 3,982.045 ms = 4,115 t/s against 4,038.471 ms = 4,057 t/s
+    // (`tools/longwall.sh split13-26-36`, 6 + 12, load 2.41, p10 3,978.671 /
+    // p90 3,985.538; per-rank compute 2,789.0 / 2,794.6 / 2,345.2 / 2,588.6).
+    .{ .first = 0, .count = 13 }, // layers 0..12, 3 indexed
+    .{ .first = 13, .count = 13 }, // layers 13..25, 3 indexed
     .{ .first = 26, .count = 10 }, // layers 26..35, 3 indexed
     .{ .first = 36, .count = 12 }, // layers 36..47, 3 indexed, carries the head
 };
@@ -3167,8 +3173,8 @@ test "both layer tables tile every layer and every expert" {
             // 14/12/10/12, the measured table at walk 2,048: the fourteen narrow
             // early layers on rank 0, the rest split 12/10/12, three indexed
             // layers each.
-            try std.testing.expectEqual(@as(u32, 14), table[0].count);
-            try std.testing.expectEqual(@as(u32, 12), table[1].count);
+            try std.testing.expectEqual(@as(u32, 13), table[0].count);
+            try std.testing.expectEqual(@as(u32, 13), table[1].count);
             try std.testing.expectEqual(@as(u32, 10), table[2].count);
             try std.testing.expectEqual(@as(u32, 12), table[3].count);
             try std.testing.expectEqual(@as(u32, 3), table[0].countOf(.indexed_attention));
