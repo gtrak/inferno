@@ -563,6 +563,42 @@ extern "C" __global__ void rope_apply_rotary(
 /// predicated off. `indexer_project_tiled` is the same product with the token
 /// dimension tiled inside the thread, and `attention.zig` dispatches on
 /// whether `rows` fills that tile; the two are bit-identical.
+///
+/// **The decode step's dependent-load chain.** At `rows == 1` the grid is one
+/// row of `ceil(640 / 128) = 5` blocks, 640 threads, and each thread walked the
+/// 2,560 contraction with one 4-byte load pair per trip: 94 us per indexed layer
+/// (3.3 MB at 35 GB/s). The projection weight is evicted from L2 every step by
+/// the layer's own 118 MB of other reads, so those loads are DRAM-latency
+/// bound and 640 threads cannot hide 1,280 serial trips of it. Four hoisted
+/// octets per trip (eight 16-byte loads in flight per thread) shorten nothing
+/// about the arithmetic: every term is still `total += a.x * b.x + a.y * b.y`
+/// over ascending pairs, so a word is the pair loop's word for the same row
+/// (`the wide decode indexer project is bit-identical to the pair form`).
+constexpr int index_octet_elems = 8;
+
+/// `total` plus one `uint4` octet's four pair terms, in ascending order.
+///
+/// The unpacking is `load_bf16_pair`'s own conversion on the same bits, and the
+/// accumulation is the pair loop's expression one pair at a time, so a caller
+/// that walks octets in order leaves the same words a pair-by-pair walk would.
+__device__ __forceinline__ float index_dot_octet(
+    const uint4 packed_hidden,
+    const uint4 packed_weight,
+    float total) {
+    const __nv_bfloat162* hidden_pairs =
+        reinterpret_cast<const __nv_bfloat162*>(&packed_hidden);
+    const __nv_bfloat162* weight_pairs =
+        reinterpret_cast<const __nv_bfloat162*>(&packed_weight);
+    float sum = total;
+    #pragma unroll
+    for (int pair = 0; pair < index_octet_elems / 2; ++pair) {
+        const float2 a = __bfloat1622float2(hidden_pairs[pair]);
+        const float2 b = __bfloat1622float2(weight_pairs[pair]);
+        sum += a.x * b.x + a.y * b.y;
+    }
+    return sum;
+}
+
 extern "C" __global__ void indexer_project(
     const __nv_bfloat16* hidden,
     const __nv_bfloat16* weight,
@@ -579,15 +615,52 @@ extern "C" __global__ void indexer_project(
     const __nv_bfloat16* row_weight =
         weight + static_cast<long long>(column) * in_features;
     float total = 0.0f;
-    int base = 0;
-    for (; base + 1 < in_features; base += pair_width) {
-        const float2 a = load_bf16_pair(source, base);
-        const float2 b = load_bf16_pair(row_weight, base);
-        total += a.x * b.x + a.y * b.y;
-    }
-    if (base < in_features) {
-        total += __bfloat162float(source[base]) *
-            __bfloat162float(row_weight[base]);
+    // A contraction that is a whole number of octets reads 16 bytes at a time,
+    // four octets' loads hoisted per trip; anything else keeps the pair loop
+    // that rounds an odd dim with a scalar tail.
+    if (in_features % index_octet_elems == 0) {
+        const int quad_elems = 4 * index_octet_elems;
+        int base = 0;
+        for (; base + quad_elems <= in_features; base += quad_elems) {
+            const uint4 hidden0 =
+                *reinterpret_cast<const uint4*>(source + base);
+            const uint4 weight0 =
+                *reinterpret_cast<const uint4*>(row_weight + base);
+            const uint4 hidden1 =
+                *reinterpret_cast<const uint4*>(source + base + index_octet_elems);
+            const uint4 weight1 =
+                *reinterpret_cast<const uint4*>(row_weight + base + index_octet_elems);
+            const uint4 hidden2 = *reinterpret_cast<const uint4*>(
+                source + base + 2 * index_octet_elems);
+            const uint4 weight2 = *reinterpret_cast<const uint4*>(
+                row_weight + base + 2 * index_octet_elems);
+            const uint4 hidden3 = *reinterpret_cast<const uint4*>(
+                source + base + 3 * index_octet_elems);
+            const uint4 weight3 = *reinterpret_cast<const uint4*>(
+                row_weight + base + 3 * index_octet_elems);
+            total = index_dot_octet(hidden0, weight0, total);
+            total = index_dot_octet(hidden1, weight1, total);
+            total = index_dot_octet(hidden2, weight2, total);
+            total = index_dot_octet(hidden3, weight3, total);
+        }
+        for (; base < in_features; base += index_octet_elems) {
+            const uint4 packed_hidden =
+                *reinterpret_cast<const uint4*>(source + base);
+            const uint4 packed_weight =
+                *reinterpret_cast<const uint4*>(row_weight + base);
+            total = index_dot_octet(packed_hidden, packed_weight, total);
+        }
+    } else {
+        int base = 0;
+        for (; base + 1 < in_features; base += pair_width) {
+            const float2 a = load_bf16_pair(source, base);
+            const float2 b = load_bf16_pair(row_weight, base);
+            total += a.x * b.x + a.y * b.y;
+        }
+        if (base < in_features) {
+            total += __bfloat162float(source[base]) *
+                __bfloat162float(row_weight[base]);
+        }
     }
     out[static_cast<long long>(row) * out_features + column] = total;
 }

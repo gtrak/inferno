@@ -342,6 +342,7 @@ pub const Kernels = struct {
     q8_rows_tiled_f32: kernel.Function,
     q8_rows_f32x: kernel.Function,
     q8_qsplit_f32x: kernel.Function,
+    q8_pair_f32x: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
     q8_rows_mma: kernel.Function,
     q8_rows_mma_f32x: kernel.Function,
@@ -406,6 +407,7 @@ pub const Kernels = struct {
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
+            .q8_pair_f32x = try module.function("gemv_q8_pair_f32x"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
             .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
             .q8_rows_mma_f32x = try module.function("gemv_q8_rows_mma_f32x"),
@@ -2060,6 +2062,65 @@ pub fn launchGemvQ8QSplitF32x(
 
     try kernels.q8_qsplit_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_pair_f32x`: **one launch for two independent Q8
+/// projections** over the same one-row f32 activation - the decode step's `k`
+/// and `v` (or the shared expert's `gate` and `up`) on the shipped int8
+/// checkpoint, which `launchGemvFp8PairF32x` serves only for E4M3.
+///
+/// Both matrices must be equal in extent, which is what makes `blockIdx.y` two
+/// halves of one row space rather than two grids. Each half's words are the
+/// single-matrix launch's for the same row (`the paired int8 f32x gemv is
+/// bit-identical to two single-matrix launches`).
+pub fn launchGemvQ8PairF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    first_weight: *const cuda_context.DeviceBuffer,
+    first_scale: *const cuda_context.DeviceBuffer,
+    first_out: *const cuda_context.DeviceBuffer,
+    second_weight: *const cuda_context.DeviceBuffer,
+    second_scale: *const cuda_context.DeviceBuffer,
+    second_out: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(first_weight, first_scale, x, shape, 1, q8_activation_f32);
+    checkQ8RowsBuffers(second_weight, second_scale, x, shape, 1, q8_activation_f32);
+    assert(first_out.pointer % vector_alignment == 0);
+    assert(second_out.pointer % vector_alignment == 0);
+    assert(first_out.bytes >= @as(u64, shape.n) * f32_bytes);
+    assert(second_out.bytes >= @as(u64, shape.n) * f32_bytes);
+
+    var first_weight_arg = first_weight.pointer;
+    var first_scale_arg = first_scale.pointer;
+    var first_out_arg = first_out.pointer;
+    var second_weight_arg = second_weight.pointer;
+    var second_scale_arg = second_scale.pointer;
+    var second_out_arg = second_out.pointer;
+    var x_arg = x.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&first_weight_arg),
+        @ptrCast(&first_scale_arg),
+        @ptrCast(&first_out_arg),
+        @ptrCast(&second_weight_arg),
+        @ptrCast(&second_scale_arg),
+        @ptrCast(&second_out_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 9);
+
+    try kernels.q8_pair_f32x.launch(
+        .{ gridRows(shape.n, rows_per_block), 2, 1 },
         .{ block_threads, 1, 1 },
         0,
         stream.handle,
@@ -9075,6 +9136,105 @@ test "the paired f32x gemv is bit-identical to two single-matrix launches" {
     // A shape whose rows do not fill the last grid block, so the padding path
     // is compared as well.
     try checkPairF32x(&harness, .{ .n = 200, .k = 128 });
+}
+
+/// Byte-for-byte comparison of the **paired** int8 form against two
+/// single-matrix launches: both halves must be the same words, from the same
+/// accumulation. This is the Q8 checkpoint's decode `k`/`v`, which
+/// `denseF32RowPair` issued as two launches because its one-launch arm was
+/// E4M3-only.
+fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
+    assert(shape.n > 0 and shape.k > 0);
+
+    const allocator = std.testing.allocator;
+    var first_random = std.Random.DefaultPrng.init(0x0092_3600 + shape.n + shape.k);
+    var second_random = std.Random.DefaultPrng.init(0x0092_3601 + shape.n + shape.k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3602 + shape.n + shape.k);
+    var first = try prepareQ8(allocator, shape, 1, first_random.random(), activation_random.random());
+    defer first.deinit();
+    var second = try prepareQ8(allocator, shape, 1, second_random.random(), activation_random.random());
+    defer second.deinit();
+
+    const first_weights = try upload(&harness.stream, first.blob);
+    defer first_weights.free();
+    const second_weights = try upload(&harness.stream, second.blob);
+    defer second_weights.free();
+    const first_scales = viewAfter(first_weights, first.codes_bytes);
+    const second_scales = viewAfter(second_weights, second.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(first.activation));
+    defer x.free();
+    const outputs = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer outputs.free();
+
+    // Eager: the two launches `denseF32RowPair` issues for a Q8 pair today.
+    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &first_weights, &first_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try harness.stream.synchronize();
+    const expected_first = try allocator.alloc(f32, shape.n);
+    defer allocator.free(expected_first);
+    try download(&harness.stream, &outputs, std.mem.sliceAsBytes(expected_first));
+    try launchGemvQ8RowsF32x(&harness.kernels, &harness.stream, &second_weights, &second_scales, &x, null, &outputs, null, shape.n, 0, shape, 1);
+    try harness.stream.synchronize();
+    const expected_second = try allocator.alloc(f32, shape.n);
+    defer allocator.free(expected_second);
+    try download(&harness.stream, &outputs, std.mem.sliceAsBytes(expected_second));
+
+    // Paired: one launch, two destinations.
+    const paired_first = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer paired_first.free();
+    const paired_second = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * f32_bytes),
+    );
+    defer paired_second.free();
+    try launchGemvQ8PairF32x(
+        &harness.kernels,
+        &harness.stream,
+        &first_weights,
+        &first_scales,
+        &paired_first,
+        &second_weights,
+        &second_scales,
+        &paired_second,
+        &x,
+        shape,
+    );
+    try harness.stream.synchronize();
+    const measured_first = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured_first);
+    const measured_second = try allocator.alloc(f32, shape.n);
+    defer allocator.free(measured_second);
+    try download(&harness.stream, &paired_first, std.mem.sliceAsBytes(measured_first));
+    try download(&harness.stream, &paired_second, std.mem.sliceAsBytes(measured_second));
+
+    std.debug.print(
+        "    q8 pair {d}x{d}: first y[0]={e:.3}, second y[0]={e:.3}\n",
+        .{ shape.n, shape.k, expected_first[0], expected_second[0] },
+    );
+    var magnitude: f32 = 0;
+    for (expected_first) |value| magnitude = @max(magnitude, @abs(value));
+    for (expected_second) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_first), std.mem.sliceAsBytes(measured_first));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_second), std.mem.sliceAsBytes(measured_second));
+}
+
+test "the paired int8 f32x gemv is bit-identical to two single-matrix launches" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_pair_f32x",
+        std.mem.span(harness.kernels.q8_pair_f32x.name),
+    );
+    // The attention block's k/v extent and the shared expert's gate/up one.
+    try checkPairQ8F32x(&harness, .{ .n = 512, .k = 2560 });
+    try checkPairQ8F32x(&harness, .{ .n = 640, .k = 2560 });
+    // A shape whose rows do not fill the last grid block, so the padding path
+    // is compared as well.
+    try checkPairQ8F32x(&harness, .{ .n = 200, .k = 128 });
 }
 
 /// Byte-for-byte comparison of the f32-activation family against the BF16 one

@@ -4991,6 +4991,81 @@ test "the indexer selection matches the brute-force reference top-k" {
     try checkIndexerSelection(&harness, Shapes.real, 4096, 8, 2560, 0x51ce_0100);
 }
 
+/// Byte-for-byte comparison of the **decode** `indexer_project` (one row, one
+/// dependent pair load per trip) against `indexer_project_tiled` (the prefill
+/// form, `index_row_tile` rows per thread): the decode arm hoists four 16-byte
+/// octets' loads per trip, and the claim is that widening the load and the
+/// in-flight set changes no word - every term is still `total += a.x * b.x +
+/// a.y * b.y` over ascending pairs. Both arms run through the full indexer
+/// stage so the dispatch `attention.zig` chooses is the one under test.
+fn checkIndexerProjectIdentity(harness: *Harness, in_features: u32, seed: u64) !void {
+    assert(in_features > 0);
+
+    const allocator = harness.allocator;
+    const shapes = Shapes.real;
+    const arena_length: u32 = 64;
+    const tiles: u32 = index_row_tile;
+    assert(arena_length >= tiles);
+    var random = try RandomIndexer.make(
+        harness,
+        shapes,
+        arena_length,
+        tiles,
+        in_features,
+        seed,
+    );
+    defer random.deinit(allocator);
+
+    // The tiled run's own shape, and the decode run over the same weights and
+    // the same first activation row.
+    const tiled_input = random.view();
+    var decode_input = tiled_input;
+    decode_input.rows = 1;
+    decode_input.hidden = random.hidden[0..in_features];
+    decode_input.positions = random.positions[0..1];
+
+    const tiled_selected = try allocator.alloc(i32, @as(usize, tiles) * shapes.slots());
+    defer allocator.free(tiled_selected);
+    const decode_selected = try allocator.alloc(i32, shapes.slots());
+    defer allocator.free(decode_selected);
+    var tiled_args: IndexerArgs = undefined;
+    var decode_args: IndexerArgs = undefined;
+    try runIndexer(harness, tiled_input, tiled_selected, null, &tiled_args, null, null);
+    try runIndexer(harness, decode_input, decode_selected, null, &decode_args, null, null);
+
+    const width: usize = @intCast(shapes.projectedWidth());
+    const tiled_words = try allocator.alloc(f32, width);
+    defer allocator.free(tiled_words);
+    const decode_words = try allocator.alloc(f32, width);
+    defer allocator.free(decode_words);
+    try harness.downloadF32(tiled_args.projected, tiled_words);
+    try harness.downloadF32(decode_args.projected, decode_words);
+
+    var magnitude: f32 = 0;
+    for (decode_words) |value| magnitude = @max(magnitude, @abs(value));
+    std.debug.print(
+        "    indexer project rows 1 vs {d}, k {d}: y[0]={e:.3}\n",
+        .{ tiles, in_features, decode_words[0] },
+    );
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(tiled_words),
+        std.mem.sliceAsBytes(decode_words),
+    );
+}
+
+test "the decode indexer project is bit-identical to the tiled prefill form" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+
+    // The model's own contraction (2,560) and a contraction that is a whole
+    // number of 16-byte loads but not of the hoisted quad (16 elements per
+    // octet x 4), so the tail loop is compared too.
+    try checkIndexerProjectIdentity(&harness, 2560, 0x51ce_1100);
+    try checkIndexerProjectIdentity(&harness, 64, 0x51ce_1101);
+}
+
 test "the indexer top-k breaks ties the way the reference does" {
     var harness = try Harness.open(std.testing.allocator);
     defer harness.deinit();
