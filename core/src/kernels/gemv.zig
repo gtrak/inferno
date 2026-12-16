@@ -2185,7 +2185,13 @@ pub fn launchGemvQ8RowsMmaStagedF32x(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    // **Any row count, not a whole tile of them.** The tile masks a partial one
+    // (`rows_live` stages zeros past `m`, the epilogue writes only `token < m`),
+    // and the fold-free head arm calls this with `logits_rows` rows (50) - below
+    // the 64-row tile. The shipped selector still only reaches this at 64 or
+    // more (`launchQ8F32x`'s predicate), so relaxing the contract moves no
+    // shipped launch.
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(shape.k % q8_mma_stage_k == 0);
     // The plane is `[rows][k]` int8 and `[rows][k / 32]` f32, which is
@@ -2361,6 +2367,12 @@ pub fn launchGemvQ8RowsMma32StagedF32x(
 /// 6,144 elements, so `|acc| <= 6,144 * 127 * 127 = 9.9e7` against an int32's
 /// 2.1e9. Asserted here so a shape that could saturate is refused rather than
 /// silently clipped (`satfinite`).
+///
+/// **`rows` may be any count, not a tile of them.** The `lm_head` band is
+/// `forward_arena.logits_rows` (50) rows - below the 64-row tile - and the tile
+/// masks a partial one: `rows_live` stages zeros past `m` and the epilogue
+/// writes only `token < m`. The shipped FFMA head has no tile at all, which is
+/// why that path never needed to say so.
 fn launchGemvQ8RowsFoldfreeBatchedF32x(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2375,7 +2387,7 @@ fn launchGemvQ8RowsFoldfreeBatchedF32x(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(shape.k % q8_mma_stage_k == 0);
     assert(@as(u64, shape.k) * 127 * 127 < 2_147_483_648);
@@ -2559,7 +2571,9 @@ pub fn launchGemvQ8RowsMmaStaged(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    // The row-count contract is `launchGemvQ8RowsMmaStagedF32x`'s: the tile masks
+    // a partial one and the shipped selector only reaches this at 64 or more.
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(plane_codes.bytes >= q8PlaneCodesBytes(shape, rows));
     assert(plane_scales.bytes >= q8PlaneScaleBytes(shape, rows));
@@ -2652,7 +2666,7 @@ fn launchGemvQ8RowsFoldfreeBatched(
     shape: Shape,
     rows: u32,
 ) kernel.KernelError!void {
-    assert(rows >= q8_mma_tokens);
+    assert(rows > 0);
     assert(shape.n % q8_mma_rows == 0);
     assert(shape.k % q8_mma_stage_k == 0);
     assert(@as(u64, shape.k) * 127 * 127 < 2_147_483_648);
@@ -5961,8 +5975,8 @@ test "the fold-free int8 tile matches its own reference word for word" {
     try std.testing.expectEqual(@as(usize, shape.n), prepared.scales.len);
     try std.testing.expect(!std.mem.eql(
         u8,
-        shipped.blob[0..@as(usize, shape.n) * shape.k],
-        prepared.blob[0..@as(usize, shape.n) * shape.k],
+        shipped.blob[0 .. @as(usize, shape.n) * shape.k],
+        prepared.blob[0 .. @as(usize, shape.n) * shape.k],
     ));
 
     const weights = try upload(&harness.stream, prepared.blob);

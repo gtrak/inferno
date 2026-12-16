@@ -4364,7 +4364,48 @@ pub const Model = struct {
                     band,
                 );
             },
-            .q8 => |matrix| if (band >= gemv.tile_tokens) {
+            .q8 => |matrix| if (dense_int8.foldfreeEnabled()) {
+                // The head is the one q8 launch that does not reach
+                // `launchQ8F32x`: it reads its activation rows as BF16 straight
+                // out of `stream_bf16`. Under the fold-free layout its weights
+                // carry one scale a row, which no FFMA form reads, so the band
+                // takes the same two launches every other q8 matrix takes - the
+                // per-row plane quantiser and the fold-free tile - with `target`
+                // as the strided f32 destination the head writes.
+                //
+                // The arithmetic is therefore the fold-free arm's everywhere:
+                // per-token int8 activations and per-row int8 weights, one int32
+                // accumulator, one fold. It changes the head's product too, which
+                // is the KLD arm's to price (`dense_int8.foldfree_variable`).
+                const shape = gemv.Shape{ .n = rows, .k = cols };
+                if (rows % gemv.q8_mma_rows != 0 or
+                    cols % gemv.q8_mma_stage_k != 0 or
+                    !self.q8PlaneFits(shape, band))
+                {
+                    std.debug.print(
+                        "exec: q8 fold-free needs the staged mma tile (n {d}, " ++
+                            "k {d}, tokens {d})\n",
+                        .{ shape.n, shape.k, band },
+                    );
+                    return error.Q8FoldfreeNeedsTile;
+                }
+                matrix.check();
+                const plane = try self.quantizeQ8PlaneBf16(&activations, shape, band);
+                try gemv.launchGemvQ8RowsMmaStagedF32x(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &plane.codes,
+                    &plane.scales,
+                    &target,
+                    null,
+                    y_stride,
+                    y_first,
+                    shape,
+                    band,
+                );
+            } else if (band >= gemv.tile_tokens) {
                 try gemv.launchGemvQ8RowsTiledF32(
                     &self.gemv_kernels,
                     &self.ple.stream,

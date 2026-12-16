@@ -40,7 +40,8 @@ use std::time::Instant;
 
 use crate::load::ffi::{
     CopyExtent, DenseMode, DeviceSession, EXTENT_MODE_E4M3, EXTENT_MODE_Q8, EXTENT_MODE_RAW,
-    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, quantise_rows, quantise_rows_q8, witness_fold,
+    Extent, LoadError, Q8_BLOCK_ELEMENTS, Session, q8_scales_per_row, quantise_rows,
+    quantise_rows_q8, witness_fold,
 };
 use crate::load::mmap::{MapError, Shards};
 use crate::load::safetensors::ParsedFile;
@@ -637,15 +638,20 @@ fn compare_converted_extent(
     // the layout is the mode's, and the offset arithmetic below reads it rather
     // than assuming the per-row spelling.
     let scales_per_row = if extent.mode == EXTENT_MODE_Q8 {
-        let blocks = usize::try_from(cols / Q8_BLOCK_ELEMENTS as u64)
-            .map_err(|_| LoadPipelineError::Map(MapError::OutOfRange))?;
-        if blocks == 0 || !cols.is_multiple_of(Q8_BLOCK_ELEMENTS as u64) {
+        // One per 32 contracted elements, or one for the whole row when the
+        // fold-free layout is on: the verifier asks the one helper the producer's
+        // `dense_int8.blocksPerRow` is mirrored in, so the offset below cannot
+        // assume the per-block spelling either.
+        if !cols.is_multiple_of(Q8_BLOCK_ELEMENTS as u64) {
             return Err(LoadPipelineError::LayoutMismatch {
                 name: String::from("extent"),
                 what: String::from("an int8 extent's row is not a whole number of 32-blocks"),
             });
         }
-        blocks
+        q8_scales_per_row(cols).map_err(|_| LoadPipelineError::LayoutMismatch {
+            name: String::from("extent"),
+            what: String::from("an int8 extent has no scale layout"),
+        })?
     } else {
         1
     };

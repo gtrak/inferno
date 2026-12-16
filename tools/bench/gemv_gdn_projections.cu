@@ -20,6 +20,9 @@
 //        gemv_gdn_projections.cu
 //   tools/gpu-lock.sh ./gemv_gdn_projections ship 20
 //   tools/gpu-lock.sh ./gemv_gdn_projections share 20
+//   tools/gpu-lock.sh ./gemv_gdn_projections foldfree 20   (-400 ms Sigma:
+//       the per-row scale layout, the per-row quantiser and the fold-free
+//       tile; it changes arithmetic, so its arm is a KLD number, not a digest)
 //   tools/gpu-lock.sh ./gemv_gdn_projections ship 1 --dump /tmp/a.bf16
 //   tools/gpu-lock.sh ./gemv_gdn_projections share 1 --dump /tmp/b.bf16
 //   cmp /tmp/a.bf16 /tmp/b.bf16
@@ -38,7 +41,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include "/home/gary/dev/inferno/core/src/kernels/gemv.cu"
+// Relative, so the harness reads the kernels of the tree it lives in and a
+// worktree lane measures its own edits rather than the main tree's.
+#include "../../core/src/kernels/gemv.cu"
 
 namespace {
 
@@ -57,6 +62,12 @@ constexpr Shape kShapes[3] = {
 constexpr int kShapeCount = 3;
 
 int g_tokens = 4096;
+
+/// The **fold-free** arm: `dense_int8.foldfreeEnabled()`'s layout, i.e. one
+/// FP32 weight scale per output row and one per activation row, accumulated in
+/// one int32 and folded once. It changes the dense weights' arithmetic; the
+/// bench prices the tile, the KLD arm decides whether it ships.
+bool g_foldfree = false;
 
 int8_t *g_w[kShapeCount];
 float *g_w_scale[kShapeCount];
@@ -80,6 +91,11 @@ void check(cudaError_t status, const char *what, int line) {
 
 void launch_quantize(int plane) {
     const int k = kShapes[plane == 0 ? 0 : 2].k;
+    if (g_foldfree) {
+        gemv_q8_quantize_rows_foldfree_bf16<<<g_tokens, q8_quantize_threads>>>(
+            g_x[plane], g_plane[plane], g_plane_scale[plane], k, g_tokens);
+        return;
+    }
     const int blocks_per_row = k / q8_block_elems;
     const int groups = blocks_per_row / q8_quantize_warps;
     gemv_q8_quantize_rows_bf16<<<g_tokens * groups, q8_quantize_threads>>>(
@@ -90,6 +106,12 @@ void launch_tile(int shape) {
     const Shape &s = kShapes[shape];
     const int plane = kPlaneOf[shape];
     const dim3 grid(s.n / q8_mma_rows, g_tokens / q8_mma_tokens, 1);
+    if (g_foldfree) {
+        gemv_q8_rows_foldfree_batched<<<grid, q8_mma_threads>>>(
+            g_w[shape], g_w_scale[shape], g_plane[plane], g_plane_scale[plane],
+            g_y[shape], s.n, s.k, g_tokens, nullptr, nullptr, s.n);
+        return;
+    }
     gemv_q8_rows_mma32_batched<<<grid, q8_mma_threads>>>(
         g_w[shape], g_w_scale[shape], g_plane[plane], g_plane_scale[plane],
         g_y[shape], s.n, s.k, g_tokens, nullptr, nullptr, s.n);
@@ -146,6 +168,9 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
             dump = argv[++i];
+        } else if (std::strcmp(argv[i], "foldfree") == 0) {
+            share = true;
+            g_foldfree = true;
         } else if (std::strcmp(argv[i], "share") == 0) {
             share = true;
         } else if (std::strcmp(argv[i], "ship") == 0) {
@@ -217,7 +242,9 @@ int main(int argc, char **argv) {
     }
 
     std::printf("GDN projections: %d tokens, %s\n", g_tokens,
-                share ? "share (one quantise for qkv+z)" : "ship (one quantise a launch)");
+                g_foldfree ? "foldfree (per-row scale, one fold)"
+                           : (share ? "share (one quantise for qkv+z)"
+                                    : "ship (one quantise a launch)"));
 
     // Each launch on its own, so the 432-launch sum can be checked against the
     // engine's recorded figure rather than assumed from it.

@@ -587,9 +587,10 @@ pub export fn inferno_dense_fp8_quantise_rows(
     return code_ok;
 }
 
-/// Fills `codes` (`rows * cols` bytes) and `scales` (`rows * cols / 32` f32) with
-/// what the int8 quantiser produces for `rows` BF16 rows of `row_bytes` source
-/// bytes.
+/// Fills `codes` (`rows * cols` bytes) and `scales` (`rows * blocksPerRow(cols)`
+/// f32) with what the int8 quantiser produces for `rows` BF16 rows of
+/// `row_bytes` source bytes. The scale count is the layout's own: one per 32
+/// contracted elements, or one per row when `dense_int8.foldfreeEnabled`.
 ///
 /// The **reference producer** for the `.q8` extents, the sibling of
 /// `inferno_dense_fp8_quantise_rows`: the copy applies `dense_int8.quantiseRows`,
@@ -618,7 +619,7 @@ pub export fn inferno_dense_int8_quantise_rows(
     }
     dense_int8.quantiseRows(
         to_codes[0 .. @as(usize, rows) * cols],
-        to_scales[0 .. @as(usize, rows) * dense_int8.blockCount(cols)],
+        to_scales[0 .. @as(usize, rows) * dense_int8.blocksPerRow(cols)],
         from[0 .. @as(usize, rows) * row_bytes],
         cols,
         rows,
