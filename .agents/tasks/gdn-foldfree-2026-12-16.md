@@ -107,7 +107,8 @@ per-row weight layout this lane built is exactly the plumbing it would need.
 | KLD 4-chunk, arm | same + `INFERNO_DENSE_INT8_FOLDFREE=1` | 0.08590 |
 | KLD 100-chunk, arm | `qualitygate --chunks 100 --kld-t 512`, same env | **0.06359** (top-1 91.29 %, ln(PPL/base) 0.01145, wall 749 s) |
 | registers / shared | `cuobjdump --dump-resource-usage` on the cubin | ship 72 regs / 9,984 B; fold-free 56 regs / 6,400 B |
-| fresh code (unrun here) | `tools/gpu-lock.sh bash tools/gate.sh --core-only` / `--rust-only` | **NOT RUN by this lane** for the final commit — the box was handed on after the arm; known pre-existing red: `host/tests/real_layers.rs:1373` |
+| gate, core | `tools/gpu-lock.sh bash tools/gate.sh --core-only` at `3c010c0` | **passed**, 231 s, tier FULL — fmt, both `zig build`s, ABI drift, `test-cpu` and the GPU shards incl. `test-gemm-gemv` (the fold-free gate above), structural invariants |
+| gate, rust | `tools/gate.sh --rust-only` **not run** (the box went to another lane's gate) | its two relevant CPU test groups were run directly and pass: `cargo test --release --lib -p inferno-host config::` (12/12, including `every_environment_variable_the_tree_reads_is_a_config_key_or_registered` for the new `dense_int8_foldfree` entry) and `load::` (11/11). `cargo fmt --all -- --check` clean. Known pre-existing red: `host/tests/real_layers.rs:1373` |
 
 Landing state: `f700e93` (layout, kernel, launcher, tile gate) and `c9aac4e` (end-to-end
 gaps: load ABI scale count, the `lm_head` band's fold-free arm and the partial-tile row
