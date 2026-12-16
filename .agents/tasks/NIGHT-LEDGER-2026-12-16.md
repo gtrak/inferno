@@ -532,3 +532,14 @@ Lane `538478e5` (slot-19) — `.agents/tasks/quality-budget-2026-12-16.md`, `382
   for the `c9aac4e` tree.
 - Consequence (operator's alternative): the faster-GDN-without-quality-trade route is the live one —
   slot-15's one-thread-per-column diagonal solve (term 5.071 ms = 1.259× on the scan).
+
+- 21:40 — **hyper up-epilogue lane (`19dfb34c`, slot-18) done: `d3cc740` + note `2334f24`, merged
+  `7cdb49f`.** The epilogue read is irreducible (the block's activation working set 1.31 MB vs
+  49,700 B shared, and `sigmoid(acc)` depends on the completed down reduction). Landed instead,
+  byte-identical: `ldmatrix.x4/x2` for both k loops' A/B fragments (up 32 → 8 fragment instrs, down
+  28 → 10) + `prefetch.global.L2` of the window's 256 activation lines at the top of each `up`
+  window; `hs_block_fused` drops the unused `ew_scratch` gap so a/mixv are 16-B aligned (49,664 B,
+  2 blk/SM), 128 regs, fewer spills. **Bench: in-tree fused 1.255 vs 1.362 ms = 1.085×** (0-spill
+  9-arg arm 1.159 ms = 1.165×; ldm alone 1.111×; L2 prefetch alone 1.00×; fast sigmoid dropped —
+  arithmetic, worst 1.79e-7). Byte-identical (0 of 5,242,880 `mixed`, 0 of 8,192 `injection` differ).
+  Digest/gate expected unchanged `0fbd2d6b82aea526` — queued behind the lock.
