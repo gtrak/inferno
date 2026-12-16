@@ -110,3 +110,12 @@ window is the replica row's own bytes (16389120 values, 66 rows of vocab 248320)
   of pool) so the pool always leaves the tier's mapping room, then re-quote hop2 at reserve 0;
   or flip the default depth and the reserve together. That is a planner/product choice, not
   made here.
+
+## Gate and digest (job9, after the fix)
+
+- `tools/lane-gate.sh` under the held lock: **passed** — zig fmt, `zig build -Doptimize=ReleaseSafe`
+  (162.5 s), device-free core shard, quad-rank core group (284.2 s), cargo fmt, clippy -D
+  warnings, cargo build --release.
+- `real_determinism` (16,384 / walk 2,048, 2 runs): ROW-DIGEST `0fbd2d6b82aea526` twice, 0 of
+  248,320 logits differ, test ok (201.33 s) — the shipped replica path is unchanged by the
+  overlap code (it only runs when a stage is attached at depth ≥ 2).
