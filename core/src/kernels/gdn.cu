@@ -1045,10 +1045,23 @@ static_assert(prefill_key_pad >= 1, "the per-row decay table lives in the tile's
 
 }  // namespace
 
+// The intra-chunk weight `A[ahead][row]`, i.e. `row_out[row][ahead]` below the
+// diagonal and zero above it - the same select the shipped epilogue makes, moved
+// to the operand of the blocked solve's tensor-pipe output.
+__device__ __forceinline__ float gdn_blocked_weight(const float *row_out, int ut_stride,
+                                                    int ahead, int row) {
+    return (row <= ahead) ? row_out[row * ut_stride + ahead] : 0.0f;
+}
+
 // `kTensorDot` selects the dot matrix's form; the state update is always the
 // tensor-pipe one. Both instantiations are the same body, so an arm that moves
 // one and an arm that moves both differ in one `if constexpr`.
-template <bool kTensorDot>
+//
+// `kBlockedSolve` moves the forward substitution and the intra-chunk output to
+// the tensor pipe as well: the substitution in four 16-row blocks (only the
+// diagonal 16x16 stays serial) and the intra-chunk output as one m16n8k16
+// contraction against the solved `v`. It reassociates both, so it is a KLD arm.
+template <bool kTensorDot, bool kBlockedSolve>
 __device__ __forceinline__ void gdn_prefill_mma_body(
     const float *__restrict__ query,
     const float *__restrict__ key,
@@ -1407,27 +1420,174 @@ __device__ __forceinline__ void gdn_prefill_mma_body(
         }
         __syncthreads();
 
-        for (int row = 0; row < gdn_chunk; ++row) {
-            const int token = start + row;
-            float total = (lane == 0) ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
-            for (int inner = lane; inner < row; inner += prefill_lanes) {
-                total -= row_out[row * ut_stride + inner] *
-                         vnew_shared[inner * vnew_stride + safe_column];
-            }
-            total = gdn_sum_lanes(total);
-            if (lane == 0 && column_valid) {
-                vnew_shared[row * vnew_stride + column] = total;
-            }
-            __syncwarp(0xffffffffu);
+        if constexpr (!kBlockedSolve) {
+            for (int row = 0; row < gdn_chunk; ++row) {
+                const int token = start + row;
+                float total = (lane == 0) ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
+                for (int inner = lane; inner < row; inner += prefill_lanes) {
+                    total -= row_out[row * ut_stride + inner] *
+                             vnew_shared[inner * vnew_stride + safe_column];
+                }
+                total = gdn_sum_lanes(total);
+                if (lane == 0 && column_valid) {
+                    vnew_shared[row * vnew_stride + column] = total;
+                }
+                __syncwarp(0xffffffffu);
 
-            const float fresh = vnew_shared[row * vnew_stride + safe_column];
+                const float fresh = vnew_shared[row * vnew_stride + safe_column];
+                if (column_valid) {
+                    #pragma unroll
+                    for (int slot = 0; slot < prefill_register_rows; ++slot) {
+                        const int ahead = lane + prefill_lanes * slot;
+                        if (ahead >= row) {
+                            row_acc[slot] += row_out[row * ut_stride + ahead] * fresh;
+                        }
+                    }
+                }
+            }
+        } else {
+            // The substitution in four blocks of `mma_m` = 16 rows. Only the
+            // diagonal block is serial; the off-block product
+            // `U[row_base..][0..row_base) . v[0..row_base)` is an m16n8k16
+            // contraction, so the serial part of a row is at most 15 earlier rows
+            // instead of up to 63.
+            const int block_warp = (int)threadIdx.x / 32;
+            const int block_lane = (int)threadIdx.x % 32;
+            const int block_group = block_lane >> 2;
+            const int block_quad = (block_lane & 3) * 2;
+            const int block_warps = v_cols / mma_n;
+
+            for (int block = 0; block < gdn_chunk / mma_m; ++block) {
+                const int row_base = block * mma_m;
+
+                if (block > 0 && block_warp < block_warps) {
+                    // Eight warps as the block's eight 8-column n-tiles; k runs over
+                    // the `row_base` earlier rows in steps of 16.
+                    const int col_base = block_warp * mma_n;
+                    float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    const int a_low = row_base + block_group;
+                    const int a_high = a_low + 8;
+                    for (int k = 0; k < row_base; k += mma_k) {
+                        uint32_t a_hi[4];
+                        uint32_t a_lo[4];
+                        gdn_split_pair(row_out[a_low * ut_stride + k + block_quad],
+                                       row_out[a_low * ut_stride + k + block_quad + 1],
+                                       &a_hi[0], &a_lo[0]);
+                        gdn_split_pair(row_out[a_high * ut_stride + k + block_quad],
+                                       row_out[a_high * ut_stride + k + block_quad + 1],
+                                       &a_hi[1], &a_lo[1]);
+                        gdn_split_pair(row_out[a_low * ut_stride + k + block_quad + 8],
+                                       row_out[a_low * ut_stride + k + block_quad + 9],
+                                       &a_hi[2], &a_lo[2]);
+                        gdn_split_pair(row_out[a_high * ut_stride + k + block_quad + 8],
+                                       row_out[a_high * ut_stride + k + block_quad + 9],
+                                       &a_hi[3], &a_lo[3]);
+                        const int b_col = min(col_base + block_group, v_cols - 1);
+                        uint32_t b_hi0, b_lo0, b_hi1, b_lo1;
+                        gdn_split_pair(vnew_shared[(k + block_quad) * vnew_stride + b_col],
+                                       vnew_shared[(k + block_quad + 1) * vnew_stride + b_col],
+                                       &b_hi0, &b_lo0);
+                        gdn_split_pair(vnew_shared[(k + block_quad + 8) * vnew_stride + b_col],
+                                       vnew_shared[(k + block_quad + 9) * vnew_stride + b_col],
+                                       &b_hi1, &b_lo1);
+                        gdn_mma(part, a_hi, b_hi0, b_hi1);
+                        gdn_mma(part, a_hi, b_lo0, b_lo1);
+                        gdn_mma(part, a_lo, b_hi0, b_hi1);
+                    }
+                    // The right-hand side the diagonal solve starts from: the
+                    // staged `v_new` with this block's earlier-row product removed.
+                    const int c0 = col_base + block_quad;
+                    if (c0 < v_cols) {
+                        vnew_shared[a_low * vnew_stride + c0] -= part[0];
+                        vnew_shared[a_low * vnew_stride + c0 + 1] -= part[1];
+                        vnew_shared[a_high * vnew_stride + c0] -= part[2];
+                        vnew_shared[a_high * vnew_stride + c0 + 1] -= part[3];
+                    }
+                }
+                __syncthreads();
+
+                for (int step = 0; step < mma_m; ++step) {
+                    const int row = row_base + step;
+                    float total = (lane == 0)
+                        ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
+                    for (int inner = row_base + lane; inner < row; inner += prefill_lanes) {
+                        total -= row_out[row * ut_stride + inner] *
+                                 vnew_shared[inner * vnew_stride + safe_column];
+                    }
+                    total = gdn_sum_lanes(total);
+                    if (lane == 0 && column_valid) {
+                        vnew_shared[row * vnew_stride + column] = total;
+                    }
+                    __syncwarp(0xffffffffu);
+                }
+                __syncthreads();
+            }
+
+            // The intra-chunk output as one contraction: for every `ahead`,
+            // `sum_{row <= ahead} A[ahead][row] * v[row][col]`. Sixteen warps as
+            // four 16-row bands and four 16-column groups of two n-tiles; every
+            // warp reads the whole solved `v` and the upper triangle of
+            // `row_out`, so the result is written back through `row_out` under a
+            // barrier and folded into the inter-chunk read this thread holds.
+            const int out_band = block_warp >> 2;
+            const int out_half = block_warp & 3;
+            const int ahead_low = out_band * mma_m + block_group;
+            const int ahead_high = ahead_low + 8;
+            const int out_col_first = out_half * 2 * mma_n;
+            float out_acc[2][4];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                #pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    out_acc[n][v] = 0.0f;
+                }
+            }
+            for (int k = 0; k < gdn_chunk; k += mma_k) {
+                const int kq = k + block_quad;
+                uint32_t a_hi[4];
+                uint32_t a_lo[4];
+                gdn_split_pair(gdn_blocked_weight(row_out, ut_stride, ahead_low, kq),
+                               gdn_blocked_weight(row_out, ut_stride, ahead_low, kq + 1),
+                               &a_hi[0], &a_lo[0]);
+                gdn_split_pair(gdn_blocked_weight(row_out, ut_stride, ahead_high, kq),
+                               gdn_blocked_weight(row_out, ut_stride, ahead_high, kq + 1),
+                               &a_hi[1], &a_lo[1]);
+                gdn_split_pair(gdn_blocked_weight(row_out, ut_stride, ahead_low, kq + 8),
+                               gdn_blocked_weight(row_out, ut_stride, ahead_low, kq + 9),
+                               &a_hi[2], &a_lo[2]);
+                gdn_split_pair(gdn_blocked_weight(row_out, ut_stride, ahead_high, kq + 8),
+                               gdn_blocked_weight(row_out, ut_stride, ahead_high, kq + 9),
+                               &a_hi[3], &a_lo[3]);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const int col = min(out_col_first + n * mma_n + block_group, v_cols - 1);
+                    uint32_t b_hi0, b_lo0, b_hi1, b_lo1;
+                    gdn_split_pair(vnew_shared[kq * vnew_stride + col],
+                                   vnew_shared[(kq + 1) * vnew_stride + col], &b_hi0, &b_lo0);
+                    gdn_split_pair(vnew_shared[(kq + 8) * vnew_stride + col],
+                                   vnew_shared[(kq + 9) * vnew_stride + col], &b_hi1, &b_lo1);
+                    gdn_mma(out_acc[n], a_hi, b_hi0, b_hi1);
+                    gdn_mma(out_acc[n], a_hi, b_lo0, b_lo1);
+                    gdn_mma(out_acc[n], a_lo, b_hi0, b_hi1);
+                }
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const int col = out_col_first + n * mma_n + block_quad;
+                if (col < v_cols) {
+                    row_out[ahead_low * ut_stride + col] = out_acc[n][0];
+                    row_out[ahead_low * ut_stride + col + 1] = out_acc[n][1];
+                    row_out[ahead_high * ut_stride + col] = out_acc[n][2];
+                    row_out[ahead_high * ut_stride + col + 1] = out_acc[n][3];
+                }
+            }
+            __syncthreads();
             if (column_valid) {
                 #pragma unroll
                 for (int slot = 0; slot < prefill_register_rows; ++slot) {
                     const int ahead = lane + prefill_lanes * slot;
-                    if (ahead >= row) {
-                        row_acc[slot] += row_out[row * ut_stride + ahead] * fresh;
-                    }
+                    row_acc[slot] += row_out[ahead * ut_stride + column];
                 }
             }
         }
@@ -1555,8 +1715,8 @@ extern "C" __global__ void gdn_prefill_mma_state(
     int num_v_heads,
     int k_head,
     int v_head) {
-    gdn_prefill_mma_body<false>(query, key, value, beta, decay, state, out, tokens,
-                                num_k_heads, num_v_heads, k_head, v_head);
+    gdn_prefill_mma_body<false, false>(query, key, value, beta, decay, state, out, tokens,
+                                       num_k_heads, num_v_heads, k_head, v_head);
 }
 
 extern "C" __global__ void gdn_prefill_mma(
@@ -1572,6 +1732,27 @@ extern "C" __global__ void gdn_prefill_mma(
     int num_v_heads,
     int k_head,
     int v_head) {
-    gdn_prefill_mma_body<true>(query, key, value, beta, decay, state, out, tokens,
-                               num_k_heads, num_v_heads, k_head, v_head);
+    gdn_prefill_mma_body<true, false>(query, key, value, beta, decay, state, out, tokens,
+                                      num_k_heads, num_v_heads, k_head, v_head);
+}
+
+// The blocked-solve arm: the same dot matrix and state update, with the forward
+// substitution in four 16-row blocks and the intra-chunk output on the tensor
+// pipe. Both reassociate arithmetic, so it is a KLD arm
+// (`.agents/tasks/gdn-blocked-solve-2026-12-16.md`).
+extern "C" __global__ void gdn_prefill_mma_blocked(
+    const float *__restrict__ query,
+    const float *__restrict__ key,
+    const float *__restrict__ value,
+    const float *__restrict__ beta,
+    const float *__restrict__ decay,
+    float *__restrict__ state,
+    __nv_bfloat16 *__restrict__ out,
+    int tokens,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head,
+    int v_head) {
+    gdn_prefill_mma_body<true, true>(query, key, value, beta, decay, state, out, tokens,
+                                     num_k_heads, num_v_heads, k_head, v_head);
 }

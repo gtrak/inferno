@@ -576,6 +576,14 @@ void launch_mma() {
         g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
         kKeyHeads, kValueHeads, kHead, kHead);
 }
+// The blocked-solve arm: the same dot matrix and state update, with the forward
+// substitution in four 16-row blocks and the intra-chunk output on the tensor
+// pipe (`.agents/tasks/gdn-blocked-solve-2026-12-16.md`).
+void launch_mma_blocked() {
+    gdn_prefill_mma_blocked<<<kBlocks, kThreads, kSharedBytes>>>(
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
+        kKeyHeads, kValueHeads, kHead, kHead);
+}
 
 // Largest absolute difference and its size relative to the reference's own
 // largest magnitude, for the two buffers a change to this kernel can move.
@@ -909,6 +917,9 @@ int main(int argc, char **argv) {
     CHECK(cudaFuncSetAttribute(gdn_prefill_mma,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(kSharedBytes)));
+    CHECK(cudaFuncSetAttribute(gdn_prefill_mma_blocked,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSharedBytes)));
     int mma_state_blocks = 0;
     int mma_blocks = 0;
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mma_state_blocks,
@@ -942,6 +953,8 @@ int main(int argc, char **argv) {
                           state_words_ref, out_words, state_words);
         report_difference("gdn_prefill_mma", launch_mma, state, out_ref_f,
                           state_words_ref, out_words, state_words);
+        report_difference("gdn_prefill_mma_blocked", launch_mma_blocked, state, out_ref_f,
+                          state_words_ref, out_words, state_words);
     }
 
     CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
@@ -959,5 +972,14 @@ int main(int argc, char **argv) {
     std::printf("  vs shipped %+.1f %%  (per layer: %.2f -> %.2f us/token)\n",
                 100.0 * (mma_ms - shipped_ms) / shipped_ms,
                 shipped_ms * 1000.0 / kTokens, mma_ms * 1000.0 / kTokens);
+
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    const double blocked_ms = time_launches(launch_mma_blocked, iterations);
+    print_rate("gdn_prefill (blocked)", blocked_ms);
+    std::printf("  vs tensor both %+.1f %%, vs shipped %+.1f %%  (%.2f us/token)\n",
+                100.0 * (blocked_ms - mma_ms) / mma_ms,
+                100.0 * (blocked_ms - shipped_ms) / shipped_ms,
+                blocked_ms * 1000.0 / kTokens);
     return 0;
 }
