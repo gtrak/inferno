@@ -488,3 +488,9 @@ re-read) sat untouched.
   2,259.0 / 2,468.9. vs basalt: **1.087× avg**, 0.899× steady (4,767), 0.781× tail (5,500).
   (Three wall runs voided before this one — load_average.one oscillation as the run's own load
   decayed; re-run on a settled box per rule 12.)
+
+- 20:39 — T=66 100-chunk arm queued for the fused-hyper default (`/tmp/kld-q4/t66_fused.log`,
+  done ≈21:25). Three lanes dispatched (new worker model `opencode-go/deepseek-v4.1-flash`):
+  slot-15 `ca879b3d` GDN scan — the four serial 16×16 diagonal solves (8-row second level, KLD arm);
+  slot-17 `ce7f85b4` routed pair — untested `tile_n` 32 / 5-expert batches (pair needs 1.21×);
+  slot-18 `9465185d` hyper read — the last fusible read (the `up` epilogue, 11.4 % of stall samples).
