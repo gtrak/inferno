@@ -150,6 +150,10 @@ pub const LayerCost = struct {
 /// Rows a per-layer cost table has: one per model layer.
 pub const layer_cost_rows: usize = placement.layer_count;
 
+/// Layers that keep the two-term hyper read by default (2026-12-16): 0..11 of 48.
+/// T=66 KLD 0.05461 against the bar 0.05568 (all-one-term 0.05613, 0.00045 out).
+const hyper_two_term_default_layers: u32 = 12;
+
 /// `INFERNO_LAYER_COST`: whether the operator asked for the per-layer cost
 /// table. Unset is off, which is the shipped path and the only one the wall
 /// arms before this instrument were measured on. A malformed value is a
@@ -3942,8 +3946,14 @@ pub const Model = struct {
         if (std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off") or
             std.mem.eql(u8, value, "false")) return false;
         const layer_index = index orelse return true;
+        // Shipped default since 2026-12-16: the two-term kernel on layers 0..11.
+        // T=66, 100 chunks: KLD 0.05461 (bar 0.05568, 0.00107 inside) against
+        // the all-one-term default's 0.05613 (0.00045 outside). The quarter map
+        // at T=512 said the rest of the stack is not a gain (12..23 +0.00001,
+        // 24..35 +0.00052, 36..47 +0.00030), so the list is exactly 0..11; the
+        // env var replaces the default list (an empty value = all one-term).
         const list = std.posix.getenv("INFERNO_HYPER_SINGLE_TWO_TERM") orelse
-            return true;
+            return layer_index >= hyper_two_term_default_layers;
         var it = std.mem.tokenizeAny(u8, list, ", ");
         while (it.next()) |token| {
             const listed = std.fmt.parseInt(u32, token, 10) catch continue;
