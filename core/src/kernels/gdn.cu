@@ -1061,7 +1061,15 @@ __device__ __forceinline__ float gdn_blocked_weight(const float *row_out, int ut
 // the tensor pipe as well: the substitution in four 16-row blocks (only the
 // diagonal 16x16 stays serial) and the intra-chunk output as one m16n8k16
 // contraction against the solved `v`. It reassociates both, so it is a KLD arm.
-template <bool kTensorDot, bool kBlockedSolve>
+//
+// `kColumnSolve` changes only the diagonal 16x16 solve: one thread per value
+// column holds the block's 16 solved rows in registers, so the per-row chain is
+// a broadcast read of the staged UT row and a multiply-subtract against earlier
+// solved registers - no 8-lane shuffle reduction, no per-row shared round trip
+// and no `__syncwarp`. The per-thread sum runs in ascending inner order instead
+// of the lanes' tree, another reassociation, so it is its own arm
+// (`gdn_prefill_mma_blocked_col`) and a KLD gate of its own.
+template <bool kTensorDot, bool kBlockedSolve, bool kColumnSolve = false>
 __device__ __forceinline__ void gdn_prefill_mma_body(
     const float *__restrict__ query,
     const float *__restrict__ key,
@@ -1506,19 +1514,49 @@ __device__ __forceinline__ void gdn_prefill_mma_body(
                 }
                 __syncthreads();
 
-                for (int step = 0; step < mma_m; ++step) {
-                    const int row = row_base + step;
-                    float total = (lane == 0)
-                        ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
-                    for (int inner = row_base + lane; inner < row; inner += prefill_lanes) {
-                        total -= row_out[row * ut_stride + inner] *
-                                 vnew_shared[inner * vnew_stride + safe_column];
+                if constexpr (kColumnSolve) {
+                    // One thread per value column owns its chain: the 16 staged
+                    // right-hand sides are read once, solved in registers and
+                    // written back once. `row_out[row][inner]` is the same address
+                    // across the warp (a broadcast read) and the only shared
+                    // traffic inside the solve.
+                    if ((int)threadIdx.x < v_cols) {
+                        const int col = (int)threadIdx.x;
+                        float solved[mma_m];
+                        #pragma unroll
+                        for (int step = 0; step < mma_m; ++step) {
+                            solved[step] = vnew_shared[(row_base + step) * vnew_stride + col];
+                        }
+                        #pragma unroll
+                        for (int step = 0; step < mma_m; ++step) {
+                            float total = solved[step];
+                            #pragma unroll
+                            for (int inner = 0; inner < step; ++inner) {
+                                total -= row_out[(row_base + step) * ut_stride + row_base + inner] *
+                                         solved[inner];
+                            }
+                            solved[step] = total;
+                        }
+                        #pragma unroll
+                        for (int step = 0; step < mma_m; ++step) {
+                            vnew_shared[(row_base + step) * vnew_stride + col] = solved[step];
+                        }
                     }
-                    total = gdn_sum_lanes(total);
-                    if (lane == 0 && column_valid) {
-                        vnew_shared[row * vnew_stride + column] = total;
+                } else {
+                    for (int step = 0; step < mma_m; ++step) {
+                        const int row = row_base + step;
+                        float total = (lane == 0)
+                            ? vnew_shared[row * vnew_stride + safe_column] : 0.0f;
+                        for (int inner = row_base + lane; inner < row; inner += prefill_lanes) {
+                            total -= row_out[row * ut_stride + inner] *
+                                     vnew_shared[inner * vnew_stride + safe_column];
+                        }
+                        total = gdn_sum_lanes(total);
+                        if (lane == 0 && column_valid) {
+                            vnew_shared[row * vnew_stride + column] = total;
+                        }
+                        __syncwarp(0xffffffffu);
                     }
-                    __syncwarp(0xffffffffu);
                 }
                 __syncthreads();
             }
@@ -1755,4 +1793,25 @@ extern "C" __global__ void gdn_prefill_mma_blocked(
     int v_head) {
     gdn_prefill_mma_body<true, true>(query, key, value, beta, decay, state, out, tokens,
                                      num_k_heads, num_v_heads, k_head, v_head);
+}
+
+// The blocked solve with the one-thread-per-column diagonal solve: the same four
+// 16-row blocks and tensor-pipe off-block products, with the 16x16 diagonal in
+// registers of one thread a column instead of an 8-lane shuffle loop. Another
+// reassociation, so it is an arm (`INFERNO_GDN_MMA=blocked_col`), not the default.
+extern "C" __global__ void gdn_prefill_mma_blocked_col(
+    const float *__restrict__ query,
+    const float *__restrict__ key,
+    const float *__restrict__ value,
+    const float *__restrict__ beta,
+    const float *__restrict__ decay,
+    float *__restrict__ state,
+    __nv_bfloat16 *__restrict__ out,
+    int tokens,
+    int num_k_heads,
+    int num_v_heads,
+    int k_head,
+    int v_head) {
+    gdn_prefill_mma_body<true, true, true>(query, key, value, beta, decay, state, out, tokens,
+                                           num_k_heads, num_v_heads, k_head, v_head);
 }

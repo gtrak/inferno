@@ -119,6 +119,7 @@ const name_prefill = "gdn_prefill";
 const name_prefill_mma = "gdn_prefill_mma";
 const name_prefill_mma_state = "gdn_prefill_mma_state";
 const name_prefill_mma_blocked = "gdn_prefill_mma_blocked";
+const name_prefill_mma_blocked_col = "gdn_prefill_mma_blocked_col";
 const name_decode = "gdn_decode";
 const name_gate_norm = "gdn_gate_norm";
 
@@ -259,6 +260,12 @@ pub const Kernels = struct {
     /// arm, reachable only through `INFERNO_GDN_MMA=blocked`
     /// (`.agents/tasks/gdn-blocked-solve-2026-12-16.md`).
     prefill_mma_blocked: kernel.Function,
+    /// `gdn_prefill_mma_blocked_col`: the blocked solve with the diagonal 16x16
+    /// solved by one thread per value column (16 rows in registers), instead of
+    /// the 8-lane shuffle loop. Another reassociation, so a KLD arm reachable
+    /// only through `INFERNO_GDN_MMA=blocked_col`
+    /// (`.agents/tasks/gdn-scan-diagonal-solve-2026-12-16.md`).
+    prefill_mma_blocked_col: kernel.Function,
     /// Which `gdn_prefill` this process asked for; `prefillEntry` is what turns it
     /// into a function, gated on the launch's shape.
     prefill_arm: PrefillArm,
@@ -284,6 +291,7 @@ pub const Kernels = struct {
             .prefill_mma = entry.prefill_mma,
             .prefill_mma_state = entry.prefill_mma_state,
             .prefill_mma_blocked = entry.prefill_mma_blocked,
+            .prefill_mma_blocked_col = entry.prefill_mma_blocked_col,
             .prefill_arm = try prefillArm(),
             .decode = entry.decode,
             .gate_norm = entry.gate_norm,
@@ -292,6 +300,7 @@ pub const Kernels = struct {
         try kernels.prefill_mma.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.prefill_mma_state.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.prefill_mma_blocked.setDynamicSharedBytes(maxPrefillSharedBytes());
+        try kernels.prefill_mma_blocked_col.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.decode.setDynamicSharedBytes(maxDecodeSharedBytes());
         assert(kernels.module.handle != null);
         return kernels;
@@ -314,29 +323,32 @@ const EntryPoints = struct {
     prefill_mma: kernel.Function,
     prefill_mma_state: kernel.Function,
     prefill_mma_blocked: kernel.Function,
+    prefill_mma_blocked_col: kernel.Function,
     decode: kernel.Function,
     gate_norm: kernel.Function,
 };
 
 /// Which `gdn_prefill` this process asked for. `tensor` is the shipped default
 /// (`gdn-tensor-core.md` §3d); `ffma` is the kernel it replaced.
-const PrefillArm = enum { ffma, state, tensor, blocked };
+const PrefillArm = enum { ffma, state, tensor, blocked, blocked_col };
 
 /// Reads `INFERNO_GDN_MMA`: unset or empty is `blocked` (the default since
 /// 2026-12-16: the blocked tensor-pipe solve, bench 29.811 → 24.552 ms = 1.214×
 /// and KLD T=512 0.05559 → 0.05505, −0.00054, i.e. better on both axes),
-/// `tensor` is the previous default (blocked solve → serial 64-row FFMA), `ffma`
-/// is the FFMA form the tensor-pipe arm replaced, `state` is the state update
-/// alone on the tensor pipe. A value that is none of those refuses at load rather
-/// than silently running some other kernel.
+/// `blocked_col` is the blocked solve with the one-thread-per-column diagonal
+/// solve, `tensor` is the previous default (blocked solve → serial 64-row FFMA),
+/// `ffma` is the FFMA form the tensor-pipe arm replaced, `state` is the state
+/// update alone on the tensor pipe. A value that is none of those refuses at load
+/// rather than silently running some other kernel.
 fn prefillArm() kernel.KernelError!PrefillArm {
     const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .blocked;
     if (value.len == 0 or std.mem.eql(u8, value, "blocked")) return .blocked;
+    if (std.mem.eql(u8, value, "blocked_col")) return .blocked_col;
     if (std.mem.eql(u8, value, "tensor")) return .tensor;
     if (std.mem.eql(u8, value, "ffma")) return .ffma;
     if (std.mem.eql(u8, value, "state")) return .state;
     std.debug.print(
-        "INFERNO_GDN_MMA: {s} is not an arm; takes ffma | state | tensor | blocked " ++
+        "INFERNO_GDN_MMA: {s} is not an arm; takes ffma | state | tensor | blocked | blocked_col " ++
             "(.agents/tasks/gdn-tensor-core.md)\n",
         .{value},
     );
@@ -385,6 +397,7 @@ fn prefillEntry(kernels: *const Kernels, shape: DeltaShape) kernel.Function {
         .state => kernels.prefill_mma_state,
         .tensor => kernels.prefill_mma,
         .blocked => kernels.prefill_mma_blocked,
+        .blocked_col => kernels.prefill_mma_blocked_col,
     };
 }
 
@@ -400,6 +413,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .prefill_mma = try module.function(name_prefill_mma),
         .prefill_mma_state = try module.function(name_prefill_mma_state),
         .prefill_mma_blocked = try module.function(name_prefill_mma_blocked),
+        .prefill_mma_blocked_col = try module.function(name_prefill_mma_blocked_col),
         .decode = try module.function(name_decode),
         .gate_norm = try module.function(name_gate_norm),
     };
