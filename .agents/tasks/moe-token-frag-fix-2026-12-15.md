@@ -73,3 +73,19 @@ timing measurement in this lane; the box was in use by the KLD attribution sweep
   the 5-token forward never takes the fragment anyway (`tokens % 16 != 0`), so it is not this
   change. `load_conformance` 4/4, `real_head_bands` 1/1, core real-checkpoint shards
   (`cpu` 136/136, `gpu-support` 135/138 with 3 named skips) passed.
+
+## Measured wall after the fix (2026-12-16 01:05)
+
+`tools/longwall.sh frag-fixed` (chunk 16,384, context 262,144, past 49,152, samples 6, warmup 12,
+defaults: walk 2,048, split 14/12/10/12, fragment default on), load 1.29 / 1.62 / 1.76,
+buff/cache 57 GB:
+
+| tree | wall median | p10 / p90 | t/s |
+|---|---:|---:|---:|
+| fragment off (honest baseline `6d1938c`) | 4,159.609 ms | 4,154.338 / 4,161.341 | 3,939 |
+| fragment on, broken output (`159b406`) | 4,056.948 ms | 4,055.003 / 4,059.178 | 4,039 |
+| **fragment on, fixed (this commit)** | **4,070.265 ms** | **4,068.651 / 4,073.250** | **4,025** |
+
+So the fix returns 89.3 ms (2.1 %) of the 102.7 ms give-back with the correct forward: 4,025 t/s
+against basalt's 3,934 average (1.023x), 4,767 steady (0.844x) and 5,500 tail (0.732x). The
+`~4,057 ms` expectation was 13 ms optimistic; the measured number is 4,070.265 ms.
