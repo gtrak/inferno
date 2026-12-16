@@ -147,3 +147,53 @@ Two changes that ride along and are **not** the win (each measured alone at the 
 | utilisation / stalls | `ncu --metrics ... /tmp/moe-pair-shape 1 2 76 2` | lts 56.5 %, tensor 17.6 %, long_scoreboard 44.3 %, 8 warps |
 | occupancy | `ncu --section Occupancy` | 4 blocks a SM (smem 21,504 B and regs), 16.67 % theoretical |
 | stream attribution | `ncu --section SourceCounters` + `--page source --print-source sass --csv` | weights 2.00x, scales 4.00x, A 1.00x; 3.05 M excessive shared wavefronts of 4.72 M |
+
+---
+
+## 4. The cut that landed, and the term it is (11:40, continuation lane, slot-17)
+
+**The 2.00x weight stream, not the occupancy.** Six arms at the engine's batch shape in one lock
+acquisition (`/tmp/slot17-bench.sh`, 11:40:56-11:41:06, 7 samples x 50 iterations each, every arm
+FNV `7042932150cbc5c5` over the 128,000 down-fragment words and 32,000 scale words):
+
+| arm | regs | static smem | blocks/SM | pair ms/batch | vs base |
+|---|---:|---:|---:|---:|---:|
+| base (`4ac754e`, shipped) | 165 | 16,384 | 5 (smem) | 0.1207 | 1.000 |
+| A `scale_group` 4 -> 2 | 166 | 14,336 | 6 | 0.1299 | **0.929** |
+| B 16 B scale copy (`cp_async16`) | 168 | 16,384 | 5 | 0.1300 | 0.928 |
+| C weights by `LDG.128` + `STS.128`, 2-stage ring | 167 | 12,288 | 6 (regs) | 0.1160 | 1.041 |
+| **D = C + the 16 B scale copy (shipped)** | **167** | **12,288** | **6 (regs)** | **0.1144** | **1.055** |
+| E = C + `scale_group` 2 | 128 | 10,240 | 8 | 0.1212 | 0.996 |
+
+1. **The occupancy lever is exhausted at five.** A is the pure bank-halving (six blocks, same copy
+   instructions, same 2,560 scale sectors a block) and it is 7 % *slower*: at `scale_group` 2 a
+   scale group is fetched twice as often, so the fetch is only two k tiles deep (the depth the
+   weights already have) instead of four. E reaches **eight** blocks a SM and reads 0.996x. Five ->
+   six -> eight buys nothing; the 4 -> 5 step paid because at four blocks the kernel *was* bound by
+   the L2 tag pipe (88.1 % of peak, section 2), not because warps are a good in themselves.
+2. **The weight stream's 2.00x is a copy-form term and it is the one that pays.** A lane's 16 B
+   `cp.async.cg` is half a 32 B sector, and the bypass copy does not coalesce two lanes that share
+   one: the L2 sees 32 sector *requests* a warp instruction (2,995,200 sectors for 1,497,600 of
+   bytes). No lane permutation can fix that - a 32 B sector cannot be delivered by one 16 B request
+   - so the only route is a copy the LSU *does* coalesce: `LDG.128` into a register, `STS.128` into
+   the stage. The register is also the third pipeline stage, so the shared ring drops from three
+   stages to two: **165 -> 167 registers and 16,384 -> 12,288 B**, i.e. the mechanism *gives* the
+   occupancy back instead of costing it (the price section 3 predicted was 16-32 registers; ptxas
+   found 2). Verified in the SASS: the 24 `LDGSTS.E.BYPASS.128` become 24 `LDG.E.128.CONSTANT` +
+   `STS.128`, no spills, no local memory.
+3. **The scale copy's 4.00x halves for 16 B** (2,560 -> 1,280 lookups a block): a column's four
+   group words are contiguous and 16 B aligned when the row stride is (`hidden` 2,560 -> 160 B), so
+   one `cp_async16` replaces two `cp_async8` and the two lanes-as-requests become one. 1.014x on
+   top of C, 1.055x over base together.
+4. **The down stage, measured for the first time at the wall shape** (new arm in
+   `tools/bench/moe_pair_shape.cu`: `moe_grouped_gemm_inplace` over the same 30 entries, k = 640,
+   n = 2,560, a `(40, 30)` grid of 1,200 blocks): **0.0603 ms a batch**, FNV
+   `8485e2b59d732325` over 2,048,000 f32 words, 80 regs / 6,912 B / 12 blocks a SM. That is 0.0577
+   ms a batch implied by the engine's 174.4 ms, so unlike the pair (bench 0.1214 against the
+   engine's 0.1168) this arm is calibrated to 4 %. Its own 2x weight stream is the same copy-form
+   term and is untouched here.
+
+**What this owes in the engine:** the wall arm. The bench is hotter than the engine (85.6 % L2 hit
+on an 18.4 MB working set) and the term is *weight bytes from L2*, so the engine gain should be at
+least the bench's 1.055x: rank 0's 353.2 ms pair is ~17 ms of its 2,899.9 ms compute, and a cut on
+the max rank pays ~1:1 in the wall's `Sigma/N + (1-1/N) max` form.
