@@ -81,6 +81,10 @@ pub const dense_threads: u32 = 256;
 pub const dense_rows: u32 = 64;
 pub const dense_columns: u32 = 64;
 
+/// Output columns one grouped GEMM block owns: the block-scaled FP4 kernels
+/// (`moe_grouped_gemm*`) stage 32 columns a block (`tile_n` in `moe.cu`).
+pub const grouped_columns: u32 = 32;
+
 /// Contraction depth of one block-scaled FP4 MMA.
 pub const nvfp4_k: u32 = 64;
 
@@ -2042,7 +2046,7 @@ pub fn launchGroupedGemm(
     k_cols: u32,
 ) KernelError!void {
     assert(tiles > 0);
-    assert(n_cols % dense_columns == 0);
+    assert(n_cols % grouped_columns == 0);
     assert(k_cols % nvfp4_k == 0);
     assert(weight_scale > 0);
     assert(output.raw.bytes >=
@@ -2073,7 +2077,7 @@ pub fn launchGroupedGemm(
         &contraction,
     };
     try kernels.grouped_gemm.launch(
-        .{ n_cols / dense_columns, tiles, 1 },
+        .{ n_cols / grouped_columns, tiles, 1 },
         .{ grouped_threads, 1, 1 },
         0,
         stream.handle,
@@ -2137,7 +2141,7 @@ pub fn launchGroupedGemmInPlace(
 ) KernelError!void {
     assert(tiles > 0);
     assert(terms == 1 or terms == 2);
-    assert(n_cols % dense_columns == 0);
+    assert(n_cols % grouped_columns == 0);
     // A packed row must be 16-byte aligned: that is `k % 32 == 0`.
     assert(k_cols % 32 == 0);
     assert(k_cols % nvfp4_k == 0);
@@ -2200,7 +2204,7 @@ pub fn launchGroupedGemmInPlace(
         &term_count,
     };
     try kernels.grouped_gemm_inplace.launch(
-        .{ n_cols / dense_columns, tiles, 1 },
+        .{ n_cols / grouped_columns, tiles, 1 },
         .{ tile_threads, 1, 1 },
         0,
         stream.handle,
@@ -2249,7 +2253,7 @@ pub fn launchGroupedGemmInPlacePair(
 ) KernelError!void {
     assert(tiles > 0);
     assert(terms == 1 or terms == 2);
-    assert(intermediate % dense_columns == 0);
+    assert(intermediate % grouped_columns == 0);
     assert(hidden % 32 == 0);
     assert(hidden % nvfp4_k == 0);
     // One `int64` base pointer and one per-tensor scale per expert, in the two
@@ -2319,7 +2323,7 @@ pub fn launchGroupedGemmInPlacePair(
         &term_count,
     };
     try kernels.grouped_gemm_inplace_pair.launch(
-        .{ intermediate / dense_columns, tiles, 1 },
+        .{ intermediate / grouped_columns, tiles, 1 },
         .{ tile_threads, 1, 1 },
         0,
         stream.handle,

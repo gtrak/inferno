@@ -67,21 +67,32 @@ constexpr int hmma_m = 16;
 constexpr int hmma_n = 8;
 constexpr int hmma_k = 16;
 
-// One warp owns a 16-row x 64-column output tile of the grouped GEMM, so the
+// One warp owns a 16-row x 32-column output tile of the grouped GEMM, so the
 // expert padding granularity is the MMA's 16 rows rather than a block tile.
+//
+// **32 columns, not 64** (measured 2026-12-16, `tools/bench/moe_pair_copy_stream.cu`):
+// halving the strip halves the pair's accumulators (167 -> 96 registers) and
+// its weight stage (12,288 -> 8,192 B), so the in-place pair holds **10 blocks
+// a SM** instead of 6 and its grid.x doubles (300 -> 600 blocks at rank 1's
+// shape). Cold bench at the engine shapes: 0.1553 -> 0.1379 ms at 300 -> 600
+// blocks (1.126x) and 0.2209 -> 0.1976 ms at 600 -> 1200 (1.118x), byte-
+// identical product (FNV `f7c2de0a19ffa5e5` / `fca7cf6ac7d92885` unchanged).
+// The cost is a second activation-fragment read per launch (each block reads
+// the same A rows) and no change to weight bytes: the 3-row-tile L2 re-read
+// and the 18.4 MB of unique DRAM weights are the same.
 constexpr int tile_m = omma_m;
-constexpr int tile_n = 64;
+constexpr int tile_n = 32;
 constexpr int omma_n_tiles = tile_n / omma_n;
 constexpr int threads_per_block = warp_size;
 constexpr int stages = 3;
 
 // The **in-place** grouped GEMM's block: two MMA row tiles (32 gathered rows) of
-// one expert against one 64-column strip, two warps, and **one** weight stage
+// one expert against one 32-column strip, two warps, and **one** weight stage
 // shared by both.
 //
 // The weight stage is what a block pays for and the row tile is what it earns
 // against it: at a 448-token chunk an expert serves ~23 rows, so a 16-row block
-// fetches its 64-column strip of the expert's packed slab for 16 rows' worth of
+// fetches its 32-column strip of the expert's packed slab for 16 rows' worth of
 // MMA and the second 16 rows fetch it again. Sharing the stage doubles the
 // arithmetic per byte fetched and puts two warps on the MMA pipe instead of one,
 // which is the difference between a GEMV's arithmetic intensity and a GEMM's.
@@ -91,7 +102,7 @@ constexpr int stages = 3;
 constexpr int inplace_m_tiles = 2;
 constexpr int inplace_threads = inplace_m_tiles * warp_size;
 
-// B fragment words one 64-column block consumes per 64-deep k step.
+// B fragment words one 32-column block consumes per 64-deep k step.
 constexpr int b_stage_words = omma_n_tiles * warp_size * omma_b_words;
 constexpr int b_scale_stage_words = omma_n_tiles * omma_n;
 constexpr int b_chunks = b_stage_words * 4 / 16;
@@ -122,14 +133,15 @@ constexpr int combine_threads = 256;
 constexpr uint32_t row_invalid = 0xffffffffu;
 
 static_assert(threads_per_block == warp_size, "one warp per grouped tile");
-static_assert(b_chunks == threads_per_block * 4,
-              "four 16 B chunks per thread per stage");
-static_assert(b_scale_stage_words == threads_per_block * 2,
-              "two scale words per thread per stage");
-static_assert(b_chunks == inplace_threads * 2,
-              "two 16 B weight chunks per thread per in-place stage");
-static_assert(b_scale_stage_words == inplace_threads,
-              "one scale word per thread per in-place stage");
+static_assert(b_chunks == threads_per_block * (omma_n_tiles / 2),
+              "16 B chunks per thread per stage");
+static_assert(b_scale_stage_words == threads_per_block * (omma_n_tiles / 4),
+              "scale words per thread per stage");
+constexpr int b_chunks_per_thread = b_chunks / inplace_threads;
+static_assert(b_chunks == inplace_threads * b_chunks_per_thread,
+              "16 B weight chunks per thread per in-place stage");
+static_assert(b_scale_stage_words <= inplace_threads,
+              "at most one scale word per thread per in-place stage");
 static_assert(nvfp4_scale_bytes == 4, "one ue4m3 x4 scale word per lane");
 static_assert(router_warps * warp_size == router_threads, "router block size");
 static_assert(bf16_slab_chunks == 2 * router_threads,
@@ -978,7 +990,7 @@ moe_gather_frag(const uint32_t *__restrict__ source_frag,
 // ---------------------------------------------------------------------------
 // 6. Grouped NVFP4 GEMM.
 //
-// Grid: x = 64-column blocks, y = gathered row tiles. Each block reads its
+// Grid: x = 32-column blocks, y = gathered row tiles. Each block reads its
 // expert and row base from the tile map, streams that expert's B fragments
 // through shared memory in a three-stage cp.async pipeline, and runs
 // `OMMA.SF` m16n8k64 over the whole contraction. The epilogue folds the
@@ -995,7 +1007,7 @@ __device__ __forceinline__ void prefetch_b(uint32_t *dst, uint32_t *dst_scale,
     const int64_t frag_base =
         frag_expert_base +
         (static_cast<int64_t>(k_tile) * n_tiles + n_tile0) * 64;
-    for (int index = 0; index < 4; ++index) {
+    for (int index = 0; index < b_chunks / warp_size; ++index) {
         const int chunk = lane + index * warp_size;
         cp_async16(&dst[chunk * 4], &src_frag[frag_base + chunk * 4]);
     }
@@ -1003,7 +1015,9 @@ __device__ __forceinline__ void prefetch_b(uint32_t *dst, uint32_t *dst_scale,
         scale_expert_base +
         (static_cast<int64_t>(k_tile) * n_tiles + n_tile0) * omma_n;
     cp_async4(&dst_scale[lane], &src_scale[scale_base + lane]);
-    cp_async4(&dst_scale[lane + warp_size], &src_scale[scale_base + lane + warp_size]);
+    if (b_scale_stage_words > warp_size) {
+        cp_async4(&dst_scale[lane + warp_size], &src_scale[scale_base + lane + warp_size]);
+    }
 }
 
 // The A fragment's four words are one 16 B run per lane (`write_fragment`'s
@@ -1024,31 +1038,37 @@ __device__ __forceinline__ void load_a_fragment(uint32_t a[omma_a_words],
     a[3] = words.w;
 }
 
-// The in-place B stage: the checkpoint's packed bytes for one 64-column block
+// The in-place B stage: the checkpoint's packed bytes for one 32-column block
 // and one k tile, copied verbatim into the word layout the MMA reads.
 //
-// `pack_nvfp4.zig`'s `packWeightTile` permutes the 512 words of this window
-// among themselves, so the *destination* of each 16 B chunk is where the
+// `pack_nvfp4.zig`'s `packWeightTile` permutes the 512 words of a 64-column
+// window among themselves, so the *destination* of each 16 B chunk is where the
 // permutation is undone: chunk `2c` of the byte stream is column `c`'s low 16
 // bytes (its four `q` at `r = 0`) and chunk `2c + 1` its high 16, and the MMA's
-// `ld.shared` indices carry the rest. Nothing is repacked and no byte is split;
-// `pack_nvfp4.zig`'s in-place tests hold this indexing to the fragment image
-// byte for byte.
+// `ld.shared` indices carry the rest. A 32-column block stages one half of that
+// window with the same destination formula the 64-column stage used, with the
+// block's own column index: `half * (b_stage_words / 2) + column * 4`, where
+// `b_stage_words / 2` is now 128 words (32 columns x 4 words) and the reader
+// `n_tile * warp_size + lane` (+ `b_stage_words / 2` for the high half) spans
+// four n tiles instead of eight. Nothing is repacked and no byte is split; the
+// product is byte-identical to the 64-column stage's (`moe_pair_copy_stream`'s
+// FNV), and `pack_nvfp4.zig`'s in-place tests hold the 64-column model to the
+// fragment image.
 //
 // Requires `k_cols % 32 == 0` (16 B-aligned packed rows) and `k_cols % 64 == 0`
 // (4 B-aligned scale rows); `moe.zig`'s launcher asserts both.
 struct b_inplace_offsets {
-    // Packed byte offset of each of the thread's two 16 B chunks, and the shared
+    // Packed byte offset of each of the thread's 16 B chunks, and the shared
     // memory word each lands in.
-    int64_t weight[2];
-    int32_t word[2];
+    int64_t weight[b_chunks_per_thread];
+    int32_t word[b_chunks_per_thread];
     // The same for the thread's one scale word, whose stage index is the
     // column's offset from the block's first column.
     int64_t scale;
 };
 
-// The thread's addresses inside one 64-column block: the block geometry, not the
-// k step, so they are computed once per block and the per-stage work is one
+// The thread's addresses inside one 32-column block: the block geometry, not
+// the k step, so they are computed once per block and the per-stage work is one
 // add. Nothing here depends on the k tile.
 __device__ __forceinline__ b_inplace_offsets
 b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
@@ -1056,30 +1076,28 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
     const int n_first = n_tile0 * omma_n;
     const int64_t packed_row_bytes = k_cols / 2;
     // **The chunk's lane, not its column, is what orders the shared write.**
-    // Each stage is written by two warps of 16 B `cp.async` copies, and the
-    // stage's word index is `half * 256 + column * 4`, so the copy that lands
-    // in words `0..3` must come from the first lane and `4..7` from the next:
-    // a lane that took `chunk = thread + index * 64` put its neighbour in the
-    // *other* half of the stage (1,024 B away), which is why the shared write
-    // measured **638,400 excess wavefronts on each of the pair's four weight
-    // copies** (32 wavefronts against 4 ideal, `ncu --section SourceCounters`
-    // at the engine's shape) - 2.55 M of the pair's 4.72 M shared wavefronts.
-    // Lanes `0..15` take one half and columns `0..15` and lanes `16..31` the
-    // other, so each 8-lane phase writes 32 consecutive words = the 32 banks
-    // once. The global addresses are the same bytes in the same pairs (a
-    // column's two 16 B halves are in one 32 B sector), the destinations carry
-    // the same values, and every reader is untouched, so the product is
-    // byte-identical.
+    // A stage is written by `cp.async`/`STS.128` copies of 16 B, and the stage's
+    // word index is `half * (b_stage_words / 2) + column * 4`; a copy that put
+    // its neighbour in the *other* half of the stage (a half-stage away) cost
+    // the 64-column form **638,400 excess wavefronts on each of the pair's four
+    // weight copies** (32 wavefronts against 4 ideal, `ncu --section
+    // SourceCounters` at the engine's shape) - 2.55 M of the pair's 4.72 M
+    // shared wavefronts. The 64-column form ordered lanes so each 8-lane phase
+    // wrote 32 consecutive words = the 32 banks once; the 32-column form keeps
+    // that property: 32 columns x two 16 B halves = 64 chunks, one a thread, and
+    // lane pairs (t, t+16) of one warp read the two halves of one 32 B sector
+    // (coalesced) and write half 0 / half 1 of the same column. The 8-lane
+    // phases of warp 0 write words 0..31, 32..63, 128..159, 160..191 and those
+    // of warp 1 words 64..95, 96..127, 192..223, 224..255 - the 32 banks once
+    // each. The global addresses are the same bytes, the destinations carry the
+    // same values, and every reader is untouched, so the product is
+    // byte-identical to the 64-column form's.
     const int warp = thread / warp_size;
-    const int lane = thread % warp_size;
-    const int half = lane / 16;
-    for (int index = 0; index < inplace_m_tiles; ++index) {
-        const int column = warp * 16 + (lane % 16) + index * 32;
-        offsets.weight[index] =
-            static_cast<int64_t>(n_first + column) * packed_row_bytes +
-            half * 16;
-        offsets.word[index] = half * (b_stage_words / 2) + column * 4;
-    }
+    const int ghalf = (thread / 16) % 2;
+    const int column = (thread % 16) + warp * 16;
+    offsets.weight[0] =
+        static_cast<int64_t>(n_first + column) * packed_row_bytes + ghalf * 16;
+    offsets.word[0] = ghalf * (b_stage_words / 2) + column * 4;
     const int64_t scale_row_bytes = k_cols / nvfp4_block_k;
     offsets.scale = static_cast<int64_t>(n_first + thread) * scale_row_bytes;
     return offsets;
@@ -1092,7 +1110,7 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
 // `store_b_weight_chunks` (registers, above the threshold) or
 // `prefetch_b_weights` (`cp.async`, below it).
 //
-// The scales stay `cp.async` and stay `stages` deep in both regimes: 64 columns'
+// The scales stay `cp.async` and stay `stages` deep in both regimes: a column's
 // 4 B at a 40 B (`k_cols` 640) row stride is one sector a column whatever the
 // copy form, so there is no copy-form term to remove here, and the async group
 // is what hides that stream's latency.
@@ -1101,11 +1119,14 @@ __device__ __forceinline__ void prefetch_b_inplace_scale(
     const b_inplace_offsets &offsets, int k_tile, int thread) {
     // One scale word per column, in column order: the stage's index *is* the
     // column's offset from `n_first`, so no permutation applies here at all.
+    if (thread >= tile_n) {
+        return;
+    }
     const int64_t scale_byte = static_cast<int64_t>(k_tile) * (omma_k / nvfp4_block_k);
     cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
 }
 
-// The asynchronous weight copy: one k tile of a projection's 64-column block
+// The asynchronous weight copy: one k tile of a projection's 32-column block
 // into a stage, `cp.async.cg` 16 B a chunk. The pair stages its weights through
 // registers instead (`load_b_weight_chunks`), and so does the single projection
 // above `inplace_register_copy_min_blocks`; this is the single projection's
@@ -1117,7 +1138,7 @@ __device__ __forceinline__ void prefetch_b_weights(
     uint32_t *dst, const char *weight_base, const b_inplace_offsets &offsets,
     int k_tile, int thread) {
     const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
-    for (int index = 0; index < inplace_m_tiles; ++index) {
+    for (int index = 0; index < b_chunks_per_thread; ++index) {
         cp_async16(&dst[offsets.word[index]],
                    weight_base + offsets.weight[index] + k_byte);
     }
@@ -1171,14 +1192,14 @@ constexpr int inplace_stages = 2;
 constexpr int inplace_register_copy_min_blocks = 72;
 
 struct b_weight_chunks {
-    uint4 chunk[inplace_m_tiles];
+    uint4 chunk[b_chunks_per_thread];
 };
 
 __device__ __forceinline__ void load_b_weight_chunks(
     b_weight_chunks &chunks, const char *weight_base,
     const b_inplace_offsets &offsets, int k_tile) {
     const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
-    for (int index = 0; index < inplace_m_tiles; ++index) {
+    for (int index = 0; index < b_chunks_per_thread; ++index) {
         chunks.chunk[index] = __ldg(
             reinterpret_cast<const uint4 *>(weight_base + offsets.weight[index] +
                                             k_byte));
@@ -1188,7 +1209,7 @@ __device__ __forceinline__ void load_b_weight_chunks(
 __device__ __forceinline__ void store_b_weight_chunks(
     uint32_t *dst, const b_weight_chunks &chunks,
     const b_inplace_offsets &offsets) {
-    for (int index = 0; index < inplace_m_tiles; ++index) {
+    for (int index = 0; index < b_chunks_per_thread; ++index) {
         *reinterpret_cast<uint4 *>(&dst[offsets.word[index]]) = chunks.chunk[index];
     }
 }
@@ -1244,6 +1265,9 @@ __device__ __forceinline__ void prefetch_scale_group(
     const char *scale_base,
     const b_inplace_offsets &offsets, int64_t scale_row_bytes, int first,
     int words_here, int thread) {
+    if (thread >= tile_n) {
+        return;
+    }
     const char *src = scale_base + offsets.scale +
         static_cast<int64_t>(first) * (omma_k / nvfp4_block_k);
     uint32_t *dst = &stage[bank][thread * scale_group];
@@ -1851,8 +1875,14 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
     const int quad = lane % 4;
     const int windows = tile_n / nvfp4_block_k;
     const int down_k_tiles = intermediate / omma_k;
+    // tile_n = 32: omma_k / tile_n = 2 blocks share a 64-wide k tile's fragment
+    // slot; the even block writes windows 0..1 and the odd one 2..3 (disjoint
+    // regs and disjoint scale bytes of the same words - write_fragment's own
+    // layout).
+    const int fragment_tile = blockIdx.x / (omma_k / tile_n);
+    const int window_base = (blockIdx.x % (omma_k / tile_n)) * windows;
     const int64_t down_tile =
-        static_cast<int64_t>(row_base / omma_m) * down_k_tiles + blockIdx.x;
+        static_cast<int64_t>(row_base / omma_m) * down_k_tiles + fragment_tile;
     const int first_scale =
         static_cast<int>(down_tile * terms) * warp_size;
     // Every index into the accumulators here is a loop index, so the loops are
@@ -1880,7 +1910,8 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
             const int row = half * 8 + lane / 4;
             quantize_window_quad<terms>(
                 down_frag, down_scale_frag, first_scale * omma_a_words,
-                first_scale, row, window, values, quad, row < rows_live);
+                first_scale, row, window_base + window, values, quad,
+                row < rows_live);
         }
     }
 }
