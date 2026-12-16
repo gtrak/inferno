@@ -272,3 +272,11 @@ vs basalt: **1.006× their 3,934 avg**, 0.830× steady (4,767), 0.720× tail (5,
 **Digest note:** the shipped default digest is now **`09e6f2e816247456`** (the hyper two-term
 default moved it); `58d29f013e3f87df` is the pre-`3e1bb2c` row and is still the digest with
 `INFERNO_HYPER_SINGLE_TWO_TERM=""`.
+
+- 13:19 — **MoE down stage two-regime dispatch `9990547` merged, gate green** (`tools/gate.sh
+  --core-only` exit 0: `I-076 gated projections at M=32: in-place/fragment in [0.8899, 1.0000]
+  (floor 0.85)`). Register copy (LDG.128+STS.128, ring 2) above 72 blocks (= 2 blocks a SM on the
+  36-SM part), the three-stage cp.async form below it: bench 1.117× / 1.230× / 1.240× at 400 / 800
+  / 1,200 blocks, 0.87× at the 40-block M=32 gate shape — the two forms lose on opposite regimes.
+  Wall 4,141.142 ms = 3,957 t/s holds. Lanes L18 (`a91d3bf7`, two-term hyper kernel) and L19
+  (`a4d2d7ab`, QSA f32x projections + crumbs) are running.
