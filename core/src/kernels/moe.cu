@@ -1087,16 +1087,15 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
 
 // The single projection's **scale** copy, one stage: the k tile moves the
 // thread's scale address by four bytes, so a stage is one add and one 4 B
-// async copy. The weights are no longer copied here - they go through
-// `load_b_weight_chunks` / `store_b_weight_chunks`, the register copy the pair
-// took (`pair_stages`' comment): a lane's 16 B `cp.async.cg` is half a 32 B
-// sector, so the down stage's own weight stream was 2.00x its bytes in L2
-// sector requests.
+// async copy. The weights have their own copy, chosen by the launch's block
+// count (`inplace_register_copy_min_blocks`): `load_b_weight_chunks` /
+// `store_b_weight_chunks` (registers, above the threshold) or
+// `prefetch_b_weights` (`cp.async`, below it).
 //
-// The scales stay `cp.async` and stay `stages` deep: 64 columns' 4 B at a 40 B
-// (`k_cols` 640) row stride is one sector a column whatever the copy form, so
-// there is no copy-form term to remove here, and the async group is what hides
-// that stream's latency.
+// The scales stay `cp.async` and stay `stages` deep in both regimes: 64 columns'
+// 4 B at a 40 B (`k_cols` 640) row stride is one sector a column whatever the
+// copy form, so there is no copy-form term to remove here, and the async group
+// is what hides that stream's latency.
 __device__ __forceinline__ void prefetch_b_inplace_scale(
     uint32_t *dst_scale, const char *scale_base,
     const b_inplace_offsets &offsets, int k_tile, int thread) {
@@ -1106,13 +1105,14 @@ __device__ __forceinline__ void prefetch_b_inplace_scale(
     cp_async4(&dst_scale[thread], scale_base + offsets.scale + scale_byte);
 }
 
-// The pair's weights only: its scales come a group of eight k tiles at a time
-// (`prefetch_scale_group`), because it is the kernel the engine runs at 54 blocks
-// an entry and the scale stream is 8x its required sectors there. The single
-// projection keeps the per-stage copy above, and the reason is measured rather
-// than stylistic: at the M=32 shape `I-076` gates, twenty blocks run one a SM, no
-// warp hides a stretched instruction stream, and the group fetch's extra work
-// cost it 8 us -> 12 us while the pair gains 7.6 % at the shipped shape.
+// The asynchronous weight copy: one k tile of a projection's 64-column block
+// into a stage, `cp.async.cg` 16 B a chunk. The pair stages its weights through
+// registers instead (`load_b_weight_chunks`), and so does the single projection
+// above `inplace_register_copy_min_blocks`; this is the single projection's
+// **small-grid** form, kept because a one-block-a-SM launch is bound by neither
+// the L2 sector stream nor a hidden copy but by its own issue stream, where the
+// asynchronous form measures 0.9664 of the fragment path against the register
+// form's 0.7502 (`inplace_register_copy_min_blocks`).
 __device__ __forceinline__ void prefetch_b_weights(
     uint32_t *dst, const char *weight_base, const b_inplace_offsets &offsets,
     int k_tile, int thread) {
@@ -1145,6 +1145,30 @@ constexpr int pair_stages = 2;
 // The single projection's weight ring is the same two stages, for the same
 // reason: the register holding the next tile is the third pipeline stage.
 constexpr int inplace_stages = 2;
+// **Which copy form a launch of `moe_grouped_gemm_inplace` gets is a property of
+// the launch's block count**, because the two forms lose on opposite regimes and
+// both are measured at the engine's own shapes (this lane, 2026-12-16):
+//
+// | launch | blocks | `cp.async` 3-stage | `LDG.128`+`STS.128` |
+// |---|---:|---:|---:|
+// | wall shape (30 entries, k 640, n 2,560) | 1,200 | 0.0604 ms | **0.0487 ms** |
+// | M=32, 40 k tiles (`I-076` gate) | 20 | **0.7502 -> 0.9664 of the fragment path** | |
+//
+// The register form removes a **2.00x L2 sector request stream** - a lane's 16 B
+// `cp.async.cg` is half a 32 B sector and the bypass copy does not coalesce two
+// lanes sharing one - and that term only binds when many blocks share an SM's
+// L2 bandwidth. At the M=32 shape one block sits on an SM, nothing hides either
+// copy, and the synchronous form's `in place / fragment` ratio fell to 0.7502
+// against `I-076`'s 0.85 floor (a deeper register prefetch, two chunk buffers
+// and 94 registers, did not move it: 0.7492). Above the threshold the launch is
+// the engine's prefill batch (1,200 blocks at the wall, 12 a SM), where the
+// register form reads 1.240x.
+//
+// The threshold is **blocks a SM**, 36 SMs on this part (`peaks` in THEORY.md):
+// 72 blocks is two a SM, the point at which a second block starts to hide a
+// copy. Everything the tiny-model and decode shapes launch is under it and
+// keeps the `cp.async` form they were measured with.
+constexpr int inplace_register_copy_min_blocks = 72;
 
 struct b_weight_chunks {
     uint4 chunk[inplace_m_tiles];
@@ -1269,7 +1293,7 @@ __device__ __forceinline__ int scale_bank(int k_tile) {
 // pre-split code (92 against 79 at `-Xptxas -v`) and lost 1.5x at M=32 - I-076's
 // in-place/fragment ratio fell 0.90-1.00 to 0.55-0.67 - which would have charged
 // the two-term split for its second term twice.
-template <int terms>
+template <int terms, bool register_copy>
 __device__ __forceinline__ void grouped_gemm_inplace_body(
     const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ a_scale_frag,
@@ -1329,17 +1353,24 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
         static_cast<int64_t>(row_base / omma_m) * k_tiles * terms;
     const int64_t a_base = a_tile_index * (warp_size * omma_a_words);
 
-    // Tile 0's weights reach their stage through registers before the loop and
-    // tile 1's are already in flight in the chunks the loop stores at its first
-    // iteration. The **scales** are still `cp.async`, still `stages` deep.
+    // Tile 0's weights reach their stage before the loop. `register_copy`: the
+    // register chunks below (`load_b_weight_chunks`), one tile in flight; else
+    // the three-stage `cp.async` copy the prologue issues with the scales. The
+    // **scales** are `cp.async` either way and always `stages` deep.
     b_weight_chunks chunks;
-    load_b_weight_chunks(chunks, weight_base, offsets, 0);
-    store_b_weight_chunks(&b_stage[0][0], chunks, offsets);
-    if (k_tiles > 1) {
-        load_b_weight_chunks(chunks, weight_base, offsets, 1);
+    if constexpr (register_copy) {
+        load_b_weight_chunks(chunks, weight_base, offsets, 0);
+        store_b_weight_chunks(&b_stage[0][0], chunks, offsets);
+        if (k_tiles > 1) {
+            load_b_weight_chunks(chunks, weight_base, offsets, 1);
+        }
     }
     for (int stage = 0; stage < stages - 1; ++stage) {
         if (stage < k_tiles) {
+            if constexpr (!register_copy) {
+                prefetch_b_weights(b_stage[stage], weight_base, offsets, stage,
+                                   thread);
+            }
             prefetch_b_inplace_scale(b_scale_stage[stage], scale_base, offsets,
                                      stage, thread);
         }
@@ -1356,14 +1387,22 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
         cp_async_wait<stages - 2>();
         __syncthreads();
-        const int prefetch = k_tile + 1;
-        if (prefetch < k_tiles) {
-            store_b_weight_chunks(&b_stage[prefetch % inplace_stages][0],
-                                  chunks, offsets);
-        }
-        const int next = k_tile + inplace_stages;
-        if (next < k_tiles) {
-            load_b_weight_chunks(chunks, weight_base, offsets, next);
+        if constexpr (register_copy) {
+            const int prefetch = k_tile + 1;
+            if (prefetch < k_tiles) {
+                store_b_weight_chunks(&b_stage[prefetch % inplace_stages][0],
+                                      chunks, offsets);
+            }
+            const int next = k_tile + inplace_stages;
+            if (next < k_tiles) {
+                load_b_weight_chunks(chunks, weight_base, offsets, next);
+            }
+        } else {
+            const int prefetch = k_tile + stages - 1;
+            if (prefetch < k_tiles) {
+                prefetch_b_weights(b_stage[prefetch % stages], weight_base,
+                                   offsets, prefetch, thread);
+            }
         }
         const int scale_prefetch = k_tile + stages - 1;
         if (scale_prefetch < k_tiles) {
@@ -1373,7 +1412,8 @@ __device__ __forceinline__ void grouped_gemm_inplace_body(
         }
         cp_async_commit();
 
-        const uint32_t *b_words = &b_stage[k_tile % inplace_stages][0];
+        const uint32_t *b_words =
+            &b_stage[k_tile % (register_copy ? inplace_stages : stages)][0];
         const uint32_t *b_scales = &b_scale_stage[k_tile % stages][0];
         for (int term = 0; term < terms; ++term) {
             // The **same** weight stage multiplies both activation terms: the
@@ -1461,26 +1501,46 @@ moe_grouped_gemm_inplace(const uint32_t *__restrict__ a_frag,
                          const uint32_t *__restrict__ destination,
                          float *__restrict__ c, int n_cols, int k_cols,
                          int c_row_stride, int c_first, int tiles, int terms) {
-    // The weight ring is two stages (the register chunks are the third) and the
-    // scale ring still three: 4,096 + 768 B of static shared, so the block stays
-    // register-limited at twelve a SM as it was at 6,912 B.
-    __shared__ alignas(16) uint32_t b_stage[inplace_stages][b_stage_words];
+    // The weight ring is `stages` deep for the asynchronous form and
+    // `inplace_stages` for the register form; both fit the declaration, and the
+    // block stays register-limited, so the 2,048 B the register regime does not
+    // use costs it no occupancy (`6,912 + 1,024` driver = 12 blocks on the
+    // 102,400 B part).
+    __shared__ alignas(16) uint32_t b_stage[stages][b_stage_words];
     __shared__ alignas(16) uint32_t b_scale_stage[stages][b_scale_stage_words];
 
     // `fp4_terms_max` terms at most (`forward_arena.zig`'s `fp4_term_max`), and
     // the one-term instantiation is the pre-split kernel: same tile index, same
     // fragment base, same scale word, no residual.
+    const bool register_copy =
+        gridDim.x * gridDim.y >= inplace_register_copy_min_blocks;
     if (terms >= fp4_terms_max) {
-        grouped_gemm_inplace_body<fp4_terms_max>(
+        if (register_copy) {
+            grouped_gemm_inplace_body<fp4_terms_max, true>(
+                a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
+                tile_expert, tile_row_base, tile_rows_live, destination, c,
+                n_cols, k_cols, c_row_stride, c_first, tiles, b_stage,
+                b_scale_stage);
+        } else {
+            grouped_gemm_inplace_body<fp4_terms_max, false>(
+                a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
+                tile_expert, tile_row_base, tile_rows_live, destination, c,
+                n_cols, k_cols, c_row_stride, c_first, tiles, b_stage,
+                b_scale_stage);
+        }
+        return;
+    }
+    if (register_copy) {
+        grouped_gemm_inplace_body<1, true>(
             a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
             tile_expert, tile_row_base, tile_rows_live, destination, c, n_cols,
             k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
-        return;
+    } else {
+        grouped_gemm_inplace_body<1, false>(
+            a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
+            tile_expert, tile_row_base, tile_rows_live, destination, c, n_cols,
+            k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
     }
-    grouped_gemm_inplace_body<1>(
-        a_frag, a_scale_frag, expert_weight, expert_scale, expert_scale2,
-        tile_expert, tile_row_base, tile_rows_live, destination, c, n_cols,
-        k_cols, c_row_stride, c_first, tiles, b_stage, b_scale_stage);
 }
 
 // ---------------------------------------------------------------------------
