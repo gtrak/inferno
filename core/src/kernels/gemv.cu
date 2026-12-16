@@ -2695,10 +2695,27 @@ static constexpr int q8_mma_tokens = 64;
 /// activation block**, which is why the stage can flush once.
 static constexpr int q8_mma_stage_k = q8_block_elems;
 
-/// The shared row stride: the stage depth plus four bytes, which puts the eight
-/// rows a warp builds a fragment from on disjoint banks (the expert tile's
-/// stride, measured there).
-static constexpr int q8_mma_row = q8_mma_stage_k + 4;
+/// The shared row stride: the stage depth plus sixteen bytes.
+///
+/// A fragment load reads `row * stride + quad` words, eight rows (`group`) at a
+/// time and four words a row, so the 32 lanes of a warp hit disjoint banks only
+/// when `stride / 4` is odd: 8 rows x 4 words is the whole bank set, and a
+/// stride of 9 words (36 B) or 8 words (32 B) wraps it onto itself. 12 words
+/// (48 B) is the smallest such stride, and it keeps every 16 B half-row 16 B
+/// aligned.
+///
+/// Measured on `tools/bench/gemv_gdn_projections.cu ship 20 --tokens 2048`,
+/// `ncu` on one `gemv_q8_rows_mma32_batched` launch, this tree:
+///
+///   stride     ld conflicts    shared wavefronts   l1tex %   tile ms
+///   36 B        26,284,474         106.37e6         69.02     4.950
+///   48 B           102,791          78.40e6         60.32     4.738
+///
+/// 1.045x on the layer-slice tile, 72 registers and 7 blocks a SM unchanged,
+/// and the 38,797,312 output words are byte-identical to the 36 B stride's.
+/// The remaining store conflicts (14.99e6) are structural at this stride: 16
+/// rows of a warp can never cover 32 disjoint banks with two 16 B halves.
+static constexpr int q8_mma_row = q8_mma_stage_k + 16;
 
 /// Four warps in a 2x2 arrangement, each owning 32x32 of the tile.
 static constexpr int q8_mma_warp_threads = 32;
