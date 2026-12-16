@@ -2486,6 +2486,46 @@ gemv_q8_rows_f32x(const int8_t *__restrict__ w,
     }
 }
 
+// The **interleaved-block** form of the int8 f32-activation family: one launch
+// for every row block of a weight matrix whose rows are `head_dim`-row blocks of
+// two different destinations, in the order `(((query, gate) per head))` -
+// `gemv_fp8_qsplit_f32x`'s grid, parity rule and store over a **Q8** weight's
+// int8 codes and per-block scales.
+//
+// Why it exists: on a Q8 checkpoint `exec.zig`'s `projectQHeads` has no grouped
+// arm - the `.fp8` branch's one-launch split is not reached - so the decode step
+// issued one launch per (head, half), 48 a layer for a 12288x2560 `q_proj` and
+// an 8-block grid each: 697 us a layer at 76 GB/s against the 343 GB/s the GDN
+// sibling reads a weight of the same kind at. Every one of those launches is the
+// *same* arithmetic over a different row block of one matrix, and the rows are
+// contiguous, so no descriptor table is needed.
+//
+// The arithmetic is `gemv_q8_row_acc_f32x`'s unchanged, so every word is the
+// per-head launch's word for the same row (`the interleaved-block int8 gemv is
+// bit-identical to one launch per head and half`). Only the store's address is
+// the caller's.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
+                    const float *__restrict__ w_scale,
+                    const float *__restrict__ x,
+                    float *__restrict__ y_query,
+                    float *__restrict__ y_gate,
+                    int n, int k, int head_dim) {
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane != 0) {
+        return;
+    }
+    // `n` is exactly `2 * heads * head_dim`, so the block index and the row
+    // within it are exact divisions and no row can land in a padding block.
+    const int block = row.slot.row / head_dim;
+    const int within = row.slot.row % head_dim;
+    float *target = ((block & 1) == 0) ? y_query : y_gate;
+    target[(block >> 1) * head_dim + within] = row.total;
+}
+
 // Body of the token-tiled f32-activation entry point: the weight row set on the
 // grid, the token in the inner loop, the block scale applied per unit as the
 // row-batched form does.
