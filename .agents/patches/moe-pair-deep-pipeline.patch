@@ -1,0 +1,72 @@
+--- moe_base.cu	2026-12-16 18:39:50.649315664 +0000
++++ moe_v1.cu	2026-12-16 18:41:06.757096898 +0000
+@@ -1726,15 +1726,19 @@
+     // Tile 0's weights go to the stage through registers before the loop; tile
+     // 1's are already in flight in the register chunks the loop stores at its
+     // first iteration (`load_b_weight_chunks`).
+-    b_weight_chunks gate_chunks;
+-    b_weight_chunks up_chunks;
+-    load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, 0);
+-    load_b_weight_chunks(up_chunks, up_weight_base, offsets, 0);
+-    store_b_weight_chunks(&gate_stage[0][0], gate_chunks, offsets);
+-    store_b_weight_chunks(&up_stage[0][0], up_chunks, offsets);
++    b_weight_chunks gate_chunks0, gate_chunks1;
++    b_weight_chunks up_chunks0, up_chunks1;
+     if (k_tiles > 1) {
+-        load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, 1);
+-        load_b_weight_chunks(up_chunks, up_weight_base, offsets, 1);
++        load_b_weight_chunks(gate_chunks1, gate_weight_base, offsets, 1);
++        load_b_weight_chunks(up_chunks1, up_weight_base, offsets, 1);
++    }
++    load_b_weight_chunks(gate_chunks0, gate_weight_base, offsets, 0);
++    load_b_weight_chunks(up_chunks0, up_weight_base, offsets, 0);
++    store_b_weight_chunks(&gate_stage[0][0], gate_chunks0, offsets);
++    store_b_weight_chunks(&up_stage[0][0], up_chunks0, offsets);
++    if (k_tiles > 2) {
++        load_b_weight_chunks(gate_chunks0, gate_weight_base, offsets, 2);
++        load_b_weight_chunks(up_chunks0, up_weight_base, offsets, 2);
+     }
+     // The **scales** are still `cp.async` and still `scale_group` k tiles deep,
+     // so they keep the `stages - 1` commit accounting they had: two commits here
+@@ -1758,15 +1762,32 @@
+         __syncthreads();
+         const int prefetch = k_tile + 1;
+         if (prefetch < k_tiles) {
+-            store_b_weight_chunks(&gate_stage[prefetch % pair_stages][0],
+-                                  gate_chunks, offsets);
+-            store_b_weight_chunks(&up_stage[prefetch % pair_stages][0],
+-                                  up_chunks, offsets);
+-        }
+-        const int next = k_tile + pair_stages;
+-        if (next < k_tiles) {
+-            load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, next);
+-            load_b_weight_chunks(up_chunks, up_weight_base, offsets, next);
++            const int next = k_tile + 3;
++            if ((prefetch & 1) != 0) {
++                store_b_weight_chunks(
++                    &gate_stage[prefetch % pair_stages][0], gate_chunks1,
++                    offsets);
++                store_b_weight_chunks(&up_stage[prefetch % pair_stages][0],
++                                      up_chunks1, offsets);
++                if (next < k_tiles) {
++                    load_b_weight_chunks(gate_chunks1, gate_weight_base,
++                                         offsets, next);
++                    load_b_weight_chunks(up_chunks1, up_weight_base, offsets,
++                                         next);
++                }
++            } else {
++                store_b_weight_chunks(
++                    &gate_stage[prefetch % pair_stages][0], gate_chunks0,
++                    offsets);
++                store_b_weight_chunks(&up_stage[prefetch % pair_stages][0],
++                                      up_chunks0, offsets);
++                if (next < k_tiles) {
++                    load_b_weight_chunks(gate_chunks0, gate_weight_base,
++                                         offsets, next);
++                    load_b_weight_chunks(up_chunks0, up_weight_base, offsets,
++                                         next);
++                }
++            }
+         }
+         if (k_tile % scale_group == 0) {
+             const int group = k_tile / scale_group + 1;
