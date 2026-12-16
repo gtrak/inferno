@@ -126,3 +126,16 @@ Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall 
   12,24,36. The model's own resolution is ±4 % (13,26,36 predicted −100 and measured a tie), so this
   is one wall arm (`INFERNO_SPLIT_RANGES=13,25,36`) when the box is quiet — to be taken by the
   parent. The split was closed "until the kernels change"; the kernels have changed tonight.
+
+- 04:50 — **L9 decode pacer commit `98775c8`**: `gemv_q8_qsplit_f32x` — one launch for the Q8 decode
+  `q_proj` instead of 48 per-head launches (`projectQHeads` had no grouped arm on a Q8 checkpoint;
+  the `.fp8` one-launch branch was never reached). Bit-identical test vs per-head launches.
+  Measured decode: **38.633 → 33.286 ms/token (25.88 → 30.04 t/s)**, rank 3 34.951 → 29.563
+  (outcome=reported, fingerprint held).
+- 04:57 — **L7 PLE commit `7e377a8`**: `ple_project_bf16_block` grid row-tile-fastest (L2 hit
+  68.1 % → 98.53 %, DRAM misses 1,688 MB → 63 MB) + unpredicated full-tile staging (565 M of
+  1,853 M instructions) — bench 215.111 → 175.466 ms = **1.226×**, all output words bit-identical.
+- 05:04 — **wall arm `attn-hyper-ple`** (after merging attention + hyper + PLE; decode event edges
+  + fold-free-note + decode q_proj in the tree too): **3,956.765 ms = 4,141 t/s**
+  (p10 3,952.731 / p90 3,960.568), load 1.84 — **−36.9 ms** vs 3,993.634. vs basalt: **1.053× their
+  3,934 avg**, 0.868× steady (4,767), 0.753× tail (5,500).
