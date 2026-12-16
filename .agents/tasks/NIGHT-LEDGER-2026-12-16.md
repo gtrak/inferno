@@ -454,3 +454,20 @@ re-read) sat untouched.
   slot-15 `8ba6facd` hyper read (the two remaining global reads of the 84 MB activation, KLD arms);
   slot-17 `36882711` routed_experts (3,155.3 Σ4, pair 1,971.8 + combine 221.3 + gather 174.1 +
   quantize 82.7).
+
+- 19:10 — **routed lane `36882711` done (`dda55a1`, merged `43d3e1d`): accounting corrected + one arm
+  refuted, no kernel change.** The family table's 3,155.3 Σ4 was the *cold first forward*: the warm
+  wall (wall 3,858.088 ms, reproducing 3,857.817) reads **routed_experts 2,919.2 Σ4 = 729.8/stage =
+  1.12× basalt's 651** (not 1.21×). Pieces: pair 1,846.8 (63 %), down 682.2, combine 221.3 (at
+  476 GB/s = roofline), gather 138.6, quantize 30.4 (rank 1's 0.580 ms/launch was cold-forward slab
+  copies; warm 0.0787). Gap to 651/stage = 315 Σ4 → pair alone needs 1.21×. Warm pair per-launch on
+  rank 1 is 0.1912 ms = 1.23× its DRAM-cold bench 0.1551 (r0 1.10×, r1–3 1.23–1.25× → residual
+  tracks concurrent H2D slab fetches). Deep-pipeline arm (2 register chunk buffers, 168 regs, 6
+  blocks/SM): **1.009× cold / 1.03× hot** → refuted (cold term is DRAM bytes, not latency); kept as
+  `.agents/patches/moe-pair-deep-pipeline.patch`. Untested levers left: `tile_n` 32 (2× blocks,
+  half accumulators) or 5-expert batches (8.2 MB unique weights).
+- 19:12 — **slot-15 hyper lane (`8ba6facd`) building the fused-read arm** (`1a7ab62`,
+  `INFERNO_HYPER_READ_FUSED=1`, default off): scale pass folded into the down staging loop
+  (bit-identical scales, reassociation in the scale multiply → KLD arm), injection sum in the
+  injection output. Bench: layout 1.558 → **fused 1.362 ms = 1.144×** (2 blk/SM, 49,700 B, worst |d|
+  1.18e-4); KLD arm running now.
