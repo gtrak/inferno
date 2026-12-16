@@ -37,3 +37,19 @@ compute, or ~17 % off rank 0 alone.
   host-blocked route-id readback; `speculate.rs` acceptance rule + property test; MTP note.
 - 03:00 — quality leg: `EXPERT_MMA=bf16` 0.05494; + hyper layers 0–11 0.05464 (T=512); per-layer
   knob `INFERNO_HYPER_SINGLE_TWO_TERM` committed `d14a464`; note `444df38`.
+
+- 03:20 — **quality config wall arm: BAD NEWS, `EXPERT_MMA=bf16` is NOT a ~+12 ms knob.**
+  `INFERNO_EXPERT_MMA=bf16 INFERNO_HYPER_SINGLE_TWO_TERM=0..11` = **4,889.612 ms (3,352 t/s)**,
+  p10 4,886.226 / p90 4,892.322, load 3.36 — **+819 ms** over the 4,070.265 ms shipped wall.
+  The +12 ms figure was the old "fp4x2 wall wash 0.3 %" arm from a 18.8 s/tree four days ago
+  (`compute-gap.md` §arm 2) and does not hold at the shipped shape: rank `moe` rose +1,075 ms Σ
+  (2,027→2,548 / 1,873→2,058 / 1,575→1,717 / 1,905→2,133) and the rest +490 ms Σ (the two-term
+  hyper kernel has no layout form, so its reads cost ~8 ms each, not 4.5). Σ compute 10,755.5 →
+  12,321.6 ms.
+  **Revised quality price list (T=512, 100 chunks):** expert bf16 −0.00028 for **+823 ms**;
+  hyper two-term layers 0–11 −0.00030 for ~+195 ms; full hyper revert −0.00066 for ~+780 ms at the
+  current kernel cost (the recorded +431 ms predates the layout default). Cheapest route to the bar
+  (−0.00045) is hyper two-term on ~28–32 of 48 layers, ~+450–500 ms → **~4,550 ms ≈ 3,600 t/s**, so
+  quality parity costs ~+450 ms and beating basalt's 3,934 avg needs ~+900 ms of perf wins on top.
+  Queued: the four quarter-group KLD arms on the shipped base (`hm0_def..hm3_def`) to pick the
+  cheapest layers.
