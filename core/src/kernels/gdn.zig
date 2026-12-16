@@ -322,16 +322,19 @@ const EntryPoints = struct {
 /// (`gdn-tensor-core.md` §3d); `ffma` is the kernel it replaced.
 const PrefillArm = enum { ffma, state, tensor, blocked };
 
-/// Reads `INFERNO_GDN_MMA`: unset or empty is `tensor`, `ffma` is the FFMA form
-/// the tensor-pipe arm replaced, `state` is the state update alone on the tensor
-/// pipe. A value that is none of those refuses at load rather than silently
-/// running some other kernel.
+/// Reads `INFERNO_GDN_MMA`: unset or empty is `blocked` (the default since
+/// 2026-12-16: the blocked tensor-pipe solve, bench 29.811 → 24.552 ms = 1.214×
+/// and KLD T=512 0.05559 → 0.05505, −0.00054, i.e. better on both axes),
+/// `tensor` is the previous default (blocked solve → serial 64-row FFMA), `ffma`
+/// is the FFMA form the tensor-pipe arm replaced, `state` is the state update
+/// alone on the tensor pipe. A value that is none of those refuses at load rather
+/// than silently running some other kernel.
 fn prefillArm() kernel.KernelError!PrefillArm {
-    const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .tensor;
-    if (value.len == 0 or std.mem.eql(u8, value, "tensor")) return .tensor;
+    const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .blocked;
+    if (value.len == 0 or std.mem.eql(u8, value, "blocked")) return .blocked;
+    if (std.mem.eql(u8, value, "tensor")) return .tensor;
     if (std.mem.eql(u8, value, "ffma")) return .ffma;
     if (std.mem.eql(u8, value, "state")) return .state;
-    if (std.mem.eql(u8, value, "blocked")) return .blocked;
     std.debug.print(
         "INFERNO_GDN_MMA: {s} is not an arm; takes ffma | state | tensor | blocked " ++
             "(.agents/tasks/gdn-tensor-core.md)\n",
