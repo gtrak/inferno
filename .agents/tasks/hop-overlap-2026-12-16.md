@@ -63,7 +63,7 @@ copies from the makespan, the last two boundaries' copies stay in the tail.
   bit-exact (rank-3 top-1 248046 = replica, test ok, 209.98 s); depth 2 FAILS (top-1 248045).
   So the depth-2 bug is in the overlap path, not a pre-existing mismatch.
 
-## Bug found and fixed after job7 (see the commit that follows)
+## Bug found and fixed (commit 4993687)
 
 An interior rank's ring slot is **both** the destination of its incoming copy and the source
 of its outgoing copy. `awaitHandoffRoom` at the top of slice `k` guarantees the downstream
@@ -72,5 +72,19 @@ slice) was safe; but the prefetch pump runs **one slice earlier** (during slice 
 only waited on the rank's own `slice_done`, not on `gates[rank].copied` for the outgoing edge.
 With depth 2, slice `k`'s prefetch could overwrite `hyper_ring[k % depth]` while the downstream
 stage's copy of slice `k - depth` was still reading it. Fix: `pumpIncomingHop` refuses to
-prefetch until `gates[rank].copied >= next - depth + 1` (locked peek `Gate.copiedAtLeast`),
-and retries at the next layer; the fallback path is unchanged.
+prefetch until `gates[rank].copied >= next - depth + 1` (locked peek `Gate.copiedAtLeast`,
+unit-tested), and retries at the next layer; the fallback path is unchanged; depth 1 and
+rank 0/rank 3 paths are untouched.
+
+**Depth-2 bit-exactness now PASSES** (commit 4993687): `real_layer_split`, chunk 16,384 /
+walk 4,096 / context 16,384 / `INFERNO_VRAM_RESERVE_MIB=512`:
+`layer-split: rank 3 walked 12 layers, top-1 248046` (= replica), "the four-stage walk's head
+window is the replica row's own bytes (16389120 values, 66 rows of vocab 248320)", test ok
+(219.78 s) — `/tmp/slot16/layer_split_d2_fix1.log`.
+
+## hop2 wall with the fix (job8, `/tmp/longwall-hop2fix.log`)
+
+Pending when this was written: `tools/longwall.sh hop2fix INFERNO_HOP_DEPTH=2
+INFERNO_VRAM_RESERVE_MIB=128`, started 23:14:36. Compare with `hop2` pre-fix 3,744.956 ms and
+the same-reserve control `hop1-res128` 3,836.516 ms (depth 1 is unaffected by the fix: the
+changed code returns before touching the ring at depth 1).
