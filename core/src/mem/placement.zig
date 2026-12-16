@@ -2046,7 +2046,13 @@ fn policyHotSlabs(preferred: u32, capacity: u32) u32 {
 /// already holds, and on this driver that costs 2,097,152 B of the free bytes a
 /// pool is measured against. A pool that spent every free byte took the room
 /// the mapping needed and the tier refused to open.
-pub const pool_mapping_reserve_bytes: u64 = 2 << 20;
+///
+/// 8 MiB since 2026-12-16: at the shipped shape the 2 MiB figure left the
+/// reserve 76 KB short once the depth-2 hop ring (80 MiB) took its slice of the
+/// state reservation — `tier init: driver_out_of_memory` before any forward.
+/// The extra 6 MiB costs ~2 pool slabs and makes the mapping room impossible to
+/// miss (test `poolSlabsFor` pins the arithmetic).
+pub const pool_mapping_reserve_bytes: u64 = 8 << 20;
 
 /// What the fetch pool's size is a function of: the plan's own workspace term,
 /// one token's route, and the VRAM the driver reports when the tier opens.
@@ -4728,9 +4734,9 @@ test "the shipped pool is one route of slabs inside the loader's workspace" {
         try poolBytesFor(sizing),
     );
     try std.testing.expect((try poolBytesFor(sizing)) <= (88 << 20));
-    // The mapping reserve is the 2 MiB the tier's pinned slab costs on this
-    // driver, and it is subtracted before the split's pool is counted.
-    try std.testing.expectEqual(@as(u64, 2 << 20), pool_mapping_reserve_bytes);
+    // The mapping reserve is the tier's pinned-slab room on this driver (8 MiB
+    // since the depth-2 hop ring), subtracted before the split's pool is counted.
+    try std.testing.expectEqual(@as(u64, 8 << 20), pool_mapping_reserve_bytes);
     const split = PoolSizing{
         .free_bytes = 4096 << 20,
         .slab_stride_bytes = stride,

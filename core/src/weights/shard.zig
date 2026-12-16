@@ -2262,7 +2262,7 @@ fn hotRequestAboveRoute(request: HotRequest) bool {
 /// `slice % depth` on both sides of every edge, so two ranks disagreeing about it
 /// would read each other's slices.
 fn hopDepthRequest() !u32 {
-    const text = std.posix.getenv("INFERNO_HOP_DEPTH") orelse return 1;
+    const text = std.posix.getenv("INFERNO_HOP_DEPTH") orelse return 2;
     const value = std.fmt.parseInt(u32, text, 10) catch
         return error.HopDepthOverrideInvalid;
     if (value == 0 or value > placement.hop_depth_max) {
