@@ -494,3 +494,9 @@ re-read) sat untouched.
   slot-15 `ca879b3d` GDN scan — the four serial 16×16 diagonal solves (8-row second level, KLD arm);
   slot-17 `ce7f85b4` routed pair — untested `tile_n` 32 / 5-expert batches (pair needs 1.21×);
   slot-18 `9465185d` hyper read — the last fusible read (the `up` epilogue, 11.4 % of stall samples).
+
+- 21:20 — **T=66 gate on the shipped default (hyper fused read + blocked GDN solve + two-term 0–5):
+  KLD 0.05482** (top-1 92.17 %, ln(PPL/base) ≈ 0.0033) — **0.00086 inside** the 0.05568 bar.
+  T=66 trajectory tonight: all-one-term 0.05613 (0.00045 out) → two-term 0–11 0.05461 → two-term
+  0–5 (tensor solve) 0.05495 → + blocked solve 0.05504 → + hyper fused read **0.05482**.
+  Wall at that default: 3,813.750 ms = 4,296 t/s; digest `0fbd2d6b82aea526`.
