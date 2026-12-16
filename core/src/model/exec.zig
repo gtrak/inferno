@@ -8432,6 +8432,41 @@ pub const Model = struct {
             return;
         }
         const stride: u32 = 2 * rows;
+        // The gate and up projections contract the **same** activation rows over
+        // the same width, and a `Q8_1` weight's staged tile quantises its
+        // activation once per call: two calls quantise identical bytes twice.
+        // That quantiser is 23 % of the shared expert's device time (7.76 of
+        // 33.35 ms on rank 0, 156 launches), so the second call's copy is a
+        // third of it. One plane, both projections: the same kernel, the same
+        // plane bytes and the same launch arguments `launchQ8F32x`'s staged arm
+        // passes, so both products are bit-identical.
+        if (std.meta.activeTag(gate) == .q8 and
+            std.meta.activeTag(up) == .q8 and
+            self.q8StagedTileServes(.{ .n = rows, .k = gate.cols() }, tokens))
+        {
+            const plane = try self.quantizeQ8PlaneF32(
+                &activation,
+                .{ .n = rows, .k = gate.cols() },
+                tokens,
+            );
+            try self.projectQ8BlockPlane(
+                gate.block(0, rows),
+                plane,
+                tokens,
+                &self.state.moe_shared_gate_up,
+                stride,
+                0,
+            );
+            try self.projectQ8BlockPlane(
+                up.block(0, rows),
+                plane,
+                tokens,
+                &self.state.moe_shared_gate_up,
+                stride,
+                rows,
+            );
+            return;
+        }
         try self.denseF32Rows(
             &activation,
             gate,
