@@ -340,6 +340,7 @@ pub const Kernels = struct {
     q8_rows_tiled: kernel.Function,
     q8_rows_tiled_f32: kernel.Function,
     q8_rows_f32x: kernel.Function,
+    q8_qsplit_f32x: kernel.Function,
     q8_rows_tiled_f32x: kernel.Function,
     q8_rows_mma: kernel.Function,
     q8_rows_mma_f32x: kernel.Function,
@@ -393,6 +394,7 @@ pub const Kernels = struct {
             .q8_rows_tiled = try module.function("gemv_q8_rows_tiled"),
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
+            .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
             .q8_rows_tiled_f32x = try module.function("gemv_q8_rows_tiled_f32x"),
             .q8_rows_mma = try module.function("gemv_q8_rows_mma"),
             .q8_rows_mma_f32x = try module.function("gemv_q8_rows_mma_f32x"),
@@ -1985,6 +1987,69 @@ pub fn launchGemvQ8RowsF32x(
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
     try launchQ8(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, false);
+}
+
+/// Launches `gemv_q8_qsplit_f32x`: **one launch for every row block of an
+/// interleaved `q_proj`** in the int8 f32-activation family -
+/// `launchGemvFp8QSplitF32x`'s grid, parity rule and destination layout, over a
+/// Q8 weight's int8 codes and per-block scales.
+///
+/// Why it exists: `projectQHeads`' `.q8` branch had no grouped arm, so a decode
+/// step issued one `gemv_q8_rows_f32x` per (head, half) - 48 launches of an
+/// 8-block grid for one 12288x2560 matrix, 697 us a layer at 76 GB/s against
+/// 343 GB/s for the GDN sibling's read of a weight of the same kind. All 48 are
+/// the same arithmetic over different row blocks of one matrix; the arithmetic
+/// is `gemv_q8_rows_f32x`'s row for row, so a word here is the per-head launch's
+/// word for the same row (`the interleaved-block int8 gemv is bit-identical to
+/// one launch per head and half`). One token, because the destination row is the
+/// head's slice of a `[tokens][width]` accumulator and the multi-token block
+/// keeps the per-head loop.
+pub fn launchGemvQ8QSplitF32x(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    query: *const cuda_context.DeviceBuffer,
+    gate: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    head_dim: u32,
+) kernel.KernelError!void {
+    checkQ8RowsBuffers(weight, block_scale, x, shape, 1, q8_activation_f32);
+    assert(head_dim > 0);
+    assert(shape.n % (2 * head_dim) == 0);
+    assert(query.pointer % vector_alignment == 0);
+    assert(gate.pointer % vector_alignment == 0);
+    assert(query.bytes >= @as(u64, shape.n / 2) * f32_bytes);
+    assert(gate.bytes >= @as(u64, shape.n / 2) * f32_bytes);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var query_arg = query.pointer;
+    var gate_arg = gate.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var head_arg: c_int = @intCast(head_dim);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&query_arg),
+        @ptrCast(&gate_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&head_arg),
+    };
+    assert(parameters.len == 8);
+
+    try kernels.q8_qsplit_f32x.launch(
+        .{ gridRows(shape.n, rows_per_block), 1, 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
 }
 
 /// Launches `gemv_q8_rows_tiled_f32x`: the f32-activation product with the weight
@@ -8251,6 +8316,141 @@ test "the interleaved-block form costs less device time than one launch per head
 
     // The model's own extents, which is the case the decode step runs.
     try timeQHeadsF32x(&harness, 24, 128, 2560);
+}
+
+/// Byte-for-byte comparison of the **interleaved-block** int8 form against one
+/// launch per head and half: the claim is that a row's word does not depend on
+/// which launch carried it, so the two paths must agree to the bit and not
+/// merely to a tolerance. This is the Q8 checkpoint's decode `q_proj`, whose
+/// per-head loop issued 48 launches of an 8-block grid for one matrix.
+fn checkQHeadsQ8Split(harness: *Harness, heads: u32, head_dim: u32, k: u32) !void {
+    assert(heads > 0 and head_dim > 0 and k > 0);
+
+    const allocator = std.testing.allocator;
+    const width: u32 = heads * head_dim;
+    const shape = Shape{ .n = 2 * width, .k = k };
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3400 + shape.n + k);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3401 + shape.n + k);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        1,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const eager_query = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer eager_query.free();
+    const eager_gate = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer eager_gate.free();
+    const split_query = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer split_query.free();
+    const split_gate = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, width) * f32_bytes),
+    );
+    defer split_gate.free();
+
+    // Eager: the two launches per head the forward used to issue, each a
+    // `head_dim`-row block of the same matrix, one where `projectBlock` puts it.
+    const blocks_per_row: u64 = @as(u64, k) / dense_int8.block_elements;
+    const block_shape = Shape{ .n = head_dim, .k = k };
+    for (0..heads) |head| {
+        const start: u64 = @as(u64, head) * 2 * head_dim;
+        try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &viewAfter(weights, start * @as(u64, k)),
+            &viewAfter(scales, start * blocks_per_row * f32_bytes),
+            &x,
+            null,
+            &eager_query,
+            null,
+            width,
+            @intCast(head * head_dim),
+            block_shape,
+            1,
+        );
+        try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &viewAfter(weights, (start + head_dim) * @as(u64, k)),
+            &viewAfter(scales, (start + head_dim) * blocks_per_row * f32_bytes),
+            &x,
+            null,
+            &eager_gate,
+            null,
+            width,
+            @intCast(head * head_dim),
+            block_shape,
+            1,
+        );
+    }
+    // Grouped: one launch for all `2 * heads` blocks.
+    try launchGemvQ8QSplitF32x(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &split_query,
+        &split_gate,
+        shape,
+        head_dim,
+    );
+    try harness.stream.synchronize();
+
+    const expected_query = try allocator.alloc(f32, width);
+    defer allocator.free(expected_query);
+    const expected_gate = try allocator.alloc(f32, width);
+    defer allocator.free(expected_gate);
+    const measured_query = try allocator.alloc(f32, width);
+    defer allocator.free(measured_query);
+    const measured_gate = try allocator.alloc(f32, width);
+    defer allocator.free(measured_gate);
+    try download(&harness.stream, &eager_query, std.mem.sliceAsBytes(expected_query));
+    try download(&harness.stream, &eager_gate, std.mem.sliceAsBytes(expected_gate));
+    try download(&harness.stream, &split_query, std.mem.sliceAsBytes(measured_query));
+    try download(&harness.stream, &split_gate, std.mem.sliceAsBytes(measured_gate));
+
+    std.debug.print(
+        "    q8 qsplit {d} heads x {d} dim, k {d}: query y[0]={e:.3}, gate y[0]={e:.3}\n",
+        .{ heads, head_dim, k, expected_query[0], expected_gate[0] },
+    );
+    // Not all zeros: an all-zero matrix would make every comparison vacuous.
+    var magnitude: f32 = 0;
+    for (expected_query) |value| magnitude = @max(magnitude, @abs(value));
+    for (expected_gate) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_query), std.mem.sliceAsBytes(measured_query));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_gate), std.mem.sliceAsBytes(measured_gate));
+}
+
+test "the interleaved-block int8 gemv is bit-identical to one launch per head and half" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_qsplit_f32x",
+        std.mem.span(harness.kernels.q8_qsplit_f32x.name),
+    );
+    // The model's own extents: 24 heads of 256 rows over a 2560-wide residual -
+    // the decode `q_proj` whose 48 launches this replaces.
+    try checkQHeadsQ8Split(&harness, 24, 256, 2560);
+    // A head dim that does not fill a grid block of 32 rows and a head count
+    // whose blocks do not fill the last one, so the padding path is compared too.
+    try checkQHeadsQ8Split(&harness, 3, 24, 640);
 }
 
 /// Byte-for-byte comparison of the **paired** form against two single-matrix

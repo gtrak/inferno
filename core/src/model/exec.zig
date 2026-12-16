@@ -9797,7 +9797,30 @@ pub const Model = struct {
         const query = &self.state.attn_query;
         const gate = &self.state.attn_gate;
         switch (weight) {
-            .q8 => {
+            .q8 => |matrix| {
+                // The decode step is **one launch for the whole matrix**, as it
+                // is for an E4M3 checkpoint: the 48 row blocks of 24 heads are
+                // one kernel's row space with a parity to say which destination
+                // half a block goes to (`launchGemvQ8QSplitF32x`). The per-head
+                // loop below issued 48 launches of an 8-block grid for this one
+                // matrix, 697 us a layer at 76 GB/s against 343 GB/s for the GDN
+                // sibling's read of a weight of the same kind, and every one of
+                // them is the same arithmetic over a different row block.
+                if (tokens == 1) {
+                    assert(tokens == 1);
+                    try gemv.launchGemvQ8QSplitF32x(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        &self.state.stream_in.raw,
+                        query,
+                        gate,
+                        .{ .n = matrix.rows, .k = matrix.cols },
+                        head_dim,
+                    );
+                    return;
+                }
                 if (q8HeadPlaneEnabled() and
                     self.q8StagedTileServes(.{ .n = head_dim, .k = hidden }, tokens))
                 {
