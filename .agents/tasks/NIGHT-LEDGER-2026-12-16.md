@@ -311,3 +311,15 @@ headgroup 1.188×, two-term hyper 1.185×).
 - 14:03 — wall sanity with the new default (`tools/longwall.sh q-default4`, load 1.51):
   **3,976.454 ms = 4,120 t/s** (p10 3,975.451 / p90 3,981.022). vs basalt: **1.047× their 3,934
   avg**, 0.864× steady (4,767), 0.749× tail (5,500). KLD T=66 0.05461 (inside the 0.05568 bar).
+
+- 15:30 — **two-term hyper default shrunk to layers 0–5** (`335cee0` + note `054064c`):
+  `INFERNO_HYPER_SINGLE_TWO_TERM=0..5` T=66 100 chunks reads **KLD 0.05495** (top-1 92.24 %,
+  ln(PPL/base) 0.00418) — **0.00073 inside** the 0.05568 bar (layers 6–11 were costing 0.00034 of
+  margin). `hyper_two_term_default_layers = 6`.
+  Wall arm (`l0-5-default`, split 13/13/10/12, load 1.09): **3,968.759 ms = 4,128 t/s** (p10
+  3,966.368 / p90 3,971.286) vs 3,976.454 — only **−7.7 ms**: rank 0 fell ~104 ms (2,789 → 2,685.3)
+  but rank 1 is now the max (2,788.5); the rest 2,344.1 / 2,579.1.
+  Split candidate `13,25,36` (13/12/11/12): **4,098.935 ms (+130 worse)** — rank 2's compute jumped
+  to 2,905 (layer 25 is a heavy indexed layer: 1,844 cold fetches / 5.10 GB vs 152 / 0.42 GB).
+  13/26/36 stays. One wall run at 15:04 was voided on load_average (fingerprint), re-run on a
+  settled box.
