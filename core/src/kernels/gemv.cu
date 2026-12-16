@@ -3604,6 +3604,271 @@ gemv_q8_rows_mma32_batched_f32x(const int8_t *__restrict__ w,
                              y_row_stride, y_first);
 }
 
+// ---------------------------------------------------------------------------
+// The **fold-free** arm: one int32 accumulator over the whole contraction and
+// one scale multiply at the end.
+//
+// The shipped tile folds every 32-element block (`q8_mma_batch_tile`'s epilogue)
+// because its weight scale and its activation scale are both per block. That
+// fold is **57.3 % of the instruction stream and owns 64 of the kernel's 72
+// registers** - the 32 f32 sums and the 32 int32 block sums - which holds
+// occupancy at 7 blocks / 28 warps against a shared-memory cap of 10
+// (`.agents/tasks/gdn-family-term-2026-12-16.md` §2, ncu at the engine's walk
+// 2,048: MIO throttle 33.8 %, barrier 13.1 %).
+//
+// Fold-free needs one scale per **output row** and one per **token**, so it is
+// not a kernel tweak: it is the per-row layout (`dense_int8.foldfreeEnabled`)
+// plus a per-row activation quantiser (below) plus this tile. It changes the
+// dense weights' arithmetic and owes a KLD arm; `INFERNO_DENSE_INT8_FOLDFREE`
+// is the switch and it is **off by default**.
+//
+// The accumulator is the same `m16n8k32` `satfinite` int32 one: |acc| <= k * 127
+// * 127, which is 9.9e7 at the deepest dense contraction (6,144) against an
+// int32's 2.1e9, so nothing saturates. The fold's order is the shipped one's -
+// `q * (weight_scale * activation_scale)` - applied once instead of per block.
+// ---------------------------------------------------------------------------
+
+/// One activation row quantised to int8 on **one scale for the whole row**:
+/// `scale = amax / 127`, `round(x / scale)` half away from zero, a zero row
+/// getting `scale = 1` - the per-block quantiser's arithmetic at the width the
+/// fold-free layout's scale covers (`.agents/tasks/gdn-family-term-2026-12-16.md`
+/// §2). One block a row, four warps reducing the amax and then writing codes.
+template <typename Source>
+__device__ __forceinline__ void q8_quantize_row_foldfree(
+    const Source *__restrict__ source, int8_t *__restrict__ values_out,
+    float *__restrict__ scales_out, int columns) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int thread = static_cast<int>(threadIdx.x);
+    const int lane = thread % q8_mma_warp_threads;
+    const int warp = thread / q8_mma_warp_threads;
+    const long base = static_cast<long>(row) * static_cast<long>(columns);
+
+    float largest = 0.0f;
+    for (int index = thread; index < columns; index += q8_quantize_threads) {
+        largest = fmaxf(largest, fabsf(q8_mma_source(source + base, index)));
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, offset));
+    }
+    __shared__ float row_scale[q8_quantize_threads];
+    if (lane == 0) {
+        row_scale[warp] = largest;
+    }
+    __syncthreads();
+    if (thread == 0) {
+        float widest = 0.0f;
+#pragma unroll
+        for (int w = 0; w < q8_quantize_warps; ++w) {
+            widest = fmaxf(widest, row_scale[w]);
+        }
+        const float scale = widest > 0.0f ? widest / 127.0f : 1.0f;
+        // The scale is the one thing written once a row; the second loop reads
+        // it back out of shared rather than each thread recomputing the amax.
+        row_scale[0] = scale;
+        scales_out[row] = scale;
+    }
+    __syncthreads();
+    const float scale = row_scale[0];
+
+    int8_t *values_row = values_out + base;
+    for (int index = thread; index < columns; index += q8_quantize_threads) {
+        const float value = q8_mma_source(source + base, index);
+        const float scaled = value / scale;
+        const float clamped = fminf(127.0f, fmaxf(-127.0f, roundf(scaled)));
+        values_row[index] = static_cast<int8_t>(clamped);
+    }
+}
+
+// One FP32 scale per activation row: `gemv_q8_quantize_rows_f32`'s fold-free
+// sibling, the plane `gemv_q8_rows_foldfree_batched_f32x` reads.
+extern "C" __global__ void __launch_bounds__(q8_quantize_threads)
+gemv_q8_quantize_rows_foldfree_f32(const float *__restrict__ source,
+                                   int8_t *__restrict__ values_out,
+                                   float *__restrict__ scales_out, int columns,
+                                   int rows) {
+    if (static_cast<int>(blockIdx.x) >= rows) {
+        return;
+    }
+    q8_quantize_row_foldfree<float>(source, values_out, scales_out, columns);
+}
+
+// The BF16-activation form: the GDN projections' plane.
+extern "C" __global__ void __launch_bounds__(q8_quantize_threads)
+gemv_q8_quantize_rows_foldfree_bf16(const __nv_bfloat16 *__restrict__ source,
+                                    int8_t *__restrict__ values_out,
+                                    float *__restrict__ scales_out, int columns,
+                                    int rows) {
+    if (static_cast<int>(blockIdx.x) >= rows) {
+        return;
+    }
+    q8_quantize_row_foldfree<__nv_bfloat16>(
+        source, values_out, scales_out, columns);
+}
+
+/// `q8_mma_batch_tile` with **one int32 accumulator over the whole `k`** and one
+/// fold at the end: the tile `gemv_q8_rows_foldfree_batched` launches.
+///
+/// The operand staging, the fragments, the instruction and the epilogue are the
+/// shipped tile's, line for line; what is gone is the per-block `block_sums`
+/// array, the 32 f32 `sums` accumulator and the eight-stage scale group, which
+/// together are the register wall the fold-free layout removes. The scales are
+/// loaded once, into shared, before the loop: one per token and one per output
+/// row.
+template <typename Out>
+__device__ __forceinline__ void q8_foldfree_tile(
+    const int8_t *__restrict__ w, const float *__restrict__ w_scale,
+    const Q8MmaPlane *__restrict__ plane, Out *__restrict__ y, int n, int k,
+    int m, const int *__restrict__ x_rows, const int *__restrict__ y_rows,
+    int y_row_stride, int y_first) {
+    __shared__ Q8MmaData tiles;
+    __shared__ float activation_scales[q8_mma_tokens];
+    __shared__ float weight_scales[q8_mma_rows];
+    __shared__ int activation_rows[q8_mma_tokens];
+
+    const int lane = static_cast<int>(threadIdx.x) % q8_mma_warp_threads;
+    const int warp = static_cast<int>(threadIdx.x) / q8_mma_warp_threads;
+    const int group = lane >> 2;
+    const int quad = lane & 3;
+    const int warp_row = (warp / 2) * q8_mma_rows_per_warp;
+    const int warp_column = (warp % 2) * q8_mma_columns_per_warp;
+    const int m0 = static_cast<int>(blockIdx.y) * q8_mma_tokens;
+    const int n0 = static_cast<int>(blockIdx.x) * q8_mma_rows;
+    const int rows_live = m - m0 < q8_mma_tokens ? m - m0 : q8_mma_tokens;
+    if (rows_live <= 0) {
+        return;
+    }
+
+    // 128 threads for 64 activation rows and 64 output rows: the row's own scale
+    // word, once for the whole contraction, in the same breath as the row map.
+    const int thread = static_cast<int>(threadIdx.x);
+    if (thread < q8_mma_tokens) {
+        int token = m0 + thread;
+        if (token >= m) {
+            token = m - 1;
+        }
+        const int source_row = (x_rows != nullptr) ? x_rows[token] : token;
+        activation_rows[thread] = source_row;
+        activation_scales[thread] = plane->scales[source_row];
+    } else {
+        const int row = thread - q8_mma_tokens;
+        const int output_row = n0 + row;
+        weight_scales[row] = (output_row < n) ? w_scale[output_row] : 0.0f;
+    }
+    __syncthreads();
+
+    int32_t accumulator[q8_mma_tiles][q8_mma_tiles][2] = {};
+
+    const int blocks = k / q8_mma_stage_k;
+    for (int block = 0; block < blocks; ++block) {
+        q8_mma_data_stage(tiles, plane, activation_rows, rows_live, w, n, n0, k,
+                          block);
+        __syncthreads();
+
+        uint32_t a_fragments[q8_mma_wide_tiles][4];
+        uint32_t b_fragments[q8_mma_tiles][2];
+#pragma unroll
+        for (int wi = 0; wi < q8_mma_wide_tiles; ++wi) {
+            const int low = (warp_row + wi * q8_mma_wide_rows + group) *
+                            q8_mma_row;
+            const int high = low + q8_mma_m * q8_mma_row;
+            a_fragments[wi][0] = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[low + quad * 4]);
+            a_fragments[wi][1] = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[high + quad * 4]);
+            a_fragments[wi][2] = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[low + q8_mma_k + quad * 4]);
+            a_fragments[wi][3] = *reinterpret_cast<const uint32_t *>(
+                &tiles.activations[high + q8_mma_k + quad * 4]);
+        }
+#pragma unroll
+        for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+            const int row = (warp_column + ni * q8_mma_n + group) * q8_mma_row;
+            b_fragments[ni][0] = *reinterpret_cast<const uint32_t *>(
+                &tiles.weights[row + quad * 4]);
+            b_fragments[ni][1] = *reinterpret_cast<const uint32_t *>(
+                &tiles.weights[row + q8_mma_k + quad * 4]);
+        }
+#pragma unroll
+        for (int wi = 0; wi < q8_mma_wide_tiles; ++wi) {
+#pragma unroll
+            for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                q8_mma32_step(accumulator[2 * wi][ni][0],
+                              accumulator[2 * wi][ni][1],
+                              accumulator[2 * wi + 1][ni][0],
+                              accumulator[2 * wi + 1][ni][1], a_fragments[wi][0],
+                              a_fragments[wi][1], a_fragments[wi][2],
+                              a_fragments[wi][3], b_fragments[ni][0],
+                              b_fragments[ni][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // The one fold a product: `sums = q * (weight_row_scale * activation_scale)`,
+    // the factor order the per-block fold multiplies its two scales in.
+#pragma unroll
+    for (int mi = 0; mi < q8_mma_tiles; ++mi) {
+        const int token = m0 + warp_row + mi * q8_mma_m + group;
+        if (token < m) {
+            const float activation =
+                activation_scales[warp_row + mi * q8_mma_m + group];
+            Out *destination =
+                (y_rows != nullptr)
+                    ? y + static_cast<long>(y_rows[token]) * static_cast<long>(n) +
+                          n0 + warp_column
+                    : y + static_cast<long>(token) *
+                              static_cast<long>(y_row_stride) +
+                          y_first + n0 + warp_column;
+#pragma unroll
+            for (int ni = 0; ni < q8_mma_tiles; ++ni) {
+                const int scale_column = warp_column + ni * q8_mma_n + quad * 2;
+                const int column = ni * q8_mma_n + quad * 2;
+                q8_mma_store(destination, column,
+                             __fmul_rn(
+                                 __int2float_rn(accumulator[mi][ni][0]),
+                                 __fmul_rn(weight_scales[scale_column],
+                                           activation)));
+                q8_mma_store(destination, column + 1,
+                             __fmul_rn(
+                                 __int2float_rn(accumulator[mi][ni][1]),
+                                 __fmul_rn(weight_scales[scale_column + 1],
+                                           activation)));
+            }
+        }
+    }
+}
+
+// The fold-free BF16-product entry point: the GDN projections' form
+// (`gemv_q8_rows_mma32_batched`'s argument list, word for word).
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_foldfree_batched(const int8_t *__restrict__ w,
+                              const float *__restrict__ w_scale,
+                              const int8_t *__restrict__ plane,
+                              const float *__restrict__ plane_scale,
+                              __nv_bfloat16 *__restrict__ y, int n, int k, int m,
+                              const int *x_rows,
+                              const int *__restrict__ y_rows,
+                              int y_row_stride) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_foldfree_tile<__nv_bfloat16>(w, w_scale, &source, y, n, k, m, x_rows,
+                                    y_rows, y_row_stride, 0);
+}
+
+// The fold-free f32 product: the dense projections and the shared expert.
+extern "C" __global__ void __launch_bounds__(q8_mma_threads)
+gemv_q8_rows_foldfree_batched_f32x(const int8_t *__restrict__ w,
+                                   const float *__restrict__ w_scale,
+                                   const int8_t *__restrict__ plane,
+                                   const float *__restrict__ plane_scale,
+                                   float *__restrict__ y, int n, int k, int m,
+                                   const int *x_rows,
+                                   const int *__restrict__ y_rows,
+                                   int y_row_stride, int y_first) {
+    const Q8MmaPlane source{plane, plane_scale};
+    q8_foldfree_tile<float>(w, w_scale, &source, y, n, k, m, x_rows, y_rows,
+                            y_row_stride, y_first);
+}
+
 // The BF16-activation entry point: `gemv_q8_rows_tiled`'s product.
 extern "C" __global__ void __launch_bounds__(q8_mma_threads)
 gemv_q8_rows_mma(const int8_t *__restrict__ w,
