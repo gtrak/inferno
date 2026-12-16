@@ -500,3 +500,13 @@ re-read) sat untouched.
   T=66 trajectory tonight: all-one-term 0.05613 (0.00045 out) → two-term 0–11 0.05461 → two-term
   0–5 (tensor solve) 0.05495 → + blocked solve 0.05504 → + hyper fused read **0.05482**.
   Wall at that default: 3,813.750 ms = 4,296 t/s; digest `0fbd2d6b82aea526`.
+
+- 21:25 — GDN scan diagonal-solve lane (`5beaab78`, slot-15) reported a supervisor decision request:
+  - **ablation**: the four 16-row diagonal 16×16 serial loops removed (runtime-false) take the
+    blocked scan 24.651 → 19.580 ms = **5.071 ms = 1.259× on the scan (20.6 %)** — the term is real;
+  - **8-row second level REFUTED**: 25.458 vs 24.639 ms = 0.968× slower (64 row-steps stay 64;
+    off-block k-steps 6 → 16, +8 barriers) — revert that arm;
+  - **approved (A)**: one-thread-per-column diagonal solve (64 threads / 2 warps, 16 rows in
+    registers, no shuffles / no per-row shared round-trip / no syncwarp, ~10× fewer warp
+    instructions; predicted 1.15–1.20× on the scan, ~30–38 ms wall) behind a flag, bench then KLD
+    gate (4-chunk, then 100 chunks T=512 vs control 0.05425).
