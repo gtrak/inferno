@@ -101,3 +101,14 @@ compute, or ~17 % off rank 0 alone.
 | 18 | L6 `4e7af05c` | GDN fold-free dense-int8 arm (`f700e93`, default off) — KLD arm in flight | running |
 
 Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall **3,993.634 ms = 4,103 t/s**.
+
+- 04:30 — **L4 decode completed and merged (`0ddc417`)**: the layer-split decode step is **94 %
+  device-busy** (rank 0 `device_ms=10.64` of `layer_ms=11.27`), reading ~118 MB/layer/rank at
+  87–182 GB/s — so the 18.0 ms "host-blocked route readback" in the baseline note is host wait
+  inside device execution, not a removable term. The event conversion (6 `cuStreamSynchronize` per
+  indexed layer → 2 events, 72 host round trips/token removed) is committed, wall-neutral today
+  (rank 3 34.951 → 34.75 ms/token, voided on load_average). **Decode pacer named:** indexed layers
+  1.36 ms/layer vs GDN 0.63 ms at equal bytes — `gemv_q8_rows_f32x` issues 51 launches per indexed
+  layer (48 = `projectQHeads`' per-head Q8 blocks; the one-launch fp8 branch is never reached on a
+  Q8 checkpoint), 697 µs/layer at 76 GB/s vs the GDN sibling's 343 GB/s → parity ≈ −5.5 ms/token.
+  New lane L9 `e710a9cf` (slot-16) on that pacer.
