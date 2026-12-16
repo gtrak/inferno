@@ -969,6 +969,13 @@ pub const State = struct {
             }
         }
         try self.fillCombineSlots();
+        // The token-major quantisation's identity row map is a constant of the
+        // same kind, and the fill above zeroed it: a `tokens_max`-long run of
+        // zeroes sends every identity row to row 0, so the token-major plane
+        // holds token 0's rows in every tile and every `moe_gather_frag` reads
+        // them. Finite, plausible and wrong - the I-066 class, and it made a
+        // 512-token KLD read 5.33 with `INFERNO_MOE_TOKEN_FRAG` on.
+        try self.fillTokenRows();
         self.length = 0;
         self.pooled_blocks = 0;
         assert(self.length == 0);

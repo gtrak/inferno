@@ -6456,15 +6456,19 @@ pub const Model = struct {
 
     /// Whether a chunk's routed experts read a **token-major** activation
     /// fragment: the slice's token rows quantised once, and each entry's rows
-    /// gathered out of that plane (`moe_gather_frag`). **OFF by default since
-    /// 2026-12-15 23:00**: the arm is NOT byte-identical in the engine - the
-    /// 16,384 digest moves (`0291bead54de443d` against `58d29f013e3f87df` with
-    /// it off) and a 100-chunk KLD at `--kld-t 512` reads **5.33** against
-    /// 0.077 with it off (4 chunks; the 66-token path never takes it, which is
-    /// why the T=66 KLD did not see it). `INFERNO_MOE_TOKEN_FRAG=1` is the A/B
-    /// arm until the fault is found. The unit identity test (64 tokens) passes,
-    /// so the bug is in the engine's use of the plane, not the gather kernel's
-    /// arithmetic.
+    /// gathered out of that plane (`moe_gather_frag`).
+    ///
+    /// **On by default; `INFERNO_MOE_TOKEN_FRAG=0` (or `off`/`false`) is the
+    /// A/B arm.** It read KLD 5.33 at `--kld-t 512` and a moved digest
+    /// `0291bead54de443d` from 12:53 to 23:00 on 2026-12-15 because
+    /// `State.reset` zero-fills the forward region and refilled the combine's
+    /// slot pattern but not this map's: `moe_token_rows` came back as
+    /// `tokens_max` zeroes, so every identity row read token 0 and every tile
+    /// of the plane held token 0's rows. `State.reset` now refills it
+    /// (`fillTokenRows`, with the regression test in `tiny_check.zig`), and the
+    /// engine reproduces the fragment-off digest `58d29f013e3f87df` at 16,384
+    /// tokens / walk 2,048 and the fragment-off KLD **0.07743** (top-1 93.92 %,
+    /// 4 chunks, T 512). `.agents/tasks/moe-token-frag-fix-2026-12-15.md`.
     ///
     /// The gathered quantiser was the cheapest movable term left in the routed
     /// family, and the mechanism is not its launch: `tools/bench/moe_quantize_shape`
@@ -6488,9 +6492,11 @@ pub const Model = struct {
     /// per-entry quantise.
     fn tokenFragmentEnabled() bool {
         const value = std.posix.getenv("INFERNO_MOE_TOKEN_FRAG") orelse
-            return false;
-        return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
-            std.mem.eql(u8, value, "true");
+            return true;
+        return value.len > 0 and
+            !std.mem.eql(u8, value, "0") and
+            !std.mem.eql(u8, value, "off") and
+            !std.mem.eql(u8, value, "false");
     }
 
     /// Whether a chunk's routed experts run the **int8 prefill GEMM**

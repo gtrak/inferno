@@ -458,6 +458,42 @@ test "a reset that forgets the mRoPE table is a read before write, not a silent 
     try model.attention.stream.synchronize();
 }
 
+test "a reset restores the token-major quantisation's identity row map" {
+    // The bug this is the regression test for: `State.reset` zero-fills the
+    // forward region and refills the combine's slot pattern, but the token
+    // quantiser's identity row map was added with `INFERNO_MOE_TOKEN_FRAG` and
+    // not refilled - so `moe_token_rows` came back as `tokens_max` zeroes, every
+    // identity row read 0, the token-major plane held **token 0's** rows in every
+    // tile, and every routed product was computed from token 0's activation.
+    // `init` fills it and a fresh `zig build test-moe` harness never resets, so
+    // the gather's identity test passed while the engine's 512-token KLD read
+    // 5.33 with the fragment on (0.077 with it off, which never reads the map).
+    const allocator = std.testing.allocator;
+    var model: exec.Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+
+    const count: usize = model.state.tokens_max;
+    assert(count > 0);
+    try std.testing.expect(
+        model.state.moe_token_rows.bytes >= count * @sizeOf(u32),
+    );
+    const rows = try allocator.alloc(u32, count);
+    defer allocator.free(rows);
+
+    // `reset` is what every second chunk, every second sequence and the
+    // determinism harness go through; the map is a constant of the region it
+    // zeroes, so the reset owns restoring it.
+    try model.reset();
+    try model.state.downloadRaw(
+        &model.state.moe_token_rows,
+        std.mem.sliceAsBytes(rows),
+    );
+    for (rows, 0..) |row, index| {
+        try std.testing.expectEqual(@as(u32, @intCast(index)), row);
+    }
+}
+
 test "a walk over a void mRoPE table refuses at the rotation, not at the layer finiteness guard" {
     // I-101's conjunction, and the reason the band has to refuse at the launch:
     // a table left void by a half-finished reset is still *readable memory*, so
