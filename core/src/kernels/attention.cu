@@ -2762,7 +2762,15 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
     __shared__ __align__(16) __half tile_p[mma_rows][mma_p_row_elements];
     __shared__ __align__(16) __nv_bfloat16
         v_tile[mma_keys_per_tile][mma_v_row_elements];
-    __shared__ __half k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
+    // **Three deep.** The two-deep ring left every k-step waiting on the copy
+    // issued one step (about fifteen instructions) earlier: a third buffer and
+    // `wait_group 2` measure 79.494 -> 78.217 ms (1.016x) at the same digest
+    // for 3,072 B, taking the CTA to 49,792 B and 106 registers - still two
+    // CTAs in the 100 KB SM (rule 37: `smem x 2 <= 102,400`,
+    // `regs x threads x 2 <= 65,536`). A `direct` arm that deleted the ring
+    // altogether and read the B fragment straight from the cache measured
+    // 82.159 ms, so the ring is not the term; the wait inside it is.
+    __shared__ __half k_ring[mma_warps][3][mma_keys_per_warp][mma_k + 8];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ float running_sum[mma_rows];
     __shared__ float row_correction[mma_rows];
@@ -2822,6 +2830,28 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
             // per-row bitmap used to carry.
             tile_key[index] = slot >= 0 && slot <= position ? slot : -1;
         }
+        // **Q is staged into the value tile, which is free until V is staged
+        // below**, so the score phase's A fragment is one `ldmatrix.x4` a
+        // k-step instead of four 4-byte global loads a lane: the launch drops
+        // 160 static instructions (1,568 -> 1,408) and measures 79.494 ->
+        // 78.647 ms alone, 1.011x, at the same digest. A's rows are the group's
+        // query heads; rows past the group repeat the last head so no address
+        // leaves the tile, and their outputs are discarded at the store, which
+        // is where the peer engine's four zero rows go too.
+        {
+            const int chunks = head_dim / 8;
+            for (int index = tid; index < mma_rows * chunks;
+                 index += blockDim.x) {
+                const int q_row = index / chunks;
+                const int dim = (index % chunks) * 8;
+                const int head = q_row < group ? q_row : group - 1;
+                const __nv_bfloat16* source =
+                    query_base + head * head_dim + dim;
+                copy_async_16(&v_tile[q_row][dim], source);
+            }
+            copy_async_commit();
+            copy_async_wait<0>();
+        }
         __syncthreads();
 
         float scores[mma_key_tiles_per_warp][4];
@@ -2835,41 +2865,37 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
             scores[1][2] = 0.0f;
             scores[1][3] = 0.0f;
         }
-        // A's rows are the group's query heads. Rows past the group repeat the
-        // last head so no address leaves the tile; their outputs are discarded
-        // at the store, which is where the peer engine's four zero rows go too.
-        const int head_row0 = lane / 4 < group ? lane / 4 : group - 1;
-        const int head_row1 = lane / 4 + 8 < group ? lane / 4 + 8 : group - 1;
-        const __nv_bfloat16* query0 = query_base + head_row0 * head_dim;
-        const __nv_bfloat16* query1 = query_base + head_row1 * head_dim;
         const int staged_key = tile_key[warp * mma_keys_per_warp + lane / 2];
         const int staged_slot = staged_key < 0 ? 0 : staged_key;
+        // The ring's prologue: this warp's 16 keys of k-steps 0 and 1, in the
+        // two buffers the loop below consumes first. The empty group a 1-step
+        // head_dim leaves behind is legal and keeps the group count uniform.
         stage_k_slice(
             &k_ring[warp][0][0][0], keys, kv_dim, head_offset, staged_slot, 0,
             lane);
         copy_async_commit();
+        if (k_steps > 1) {
+            stage_k_slice(
+                &k_ring[warp][1][0][0], keys, kv_dim, head_offset, staged_slot,
+                1, lane);
+        }
+        copy_async_commit();
         for (int step = 0; step < k_steps; ++step) {
-            const int buffer = step & 1;
+            const int buffer = step % 3;
             __syncwarp();
-            if (step + 1 < k_steps) {
+            if (step + 2 < k_steps) {
                 stage_k_slice(
-                    &k_ring[warp][buffer ^ 1][0][0], keys, kv_dim,
-                    head_offset, staged_slot, step + 1, lane);
+                    &k_ring[warp][(step + 2) % 3][0][0], keys, kv_dim,
+                    head_offset, staged_slot, step + 2, lane);
             }
             copy_async_commit();
-            copy_async_wait<1>();
+            copy_async_wait<2>();
             __syncwarp();
 
             const int offset = 2 * (lane % 4);
             unsigned int a[4];
-            a[0] = *reinterpret_cast<const unsigned int*>(
-                query0 + step * mma_k + offset);
-            a[1] = *reinterpret_cast<const unsigned int*>(
-                query1 + step * mma_k + offset);
-            a[2] = *reinterpret_cast<const unsigned int*>(
-                query0 + step * mma_k + offset + 8);
-            a[3] = *reinterpret_cast<const unsigned int*>(
-                query1 + step * mma_k + offset + 8);
+            ldmatrix_x4(
+                a, &v_tile[lane & 15][step * mma_k + (lane >= 16 ? 8 : 0)]);
 #pragma unroll
             for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
                 const __half* ring_row =
@@ -2881,6 +2907,10 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 mma_bf16(scores[n_tile], a, b);
             }
         }
+        // Every warp is done reading Q out of the value tile before it is
+        // overwritten with V. The barrier above covers the tile's own writes;
+        // this one covers the reads of it.
+        __syncthreads();
         // The value tile is staged here, after the score phase and not before
         // it: a synchronous load-convert-store of this size is 17.5 ms of a
         // 92.5 ms launch at the production shape, 14.5 of them the warp waiting
