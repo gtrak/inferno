@@ -210,6 +210,19 @@ pub const Gate = struct {
         return self.published > slice;
     }
 
+    /// Whether at least `count` slices have been copied out (retired), without
+    /// waiting: the prefetch's question about its own outgoing ring slot, which
+    /// is also its incoming copy's destination. Locked like `isPublished`.
+    pub fn copiedAtLeast(self: *Gate, count: u32) bool {
+        assert(self.depth >= 1);
+        assert(count <= std.math.maxInt(u32));
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        assert(self.copied <= self.published);
+        return self.copied >= count;
+    }
+
     /// Consumer: the copy out of slot `copied % depth` has landed, so that slot
     /// may be written again.
     pub fn markCopied(self: *Gate) !void {
@@ -917,10 +930,12 @@ test "the edge's depth is how many slices the producer may run ahead" {
         // The producer's first `depth` slices need no room from the consumer.
         for (0..depth) |slice| {
             try std.testing.expect(!gate.isPublished(@intCast(slice)));
+            try std.testing.expect(!gate.copiedAtLeast(@intCast(slice + 1)));
             try gate.awaitRoom();
             try gate.publish();
             try std.testing.expect(gate.isPublished(@intCast(slice)));
             try std.testing.expect(!gate.isPublished(@intCast(slice + 1)));
+            try std.testing.expect(!gate.copiedAtLeast(@intCast(slice + 1)));
             try std.testing.expectEqual(@as(u32, @intCast(slice + 1)), gate.inFlight());
         }
         try std.testing.expectEqual(depth, gate.inFlight());
@@ -934,6 +949,8 @@ test "the edge's depth is how many slices the producer may run ahead" {
         };
         try std.testing.expect(blocked.entered(&gate));
         try gate.markCopied();
+        try std.testing.expect(gate.copiedAtLeast(1));
+        try std.testing.expect(!gate.copiedAtLeast(2));
         try std.testing.expectEqual(depth - 1, gate.inFlight());
         try gate.awaitRoom();
         try gate.publish();

@@ -3566,6 +3566,15 @@ pub const Model = struct {
     /// layers of a walk: the copy then runs on `copy_stream` beside this
     /// slice's compute instead of between two slices, and every ordering edge
     /// is an event on the streams, never a host wait on the DMA.
+    ///
+    /// **An interior rank's ring slot is also its outgoing copy's source**, so
+    /// the prefetch must leave the slot alone until the downstream stage has
+    /// finished copying the slice that used it before (`next - depth`). The
+    /// blocking `awaitHandoffRoom` at the top of a slice gives exactly that
+    /// bound for the fallback path (`copied >= slice - depth + 1`); a prefetch
+    /// runs one slice earlier, where the room test only bounds the outgoing
+    /// edge to a deeper slice, so the check is made here and a slot still
+    /// being read is retried at the next layer instead of blocking the walk.
     fn pumpIncomingHop(self: *Model) !void {
         const stage = if (self.stage) |*joined| joined else return;
         if (stage.rank == 0 or stage.depth < 2) return;
@@ -3577,6 +3586,14 @@ pub const Model = struct {
         if (stage.issued != stage.slice + 1) return;
         const next = stage.slice + 1;
         if (!gate.isPublished(next)) return;
+        if (stage.rank + 1 < placement.rank_count and next >= stage.depth) {
+            // The slot `next % depth` last carried slice `next - depth` on this
+            // rank's outgoing edge; the last stage has no outgoing edge.
+            const need = next - stage.depth + 1;
+            if (!stage.gates[stage.rank].copiedAtLeast(need)) return;
+        } else {
+            assert(stage.rank + 1 == placement.rank_count or next < stage.depth);
+        }
         try self.issueIncomingCopy(stage, next, stage.next_tokens);
         assert(stage.issued == next + 1);
     }
