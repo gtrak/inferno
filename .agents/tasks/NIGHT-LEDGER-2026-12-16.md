@@ -139,3 +139,8 @@ Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall 
   + fold-free-note + decode q_proj in the tree too): **3,956.765 ms = 4,141 t/s**
   (p10 3,952.731 / p90 3,960.568), load 1.84 — **−36.9 ms** vs 3,993.634. vs basalt: **1.053× their
   3,934 avg**, 0.868× steady (4,767), 0.753× tail (5,500).
+
+- 05:14 — **split re-test CLOSED: `13,25,36` = 4,464.929 ms (3,669 t/s)** (p10 4,463.152 / p90
+  4,465.697, load 1.76) — **+508 ms WORSE** than 14,26,36 at 3,956.765. The layer-table model
+  predicted 3,838.9 (−118): it is again blind to the band-shape penalty (a changed band costs more
+  per layer on the ranks whose queue moved). 14/12/10/12 (14,26,36) stands; do not re-open.
