@@ -210,3 +210,21 @@ Final pair of states on the merged tree (digest `58d29f013e3f87df`, gate green a
 
 The trade is the operator's to call: neither beats basalt on both yet (default = 1.058× their 3,934
 avg but quality 0.00045 out; two-term = quality inside but 0.964× their avg).
+
+## 11:00 — second wind (operator: "do it, not good enough")
+
+**Target: quality inside the bar AND ahead of basalt's 3,934 avg; then their 4,767 steady.** The
+default is 4,161 t/s with KLD T=66 0.05613 (0.00045 out); `HYPER_SINGLE=0` is 3,792 t/s with 0.05475
+(0.00093 in). The bet: **partial hyper two-term on layers 0–11 only** — at T=512 it was −0.00030
+(measured on the bf16 base: 0.05494 → 0.05464), and the T=66 effect of the full revert was 2.1× its
+T=512 effect (−0.00138 vs −0.00066), so 0–11 should land ≈ 0.0555 at T=66 — inside the bar for
+~+195 ms of wall (≈4,130 ms ≈ 3,970 t/s, just above basalt's avg). **A T=66 100-chunk arm
+(`INFERNO_HYPER_SINGLE_TWO_TERM=0..11`) is running now** (started 10:57, done ≈ 11:40).
+
+Lanes restarted in the four slots (all at `af6ed3f`, 60-min budget):
+| slot | lane | target |
+|---|---|---|
+| 15 | `fd4e2c62` | hyper read after 1.050× — the four global reads of one 84 MB activation (KLD) or the MIO/B-fragment term |
+| 16 | `d605c5df` | QSA family after the 1.159× attention cut — next ncu term, `qsh` 1.173×, the `f32x` projections |
+| 17 | `0f08efe7` | MoE pair after `4ac754e` — scale copy 4 lanes/column, down-stage 2× weight stream |
+| 18 | `57f59ea3` | decode after 30.04 t/s — Q8 k/v fallback, `indexer_project` 35 GB/s, MTP wiring plan |
