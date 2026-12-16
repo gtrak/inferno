@@ -174,3 +174,238 @@ bf16 `index_qk_proj` at 35 GB/s (94 µs/indexed layer ≈ 1.1 ms/token) and the
 indexed layer is now ~0.93 ms against the GDN sibling's 0.63 ms at equal bytes -
 the remaining 0.30 ms is that bf16 projection plus the per-head k/v fallback
 (`denseF32RowPair` pairs `.fp8` only, so Q8 k and v are still 2 launches).
+
+## (D) the Q8 k/v pair and the decode `indexer_project` — 33.286 -> 32.463 ms/token
+
+Lane L1 follow-up, 2026-12-16, slot-18 on `af6ed3f`. Both items of §C's "what is
+left", both **decode-only** (`tokens == 1` / `rows < index_row_tile` gated) and
+both **bit-identical arithmetic**, so no KLD arm was spent.
+
+### The two changes
+
+1. **`gemv_q8_pair_f32x`** (`kernels/gemv.cu`) + `launchGemvQ8PairF32x`
+   (`kernels/gemv.zig`) + the `.q8`/`.q8` arm of `denseF32RowPair`
+   (`model/exec.zig`): the pair form `gemv_fp8_pair_f32x` already had, over the
+   int8 codes and per-block scales. On the shipped Q8 checkpoint this makes the
+   indexed layer's `k`/`v` **one launch instead of two** and the shared expert's
+   `gate`/`up` one instead of two on **every** layer (both callers of
+   `denseF32RowPair` are `tokens == 1`). Arithmetic is
+   `gemv_q8_row_acc_f32x`'s unchanged; only the store's destination is the
+   caller's. Gate: `the paired int8 f32x gemv is bit-identical to two
+   single-matrix launches` (512x2560, 640x2560 and 200x128, byte-for-byte).
+2. **`indexer_project` at decode** (`kernels/attention.cu`): four 16-byte octets'
+   loads hoisted per trip (eight loads in flight per thread) instead of one
+   4-byte pair load per trip, over the same ascending
+   `total += a.x * b.x + a.y * b.y` sequence. The untiled path only; the tiled
+   prefill form is untouched. Gate: `the decode indexer project is bit-identical
+   to the tiled prefill form` (k 2560 and k 64, through the six-stage indexer).
+
+### Measurement
+
+`CUDA_VISIBLE_DEVICES=0,1,2,3 INFERNO_MODEL_DIR=… INFERNO_SHARD_LOAD=1
+tools/gpu-lock.sh target/release/perfbench --scenario decode --dense-mode
+layer-split --context 4096 --steps 64 --samples 6 --warmup 1`, 16-id prompt,
+whole-box lock, `outcome reported`, fingerprint identity `b7b47aded044ab69`
+held, 6 samples spread +-0.04 % (p10 2,077.113 / p90 2,079.297 ms), 0 cold
+fetches/token on every timed sample.
+
+| arm | burst median | ms/token | t/s | rank 0 | rank 1 | rank 2 | rank 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| control (`98775c8`, recorded) | 2,130.277 ms | 33.286 | 30.04 | 8.757 | 15.982 | 22.196 | 29.563 |
+| this change | **2,077.631 ms** | **32.463** | **30.81** | 8.52 | 15.55 | 21.59 | **28.74** |
+
+Delta: **-52.65 ms over the 64-step burst = -0.823 ms/token (-2.5 %), +2.6 % t/s**. Per-stage
+increments (the chain is the sum of four serial stages):
+
+| stage | layers | before | after | delta |
+|---|---:|---:|---:|---:|
+| rank 0 | 14 | 8.757 | 8.52 | -0.24 |
+| rank 1 | 12 | +7.225 | +7.03 | -0.20 |
+| rank 2 | 10 | +6.214 | +6.04 | -0.17 |
+| rank 3 | 12 | +7.367 | +7.15 | -0.22 |
+
+**Control, stated honestly**: the control is the **recorded** arm (2,130.277 ms),
+not a fresh one — the 60-min box expired during the after-arm. Between
+`98775c8` and `af6ed3f` the only commit that touches the decode path is the MoE
+pair (`4ac754e`, the prefill pair shape), and the night ledger re-recorded decode
+at **30.04 t/s** on the merged tree (`a7ad410`), i.e. the recorded baseline is
+this tree's decode baseline. A fresh control arm is owed before the wall is
+quoted.
+
+### The prediction did not stand, and the reason names the next lever
+
+§C's decomposition priced this at **-2.2 ms/token** (`indexer_project` 94 us x 12
+indexed layers = -1.0 ms, the two Q8 k/v launches ~200 us x 12 = -1.2 ms). The
+measured change is **-0.82 ms/token, 2.7x smaller.** The decomposition was read
+at 633 event-bracketed launches per step, and the note says so: the instrument
+inflates both the wall and the device columns. Two specific corrections:
+
+- **Two launches of a 16-block grid are not 48 launches of an 8-block grid.** The
+  `q_proj` win (§C: 697 -> ~190 us) was 48 host-issued launches of one matrix;
+  pairing k/v removes one of *two* launches over a 512-row grid, and the pair's
+  grid is still 32 blocks reading both matrices' 2.6 MB. It pays the launch and
+  the tail, not the bytes: ~-0.1 ms a layer, not -0.2.
+- **`indexer_project`'s decode arm is MLP-starved, not load-width-starved.** The
+  grid is `ceil(640/128) = 5` blocks, 640 threads; four hoisted octets put
+  ~20 KB in flight against a weight the layer's own 118 MB of reads evict from
+  L2 every step. Widening the load helps by ~2x at most, which is what it
+  returned (~-0.15 ms a layer against the 94 us the instrument charged). The
+  kernel's own doc already names the fix — **split the contraction across CTAs
+  and reduce** (40 blocks instead of 5). That changes the summation order, so it
+  is *not* bit-identical and needs a KLD number; the T=66 margin is 0.00107
+  (`t66_l0_11`, 0.05461), so it is a quality-arm decision, not a free win.
+
+### Gates
+
+- `zig build test-gemm-gemv` passed, including the new paired int8 bit-identity
+  test; `zig build test-attn-ew` passed, including the new
+  `the decode indexer project is bit-identical to the tiled prefill form`.
+- `tools/gpu-lock.sh timeout 600 tools/lane-gate.sh`: **passed** (fmt, core
+  ReleaseSafe build, device-free shard, quad-rank group 89.0 s, cargo fmt /
+  clippy / build).
+- **Prefill digest `58d29f013e3f87df`: not re-run, unchanged by construction.**
+  Every touched path is gated on `tokens == 1` (`denseF32RowPair`'s two callers)
+  or `rows < index_row_tile = 16` (`indexer_project`); the determinism arm is a
+  16,384-token walk-2,048 prefill, whose indexer rows are 256-row chunks
+  (`indexer_row_chunk`) and therefore always the tiled kernel. The re-run is
+  owed, not skipped by choice: the 60-min box did not leave time for
+  `INFERNO_DET_RUNS=2 cargo test --release --test real_determinism`.
+
+## (E) MTP wiring plan — where the rule, the verify and the rollback each plug in
+
+Read against this tree (`af6ed3f` + the decode change of §D). Nothing here is a
+shipped default; the pieces below are what has to exist before an acceptance
+number means anything (`decode-mtp-2026-12-16.md` §4).
+
+### 1. The rule already exists; the seam it plugs into does not
+
+`host/src/engine/speculate.rs::Round::accept(drafts, verified, out)` is the
+policy and its property test proves the assisted stream equals the greedy
+stream id for id. Its input shape is `drafts[0..k]` plus `verified[0..k+1]`,
+where `verified[i]` is the target's own argmax for the position after
+`[pending, drafts[0..i]]`.
+
+The decode loop that must call it is `host/src/engine/decode.rs::decode`, over
+the `Stepper` trait (`fn step(&mut self) -> Result<Step, HandleError>`), whose
+production impl is `handles.rs::Sequence::step` → `inferno_seq_step`
+(`core/src/c_api.zig` → `model/handles.zig::stepSequence`). That ABI is
+**one row in, one id out**; a round is `k + 1` rows in, `k + 1` argmax ids out.
+So the first new piece is a **verify step**, not a change to `Round`:
+
+    inferno_seq_verify(seq, drafts: *const u32, rows: u32,
+                       out_tokens: *mut u32, out_stats: *mut f32, cap: u32) -> i32
+
+- `rows` = `k`, the draft ids; the core prepends the sequence's pending id (the
+  id the last step emitted, which is not yet in the KV/indexer state) and runs
+  **one forward over `k + 1` rows**, returning that forward's per-row argmax.
+  Nothing else moves: the pending id's own position is appended by row 0, which
+  is exactly what `stepSequence` does for one row today.
+- `decode.rs` grows a `RoundStepper` (a second trait impl or a second method on
+  `Stepper`), which calls the verify ABI, builds
+  `Round { drafts, verified }`, calls `.accept(&mut out)`, and yields
+  `Accepted.emitted` ids to the loop one at a time so `StopSurface::check`
+  stays the one place a stop is decided — an emitted id that hits EOS or the
+  predicate must stop the loop mid-round, and the ids after it must not be
+  emitted.
+
+### 2. The prerequisite that gates the whole identity claim: decode-form at rows > 1
+
+`exec.zig` gates the decode form on `tokens == 1` in 22 places
+(`recurrent_form = tokens == 1 and past > 0`, the `k`/`v` pair, the shared
+expert's `gate`/`up` pair, `projectQHeads`' one-launch split and the rest). A
+`k + 1`-row verify therefore runs the *prefill* form of attention and GDN today, which is
+not the unassisted rows and is up to 13 % slower on the replica path
+(`mtp-feasibility.md` §6). Two ways, and this plan takes the first:
+
+1. **Per-row decode form**: the verify forward keeps `tokens` as a *row count*
+   and runs the decode kernels per row (`recurrent_form` becomes
+   `past > 0 and tokens <= verify_rows_max`), so a verified row's arithmetic is
+   the decode row's arithmetic word for word. This is what makes the gate in §4
+   hold by construction rather than by luck on near-ties.
+2. A `k + 1`-row decode-shaped kernel per family — rejected here: it changes the
+   arithmetic of the verified rows, so the byte-identity gate would be empirical
+   and would fail on the first near-tie.
+
+Row 0..k share the weight read (that is the whole 1.3 GB-per-token-per-card
+saving of a verify); only the token-dimension tile changes. §3's cost table is
+priced at (2) today and would improve under (1).
+
+### 3. The KV / GDN rollback: the snapshot is a *ring*, not a point
+
+`core/src/model/snapshot.zig` (behind `handles.zig::captureSnapshot` /
+`restoreSnapshot`) captures the **recurrent bytes**, the logical position and
+the pending id. It does not capture KV or indexer rows, and it does not need to:
+`restoreSnapshot`'s own doc states the contract — rows written past the
+restored position stay in the arena, cannot be read while the length is
+restored, and the ordinary append path overwrites them. That covers a **full
+rejection** (restore to capture, emit `verified[0]`) exactly as the `Armed`
+type in `handles.rs` already models it.
+
+It does **not** cover a **partial acceptance**, which is the common case
+(`drafted = j`, `emitted = j + 1`): the Gated DeltaNet state updates in place,
+so the recurrent bytes after a `k + 1`-row forward are the state after *all*
+`k + 1` rows, not after `j + 1`. `handles.rs` says this outright — a partial
+keep is "a rewind followed by feeding the accepted ids again" — and re-feeding
+them one at a time is `j + 1` extra forwards, i.e. the round's gain deleted.
+
+So the round needs **one shadow per verified row**:
+
+- `captureSnapshot` grows a row argument (or a `captureRows` that captures at
+  each row's end) — `k + 1` shadows of the recurrent state instead of one.
+  Cost: 113 MB per shadow per sequence, device-to-device inside each rank, so
+  `k` extra copies of ~28 MB per rank ≈ 0.1 ms each at the measured copy rate —
+  affordable against a 44-55 ms round, and it is the only thing that makes a
+  partial keep O(1) instead of O(j) forwards.
+- `restoreSnapshot(row)` then restores the shadow taken after row `j + 1` (the
+  last emitted id's row): recurrent bytes, logical position and pending id all
+  come from there. KV/indexer rows past that position are dropped by the
+  position, per the existing contract.
+- `Armed` in `handles.rs` becomes the round's proof with the row index on it:
+  `Armed::accept(drafted)` keeps rows `0..=j` and drops the shadow behind them;
+  `Armed::reject()` is `Armed::accept` with `j = 0`. The snapshot epoch check the
+  core already carries stays the runtime guard on a stale shadow.
+
+The one row that cannot be rolled back to is the capture point itself (the
+state the round started from, which is the durable state); keeping shadow 0 as
+the capture is what makes a full rejection the same code path as a partial one.
+
+### 4. The draft head: rank 3 only, and it re-reads `lm_head` every draft
+
+Per `decode-mtp-2026-12-16.md` §2 the MTP layer (2.698 GB, one layer, 128x128
+block-scaled FP8 routed experts) is placed wholly on **rank 3** — the tail stage
+already owns the final mixer, `lm_head` and the hidden state `h_t` the draft
+consumes, so a draft pass needs no cross-rank hop and no residual exchange.
+`weights/shard.zig` currently places experts by the contiguous 128-expert
+shard; the MTP layer is a separate tensor set (`mtp.*`, 3,101 tensors) and has
+to be loaded by the same `load.zig` path with a rank-3-only placement.
+Cost per draft pass: one MTP layer (~0.73 ms) + `fc_hidden`/`fc_embedding` +
+the mixer (~0.05 ms) + the shared `lm_head` GEMV (637 MB at the measured
+roofline, ~1.5 ms) ≈ 2.5 ms, 73 % of it the head. `k` drafts are `k` sequential
+passes because draft `i` consumes the embedding of draft `i - 1`.
+
+No HF reference exists for the MTP layer, so its arithmetic is pinned against
+an fp32 CPU oracle we write (`core/src/ref/`, the `mtp` block) before any
+acceptance number is quoted.
+
+### 5. The gates, in the order they can fail
+
+1. **The verify forward is the unassisted rows**: a `k + 1`-row verify's argmax
+   ids equal `k + 1` single-row `inferno_seq_step` calls' ids, id for id, on the
+   same prompt. This is a device test on the ABI, no speculation involved — it
+   is §2's per-row decode form being right, and it is the gate that catches the
+   `tokens == 1` gating before `Round::accept` is ever asked.
+2. **Byte-identical tokens** (`decode-mtp-2026-12-16.md` §4.1): assisted vs
+   unassisted stream on a fixed prompt, same greedy settings, same deployment,
+   **every id equal**. `Round::accept` makes this exact given (1); the GPU test
+   is what proves the verify and the rollback agree with it.
+3. **State after a rejection**: `Sequence::state_digest()` (recurrent bytes +
+   logical position) at the post-round position equals the unassisted run's at
+   the same position — for a full rejection and for each `j` of a partial
+   accept. This is the M3 rollback check and it is the one the ring in §3 exists
+   for; with one shadow the partial case fails and the digest says so.
+4. **The draft layer against its fp32 oracle**: the MTP block's logits, before
+   `lm_head`, against `core/src/ref/`.
+5. **Quality is not a gate here**: the rule emits the unassisted model's greedy
+   stream, so the KLD gate does not apply. The per-draft acceptance `α̂`
+   (teacher-forced, Wilson lower bound) is a *measurement* — it is the one input
+   both prediction tables in `decode-mtp-2026-12-16.md` §3 are missing.
