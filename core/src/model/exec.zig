@@ -6856,6 +6856,19 @@ pub const Model = struct {
     /// in the same order. `projectQHeadsPlane` keeps the lifetime the staged
     /// contract states - written immediately before the launches that read it,
     /// on the same stream, overwritten by the next call - by being one function.
+    /// Heads of one parity one `q_proj` launch covers when the plane is staged:
+    /// the checkpoint interleaves the query and gate blocks of each head, so a
+    /// head's block is `head_dim` rows and the per-head form is one launch of a
+    /// `head_dim / 64 x tokens / 64` grid - 4 x 32 = **128 blocks over 36 SMs at
+    /// a 7-block/SM limit**, 3.6 blocks a SM, at the engine's 2,048-token walk.
+    /// Four heads raise it to 16 x 32 = 512 blocks and measure **3.292 -> 2.771
+    /// ms (1.188x)** for the launch sequence
+    /// (`tools/bench/gemv_qsa_projections.cu`, k 2,560, n 12,288); eight heads is
+    /// 2.769 ms, no further gain, and the whole matrix in one launch is
+    /// **7.024 ms** because the 31.4 MB weight stops fitting the 32 MiB L2 and
+    /// its 32 token-tiles re-read it.
+    const q8_head_group: u32 = 4;
+
     fn q8HeadPlaneEnabled() bool {
         // **On by default.** The plane holds the same codes and scales the
         // per-head launch wrote, and the tile reads them in the same order, so
@@ -8985,6 +8998,51 @@ pub const Model = struct {
             tokens,
         );
     }
+
+    /// One group of heads' same-parity `q_proj` blocks out of a plane the caller
+    /// already quantised: `projectQ8BlockPlane`'s sibling, one launch for
+    /// `out_rows / head_rows` heads instead of one a head.
+    ///
+    /// `block` is the group's weight view and spans to its **last** head, whose
+    /// block is `2 * head_rows` past the one before it - `out_rows` output rows
+    /// read `out_rows + head_rows * (out_rows / head_rows - 1)` weight rows.
+    fn projectQ8HeadGroupPlane(
+        self: *Model,
+        block: WeightBlock,
+        plane: Q8Plane,
+        tokens: u32,
+        destination: *const cuda_context.DeviceBuffer,
+        row_width: u32,
+        first_row: u32,
+        head_rows: u32,
+        out_rows: u32,
+    ) !void {
+        assert(block.kind == .q8);
+        assert(tokens > 0);
+        assert(head_rows > 0 and out_rows > 0 and out_rows % head_rows == 0);
+        assert(block.rows >= out_rows + head_rows * (out_rows / head_rows - 1));
+        assert(row_width >= first_row + out_rows);
+        assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
+
+        const weight = block.weightBuffer();
+        const block_scale = block.scaleBuffer();
+        try gemv.launchGemvQ8RowsMma32HeadGroupF32x(
+            &self.gemv_kernels,
+            &self.ple.stream,
+            &weight,
+            &block_scale,
+            &plane.codes,
+            &plane.scales,
+            destination,
+            null,
+            row_width,
+            first_row,
+            .{ .n = out_rows, .k = block.cols },
+            tokens,
+            head_rows,
+        );
+    }
+
     /// The staged tile over a **BF16** activation plane: the GDN projections'
     /// half of the dense int8 family (`gemv_q8_rows_mma`), quantised once per
     /// call by `gemv_q8_quantize_rows_bf16`.
@@ -9917,6 +9975,43 @@ pub const Model = struct {
                         .{ .n = head_dim, .k = hidden },
                         tokens,
                     );
+                    const group: u32 = q8_head_group;
+                    if (heads % group == 0 and head_dim % gemv.q8_mma_rows == 0 and
+                        self.q8StagedTileServes(
+                            .{ .n = head_dim * group, .k = hidden },
+                            tokens,
+                        ))
+                    {
+                        var head: u32 = 0;
+                        while (head < heads) : (head += group) {
+                            const start: u32 = head * 2 * head_dim;
+                            const first: u32 = head * head_dim;
+                            // The view runs to the group's **last** head, whose
+                            // block is `2 * head_dim` past the one before it.
+                            const span: u32 = head_dim * (2 * group - 1);
+                            try self.projectQ8HeadGroupPlane(
+                                weight.block(start, span),
+                                plane,
+                                tokens,
+                                query,
+                                width,
+                                first,
+                                head_dim,
+                                head_dim * group,
+                            );
+                            try self.projectQ8HeadGroupPlane(
+                                weight.block(start + head_dim, span),
+                                plane,
+                                tokens,
+                                gate,
+                                width,
+                                first,
+                                head_dim,
+                                head_dim * group,
+                            );
+                        }
+                        return;
+                    }
                     for (0..heads) |head| {
                         const start: u32 = @intCast(head * 2 * head_dim);
                         const first: u32 = @intCast(head * head_dim);
