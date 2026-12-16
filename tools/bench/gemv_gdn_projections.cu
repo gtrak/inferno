@@ -69,6 +69,11 @@ int g_tokens = 4096;
 /// bench prices the tile, the KLD arm decides whether it ships.
 bool g_foldfree = false;
 
+/// The **blocked-fold** arm: one scale per `g_block` contracted elements on both
+/// operands, so the epilogue folds every `g_block / 32` stages. 0 is off (the
+/// shipped per-32 grid, or the fold-free arm above when that switch is set).
+int g_block = 0;
+
 int8_t *g_w[kShapeCount];
 float *g_w_scale[kShapeCount];
 __nv_bfloat16 *g_x[2];      // plane A's source rows (k 2,560), plane B's (k 6,144)
@@ -91,6 +96,15 @@ void check(cudaError_t status, const char *what, int line) {
 
 void launch_quantize(int plane) {
     const int k = kShapes[plane == 0 ? 0 : 2].k;
+    if (g_block > 0) {
+        const int units = g_tokens * (k / g_block);
+        gemv_q8_quantize_rows_blocked_bf16<<<(units + q8_quantize_warps - 1) /
+                                                 q8_quantize_warps,
+                                             q8_quantize_threads>>>(
+            g_x[plane], g_plane[plane], g_plane_scale[plane], k, g_tokens,
+            g_block);
+        return;
+    }
     if (g_foldfree) {
         gemv_q8_quantize_rows_foldfree_bf16<<<g_tokens, q8_quantize_threads>>>(
             g_x[plane], g_plane[plane], g_plane_scale[plane], k, g_tokens);
@@ -106,6 +120,35 @@ void launch_tile(int shape) {
     const Shape &s = kShapes[shape];
     const int plane = kPlaneOf[shape];
     const dim3 grid(s.n / q8_mma_rows, g_tokens / q8_mma_tokens, 1);
+    if (g_block > 0) {
+        switch (g_block / 32) {
+            case 1:
+                gemv_q8_rows_blocked1_batched<<<grid, q8_mma_threads>>>(
+                    g_w[shape], g_w_scale[shape], g_plane[plane],
+                    g_plane_scale[plane], g_y[shape], s.n, s.k, g_tokens,
+                    nullptr, nullptr, s.n);
+                break;
+            case 2:
+                gemv_q8_rows_blocked2_batched<<<grid, q8_mma_threads>>>(
+                    g_w[shape], g_w_scale[shape], g_plane[plane],
+                    g_plane_scale[plane], g_y[shape], s.n, s.k, g_tokens,
+                    nullptr, nullptr, s.n);
+                break;
+            case 4:
+                gemv_q8_rows_blocked4_batched<<<grid, q8_mma_threads>>>(
+                    g_w[shape], g_w_scale[shape], g_plane[plane],
+                    g_plane_scale[plane], g_y[shape], s.n, s.k, g_tokens,
+                    nullptr, nullptr, s.n);
+                break;
+            default:
+                gemv_q8_rows_blocked8_batched<<<grid, q8_mma_threads>>>(
+                    g_w[shape], g_w_scale[shape], g_plane[plane],
+                    g_plane_scale[plane], g_y[shape], s.n, s.k, g_tokens,
+                    nullptr, nullptr, s.n);
+                break;
+        }
+        return;
+    }
     if (g_foldfree) {
         gemv_q8_rows_foldfree_batched<<<grid, q8_mma_threads>>>(
             g_w[shape], g_w_scale[shape], g_plane[plane], g_plane_scale[plane],
@@ -168,6 +211,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
             dump = argv[++i];
+        } else if (std::strcmp(argv[i], "blocked") == 0) {
+            share = true;
+        } else if (std::strcmp(argv[i], "--block") == 0 && i + 1 < argc) {
+            g_block = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "foldfree") == 0) {
             share = true;
             g_foldfree = true;
@@ -207,7 +254,8 @@ int main(int argc, char **argv) {
     };
     for (int shape = 0; shape < kShapeCount; ++shape) {
         const Shape &s = kShapes[shape];
-        const size_t scale_words = static_cast<size_t>(s.n) * (s.k / q8_block_elems);
+        const int scale_columns = g_block > 0 ? s.k / g_block : s.k / q8_block_elems;
+        const size_t scale_words = static_cast<size_t>(s.n) * scale_columns;
         CHECK(cudaMalloc(&g_w[shape], static_cast<size_t>(s.n) * s.k));
         CHECK(cudaMalloc(&g_w_scale[shape], scale_words * sizeof(float)));
         CHECK(cudaMalloc(&g_y[shape],
@@ -227,7 +275,8 @@ int main(int argc, char **argv) {
     }
     for (int plane = 0; plane < 2; ++plane) {
         const int k = kShapes[plane == 0 ? 0 : 2].k;
-        const size_t scale_words = static_cast<size_t>(g_tokens) * (k / q8_block_elems);
+        const int scale_columns = g_block > 0 ? k / g_block : k / q8_block_elems;
+        const size_t scale_words = static_cast<size_t>(g_tokens) * scale_columns;
         CHECK(cudaMalloc(&g_x[plane],
                          static_cast<size_t>(g_tokens) * k * sizeof(__nv_bfloat16)));
         CHECK(cudaMalloc(&g_plane[plane], static_cast<size_t>(g_tokens) * k));
@@ -242,9 +291,15 @@ int main(int argc, char **argv) {
     }
 
     std::printf("GDN projections: %d tokens, %s\n", g_tokens,
-                g_foldfree ? "foldfree (per-row scale, one fold)"
-                           : (share ? "share (one quantise for qkv+z)"
-                                    : "ship (one quantise a launch)"));
+                g_block > 0
+                    ? "blocked fold (one scale a block, a fold a block)"
+                : g_foldfree ? "foldfree (per-row scale, one fold)"
+                             : (share ? "share (one quantise for qkv+z)"
+                                      : "ship (one quantise a launch)"));
+    if (g_block > 0) {
+        std::printf("  fold every %d elements (%d stages), %d scales a row\n",
+                    g_block, g_block / 32, kShapes[0].k / g_block);
+    }
 
     // Each launch on its own, so the 432-launch sum can be checked against the
     // engine's recorded figure rather than assumed from it.
