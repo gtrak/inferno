@@ -443,3 +443,14 @@ re-read) sat untouched.
   (4,767), 0.772× tail (5,500).
 - **Worker model switch (operator):** worker dispatches now use `opencode-go/deepseek-v4.1-flash`
   (provider `opencode-go`, thinking xhigh) — recorded in AGENTS.md under Delegation rule 4.
+
+- 18:59 — **T=66 gate on the new default (blocked solve + two-term 0–5): KLD 0.05504** (top-1
+  92.14 %, ln(PPL/base) 0.00478) — **0.00064 inside** the 0.05568 bar. (T=512 had improved
+  0.05559 → 0.05505 from the blocked solve; at T=66 it reads 0.05495 → 0.05504, +0.00009 — within
+  the condition's noise band, so quote the T=66 number: **0.05504**.) Shipped state: wall
+  **3,857.817 ms = 4,247 t/s** (1.080× basalt avg, 0.891× steady, 0.772× tail), digest
+  `8473ed70e359a5d4`.
+- 18:18 — two lanes dispatched on the new worker model (`opencode-go/deepseek-v4.1-flash`):
+  slot-15 `8ba6facd` hyper read (the two remaining global reads of the 84 MB activation, KLD arms);
+  slot-17 `36882711` routed_experts (3,155.3 Σ4, pair 1,971.8 + combine 221.3 + gather 174.1 +
+  quantize 82.7).
