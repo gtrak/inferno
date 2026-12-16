@@ -1230,8 +1230,12 @@ pub const Ple = struct {
                 .f32 => &self.kernels.project_block,
                 .bf16 => &self.kernels.project_bf16_block,
             };
+            // Row-tile-fastest: `ple_project_block_body` walks the token rows on
+            // `blockIdx.x` so the blocks in flight share one weight column tile,
+            // whose 164 KB slab would otherwise be re-read from DRAM by every row
+            // tile (`ple.cu`, 1.69 GB -> 52 MB a tile at the key projection).
             try block.launch(
-                .{ columns, row_tiles, 1 },
+                .{ row_tiles, columns, 1 },
                 .{ block_threads, 1, 1 },
                 0,
                 self.stream.handle,
