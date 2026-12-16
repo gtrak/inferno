@@ -2694,6 +2694,22 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists
 // Per-row prefill attention: the m extent is the heads a KV head feeds.
 // ---------------------------------------------------------------------------
 
+/// One packed bf16 pair of an MMA B fragment as a packed fp16 pair.
+///
+/// `attn_prefill_rows` stages V from the cache as bf16 with `cp.async` - the
+/// layout the cache already has - and converts where the PV MMA consumes it.
+/// The conversion is the same round-to-nearest `__floats2half2_rn` the block's
+/// staging used, applied to the same eight values of every key, so the tile the
+/// MMA sees is bit for bit the tile a converted store would have left.
+__device__ __forceinline__ unsigned int bf16_pair_as_half_pair(
+    unsigned int packed) {
+    const __nv_bfloat162 pair =
+        *reinterpret_cast<const __nv_bfloat162*>(&packed);
+    const __half2 converted =
+        __floats2half2_rn(__low2float(pair), __high2float(pair));
+    return *reinterpret_cast<const unsigned int*>(&converted);
+}
+
 /// One CTA per (query row, kv head), so every row of the MMA's m extent is a
 /// **head of the same query** and the key set is one selection rather than the
 /// union of sixteen.
@@ -2740,8 +2756,12 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
     int past,
     float scale) {
     __shared__ float tile_scores[mma_rows][mma_keys_per_tile];
-    __shared__ __half tile_p[mma_rows][mma_p_row_elements];
-    __shared__ __half v_tile[mma_keys_per_tile][mma_v_row_elements];
+    // 16 B aligned because the softmax writes its eight weights a lane as one
+    // `uint4`: the row stride, 72 halves, and the eight-key column are both
+    // multiples of 16 B, so the base is the only alignment the store needs.
+    __shared__ __align__(16) __half tile_p[mma_rows][mma_p_row_elements];
+    __shared__ __align__(16) __nv_bfloat16
+        v_tile[mma_keys_per_tile][mma_v_row_elements];
     __shared__ __half k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ float running_sum[mma_rows];
@@ -2804,34 +2824,6 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
         }
         __syncthreads();
 
-        const int chunks = head_dim / 8;
-        for (int index = tid; index < mma_keys_per_tile * chunks;
-             index += blockDim.x) {
-            const int key_index = index / chunks;
-            const int dim = (index % chunks) * 8;
-            const int key = tile_key[key_index];
-            const int slot = key < 0 ? 0 : key;
-            const __nv_bfloat16* source = values +
-                static_cast<long long>(slot) * kv_dim + head_offset + dim;
-            __half* target = &v_tile[key_index][dim];
-            const __nv_bfloat162 low =
-                *reinterpret_cast<const __nv_bfloat162*>(source);
-            const __nv_bfloat162 high =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 2);
-            const __nv_bfloat162 low2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 4);
-            const __nv_bfloat162 high2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 6);
-            *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
-                __low2float(low), __high2float(low));
-            *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
-                __low2float(high), __high2float(high));
-            *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
-                __low2float(low2), __high2float(low2));
-            *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
-                __low2float(high2), __high2float(high2));
-        }
-
         float scores[mma_key_tiles_per_warp][4];
         scores[0][0] = 0.0f;
         scores[0][1] = 0.0f;
@@ -2889,6 +2881,28 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 mma_bf16(scores[n_tile], a, b);
             }
         }
+        // The value tile is staged here, after the score phase and not before
+        // it: a synchronous load-convert-store of this size is 17.5 ms of a
+        // 92.5 ms launch at the production shape, 14.5 of them the warp waiting
+        // on its own load (two CTAs a SM are resident to hide it), and a
+        // `cp.async` issued here is in flight across the score stores, the
+        // barrier and the softmax. One 16 B copy a lane is also the only form
+        // that reads the cache without sector waste: four 4 B loads a lane took
+        // 16 sectors for 128 B.
+        {
+            const int chunks = head_dim / 8;
+            for (int index = tid; index < mma_keys_per_tile * chunks;
+                 index += blockDim.x) {
+                const int key_index = index / chunks;
+                const int dim = (index % chunks) * 8;
+                const int key = tile_key[key_index];
+                const int slot = key < 0 ? 0 : key;
+                const __nv_bfloat16* source = values +
+                    static_cast<long long>(slot) * kv_dim + head_offset + dim;
+                copy_async_16(&v_tile[key_index][dim], source);
+            }
+            copy_async_commit();
+        }
 #pragma unroll
         for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
             const int column =
@@ -2930,6 +2944,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
 
         float local_sum = 0.0f;
         if (soft_active) {
+            float weights[mma_softmax_keys];
 #pragma unroll
             for (int item = 0; item < mma_softmax_keys; ++item) {
                 const int index = soft_part * mma_softmax_keys + item;
@@ -2937,9 +2952,25 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 const float weight = score > negative_infinity
                     ? expf(score - combined)
                     : 0.0f;
-                tile_p[soft_row][index] = __float2half(weight);
+                weights[item] = weight;
                 local_sum += weight;
             }
+            // Eight 2-byte stores from one thread landed eight ways on the
+            // same banks of the P tile; the eight weights a thread owns are 16
+            // contiguous bytes, so one vector store writes the same values with
+            // a quarter of the shared wavefronts.
+            __half2 pairs[mma_softmax_keys / 2];
+            pairs[0] = __floats2half2_rn(weights[0], weights[1]);
+            pairs[1] = __floats2half2_rn(weights[2], weights[3]);
+            pairs[2] = __floats2half2_rn(weights[4], weights[5]);
+            pairs[3] = __floats2half2_rn(weights[6], weights[7]);
+            uint4 packed;
+            packed.x = *reinterpret_cast<const unsigned int*>(&pairs[0]);
+            packed.y = *reinterpret_cast<const unsigned int*>(&pairs[1]);
+            packed.z = *reinterpret_cast<const unsigned int*>(&pairs[2]);
+            packed.w = *reinterpret_cast<const unsigned int*>(&pairs[3]);
+            *reinterpret_cast<uint4*>(
+                &tile_p[soft_row][soft_part * mma_softmax_keys]) = packed;
             for (int offset = 1; offset < mma_softmax_threads; offset <<= 1) {
                 local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
             }
@@ -2949,6 +2980,9 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 running_sum[soft_row] = row_total;
             }
         }
+        // This lane's own copies of the value tile have to have landed before
+        // the barrier publishes them to the warps that read them transposed.
+        copy_async_wait<0>();
         __syncthreads();
 
         const float correction0 = row_correction[lane / 4];
@@ -2975,6 +3009,8 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                     const int v_dim = dim_base + tile_index * 8;
                     unsigned int b[2];
                     ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
+                    b[0] = bf16_pair_as_half_pair(b[0]);
+                    b[1] = bf16_pair_as_half_pair(b[1]);
                     mma_f16(accumulator[tile_index], a, b);
                 }
             }
