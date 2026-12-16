@@ -471,3 +471,20 @@ re-read) sat untouched.
   (bit-identical scales, reassociation in the scale multiply → KLD arm), injection sum in the
   injection output. Bench: layout 1.558 → **fused 1.362 ms = 1.144×** (2 blk/SM, 49,700 B, worst |d|
   1.18e-4); KLD arm running now.
+
+## 20:15 — hyper fused read lands as default: wall **3,813.750 ms = 4,296 t/s**
+
+- **Slot-15 hyper lane (`8ba6facd`, commit `1a7ab62`, merged `cd7b0f3`)**: `ew_hyper_mma_single_fused_bf16`
+  — the one-term layout block with the scale pass folded into the `down` staging loop (same
+  per-lane order, bit-identical scales; the reassociation is in the scale multiply) and the
+  injection running sum in the injection output: the activation is read twice a launch instead of
+  three times. Bench 1.558 → **1.362 ms = 1.144×** (2 blk/SM, 49,700 B, worst |d| 1.18e-4).
+  **KLD T=512, 100 chunks: control 0.05505 → fused 0.05425 (−0.00080, better)** — top-1 92.27 %,
+  ln(PPL/base) 0.00335 (4-chunk probe 0.07327).
+- **Default flipped** (`INFERNO_HYPER_READ_FUSED` unset/1 → fused, `=0` restores the layout block,
+  `=pf` the prefetch variant). Digest now **`0fbd2d6b82aea526`** (2 runs, 0 of 248,320 differ).
+- **Wall arm `hyper-fused`** (6 samples + 12 warmup, load 0.33): **3,813.750 ms = 4,296 t/s**
+  (p10 3,808.776 / p90 3,819.383) — **−44.1 ms** vs 3,857.817. Per-rank compute 2,584.4 / 2,672.6 /
+  2,259.0 / 2,468.9. vs basalt: **1.087× avg**, 0.899× steady (4,767), 0.781× tail (5,500).
+  (Three wall runs voided before this one — load_average.one oscillation as the run's own load
+  decayed; re-run on a settled box per rule 12.)
