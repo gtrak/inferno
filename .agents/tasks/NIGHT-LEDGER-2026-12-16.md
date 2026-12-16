@@ -192,3 +192,21 @@ walk 2,048 (2 runs, 0 of 248,320 logits differ) — every change merged tonight 
 **Running at 06:54:** T=66, 100-chunk KLD gate with `INFERNO_HYPER_SINGLE=0` (the quality config) —
 to confirm its T=66 number (~0.0555 expected from the T=512 0.05456 + offset 0.00091) against the
 0.05568 bar. Result lands ≈ 07:35.
+
+## 07:34 — T=66 gate of the quality config: **0.05475** (bar 0.05568, 0.00093 inside)
+
+`INFERNO_HYPER_SINGLE=0`, 100 chunks, `--kld-t 66` (basalt's recorded condition), current merged
+tree: **KLD mean 0.05475**, top-1 **92.26 %** (bar 92.26 %), ln(PPL/base) 0.00533 (their 0.00491).
+So the quality parity config is measured at the recorded condition, not just inferred:
+**T=66 0.05475 inside the 0.05568 bar**, against the shipped default's 0.05613 (0.00045 outside).
+The T=66 − T=512 offset is config-dependent (default +0.00091; two-term +0.00019), so quote T=66.
+
+Final pair of states on the merged tree (digest `58d29f013e3f87df`, gate green apart from the known
+`real_layers.rs:1373` red):
+| config | wall (16k warm) | t/s | KLD T=66 | vs bar |
+|---|---:|---:|---:|---|
+| shipped default | **3,937.128 ms** | **4,161** | 0.05613 | 0.00045 outside |
+| `INFERNO_HYPER_SINGLE=0` | 4,320.126 ms | 3,792 | **0.05475** | **0.00093 inside** |
+
+The trade is the operator's to call: neither beats basalt on both yet (default = 1.058× their 3,934
+avg but quality 0.00045 out; two-term = quality inside but 0.964× their avg).
