@@ -543,3 +543,16 @@ Lane `538478e5` (slot-19) — `.agents/tasks/quality-budget-2026-12-16.md`, `382
   9-arg arm 1.159 ms = 1.165×; ldm alone 1.111×; L2 prefetch alone 1.00×; fast sigmoid dropped —
   arithmetic, worst 1.79e-7). Byte-identical (0 of 5,242,880 `mixed`, 0 of 8,192 `injection` differ).
   Digest/gate expected unchanged `0fbd2d6b82aea526` — queued behind the lock.
+
+## 22:09 — GDN scan vector-column diagonal solve: 1.204× and essentially KLD-neutral (Δ +0.00005)
+
+Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behind `INFERNO_GDN_MMA=blocked_col`:
+- **bench `gdn_prefill_shape.cu`**: blocked 24.671 → `blocked_col` **20.495 ms = 1.204×** (vs shipped
+  FFMA 44.600 = 2.18×); the ablation had priced the whole diagonal-solve term at 5.071 ms = 1.259×.
+- **KLD T=512, 100 chunks**: control 0.05425 → blocked_col **0.05430**, **Δ +0.00005** (neutral);
+  top-1 92.34 % (vs 92.27 %), ln(PPL/base) 0.00586. (4-chunk probe had read 0.08048 vs 0.07327 —
+  the probe was noisy; the 100-chunk number is the one.)
+- Lane timed out during its lane-gate; resumed to finish gate/digest/commit (default stays
+  `blocked`, `=blocked_col` the arm — the parent flips after a wall arm).
+- All three 21:00 lanes (GDN col, pipeline `d913c8ea`, routed `9d28157c`) hit their 60-min timeout
+  during the lock queue and were resumed (rule 1): pipeline `4715dcff`, routed `94069d7a`, GDN `adf998c5`.
