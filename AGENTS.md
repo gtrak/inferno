@@ -233,3 +233,28 @@ Read this before dispatching or executing work.
     not cut it off mid-arm. A lane is cut only for the failures the budget was standing in for: drifting, no arm, no
     number, changing the hypothesis every turn. Both component lanes were cut off once on the number alone while
     mid-build — that was the wrong reason to stop them.
+
+42. **Disk is a shared resource and build artifacts are disposable (operator, 2026-12-16).** The repo sat
+    at **122 GB** with the disk 97 % full (31 GB free) from accumulated caches: the main tree's
+    `core/.zig-cache` 40 GB, `slot-1`'s 30 GB zig cache + 11 GB target, and fifteen older slots. Rule:
+    * `target/`, `core/.zig-cache/`, `core/zig-out/` are caches, never evidence — deleting them loses
+      nothing but rebuild time. Clear them when a slot's lane is done, and before handing the slot on:
+      `rm -rf <slot>/target <slot>/core/.zig-cache <slot>/core/zig-out`.
+    * **Only the 4 active slots** (`.agents/worktrees/slot-15..18`) are kept warm. Every other slot
+      (older `slot-*`, `slot-curve`, …) keeps its source and patches but no build artifacts.
+    * Stale pi-subagents worktrees under `/home/gary/dev/worktrees/inferno/` are removed with
+      `git worktree remove --force <path>` (never the running lane's).
+    * Never run the box below ~40 GB free: check `df -h /` before creating a worktree or a big `/tmp`
+      tree. The cleanup that reclaimed 104 GB on 2026-12-16:
+      `for s in .agents/worktrees/slot-*; do rm -rf "$s/target" "$s/core/.zig-cache" "$s/core/zig-out"; done`
+      (skipping the active slots), `git worktree remove --force <stale managed trees>`, and
+      `rm -rf core/.zig-cache` (one cold rebuild, ~3 min).
+    * Never delete a live slot while a lane is in it, or `target/release` binaries while an arm runs.
+
+43. **Lanes work in the persistent slot worktrees, not pi-subagents managed worktrees (2026-12-16).**
+    A managed `worktree: true` tree is deleted on timeout cleanup; twice tonight a lane timed out and its
+    tree was gone with only the auto-saved `worktree-diffs/` patch left. Dispatch with
+    `cwd: /home/gary/dev/inferno/.agents/worktrees/slot-N` and no managed worktree; reset the slot to
+    HEAD (`git -C <slot> reset --hard <HEAD> && git -C <slot> clean -fd`) and clear its caches (rule 42)
+    before a new lane takes it. Commit green steps in the slot immediately — the slot survives the
+    lane, but only committed work is cheap to carry.
