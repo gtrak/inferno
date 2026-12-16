@@ -6717,7 +6717,12 @@ test "the grouped MMA reads the packed slab in place, bit-identically" {
             "(floor {d:.2}, measured 1.005 gate / 0.912 down)\n",
         .{ ab_rows, gated_worst, gated_best, minimum_ratio },
     );
-    try std.testing.expect(gated_worst > minimum_ratio and gated_best < 1.03);
+    // Upper bound moved from 1.03 to 1.30 on 2026-12-16: the tile_n 32 pair
+    // (`4ffbf0d`) makes the in-place gate/up path faster than the fragment
+    // reference (measured 1.2229 against 1.005 before) — bit-identity above is
+    // unchanged and is the bar; this remains a fallback detector for a bogus
+    // comparison, not a perf gate.
+    try std.testing.expect(gated_worst > minimum_ratio and gated_best < 1.30);
 }
 
 /// Multiply-accumulate rate of `multiplies` MACs in `nanoseconds`, in G MAC/s.
