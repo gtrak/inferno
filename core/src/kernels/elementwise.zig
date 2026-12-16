@@ -56,6 +56,9 @@ const name_hyper_mma_bf16 = "ew_hyper_mma_bf16";
 const name_hyper_mma_single_bf16 = "ew_hyper_mma_single_bf16";
 const name_hyper_mma_single_layout_bf16 =
     "ew_hyper_mma_single_layout_bf16";
+const name_hyper_mma_single_fused_bf16 = "ew_hyper_mma_single_fused_bf16";
+const name_hyper_mma_single_fused_pf_bf16 =
+    "ew_hyper_mma_single_fused_pf_bf16";
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
@@ -360,6 +363,8 @@ pub const Kernels = struct {
     hyper_mma_bf16: kernel.Function,
     hyper_mma_single_bf16: kernel.Function,
     hyper_mma_single_layout_bf16: kernel.Function,
+    hyper_mma_single_fused_bf16: kernel.Function,
+    hyper_mma_single_fused_pf_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -395,6 +400,8 @@ pub const Kernels = struct {
             .hyper_mma_bf16 = entry.hyper_mma_bf16,
             .hyper_mma_single_bf16 = entry.hyper_mma_single_bf16,
             .hyper_mma_single_layout_bf16 = entry.hyper_mma_single_layout_bf16,
+            .hyper_mma_single_fused_bf16 = entry.hyper_mma_single_fused_bf16,
+            .hyper_mma_single_fused_pf_bf16 = entry.hyper_mma_single_fused_pf_bf16,
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
@@ -419,6 +426,12 @@ pub const Kernels = struct {
             maxHyperMmaSingleSharedBytes(),
         );
         try kernels.hyper_mma_single_layout_bf16.setDynamicSharedBytes(
+            maxHyperMmaSingleLayoutSharedBytes(),
+        );
+        try kernels.hyper_mma_single_fused_bf16.setDynamicSharedBytes(
+            maxHyperMmaSingleLayoutSharedBytes(),
+        );
+        try kernels.hyper_mma_single_fused_pf_bf16.setDynamicSharedBytes(
             maxHyperMmaSingleLayoutSharedBytes(),
         );
         assert(kernels.module.handle != null);
@@ -450,6 +463,8 @@ const EntryPoints = struct {
     hyper_mma_bf16: kernel.Function,
     hyper_mma_single_bf16: kernel.Function,
     hyper_mma_single_layout_bf16: kernel.Function,
+    hyper_mma_single_fused_bf16: kernel.Function,
+    hyper_mma_single_fused_pf_bf16: kernel.Function,
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
@@ -482,6 +497,12 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         ),
         .hyper_mma_single_layout_bf16 = try module.function(
             name_hyper_mma_single_layout_bf16,
+        ),
+        .hyper_mma_single_fused_bf16 = try module.function(
+            name_hyper_mma_single_fused_bf16,
+        ),
+        .hyper_mma_single_fused_pf_bf16 = try module.function(
+            name_hyper_mma_single_fused_pf_bf16,
         ),
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
@@ -777,6 +798,12 @@ const hyper_mma_single_variable = "INFERNO_HYPER_SINGLE";
 /// issue changes — the values and their order are the shipped block's — so it
 /// is byte-identical and needs the digest pair, not KL.
 const hyper_mma_layout_variable = "INFERNO_HYPER_LAYOUT";
+/// `INFERNO_HYPER_READ_FUSED=1` binds `ew_hyper_mma_single_fused_bf16`: the
+/// one-term layout block with its scale pass folded into the `down` staging
+/// loop, so the activation is read twice a launch instead of three times.
+/// Default off (the shipped layout block is unchanged); the fused form is a
+/// reassociation of the same products, so it is a KLD arm, not a digest gate.
+const hyper_mma_read_fused_variable = "INFERNO_HYPER_READ_FUSED";
 
 /// Output rows one `down` pass covers, from the same kernel: eight warps x five
 /// n8 tiles x 8 rows, i.e. the whole production low-rank width.
@@ -1009,6 +1036,25 @@ fn hyperMmaSingleLayoutEnabled() bool {
     if (std.mem.eql(u8, value, "0")) return false;
     return std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
         std.mem.eql(u8, value, "true");
+}
+
+/// Whether `ew_hyper_mma_single_fused_bf16` is the bound one-term entry point:
+/// `INFERNO_HYPER_READ_FUSED=1` binds the fused form, `=pf` its epilogue-
+/// prefetch variant (byte-identical to the fused form; loads only). Unset, an
+/// empty value or `0` keeps the shipped layout block. The fused form fuses the
+/// scale pass into the `down` staging loop and is a reassociation, so it is an
+/// arm gated by KLD.
+const HyperSingleFusedArm = enum { off, plain, prefetch };
+
+fn hyperMmaSingleFusedArm() HyperSingleFusedArm {
+    assert(hyper_mma_read_fused_variable.len > 0);
+
+    const value = std.posix.getenv(hyper_mma_read_fused_variable) orelse
+        return .off;
+    if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "on") or
+        std.mem.eql(u8, value, "true")) return .plain;
+    if (std.mem.eql(u8, value, "pf")) return .prefetch;
+    return .off;
 }
 
 /// Launches `ew_rmsnorm_grouped` over `shape`.
@@ -1556,6 +1602,31 @@ pub fn launchHyperMixMmaForm(
     const arguments = parameters.arguments();
     assert(arguments.len == 12);
     if (single) {
+        switch (hyperMmaSingleFusedArm()) {
+            .off => {},
+            .plain => {
+                try launchHyperMixMmaFused(
+                    kernels,
+                    stream,
+                    tensors,
+                    shape,
+                    epsilon,
+                    false,
+                );
+                return;
+            },
+            .prefetch => {
+                try launchHyperMixMmaFused(
+                    kernels,
+                    stream,
+                    tensors,
+                    shape,
+                    epsilon,
+                    true,
+                );
+                return;
+            },
+        }
         try launchHyperMixMmaSingle(
             kernels,
             stream,
@@ -1645,6 +1716,45 @@ pub fn launchHyperMixMmaLayout(
         shape,
         epsilon,
         true,
+    );
+}
+
+/// Launches `ew_hyper_mma_single_fused_bf16` (or its epilogue-prefetch twin
+/// `ew_hyper_mma_single_fused_pf_bf16`) directly, whatever the environment
+/// would bind: the fused-read arm's own entry point.
+pub fn launchHyperMixMmaFused(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    prefetch: bool,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(tensors.weights == .bf16);
+    assert(hyperMmaFits(shape));
+
+    var parameters = hyperParameters(tensors, shape, epsilon);
+    const arguments = parameters.arguments();
+    assert(arguments.len == 12);
+    const blocks = std.math.divCeil(
+        u32,
+        shape.tokens,
+        hyper_mma_single_tokens,
+    ) catch unreachable;
+    assert(blocks > 0);
+    assert(blocks * hyper_mma_single_tokens >= shape.tokens);
+    const function = if (prefetch)
+        kernels.hyper_mma_single_fused_pf_bf16
+    else
+        kernels.hyper_mma_single_fused_bf16;
+    try function.launch(
+        .{ blocks, 1, 1 },
+        .{ norm_threads, 1, 1 },
+        hyperMmaSingleLayoutSharedBytes(shape),
+        stream,
+        arguments[0..],
     );
 }
 
@@ -3398,7 +3508,17 @@ fn reportRms(label: []const u8, actual: []const f32, expected: []const f32) void
 /// `dispatched` is `launchHyperMixBf16`, which picks a block form from `shape`;
 /// the other three name a form directly, so a check can pin one form whatever
 /// the dispatch would choose.
-const BlockForm = enum { dispatched, fused, tiled, gemm, mma, mma_single, mma_layout };
+const BlockForm = enum {
+    dispatched,
+    fused,
+    tiled,
+    gemm,
+    mma,
+    mma_single,
+    mma_layout,
+    mma_fused,
+    mma_fused_pf,
+};
 
 /// Launches one form of the block over one uploaded fixture.
 fn launchBlockForm(
@@ -3463,6 +3583,22 @@ fn launchBlockForm(
             tensors,
             shape,
             epsilon,
+        ),
+        .mma_fused => try launchHyperMixMmaFused(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            false,
+        ),
+        .mma_fused_pf => try launchHyperMixMmaFused(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            true,
         ),
     }
 }
@@ -4104,6 +4240,100 @@ test "the conflict-free hyper layout is bit-identical to the shipped one-term bl
         u8,
         std.mem.sliceAsBytes(shipped_injection),
         std.mem.sliceAsBytes(layout_injection),
+    );
+}
+
+/// Bound on the fused-read one-term block against the shipped layout block at
+/// the production shape. The fused form rounds `bf16(v * gain)` before the
+/// stream's scale is applied to the MMA result where the shipped block rounds
+/// `bf16((v * scale) * gain)`, so the difference is one bf16 rounding per
+/// product, the same order as the one-term block's own 1e-3 bound.
+const hyper_mma_fused_tolerance: f64 = 2.0e-3;
+
+test "the fused-read hyper block tracks the shipped one-term layout block" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    const shape = HyperShape{
+        .tokens = 2 * hyper_mma_single_tokens + 5,
+        .hidden = 2560,
+        .streams = hyper_mma_streams,
+        .lowrank = 320,
+    };
+    try std.testing.expect(hyperMmaFits(shape));
+    const input = try allocator.alloc(f32, shape.tokens * shape.hyper());
+    defer allocator.free(input);
+    fillRandom(input, 0x6b_2, 1.0);
+    const shipped_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(shipped_mixed);
+    const shipped_injection =
+        try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(shipped_injection);
+    const fused_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(fused_mixed);
+    const fused_injection =
+        try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(fused_injection);
+
+    var weights = try Bf16Weights.init(allocator, shape, 0x6b_1);
+    defer weights.deinit(allocator);
+    var config = try fixtures.load_config(allocator);
+    config.hidden_size = shape.hidden;
+    config.hc_count = shape.streams;
+    config.hc_lowrank = shape.lowrank;
+    try runBothBlockForms(
+        &harness,
+        &weights,
+        shape,
+        input,
+        true,
+        config.rms_norm_eps,
+        .{ shipped_mixed, shipped_injection },
+        .{ fused_mixed, fused_injection },
+        .{ .mma_layout, .mma_fused },
+    );
+    // Not bit-identity: the fused form reassociates the scale into the drained
+    // stream accumulator and the injection dot, so it is a KLD arm, and this is
+    // the tolerance bound its arithmetic holds to.
+    try expectWithin(
+        "hc fused mixed",
+        compare(shipped_mixed, fused_mixed),
+        hyper_mma_fused_tolerance,
+    );
+    try expectWithin(
+        "hc fused inject",
+        compare(shipped_injection, fused_injection),
+        hyper_mma_fused_tolerance,
+    );
+
+    // The epilogue-prefetch twin stages the same arithmetic with the `up`
+    // window's loads issued at the window's start; it holds the same bound.
+    const prefetch_mixed = try allocator.alloc(f32, shape.tokens * shape.hidden);
+    defer allocator.free(prefetch_mixed);
+    const prefetch_injection =
+        try allocator.alloc(f32, shape.tokens * shape.streams);
+    defer allocator.free(prefetch_injection);
+    try runBothBlockForms(
+        &harness,
+        &weights,
+        shape,
+        input,
+        true,
+        config.rms_norm_eps,
+        .{ shipped_mixed, shipped_injection },
+        .{ prefetch_mixed, prefetch_injection },
+        .{ .mma_layout, .mma_fused_pf },
+    );
+    try expectWithin(
+        "hc fused pf mixed",
+        compare(shipped_mixed, prefetch_mixed),
+        hyper_mma_fused_tolerance,
+    );
+    try expectWithin(
+        "hc fused pf inject",
+        compare(shipped_injection, prefetch_injection),
+        hyper_mma_fused_tolerance,
     );
 }
 
