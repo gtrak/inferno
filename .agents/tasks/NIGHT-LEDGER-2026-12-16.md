@@ -144,3 +144,42 @@ Landed and merged into main: attention `2115860`, hyper read `bcd918d` — wall 
   4,465.697, load 1.76) — **+508 ms WORSE** than 14,26,36 at 3,956.765. The layer-table model
   predicted 3,838.9 (−118): it is again blind to the band-shape penalty (a changed band costs more
   per layer on the ranks whose queue moved). 14/12/10/12 (14,26,36) stands; do not re-open.
+
+## 06:35 — end of night state
+
+**Merged into main tonight (all green in their slots, gates run there):**
+| commit | change | bench | wall effect |
+|---|---|---|---:|
+| `2115860` | attention `attn_prefill_rows`: V staged by cp.async after the score phase, bf16 in cache, fragment converted in regs | 92.168 → 79.528 ms (1.159×), digest identical | with hyper: 4,070.265 → 3,993.634 |
+| `bcd918d` | hyper read: conflict-free slab store (row permutation) + two warps a stream in the injection dot | 1.787 → 1.703 ms (1.050×), 0 values differ | (same arm) |
+| `7e377a8` + | PLE `ple_project_bf16_block`: row-tile-fastest grid (L2 hit 68.1 → 98.53 %) + unpredicated full-tile staging | 215.111 → 175.466 ms (1.226×), bit-identical | → 3,956.765 |
+| `4ac754e` | MoE pair `scale_group` 8 → 4 → 5 blocks/SM (was 4); labe-ordering of the shared write | 0.1408 → 0.1214 ms/batch (1.160×), bench FNV identical (digest not re-run) | → **3,937.128** |
+| `98775c8` | decode: `gemv_q8_qsplit_f32x` — one launch for the Q8 decode `q_proj` instead of 48 per-head launches (bit-identical test) | decode 38.633 → 33.286 ms/token (25.88 → 30.04 t/s) | decode only |
+| `58a50e4` | decode: event edges instead of six `cuStreamSynchronize` per indexed layer | wall-neutral (host-deblocking) | — |
+| `f700e93`/`c9aac4e` | GDN fold-free dense int8 (default off) | 1.223× on the tile | **dead: KLD +0.00895** |
+
+**Wall (quotable, `tools/longwall.sh moe-merged`, 6 samples + 12 warmup, load 1.48):**
+**3,937.128 ms = 4,161 t/s** (p10 3,933.875 / p90 3,941.122) — −133.1 ms (−3.3 %) vs the 4,070.265 ms
+night start. vs basalt: **1.058× their 3,934 avg**, 0.872× steady (4,767), 0.756× tail (5,500).
+
+**Quality map (100 chunks, T=512, default fp4x2 base, ctl 0.05522):**
+| config | KLD mean | Δ vs ctl |
+|---|---:|---:|
+| ctl | 0.05522 | — |
+| `HYPER_SINGLE=0` (two-term everywhere) | **0.05456** | **−0.00066** |
+| `HYPER_SINGLE_TWO_TERM=0..11` (on the bf16 base: 0.05494 → 0.05464) | | **−0.00030** |
+| `=12..23` | 0.05523 | +0.00001 |
+| `=24..35` | 0.05574 | **+0.00052** |
+| `=36..47` | 0.05552 | +0.00030 |
+The quarter effects are NOT additive with the full revert (they sum to +0.00053, the full revert is
+−0.00066): only the full `HYPER_SINGLE=0` is a measured discovery, and it costs **+383 ms**
+(`tools/longwall.sh q-two-term INFERNO_HYPER_SINGLE=0`: **4,320.126 ms = 3,792 t/s**, p10 4,319.001 /
+p90 4,323.623).
+
+**The trade in one line:** shipped default = **4,161 t/s, KLD 0.05613 (T=66) = 0.00045 outside the
+bar**; with `HYPER_SINGLE=0` = **3,792 t/s, KLD ≈ 0.05547 (T=66) = inside**. Neither beats basalt on
+both yet: need ~+383 ms of prefill wins to afford quality parity, then ~−500 ms more for 4,767.
+
+**Also closed tonight:** split `13,25,36` = 4,464.929 ms (+508 ms worse — 14,26,36 stands);
+fold-free dense-int8 dead on quality; decode readback is device-busy not host-blocked (94 %);
+MTP design + acceptance rule + property test landed earlier (`dafd3ce`); 232k curve not re-run.
