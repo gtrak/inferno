@@ -55,6 +55,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
@@ -73,6 +74,15 @@ use inferno_host::perf::{
 /// every fetch number in this lane is quoted per. It is the copy baseline's
 /// transfer size for the same reason: like compared with like.
 const SLAB_BYTES: u64 = 2_768_384;
+
+/// How long a four-rank decode rank waits for the id its next step appends.
+/// The core's own stage rendezvous refuses a peer that never publishes at 30 s,
+/// so a live burst never reaches this; a deadlock must cost minutes, not a hang.
+const DECODE_TOKEN_WAIT: Duration = Duration::from_secs(120);
+
+/// How long a rank waits for the burst's start gate after its prompt prefill.
+/// The gate opens as soon as all four ranks have opened their sequences.
+const DECODE_START_WAIT: Duration = Duration::from_secs(600);
 
 /// The published trace's first sixteen ids, the prompt the real decode tests
 /// use. Keeping the scenario's input fixed is what makes two runs comparable.
@@ -617,6 +627,93 @@ impl ThreadModel<'_> {
             .forward_ids(ids)
             .unwrap_or_else(|error| panic!("rank {rank}: forward refused: {error}"))
     }
+
+    /// One rank's share of a **four-rank decode burst**: open the rank's
+    /// sequence, wait for the start gate, then walk `--steps` single-token
+    /// steps, the tail rank relaying each id its next step appends.
+    ///
+    /// Every rank's prompt prefill is setup and stays before the gate; the
+    /// burst's steps are what the gate's release times. A rank that leaves
+    /// early returns `Err`, which drops its receiver and so stops the tail at
+    /// its next relay rather than leaving it stepping a dead pipeline.
+    ///
+    /// **Why the token chain is a relay.** A four-rank step is one walk of the
+    /// model spread across the ranks: rank `r` owns its layer range and hands
+    /// the residual to `r + 1`, and the argmax the next step appends is the last
+    /// stage's (`loaded.zig`'s `rankOwnsTail`). Every rank therefore walks the
+    /// same id, and no rank can start step `p` before the tail has produced it —
+    /// the chain is serial by data dependency, which is why a layer-split decode
+    /// is one model pass per token.
+    fn decode_burst(self, wiring: DecodeWiring<'_>) -> Result<(u32, Counters), String> {
+        let rank = self.rank;
+        let mut sequence = match self.model.sequence(wiring.ids) {
+            Ok(sequence) => {
+                let _ = wiring.opened.send(Ok(()));
+                sequence
+            }
+            Err(error) => {
+                let message = format!("rank {rank}: the decode prefill failed: {error}");
+                let _ = wiring.opened.send(Err(message.clone()));
+                return Err(message);
+            }
+        };
+        if !wiring.gate.recv_timeout(DECODE_START_WAIT).unwrap_or(false) {
+            return Err(format!("rank {rank}: the burst was not launched"));
+        }
+        let mut counters = Counters::default();
+        let mut pending = sequence.open_report().next_token;
+        let tail = rank == wiring.tail;
+        if tail {
+            for outbox in &wiring.outboxes {
+                let _ = outbox.send(pending);
+            }
+        }
+        for step in 0..wiring.steps {
+            let token = if tail {
+                pending
+            } else {
+                wiring
+                    .inbox
+                    .recv_timeout(DECODE_TOKEN_WAIT)
+                    .map_err(|_| format!("rank {rank}: no id for step {step}"))?
+            };
+            let report = sequence
+                .step(token)
+                .map_err(|error| format!("rank {rank}: decode step {step} failed: {error}"))?;
+            if report.all_finite != 1 {
+                return Err(format!(
+                    "rank {rank}: decode step {step} was not finite (position {})",
+                    report.position
+                ));
+            }
+            counters.add_step(&report);
+            if tail {
+                pending = report.next_token;
+                for outbox in &wiring.outboxes {
+                    outbox
+                        .send(pending)
+                        .map_err(|_| format!("rank {rank}: a peer rank hung up"))?;
+                }
+            }
+        }
+        Ok((rank as u32, counters))
+    }
+}
+
+/// One rank's share of a four-rank decode burst's wiring: what it is told
+/// before the gate, the gate itself, the ids its next step appends and (for the
+/// tail rank only) the channels it relays them on.
+///
+/// A value per thread rather than shared references because a `Receiver` is
+/// `Send` but not `Sync`: the receiver each rank reads is its own.
+struct DecodeWiring<'a> {
+    ids: &'a [u32],
+    tail: usize,
+    steps: u32,
+    opened: Sender<Result<(), String>>,
+    gate: Receiver<bool>,
+    inbox: Receiver<u32>,
+    outboxes: Vec<Sender<u32>>,
 }
 
 impl CheckpointScenario {
@@ -1009,6 +1106,173 @@ impl CheckpointScenario {
         );
         Ok(elapsed)
     }
+
+    /// One line per rank's decode burst: the burst's own wall and the per-token
+    /// terms that say where a step went — the tier's fetch terms, the MoE laps
+    /// and the remainder, which is the rank's compute plus the hop wait its
+    /// step's own wall carries (the core's `StepReport` does not separate them).
+    fn print_decode_rank_reports(reports: &[(u32, Counters)]) {
+        for (rank, counters) in reports {
+            let tokens = f64::from(counters.tokens.max(1));
+            let burst_ms = counters.elapsed_ns as f64 / 1e6;
+            let span_ms = counters.span_ns as f64 / 1e6;
+            let bytes = counters.fetch_bytes as f64;
+            let rate = if counters.span_ns == 0 {
+                0.0
+            } else {
+                bytes / counters.span_ns as f64
+            };
+            eprintln!(
+                "perfbench: decode rank {rank}: burst {burst_ms:.1} ms = {:.3} ms/token, \
+                 moe {:.3} ms/token, cold fetches {:.1}/token, fetch {:.3} GB at {rate:.2} GB/s \
+                 over {span_ms:.3} ms span, assemble {:.3} ms, exposed {:.3} ms/token, \
+                 overlapped {:.3} ms/token",
+                burst_ms / tokens,
+                counters.moe_ns as f64 / 1e6 / tokens,
+                counters.cold_fetches as f64 / tokens,
+                bytes / 1e9,
+                counters.assemble_ns as f64 / 1e6,
+                counters.exposed_ns as f64 / 1e6 / tokens,
+                counters.overlapped_ns as f64 / 1e6 / tokens,
+            );
+        }
+    }
+
+    /// One **four-rank decode burst**: a sequence opened on every rank, then
+    /// `--steps` single-token steps taken in the order the token chain forces,
+    /// the id each step appends broadcast from the rank that owns `lm_head`.
+    ///
+    /// **Why a broadcast and not four independent bursts.** A four-rank step is
+    /// one walk of the model spread over the ranks — rank `r` owns its layer
+    /// range and hands the residual to `r + 1`, and the argmax the next step
+    /// appends is the last stage's (`loaded.zig`'s `rankOwnsTail`) — so every
+    /// rank walks the same id and rank `r + 1` cannot start a step before the
+    /// tail has produced that step's id. That serial chain is what makes a
+    /// layer-split decode one model pass per token, and it is why the burst's
+    /// wall is the slowest rank's.
+    ///
+    /// **Setup stays outside the timer.** Every rank's reset and prompt prefill
+    /// is opened before the start gate; the meter brackets the steps alone, and
+    /// the harness times the host wall from the gate release to the last rank's
+    /// join, which is the burst a client waits for.
+    fn sample_four_ranks_decode(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+        assert!(self.models.len() > 1);
+        assert!(!self.ids.is_empty());
+
+        let steps = self.steps;
+        let parties = self.models.len();
+        // The rank whose report carries the id the next step appends: the last
+        // stage of a layer split, and rank 0 on tp4, where the four vocabulary
+        // bands are gathered into the whole row on every rank.
+        let tail = match self.dense_mode {
+            DenseModeArg::LayerSplit => parties - 1,
+            DenseModeArg::Tp4 | DenseModeArg::Replica => 0,
+        };
+        for model in self.models.iter_mut() {
+            model
+                .reset()
+                .map_err(|error| format!("the reset failed: {error}"))?;
+        }
+        let ids = self.ids.clone();
+        // One token channel per rank, the tail the only sender: it is the one
+        // rank whose report carries the id every rank's next step appends. Each
+        // receiver is owned by its rank's thread, so a rank that dies disconnects
+        // its channel and stops the tail instead of leaving it stepping a dead
+        // pipeline.
+        let mut token_pipes: Vec<(Sender<u32>, Option<Receiver<u32>>)> = (0..parties)
+            .map(|_| channel::<u32>())
+            .map(|(tx, rx)| (tx, Some(rx)))
+            .collect();
+        let (opened_tx, opened_rx) = channel::<Result<(), String>>();
+        let mut go_pipes: Vec<(Sender<bool>, Option<Receiver<bool>>)> = (0..parties)
+            .map(|_| channel::<bool>())
+            .map(|(tx, rx)| (tx, Some(rx)))
+            .collect();
+
+        let (elapsed, reports) = std::thread::scope(
+            |scope| -> Result<(Duration, Vec<(u32, Counters)>), String> {
+                let handles: Vec<_> = self
+                    .models
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(rank, model)| {
+                        let lent = ThreadModel { model, rank };
+                        let outboxes: Vec<Sender<u32>> = token_pipes
+                            .iter()
+                            .enumerate()
+                            .filter(|(peer, _)| *peer != rank)
+                            .map(|(_, (sender, _))| sender.clone())
+                            .collect();
+                        let wiring = DecodeWiring {
+                            ids: &ids,
+                            tail,
+                            steps,
+                            opened: opened_tx.clone(),
+                            gate: go_pipes[rank].1.take().expect("one gate per rank"),
+                            inbox: token_pipes[rank].1.take().expect("one receiver per rank"),
+                            outboxes,
+                        };
+                        scope.spawn(move || lent.decode_burst(wiring))
+                    })
+                    .collect();
+                // Every rank's prompt prefill is setup: the gate opens only once
+                // all four have opened their sequence, and a failed one refuses
+                // the burst rather than leaving the others waiting.
+                let mut opened: Vec<Result<(), String>> = Vec::with_capacity(parties);
+                for _ in 0..parties {
+                    opened.push(opened_rx.recv().unwrap_or_else(|_| {
+                        Err("a rank thread died before its sequence opened".to_owned())
+                    }));
+                }
+                let launched = opened.iter().all(Result::is_ok);
+                let window = if launched { Some(meter.begin()) } else { None };
+                let started = Instant::now();
+                for (sender, _) in &go_pipes {
+                    let _ = sender.send(launched);
+                }
+                let mut reports = Vec::with_capacity(parties);
+                let mut failure: Option<String> = opened.into_iter().find_map(Result::err);
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(report)) => reports.push(report),
+                        Ok(Err(message)) => {
+                            failure.get_or_insert(message);
+                        }
+                        Err(_) => {
+                            failure.get_or_insert("a rank thread panicked".to_owned());
+                        }
+                    }
+                }
+                let elapsed = started.elapsed();
+                if let Some(start) = window {
+                    meter.end(
+                        start,
+                        elapsed,
+                        SampleFacts {
+                            tokens: u64::from(steps),
+                            // The step path exposes no byte counter yet; the
+                            // column is absent, not zero.
+                            engine_bytes: None,
+                        },
+                    );
+                }
+                match failure {
+                    Some(message) => Err(message),
+                    None => Ok((elapsed, reports)),
+                }
+            },
+        )?;
+        // The wall is the slowest rank's: every rank walks the same chain, so
+        // the rank that waited longest carries the burst's per-token terms.
+        Self::print_decode_rank_reports(&reports);
+        let slowest = reports
+            .iter()
+            .max_by_key(|(_, counters)| counters.elapsed_ns)
+            .map(|(_, counters)| *counters)
+            .ok_or_else(|| "no rank ran".to_owned())?;
+        self.counters.push(slowest);
+        Ok(elapsed)
+    }
 }
 
 impl SampleSource for CheckpointScenario {
@@ -1074,9 +1338,11 @@ impl SampleSource for CheckpointScenario {
         if self.dense_mode.ranks() > 1 {
             assert_eq!(0, self.rank, "a four-rank run drives rank 0's metrics");
             assert!(
-                self.scenario == Scenario::Forward || self.scenario == Scenario::Curve,
-                "--dense-mode tp4/layer-split times a forward; the other scenarios \
-                 are one rank's"
+                self.scenario == Scenario::Forward
+                    || self.scenario == Scenario::Curve
+                    || self.scenario == Scenario::Decode,
+                "--dense-mode tp4/layer-split times a forward or a decode burst; the other \
+                 scenarios are one rank's"
             );
         }
         // The panel's byte column needs the slab size, and the core owns it.
@@ -1159,7 +1425,11 @@ impl SampleSource for CheckpointScenario {
             return self.sample_curve(meter);
         }
         if self.models.len() > 1 {
-            return self.sample_four_ranks(meter);
+            return if self.scenario == Scenario::Decode {
+                self.sample_four_ranks_decode(meter)
+            } else {
+                self.sample_four_ranks(meter)
+            };
         }
         let model = self
             .models

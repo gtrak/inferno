@@ -12,6 +12,7 @@ pub mod handles;
 pub mod loaded;
 mod mock;
 pub mod probe;
+pub mod speculate;
 mod zig;
 
 pub use mock::{MockConfig, MockEngine};

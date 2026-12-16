@@ -7853,15 +7853,13 @@ pub const Model = struct {
         } else {
             assert(logits_out == null);
         }
-        const slot_index = freeSequenceSlot() orelse
+        const slot_index = claimSequenceSlot(self) orelse
             return BindError.OutOfSequences;
         const slot = &sequence_slots[slot_index];
         self.sequence_open = true;
-        slot.model = self;
-        slot.position = 0;
         errdefer {
             self.sequence_open = false;
-            slot.model = null;
+            releaseSequenceSlot(slot_index);
         }
         try self.resetState();
         var timer = std.time.Timer.start() catch return BindError.Driver;
@@ -8003,6 +8001,8 @@ pub const Model = struct {
         assert(slot.model == self);
         assert(self.sequence_open);
 
+        sequence_pool_mutex.lock();
+        defer sequence_pool_mutex.unlock();
         self.sequence_open = false;
         slot.model = null;
         slot.cell = no_sequence_cell;
@@ -12507,10 +12507,12 @@ fn setCurrent(session: *device.Session) !void {
 // --- the loaded sequence ----------------------------------------------------
 
 /// Sequences open at once, summed over every loaded model. A loaded model's
-/// KV arena and GDN recurrence are one sequence's: the loaded forward is
-/// single-device and has no collectives (TP=4 is not wired here), so a second
-/// open on the same model is refused by name rather than sharing `[0, p)`.
-const sequences_max: u32 = 2;
+/// KV arena and GDN recurrence are one sequence's, so a second open on the
+/// same model is refused by name (`Model.sequence_open`) rather than sharing
+/// `[0, p)`. **One per rank**, because a four-rank deployment holds four models
+/// in one process — a layer split's ranks walk one token together — and each of
+/// them holds its own sequence for that token.
+const sequences_max: u32 = placement.rank_count;
 
 /// Issuances before a cell is reused. A pointer handle cannot remove the ABA
 /// hazard past this many reopenings while a caller holds the old pointer; the
@@ -12546,6 +12548,13 @@ var sequence_cells: [sequence_cells_max]Sequence =
     sequence_cells_max;
 var sequence_next_cell: u32 = 0;
 
+/// Guards the sequence pool's bookkeeping. A four-rank deployment's ranks open
+/// their sequences on four threads, and "find a free slot and claim it" has to
+/// be one step: two ranks that both read a free slot would otherwise share it,
+/// each one's close resetting the other's model. It also keeps the cell
+/// issuance (`sequence_next_cell`) and the slot's generation one arithmetic.
+var sequence_pool_mutex: std.Thread.Mutex = .{};
+
 /// The cell index `handle` names, or null when the address is outside the pool,
 /// misaligned, or no longer the slot's newest issuance. Reads two fields of a
 /// cell inside the static pool and nothing else, so a forged pointer is a
@@ -12566,6 +12575,8 @@ fn sequenceCell(handle: *const Sequence) ?u32 {
         assert(offset % @sizeOf(Sequence) == 0);
     }
     const index: u32 = @intCast(offset / @sizeOf(Sequence));
+    sequence_pool_mutex.lock();
+    defer sequence_pool_mutex.unlock();
     const cell = sequence_cells[index];
     if (cell.slot >= sequences_max) {
         return null;
@@ -12597,6 +12608,8 @@ fn liveSequence(handle: *const Sequence) !*SequenceSlot {
 }
 
 /// The first slot no model owns, or null when every slot is in use.
+///
+/// The caller holds `sequence_pool_mutex`.
 fn freeSequenceSlot() ?u32 {
     for (&sequence_slots, 0..) |slot, index| {
         if (slot.model == null) {
@@ -12606,12 +12619,41 @@ fn freeSequenceSlot() ?u32 {
     return null;
 }
 
+/// Claims a free slot for `self` and returns its index: the scan and the claim
+/// are one step under the pool lock, so two rank threads cannot claim the same
+/// slot.
+fn claimSequenceSlot(self: *Model) ?u32 {
+    assert(self.rank < shard.rank_count);
+    sequence_pool_mutex.lock();
+    defer sequence_pool_mutex.unlock();
+    const index = freeSequenceSlot() orelse return null;
+    const slot = &sequence_slots[index];
+    slot.model = self;
+    slot.cell = no_sequence_cell;
+    slot.position = 0;
+    assert(slot.model == self);
+    return index;
+}
+
+/// Returns the slot a failed open claimed, under the same lock
+/// `claimSequenceSlot` took.
+fn releaseSequenceSlot(slot_index: u32) void {
+    assert(slot_index < sequences_max);
+    sequence_pool_mutex.lock();
+    defer sequence_pool_mutex.unlock();
+    const slot = &sequence_slots[slot_index];
+    slot.model = null;
+    slot.cell = no_sequence_cell;
+    slot.position = 0;
+}
+
 /// Issues the next cell for `slot_index`, bumping both generations so every
 /// older cell for that slot stops resolving.
 fn issueSequenceCell(slot_index: u32) *Sequence {
     assert(slot_index < sequences_max);
     assert(sequence_cells_max > 0);
-
+    sequence_pool_mutex.lock();
+    defer sequence_pool_mutex.unlock();
     const index: u32 = sequence_next_cell % sequence_cells_max;
     sequence_next_cell +%= 1;
     const slot = &sequence_slots[slot_index];
@@ -12629,7 +12671,8 @@ fn issueSequenceCell(slot_index: u32) *Sequence {
 /// resolves to a live model after `deinit` returns.
 fn orphanSequences(self: *Model) void {
     assert(self.session.arena != null);
-
+    sequence_pool_mutex.lock();
+    defer sequence_pool_mutex.unlock();
     for (&sequence_slots) |*slot| {
         if (slot.model == self) {
             slot.model = null;
@@ -12863,11 +12906,15 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
     const slot = &sequence_slots[cell.slot];
     const self = slot.model orelse return code_model_closed;
     // Invalidate first: a reset that fails afterwards must not leave a live
-    // sequence whose caches were half voided.
+    // sequence whose caches were half voided. The slot fields move under the
+    // pool lock, the same one `claimSequenceSlot` claims under, so a peer rank's
+    // concurrent open cannot see this slot half released.
+    sequence_pool_mutex.lock();
     slot.cell = no_sequence_cell;
     slot.position = 0;
     slot.model = null;
     self.sequence_open = false;
+    sequence_pool_mutex.unlock();
     self.resetState() catch |err| {
         std.debug.print(
             "inferno_model_sequence_close_loaded: {s}\n",
