@@ -366,5 +366,64 @@ int main(int argc, char **argv) {
                 pair_ms,
                 pair_ms * 1000.0 / (grid.x * grid.y),
                 pair_ms * 1000.0 / grid.y);
+
+    // The **down stage**: `moe_grouped_gemm_inplace` over the same 30 tile-map
+    // entries and the fragment the pair's epilogue just wrote (k = intermediate
+    // 640, n = hidden 2,560), so a `(40, 30)` grid of 1,200 blocks. The pair's
+    // output is this stage's input in the layout it already reads, which is why
+    // the two are one shape; it is the same 174.4 ms of rank 0's compute.
+    ExpertPlane down = makePlane(kHidden, kIntermediate, &state);
+    const size_t down_row =
+        static_cast<size_t>(kHidden) * (kIntermediate / 2);
+    const size_t down_scale_row =
+        static_cast<size_t>(kHidden) * (kIntermediate / nvfp4_block_k);
+    std::vector<int64_t> down_weight(kCapacity);
+    std::vector<int64_t> down_scale_table(kCapacity);
+    for (int expert = 0; expert < kCapacity; ++expert) {
+        down_weight[expert] =
+            reinterpret_cast<int64_t>(down.packed) + expert * down_row;
+        down_scale_table[expert] =
+            reinterpret_cast<int64_t>(down.scales) + expert * down_scale_row;
+    }
+    int64_t *down_weight_table = deviceElements<int64_t>(kCapacity);
+    int64_t *down_scale_tables = deviceElements<int64_t>(kCapacity);
+    CHECK(cudaMemcpy(down_weight_table, down_weight.data(),
+                     sizeof(int64_t) * kCapacity, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(down_scale_tables, down_scale_table.data(),
+                     sizeof(int64_t) * kCapacity, cudaMemcpyHostToDevice));
+    float *down_out = deviceElements<float>(
+        static_cast<size_t>(entry.rows) * kHidden);
+    const dim3 down_grid(kHidden / tile_n, entry.tiles);
+    {
+        moe_grouped_gemm_inplace<<<down_grid, inplace_threads>>>(
+            down_frag, down_scale, down_weight_table, down_scale_tables,
+            tables.gate_scale2, tile_expert, tile_base, tile_live, nullptr,
+            down_out, kHidden, kIntermediate, kHidden, 0, entry.tiles, terms);
+        CHECK(cudaDeviceSynchronize());
+        const size_t out_words = static_cast<size_t>(entry.rows) * kHidden;
+        std::vector<uint32_t> host_out(out_words);
+        CHECK(cudaMemcpy(host_out.data(), down_out,
+                         out_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (size_t index = 0; index < out_words; ++index) {
+            hash = (hash ^ host_out[index]) * 0x100000001b3ull;
+        }
+        std::printf("  down product: %zu words, fnv %016llx\n", out_words,
+                    static_cast<unsigned long long>(hash));
+    }
+    const double down_ms = timeLaunch(
+        [&]() {
+            moe_grouped_gemm_inplace<<<down_grid, inplace_threads>>>(
+                down_frag, down_scale, down_weight_table, down_scale_tables,
+                tables.gate_scale2, tile_expert, tile_base, tile_live, nullptr,
+                down_out, kHidden, kIntermediate, kHidden, 0, entry.tiles,
+                terms);
+        },
+        samples, iterations);
+    CHECK(cudaDeviceSynchronize());
+    std::printf("  down %8.4f ms  (%.3f us a block, %.2f us an entry)\n",
+                down_ms,
+                down_ms * 1000.0 / (down_grid.x * down_grid.y),
+                down_ms * 1000.0 / down_grid.y);
     return 0;
 }

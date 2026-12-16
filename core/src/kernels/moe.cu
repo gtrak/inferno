@@ -1120,6 +1120,49 @@ __device__ __forceinline__ void prefetch_b_weights(
     }
 }
 
+// The pair's weights through **registers**: a 16 B `LDG.128` a lane and a
+// `STS.128` into the stage, instead of `cp.async`'s 16 B copy.
+//
+// `prefetch_b_weights` above is `LDGSTS.E.BYPASS.128`, and its 32 lanes read 16
+// columns' two 16 B halves - two lanes to a 32 B sector - so the L2 sees a
+// sector request per *lane*: **2,995,200 sectors where the bytes need 1,497,600**
+// (2.00x, `ncu --section SourceCounters`, `moe-pair-term-2026-12-16.md`). A
+// 32 B sector cannot be delivered by one 16 B request, so no lane ordering
+// fixes it: the bypass copy does not coalesce two lanes in one sector. A plain
+// `LDG` does, in the LSU's own coalescer, and a register is the only place a
+// load result can sit before the `STS` that puts it in the stage.
+//
+// The register cost is one k tile of two projections - two `uint4` a
+// projection, and ptxas found room for it in the registers it already used (165
+// -> 167) - and it buys the pipeline a *shallower* stage ring: the load for tile
+// k+2 is issued at iteration k and stored at k+1, so two shared stages
+// (`pair_stages`) hold what `stages` held for `cp.async`, which is 4,096 B of
+// static shared back.
+constexpr int pair_stages = 2;
+
+struct b_weight_chunks {
+    uint4 chunk[inplace_m_tiles];
+};
+
+__device__ __forceinline__ void load_b_weight_chunks(
+    b_weight_chunks &chunks, const char *weight_base,
+    const b_inplace_offsets &offsets, int k_tile) {
+    const int64_t k_byte = static_cast<int64_t>(k_tile) * (omma_k / 2);
+    for (int index = 0; index < inplace_m_tiles; ++index) {
+        chunks.chunk[index] = __ldg(
+            reinterpret_cast<const uint4 *>(weight_base + offsets.weight[index] +
+                                            k_byte));
+    }
+}
+
+__device__ __forceinline__ void store_b_weight_chunks(
+    uint32_t *dst, const b_weight_chunks &chunks,
+    const b_inplace_offsets &offsets) {
+    for (int index = 0; index < inplace_m_tiles; ++index) {
+        *reinterpret_cast<uint4 *>(&dst[offsets.word[index]]) = chunks.chunk[index];
+    }
+}
+
 // Scale staging granularity: **eight** k tiles a fetch, not one.
 //
 // A column's per-16-block scales are four contiguous bytes a k tile, so eight
@@ -1174,6 +1217,20 @@ __device__ __forceinline__ void prefetch_scale_group(
     const char *src = scale_base + offsets.scale +
         static_cast<int64_t>(first) * (omma_k / nvfp4_block_k);
     uint32_t *dst = &stage[bank][thread * scale_group];
+    if (((reinterpret_cast<uintptr_t>(src) |
+          reinterpret_cast<uintptr_t>(dst)) & 15u) == 0) {
+        int index = 0;
+        for (; 4 * index + 3 < words_here; ++index) {
+            cp_async16(&dst[4 * index], src + 16 * index);
+        }
+        for (; 2 * index + 1 < words_here; ++index) {
+            cp_async8(&dst[2 * index], src + 8 * index);
+        }
+        if ((words_here & 1) != 0) {
+            cp_async4(&dst[words_here - 1], src + 4 * (words_here - 1));
+        }
+        return;
+    }
     if ((scale_row_bytes & 7) == 0) {
         for (int index = 0; 2 * index + 1 < words_here; ++index) {
             cp_async8(&dst[2 * index], src + 8 * index);
@@ -1579,16 +1636,24 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
     prefetch_scale_group(up_scale_stage, 0, up_scale_base, offsets,
                          scale_row_bytes, 0, first_group_words, thread);
 
-    // One commit a stage for **both** projections: the pipeline's depth is a
-    // count of groups, so a commit each would make `cp_async_wait<stages - 2>`
-    // land in the middle of a stage's copies.
+    // Tile 0's weights go to the stage through registers before the loop; tile
+    // 1's are already in flight in the register chunks the loop stores at its
+    // first iteration (`load_b_weight_chunks`).
+    b_weight_chunks gate_chunks;
+    b_weight_chunks up_chunks;
+    load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, 0);
+    load_b_weight_chunks(up_chunks, up_weight_base, offsets, 0);
+    store_b_weight_chunks(&gate_stage[0][0], gate_chunks, offsets);
+    store_b_weight_chunks(&up_stage[0][0], up_chunks, offsets);
+    if (k_tiles > 1) {
+        load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, 1);
+        load_b_weight_chunks(up_chunks, up_weight_base, offsets, 1);
+    }
+    // The **scales** are still `cp.async` and still `scale_group` k tiles deep,
+    // so they keep the `stages - 1` commit accounting they had: two commits here
+    // put group 0's fetch `stages - 1` groups ahead of its first read, exactly
+    // as the weight prologue did when the weights were async too.
     for (int stage = 0; stage < stages - 1; ++stage) {
-        if (stage < k_tiles) {
-            prefetch_b_weights(gate_stage[stage], gate_weight_base, offsets,
-                               stage, thread);
-            prefetch_b_weights(up_stage[stage], up_weight_base, offsets, stage,
-                               thread);
-        }
         cp_async_commit();
     }
 
@@ -1604,12 +1669,17 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
         cp_async_wait<stages - 2>();
         __syncthreads();
-        const int prefetch = k_tile + stages - 1;
+        const int prefetch = k_tile + 1;
         if (prefetch < k_tiles) {
-            prefetch_b_weights(gate_stage[prefetch % stages],
-                               gate_weight_base, offsets, prefetch, thread);
-            prefetch_b_weights(up_stage[prefetch % stages], up_weight_base,
-                               offsets, prefetch, thread);
+            store_b_weight_chunks(&gate_stage[prefetch % pair_stages][0],
+                                  gate_chunks, offsets);
+            store_b_weight_chunks(&up_stage[prefetch % pair_stages][0],
+                                  up_chunks, offsets);
+        }
+        const int next = k_tile + pair_stages;
+        if (next < k_tiles) {
+            load_b_weight_chunks(gate_chunks, gate_weight_base, offsets, next);
+            load_b_weight_chunks(up_chunks, up_weight_base, offsets, next);
         }
         if (k_tile % scale_group == 0) {
             const int group = k_tile / scale_group + 1;
@@ -1627,9 +1697,9 @@ __device__ __forceinline__ void grouped_gemm_inplace_pair_body(
         }
         cp_async_commit();
 
-        const uint32_t *gate_words = &gate_stage[k_tile % stages][0];
+        const uint32_t *gate_words = &gate_stage[k_tile % pair_stages][0];
         const uint32_t *gate_scales = gate_scale_stage[scale_bank(k_tile)];
-        const uint32_t *up_words = &up_stage[k_tile % stages][0];
+        const uint32_t *up_words = &up_stage[k_tile % pair_stages][0];
         const uint32_t *up_scales = up_scale_stage[scale_bank(k_tile)];
         for (int term = 0; term < terms; ++term) {
             const int64_t tile = a_tile_index + k_tile * terms + term;
@@ -1749,10 +1819,12 @@ moe_grouped_gemm_inplace_pair(const uint32_t *__restrict__ a_frag,
     // shared, so 40,960 B at two blocks a SM against `AGENTS.md` rule 37's
     // 102,400 B and no dynamic carve. Registers bind first: 169 x 64 x 2.6 is six
     // blocks, which is what the driver reports and what it reported before.
-    __shared__ uint32_t gate_stage[stages][b_stage_words];
-    __shared__ uint32_t gate_scale_stage[scale_banks][inplace_threads * scale_group];
-    __shared__ uint32_t up_stage[stages][b_stage_words];
-    __shared__ uint32_t up_scale_stage[scale_banks][inplace_threads * scale_group];
+    __shared__ alignas(16) uint32_t gate_stage[pair_stages][b_stage_words];
+    __shared__ alignas(16) uint32_t
+        gate_scale_stage[scale_banks][inplace_threads * scale_group];
+    __shared__ alignas(16) uint32_t up_stage[pair_stages][b_stage_words];
+    __shared__ alignas(16) uint32_t
+        up_scale_stage[scale_banks][inplace_threads * scale_group];
 
     if (terms >= fp4_terms_max) {
         grouped_gemm_inplace_pair_body<fp4_terms_max>(
