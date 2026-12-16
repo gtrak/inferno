@@ -323,3 +323,26 @@ headgroup 1.188×, two-term hyper 1.185×).
   to 2,905 (layer 25 is a heavy indexed layer: 1,844 cold fetches / 5.10 GB vs 152 / 0.42 GB).
   13/26/36 stays. One wall run at 15:04 was voided on load_average (fingerprint), re-run on a
   settled box.
+
+## 15:50 — operator: kernel components to ≤1.0× basalt, or excluded for quality; knobs frozen
+
+Shape knobs frozen from here (split 13/13/10/12, two-term hyper layers 0–5, T=66 0.05495,
+digest `09e6f2e816247456`, wall 3,968.759 ms = 4,128 t/s). Fresh family table from the 14:14
+layer-cost run (wall 3,990.22; ours Σ4, /stage = Σ4/4, theirs = basalt's 12-layer stage):
+
+| region | ours Σ4 | /stage | theirs | ratio | gap/stage | state |
+|---|---:|---:|---:|---:|---:|---|
+| gdn | 2,941.8 | 735.5 | 417 | **1.76** | +318.5 | lane L20 (slot-15) |
+| hyper (read+write) | 1,786.0 | 446.5 | 282 | **1.58** | +164.5 | lane L21 (slot-16) |
+| routed_experts | 3,155.3 | 788.8 | 651 | **1.21** | +137.8 | lane L22 (slot-17) |
+| qsa | 1,370.8 | 342.7 | 371 | 0.92 | −28.3 | beat |
+| router | 121.0 | 30.2 | 12 | **2.52** | +18.2 | lane L23 (slot-18) |
+| shared_expert | 258.6 | 64.6 | 47 | 1.38 | +17.6 | lane L23 |
+| ple | 193.4 | 48.3 | 43 | 1.12 | +5.3 | lane L23 |
+| indexer | 390.4 | 97.6 | 297 | 0.33 | −199.4 | beat |
+| inputs | 12.0 | 3.0 | 96 | 0.03 | −93.0 | beat |
+| total | 10,229.4 | 2,557.3 | 2,216 | 1.15 | +341.3 | |
+
+Lanes restarted in slots 15–18 at `9f22e88` (`0e90bc97` GDN, `31507232` hyper, `693f42b8` routed,
+`927bb617` router/shared/PLE), 50-min budgets, with the rule: cut byte-identically ≥1.05× or give
+the per-kernel accounting naming what is excluded (no arithmetic without sign-off).
