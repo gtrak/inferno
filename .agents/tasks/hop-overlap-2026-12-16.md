@@ -45,20 +45,32 @@ rank-3 forward: 3,786.6 ms modelled vs 3,789.1 measured. It predicts depth 2 alo
 (-167.2 on rank-3 forward); the overlap removes 7 x 11.76 ms of the bottleneck stage's
 copies from the makespan, the last two boundaries' copies stay in the tail.
 
-## Partial arm evidence (incomplete; aborted on my own timeout / orphaned perfbench)
+## Wall arms (job7 finished 23:05:59)
 
-Warmup forwards of `hop2`, reserve 128, shipped shape (`/tmp/longwall-hop2now.log`):
-rank 3 forward 3,722.9–3,725.2 ms (baseline 3,789.1); rank 1 hop move 1.7–3.2 ms (baseline
-94.1), wait 322.5 ms (baseline 405.0 = fill 323 + 7 x 11.76 room); rank 0 hop 0.0 ms
-(baseline 219.5). Cold fetches rose ~25 % on rank 1 (745 vs 588, exposed 6.6–10.5 ms vs 2.6)
-from the reserve + ring pool shrink, so the same-reserve depth-1 control is required before
-quoting. A complete median was not reached.
+| arm | median | p10 / p90 | t/s | box load | pool per rank (slabs) |
+|---|---:|---|---:|---|---|
+| baseline depth 1, reserve 0 (20:26) | 3,813.750 ms | 3,808.776 / 3,819.383 | 4,296 | 0.33 | 3843/3936/4048/3711 |
+| hop1-res128 (depth 1, reserve 128) | 3,836.516 ms | 3,828.951 / 3,840.602 | 4,271 | 3.61 | 3795/... (30 fewer than baseline + 46 reserve) |
+| **hop2 (depth 2, reserve 128)** | **3,744.956 ms** | 3,737.838 / 3,748.522 | **4,375** | 3.20 | 3764/3632/3858/3970 |
 
-## Queued (slot-16 `tools/gpu-lock.sh /tmp/slot16/run7.sh`, log `/tmp/slot16/job7.log`)
+- At the **same reserve 128**, depth 2 + overlap is **-91.6 ms** vs depth 1 (3,744.956 vs
+  3,836.516). Reserve 128 itself costs depth 1 +22.8 ms vs the reserve-0 baseline
+  (3,836.516 vs 3,813.750; cold fetches 659 vs 588 on rank 1, exposed fetch 5.8 vs 2.6 ms),
+  so the depth-2 mechanism at reserve 0 would be ~3,722 ms if it loaded there.
+- Rank lines (hop2, last sample): r0 2,646.5 (hop 0.0, was 219.5-232.6); r1 3,098.0
+  (move 1.0 ms vs 94.2, wait 322.5 vs 404.8); r2 3,402.0; r3 3,726.2 (move 0.2 vs 94.1).
+- The depth-1 `real_layer_split` control (chunk 16,384 / walk 4,096 / reserve 512) PASSES
+  bit-exact (rank-3 top-1 248046 = replica, test ok, 209.98 s); depth 2 FAILS (top-1 248045).
+  So the depth-2 bug is in the overlap path, not a pre-existing mismatch.
 
-1. `tools/longwall.sh hop2 INFERNO_HOP_DEPTH=2 INFERNO_VRAM_RESERVE_MIB=128`
-   -> `/tmp/slot16/longwall-hop2.out`
-2. `tools/longwall.sh hop1-res128 INFERNO_VRAM_RESERVE_MIB=128` (same-reserve control)
-   -> `/tmp/slot16/longwall-hop1-res128.out`
-3. `real_layer_split` depth 1, chunk 16,384 / walk 4,096 / reserve 512 (the disambiguating
-   control) -> `/tmp/slot16/layer_split_d1_res512.log`
+## Bug found and fixed after job7 (see the commit that follows)
+
+An interior rank's ring slot is **both** the destination of its incoming copy and the source
+of its outgoing copy. `awaitHandoffRoom` at the top of slice `k` guarantees the downstream
+stage's copy of slice `k - depth` has landed, so the fallback (copy issued at the top of the
+slice) was safe; but the prefetch pump runs **one slice earlier** (during slice `k - 1`) and
+only waited on the rank's own `slice_done`, not on `gates[rank].copied` for the outgoing edge.
+With depth 2, slice `k`'s prefetch could overwrite `hyper_ring[k % depth]` while the downstream
+stage's copy of slice `k - depth` was still reading it. Fix: `pumpIncomingHop` refuses to
+prefetch until `gates[rank].copied >= next - depth + 1` (locked peek `Gate.copiedAtLeast`),
+and retries at the next layer; the fallback path is unchanged.
