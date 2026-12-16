@@ -332,18 +332,19 @@ const EntryPoints = struct {
 /// (`gdn-tensor-core.md` §3d); `ffma` is the kernel it replaced.
 const PrefillArm = enum { ffma, state, tensor, blocked, blocked_col };
 
-/// Reads `INFERNO_GDN_MMA`: unset or empty is `blocked` (the default since
-/// 2026-12-16: the blocked tensor-pipe solve, bench 29.811 → 24.552 ms = 1.214×
-/// and KLD T=512 0.05559 → 0.05505, −0.00054, i.e. better on both axes),
-/// `blocked_col` is the blocked solve with the one-thread-per-column diagonal
-/// solve, `tensor` is the previous default (blocked solve → serial 64-row FFMA),
-/// `ffma` is the FFMA form the tensor-pipe arm replaced, `state` is the state
-/// update alone on the tensor pipe. A value that is none of those refuses at load
+/// Reads `INFERNO_GDN_MMA`: unset or empty is `blocked_col` (the default since
+/// 2026-12-16 22:10: the blocked tensor-pipe solve with the one-thread-per-column
+/// diagonal 16×16 solve — bench 24.671 → 20.495 ms = 1.204× over `blocked`
+/// (FFMA 44.600 → 2.18×) and KLD T=512 100 chunks 0.05425 → 0.05430, +0.00005,
+/// neutral; digest `9d89cb410d9a9f00`). `blocked` is the previous default
+/// (blocked solve → serial 64-row FFMA diagonal), `tensor` the one before it,
+/// `ffma` the FFMA form the tensor-pipe arm replaced, `state` the state update
+/// alone on the tensor pipe. A value that is none of those refuses at load
 /// rather than silently running some other kernel.
 fn prefillArm() kernel.KernelError!PrefillArm {
-    const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .blocked;
-    if (value.len == 0 or std.mem.eql(u8, value, "blocked")) return .blocked;
-    if (std.mem.eql(u8, value, "blocked_col")) return .blocked_col;
+    const value = std.posix.getenv("INFERNO_GDN_MMA") orelse return .blocked_col;
+    if (value.len == 0 or std.mem.eql(u8, value, "blocked_col")) return .blocked_col;
+    if (std.mem.eql(u8, value, "blocked")) return .blocked;
     if (std.mem.eql(u8, value, "tensor")) return .tensor;
     if (std.mem.eql(u8, value, "ffma")) return .ffma;
     if (std.mem.eql(u8, value, "state")) return .state;
