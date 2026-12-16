@@ -280,3 +280,23 @@ default moved it); `58d29f013e3f87df` is the pre-`3e1bb2c` row and is still the 
   / 1,200 blocks, 0.87× at the 40-block M=32 gate shape — the two forms lose on opposite regimes.
   Wall 4,141.142 ms = 3,957 t/s holds. Lanes L18 (`a91d3bf7`, two-term hyper kernel) and L19
   (`a4d2d7ab`, QSA f32x projections + crumbs) are running.
+
+## 13:42 — wall **4,038.471 ms = 4,057 t/s** (1.031× basalt avg) with quality inside the bar
+
+Merged at 13:40: `a8f2abc` QSA `q_proj` — group four heads a launch
+(`gemv_q8_rows_mma32_headgroup_batched_f32x`; 48 narrow launches of a 128-block grid → 512-block
+grids: bench 3.292 → 2.771 ms = **1.188×**, saturates at 4 heads, whole-matrix 0.47× because the
+31.4 MB weight stops being L2-resident), and `ef95b49` two-term hyper kernel — `hm_row_pad` kills
+61.6 M of 90.8 M A-fragment bank-conflict wavefronts + injection dot fused into
+`hm_activation_store` + `hm_up` batched loads: bench 3.005 → 2.535 ms = **1.185×**, 0 values differ.
+
+**Wall (`tools/longwall.sh q-default3`, 6 samples + 12 warmup, load 1.89): 4,038.471 ms = 4,057
+t/s** (p10 4,037.459 / p90 4,042.009). Per-rank compute 2,963.1 / 2,536.3 / 2,360.9 / 2,581.4
+(Σ 10,441.7). vs basalt: **1.031× their 3,934 avg**, 0.851× steady (4,767), 0.738× tail (5,500).
+Digest `09e6f2e816247456` holds; gates green on the merged tree (core-only 13:19 with the MoE
+two-regime dispatch).
+
+**Tonight's wall ladder (quality-carrying tree from 12:05):** 4,070.265 (night start) → 3,993.634
+(attn+hyper) → 3,956.765 (+PLE) → 3,937.128 (+MoE pair) → 4,185.457 (quality default: hyper
+two-term 0–11) → 4,141.142 (+down 1.24×, hyper fusion, attn ring3+qsh) → **4,038.471** (+QSA
+headgroup 1.188×, two-term hyper 1.185×).
