@@ -401,6 +401,18 @@ static constexpr int ple_block_threads =
 // is spent doing arithmetic instead of parked between two barriers. It costs
 // `(tile_rows + tile_cols) * STAGE / threads` floats a thread and no second shared
 // buffer, and it is worth 222.7 -> 215.7 ms.
+//
+// **The grid is row-tile-fastest** (`blockIdx.x` walks the token rows), and that
+// is a locality decision, not a convention. A block reads `tile_cols` rows of the
+// weight matrix and `tile_rows` rows of the activation; the weight matrix is
+// 52.4 MB at the layer's key projection and the cache is 32 MB, so a column-first
+// grid (the natural `(columns, row_tiles)` launch) sweeps the whole weight once
+// per row tile - 32 times a chunk, 1.69 GB of DRAM reads per 1,024-token tile
+// against 52.4 MB of distinct bytes. Measured with ncu on the key projection at
+// rows 1,024: L2 hit rate 68.1 %, 52.76 M read-miss sectors = 1,688 MB, and
+// `long_scoreboard` 27.3 % of warp cycles. Row-fastest puts the 32 row tiles of
+// one column tile in flight together, so the 164 KB weight slab they share is
+// read once.
 template <typename Weight, int RT, int CT, int WR, int WC, int STAGE>
 __device__ __forceinline__ void ple_project_block_body(
     const float *__restrict__ x, const Weight *__restrict__ weight,
@@ -428,8 +440,8 @@ __device__ __forceinline__ void ple_project_block_body(
     const int warp = tid / ple_warp;
     const int warp_row0 = (warp / WC) * RT;
     const int warp_col0 = (warp % WC) * CT;
-    const int row_base = static_cast<int>(blockIdx.y) * tile_rows;
-    const int col_base = static_cast<int>(blockIdx.x) * tile_cols;
+    const int row_base = static_cast<int>(blockIdx.x) * tile_rows;
+    const int col_base = static_cast<int>(blockIdx.y) * tile_cols;
 
     float xpre[prefetch_rows];
     float wpre[prefetch_cols];
@@ -446,28 +458,73 @@ __device__ __forceinline__ void ple_project_block_body(
     // Out-of-range rows and columns are zeroed instead of skipped: the accumulate
     // loop is unrolled and unpredicated, and a zero times any weight is the
     // identity, so a partial tile costs work and not a branch.
-    for (int index = tid; index < tile_rows * STAGE; index += threads) {
-        const int r = index / STAGE;
-        const int i = index % STAGE;
-        const int row = row_base + r;
-        const bool live = row < rows && i < in_features;
-        xs[i][r] = live ? x[static_cast<size_t>(row) * in_features + i] : 0.0f;
-    }
-    for (int index = tid; index < tile_cols * STAGE; index += threads) {
-        const int c = index / STAGE;
-        const int i = index % STAGE;
-        const int col = col_base + c;
-        const bool live = col < out_features && i < in_features;
-        ws[i][c] = live ? ple_proj_weight(weight[static_cast<size_t>(col) *
-                                                  in_features + i])
-                        : 0.0f;
+    //
+    // **A tile wholly inside both matrices skips the predicates**, and that is
+    // the whole hot path: `rows` is a multiple of `tile_rows` and the two
+    // projections' `out_features` are multiples of `tile_cols`, so every block of
+    // an engine chunk takes this branch. The predicate is three of the ~seven
+    // instructions an element's staging costs, and staging's address/ALU work is
+    // 565 M of this kernel's 1,853 M executed instructions at the key projection
+    // (`ncu`, rows 1,024). Measured on the two projections at rows 1,024 x 16
+    // tiles, bit-identical: 189.8 -> 175.5 ms (the row-fastest grid above is the
+    // other half, 215.1 -> 189.8). The general form stays for a partial tile and
+    // for the fixture's shapes.
+    const bool full_tile = row_base + tile_rows <= rows &&
+                           col_base + tile_cols <= out_features &&
+                           in_features % STAGE == 0;
+    if (full_tile) {
+        #pragma unroll
+        for (int index = tid; index < tile_rows * STAGE; index += threads) {
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            xs[i][r] =
+                x[static_cast<size_t>(row_base + r) * in_features + i];
+        }
+        #pragma unroll
+        for (int index = tid; index < tile_cols * STAGE; index += threads) {
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            ws[i][c] = ple_proj_weight(
+                weight[static_cast<size_t>(col_base + c) * in_features + i]);
+        }
+    } else {
+        for (int index = tid; index < tile_rows * STAGE; index += threads) {
+            const int r = index / STAGE;
+            const int i = index % STAGE;
+            const int row = row_base + r;
+            const bool live = row < rows && i < in_features;
+            xs[i][r] = live ? x[static_cast<size_t>(row) * in_features + i] : 0.0f;
+        }
+        for (int index = tid; index < tile_cols * STAGE; index += threads) {
+            const int c = index / STAGE;
+            const int i = index % STAGE;
+            const int col = col_base + c;
+            const bool live = col < out_features && i < in_features;
+            ws[i][c] = live ? ple_proj_weight(weight[static_cast<size_t>(col) *
+                                                      in_features + i])
+                            : 0.0f;
+        }
     }
     __syncthreads();
 
     for (int k0 = 0; k0 < in_features; k0 += STAGE) {
         const int next = k0 + STAGE;
         const bool more = next < in_features;
-        if (more) {
+        if (more && full_tile) {
+            #pragma unroll
+            for (int t = 0; t < prefetch_rows; ++t) {
+                const int index = tid + t * threads;
+                xpre[t] = x[static_cast<size_t>(row_base + index / STAGE) *
+                                in_features + next + index % STAGE];
+            }
+            #pragma unroll
+            for (int t = 0; t < prefetch_cols; ++t) {
+                const int index = tid + t * threads;
+                wpre[t] = ple_proj_weight(
+                    weight[static_cast<size_t>(col_base + index / STAGE) *
+                               in_features + next + index % STAGE]);
+            }
+        } else if (more) {
             #pragma unroll
             for (int t = 0; t < prefetch_rows; ++t) {
                 const int index = tid + t * threads;
