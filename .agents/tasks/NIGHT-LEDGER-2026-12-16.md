@@ -251,3 +251,24 @@ Lanes restarted in the four slots (all at `af6ed3f`, 60-min budget):
   and predicted, none measured); L13 (decode) has the k/v Q8 work uncommitted — measured after-run
   `decode: median 2,077.631 ms` = **32.46 ms/token = 30.81 t/s** (was 33.286 / 30.04). Revived to
   commit it.
+
+## 13:00 — wall 4,141.142 ms = 3,957 t/s: ahead of basalt's average again, with quality INSIDE the bar
+
+Merged since 12:05: MoE down stage `ea05719` (LDG.128+STS.128, ring 3→2: bench 0.0604 → 0.0487
+ms/batch = **1.240×**, FNV identical — but it trips the I-076 M=32 floor in `tools/lane-gate.sh`
+(gate 0.7502, down 0.7812 vs floor 0.85); lane L17 is landing a two-regime dispatch: register copy
+for large grids, three-stage cp.async for small ones), hyper read `cf4b845` (injection dot fused
+into the down staging loop — **1.028×**, byte-identical), attention `9e536a7` (three-deep K ring +
+Q staged in the V tile — bench 79.494 → 75.698 ms = **1.050×**, superadditive; `direct` 0.967 and
+`f2f` 0.983 falsified), decode `62e57b9` (Q8 k/v pair one launch + decode indexer project: 33.286 →
+32.463 ms/token = **30.81 t/s**).
+
+**Wall (`tools/longwall.sh q-default2`, 6 samples + 12 warmup, load 2.15): 4,141.142 ms = 3,957
+t/s** (p10 4,140.852 / p90 4,144.398). Per-rank compute 3,063.4 / 2,545.3 / 2,353.5 / 2,587.4
+(Σ 10,549.6; max = rank 0, which now carries all 12 two-term hyper layers — the quality default
+costs IT ~+164 ms, and rank 0 is the max rank so it pays 1:1 on the wall).
+vs basalt: **1.006× their 3,934 avg**, 0.830× steady (4,767), 0.720× tail (5,500).
+
+**Digest note:** the shipped default digest is now **`09e6f2e816247456`** (the hyper two-term
+default moved it); `58d29f013e3f87df` is the pre-`3e1bb2c` row and is still the digest with
+`INFERNO_HYPER_SINGLE_TWO_TERM=""`.
