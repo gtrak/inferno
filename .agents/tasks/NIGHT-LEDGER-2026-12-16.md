@@ -363,3 +363,28 @@ the per-kernel accounting naming what is excluded (no arithmetic without sign-of
   (p10 3,936.479 / p90 3,942.318) — −30.1 ms vs 3,968.759. Per-rank compute 2,663.1 / 2,767.3 /
   2,324.7 / 2,560.7. vs basalt: **1.057× their 3,934 avg**, 0.872× steady (4,767), 0.756× tail.
   KLD T=66 0.05495 (0.00073 inside; arithmetic unchanged, digest-verified).
+
+## 17:05 — rule 44 (no incremental hill-climbing) + the GDN swings dispatched
+
+`c081403` AGENTS.md **rule 44**: price before an arm (`term_Σ × (1 − 1/ratio)` × wall leverage; a
+max-rank cut pays ≈1:1, other ranks ≈1/8); if it cannot plausibly move the wall by ≥ ~10 % of the
+remaining gap to the target (or < ~50 ms at this scale) it is a hill-climb and is not dispatched.
+Hill-climbing (1.03–1.06×) is the endgame, only once a component is within ~10 % of its target.
+Swings (algorithmic formulation, scale/weight-format change, per-layer precision budget, unit of
+decision) are KLD arms by default and priced before the build.
+
+Tonight's record behind the rule: after the shape was set, four "kernel component" lanes returned
+1.028–1.056× bench wins for hours of four-card queue time and the wall moved 3,968.8 → 3,938.7 ms
+(−0.8 %), while the terms that *are* the gap (GDN fold + solve, hyper's two reads, MoE's weight
+re-read) sat untouched.
+
+**GDN swings now in flight:**
+- slot-15 `744d64b8`: `gdn_prefill_mma` scan — (1) the state update runs at **8.1 TF vs stage D's
+  27.8 TF** in the same block because both operands are read transposed and B is 2–4-way bank
+  conflicted at `vnew_stride = v_cols + 1`; at 27.8 TF the phase is 9.38 → 2.78 ms → **1.28× on the
+  scan** (no KLD, same arithmetic). (2) the serial solve + intra-chunk output (7.68 ms = 26 % of the
+  launch) as a blocked tensor-core (WY / recursive (I+L)^{-1}) formulation — KLD arm.
+- slot-17 `09d4c935`: GDN projections — delete the Q8_1 fold (57.3 % of the stream, 64 of 72
+  registers): a coarser shared block scale (B = 64/128/256) or per-row × per-block split that keeps
+  local precision while cutting the fold count 2–8× (fold-free was 1.223× at KLD +0.00895 → dead as
+  built); bench + KLD curve.
