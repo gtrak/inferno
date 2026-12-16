@@ -1825,6 +1825,20 @@ pub const Model = struct {
     /// chunk, `kernels/expert_int8_mma.cu`.
     int8_kernels: int8_mma.Kernels,
     attention: attention.Attention,
+    /// The two cross-stream hand-off events of the indexed-attention block:
+    /// `attention_feed` is recorded on the executor's queue and awaited by the
+    /// attention module's own stream, `attention_return` the other way round.
+    ///
+    /// The attention module owns a second CUDA stream, so every hand-over
+    /// between the layer's projections (executor stream) and its rope / indexer
+    /// / attention kernels (attention stream) is a cross-stream dependency.
+    /// It used to be a `cuStreamSynchronize`, which blocked the host **six
+    /// times per indexed layer** and paid each hand-over's device latency in
+    /// host wall rather than overlapping it. Two events express the same edges
+    /// with no host round trip; both are null on the fixture path, where the
+    /// helpers fall back to the synchronise this replaced.
+    attention_feed: ?cuda_context.Event = null,
+    attention_return: ?cuda_context.Event = null,
     ple: ple.Ple,
     table: ple.Table,
     pool: *ple.GatherPool,
@@ -2446,6 +2460,10 @@ pub const Model = struct {
             if (slot.*) |event| event.destroy();
             slot.* = null;
         }
+        if (self.attention_feed) |event| event.destroy();
+        self.attention_feed = null;
+        if (self.attention_return) |event| event.destroy();
+        self.attention_return = null;
         if (self.embed_ids.len > 0) {
             self.allocator.free(self.embed_ids);
             self.embed_ids = &[_]u32{};
@@ -2886,6 +2904,15 @@ pub const Model = struct {
             assert(slot.* == null);
             slot.* = try cuda_context.Event.create();
         }
+        assert(self.attention_feed == null and self.attention_return == null);
+        self.attention_feed = try cuda_context.Event.create();
+        errdefer {
+            if (self.attention_feed) |event| event.destroy();
+            self.attention_feed = null;
+            if (self.attention_return) |event| event.destroy();
+            self.attention_return = null;
+        }
+        self.attention_return = try cuda_context.Event.create();
         self.embed_bf16 = try self.allocator.alloc(
             u8,
             tokens * self.config.hidden_size * bf16_bytes_int,
@@ -10107,6 +10134,45 @@ pub const Model = struct {
         if (self.cost.enabled) self.cost.attention_ns[index] += lap;
     }
 
+    /// Hands the executor's queue over to the attention module's stream: every
+    /// attention-stream operation issued after this call waits for the work
+    /// the executor has already queued, with **no host round trip**.
+    ///
+    /// An event rather than a `cuStreamSynchronize` because the two streams
+    /// have six hand-overs per indexed layer (rope, indexer, attention), and
+    /// the host blocked at each one: the device was made to wait for the host
+    /// to resume, which is what the decode step spent its 1.25 ms a layer on.
+    /// The edge is the same one the synchronise drew - the attention stream is
+    /// ordered after the compute stream's work up to this point - so the
+    /// arithmetic and the launch order are unchanged.
+    ///
+    /// Null on the fixture path, which keeps the synchronise this replaced.
+    fn attentionFeedFromCompute(self: *Model) !void {
+        assert(self.ple.stream.handle != undefined);
+
+        const event = self.attention_feed orelse {
+            try self.ple.stream.synchronize();
+            return;
+        };
+        try event.record(&self.ple.stream);
+        try self.attention.stream.wait_event(&event);
+    }
+
+    /// The other direction: the executor's queue waits for the attention
+    /// module's stream, so a copy or a kernel queued next reads what the
+    /// attention kernels wrote. Same edge as the `synchronize` it replaced and
+    /// the same no-host-wait property as `attentionFeedFromCompute`.
+    fn attentionReturnToCompute(self: *Model) !void {
+        assert(self.ple.stream.handle != undefined);
+
+        const event = self.attention_return orelse {
+            try self.attention.stream.synchronize();
+            return;
+        };
+        try event.record(&self.attention.stream);
+        try self.ple.stream.wait_event(&event);
+    }
+
     /// Applies mRoPE to the normed q/k and appends k/v to the layer's cache.
     fn ropeAndCache(
         self: *Model,
@@ -10122,8 +10188,8 @@ pub const Model = struct {
         // The bf16 casts this block runs were queued on the executor's stream
         // and the attention module owns its own, so the hand-over needs a
         // fence: without it the rotation reads the casts' output while they
-        // are still running.
-        try self.ple.stream.synchronize();
+        // are still running. The fence is an event edge, not a host wait.
+        try self.attentionFeedFromCompute();
         try self.attention.applyRope(.{
             .values = self.state.attn_query_bf16.pointer,
             .cos = self.state.rope_cos,
@@ -10144,7 +10210,7 @@ pub const Model = struct {
             .head_dim = head_dim,
             .rotary_dim = self.config.rotary_dim(),
         });
-        try self.attention.stream.synchronize();
+        try self.attentionReturnToCompute();
         // The keys are roped in place, so the cache append is a straight copy
         // of this step's rows into the arena's `past` offset.
         const bytes: u64 = @as(u64, tokens) * kv_dim * 2;
@@ -10186,7 +10252,7 @@ pub const Model = struct {
             self.state.stream_bf16.raw.pointer,
             tokens * self.config.hidden_size,
         );
-        try self.ple.stream.synchronize();
+        try self.attentionFeedFromCompute();
         try self.attention.indexerScores(.{
             .hidden = self.state.stream_bf16.raw.pointer,
             .weight = qk_proj.pointer,
@@ -10208,7 +10274,10 @@ pub const Model = struct {
             .first_block = past / ratio,
             .shapes = self.attentionShapes(),
         });
-        try self.attention.stream.synchronize();
+        // The selections the indexer wrote are read on the executor's queue
+        // next (its attention kernels, and in a prefill the union's selection
+        // lists), so the executor waits for the attention stream here.
+        try self.attentionReturnToCompute();
         assert(self.state.index_scores.bytes > 0);
     }
 
@@ -10243,9 +10312,10 @@ pub const Model = struct {
 
         const shapes = self.attentionShapes();
         // The KV rows this step attends to were appended on the executor's
-        // queue, and the selections were written by `indexer`, which fences the
-        // attention queue before it returns.
-        try self.ple.stream.synchronize();
+        // queue; the attention kernels read them from the attention stream, so
+        // that stream waits for the executor's queue here without the host
+        // waiting for either.
+        try self.attentionFeedFromCompute();
         if (tokens > 1 and attention.prefillRowsUsesMma(shapes)) {
             const slots: u32 = shapes.slots();
             assert(self.state.index_selected.bytes >=
@@ -10261,7 +10331,7 @@ pub const Model = struct {
                 .slots = slots,
                 .shapes = shapes,
             });
-            try self.attention.stream.synchronize();
+            try self.attentionReturnToCompute();
             return;
         }
         try self.attendByBatch(tokens, past, cache);
@@ -10330,7 +10400,7 @@ pub const Model = struct {
             try self.attendRow(first, past, cache);
             first += 1;
         }
-        try self.attention.stream.synchronize();
+        try self.attentionReturnToCompute();
         const union_slots: u32 = attention.unionSlotsOf(
             self.attentionShapes(),
         );
