@@ -300,3 +300,14 @@ two-regime dispatch).
 (attn+hyper) → 3,956.765 (+PLE) → 3,937.128 (+MoE pair) → 4,185.457 (quality default: hyper
 two-term 0–11) → 4,141.142 (+down 1.24×, hyper fusion, attn ring3+qsh) → **4,038.471** (+QSA
 headgroup 1.188×, two-term hyper 1.185×).
+
+- 13:49 — **split re-opened and moved to 13,26,36 (13/13/10/12)**: after the night's kernel cuts
+  the hyper two-term default costs rank 0 (its 12 layers are all in [0,14)) ~+164 ms, making rank 0
+  the max again (2,963.1 vs 2,581.4). `INFERNO_SPLIT_RANGES=13,26,36` measured **3,982.045 ms =
+  4,115 t/s** (p10 3,978.671 / p90 3,985.538; per-rank compute 2,789.0 / 2,794.6 / 2,345.2 /
+  2,588.6 — rank 0 and rank 1 now balanced) against 4,038.471 for 14,12,10,12. Default flipped in
+  `placement.balanced_ranges` (commit above; the placement test updated; `--core-only` gate passed
+  14:03).
+- 14:03 — wall sanity with the new default (`tools/longwall.sh q-default4`, load 1.51):
+  **3,976.454 ms = 4,120 t/s** (p10 3,975.451 / p90 3,981.022). vs basalt: **1.047× their 3,934
+  avg**, 0.864× steady (4,767), 0.749× tail (5,500). KLD T=66 0.05461 (inside the 0.05568 bar).
