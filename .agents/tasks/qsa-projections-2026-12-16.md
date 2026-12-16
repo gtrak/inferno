@@ -64,18 +64,30 @@ Test `the head-grouped int8 tile matches the per-head launches word for word`
 covers `head_dim` 256 / group 4 at a partial token tile and 128 / 2 at a whole
 one.
 
+## Verification
+
+- **Digest** (`INFERNO_SHARD_LOAD=1 INFERNO_MODEL_DIR=… INFERNO_CHUNK_TOKENS=16384
+  INFERNO_MICRO_BATCH=2048 INFERNO_DET_RUNS=2 cargo test --release --test
+  real_determinism`, whole box under `tools/gpu-lock.sh`): **`ROW-DIGEST
+  09e6f2e816247456`** on both forwards, 0 of 248,320 logits differ, top-1 279 —
+  the shipped digest, unmoved.
+- **Unit test**: `the head-grouped int8 tile matches the per-head launches word
+  for word` — 0 of 137,216 (head_dim 256, group 4, m=67) and 0 of 32,768
+  (128/2, m=64) words differ.
+- **`tools/lane-gate.sh`**: everything green except the one **pre-existing** red
+  `kernels.moe.test.the grouped MMA reads the packed slab in place,
+  bit-identically` (386/405 passed; the same failure is in slot-17's lane-gate
+  log on the base tree). `model.loaded.test.the state grid holds at every
+  context` also fails in `zig build test` and failed in the 2026-12-12 base full
+  runs.
+
 ## Open
 
-- The digest (`INFERNO_DET_RUNS=2 cargo test --release --test real_determinism`)
-  and `tools/lane-gate.sh` were **owed when the lane's clock ran out**: the
-  release build completed and the new unit test passes inside `zig build test`
-  (0 words differ), but slot-15 was holding the GPU lock with its own
-  `lane-gate.sh`. Take both on a quiet box before merging.
-- `zig build test` on this tree has **two pre-existing reds**, neither this
-  change: `kernels.moe.test.the grouped MMA reads the packed slab in place,
-  bit-identically` (the same one in slot-17's gate log) and
-  `model.loaded.test.the state grid holds at every context` (failed in the
-  2026-12-12 base full runs too).
+- A wall arm is owed (`tools/longwall.sh` at 16,384 / walk 2,048). q_proj on
+  rank 0 is 3 indexed layers x 8 walks x (3.292 → 2.771) ms ≈ −12 ms of rank-0
+  compute, and rank 0 is the max rank, so ~−12 ms of wall is the prediction.
+  The wall's p10-p90 spread is ~4 ms, so it is worth one arm but it will not
+  resolve a 0.3 % move.
 - The same narrow-grid question applies to the **shared expert**
   (`gemv_q8_rows_mma32_batched_f32x`, 62.5 ms rank 0, 408 launches) and to GDN's
   `in_proj_z` / `out_proj`: they are whole-matrix launches already, so nothing
