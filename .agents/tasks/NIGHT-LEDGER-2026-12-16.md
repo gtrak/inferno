@@ -183,3 +183,12 @@ both yet: need ~+383 ms of prefill wins to afford quality parity, then ~−500 m
 **Also closed tonight:** split `13,25,36` = 4,464.929 ms (+508 ms worse — 14,26,36 stands);
 fold-free dense-int8 dead on quality; decode readback is device-busy not host-blocked (94 %);
 MTP design + acceptance rule + property test landed earlier (`dafd3ce`); 232k curve not re-run.
+
+**Verification of the merged tree (06:44–06:52):** `ROW-DIGEST 58d29f013e3f87df` at 16,384 /
+walk 2,048 (2 runs, 0 of 248,320 logits differ) — every change merged tonight is byte-identical;
+`tools/gate.sh --core-only` **passed** (279 s); `--rust-only` **only the known pre-existing red**
+`host/tests/real_layers.rs:1373` (`the_staged_layers_bind_real_bytes_and_match_the_f32_oracle`).
+
+**Running at 06:54:** T=66, 100-chunk KLD gate with `INFERNO_HYPER_SINGLE=0` (the quality config) —
+to confirm its T=66 number (~0.0555 expected from the T=512 0.05456 + offset 0.00091) against the
+0.05568 bar. Result lands ≈ 07:35.
