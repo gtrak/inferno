@@ -1055,10 +1055,26 @@ b_inplace_lane_offsets(int n_tile0, int k_cols, int thread) {
     b_inplace_offsets offsets;
     const int n_first = n_tile0 * omma_n;
     const int64_t packed_row_bytes = k_cols / 2;
+    // **The chunk's lane, not its column, is what orders the shared write.**
+    // Each stage is written by two warps of 16 B `cp.async` copies, and the
+    // stage's word index is `half * 256 + column * 4`, so the copy that lands
+    // in words `0..3` must come from the first lane and `4..7` from the next:
+    // a lane that took `chunk = thread + index * 64` put its neighbour in the
+    // *other* half of the stage (1,024 B away), which is why the shared write
+    // measured **638,400 excess wavefronts on each of the pair's four weight
+    // copies** (32 wavefronts against 4 ideal, `ncu --section SourceCounters`
+    // at the engine's shape) - 2.55 M of the pair's 4.72 M shared wavefronts.
+    // Lanes `0..15` take one half and columns `0..15` and lanes `16..31` the
+    // other, so each 8-lane phase writes 32 consecutive words = the 32 banks
+    // once. The global addresses are the same bytes in the same pairs (a
+    // column's two 16 B halves are in one 32 B sector), the destinations carry
+    // the same values, and every reader is untouched, so the product is
+    // byte-identical.
+    const int warp = thread / warp_size;
+    const int lane = thread % warp_size;
+    const int half = lane / 16;
     for (int index = 0; index < inplace_m_tiles; ++index) {
-        const int chunk = thread + index * inplace_threads;
-        const int column = chunk / 2;
-        const int half = chunk % 2;
+        const int column = warp * 16 + (lane % 16) + index * 32;
         offsets.weight[index] =
             static_cast<int64_t>(n_first + column) * packed_row_bytes +
             half * 16;
@@ -1117,9 +1133,23 @@ __device__ __forceinline__ void prefetch_b_weights(
 // pipe**, not the tensor pipe: `lts__t_tag_requests` 88.1 % of peak against
 // `sm__pipe_tensor_cycles_active` 20.7 % (`ncu` on the shipped fp4x2 pair). The
 // scale stream is 5,120 of the pair's 17,900 L2 sectors a block.
-constexpr int scale_group = 8;
-// Two groups in flight: a group is fetched eight stages before it is read, and
-// the next group's fetch lands while the current one is being consumed.
+//
+// **Four, not eight, because the bank's size is the pair's occupancy cap**
+// (measured 2026-12-16, `.agents/tasks/moe-pair-term-2026-12-16.md`). The stage
+// is `scale_banks(2) x inplace_threads(64) x scale_group x 4 B` a projection, so
+// at eight it is 8,192 B of the pair's 20,480 B - and 20,480 + 1,024 driver =
+// 21,504 B a block is **four resident blocks a SM** on the 102,400 B part
+// (registers limit it to four as well at 169). At four the stage is 4,096 B a
+// projection, 16,384 B a block, and the SM holds **five** (ten warps against
+// eight): `tools/bench/moe_pair_shape.cu` at the engine's batch shape, 300
+// blocks, 2 terms, 0.1408 -> 0.1214 ms a batch = **1.160x**, byte-identical
+// (the bench's FNV over the whole down fragment and its scales is unchanged).
+// The cost is a scale fetch every four k tiles instead of eight; the bytes and
+// the words are the same and the quantised values untouched.
+constexpr int scale_group = 4;
+// Two groups in flight: a group is fetched a whole group (`scale_group` k
+// tiles) before it is read, and the next group's fetch lands while the current
+// one is being consumed.
 constexpr int scale_banks = 2;
 
 // One group's scale words, copied **asynchronously** into the bank its group
