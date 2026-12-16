@@ -856,19 +856,30 @@ pub fn hyperMmaFits(shape: HyperShape) bool {
     return shape.hyper() % hyper_mma_inject_k == 0;
 }
 
+/// bf16 of padding a rows-carried shared matrix carries per row to make the
+/// eight rows a warp's A fragments read land on eight disjoint four-bank
+/// windows, from the kernel's `hm_row_pad`. `hyper_mma_slab_stride` is the same
+/// step for the weight slab; the staged activation and the low-rank vector take
+/// it too, because at `hyper_mma_tile_k` 32 they are 16 banks a row and at
+/// `lowrank` 320 they are 160 = 0 mod 32.
+const hyper_mma_row_pad: u32 = 8;
+
 /// Bytes of dynamic shared memory `ew_hyper_mma_bf16` needs, in the order the
-/// kernel lays them out: the staged weight slab (or, for the injection, the same
-/// bytes as f32 activations), the per-token scales, the reduction scratch, the
-/// staged activation's two bf16 terms, and the low-rank vector's two bf16 terms.
+/// kernel lays them out: the staged weight slab, the per-token scales, the
+/// reduction scratch, the staged activation's two bf16 terms, and the low-rank
+/// vector's two bf16 terms, the last two padded by `hyper_mma_row_pad` a row.
 /// There is no sigmoid window: a warp owns every stream of its own columns, so
-/// the mean over the streams is an in-lane reduction.
+/// the mean over the streams is an in-lane reduction, and there is no f32
+/// injection staging: its dot runs in the `down` activation staging.
 fn hyperMmaSharedBytes(shape: HyperShape) u32 {
     shape.check();
     const weights = hyper_mma_down_rows * hyper_mma_slab_stride * @sizeOf(u16);
     const scales = hyper_mma_tokens * shape.streams * @sizeOf(f32);
     const scratch = reduction_scratch * @sizeOf(f32);
-    const activation = 2 * hyper_mma_tokens * hyper_mma_tile_k * @sizeOf(u16);
-    const mixv = 2 * hyper_mma_tokens * shape.lowrank * @sizeOf(u16);
+    const activation = 2 * hyper_mma_tokens *
+        (hyper_mma_tile_k + hyper_mma_row_pad) * @sizeOf(u16);
+    const mixv = 2 * hyper_mma_tokens *
+        (shape.lowrank + hyper_mma_row_pad) * @sizeOf(u16);
     const bytes = weights + scales + scratch + activation + mixv;
     assert(bytes <= dynamic_shared_bytes_max);
     return bytes;
