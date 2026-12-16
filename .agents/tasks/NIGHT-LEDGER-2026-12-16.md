@@ -346,3 +346,20 @@ layer-cost run (wall 3,990.22; ours Σ4, /stage = Σ4/4, theirs = basalt's 12-la
 Lanes restarted in slots 15–18 at `9f22e88` (`0e90bc97` GDN, `31507232` hyper, `693f42b8` routed,
 `927bb617` router/shared/PLE), 50-min budgets, with the rule: cut byte-identically ≥1.05× or give
 the per-kernel accounting naming what is excluded (no arithmetic without sign-off).
+
+## 16:45 — GDN stride cut merged; wall 3,938.672 ms = 4,160 t/s; digest is `607a6925aca5728f`
+
+- **L20 GDN (`5b9c0c2` + note `1fb73bd`)**: `gemv_q8_rows_mma32_batched` shared row stride 36 B →
+  48 B (the smallest stride with odd `stride/4` so all 16 fragment loads per stage are conflict-free;
+  the same constant serves `_f32x`). ncu: shared ld conflicts 26.28 M → 0.10 M, shared wavefronts
+  106.37 M → 78.40 M, l1tex 69.0 → 60.3 %, 72 regs / 7 blocks/SM unchanged. Bench
+  `gemv_gdn_projections ship 20 --tokens 2048` 4.950 → **4.738 ms = 1.045×** (49.86 TF), output
+  words byte-identical. GDN ratio 1.76 → **1.73×** (/stage 735.5 → 719.4); what remains is 85.3 %
+  arithmetic-pinned (the Q8_1 fold + the scan's solve/hi-lo split) and 12 % in five small kernels.
+- **Digest correction**: the shipped default (two-term hyper layers 0–5, `335cee0`) reads
+  **`607a6925aca5728f`** (×2, 0 of 248,320 logits differ) — verified unmodified at `9f22e88` too.
+  `09e6f2e816247456` was the 0–11 two-term digest (`3e1bb2c`); `58d29f013e3f87df` the all-one-term.
+- **Wall arm `gdn-stride`** (6 samples + 12 warmup, load 1.88): **3,938.672 ms = 4,160 t/s**
+  (p10 3,936.479 / p90 3,942.318) — −30.1 ms vs 3,968.759. Per-rank compute 2,663.1 / 2,767.3 /
+  2,324.7 / 2,560.7. vs basalt: **1.057× their 3,934 avg**, 0.872× steady (4,767), 0.756× tail.
+  KLD T=66 0.05495 (0.00073 inside; arithmetic unchanged, digest-verified).
