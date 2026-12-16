@@ -2453,24 +2453,64 @@ __device__ __forceinline__ void hs_activation_fetch(
 // Stages one k chunk of the normalised stream as a single bf16 term: the same
 // three factors in the same order as `ew_hc_stage`, rounded once. `A_STRIDE` is
 // `hm_tile_k`, or `hm_tile_k + hs_pad` for the conflict-free layout.
+//
+// **The one-term block's injection dot is accumulated here, from the value this
+// staging already holds**, and that is an identity rather than a reassociation:
+// the shipped dot gave each lane the k of one residue class mod 32 in ascending
+// k (`k = step * 32 + lane`) and reduced with `ew_warp_sum` over the 32 lanes,
+// and this staging's thread holds the column `kc + threadIdx.x % 32` for the
+// tokens `token0 + step * 8` with `kc` ascending by 32 — the same terms in the
+// same order per lane, and warp `w`'s 32 lanes are the same token set
+// (`w, w + 8, w + 16, w + 24`). `hm_tile_k == ew_warp` is the whole of it.
+//
+// What it removes is the block's fourth pass over the activation: the injection
+// staged the same `(value * scale) * (1 + w)` into shared as f32 and dotted it
+// there, 1.31 MB a block of global loads (11,796 stall samples on the consume
+// line, `--section SourceCounters`) plus 64 barriers and 205 KB of shared
+// traffic. `tools/bench/hyper_single_phases.cu` prices it: 0 of 5,242,880
+// `mixed` values and 0 of 8,192 `injection` values differ from the four-pass
+// block, and the launch goes 1.607 -> 1.565 ms (1.027x).
 template <int A_STRIDE>
 __device__ __forceinline__ void hs_activation_store(
     const HsActivation &from, const float *__restrict__ scales,
-    __nv_bfloat16 *a, int hidden, int kc, int streams) {
+    __nv_bfloat16 *a, int hidden, int kc, int streams,
+    const __nv_bfloat16 *__restrict__ inject_weight, int hyper,
+    float (*total)[hm_streams]) {
     assert(a != nullptr);
     assert(kc >= 0);
     assert(A_STRIDE >= hm_tile_k);
+    assert(hm_tile_k == ew_warp);
 
     const int stream = kc / hidden;
     assert(stream < streams);
     const int offset = static_cast<int>(threadIdx.x) % hm_tile_k;
     const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+    // `nullptr` is the block with no injection (`use_combine = false`) and the
+    // second pass of a `row0` walk longer than one chunk: the dot is over the
+    // whole contraction, so it is accumulated once.
+    assert((inject_weight == nullptr) == (total == nullptr));
+    const bool inject = inject_weight != nullptr;
+    float weight[hm_streams];
+    if (inject) {
+        assert(hyper > 0);
+#pragma unroll
+        for (int row = 0; row < hm_streams; ++row) {
+            weight[row] = ew_hc_weight(
+                inject_weight[static_cast<long>(row) * hyper + kc + offset]);
+        }
+    }
 #pragma unroll
     for (int step = 0; step < hs_act_steps; ++step) {
         const int token = token0 + step * hs_act_stride;
         const float scaled =
             (from.value[step] * scales[token * streams + stream]) * from.gain;
         a[token * A_STRIDE + offset] = __float2bfloat16(scaled);
+        if (inject) {
+#pragma unroll
+            for (int row = 0; row < hm_streams; ++row) {
+                total[step][row] += scaled * weight[row];
+            }
+        }
     }
 }
 
@@ -2483,16 +2523,26 @@ template <int A_STRIDE, int PAD>
 __device__ __forceinline__ void hs_down(
     const float *__restrict__ hyper_input,
     const __nv_bfloat16 *__restrict__ norm_weight,
-    const __nv_bfloat16 *__restrict__ mix_down, __nv_bfloat16 *a,
-    __nv_bfloat16 *b_tile, __nv_bfloat16 *mixv, const float *scales, int base,
-    int live, int hyper, int hidden, int streams, int lowrank, int warp,
-    int group, int quad) {
+    const __nv_bfloat16 *__restrict__ mix_down,
+    const __nv_bfloat16 *__restrict__ inject_weight,
+    float *__restrict__ injection, __nv_bfloat16 *a, __nv_bfloat16 *b_tile,
+    __nv_bfloat16 *mixv, const float *scales, int base, int live, int hyper,
+    int hidden, int streams, int lowrank, int warp, int group, int quad) {
     assert(mixv != nullptr);
     assert(lowrank % hm_down_rows == 0);
     assert(live > 0);
+    assert((inject_weight == nullptr) == (injection == nullptr));
 
     const float divisor = static_cast<float>(streams);
     const int mv_stride = PAD != 0 ? lowrank + hs_pad : lowrank;
+    float total[hs_act_steps][hm_streams];
+#pragma unroll
+    for (int step = 0; step < hs_act_steps; ++step) {
+#pragma unroll
+        for (int row = 0; row < hm_streams; ++row) {
+            total[step][row] = 0.0f;
+        }
+    }
     for (int row0 = 0; row0 < lowrank; row0 += hm_down_rows) {
         float acc[hm_down_tiles][hs_m_tiles][4];
 #pragma unroll
@@ -2512,8 +2562,11 @@ __device__ __forceinline__ void hs_down(
                             &activation);
         for (int kc = 0; kc < hyper; kc += hm_tile_k) {
             __syncthreads();
-            hs_activation_store<A_STRIDE>(activation, scales, a, hidden, kc,
-                                          streams);
+            const bool inject = inject_weight != nullptr && row0 == 0;
+            hs_activation_store<A_STRIDE>(
+                activation, scales, a, hidden, kc, streams,
+                inject ? inject_weight : nullptr, hyper,
+                inject ? total : nullptr);
             hm_store_slab(b_tile, raw, hm_chunks_down, hm_tile_k / 8);
             __syncthreads();
             // The next slab's and the next activation chunk's global reads are
@@ -2575,6 +2628,27 @@ __device__ __forceinline__ void hs_down(
         }
     }
     __syncthreads();
+    if (inject_weight != nullptr) {
+        assert(injection != nullptr);
+        // One reduction per (token, injection row). Warp `w` holds the four
+        // tokens `w, w + 8, w + 16, w + 24`, and its 32 lanes the 32 residue
+        // classes of k, which is the butterfly the four-pass dot ran.
+        const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+        const int token0 = static_cast<int>(threadIdx.x) / hm_tile_k;
+        assert(hm_tile_k == ew_warp);
+#pragma unroll
+        for (int step = 0; step < hs_act_steps; ++step) {
+            const int token = token0 + step * hs_act_stride;
+#pragma unroll
+            for (int row = 0; row < hm_streams; ++row) {
+                const float reduced = ew_warp_sum(total[step][row]);
+                if (lane == 0 && token < live) {
+                    injection[static_cast<long>(base + token) * streams + row] =
+                        2.0f * ew_sigmoid(reduced / divisor);
+                }
+            }
+        }
+    }
 }
 
 // `up` and the mean over the streams: one window of `hidden` at a time, each
@@ -2717,170 +2791,14 @@ __device__ __forceinline__ void hs_up(
     }
 }
 
-// The per-stream injection: four dots over the same normalised stream, in f32 —
-// four output rows against `up`'s 10,240 is not worth a bf16 round, so this
-// phase stays exact and is `hm_inject` at this arm's token width. The
-// activation is staged into the buffer `up`'s weights used, as f32.
-//
-// `VEC` stages four columns a thread at a time instead of one. The staged
-// value of every element is the same expression in the same association and
-// the dot that consumes it is untouched, so the block's bytes do not move:
-// what moves is that one 4 B global load no longer stands alone with an L2
-// latency on its own consumption. `hidden` must be a whole number of
-// `hm_inject_k` chunks, which is the production geometry's own relation and is
-// why the runtime-geometry instantiation keeps the scalar form.
-//
-// Two warps a stream, one per eight-token half. The dot was one warp a stream
-// over all sixteen tokens: four of the block's eight warps busy and four idle
-// for the whole dot, which is 2/3 of the phase's instructions. A token's dot is
-// one lane-strided accumulator (`k = step * warp + lane`, ascending) followed
-// by one `ew_warp_sum`, and both are the same for eight tokens as for sixteen,
-// so the halves are assigned to the second warp of each stream and every lane's
-// partial and every butterfly are unchanged.
-template <int VEC>
-__device__ __forceinline__ void hs_inject(
-    const float *__restrict__ hyper_input,
-    const __nv_bfloat16 *__restrict__ norm_weight,
-    const __nv_bfloat16 *__restrict__ inject_weight,
-    float *__restrict__ injection, float *a_tile, const float *scales,
-    int base, int live, int hyper, int hidden, int streams) {
-    assert(injection != nullptr);
-    assert(live > 0);
-    assert(a_tile != nullptr);
-    assert(hyper % hm_inject_k == 0);
-    assert(streams == hm_streams);
-    static_assert(ew_warps == 2 * hm_streams, "two warps a stream");
-
-    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
-    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
-    const int stream = warp % streams;
-    const int first_token = (warp / streams) * 8;
-    for (int m = 0; m < hs_tokens; m += 16) {
-        float total[8];
-#pragma unroll
-        for (int slot = 0; slot < 8; ++slot) {
-            total[slot] = 0.0f;
-        }
-        for (int kc = 0; kc < hyper; kc += hm_inject_k) {
-            __syncthreads();
-            if (VEC != 0) {
-                assert(hidden % hm_inject_k == 0);
-                static_assert((16 * hm_inject_k / 4) % ew_threads == 0,
-                              "a chunk is a whole number of quads a thread");
-                constexpr int quads = 16 * hm_inject_k / 4 / ew_threads;
-                // Every quad's global read is issued before the first of them
-                // is consumed. The five are independent and the staging of each
-                // is not, so the shipped interleaving exposed one L2 latency
-                // per quad: `raw.x * gain` holds 11,796 of the walk-2,048
-                // launch's stall samples, the largest single line in the block.
-                // Same factors, same order, same values.
-                float4 raw[quads];
-#pragma unroll
-                for (int step = 0; step < quads; ++step) {
-                    const int quad_index =
-                        static_cast<int>(threadIdx.x) + step * ew_threads;
-                    const int element = quad_index * 4;
-                    const int token = m + element / hm_inject_k;
-                    const int offset = element % hm_inject_k;
-                    const long column = static_cast<long>(kc) + offset;
-                    raw[step] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if (token < live) {
-                        raw[step] = *reinterpret_cast<const float4 *>(
-                            hyper_input +
-                            static_cast<long>(base + token) * hyper + column);
-                    }
-                }
-#pragma unroll
-                for (int step = 0; step < quads; ++step) {
-                    const int quad_index =
-                        static_cast<int>(threadIdx.x) + step * ew_threads;
-                    const int element = quad_index * 4;
-                    const int token = m + element / hm_inject_k;
-                    const int offset = element % hm_inject_k;
-                    const long column = static_cast<long>(kc) + offset;
-                    const int column_stream =
-                        static_cast<int>(column / hidden);
-                    float4 staged = raw[step];
-                    if (token < live) {
-                        const float gain =
-                            scales[token * streams + column_stream];
-                        const __nv_bfloat162 low_gain =
-                            *reinterpret_cast<const __nv_bfloat162 *>(
-                                norm_weight + column);
-                        const __nv_bfloat162 high_gain =
-                            *reinterpret_cast<const __nv_bfloat162 *>(
-                                norm_weight + column + 2);
-                        staged.x =
-                            raw[step].x * gain *
-                            (1.0f + ew_hc_weight(__low2bfloat16(low_gain)));
-                        staged.y =
-                            raw[step].y * gain *
-                            (1.0f + ew_hc_weight(__high2bfloat16(low_gain)));
-                        staged.z =
-                            raw[step].z * gain *
-                            (1.0f + ew_hc_weight(__low2bfloat16(high_gain)));
-                        staged.w =
-                            raw[step].w * gain *
-                            (1.0f + ew_hc_weight(__high2bfloat16(high_gain)));
-                    }
-                    *reinterpret_cast<float4 *>(a_tile + element) = staged;
-                }
-            } else {
-                for (int index = static_cast<int>(threadIdx.x);
-                     index < 16 * hm_inject_k; index += ew_threads) {
-                    const int token = m + index / hm_inject_k;
-                    const int offset = index % hm_inject_k;
-                    const long column = static_cast<long>(kc) + offset;
-                    const int stream = static_cast<int>(column / hidden);
-                    float staged = 0.0f;
-                    if (token < live) {
-                        staged =
-                            hyper_input[static_cast<long>(base + token) *
-                                            hyper +
-                                        column] *
-                            scales[token * streams + stream] *
-                            (1.0f + ew_hc_weight(norm_weight[column]));
-                    }
-                    a_tile[index] = staged;
-                }
-            }
-            __syncthreads();
-            {
-                const __nv_bfloat16 *weights =
-                    inject_weight + static_cast<long>(stream) * hyper + kc;
-#pragma unroll
-                for (int step = 0; step < hm_inject_k / ew_warp; ++step) {
-                    const int k = step * ew_warp + lane;
-                    const float weight = ew_hc_weight(weights[k]);
-#pragma unroll
-                    for (int slot = 0; slot < 8; ++slot) {
-                        total[slot] +=
-                            a_tile[(first_token + slot) * hm_inject_k + k] *
-                            weight;
-                    }
-                }
-            }
-        }
-#pragma unroll
-        for (int slot = 0; slot < 8; ++slot) {
-            const float reduced = ew_warp_sum(total[slot]);
-            if (lane == 0 && m + first_token + slot < live) {
-                injection[static_cast<long>(base + m + first_token + slot) *
-                              streams +
-                          stream] =
-                    2.0f * ew_sigmoid(reduced / static_cast<float>(streams));
-            }
-        }
-    }
-}
-
 // One block of the one-term mixer at M = 32. `-1` means "take the runtime
 // argument", exactly as `hm_block` does, so the production geometry folds and
 // every other geometry the assertions accept still runs. `PAD` selects the
-// conflict-free row strides for `a` and `mixv` and `VEC` the four-column
-// injection staging; both are layout rather than arithmetic and neither moves
-// a value.
-template <int HIDDEN, int STREAMS, int LOWRANK, int PAD, int VEC>
+// conflict-free row strides for `a` and `mixv`, which is layout rather than
+// arithmetic and moves no value. The injection needs no phase of its own: its
+// dot is accumulated inside `hs_down`'s activation staging, from the values
+// that loop already holds (see `hs_activation_store`).
+template <int HIDDEN, int STREAMS, int LOWRANK, int PAD>
 __device__ __forceinline__ void hs_block(
     const float *__restrict__ hyper_input,
     const __nv_bfloat16 *__restrict__ norm_weight,
@@ -2950,18 +2868,14 @@ __device__ __forceinline__ void hs_block(
     }
     __syncthreads();
 
-    hs_down<a_stride, PAD>(hyper_input, norm_weight, mix_down, a,
+    hs_down<a_stride, PAD>(hyper_input, norm_weight, mix_down, inject_weight,
+                           injection, a,
                            reinterpret_cast<__nv_bfloat16 *>(b_tile), mixv,
                            scales, base, live, hyper, hidden, streams, lowrank,
                            warp, group, quad);
     hs_up<PAD>(hyper_input, norm_weight, mix_up, mixed, mixv,
                reinterpret_cast<__nv_bfloat16 *>(b_tile), scales, base, live,
                hyper, hidden, streams, lowrank, warp, group, quad);
-    if (inject_weight != nullptr) {
-        assert(injection != nullptr);
-        hs_inject<VEC>(hyper_input, norm_weight, inject_weight, injection,
-                       b_tile, scales, base, live, hyper, hidden, streams);
-    }
 }
 
 // The one-term form of `ew_hyper_mma_bf16`: same arguments, same block size,
@@ -2983,22 +2897,22 @@ ew_hyper_mma_single_bf16(const float *__restrict__ hyper_input,
     assert(tokens > 0);
     if (hidden == hm_prod_hidden && streams == hm_prod_streams &&
         lowrank == hm_prod_lowrank) {
-        hs_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank, 0, 0>(
+        hs_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank, 0>(
             hyper_input, norm_weight, mix_down, mix_up, inject_weight, mixed,
             injection, shared, tokens, hidden, streams, lowrank, eps);
     } else {
-        hs_block<-1, -1, -1, 0, 0>(hyper_input, norm_weight, mix_down, mix_up,
-                                   inject_weight, mixed, injection, shared,
-                                   tokens, hidden, streams, lowrank, eps);
+        hs_block<-1, -1, -1, 0>(hyper_input, norm_weight, mix_down, mix_up,
+                                inject_weight, mixed, injection, shared, tokens,
+                                hidden, streams, lowrank, eps);
     }
 }
 
-// The same block with the conflict-free row strides and the four-column
-// injection staging (`INFERNO_HYPER_LAYOUT=1`, default off). It computes the
-// same values in the same order — every one of `mixed` and `injection` is
-// byte-identical to `ew_hyper_mma_single_bf16` — so the gate is the digest
-// pair and no KL is spent. The runtime geometry keeps the scalar staging, whose
-// four-column form assumes `hidden` is a whole number of `hm_inject_k` chunks.
+// The same block with the conflict-free row strides for `a` and `mixv`
+// (`INFERNO_HYPER_LAYOUT=1`). It computes the same values in the same order —
+// every one of `mixed` and `injection` is byte-identical to
+// `ew_hyper_mma_single_bf16` — so the gate is the digest pair and no KL is
+// spent. Both entry points accumulate the injection dot in `hs_down`'s staging
+// loop, so the form is the same at every geometry.
 //
 // Priced at the walk-2,048 launch (64 blocks, `tools/bench/hyper_single_phases.cu`):
 // 2.205 ms -> 2.046 ms for the strides alone, 1.905 ms for the staging alone,
@@ -3018,13 +2932,13 @@ ew_hyper_mma_single_layout_bf16(const float *__restrict__ hyper_input,
     assert(tokens > 0);
     if (hidden == hm_prod_hidden && streams == hm_prod_streams &&
         lowrank == hm_prod_lowrank) {
-        hs_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank, 1, 1>(
+        hs_block<hm_prod_hidden, hm_prod_streams, hm_prod_lowrank, 1>(
             hyper_input, norm_weight, mix_down, mix_up, inject_weight, mixed,
             injection, shared, tokens, hidden, streams, lowrank, eps);
     } else {
-        hs_block<-1, -1, -1, 1, 0>(hyper_input, norm_weight, mix_down, mix_up,
-                                   inject_weight, mixed, injection, shared,
-                                   tokens, hidden, streams, lowrank, eps);
+        hs_block<-1, -1, -1, 1>(hyper_input, norm_weight, mix_down, mix_up,
+                                inject_weight, mixed, injection, shared, tokens,
+                                hidden, streams, lowrank, eps);
     }
 }
 
