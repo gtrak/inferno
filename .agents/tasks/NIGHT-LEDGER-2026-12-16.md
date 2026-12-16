@@ -397,3 +397,17 @@ re-read) sat untouched.
   basalt at 100 % of peak) — parity needs a lower-precision router operand → KLD arm against the
   0.00073 margin, not taken. **PLE 1.12×**: all crumbs are 19.7 ms of 193.5, so PLE cannot reach
   1.0× through them. Digest `607a6925aca5728f` ×2 with and without the change.
+
+- 17:08 — **GDN scan swing 1 REFUTED by direct ablation, and the phase table in the brief was
+  wrong** (note `98956d7`, merged `bd5d361`). Measured on `gdn_prefill_mma` at the production shape
+  (control 29.84 ms reproduced 3×; one block ablated at a time by a runtime-false condition):
+  state update `S = S e^cum + k^T v_new` **−3.22 ms (10.8 %)**, not 9.38 ms / 31 %; intra-chunk
+  output loop −5.46 ms (18.3 %); whole solve loop (solve + intra-out) **−13.91 ms (46.6 %)**, not
+  7.68 / 26 %; substitution alone ~8.45 ms; everything else 12.71 ms. ncu per-source-line agrees:
+  the state-update block is 3.4 % of warp instructions and ~5 % of samples; the solve's inner
+  `vnew_shared` read is 13.3 % of samples and the kernel's only big conflict, whose stride-68 repad
+  the bench header already measured flat (−0.06 %). So the state-update layout swing cannot exist
+  (max 1.12× on the scan) and its byte-identical arm is flat.
+  **Swing 2 approved and under way (slot-15)**: a blocked/recursive tensor-core solve — 16-row
+  blocks, `U_{b,<b} v_{<b}` on the tensor pipe, diagonal 16×16 solve still serial → 4× fewer serial
+  steps — a KLD arm (4-chunk T=512 probe then 100 chunks; margin 0.00073 at T=66).
