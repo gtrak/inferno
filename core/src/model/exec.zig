@@ -7327,7 +7327,8 @@ pub const Model = struct {
     ) void {
         assert(tokens > 1);
         assert(capacity > 0);
-        assert(plan.experts.len > 0 and schedule.len > 0);
+        assert(plan.experts.len > 0 and plan.experts.len <= 512);
+        assert(schedule.len > 0 and schedule.len <= plan.experts.len);
         var tiles: u32 = 0;
         var pairs: u32 = 0;
         for (schedule) |entry| {
@@ -7335,19 +7336,26 @@ pub const Model = struct {
             tiles += entry.tiles;
             pairs += entry.pair_count;
         }
-        std.debug.print(
+        // One `std.debug.print` call: each call holds the stdErr lock, so a
+        // four-rank forward's line would otherwise be spliced mid-field by
+        // another rank's print and the schedule unreadable.
+        var line_buffer: [16384]u8 = undefined;
+        var line_stream = std.io.fixedBufferStream(&line_buffer);
+        const writer = line_stream.writer();
+        writer.print(
             "moe schedule rank={d} layer={d} tokens={d} experts={d} capacity={d} entries={d} tiles={d} pairs={d}",
             .{ rank, layer, tokens, plan.experts.len, capacity, schedule.len, tiles, pairs },
-        );
-        std.debug.print(" tiles=[", .{});
-        for (schedule) |entry| std.debug.print("{d},", .{entry.tiles});
-        std.debug.print("] rows=[", .{});
-        for (schedule) |entry| std.debug.print("{d},", .{entry.rows});
-        std.debug.print("] pairs=[", .{});
-        for (schedule) |entry| std.debug.print("{d},", .{entry.pair_count});
-        std.debug.print("] counts=[", .{});
-        for (plan.experts) |expert| std.debug.print("{d},", .{plan.count[expert]});
-        std.debug.print("]\n", .{});
+        ) catch unreachable;
+        writer.print(" tiles=[", .{}) catch unreachable;
+        for (schedule) |entry| writer.print("{d},", .{entry.tiles}) catch unreachable;
+        writer.print("] rows=[", .{}) catch unreachable;
+        for (schedule) |entry| writer.print("{d},", .{entry.rows}) catch unreachable;
+        writer.print("] pairs=[", .{}) catch unreachable;
+        for (schedule) |entry| writer.print("{d},", .{entry.pair_count}) catch unreachable;
+        writer.print("] counts=[", .{}) catch unreachable;
+        for (plan.experts) |expert| writer.print("{d},", .{plan.count[expert]}) catch unreachable;
+        writer.print("]\n", .{}) catch unreachable;
+        std.debug.print("{s}", .{line_stream.getWritten()});
     }
 
     /// Whether `INFERNO_MOE_SCHEDULE` asks for the grouped schedule trace.
