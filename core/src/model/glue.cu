@@ -101,16 +101,54 @@ model_gather_bf16(const __nv_bfloat16 *__restrict__ source,
     }
 }
 
+// The block's finiteness tail: `bad` is one thread's "I saw a value outside
+// the finite set", and a block that any thread found one in clears `layer`'s
+// bit of `mask` with a single 64-bit atomic. The common path (everything
+// finite) does not touch the mask at all.
+//
+// This is `model_record_finite`'s reduction, and `model_inject`'s fold calls
+// it: the two must agree on what clears a bit, so there is one spelling of it.
+__device__ __forceinline__ void glue_clear_finite_bit(
+    int bad, int *bad_blocks, unsigned long long *mask, int layer) {
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int offset = glue_warp / 2; offset > 0; offset /= 2) {
+        bad |= __shfl_down_sync(0xffffffffu, bad, offset);
+    }
+    if (tid % glue_warp == 0) {
+        bad_blocks[tid / glue_warp] = bad;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int warp = 0; warp < glue_threads / glue_warp; ++warp) {
+            bad |= bad_blocks[warp];
+        }
+        if (bad != 0) {
+            atomicAnd(mask, ~(1ull << layer));
+        }
+    }
+}
+
 // The hyper-connection residual update: every stream of a token receives the
 // block's single-stream output scaled by that stream's injection weight.
+//
+// **The layer's finiteness reduction rides in this launch** when `mask` is not
+// null: the grid covers exactly the `rows * streams` values of a token's
+// residual, so the 40-block scan the walk used to launch over `hyper` after the
+// layer's second injection is this kernel's tail. The rest of the walk's shape
+// (a rank's slice, `rows < hidden`) keeps the standalone scan, because a
+// slice's grid does not touch the columns another rank owns.
+//
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_inject(const float *__restrict__ block,
              const float *__restrict__ injection, float *__restrict__ hyper,
-             int tokens, int hidden, int first_row, int rows, int streams) {
+             int tokens, int hidden, int first_row, int rows, int streams,
+             unsigned long long *__restrict__ mask, int layer) {
     const int token = static_cast<int>(blockIdx.y);
     if (token >= tokens) {
         return;
     }
+    __shared__ int bad_blocks[glue_threads / glue_warp];
+    int bad = 0;
     // `rows` columns of the hidden stream start at `first_row`: a block whose
     // output is split across ranks writes only its own columns. Both the
     // residual it lands in and the block output it comes from are `hidden` wide
@@ -131,7 +169,67 @@ model_inject(const float *__restrict__ block,
         hyper[index] += block[static_cast<long long>(token) * hidden +
                               first_row + column] *
                         weight;
+        // The value the standalone scan would read back out of `hyper`.
+        bad |= !isfinite(hyper[index]);
     }
+    if (mask == nullptr) {
+        return;
+    }
+    glue_clear_finite_bit(bad, bad_blocks, mask, layer);
+}
+
+// `model_inject` with the block's output read as **bf16** words: the Gated
+// DeltaNet's `out_proj` writes bf16, and the widen into `stream_out` was a
+// launch of its own whose only readers were the injection below and the phase
+// probes that read a block's output out of `stream_out`. A bf16 -> f32 widen
+// is exact, so every value added here is the value that widen wrote.
+//
+// The widened row is written to `block_f32` as well - `stream_out`, the
+// model's block-output buffer - because the probes and the phase measurements
+// read a block's output from there (`measureLayerTotal`'s `block_rel_rms`).
+// One write per column, not one per stream: the loop is `streams` copies of
+// the same `hidden` columns.
+//
+// The whole hidden stream: the bf16 row is `hidden` wide and starts at column
+// 0, which is what the out projection's destination view is when this rank
+// owns all of `hidden` (a split `out_proj` is completed by `gather_dense` in
+// f32 and keeps the f32 form). `mask`/`layer` are `model_inject`'s tail.
+//
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_inject_bf16(const __nv_bfloat16 *__restrict__ block,
+                  const float *__restrict__ injection, float *__restrict__ hyper,
+                  float *__restrict__ block_f32, int tokens, int hidden,
+                  int streams,
+                  unsigned long long *__restrict__ mask, int layer) {
+    const int token = static_cast<int>(blockIdx.y);
+    if (token >= tokens) {
+        return;
+    }
+    __shared__ int bad_blocks[glue_threads / glue_warp];
+    int bad = 0;
+    const int per_token = hidden * streams;
+    for (int local = static_cast<int>(blockIdx.x) * glue_threads +
+                         static_cast<int>(threadIdx.x);
+         local < per_token;
+         local += static_cast<int>(gridDim.x) * glue_threads) {
+        const int stream = local / hidden;
+        const int column = local % hidden;
+        const long long index = static_cast<long long>(token) * per_token +
+                                static_cast<long long>(stream) * hidden + column;
+        const float weight =
+            injection[static_cast<long long>(token) * streams + stream];
+        const float value = __bfloat162float(
+            block[static_cast<long long>(token) * hidden + column]);
+        if (stream == 0) {
+            block_f32[static_cast<long long>(token) * hidden + column] = value;
+        }
+        hyper[index] += value * weight;
+        bad |= !isfinite(hyper[index]);
+    }
+    if (mask == nullptr) {
+        return;
+    }
+    glue_clear_finite_bit(bad, bad_blocks, mask, layer);
 }
 
 // The layer finiteness reduction: clear `layer`'s bit of the device mask when
@@ -143,6 +241,9 @@ model_inject(const float *__restrict__ block,
 // and a launch only ever clears. A block that found a non-finite value clears
 // the bit with a single 64-bit atomic, so the common path (everything finite)
 // does not touch the mask at all.
+//
+// The layers whose second injection folded this scan into itself
+// (`model_inject`'s `mask`) do not launch it.
 //
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_record_finite(const float *__restrict__ values, int count,
@@ -158,21 +259,7 @@ model_record_finite(const float *__restrict__ values, int count,
         const float value = values[index];
         bad |= !isfinite(value);
     }
-    for (int offset = glue_warp / 2; offset > 0; offset /= 2) {
-        bad |= __shfl_down_sync(0xffffffffu, bad, offset);
-    }
-    if (tid % glue_warp == 0) {
-        bad_blocks[tid / glue_warp] = bad;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        for (int warp = 0; warp < glue_threads / glue_warp; ++warp) {
-            bad |= bad_blocks[warp];
-        }
-        if (bad != 0) {
-            atomicAnd(mask, ~(1ull << layer));
-        }
-    }
+    glue_clear_finite_bit(bad, bad_blocks, mask, layer);
 }
 
 // The attention output gate: `values * sigmoid(gate)`.
@@ -184,6 +271,21 @@ model_sigmoid_mul(const float *__restrict__ values,
                          static_cast<int>(threadIdx.x);
          index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
         out[index] = values[index] * glue_sigmoid(gate[index]);
+    }
+}
+
+// The attention output gate with `values` read as **bf16**: the attention block
+// leaves its output in bf16 and the widen into f32 was a launch whose only
+// reader was this gate (a bf16 -> f32 widen is exact, so the product is the
+// same words).
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_sigmoid_mul_bf16(const __nv_bfloat16 *__restrict__ values,
+                       const float *__restrict__ gate, float *__restrict__ out,
+                       int count) {
+    for (int index = static_cast<int>(blockIdx.x) * glue_threads +
+                         static_cast<int>(threadIdx.x);
+         index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
+        out[index] = __bfloat162float(values[index]) * glue_sigmoid(gate[index]);
     }
 }
 

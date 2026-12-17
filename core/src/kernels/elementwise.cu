@@ -3687,7 +3687,7 @@ __device__ __forceinline__ void ew_hyper_up_column(
     const float *__restrict__ lowrank_values,
     const __nv_bfloat16 *__restrict__ mix_up,
     const float *__restrict__ normed, float *__restrict__ mixed, int lowrank,
-    int hidden) {
+    int hidden, __nv_bfloat16 *__restrict__ mixed_bf16) {
     assert(lowrank > 0);
     assert(hidden > 0);
     const int lane = static_cast<int>(threadIdx.x) % ew_warp;
@@ -3739,18 +3739,32 @@ __device__ __forceinline__ void ew_hyper_up_column(
             total += ew_sigmoid(totals[s]) *
                      normed[static_cast<long>(s) * hidden + column];
         }
-        mixed[column] = total / divisor;
+        const float value = total / divisor;
+        mixed[column] = value;
+        // The mixer block's activation cast, folded in: `lane 0` already holds
+        // the f32 word, and `__float2bfloat16_rn` of it is the very word
+        // `model_cast_f32_bf16` wrote. Null for a call whose consumer reads f32
+        // (the MoE block's input, the final mixer).
+        if (mixed_bf16 != nullptr) {
+            mixed_bf16[column] = __float2bfloat16_rn(value);
+        }
     }
 }
 
 // The decode split's `up` phase: `hidden` columns of the mixed mean, a warp a
 // column, `mix_up`'s `hyper` sigmoid rows read where they lie. Four warps a
 // block is what the launch uses (`hyper_up_warps` in `kernels/elementwise.zig`).
+//
+// `mixed_bf16` is the same mean rounded to bf16 when the caller's next kernel
+// reads bf16 (`model_cast_f32_bf16`'s work for the mixer block's activation,
+// which is what the Gated DeltaNet's and the indexer's projections consumed);
+// a null pointer writes nothing.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
                  const __nv_bfloat16 *__restrict__ mix_up,
                  const float *__restrict__ normed, float *__restrict__ mixed,
-                 int lowrank, int hidden, int streams) {
+                 __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank,
+                 int hidden, int streams) {
     assert(lowrank > 0);
     assert(hidden > 0);
     assert(streams > 0);
@@ -3760,17 +3774,17 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
     assert(ew_warps % streams == 0);
     if (streams == 1) {
         ew_hyper_up_column<1>(lowrank_values, mix_up, normed, mixed, lowrank,
-                              hidden);
+                              hidden, mixed_bf16);
     } else if (streams == 2) {
         ew_hyper_up_column<2>(lowrank_values, mix_up, normed, mixed, lowrank,
-                              hidden);
+                              hidden, mixed_bf16);
     } else if (streams == 4) {
         ew_hyper_up_column<4>(lowrank_values, mix_up, normed, mixed, lowrank,
-                              hidden);
+                              hidden, mixed_bf16);
     } else {
         assert(streams == ew_warps);
         ew_hyper_up_column<ew_warps>(lowrank_values, mix_up, normed, mixed,
-                                     lowrank, hidden);
+                                     lowrank, hidden, mixed_bf16);
     }
 }
 

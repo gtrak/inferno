@@ -32,6 +32,7 @@ const kernel = @import("../hw/kernel.zig");
 const generated_cubins = @import("generated_cubins");
 
 const fixtures = @import("../ref/fixtures.zig");
+const quant = @import("../weights/quant.zig");
 const ref_hc = @import("../ref/hc.zig");
 const ref_ops = @import("../ref/ops.zig");
 const ref_rope = @import("../ref/rope.zig");
@@ -289,6 +290,11 @@ pub const HyperTensors = struct {
     injection: cuda_driver.DevicePtr,
     /// `weights` says how the four weight pointers are read.
     weights: WeightDtype = .f32,
+    /// The decode split's `up` phase also writes the mean rounded to bf16 here,
+    /// when the caller's next kernel reads bf16 instead of launching a cast.
+    /// Zero unless `launchHyperMixDecode` is the form the launch takes; the
+    /// other forms write `mixed` only and refuse a non-zero pointer.
+    mixed_bf16: cuda_driver.DevicePtr = 0,
 
     fn check(self: HyperTensors) void {
         assert(self.input != 0);
@@ -1456,6 +1462,7 @@ pub fn launchHyperMixBf16(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(epsilon > 0.0);
+    assert(tensors.mixed_bf16 == 0);
 
     if (hyperTiledFits(shape)) {
         try launchHyperMixTiled(kernels, stream, tensors, shape, epsilon);
@@ -1479,6 +1486,7 @@ pub fn launchHyperMixFusedBf16(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(epsilon > 0.0);
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1507,6 +1515,7 @@ pub fn launchHyperMixTiled(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(hyperTiledFits(shape));
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1545,6 +1554,7 @@ pub fn launchHyperMixGemm(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(hyperGemmFits(shape));
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1613,6 +1623,7 @@ pub fn launchHyperMixMmaForm(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(hyperMmaFits(shape));
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1685,6 +1696,7 @@ fn launchHyperMixMmaSingle(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(hyperMmaFits(shape));
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1750,6 +1762,7 @@ pub fn launchHyperMixMmaFused(
     shape.check();
     assert(tensors.weights == .bf16);
     assert(hyperMmaFits(shape));
+    assert(tensors.mixed_bf16 == 0);
 
     var parameters = hyperParameters(tensors, shape, epsilon);
     const arguments = parameters.arguments();
@@ -1929,6 +1942,7 @@ pub fn launchHyperMixDecode(
         var mix_up = tensors.mix_up;
         var normed = scratch.normed;
         var mixed = tensors.mixed;
+        var mixed_bf16 = tensors.mixed_bf16;
         var lowrank_arg: i32 = @intCast(shape.lowrank);
         var hidden: i32 = @intCast(shape.hidden);
         var streams: i32 = @intCast(shape.streams);
@@ -1937,11 +1951,12 @@ pub fn launchHyperMixDecode(
             @ptrCast(&mix_up),
             @ptrCast(&normed),
             @ptrCast(&mixed),
+            @ptrCast(&mixed_bf16),
             @ptrCast(&lowrank_arg),
             @ptrCast(&hidden),
             @ptrCast(&streams),
         };
-        assert(parameters.len == 7);
+        assert(parameters.len == 8);
         try kernels.hyper_up_bf16.launch(
             .{ up_blocks, 1, 1 },
             .{ hyper_up_warps * hyper_warp, 1, 1 },
@@ -4605,6 +4620,10 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         .mixed = try harness.reserve(f32, shape.hidden),
         .injection = try harness.reserve(f32, shape.streams),
         .weights = .bf16,
+        // The bf16 word the mixer block's activation cast reads: the decode
+        // split writes it beside `mixed` so the block launches no cast
+        // (`model/exec.zig`'s `mixedBf16Ready`).
+        .mixed_bf16 = try harness.reserve(u16, shape.hidden),
     };
     try launchHyperMixDecode(
         &harness.kernels,
@@ -4629,6 +4648,16 @@ test "the split decode block is bit-identical to the fused hyper-connection" {
         std.mem.sliceAsBytes(fused_injection),
         std.mem.sliceAsBytes(split_injection),
     );
+    // The bf16 copy is the round-to-nearest-even of the f32 word the same lane
+    // wrote - `__float2bfloat16_rn`, which is what `model_cast_f32_bf16`
+    // applies to this value, so a value one rounding away from the f32 word
+    // would fail here.
+    const mixed_bf16 = try allocator.alloc(u16, shape.hidden);
+    defer allocator.free(mixed_bf16);
+    try harness.download(u16, split.mixed_bf16, mixed_bf16);
+    for (split_mixed, mixed_bf16) |value, bits| {
+        try std.testing.expectEqual(quant.f32_to_bf16(value), bits);
+    }
 
     // The final mixer has no injection weights, so `down`'s grid carries no
     // injection rows and only `mixed` exists to compare. That grid is a
