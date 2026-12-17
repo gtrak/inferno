@@ -138,8 +138,8 @@ pub const Buffer = enum(u8) {
     attn_key,
     attn_value,
     attn_query_bf16,
-    attn_key_bf16,
-    attn_value_bf16,
+    attn_key_rows,
+    attn_value_rows,
     index_query,
     index_projected,
     index_scores,
@@ -325,8 +325,8 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .qkv, .last = .out }, // attn_key
     .{ .first = .qkv, .last = .out }, // attn_value
     .{ .first = .qkv, .last = .out }, // attn_query_bf16
-    .{ .first = .qkv, .last = .out }, // attn_key_bf16
-    .{ .first = .qkv, .last = .out }, // attn_value_bf16
+    .{ .first = .qkv, .last = .out }, // attn_key_rows
+    .{ .first = .qkv, .last = .out }, // attn_value_rows
     .{ .first = .qkv, .last = .out }, // index_query
     .{ .first = .qkv, .last = .out }, // index_projected
     .{ .first = .qkv, .last = .out }, // index_scores
@@ -548,8 +548,8 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .attn_key => t * geo.kv_dim * f32_bytes,
         .attn_value => t * geo.kv_dim * f32_bytes,
         .attn_query_bf16 => t * geo.width() * 2,
-        .attn_key_bf16 => t * geo.kv_dim * 2,
-        .attn_value_bf16 => t * geo.kv_dim * 2,
+        .attn_key_rows => t * geo.kv_dim * 2,
+        .attn_value_rows => t * geo.kv_dim * 2,
         .index_query => t * geo.index_heads * geo.index_dim * 2,
         .index_projected => t * geo.index_projected() * geo.index_dim * f32_bytes,
         .index_scores => @min(t, score_rows_max) * score_row_bytes(geo),

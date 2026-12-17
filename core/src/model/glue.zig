@@ -54,6 +54,7 @@ fn cubinImage() ![]const u8 {
 pub const Kernels = struct {
     module: kernel.Module,
     cast_f32_bf16: kernel.Function,
+    cast_f32_fp16: kernel.Function,
     gather_bf16: kernel.Function,
     inject: kernel.Function,
     record_finite: kernel.Function,
@@ -76,6 +77,7 @@ pub const Kernels = struct {
         return .{
             .module = module,
             .cast_f32_bf16 = try module.function("model_cast_f32_bf16"),
+            .cast_f32_fp16 = try module.function("model_cast_f32_fp16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
             .inject = try module.function("model_inject"),
             .record_finite = try module.function("model_record_finite"),
@@ -137,6 +139,39 @@ pub fn launchCastF32Bf16(
         @ptrCast(&from), @ptrCast(&to), @ptrCast(&elements),
     };
     try kernels.cast_f32_bf16.launch(
+        .{ flatGrid(count), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_cast_f32_fp16`: the KV staging cast under
+/// `INFERNO_KV_FP16`, the arm that stores the KV cache in fp16 instead of bf16.
+///
+/// Same two bytes an element, so the caller's buffer is unchanged; the value is
+/// rounded into ten mantissa bits and a +-65,504 range instead of seven and
+/// fp32's, and anything past 65,504 saturates to an infinity rather than
+/// wrapping.
+pub fn launchCastF32Fp16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    source: cuda_driver.DevicePtr,
+    destination: cuda_driver.DevicePtr,
+    count: u32,
+) KernelError!void {
+    assert(source != 0);
+    assert(destination != 0);
+    assert(count > 0);
+
+    var from = source;
+    var to = destination;
+    var elements: i32 = @intCast(count);
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&from), @ptrCast(&to), @ptrCast(&elements),
+    };
+    try kernels.cast_f32_fp16.launch(
         .{ flatGrid(count), 1, 1 },
         .{ glue_threads, 1, 1 },
         0,

@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace {
 
@@ -64,6 +65,19 @@ model_cast_f32_bf16(const float *__restrict__ source,
                          static_cast<int>(threadIdx.x);
          index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
         destination[index] = __float2bfloat16_rn(source[index]);
+    }
+}
+
+// f32 -> fp16, round to nearest even: the KV staging cast of the fp16 KV arm
+// (`INFERNO_KV_FP16`), which stores the cache in ten mantissa bits and a
+// +-65,504 range instead of bf16's seven and fp32's. Same two bytes an element.
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_cast_f32_fp16(const float *__restrict__ source,
+                    __half *__restrict__ destination, int count) {
+    for (int index = static_cast<int>(blockIdx.x) * glue_threads +
+                         static_cast<int>(threadIdx.x);
+         index < count; index += static_cast<int>(gridDim.x) * glue_threads) {
+        destination[index] = __float2half_rn(source[index]);
     }
 }
 

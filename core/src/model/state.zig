@@ -145,11 +145,15 @@ pub const CopySiteTally = struct {
 
 /// One attention layer's caches.
 pub const AttentionCache = struct {
-    /// bf16 `[arena, kv_heads * head_dim]`, post-RoPE keys.
+    /// `[arena, kv_heads * head_dim]`, post-RoPE keys, in the KV cache's dtype:
+    /// bf16 shipped, fp16 under `INFERNO_KV_FP16` (`attention.kv_fp16`). Two
+    /// bytes an element either way, so the reservation and the carve are the
+    /// same under both arms.
     key: cuda_context.DeviceBuffer,
-    /// bf16 `[arena, kv_heads * head_dim]`.
+    /// `[arena, kv_heads * head_dim]`, the same dtype as `key`.
     value: cuda_context.DeviceBuffer,
-    /// bf16 `[arena, index_dim]`: the indexer's per-token keys.
+    /// bf16 `[arena, index_dim]`: the indexer's per-token keys. **bf16 under both
+    /// KV arms**: the indexer's key cache is not the attention KV cache.
     index_keys: cuda_context.DeviceBuffer,
     /// bf16 `[arena / compress_ratio, index_dim]`: pooled block keys.
     index_pooled: cuda_context.DeviceBuffer,
@@ -267,7 +271,8 @@ pub const Scope = struct {
 pub const CombineLayout = placement.CombineLayout;
 
 /// Bytes one indexed-attention layer's keys hold: `arena` rows of
-/// `num_key_value_heads * head_dim` bf16 values.
+/// `num_key_value_heads * head_dim` two-byte values - bf16 or fp16, whichever
+/// arm (`INFERNO_KV_FP16`) the process runs, the width being the same.
 fn attentionKeyBytes(config: fixtures.RefConfig, arena: u64) u64 {
     assert(arena > 0);
     assert(config.head_dim > 0);
@@ -502,10 +507,16 @@ pub const State = struct {
     /// f32 `[tokens, kv_dim]` each.
     attn_key: cuda_context.DeviceBuffer,
     attn_value: cuda_context.DeviceBuffer,
-    /// bf16 `[tokens, heads * head_dim]`, `[tokens, kv_dim]`: normed and roped.
+    /// bf16 `[tokens, heads * head_dim]`: normed and roped. The query is bf16
+    /// under both KV arms; it is the key and the value that follow the cache.
     attn_query_bf16: cuda_context.DeviceBuffer,
-    attn_key_bf16: cuda_context.DeviceBuffer,
-    attn_value_bf16: cuda_context.DeviceBuffer,
+    /// `[tokens, kv_dim]` each: this step's normed and roped keys and its
+    /// values, in the KV cache's dtype - bf16 shipped, fp16 under
+    /// `INFERNO_KV_FP16` (`attention.kv_fp16`). Two bytes an element either
+    /// way, so the buffer and its claim are the same under both arms; the name
+    /// says the rows rather than one of the two dtypes.
+    attn_key_rows: cuda_context.DeviceBuffer,
+    attn_value_rows: cuda_context.DeviceBuffer,
     /// bf16 `[tokens, index_heads, index_dim]`.
     index_query: cuda_context.DeviceBuffer,
     /// f32 `[tokens, projected_width]`.
@@ -797,8 +808,8 @@ pub const State = struct {
             .attn_key = undefined,
             .attn_value = undefined,
             .attn_query_bf16 = undefined,
-            .attn_key_bf16 = undefined,
-            .attn_value_bf16 = undefined,
+            .attn_key_rows = undefined,
+            .attn_value_rows = undefined,
             .index_query = undefined,
             .index_projected = undefined,
             .index_scores = undefined,
@@ -1172,8 +1183,8 @@ pub const State = struct {
         self.attn_key = try self.claim(.attn_key);
         self.attn_value = try self.claim(.attn_value);
         self.attn_query_bf16 = try self.claim(.attn_query_bf16);
-        self.attn_key_bf16 = try self.claim(.attn_key_bf16);
-        self.attn_value_bf16 = try self.claim(.attn_value_bf16);
+        self.attn_key_rows = try self.claim(.attn_key_rows);
+        self.attn_value_rows = try self.claim(.attn_value_rows);
         self.index_query = try self.claim(.index_query);
         self.index_projected = try self.claim(.index_projected);
         self.index_scores = try self.claim(.index_scores);

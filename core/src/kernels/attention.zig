@@ -215,6 +215,41 @@ const scores_tc_threads: u32 = scores_tc_warps * 32;
 /// reports (`.agents/tasks/indexer-tensor-core.md`).
 const scores_variable = "INFERNO_INDEXER_MMA";
 
+/// `INFERNO_KV_FP16=on`: store the KV cache as fp16 instead of bf16.
+///
+/// Both are 2 B an element, so the cache, the gathers, every buffer size and
+/// every byte moved are unchanged; the arm moves the rounding alone - from 7
+/// mantissa bits and fp32's range to 10 bits and +- 65,504. It touches the
+/// KV cache and its scratch (`state.attn_key_rows`/`attn_value_rows`), the rope
+/// of the key, the f32 -> 16-bit cast that feeds them, and every attention
+/// kernel that reads the cache or a gather of it (`attn_prefill_rows`,
+/// `attn_prefill`, `attn_prefill_mma`/`_lists`, `attn_decode`, all compiled at
+/// both dtypes). The query and the attention output stay bf16, and the indexer's
+/// own key cache stays bf16: the arm is the KV cache's dtype and nothing else.
+///
+/// Arithmetic changes, so this is a KLD arm and not a digest arm: the gate is
+/// the T=66 KLD against basalt's 0.05568.
+///
+/// The name is spelled inside the `getenv` call because `host/build.rs` scans
+/// `core/src` for that literal to build the server's list of accepted
+/// variables.
+///
+/// Reads `INFERNO_KV_FP16`: unset, empty or `off` is bf16 (the shipped arm);
+/// `on` is fp16. Any other value refuses at load rather than silently running
+/// one of the two.
+fn kvFp16Arm() kernel.KernelError!bool {
+    assert(@sizeOf(u16) == 2);
+
+    const value = std.posix.getenv("INFERNO_KV_FP16") orelse return false;
+    if (value.len == 0 or std.mem.eql(u8, value, "off")) return false;
+    if (std.mem.eql(u8, value, "on")) return true;
+    std.debug.print(
+        "INFERNO_KV_FP16: {s} is not an arm; takes on | off\n",
+        .{value},
+    );
+    return kernel.KernelError.invalid_value;
+}
+
 /// Whether this process asked for the tensor-pipe block scores: `tensor` (the
 /// shipped default) when `INFERNO_INDEXER_MMA` is unset or empty, `ffma` for
 /// the older FFMA kernel (the escape hatch).
@@ -431,10 +466,17 @@ pub fn rotaryPairs(rotary_dim: u32) u32 {
 }
 
 /// Entry points of the attention cubin.
+///
+/// The `_f16` entries are the same kernels compiled with the KV cache's element
+/// type fp16 (`INFERNO_KV_FP16`); the shipped bf16 entries are the ones the arm
+/// selects between. Two entry points and not a runtime flag, for the reason
+/// `attn_prefill_body` is compiled twice: a dtype that is a runtime branch in
+/// the inner loop costs the shipped arm its instruction count.
 pub const Kernels = struct {
     module: kernel.Module,
     rope_table_build: kernel.Function,
     rope_apply_rotary: kernel.Function,
+    rope_apply_rotary_f16: kernel.Function,
     indexer_project: kernel.Function,
     indexer_project_tiled: kernel.Function,
     indexer_project_staged: kernel.Function,
@@ -447,10 +489,15 @@ pub const Kernels = struct {
     indexer_group_topk: kernel.Function,
     indexer_expand: kernel.Function,
     attn_prefill: kernel.Function,
+    attn_prefill_f16: kernel.Function,
     attn_prefill_mma: kernel.Function,
+    attn_prefill_mma_f16: kernel.Function,
     attn_prefill_mma_lists: kernel.Function,
+    attn_prefill_mma_lists_f16: kernel.Function,
     attn_prefill_rows: kernel.Function,
+    attn_prefill_rows_f16: kernel.Function,
     attn_decode: kernel.Function,
+    attn_decode_f16: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
     /// current.
@@ -465,6 +512,7 @@ pub const Kernels = struct {
             .module = module,
             .rope_table_build = try module.function("rope_table_build"),
             .rope_apply_rotary = try module.function("rope_apply_rotary"),
+            .rope_apply_rotary_f16 = try module.function("rope_apply_rotary_f16"),
             .indexer_project = try module.function("indexer_project"),
             .indexer_project_tiled = try module.function("indexer_project_tiled"),
             .indexer_project_staged = try module.function(
@@ -483,10 +531,17 @@ pub const Kernels = struct {
             .indexer_group_topk = try module.function("indexer_group_topk"),
             .indexer_expand = try module.function("indexer_expand"),
             .attn_prefill = try module.function("attn_prefill"),
+            .attn_prefill_f16 = try module.function("attn_prefill_f16"),
             .attn_prefill_mma = try module.function("attn_prefill_mma"),
+            .attn_prefill_mma_f16 = try module.function("attn_prefill_mma_f16"),
             .attn_prefill_mma_lists = try module.function("attn_prefill_mma_lists"),
+            .attn_prefill_mma_lists_f16 = try module.function(
+                "attn_prefill_mma_lists_f16",
+            ),
             .attn_prefill_rows = try module.function("attn_prefill_rows"),
+            .attn_prefill_rows_f16 = try module.function("attn_prefill_rows_f16"),
             .attn_decode = try module.function("attn_decode"),
+            .attn_decode_f16 = try module.function("attn_decode_f16"),
         };
     }
 
@@ -533,8 +588,13 @@ pub const RopeTableArgs = struct {
 
 /// Arguments of `rope_apply_rotary`.
 pub const RopeApplyArgs = struct {
-    /// bf16 `[rows, heads, head_dim]`, rotated in place.
+    /// `[rows, heads, head_dim]`, rotated in place: bf16 for the query, which
+    /// is bf16 under both KV arms, and the KV cache's dtype for the key.
     values: cuda_driver.DevicePtr,
+    /// Whether `values` is fp16 rather than bf16 - the key under
+    /// `INFERNO_KV_FP16`. A field rather than a flag of the module's, because
+    /// the query and the key are rotated by the same call.
+    kv_fp16: bool = false,
     /// Sealed: this launch reads them, so `State.reset` voiding them is an
     /// error here instead of a rotation by zero.
     cos: epochs.Sealed,
@@ -683,12 +743,19 @@ pub const DecodeArgs = struct {
 pub const Attention = struct {
     kernels: Kernels,
     stream: cuda_context.Stream,
+    /// Whether this process stores the KV cache as fp16 (`INFERNO_KV_FP16`).
+    ///
+    /// Read once here and carried on the struct, so a launch asks a field rather
+    /// than the environment, and every buffer whose dtype follows the cache asks
+    /// the same one place.
+    kv_fp16: bool,
 
     /// Loads the cubin and creates the queue; the context must be current.
     pub fn init() !Attention {
         assert(cubin_name.len > 0);
         assert(generated_cubins.cubins.len > 0);
 
+        const kv_fp16 = try kvFp16Arm();
         const kernels = try Kernels.init();
         errdefer {
             var owned = kernels;
@@ -696,7 +763,7 @@ pub const Attention = struct {
         }
         const stream = try cuda_context.Stream.create();
         assert(@intFromPtr(stream.handle) != 0);
-        return .{ .kernels = kernels, .stream = stream };
+        return .{ .kernels = kernels, .stream = stream, .kv_fp16 = kv_fp16 };
     }
 
     /// Releases the queue and the module.
@@ -780,7 +847,11 @@ pub const Attention = struct {
             @ptrCast(&values), @ptrCast(&cos),      @ptrCast(&sin),        @ptrCast(&positions), @ptrCast(&rows),
             @ptrCast(&heads),  @ptrCast(&head_dim), @ptrCast(&rotary_dim),
         };
-        try self.kernels.rope_apply_rotary.launch(
+        const kernel_function = if (args.kv_fp16)
+            self.kernels.rope_apply_rotary_f16
+        else
+            self.kernels.rope_apply_rotary;
+        try kernel_function.launch(
             .{ blocks, 1, 1 },
             .{ rope_apply_threads, 1, 1 },
             0,
@@ -1293,7 +1364,11 @@ pub const Attention = struct {
                 @ptrCast(&tile_stride),
                 @ptrCast(&tile_slots),
             };
-            try self.kernels.attn_prefill_mma_lists.launch(
+            const listed_kernel = if (self.kv_fp16)
+                self.kernels.attn_prefill_mma_lists_f16
+            else
+                self.kernels.attn_prefill_mma_lists;
+            try listed_kernel.launch(
                 .{ shapes.heads, row_blocks, 1 },
                 .{ prefill_mma_threads, 1, 1 },
                 0,
@@ -1319,7 +1394,11 @@ pub const Attention = struct {
             @ptrCast(&scale),
             @ptrCast(&violations),
         };
-        try self.kernels.attn_prefill_mma.launch(
+        const shared_kernel = if (self.kv_fp16)
+            self.kernels.attn_prefill_mma_f16
+        else
+            self.kernels.attn_prefill_mma;
+        try shared_kernel.launch(
             .{ shapes.heads, row_blocks, 1 },
             .{ prefill_mma_threads, 1, 1 },
             0,
@@ -1336,6 +1415,8 @@ pub const Attention = struct {
     /// file). One launch covers the whole chunk - the grid is `(rows, kv_heads)`
     /// and a block derives its selection length from its own position - which is
     /// what removes the per-batch host round trip the union needed.
+    ///
+    /// `keys` and `values` are the KV cache itself, in the cache's dtype.
     pub fn prefillRows(self: *const Attention, args: PrefillRowsArgs) !void {
         assert(args.rows > 0);
         assert(args.slots > 0);
@@ -1373,7 +1454,11 @@ pub const Attention = struct {
             @ptrCast(&past),
             @ptrCast(&scale),
         };
-        try self.kernels.attn_prefill_rows.launch(
+        const attn_prefill_rows_kernel = if (self.kv_fp16)
+            self.kernels.attn_prefill_rows_f16
+        else
+            self.kernels.attn_prefill_rows;
+        try attn_prefill_rows_kernel.launch(
             .{ args.rows, shapes.kv_heads, 1 },
             .{ prefill_mma_threads, 1, 1 },
             0,
@@ -1421,7 +1506,11 @@ pub const Attention = struct {
             @ptrCast(&violations),
         };
         const columns = (shapes.heads + prefill_warps - 1) / prefill_warps;
-        try self.kernels.attn_prefill.launch(
+        const attn_prefill_kernel = if (self.kv_fp16)
+            self.kernels.attn_prefill_f16
+        else
+            self.kernels.attn_prefill;
+        try attn_prefill_kernel.launch(
             .{ columns, args.rows, 1 },
             .{ prefill_warps * 32, 1, 1 },
             0,
@@ -1465,7 +1554,11 @@ pub const Attention = struct {
             @ptrCast(&scale),
             @ptrCast(&violations),
         };
-        try self.kernels.attn_decode.launch(
+        const attn_decode_kernel = if (self.kv_fp16)
+            self.kernels.attn_decode_f16
+        else
+            self.kernels.attn_decode;
+        try attn_decode_kernel.launch(
             .{ shapes.heads, 1, 1 },
             .{ decode_warps * 32, 1, 1 },
             0,
@@ -1584,6 +1677,17 @@ pub fn roundTripBf16(values: []f32) void {
 
     for (values) |*value| {
         value.* = quant.bf16_to_f32(quant.f32_to_bf16(value.*));
+    }
+}
+
+/// Replaces every value with its FP16 round trip, so an fp32 oracle sees exactly
+/// the numbers the fp16 KV arm's kernels read (`INFERNO_KV_FP16`).
+pub fn roundTripFp16(values: []f32) void {
+    assert(values.len > 0);
+    assert(@sizeOf(u16) == 2);
+
+    for (values) |*value| {
+        value.* = quant.fp16_to_f32(quant.f32_to_fp16(value.*));
     }
 }
 
@@ -1731,6 +1835,20 @@ const Harness = struct {
         defer self.allocator.free(encoded);
         for (values, 0..) |value, index| {
             encoded[index] = quant.f32_to_bf16(value);
+        }
+        return self.upload(std.mem.sliceAsBytes(encoded));
+    }
+
+    /// Uploads `values` rounded to fp16: the KV cache's dtype under
+    /// `INFERNO_KV_FP16`, and what the arm's kernels read.
+    fn uploadFp16(self: *Harness, values: []const f32) !cuda_driver.DevicePtr {
+        assert(values.len > 0);
+        assert(values.len <= 1 << 28);
+
+        const encoded = try self.allocator.alloc(u16, values.len);
+        defer self.allocator.free(encoded);
+        for (values, 0..) |value, index| {
+            encoded[index] = quant.f32_to_fp16(value);
         }
         return self.upload(std.mem.sliceAsBytes(encoded));
     }
@@ -2295,6 +2413,71 @@ fn checkRope(harness: *Harness, shapes: Shapes, rows: u32) !void {
         }
     }
     try reportError("rope apply (bf16 storage)", applied, expected, 5.0e-3);
+    assert(applied.len == expected.len);
+}
+
+/// The same rotation with the key in the fp16 KV cache's dtype
+/// (`INFERNO_KV_FP16`): the rotation runs in fp32 under either arm, so the only
+/// difference is the rounding of the stored result.
+fn checkRopeFp16(harness: *Harness, shapes: Shapes, rows: u32) !void {
+    assert(rows > 0);
+    assert(shapes.rotary_dim > 0);
+
+    const allocator = harness.allocator;
+    const rotary = shapes.rotary_dim;
+    shapes.validate();
+    const cos = try allocator.alloc(f32, rows * rotary);
+    defer allocator.free(cos);
+    const sin = try allocator.alloc(f32, rows * rotary);
+    defer allocator.free(sin);
+    try buildTables(harness, shapes, rows, .{ 0, 7, 13 }, cos, sin);
+
+    const count = @as(usize, rows) * shapes.heads * shapes.head_dim;
+    const values = try randomValues(allocator, count, 0x51ce_00f1);
+    defer allocator.free(values);
+    roundTripFp16(values);
+    const device_values = try harness.uploadFp16(values);
+    const position_ids = try allocator.alloc(i32, rows);
+    defer allocator.free(position_ids);
+    for (position_ids, 0..) |*slot, row| {
+        slot.* = @intCast(row);
+    }
+    try harness.attention.applyRope(.{
+        .values = device_values,
+        .kv_fp16 = true,
+        .cos = try harness.seal("rope_cos", try harness.uploadF32(cos), @as(u64, rows) * rotary * 4),
+        .sin = try harness.seal("rope_sin", try harness.uploadF32(sin), @as(u64, rows) * rotary * 4),
+        .positions = try harness.uploadI32(position_ids),
+        .rows = rows,
+        .heads = shapes.heads,
+        .head_dim = shapes.head_dim,
+        .rotary_dim = rotary,
+    });
+    const applied = try allocator.alloc(f32, count);
+    defer allocator.free(applied);
+    const raw = try allocator.alloc(u16, count);
+    defer allocator.free(raw);
+    try harness.download(device_values, std.mem.sliceAsBytes(raw));
+    for (raw, 0..) |bits, index| {
+        applied[index] = quant.fp16_to_f32(bits);
+    }
+
+    const expected = try allocator.alloc(f32, count);
+    defer allocator.free(expected);
+    @memcpy(expected, values);
+    for (0..rows) |row| {
+        for (0..shapes.heads) |head| {
+            const offset = (row * shapes.heads + head) * shapes.head_dim;
+            reference_rope.apply(
+                values[offset..][0..shapes.head_dim],
+                cos[row * rotary ..][0..rotary],
+                sin[row * rotary ..][0..rotary],
+                expected[offset..][0..shapes.head_dim],
+            );
+            roundTripFp16(expected[offset..][0..shapes.head_dim]);
+        }
+    }
+    try reportError("rope apply (fp16 storage)", applied, expected, 2.0e-3);
     assert(applied.len == expected.len);
 }
 
@@ -5015,6 +5198,8 @@ test "rope tables and rotation match the fp32 reference" {
     const config = try reference_fixtures.load_config(fixtures.allocator());
     try checkRope(&harness, Shapes.real, 37);
     try checkRope(&harness, shapesFromConfig(config), 12);
+    try checkRopeFp16(&harness, Shapes.real, 37);
+    try checkRopeFp16(&harness, shapesFromConfig(config), 12);
 }
 
 test "the indexer selection matches the brute-force reference top-k" {
@@ -5176,6 +5361,228 @@ test "attention matches the fp32 oracle across the working-set sweep" {
         );
         defer freeAttentionCase(built, harness.allocator);
         try checkAttentionCase(&harness, Shapes.real, built);
+    }
+}
+
+/// An attention case whose keys and values are **fp16**-rounded and whose query
+/// is bf16-rounded: what the fp16 KV arm's kernels read (`INFERNO_KV_FP16`).
+///
+/// `makeAttentionCase` rounds the key and the value to bf16 because that is the
+/// shipped cache's dtype, and a bf16 value is exactly representable in fp16, so
+/// reusing that case would test the kernels against numbers the arm never stores.
+fn makeFp16KvCase(
+    allocator: std.mem.Allocator,
+    shapes: Shapes,
+    count: u32,
+    rows: u32,
+    last_position: u32,
+    seed: u64,
+) !AttentionCase {
+    assert(count > 0);
+    assert(rows > 0);
+    assert(last_position + 1 >= rows);
+
+    const kv_dim = @as(usize, shapes.kv_heads) * shapes.head_dim;
+    const queries = try randomValues(
+        allocator,
+        @as(usize, rows) * shapes.heads * shapes.head_dim,
+        seed,
+    );
+    errdefer allocator.free(queries);
+    const gathered_k = try randomValues(
+        allocator,
+        @as(usize, count) * kv_dim,
+        seed + 1,
+    );
+    errdefer allocator.free(gathered_k);
+    const gathered_v = try randomValues(
+        allocator,
+        @as(usize, count) * kv_dim,
+        seed + 2,
+    );
+    errdefer allocator.free(gathered_v);
+    const gather_index = try allocator.alloc(i32, count);
+    errdefer allocator.free(gather_index);
+    const positions = try allocator.alloc(u32, rows);
+    errdefer allocator.free(positions);
+    const out = try allocator.alloc(f32, queries.len);
+    errdefer allocator.free(out);
+    roundTripBf16(queries);
+    roundTripFp16(gathered_k);
+    roundTripFp16(gathered_v);
+    @memset(out, 0.0);
+    const visible = @as(u64, last_position) + 1;
+    for (gather_index, 0..) |*index, slot| {
+        index.* = @intCast((@as(u64, slot) * visible) / count);
+    }
+    for (positions, 0..) |*position, row| {
+        position.* = last_position + 1 - rows + @as(u32, @intCast(row));
+    }
+    assert(positions[rows - 1] == last_position);
+    assert(gather_index[count - 1] <= last_position);
+    return .{
+        .queries = queries,
+        .gathered_k = gathered_k,
+        .gathered_v = gathered_v,
+        .gather_index = gather_index,
+        .positions = positions,
+        .out = out,
+    };
+}
+
+/// Runs one case on the fp16 KV kernels and holds it to the same fp32 oracle the
+/// bf16 path is held to.
+fn checkFp16KvCase(
+    harness: *Harness,
+    shapes: Shapes,
+    case: AttentionCase,
+) !void {
+    assert(case.rows() > 0);
+    assert(case.count() > 0);
+
+    const allocator = harness.allocator;
+    const rows = case.rows();
+    const encoded = try allocator.alloc(i32, rows);
+    defer allocator.free(encoded);
+    for (case.positions, 0..) |position, row| {
+        encoded[row] = @intCast(position);
+    }
+    const violations = try harness.uploadI32(&[_]i32{0});
+    const out = try harness.allocate(@as(u64, case.queries.len) * 2);
+    try harness.attention.prefill(.{
+        .queries = try harness.uploadBf16(case.queries),
+        .gathered_k = try harness.uploadFp16(case.gathered_k),
+        .gathered_v = try harness.uploadFp16(case.gathered_v),
+        .gather_index = try harness.uploadI32(case.gather_index),
+        .positions = try harness.uploadI32(encoded),
+        .out = out,
+        .violations = violations,
+        .rows = rows,
+        .count = case.count(),
+        .shapes = shapes,
+    });
+    const actual = try allocator.alloc(f32, case.queries.len);
+    defer allocator.free(actual);
+    try harness.downloadBf16(out, actual);
+    try expectViolations(harness, violations, 0, "prefill fp16");
+    try attendOracle(
+        allocator,
+        case.queries,
+        case.gathered_k,
+        case.gathered_v,
+        case.gather_index,
+        case.positions,
+        case.out,
+        shapes,
+    );
+    var label: [96]u8 = undefined;
+    const text = try std.fmt.bufPrint(
+        &label,
+        "prefill fp16 kv count={d} rows={d}",
+        .{ case.count(), rows },
+    );
+    try reportError(text, actual, case.out, 4.0e-3);
+}
+
+test "the fp16 KV arm's attention kernels match the fp32 oracle" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+    // The kernels the arm binds, whatever this process's environment says: what
+    // is under test is the fp16 paths, not the switch.
+    harness.attention.kv_fp16 = true;
+
+    // The tensor-core prefill over a gathered working set, sixteen rows at a
+    // time, and the single-row warp-scalar form the engine's decode step runs.
+    const row = try makeFp16KvCase(
+        std.testing.allocator,
+        Shapes.real,
+        64,
+        1,
+        63,
+        0x51ce_0f10,
+    );
+    defer freeAttentionCase(row, std.testing.allocator);
+    try checkFp16KvCase(&harness, Shapes.real, row);
+
+    const batch = try makeFp16KvCase(
+        std.testing.allocator,
+        Shapes.real,
+        16,
+        16,
+        15,
+        0x51ce_0f00,
+    );
+    defer freeAttentionCase(batch, std.testing.allocator);
+    try checkFp16KvCase(&harness, Shapes.real, batch);
+
+    // The decode entry point over the same single-row working set.
+    {
+        const allocator = harness.allocator;
+        const violations = try harness.uploadI32(&[_]i32{0});
+        const out = try harness.allocate(
+            @as(u64, Shapes.real.heads) * Shapes.real.head_dim * 2,
+        );
+        try harness.attention.decode(.{
+            .query = try harness.uploadBf16(row.queries),
+            .gathered_k = try harness.uploadFp16(row.gathered_k),
+            .gathered_v = try harness.uploadFp16(row.gathered_v),
+            .gather_index = try harness.uploadI32(row.gather_index),
+            .position = row.positions[0],
+            .out = out,
+            .violations = violations,
+            .count = row.count(),
+            .shapes = Shapes.real,
+        });
+        const decoded = try allocator.alloc(
+            f32,
+            @as(usize, Shapes.real.heads) * Shapes.real.head_dim,
+        );
+        defer allocator.free(decoded);
+        try harness.downloadBf16(out, decoded);
+        try expectViolations(&harness, violations, 0, "decode fp16");
+        try attendOracle(
+            std.testing.allocator,
+            row.queries,
+            row.gathered_k,
+            row.gathered_v,
+            row.gather_index,
+            row.positions,
+            row.out,
+            Shapes.real,
+        );
+        try reportError("decode fp16 kv", decoded, row.out, 4.0e-3);
+    }
+
+    // The per-row prefill the engine's chunked prefill runs (`attn_prefill_rows`),
+    // which reads the cache itself: row `r` selects the whole prefix 0..r, which
+    // is the causal mask the oracle applies to the same rows.
+    {
+        const allocator = harness.allocator;
+        const slots = Shapes.real.slots();
+        const selected = try allocator.alloc(i32, @as(usize, 16) * slots);
+        defer allocator.free(selected);
+        @memset(selected, -1);
+        for (0..16) |at_row| {
+            for (0..at_row + 1) |at| {
+                selected[at_row * slots + at] = @intCast(at);
+            }
+        }
+        const out = try harness.allocate(@as(u64, batch.queries.len) * 2);
+        try harness.attention.prefillRows(.{
+            .queries = try harness.uploadBf16(batch.queries),
+            .keys = try harness.uploadFp16(batch.gathered_k),
+            .values = try harness.uploadFp16(batch.gathered_v),
+            .selected = try harness.uploadI32(selected),
+            .out = out,
+            .rows = 16,
+            .past = 0,
+            .slots = slots,
+            .shapes = Shapes.real,
+        });
+        const rows_out = try allocator.alloc(f32, batch.queries.len);
+        defer allocator.free(rows_out);
+        try harness.downloadBf16(out, rows_out);
+        try reportError("prefill rows fp16 kv", rows_out, batch.out, 4.0e-3);
     }
 }
 
