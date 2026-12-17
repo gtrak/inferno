@@ -169,7 +169,7 @@ fn forward_chunk_by_chunk(
 ) -> (Vec<Vec<ForwardReport>>, Vec<Vec<f32>>) {
     let mut reports: Vec<Vec<ForwardReport>> = Vec::with_capacity(parts.len());
     let mut windows: Vec<Vec<f32>> = Vec::with_capacity(parts.len());
-    for (index, part) in parts.iter().enumerate() {
+    for part in parts {
         reports.push(forward_on_ranks(models, part));
         // **The head band is a rendezvous**: a layer split holds a quarter of
         // `lm_head` on every rank and the window is completed from the four
@@ -216,9 +216,7 @@ fn forward_streaming(
                         // tail's completed window is kept.
                         let mut window = vec![0f32; window_values];
                         lent.head_band(window_first, BAND, &mut window)
-                            .unwrap_or_else(|error| {
-                                panic!("chunk {} window: {error}", index + 1)
-                            });
+                            .unwrap_or_else(|error| panic!("chunk {} window: {error}", index + 1));
                         if rank == tail {
                             windows.push(window);
                         }

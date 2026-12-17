@@ -142,12 +142,7 @@ fn prompt(tokens: usize) -> Vec<u32> {
 /// a layer split holds a vocabulary band of `lm_head` on every rank, so the
 /// window is the four bands gathered and a single-threaded call would wait for
 /// ranks that are not coming.
-fn head_band_on_ranks(
-    models: &mut [LoadedModel],
-    first: u32,
-    band: u32,
-    vocab: usize,
-) -> Vec<f32> {
+fn head_band_on_ranks(models: &mut [LoadedModel], first: u32, band: u32, vocab: usize) -> Vec<f32> {
     assert_eq!(4, models.len());
 
     let windows: Vec<Vec<f32>> = std::thread::scope(|scope| {
