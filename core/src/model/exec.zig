@@ -207,6 +207,12 @@ pub fn layerFamilyRequested() error{LayerFamilyInvalid}!bool {
 pub const route_lags = [_]u32{ 1, 2, 4, 8, 16 };
 pub const route_windows = route_lags;
 pub const route_lag_max: u32 = 16;
+/// Union windows the **verify** question asks: `n` adjacent rows of one stream
+/// (`t .. t + n - 1`) and how many distinct experts their routes reference — the
+/// slabs a `k + 1 = n` row speculative verify reads. The rows are adjacent
+/// steps, which is what `history` holds, and the union includes the current
+/// route (unlike `route_windows`, which is the previous routes only).
+pub const route_union_windows = [_]u32{ 2, 3, 5 };
 /// The route comparison's bitset bound: one bit per expert id.
 const route_experts_max: u32 = 512;
 
@@ -233,6 +239,14 @@ pub const RouteStats = struct {
     window_hits: [route_windows.len]u32 = @splat(0),
     window_entries: [route_windows.len]u32 = @splat(0),
     union_slabs: [route_windows.len]u32 = @splat(0),
+    /// Per union window and layer: distinct expert ids over the current route
+    /// and the previous `n - 1`, summed over every decode step of the process.
+    /// Not reset per walk — the row it answers is a property of the stream, and
+    /// one decode step is one sample of it. Indexed
+    /// `union_index * fixtures.layers_max + layer`.
+    union_rows: [route_union_windows.len * fixtures.layers_max]u32 = @splat(0),
+    /// Decode steps a layer contributed to `union_rows`.
+    union_counts: [route_union_windows.len * fixtures.layers_max]u32 = @splat(0),
 };
 
 /// One layer's row of the readback timeline (`INFERNO_ROUTE_AUDIT=1`): what the
@@ -5884,6 +5898,7 @@ pub const Model = struct {
         assert(self.moe_selected.len >= @as(usize, tokens) * top_k);
         if (!stats.enabled or !stats.walk_active) return;
         if (tokens == 1) {
+            self.observeStepUnion(layer, top_k);
             self.observeStepRoute(layer, top_k);
         } else {
             assert(tokens > 1);
@@ -5934,6 +5949,32 @@ pub const Model = struct {
             @memcpy(target, source);
         }
         @memcpy(stats.history[base..][0..top_k], current);
+    }
+
+    /// The verify union of the current route with the previous `n - 1`, for
+    /// every union window `n`: how many distinct experts a `n`-row speculative
+    /// verify would read on this layer. `history` is read before the shift, so
+    /// age 0 is the previous step's route.
+    fn observeStepUnion(self: *Model, layer: u32, top_k: u32) void {
+        assert(layer < self.plan.layer_count);
+        assert(top_k > 0 and top_k <= route_experts_max);
+
+        const stats = &self.route_stats;
+        const current = self.moe_selected[0..top_k];
+        const base: usize = @as(usize, layer) * route_lag_max * top_k;
+        for (route_union_windows, 0..) |window, window_index| {
+            if (stats.history_available < window - 1) continue;
+            var seen: [route_experts_max / 32]u32 = @splat(0);
+            for (current) |expert| setRouteBit(&seen, expert);
+            for (0..window - 1) |age| {
+                const previous = stats.history[base + age * top_k ..][0..top_k];
+                for (previous) |expert| setRouteBit(&seen, expert);
+            }
+            const slot = window_index * fixtures.layers_max + layer;
+            assert(slot < stats.union_rows.len);
+            stats.union_rows[slot] += countRouteBits(&seen);
+            stats.union_counts[slot] += 1;
+        }
     }
 
     /// Queues this layer's route mark on the compute stream, ahead of the ids
@@ -6134,6 +6175,44 @@ pub const Model = struct {
             }
         }
         std.debug.print("\n", .{});
+    }
+
+    /// One table: per layer, the mean distinct expert count of the verify union
+    /// for each window `n` (`route_union_windows`), over every decode step this
+    /// model recorded. Printed once, when the model closes: it is a property of
+    /// the stream, not of one step, and the per-step rows already exist.
+    pub fn printRouteUnionFinal(self: *const Model) void {
+        assert(self.plan.layer_count > 0);
+        assert(self.route_stats.union_rows.len ==
+            self.route_stats.union_counts.len);
+
+        const stats = &self.route_stats;
+        if (!stats.enabled) return;
+        var any: u32 = 0;
+        for (stats.union_counts) |count| any += count;
+        if (any == 0) return;
+        std.debug.print(
+            "route union (rank={d}, mean distinct experts per verify union):\n",
+            .{self.rank},
+        );
+        for (0..self.plan.layer_count) |layer| {
+            std.debug.print("route union layer={d}", .{layer});
+            for (route_union_windows, 0..) |window, window_index| {
+                const slot = window_index * fixtures.layers_max + layer;
+                const count = stats.union_counts[slot];
+                if (count == 0) {
+                    std.debug.print(" U{d}:na", .{window});
+                } else {
+                    std.debug.print(" U{d}:{d:.2} ({d} steps)", .{
+                        window,
+                        @as(f64, @floatFromInt(stats.union_rows[slot])) /
+                            @as(f64, @floatFromInt(count)),
+                        count,
+                    });
+                }
+            }
+            std.debug.print("\n", .{});
+        }
     }
 
     /// One line: per window, how much of the current route the last `k` routes
