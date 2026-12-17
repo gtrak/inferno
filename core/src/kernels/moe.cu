@@ -2370,6 +2370,131 @@ moe_dense_f32_gemm_row(const float *__restrict__ a,
     c[column] = acc * scale;
 }
 
+// The **cooperative staged form** of the same one-row product.
+//
+// The per-column kernel above cannot leave the shape 512 columns give it: one
+// thread per output column is 16 warps on a 36-SM card, so its weight reads are
+// 16 independent dependent-load streams and nothing else is resident to hide a
+// DRAM trip. In the regime the engine runs in - the router weight evicted from
+// L2 by the layer's own ~118 MB of other reads - `tools/bench/router_row_shape`
+// measures that shape at **31.7 us for 2.62 MB = 83 GB/s**, matching the 34.4 us
+// the decode kernel audit records, and hoisting 32 chunks a lane instead of 16
+// does not move it (32.7 us): the trips are not what is exposed, the whole warp
+// is.
+//
+// So the block is widened without touching a column's accumulation: `staged_columns`
+// output columns per block, `staged_threads` threads streaming those columns'
+// weight rows for one k chunk into shared with `cp.async`, and **one thread per
+// column** accumulating the previous chunk. The accumulate is the kernel above's
+// own chain over the same bf16 words and the same f32 activation in the same
+// ascending `k`, one `acc += a[k] * w` at a time, so every column is
+// bit-identical (the engine's `the one-row exact GEMM is bit-identical to the
+// fused tile` compares the bytes at all four decode shapes).
+//
+// Measured on the same bench, same cold rotation: **9.41 us = 279.7 GB/s = 3.37x**
+// against the 31.7 us control. Two stages beat four (9.41 against 10.75) and eight
+// columns a block beat sixteen and thirty-two: the chain is 2,560 dependent FFMA
+// and the copy wants a chunk that costs about as long as it does.
+constexpr int staged_columns = 8;
+constexpr int staged_threads = 128;
+constexpr int staged_chunk = 512;
+constexpr int staged_stages = 2;
+// A row of `staged_chunk` bf16 is 1,024 B and 16-byte aligned; eight extra bf16 a
+// row keeps that alignment (1,040 B) and breaks the 32-way shared-memory bank
+// conflict the eight accumulate threads would otherwise take on `tile[c][k]`.
+constexpr int staged_pad = 8;
+constexpr int staged_row = staged_chunk + staged_pad;
+constexpr int staged_stage_octets = staged_columns * (staged_chunk / 8);
+constexpr int staged_octets_per_thread = staged_stage_octets / staged_threads;
+
+static_assert(staged_stage_octets % staged_threads == 0,
+              "whole 16 B copies per thread per stage");
+static_assert((staged_row * 2) % 16 == 0, "16-byte aligned shared rows");
+static_assert(staged_columns <= warp_size,
+              "the accumulate threads are one warp");
+
+// Issues one chunk's copies into `stage`. `column < n_cols && k < k_cols`
+// predicates the copy, so a dead column or a past-the-end octet moves nothing;
+// neither is ever read.
+__device__ __forceinline__ void dense_row_issue_stage(
+    __nv_bfloat16 tile[staged_stages][staged_columns][staged_row],
+    float activation[staged_stages][staged_chunk + 4],
+    const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b, int chunk,
+    int stage, int first_column, int n_cols, int k_cols, int tid) {
+    const int first_k = chunk * staged_chunk;
+    for (int index = 0; index < staged_octets_per_thread; ++index) {
+        const int linear = tid * staged_octets_per_thread + index;
+        const int column_in_block = linear / (staged_chunk / 8);
+        const int octet = linear % (staged_chunk / 8);
+        const int column = first_column + column_in_block;
+        const int k = first_k + octet * 8;
+        cp_async16_pred(&tile[stage][column_in_block][octet * 8],
+                        b + static_cast<int64_t>(column) * k_cols + k,
+                        column < n_cols && k < k_cols);
+    }
+    for (int index = tid; index < staged_chunk; index += staged_threads) {
+        const int k = first_k + index;
+        if (k < k_cols) {
+            cp_async4(&activation[stage][index], a + k);
+        }
+    }
+    cp_async_commit();
+}
+
+extern "C" __global__ void __launch_bounds__(staged_threads)
+moe_dense_f32_gemm_row_staged(const float *__restrict__ a,
+                              const __nv_bfloat16 *__restrict__ b, float scale,
+                              float *__restrict__ c, int n_cols, int k_cols) {
+    __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
+    __shared__ float activation[staged_stages][staged_chunk + 4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int first_column = static_cast<int>(blockIdx.x) * staged_columns;
+    const int chunks = (k_cols + staged_chunk - 1) / staged_chunk;
+
+    float acc = 0.0f;
+    if (chunks > 0) {
+        dense_row_issue_stage(tile, activation, a, b, 0, 0, first_column, n_cols,
+                              k_cols, tid);
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int stage = chunk % staged_stages;
+        if (chunk + 1 < chunks) {
+            dense_row_issue_stage(tile, activation, a, b, chunk + 1,
+                                  (chunk + 1) % staged_stages, first_column,
+                                  n_cols, k_cols, tid);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        if (tid < staged_columns && first_column + tid < n_cols) {
+            const __nv_bfloat16 *source = tile[stage][tid];
+            const float *values = activation[stage];
+            const int remaining = k_cols - chunk * staged_chunk;
+            const int last =
+                remaining < staged_chunk ? remaining : staged_chunk;
+            int j = 0;
+            // Unrolled so the shared loads of the next octets are issued while
+            // the chain above them runs: eight accumulate threads are the whole
+            // of this warp's hide.
+            #pragma unroll 8
+            for (; j + 8 <= last; j += 8) {
+                const uint4 packed =
+                    *reinterpret_cast<const uint4 *>(source + j);
+                acc = dense_row_accumulate(acc, packed, values + j);
+            }
+            for (; j < last; ++j) {
+                acc += values[j] * bf16_to_f32(source[j]);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < staged_columns && first_column + tid < n_cols) {
+        c[first_column + tid] = acc * scale;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 10. Setup kernels for the exact path: gather + convert + silu-mul.
 // ---------------------------------------------------------------------------
