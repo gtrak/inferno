@@ -161,6 +161,11 @@ pub const NormTensors = struct {
     x: cuda_driver.DevicePtr,
     weight: cuda_driver.DevicePtr,
     out: cuda_driver.DevicePtr,
+    /// Where `ew_rmsnorm_grouped` also writes the value rounded to bf16, when
+    /// the caller's next kernel reads that word instead of launching
+    /// `model_cast_f32_bf16` over `out` (`launchRmsnorm`'s fold). Zero writes
+    /// nothing; the bf16 form writes bf16 already and refuses a non-zero one.
+    out_bf16: cuda_driver.DevicePtr = 0,
 
     fn check(self: NormTensors) void {
         assert(self.x != 0);
@@ -1094,6 +1099,7 @@ pub fn launchRmsnorm(
     var x = tensors.x;
     var weight = tensors.weight;
     var out = tensors.out;
+    var out_bf16 = tensors.out_bf16;
     var rows: i32 = @intCast(shape.rows);
     var columns: i32 = @intCast(shape.columns);
     var group: i32 = @intCast(shape.group);
@@ -1102,12 +1108,13 @@ pub fn launchRmsnorm(
         @ptrCast(&x),
         @ptrCast(&weight),
         @ptrCast(&out),
+        @ptrCast(&out_bf16),
         @ptrCast(&rows),
         @ptrCast(&columns),
         @ptrCast(&group),
         @ptrCast(&variance_epsilon),
     };
-    assert(parameters.len == 7);
+    assert(parameters.len == 8);
 
     try kernels.rmsnorm.launch(
         .{ shape.blocks(), 1, 1 },
@@ -1129,6 +1136,9 @@ pub fn launchRmsnormBf16(
     tensors.check();
     shape.check();
     assert(epsilon > 0.0);
+    // The bf16 form writes bf16 already: a second bf16 destination is the f32
+    // form's fold and has no meaning here.
+    assert(tensors.out_bf16 == 0);
 
     var x = tensors.x;
     var weight = tensors.weight;
@@ -2902,14 +2912,24 @@ fn checkRmsnorm(
     const device_x = try harness.upload(f32, x);
     const device_weight = try harness.upload(f32, weight);
     const device_out = try harness.reserve(f32, elements);
+    // The bf16 word the norm also writes is the word `model_cast_f32_bf16`
+    // would round `out` to, element for element (`quant.f32_to_bf16`).
+    const device_out_bf16 = try harness.reserve(u16, elements);
     const tensors = NormTensors{
         .x = device_x,
         .weight = device_weight,
         .out = device_out,
+        .out_bf16 = device_out_bf16,
     };
     try launchRmsnorm(&harness.kernels, harness.stream.handle, tensors, shape, epsilon);
     try harness.download(f32, device_out, actual);
     try expectWithin(label, compare(expected, actual), value_tolerance);
+    const actual_bf16 = try allocator.alloc(u16, elements);
+    defer allocator.free(actual_bf16);
+    try harness.download(u16, device_out_bf16, actual_bf16);
+    for (actual, actual_bf16) |value, bits| {
+        try std.testing.expectEqual(quant.f32_to_bf16(value), bits);
+    }
     try harness.reset();
 }
 

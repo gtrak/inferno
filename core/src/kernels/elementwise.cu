@@ -244,11 +244,18 @@ __device__ __forceinline__ void ew_block_argmax(float value, int index,
 //
 // This is `ops.rmsnorm` with `group_size` set: the HC stream normalises each
 // 2560-dim group of the 10240-dim vector, and the weight is full width.
+// `out_bf16` is the same value rounded to bf16, when the caller's next kernel
+// reads that word instead of launching `model_cast_f32_bf16` over `out`: the
+// indexed attention's q and k norms feed `rope_apply_rotary` through a cast of
+// their own, and the bf16 word of an f32 value it already holds in a register is
+// the word the cast kernel writes (`__float2bfloat16_rn`, round to nearest
+// even). Null writes nothing.
 extern "C" __global__ void __launch_bounds__(ew_threads)
 ew_rmsnorm_grouped(const float *__restrict__ x,
                    const float *__restrict__ weight,
-                   float *__restrict__ out, int rows, int columns, int group,
-                   float eps) {
+                   float *__restrict__ out,
+                   __nv_bfloat16 *__restrict__ out_bf16, int rows, int columns,
+                   int group, float eps) {
     extern __shared__ float shared[];
     assert(group > 0);
     assert(columns % group == 0);
@@ -272,7 +279,11 @@ ew_rmsnorm_grouped(const float *__restrict__ x,
     const float scale = 1.0f / sqrtf(mean + eps);
     for (int i = static_cast<int>(threadIdx.x); i < group; i += ew_threads) {
         const long index = start + i;
-        out[index] = x[index] * scale * (1.0f + weight[weight_start + i]);
+        const float value = x[index] * scale * (1.0f + weight[weight_start + i]);
+        out[index] = value;
+        if (out_bf16 != nullptr) {
+            out_bf16[index] = __float2bfloat16_rn(value);
+        }
     }
 }
 
