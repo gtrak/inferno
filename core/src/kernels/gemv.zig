@@ -142,6 +142,13 @@ const max_decode_batch: u32 = 32;
 /// Contracted elements per NVFP4 block scale.
 const nvfp4_block_elems: u32 = 16;
 
+/// Elements one lane of the f32 NVFP4 GEMV streams per iteration
+/// (`nvfp4_unit_elems` in `kernels/gemv.cu`), and the float stride the grouped
+/// decode form stages them at in shared memory (`nvfp4_stage_stride`). The
+/// padding is what keeps the eight lanes of a row on eight different banks.
+const nvfp4UnitElems: u32 = 32;
+const nvfp4StageStride: u32 = 36;
+
 /// Side of the FP8 blockwise inverse-scale tile.
 const fp8_scale_tile: u32 = 128;
 
@@ -804,12 +811,18 @@ pub fn launchGemvNvfp4F32SplitRows(
 /// launches of n=640 against 182.9 GB/s for one of n=6400, paired in one
 /// process on cold copies).
 ///
-/// The arithmetic does not move: the kernel runs `gemv_nvfp4_f32_block` with the
-/// same warps and `blockIdx.x`, so each group's output is `gemv_nvfp4_f32_split`'s
+/// The arithmetic does not move: the kernel runs `gemv_nvfp4_f32_rows_block` with
+/// the same warps and `blockIdx.x`, so each group's output is `gemv_nvfp4_f32_split`'s
 /// word for the same operands (`the grouped f32 nvfp4 gemv is bit-identical to
 /// one launch per expert`). What the caller owns is every address: `groups` is
 /// a host-built `F32Group` table, one record per expert, and the pointers in it
 /// must be valid for the whole projection's grid.
+///
+/// Two launch parameters are the kernel's, not a tuning choice of the caller:
+/// the full-width block (32 rows) and the per-group activation stage it needs in
+/// dynamic shared memory, `(k / 32) * 36` floats. The kernel reads `k` only, so
+/// `nvfp4StageBytes(k)` and the kernel's own index arithmetic cannot disagree;
+/// a launch that under-declares it is an out-of-bounds write.
 pub fn launchGemvNvfp4F32SplitGrouped(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -839,12 +852,28 @@ pub fn launchGemvNvfp4F32SplitGrouped(
     assert(parameters.len == 3);
 
     try kernels.nvfp4_f32_split_grouped.launch(
-        .{ gridRows(n, split_rows_per_block), group_count, 1 },
-        .{ split_block_threads, 1, 1 },
-        0,
+        .{ gridRows(n, rows_per_block), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageBytes(k),
         stream.handle,
         parameters[0..],
     );
+}
+
+/// Dynamic shared bytes `gemv_nvfp4_f32_split_grouped` stages one group's
+/// activation row in: `(k / 32)` units at `nvfp4StageStride` floats each.
+///
+/// The stride is the kernel's (`nvfp4_stage_stride`): 32 plus 4 of padding, so
+/// the eight lanes of a row land on eight different banks. It is not free to
+/// shrink - a 32-float stride measured 167.2 GB/s against 329.1.
+pub fn nvfp4StageBytes(k: u32) u32 {
+    assert(k > 0);
+    assert(k % nvfp4UnitElems == 0);
+    const floats: u32 = (k / nvfp4UnitElems) * nvfp4StageStride;
+    const bytes: u64 = @as(u64, floats) * f32_bytes;
+    assert(bytes > 0);
+    assert(bytes <= std.math.maxInt(u32));
+    return @intCast(bytes);
 }
 
 /// Launches `gemv_nvfp4_f32_split_rows_tiled`: the same product with the weight
