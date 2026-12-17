@@ -385,3 +385,19 @@ our ledgers). Its verdict and the corrections it found:
   moe_convert_f32_rows 0.067, cast 0.064.
 - Swing priced: shared gate/up+silu fusion ≤ 0.24 ms/token — below rule 44's ~0.28 ms bar →
   not landed. The kernel-audit instrument now labels a host/fetch-paced forward (guard added).
+
+## 17:50 — W3-B merged (`6739fec`, `96518fd`+`6c44db3`): fused decode router pair (GEMM + top-10 in one launch) — wall 22.659 ms/token = 44.13 t/s
+
+- `moe_router_row_topk` (`moe.cu`): one launch = the staged one-row logits GEMM (2.62 MB) + a
+  one-warp top-10 (16 candidates a lane in registers, selection on the rank key
+  `prob_bits<<32 | (0xFFFF-expert)`, the reference-ordered 512-add sum and normalize-before-select
+  unchanged); blocks write 8 columns, threadfence + counter, last block selects over the 2 KB of
+  L2-resident logits (`__ldcg`). Top-k 6.52 → **4.21 µs**.
+- Coalesced staged-copy mapping (consecutive threads → consecutive octets of one weight row):
+  9.19 → 8.87 µs; 12-shape sweep flat 8.7–9.4 µs (shape is not the limiter). New
+  `Model.router_arrived` page, `loadedRouterRowTopk`, `tokens == 1 && plain-bf16` branch only.
+  New bench `router_pair_shape.cu` + bit-identity test.
+- Fused launch 12.77 µs vs the 15.7 µs pair → **−0.133 ms/token delivered** (22.792 → **22.659
+  ms/token = 44.13 t/s**). Audit event-pair correction: ~2.3 µs per launch → the pair's true
+  device time was 0.755 ms/token, not 0.98.
+- Gates: prefill digest `0fbd2d6b82aea526` ×2, 64-step decode ids identical, lane-gate.
