@@ -1494,14 +1494,24 @@ pub const SplitRanges = enum {
 /// is the last layer, or the walk loads a layer twice (double VRAM) or not at all
 /// (a forward reading unbound bytes).
 pub const balanced_ranges = [rank_count]LayerRange{
-    // 13/13/10/12 since 2026-12-16 13:49: after the night's kernel cuts and the
-    // hyper two-term default (which costs rank 0, the owner of layers 0..11,
-    // most) the 14-layer band made rank 0 the max rank again; 13/13/10/12
-    // measured 3,982.045 ms = 4,115 t/s against 4,038.471 ms = 4,057 t/s
-    // (`tools/longwall.sh split13-26-36`, 6 + 12, load 2.41, p10 3,978.671 /
-    // p90 3,985.538; per-rank compute 2,789.0 / 2,794.6 / 2,345.2 / 2,588.6).
-    .{ .first = 0, .count = 13 }, // layers 0..12, 3 indexed
-    .{ .first = 13, .count = 13 }, // layers 13..25, 3 indexed
+    // 14/12/10/12 (14,26,36) — the 16k-wall optimum at walk 2,048 since
+    // 2026-12-17 03:55, after the split was put to the long-prompt curve:
+    // 13/13/10/12 (the 2026-12-16 13:49 flip) put 13 layers = 6,656 tier
+    // slabs on rank 1, whose 3,904-slab pool could not hold the working set
+    // at deep context: rank 1's cold PCIe moves ran 1,096 slabs (3.1 GB) at
+    // 16k context to 5,420 slabs (15.0 GB, miss 139 % of the pool) at 229k,
+    // while ranks 2/3 stayed flat (~300 slabs) — the curve fell 3,178 t/s
+    // (131k) to 1,975 (229k). With 12 layers on rank 1 (6,144 slabs) the
+    // curve is flat: 3,404 t/s at 16k to 3,200 at 229k (`--scenario curve
+    // --prompt-tokens 232448`, 6 samples, /tmp/curve-232k-split14.log; the
+    // 13/13/10/12 run /tmp/curve-232k-overnight.log is the cliff). The 16k
+    // chunk wall pays 65 ms for it: `tools/longwall.sh q-split14` (6 + 12,
+    // load 1.14) 3,690.037 ms = 4,440 t/s vs 3,625.008 ms = 4,520 for
+    // 13/13/10/12 (`q-final`); per-rank compute 2,743.7 / 2,510.2 / 2,300.8
+    // / 2,528.3 (max = rank 0). 13/13/10/12 stays reachable by
+    // `INFERNO_SPLIT_RANGES=13,26,36` for the short-chunk wall.
+    .{ .first = 0, .count = 14 }, // layers 0..13, 3 indexed
+    .{ .first = 14, .count = 12 }, // layers 14..25, 3 indexed
     .{ .first = 26, .count = 10 }, // layers 26..35, 3 indexed
     .{ .first = 36, .count = 12 }, // layers 36..47, 3 indexed, carries the head
 };
@@ -3179,8 +3189,8 @@ test "both layer tables tile every layer and every expert" {
             // 14/12/10/12, the measured table at walk 2,048: the fourteen narrow
             // early layers on rank 0, the rest split 12/10/12, three indexed
             // layers each.
-            try std.testing.expectEqual(@as(u32, 13), table[0].count);
-            try std.testing.expectEqual(@as(u32, 13), table[1].count);
+            try std.testing.expectEqual(@as(u32, 14), table[0].count);
+            try std.testing.expectEqual(@as(u32, 12), table[1].count);
             try std.testing.expectEqual(@as(u32, 10), table[2].count);
             try std.testing.expectEqual(@as(u32, 12), table[3].count);
             try std.testing.expectEqual(@as(u32, 3), table[0].countOf(.indexed_attention));
