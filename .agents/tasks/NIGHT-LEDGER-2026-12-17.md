@@ -331,3 +331,20 @@ our ledgers). Its verdict and the corrections it found:
   21.534→22.792 = 1.26 ms/token).
 - From the campaign baseline (2,080.218 ms = 32.503 ms/token = 30.77 t/s): **−9.71 ms/token
   (−29.9 %), +42.6 % t/s**.
+
+## 16:00 — KV-dtype arm merged (`c86a2e1`, `58e3d02`+`f6011d2`): fp16 KV is NOT an improvement — stay bf16
+
+- Env-gated `INFERNO_KV_FP16=on` (default off) stores the KV cache + staging rows + key rope +
+  the f32→16-bit cast + all four attention kernels that read the cache (templated `_f16` bodies;
+  query and attention output stay bf16; indexer key cache stays bf16). `attn_prefill_rows` stays
+  at 2 CTAs/SM (106 → 112 regs, same 49,792 B smem).
+- **KLD (4-chunk T=512 probe, 1,020 rows): control (bf16) 0.07327** (reproduces the recorded
+  control probe exactly) → **fp16 0.07413 = +0.00086 worse** (1.2 % rel; same top-1 94.12 → 95.00 %,
+  mean |dlogp| slightly better — lands on the NVFP4 router discontinuity, read as "no improvement";
+  the +0.00086 is the entire T=66 margin). 100-chunk runs not spent (the condition was "if it
+  improves").
+- **No inf/nan** in 4 chunks × 16 forwards × 48 layers (finiteness reduction refuses otherwise);
+  range boundary pinned by unit test (65,504 finite, 65,520 → inf); magnitudes far from the ceiling.
+- **Speed neutral**: control 1,622.688 ms vs arm 1,604.326 ms, control 1.57 % above the recorded
+  baseline — read as noise (same bytes, same launch count).
+- Verdict: **stay bf16**; arm stays env-gated default off.
