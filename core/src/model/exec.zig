@@ -2272,6 +2272,13 @@ pub const Model = struct {
     /// cleared at the top of every loaded forward so a stale pair cannot be read
     /// as this forward's.
     head_pair: ?HeadBandPair = null,
+    /// The window of `stream_bf16` rows the last forward published to every
+    /// stage's band head: `head_window_first` is its first row and
+    /// `head_window_rows` its count (zero before the first forward). A
+    /// `rerunHeadBand` outside it would read rows the peers never received, so it
+    /// is refused rather than answered from stale bytes.
+    head_window_first: u32 = 0,
+    head_window_rows: u32 = 0,
     /// Whether this forward was asked to leave the **whole** logits row in
     /// `state.logits`, which a banded head can only do by gathering the peers'
     /// bands (`forwardHeadBandSplit`). Set per forward by `loaded.zig`'s
@@ -5270,6 +5277,16 @@ pub const Model = struct {
             };
             assert(head.rows == rows);
             assert(head.first == loaded.head_first);
+            // Only the window the last forward published is on every stage: a
+            // band over rows the peers never received would gather their stale
+            // bytes into a plausible-looking row.
+            if (self.head_window_rows == 0 or first < self.head_window_first or
+                first + band > self.head_window_first + self.head_window_rows)
+            {
+                return error.HeadWindowNotPublished;
+            } else {
+                assert(self.head_window_rows > 0);
+            }
             try head.gather(head.user, &target, band, self.config.vocab_size);
         } else {
             assert(loaded.headIsWhole());
@@ -5358,7 +5375,11 @@ pub const Model = struct {
             );
         }
 
-        // The band head: the whole-head kernel over this rank's rows.
+        // The band head: the whole-head kernel over this rank's rows. From here
+        // the window's rows are in every stage's `stream_bf16`, which is what
+        // `rerunHeadBand` is allowed to re-read.
+        self.head_window_first = first_row;
+        self.head_window_rows = window;
         try self.forwardHeadBand(loaded, first_row, window, vocab, head.first);
 
         // The full row, when the caller asked for it: the peers' bands

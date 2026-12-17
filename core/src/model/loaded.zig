@@ -13654,6 +13654,13 @@ pub export fn inferno_model_forward_loaded(
 /// teacher-forced caller over 512 ids therefore runs **one** forward instead of
 /// eight, which is the whole cost of a KLD check — and it changes no VRAM and
 /// no arithmetic per row (`host/tests/real_head_bands.rs` holds that by byte).
+///
+/// **A layer split makes this call a four-rank rendezvous.** The head's rows are
+/// a vocabulary band on each rank there, so the full row is the four bands
+/// gathered (`exec.zig`'s `forwardHeadBandSplit` with `gather_logits`) and every
+/// stage has to make the call: a rank that asked alone would wait at the head
+/// cluster's barrier and fail with the barrier's timeout. Every rank answers the
+/// same row, because every rank gathers the same four bands.
 pub export fn inferno_model_forward_logits_loaded(
     model: ?*Model,
     ids: ?[*]const u32,
@@ -13775,6 +13782,13 @@ pub export fn inferno_model_prefill_limits_loaded(
 /// can band one forward two ways and compare the bytes
 /// (`host/tests/real_head_bands.rs`). The window is the arena's own
 /// `logits_rows`, so `band` may not exceed `PrefillLimits.chunk_tokens`.
+///
+/// **A layer split makes this a four-rank rendezvous**, and only over the
+/// window the last forward published: every rank holds a vocabulary band of
+/// `lm_head` and re-reads its band over the rows its `stream_bf16` carries,
+/// which the forward filled with the tail's window (`forwardHeadBandSplit`). A
+/// rank that asked alone, or for rows outside that window, is refused by the
+/// barrier's timeout or by `rerunHeadBand`'s window check.
 pub export fn inferno_model_head_band_loaded(
     model: ?*Model,
     first: u32,
