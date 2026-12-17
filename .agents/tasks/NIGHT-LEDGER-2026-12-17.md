@@ -490,3 +490,26 @@ our ledgers). Its verdict and the corrections it found:
 - Recommendation: **arm only, default stays off** — an arithmetic change whose only measurable
   quality delta is adverse in a regime the gate condition cannot see. Gates: `test-attn-ew` 53/53
   both arms, digest `0fbd2d6b82aea526` ×2 with/without the arm, lane-gate fast.
+
+## 21:50 — W5-HEAD merged (`7811161`, `d3626f4`+`06006b1`+`f40f170`+`b2e532d`): vocab-band `lm_head` on four ranks — decode 22.160 → **21.012 ms/token (47.59 t/s)**, −1.148 ms/token (−5.18 %)
+
+- `shard.zig`: `effectiveSharding` keeps the row split for `lm_head` under `.layer_split` (the one
+  device tensor a layer split stops keeping whole on its owner); `walkGlobal` emits it on every rank;
+  62,080 rows per rank = 159 MB each (was 636.7 MB on rank 3).
+- `exec.zig` `forwardHeadBandSplit`: every rank runs it once per forward — tail syncs after its
+  mixer's cast → barrier → interior stages pull the tail's window rows of `stream_bf16` (5,120 B
+  for decode) → each rank runs `forwardHeadBand` over its band → band argmax (staged) → barrier →
+  `reduceHeadBandPairs` under `ew_outranks`' order (global vocab ids so cross-band ties go to the
+  lower id); `gather` gives the whole row via the TP path's `gatherHead`; `rerunHeadBand` refuses
+  an unpublished window.
+- Validation: 64-step decode ids identical (65-id diff empty); digest `0fbd2d6b82aea526` ×2;
+  `real_layer_split` 66×248,320 window byte-identical to the replica; `real_stream_chunks`
+  updated/passing; pool total 18,901 → 18,902 slabs (per-rank 4,582–4,825); 0 cold fetches.
+- Wall (paired, same command): before 1,418.243 ms = 22.160 ms/token = 45.13 t/s → **after
+  1,344.786 ms = 21.012 ms/token = 47.59 t/s** = **−1.148 ms/token (−5.18 %)** (final tree 21.040).
+  Combined arm on merged main (with W4-B) was voided on load jitter (6.14→5.30) — per-rank lines
+  all ~20.87 ms/token (the stages are now nearly equal: each includes its band head).
+- Note: the head phase is now a **four-rank rendezvous** (`forward_logits_loaded`, `head_band`,
+  `openSequence(logits)` must be called on all four ranks with the same request). Residual head
+  exchange ~0.1 ms (two host barriers, D2H pairs, host reduce) could go device-side; the head term
+  is now 0.34 ms/token (was 1.37).
