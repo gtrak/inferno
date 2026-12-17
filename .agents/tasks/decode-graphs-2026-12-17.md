@@ -65,13 +65,19 @@ exposed. It is not.
 gemv-group copies per layer (42 on rank 0, direct `copy_h_to_d`, no barrier) — the step's whole
 GPU-op population is ~531 per rank (475 launches + 42 group copies + 14 route D2H).
 
-## 2. Where the host term is exposed
+## 2. How much of the host term is exposed
 
-The route readback is the last thing queued on the stream before the host waits
-(`moeBlockRouted`: router GEMM → topk → `markRoute` → `downloadRawAt`). When that copy lands the
-queue is **empty**: everything the layer had queued ahead of it has executed. The device then
-idles while the host wakes and issues what follows. The `moe work` lap in the layer-cost footer
-is exactly that window (`moe_ms − route_ms`, measured warm):
+The device is **busy essentially the whole layer**: the per-layer family device sum on rank 0
+(`gdn_ms 0.22 + hyper_read 0.09 + routed 0.10 + shared 0.03 + router 0.02 + hyper_write 0.01`
+= 0.47 ms for a GDN layer) matches the layer wall (0.46–0.48 ms), even after the ~0.6–1.5 µs
+per launch the event pair adds. So there is **no large device idle** inside the 481 µs layer —
+which is the fact the rest of this section turns on.
+
+The one place the queue *is* empty is the instant the route readback lands. `moeBlockRouted`
+issues the ids copy as the last thing on the stream (router GEMM → topk → `markRoute` →
+`downloadRawAt`), so when `cuStreamSynchronize` returns the device has executed everything
+queued ahead of the copy. The `moe work` lap in the layer-cost footer is that window
+(`moe_ms − route_ms`, measured warm):
 
 | rank | moe lap | of which route readback | **`moe work`** | per layer |
 |---:|---:|---:|---:|---:|
@@ -80,18 +86,21 @@ is exactly that window (`moe_ms − route_ms`, measured warm):
 | 2 | 3.08 | 2.56 | 0.52 | 52 µs |
 | 3 | 3.83 | 3.21 | 0.62 | 52 µs |
 
-So the per-layer exposed window is **52–56 µs**: device idle ≤ the whole lap, and K2's bracket
-reconciliation on the predecessor tree put the idle at +24.8 µs (shared gate/up) + 17 µs (shared
-down) = **~42 µs/layer** (0.64 ms on rank 0's 14 layers; its "0.85 ms" headline also carried
-~0.21 ms of event-pair artifact). Scaled to 48 layers: **the exposed host gap is 2.0–2.7
-ms/token**, not 0.85 — K2's 0.85 was one rank of four.
+That 52–56 µs is *host* work (10 launches ≈ 17 µs of `cuLaunchKernel` + `planRoutedPairs`,
+`provider.prepare`, 30 `F32Group` records, 3 copy descriptors). **It is not 52 µs of device
+idle**: §7's arm proved it — the shared expert is already the first launch after the readback
+and its ~30 µs of device work covers the rest of the host's bookkeeping. What actually leaks is
+the host's *wake plus pre-launch* work before the shared gate/up kernel starts, which K2
+measured directly from the bracket excess: **+24.8 µs** on the shared gate/up and **+17 µs** on
+the shared down, per layer, on the predecessor tree.
 
-Inside that 52–56 µs lap the launch calls are **9 × 1,716 ns = 15 µs** (shared expert 3, routed
-3 gemvs + `moe_silu_mul` + `model_moe_combine`, and the 3 group-table copies). The other
-**~37–41 µs/layer is host bookkeeping**, not submission: `planRoutedPairs` (two passes over 512
-expert counts + the placement pass), `provider.prepare` (the tier's slab resolution per expert),
-30 `F32Group` records built into the pinned ring, 3 copy descriptors. **No graph removes that
-work** — the graph can only be issued after the args exist.
+So the exposed host term is **~10–25 µs/layer = 0.5–1.2 ms/token** (K2's 0.85 ms on rank 0 =
+0.64 ms real + 0.21 ms event-pair artifact, scaled to 48 layers = 2.2 ms is the *upper* end and
+already includes a second bracket excess that the warm layer-cost data does not show). Of that,
+**launch issue is 1–2 launches per layer ≈ 2–4 µs/layer ≈ 0.1–0.2 ms/token**: the rest is
+`cuStreamSynchronize` wake latency plus `planRoutedPairs` + `provider.prepare` running with the
+device empty, and **no graph removes that work** — a graph can only be issued after the args it
+reads exist.
 
 ## 3. Pricing a decode graph
 
@@ -104,10 +113,10 @@ What the graph surface measures (`core/src/hw/graph.zig`, 1,661-node population)
 | capture | 410 µs for the 1,661-node region, instantiate 1.04 µs/node |
 | refused inside a capture | any host synchronise or synchronous copy (`capture_unsupported`) |
 
-**A per-token capture loses by construction.** Capture 410 µs + instantiate 1.04 µs × N + 145 µs
-first launch: on rank 0's 475 nodes that is **1.05 ms/token/rank ≈ 4.2 ms/token over the four
-ranks**, against a ceiling of 2.0–2.7 ms/token of exposed host. Per-layer regions are worse:
-capture is dominated by its fixed part (410 µs × 14 regions), instantiate alone 0.45 ms.
+**A per-token capture loses by construction.** Capture 410 µs + instantiate 1.04 µs × N +
+145 µs first launch: on rank 0's 475 nodes that is **1.05 ms/token/rank ≈ 4.2 ms/token over the
+four ranks**, against a ceiling of 0.5–1.2 ms/token of exposed host. Per-layer regions are
+worse: capture is dominated by its fixed part (410 µs × 14 regions), instantiate alone 0.45 ms.
 
 **A one-capture-replayed-across-tokens graph needs token-invariant node args.** The decode step
 is split into 14–21 regions per rank by its 75 host barriers, and the args that change per token
@@ -125,60 +134,63 @@ are:
 
 **What is genuinely token-invariant** (verified by reading the launch arguments): the GDN decode
 block — 12 launches (`model_cast_f32_bf16`, `gemv_q8_rows` ×3, `gemv_bf16_rows`,
-`moe_convert_f32_rows` ×3, `gdn_conv`, `model_gdn_prepare`, `model_gdn_decay`, `gdn_decode`,
-**none of them takes `past`**; the conv/recurrent state is a device buffer), both
+`moe_convert_f32_rows` ×3, `gdn_conv`, `model_gdn_prepare`, `model_gdn_decay`, `gdn_decode`;
+**none of them takes `past`** — the conv/recurrent state is a device buffer), both
 hyper-connection reads (3 launches each), `model_inject`, the shared expert (3), the combine (1),
 the router GEMM + topk (2).
 
 So the smallest expressible graph is **one persistent graph per layer over the post-readback
 region** — shared expert (3) + 3 group copies + 3 gemvs + silu + combine + inject + next layer's
-hyper (3) + GDN (12) + inject + hyper (3) + router (2) ≈ **31 nodes**, replayed at ~2–3 µs with
-the group tables re-uploaded by the region's own copy nodes:
+hyper (3) + GDN (12) + inject + hyper (3) + router (2) ≈ **31 nodes** — or the same stretch
+captured from the router's end through the next readback for the token-invariant part. What it
+buys:
 
-| term, per layer | today | with the per-layer graph |
+| term, per layer | today | with the persistent per-layer graph |
 |---|---:|---:|
-| post-readback launch calls | 15 µs | ~0 (one replay ~3 µs) |
-| 3 group copies | 3 × 1.7 µs eager | 3 × 1.55 µs inside the graph |
-| `planRoutedPairs` + `prepare` + records | 41 µs | **41 µs — unchanged** |
-| **exposed window** | 52–56 µs | ~44–48 µs |
+| the launches **inside the exposed window** (before the shared gate/up starts) | 1–2 × 1.7 µs | ~0 |
+| the 10 launches' issue in the `moe work` lap | 17 µs | ~0 (hidden anyway) |
+| 3 group copies inside the region | 3 × 1.7 µs eager | 3 × 1.55 µs in the graph |
+| `planRoutedPairs` + `prepare` + the 30 records | 41 µs | **41 µs — unchanged** |
+| `cuStreamSynchronize` wake | ~10 µs | **unchanged** |
 
-**Net: ~10–12 µs/layer = 0.48–0.58 ms/token as a ceiling**, before the indexed layers (whose
-`past` needs a param update per node or a device-side position buffer) are handled at all. Per
-AGENTS rule 44 that is a ~3 % hill-climb on the gap to the bar, not a swing — and a large build
-(per-layer capture boundaries through `forwardLayer`, per-node `cuGraphExecKernelNodeSetParams`
-for the indexed layers, invalidation on any state re-reservation).
+**Net: ~0.1–0.2 ms/token** (the launch calls that sit in the exposed wake+plan window), before
+the 3 indexed layers (whose `past` needs a per-node `cuGraphExecKernelNodeSetParams` or a
+device-side position buffer) are handled at all. Per AGENTS rule 44 that is a ~1 % hill-climb on
+the gap to the bar, against a large build (per-layer capture boundaries through `forwardLayer`,
+per-node param updates, invalidation on any state re-reservation).
 
-**Not built:** no graph path clears the ≥0.5 ms/token bar with margin on the step as it is.
+**Not built: no graph path clears the ≥0.5 ms/token bar on the step as it is.**
 
-## 4. What the same measurement does point at (priced, not a graph)
+## 4. What the measurements do point at (priced, not built)
 
-The exposed 2.0–2.7 ms/token is **created by the per-layer readback draining the host's lead to
-zero**, 48 times a token. Before the readback the host is ~280 µs ahead (the sync wait); the
-copy lands only after that lead is spent, and the queue is empty. Two consequences:
+The exposed 0.5–1.2 ms/token is created by **48 per-layer host synchronises that drain the
+host's lead to zero**, and it is 80–90 % `cuStreamSynchronize` wake + `planRoutedPairs` +
+`provider.prepare` — not `cuLaunchKernel`. Two consequences:
 
-1. **The shared expert does not need the route.** It is launched *after* the readback only so the
-   ids copy is not queued behind it (I-060's fetch-start argument). Splitting the readback into
-   *issue the copy → queue the shared expert → wait for the ids* keeps the copy first (the fetch
-   still starts at the earliest instant) and gives the device 27 µs/layer of shared-expert work
-   (`shared_ms` 0.38 ms / 14 layers) to execute while the host's 41 µs of route bookkeeping runs.
-   Predicted **~27 µs/layer = ~1.3 ms/token** (24.92 → ~23.6 ms/token), decode-only
-   (`tokens == 1`), no arithmetic change.
-2. **D1 (device-side route consumption)** was stopped on a *wait* argument ("the GPU never waits
-   on the host's readback"). The wait is hidden; the **drain after it is not**, and D1 removes
-   both the drain and the 41 µs/layer of host route planning, and is also what makes a
-   whole-step persistent graph expressible. Its price is the 2.0–2.7 ms/token above, not 0.
+1. **D1 (device-side route consumption) was stopped on a *wait* argument** ("the GPU never waits
+   on the host's readback round trip, so removing it cannot move the wall" —
+   `decode-route-audit-2026-12-17.md`). The wait is hidden, and the drain behind it is
+   **≤ 0.5–1.2 ms/token** — smaller than the 2.0–2.7 ms/token the `moe work` lap first suggested
+   (the cause of that over-read is §7). D1's price is therefore **≤ 1.2 ms/token**, not
+   2.0–2.7, and it is also the only thing that makes a whole-step persistent graph expressible.
+2. **The remaining host term that is not launch issue is `planRoutedPairs` + `provider.prepare`
+   (52–56 µs/layer including the launches)**, and it is hidden behind the device except for the
+   wake window. Cutting it (a device-side schedule kernel, D1's first half) buys the 0.5–1.2 ms
+   at most.
 
 ## 5. Caveats
 
 * `INFERNO_LAYER_COST` / `INFERNO_LAYER_FAMILY` runs are **attribution only**: the family arm
-  brackets every launch with an event pair (+~1.5–2 µs measured per launch) and prints ~50 lines
+  brackets every launch with an event pair (+~0.6–2 µs measured per launch) and prints ~50 lines
   per step. Their burst walls (414 ms / 16 steps = 25.9 ms/token) must not be quoted; the launch
   counts and the per-layer laps are.
 * `INFERNO_KERNEL_AUDIT_HOST` adds two timer reads and a linear name scan per launch, so its
-  1,716 ns/launch is an upper bound on the bare driver call; the graphite-era 1,687 ns and the
+  1,716 ns/launch is an upper bound on the bare driver call; the graph-era 1,687 ns and the
   `graph.zig` test agree with it within 2 %.
-* The launch counts are from one warm forward per rank (all four ranks, `dropped=0`); the cold
-  step differs by +3 per rank.
+* Launch counts are one warm forward per rank (all four ranks, `dropped=0`); a cold step is
+  +3 launches per rank.
+* The exposed-host split in §2 rests on K2's bracket excesses (predecessor tree) plus the null
+  arm in §7; it is a 0.5–1.2 ms/token *bound*, not a single instrument's dial.
 
 ## 6. Commands
 
@@ -190,5 +202,31 @@ tools/gpu-lock.sh env INFERNO_MODEL_DIR=~/models/qwen38-flash-next-nvfp4 INFERNO
 … INFERNO_KERNEL_AUDIT_HOST=1 INFERNO_KERNEL_AUDIT_SKIP=40 … --steps 16 --samples 6 --warmup 1
 … INFERNO_LAYER_COST=1 INFERNO_LAYER_FAMILY=1 INFERNO_LAYER_COST_SKIP=40 … --steps 16 --samples 6 --warmup 1
 ```
-(Two `python3 -c` style sum checks over the family tables are not needed: the family footers
-print the per-rank device sums and the launch counts directly.)
+
+## 7. The arm that refuted the first reading (built, measured, reverted)
+
+The first reading of §2 was that the whole 52–56 µs `moe work` lap was device idle (the queue is
+empty when the readback lands), worth **2.0–2.7 ms/token**. The arm: on the `.slab` decode step,
+split the readback into *issue the ids copy → queue the shared expert → wait for the ids*
+(`staging.beginDownload`/`endDownload`, `State.beginReadback`/`finishReadback`, `moeRoutedSlab`
+told not to launch the shared expert twice). The shared expert does not read the route, and
+queueing it between the copy and the wait keeps I-060's property (the copy is still the first
+thing on the stream, so the ids land at the earliest instant and `prepare`'s fetch still starts
+then) while giving the device 30 µs of its own work during the host's route planning.
+
+| | burst median (64 steps) | ms/token |
+|---|---:|---:|
+| control `6e75c56` | 1,594.856 ms (p10 1,593.646 / p90 1,604.616) | 24.920 |
+| **arm: shared expert inside the readback** | **1,597.558 ms** (p10 1,596.740 / p90 1,601.145) | **24.962** (+0.17 %, inside noise) |
+
+Predicted −1.3 ms/token; measured +0.04 ms/token (the 65 appended ids were identical on all
+seven samples of the arm, and every step was finite — the new ordering ran the same arithmetic).
+The
+prediction was wrong and the reading with it: **the shared expert is already the first launch
+after the readback**, so its 30 µs of device work already covers `planRoutedPairs` +
+`provider.prepare` + the group records in the current order. Only the host's wake and pre-launch
+work before that kernel leaks, which is what pins the exposed term at 0.5–1.2 ms/token in §2
+and the graph's ceiling at ~0.1–0.2 ms/token in §3.
+
+The arm was reverted (`git checkout` of `core/src/hw/staging.zig`, `core/src/model/state.zig`,
+`core/src/model/exec.zig`); the tree is `6e75c56` + this note.
