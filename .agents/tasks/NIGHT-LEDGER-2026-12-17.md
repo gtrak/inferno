@@ -299,3 +299,18 @@ our ledgers). Its verdict and the corrections it found:
   (11.6 %), indexer_project 0.195 (2.8 %), router staged 0.182 (2.6 %), combine 0.149 (2.1 %),
   ~250 3-4 µs launches ≈ 1.0 ms (launch count, not work).
 - Withdrawn: K2 §3 "0.85 ms exposed host gap", K4 §1 `moe_silu_mul` host-latency attribution.
+
+## 15:50 — W2-A decode indexer_project merged (`4f7456d`, `b127bb9`+`30bd83a`): 5.90× bench, wall −0.49 ms/token
+
+- `indexer_project_staged`: one block owns 8 output columns, 128 threads stream weight rows +
+  activation chunk into shared with cp.async while one thread per column accumulates the previous
+  chunk through the same `index_dot_octet` (bit-identical, no contraction split → no KLD owed).
+  Bench 63.92 → **10.83 µs = 302.9 GB/s = 5.90×**; in-engine audit 64.2 → **12.5 µs/launch**
+  (12 indexed layers × 51.7 µs = −0.62 ms/token predicted).
+- Wall (`--scenario decode` 64 steps; control rebuilt at b127bb9~1, 2 reported runs): control
+  1,596.107 ms = 24.939 ms/token = 40.10 t/s → **arm 1,565.076 ms = 24.454 ms/token = 40.89 t/s**
+  (4 reported runs; median-of-medians 1,560.684 / 24.386 / 41.01) → **−0.485 ms/token** (mean) /
+  −0.553 (median of medians). Control reproduces recorded 1,602.848 within 0.4 %.
+- Gates: digest `0fbd2d6b82aea526` ×2, 64-step decode ids 0..63 identical across 7 runs/arm,
+  `tools/lane-gate.sh` passed (fast). Staged deletion in the index was leftover control
+  preparation — the swing stays.
