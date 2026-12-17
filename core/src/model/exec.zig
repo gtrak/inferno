@@ -11843,59 +11843,102 @@ pub const Model = struct {
             try self.projectBf16Rows(qkv, tokens, &self.state.gdn_conv_in, conv_dim);
             try self.projectBf16Rows(z, tokens, &self.state.gdn_gate, value_dim);
         }
-        if (combineBf16Rows(a, b)) |gates| {
+        const combined = combineBf16Rows(a, b);
+        if (combined) |gates| {
             try self.projectBf16Rows(gates, tokens, &self.state.gdn_stage_bf16, hidden);
-            // The load emits `in_proj_a` then `in_proj_b` into adjacent slots, so
-            // the combined launch's rows 0..heads-1 are `a` and the rest `b`.
-            try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
-            try self.widenStage(tokens, heads, heads, &self.state.gdn_b);
         } else {
             try self.projectBf16Rows(a, tokens, &self.state.gdn_stage_bf16, hidden);
             try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
             try self.projectBf16Rows(b, tokens, &self.state.gdn_stage_bf16, hidden);
             try self.widenStage(tokens, heads, 0, &self.state.gdn_b);
         }
-
-        try gdn.launchConv(
-            &self.gdn_kernels,
-            self.ple.stream.handle,
-            .{
-                .x = self.state.gdn_conv_in.pointer,
-                .weight = conv_weight.pointer,
-                .state = cache.conv.pointer,
-                .out = self.state.gdn_conv_out.pointer,
-            },
-            tokens,
-            conv_dim,
-        );
         const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(k_head)));
-        try glue.launchGdnPrepare(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.gdn_conv_out.pointer,
-            self.state.gdn_query.pointer,
-            self.state.gdn_key.pointer,
-            self.state.gdn_value.pointer,
-            tokens,
-            k_heads,
-            heads,
-            k_head,
-            v_head,
-            q_scale,
-            config.rms_norm_eps,
-        );
-        try glue.launchGdnDecay(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.gdn_a.pointer,
-            self.state.gdn_b.pointer,
-            a_log.pointer,
-            dt_bias.pointer,
-            self.state.gdn_beta.pointer,
-            self.state.gdn_decay.pointer,
-            tokens,
-            heads,
-        );
+        // **A decode step runs the prologue in one launch** when the two gates
+        // came out of the combined projection: the bf16 rows that launch wrote
+        // are what the gates kernel reads, so the two widens, the conv, the
+        // prepare and the decay are one launch instead of five
+        // (`glue.cu`'s `model_gdn_decode_prologue`).
+        const prologue_fused = recurrent_form and combined != null;
+        if (prologue_fused) {
+            assert(tokens == 1);
+            assert(combined != null);
+            try glue.launchGdnDecodePrologue(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                .{
+                    .conv_in = self.state.gdn_conv_in.pointer,
+                    .conv_weight = conv_weight.pointer,
+                    .conv_state = cache.conv.pointer,
+                    .conv_out = self.state.gdn_conv_out.pointer,
+                    .query = self.state.gdn_query.pointer,
+                    .key = self.state.gdn_key.pointer,
+                    .value = self.state.gdn_value.pointer,
+                    // The load emits `in_proj_a` then `in_proj_b` into adjacent
+                    // slots, so the combined launch's rows 0..heads-1 are `a`
+                    // and the rest `b`.
+                    .gate_a = self.state.gdn_stage_bf16.pointer,
+                    .gate_b = self.state.gdn_stage_bf16.pointer + heads * bf16_bytes,
+                    .a_log = a_log.pointer,
+                    .dt_bias = dt_bias.pointer,
+                    .beta = self.state.gdn_beta.pointer,
+                    .decay = self.state.gdn_decay.pointer,
+                },
+                k_heads,
+                heads,
+                k_head,
+                v_head,
+                q_scale,
+                config.rms_norm_eps,
+            );
+        } else {
+            if (combined) |_| {
+                // The widen the fused form does not need: the three separate
+                // launches below read f32 gates.
+                try self.widenStage(tokens, heads, 0, &self.state.gdn_a);
+                try self.widenStage(tokens, heads, heads, &self.state.gdn_b);
+            } else {
+                assert(combined == null);
+            }
+            try gdn.launchConv(
+                &self.gdn_kernels,
+                self.ple.stream.handle,
+                .{
+                    .x = self.state.gdn_conv_in.pointer,
+                    .weight = conv_weight.pointer,
+                    .state = cache.conv.pointer,
+                    .out = self.state.gdn_conv_out.pointer,
+                },
+                tokens,
+                conv_dim,
+            );
+            try glue.launchGdnPrepare(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.gdn_conv_out.pointer,
+                self.state.gdn_query.pointer,
+                self.state.gdn_key.pointer,
+                self.state.gdn_value.pointer,
+                tokens,
+                k_heads,
+                heads,
+                k_head,
+                v_head,
+                q_scale,
+                config.rms_norm_eps,
+            );
+            try glue.launchGdnDecay(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.gdn_a.pointer,
+                self.state.gdn_b.pointer,
+                a_log.pointer,
+                dt_bias.pointer,
+                self.state.gdn_beta.pointer,
+                self.state.gdn_decay.pointer,
+                tokens,
+                heads,
+            );
+        }
         const shape = gdn.DeltaShape{
             .tokens = tokens,
             .num_k_heads = k_heads,

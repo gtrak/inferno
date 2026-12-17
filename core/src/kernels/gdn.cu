@@ -28,6 +28,7 @@
 //                  `tile` is 8 for a prefill and 1 for a decode step
 //   gdn_prefill    grid (num_v_heads * v_splits, 1, 1)  block (256, 1, 1)
 //   gdn_decode     grid (num_v_heads, 1, 1)           block (1024, 1, 1)
+//   gdn_decode_reg_state  grid (num_v_heads, 1, 1)    block (128, 1, 1)
 //   gdn_gate_norm  grid (ceil(rows / gate_norm_rows_per_block), 1, 1)
 //                                                   block (128, 1, 1)
 //
@@ -37,6 +38,7 @@
 //   gdn_prefill     (k_head * (v_cols + 1) + chunk * (k_head + 4) +
 //                     chunk * (v_cols + 1) + 4 * chunk) f32, v_cols <= 64
 //   gdn_decode      (k_head * v_head + 2 * k_head + v_head + 32) f32
+//   gdn_decode_reg_state  (2 * k_head + v_head + 32) f32
 //   gdn_gate_norm   (gate_norm_rows_per_block * gate_norm_row_warps) f32
 
 #include <cstdint>
@@ -564,6 +566,130 @@ extern "C" __global__ void gdn_decode(
     for (int index = threadIdx.x; index < k_head * v_head; index += blockDim.x) {
         state[state_base + index] = state_shared[index];
     }
+}
+
+// The same recurrent rule and the same gated norm with the head's state in the
+// **registers** of the thread that owns its value column, instead of in 64 KiB
+// of shared memory.
+//
+// That one change is what makes all 48 heads resident at once. `gdn_decode`
+// stages the 128 x 128 fp32 state in shared, against the 100 KiB a
+// multiprocessor offers, so a block a multiprocessor is 36 blocks then 12 - a
+// 1.5x parallel time by construction, whatever the block does - and the
+// measured 28.2 us a launch (223 GB/s of the 448 GB/s byte floor,
+// `tools/bench/gdn_decode_shape.cu`) was that wave plus a scalar copy loop. With
+// the state in registers a block needs `2 * k_head + v_head + 32` floats of
+// shared, so `floor(65536 / (187 * 128)) = 2` blocks are resident per SM and
+// the 48 heads are one wave. Measured on this box at the production shape:
+// **28.2 us -> 13.6 us in the engine's own cold-state regime, 463 GB/s**, i.e.
+// at the read ceiling, with the state and output bytes unchanged.
+//
+// Bit-identity is by construction, not by tolerance: one thread still owns one
+// value column and walks `dim` from 0 to `k_head` in ascending order for the
+// same `decayed = state * step_decay` and the same three chains, so every
+// partial sum is the same sequence of the same additions; the gated norm's row
+// group is this block's 128 threads, four warps, and `gdn_row_fold` pairs those
+// four partials exactly as it paired the shipped block's (its warps 4..31 held
+// zeros). `gdn.zig`'s `gdn_decode` and `gdn_decode_reg_state agree byte for byte`
+// test runs both kernels on the same inputs and compares the state and the
+// output byte for byte.
+//
+// Geometry: one block per value head, `head_dim_max` threads (one per value
+// column), and the state tile bounded by the compile-time `head_dim_max` with
+// `k_head` a predicate on each step, so a narrower head still computes its own
+// dims in its own order.
+extern "C" __global__ void __launch_bounds__(head_dim_max)
+gdn_decode_reg_state(
+    const float *__restrict__ query,
+    const float *__restrict__ key,
+    const float *__restrict__ value,
+    const float *__restrict__ beta,
+    const float *__restrict__ decay,
+    float *__restrict__ state,
+    const __nv_bfloat16 *__restrict__ gate,
+    const float *__restrict__ norm_weight,
+    __nv_bfloat16 *__restrict__ out,
+    int num_k_heads,
+    int k_head,
+    int v_head,
+    float epsilon,
+    int activation) {
+    extern __shared__ float shared[];
+    float *query_shared = shared;                       // [k_head]
+    float *key_shared = query_shared + k_head;          // [k_head]
+    float *core_shared = key_shared + k_head;           // [v_head]
+    float *scratch = core_shared + v_head;
+
+    const int head = blockIdx.x;
+    const int group = (int)gridDim.x / num_k_heads;
+    const int key_head = head / group;
+    const long state_base = (long)head * k_head * v_head;
+    const long source = (long)key_head * k_head;
+
+    if (threadIdx.x < k_head) {
+        query_shared[threadIdx.x] = query[source + threadIdx.x];
+        key_shared[threadIdx.x] = key[source + threadIdx.x];
+    }
+
+    const int column = threadIdx.x;
+    const bool live = column < v_head;
+    float state_reg[head_dim_max];
+    #pragma unroll
+    for (int dim = 0; dim < head_dim_max; ++dim) {
+        state_reg[dim] = 0.0f;
+        if (live && dim < k_head) {
+            state_reg[dim] = state[state_base + (long)dim * v_head + column];
+        }
+    }
+    __syncthreads();
+
+    if (live) {
+        const float step_decay = expf(decay[head]);
+        const float learning_rate = beta[head];
+
+        float memory = 0.0f;
+        float decayed_output = 0.0f;
+        float key_query = 0.0f;
+        #pragma unroll
+        for (int dim = 0; dim < head_dim_max; ++dim) {
+            if (dim < k_head) {
+                const float decayed = state_reg[dim] * step_decay;
+                state_reg[dim] = decayed;
+                memory += decayed * key_shared[dim];
+                decayed_output += decayed * query_shared[dim];
+                key_query += key_shared[dim] * query_shared[dim];
+            }
+        }
+        const float expected = value[(long)head * v_head + column];
+        const float delta = (expected - memory) * learning_rate;
+
+        #pragma unroll
+        for (int dim = 0; dim < head_dim_max; ++dim) {
+            if (dim < k_head) {
+                state_reg[dim] += key_shared[dim] * delta;
+            }
+        }
+        core_shared[column] = decayed_output + delta * key_query;
+        #pragma unroll
+        for (int dim = 0; dim < head_dim_max; ++dim) {
+            if (dim < k_head) {
+                state[state_base + (long)dim * v_head + column] = state_reg[dim];
+            }
+        }
+    }
+    __syncthreads();
+
+    gdn_gate_norm_row(
+        core_shared,
+        gate + (long)head * v_head,
+        norm_weight,
+        out + (long)head * v_head,
+        v_head,
+        epsilon,
+        activation,
+        scratch,
+        static_cast<int>(threadIdx.x),
+        static_cast<int>(blockDim.x));
 }
 
 // Chunked gated delta rule: the UT-transform form of the same recurrence.

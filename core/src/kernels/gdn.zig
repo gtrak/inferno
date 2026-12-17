@@ -108,7 +108,20 @@ const prefill_key_pad: u32 = 4;
 /// threads to 330 GB/s (of the 427 GB/s the I-002 probe measured) at 1024.
 /// Threads above `v_head` still reach every barrier, which is why the kernel
 /// guards the column phase on `threadIdx.x`.
+///
+/// **That widening is what the register-state form pays back and then some.**
+/// Staging the 64 KiB state in shared is what holds `gdn_decode` at one block a
+/// multiprocessor, i.e. 48 heads on 36 SMs as two waves, and the 1024 threads
+/// are there only to move the state; a thread that owns a value column can hold
+/// its 128 state floats in registers instead, so `decode_reg_threads` threads
+/// need 1.7 KiB of shared and two blocks fit a multiprocessor
+/// (`tools/bench/gdn_decode_shape.cu`: 28.2 us -> 13.6 us, 463 GB/s).
 const decode_threads: u32 = 8 * head_dim_max;
+
+/// Block width of `gdn_decode_reg_state`: one thread per value column, and
+/// nothing else. The state is a register this thread owns, so no other thread
+/// can help move it.
+const decode_reg_threads: u32 = head_dim_max;
 
 /// Name `core/build.zig` gives the cubin compiled from `gdn.cu`.
 const cubin_name = "gdn";
@@ -121,6 +134,7 @@ const name_prefill_mma_state = "gdn_prefill_mma_state";
 const name_prefill_mma_blocked = "gdn_prefill_mma_blocked";
 const name_prefill_mma_blocked_col = "gdn_prefill_mma_blocked_col";
 const name_decode = "gdn_decode";
+const name_decode_reg_state = "gdn_decode_reg_state";
 const name_gate_norm = "gdn_gate_norm";
 
 /// Selects which `gdn_prefill` the engine binds. `gdn.cu`'s second and third
@@ -270,6 +284,10 @@ pub const Kernels = struct {
     /// into a function, gated on the launch's shape.
     prefill_arm: PrefillArm,
     decode: kernel.Function,
+    /// `gdn_decode_reg_state`: the same rule and the same gated norm with the
+    /// head's state in the column thread's registers, which is what makes all 48
+    /// heads one wave. Serves `decodeRegServes` and nothing else.
+    decode_reg_state: kernel.Function,
     gate_norm: kernel.Function,
 
     /// Loads the cubin `core/build.zig` embedded for `gdn.cu`.
@@ -294,6 +312,7 @@ pub const Kernels = struct {
             .prefill_mma_blocked_col = entry.prefill_mma_blocked_col,
             .prefill_arm = try prefillArm(),
             .decode = entry.decode,
+            .decode_reg_state = entry.decode_reg_state,
             .gate_norm = entry.gate_norm,
         };
         try kernels.prefill.setDynamicSharedBytes(maxPrefillSharedBytes());
@@ -302,6 +321,7 @@ pub const Kernels = struct {
         try kernels.prefill_mma_blocked.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.prefill_mma_blocked_col.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.decode.setDynamicSharedBytes(maxDecodeSharedBytes());
+        try kernels.decode_reg_state.setDynamicSharedBytes(maxDecodeRegSharedBytes());
         assert(kernels.module.handle != null);
         return kernels;
     }
@@ -325,6 +345,7 @@ const EntryPoints = struct {
     prefill_mma_blocked: kernel.Function,
     prefill_mma_blocked_col: kernel.Function,
     decode: kernel.Function,
+    decode_reg_state: kernel.Function,
     gate_norm: kernel.Function,
 };
 
@@ -417,6 +438,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .prefill_mma_blocked = try module.function(name_prefill_mma_blocked),
         .prefill_mma_blocked_col = try module.function(name_prefill_mma_blocked_col),
         .decode = try module.function(name_decode),
+        .decode_reg_state = try module.function(name_decode_reg_state),
         .gate_norm = try module.function(name_gate_norm),
     };
 }
@@ -551,6 +573,19 @@ fn decodeSharedBytes(shape: DeltaShape) u32 {
     return bytes;
 }
 
+/// Dynamic shared bytes `gdn_decode_reg_state` needs for `shape`: the query and
+/// key rows, the output row and the reduction scratch. The state is in the
+/// column thread's registers, which is the whole point of the form.
+fn decodeRegSharedBytes(shape: DeltaShape) u32 {
+    shape.check();
+    assert(shape.v_head <= head_dim_max);
+
+    const floats = 2 * shape.k_head + shape.v_head + reduction_scratch_floats;
+    const bytes = floats * @sizeOf(f32);
+    assert(bytes <= dynamic_shared_bytes_max);
+    return bytes;
+}
+
 /// Dynamic shared bytes `gdn_gate_norm` needs for `gate_norm_rows_per_block`
 /// rows: one reduction scratch a row. The row itself is a register a thread, so
 /// nothing is staged.
@@ -588,6 +623,43 @@ fn maxDecodeSharedBytes() u32 {
         .k_head = head_dim_max,
         .v_head = head_dim_max,
     });
+}
+
+/// Largest `gdn_decode_reg_state` shared request.
+fn maxDecodeRegSharedBytes() u32 {
+    assert(head_dim_max > 0);
+
+    return decodeRegSharedBytes(.{
+        .tokens = 1,
+        .num_k_heads = 1,
+        .num_v_heads = 1,
+        .k_head = head_dim_max,
+        .v_head = head_dim_max,
+    });
+}
+
+/// Whether the register-state decode serves `shape`.
+///
+/// It holds one value column a thread, so `v_head` threads of a
+/// `head_dim_max`-wide block: a wider head than the compile-time bound would
+/// leave columns unowned. `k_head` is a predicate on each of the compile-time
+/// `head_dim_max` steps, so a narrower head is served by the same kernel in its
+/// own order - only `v_head` has to be the full width for the block to own a
+/// column each. The production shape is `128 x 128`.
+fn decodeRegServes(shape: DeltaShape) bool {
+    shape.check();
+    assert(head_dim_max > 0);
+
+    return shape.v_head == head_dim_max;
+}
+
+/// The `gdn_decode` entry point one launch uses.
+fn decodeEntry(kernels: *const Kernels, shape: DeltaShape) kernel.Function {
+    assert(kernels.module.handle != null);
+    assert(shape.v_head > 0);
+
+    if (!decodeRegServes(shape)) return kernels.decode;
+    return kernels.decode_reg_state;
 }
 
 /// Launches `gdn_conv` over `tokens` tokens of `conv_dim` channels.
@@ -733,12 +805,56 @@ pub fn launchDecode(
     };
     assert(parameters.len == 14);
 
-    try kernels.decode.launch(
-        .{ shape.num_v_heads, 1, 1 },
-        .{ decode_threads, 1, 1 },
-        decodeSharedBytes(shape),
+    try launchDecodeEntry(
+        decodeEntry(kernels, shape),
+        decodeEntryThreads(shape),
+        decodeEntrySharedBytes(shape),
         stream,
         parameters[0..],
+        shape,
+    );
+}
+
+/// Block width of the entry `decodeEntry` picks for `shape`.
+fn decodeEntryThreads(shape: DeltaShape) u32 {
+    shape.check();
+    assert(decode_reg_threads <= decode_threads);
+
+    return if (decodeRegServes(shape)) decode_reg_threads else decode_threads;
+}
+
+/// Dynamic shared bytes of the entry `decodeEntry` picks for `shape`.
+fn decodeEntrySharedBytes(shape: DeltaShape) u32 {
+    shape.check();
+    assert(head_dim_max > 0);
+
+    return if (decodeRegServes(shape)) decodeRegSharedBytes(shape) else decodeSharedBytes(shape);
+}
+
+/// Launches one `gdn_decode` entry point over `shape`: one block per value head.
+///
+/// Factored out of `launchDecode` so the suite can run two entries on the same
+/// inputs and compare their bytes - which is how the register-state form is
+/// shown to be bit-identical to the shared-one rather than argued to be.
+fn launchDecodeEntry(
+    entry: kernel.Function,
+    threads: u32,
+    shared_bytes: u32,
+    stream: kernel.StreamHandle,
+    parameters: []const ?*anyopaque,
+    shape: DeltaShape,
+) kernel.KernelError!void {
+    shape.check();
+    assert(threads > 0);
+    assert(threads <= decode_threads);
+    assert(parameters.len == 14);
+
+    try entry.launch(
+        .{ shape.num_v_heads, 1, 1 },
+        .{ threads, 1, 1 },
+        shared_bytes,
+        stream,
+        parameters,
     );
 }
 
@@ -3009,4 +3125,222 @@ test "gdn_prefill over a padded chunk reads nothing past the key tensor" {
         .{ tokens, chunk_size - (shape.tokens % chunk_size), live },
     );
     try harness.reset();
+}
+
+// --- the register-state decode against the shared-state one -----------------
+
+/// Host inputs of one production-shape decode token, held as the kernel reads
+/// them: `gdn.zig`'s header table's dtypes, not the reference's.
+const DecodeTestInputs = struct {
+    query: []const f32,
+    key: []const f32,
+    value: []const f32,
+    beta: []const f32,
+    decay: []const f32,
+    state: []const f32,
+    gate: []const u16,
+    norm_weight: []const f32,
+};
+
+/// What one `gdn_decode` entry leaves behind: the output row and the state the
+/// step wrote.
+const DecodeTestResult = struct {
+    out: []u16,
+    state: []f32,
+
+    fn deinit(self: *DecodeTestResult, allocator: std.mem.Allocator) void {
+        assert(self.out.len > 0);
+        allocator.free(self.out);
+        allocator.free(self.state);
+    }
+};
+
+/// Runs one `gdn_decode` entry over `shape` on `inputs` and reads its output and
+/// final state back. The harness arenas are rewound, so two entries never share
+/// a device buffer and one result cannot be the other's.
+fn decodeTestRun(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: DeltaShape,
+    inputs: DecodeTestInputs,
+    entry: kernel.Function,
+    threads: u32,
+    shared_bytes: u32,
+) !DecodeTestResult {
+    shape.check();
+    assert(shape.tokens == 1);
+    assert(inputs.state.len == @as(usize, shape.num_v_heads) * shape.k_head * shape.v_head);
+    assert(inputs.norm_weight.len == shape.v_head);
+
+    const value_elements: usize = @as(usize, shape.num_v_heads) * shape.v_head;
+    var query = try harness.upload(f32, inputs.query);
+    var key = try harness.upload(f32, inputs.key);
+    var value = try harness.upload(f32, inputs.value);
+    var beta = try harness.upload(f32, inputs.beta);
+    var decay = try harness.upload(f32, inputs.decay);
+    var state = try harness.upload(f32, inputs.state);
+    var gate = try harness.upload(u16, inputs.gate);
+    var norm_weight = try harness.upload(f32, inputs.norm_weight);
+    const device_out = try harness.zeros(u16, @intCast(value_elements));
+
+    var out = device_out;
+    var k_heads: i32 = @intCast(shape.num_k_heads);
+    var k_head: i32 = @intCast(shape.k_head);
+    var v_head: i32 = @intCast(shape.v_head);
+    var variance_epsilon: f32 = 1e-6;
+    var gate_activation: i32 = @intFromEnum(ref_ops.Activation.sigmoid);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&query),
+        @ptrCast(&key),
+        @ptrCast(&value),
+        @ptrCast(&beta),
+        @ptrCast(&decay),
+        @ptrCast(&state),
+        @ptrCast(&gate),
+        @ptrCast(&norm_weight),
+        @ptrCast(&out),
+        @ptrCast(&k_heads),
+        @ptrCast(&k_head),
+        @ptrCast(&v_head),
+        @ptrCast(&variance_epsilon),
+        @ptrCast(&gate_activation),
+    };
+    assert(parameters.len == 14);
+    try launchDecodeEntry(entry, threads, shared_bytes, harness.stream.handle, parameters[0..], shape);
+
+    const out_bits = try allocator.alloc(u16, value_elements);
+    errdefer allocator.free(out_bits);
+    const state_out = try allocator.alloc(f32, inputs.state.len);
+    errdefer allocator.free(state_out);
+    try harness.download(u16, device_out, out_bits);
+    try harness.download(f32, state, state_out);
+    try harness.reset();
+    return .{ .out = out_bits, .state = state_out };
+}
+
+/// `A -> B` ramp over `len` elements, so two runs of this file build the same
+/// bytes and no row is degenerate.
+fn decodeTestRamp(allocator: std.mem.Allocator, len: usize, seed: u32, scale: f32) ![]f32 {
+    assert(len > 0);
+    assert(scale > 0.0);
+
+    const values = try allocator.alloc(f32, len);
+    for (values, 0..) |*value, index| {
+        const mixed = (index *% 37 +% seed) % 251;
+        value.* = @as(f32, @floatFromInt(mixed)) * scale - 0.5;
+    }
+    return values;
+}
+
+test "gdn_decode and gdn_decode_reg_state agree byte for byte" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.init();
+    defer harness.deinit();
+
+    // The production geometry the engine launches the register form at: 16 key
+    // heads of 128 and 48 value heads of 128, one block per value head.
+    const shape = DeltaShape{
+        .tokens = 1,
+        .num_k_heads = 16,
+        .num_v_heads = 48,
+        .k_head = head_dim_max,
+        .v_head = head_dim_max,
+    };
+    shape.check();
+    try std.testing.expect(decodeRegServes(shape));
+    try std.testing.expectEqual(decode_reg_threads, decodeEntryThreads(shape));
+    try std.testing.expectEqual(
+        decodeRegSharedBytes(shape),
+        decodeEntrySharedBytes(shape),
+    );
+    // The engine launches the register form at this shape, not the shipped one.
+    const entry = decodeEntry(&harness.kernels, shape);
+    try std.testing.expectEqual(harness.kernels.decode_reg_state.handle, entry.handle);
+    try std.testing.expect(entry.handle != harness.kernels.decode.handle);
+
+    const state_elements: usize = @as(usize, shape.num_v_heads) * shape.k_head * shape.v_head;
+    const query_elements: usize = @as(usize, shape.num_k_heads) * shape.k_head;
+    const value_elements: usize = @as(usize, shape.num_v_heads) * shape.v_head;
+
+    const query = try decodeTestRamp(allocator, query_elements, 11, 0.0078125);
+    defer allocator.free(query);
+    const key = try decodeTestRamp(allocator, query_elements, 23, 0.0078125);
+    defer allocator.free(key);
+    const value = try decodeTestRamp(allocator, value_elements, 31, 0.0078125);
+    defer allocator.free(value);
+    const beta = try decodeTestRamp(allocator, shape.num_v_heads, 7, 0.02);
+    defer allocator.free(beta);
+    const decay = try decodeTestRamp(allocator, shape.num_v_heads, 41, 0.02);
+    defer allocator.free(decay);
+    const state = try decodeTestRamp(allocator, state_elements, 53, 0.00390625);
+    defer allocator.free(state);
+    const weight = try decodeTestRamp(allocator, shape.v_head, 61, 0.004);
+    defer allocator.free(weight);
+    const gate_values = try decodeTestRamp(allocator, value_elements, 67, 0.03125);
+    defer allocator.free(gate_values);
+    const gate = try allocator.alloc(u16, value_elements);
+    defer allocator.free(gate);
+    for (gate, gate_values) |*element, item| {
+        element.* = bf16Bits(item);
+    }
+
+    const inputs = DecodeTestInputs{
+        .query = query,
+        .key = key,
+        .value = value,
+        .beta = beta,
+        .decay = decay,
+        .state = state,
+        .gate = gate,
+        .norm_weight = weight,
+    };
+
+    var shared = try decodeTestRun(
+        &harness,
+        allocator,
+        shape,
+        inputs,
+        harness.kernels.decode,
+        decode_threads,
+        decodeSharedBytes(shape),
+    );
+    defer shared.deinit(allocator);
+    var registers = try decodeTestRun(
+        &harness,
+        allocator,
+        shape,
+        inputs,
+        harness.kernels.decode_reg_state,
+        decode_reg_threads,
+        decodeRegSharedBytes(shape),
+    );
+    defer registers.deinit(allocator);
+
+    var differing: usize = 0;
+    for (shared.out, registers.out) |left, right| {
+        if (left != right) {
+            differing += 1;
+        }
+    }
+    var differing_state: usize = 0;
+    for (shared.state, registers.state) |left, right| {
+        if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+            differing_state += 1;
+        }
+    }
+    std.debug.print(
+        "  gdn_decode_reg_state  {d} blocks x {d} threads, {d} B shared  " ++
+            "{d} of {d} output bits and {d} of {d} state bits differ\n",
+        .{
+            shape.num_v_heads,
+            decode_reg_threads,
+            decodeRegSharedBytes(shape),
+            differing,
+            value_elements,
+            differing_state,
+            state_elements,
+        },
+    );
+    try std.testing.expectEqual(@as(usize, 0), differing);
+    try std.testing.expectEqual(@as(usize, 0), differing_state);
 }
