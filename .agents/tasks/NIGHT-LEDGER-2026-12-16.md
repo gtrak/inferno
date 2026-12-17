@@ -601,3 +601,17 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   - slot-15 `e6492d48`: the **GDN scan after `blocked_col`** (737.8 Σ4, 20.495 ms launch) — ablate
     the remaining terms (state update, stage D, dot, split), swing if ≥1.1×; else crumbs.
 - Gap to basalt steady (3,437 ms): **−162 ms** with `wall = Σ/8 + 7/8·max` the whole wall.
+
+## 00:59 — T=66 on the shipped default reads **0.05567** — only 0.00001 inside the bar (was 0.05482 at 21:20)
+
+- `/tmp/kld-q4/t66_d2.log`: KLD mean **0.05567**, top-1 92.08 %, ln(PPL/base) 0.00514 (0.00001 inside
+  the 0.05568 bar). T=66 series tonight: 0.05495 (two-term 0-5, tensor solve) → 0.05504 (+blocked
+  solve) → 0.05482 (+hyper fused read) → **0.05567 (+ the 21:40-00:00 merges)**.
+- The +0.00085 appeared between the 21:20 arm (tree `d4d0084`) and this one (`a49bf2a`): merged in
+  that window were hyper `ldmatrix`+L2 prefetch (`7cdb49f`, claimed byte-identical), routed
+  `tile_n=32` (`ba0263c`, digest `0fbd2d6b82aea526` unchanged), GDN `blocked_col` default (`1ee90f6`,
+  digest `9d89cb410d9a9f00`, T=512 +0.00005), hop overlap/depth-2 (`4718de4`/`cca1156`, digest
+  unchanged in replica). **Bisect started**: a T=66 arm with `INFERNO_GDN_MMA=blocked` (reverting
+  only blocked_col) is queued — `/tmp/kld-q4/t66_d2_blocked.log`, done ≈01:50. If it reads ≈0.0548
+  then blocked_col's T=66 cost is +0.00085 (17× its T=512 delta) and the default must go back to
+  `blocked`; if it reads ≈0.0556 the culprit is one of the "byte-identical" merges at T=66's shapes.
