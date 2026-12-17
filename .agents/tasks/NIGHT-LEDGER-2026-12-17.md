@@ -55,3 +55,20 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   - Tier on the recorded forward: r1 302 slabs / 0.83 GB moved, pool miss 7.7 % (warm) —
     ~0.5–0.75 GB on the other ranks; the rotating route bench is always-cold (221 MB > L2) and
     over-predicts.
+
+## 05:05 — hyper read 1.112× on rank 0 (merged `0920680`/`295ab66`, `aa523ef`) — predicted −41 ms wall
+
+- **Two-term hyper read (layers 0–5)**: ldmatrix.x4/x2 fragments for `hm_down`/`hm_up`, `hm_block`
+  drops the 36 B `ew_scratch` gap (a_hi/a_lo/mixv 16 B aligned, 49,408 of 49,444 B, 2 blk/SM
+  kept), `hm_up` L2-prefetches epilogue activation lines — bench **2.541 → 2.188 ms = 1.162×**
+  (2 locked repeats), byte-identical (0/5,242,880 mixed, 0/8,192 injection differ), 126 regs.
+  Fragment issues per k chunk: down 36 → 10, up 32 → 8.
+- **One-term fused (layers 6–47)**: generic `hs_block<-1,-1,-1,1>` fallback branch removed from
+  both fused entries (non-production geometry routed to `ew_hyper_mma_single_layout_bf16`) —
+  bench 1.264 → 1.209 ms = 1.046×.
+- Rank 0 (layers 0..13 = 6 two-term + 8 one-term): hyper read **405.7 → 364.7 ms = 1.112×** →
+  ~−41 ms wall predicted. Spot check: voided wall arm (`q-hyper`, load jitter 4.18→5.88) read
+  **rank 0 compute 2,705.3 ms** vs 2,743.7 at `q-split14` = −38.4 ms ✓ (digest passed
+  `0fbd2d6b82aea526` ×2 in the lane).
+- Open from the ablation: spill `STL` sites are 20.5 % of samples in the one-term fused kernel
+  (long_sb 25.8 % stalls); next hyper swing if reopened.
