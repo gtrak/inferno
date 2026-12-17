@@ -227,3 +227,27 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   +1.10 t/s**. Rank-0 audit 475 → **431 launches**; `gdn_decode` 28.2 → 15.6 µs.
 - Control on `3419c6c` reproduced the recorded per-rank baseline to 0.15 % (its median voided by
   load-average drift while another lane used the CPU).
+
+## 15:25 — W2-C routed decode sub-kernels merged (`d9fa785`, `1c56965`+`584d218`): wall 24.323 ms/token = 41.11 t/s on its branch
+
+- **Fused gate/up + `moe_silu_mul`** (`gemv_nvfp4_f32_split_grouped_gate_up`, `F32GroupPair`):
+  stages the activation row once for both accumulators, silu×up in the epilogue; rank-0 device
+  0.793 → 0.648 ms, per launch 56.8 → 46.3 µs (1.23×), **398 GB/s = 97 % of the 409.7 weight-stream
+  control**; launches 56 → 28/token. Word-identical to gate+up+silu (`zig build test-moe`).
+- **`model_moe_combine` column stripes** (`blockIdx.y`, `moeCombineStripes` = 10 for a decode
+  token, 1 for ≥32 tokens): 10.7 → 5.1 µs, rank-0 0.150 → 0.072 ms; word-identical
+  (`test-gpu-support`).
+- Wall (`--scenario decode` 64 steps, lock): **1,556.693 ms = 24.323 ms/token = 41.11 t/s** vs
+  recorded 1,602.848 / 25.045 → **−0.721 ms/token (−2.88 %)**; per-rank 6.60 / 12.10 / 16.79 /
+  22.36. Prefill digest ×2 `0fbd2d6b82aea526`.
+- Priced remainder: down GEMV at 336 GB/s (−0.24 ms/token if 398 GB/s transfers); router GEMM
+  0.62 ms/token at 204 GB/s; router topk 0.37 ms/token (launch floor 3.5 µs); 22 gate-widen
+  launches 0.37 ms/token.
+- Merge conflict in `glue.zig` resolved by hand (kept W2-B's GDN prologue + W2-C's combine
+  stripes); `zig build` + `cargo build --release` green.
+- **Three lanes hit the 90-min budget and were resumed**: W2-A (slot-15: `b127bb9` indexer_project
+  staged 63.9 → 10.83 µs = 5.90× committed; index holds a staged deletion of it — decide/commit +
+  note + gates), W2-D (slot-18: staged argmax 0.303 → 0.004 ms, drain −293 µs/token, gates
+  pending), W2-E (slot-19: `INFERNO_HOST_GAP` instrument + note — the 0.85 ms exposed host gap is
+  withdrawn: host work 7 µs/layer to first launch, 48 µs/layer MoE block, readback wait 284 µs/layer,
+  host ahead; total exposed drains ≈ 0.4 ms/token, host work ~4–5 µs/drain + 1.9 µs launch call).
