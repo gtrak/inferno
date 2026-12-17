@@ -109,3 +109,22 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   --warmup 1`): control 2,085.186 ms = 32.581 ms/token → **arm 2,000.802 ms = 31.263 ms/token,
   31.99 t/s, −1.319 ms/token (−4.05 %)**; per-rank medians 8.53/15.60/21.63/28.78 →
   8.13/14.85/20.61/27.44, relay unchanged.
+
+## 12:55 — K4 decode residual families merged (`d93e34e`/`97ba06e`, `b9a06dc`); K3+K4 combined decode = **1,938.782 ms = 30.29 ms/token = 33.01 t/s**
+
+- **K4 audit findings** (rank 0 1-token, 475 launches, 9.53 ms of 8.52 ms stage): the event pair
+  costs ~2 µs/launch so the ~250 tiny launches read ~3.6 µs each — a launch-count cost, not kernel
+  work; `moe_silu_mul` reads 27 µs after the `route_ids` D2H wait (host issue latency, not kernel
+  time); achieved bandwidths: `ple_project_bf16` 444 GB/s (at the 448 floor), `moe_dense_f32_gemm_row`
+  (router) 76 GB/s, `indexer_project` decode 51 GB/s, `gdn_decode` 223 GB/s, `model_moe_combine`
+  13 GB/s (grid 1 for 2,560 columns).
+- **K4 swing landed**: decode router GEMM `moe_dense_f32_gemm_row_staged` (cooperative staged block:
+  8 columns, 128 threads `cp.async` into shared, one thread per column accumulating the previous
+  chunk) — bench 31.68 → 9.41 µs = **3.37×** (cold 48-copy rotation, 2.62 MB), byte-identical
+  (`zig build test-moe`: `dense_f32_row … byte-identical to the fused tile`). Wall alone:
+  2,017.904 ms = 31.530 ms/token. Prefill digest `0fbd2d6b82aea526` ×2; lane-gate passed.
+- **Combined on main (K3 + K4)**: decode burst `--scenario decode --dense-mode layer-split --context
+  4096 --steps 64 --samples 6 --warmup 1`: **median 1,938.782 ms (p10 1,935.744 / p90 1,941.132) =
+  30.29 ms/token = 33.01 t/s** — from 2,080.218 ms (32.50 ms/token, 30.77 t/s) = **−2.21 ms/token,
+  −6.8 %**; per-rank 7.83 / 14.31 / 19.87 / 26.41 (was 8.52 / 15.55 / 21.57 / 28.72). K3 alone was
+  31.263, K4 alone 31.530 — additive.
