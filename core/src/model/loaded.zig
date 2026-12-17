@@ -3277,6 +3277,10 @@ pub const Model = struct {
             self.rank,
         ));
 
+        // The verify route union is a property of the whole stream, so its
+        // per-layer table prints once, here; `INFERNO_ROUTE_STATS` gates it.
+        self.exec_model.printRouteUnionFinal();
+
         // Leave the process-wide rendezvous before freeing anything: a model
         // that was connected is one of the cluster's four members, and the
         // last one out clears the membership so a later cluster can form. A
@@ -7338,6 +7342,9 @@ pub const Model = struct {
             } else {
                 assert(next_token < self.vocab);
             }
+            // The tail rank owns both the residual the draft consumes and the
+            // argmax it is graded against; see `dumpMtpProbe`.
+            try self.dumpMtpProbe(ids, next_token);
         } else {
             // The head is the last stage's (`DESIGN-layer-split.md` §2.2), so an
             // interior stage has no argmax to report: it reports 0 and says so
@@ -8076,6 +8083,70 @@ pub const Model = struct {
         slot.model = null;
         slot.cell = no_sequence_cell;
         slot.position = 0;
+    }
+
+    /// Appends one record to the file `INFERNO_MTP_DUMP` names:
+    /// `u32 tokens, u32 last_id, u32 next_token, f32 residual[tokens * hyper]`.
+    ///
+    /// The residual is `state.stream_in`, the multi-stream hidden this forward
+    /// emitted before the final mixer — what an MTP draft consumes (`h_t`), not the
+    /// mixed single stream `lm_head` reads. A teacher-forced acceptance
+    /// measurement feeds `(embed_tokens(a_t), h_t)` to the draft for exactly these
+    /// rows and compares the draft's argmax with the head's `a_{t+1}`.
+    ///
+    /// Off unless the environment names a path, and called on the tail rank only:
+    /// one D2H copy and one append per forward is a measurement instrument, not a
+    /// step of the forward.
+    fn dumpMtpProbe(self: *Model, ids: []const u32, next_token: u32) !void {
+        assert(ids.len > 0);
+        assert(self.exec_model.state.stream_in.raw.bytes > 0);
+
+        const path = std.posix.getenv("INFERNO_MTP_DUMP") orelse return;
+        if (path.len == 0) return;
+        if (ids.len > std.math.maxInt(u32)) return BindError.OutOfRange;
+        const hidden: u32 = self.exec_model.config.hidden_size;
+        const hyper: u32 = self.exec_model.config.hc_count * hidden;
+        const tokens: u32 = @intCast(ids.len);
+        const values: usize = @as(usize, tokens) * hyper;
+        if (values * @sizeOf(f32) > self.exec_model.state.stream_in.raw.bytes) {
+            return BindError.OutOfRange;
+        } else {
+            assert(values * @sizeOf(f32) <=
+                self.exec_model.state.stream_in.raw.bytes);
+        }
+        var file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch |err| {
+            std.debug.print("loaded: mtp dump {s}: {s}\n", .{ path, @errorName(err) });
+            return BindError.Driver;
+        };
+        defer file.close();
+        file.seekFromEnd(0) catch |err| {
+            std.debug.print("loaded: mtp dump seek: {s}\n", .{@errorName(err)});
+            return BindError.Driver;
+        };
+        var header: [3]u32 = .{ tokens, ids[ids.len - 1], next_token };
+        try appendDumpBytes(&file, std.mem.sliceAsBytes(header[0..]));
+        // The residual is contiguous across rows, so it is streamed in fixed
+        // chunks rather than allocated: the instrument must not move a page-scale
+        // allocation on the step it measures.
+        var staging: [dump_staging_f32]f32 = undefined;
+        var done: usize = 0;
+        while (done < values) {
+            const take = @min(staging.len, values - done);
+            const view = self.exec_model.state.stream_in.view(
+                done * @sizeOf(f32),
+                take * @sizeOf(f32),
+            );
+            self.exec_model.state.downloadF32(
+                &view.raw,
+                staging[0..take],
+            ) catch |err| {
+                std.debug.print("loaded: mtp dump copy: {s}\n", .{@errorName(err)});
+                return BindError.Driver;
+            };
+            try appendDumpBytes(&file, std.mem.sliceAsBytes(staging[0..take]));
+            done += take;
+        }
+        assert(done == values);
     }
 
     /// The tier's resolution proof for one (layer, expert): fetch the slab
@@ -12754,6 +12825,21 @@ fn orphanSequences(self: *Model) void {
 /// `row`'s f32 row of `width` values inside a `[tokens, width]` buffer. The
 /// offset is `width * 4` and need not be 16-byte aligned (a vocabulary need not
 /// be a multiple of four), so this is deliberately not `viewOf`.
+/// Floats one D2H chunk of the MTP dump holds: the 10,240-wide stream of this
+/// checkpoint is one chunk, and a 16-row prompt prefill ten.
+const dump_staging_f32: usize = 16384;
+
+/// One write of a dump record's bytes, as a named refusal rather than a panic.
+fn appendDumpBytes(file: *std.fs.File, bytes: []const u8) !void {
+    assert(bytes.len > 0);
+    assert(file.handle >= 0);
+
+    file.writeAll(bytes) catch |err| {
+        std.debug.print("loaded: mtp dump write: {s}\n", .{@errorName(err)});
+        return BindError.Driver;
+    };
+}
+
 fn rowView(
     buffer: cuda_context.DeviceBuffer,
     row: u32,

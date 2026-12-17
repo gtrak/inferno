@@ -48,8 +48,21 @@ const embed_tokens_name = "model.language_model.embed_tokens.weight";
 const lm_head_name = "lm_head.weight";
 const final_mixer_prefix = "model.language_model.hyper_connection_mixer.";
 
-/// Sub-trees that are recognised, counted, and not used yet.
-const deferred_prefixes = [_][]const u8{ "mtp.", "model.visual." };
+/// Sub-trees that are recognised, counted, and not used yet. `mtp.` is typed
+/// into `Manifest.mtp` and stays deferred: the draft module is a separate
+/// module with its own layer index, its own KV and no GDN state, and the plan
+/// has no slot for it.
+const deferred_prefixes = [_][]const u8{"model.visual."};
+
+/// Prefix of the speculative-decoding module's tensors.
+const mtp_prefix = "mtp.";
+
+/// Prefix of its one instantiated layer.
+const mtp_layers_prefix = "mtp.layers.";
+
+/// Side of the MTP routed experts' block-quantisation square, in weights. The
+/// main path is NVFP4 with a 16-wide block; this module is FP8 with 128.
+const mtp_fp8_block: u32 = 128;
 
 /// Every tensor belongs to exactly one role.
 pub const Role = enum {
@@ -173,6 +186,70 @@ pub const FinalMixer = struct {
     mix_up: TensorRef = .{},
 };
 
+/// One `F8_E4M3` projection of an MTP routed expert and its inverse scale:
+/// `weight` is `[rows, contracted]` in bytes, `scale_inv` is BF16 with one
+/// entry per `128 x 128` block.
+pub const Fp8BlockProjection = struct {
+    weight: TensorRef = .{},
+    scale_inv: TensorRef = .{},
+};
+
+/// One routed MTP expert. Three projections, at 1.78x the bytes of a main
+/// NVFP4 expert because the block is coarser.
+pub const MtpExpert = struct {
+    gate_proj: Fp8BlockProjection = .{},
+    up_proj: Fp8BlockProjection = .{},
+    down_proj: Fp8BlockProjection = .{},
+};
+
+/// The MTP module's one decoder layer. Every field is the main model's own
+/// type: the non-expert tensors are byte-for-byte a main indexed layer's.
+pub const MtpLayer = struct {
+    attn_hyper_connection: HyperConnection = .{},
+    mlp_hyper_connection: HyperConnection = .{},
+    router_gate: TensorRef = .{},
+    shared_expert: SharedExpert = .{},
+    shared_expert_gate: TensorRef = .{},
+    experts: []MtpExpert = &.{},
+    self_attn: SelfAttention = .{},
+};
+
+/// The speculative-decoding module: the candidate-token projections and the
+/// module's own final mixer around one typed layer.
+///
+/// **Typed, not walked.** The layer walk, the placement plan and the arena
+/// read `Manifest.layers`; this module is reached only by a caller that asks
+/// for it (the teacher-forced acceptance measurement).
+pub const Mtp = struct {
+    /// `mtp.fc_embedding.weight`: the candidate token's embedding row.
+    fc_embedding: TensorRef = .{},
+    /// `mtp.fc_hidden.weight`: applied to each of the `hc_count` streams.
+    fc_hidden: TensorRef = .{},
+    pre_norm_embedding: TensorRef = .{},
+    pre_norm_hidden: TensorRef = .{},
+    mixer: FinalMixer = .{},
+    layer: MtpLayer = .{},
+
+    /// False when any tensor of the module was never filled in.
+    pub fn complete(self: *const Mtp, experts: u32) bool {
+        assert(experts > 0);
+        assert(self.layer.experts.len <= experts);
+
+        if (self.fc_embedding.isEmpty() or self.fc_hidden.isEmpty()) return false;
+        if (self.pre_norm_embedding.isEmpty() or
+            self.pre_norm_hidden.isEmpty()) return false;
+        if (self.mixer.norm.isEmpty() or self.mixer.mix_down.isEmpty() or
+            self.mixer.mix_up.isEmpty()) return false;
+        if (self.layer.experts.len != experts) return false;
+        for (self.layer.experts) |expert| {
+            if (expert.gate_proj.scale_inv.isEmpty()) return false;
+            if (expert.up_proj.scale_inv.isEmpty()) return false;
+            if (expert.down_proj.scale_inv.isEmpty()) return false;
+        }
+        return true;
+    }
+};
+
 pub const SharedExpert = struct {
     gate_proj: TensorRef = .{},
     up_proj: TensorRef = .{},
@@ -268,6 +345,8 @@ pub const Manifest = struct {
     lm_head: TensorRef = .{},
     final_mixer: FinalMixer = .{},
     layers: []Layer = &.{},
+    /// The speculative-decoding module, when the checkpoint carries one.
+    mtp: ?Mtp = null,
     totals: [all_roles.len]RoleTotal = [_]RoleTotal{.{}} ** all_roles.len,
     files: []FileReport = &.{},
     deferred_tensors: u64 = 0,
@@ -443,6 +522,7 @@ pub fn build(
         .index_total_size = try readIndexTotalSize(allocator, model_directory),
     };
     try initLayers(allocator, &manifest);
+    try initMtp(allocator, &manifest);
 
     var layer_counts = try allocator.alloc(u64, manifest.layers.len);
     @memset(layer_counts, 0);
@@ -597,6 +677,26 @@ fn mapFiles(
         }
     }
     assert(reports.len == names.len);
+}
+
+/// Allocates the MTP module's expert table when the config declares one.
+fn initMtp(allocator: std.mem.Allocator, manifest: *Manifest) !void {
+    assert(manifest.text.config.num_experts > 0);
+    assert(manifest.mtp == null);
+
+    if (manifest.text.config.mtp_num_hidden_layers == 0) return;
+    if (manifest.text.config.mtp.num_hidden_layers !=
+        manifest.text.config.mtp_num_hidden_layers) return error.wrong_shape;
+    const experts = try allocator.alloc(
+        MtpExpert,
+        manifest.text.config.num_experts,
+    );
+    for (experts) |*expert| {
+        expert.* = .{};
+    }
+    manifest.mtp = .{ .layer = .{ .experts = experts } };
+    assert(manifest.mtp.?.layer.experts.len ==
+        manifest.text.config.num_experts);
 }
 
 /// Allocates the per-layer expert tables and the PLE shard table.
@@ -759,6 +859,11 @@ fn classify(
         return .{ .role = .hyper_connection_mixer };
     } else if (std.mem.startsWith(u8, name, layers_prefix)) {
         return try classifyLayer(manifest, tensor);
+    } else if (std.mem.startsWith(u8, name, mtp_prefix)) {
+        try classifyMtp(manifest, tensor);
+        // Typed into `Manifest.mtp`, still counted as deferred: the plan does
+        // not walk this module.
+        return .{ .role = .deferred };
     } else if (isDeferred(name)) {
         // Recognised, counted, unused: `mtp` and the vision tower.
         return .{ .role = .deferred };
@@ -781,6 +886,251 @@ fn isDeferred(name: []const u8) bool {
         }
     }
     return false;
+}
+
+/// Types one `mtp.*` tensor into `Manifest.mtp`. The module is not walked, so
+/// nothing is returned: the role stays `.deferred`.
+fn classifyMtp(manifest: *Manifest, tensor: *const safetensors.Tensor) !void {
+    assert(tensor.name.len > mtp_prefix.len);
+    assert(std.mem.startsWith(u8, tensor.name, mtp_prefix));
+
+    const module = if (manifest.mtp) |*bound| bound else {
+        std.debug.print("manifest: {s} but no MTP module in the config\n", .{
+            tensor.name,
+        });
+        return error.unknown_tensor;
+    };
+    const model = &manifest.text;
+    const hidden = model.config.hidden_size;
+    const name = tensor.name;
+    if (std.mem.eql(u8, name, "mtp.fc_embedding.weight")) {
+        try place(&module.fc_embedding, tensor, .deferred, .bf16, .{
+            hidden,
+            hidden,
+        });
+    } else if (std.mem.eql(u8, name, "mtp.fc_hidden.weight")) {
+        try place(&module.fc_hidden, tensor, .deferred, .bf16, .{
+            hidden,
+            hidden,
+        });
+    } else if (std.mem.eql(u8, name, "mtp.pre_fc_norm_embedding.weight")) {
+        try place(
+            &module.pre_norm_embedding,
+            tensor,
+            .deferred,
+            .bf16,
+            .{hidden},
+        );
+    } else if (std.mem.eql(u8, name, "mtp.pre_fc_norm_hidden.weight")) {
+        try place(
+            &module.pre_norm_hidden,
+            tensor,
+            .deferred,
+            .bf16,
+            .{model.hc_hidden_size},
+        );
+    } else if (std.mem.startsWith(u8, name, mtp_mixer_prefix)) {
+        try fillFinalMixer(
+            &module.mixer,
+            tensor,
+            name[mtp_mixer_prefix.len..],
+            model,
+        );
+    } else if (std.mem.startsWith(u8, name, mtp_layers_prefix)) {
+        try classifyMtpLayer(module, tensor, model);
+    } else {
+        std.debug.print("manifest: unrecognised MTP tensor {s}\n", .{name});
+        return error.unknown_tensor;
+    }
+}
+
+const mtp_mixer_prefix = "mtp.hyper_connection_mixer.";
+
+/// One tensor of the MTP module's single instantiated layer.
+fn classifyMtpLayer(
+    module: *Mtp,
+    tensor: *const safetensors.Tensor,
+    model: *const config.TextModel,
+) !void {
+    assert(tensor.name.len > mtp_layers_prefix.len);
+    assert(model.config.num_experts > 0);
+
+    const parsed = try parseIndexedName(tensor.name[mtp_layers_prefix.len..]);
+    if (parsed.index != 0) {
+        std.debug.print("manifest: {s} is not the MTP layer 0\n", .{
+            tensor.name,
+        });
+        return error.unknown_tensor;
+    } else {
+        assert(parsed.index == 0);
+    }
+    const layer = &module.layer;
+    const tail = parsed.tail;
+    if (std.mem.startsWith(u8, tail, self_attn_prefix)) {
+        _ = try fillSelfAttention(
+            &layer.self_attn,
+            tensor,
+            tail[self_attn_prefix.len..],
+            model,
+        );
+    } else if (std.mem.startsWith(u8, tail, attn_hc_prefix)) {
+        _ = try fillHyperConnection(
+            &layer.attn_hyper_connection,
+            tensor,
+            tail[attn_hc_prefix.len..],
+            model,
+            .deferred,
+        );
+    } else if (std.mem.startsWith(u8, tail, mlp_hc_prefix)) {
+        _ = try fillHyperConnection(
+            &layer.mlp_hyper_connection,
+            tensor,
+            tail[mlp_hc_prefix.len..],
+            model,
+            .deferred,
+        );
+    } else if (std.mem.startsWith(u8, tail, experts_prefix)) {
+        try fillMtpExpert(layer, tensor, tail[experts_prefix.len..], model);
+    } else if (std.mem.startsWith(u8, tail, shared_expert_prefix)) {
+        _ = try fillSharedExpert(
+            &layer.shared_expert,
+            tensor,
+            tail[shared_expert_prefix.len..],
+            model,
+        );
+    } else if (std.mem.eql(u8, tail, router_gate_tail)) {
+        try place(&layer.router_gate, tensor, .deferred, .bf16, .{
+            model.config.num_experts,
+            model.config.hidden_size,
+        });
+    } else if (std.mem.eql(u8, tail, shared_expert_gate_tail)) {
+        try place(
+            &layer.shared_expert_gate,
+            tensor,
+            .deferred,
+            .bf16,
+            .{ 1, model.config.hidden_size },
+        );
+    } else {
+        std.debug.print("manifest: unrecognised MTP layer tensor {s}\n", .{
+            tensor.name,
+        });
+        return error.unknown_tensor;
+    }
+}
+
+/// One MTP routed expert tensor: an `F8_E4M3` projection and its `128 x 128`
+/// BF16 inverse scale.
+fn fillMtpExpert(
+    layer: *MtpLayer,
+    tensor: *const safetensors.Tensor,
+    tail: []const u8,
+    model: *const config.TextModel,
+) !void {
+    assert(tail.len > 0);
+    assert(mtp_fp8_block == 128);
+
+    const parsed = try parseIndexedName(tail);
+    if (parsed.index >= layer.experts.len) {
+        std.debug.print("manifest: MTP expert {d} of {d}\n", .{
+            parsed.index,
+            layer.experts.len,
+        });
+        return error.unknown_tensor;
+    } else {
+        assert(parsed.index < layer.experts.len);
+    }
+    const dot = std.mem.indexOfScalar(u8, parsed.tail, '.') orelse
+        return error.unknown_tensor;
+    const name = parsed.tail[0..dot];
+    const field = parsed.tail[dot + 1 ..];
+    const expert = &layer.experts[parsed.index];
+    const hidden = model.config.hidden_size;
+    const intermediate = model.config.moe_intermediate_size;
+    const is_down = std.mem.eql(u8, name, "down_proj");
+    const projection = if (std.mem.eql(u8, name, "gate_proj"))
+        &expert.gate_proj
+    else if (std.mem.eql(u8, name, "up_proj"))
+        &expert.up_proj
+    else if (is_down)
+        &expert.down_proj
+    else
+        return error.unknown_tensor;
+    // gate and up map hidden -> intermediate, down maps it back.
+    const rows = if (is_down) hidden else intermediate;
+    const contracted = if (is_down) intermediate else hidden;
+    try placeMtpExpertField(projection, tensor, field, rows, contracted);
+    assert(contracted % mtp_fp8_block == 0);
+}
+
+/// Stores one of the two tensors of an MTP expert projection. The weight is one
+/// `F8_E4M3` byte per value; the inverse scale covers a `128 x 128` block.
+fn placeMtpExpertField(
+    projection: *Fp8BlockProjection,
+    tensor: *const safetensors.Tensor,
+    field: []const u8,
+    rows: u32,
+    contracted: u32,
+) !void {
+    assert(field.len > 0);
+    assert(rows % mtp_fp8_block == 0);
+
+    if (std.mem.eql(u8, field, "weight")) {
+        try place(
+            &projection.weight,
+            tensor,
+            .deferred,
+            .f8_e4m3,
+            .{ rows, contracted },
+        );
+    } else if (std.mem.eql(u8, field, "weight_scale_inv")) {
+        try place(&projection.scale_inv, tensor, .deferred, .bf16, .{
+            rows / mtp_fp8_block,
+            contracted / mtp_fp8_block,
+        });
+    } else {
+        std.debug.print("manifest: unexpected MTP expert field {s}\n", .{
+            field,
+        });
+        return error.unknown_tensor;
+    }
+    assert(contracted % mtp_fp8_block == 0);
+}
+
+/// Every slot of the MTP module must be filled when the config declares one:
+/// a module that loads with a zeroed projection is a silent wrong answer.
+fn validateMtp(manifest: *const Manifest) !void {
+    assert(manifest.text.config.num_experts > 0);
+    assert(manifest.text.config.mtp_num_hidden_layers > 0);
+
+    const module = if (manifest.mtp) |*bound| bound else {
+        std.debug.print("manifest: config declares MTP, no module bound\n", .{});
+        return error.incomplete_model;
+    };
+    const experts = manifest.text.config.num_experts *
+        manifest.text.config.mtp_num_hidden_layers;
+    if (!module.complete(manifest.text.config.num_experts)) {
+        std.debug.print("manifest: the MTP module is incomplete\n", .{});
+        return error.incomplete_model;
+    } else {
+        assert(module.complete(manifest.text.config.num_experts));
+    }
+    const layer = &module.layer;
+    if (layer.router_gate.isEmpty() or layer.shared_expert_gate.isEmpty()) {
+        return error.incomplete_model;
+    } else {
+        assert(!layer.router_gate.isEmpty());
+    }
+    if (layer.self_attn.q_proj.isEmpty() or layer.self_attn.o_proj.isEmpty()) {
+        return error.incomplete_model;
+    } else {
+        assert(!layer.self_attn.o_proj.isEmpty());
+    }
+    if (layer.attn_hyper_connection.block_inject.isEmpty() or
+        layer.mlp_hyper_connection.block_inject.isEmpty()) return error.incomplete_model;
+    assert(layer.shared_expert.down_proj.isEmpty() == false);
+    assert(manifest.mtp.?.layer.experts.len == manifest.text.config.num_experts);
+    assert(experts == module.layer.experts.len);
 }
 
 /// The final hyper-connection mixer has no block injection weight.
@@ -855,7 +1205,7 @@ fn classifyLayer(
         );
     } else if (std.mem.startsWith(u8, tail, self_attn_prefix)) {
         role = try fillSelfAttention(
-            layer,
+            &layer.self_attn,
             tensor,
             tail[self_attn_prefix.len..],
             model,
@@ -882,7 +1232,7 @@ fn classifyLayer(
         role = try fillPle(layer, tensor, tail[ple_prefix.len..], model);
     } else if (std.mem.startsWith(u8, tail, shared_expert_prefix)) {
         role = try fillSharedExpert(
-            layer,
+            &layer.shared_expert,
             tensor,
             tail[shared_expert_prefix.len..],
             model,
@@ -1035,7 +1385,7 @@ fn fillLinearAttention(
 
 /// Indexed attention tensors, including the QSA indexer.
 fn fillSelfAttention(
-    layer: *Layer,
+    attention: *SelfAttention,
     tensor: *const safetensors.Tensor,
     tail: []const u8,
     model: *const config.TextModel,
@@ -1043,7 +1393,6 @@ fn fillSelfAttention(
     assert(tail.len > 0);
     assert(model.q_proj_rows == 2 * model.o_proj_cols);
 
-    const attention = &layer.self_attn;
     const hidden = model.config.hidden_size;
     const head_dim = model.config.head_dim;
     const indexer_dim = model.config.indexer_head_dim;
@@ -1151,13 +1500,14 @@ fn fillHyperConnection(
         );
         return error.unknown_tensor;
     }
-    assert(role == .attn_hyper_connection or role == .mlp_hyper_connection);
+    assert(role == .attn_hyper_connection or role == .mlp_hyper_connection or
+        role == .deferred);
     return role;
 }
 
 /// The shared expert of a layer: BF16, unlike the routed experts.
 fn fillSharedExpert(
-    layer: *Layer,
+    shared: *SharedExpert,
     tensor: *const safetensors.Tensor,
     tail: []const u8,
     model: *const config.TextModel,
@@ -1165,7 +1515,6 @@ fn fillSharedExpert(
     assert(tail.len > 0);
     assert(model.config.shared_expert_intermediate_size > 0);
 
-    const shared = &layer.shared_expert;
     const hidden = model.config.hidden_size;
     const intermediate = model.config.shared_expert_intermediate_size;
     if (std.mem.eql(u8, tail, "gate_proj.weight")) {
@@ -1646,6 +1995,11 @@ fn validateCompleteness(
     }
 
     try reconcileBytes(loaded, tensor_total);
+    if (manifest.text.config.mtp_num_hidden_layers > 0) {
+        try validateMtp(manifest);
+    } else {
+        assert(manifest.mtp == null);
+    }
     // The routed experts are the bulk of the checkpoint: 512 experts, three
     // projections, four tensors each, on every layer.
     const expert_tensors = @as(u64, config_values.num_hidden_layers) *
