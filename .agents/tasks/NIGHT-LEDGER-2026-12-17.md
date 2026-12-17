@@ -152,3 +152,28 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   25.04 ms/token = 39.93 t/s**; per-rank 6.84 / 12.51 / 17.36 / 23.09 ms/token. From the campaign
   baseline 2,080.218 ms (32.503 ms/token, 30.77 t/s): **−7.46 ms/token (−22.9 %), +29.8 % t/s**.
 - Still running: D2a (MTP α̂/U(2), resumed), K2 (dense Q8 GEMV family, resumed after its budget).
+
+## 13:30 — D2a merged (`16ad075`): MTP is real — α̂ 0.914 (A) / 0.606 (B), U(2) 17.00, C_draft 2.1 ms
+
+- Built: `manifest.zig` types the whole MTP module (3,101 tensors, 2,698,026,496 B; role stays
+  `.deferred` — walk/arena untouched); `INFERNO_MTP_DUMP` probe (tail rank, `state.hyper`
+  multi stream = the draft's `h_t`); verify route-union windows 2/3/5 (`exec.zig`);
+  `tools/mtp/mtp_acceptance.py` — the fp32 oracle + M1 harness transcribed from vLLM
+  `qwen4_exp/nvidia/mtp.py` (no HF reference exists for `mtp.*`).
+- **α̂ (teacher-forced k=1, 256 positions, 16-token prompt): A 234/256 = 0.9141 (Wilson lower
+  0.8733), B 155/256 = 0.6055 (lower 0.5445)** — both far above the break-even (latency in
+  decode form 0.137, byte 0.475 at U(2) = 17.00). Prompt A also matches the recorded chain
+  (`279, 2614, 10895, 11, 321…`).
+- **M2**: U(2) = 17.00 (A) / 16.38 (B), U(3) 22.57, U(5) 26.56 — adjacent rows share ~3 of 10
+  experts (independent model predicts 19.8).
+- **C_draft ≈ 2.1 ms warm on rank 3** (draft layer 0.625 + whole `lm_head` 635.7 MB FP8 1.49 at
+  427 GB/s + 0.01); +6.1 ms if the draft's 49 MB of FP8 experts are not arena-resident
+  (2.52 GB resident placement needed, not streaming).
+- At k=1 the multiplier was 1.30× (A) / 1.09× (B) on the old 30.77 baseline (40 / 33 t/s).
+  On the **new 25.04 ms/token (39.93 t/s) baseline** with c ≈ 2.1 + 2.4 = 4.5 ms per k, k=3:
+  tokens/round 3.51 (A) / 2.20 (B) → round ≈ 25.0 + 3×4.5 = 38.5 ms → **~91 t/s (A) / ~57 t/s
+  (B)**. k=4: 4.2 tok/round → ~97 t/s (A).
+- CAVEAT: D2a's note §0/§6 repeats the superseded "host-blocked route readback 0.425 ms/layer
+  → 20.4 ms/token = 62 %" split; the route audit (`8eb0b97`, 11:25) showed that wait is device
+  time (sync 389 µs < device span 562 µs/layer) and the host is hidden. The α̂, U(2), C_draft
+  numbers stand; the §6 split is superseded.
