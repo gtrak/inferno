@@ -16,8 +16,15 @@ lane's durable finding is a property of the bench, not of the kernels (§2).
 | arm | isolated bench predicts | measured **in situ** (rank 0, 14 layers) | paired decode wall | verdict |
 |---|---:|---:|---:|---|
 | **A** decode split grid on `gemv_q8_pair_f32x` + `gemv_q8_rows_f32x` | −0.14 ms/token | **−0.014 ms a forward = −0.048 ms/token** | **−0.26 ms/burst = −0.004 ms/token** | re-refuted |
-| **B** `gemv_q8_block` unit loop unrolled 2x | −0.31 ms/token | **+0.016 ms a forward = +0.055 ms/token** | **+8.4 ms/burst = +0.13 ms/token** | re-refuted, regresses |
-| **B2** B + `__launch_bounds__(256, 6)` | −0.31 ms/token | +0.010 ms a forward = +0.033 ms/token | +9.0 ms/burst = +0.14 ms/token | re-refuted |
+| **B** `gemv_q8_block` unit loop unrolled 2x | −0.31 ms/token | **+0.016 ms a forward = +0.055 ms/token** | +8.4 ms/burst = +0.13 ms/token | re-refuted, no gain |
+| **B2** B + `__launch_bounds__(256, 6)` | −0.31 ms/token | +0.010 ms a forward = +0.033 ms/token | +9.0 ms/burst = +0.14 ms/token | re-refuted, no gain |
+
+**The box drifted ≈ +0.7 % across this lane's session** and it bounds the wall column: the same
+control tree read 1,413.418 ms at 19:15 and **1,422.798 ms at 20:17** (§1.3). The arms' wall
+deltas are of that size, so the wall can say "arm A is flat" and "arm B and B2 show no gain",
+and **the decision rests on the in-situ audit**, which is unambiguous and independent of the
+drift: the two families together go 0.542 -> 0.528 ms under arm A (−2.6 %) and the GDN family
+1.8508 -> 1.8671 / 1.8606 ms under B / B2 (+0.9 % / +0.5 %). Nothing clears 0.05 ms/token.
 
 **The finding that outlives the arms:** the isolated bench's arm kernels are **not** the tree's
 kernels. The bench's own copy of the unrolled loop reads the `out_proj` shape at **41.5 us**
@@ -80,15 +87,22 @@ swing in it).
 |---|---|---|---:|
 | arm A, paired ×2 | 1,413.353 / 1,423.298 (p90 1,448) | 1,413.086 / 1,412.763 | −0.26 / −10.5 |
 | arm A, interleaved, single runs | 1,413.418 (p10 1,412.5 / p90 1,426.2) | 1,413.157 / 1,414.622 / 1,410.680 | −0.26 (median) |
-| arm B, paired ×3 (2 controls; one control run produced no burst line and is excluded) | 1,417.118 / 1,412.746 | 1,422.995 / 1,422.823 / 1,421.715 (p10 1,421.1 / 1,420.3 / 1,418.9) | **+8.4** |
-| arm B2 | 1,413 (the series above) | 1,422.323 (p10 1,418.7 / p90 1,464.8) | **+9.0** |
+| arm B, paired ×3 (2 controls; one control run produced no burst line and is excluded) | 1,417.118 / 1,412.746 | 1,422.995 / 1,422.823 / 1,421.715 (p10 1,421.1 / 1,420.3 / 1,418.9) | +8.4 |
+| arm B2 | (see below) | 1,422.323 (p10 1,418.7 / p90 1,464.8) | ~0 |
+| **control again, on the reverted tree, 20:17** | **1,422.798** (p10 1,418.1 / p90 1,436.1) | — | — |
 
-**Arm A is flat to −0.004 ms/token** (median swing 1,413.09 against control 1,413.35, and the
-swing's p10s sit inside the control's), which is what the audit's −0.048 ms/token ceiling
-allows — below the 0.05 ms/token bar with nothing left to find.
+The last row is the load-bearing one for the wall column. The same tree that read 1,413.4 ms at
+19:15 read **1,422.8 ms at 20:17**, and arm B's three swing medians (1,421.7-1,423.0) and arm
+B2's (1,422.3) sit **on** the later control, not above it. The within-series pairs still say
+arm B was 8-10 ms above the controls taken minutes earlier (p10 1,418.9-1,421.1 against
+1,410.2-1,410.4), and arm A was −0.26 ms against controls taken either side of it — so:
 
-**Arm B is +0.13 ms/token worse, on a consistent p10 offset** (1,421.1 / 1,420.3 / 1,418.9
-against 1,410.2 / 1,410.4), so this is a regression and not noise.
+* **arm A is flat**, −0.004 ms/token, consistent with the audit's −0.048 ms/token ceiling and
+  with the drift being the only thing that moved the wall while it ran;
+* **arm B and B2 show no gain** on the wall (flat to +0.14 ms/token against a ±0.35 ms/token
+  drift-plus-spread), and their in-situ device time is **worse** (family +0.9 % / +0.5 %), so
+  there is nothing to keep either way. The one in-situ effect that is arithmetic and not noise
+  is `in_proj_z`'s 44.9 -> 48.4 us under arm B, which is the wave boundary in §1.4.
 
 ### 1.4 What the unroll did to the kernel: registers, and a wave boundary
 
@@ -104,8 +118,8 @@ The 2,560-row `out_proj` (80 blocks) fits one wave either way and is flat in sit
 50.6), and the 10,240-row `in_proj_qkv` (320 blocks) is two waves either way (72.0 -> 70.8) —
 so the unroll's only visible in-situ effect was **losing 0.6 blocks/SM and pushing `in_proj_z`
 over a wave boundary**. B2 recovers the wave and lands the family total at +0.5 % — still not a
-gain, and still +0.14 ms/token on the wall. That is rule 26 in miniature: the change took a
-resource (registers) that the launch's wave arithmetic was using.
+gain. That is rule 26 in miniature: the change took a resource (registers) that the launch's
+wave arithmetic was using.
 
 ## 2. The finding: the instrument's arm is not the tree's kernel
 
@@ -154,8 +168,7 @@ there.
 
 ## 4. What was kept, and what was not
 
-* **Kept**: `tools/bench/gemv_q8_decode_shapes.cu` — the head case, and its shape list.
-* **Reverted**: arm A (`gemv_q8_row_acc_f32x_at`, the split grids on
+* **Kept**: `tools/bench/gemv_q8_decode_shapes.cu` — the head case, and its shape list.* **Reverted**: arm A (`gemv_q8_row_acc_f32x_at`, the split grids on
   `gemv_q8_pair_f32x` / `gemv_q8_rows_f32x`, the `row_block` argument to `launchQ8`) and arm B
   (`gemv_q8_unit_unroll`, the two `__launch_bounds__`). Both were built, bit-identity-tested
   and measured before the revert; the tree is `e99d16b` plus the bench and this note.
@@ -183,3 +196,14 @@ there.
 * `tools/bench/gemv_q8_decode_shapes.cu` — the `q8_rows head (f32 st)` case (248,320 x 2,560)
   and the shape-list note that rank 3 owns it.
 * this note.
+
+## Provenance
+
+| item | command | result |
+|---|---|---|
+| isolated matrix (control) | `tools/gpu-lock.sh gemv_q8_decode_shapes 30`, 19:12 | K2 §1 reproduced, +head case 1,555.7 us |
+| arm A in situ | `INFERNO_KERNEL_AUDIT=1 _TOKENS=1 _SKIP=300 perfbench --scenario decode …` on control and arm A | 0.542 -> 0.528 ms of the two families; `grid 80x2x1 block 64x1x1`, `grid 320x1x1 block 64x1x1` live |
+| arm B / B2 in situ | same, on each tree | 1.8508 -> 1.8671 / 1.8606 ms; `ptxas -v` 37 / 44 / 40 registers, 6 / 5 / 6 blocks a SM |
+| wall | paired interleaved decode burst, control `e99d16b` under `INFERNO_ALLOW_STALE=1`, whole-box lock | §1.3; drift control 1,413.418 (19:15) -> 1,422.798 (20:17) |
+| bit-identity | `zig build test-gemm-gemv` on arm A and on arm B | green both times, the paired/qsplit/rows-vs-oracle word-for-word tests |
+| fast gate | `tools/gpu-lock.sh tools/lane-gate.sh` on the committed tree | passed |
