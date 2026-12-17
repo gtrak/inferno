@@ -523,12 +523,10 @@ test "a walk over a void mRoPE table refuses at the rotation, not at the layer f
     try epochs.fillVoid(
         model.state.rope_cos.device(),
         &model.attention.stream,
-        &model.state.staging,
     );
     try epochs.fillVoid(
         model.state.rope_sin.device(),
         &model.attention.stream,
-        &model.state.staging,
     );
     try std.testing.expect(model.state.rope_cos.written() == .never);
 

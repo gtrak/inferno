@@ -228,6 +228,16 @@ pub const MemoryFunctions = struct {
         usize,
         CuStream,
     ) callconv(.c) CuResult,
+    /// `cuMemsetD8Async`: a fill the **device** performs at device memory
+    /// bandwidth. The alternative the epoch void used was a host-staged
+    /// H2D copy in window-sized chunks, which is the link's rate (7 GB/s) and
+    /// not the card's (427 GB/s) - 73 ms of a per-sequence reset against 2 ms.
+    memset_d8_async: *const fn (
+        DevicePtr,
+        u8,
+        usize,
+        CuStream,
+    ) callconv(.c) CuResult,
 };
 
 /// `cuStream*` entry points.
@@ -525,6 +535,9 @@ fn resolve_memory_symbols(
         ),
         .copy_peer_async = @ptrCast(
             try library.symbol("cuMemcpyPeerAsync"),
+        ),
+        .memset_d8_async = @ptrCast(
+            try library.symbol("cuMemsetD8Async"),
         ),
     };
 }

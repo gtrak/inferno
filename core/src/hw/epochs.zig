@@ -43,7 +43,6 @@
 
 const std = @import("std");
 
-const staging = @import("staging.zig");
 const builtin = @import("builtin");
 
 const cuda_context = @import("cuda_context.zig");
@@ -412,12 +411,11 @@ pub fn markWritten(pointer: cuda_driver.DevicePtr) void {
 pub fn fillVoid(
     buffer: cuda_context.DeviceBuffer,
     stream: *const cuda_context.Stream,
-    window: *staging.StagingWindow,
 ) !void {
     assert(buffer.pointer != 0);
     assert(buffer.bytes > 0);
 
-    try fillZeros(buffer, stream, window);
+    try fillZeros(buffer, stream);
     if (comptime tracking) {
         const scope = currentScope();
         registry_mutex.lock();
@@ -740,15 +738,18 @@ fn slotOfAny(pointer: cuda_driver.DevicePtr) ?u32 {
 fn fillZeros(
     buffer: cuda_context.DeviceBuffer,
     stream: *const cuda_context.Stream,
-    window: *staging.StagingWindow,
 ) !void {
     assert(buffer.pointer != 0);
     assert(buffer.bytes > 0);
-    assert(window.bytes() > 0);
 
-    const moved = try window.fill(stream, &buffer, 0);
-    assert(moved.bytes == buffer.bytes);
-    assert(moved.barriers == 1);
+    // **On the device, not through the staging window.** The window's fill is a
+    // host-to-device copy in window-sized chunks, which moves the bytes at the
+    // link's rate: the 510 MB forward region cost 73 ms of every sequence reset
+    // that way, against 2 ms for the card's own fill. The synchronize keeps the
+    // completion contract the window's fill had (callers see the bytes on
+    // return), and the epoch is still set to `never` by `fillVoid`.
+    try stream.fill_byte(&buffer, 0);
+    try stream.synchronize();
 }
 
 /// A buffer for the host-side tests: no device memory is touched by `open`,
