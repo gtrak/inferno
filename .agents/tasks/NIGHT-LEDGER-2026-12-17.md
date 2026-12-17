@@ -280,3 +280,22 @@ our ledgers). Its verdict and the corrections it found:
    claims are unsourced/contradicted by their served log (interval rate falls 5,157 → 3,816 over
    a 232k read); no power label on any of our arms; the branch named `main` is `ad43352`
    (2026-12-10) and nothing in the campaign is served (server has no multi-rank driver yet).
+
+## 15:40 — W2-E merged (`c53ab9a`): host gap is 7 µs/layer, not 0.85 ms; SKIP=40 steady audit corrects the campaign's kernel table
+
+- `INFERNO_HOST_GAP` instrument: readback return → first launch issued **7 µs/layer**
+  (7/8/9/6 on ranks 0-3); whole MoE block after readback 48 µs; whole layer host work 184 µs;
+  readback wait 284 µs; layer wall 482 µs → **the host is 100+ µs ahead**. Total exposed drains
+  ≈ 0.4 ms/token (host work ~4-5 µs/drain + driver launch 1.9 µs). Wall unchanged: 1,600.727 ms
+  = 25.011 ms/token (control 1,602.848).
+- **Why K2/K4 read 0.85 ms**: `INFERNO_KERNEL_AUDIT_SKIP` counts all four ranks' forwards;
+  SKIP=2/4 land in the burst's 8-step warmup where `provider.prepare` blocks the host
+  0.37–1.64 ms/layer and 0.11–2.09 GB of PCIe fetch traffic is in flight — every small kernel
+  (and the routed GEMV: 51 → 27.2 µs) is slowed there. `moe_silu_mul` at steady state is 2.8 µs
+  on all 28 launches (was read 27 µs on layers 1-13).
+- **Steady-state audit** (SKIP=40, 475 launches, 7.05 ms of an 8.25 ms forward), rank 0:
+  `gemv_q8_rows` 1.874 (26.6 %), routed `gemv_nvfp4_f32_split_grouped` 1.144 (16.2 %),
+  hyper up/down/norm 1.202 (17.0 %), `gdn_decode` 0.311 (4.4 %), q8 pair/rows_f32x/qsplit 0.819
+  (11.6 %), indexer_project 0.195 (2.8 %), router staged 0.182 (2.6 %), combine 0.149 (2.1 %),
+  ~250 3-4 µs launches ≈ 1.0 ms (launch count, not work).
+- Withdrawn: K2 §3 "0.85 ms exposed host gap", K4 §1 `moe_silu_mul` host-latency attribution.
