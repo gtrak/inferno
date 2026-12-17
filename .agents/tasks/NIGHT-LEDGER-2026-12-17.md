@@ -128,3 +128,27 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   30.29 ms/token = 33.01 t/s** — from 2,080.218 ms (32.50 ms/token, 30.77 t/s) = **−2.21 ms/token,
   −6.8 %**; per-rank 7.83 / 14.31 / 19.87 / 26.41 (was 8.52 / 15.55 / 21.57 / 28.72). K3 alone was
   31.263, K4 alone 31.530 — additive.
+
+## 13:01 — K1 + R1 merged; K3+K4+R1+K1 combined decode = **1,602.848 ms = 25.04 ms/token = 39.93 t/s**
+
+- **R1 (slot-20, `87f4330` + note)**: the 3.79 ms/token gap measured: `argmax_index` D2H + value
+  1.893 (1.886 = stream drain: mixer/cast/fp8 lm_head 636.7 MB at 337 GB/s/argmax), per-forward
+  diagnostics 0.50 (10 stderr lines ≈ 70 unbuffered writes under the stderr lock), per-sequence
+  teardown in the window 1.34 (86 ms/sample `close→resetState` zeroing 510 MB + 25 MB through the
+  host staging window at 7 GB/s), token relay (3 mpsc sends) **0.005 — not a term**. Changes:
+  `Stream.fill_byte` (`cuMemsetD8Async`) in `epochs.fillZeros` (86 → 1.7 ms/sequence), one stderr
+  write per diagnostic line, tail no longer broadcasts the final step's id (raced teardown).
+  Branch arm: 32.599 → 30.805 ms/token.
+- **K1 (slot-17, `25284a9` + `5d2df33`)**: routed-expert decode GEMV was bound by its **activation
+  read** (one warp-level load touches eight 128-B lines 128 B apart). Fix: stage the group's
+  activation into a dynamic shared stage of 36 floats per 32-element unit (stride 36 avoids bank
+  conflicts; 32 is worse than no stage) and run the same `gemv_nvfp4_f32_rows_block` body over it.
+  Family **2.149 → 1.1357 ms = 1.89×** (gate/up 27.1 µs 340 GB/s, down 26.9 µs 343 GB/s; 85 % of
+  the 409 GB/s weight-stream ceiling). `test-gemm-gemv` 59/59, digest `0fbd2d6b82aea526` ×2,
+  64-step argmax sequence identical, lane-gate. Branch arm 2,080.218 → 1,873.201 ms = 29.269
+  ms/token (34.17 t/s).
+- **Combined on main (`a543cf5`)**: `--scenario decode --dense-mode layer-split --context 4096
+  --steps 64 --samples 6 --warmup 1`: **median 1,602.848 ms (p10 1,601.052 / p90 1,629.118) =
+  25.04 ms/token = 39.93 t/s**; per-rank 6.84 / 12.51 / 17.36 / 23.09 ms/token. From the campaign
+  baseline 2,080.218 ms (32.503 ms/token, 30.77 t/s): **−7.46 ms/token (−22.9 %), +29.8 % t/s**.
+- Still running: D2a (MTP α̂/U(2), resumed), K2 (dense Q8 GEMV family, resumed after its budget).
