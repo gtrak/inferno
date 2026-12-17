@@ -457,3 +457,16 @@ our ledgers). Its verdict and the corrections it found:
   41.5 µs vs tree's 46.8 µs, same grid/buffers/regs) → price Q8 arms from the in-situ audit
   (SKIP=300), not from `gemv_q8_decode_shapes`. Session drift +0.7 % (control 1,413.4 ms → 1,422.8
   between 19:15 and 20:17).
+
+## 20:40 — W4-B merged (`185e96b`, `b81a87b`+`2cbc715`+`f5fc3fb`): two more launch folds (20 launches off rank 0), paired wall −0.045 ms/token
+
+- Fold 1: `model_moe_combine` writes the layer's `.mlp` residual injection (deletes `model_inject`
+  — 14 launches on rank 0 / 48 per token; the striped combine's column thread already holds
+  `stream_out[col]`, seam `Model.moeInjectionRidesInCombine()` + `glue.InjectionRecord`).
+- Fold 2: `ew_rmsnorm_grouped` writes the bf16 word beside the f32 one (`model_cast_f32_bf16`
+  9 → 3 launches: 6 off rank 0 / 24 per token; key cast folds only while `!kv_fp16`).
+- Reverted: folding `.attn` injections into `ew_hyper_norm_bf16` — bit-identical but the 4-block
+  latency-bound kernel cost +25–32 µs to delete 14 launches (0.184 → 0.210 ms combined).
+- Gates: digest `0fbd2d6b82aea526` ×2, decode ids[0..63] identical 7/7, lane-gate fast,
+  test-gpu-support green. Paired wall **−0.045 ms/token**;
+  rank-0 launches now **329** (was 349 → 361 → 403 → 475 at the start).
