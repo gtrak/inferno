@@ -2174,6 +2174,11 @@ pub const Model = struct {
     /// Beside the arena like the finiteness mask, so a page-scale side buffer
     /// cannot move the prefill chunk the carve derives.
     hc_scratch: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
+    /// u32 `[1]`: the decode router's fused-launch arrival counter
+    /// (`moe_router_row_topk`). The grid's last block clears it before it
+    /// returns, so a launch cannot see the one before it; it sits beside the
+    /// arena for `hc_scratch`'s reason.
+    router_arrived: cuda_context.DeviceBuffer = .{ .pointer = 0, .bytes = 0 },
     timings: Timings,
     /// This forward's cost per layer (`INFERNO_LAYER_COST`); see `LayerCost`.
     cost: LayerCost = .{},
@@ -2408,6 +2413,7 @@ pub const Model = struct {
         try self.allocateRopeTables();
         try self.allocateFinitenessMask();
         try self.allocateHyperScratch();
+        try self.allocateRouterCounter();
         // No PLE block yet: `model/loaded.zig` opens the real layer's through
         // `openPleLoaded` once it has bound the views, and `runPle` refuses
         // until then. A loaded model frees and resets only what it opened
@@ -2583,6 +2589,7 @@ pub const Model = struct {
         errdefer self.attention.deinit();
         try self.allocateRopeTables();
         try self.allocateFinitenessMask();
+        try self.allocateRouterCounter();
         try self.openPle();
         try self.allocateHostScratch();
         assert(self.state.length == 0);
@@ -2739,6 +2746,10 @@ pub const Model = struct {
             self.hc_scratch.free();
             self.hc_scratch = .{ .pointer = 0, .bytes = 0 };
         }
+        if (self.router_arrived.pointer != 0) {
+            self.router_arrived.free();
+            self.router_arrived = .{ .pointer = 0, .bytes = 0 };
+        }
         // A PLE block is freed only when one was opened: `ple_block`, `pool`
         // and `table` are undefined until then, whichever weight source this
         // model was built from.
@@ -2801,6 +2812,24 @@ pub const Model = struct {
             glue.allocationBytes(bytes),
         );
         assert(self.hc_scratch.bytes >= bytes);
+    }
+
+    /// Allocates and clears the decode router's fused-launch arrival counter.
+    ///
+    /// One page beside the arena, like `hc_scratch`: the carve's bytes are the
+    /// plan's reservation term for term. Every launch clears the counter
+    /// itself, so this fill is only the first launch's precondition.
+    fn allocateRouterCounter(self: *Model) !void {
+        assert(self.router_arrived.pointer == 0);
+        assert(self.router_arrived.bytes == 0);
+
+        self.router_arrived = try cuda_context.DeviceBuffer.allocate(4096);
+        errdefer self.router_arrived.free();
+        try cuda_context.Stream.fill_byte(
+            &self.ple.stream,
+            &self.router_arrived,
+            0,
+        );
     }
 
     /// Allocates the mRoPE buffers and fills the cos/sin tables.
@@ -5683,6 +5712,54 @@ pub const Model = struct {
         return std.meta.activeTag(router) == .bf16;
     }
 
+    /// Whether a layer's router is a plain bf16 matrix, which is what the fused
+    /// one-token launch `moe_router_row_topk` multiplies. A requantised router
+    /// (`.fp8`, `.q8`) keeps the two-launch path, whose GEMV is that format's
+    /// own kernel.
+    fn routerIsPlainBf16(self: *const Model, layer: LoadedLayer) bool {
+        assert(layer.index < self.plan.layer_count);
+        const router = layer.findKind(.router) orelse {
+            assert(layer.index < self.plan.layer_count);
+            return false;
+        };
+        assert(router.rows() > 0 and router.cols() > 0);
+        return std.meta.activeTag(router) == .bf16;
+    }
+
+    /// The decode router's logits **and** top-k in one launch: the
+    /// one-row exact GEMM and the warp selection it feeds, `moe_router_row_topk`.
+    /// One token's pair is 15.7 us as two launches and 12.8 us as one
+    /// (`tools/bench/router_pair_shape`, cold rotation); the arithmetic is the
+    /// two kernels' own, so `moe_logits`, `moe_indices` and `moe_weights` are
+    /// their bits exactly.
+    fn loadedRouterRowTopk(self: *Model, layer: LoadedLayer) !void {
+        assert(layer.index < self.plan.layer_count);
+        self.cost_family.setPhase(.router);
+
+        const hidden: u32 = self.config.hidden_size;
+        const router = layer.findKind(.router) orelse return error.LayerNotBound;
+        assert(router.cols() == hidden);
+        assert(router.rows() == self.config.num_experts);
+        assert(std.meta.activeTag(router) == .bf16);
+        const matrix = router.bf16;
+        assert(self.moe_selected.len >= self.config.num_experts_per_tok);
+        assert(self.router_arrived.pointer != 0);
+        try moe.launchRouterRowTopk(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.stream_in.raw,
+            &matrix.data,
+            &self.state.moe_logits,
+            &self.state.moe_indices,
+            &self.state.moe_weights,
+            &self.router_arrived,
+            1.0,
+            self.config.num_experts,
+            hidden,
+            self.config.num_experts_per_tok,
+        );
+    }
+
     /// The MoE block's router logits on a loaded layer (the shared-expert and
     /// routed halves both read them).
     fn loadedRouter(self: *Model, layer: LoadedLayer, tokens: u32) !void {
@@ -5922,7 +5999,16 @@ pub const Model = struct {
         const top_k: u32 = self.config.num_experts_per_tok;
         assert(top_k > 0);
 
-        try self.loadedRouter(layer, tokens);
+        // One launch for the pair when the router is a plain bf16 one-row
+        // product and the forward covers one token: `moe_router_row_topk`
+        // writes the logits and the top-k together. Every other shape and
+        // weight keeps the two launches.
+        const row_topk = tokens == 1 and self.routerIsPlainBf16(layer);
+        if (row_topk) {
+            try self.loadedRouterRowTopk(layer);
+        } else {
+            try self.loadedRouter(layer, tokens);
+        }
         // The route is downloaded **before** the shared expert is launched, and
         // that order is load-bearing for the fetch pipeline (I-060). The ids
         // are what the tier plans its fetch from, so every kernel queued before
@@ -5936,17 +6022,21 @@ pub const Model = struct {
         // about the arithmetic changes - the shared expert writes its own
         // buffers and the combine reads both halves after every product is
         // queued.
-        try moe.launchRouterTopk(
-            &self.moe_kernels,
-            &self.ple.stream,
-            &self.state.moe_logits,
-            &self.state.moe_indices,
-            &self.state.moe_weights,
-            tokens,
-            self.config.num_experts,
-            self.config.num_experts,
-            top_k,
-        );
+        if (row_topk) {
+            assert(tokens == 1);
+        } else {
+            try moe.launchRouterTopk(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &self.state.moe_logits,
+                &self.state.moe_indices,
+                &self.state.moe_weights,
+                tokens,
+                self.config.num_experts,
+                self.config.num_experts,
+                top_k,
+            );
+        }
         const count: usize = @as(usize, tokens) * top_k;
         assert(self.moe_selected.len >= count);
         // The mark is queued on the compute stream ahead of the ids copy, so

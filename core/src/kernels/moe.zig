@@ -1177,13 +1177,14 @@ fn countDifferences(before: []const u32, after: []const u32) usize {
     return differing;
 }
 
-/// The sixteen kernels of `moe.cu`, resolved once and launched many times.
+/// Every kernel of `moe.cu`, resolved once and launched many times.
 pub const Kernels = struct {
     module: kernel.Module,
     router_logits: kernel.Function,
     shared_gemm: kernel.Function,
     shared_gemm_split: kernel.Function,
     router_topk: kernel.Function,
+    router_row_topk: kernel.Function,
     permute: kernel.Function,
     build_tiles: kernel.Function,
     quantize_gathered: kernel.Function,
@@ -1218,6 +1219,7 @@ pub const Kernels = struct {
             .shared_gemm = try module.function("moe_shared_gemm_bf16"),
             .shared_gemm_split = try module.function("moe_shared_gemm_bf16_split"),
             .router_topk = try module.function("moe_router_topk"),
+            .router_row_topk = try module.function("moe_router_row_topk"),
             .permute = try module.function("moe_permute"),
             .build_tiles = try module.function("moe_build_tiles"),
             .quantize_gathered = try module.function("moe_quantize_gathered"),
@@ -1485,6 +1487,81 @@ pub fn launchRouterTopk(
     try kernels.router_topk.launch(
         .{ tokens, 1, 1 },
         .{ router_topk_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// Launches the decode router pair - the one-row logits GEMM and the top-k -
+/// as **one** launch (`moe_router_row_topk`).
+///
+/// The grid is `launchDenseF32Row`'s own, so the logits are the staged kernel's
+/// bits; the last block to arrive runs the top-k over them. `arrived` is the
+/// `u32[1]` counter the blocks count themselves into; the owner clears it
+/// before returning, so it reads zero at every launch. Only the decode shape
+/// reaches this: `tokens == 1`, and `n_experts <= 512` (`experts_total`),
+/// `top_k <= 16` - the one-warp form's register slots - are the kernel's own
+/// guards and are asserted here.
+pub fn launchRouterRowTopk(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a: *const cuda_context.DeviceBuffer,
+    b: *const cuda_context.DeviceBuffer,
+    logits: *const cuda_context.DeviceBuffer,
+    indices: *const cuda_context.DeviceBuffer,
+    weights: *const cuda_context.DeviceBuffer,
+    arrived: *const cuda_context.DeviceBuffer,
+    epilogue_scale: f32,
+    n_cols: u32,
+    k_cols: u32,
+    top_k: u32,
+) KernelError!void {
+    assert(n_cols > 0);
+    assert(n_cols <= experts_total);
+    assert(top_k > 0 and top_k <= n_cols);
+    assert(top_k <= router_row_topk_max);
+    assert(k_cols % mma_rows == 0);
+    assert(k_cols % 8 == 0);
+    assert(a.bytes >= @as(u64, k_cols) * 4);
+    assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
+    assert(logits.bytes >= @as(u64, n_cols) * 4);
+    assert(indices.bytes >= @as(u64, top_k) * 4);
+    assert(weights.bytes >= @as(u64, top_k) * 4);
+    assert(arrived.bytes >= 4);
+
+    var a_pointer = a.pointer;
+    var b_pointer = b.pointer;
+    var scale = epilogue_scale;
+    var logits_pointer = logits.pointer;
+    var indices_pointer = indices.pointer;
+    var weights_pointer = weights.pointer;
+    var arrived_pointer = arrived.pointer;
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var slots: i32 = @intCast(top_k);
+    var arguments = [_]?*anyopaque{
+        &a_pointer,
+        &b_pointer,
+        &scale,
+        &logits_pointer,
+        &indices_pointer,
+        &weights_pointer,
+        &arrived_pointer,
+        &columns,
+        &contraction,
+        &slots,
+    };
+    assert(arguments.len == 10);
+
+    const grid = [3]u32{
+        (n_cols + dense_row_staged_columns - 1) / dense_row_staged_columns,
+        1,
+        1,
+    };
+    try kernels.router_row_topk.launch(
+        grid,
+        .{ dense_row_staged_threads, 1, 1 },
         0,
         stream.handle,
         &arguments,
@@ -2753,6 +2830,10 @@ pub fn launchDenseF32(
 /// kernel asserts the same three values against its own compile-time table).
 const dense_row_staged_columns: u32 = 8;
 const dense_row_staged_threads: u32 = 128;
+
+/// The most experts one warp's router selection holds in registers
+/// (`router_row_topk_max` in `moe.cu`: 16 a lane over 32 lanes).
+const router_row_topk_max: u32 = 16;
 
 /// Launches the one-row exact GEMM (`scale * a @ b^T`, one activation row): the
 /// decode shape of `launchDenseF32`.
@@ -7000,6 +7081,194 @@ test "the one-row exact GEMM is bit-identical to the fused tile" {
     try checkDenseF32RowAgrees(&harness, hidden_size, 640);
     // A width that is not a whole warp, so the tail guard is exercised too.
     try checkDenseF32RowAgrees(&harness, 160, hidden_size);
+}
+
+/// Which tie structure one fused-router check feeds. Every tie is exact (equal
+/// bf16 weight rows make equal f32 logits), so the induced selection order is
+/// the same whatever `exp` rounds to.
+const RouterRowTie = enum {
+    /// Random bf16 weights: the shape the decode step runs.
+    random,
+    /// Every weight row the same: all 512 logits equal, ten lowest ids.
+    all_equal,
+    /// Twelve rows above the rest: the tie rule decides the boundary.
+    twelve_equal,
+};
+
+/// Byte-for-byte comparison of the fused decode router (`moe_router_row_topk`)
+/// against the two launches it replaces - `launchDenseF32Row` then
+/// `launchRouterTopk` - over the logits, the selected ids and their weights.
+fn checkRouterRowTopkAgrees(
+    harness: *Harness,
+    n_cols: u32,
+    k_cols: u32,
+    top_k: u32,
+    tie: RouterRowTie,
+) !void {
+    assert(n_cols > 0 and top_k > 0 and top_k <= n_cols);
+    assert(k_cols % mma_rows == 0);
+
+    const allocator = std.testing.allocator;
+    const x = try allocator.alloc(f32, k_cols);
+    defer allocator.free(x);
+    const weight = try allocator.alloc(f32, @as(usize, n_cols) * k_cols);
+    defer allocator.free(weight);
+    var gen = Generator.init(shared_seed);
+    fillMatrix(&gen, x, k_cols, 1.0);
+    fillMatrix(&gen, weight, k_cols, 0.02);
+    switch (tie) {
+        .random => {},
+        .all_equal => {
+            for (weight, 0..) |*value, index| {
+                value.* = weight[index % k_cols];
+            }
+        },
+        .twelve_equal => {
+            for (weight, 0..) |*value, index| {
+                const row = index / k_cols;
+                const high: f32 =
+                    if (row < 6 or (row >= 100 and row < 106)) 2.0 else 1.0;
+                value.* = weight[index % k_cols] * high;
+            }
+        },
+    }
+    roundToBf16(weight);
+    const bits_of = try allocator.alloc(u16, weight.len);
+    defer allocator.free(bits_of);
+    for (weight, bits_of) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    const device_x = try allocate(@as(u64, k_cols) * 4);
+    defer device_x.free();
+    const device_b = try allocate(@as(u64, n_cols) * k_cols * 2);
+    defer device_b.free();
+    const two_logits = try allocate(@as(u64, n_cols) * 4);
+    defer two_logits.free();
+    const fused_logits = try allocate(@as(u64, n_cols) * 4);
+    defer fused_logits.free();
+    const two_indices = try allocate(@as(u64, top_k) * 4);
+    defer two_indices.free();
+    const fused_indices = try allocate(@as(u64, top_k) * 4);
+    defer fused_indices.free();
+    const two_weights = try allocate(@as(u64, top_k) * 4);
+    defer two_weights.free();
+    const fused_weights = try allocate(@as(u64, top_k) * 4);
+    defer fused_weights.free();
+    const arrived = try allocate(4);
+    defer arrived.free();
+    try uploadF32(&harness.stream, &device_x, x);
+    try uploadAt(&harness.stream, &device_b, 0, std.mem.sliceAsBytes(bits_of));
+    // The counter is a launch's precondition: the kernel clears it before it
+    // returns, and this fill is what the *first* launch reads.
+    const arrived_zero = [_]u8{ 0, 0, 0, 0 };
+    try uploadAt(&harness.stream, &arrived, 0, &arrived_zero);
+
+    try launchDenseF32Row(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &two_logits,
+        1.0,
+        n_cols,
+        k_cols,
+    );
+    try launchRouterTopk(
+        &harness.kernels,
+        &harness.stream,
+        &two_logits,
+        &two_indices,
+        &two_weights,
+        1,
+        n_cols,
+        n_cols,
+        top_k,
+    );
+    // Twice: the second launch reads the counter the first one left, which is
+    // the property the fused launch's own clear has to hold.
+    for (0..2) |_| {
+        try launchRouterRowTopk(
+            &harness.kernels,
+            &harness.stream,
+            &device_x,
+            &device_b,
+            &fused_logits,
+            &fused_indices,
+            &fused_weights,
+            &arrived,
+            1.0,
+            n_cols,
+            k_cols,
+            top_k,
+        );
+    }
+    try harness.stream.synchronize();
+
+    const logits_two = try allocator.alloc(f32, n_cols);
+    defer allocator.free(logits_two);
+    const logits_fused = try allocator.alloc(f32, n_cols);
+    defer allocator.free(logits_fused);
+    const indices_two = try allocator.alloc(u32, top_k);
+    defer allocator.free(indices_two);
+    const indices_fused = try allocator.alloc(u32, top_k);
+    defer allocator.free(indices_fused);
+    const weights_two = try allocator.alloc(f32, top_k);
+    defer allocator.free(weights_two);
+    const weights_fused = try allocator.alloc(f32, top_k);
+    defer allocator.free(weights_fused);
+    try downloadSlice(&harness.stream, logits_two, &two_logits);
+    try downloadSlice(&harness.stream, logits_fused, &fused_logits);
+    try downloadSlice(&harness.stream, indices_two, &two_indices);
+    try downloadSlice(&harness.stream, indices_fused, &fused_indices);
+    try downloadSlice(&harness.stream, weights_two, &two_weights);
+    try downloadSlice(&harness.stream, weights_fused, &fused_weights);
+
+    const words = [_]struct { name: []const u8, two: []const u8, fused: []const u8 }{
+        .{
+            .name = "logits",
+            .two = std.mem.sliceAsBytes(logits_two),
+            .fused = std.mem.sliceAsBytes(logits_fused),
+        },
+        .{
+            .name = "indices",
+            .two = std.mem.sliceAsBytes(indices_two),
+            .fused = std.mem.sliceAsBytes(indices_fused),
+        },
+        .{
+            .name = "weights",
+            .two = std.mem.sliceAsBytes(weights_two),
+            .fused = std.mem.sliceAsBytes(weights_fused),
+        },
+    };
+    for (words) |entry| {
+        if (!std.mem.eql(u8, entry.two, entry.fused)) {
+            std.debug.print(
+                "  FAIL fused router {d}x{d} top-{d} {s}: {s} differs\n",
+                .{ n_cols, k_cols, top_k, @tagName(tie), entry.name },
+            );
+            return error.RouterRowTopkMismatch;
+        } else {
+            assert(entry.two.len == entry.fused.len);
+        }
+    }
+    std.debug.print(
+        "  router_row_topk {d}x{d} top-{d} {s}: ids {any}, bit-identical\n",
+        .{ n_cols, k_cols, top_k, @tagName(tie), indices_fused[0..4] },
+    );
+}
+
+test "the fused decode router is bit-identical to the two launches" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    // The decode step's own shape, then a width that is not a whole block
+    // (`160` columns is 20 blocks of 8), each over the three tie structures.
+    for ([_]RouterRowTie{ .random, .all_equal, .twelve_equal }) |tie| {
+        try checkRouterRowTopkAgrees(&harness, 512, hidden_size, 10, tie);
+    }
+    try checkRouterRowTopkAgrees(&harness, 160, hidden_size, 10, .random);
+    try checkRouterRowTopkAgrees(&harness, 512, 640, 10, .random);
 }
 
 /// Byte-for-byte comparison of `moe_dense_f32_gemm_rows` against one
