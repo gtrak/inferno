@@ -375,7 +375,20 @@ fn effectiveSharding(
         // and no replication to pay for, because no two ranks hold the same
         // layer. The gather-only roles stay gathered, on every rank, since
         // `embed_tokens` is one row per token out of the mapping.
-        .layer_split => if (base == .host_resident) base else .layer_local,
+        //
+        // **The head is the one row split a layer split keeps.** It is not a
+        // layer's tensor but the read after the last one, and decode pays it
+        // once per token: 636.7 MB of E4M3 rows at 465 GB/s is 1.37 ms/token
+        // with the table whole on one rank (98 % of the read ceiling) against
+        // 0.34 ms with a quarter on each. A chunk reads it once over a window,
+        // which is why the split was deferred until the decode campaign; the
+        // band gather (`loaded.zig`'s `gatherHead`) already exists for TP4.
+        .layer_split => if (role == .lm_head)
+            .tensor_parallel
+        else if (base == .host_resident)
+            base
+        else
+            .layer_local,
     };
 }
 
@@ -439,16 +452,19 @@ fn walkGlobal(
     assert(rank < rank_count);
 
     try emit(subject.embed_tokens, .embed_tokens, null, rank, mode, sink);
-    // **The head and the final mixer belong to the last stage under a layer
-    // split.** The head consumes the mixer's output, and the mixer consumes the
-    // residual the last stage produces, so both are the last rank's: it holds
-    // them whole (a 66-row window of compute, so splitting the vocabulary four
-    // ways would buy 950 MB of VRAM on three ranks for an extra exchange on
-    // every chunk). The gather-only embedding row stays on every rank, because
-    // it is one row per token out of the mapping and costs no VRAM.
+    // **The head is a vocabulary band on every rank under a layer split**
+    // (`effectiveSharding` keeps the row split for it): decode reads it once
+    // per token, so its bytes are the tail's largest term and a quarter of the
+    // rows on each rank is a quarter of that read. `emit` applies the row split
+    // under `.tensor_parallel` and the whole tensor everywhere else, so the
+    // replica shapes are unchanged.
+    try emit(subject.lm_head, .lm_head, null, rank, mode, sink);
+    // **The final mixer belongs to the last stage under a layer split.** It
+    // consumes the residual that stage produces, so it is the last rank's; the
+    // gather-only embedding row stays on every rank, because it is one row per
+    // token out of the mapping and costs no VRAM.
     const last_stage = !(mode == .layer_split and rank != rank_count - 1);
     if (last_stage) {
-        try emit(subject.lm_head, .lm_head, null, rank, mode, sink);
         const mixer = &subject.final_mixer;
         try emitFull(mixer.norm, .hyper_connection_mixer, null, sink);
         try emitFull(mixer.mix_down, .hyper_connection_mixer, null, sink);
@@ -1484,8 +1500,8 @@ fn layerTensorBytes(layer: *const manifest.Layer) u64 {
 }
 
 /// The bytes one rank's walk must account for under a **layer split**: its own
-/// layers' tensors, the embedding row it gathers, and - on the last rank only -
-/// the head and the final mixer.
+/// layers' tensors, the embedding row it gathers, a vocabulary band of the head,
+/// and - on the last rank only - the final mixer.
 ///
 /// This is the per-rank expectation the "all four ranks are equal" assumption
 /// becomes once the ranks hold different layers. The deployment-level version
@@ -1504,8 +1520,10 @@ fn expectedRankBytesScoped(
     // Gather-only, one row per token, so every rank reads it out of the same
     // mapping and no rank holds it on a device.
     total += subject.embed_tokens.byte_len;
+    // The head is a vocabulary band on every rank (`effectiveSharding` keeps
+    // its row split under a layer split); the final mixer is the last stage's.
+    total += @divExact(subject.lm_head.byte_len, rank_count);
     if (rank == rank_count - 1) {
-        total += subject.lm_head.byte_len;
         const mixer = &subject.final_mixer;
         total += mixer.norm.byte_len + mixer.mix_down.byte_len +
             mixer.mix_up.byte_len;
@@ -4290,6 +4308,10 @@ test "the real checkpoint's layer-split plan gives each rank its own layers" {
         allocator.destroy(plan_shards);
     }
     var fixed: [rank_count]u64 = undefined;
+    const head_per_rank: u64 = @divExact(
+        loaded.manifest.text.config.vocab_size,
+        rank_count,
+    );
     for (&plan_shards.ranks) |*rank| {
         const range = placement.layersOf(rank.rank);
         // The KV is this rank's indexed layers only.
@@ -4304,6 +4326,29 @@ test "the real checkpoint's layer-split plan gives each rank its own layers" {
         try std.testing.expectEqual(
             placement.expertSlabsPerRankFor(.layer_split, range),
             rank.accounting.slab_count,
+        );
+        // **The head is a vocabulary band on every rank** and the final mixer
+        // is the last rank's: decode reads the head once per token, so a whole
+        // table on one rank is the tail's 1.37 ms term (see
+        // `effectiveSharding`). One head extent a rank, a quarter of the rows,
+        // at that rank's own first row.
+        var head_extents: u32 = 0;
+        var mixer_extents: u32 = 0;
+        for (rank.extents) |extent| {
+            if (extent.role == .lm_head) {
+                try std.testing.expectEqual(head_per_rank, extent.rows);
+                try std.testing.expectEqual(
+                    head_per_rank * rank.rank,
+                    extent.first_row,
+                );
+                head_extents += 1;
+            }
+            if (extent.role == .hyper_connection_mixer) mixer_extents += 1;
+        }
+        try std.testing.expectEqual(@as(u32, 1), head_extents);
+        try std.testing.expectEqual(
+            if (rank.rank == rank_count - 1) @as(u32, 3) else @as(u32, 0),
+            mixer_extents,
         );
         fixed[rank.rank] = rank.accounting.fixed_bytes;
         std.debug.print(
@@ -4321,13 +4366,10 @@ test "the real checkpoint's layer-split plan gives each rank its own layers" {
             },
         );
     }
-    // The last rank holds the head and the mixer and the others hold neither,
-    // so the fixed sets are **not** equal: equality would mean the last-stage
-    // rule never reached the walk.
-    try std.testing.expect(fixed[rank_count - 1] > fixed[0]);
-    // The three quarters of the model the other ranks do not hold are the
-    // difference: each rank's fixed set is about a quarter of the shard's.
-    try std.testing.expect(fixed[rank_count - 1] > fixed[1]);
+    // `fixed` is not equal across the ranks: the layers differ and the mixer is
+    // the last rank's alone, so equal fixed sets would mean neither rule
+    // reached the walk.
+    try std.testing.expect(fixed[rank_count - 1] != fixed[0]);
 }
 
 test "the slab index matches a freshly built record set, slab by slab" {

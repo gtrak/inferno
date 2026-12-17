@@ -159,32 +159,36 @@ fn forward_on_ranks(models: &mut [LoadedModel], ids: &[u32]) -> Vec<ForwardRepor
 }
 
 /// Phase 1: the current per-chunk path. One `forward_on_ranks` per chunk, and
-/// the tail rank's head window read after the join - before the next chunk's
-/// forward overwrites the final slice's activations it is computed from.
+/// the head window read after the join - before the next chunk's forward
+/// overwrites the final slice's activations it is computed from.
 fn forward_chunk_by_chunk(
     models: &mut [LoadedModel],
     parts: &[&[u32]],
     window_first: u32,
     window_values: usize,
 ) -> (Vec<Vec<ForwardReport>>, Vec<Vec<f32>>) {
-    let tail = models.len() - 1;
     let mut reports: Vec<Vec<ForwardReport>> = Vec::with_capacity(parts.len());
     let mut windows: Vec<Vec<f32>> = Vec::with_capacity(parts.len());
-    for (index, part) in parts.iter().enumerate() {
+    for part in parts {
         reports.push(forward_on_ranks(models, part));
-        let mut window = vec![0f32; window_values];
-        models[tail]
-            .head_band(window_first, BAND, &mut window)
-            .unwrap_or_else(|error| panic!("tail rank: chunk {} window: {error}", index + 1));
-        windows.push(window);
+        // **The head band is a rendezvous**: a layer split holds a quarter of
+        // `lm_head` on every rank and the window is completed from the four
+        // bands, so every rank calls it and the tail's is the one read.
+        windows.push(head_band_on_ranks(
+            models,
+            window_first,
+            BAND,
+            window_values,
+        ));
     }
     (reports, windows)
 }
 
 /// Phase 2: the streaming prefill. One thread per rank for the whole prompt,
 /// each walking every chunk's `forward_ids` in order with no per-chunk join;
-/// the tail rank reads its head window immediately after each chunk's forward,
-/// on its own thread, so the window is that chunk's own final slice.
+/// every rank reads its head window immediately after each chunk's forward, on
+/// its own thread, so the window is that chunk's own final slice and the band
+/// gather's rendezvous is met by all four.
 fn forward_streaming(
     models: &mut [LoadedModel],
     parts: &[&[u32]],
@@ -208,12 +212,12 @@ fn forward_streaming(
                     let mut windows: Vec<Vec<f32>> = Vec::new();
                     for (index, part) in parts.iter().enumerate() {
                         reports.push(lent.forward(part));
+                        // Every rank joins the band's rendezvous; only the
+                        // tail's completed window is kept.
+                        let mut window = vec![0f32; window_values];
+                        lent.head_band(window_first, BAND, &mut window)
+                            .unwrap_or_else(|error| panic!("chunk {} window: {error}", index + 1));
                         if rank == tail {
-                            let mut window = vec![0f32; window_values];
-                            lent.head_band(window_first, BAND, &mut window)
-                                .unwrap_or_else(|error| {
-                                    panic!("chunk {} window: {error}", index + 1)
-                                });
                             windows.push(window);
                         }
                     }
@@ -242,6 +246,48 @@ fn forward_streaming(
         .map(|(_, windows)| windows)
         .unwrap_or_default();
     (reports, windows)
+}
+
+/// One head window, read by every rank together: a layer split holds a
+/// vocabulary band of `lm_head` on each rank and the window is the four bands
+/// gathered, so `head_band` is a rendezvous and a single-threaded call would
+/// wait for ranks that are not coming. Every rank answers the same full window;
+/// the tail's is returned.
+fn head_band_on_ranks(
+    models: &mut [LoadedModel],
+    first: u32,
+    band: u32,
+    window_values: usize,
+) -> Vec<f32> {
+    assert_eq!(4, models.len());
+    let tail = models.len() - 1;
+
+    let windows: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = models
+            .iter_mut()
+            .enumerate()
+            .map(|(rank, model)| {
+                let mut lent = ThreadModel {
+                    model,
+                    rank: rank as u32,
+                };
+                scope.spawn(move || {
+                    let mut window = vec![0f32; window_values];
+                    lent.head_band(first, band, &mut window)
+                        .unwrap_or_else(|error| panic!("head band: {error}"));
+                    window
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rank thread panicked"))
+            .collect()
+    });
+    windows
+        .into_iter()
+        .nth(tail)
+        .expect("four ranks answered the head band")
 }
 
 /// Every f32's bits must match, and the first difference names its row and

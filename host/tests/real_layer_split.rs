@@ -119,6 +119,16 @@ impl ThreadModel<'_> {
             .forward_ids(ids)
             .unwrap_or_else(|error| panic!("rank {rank}: forward refused: {error}"))
     }
+
+    /// One band of the head over the last forward's final activations. A method
+    /// on the wrapper because a closure that touched `lent.model` directly would
+    /// capture the `&mut LoadedModel` field alone, which is not `Send`.
+    fn head_band(&mut self, first: u32, band: u32, out: &mut [f32]) {
+        let rank = self.rank;
+        self.model
+            .head_band(first, band, out)
+            .unwrap_or_else(|error| panic!("rank {rank}: head band refused: {error}"));
+    }
 }
 
 /// The prompt at one chunk: the trace's sixteen ids cycled.
@@ -126,6 +136,40 @@ fn prompt(tokens: usize) -> Vec<u32> {
     (0..tokens)
         .map(|index| PROMPT_A[index % PROMPT_A.len()])
         .collect()
+}
+
+/// Reads one head window on all four ranks concurrently and returns the tail's:
+/// a layer split holds a vocabulary band of `lm_head` on every rank, so the
+/// window is the four bands gathered and a single-threaded call would wait for
+/// ranks that are not coming.
+fn head_band_on_ranks(models: &mut [LoadedModel], first: u32, band: u32, vocab: usize) -> Vec<f32> {
+    assert_eq!(4, models.len());
+
+    let windows: Vec<Vec<f32>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = models
+            .iter_mut()
+            .enumerate()
+            .map(|(rank, model)| {
+                let mut lent = ThreadModel {
+                    model,
+                    rank: rank as u32,
+                };
+                scope.spawn(move || {
+                    let mut rows = vec![0f32; band as usize * vocab];
+                    lent.head_band(first, band, &mut rows);
+                    rows
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a rank thread panicked"))
+            .collect()
+    });
+    windows
+        .into_iter()
+        .nth(models.len() - 1)
+        .expect("four ranks answered the head band")
 }
 
 /// Runs the same forward on all four ranks concurrently: the handoff's
@@ -373,11 +417,10 @@ fn layer_split_four_rank_walk_is_the_single_device_row_byte_for_byte() {
         "layer-split: the head rank's top-1 is not the single-device one"
     );
 
-    // The oracle: the head rank's window against the replica run's window.
-    let last = deployment.models.last_mut().expect("four stages are open");
-    let mut rows = vec![0f32; BAND as usize * vocab];
-    last.head_band(walked - BAND, BAND, &mut rows)
-        .expect("the head rank's logits window reads");
+    // The oracle: the four bands' gathered window against the replica run's.
+    // Every stage calls `head_band` because the bands are exchanged across all
+    // four; the tail's answer is the one compared.
+    let rows = head_band_on_ranks(&mut deployment.models, walked - BAND, BAND, vocab);
     assert_same_bytes(&reference, &rows, vocab, "layer-split logits window");
     eprintln!(
         "layer-split: the four-stage walk's head window is the replica row's own \

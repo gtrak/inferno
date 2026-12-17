@@ -1195,17 +1195,18 @@ pub const Loaded = struct {
     embed: []const u8,
     /// This rank's `lm_head` row slice, in the dtype the loader left it in.
     ///
-    /// **Null on a layer split's middle stages**, which own neither `lm_head`
-    /// nor the final mixer: those consume the residual the last stage produces
-    /// (`DESIGN-layer-split.md` §2.2), so the walk emits them on the last stage
-    /// only and a stage that has no head refuses to run one rather than reading
-    /// a view nobody bound.
+    /// A **vocabulary band** on every rank of a layer split and of a
+    /// tensor-parallel arena, the whole table on the replica shapes: decode
+    /// reads the head once per token, so a layer split bands it the way TP4
+    /// does (`weights/shard.zig`'s `effectiveSharding`). A stage with no head at
+    /// all refuses to run one rather than reading a view nobody bound.
     head: ?Weight,
     /// First vocabulary row of `head`.
     head_first: u32,
     /// The decoder layers this source has bound.
     layers: []const LoadedLayer,
-    /// The final mixer before `lm_head`; null on a middle stage, as `head` is.
+    /// The final mixer before `lm_head`; the last stage's alone, so null on a
+    /// layer split's interior stages, which hold a head band and no mixer.
     mixer: ?LoadedMixer,
     hidden: u32,
     vocab: u32,
@@ -1213,10 +1214,11 @@ pub const Loaded = struct {
     pub fn check(self: Loaded) void {
         assert(self.embed.len > 0);
         assert(self.layers.len > 0);
-        // The tail is present or absent **together**: the head reads the mixer's
-        // output, so a stage with one and not the other is a bind that disagrees
-        // with itself.
-        assert((self.head == null) == (self.mixer == null));
+        // The mixer's output is the head's input, so a mixer without a head is a
+        // bind that disagrees with itself. A head without a mixer is a layer
+        // split's interior stage: it holds a vocabulary band of the head and
+        // runs no mixer, because the residual it would mix is the tail's.
+        assert(self.mixer == null or self.head != null);
         assert(self.hidden > 0);
         // The numbers the gather and the head read as bounds and strides rather
         // than as views. A zero here is not a shape a kernel can reject: it makes
@@ -1237,7 +1239,7 @@ pub const Loaded = struct {
         if (self.head) |head| {
             assert(self.head_first + head.rows() <= self.vocab);
             head.check();
-            self.mixer.?.check();
+            if (self.mixer) |mixer| mixer.check();
         } else {
             assert(self.mixer == null);
         }
@@ -1895,6 +1897,97 @@ pub const StageLeg = struct {
     }
 };
 
+/// The vocabulary band one stage's head holds, as the layer split's head phase
+/// reads it.
+///
+/// **Why the head is banded.** `lm_head` is the read after the last layer, so
+/// under a layer split it is the one tensor decode pays that is not a layer's:
+/// 636.7 MB of E4M3 rows for one token, 1.37 ms at 465 GB/s (98 % of the read
+/// ceiling) with the table whole on one rank. A quarter of the rows on each of
+/// the four ranks is 159 MB each and 0.34 ms, and the exchange is the tail's
+/// 2,560-value activation to the other three (5 KB) and four `(value, index)`
+/// pairs back — `forwardHeadBandSplit`.
+///
+/// The band's **arithmetic is the whole-head path's**: `forwardHeadBand` reads
+/// the same BF16 activations through the same kernel over the same rows, and
+/// the band's argmax is `ew_argmax`'s order over that band, so the four pairs
+/// are four subset maxima under one strict total order and their max is the
+/// whole-row argmax.
+pub const HeadBand = struct {
+    /// This rank's first vocabulary row and its row count.
+    first: u32,
+    rows: u32,
+    /// The loaded model's `gatherHead`: completes this rank's window rows from
+    /// the peers' bands. A hook here rather than on `Cluster` because a layer
+    /// split has no dense gather to wire and `exec.cluster` stays null.
+    gather: *const fn (
+        user: *anyopaque,
+        target: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        columns: u32,
+    ) anyerror!void,
+    user: *anyopaque,
+    /// Each rank's `stream_bf16`: the activations the band head reads. The tail
+    /// stage writes them (its mixer's cast); the other three pull the window's
+    /// rows over P2P into their own, so every band multiplies the same bytes.
+    activations: [placement.rank_count]cuda_context.DeviceBuffer,
+    /// The rendezvous the head phase's exchanges meet at. A `Barrier` and not a
+    /// `Gate`: the head is one exchange per forward that every stage takes part
+    /// in, so all four ranks are at it together.
+    barrier: *collective.Barrier,
+};
+
+/// One band's argmax, as the head phase publishes it on the host: the value and
+/// the **global** vocabulary index the band's winner stands at.
+pub const HeadBandPair = struct {
+    value: f32,
+    index: u32,
+};
+
+/// Whether `candidate` outranks `best`: the larger value wins and an exact tie
+/// goes to the lower index.
+///
+/// The strict order `kernels/elementwise.cu`'s `ew_outranks` applies, spelled
+/// once here for the band reduce. The four bands are a partition of the
+/// vocabulary and each band's argmax is that band's maximum under this order,
+/// so the reduce's winner is the whole-row argmax **only if the index compared
+/// is the global one** — a tie across a band boundary must go to the lower
+/// vocabulary id and never to the lower local one.
+fn bandPairOutranks(candidate: HeadBandPair, best: HeadBandPair) bool {
+    assert(candidate.index < std.math.maxInt(u32));
+    assert(best.index < std.math.maxInt(u32));
+
+    if (candidate.value > best.value) {
+        return true;
+    } else if (candidate.value < best.value) {
+        return false;
+    } else {
+        return candidate.index < best.index;
+    }
+}
+
+/// The maximum of one vocabulary's bands under `bandPairOutranks`, i.e. the
+/// whole-row argmax of the four bands' pairs.
+///
+/// `pairs` is indexed by band in ascending vocabulary order and every pair
+/// carries its global index (`HeadBandPair.index`).
+fn reduceHeadBandPairs(pairs: []const HeadBandPair) HeadBandPair {
+    assert(pairs.len == placement.rank_count);
+
+    var best = pairs[0];
+    for (pairs[1..]) |candidate| {
+        if (bandPairOutranks(candidate, best)) best = candidate;
+    }
+    assert(best.index < std.math.maxInt(u32));
+    return best;
+}
+
+/// The bands' pairs, process-wide: the four rank threads live in one process,
+/// so `Stage.head`'s rendezvous publishes them the way it does the cluster
+/// itself. Indexed by rank and written once per forward by that rank alone.
+var head_band_pairs: [placement.rank_count]HeadBandPair =
+    [_]HeadBandPair{.{ .value = 0.0, .index = 0 }} ** placement.rank_count;
+
 /// A layer split's stage boundary: the one place a rank talks to its
 /// neighbours.
 ///
@@ -1966,6 +2059,12 @@ pub const Stage = struct {
     /// The width of the next slice in this forward, or 0 on the last slice:
     /// the prefetch pump's bound, set per slice by `forwardSlice`.
     next_tokens: u32 = 0,
+    /// **This stage's vocabulary band of the head.** Non-null only under a
+    /// layer split: every stage holds a quarter of `lm_head`'s rows and the
+    /// four bands' argmax pairs are reduced on the tail (`HeadBand`). Null on
+    /// every other deployment, where one rank holds the whole table and the
+    /// argmax needs no exchange.
+    head: ?HeadBand = null,
 
     /// The ring slot slice `index` of this stage occupies.
     pub fn slotOf(self: *const Stage, index: u32) u32 {
@@ -2166,6 +2265,27 @@ pub const Model = struct {
     /// so the embedding, the mixer and the head run here exactly as they always
     /// did.
     stage: ?Stage = null,
+    /// The banded head's winner for the last forward, on the host: the four
+    /// bands' pairs are reduced there (`reduceHeadBandPairs`), so the module's
+    /// next token is this pair rather than a readback of the whole-row argmax's
+    /// cell. Null on every deployment whose head is whole on one rank, and
+    /// cleared at the top of every loaded forward so a stale pair cannot be read
+    /// as this forward's.
+    head_pair: ?HeadBandPair = null,
+    /// The window of `stream_bf16` rows the last forward published to every
+    /// stage's band head: `head_window_first` is its first row and
+    /// `head_window_rows` its count (zero before the first forward). A
+    /// `rerunHeadBand` outside it would read rows the peers never received, so it
+    /// is refused rather than answered from stale bytes.
+    head_window_first: u32 = 0,
+    head_window_rows: u32 = 0,
+    /// Whether this forward was asked to leave the **whole** logits row in
+    /// `state.logits`, which a banded head can only do by gathering the peers'
+    /// bands (`forwardHeadBandSplit`). Set per forward by `loaded.zig`'s
+    /// `runForwardIds` from its caller, the way `check_layers` is - a layer
+    /// split's stages are called symmetrically, so every rank sets it to the
+    /// same value and the gather's rendezvous is met by all four.
+    head_gather_request: bool = false,
     /// Non-null when the loaded forward has a tier to read the routed experts
     /// through; `forwardLayers` refuses a loaded layer without one rather than
     /// computing a MoE block whose routed half is silently absent.
@@ -3286,6 +3406,11 @@ pub const Model = struct {
             try self.forwardHead(last_width);
         } else {
             assert(!stageIsLast(self.state.scope, self.config.num_hidden_layers));
+            // **A middle stage's head phase.** It runs no mixer, but it holds a
+            // quarter of the vocabulary and the tail's bands are reduced across
+            // all four ranks, so its band head is the same exchange the tail
+            // joins (`forwardHeadBandSplit`).
+            try self.forwardHeadBandStage(last_width);
         }
 
         if (guards.enabled()) {
@@ -5192,9 +5317,201 @@ pub const Model = struct {
                 band,
                 self.config.vocab_size,
             );
+        } else if (self.stage) |*joined| {
+            // A layer split's bands: every stage wrote its own above on the
+            // same activations, and the gather completes this rank's rows from
+            // the peers'. **Every stage must call this** - the exchange is the
+            // head cluster's rendezvous, and a band only the tail ran would
+            // leave the other three rows a quarter wide.
+            const head = joined.head orelse {
+                assert(loaded.headIsWhole());
+                return;
+            };
+            assert(head.rows == rows);
+            assert(head.first == loaded.head_first);
+            // Only the window the last forward published is on every stage: a
+            // band over rows the peers never received would gather their stale
+            // bytes into a plausible-looking row.
+            if (self.head_window_rows == 0 or first < self.head_window_first or
+                first + band > self.head_window_first + self.head_window_rows)
+            {
+                return error.HeadWindowNotPublished;
+            } else {
+                assert(self.head_window_rows > 0);
+            }
+            try head.gather(head.user, &target, band, self.config.vocab_size);
         } else {
             assert(loaded.headIsWhole());
         }
+    }
+
+    /// The layer split's **banded head**: this stage's vocabulary band of
+    /// `lm_head` over the walk's final activations, that band's argmax of the
+    /// window's last row, and the four bands' `(value, index)` pairs reduced on
+    /// the host under `bandPairOutranks`.
+    ///
+    /// **Every stage runs it, once per forward, at the same point**: the tail
+    /// after its final mixer has cast the last slice's mixed stream to BF16,
+    /// the other three after they handed their residual on. The stages already
+    /// walk the same slices in step - an unmatched slice count is what the hop
+    /// gates refuse - so this is the one moment all four ranks are together
+    /// after the tail's mixer, which is why the rendezvous is a `Barrier`.
+    ///
+    /// **What crosses.** The tail's `window` rows of `stream_bf16` - the rows
+    /// the whole-head path reads: 5,120 bytes for a decode step - and four
+    /// 8-byte pairs. No logits band crosses unless the caller asked for the full
+    /// row (`gather`), which is what the sequence's prompt row and
+    /// `forward_logits` read.
+    ///
+    /// **The result is the whole-head argmax exactly.** Each band's argmax is
+    /// `ew_argmax`'s strict order over that band, so the four pairs are four
+    /// subset maxima under one total order and `reduceHeadBandPairs` is their
+    /// maximum, which is the maximum over the whole row. The tie rule is what
+    /// makes that true: `HeadBandPair.index` is the **global** vocabulary index,
+    /// so an exact tie across a band boundary goes to the lower vocabulary id.
+    fn forwardHeadBandSplit(
+        self: *Model,
+        loaded: Loaded,
+        tokens: u32,
+        window: u32,
+        gather: bool,
+    ) !void {
+        assert(tokens > 0);
+        assert(window > 0 and window <= forward_arena.logits_rows);
+        assert(window <= tokens);
+        const stage = if (self.stage) |*joined|
+            joined
+        else
+            return error.LayerSplitStageMissing;
+        const head = stage.head orelse return error.HeadBandMissing;
+        const tail: u32 = placement.rank_count - 1;
+        const hidden: u64 = self.config.hidden_size;
+        const vocab: u32 = @intCast(self.config.vocab_size);
+        const first_row: u32 = tokens - window;
+        const activation_bytes: u64 = @as(u64, window) * hidden * bf16_bytes;
+        assert(head.first == @as(u32, stage.rank) * head.rows);
+        assert(head.first + head.rows <= vocab);
+        assert(self.state.stream_bf16.raw.bytes >=
+            (@as(u64, first_row) * hidden + @as(u64, window) * hidden) *
+                bf16_bytes);
+
+        // The activations. The tail's mixer wrote them on its compute stream;
+        // the other three stages pull the same window rows over P2P into their
+        // own `stream_bf16`, on the stream the band head runs on, so the copy
+        // needs no second hand-off.
+        if (stage.rank == tail) {
+            try stage.stream.synchronize();
+        } else {
+            assert(stage.rank < tail);
+        }
+        try head.barrier.wait();
+        if (stage.rank != tail) {
+            const offset = @as(u64, first_row) * hidden * bf16_bytes;
+            const source = state_module.view(
+                &head.activations[tail],
+                offset,
+                activation_bytes,
+            );
+            const own = state_module.view(
+                &self.state.stream_bf16.raw,
+                offset,
+                activation_bytes,
+            );
+            try cuda_context.Stream.copy_peer(
+                stage.stream,
+                &own,
+                stage.legs[stage.rank].context,
+                &source,
+                stage.legs[tail].context,
+                activation_bytes,
+            );
+        }
+
+        // The band head: the whole-head kernel over this rank's rows. From here
+        // the window's rows are in every stage's `stream_bf16`, which is what
+        // `rerunHeadBand` is allowed to re-read.
+        self.head_window_first = first_row;
+        self.head_window_rows = window;
+        try self.forwardHeadBand(loaded, first_row, window, vocab, head.first);
+
+        // The full row, when the caller asked for it: the peers' bands
+        // complete this rank's rows in place. Every stage takes part, because
+        // every stage wrote a band.
+        if (gather) {
+            try head.gather(head.user, &self.state.logits, window, vocab);
+        } else {
+            assert(!gather);
+        }
+
+        // This band's argmax of the window's last row, read back as a pair
+        // whose index is the global vocabulary row: the reduce's tie rule is
+        // the vocabulary's, never the band's.
+        const row_bytes: u64 = @as(u64, vocab) * @sizeOf(f32);
+        const values = state_module.view(
+            &self.state.logits,
+            @as(u64, window - 1) * row_bytes + @as(u64, head.first) * @sizeOf(f32),
+            @as(u64, head.rows) * @sizeOf(f32),
+        );
+        try elementwise.launchArgmax(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
+            values.pointer,
+            self.state.argmax_index.pointer,
+            self.state.argmax_value.pointer,
+            head.rows,
+            self.state.argmax_partials.pointer,
+        );
+        var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
+        var local: u32 = 0;
+        try self.state.downloadRawAt(
+            &self.state.argmax_index,
+            std.mem.asBytes(&local),
+            .argmax_index,
+        );
+        try self.state.downloadRawAt(
+            &self.state.argmax_value,
+            std.mem.asBytes(&pair.value),
+            .argmax_value,
+        );
+        assert(local < head.rows);
+        pair.index = head.first + local;
+        head_band_pairs[stage.rank] = pair;
+        // Every band's pair is on the host before any rank reads one. The
+        // next forward cannot reach its own barrier here before the tail has
+        // reduced this one, so one array of pairs is enough: an interior stage
+        // that runs ahead into the next chunk's layers is held at this barrier
+        // until the tail has finished its reduce and walked on.
+        try head.barrier.wait();
+        self.head_pair = reduceHeadBandPairs(
+            head_band_pairs[0..placement.rank_count],
+        );
+        assert(self.head_pair.?.index < vocab);
+    }
+
+    /// The head phase of a stage that does **not** own the tail: a layer
+    /// split's interior stages run the banded head without a mixer, because the
+    /// band they hold needs the four pairs reduced and only the tail's argmax
+    /// is the model's next token.
+    fn forwardHeadBandStage(self: *Model, tokens: u32) !void {
+        assert(tokens > 0);
+        const stage = if (self.stage) |*joined|
+            joined
+        else
+            return error.LayerSplitStageMissing;
+        if (stage.head == null) return error.HeadBandMissing;
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        assert(stage.rank + 1 < placement.rank_count);
+        const window: u32 = @min(tokens, forward_arena.logits_rows);
+        assert(window > 0);
+        try self.forwardHeadBandSplit(
+            loaded,
+            tokens,
+            window,
+            self.head_gather_request,
+        );
     }
 
     /// The BF16 head over the chunk's **last** rows of `stream_bf16`: one
@@ -5212,10 +5529,12 @@ pub const Model = struct {
     /// wants every row of more than `logits_rows` tokens is refused by
     /// `inferno_model_forward_logits_loaded`, never truncated silently.
     ///
-    /// A row-sliced head's argmax is *not* the model's next token: the other
-    /// ranks' rows are missing and the reduction across them is I-030's
-    /// on-device top-k. So the argmax runs only when this rank holds the whole
-    /// vocabulary, and otherwise the caller reads the slice it asked for.
+    /// A row-sliced head's argmax is *not* the model's next token on its own:
+    /// the other ranks' rows are missing. Three shapes hold a row slice and two
+    /// of them reduce it here — a layer split's banded head (`forwardHeadBandSplit`,
+    /// four bands) and a joined head cluster (`gather`, the whole row after the
+    /// gather) — while a rank that holds neither the whole table nor a way to
+    /// reduce has no argmax to report.
     fn forwardHeadBf16(
         self: *Model,
         loaded: Loaded,
@@ -5230,6 +5549,26 @@ pub const Model = struct {
         const window: u32 = @min(tokens, forward_arena.logits_rows);
         assert(window > 0);
         assert(window <= forward_arena.logits_rows);
+        // **A layer split's head is banded**: four ranks hold a quarter of the
+        // rows each, so the head phase is the band head and the four bands'
+        // pairs reduced (`forwardHeadBandSplit`) rather than one rank's scan of
+        // the whole row. A whole table on one rank is the shape that costs
+        // 1.37 ms/token in decode.
+        if (self.stage) |*joined| {
+            if (joined.head != null) {
+                try self.forwardHeadBandSplit(
+                    loaded,
+                    tokens,
+                    window,
+                    self.head_gather_request,
+                );
+                return;
+            } else {
+                assert(joined.head == null);
+            }
+        } else {
+            assert(self.stage == null);
+        }
         try self.rerunHeadBand(tokens - window, window);
         if (loaded.headIsWhole() or gather) {
             const vocab_bytes: u64 = @as(u64, self.config.vocab_size) * 4;
@@ -13681,4 +14020,102 @@ test "a prefill batch shares one gather exactly while no block is dropped" {
     // groups nest and the rest fall back to one row per launch.
     try std.testing.expect(selectionsNest(1792 + 256, ratio, block_topk));
     try std.testing.expect(!selectionsNest(1792 + 272, ratio, block_topk));
+}
+
+test "the four head bands' pairs reduce to the whole row's argmax across band boundaries" {
+    // The whole-head argmax of a logits row, under the same strict order
+    // `ew_outranks` applies: the larger value wins, an exact tie goes to the
+    // lower vocabulary index.
+    const Argmax = struct {
+        fn of(row: []const f32) HeadBandPair {
+            var best = HeadBandPair{ .value = row[0], .index = 0 };
+            for (row[1..], 1..) |value, index| {
+                const candidate = HeadBandPair{
+                    .value = value,
+                    .index = @intCast(index),
+                };
+                if (bandPairOutranks(candidate, best)) best = candidate;
+            }
+            return best;
+        }
+
+        /// One band's argmax, as the device kernel computes it: a maximum under
+        /// the same order over that band alone, standing at its **local**
+        /// index.
+        fn band(row: []const f32, first: u32, rows: u32) HeadBandPair {
+            const slice = row[first..][0..rows];
+            var best = HeadBandPair{ .value = slice[0], .index = 0 };
+            for (slice[1..], 1..) |value, local| {
+                const candidate = HeadBandPair{
+                    .value = value,
+                    .index = @intCast(local),
+                };
+                if (bandPairOutranks(candidate, best)) best = candidate;
+            }
+            best.index += first;
+            return best;
+        }
+    };
+
+    const rows = 8;
+    const band_rows = rows / placement.rank_count;
+    var row: [rows]f32 = undefined;
+
+    // Every value distinct: the winner is the largest, whichever band holds it.
+    for (0..rows) |index| row[index] = @as(f32, @floatFromInt(index)) - 3.5;
+    var pairs: [placement.rank_count]HeadBandPair = undefined;
+    for (0..placement.rank_count) |rank| {
+        pairs[rank] = Argmax.band(&row, @intCast(rank * band_rows), band_rows);
+    }
+    try std.testing.expectEqual(Argmax.of(&row), reduceHeadBandPairs(&pairs));
+    try std.testing.expectEqual(@as(u32, rows - 1), reduceHeadBandPairs(&pairs).index);
+
+    // **An exact tie across a band boundary.** The same value is planted at
+    // vocabularies 3 (last row of band 0) and 4 (first of band 1), with every
+    // other value lower: the whole-row argmax takes 3, and a reduce that
+    // compared local indices would take band 1's local 0 - the wrong token.
+    row = @splat(-1.0);
+    row[3] = 7.25;
+    row[4] = 7.25;
+    for (0..placement.rank_count) |rank| {
+        pairs[rank] = Argmax.band(&row, @intCast(rank * band_rows), band_rows);
+    }
+    try std.testing.expectEqual(@as(u32, 3), Argmax.of(&row).index);
+    try std.testing.expectEqual(Argmax.of(&row), reduceHeadBandPairs(&pairs));
+
+    // The same tie on the other side of the boundary and on the last band: 5
+    // against 6, and 6 against 7 - a tie at the low vocabulary id inside a
+    // higher band's span is the case a rank-ordered reduce alone would miss.
+    row = @splat(-1.0);
+    row[6] = 2.5;
+    row[7] = 2.5;
+    for (0..placement.rank_count) |rank| {
+        pairs[rank] = Argmax.band(&row, @intCast(rank * band_rows), band_rows);
+    }
+    try std.testing.expectEqual(@as(u32, 6), reduceHeadBandPairs(&pairs).index);
+
+    // A tie where the **lower** band's winner is not its last row must still
+    // beat the higher band's: 1 against 4.
+    row = @splat(-1.0);
+    row[1] = 0.5;
+    row[4] = 0.5;
+    row[7] = -0.0;
+    for (0..placement.rank_count) |rank| {
+        pairs[rank] = Argmax.band(&row, @intCast(rank * band_rows), band_rows);
+    }
+    try std.testing.expectEqual(Argmax.of(&row), reduceHeadBandPairs(&pairs));
+    try std.testing.expectEqual(@as(u32, 1), reduceHeadBandPairs(&pairs).index);
+
+    // The negative side of the vocabulary: a tie at -0.0 and 0.0 is **not** an
+    // exact tie (they compare equal as floats and the lower index wins, which
+    // is the whole-head kernel's answer too), and a tie at two equal negatives
+    // behaves as above.
+    row = @splat(-5.0);
+    row[0] = -0.0;
+    row[5] = 0.0;
+    for (0..placement.rank_count) |rank| {
+        pairs[rank] = Argmax.band(&row, @intCast(rank * band_rows), band_rows);
+    }
+    try std.testing.expectEqual(Argmax.of(&row), reduceHeadBandPairs(&pairs));
+    try std.testing.expectEqual(@as(u32, 0), reduceHeadBandPairs(&pairs).index);
 }
