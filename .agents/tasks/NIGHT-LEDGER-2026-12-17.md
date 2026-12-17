@@ -420,3 +420,25 @@ our ledgers). Its verdict and the corrections it found:
 - Instruments (default off): `INFERNO_ROUTE_DUMP`, `perfbench --scenario decode-after-prefill
   --ids-b`, `host/examples/tokenize`; reducers `tools/concurrency/{route_union,prefill_eviction}.py`.
   Spec §9b/§6 updated with the findings.
+
+## 18:05 — W3-A and W3-D merged (`a445fb6` / `ae41c88`); combined decode on merged main: **1,417.404 ms = 22.147 ms/token = 45.15 t/s** (reported)
+
+- **W3-A (routed down GEMV, `b1a799a`+`4c87a34`)**: grid-stride even-pass — the block stages the
+  activation once and loops `blockIdx.x` over its row blocks (`gemv_nvfp4_f32_rows_block_at`),
+  `groupedRowBlockPasses` picks the smallest divisor of the row-block count that fits the
+  card's 216 resident blocks (20×10 = 200 blocks, 4 even passes); the prologue (stage load +
+  table fill + barrier = 2.2 µs) was the term. Bench 328.8 → **353.8 GB/s (+8.2 %)**, weight-only
+  ceiling 400. In engine 14 × 27.4 → **26.0 µs** (5.13 % of sampled); wall within the burst
+  spread (−0.01..−0.04 ms/token vs −0.058 priced). Bit-identical (multi-pass test shapes added).
+- **W3-D (launch tail, `dd16e5a`+`7486502`)**: four bit-identical launch folds — `model_inject`
+  carries the finiteness scan (14 launches), `ew_hyper_up_bf16` writes the bf16 activation word
+  (14 casts), `model_inject_bf16` reads the GDN out_proj bf16 row (11 widens),
+  `model_sigmoid_mul_bf16` reads attention's bf16 output (3 widens). **403 → 361 launches**,
+  sampled 7.1299 → 6.8868 ms; paired wall −0.03 to −0.16 ms/token; digest ×2; ids 0..63 identical
+  across 21 samples.
+- **Combined arm (W3-E + W3-B + W3-C + W3-D + W3-A + W4-CONC on main)**: `--scenario decode
+  --steps 64 --samples 6 --warmup 1`, reported, no void: **median 1,417.404 ms (p10 1,415.160 /
+  p90 1,425.812) = 22.147 ms/token = 45.15 t/s**; per-rank 6.106 / 11.141 / 15.404 / 20.467
+  ms/token (relay 20.467 → 22.147 = 1.68).
+- From the campaign baseline 32.503 ms/token (30.77 t/s): **−10.36 ms/token (−31.8 %), +46.7 %
+  t/s**. Long-context (past 4,000): 32.85 ms/token (W3-E branch arm; not re-armed with W3-B/D).
