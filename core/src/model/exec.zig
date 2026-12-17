@@ -387,6 +387,25 @@ pub const route_union_windows = [_]u32{ 2, 3, 5 };
 /// The route comparison's bitset bound: one bit per expert id.
 const route_experts_max: u32 = 512;
 
+/// Expert ids one dumped route line can hold: the router's top-k, which the
+/// config bounds at sixteen, so the line's buffer is sized by a constant rather
+/// than by the config the model was opened with.
+const route_dump_ids_max: u32 = 16;
+
+/// Per-step route dump (`INFERNO_ROUTE_DUMP`): the ten expert ids one layer
+/// selected on one decode step, written to stderr as it is read back.
+///
+/// A union across sessions is a property of the selections themselves, and no
+/// accumulated counter answers it — `route_stats`' windows are adjacent steps
+/// of *one* stream, and the residency profile is a marginal per (layer, expert).
+/// The ids are already on the host at this point (the fetch plan reads them), so
+/// the instrument adds a check and one write a layer. Off by default: that write
+/// is host work on the decode path, so this is a study instrument and never a
+/// wall arm.
+pub const RouteDump = struct {
+    enabled: bool = false,
+};
+
 pub const RouteStats = struct {
     enabled: bool = false,
     /// Per layer, the last `route_lag_max` completed single-token routes: age 0
@@ -2191,6 +2210,8 @@ pub const Model = struct {
     rank: u32 = 0,
     /// Route-prediction history and counts; see `RouteStats`.
     route_stats: RouteStats = .{},
+    /// Per-step route lines; see `RouteDump`. Off unless `INFERNO_ROUTE_DUMP`.
+    route_dump: RouteDump = .{},
     /// What the per-layer route readback actually waits on
     /// (`INFERNO_ROUTE_AUDIT=1`); see `RouteAudit`.
     route_audit: RouteAudit = .{},
@@ -3059,6 +3080,9 @@ pub const Model = struct {
         const route_audit = std.posix.getenv("INFERNO_ROUTE_AUDIT");
         self.route_audit.enabled = route_audit != null and
             !std.mem.eql(u8, route_audit.?, "0");
+        const route_dump = std.posix.getenv("INFERNO_ROUTE_DUMP");
+        self.route_dump.enabled = route_dump != null and
+            !std.mem.eql(u8, route_dump.?, "0");
         self.route_pairs = try self.allocator.alloc(
             u32,
             2 * tokens * self.config.num_experts_per_tok,
@@ -6100,6 +6124,11 @@ pub const Model = struct {
 
         const stats = &self.route_stats;
         assert(self.moe_selected.len >= @as(usize, tokens) * top_k);
+        if (self.route_dump.enabled and tokens == 1) {
+            self.printRouteDumpLine(layer, top_k);
+        } else {
+            assert(!self.route_dump.enabled or tokens > 1);
+        }
         if (!stats.enabled or !stats.walk_active) return;
         if (tokens == 1) {
             self.observeStepUnion(layer, top_k);
@@ -6107,6 +6136,37 @@ pub const Model = struct {
         } else {
             assert(tokens > 1);
         }
+    }
+
+    /// One decode step's route for one layer, as one line: the rank, the
+    /// absolute position the step writes (its key inside the stream, since a
+    /// decode step is one token), the layer and the selected expert ids in
+    /// router order. Read by `tools/concurrency/route_union.py`.
+    fn printRouteDumpLine(self: *const Model, layer: u32, top_k: u32) void {
+        assert(layer < self.plan.layer_count);
+        assert(top_k > 0 and top_k <= self.config.num_experts_per_tok);
+        assert(top_k <= route_dump_ids_max);
+        assert(self.moe_selected.len >= top_k);
+
+        var text: [route_dump_ids_max * 11]u8 = undefined;
+        var length: usize = 0;
+        for (self.moe_selected[0..top_k], 0..) |expert, index| {
+            if (index > 0) {
+                text[length] = ',';
+                length += 1;
+            }
+            assert(length < text.len);
+            const written = std.fmt.bufPrint(text[length..], "{d}", .{expert}) catch {
+                assert(false);
+                return;
+            };
+            length += written.len;
+        }
+        assert(length > 0 and length <= text.len);
+        state_module.printLineOnce(
+            "route dump rank={d} pos={d} layer={d} ids={s}\n",
+            .{ self.rank, self.state.length, layer, text[0..length] },
+        );
     }
 
     /// One layer's route against the same layer's previous routes: the lag

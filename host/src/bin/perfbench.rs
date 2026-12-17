@@ -156,6 +156,21 @@ enum Scenario {
     /// that join, so the slices continue across chunk bounds and the steady
     /// per-chunk wall is the slowest rank's own slices.
     Stream,
+    /// **Prefill beside decode**: the concurrency question's feasible in-engine
+    /// arm. Each sample runs a decode burst on `--ids`, then a chunked prefill of
+    /// `--ids-b` cycled to `--prompt-tokens` tokens on the same four ranks, then
+    /// the decode burst again, and prints the tier's own per-step lines for all
+    /// three phases.
+    ///
+    /// The engine holds one sequence per rank (`loaded.zig`'s `sequence_open`),
+    /// so a second session cannot be *live* beside the first; what can be
+    /// measured is the **tier's** response. The fetch pool is the model's, not
+    /// the sequence's, and a reset does not clear it, so the burst before the
+    /// prefill is the warm control and the burst after it is the arm: a 16 k
+    /// prefill selects nearly every expert of every layer and so replaces the
+    /// pool's contents, which is what a continuous batch would pay every time a
+    /// chunk of another session is admitted.
+    DecodeAfterPrefill,
 }
 
 impl Scenario {
@@ -168,6 +183,7 @@ impl Scenario {
             Scenario::Copy => "copy",
             Scenario::Curve => "curve",
             Scenario::Stream => "stream",
+            Scenario::DecodeAfterPrefill => "decode-after-prefill",
         }
     }
 }
@@ -226,9 +242,16 @@ struct Cli {
     /// measured ids are cycled to this many tokens and walked one chunk at a
     /// time from an empty context, the whole prompt timed chunk by chunk. The
     /// curve joins the ranks at each chunk boundary and the stream does not.
-    /// Ignored by every other scenario.
+    /// For `--scenario decode-after-prefill` it is the length of the prefill
+    /// that runs between the two decode bursts. Ignored by every other scenario.
     #[arg(long, default_value_t = 0, value_name = "N")]
     prompt_tokens: u32,
+    /// The **other** session's ids for `--scenario decode-after-prefill`,
+    /// comma separated: cycled to `--prompt-tokens` and prefilled between the
+    /// two decode bursts of `--ids`. Required by that scenario, ignored by the
+    /// rest.
+    #[arg(long, value_delimiter = ',', value_name = "ID,ID,...")]
+    ids_b: Vec<u32>,
     /// Tokens prefilled **untimed** before the timed `forward`, so the measured
     /// chunk runs at a nonzero `past`. The prefix is the id list cycled to this
     /// length and prefilled in the plan's own chunks; it is setup, like the
@@ -307,6 +330,20 @@ fn run(cli: Cli) -> Result<u8, String> {
     }
     if cli.scenario == Scenario::Stream && cli.prompt_tokens == 0 {
         return Err("--scenario stream needs --prompt-tokens".to_owned());
+    }
+    if cli.scenario == Scenario::DecodeAfterPrefill {
+        if cli.prompt_tokens == 0 {
+            return Err(
+                "--scenario decode-after-prefill needs --prompt-tokens: the prefill's length"
+                    .to_owned(),
+            );
+        }
+        if cli.ids_b.is_empty() {
+            return Err(
+                "--scenario decode-after-prefill needs --ids-b: the other session's prompt"
+                    .to_owned(),
+            );
+        }
     }
 
     // The panel follows the rank the scenario drives: rank r runs on CUDA
@@ -528,6 +565,10 @@ struct CheckpointScenario {
     dense_mode: DenseModeArg,
     scenario: Scenario,
     ids: Vec<u32>,
+    /// The other session's prompt for `--scenario decode-after-prefill`, cycled
+    /// to `--prompt-tokens` and prefilled between the two decode bursts. Empty
+    /// for every other scenario.
+    ids_b: Vec<u32>,
     layer: u32,
     steps: u32,
     rank: u32,
@@ -814,6 +855,7 @@ impl CheckpointScenario {
             context: cli.context,
             past_tokens: cli.past_tokens,
             prompt_tokens: cli.prompt_tokens,
+            ids_b: cli.ids_b.clone(),
             counters: Vec::new(),
             baselines: Vec::new(),
             slab_bytes: None,
@@ -830,6 +872,11 @@ impl CheckpointScenario {
         let per_unit_ms = match self.scenario {
             Scenario::Forward => 25.0_f64.max(1.2 * f64::from(self.past_tokens).max(1.0) / 20.0),
             Scenario::Decode => 250.0,
+            // Two bursts and a prefill of `prompt_tokens` per sample, whose
+            // dominant term is the prefill at the forward scenario's rate.
+            Scenario::DecodeAfterPrefill => {
+                250.0 + 25.0 * f64::from(self.prompt_tokens.max(1)) / f64::from(self.steps.max(1))
+            }
             // A streamed prompt is `prompt_tokens` prefilled tokens, the same
             // unit the forward scenario prices at 25 ms/token.
             Scenario::Stream => 25.0,
@@ -838,6 +885,9 @@ impl CheckpointScenario {
         let units = match self.scenario {
             Scenario::Forward => f64::from(self.ids.len() as u32),
             Scenario::Decode => f64::from(self.steps.max(1)),
+            // The unit is one burst step: a sample covers two bursts and one
+            // prefill, and the budget above charges the prefill to them.
+            Scenario::DecodeAfterPrefill => 2.0 * f64::from(self.steps.max(1)),
             Scenario::Stream => f64::from(self.prompt_tokens.max(1)),
             _ => f64::from(self.steps.max(1)),
         };
@@ -1416,7 +1466,7 @@ impl CheckpointScenario {
     /// terms that say where a step went — the tier's fetch terms, the MoE laps
     /// and the remainder, which is the rank's compute plus the hop wait its
     /// step's own wall carries (the core's `StepReport` does not separate them).
-    fn print_decode_rank_reports(reports: &[(u32, Counters)]) {
+    fn print_decode_rank_reports(label: &str, reports: &[(u32, Counters)]) {
         for (rank, counters) in reports {
             let tokens = f64::from(counters.tokens.max(1));
             let burst_ms = counters.elapsed_ns as f64 / 1e6;
@@ -1428,7 +1478,7 @@ impl CheckpointScenario {
                 bytes / counters.span_ns as f64
             };
             eprintln!(
-                "perfbench: decode rank {rank}: burst {burst_ms:.1} ms = {:.3} ms/token, \
+                "perfbench: {label} rank {rank}: burst {burst_ms:.1} ms = {:.3} ms/token, \
                  moe {:.3} ms/token, cold fetches {:.1}/token, fetch {:.3} GB at {rate:.2} GB/s \
                  over {span_ms:.3} ms span, assemble {:.3} ms, exposed {:.3} ms/token, \
                  overlapped {:.3} ms/token",
@@ -1443,9 +1493,83 @@ impl CheckpointScenario {
         }
     }
 
+    /// One **four-rank decode burst** with its own meter window and its own
+    /// counter line: the measured arm of `--scenario decode`.
+    fn sample_four_ranks_decode(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+        assert!(self.models.len() > 1);
+        assert!(!self.ids.is_empty());
+
+        let (elapsed, reports) = self.four_rank_decode_burst(Some(meter))?;
+        Self::print_decode_rank_reports("decode", &reports);
+        // The wall is the slowest rank's: every rank walks the same chain, so
+        // the rank that waited longest carries the burst's per-token terms.
+        let slowest = reports
+            .iter()
+            .max_by_key(|(_, counters)| counters.elapsed_ns)
+            .map(|(_, counters)| *counters)
+            .ok_or_else(|| "no rank ran".to_owned())?;
+        self.counters.push(slowest);
+        Ok(elapsed)
+    }
+
+    /// **Prefill beside decode**: a warm decode burst, a chunked prefill of the
+    /// other prompt on the same four ranks, then the same burst again. The
+    /// second burst is the timed arm; the first is the control inside the same
+    /// process, because the fetch pool survives a reset and it is what the
+    /// prefill replaces.
+    fn sample_four_ranks_decode_after_prefill(
+        &mut self,
+        meter: &dyn SampleMeter,
+    ) -> Result<Duration, String> {
+        assert!(self.models.len() > 1);
+        assert!(!self.ids.is_empty());
+        assert!(!self.ids_b.is_empty());
+        assert!(self.prompt_tokens > 0);
+
+        let (_, warm) = self.four_rank_decode_burst(None)?;
+        Self::print_decode_rank_reports("warm", &warm);
+        self.prefill_other_prompt()?;
+        let (elapsed, post) = self.four_rank_decode_burst(Some(meter))?;
+        Self::print_decode_rank_reports("post-prefill", &post);
+        let slowest = post
+            .iter()
+            .max_by_key(|(_, counters)| counters.elapsed_ns)
+            .map(|(_, counters)| *counters)
+            .ok_or_else(|| "no rank ran".to_owned())?;
+        self.counters.push(slowest);
+        Ok(elapsed)
+    }
+
+    /// The other session's prompt, prefilled in the plan's own chunks by every
+    /// rank together: `--ids-b` cycled to `--prompt-tokens`. Each chunk's tier
+    /// line prints from the core, so the eviction it caused is on the record and
+    /// not only its effect on the burst that follows.
+    fn prefill_other_prompt(&mut self) -> Result<(), String> {
+        assert!(self.models.len() > 1);
+        assert!(!self.ids_b.is_empty());
+
+        let chunk = Self::prefix_chunk(
+            self.models[0]
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens_max,
+        )?;
+        let prompt = Self::cycled_prefix(self.prompt_tokens, &self.ids_b)?;
+        assert_eq!(prompt.len(), self.prompt_tokens as usize);
+        for part in prompt.chunks(chunk) {
+            let reports = Self::forward_four_ranks(&mut self.models, part)?;
+            Self::print_rank_reports(&reports);
+        }
+        Ok(())
+    }
+
     /// One **four-rank decode burst**: a sequence opened on every rank, then
     /// `--steps` single-token steps taken in the order the token chain forces,
     /// the id each step appends broadcast from the rank that owns `lm_head`.
+    ///
+    /// `meter_window` is `Some` when the caller wants the efficiency sampler to
+    /// bracket the burst: `--scenario decode` brackets its one burst, and
+    /// `decode-after-prefill` brackets only the burst after the prefill.
     ///
     /// **Why a broadcast and not four independent bursts.** A four-rank step is
     /// one walk of the model spread over the ranks — rank `r` owns its layer
@@ -1460,7 +1584,10 @@ impl CheckpointScenario {
     /// is opened before the start gate; the meter brackets the steps alone, and
     /// the harness times the host wall from the gate release to the last rank's
     /// join, which is the burst a client waits for.
-    fn sample_four_ranks_decode(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+    fn four_rank_decode_burst(
+        &mut self,
+        meter_window: Option<&dyn SampleMeter>,
+    ) -> Result<(Duration, Vec<(u32, Counters)>), String> {
         assert!(self.models.len() > 1);
         assert!(!self.ids.is_empty());
 
@@ -1530,7 +1657,10 @@ impl CheckpointScenario {
                     }));
                 }
                 let launched = opened.iter().all(Result::is_ok);
-                let window = if launched { Some(meter.begin()) } else { None };
+                let window = match (launched, meter_window) {
+                    (true, Some(meter)) => Some(meter.begin()),
+                    _ => None,
+                };
                 let started = Instant::now();
                 for (sender, _) in &go_pipes {
                     let _ = sender.send(launched);
@@ -1549,7 +1679,7 @@ impl CheckpointScenario {
                     }
                 }
                 let elapsed = started.elapsed();
-                if let Some(start) = window {
+                if let (Some(start), Some(meter)) = (window, meter_window) {
                     meter.end(
                         start,
                         elapsed,
@@ -1567,16 +1697,7 @@ impl CheckpointScenario {
                 }
             },
         )?;
-        // The wall is the slowest rank's: every rank walks the same chain, so
-        // the rank that waited longest carries the burst's per-token terms.
-        Self::print_decode_rank_reports(&reports);
-        let slowest = reports
-            .iter()
-            .max_by_key(|(_, counters)| counters.elapsed_ns)
-            .map(|(_, counters)| *counters)
-            .ok_or_else(|| "no rank ran".to_owned())?;
-        self.counters.push(slowest);
-        Ok(elapsed)
+        Ok((elapsed, reports))
     }
 }
 
@@ -1646,7 +1767,8 @@ impl SampleSource for CheckpointScenario {
                 self.scenario == Scenario::Forward
                     || self.scenario == Scenario::Curve
                     || self.scenario == Scenario::Stream
-                    || self.scenario == Scenario::Decode,
+                    || self.scenario == Scenario::Decode
+                    || self.scenario == Scenario::DecodeAfterPrefill,
                 "--dense-mode tp4/layer-split times a forward or a decode burst; the other \
                  scenarios are one rank's"
             );
@@ -1736,6 +1858,8 @@ impl SampleSource for CheckpointScenario {
         if self.models.len() > 1 {
             return if self.scenario == Scenario::Decode {
                 self.sample_four_ranks_decode(meter)
+            } else if self.scenario == Scenario::DecodeAfterPrefill {
+                self.sample_four_ranks_decode_after_prefill(meter)
             } else {
                 self.sample_four_ranks(meter)
             };
@@ -1866,6 +1990,9 @@ impl SampleSource for CheckpointScenario {
                 }
             }
             Scenario::Decode => unreachable!("decode returned above"),
+            Scenario::DecodeAfterPrefill => {
+                unreachable!("decode-after-prefill returned above")
+            }
         };
         let elapsed = started.elapsed();
         meter.end(start, elapsed, facts);
