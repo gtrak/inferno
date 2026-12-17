@@ -719,7 +719,16 @@ impl ThreadModel<'_> {
         let mut counters = Counters::default();
         let mut pending = sequence.open_report().next_token;
         let tail = rank == wiring.tail;
+        // `INFERNO_DECODE_IDS` prints the id sequence the tail rank appends, so a
+        // change that claims to be bit-identical can be checked on the whole
+        // 64-step argmax sequence rather than on a wall time. Off by default and
+        // read once here: the wall arm must not print on its critical path.
+        let dump_ids = std::env::var_os("INFERNO_DECODE_IDS").is_some() && tail;
+        let mut appended: Vec<u32> = Vec::new();
         if tail {
+            if dump_ids {
+                appended.push(pending);
+            }
             for outbox in &wiring.outboxes {
                 let _ = outbox.send(pending);
             }
@@ -745,12 +754,19 @@ impl ThreadModel<'_> {
             counters.add_step(&report);
             if tail {
                 pending = report.next_token;
+                if dump_ids {
+                    appended.push(pending);
+                }
                 for outbox in &wiring.outboxes {
                     outbox
                         .send(pending)
                         .map_err(|_| format!("rank {rank}: a peer rank hung up"))?;
                 }
             }
+        }
+        if dump_ids {
+            let text: Vec<String> = appended.iter().map(|id| id.to_string()).collect();
+            eprintln!("decode ids ({}): {}", appended.len(), text.join(","));
         }
         Ok((rank as u32, counters))
     }
