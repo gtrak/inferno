@@ -2189,11 +2189,73 @@ pub const Model = struct {
         } else {
             assert(!self.exec_model.ple_open);
         }
-        // A head is present exactly on the rank that owns the tail - `bind`
-        // holds the head and the mixer to that - so this is the statement that
-        // the walk's own layer groups were built for the same rank.
-        assert((self.head != null) == rankOwnsTail(shards.mode, rank));
+        // Every rank binds a head: whole on the replica, expert-parallel and
+        // tensor-parallel shapes and a **vocabulary band** on every rank of a
+        // layer split (`weights/shard.zig`'s `effectiveSharding`), so a rank
+        // without one is a walk that never reached the head.
+        assert(self.head != null);
         assert(self.forward_ready);
+    }
+
+    /// Joins this rank's **vocabulary band of the head** to the other three:
+    /// slices the band out of a whole table when this rank's walk loaded one
+    /// (the replica and expert-parallel shapes) and installs the rendezvous the
+    /// band gather meets at.
+    ///
+    /// Two deployments share it and differ only in what the band is for. A
+    /// tensor-parallel arena's head is already a quarter, and the gather
+    /// completes `state.logits` so one rank can sample it. A **layer split's**
+    /// head is a quarter on every rank (decode reads 636.7 MB of rows once per
+    /// token, 1.37 ms on one rank against 0.34 ms on four) and the bands are
+    /// argmax-reduced as well as gathered; see `exec.zig`'s
+    /// `forwardHeadBandSplit`.
+    fn joinHeadCluster(self: *Model, incoming: [placement.rank_count]*Model, per_rank: u32) !void {
+        assert(per_rank > 0);
+        assert(self.vocab % placement.rank_count == 0);
+        assert(incoming[self.rank] == self);
+
+        const head = self.head orelse return BindError.MissingTensor;
+        // A different rank set cannot share this process's barrier: its waits
+        // would be satisfied by threads it does not know. The first rank of a
+        // cluster installs the membership; its peers must name the same set.
+        if (head_cluster_peers) |joined_peers| {
+            for (joined_peers, incoming) |joined_peer, peer| {
+                if (joined_peer != peer) return BindError.ClusterInUse;
+            }
+        } else {
+            assert(head_cluster_joined == 0);
+        }
+        const first: u32 = self.rank * per_rank;
+        if (head.rows() == self.vocab) {
+            self.head = sliceHead(head, first, per_rank);
+        } else if (head.rows() != per_rank or self.head_first != first) {
+            return BindError.WrongShape;
+        } else {
+            assert(head.rows() == per_rank and self.head_first == first);
+        }
+        self.head_first = first;
+        const source = self.exec_model.loadedSourceMut() orelse
+            return BindError.MissingTensor;
+        source.head = self.head orelse return BindError.MissingTensor;
+        source.head_first = first;
+        self.head_cluster = .{
+            .peers = incoming,
+            .barrier = &head_barrier,
+        };
+        if (head_cluster_peers == null) {
+            assert(head_cluster_joined == 0);
+            // A fresh cluster starts from a barrier with no arrivals, so a
+            // predecessor that timed out cannot leak into this rendezvous.
+            head_barrier = collective.Barrier.init(placement.rank_count);
+            head_cluster_peers = incoming;
+        } else {
+            assert(head_cluster_joined > 0);
+            for (head_cluster_peers.?, incoming) |joined_peer, peer| {
+                assert(joined_peer == peer);
+            }
+        }
+        head_cluster_joined += 1;
+        assert(head_cluster_joined <= placement.rank_count);
     }
 
     /// Joins this model to its peers: the loaded forward's TP=4 head.
@@ -2260,23 +2322,9 @@ pub const Model = struct {
                 return BindError.WrongShape;
             }
         }
-        const head = self.head orelse return BindError.MissingTensor;
+        if (self.head == null) return BindError.MissingTensor;
         const incoming = peers[0..placement.rank_count].*;
-        // A different rank set cannot share this process's barrier: its waits
-        // would be satisfied by threads it does not know. The first rank of a
-        // cluster installs the membership; its peers must name the same set.
-        if (head_cluster_peers) |joined_peers| {
-            for (joined_peers, incoming) |joined_peer, peer| {
-                if (joined_peer != peer) return BindError.ClusterInUse;
-            }
-        }
-        const first: u32 = self.rank * per_rank;
-        if (head.rows() == self.vocab) {
-            self.head = sliceHead(head, first, per_rank);
-        } else if (head.rows() != per_rank or self.head_first != first) {
-            return BindError.WrongShape;
-        }
-        self.head_first = first;
+        try self.joinHeadCluster(incoming, per_rank);
         // **The head's dtype is not this join's business.** The loaded gather
         // below (`gatherHead`) moves each rank's **f32 logits band** out of
         // `state.logits`, not weight rows: a converted head's E4M3 codes and
@@ -2289,10 +2337,6 @@ pub const Model = struct {
         // could then be compared against the FP8 default - I-106.)
         const whole = self.head orelse return BindError.MissingTensor;
         const band = headBandData(whole);
-        const source = self.exec_model.loadedSourceMut() orelse
-            return BindError.MissingTensor;
-        source.head = self.head orelse return BindError.MissingTensor;
-        source.head_first = first;
 
         // Peer access is per ordered pair and per context: the gather reads a
         // peer's buffer from this rank's stream, so this rank's context must
@@ -2302,24 +2346,6 @@ pub const Model = struct {
                 try self.enablePeer(peer);
             }
         }
-        self.head_cluster = .{
-            .peers = incoming,
-            .barrier = &head_barrier,
-        };
-        if (head_cluster_peers == null) {
-            assert(head_cluster_joined == 0);
-            // A fresh cluster starts from a barrier with no arrivals, so a
-            // predecessor that timed out cannot leak into this rendezvous.
-            head_barrier = collective.Barrier.init(placement.rank_count);
-            head_cluster_peers = incoming;
-        } else {
-            assert(head_cluster_joined > 0);
-            for (head_cluster_peers.?, incoming) |joined_peer, peer| {
-                assert(joined_peer == peer);
-            }
-        }
-        head_cluster_joined += 1;
-        assert(head_cluster_joined <= placement.rank_count);
         const cluster = &self.head_cluster.?;
         const not_wired = struct {
             /// The fetch half of the expert-parallel seam on the **loaded** path
@@ -2370,7 +2396,7 @@ pub const Model = struct {
             .shared_first = 0,
             .shared_rows = self.exec_model.config.shared_expert_intermediate_size,
             .shared_gate_up = &.{},
-            .head_first = first,
+            .head_first = self.head_first,
             .head_rows = per_rank,
             // The routed shard this rank computes: the whole layer for a
             // replica or tensor-parallel deployment (every rank fetches and
@@ -2519,6 +2545,27 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.state.scope.set.isSingleRun(range));
         }
+        // **The head is banded in a layer split too.** Every rank holds a quarter
+        // of `lm_head`'s rows (`weights/shard.zig`'s `effectiveSharding`) and the
+        // four bands are reduced after the tail's mixer, so the head cluster is
+        // joined here as the TP arena joins it at `connect`. The stage's own
+        // `head` carries what the head phase reads from the peers.
+        const per_rank: u32 = @intCast(self.vocab / placement.rank_count);
+        try self.joinHeadCluster(incoming, per_rank);
+        var activations: [placement.rank_count]cuda_context.DeviceBuffer =
+            undefined;
+        for (peers, 0..) |peer, index| {
+            assert(peer.rank == index);
+            activations[index] = peer.exec_model.state.stream_bf16.raw;
+        }
+        const head_band = exec.HeadBand{
+            .first = @as(u32, self.rank) * per_rank,
+            .rows = per_rank,
+            .gather = gatherHead,
+            .user = @ptrCast(self),
+            .activations = activations,
+            .barrier = &head_barrier,
+        };
         // A depth ≥ 2 ring lets the receiver overlap the hop with its own
         // compute; that needs a second stream for the copy and the per-slot
         // events that order it. Rank 0 only publishes and depth 1 keeps the
@@ -2539,6 +2586,7 @@ pub const Model = struct {
             .copy_stream = if (overlapped) &self.hop_copy_stream else null,
             .copy_done = if (overlapped) &self.hop_copy_done else null,
             .slice_done = if (overlapped) &self.hop_slice_done else null,
+            .head = head_band,
         });
         std.debug.print(
             "loaded: rank {d} joined the layer-split stage: layers [{d}, {d}), " ++
@@ -3104,15 +3152,12 @@ pub const Model = struct {
     /// arena, past the weights — so no device memory is allocated here and the
     /// size comes from `mem/placement.zig` alone.
     fn openForward(self: *Model) !void {
-        // The tail (`lm_head`, the final mixer) is the last stage's; an interior
-        // stage of a layer split binds neither, and `bind` has already checked
-        // that the two are present or absent together.
+        // The final mixer is the last stage's, and every rank holds a head - a
+        // vocabulary band on a layer split (`weights/shard.zig`'s
+        // `effectiveSharding`) - so a rank without one is a walk that never
+        // reached the head. `bind` checked both.
         const shards = self.plan.shards orelse return BindError.NotPlanned;
-        // A head is present exactly on the rank that owns the tail: `bind` holds
-        // the head and the mixer to that, and this is the assertion that the
-        // forward's own layer groups were built for the same rank.
-        assert((self.head != null) ==
-            rankOwnsTail(shards.mode, self.rank));
+        assert(self.head != null);
         assert(self.forward_ready == false);
 
         const rank = &shards.ranks[self.rank];
@@ -3277,12 +3322,9 @@ pub const Model = struct {
     /// session and is not touched here.
     pub fn deinit(self: *Model) void {
         assert(self.session.arena != null);
-        // A layer split's interior stage owns neither `lm_head` nor the final
-        // mixer (`DESIGN-layer-split.md` §2.2), so its head is absent by design.
-        assert(self.head != null or !rankOwnsTail(
-            (self.plan.shards orelse return).mode,
-            self.rank,
-        ));
+        // Every rank of every mode binds a head: whole on the replica shapes
+        // and a vocabulary band on a layer split and a TP arena.
+        assert(self.head != null);
 
         // The verify route union is a property of the whole stream, so its
         // per-layer table prints once, here; `INFERNO_ROUTE_STATS` gates it.
@@ -3409,22 +3451,24 @@ pub const Model = struct {
         } else {
             assert(self.embed.len > 0);
         }
-        // **The tail is the last stage's.** A layer split emits `lm_head` and the
-        // final mixer on the rank that owns the last layers, so every other
-        // stage binds none of them and would fail a check that required them
-        // (`DESIGN-layer-split.md` §2.2 item 2). The two are present or absent
-        // together, and `Loaded.check` holds that.
+        // **The mixer is the last stage's; the head is a band on every rank.**
+        // A layer split emits the final mixer on the rank that owns the last
+        // layers, so every other stage binds none of it and would fail a check
+        // that required it (`DESIGN-layer-split.md` §2.2 item 2); the head's
+        // rows are a quarter per rank there, because decode reads them once per
+        // token (`weights/shard.zig`'s `effectiveSharding`). So the mixer and
+        // the head are no longer present-or-absent together, and the head is
+        // required on every rank of every mode.
         const tail = rankOwnsTail(shards.mode, self.rank);
-        if (self.mixer_views.complete() != tail or (self.head != null) != tail) {
+        if (self.mixer_views.complete() != tail) {
             std.debug.print(
-                "loaded: rank {d} bound {d} of the mixer's three tensors and {d} head, " ++
+                "loaded: rank {d} bound {d} of the mixer's three tensors, " ++
                     "where {s} stage is the {s}\n",
                 .{
                     self.rank,
                     @intFromBool(self.mixer_views.norm != null) +
                         @intFromBool(self.mixer_views.mix_down != null) +
                         @intFromBool(self.mixer_views.mix_up != null),
-                    @intFromBool(self.head != null),
                     shards.mode.label(),
                     if (tail) "last" else "not the last",
                 },
@@ -3433,11 +3477,29 @@ pub const Model = struct {
         } else {
             assert(self.mixer_views.complete() == tail);
         }
-        if (self.head) |head| {
+        if (self.head != null) {
+            const head = self.head.?;
             head.check();
             assert(self.head_first + head.rows() <= self.vocab);
+            // A band in the two modes that split the vocabulary, the whole
+            // table in the replica shapes.
+            const split_head = shards.mode == .tensor_parallel or
+                shards.mode == .layer_split;
+            if (head.rows() != (if (split_head)
+                self.vocab / placement.rank_count
+            else
+                self.vocab))
+            {
+                return BindError.WrongShape;
+            } else {
+                assert(head.rows() > 0);
+            }
         } else {
-            assert(self.head == null);
+            std.debug.print(
+                "loaded: rank {d} bound no head in {s} mode\n",
+                .{ self.rank, shards.mode.label() },
+            );
+            return BindError.MissingTensor;
         }
         // Every layer of the **scope** binds 22 views, so the count is the
         // layers this rank owns times that - 1,056 for the whole model, 264 for
@@ -7192,21 +7254,29 @@ pub const Model = struct {
         self: *Model,
         ids: []const u32,
         report: *ForwardReport,
+        gather_logits: bool,
     ) !void {
         if (self.sequence_open) {
             return BindError.SequenceOpen;
         } else {
             assert(!self.sequence_open);
         }
-        try self.runForwardIds(ids, report);
+        try self.runForwardIds(ids, report, gather_logits);
     }
 
     /// The forward body, with no sequence check: a sequence's own prefill and
     /// step are the calls that own the state and must reach it.
+    ///
+    /// `gather_logits` asks the head to leave the **whole** logits row of the
+    /// final window in `state.logits`. A banded head (`exec.zig`'s
+    /// `forwardHeadBandSplit`, a layer split) can only do that by gathering the
+    /// peers' bands, which every stage takes part in - a layer split's stages
+    /// are called symmetrically with the same ids, so they set the same value.
     fn runForwardIds(
         self: *Model,
         ids: []const u32,
         report: *ForwardReport,
+        gather_logits: bool,
     ) !void {
         assert(ids.len > 0);
         // A chunk wider than the plan decided is a **refusal by name**, not an
@@ -7265,6 +7335,12 @@ pub const Model = struct {
         }
         self.exec_model.check_layers = true;
         defer self.exec_model.check_layers = false;
+        self.exec_model.head_gather_request = gather_logits;
+        defer self.exec_model.head_gather_request = false;
+        // A banded head publishes this forward's winner itself; a stale one
+        // from the previous forward must never answer for this one.
+        self.exec_model.head_pair = null;
+        defer self.exec_model.head_pair = null;
         self.exec_model.layer_finite = 0;
         // Per-forward counters: the provider's are cumulative over its
         // lifetime, and a report is one forward (a chunked prefill sums the
@@ -7334,16 +7410,26 @@ pub const Model = struct {
             } else {
                 assert(bound.headIsWhole() or self.head_cluster != null);
             }
-            try self.exec_model.state.downloadRawAt(
-                &self.exec_model.state.argmax_index,
-                std.mem.asBytes(&next_token),
-                .argmax_index,
-            );
-            try self.exec_model.state.downloadRawAt(
-                &self.exec_model.state.argmax_value,
-                std.mem.asBytes(&next_value),
-                .argmax_value,
-            );
+            if (self.exec_model.head_pair) |pair| {
+                // The **banded** head (`exec.zig`'s `forwardHeadBandSplit`) is
+                // already reduced, on the host, under `ew_outranks`'s order: the
+                // four bands' pairs were read back inside the forward, so there
+                // is nothing left to copy out here.
+                next_token = pair.index;
+                next_value = pair.value;
+            } else {
+                assert(bound.headIsWhole() or self.head_cluster != null);
+                try self.exec_model.state.downloadRawAt(
+                    &self.exec_model.state.argmax_index,
+                    std.mem.asBytes(&next_token),
+                    .argmax_index,
+                );
+                try self.exec_model.state.downloadRawAt(
+                    &self.exec_model.state.argmax_value,
+                    std.mem.asBytes(&next_value),
+                    .argmax_value,
+                );
+            }
             if (next_token >= self.vocab) {
                 return BindError.OutOfRange;
             } else {
@@ -7957,7 +8043,11 @@ pub const Model = struct {
         var last: ForwardReport = undefined;
         while (done < ids.len) {
             const take = @min(chunk_max, ids.len - done);
-            try self.runForwardIds(ids[done .. done + take], &last);
+            try self.runForwardIds(
+                ids[done .. done + take],
+                &last,
+                logits_out != null,
+            );
             layer_finite &= last.layer_finite;
             chunks += 1;
             last_take = take;
@@ -8043,7 +8133,7 @@ pub const Model = struct {
         const position = slot.position;
         var ids = [_]u32{token};
         var forward: ForwardReport = undefined;
-        self.runForwardIds(ids[0..], &forward) catch |err| {
+        self.runForwardIds(ids[0..], &forward, logits_out != null) catch |err| {
             self.invalidateSequence(slot);
             return err;
         };
@@ -11145,7 +11235,11 @@ const Binder = struct {
         try checkTensor(item.ref, model.vocab, model.hidden);
         const per_rank = model.vocab / shard.rank_count;
         switch (self.mode) {
-            .tensor_parallel => {
+            .tensor_parallel, .layer_split => {
+                // A vocabulary band: a quarter of the rows, at this rank's own
+                // first row. A layer split keeps the head row-split for the same
+                // reason TP4 has one - decode reads it once per token - and its
+                // band is loaded that way rather than sliced at `connect` time.
                 if (item.rows != per_rank or
                     item.first_row != @as(u64, per_rank) * model.rank)
                 {
@@ -11154,13 +11248,8 @@ const Binder = struct {
                     assert(item.rows == per_rank);
                 }
             },
-            // The head is whole on the rank that holds it: every replica
-            // shape holds it on every rank, and a layer split holds it on the
-            // **last stage only** (it consumes the residual the last stage
-            // produces), whole, because its compute is a 66-row window and
-            // splitting it four ways would buy 950 MB of VRAM on three ranks
-            // for an extra exchange.
-            .replica, .expert_parallel, .layer_split => {
+            // Every replica shape holds the head whole on every rank.
+            .replica, .expert_parallel => {
                 if (item.rows != model.vocab or item.first_row != 0) {
                     return BindError.WrongShape;
                 } else {
@@ -13539,7 +13628,7 @@ pub export fn inferno_model_forward_loaded(
         assert(self.exec_model.chunk_tokens <= token_bound_max);
     }
     setCurrentFor(self) catch return code_device;
-    self.runForwardLoaded(source[0..count], summary) catch |err| {
+    self.runForwardLoaded(source[0..count], summary, false) catch |err| {
         std.debug.print(
             "inferno_model_forward_loaded: {s}\n",
             .{@errorName(err)},
@@ -13593,12 +13682,14 @@ pub export fn inferno_model_forward_logits_loaded(
     } else {
         assert(capacity >= values * @sizeOf(f32));
     }
-    // The logits are the head's, and the head is the last stage's. A middle
-    // stage holds no rows to give: refused by code rather than returning a
-    // buffer the forward never wrote (`DESIGN-layer-split.md` §2.2).
-    if (!rankOwnsTail(self.planMode(), self.rank)) return code_refused;
+    // The logits are the head's. **A layer split's head is a band on every
+    // rank**, so this call is made on all four of them together: the forward
+    // gathers the four bands into each rank's own row (`gather_logits`) and
+    // every rank answers the same row. A rank with no head at all has nothing to
+    // give and is refused by code (`DESIGN-layer-split.md` §2.2).
+    if (self.head == null) return code_refused;
     setCurrentFor(self) catch return code_device;
-    self.runForwardLoaded(source[0..count], summary) catch |err| {
+    self.runForwardLoaded(source[0..count], summary, true) catch |err| {
         std.debug.print(
             "inferno_model_forward_logits_loaded: {s}\n",
             .{@errorName(err)},
@@ -14252,7 +14343,7 @@ test "a model-level reset or forward is refused while a sequence owns the state"
     const ids = [_]u32{1};
     try std.testing.expectError(
         BindError.SequenceOpen,
-        model.runForwardLoaded(ids[0..], &report),
+        model.runForwardLoaded(ids[0..], &report, false),
     );
 }
 
