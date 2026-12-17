@@ -348,3 +348,21 @@ our ledgers). Its verdict and the corrections it found:
 - **Speed neutral**: control 1,622.688 ms vs arm 1,604.326 ms, control 1.57 % above the recorded
   baseline — read as noise (same bytes, same launch count).
 - Verdict: **stay bf16**; arm stays env-gated default off.
+
+## 17:00 — W3-E long-context decode merged (`1999b68`, `fe694bd`+`d48dbd8`): past-4k step 45.26 → 32.85 ms/token (22.1 → 30.44 t/s)
+
+- Re-measured the step at `past` 4,000 on today's tree: control past 16 = 22.816 ms/token
+  (reproduces recorded 22.792 to 0.15 %); past 4,000 = **45.256 ms/token = 22.10 t/s**, Δ
+  **+22.46 ms/token** — unchanged by the day's decode work.
+- Decomposition (steady kernel audit rank 0): **`attn_prefill` at `rows == 1` = 5.6716 ms of
+  7.24 ms recorded = 98 % of the delta** (1.89 ms a launch × 3 launches on rank 0; one warp
+  per query head, 24 warps in 6 blocks on 36 SMs, serial streaming softmax over 2,049 keys
+  ~2,770 cycles/key). gather +0.063, indexer block scores +0.025, topk +0.025.
+- **Swing landed**: `attn_prefill_row{,_f16}` (same slot order, same warp_sum tree, same
+  online max/rescale; head_dim 256 / 4 passes compile-time so V reads and next-slot
+  K/dot issue overlap the softmax update); bench **1,881.8 → 809.1 µs = 2.33×, 0 of 6,144
+  output bytes differ**. Used only for `rows == 1 && head_dim == 256 && mask == null`.
+- **Engine: past 4,000 → 32.854 ms/token = 30.44 t/s (−12.47 ms/token, −27.5 %)**; past 16
+  unchanged (22.727 vs 22.816). Both arms reported.
+- Priced remainder: split-K `attn_decode` 49.4 µs (38×) is an arithmetic change (10/6,144
+  bf16 outputs differ ≤3.8e-6) → KLD arm owed against the 0.00086 margin.
