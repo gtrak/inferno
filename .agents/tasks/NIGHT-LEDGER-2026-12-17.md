@@ -442,3 +442,18 @@ our ledgers). Its verdict and the corrections it found:
   ms/token (relay 20.467 → 22.147 = 1.68).
 - From the campaign baseline 32.503 ms/token (30.77 t/s): **−10.36 ms/token (−31.8 %), +46.7 %
   t/s**. Long-context (past 4,000): 32.85 ms/token (W3-E branch arm; not re-armed with W3-B/D).
+
+## 20:20 — W4-C merged (`326dede`): K2's banked Q8 arms re-tested in place — both re-refuted (nothing kept)
+
+- **Arm A** (decode split grid on `gemv_q8_pair_f32x` + `gemv_q8_rows_f32x`): isolated 12.6 %/2.1 %
+  win → in place 2.3 %/3.8 % → families 0.542 → 0.528 ms rank-0 forward = **−0.048 ms/token
+  ceiling**; paired wall −0.004 ms/token (flat). Reverted.
+- **Arm B** (unroll 2×): ptxas 37 → 44 regs → 6 → 5 blocks/SM → the 192-block `in_proj_z` launch
+  falls off one wave (44.9 → 48.4 µs), family +0.9 %; B2 with `__launch_bounds__(256, 6)` restores
+  the wave but family still +0.5 %. Reverted.
+- Kept: bench case `q8_rows head (f32 st)` — 248,320×2,560, 715 MB/token, 1,555.7 µs = 96.9 % of
+  the 474.3 GB/s ceiling (largest Q8 shape, least headroom ≤ 0.03 ms/token).
+- Durable finding: the bench's arm kernels are not the tree's kernels (bench unroll out_proj
+  41.5 µs vs tree's 46.8 µs, same grid/buffers/regs) → price Q8 arms from the in-situ audit
+  (SKIP=300), not from `gemv_q8_decode_shapes`. Session drift +0.7 % (control 1,413.4 ms → 1,422.8
+  between 19:15 and 20:17).
