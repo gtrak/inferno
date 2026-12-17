@@ -470,3 +470,23 @@ our ledgers). Its verdict and the corrections it found:
 - Gates: digest `0fbd2d6b82aea526` ×2, decode ids[0..63] identical 7/7, lane-gate fast,
   test-gpu-support green. Paired wall **−0.045 ms/token**;
   rank-0 launches now **329** (was 349 → 361 → 403 → 475 at the start).
+
+## 20:50 — W4-A merged (`a831866`, `df2ad49`+`42a669b`): split-K `attn_decode_row` — past-4k 32.296 → **22.920 ms/token (43.63 t/s)**, arm only
+
+- `attn_decode_row{,_f16}`: the existing `attn_decode_body` split-K reduction (32 warps a head:
+  residue-class scoring, one dense softmax over the selection, 32 partials summed) at the row
+  geometry; bench 818.7 → **37.3 µs** (vs `attn_prefill` 1,885.4 = 50.6×); dispatched by
+  `prefillScalar` when `INFERNO_ATTN_DECODE_SPLIT=on` (default **off**).
+- Walls (same binary, reported): past 16 control 1,414.626 ms (22.103 ms/token, 45.24 t/s) →
+  arm 1,404.246 (21.941, 45.58) −0.16; **past 4,000 control 2,066.927 (32.296, 30.96) → arm
+  1,466.852 (22.920, 43.63) = −29.0 %**; the context delta is now **+0.82 ms/token** (was +10.19
+  after W3-E). Decode ids: past 16 0..63 identical (65th differs as known); past 4,000 all 65
+  identical.
+- **KLD**: `--kld-t 512` probe identical (0.07327 = 0.07327) **because the arm never runs there**
+  (tokens > 1 → `attn_prefill_rows`; same for `--kld-t 66`, blind to this kernel). The only
+  instrument that reaches it is `--kld-t 1`: control 0.07690 → arm 0.07880 = **+0.0019**
+  tail-driven (median per-row delta −1.8e-7; largest single row +1.36; 4 chunks, 1,020 rows).
+  No 100-chunk T=1 pair spent.
+- Recommendation: **arm only, default stays off** — an arithmetic change whose only measurable
+  quality delta is adverse in a regime the gate condition cannot see. Gates: `test-attn-ew` 53/53
+  both arms, digest `0fbd2d6b82aea526` ×2 with/without the arm, lane-gate fast.
