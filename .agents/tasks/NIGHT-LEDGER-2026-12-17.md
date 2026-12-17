@@ -72,3 +72,26 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   `0fbd2d6b82aea526` ×2 in the lane).
 - Open from the ablation: spill `STL` sites are 20.5 % of samples in the one-term fused kernel
   (long_sb 25.8 % stalls); next hyper swing if reopened.
+
+## 05:35 — cross-chunk overlap merged (`f438147`/`4027770`/`7cb0d2d`, `0aa515c`) — 232k stream prompt **5,505 t/s average, ~6,000 steady**
+
+- **The drain was the harness, not the engine**: perfbench's `forward_four_ranks` spawned and joined
+  4 rank threads per chunk; with one thread per rank alive across the prompt (`--scenario stream`)
+  the same `forward_ids` calls carry the hop conveyor across chunk boundaries (the ring's
+  `Stage.slice/issued`, gates and `slice % depth` are process-monotone; `State.length` carries the
+  position). `openSequence` (production `sequence()`) already loops chunks in one call per rank
+  with no barrier. Only one core thing knows a chunk edge: `next_width = 0` on the last slice
+  (next chunk's slice 0 not prefetched — off critical path while rank 0 is max).
+- **Identity**: 3-chunk streamed prompt byte-identical to the per-chunk path (every value of the
+  66 × 248,320 logits window of each chunk's final slice, masks, top-1 248046) — test
+  `real_stream_chunks` ok, 90 s.
+- **232k stream prompt on the merged tree** (`--scenario stream --prompt-tokens 232448`, 6
+  samples, chunk 16,384, walk 2,048, split 14/12/10/12, load jitter 3.98→4.81 so outcome=Void,
+  per-chunk medians n=7):
+  - **whole prompt 42,222 ms = 5,505 t/s average** (basalt 3,934 avg → **1.40×**)
+  - chunk 1 (cold+fill) 4,728 ms = 3,466 t/s; **2–6: 6,000–6,088 t/s**; 7–14: 5,807 → 5,475
+    (−9 % by 229k: attention/indexer context growth); last partial 3,072 tok 598 ms = 5,137.
+  - old (with per-chunk join + 14/12): 3,254 avg (no cliff) / 3,123 at 159b406.
+  - 16k chunk wall a bit earlier in lane's arm: 2,728 ms = 6,006 t/s (vs 3,690 = 4,440 before).
+- Steady state now == rank 0's own per-chunk compute (2,705 ms after hyper) — further gains are
+  rank-0 compute (balance/kernels) and the context-growing families (attention 2.0×, indexer 4.6×).
