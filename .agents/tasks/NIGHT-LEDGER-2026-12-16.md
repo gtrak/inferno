@@ -587,3 +587,17 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   **3,599.244 ms = 4,552 t/s** (p10 3,596.209 / p90 3,621.711) — **−214.5 ms** vs the 3,813.750 ms
   baseline. Per-rank compute 2,563.6 / 2,681.0 / 2,294.8 / 2,507.6.
   **vs basalt: 1.093× their 3,934 avg, 0.956× steady (4,767), 0.826× tail (5,500).**
+
+## 00:18 (2026-12-17) — gate green on the merged tree; next two swings dispatched
+
+- `tools/gate.sh --core-only` **passed** (235.78 s) on the merged tree (`a49bf2a`: blocked_col
+  default, hop depth 2 + 8 MiB reserve, tile_n=32, hyper ldmatrix, I-076 band fix).
+- T=66 100-chunk gate on the shipped default queued (`/tmp/kld-q4/t66_d2.log`, done ≈00:58).
+- Swings dispatched (worker model opencode-go/deepseek-v4.1-flash):
+  - slot-17 `631dc76b`: the routed pair's **engine-vs-bench residual (1.23×)** — the biggest
+    unexplained term left (~345 Σ4 if closed; routed_experts is now 2,718.5 Σ4 = 1.044× basalt
+    after tile_n=32); probes: blocks/tiles histogram at the engine's route, down-kernel DRAM
+    interleaving, launch gaps.
+  - slot-15 `e6492d48`: the **GDN scan after `blocked_col`** (737.8 Σ4, 20.495 ms launch) — ablate
+    the remaining terms (state update, stage D, dot, split), swing if ≥1.1×; else crumbs.
+- Gap to basalt steady (3,437 ms): **−162 ms** with `wall = Σ/8 + 7/8·max` the whole wall.
