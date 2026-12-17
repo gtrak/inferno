@@ -615,3 +615,15 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   only blocked_col) is queued — `/tmp/kld-q4/t66_d2_blocked.log`, done ≈01:50. If it reads ≈0.0548
   then blocked_col's T=66 cost is +0.00085 (17× its T=512 delta) and the default must go back to
   `blocked`; if it reads ≈0.0556 the culprit is one of the "byte-identical" merges at T=66's shapes.
+
+- 01:15 — **GDN scan packed `gdn_split_pair` (`07e2707` + note `2752f1d`, merged `35e9b90`)**:
+  the bf16 hi/lo split is 4,640 pairs/chunk-block = 36 % of the remaining instruction stream; the
+  cut packs each word with one `cvt.rn.bf16x2.f32` (F2FP.BF16.F32.PACK_AB) plus shift/mask residual —
+  10 → 6 instructions a pair, 96 regs, 0 spills. Bench 20.439/20.445 → **18.869/18.881 ms = 1.083×**
+  (byte-identical: 0 mismatches over 1,048,576 pairs; digest `9d89cb410d9a9f00` ×2; lane-gate
+  passed). Scan 737.8 → 681.2 Σ4 → ≈ **−18 ms of wall** (rank 1 max). Next: stage D fuse
+  (query·state + key·state sharing the B splits ≈1.06×) or the arithmetic hi-only split (KLD arm).
+  Ablation after blocked_col: stage D 5.492 ms (26.8 %, 1.368×), dot 4.558, cum/beta 2.600, state
+  update 2.470, intra-out 1.589, off-block 1.039, column solve 0.832.
+- 01:14 — T=66 `INFERNO_GDN_MMA=blocked` bisect arm started (`/tmp/kld-q4/t66_d2_blocked.log`,
+  1/100 at 01:15 → ≈01:50).
