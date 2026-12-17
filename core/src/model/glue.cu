@@ -32,6 +32,12 @@ constexpr int prepare_threads_per_row = 128;
 constexpr int prepare_rows_per_block = 4;
 constexpr int prepare_threads = prepare_threads_per_row * prepare_rows_per_block;
 
+// The Gated DeltaNet's causal conv (`gdn.cu`'s `conv_kernel` / `conv_history`):
+// the model's `linear_conv_kernel_dim` is 4 and the per-sequence history ring
+// keeps the three raw values before the current token.
+constexpr int glue_conv_kernel = 4;
+constexpr int glue_conv_history = glue_conv_kernel - 1;
+
 __device__ __forceinline__ float glue_sigmoid(float value) {
     return 1.0f / (1.0f + expf(-value));
 }
@@ -39,6 +45,13 @@ __device__ __forceinline__ float glue_sigmoid(float value) {
 __device__ __forceinline__ float glue_softplus(float value) {
     // Matches `ref/ops.zig`: the linear regime starts above 20.
     return value > 20.0f ? value : log1pf(expf(value));
+}
+
+/// `x * sigmoid(x)`, the squash `gdn_conv` applies to each conv output: the
+/// same expression as `gdn.cu`'s `gdn_silu`, so the fused prologue below rounds
+/// to the same bf16 word.
+__device__ __forceinline__ float glue_silu(float value) {
+    return value / (1.0f + expf(-value));
 }
 
 } // namespace
@@ -288,6 +301,156 @@ model_gdn_decay(const float *__restrict__ proj_a,
     beta[index] = glue_sigmoid(proj_b[index]);
     decay[index] =
         -expf(a_log[head]) * glue_softplus(proj_a[index] + dt_bias[head]);
+}
+
+// The **decode** prologue of a Gated DeltaNet layer in one launch: the causal
+// conv (`gdn_conv` with one token), the q/k/v split and l2 norms
+// (`model_gdn_prepare`) and the beta/decay gates (`model_gdn_decay`).
+//
+// It is the same arithmetic in the same order; what changes is the launch
+// count. A decode step ran five launches for this work - two `moe_convert_f32_rows`
+// widens of the gate projections, then `gdn_conv`, `model_gdn_prepare` and
+// `model_gdn_decay` - against the 3.6 us an event bracket costs the audit and
+// the ~1.5 us of kernel in each, i.e. ~14 us of a rank's device timeline per
+// layer (36 layers a token). The fused form reads the two gate projections as
+// **bf16** out of the row the gates GEMV wrote (a bf16 -> f32 widen is exact,
+// so the beta and decay values are the same words) and does the three stages in
+// one block per row:
+//
+//   * one block per 128-channel row of the conv (`2 * k_heads + v_heads` of
+//     them) plus one block for the gates. `conv_dim = 2 * k_heads * k_head +
+//     v_heads * v_head` is a whole number of rows, so a row is exactly one
+//     query head, one key head or one value head of the prepare stage - the
+//     conv's history ring is per channel and therefore race free however the
+//     channels are blocked;
+//   * 128 threads a block, one channel (one output value) a thread, which is
+//     `prepare_threads_per_row` and so keeps the l2 norm's tree: a per-warp
+//     butterfly, then thread 0 adding the four partials in ascending order.
+//
+// Tokens: one. A prefill keeps the three separate launches, because its conv
+// block covers a token tile and its prepare block holds four row groups.
+extern "C" __global__ void __launch_bounds__(prepare_threads_per_row)
+model_gdn_decode_prologue(const __nv_bfloat16 *__restrict__ conv_in,
+                          const float *__restrict__ conv_weight,
+                          float *__restrict__ conv_state,
+                          __nv_bfloat16 *__restrict__ conv_out,
+                          float *__restrict__ query,
+                          float *__restrict__ key,
+                          float *__restrict__ value,
+                          const __nv_bfloat16 *__restrict__ gate_a,
+                          const __nv_bfloat16 *__restrict__ gate_b,
+                          const float *__restrict__ a_log,
+                          const float *__restrict__ dt_bias,
+                          float *__restrict__ beta,
+                          float *__restrict__ decay,
+                          int k_heads,
+                          int v_heads,
+                          int k_head,
+                          int v_head,
+                          float q_scale,
+                          float eps) {
+    __shared__ float partial[prepare_threads_per_row / glue_warp];
+    __shared__ float row_norm;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row = static_cast<int>(blockIdx.x);
+    const int k_rows = k_heads;
+    const int total_rows = 2 * k_rows + v_heads;
+    const int key_dim = k_heads * k_head;
+    const int value_dim = v_heads * v_head;
+
+    if (row == total_rows) {
+        // The gates block: `beta = sigmoid(b)` and
+        // `g = -exp(A_log) * softplus(a + dt_bias)`, one head a thread.
+        if (tid < v_heads) {
+            beta[tid] = glue_sigmoid(__bfloat162float(gate_b[tid]));
+            decay[tid] =
+                -expf(a_log[tid]) *
+                glue_softplus(__bfloat162float(gate_a[tid]) + dt_bias[tid]);
+        }
+        return;
+    }
+
+    int first = 0;
+    float *destination = nullptr;
+    int width = 0;
+    bool normalise = false;
+    float scale = 1.0f;
+    if (row < k_rows) {
+        first = row * k_head;
+        destination = query + static_cast<long long>(row) * k_head;
+        width = k_head;
+        normalise = true;
+        scale = q_scale;
+    } else if (row < 2 * k_rows) {
+        const int local = row - k_rows;
+        first = key_dim + local * k_head;
+        destination = key + static_cast<long long>(local) * k_head;
+        width = k_head;
+        normalise = true;
+    } else {
+        const int local = row - 2 * k_rows;
+        first = 2 * key_dim + local * v_head;
+        destination = value + static_cast<long long>(local) * v_head;
+        width = v_head;
+    }
+
+    // The conv over this thread's channel, one token: the three retained values
+    // and this token's input form the four-tap window, the taps are accumulated
+    // in ascending order from zero, and the output is SiLU'd and rounded to
+    // bf16 - `gdn_conv`'s own body and the dtype `model_gdn_prepare` reads.
+    float item = 0.0f;
+    if (tid < width) {
+        const int channel = first + tid;
+        const float *taps = conv_weight + channel * glue_conv_kernel;
+        const long long state_base = static_cast<long long>(channel) * glue_conv_history;
+        float window[glue_conv_kernel];
+        window[0] = conv_state[state_base + 0];
+        window[1] = conv_state[state_base + 1];
+        window[2] = conv_state[state_base + 2];
+        window[glue_conv_history] = __bfloat162float(conv_in[channel]);
+        float total = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < glue_conv_kernel; ++j) {
+            total += taps[j] * window[j];
+        }
+        const __nv_bfloat16 rounded = __float2bfloat16_rn(glue_silu(total));
+        conv_out[channel] = rounded;
+        // The history slides by one token: the window's last three values.
+        conv_state[state_base + 0] = window[glue_conv_history - 2];
+        conv_state[state_base + 1] = window[glue_conv_history - 1];
+        conv_state[state_base + 2] = window[glue_conv_history];
+        item = __bfloat162float(rounded);
+    }
+
+    if (!normalise) {
+        if (tid < width) {
+            destination[tid] = item;
+        }
+        return;
+    }
+
+    float squares = 0.0f;
+    if (tid < width) {
+        squares += item * item;
+    }
+    for (int offset = glue_warp / 2; offset > 0; offset /= 2) {
+        squares += __shfl_down_sync(0xffffffffu, squares, offset);
+    }
+    if (tid % glue_warp == 0) {
+        partial[tid / glue_warp] = squares;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int warp = 0; warp < prepare_threads_per_row / glue_warp; ++warp) {
+            total += partial[warp];
+        }
+        row_norm = rsqrtf(total + eps);
+    }
+    __syncthreads();
+    if (tid < width) {
+        destination[tid] = item * row_norm * scale;
+    }
 }
 
 // Routed experts plus the gated shared expert: the whole MoE combine.

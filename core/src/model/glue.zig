@@ -60,6 +60,8 @@ pub const Kernels = struct {
     sigmoid_mul: kernel.Function,
     gdn_prepare: kernel.Function,
     gdn_decay: kernel.Function,
+    /// The decode prologue: conv, prepare and the gates in one launch.
+    gdn_decode_prologue: kernel.Function,
     moe_combine: kernel.Function,
     collective_sum: kernel.Function,
     collective_gather_bands: kernel.Function,
@@ -80,6 +82,7 @@ pub const Kernels = struct {
             .sigmoid_mul = try module.function("model_sigmoid_mul"),
             .gdn_prepare = try module.function("model_gdn_prepare"),
             .gdn_decay = try module.function("model_gdn_decay"),
+            .gdn_decode_prologue = try module.function("model_gdn_decode_prologue"),
             .moe_combine = try module.function("model_moe_combine"),
             .collective_sum = try module.function("model_collective_sum"),
             .collective_gather_bands = try module.function(
@@ -398,6 +401,98 @@ pub fn launchGdnDecay(
     try kernels.gdn_decay.launch(
         .{ tokens, 1, 1 },
         .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Device pointers of one `model_gdn_decode_prologue` launch: the three stages
+/// of a Gated DeltaNet decode step's prologue, the conv history and gate
+/// projections included.
+pub const GdnDecodePrologue = struct {
+    conv_in: cuda_driver.DevicePtr,
+    conv_weight: cuda_driver.DevicePtr,
+    conv_state: cuda_driver.DevicePtr,
+    conv_out: cuda_driver.DevicePtr,
+    query: cuda_driver.DevicePtr,
+    key: cuda_driver.DevicePtr,
+    value: cuda_driver.DevicePtr,
+    /// `in_proj_a`'s and `in_proj_b`'s bf16 rows, read where the gates GEMV
+    /// wrote them: a bf16 -> f32 widen is exact, so the beta and decay words are
+    /// the ones the widened buffers held.
+    gate_a: cuda_driver.DevicePtr,
+    gate_b: cuda_driver.DevicePtr,
+    a_log: cuda_driver.DevicePtr,
+    dt_bias: cuda_driver.DevicePtr,
+    beta: cuda_driver.DevicePtr,
+    decay: cuda_driver.DevicePtr,
+};
+
+/// Launches `model_gdn_decode_prologue` for one token: `gdn_conv`,
+/// `model_gdn_prepare` and `model_gdn_decay` in one launch.
+///
+/// One block per 128-channel row of the conv (that is one head of the prepare
+/// stage - `conv_dim` is `2 * k_heads + v_heads` rows of them) plus one block
+/// for the gates.
+pub fn launchGdnDecodePrologue(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: GdnDecodePrologue,
+    k_heads: u32,
+    v_heads: u32,
+    k_head: u32,
+    v_head: u32,
+    q_scale: f32,
+    eps: f32,
+) KernelError!void {
+    assert(tensors.conv_in != 0);
+    assert(tensors.query != 0);
+    assert(tensors.beta != 0);
+    assert(k_heads > 0);
+    assert(v_heads > 0);
+    assert(k_heads <= v_heads);
+    assert(k_head > 0);
+    assert(v_head > 0);
+    assert(k_head <= gdn_prepare_threads_per_row);
+    assert(v_head <= gdn_prepare_threads_per_row);
+    assert(eps > 0.0);
+
+    var conv_in = tensors.conv_in;
+    var conv_weight = tensors.conv_weight;
+    var conv_state = tensors.conv_state;
+    var conv_out = tensors.conv_out;
+    var query = tensors.query;
+    var key = tensors.key;
+    var value = tensors.value;
+    var gate_a = tensors.gate_a;
+    var gate_b = tensors.gate_b;
+    var a_log = tensors.a_log;
+    var dt_bias = tensors.dt_bias;
+    var beta = tensors.beta;
+    var decay = tensors.decay;
+    var key_heads: i32 = @intCast(k_heads);
+    var value_heads: i32 = @intCast(v_heads);
+    var key_dim: i32 = @intCast(k_head);
+    var value_dim: i32 = @intCast(v_head);
+    var scale: f32 = q_scale;
+    var epsilon: f32 = eps;
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&conv_in),  @ptrCast(&conv_weight), @ptrCast(&conv_state),
+        @ptrCast(&conv_out), @ptrCast(&query),       @ptrCast(&key),
+        @ptrCast(&value),    @ptrCast(&gate_a),      @ptrCast(&gate_b),
+        @ptrCast(&a_log),    @ptrCast(&dt_bias),     @ptrCast(&beta),
+        @ptrCast(&decay),    @ptrCast(&key_heads),   @ptrCast(&value_heads),
+        @ptrCast(&key_dim),  @ptrCast(&value_dim),   @ptrCast(&scale),
+        @ptrCast(&epsilon),
+    };
+    assert(arguments.len == 19);
+    // One row a block for the conv and the prepare stage, and one more block
+    // for the beta/decay gates.
+    const rows = 2 * k_heads + v_heads;
+    try kernels.gdn_decode_prologue.launch(
+        .{ rows + 1, 1, 1 },
+        .{ gdn_prepare_threads_per_row, 1, 1 },
         0,
         stream,
         arguments[0..],
@@ -1063,6 +1158,198 @@ test "the Gated DeltaNet preprocessing kernels match the reference" {
             }
             try std.testing.expectApproxEqAbs(expected, decay[index], 1e-6);
         }
+    }
+}
+
+// The Gated DeltaNet decode prologue against the three launches it replaces:
+// `gdn_conv` with one token, `model_gdn_prepare` and `model_gdn_decay` with the
+// widen of the two gate projections.
+//
+// **Byte for byte**, at the checkpoint's own geometry: the conv's history is
+// the same three values in the same order, the l2 norm's reduction is the same
+// four-warp butterfly and the same ascending fold, and the gates read the bf16
+// words a widen would have produced exactly. The comparison covers every
+// buffer the prologue writes - the conv output, the updated history, q, k, v,
+// beta and decay - so a wrong tap order, a shifted history or a different norm
+// tree cannot pass.
+test "the decode prologue agrees with the three separate launches byte for byte" {
+    const gdn = @import("../kernels/gdn.zig");
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    // `gdn_conv` is the gdn module's kernel and the one the fused form's conv
+    // stage replaces, so this case loads both cubins.
+    var gdn_kernels = try gdn.Kernels.load();
+    defer gdn_kernels.deinit();
+    var generator = Generator{ .state = 0x51ce_9011 };
+
+    // The checkpoint's geometry: 16 key heads of 128 and 48 value heads of 128.
+    const k_heads: u32 = 16;
+    const v_heads: u32 = 48;
+    const k_head: u32 = 128;
+    const v_head: u32 = 128;
+    const heads: u32 = v_heads;
+    const key_dim = k_heads * k_head;
+    const value_dim = v_heads * v_head;
+    const conv_dim = 2 * key_dim + value_dim;
+    const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(k_head)));
+    const eps: f32 = 1e-6;
+
+    const conv_in = try std.testing.allocator.alloc(u16, conv_dim);
+    defer std.testing.allocator.free(conv_in);
+    for (conv_in) |*bits| {
+        bits.* = generator.bf16();
+    }
+    const conv_weight = try std.testing.allocator.alloc(f32, conv_dim * 4);
+    defer std.testing.allocator.free(conv_weight);
+    for (conv_weight) |*value| {
+        value.* = generator.signed() * 1.5;
+    }
+    const conv_state = try std.testing.allocator.alloc(f32, conv_dim * 3);
+    defer std.testing.allocator.free(conv_state);
+    for (conv_state) |*value| {
+        value.* = generator.signed() * 2.0;
+    }
+    const gate_bits = try std.testing.allocator.alloc(u16, 2 * heads);
+    defer std.testing.allocator.free(gate_bits);
+    for (gate_bits) |*bits| {
+        bits.* = generator.bf16();
+    }
+    const a_log = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(a_log);
+    const dt_bias = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(dt_bias);
+    for (a_log, dt_bias) |*log, *bias| {
+        log.* = generator.signed() * 2.0;
+        bias.* = generator.signed() * 0.5;
+    }
+    // The widen the fused form skips: f32 values read off the bf16 words.
+    const proj_a = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(proj_a);
+    const proj_b = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(proj_b);
+    for (0..heads) |head| {
+        proj_a[head] = quant.bf16_to_f32(gate_bits[head]);
+        proj_b[head] = quant.bf16_to_f32(gate_bits[heads + head]);
+    }
+
+    const conv_in_device = try uploadBf16(&gpu, conv_in);
+    const conv_weight_device = try uploadF32(&gpu, conv_weight);
+    const conv_state_separate = try uploadF32(&gpu, conv_state);
+    const conv_state_fused = try uploadF32(&gpu, conv_state);
+    const gate_device = try uploadBf16(&gpu, gate_bits);
+    const proj_a_device = try uploadF32(&gpu, proj_a);
+    const proj_b_device = try uploadF32(&gpu, proj_b);
+    const a_log_device = try uploadF32(&gpu, a_log);
+    const dt_bias_device = try uploadF32(&gpu, dt_bias);
+
+    // The three separate launches.
+    const conv_out_separate = try gpu.allocate(@as(u64, conv_dim) * 2);
+    const query_separate = try gpu.allocate(@as(u64, key_dim) * 4);
+    const key_separate = try gpu.allocate(@as(u64, key_dim) * 4);
+    const value_separate = try gpu.allocate(@as(u64, value_dim) * 4);
+    const beta_separate = try gpu.allocate(@as(u64, heads) * 4);
+    const decay_separate = try gpu.allocate(@as(u64, heads) * 4);
+    try gdn.launchConv(
+        &gdn_kernels,
+        gpu.stream.handle,
+        .{
+            .x = conv_in_device.pointer,
+            .weight = conv_weight_device.pointer,
+            .state = conv_state_separate.pointer,
+            .out = conv_out_separate.pointer,
+        },
+        1,
+        conv_dim,
+    );
+    try launchGdnPrepare(
+        &gpu.kernels,
+        gpu.stream.handle,
+        conv_out_separate.pointer,
+        query_separate.pointer,
+        key_separate.pointer,
+        value_separate.pointer,
+        1,
+        k_heads,
+        v_heads,
+        k_head,
+        v_head,
+        q_scale,
+        eps,
+    );
+    try launchGdnDecay(
+        &gpu.kernels,
+        gpu.stream.handle,
+        proj_a_device.pointer,
+        proj_b_device.pointer,
+        a_log_device.pointer,
+        dt_bias_device.pointer,
+        beta_separate.pointer,
+        decay_separate.pointer,
+        1,
+        heads,
+    );
+
+    // The fused launch.
+    const conv_out_fused = try gpu.allocate(@as(u64, conv_dim) * 2);
+    const query_fused = try gpu.allocate(@as(u64, key_dim) * 4);
+    const key_fused = try gpu.allocate(@as(u64, key_dim) * 4);
+    const value_fused = try gpu.allocate(@as(u64, value_dim) * 4);
+    const beta_fused = try gpu.allocate(@as(u64, heads) * 4);
+    const decay_fused = try gpu.allocate(@as(u64, heads) * 4);
+    try launchGdnDecodePrologue(
+        &gpu.kernels,
+        gpu.stream.handle,
+        .{
+            .conv_in = conv_in_device.pointer,
+            .conv_weight = conv_weight_device.pointer,
+            .conv_state = conv_state_fused.pointer,
+            .conv_out = conv_out_fused.pointer,
+            .query = query_fused.pointer,
+            .key = key_fused.pointer,
+            .value = value_fused.pointer,
+            .gate_a = gate_device.pointer,
+            .gate_b = gate_device.pointer + heads * 2,
+            .a_log = a_log_device.pointer,
+            .dt_bias = dt_bias_device.pointer,
+            .beta = beta_fused.pointer,
+            .decay = decay_fused.pointer,
+        },
+        k_heads,
+        heads,
+        k_head,
+        v_head,
+        q_scale,
+        eps,
+    );
+
+    // Every buffer either form writes, compared bit for bit.
+    const conv_out_kind = [_]struct { separate: *const cuda_context.DeviceBuffer, fused: *const cuda_context.DeviceBuffer, bytes: usize, name: []const u8 }{
+        .{ .separate = &conv_state_separate, .fused = &conv_state_fused, .bytes = conv_state.len * 4, .name = "conv history" },
+        .{ .separate = &conv_out_separate, .fused = &conv_out_fused, .bytes = conv_dim * 2, .name = "conv output" },
+        .{ .separate = &query_separate, .fused = &query_fused, .bytes = key_dim * 4, .name = "query" },
+        .{ .separate = &key_separate, .fused = &key_fused, .bytes = key_dim * 4, .name = "key" },
+        .{ .separate = &value_separate, .fused = &value_fused, .bytes = value_dim * 4, .name = "value" },
+        .{ .separate = &beta_separate, .fused = &beta_fused, .bytes = heads * 4, .name = "beta" },
+        .{ .separate = &decay_separate, .fused = &decay_fused, .bytes = heads * 4, .name = "decay" },
+    };
+    const separate_bytes = try std.testing.allocator.alloc(u8, conv_state.len * 4);
+    defer std.testing.allocator.free(separate_bytes);
+    const fused_bytes = try std.testing.allocator.alloc(u8, conv_state.len * 4);
+    defer std.testing.allocator.free(fused_bytes);
+    for (conv_out_kind) |row| {
+        try gpu.download(row.separate, separate_bytes[0..row.bytes]);
+        try gpu.download(row.fused, fused_bytes[0..row.bytes]);
+        var differing: usize = 0;
+        for (separate_bytes[0..row.bytes], fused_bytes[0..row.bytes]) |left, right| {
+            if (left != right) {
+                differing += 1;
+            }
+        }
+        std.debug.print(
+            "  decode prologue {s:<12} {d} of {d} bytes differ\n",
+            .{ row.name, differing, row.bytes },
+        );
+        try std.testing.expectEqual(@as(usize, 0), differing);
     }
 }
 
