@@ -495,6 +495,36 @@ fn gridRows(n: u32, rows: u32) u32 {
     return blocks;
 }
 
+/// Blocks a grouped decode launch aims its grid at: the blocks one multiprocessor
+/// holds of a 256-thread, 40-register block (`gemv_nvfp4_f32_split_grouped`,
+/// measured 6 blocks/SM) on the 36-SM card this engine runs on - 216 slots, so a
+/// grid at this size is one wave and every pass a block runs is paid for by
+/// weights streamed rather than by a prologue.
+const grouped_target_blocks: u32 = 6 * 36;
+
+/// Row-block passes a block of `gemv_nvfp4_f32_split_grouped` runs: the smallest
+/// divisor of `row_blocks` whose grid `(row_blocks / passes) * group_count`
+/// still fits the card's resident blocks, or `row_blocks` when no divisor does.
+///
+/// A divisor, because the kernel's passes are a grid stride: `row_blocks` not
+/// divisible by the pass count leaves some blocks with one more pass than
+/// others and the grid waits for the longest - measured on the decode down
+/// (80 row blocks, 10 groups) at 300.6 GB/s for a 2.5-pass grid against 349.1
+/// for the four-pass one.
+fn groupedRowBlockPasses(row_blocks: u32, group_count: u32) u32 {
+    assert(row_blocks > 0);
+    assert(group_count > 0);
+
+    var passes: u32 = 1;
+    while (passes < row_blocks) : (passes += 1) {
+        if (row_blocks % passes != 0) continue;
+        const blocks: u64 = @as(u64, row_blocks / passes) * group_count;
+        if (blocks <= grouped_target_blocks) return passes;
+    }
+    assert(passes == row_blocks);
+    return passes;
+}
+
 /// Token passes a tiled launch runs: the fast axis of its grid.
 fn gridTokenPasses(m: u32) u32 {
     assert(m > 0);
@@ -851,6 +881,12 @@ pub fn launchGemvNvfp4F32SplitRows(
 /// dynamic shared memory, `(k / 32) * 36` floats. The kernel reads `k` only, so
 /// `nvfp4StageBytes(k)` and the kernel's own index arithmetic cannot disagree;
 /// a launch that under-declares it is an out-of-bounds write.
+///
+/// The grid's `.x` is this launcher's: `groupedRowBlockPasses` row-block passes
+/// per block, so the kernel loops over its row blocks off one activation stage
+/// and the grid lands on the card's resident blocks. Every row is computed by
+/// the same block of eight lanes whichever pass reaches it, so the grid is a
+/// pure scheduling choice and the output is bit-identical.
 pub fn launchGemvNvfp4F32SplitGrouped(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -879,8 +915,10 @@ pub fn launchGemvNvfp4F32SplitGrouped(
     };
     assert(parameters.len == 3);
 
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes = groupedRowBlockPasses(row_blocks, group_count);
     try kernels.nvfp4_f32_split_grouped.launch(
-        .{ gridRows(n, rows_per_block), group_count, 1 },
+        .{ gridRows(row_blocks, passes), group_count, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageBytes(k),
         stream.handle,
@@ -9888,6 +9926,28 @@ test "the row-batched f32 nvfp4 gemv is bit-identical to one launch per row" {
     try checkNvfp4F32RowsAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
 }
 
+test "the grouped decode gemv grid lands on the resident blocks in even passes" {
+    // The decode down: 2,560 rows is 80 row blocks and ten groups is 800 tasks,
+    // so four passes a block - 20 blocks a group, 200 in all, one wave.
+    try std.testing.expectEqual(@as(u32, 80), gridRows(2560, rows_per_block));
+    try std.testing.expectEqual(@as(u32, 4), groupedRowBlockPasses(80, 10));
+    try std.testing.expectEqual(@as(u32, 20), gridRows(80, 4));
+    try std.testing.expectEqual(@as(u32, 0), 80 % groupedRowBlockPasses(80, 10));
+    // 640 rows is 20 row blocks and ten groups is 200 tasks, inside the budget:
+    // one pass, the grid the launch always had.
+    try std.testing.expectEqual(@as(u32, 1), groupedRowBlockPasses(20, 10));
+    try std.testing.expectEqual(@as(u32, 80), gridRows(80, 1));
+    // Seven groups: two passes is 280 blocks (over the card) and three is not a
+    // divisor of 80, so the passes stay even at four.
+    try std.testing.expectEqual(@as(u32, 4), groupedRowBlockPasses(80, 7));
+    // More groups than the card has blocks: the loop falls back to one row block
+    // a block and the grid's `.x` is the whole row-block count.
+    try std.testing.expectEqual(
+        @as(u32, 80),
+        groupedRowBlockPasses(80, grouped_target_blocks + 1),
+    );
+}
+
 test "the grouped f32 nvfp4 gemv is bit-identical to one launch per expert" {
     var harness = try Harness.open();
     defer harness.close();
@@ -9907,6 +9967,12 @@ test "the grouped f32 nvfp4 gemv is bit-identical to one launch per expert" {
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 10);
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 640, .k = 2560 }, 1);
     try checkNvfp4F32GroupedAgree(&harness, .{ .n = 640, .k = 2560 }, 3);
+    // The multi-pass grid: 80 row blocks x 7 groups is four passes a block, and
+    // 80 rows x 10 groups is the decode down's own 200-block grid. Both must
+    // write the per-row launches' words, which is what says the row block a
+    // pass reaches - not `blockIdx.x` - is only a scheduling choice.
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 7);
+    try checkNvfp4F32GroupedAgree(&harness, .{ .n = 2560, .k = 640 }, 1);
 }
 
 /// Byte-for-byte comparison of `gemv_nvfp4_f32_split_grouped` against one
