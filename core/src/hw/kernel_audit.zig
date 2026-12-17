@@ -520,6 +520,7 @@ fn printTotal(forward_ns: u64) void {
     var sampled_ns: u64 = 0;
     for (entries[0..count]) |entry| sampled_ns += entry.ns;
     const stride: u64 = @intCast(sample_stride);
+    const share = deviceShare(sampled_ns, sample_stride, forward_ns);
     std.debug.print(
         "kernel audit total: {d} launches recorded of {d} issued ({d:.1} % coverage), {d} dropped, {d} on the null stream (un-timeable), sampled {d:.4} ms, stride {d} => {d:.4} ms estimated, in a {d:.4} ms forward ({d:.1} %)\n",
         .{
@@ -533,10 +534,43 @@ fn printTotal(forward_ns: u64) void {
             sample_stride,
             @as(f64, @floatFromInt(sampled_ns * stride)) / 1e6,
             @as(f64, @floatFromInt(forward_ns)) / 1e6,
-            if (forward_ns == 0) 0 else @as(f64, @floatFromInt(sampled_ns * stride)) /
-                @as(f64, @floatFromInt(forward_ns)) * 100.0,
+            share * 100.0,
         },
     );
+    // The share is the one control this table has against a forward the host
+    // paced: an event pair brackets a launch, so where the device is idle
+    // inside the bracket the reading is kernel **plus idle** and not a kernel
+    // time. Two attributions were made from a forward like that (2026-12-17:
+    // a shared `moe_silu_mul` of 640 elements read 20-27 us in the burst's cold
+    // forwards and 2.8 us in the steady one), so the instrument says which
+    // forward it is holding.
+    if (share > 0 and share < device_share_floor) {
+        std.debug.print(
+            "kernel audit: this forward spent only {d:.1} % of its wall in these launches; " ++
+                "the rest is exposed fetch and host blocking (a cold step: the tier's `prepare` " ++
+                "holds the host 0.2-1.6 ms a layer while its slabs are in flight), so a " ++
+                "launch-floor row below reads its bracket and not its kernel time - a steady " ++
+                "step reads ~85-90 %\n",
+            .{share * 100.0},
+        );
+    }
+}
+
+/// Share of a forward's own wall the recorded launches cover, `0` when the
+/// forward's wall was not measured.
+///
+/// A steady single-token decode step covers ~85-90 %; a cold one - a burst's
+/// first forwards, where the expert tier is filling - covers ~33 %, and every
+/// launch-floor family in it reads its bracket rather than its kernel time.
+/// That gap is why this is a guard and not a footnote: the check is one number
+/// the table already prints.
+const device_share_floor: f64 = 0.60;
+
+fn deviceShare(sampled_ns: u64, stride: u32, forward_ns: u64) f64 {
+    if (forward_ns == 0) return 0;
+    const sampled: f64 = @floatFromInt(sampled_ns);
+    return sampled * @as(f64, @floatFromInt(stride)) /
+        @as(f64, @floatFromInt(forward_ns));
 }
 
 /// One family per kernel entry point: the row an attribution table wants,
@@ -862,6 +896,22 @@ test "the host tally honours the skip count on forwards of any length" {
     try std.testing.expect(host_due);
     endStep(1, 1_000_000);
     try std.testing.expect(host_reported);
+}
+
+test "the device share flags a cold forward and passes a steady one" {
+    // The two forwards measured on 2026-12-17 (rank 0, 14 layers, a settled
+    // 64-step burst): the cold one 7.13 ms of 21.6 ms, the steady one 6.41 of
+    // 7.21. The cold table read `moe_silu_mul` 20.1 us, the steady one 2.8 us,
+    // for the same kernel at the same shape - which is the whole reason the
+    // share is printed beside the table.
+    const cold = deviceShare(7_129_100, 1, 21_635_300);
+    const steady = deviceShare(6_407_100, 1, 7_211_600);
+    try std.testing.expect(cold < device_share_floor);
+    try std.testing.expect(steady >= device_share_floor);
+    // A stride sample extrapolates the same way the printed estimate does, and
+    // a forward whose wall was never taken cannot be judged: 0, not a failure.
+    try std.testing.expectEqual(steady, deviceShare(640_710, 10, 7_211_600));
+    try std.testing.expectEqual(@as(f64, 0), deviceShare(6_407_100, 1, 0));
 }
 
 test "hostReportDue is off when the tally is off or has already reported" {
