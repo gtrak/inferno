@@ -314,3 +314,20 @@ our ledgers). Its verdict and the corrections it found:
 - Gates: digest `0fbd2d6b82aea526` ×2, 64-step decode ids 0..63 identical across 7 runs/arm,
   `tools/lane-gate.sh` passed (fast). Staged deletion in the index was leftover control
   preparation — the swing stays.
+
+## 15:50 — W2-D merged (`e0c43f7`) + combined decode arm on merged main: **1,458.695 ms = 22.792 ms/token = 43.87 t/s** (reported)
+
+- **W2-D**: the tail's hidden term was `ew_argmax` (0.303 ms in the step, 0.133 isolated — one block
+  of 256 threads over 248,320 logits in a data-dependent loop); staged argmax (`ew_argmax_partials`
+  128 blocks + `ew_argmax_pairs`) → **0.004 ms**; drain 1,874 → **1,581 µs = −0.293 ms/token**
+  (distributions disjoint, swing p90 1,590 < control p10 1,873). Head premise refuted: `gemv_fp8_rows_f32`
+  at the head's shape is **1,368.4 µs = 465.3 GB/s = 98.1 %** of the 474.3 ceiling (not 337 GB/s —
+  that was the whole 1.888 ms drain / 636.7 MB); four head swings move it ≤ 0.9 %. Gates: `test-attn-ew`
+  green, digest ×2, ids 0..63 identical.
+- **Combined decode arm on merged main** (wave 1 + W2-A indexer + W2-B GDN + W2-C gate/up+combine +
+  W2-D argmax + W2-E instrument; `--scenario decode --steps 64 --samples 6 --warmup 1`, reported, no
+  void): **median 1,458.695 ms (p10 1,457.582 / p90 1,477.839) = 22.792 ms/token = 43.87 t/s**;
+  per-rank 6.260 / 11.447 / 16.088 / 21.534 ms/token (increments 6.26 / 5.19 / 4.64 / 5.45; relay
+  21.534→22.792 = 1.26 ms/token).
+- From the campaign baseline (2,080.218 ms = 32.503 ms/token = 30.77 t/s): **−9.71 ms/token
+  (−29.9 %), +42.6 % t/s**.
