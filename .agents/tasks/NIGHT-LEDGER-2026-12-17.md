@@ -95,3 +95,17 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   - 16k chunk wall a bit earlier in lane's arm: 2,728 ms = 6,006 t/s (vs 3,690 = 4,440 before).
 - Steady state now == rank 0's own per-chunk compute (2,705 ms after hyper) — further gains are
   rank-0 compute (balance/kernels) and the context-growing families (attention 2.0×, indexer 4.6×).
+
+## 12:20 — K3 decode hyper read: family 1.42×, wall 32.58 → 31.26 ms/token (31.99 t/s) — merged (`8726439`/`db7655b`)
+
+- Per-phase bench (`tools/bench/hyper_decode_phases.cu`, new; cold 16-copy rotation, 6.55 MB floor
+  15.06 µs = 435 GB/s): **down 19.11 → 16.19 µs (343 → 410 GB/s)** (40×256 → 324×32 grid: one
+  warp a block, lowrank+streams = 324 blocks = 9/SM, injection rows folded in); **up 28.88 →
+  16.21 µs (230 → 404 GB/s)** (1284×256 → 640×128: one warp owns all streams' dots of a column,
+  `Streams` template 1/2/4/8, no shared memory); 4-launch chain 51.01 → 36.07 µs. Both byte-identical.
+- Engine (1-token kernel audit, rank 0): up 31.9 → 20.4 µs, down 21.3 → 18.2 µs, family 1.702 →
+  1.198 ms = **1.42×** (bar 1.2×).
+- **Wall** (`--scenario decode --dense-mode layer-split --context 4096 --steps 64 --samples 6
+  --warmup 1`): control 2,085.186 ms = 32.581 ms/token → **arm 2,000.802 ms = 31.263 ms/token,
+  31.99 t/s, −1.319 ms/token (−4.05 %)**; per-rank medians 8.53/15.60/21.63/28.78 →
+  8.13/14.85/20.61/27.44, relay unchanged.
