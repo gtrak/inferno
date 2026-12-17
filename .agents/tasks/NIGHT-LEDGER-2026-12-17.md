@@ -31,3 +31,27 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
 - Also noted: the curve is chunk 8,192 (half the pinned 16,384) so its 16k reading (3,419)
   is under the 16k chunk-16,384 wall (4,440) by the 4-vs-8-slice fill — the curve comparison
   is like-for-like only against the earlier curves.
+
+## 05:00 — two lane results merged: GDN stage-D fusion 0.974× (negative), MoE store hint refuted + engine trace
+
+- **GDN stage D product fusion (slot-15, note `c441415`/`3adb475`)**: 8 warps (both products per
+  warp, shared state B hi/lo splits), 128 regs 0 spills, byte-identical — **slower**:
+  `blocked` 23.01 → 23.63 ms = 0.974×, `blocked_col` 18.85 → 19.69 ms = 0.957×. Cut 31.5 % of
+  block-wide stage-D instructions but halved active warps 16→8 at 1 block/SM; stage D is
+  latency-bound. No code change.
+- **MoE pair store hint (slot-17, `fa2b890` + note `ecc504a`)**: `__stcs`/`__stwt` on the down
+  epilogue f32 product — SASS confirmed (`STG.E.EF` / `STG.E.STRONG.SYS`), FNV identical —
+  max ratio **1.0069×** (< 1.03 bar) → refuted, no kernel change. The interleaved penalty is
+  not an L2-pollution term.
+- **Engine trace (real 16,384-token longwall forward, 8 slices, split 14/12/10/12, wall 3,694.998
+  ms median / p10 3,691.126 / p90 3,704.325)**:
+  - `moe_grouped_gemm_inplace_pair` **1,703.07 Σ4 = 60.3 % of routed_experts (2,824.80), 11.5 %
+    of wall×4, 17.9 % of summed device**; down 734.21; combine 221.01; gather 135.18; quantize
+    31.34. Per-launch pair: r0 241.89 / r1 **169.41** / r2 156.94 / r3 172.72 µs.
+  - **The engine's pair per-launch (169.41 µs r1) equals the bench's pair-alone (170.16 µs, real
+    route) — 1.005×**; the synthetic interleaved bench (188.5 µs) was over-pricing the
+    sequence term — the engine does not pay it. The earlier 1.23×/1.053× "engine-vs-bench
+    residual" is closed: the pair runs at its solo bench rate in the engine.
+  - Tier on the recorded forward: r1 302 slabs / 0.83 GB moved, pool miss 7.7 % (warm) —
+    ~0.5–0.75 GB on the other ranks; the rotating route bench is always-cold (221 MB > L2) and
+    over-predicts.
