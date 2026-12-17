@@ -10873,10 +10873,18 @@ pub const Model = struct {
                 .x = self.state.attn_query.pointer,
                 .weight = params.q_norm.?.pointer,
                 .out = self.state.attn_out_f32.pointer,
+                // The bf16 the rotation below reads: the norm already holds the
+                // f32 word in a register, and its `__float2bfloat16_rn` is the
+                // word `model_cast_f32_bf16` wrote from `attn_out_f32`.
+                .out_bf16 = self.state.attn_query_bf16.pointer,
             },
             .{ .rows = tokens, .columns = width, .group = head_dim },
             config.rms_norm_eps,
         );
+        // The key norm's cast is bf16 unless the fp16 KV arm is on, which stores
+        // the cache in ten mantissa bits through `model_cast_f32_fp16` - a
+        // different rounding, so that arm keeps its own launch.
+        const key_cast_folded = !self.attention.kv_fp16;
         try elementwise.launchRmsnorm(
             &self.elementwise_kernels,
             self.ple.stream.handle,
@@ -10884,22 +10892,23 @@ pub const Model = struct {
                 .x = self.state.attn_key.pointer,
                 .weight = params.k_norm.?.pointer,
                 .out = self.state.gdn_normed_f32.pointer,
+                .out_bf16 = if (key_cast_folded)
+                    self.state.attn_key_rows.pointer
+                else
+                    0,
             },
             .{ .rows = tokens, .columns = kv_dim, .group = head_dim },
             config.rms_norm_eps,
         );
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.attn_out_f32.pointer,
-            self.state.attn_query_bf16.pointer,
-            tokens * width,
-        );
-        try self.castKvRows(
-            self.state.gdn_normed_f32.pointer,
-            self.state.attn_key_rows.pointer,
-            tokens * kv_dim,
-        );
+        if (!key_cast_folded) {
+            try self.castKvRows(
+                self.state.gdn_normed_f32.pointer,
+                self.state.attn_key_rows.pointer,
+                tokens * kv_dim,
+            );
+        } else {
+            assert(!self.attention.kv_fp16);
+        }
         try self.castKvRows(
             self.state.attn_value.pointer,
             self.state.attn_value_rows.pointer,
