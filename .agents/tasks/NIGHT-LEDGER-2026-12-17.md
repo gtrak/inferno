@@ -212,3 +212,18 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   token-invariant args and the exposed window holds only 1–2 launches → ceiling ~0.1–0.2 ms/token.
   **No graph path built** (one candidate arm: queueing the shared expert inside the readback,
   predicted −1.3 ms, measured 1,597.558 vs 1,594.856 — refuted).
+
+## 14:50 — W2-B GDN decode merged (`7a910ed`, `a69c3ea`+`377de39`+`f6c7433`): wall 24.371 ms/token = 41.03 t/s (−0.674 ms/token)
+
+- `gdn_decode_reg_state`: the state lives in the column thread's registers — 128 threads, 1,664 B
+  shared, 187 regs, **2 blocks/SM, 1 wave** (was 48 blocks on 36 SMs at 1 blk/SM = 2 waves with a
+  64 KiB shared tile); bench 31.58 → **13.60 µs** (199 → **462.7 GB/s**, the 14.0 µs byte floor),
+  byte-identical. Plus a `float4` copy arm (23.14 µs, 271.9 GB/s, byte-identical) that was not needed.
+- `model_gdn_decode_prologue`: the decode prologue's 5 launches → **1** (conv + q/k/v l2-norm split
+  + beta/decay; reads the gate projections as the bf16 words the gates GEMV wrote; drops both
+  `moe_convert_f32_rows` widens) — 18.7 → 3.6 µs.
+- Wall (`--scenario decode`, 64 steps, whole-box lock, not voided): **1,559.741 ms = 24.371
+  ms/token = 41.03 t/s** vs recorded 1,602.848 / 25.045 / 39.93 → **−0.674 ms/token (−2.69 %),
+  +1.10 t/s**. Rank-0 audit 475 → **431 launches**; `gdn_decode` 28.2 → 15.6 µs.
+- Control on `3419c6c` reproduced the recorded per-rank baseline to 0.15 % (its median voided by
+  load-average drift while another lane used the CPU).
