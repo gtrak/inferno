@@ -251,3 +251,32 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   pending), W2-E (slot-19: `INFERNO_HOST_GAP` instrument + note — the 0.85 ms exposed host gap is
   withdrawn: host work 7 µs/layer to first launch, 48 µs/layer MoE block, readback wait 284 µs/layer,
   host ahead; total exposed drains ≈ 0.4 ms/token, host work ~4–5 µs/drain + 1.9 µs launch call).
+
+## 15:30 — IND-1 independent comparison merged (`97c7098`, note `INDEPENDENT-COMPARE-2026-12-17.md`) — corrections to the record
+
+An independent reviewer re-derived basalt-vs-inferno from primary sources (`pp4.md`, basalt docs,
+our ledgers). Its verdict and the corrections it found:
+
+1. **Prefill is level per 16,384-token chunk** (ours 2,728 ms / 6,006 t/s vs their served-log
+   interval 4,800–6,144 t/s), and **ahead on the whole-prompt average** (reported 5,127 t/s at
+   65.5k vs their 4,116 median over 310 fresh reads ≥90k) — the lead is **cold-start** (their
+   SSD-streamed PLE ramp ~6 s). The 3,690 ms with-join figure is our own harness defect, not an
+   engine number; the "5,500 tail" is not in pp4.md (unsourced in our record); pp4's 3,934/4,767
+   are 2026-11-02 measurements at chunk 12,288.
+2. **Decode: the deficit is speculation and nothing else of that size** — our window 24.371 ms
+   already equals theirs (24.56 ms); theirs emits 2.33–7.78 tokens/window, ours 1.
+3. **Quality: parity within the instrument** — 0.05482 vs 0.05568 differ by less than the ±0.001
+   CI of the uncontrolled condition gap (theirs T=3 decode-path int8-KV, ours T=66 prefill-path
+   bf16-KV; our own T spread 0.00057); the bar pack DQ8 is not their default (DQ6_K, 0.0624, ~9 %
+   faster prose); and `qualitygate.rs` / `kld-t-sweep.sh` calling T=66 "basalt's condition" is
+   wrong (theirs is T 3).
+4. **Largest unmeasured comparison is long-context decode**: our 41.03 t/s is at `past = 16`;
+   their fixtures are ~1,200-token prompts; our 4,000-past number (+22.4 ms/token) is from a
+   Dec-16 tree.
+5. **Corrections to our own notes**: "102–192 raw, ~250–500 with spec" is wrong — 102/113/192 ARE
+   the `--spec 8` numbers on 4×5060 Ti; 250–500 is a 5090-400W number; our "spec on/off" rows
+   were DeepSeek-V4.1-Flash's, not Flash-Next's; the 5,505 t/s 232k stream arm was voided (reported
+   long number is 5,127 t/s at 65.5k); the "5,500 tail" and "their steady speeds up with context"
+   claims are unsourced/contradicted by their served log (interval rate falls 5,157 → 3,816 over
+   a 232k read); no power label on any of our arms; the branch named `main` is `ad43352`
+   (2026-12-10) and nothing in the campaign is served (server has no multi-rank driver yet).
