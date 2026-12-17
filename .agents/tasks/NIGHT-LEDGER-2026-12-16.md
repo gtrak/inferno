@@ -627,3 +627,18 @@ Lane `5beaab78` (slot-15), the one-thread-per-column diagonal 16×16 solve behin
   update 2.470, intra-out 1.589, off-block 1.039, column solve 0.832.
 - 01:14 — T=66 `INFERNO_GDN_MMA=blocked` bisect arm started (`/tmp/kld-q4/t66_d2_blocked.log`,
   1/100 at 01:15 → ≈01:50).
+
+## 01:54 (2026-12-17) — bisect result: `blocked_col` costs +0.00085 at T=66 → default reverted; wall 3,625.008 ms = 4,520 t/s
+
+- **T=66 bisect** (`INFERNO_GDN_MMA=blocked` on the `a49bf2a` tree): **KLD 0.05482** — identical to the
+  21:20 tree, so every other merge (hyper ldmatrix, `tile_n=32`, hop depth 2, 8 MiB reserve) is
+  KLD-neutral at T=66 and **`blocked_col` is the whole +0.00085** (0.05567 vs 0.05482; its T=512
+  delta was only +0.00005 — the T=66 gate is the arbiter).
+- **Reverted the GDN default to `blocked`** (`6e68969`); `blocked_col` stays as an arm. Digest back to
+  **`0fbd2d6b82aea526`** ×2 (0 of 248,320 differ). Quality at T=66: **0.05482, 0.00086 inside the
+  0.05568 bar**.
+- **Wall arm `q-final`** (ship defaults: `blocked`, split-pair, `tile_n=32`, hyper ldmatrix, hop
+  depth 2, 8 MiB reserve, 6+12, load 1.74): **3,625.008 ms = 4,520 t/s** (p10 3,618.733 / p90
+  3,631.945) — −25.8 ms vs the blocked_col tree (3,599.244), −188.7 ms vs the pre-hop baseline
+  (3,813.750). Per-rank compute 2,609.6 / 2,683.6 / 2,302.1 / 2,541.3.
+  vs basalt: **1.149× their 3,934 avg, 0.948× steady (4,767), 0.822× tail (5,500)**.
