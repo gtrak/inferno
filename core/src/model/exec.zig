@@ -3464,18 +3464,24 @@ pub const Model = struct {
                 std.time.nanoTimestamp()
             else
                 0;
-            try self.forwardLayer(@intCast(index), ids, tokens, past, recurrent_form);
+            const recorded = try self.forwardLayer(
+                @intCast(index),
+                ids,
+                tokens,
+                past,
+                recurrent_form,
+                self.check_layers,
+            );
+            // The layer's finiteness reduction ran inside its second injection:
+            // the injection's grid covers the whole residual, so the scan the
+            // walk used to launch after every layer is that kernel's tail.
+            assert(!self.check_layers or recorded);
             if (self.cost.enabled) {
                 const elapsed = std.time.nanoTimestamp() - layer_start;
                 assert(elapsed >= 0);
                 self.cost.total_ns[index] += @intCast(elapsed);
             } else {
                 assert(!self.cost.enabled);
-            }
-            if (self.check_layers) {
-                try self.recordLayerFiniteness(@intCast(index), tokens, self.state.hyper);
-            } else {
-                assert(!self.check_layers);
             }
             // Debug only (`INFERNO_GUARD_BANDS`): a kernel that wrote past an
             // allocation tears that allocation's canary, and the first layer
@@ -4094,6 +4100,11 @@ pub const Model = struct {
     }
 
     /// One decoder layer: PLE, hyper-connection + block + injection, twice.
+    ///
+    /// Returns whether this layer's finiteness reduction ran inside the second
+    /// injection (`record_finite` asks for it): the injection's grid covers the
+    /// whole residual, so the walk's separate scan is a launch that does not
+    /// have to exist.
     fn forwardLayer(
         self: *Model,
         index: u32,
@@ -4101,7 +4112,8 @@ pub const Model = struct {
         tokens: u32,
         past: u32,
         recurrent_form: bool,
-    ) !void {
+        record_finite: bool,
+    ) !bool {
         assert(index < self.plan.layer_count);
         assert(ids.len == tokens);
 
@@ -4134,9 +4146,23 @@ pub const Model = struct {
             assert(self.probe == null);
         }
         switch (layer_plan.kind) {
-            .linear_attention => try self.gdnBlock(index, tokens, recurrent_form),
-            .indexed_attention => try self.attentionBlock(index, tokens, past),
+            .linear_attention => try self.gdnBlock(
+                index,
+                tokens,
+                recurrent_form,
+                self.mixedBf16Ready(tokens),
+            ),
+            .indexed_attention => try self.attentionBlock(
+                index,
+                tokens,
+                past,
+                self.mixedBf16Ready(tokens),
+            ),
         }
+        // The `.attn` injection, which also leaves the block's output in f32
+        // `stream_out` when the block wrote bf16 (`model_inject_bf16`), so the
+        // capture below reads it here rather than before the launch.
+        try self.inject(index, .attn, tokens, null);
         if (self.probe) |probe| {
             try self.capture(
                 &self.state.stream_out,
@@ -4147,7 +4173,6 @@ pub const Model = struct {
         } else {
             assert(self.probe == null);
         }
-        try self.inject(index, .attn, tokens);
         if (self.probe) |probe| {
             try self.capture(
                 &self.state.hyper,
@@ -4176,7 +4201,18 @@ pub const Model = struct {
         // view: a quarter of the hidden rows under TP, whose other columns
         // arrive with the peer gather the loaded path does not wire, or the
         // whole stream in replica mode.
-        try self.inject(index, .mlp, tokens);
+        //
+        // This is the layer's last launch, so the finiteness reduction the walk
+        // used to run after it rides along when `record_finite` asks.
+        const finite: ?glue.FinitenessRecord = if (record_finite) blk: {
+            assert(self.check_layers);
+            assert(self.finite_mask.bytes >= @sizeOf(u64));
+            break :blk .{
+                .mask = self.finite_mask.pointer,
+                .layer = index,
+            };
+        } else null;
+        try self.inject(index, .mlp, tokens, finite);
         if (gap) {
             const waited = self.host_gap.route_ns - route_before;
             const elapsed = self.host_gap.now() - layer_start;
@@ -4186,6 +4222,7 @@ pub const Model = struct {
             assert(!gap);
         }
         assert(layer_plan.kind == self.plan.layer(index).kind);
+        return record_finite;
     }
 
     /// Copies one phase buffer of `tokens` rows out of the device, when the
@@ -4318,9 +4355,34 @@ pub const Model = struct {
             .loaded => |loaded| {
                 const layer = loaded.layer(index) orelse
                     return error.LayerNotBound;
-                try self.hyperMixLoaded(layer, which, tokens, mixed);
+                // The mixer block's activation cast is folded into the decode
+                // split's `up` phase when this launch takes that form
+                // (`mixedBf16Ready`), so the `.attn` mix asks for it and the
+                // MoE block's f32 input does not.
+                try self.hyperMixLoaded(
+                    layer,
+                    which,
+                    tokens,
+                    mixed,
+                    which == .attn and self.mixedBf16Ready(tokens),
+                );
             },
         }
+    }
+
+    /// Whether the mixer block's activation cast - `stream_in` f32 into
+    /// `stream_bf16` bf16 - has already run inside the hyper-connection mix.
+    ///
+    /// The decode split of the mix (`ew_hyper_up_bf16`) produces the mixed mean
+    /// in one warp's lane 0, so it can write the bf16 word beside the f32 one
+    /// for nothing; a prefill's forms write `mixed` only and keep the cast.
+    /// One predicate for the two places that must agree: `hyperMix`, which asks
+    /// for the bf16 copy, and the block that would otherwise launch the cast.
+    fn mixedBf16Ready(self: *const Model, tokens: u32) bool {
+        assert(tokens > 0);
+        // The fixture's mix is the f32 form and writes `mixed` alone.
+        if (self.weights == .fixture) return false;
+        return tokens == 1 and self.hc_scratch.pointer != 0;
     }
 
     /// The fixture's f32 weights through the f32 kernel.
@@ -4378,6 +4440,7 @@ pub const Model = struct {
         which: HcBlock,
         tokens: u32,
         mixed: *const cuda_context.DeviceBuffer,
+        want_bf16: bool,
     ) !void {
         assert(tokens > 0);
         assert(layer.index < self.plan.layer_count);
@@ -4405,6 +4468,7 @@ pub const Model = struct {
             try bf16MatrixOf(inject_weight),
             tokens,
             mixed,
+            want_bf16,
             try self.hyperSingleForLayer(layer.index),
         );
     }
@@ -4454,6 +4518,7 @@ pub const Model = struct {
         inject_weights: ?Bf16Matrix,
         tokens: u32,
         mixed: *const cuda_context.DeviceBuffer,
+        want_bf16: bool,
         single: bool,
     ) !void {
         assert(tokens > 0);
@@ -4482,9 +4547,19 @@ pub const Model = struct {
             .mixed = mixed.pointer,
             .injection = injection_pointer,
             .weights = .bf16,
+            // Only the decode split writes the bf16 copy; the forms below
+            // refuse a non-zero pointer, so the ask is dropped where the form
+            // cannot honour it and `mixedBf16Ready` is what the caller then
+            // reads to decide whether its cast is still owed.
+            .mixed_bf16 = if (want_bf16 and self.mixedBf16Ready(tokens)) blk: {
+                // The bf16 row the blocks' activation cast wrote is the bf16 of
+                // `stream_in`, so the copy is only ever asked for on that buffer.
+                assert(mixed.pointer == self.state.stream_in.raw.pointer);
+                break :blk self.state.stream_bf16.raw.pointer;
+            } else 0,
         };
         const shape = self.hyperShape(tokens);
-        if (tokens == 1 and self.hc_scratch.pointer != 0) {
+        if (self.mixedBf16Ready(tokens)) {
             // One token is one block in the fused kernel, and that block
             // streams 13 MB of mix weights through a single SM. The split
             // runs the same per-output arithmetic across the output rows; it
@@ -4594,7 +4669,13 @@ pub const Model = struct {
     /// A block whose output is split over ranks writes only its own columns of
     /// `stream_out`, so the injection is told where they start and how many
     /// there are. The fixture's block writes the whole width.
-    fn inject(self: *Model, index: u32, which: HcBlock, tokens: u32) !void {
+    fn inject(
+        self: *Model,
+        index: u32,
+        which: HcBlock,
+        tokens: u32,
+        finite: ?glue.FinitenessRecord,
+    ) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
         self.cost_family.setPhase(.hyper_write);
@@ -4617,6 +4698,24 @@ pub const Model = struct {
             .rows = self.config.hidden_size,
         };
         assert(block.rows > 0);
+        // The Gated DeltaNet leaves its output in bf16 (`mixerBlockOutputIsBf16`),
+        // so the residual update reads it there rather than from the f32 row a
+        // widen launch used to write for this kernel alone.
+        if (which == .attn and self.mixerBlockOutputIsBf16(index)) {
+            try glue.launchInjectBf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.gdn_stage_bf16.pointer,
+                self.state.injection.pointer,
+                self.state.hyper.pointer,
+                self.state.stream_out.pointer,
+                tokens,
+                self.config.hidden_size,
+                self.config.hc_count,
+                finite,
+            );
+            return;
+        }
         try glue.launchInject(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -4628,7 +4727,37 @@ pub const Model = struct {
             block.first_row,
             block.rows,
             self.config.hc_count,
+            finite,
         );
+    }
+
+    /// Whether the mixer block of `index` leaves its output in bf16 in
+    /// `gdn_stage_bf16` instead of f32 in `stream_out`.
+    ///
+    /// One predicate for the two places that must agree: `gdnBlockLoaded`, which
+    /// then launches no `moe_convert_f32_rows` widen, and `inject`, which reads
+    /// the bf16 row itself. It holds when this rank owns the whole hidden
+    /// stream (`out_proj` rows == hidden, column 0) - a split `out_proj` is
+    /// completed by `gather_dense` in f32 and keeps the widen and the f32
+    /// injection. The fixture's blocks are f32 matmuls and never take it.
+    fn mixerBlockOutputIsBf16(self: *const Model, index: u32) bool {
+        assert(index < self.plan.layer_count);
+
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return false,
+        };
+        if (self.plan.layer(index).kind != .linear_attention) return false;
+        const layer = loaded.layer(index) orelse return false;
+        const out = layer.findTensor(.out_proj) orelse return false;
+        if (out.matrix.rows() != self.config.hidden_size) return false;
+        if (out.first_row != 0) return false;
+        if (self.cluster) |cluster| {
+            if (cluster.dense_rows < self.config.hidden_size) return false;
+        } else {
+            assert(self.cluster == null);
+        }
+        return true;
     }
 
     /// The block output's place in the hidden stream.
@@ -4652,6 +4781,7 @@ pub const Model = struct {
                 null,
                 tokens,
                 &self.state.mixed,
+                false,
                 try self.hyperSingleForLayer(null),
             ),
             .fixture => {
@@ -5207,21 +5337,32 @@ pub const Model = struct {
         try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
 
         var timer = try std.time.Timer.start();
-        try self.gdnBlock(index, tokens, false);
+        try self.gdnBlock(index, tokens, false, false);
         stats.tokens = tokens;
         stats.rows = out_weight.matrix.rows();
         stats.first_row = out_weight.first_row;
         // `stream_out` rows are `hidden` wide and only this rank's slice is
-        // this rank's; the caller gets a compact copy.
-        for (0..tokens) |token| {
-            const row = state_module.view(
-                &self.state.stream_out,
-                @as(u64, token) * hidden * 4 +
-                    @as(u64, out_weight.first_row) * 4,
-                @as(u64, rows) * 4,
-            );
-            const target = out[token * rows ..][0..rows];
-            try self.state.downloadF32(&row, target);
+        // this rank's; the caller gets a compact copy. A whole `out_proj` left
+        // its bf16 row in `gdn_stage_bf16` instead (`mixerBlockOutputIsBf16`)
+        // - the injection that would widen it is not part of this phase - so
+        // the block's output is read there and widened on the host, which is
+        // the same value the widen kernel writes (bf16 -> f32 is exact).
+        if (self.mixerBlockOutputIsBf16(index)) {
+            assert(out_weight.first_row == 0 and rows == hidden);
+            const bytes = self.embed_bf16[0 .. ids.len * rows * bf16_bytes_int];
+            try self.state.downloadRaw(&self.state.gdn_stage_bf16, bytes);
+            toF32(out[0 .. ids.len * rows], bytes);
+        } else {
+            for (0..tokens) |token| {
+                const row = state_module.view(
+                    &self.state.stream_out,
+                    @as(u64, token) * hidden * 4 +
+                        @as(u64, out_weight.first_row) * 4,
+                    @as(u64, rows) * 4,
+                );
+                const target = out[token * rows ..][0..rows];
+                try self.state.downloadF32(&row, target);
+            }
         }
         // Read after the downloads: they synchronize, so the block's wall time
         // includes the device work rather than only the launches.
@@ -5261,7 +5402,7 @@ pub const Model = struct {
         );
         try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
         try self.uploadPositions(tokens, 0);
-        try self.attentionBlock(index, tokens, 0);
+        try self.attentionBlock(index, tokens, 0, false);
         if (guards.enabled()) {
             try self.state.verifyGuards();
         } else {
@@ -5335,7 +5476,7 @@ pub const Model = struct {
         const tokens: u32 = @intCast(ids.len);
         try self.loadEmbeddingLoaded(loaded, try self.embedIds(ids), tokens);
         try self.uploadPositions(tokens, 0);
-        try self.forwardLayer(index, ids, tokens, 0, false);
+        _ = try self.forwardLayer(index, ids, tokens, 0, false, false);
         assert(self.state.scope.contains(index));
     }
 
@@ -5374,7 +5515,10 @@ pub const Model = struct {
             .attn => &self.state.mixed,
             .mlp => &self.state.stream_in.raw,
         };
-        try self.hyperMixLoaded(layer, which, tokens, target);
+        // `target` is `state.mixed` for the attention mix and `stream_in` for
+        // the MLP's: neither is the forward's `stream_in` activation row, so
+        // this call asks for no bf16 copy.
+        try self.hyperMixLoaded(layer, which, tokens, target, false);
     }
 
     /// Adds the loaded layer's block output back into the residual streams, over
@@ -5392,7 +5536,7 @@ pub const Model = struct {
             .loaded => {},
             .fixture => return error.NotLoaded,
         }
-        try self.inject(index, which, tokens);
+        try self.inject(index, which, tokens, null);
     }
 
     /// The MoE block's router and **whole** shared expert on the checkpoint's
@@ -10550,7 +10694,16 @@ pub const Model = struct {
     /// goes through the f32 matmul; the checkpoint's BF16 views through the
     /// kernels the real decode path reads them with, and the four vectors the
     /// group norms read in f32 are widened once at bind.
-    fn attentionBlock(self: *Model, index: u32, tokens: u32, past: u32) !void {
+    /// `stream_bf16_current` is `gdnBlock`'s precondition: `stream_bf16`
+    /// already holds the bf16 of the block's f32 input, which is what the
+    /// decode split of the mixer's `up` phase leaves behind.
+    fn attentionBlock(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        past: u32,
+        stream_bf16_current: bool,
+    ) !void {
         self.cost_family.setPhase(.qsa_projections);
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
@@ -10560,7 +10713,12 @@ pub const Model = struct {
             .loaded => |loaded| {
                 const layer = loaded.layer(index) orelse
                     return error.LayerNotBound;
-                try self.attentionBlockLoaded(layer, tokens, past);
+                try self.attentionBlockLoaded(
+                    layer,
+                    tokens,
+                    past,
+                    stream_bf16_current,
+                );
             },
         }
     }
@@ -10576,6 +10734,7 @@ pub const Model = struct {
         layer: LoadedLayer,
         tokens: u32,
         past: u32,
+        stream_bf16_current: bool,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
@@ -10702,6 +10861,7 @@ pub const Model = struct {
             params.index_q_norm.?,
             params.index_k_norm.?,
             cache,
+            stream_bf16_current,
         );
         self.cost_family.setPhase(.qsa_attention);
         try self.attend(tokens, past, cache);
@@ -11029,26 +11189,18 @@ pub const Model = struct {
             0,
             @as(u64, elements) * bf16_bytes,
         );
-        const target = state_module.view(
-            &self.state.attn_out_f32,
-            0,
-            @as(u64, elements) * 4,
-        );
-        try moe.launchConvertF32(
-            &self.moe_kernels,
-            &self.ple.stream,
-            &source,
-            elements,
-            &target,
-        );
-        try glue.launchSigmoidMul(
+        // The gate reads the block's bf16 output directly: the widen into
+        // `attn_out_f32` had this gate as its only reader (a bf16 -> f32 widen
+        // is exact, so the products are the same words).
+        try glue.launchSigmoidMulBf16(
             &self.glue_kernels,
             self.ple.stream.handle,
-            target.pointer,
+            source.pointer,
             self.state.attn_gate.pointer,
             self.state.attn_gated.pointer,
             elements,
         );
+        assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
         // One launch for this rank's `o_proj` rows over every token, into the
         // residual row's `first_row` offset.
         try self.projectBlock(
@@ -11059,7 +11211,6 @@ pub const Model = struct {
             hidden,
             out.first_row,
         );
-        assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
     }
 
     /// The fixture's block: f32 projections through the f32 matmul.
@@ -11126,6 +11277,7 @@ pub const Model = struct {
             weights.q_layernorm,
             weights.k_layernorm,
             cache,
+            false,
         );
         try self.attend(tokens, past, cache);
         try self.attentionOutput(tokens, weights);
@@ -11278,18 +11430,26 @@ pub const Model = struct {
         q_layernorm: cuda_context.DeviceBuffer,
         k_layernorm: cuda_context.DeviceBuffer,
         cache: *const state_module.AttentionCache,
+        stream_bf16_current: bool,
     ) !void {
         assert(tokens > 0);
         assert(past + tokens <= self.config.max_position_embeddings);
 
         const ratio: u32 = self.config.indexer_compress_ratio;
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.stream_in.raw.pointer,
-            self.state.stream_bf16.raw.pointer,
-            tokens * self.config.hidden_size,
-        );
+        // The indexer's projection reads bf16: the decode split of the mixer's
+        // `up` phase wrote that word beside the f32 one (`mixedBf16Ready`), and
+        // a prefill still casts here.
+        if (!stream_bf16_current) {
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.stream_in.raw.pointer,
+                self.state.stream_bf16.raw.pointer,
+                tokens * self.config.hidden_size,
+            );
+        } else {
+            assert(self.mixedBf16Ready(tokens));
+        }
         try self.attentionFeedFromCompute();
         try self.attention.indexerScores(.{
             .hidden = self.state.stream_bf16.raw.pointer,
@@ -12184,7 +12344,18 @@ pub const Model = struct {
     /// dispatch on the weight source. The fixture's f32 upload goes through the
     /// f32 matmul the PLE module carries; the checkpoint's BF16 views go
     /// through `gemv_bf16`, the kernel the real decode path reads them with.
-    fn gdnBlock(self: *Model, index: u32, tokens: u32, recurrent_form: bool) !void {
+    /// `stream_bf16_current` says `stream_bf16` already holds the bf16 of the
+    /// block's f32 input, which is what the decode split of the mixer's `up`
+    /// phase leaves behind (`mixedBf16Ready`); it is a precondition of the
+    /// call, not a property of the shape, because a caller that uploads the
+    /// block's input itself (`runLoadedBlock`) owes the cast.
+    fn gdnBlock(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        recurrent_form: bool,
+        stream_bf16_current: bool,
+    ) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
         self.cost_family.setPhase(.gdn);
@@ -12194,7 +12365,12 @@ pub const Model = struct {
             .loaded => |loaded| {
                 const layer = loaded.layer(index) orelse
                     return error.LayerNotBound;
-                try self.gdnBlockLoaded(layer, tokens, recurrent_form);
+                try self.gdnBlockLoaded(
+                    layer,
+                    tokens,
+                    recurrent_form,
+                    stream_bf16_current,
+                );
             },
         }
     }
@@ -12216,6 +12392,7 @@ pub const Model = struct {
         layer: LoadedLayer,
         tokens: u32,
         recurrent_form: bool,
+        stream_bf16_current: bool,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
@@ -12267,14 +12444,19 @@ pub const Model = struct {
         assert(b.cols() == hidden and a.cols() == hidden);
 
         // The stream is f32 (the residual is f32); every projection reads
-        // BF16, so the cast is once for the block.
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
-            self.state.stream_in.raw.pointer,
-            self.state.stream_bf16.raw.pointer,
-            tokens * hidden,
-        );
+        // BF16, so the cast is once for the block - unless the mixer's `up`
+        // phase wrote the bf16 word beside the f32 one (`mixedBf16Ready`).
+        if (!stream_bf16_current) {
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                self.state.stream_in.raw.pointer,
+                self.state.stream_bf16.raw.pointer,
+                tokens * hidden,
+            );
+        } else {
+            assert(self.mixedBf16Ready(tokens));
+        }
         // `in_proj_qkv` and `in_proj_z` read the same `stream_bf16` rows over the
         // same `k`, so the staged int8 tile's plane is quantised once for the two
         // (`projectGdnQkvZ`); the gates `b` and `a` are the same shape and the
@@ -12447,6 +12629,13 @@ pub const Model = struct {
         // and re-read the 31.5 MB `out_proj` once per token. The tiled form
         // re-reads it once per `gemv.tile_tokens` tokens instead, and the
         // kernel family is the bound weight's tag.
+        //
+        // **A whole `out_proj` launches no widen.** The projection writes bf16
+        // into `gdn_stage_bf16`, and the injection that consumes it reads that
+        // bf16 row directly (`model_inject_bf16`) and leaves the f32 row
+        // behind for the probes; the widen's only readers were those two.
+        // A rank with a column slice of `out_proj` keeps the widen because
+        // `gather_dense` completes the residual row in f32.
         try self.projectBf16Activations(
             out.matrix,
             normed,
@@ -12454,18 +12643,23 @@ pub const Model = struct {
             hidden,
             tokens,
         );
-        try moe.launchConvertF32Rows(
-            &self.moe_kernels,
-            &self.ple.stream,
-            &self.state.gdn_stage_bf16,
-            out.matrix.rows(),
-            tokens,
-            hidden,
-            0,
-            &self.state.stream_out,
-            hidden,
-            out.first_row,
-        );
+        const block_is_bf16 = self.mixerBlockOutputIsBf16(layer.index);
+        if (!block_is_bf16) {
+            try moe.launchConvertF32Rows(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &self.state.gdn_stage_bf16,
+                out.matrix.rows(),
+                tokens,
+                hidden,
+                0,
+                &self.state.stream_out,
+                hidden,
+                out.first_row,
+            );
+        } else {
+            assert(out.matrix.rows() == hidden and out.first_row == 0);
+        }
         if (self.cluster) |cluster| {
             // **A split `out_proj` is completed here.** The launch above wrote
             // this rank's `out.matrix.rows()` columns of every token's row at
@@ -12479,6 +12673,7 @@ pub const Model = struct {
             // expert-parallel shapes) writes every column itself and has
             // nothing to gather.
             if (cluster.dense_rows < hidden) {
+                assert(!block_is_bf16);
                 assert(cluster.dense_rows == out.matrix.rows());
                 assert(out.first_row + out.matrix.rows() <= hidden);
                 try cluster.gather_dense(
@@ -13077,11 +13272,12 @@ pub const Model = struct {
             try self.loadEmbedding(ids, tokens);
             try self.uploadPositions(tokens, 0);
             for (0..self.plan.layer_count) |index| {
-                try self.forwardLayer(
+                _ = try self.forwardLayer(
                     @intCast(index),
                     ids,
                     tokens,
                     0,
+                    false,
                     false,
                 );
                 const sink = host[(round * phases + index) * width ..][0..width];

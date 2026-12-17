@@ -57,8 +57,10 @@ pub const Kernels = struct {
     cast_f32_fp16: kernel.Function,
     gather_bf16: kernel.Function,
     inject: kernel.Function,
+    inject_bf16: kernel.Function,
     record_finite: kernel.Function,
     sigmoid_mul: kernel.Function,
+    sigmoid_mul_bf16: kernel.Function,
     gdn_prepare: kernel.Function,
     gdn_decay: kernel.Function,
     /// The decode prologue: conv, prepare and the gates in one launch.
@@ -80,8 +82,10 @@ pub const Kernels = struct {
             .cast_f32_fp16 = try module.function("model_cast_f32_fp16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
             .inject = try module.function("model_inject"),
+            .inject_bf16 = try module.function("model_inject_bf16"),
             .record_finite = try module.function("model_record_finite"),
             .sigmoid_mul = try module.function("model_sigmoid_mul"),
+            .sigmoid_mul_bf16 = try module.function("model_sigmoid_mul_bf16"),
             .gdn_prepare = try module.function("model_gdn_prepare"),
             .gdn_decay = try module.function("model_gdn_decay"),
             .gdn_decode_prologue = try module.function("model_gdn_decode_prologue"),
@@ -253,7 +257,22 @@ pub fn launchRecordFinite(
     );
 }
 
-/// Launches `model_inject`: the hyper-connection residual update.
+/// The layer finiteness reduction an injection can carry: the device mask its
+/// block clears a bit of, and which layer's bit that is. `model_inject` runs
+/// the reduction over the values it wrote in the same launch when this is
+/// given, so the walk launches no separate scan for that layer.
+pub const FinitenessRecord = struct {
+    mask: cuda_driver.DevicePtr,
+    layer: u32,
+
+    pub fn check(self: FinitenessRecord) void {
+        assert(self.mask != 0);
+        assert(self.layer < 64);
+    }
+};
+
+/// Launches `model_inject`: the hyper-connection residual update, and the
+/// layer's finiteness reduction when `finite` is given.
 pub fn launchInject(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -265,6 +284,7 @@ pub fn launchInject(
     first_row: u32,
     rows: u32,
     streams: u32,
+    finite: ?FinitenessRecord,
 ) KernelError!void {
     assert(block != 0);
     assert(injection != 0);
@@ -283,10 +303,20 @@ pub fn launchInject(
     var first_column: i32 = @intCast(first_row);
     var row_count: i32 = @intCast(rows);
     var stream_count: i32 = @intCast(streams);
+    var mask: cuda_driver.DevicePtr = 0;
+    var layer: i32 = 0;
+    if (finite) |record| {
+        record.check();
+        mask = record.mask;
+        layer = @intCast(record.layer);
+    } else {
+        assert(mask == 0);
+    }
     const arguments = [_]?*anyopaque{
         @ptrCast(&source),      @ptrCast(&weights),      @ptrCast(&target),
         @ptrCast(&token_count), @ptrCast(&width),        @ptrCast(&first_column),
-        @ptrCast(&row_count),   @ptrCast(&stream_count),
+        @ptrCast(&row_count),   @ptrCast(&stream_count), @ptrCast(&mask),
+        @ptrCast(&layer),
     };
     const per_token = @as(u64, rows) * streams;
     const blocks: u32 = @intCast(@min(
@@ -295,6 +325,101 @@ pub fn launchInject(
     ));
     try kernels.inject.launch(
         .{ blocks, tokens, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_inject_bf16`: the same residual update over a bf16 block
+/// row, which is what the Gated DeltaNet's out projection leaves and what the
+/// widen (`moe_convert_f32_rows`) used to be launched for. Whole hidden stream
+/// only; a rank whose `out_proj` is a column slice is completed in f32 by
+/// `gather_dense` and keeps `launchInject`.
+///
+/// `block_f32` is the block-output row the widen used to write: the probes and
+/// the phase measurements read a block's output from `stream_out`, so this
+/// launch keeps that buffer current as well as updating the residual.
+pub fn launchInjectBf16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    block: cuda_driver.DevicePtr,
+    injection: cuda_driver.DevicePtr,
+    hyper: cuda_driver.DevicePtr,
+    block_f32: cuda_driver.DevicePtr,
+    tokens: u32,
+    hidden: u32,
+    streams: u32,
+    finite: ?FinitenessRecord,
+) KernelError!void {
+    assert(block != 0);
+    assert(injection != 0);
+    assert(hyper != 0);
+    assert(block_f32 != 0);
+    assert(tokens > 0);
+    assert(hidden > 0);
+    assert(streams > 0);
+
+    var source = block;
+    var weights = injection;
+    var target = hyper;
+    var widened = block_f32;
+    var token_count: i32 = @intCast(tokens);
+    var width: i32 = @intCast(hidden);
+    var stream_count: i32 = @intCast(streams);
+    var mask: cuda_driver.DevicePtr = 0;
+    var layer: i32 = 0;
+    if (finite) |record| {
+        record.check();
+        mask = record.mask;
+        layer = @intCast(record.layer);
+    } else {
+        assert(mask == 0);
+    }
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&source),       @ptrCast(&weights),     @ptrCast(&target),
+        @ptrCast(&widened),      @ptrCast(&token_count), @ptrCast(&width),
+        @ptrCast(&stream_count), @ptrCast(&mask),        @ptrCast(&layer),
+    };
+    const per_token = @as(u64, hidden) * streams;
+    const blocks: u32 = @intCast(@min(
+        (per_token + glue_threads - 1) / glue_threads,
+        65535,
+    ));
+    try kernels.inject_bf16.launch(
+        .{ blocks, tokens, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_sigmoid_mul_bf16`: the same gate over a bf16 value row.
+pub fn launchSigmoidMulBf16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    values: cuda_driver.DevicePtr,
+    gate: cuda_driver.DevicePtr,
+    out: cuda_driver.DevicePtr,
+    count: u32,
+) KernelError!void {
+    assert(values != 0);
+    assert(gate != 0);
+    assert(out != 0);
+    assert(count > 0);
+
+    var source = values;
+    var gate_arg = gate;
+    var target = out;
+    var elements: i32 = @intCast(count);
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&source),   @ptrCast(&gate_arg), @ptrCast(&target),
+        @ptrCast(&elements),
+    };
+    try kernels.sigmoid_mul_bf16.launch(
+        .{ flatGrid(count), 1, 1 },
         .{ glue_threads, 1, 1 },
         0,
         stream,
@@ -960,6 +1085,7 @@ test "the glue kernels match their f32 expressions" {
         0,
         hidden,
         streams,
+        null,
     );
     var injected: [hyper_size]f32 = undefined;
     try downloadF32(&gpu, &hyper_device, &injected);
@@ -1070,6 +1196,7 @@ test "the injection reads a rank's slice out of the hidden-wide block row" {
         first_row,
         rows,
         streams,
+        null,
     );
     var injected: [tokens * hidden * streams]f32 = undefined;
     try downloadF32(&gpu, &hyper_device, &injected);
@@ -1091,6 +1218,245 @@ test "the injection reads a rank's slice out of the hidden-wide block row" {
                     @as(u32, @bitCast(injected[index])),
                 );
             }
+        }
+    }
+}
+
+// The bf16 attention gate is the widen and `model_sigmoid_mul` in one launch:
+// the same exponential, the same product, over the value a bf16 -> f32 widen
+// yields. Compared word for word, since the widen is exact.
+test "the bf16 attention gate is the widen and the f32 gate in one launch" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9005 };
+
+    const count: usize = 259;
+    var value_bits: [count]u16 = undefined;
+    var gates: [count]f32 = undefined;
+    for (&value_bits) |*bits| bits.* = generator.bf16();
+    for (&gates) |*gate| gate.* = generator.signed() * 6.0;
+    var widened_values: [count]f32 = undefined;
+    for (value_bits, 0..) |bits, index| widened_values[index] = widenBf16(bits);
+
+    const widened_device = try uploadF32(&gpu, &widened_values);
+    const gate_device = try uploadF32(&gpu, &gates);
+    const expected_device = try gpu.allocate(count * 4);
+    try launchSigmoidMul(
+        &gpu.kernels,
+        gpu.stream.handle,
+        widened_device.pointer,
+        gate_device.pointer,
+        expected_device.pointer,
+        @intCast(count),
+    );
+    var expected: [count]f32 = undefined;
+    try downloadF32(&gpu, &expected_device, &expected);
+
+    const values_device = try uploadBf16(&gpu, &value_bits);
+    const out_device = try gpu.allocate(count * 4);
+    try launchSigmoidMulBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        values_device.pointer,
+        gate_device.pointer,
+        out_device.pointer,
+        @intCast(count),
+    );
+    var got: [count]f32 = undefined;
+    try downloadF32(&gpu, &out_device, &got);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected),
+        std.mem.sliceAsBytes(&got),
+    );
+}
+
+/// One BF16 bit pattern as f32: the widen every kernel in this file does, so a
+/// test can spell the two-launch form the fused one replaces.
+fn widenBf16(bits: u16) f32 {
+    assert(@sizeOf(u16) == 2);
+
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+// The bf16 injection is the two-launch form - widen the block's row, then
+// `model_inject` - in one launch. Its residual and its f32 block row are both
+// compared **word for word**: the product is the same f32 expression over the
+// same widened value, and anything that read bf16 twice or rounded the residual
+// would move a bit.
+test "the bf16 injection is the widen and the f32 injection in one launch" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9003 };
+
+    const tokens: u32 = 3;
+    const hidden: u32 = 8;
+    const streams: u32 = 2;
+    const values: usize = @as(usize, tokens) * hidden;
+    const hyper_size: usize = @as(usize, tokens) * hidden * streams;
+    var block_bits: [values]u16 = undefined;
+    for (&block_bits) |*bits| bits.* = generator.bf16();
+    var injection_values: [tokens * streams]f32 = undefined;
+    for (&injection_values) |*value| value.* = generator.signed();
+    var hyper_values: [hyper_size]f32 = undefined;
+    for (&hyper_values) |*value| value.* = generator.signed();
+
+    var block_f32: [values]f32 = undefined;
+    for (block_bits, 0..) |bits, index| block_f32[index] = widenBf16(bits);
+
+    // The two-launch form: `model_inject` over the widened row.
+    const widened = try uploadF32(&gpu, &block_f32);
+    const injection_device = try uploadF32(&gpu, &injection_values);
+    const reference_hyper = try uploadF32(&gpu, &hyper_values);
+    try launchInject(
+        &gpu.kernels,
+        gpu.stream.handle,
+        widened.pointer,
+        injection_device.pointer,
+        reference_hyper.pointer,
+        tokens,
+        hidden,
+        0,
+        hidden,
+        streams,
+        null,
+    );
+    var expected_hyper: [hyper_size]f32 = undefined;
+    try downloadF32(&gpu, &reference_hyper, &expected_hyper);
+
+    // The one launch: the bf16 block, and the f32 row it leaves behind.
+    const block_device = try uploadBf16(&gpu, &block_bits);
+    const fused_hyper = try uploadF32(&gpu, &hyper_values);
+    const fused_block = try gpu.allocate(values * 4);
+    try launchInjectBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        block_device.pointer,
+        injection_device.pointer,
+        fused_hyper.pointer,
+        fused_block.pointer,
+        tokens,
+        hidden,
+        streams,
+        null,
+    );
+    var got_hyper: [hyper_size]f32 = undefined;
+    try downloadF32(&gpu, &fused_hyper, &got_hyper);
+    var got_block: [values]f32 = undefined;
+    try downloadF32(&gpu, &fused_block, &got_block);
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&expected_hyper),
+        std.mem.sliceAsBytes(&got_hyper),
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(&block_f32),
+        std.mem.sliceAsBytes(&got_block),
+    );
+}
+
+// The finiteness reduction `model_inject` folds in must clear exactly the bit
+// the separate scan clears: the same residual, one launch against two. The
+// poisoned case puts the non-finite value in the **injection weight**, so the
+// residual only becomes non-finite through the add - a tail that checked the
+// block row instead of the value it wrote would pass a residual-poisoned case
+// and miss this one.
+test "the injection's folded finiteness reduction agrees with the separate scan" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9004 };
+
+    const tokens: u32 = 2;
+    const hidden: u32 = 8;
+    const streams: u32 = 2;
+    const hyper_size: usize = @as(usize, tokens) * hidden * streams;
+    const scope: u64 = 0b1111;
+    const layer: u32 = 2;
+    var block_bits: [tokens * hidden]u16 = undefined;
+    for (&block_bits) |*bits| bits.* = generator.bf16();
+    var injection_values: [tokens * streams]f32 = undefined;
+    for (&injection_values) |*value| value.* = generator.signed();
+    var clean_hyper: [hyper_size]f32 = undefined;
+    for (&clean_hyper) |*value| value.* = generator.signed();
+
+    // Case 0 is finite on both sides; case 1's injection weight is a NaN, so
+    // the product and then the residual are non-finite.
+    var poisoned_injection = injection_values;
+    poisoned_injection[1] = std.math.nan(f32);
+
+    var widened_rows: [tokens * hidden]f32 = undefined;
+    for (block_bits, 0..) |bits, index| widened_rows[index] = widenBf16(bits);
+    const rows_device = try uploadF32(&gpu, &widened_rows);
+
+    const block_device = try uploadBf16(&gpu, &block_bits);
+    for (0..2) |case| {
+        const weights = if (case == 0) injection_values else poisoned_injection;
+        const weights_device = try uploadF32(&gpu, &weights);
+
+        // The separate scan: inject, then `model_record_finite`.
+        const scan_hyper = try uploadF32(&gpu, &clean_hyper);
+        try launchInject(
+            &gpu.kernels,
+            gpu.stream.handle,
+            rows_device.pointer,
+            weights_device.pointer,
+            scan_hyper.pointer,
+            tokens,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+        var mask_before: u64 = scope;
+        const scan_mask = try gpu.upload(std.mem.asBytes(&mask_before));
+        try launchRecordFinite(
+            &gpu.kernels,
+            gpu.stream.handle,
+            scan_hyper.pointer,
+            @intCast(hyper_size),
+            scan_mask.pointer,
+            layer,
+        );
+        var expected_mask: u64 = 0;
+        try gpu.download(&scan_mask, std.mem.asBytes(&expected_mask));
+
+        // The one launch: the bf16 injection with the reduction folded in.
+        const fused_hyper = try uploadF32(&gpu, &clean_hyper);
+        const fused_block = try gpu.allocate(tokens * hidden * 4);
+        var fused_mask_before: u64 = scope;
+        const fused_mask = try gpu.upload(std.mem.asBytes(&fused_mask_before));
+        try launchInjectBf16(
+            &gpu.kernels,
+            gpu.stream.handle,
+            block_device.pointer,
+            weights_device.pointer,
+            fused_hyper.pointer,
+            fused_block.pointer,
+            tokens,
+            hidden,
+            streams,
+            .{ .mask = fused_mask.pointer, .layer = layer },
+        );
+        var got_mask: u64 = 0;
+        try gpu.download(&fused_mask, std.mem.asBytes(&got_mask));
+        var expected_hyper: [hyper_size]f32 = undefined;
+        var got_hyper: [hyper_size]f32 = undefined;
+        try downloadF32(&gpu, &scan_hyper, &expected_hyper);
+        try downloadF32(&gpu, &fused_hyper, &got_hyper);
+        try std.testing.expectEqual(expected_mask, got_mask);
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(&expected_hyper),
+            std.mem.sliceAsBytes(&got_hyper),
+        );
+        // The cases must not be vacuous: the poisoned injection clears the bit
+        // and the clean one does not.
+        if (case == 0) {
+            try std.testing.expectEqual(scope, got_mask);
+        } else {
+            try std.testing.expectEqual(scope & ~(@as(u64, 1) << layer), got_mask);
         }
     }
 }
