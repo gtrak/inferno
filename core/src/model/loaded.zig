@@ -8088,9 +8088,10 @@ pub const Model = struct {
     /// Appends one record to the file `INFERNO_MTP_DUMP` names:
     /// `u32 tokens, u32 last_id, u32 next_token, f32 residual[tokens * hyper]`.
     ///
-    /// The residual is `state.stream_in`, the multi-stream hidden this forward
+    /// The residual is `state.hyper`, the multi-stream hidden this forward
     /// emitted before the final mixer — what an MTP draft consumes (`h_t`), not the
-    /// mixed single stream `lm_head` reads. A teacher-forced acceptance
+    /// mixed single stream `lm_head` reads (`state.mixed`) nor `state.stream_in`,
+    /// which is the MoE block's single-stream input. A teacher-forced acceptance
     /// measurement feeds `(embed_tokens(a_t), h_t)` to the draft for exactly these
     /// rows and compares the draft's argmax with the head's `a_{t+1}`.
     ///
@@ -8099,7 +8100,7 @@ pub const Model = struct {
     /// step of the forward.
     fn dumpMtpProbe(self: *Model, ids: []const u32, next_token: u32) !void {
         assert(ids.len > 0);
-        assert(self.exec_model.state.stream_in.raw.bytes > 0);
+        assert(self.exec_model.state.hyper.bytes > 0);
 
         const path = std.posix.getenv("INFERNO_MTP_DUMP") orelse return;
         if (path.len == 0) return;
@@ -8108,11 +8109,10 @@ pub const Model = struct {
         const hyper: u32 = self.exec_model.config.hc_count * hidden;
         const tokens: u32 = @intCast(ids.len);
         const values: usize = @as(usize, tokens) * hyper;
-        if (values * @sizeOf(f32) > self.exec_model.state.stream_in.raw.bytes) {
+        if (values * @sizeOf(f32) > self.exec_model.state.hyper.bytes) {
             return BindError.OutOfRange;
         } else {
-            assert(values * @sizeOf(f32) <=
-                self.exec_model.state.stream_in.raw.bytes);
+            assert(values * @sizeOf(f32) <= self.exec_model.state.hyper.bytes);
         }
         var file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch |err| {
             std.debug.print("loaded: mtp dump {s}: {s}\n", .{ path, @errorName(err) });
@@ -8132,7 +8132,7 @@ pub const Model = struct {
             return BindError.OutOfMemory;
         defer std.heap.page_allocator.free(values_host);
         const source: cuda_context.DeviceBuffer = .{
-            .pointer = self.exec_model.state.stream_in.raw.pointer,
+            .pointer = self.exec_model.state.hyper.pointer,
             .bytes = values * @sizeOf(f32),
         };
         self.exec_model.state.downloadF32(&source, values_host) catch |err| {
