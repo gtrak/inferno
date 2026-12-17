@@ -1197,6 +1197,7 @@ pub const Kernels = struct {
     combine: kernel.Function,
     dense_f32: kernel.Function,
     dense_f32_row: kernel.Function,
+    dense_f32_row_staged: kernel.Function,
     dense_f32_rows: kernel.Function,
     gather_f32: kernel.Function,
     convert_f32: kernel.Function,
@@ -1230,6 +1231,9 @@ pub const Kernels = struct {
             .combine = try module.function("moe_combine"),
             .dense_f32 = try module.function("moe_dense_f32_gemm"),
             .dense_f32_row = try module.function("moe_dense_f32_gemm_row"),
+            .dense_f32_row_staged = try module.function(
+                "moe_dense_f32_gemm_row_staged",
+            ),
             .dense_f32_rows = try module.function("moe_dense_f32_gemm_rows"),
             .gather_f32 = try module.function("moe_gather_f32"),
             .convert_f32 = try module.function("moe_convert_f32"),
@@ -2745,10 +2749,13 @@ pub fn launchDenseF32(
     );
 }
 
-/// Threads per block of `moe_dense_f32_gemm_row` (`dense_row_threads`).
-const dense_row_threads: u32 = 32;
+/// Geometry of `moe_dense_f32_gemm_row_staged`, mirrored from `moe.cu` (the
+/// kernel asserts the same three values against its own compile-time table).
+const dense_row_staged_columns: u32 = 8;
+const dense_row_staged_threads: u32 = 128;
 
-/// Launches `moe_dense_f32_gemm_row`: the one-row shape of `launchDenseF32`.
+/// Launches the one-row exact GEMM (`scale * a @ b^T`, one activation row): the
+/// decode shape of `launchDenseF32`.
 ///
 /// The fused kernel's grid is `n_cols / 64` blocks and it multiplies all 64
 /// rows of its tile, so one token costs 64x the arithmetic the step needs on
@@ -2757,6 +2764,16 @@ const dense_row_threads: u32 = 32;
 /// result is bit-identical to the fused kernel (there is a test that compares
 /// the bytes) and only the block count changes. The caller picks it when the
 /// forward covers one token, so a prefill chunk never reaches it.
+///
+/// **The collaborative staged kernel is the launch**: every contraction this
+/// path accepts is a whole number of `mma_rows` (16) wide, so its 16-byte octet
+/// copies always divide the row. It computes each column the way the plain
+/// one-column-a-thread kernel does - one f32 accumulator walked in ascending `k`
+/// - so it is bit-identical to the fused tile too; it is 3.37x the plain form at
+/// the decode router's shape (`tools/bench/router_row_shape`: 9.41 us against
+/// 31.7 us for 2.62 MB) because widening the block buys the loads in flight
+/// that 512 single-warp columns cannot. `moe_dense_f32_gemm_row` stays in the
+/// cubin as the kernel this one's arithmetic is stated against.
 pub fn launchDenseF32Row(
     kernels: *const Kernels,
     stream: *const cuda_context.Stream,
@@ -2769,6 +2786,7 @@ pub fn launchDenseF32Row(
 ) KernelError!void {
     assert(n_cols > 0);
     assert(k_cols % mma_rows == 0);
+    assert(k_cols % 8 == 0);
     assert(a.bytes >= @as(u64, k_cols) * 4);
     assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
     assert(c.bytes >= @as(u64, n_cols) * 4);
@@ -2790,13 +2808,13 @@ pub fn launchDenseF32Row(
     assert(arguments.len == 6);
 
     const grid = [3]u32{
-        (n_cols + dense_row_threads - 1) / dense_row_threads,
+        (n_cols + dense_row_staged_columns - 1) / dense_row_staged_columns,
         1,
         1,
     };
-    try kernels.dense_f32_row.launch(
+    try kernels.dense_f32_row_staged.launch(
         grid,
-        .{ dense_row_threads, 1, 1 },
+        .{ dense_row_staged_threads, 1, 1 },
         0,
         stream.handle,
         &arguments,
