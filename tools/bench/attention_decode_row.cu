@@ -518,6 +518,95 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(fnv1a64(out_arm.data(), query_elems * 2)),
         split_differing, query_elems, split_worst);
 
+    // The kernel the engine actually launches under `INFERNO_ATTN_DECODE_SPLIT=on`:
+    // the same reduction with the head dim a compile-time constant and the
+    // query's position read from the launch's `positions` buffer (one row, so
+    // `positions[0]` is the position and the horizon at once). It is timed on
+    // the plain list above and then diffed against the streaming reference on a
+    // list with two `-1` slots and two slots past the position, because the two
+    // reductions express that masking differently (a skipped slot against a
+    // `-inf` probability) and the bytes are the only check on it.
+    attn_decode_row<<<dim3(kHeads, 1, 1), decode_warps * 32>>>(
+        queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count, scale,
+        violations_d);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_arm.data(), out_d, query_elems * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    size_t production_differing = 0;
+    double production_worst = 0.0;
+    for (size_t index = 0; index < query_elems; ++index) {
+        if (std::memcmp(&out_shipped[index], &out_arm[index], sizeof(__nv_bfloat16)) != 0) {
+            ++production_differing;
+            const double delta = std::fabs(
+                __bfloat162float(out_shipped[index]) - __bfloat162float(out_arm[index]));
+            if (delta > production_worst) production_worst = delta;
+        }
+    }
+    CHECK(cudaEventRecord(start, nullptr));
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        attn_decode_row<<<dim3(kHeads, 1, 1), decode_warps * 32>>>(
+            queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count, scale,
+            violations_d);
+    }
+    CHECK(cudaEventRecord(stop, nullptr));
+    CHECK(cudaEventSynchronize(stop));
+    float production_ms = 0.0f;
+    CHECK(cudaEventElapsedTime(&production_ms, start, stop));
+    std::printf(
+        "arm production attn_decode_row (grid %d x %d threads): %.1f us differ %zu/%zu "
+        "worst %.3e\n",
+        kHeads, decode_warps * 32, production_ms * 1000.0 / iterations, production_differing,
+        query_elems, production_worst);
+
+    // The same pair on a selection with two `-1` slots and two slots past the
+    // position: the streaming reference is re-run on the masked list because its
+    // output is the comparison, not the plain list's.
+    std::vector<int> masked_index(gather_index.size());
+    for (size_t slot = 0; slot < masked_index.size(); ++slot) {
+        masked_index[slot] = static_cast<int>(slot);
+    }
+    if (count > 1510) {
+        masked_index[3] = -1;
+        masked_index[900] = -1;
+        masked_index[7] = position + 3;
+        masked_index[1500] = position + 9;
+    }
+    CHECK(cudaMemcpy(index_d, masked_index.data(), masked_index.size() * sizeof(int),
+                     cudaMemcpyHostToDevice));
+    std::vector<__nv_bfloat16> out_masked_shipped(query_elems);
+    CHECK(cudaMemset(out_d, 0, query_elems * sizeof(__nv_bfloat16)));
+    attn_prefill_row<<<shipped_grid, prefill_warps * 32>>>(
+        queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count, scale,
+        violations_d);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaMemcpy(out_masked_shipped.data(), out_d, query_elems * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    CHECK(cudaMemset(out_d, 0, query_elems * sizeof(__nv_bfloat16)));
+    CHECK(cudaMemset(violations_d, 0, sizeof(int)));
+    attn_decode_row<<<dim3(kHeads, 1, 1), decode_warps * 32>>>(
+        queries_d, k_d, v_d, index_d, positions_d, out_d, kHeads, kKvHeads, count, scale,
+        violations_d);
+    CHECK(cudaDeviceSynchronize());
+    int masked_violations = 0;
+    CHECK(cudaMemcpy(&masked_violations, violations_d, sizeof(int), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(out_arm.data(), out_d, query_elems * sizeof(__nv_bfloat16),
+                     cudaMemcpyDeviceToHost));
+    size_t masked_differing = 0;
+    double masked_worst = 0.0;
+    for (size_t index = 0; index < query_elems; ++index) {
+        if (std::memcmp(&out_masked_shipped[index], &out_arm[index], sizeof(__nv_bfloat16)) !=
+            0) {
+            ++masked_differing;
+            const double delta = std::fabs(
+                __bfloat162float(out_masked_shipped[index]) - __bfloat162float(out_arm[index]));
+            if (delta > masked_worst) masked_worst = delta;
+        }
+    }
+    std::printf(
+        "arm production attn_decode_row masked list: differ %zu/%zu worst %.3e "
+        "violations %d (expected 2)\n",
+        masked_differing, query_elems, masked_worst, masked_violations);
+
     CHECK(cudaEventDestroy(start));
     CHECK(cudaEventDestroy(stop));
     CHECK(cudaFree(queries_d));

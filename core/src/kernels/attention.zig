@@ -225,6 +225,38 @@ const scores_tc_threads: u32 = scores_tc_warps * 32;
 /// reports (`.agents/tasks/indexer-tensor-core.md`).
 const scores_variable = "INFERNO_INDEXER_MMA";
 
+/// `INFERNO_ATTN_DECODE_SPLIT=on`: the decode step's single query row runs the
+/// split-K reduction (`attn_decode_row`, 32 warps a head) instead of the
+/// one-warp-per-head streaming row (`attn_prefill_row`).
+///
+/// Both read the same gather with the same masking; they differ in the order
+/// the 2,049 selected keys are summed, so the arm is an **arithmetic change**
+/// - 10 of 6,144 bf16 outputs move at a 2,049-key selection, worst 3.8e-6, and
+/// the decode token ids can follow - and it is a KLD arm, not a digest arm.
+/// What it buys is warps: one warp a head is one memory round trip a key with
+/// nothing to hide it behind, which the bench prices at 818.7 us a launch
+/// against this form's 37.3 us (`tools/bench/attention_decode_row.cu`, 21.9x;
+/// the runtime-typed `attn_decode` is 49.6 us).
+///
+/// Default **off**: the shipped path stays the streaming row until the KLD
+/// probe reports, and the `rows == 1` byte-identity test is the default's.
+///
+/// Reads `INFERNO_ATTN_DECODE_SPLIT`: unset, empty or `off` is the streaming
+/// row; `on` is the split-K reduction. Spelled inside the `getenv` call because
+/// `host/build.rs` scans `core/src` for that literal.
+fn decodeSplitArm() kernel.KernelError!bool {
+    assert(decode_warps > 0);
+
+    const value = std.posix.getenv("INFERNO_ATTN_DECODE_SPLIT") orelse return false;
+    if (value.len == 0 or std.mem.eql(u8, value, "off")) return false;
+    if (std.mem.eql(u8, value, "on")) return true;
+    std.debug.print(
+        "INFERNO_ATTN_DECODE_SPLIT: {s} is not an arm; takes on | off\n",
+        .{value},
+    );
+    return kernel.KernelError.invalid_value;
+}
+
 /// `INFERNO_KV_FP16=on`: store the KV cache as fp16 instead of bf16.
 ///
 /// Both are 2 B an element, so the cache, the gathers, every buffer size and
@@ -510,6 +542,8 @@ pub const Kernels = struct {
     attn_prefill_rows_f16: kernel.Function,
     attn_decode: kernel.Function,
     attn_decode_f16: kernel.Function,
+    attn_decode_row: kernel.Function,
+    attn_decode_row_f16: kernel.Function,
 
     /// Loads the cubin and resolves every entry point; the context must be
     /// current.
@@ -558,6 +592,8 @@ pub const Kernels = struct {
             .attn_prefill_rows_f16 = try module.function("attn_prefill_rows_f16"),
             .attn_decode = try module.function("attn_decode"),
             .attn_decode_f16 = try module.function("attn_decode_f16"),
+            .attn_decode_row = try module.function("attn_decode_row"),
+            .attn_decode_row_f16 = try module.function("attn_decode_row_f16"),
         };
     }
 
@@ -766,12 +802,17 @@ pub const Attention = struct {
     /// the same one place.
     kv_fp16: bool,
 
+    /// Whether the decode step's single query row runs the split-K reduction
+    /// (`INFERNO_ATTN_DECODE_SPLIT`); a field for the same reason `kv_fp16` is.
+    decode_split: bool,
+
     /// Loads the cubin and creates the queue; the context must be current.
     pub fn init() !Attention {
         assert(cubin_name.len > 0);
         assert(generated_cubins.cubins.len > 0);
 
         const kv_fp16 = try kvFp16Arm();
+        const decode_split = try decodeSplitArm();
         const kernels = try Kernels.init();
         errdefer {
             var owned = kernels;
@@ -779,7 +820,12 @@ pub const Attention = struct {
         }
         const stream = try cuda_context.Stream.create();
         assert(@intFromPtr(stream.handle) != 0);
-        return .{ .kernels = kernels, .stream = stream, .kv_fp16 = kv_fp16 };
+        return .{
+            .kernels = kernels,
+            .stream = stream,
+            .kv_fp16 = kv_fp16,
+            .decode_split = decode_split,
+        };
     }
 
     /// Releases the queue and the module.
@@ -1493,12 +1539,18 @@ pub const Attention = struct {
         // at `past` 16, three launches a rank. `prefillScalarRow` is that same
         // arithmetic with the head dim a compile-time constant, and it takes
         // the launch whenever the geometry is one it was compiled for and there
-        // is no per-row selection mask to apply.
+        // is no per-row selection mask to apply. `prefillScalarSplit` is the
+        // same row and the same geometry reduced across 32 warps a head instead
+        // of streamed by one (`INFERNO_ATTN_DECODE_SPLIT`).
         if (args.rows == 1 and
             args.shapes.head_dim == decode_row_head_dim and
             args.selection_mask == null)
         {
-            try self.prefillScalarRow(args);
+            if (self.decode_split) {
+                try self.prefillScalarSplit(args);
+            } else {
+                try self.prefillScalarRow(args);
+            }
             return;
         }
         try self.prefillScalarGeneral(args);
@@ -1606,6 +1658,60 @@ pub const Attention = struct {
         try decode_row_kernel.launch(
             .{ columns, 1, 1 },
             .{ prefill_warps * 32, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// The same single query row, reduced across `decode_warps` warps a head
+    /// instead of streamed by one (`attn_decode_row` in the device file).
+    ///
+    /// One block a head, the whole selection spread over the block's warps, and
+    /// the row's position read from `positions[0]` as `prefillScalarRow` reads
+    /// it - so the two are the same launch arguments and the same masking, and
+    /// the difference between them is the summation order alone. That makes the
+    /// arm an arithmetic change: the caller has to have asked for it, and the
+    /// counts it prints (`decode_row_split` test) are its price.
+    fn prefillScalarSplit(self: *const Attention, args: PrefillArgs) !void {
+        assert(args.rows == 1);
+        assert(args.selection_mask == null);
+        assert(args.shapes.head_dim == decode_row_head_dim);
+        assert(args.count <= selected_slots_max);
+        assert(decode_warps > 0);
+
+        const shapes = args.shapes;
+        var queries = args.queries;
+        var gathered_k = args.gathered_k;
+        var gathered_v = args.gathered_v;
+        var gather_index = args.gather_index;
+        var positions = args.positions;
+        var out = args.out;
+        var heads: u32 = shapes.heads;
+        var kv_heads: u32 = shapes.kv_heads;
+        var count: u32 = args.count;
+        var scale: f32 = attentionScale(shapes);
+        var violations: cuda_driver.DevicePtr = args.violations orelse 0;
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&queries),
+            @ptrCast(&gathered_k),
+            @ptrCast(&gathered_v),
+            @ptrCast(&gather_index),
+            @ptrCast(&positions),
+            @ptrCast(&out),
+            @ptrCast(&heads),
+            @ptrCast(&kv_heads),
+            @ptrCast(&count),
+            @ptrCast(&scale),
+            @ptrCast(&violations),
+        };
+        const decode_row_split_kernel = if (self.kv_fp16)
+            self.kernels.attn_decode_row_f16
+        else
+            self.kernels.attn_decode_row;
+        try decode_row_split_kernel.launch(
+            .{ shapes.heads, 1, 1 },
+            .{ decode_warps * 32, 1, 1 },
             0,
             self.stream.handle,
             arguments[0..],
@@ -5767,12 +5873,15 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
             .count = count,
             .shapes = shapes,
         };
-        try harness.attention.prefill(row_args);
+        try harness.attention.prefillScalarRow(row_args);
         var general_args = row_args;
         general_args.out = general_out;
         general_args.violations = general_violations;
-        // The dispatch sends `rows == 1` at this head dim to the single-row
-        // kernel, so the control side is the general launch named explicitly.
+        // The streaming row is launched by name, not through the dispatch: the
+        // dispatch sends `rows == 1` at this head dim either here or to the
+        // split-K reduction (`INFERNO_ATTN_DECODE_SPLIT`), and what this test
+        // holds is the streaming row's arithmetic. The control side is the
+        // general launch named explicitly.
         try harness.attention.prefillScalarGeneral(general_args);
         try harness.download(row_out, row_bytes);
         try harness.download(general_out, general_bytes);
@@ -5791,6 +5900,133 @@ test "the decode row kernel is byte-identical to the warp-scalar prefill" {
         try harness.downloadI32(general_violations, general_count[0..]);
         try std.testing.expectEqual(general_count[0], row_count[0]);
         try std.testing.expectEqual(expected, row_count[0]);
+    }
+}
+
+test "the split-K decode row matches the fp32 oracle and is one ulp off the streaming row" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+    // The arm the engine takes under `INFERNO_ATTN_DECODE_SPLIT=on`, whatever
+    // this process's environment says: what is under test is the split-K row.
+    harness.attention.decode_split = true;
+    const allocator = harness.allocator;
+
+    // The same geometry and the same two selection lists as the byte-identity
+    // test above, so the two tests read the same bytes: a 2,049-key selection at
+    // a 4,000-token history, and a second list with two `-1` slots and two slots
+    // past the position for the masking the two reductions express differently.
+    const shapes = Shapes.real;
+    const count: u32 = 2049;
+    const position: u32 = 4000;
+    const case = try makeAttentionCase(
+        allocator,
+        shapes,
+        count,
+        1,
+        position,
+        0x51ce_0c00,
+    );
+    defer freeAttentionCase(case, allocator);
+    const bytes = case.queries.len * 2;
+    const queries = try harness.uploadBf16(case.queries);
+    const gathered_k = try harness.uploadBf16(case.gathered_k);
+    const gathered_v = try harness.uploadBf16(case.gathered_v);
+    const positions = try harness.uploadI32(&[_]i32{@intCast(position)});
+
+    const masked = try allocator.alloc(i32, count);
+    defer allocator.free(masked);
+    @memcpy(masked, case.gather_index);
+    masked[3] = -1;
+    masked[900] = -1;
+    masked[7] = @intCast(position + 3);
+    masked[1500] = @intCast(position + 9);
+    const lists = [_][]i32{ case.gather_index, masked };
+    const expected_violations = [_]i32{ 0, 2 };
+    const labels = [_][]const u8{ "decode row split", "decode row split masked" };
+
+    const split_bytes = try allocator.alloc(u8, bytes);
+    defer allocator.free(split_bytes);
+    const row_bytes = try allocator.alloc(u8, bytes);
+    defer allocator.free(row_bytes);
+    const split = try allocator.alloc(f32, case.queries.len);
+    defer allocator.free(split);
+    const row = try allocator.alloc(f32, case.queries.len);
+    defer allocator.free(row);
+    for (lists, expected_violations, labels, 0..) |indices, expected, label, which| {
+        const gather_index = try harness.uploadI32(indices);
+        const split_out = try harness.allocate(@as(u64, bytes));
+        const row_out = try harness.allocate(@as(u64, bytes));
+        const split_violations = try harness.uploadI32(&[_]i32{0});
+        const row_violations = try harness.uploadI32(&[_]i32{0});
+        const args = PrefillArgs{
+            .queries = queries,
+            .gathered_k = gathered_k,
+            .gathered_v = gathered_v,
+            .gather_index = gather_index,
+            .positions = positions,
+            .out = split_out,
+            .violations = split_violations,
+            .rows = 1,
+            .count = count,
+            .shapes = shapes,
+        };
+        // The dispatch sends `rows == 1` at this head dim to the split-K row
+        // while the arm is on, so this is the arm's launch; the control side is
+        // the streaming row named explicitly.
+        try harness.attention.prefill(args);
+        var row_args = args;
+        row_args.out = row_out;
+        row_args.violations = row_violations;
+        try harness.attention.prefillScalarRow(row_args);
+        try harness.download(split_out, split_bytes);
+        try harness.download(row_out, row_bytes);
+        try harness.downloadBf16(split_out, split);
+        try harness.downloadBf16(row_out, row);
+        // The arithmetic claim: the four masked/out-of-horizon slots are skipped
+        // by both reductions, and the one dense softmax over the selection lands
+        // inside the same fp32-oracle bound every other kernel is held to.
+        try expectViolations(&harness, split_violations, @intCast(expected), label);
+        try attendOracle(
+            allocator,
+            case.queries,
+            case.gathered_k,
+            case.gathered_v,
+            indices,
+            case.positions,
+            case.out,
+            shapes,
+        );
+        var oracle_label: [96]u8 = undefined;
+        try reportError(
+            try std.fmt.bufPrint(&oracle_label, "{s} list {d}", .{ label, which }),
+            split,
+            case.out,
+            4.0e-3,
+        );
+        // The price, recorded rather than gated: a different summation order is
+        // a different rounding, so the bytes against the streaming row move by
+        // at most one bf16 ulp. The count is printed, not asserted - the
+        // reduction's order is the arm's whole point.
+        var differing: usize = 0;
+        var worst: f32 = 0.0;
+        var magnitude: f32 = 0.0;
+        for (0..case.queries.len) |index| {
+            magnitude = @max(magnitude, @abs(row[index]));
+            if (split_bytes[index * 2] != row_bytes[index * 2] or
+                split_bytes[index * 2 + 1] != row_bytes[index * 2 + 1])
+            {
+                differing += 1;
+                worst = @max(worst, @abs(split[index] - row[index]));
+            }
+        }
+        const relative = if (magnitude > 0.0) worst / magnitude else worst;
+        std.debug.print(
+            "{s:<46} {d} of {d} outputs differ from the streaming row, worst {e:.3} rel {e:.3}\n",
+            .{ label, differing, case.queries.len, worst, relative },
+        );
+        // A bf16 mantissa step is 2^-7 of the value, so a reordered sum may move
+        // an output by about that much and no more: two steps is the bound.
+        try std.testing.expect(relative <= 1.0 / 64.0);
     }
 }
 

@@ -4151,3 +4151,72 @@ extern "C" __global__ void attn_decode_f16(
         query, gathered_k, gathered_v, gather_index, count, position, out,
         heads, kv_heads, head_dim, passes, scale, violations);
 }
+
+/// The decode step's single query row over its QSA selection, split-K: the
+/// `attn_decode` reduction at the row geometry `attn_prefill_row` is compiled
+/// for (`decode_row_head_dim`, one pass of lane octets), with the query's
+/// absolute position read from the launch's `positions` buffer the way
+/// `attn_prefill_row` reads it - one query row, so `positions[0]` is the row's
+/// position and the launch's causal horizon at once.
+///
+/// The reduction is `attn_decode`'s and not the streaming softmax's: 32 warps
+/// per head score their residue classes of the selection into one dense
+/// softmax over it, then accumulate their residue classes of the values and
+/// sum the 32 partial results. Summing in a different order is a different
+/// rounding, so the output is **not** byte-identical to `attn_prefill_row`'s
+/// (10 of 6,144 bf16 outputs at a 2,049-key selection, worst 3.8e-6 = 1 ulp,
+/// `tools/bench/attention_decode_row.cu`). What it buys is the warp count: one
+/// warp per head is a memory round trip per key with nothing to hide it behind,
+/// which the bench prices at 809.1 us a launch against this form's 49.4 us.
+template <bool kFp16>
+__device__ __forceinline__ void attn_decode_row_body(
+    const __nv_bfloat16* queries,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    attn_decode_body<kFp16>(
+        queries, gathered_k, gathered_v, gather_index, count, positions[0], out,
+        heads, kv_heads, decode_row_head_dim,
+        decode_row_head_dim / decode_dims_per_pass, scale, violations);
+}
+
+extern "C" __global__ void attn_decode_row(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    attn_decode_row_body<false>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, heads,
+        kv_heads, count, scale, violations);
+}
+
+extern "C" __global__ void attn_decode_row_f16(
+    const __nv_bfloat16* queries,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    attn_decode_row_body<true>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, heads,
+        kv_heads, count, scale, violations);
+}
