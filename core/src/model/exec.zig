@@ -4709,6 +4709,7 @@ pub const Model = struct {
             self.state.argmax_index.pointer,
             self.state.argmax_value.pointer,
             self.config.vocab_size,
+            self.state.argmax_partials.pointer,
         );
         self.timings.head_ns += timer.lap();
         assert(last.bytes == vocab * 4);
@@ -5009,6 +5010,7 @@ pub const Model = struct {
                 self.state.argmax_index.pointer,
                 self.state.argmax_value.pointer,
                 self.config.vocab_size,
+                self.state.argmax_partials.pointer,
             );
         } else {
             assert(!loaded.headIsWhole());
