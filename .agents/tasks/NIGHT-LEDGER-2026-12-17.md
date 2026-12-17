@@ -196,3 +196,19 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   binary's own bursts (`198`/`248046`) — compare the first 64 ids only.
 - Stop dispatching bit-identical work on this family; re-test the two banked arms only if the
   host gap is removed (D1 path — route readback is device-time, so not now).
+
+## 14:40 — G1 decode graphs merged (`bc6d97f`, note `decode-graphs-2026-12-17.md`): measured, no graph path clears the bar
+
+- Control on `6e75c56`: `--scenario decode` 64 steps **1,594.856 ms (p10 1,593.646 / p90 1,604.616)
+  = 24.920 ms/token = 40.13 t/s** (recorded 1,602.848 / 25.045).
+- Launches/token (`INFERNO_LAYER_FAMILY=1`): r0 475, r1 402, r2 340, r3 408 = **1,625/token**
+  (32.6/layer; ~42 indexed, ~30 GDN). Per-launch host issue 1,716 ns → **2.79 ms/token if fully
+  exposed — it is not**. Exposed host term is **0.5–1.2 ms/token** (~10–25 µs/layer) and is ~80–90 %
+  `cuStreamSynchronize` wake + `planRoutedPairs` + `provider.prepare`, not `cuLaunchKernel`; the
+  device is busy essentially the whole 481 µs layer. 75 host barriers/token (48 route readbacks +
+  27 others), 42 gemv-group H2D copies/rank.
+- Graph pricing: copy nodes 92 % of eager (not absorbed); per-token capture 410 µs + 1.04 µs/node
+  + 145 µs ≈ 4.2 ms/token over four ranks vs a 0.5–1.2 ms ceiling; persistent per-layer graph needs
+  token-invariant args and the exposed window holds only 1–2 launches → ceiling ~0.1–0.2 ms/token.
+  **No graph path built** (one candidate arm: queueing the shared expert inside the readback,
+  predicted −1.3 ms, measured 1,597.558 vs 1,594.856 — refuted).
