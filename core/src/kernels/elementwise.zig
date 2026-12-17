@@ -783,6 +783,14 @@ const hyper_mma_preferred_tokens: u32 = 64;
 /// 51,200 B a second resident block may have.
 const hyper_mma_single_tokens: u32 = 32;
 
+/// Production geometry the folded `hs_block_fused` instantiation is compiled
+/// for, mirrored from `hm_prod_hidden` and `hm_prod_lowrank` in `elementwise.cu`.
+/// The fused-read entries own only this geometry — their generic fallback was
+/// removed, which is worth 1.046x on the launch — and `launchHyperMixMmaFused`
+/// sends any other geometry to the layout block, the block that fallback ran.
+const hyper_mma_prod_hidden: u32 = 2560;
+const hyper_mma_prod_lowrank: u32 = 320;
+
 /// Selects the one-term hyper-connection block. The `hi`/`lo` split is what
 /// puts the block's issued-FLOPs floor above basalt's measured rate, and it is
 /// also what blocks `M = 32`; one term halves the issued FLOPs and frees the
@@ -895,11 +903,14 @@ const hyper_mma_row_pad: u32 = 8;
 
 /// Bytes of dynamic shared memory `ew_hyper_mma_bf16` needs, in the order the
 /// kernel lays them out: the staged weight slab, the per-token scales, the
-/// reduction scratch, the staged activation's two bf16 terms, and the low-rank
-/// vector's two bf16 terms, the last two padded by `hyper_mma_row_pad` a row.
-/// There is no sigmoid window: a warp owns every stream of its own columns, so
-/// the mean over the streams is an in-lane reduction, and there is no f32
-/// injection staging: its dot runs in the `down` activation staging.
+/// staged activation's two bf16 terms, and the low-rank vector's two bf16
+/// terms, the last two padded by `hyper_mma_row_pad` a row. The 36 B
+/// `reduction_scratch` is kept in the request as headroom although the scale
+/// pass reduces in-lane and `hm_block` starts the padded arrays 16 B aligned
+/// for `ldmatrix`: the kernel uses 49,408 B of the 49,444 B requested. There is
+/// no sigmoid window: a warp owns every stream of its own columns, so the mean
+/// over the streams is an in-lane reduction, and there is no f32 injection
+/// staging: its dot runs in the `down` activation staging.
 fn hyperMmaSharedBytes(shape: HyperShape) u32 {
     shape.check();
     const weights = hyper_mma_down_rows * hyper_mma_slab_stride * @sizeOf(u16);
@@ -1747,6 +1758,23 @@ pub fn launchHyperMixMmaFused(
     ) catch unreachable;
     assert(blocks > 0);
     assert(blocks * hyper_mma_single_tokens >= shape.tokens);
+    // The fused entries compile the folded production geometry only; any other
+    // geometry runs the layout block, which is the block their removed generic
+    // fallback called.
+    if (shape.hidden != hyper_mma_prod_hidden or
+        shape.streams != hyper_mma_streams or
+        shape.lowrank != hyper_mma_prod_lowrank)
+    {
+        try launchHyperMixMmaSingle(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            true,
+        );
+        return;
+    }
     const function = if (prefetch)
         kernels.hyper_mma_single_fused_pf_bf16
     else
