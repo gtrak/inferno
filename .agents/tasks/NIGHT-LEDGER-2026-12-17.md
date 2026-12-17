@@ -401,3 +401,22 @@ our ledgers). Its verdict and the corrections it found:
   ms/token = 44.13 t/s**). Audit event-pair correction: ~2.3 µs per launch → the pair's true
   device time was 0.755 ms/token, not 0.98.
 - Gates: prefill digest `0fbd2d6b82aea526` ×2, 64-step decode ids identical, lane-gate.
+
+## 18:00 — W4-CONC merged (`0e4fed7`, `cf3ac86`+`77d44d0`+`242c2f0`): concurrency study — residency, KV budget, prefill eviction, N=4 envelope
+
+- **N=1 today** (one sequence per rank, one State.length cursor) — N live sessions not expressible.
+- **Residency**: 4 sessions' decode routes = **36.85 distinct experts/layer** vs 10 (3.7×); 63-step
+  working set **4,523 slabs on rank 0** (fits the 4,096-ctx plan 5,126 resident; exceeds the
+  262,144-ctx plan by 270 slabs = 4.3 slabs/token floor).
+- **KV is an aggregate budget**: KV + indexer + mRoPE = **7,620 B/token/rank** → 2.00 GB at 262k;
+  1×262k = 2×128k = 4×64k = 8×32k all cost 2.00 GB and 721 pool slabs; per-slot overhead only GDN
+  state (29–36 MB).
+- **Prefill beside decode does not evict the decoder** (it evicts itself): post-prefill decode
+  pays 0–6 slabs/step (median 2 of 140) and +8.7 % burst wall; prefill pays 546 cold slabs per
+  512-token chunk (1.53 GB/chunk, ~49 GB per 16k prompt). Shared LRU + `mass` protects the decode
+  set — no per-session pool partition.
+- **Envelope**: N=4 needs ΣC ≲ 131k (4×32k); 4×64k sits at a 270-slab deficit; 4×262k refused.
+  Rank 3's MTP layer (2.52 GB = 909 slabs) and a large session budget cannot both fit on rank 3.
+- Instruments (default off): `INFERNO_ROUTE_DUMP`, `perfbench --scenario decode-after-prefill
+  --ids-b`, `host/examples/tokenize`; reducers `tools/concurrency/{route_union,prefill_eviction}.py`.
+  Spec §9b/§6 updated with the findings.

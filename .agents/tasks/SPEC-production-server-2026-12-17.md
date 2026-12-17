@@ -144,8 +144,10 @@ Requirements:
    conversation costs only the new suffix.
 
 **KV cache sizing is a function of concurrency and per-session context (operator):**
-- per-rank KV+state for one 262,144-token slot is 1.61 GB + 1.42 GB; a smaller per-slot
-  context budget frees proportions of that for more slots (N slots × C context must fit);
+- **KV is an aggregate budget (measured, W4-CONC): 7,620 B per token of context per rank → 2.00 GB
+  at 262k; 1×262k = 2×128k = 4×64k = 8×32k all cost the same 2.00 GB and 721 pool slabs.** The
+  per-slot overhead beyond context is only its GDN state (29–36 MB). So concurrency × context is
+  an admission / working-set question, not a KV one; the budget is per rank and summed over slots;
 - the cache design (how many session snapshots, block size, eviction) follows from the N×C
   budget chosen in §9b — decide after the concurrency study reports;
 - candidate modes to price: (a) elastic KV per slot growing from a small base up to the cap,
@@ -196,7 +198,26 @@ tier's residency (pool 3.9–4.8 k slabs/rank of 5.1–7.2 k tier slabs) and its
 degrade when N sessions' routes are live at once, and what that does to per-token time.
 This is a measurement study first, a design input second.
 
-What to measure (a `perfbench`/harness arm, N = 1, 2, 4 sessions with distinct prompts):
+**STUDY DONE (W4-CONC, note `.agents/tasks/concurrency-residency-2026-12-17.md`):**
+- **N=1 today**: one sequence per rank (`sequence_open` + one `State.length` cursor) — N live sessions
+  is not expressible yet; multi-session needs the state/arena rework.
+- **Residency**: 4 sessions' decode routes = **36.85 distinct experts/layer** vs 10 (3.7×); their
+  63-step working set is **4,523 slabs on rank 0** — fits the 4,096-ctx plan (5,126 resident),
+  **exceeds the 262,144-ctx plan by 270 slabs** (4,253 resident) → 4.3 slabs/token floor there.
+- **KV is an aggregate budget**: KV + indexer + mRoPE = **7,620 B per token of context per rank**
+  (2.00 GB at 262k) → **1×262k = 2×128k = 4×64k = 8×32k cost the same 2.00 GB and 721 pool slabs**;
+  per-slot overhead beyond context is only GDN state (29–36 MB). A context split is not a KV decision.
+- **Prefill beside decode does not evict the decoder** (it evicts itself): after a 16k prefill of a
+  different prompt the decoder pays 0–6 slabs/step (median 2 of 140) and +8.7 % burst wall; the
+  prefill pays 546 cold slabs per 512-token chunk (1.53 GB/chunk, ~49 GB per 16k prompt). Shared
+  LRU + `mass` victim already protects the decode set — no per-session pool partition.
+- **Envelope**: N=4 needs ΣC ≲ 131k (4×32k) for the measured working set with no deficit; 4×64k
+  sits at a 270-slab deficit; 4×262k must be refused at admission. Rank 3's MTP layer (2.52 GB =
+  909 slabs) and a large session budget do not both fit on rank 3.
+- Policy: shared LRU + `mass`, an **aggregate** per-rank context budget (not per-slot), decode
+  priority on admission, prefill in the widest chunk the plan allows.
+
+What to measure (done — kept for reference, a `perfbench`/harness arm, N = 1, 2, 4 sessions with distinct prompts):
 
 1. **Per-step expert union** — the distinct (layer, expert) set a decode step touches with
    N interleaved sessions vs 1; predicted by the measured route equipment (within a session
