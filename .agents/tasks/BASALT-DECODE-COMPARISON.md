@@ -89,6 +89,13 @@ K4 router GEMM 3.37× (staged cooperative), R1 teardown fill / stderr / relay.
 | ms per window / round | 24.56 (GPU 22.66) | 42.35 (GPU 37.92) | 25.04 | 38.5 | 38.5 |
 | GPU ms per layer | 0.472 | 0.79 | **0.48** | 0.48 | 0.48 |
 | per-draft acceptance | 63.7 % | 98.0 % | — | 91.4 % (A) | 60.6 % (B) |
+
+**KV condition note (asked 2026-12-17):** basalt's 0.05568 is measured under their gate condition
+(100 chunks, T=3 decode path, **int8 KV**); their production default is **fp16 KV**
+(`docs/precision/qwen38-flash-next.md`: "KV cache | fp16 (default), int8 (fp16 scale per 64)").
+Their own paired ablation puts **int8 KV against fp16 KV at +0.0000 [−0.0010, +0.0010] (lossless)**
+— so their fp16 production config equals the 0.05568 bar within ±0.001 and no separate fp16 number
+is owed. Read 0.05482 vs 0.05568 as parity inside that CI.
 | fixed / per-token | 16.14 / 2.80 ms | 16.14 / 2.80 | 25.04 / — | 25.04 / 4.5 (draft+row) | same |
 | read ceiling used | 448 GB/s (their bench) | — | 474.3 GB/s (our `hbm_read_ceiling.cu`) | | |
 | bytes per token | 4.4 GB ≈ 7× dense | | ~4.8–5.0 GB | | |
