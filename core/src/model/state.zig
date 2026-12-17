@@ -444,6 +444,8 @@ pub const State = struct {
     /// u32 `[1]` and f32 `[1]`: the device-side argmax.
     argmax_index: cuda_context.DeviceBuffer,
     argmax_value: cuda_context.DeviceBuffer,
+    /// The staged argmax's `(value, index)` pairs: `elementwise.argmaxPartialsBytes()`.
+    argmax_partials: cuda_context.DeviceBuffer,
     /// i32 `[tokens]`: absolute positions of this forward.
     positions: cuda_context.DeviceBuffer,
     /// i32 `[1]`: gathered rows past a query's causal horizon.
@@ -766,6 +768,7 @@ pub const State = struct {
             .logits = undefined,
             .argmax_index = undefined,
             .argmax_value = undefined,
+            .argmax_partials = undefined,
             .positions = undefined,
             .violations = undefined,
             .rope_cos = undefined,
@@ -1140,6 +1143,7 @@ pub const State = struct {
         self.logits = try self.claim(.logits);
         self.argmax_index = try self.claim(.argmax_index);
         self.argmax_value = try self.claim(.argmax_value);
+        self.argmax_partials = try self.claim(.argmax_partials);
         self.positions = try self.claim(.positions);
         self.violations = try self.claim(.violations);
         self.rope_positions = try self.push("rope_positions", self.arena_length * 4);

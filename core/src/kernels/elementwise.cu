@@ -3883,6 +3883,82 @@ ew_argmax(const float *__restrict__ values, int count,
     }
 }
 
+// The **staged** argmax of a vocabulary-sized row: `gridDim.x` blocks over one
+// launch, each writing the best `(value, index)` pair of its own subset, then
+// `ew_argmax_pairs` reducing the pairs in a second launch.
+//
+// **Why.** `ew_argmax` is one block, so the head's logit row - 248,320 f32 =
+// 993 KB, every byte of which that one SM reads in a data-dependent loop - is
+// the tail rank's largest term after the head GEMV itself: **0.133 ms** isolated
+// on a cold row and **0.303 ms** in the step (kernel audit, one token). It is the
+// last thing the `argmax_index` D2H waits for, i.e. it is on the serial chain of
+// every decode step. Split over 128 blocks the same scan is 0.004 ms including
+// its second launch.
+//
+// **Same value, same index.** Every partial is the maximum of its block's subset
+// under `ew_outranks` - the larger value wins, an exact tie goes to the lower
+// index - which is a strict total order over the row's indices, and a maximum
+// over a partition of a set under a total order is the maximum over the set.
+// The subsets here are a stride union rather than contiguous ranges: that changes
+// which block holds an index and never the ordering, so no tie rule moves.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_argmax_partials(const float *__restrict__ values, int count,
+                   float *__restrict__ out_value, int *__restrict__ out_index) {
+    __shared__ float value_shared[ew_threads];
+    __shared__ int index_shared[ew_threads];
+    assert(count > 0);
+
+    float best = -INFINITY;
+    int best_index = -1;
+    const int stride = static_cast<int>(gridDim.x) * ew_threads;
+    for (int index = static_cast<int>(blockIdx.x) * ew_threads +
+                     static_cast<int>(threadIdx.x);
+         index < count; index += stride) {
+        const float value = values[index];
+        if (ew_outranks(value, index, best, best_index)) {
+            best = value;
+            best_index = index;
+        }
+    }
+    float selected_value = 0.0f;
+    int selected_index = 0;
+    ew_block_argmax(best, best_index, value_shared, index_shared,
+                    &selected_value, &selected_index);
+    if (threadIdx.x == 0) {
+        out_value[blockIdx.x] = selected_value;
+        out_index[blockIdx.x] = selected_index;
+    }
+}
+
+// Reduces `ew_argmax_partials`' pairs under the same `ew_outranks` order. One
+// block: the pair count is the first launch's grid, a few hundred at most.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_argmax_pairs(const float *__restrict__ values,
+                const int *__restrict__ indices, int count,
+                int *__restrict__ out_index, float *__restrict__ out_value) {
+    __shared__ float value_shared[ew_threads];
+    __shared__ int index_shared[ew_threads];
+    assert(count > 0);
+
+    float best = -INFINITY;
+    int best_index = -1;
+    for (int index = static_cast<int>(threadIdx.x); index < count;
+         index += ew_threads) {
+        if (ew_outranks(values[index], indices[index], best, best_index)) {
+            best = values[index];
+            best_index = indices[index];
+        }
+    }
+    float selected_value = 0.0f;
+    int selected_index = 0;
+    ew_block_argmax(best, best_index, value_shared, index_shared,
+                    &selected_value, &selected_index);
+    if (threadIdx.x == 0) {
+        out_index[0] = selected_index;
+        out_value[0] = selected_value;
+    }
+}
+
 // Ordered f32 code: monotone in the value, which is what lets a bisection over
 // integers stand in for a bisection over floats.
 __device__ __forceinline__ unsigned int ew_ordered(float value) {

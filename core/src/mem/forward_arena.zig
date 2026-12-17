@@ -50,6 +50,7 @@
 //! claims.
 
 const std = @import("std");
+const elementwise = @import("../kernels/elementwise.zig");
 const int8_mma = @import("../kernels/int8_mma.zig");
 
 const assert = std.debug.assert;
@@ -110,6 +111,10 @@ pub const Buffer = enum(u8) {
     positions,
     argmax_index,
     argmax_value,
+    /// The staged argmax's `(value, index)` pairs: `argmax_staged_blocks` f32
+    /// values then that many int32 indices, written by `ew_argmax_partials` and
+    /// read by `ew_argmax_pairs` inside the head phase.
+    argmax_partials,
     violations,
     head_bf16,
     gdn_qkv,
@@ -254,6 +259,7 @@ pub const claims: [buffer_count]Lifetime = .{
     .{ .first = .embed, .last = .head }, // positions
     .{ .first = .head, .last = .head }, // argmax_index
     .{ .first = .head, .last = .head }, // argmax_value
+    .{ .first = .head, .last = .head }, // argmax_partials
     .{ .first = .qkv, .last = .out }, // violations
     .{ .first = .head, .last = .head }, // head_bf16
     // **The GDN block's chain, read off the launches, not off the block's span.**
@@ -518,6 +524,7 @@ pub fn bytesOf(geo: Geometry, which: Buffer, tokens: u32, combine_rows: u32) u64
         .positions => t * f32_bytes,
         .argmax_index => f32_bytes,
         .argmax_value => f32_bytes,
+        .argmax_partials => elementwise.argmaxPartialsBytes(),
         .violations => f32_bytes,
         .head_bf16 => geo.vocab * 2,
         .gdn_qkv => t * geo.conv_dim * f32_bytes,

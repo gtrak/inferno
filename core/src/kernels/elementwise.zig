@@ -66,6 +66,8 @@ const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
 const name_argmax = "ew_argmax";
+const name_argmax_partials = "ew_argmax_partials";
+const name_argmax_pairs = "ew_argmax_pairs";
 const name_sampler = "ew_sampler";
 
 /// Threads per block, mirrored from `elementwise.cu`.
@@ -372,6 +374,8 @@ pub const Kernels = struct {
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
     argmax: kernel.Function,
+    argmax_partials: kernel.Function,
+    argmax_pairs: kernel.Function,
     sampler: kernel.Function,
 
     /// Loads the cubin `core/build.zig` embedded for `elementwise.cu`.
@@ -409,6 +413,8 @@ pub const Kernels = struct {
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
             .argmax = entry.argmax,
+            .argmax_partials = entry.argmax_partials,
+            .argmax_pairs = entry.argmax_pairs,
             .sampler = entry.sampler,
         };
         try kernels.hyper_mix.setDynamicSharedBytes(maxHyperSharedBytes());
@@ -472,6 +478,8 @@ const EntryPoints = struct {
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
     argmax: kernel.Function,
+    argmax_partials: kernel.Function,
+    argmax_pairs: kernel.Function,
     sampler: kernel.Function,
 };
 
@@ -511,6 +519,8 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .sigmoid_gate = try module.function(name_sigmoid_gate),
         .softmax = try module.function(name_softmax),
         .argmax = try module.function(name_argmax),
+        .argmax_partials = try module.function(name_argmax_partials),
+        .argmax_pairs = try module.function(name_argmax_pairs),
         .sampler = try module.function(name_sampler),
     };
 }
@@ -2049,7 +2059,44 @@ pub fn launchSoftmax(
     );
 }
 
-/// Launches `ew_argmax`: the largest value's index, lowest index on a tie.
+/// Blocks the staged argmax scans a vocabulary-sized row with (see
+/// `launchArgmax`).
+///
+/// 128 blocks of 256 threads is 32,768 threads over the head's 248,320 logits:
+/// eight values a thread, 3.5 blocks an SM, and it measured 0.004 ms for both
+/// launches against the one-block form's 0.133 ms isolated / 0.303 ms in the
+/// step (`tools/bench/decode_head_tail.cu`, kernel audit, one token).
+pub const argmax_staged_blocks: u32 = 128;
+
+/// Value count from which `launchArgmax` takes the two-launch staged form.
+///
+/// The one-block scan costs ~0.54 ns a value (0.133 ms on 248,320) against the
+/// second launch's ~2 us, so the crossover is a few thousand values; this is
+/// above that crossover and below every production vocabulary the head has.
+pub const argmax_staged_min_count: u32 = 8192;
+
+/// Bytes the staged argmax's scratch needs: `argmax_staged_blocks` f32 values
+/// followed by that many int32 indices.
+pub fn argmaxPartialsBytes() u64 {
+    assert(argmax_staged_blocks > 0);
+    return @as(u64, argmax_staged_blocks) * 2 * @sizeOf(f32);
+}
+
+/// Launches the argmax over `count` values: the largest value's index, lowest
+/// index on an exact tie.
+///
+/// From `argmax_staged_min_count` values up, `ew_argmax`'s one-block scan of a
+/// whole vocabulary is the tail rank's largest device term after the head GEMV
+/// (`ew_argmax`: 0.303 ms in a decode step, kernel audit), so the scan is split
+/// over `argmax_staged_blocks` blocks that write one `(value, index)` pair each
+/// and a second launch that reduces the pairs. Both forms return the same
+/// value and index (`ew_outranks` is a strict total order over the row's
+/// indices and every partial is a subset maximum under it).
+///
+/// `partials` is that scratch: `argmaxPartialsBytes()` bytes, the first half
+/// f32 values and the second half int32 indices. It is required whenever
+/// `count >= argmax_staged_min_count`; a caller with no scratch passes 0 and
+/// must keep its count below the threshold.
 pub fn launchArgmax(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -2057,11 +2104,62 @@ pub fn launchArgmax(
     index: cuda_driver.DevicePtr,
     value: cuda_driver.DevicePtr,
     count: u32,
+    partials: cuda_driver.DevicePtr,
 ) kernel.KernelError!void {
     assert(values != 0);
     assert(index != 0);
     assert(value != 0);
     assert(count > 0);
+
+    if (count >= argmax_staged_min_count) {
+        assert(partials != 0);
+        const partial_values = partials;
+        const partial_index = partials + @as(u64, argmax_staged_blocks) *
+            @sizeOf(f32);
+        {
+            var input = values;
+            var elements: i32 = @intCast(count);
+            var out_value = partial_values;
+            var out_index = partial_index;
+            var parameters = [_]?*anyopaque{
+                @ptrCast(&input),
+                @ptrCast(&elements),
+                @ptrCast(&out_value),
+                @ptrCast(&out_index),
+            };
+            assert(parameters.len == 4);
+            try kernels.argmax_partials.launch(
+                .{ argmax_staged_blocks, 1, 1 },
+                .{ norm_threads, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        }
+        {
+            var in_values = partial_values;
+            var in_index = partial_index;
+            var pairs: i32 = @intCast(argmax_staged_blocks);
+            var out_index = index;
+            var out_value = value;
+            var parameters = [_]?*anyopaque{
+                @ptrCast(&in_values),
+                @ptrCast(&in_index),
+                @ptrCast(&pairs),
+                @ptrCast(&out_index),
+                @ptrCast(&out_value),
+            };
+            assert(parameters.len == 5);
+            try kernels.argmax_pairs.launch(
+                .{ 1, 1, 1 },
+                .{ norm_threads, 1, 1 },
+                0,
+                stream,
+                parameters[0..],
+            );
+        }
+        return;
+    }
 
     var input = values;
     var elements: i32 = @intCast(count);
@@ -2659,7 +2757,7 @@ test "silu_mul, sigmoid_gate, softmax and argmax match the fp32 oracle" {
     const device_index = try harness.reserve(i32, 1);
     const device_value = try harness.reserve(f32, 1);
     const device_scan = try harness.upload(f32, values);
-    try launchArgmax(&harness.kernels, harness.stream.handle, device_scan, device_index, device_value, count);
+    try launchArgmax(&harness.kernels, harness.stream.handle, device_scan, device_index, device_value, count, 0);
     var index_result = [_]i32{0};
     var value_result = [_]f32{0.0};
     try harness.download(i32, device_index, index_result[0..]);
@@ -2669,9 +2767,82 @@ test "silu_mul, sigmoid_gate, softmax and argmax match the fp32 oracle" {
 
     values[700] = 3.0;
     try harness.write(device_scan, f32, values);
-    try launchArgmax(&harness.kernels, harness.stream.handle, device_scan, device_index, device_value, count);
+    try launchArgmax(&harness.kernels, harness.stream.handle, device_scan, device_index, device_value, count, 0);
     try harness.download(i32, device_index, index_result[0..]);
     try std.testing.expectEqual(@as(i32, 300), index_result[0]);
+
+    try harness.reset();
+}
+
+// The staged argmax at the head's vocabulary: the same value and index as the
+// row's own maximum, with the tie rule held across a block boundary. The row's
+// values are a fixed random sequence with planted maxima: one exact tie whose
+// two indices sit in different blocks (so the second launch decides it, not the
+// first), then a unique maximum in the grid's last block. The count is the
+// production vocabulary, which is what `launchArgmax` sees on the head of every
+// decode step.
+test "the staged argmax returns the one-block form's value and index" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    const count: u32 = 248320;
+    try std.testing.expect(count >= argmax_staged_min_count);
+    const values = try allocator.alloc(f32, count);
+    defer allocator.free(values);
+    fillRandom(values, 0x51_9, 1.0);
+
+    const stride: u32 = argmax_staged_blocks * norm_threads;
+    // Two indices `stride` apart are the same thread's column in two different
+    // blocks of the first launch.
+    const tie_low: u32 = stride * 5 + 7;
+    const tie_high: u32 = tie_low + stride;
+    values[tie_low] = 4.5;
+    values[tie_high] = 4.5;
+    values[count - 1] = 1.0;
+
+    const device_values = try harness.upload(f32, values);
+    const device_index = try harness.reserve(i32, 1);
+    const device_value = try harness.reserve(f32, 1);
+    const partial_bytes: u32 = @intCast(argmaxPartialsBytes());
+    const device_partials = try harness.reserve(u8, partial_bytes);
+
+    try launchArgmax(
+        &harness.kernels,
+        harness.stream.handle,
+        device_values,
+        device_index,
+        device_value,
+        count,
+        device_partials,
+    );
+    var index_result = [_]i32{0};
+    var value_result = [_]f32{0.0};
+    try harness.download(i32, device_index, index_result[0..]);
+    try harness.download(f32, device_value, value_result[0..]);
+    try std.testing.expectEqual(@as(i32, @intCast(tie_low)), index_result[0]);
+    try std.testing.expectEqual(@as(f32, 4.5), value_result[0]);
+
+    // A unique maximum in the grid's last block, and a tie that does not
+    // involve the lowest block's first column: taken from the row itself.
+    values[tie_low] = 0.0;
+    values[tie_high] = 0.0;
+    values[count - 3] = 9.25;
+    values[stride * 1 + 11] = 2.0;
+    try harness.write(device_values, f32, values);
+    try launchArgmax(
+        &harness.kernels,
+        harness.stream.handle,
+        device_values,
+        device_index,
+        device_value,
+        count,
+        device_partials,
+    );
+    try harness.download(i32, device_index, index_result[0..]);
+    try harness.download(f32, device_value, value_result[0..]);
+    try std.testing.expectEqual(@as(i32, @intCast(count - 3)), index_result[0]);
+    try std.testing.expectEqual(@as(f32, 9.25), value_result[0]);
 
     try harness.reset();
 }
