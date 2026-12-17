@@ -43,6 +43,14 @@
 //   gemv_q8_rows_f32x (f32 x)     2,560 x 640     shared expert down
 //   gemv_q8_rows_f32x (f32 x)     2,560 x 6,144   attention o_proj
 //   gemv_q8_qsplit_f32x          12,288 x 2,560   attention q_proj
+//   gemv_q8_rows      (bf16 x)   248,320 x 2,560  rank 3's decode head
+//
+// The head is `gemv_q8_rows_f32` in the step - the same `gemv_q8_block` body
+// with the f32 store - and it is the largest shape of the family: 248,320 rows
+// (the model's whole vocabulary) x 2,560 is 715 MB a token, which is more than
+// the four GDN shapes together. It is the shape an unrolled unit loop could most
+// easily hurt, and it is not on rank 0, so nothing in the rank-0 audit covers
+// it.
 //
 // Every timed launch reads a **different weight copy**: the small matrices are
 // 1.6-3.7 MB against this card's 32 MiB L2, so a single copy would measure a
@@ -93,6 +101,7 @@ constexpr Case kCases[] = {
     {"q8_rows_f32x shared down", Kind::RowsF32x, 2560, 640, 0},
     {"q8_rows_f32x attn o_proj", Kind::RowsF32x, 2560, 6144, 0},
     {"q8_qsplit q_proj", Kind::QSplitF32x, 12288, 2560, 256},
+    {"q8_rows head (f32 st)", Kind::Rows, 248320, 2560, 0},
 };
 
 /// One weight matrix's copies, a float scale plane per copy and the outputs.
