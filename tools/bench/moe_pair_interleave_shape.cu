@@ -430,6 +430,29 @@ int main(int argc, char **argv) {
             kHidden, kIntermediate, kHidden, 0, entry.tiles, terms);
     };
 
+    // The down product's bytes: a store cache hint may change where the write
+    // lands, never what it contains. One pass over the route, then FNV-1a over
+    // the whole product plane.
+    {
+        for (int index = 0; index < entries; ++index) {
+            launchGather(index);
+            launchPair(index);
+            launchDown(index);
+        }
+        CHECK(cudaDeviceSynchronize());
+        const size_t product_words = static_cast<size_t>(max_rows) * kHidden;
+        std::vector<uint32_t> host_product(product_words);
+        CHECK(cudaMemcpy(host_product.data(), product,
+                         product_words * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (size_t index = 0; index < product_words; ++index) {
+            hash = (hash ^ host_product[index]) * 0x100000001b3ull;
+        }
+        std::printf("  product: %zu words, fnv %016llx\n", product_words,
+                    static_cast<unsigned long long>(hash));
+    }
+
     enum Arm { pair_raw, pair_only, down_only, gather_only, pair_hotdown,
                pair_down, full };
     const char *arm_names[] = {"pair_raw", "pair", "down", "gather",
