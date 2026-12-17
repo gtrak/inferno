@@ -22,6 +22,8 @@
 //! * `decode` — `--steps` sequence steps over the same prompt: a decode burst.
 //! * `moe` — one `LoadedModel::run_moe` for `--layer`.
 //! * `layer` — one `LoadedModel::run_layer_total` for `--layer`.
+//! * `stream` — a long prompt walked chunk by chunk with no per-chunk rank
+//!   join: the cross-chunk pipeline, measured per chunk.
 //!
 //! Each sample resets the model first, outside the timer, so a sample is one
 //! independent call rather than the continuation of the previous one.
@@ -145,6 +147,15 @@ enum Scenario {
     /// prompt of fourteen chunks is not - the two are not the same measurement
     /// and only one of them is what a long prefill costs.
     Curve,
+    /// **The streaming prefill**: the ids cycled to `--prompt-tokens` and walked
+    /// one plan chunk at a time **back to back**, with one thread per rank kept
+    /// alive across the whole prompt instead of four threads spawned and joined
+    /// per chunk. Every other multi-rank scenario joins the ranks at each chunk
+    /// boundary, which drains the layer split's conveyor and makes each chunk
+    /// pay the pipeline fill; this one is the same `forward_ids` calls without
+    /// that join, so the slices continue across chunk bounds and the steady
+    /// per-chunk wall is the slowest rank's own slices.
+    Stream,
 }
 
 impl Scenario {
@@ -156,6 +167,7 @@ impl Scenario {
             Scenario::Layer => "layer",
             Scenario::Copy => "copy",
             Scenario::Curve => "curve",
+            Scenario::Stream => "stream",
         }
     }
 }
@@ -210,9 +222,11 @@ struct Cli {
     /// trace's first sixteen.
     #[arg(long, value_delimiter = ',', value_name = "ID,ID,...")]
     ids: Vec<u32>,
-    /// Prompt length for `--scenario curve`: the measured ids are cycled to this
-    /// many tokens and walked one chunk at a time from an empty context, the
-    /// whole prompt timed chunk by chunk. Ignored by every other scenario.
+    /// Prompt length for `--scenario curve` and `--scenario stream`: the
+    /// measured ids are cycled to this many tokens and walked one chunk at a
+    /// time from an empty context, the whole prompt timed chunk by chunk. The
+    /// curve joins the ranks at each chunk boundary and the stream does not.
+    /// Ignored by every other scenario.
     #[arg(long, default_value_t = 0, value_name = "N")]
     prompt_tokens: u32,
     /// Tokens prefilled **untimed** before the timed `forward`, so the measured
@@ -290,6 +304,9 @@ fn run(cli: Cli) -> Result<u8, String> {
     }
     if cli.scenario == Scenario::Decode && cli.steps == 0 {
         return Err("--steps must be at least one for the decode scenario".to_owned());
+    }
+    if cli.scenario == Scenario::Stream && cli.prompt_tokens == 0 {
+        return Err("--scenario stream needs --prompt-tokens".to_owned());
     }
 
     // The panel follows the rank the scenario drives: rank r runs on CUDA
@@ -571,6 +588,26 @@ impl Counters {
         }
     }
 
+    /// Adds one chunk's forward counters into a prompt's sums (`sample_stream`):
+    /// the streaming scenario reports one row per chunk and the ledger's notes
+    /// want the prompt's per-token terms, so the slowest rank's chunks are summed
+    /// here and `notes` divides the sums by their own token count.
+    fn add_forward(&mut self, report: &inferno_host::load::ForwardReport) {
+        let chunk = Counters::from_forward(report);
+        self.tokens = self.tokens.saturating_add(chunk.tokens);
+        self.cold_fetches = self.cold_fetches.saturating_add(chunk.cold_fetches);
+        self.fetch_bytes = self.fetch_bytes.saturating_add(chunk.fetch_bytes);
+        self.fetch_ns = self.fetch_ns.saturating_add(chunk.fetch_ns);
+        self.assemble_ns = self.assemble_ns.saturating_add(chunk.assemble_ns);
+        self.span_ns = self.span_ns.saturating_add(chunk.span_ns);
+        self.exposed_ns = self.exposed_ns.saturating_add(chunk.exposed_ns);
+        self.overlapped_ns = self.overlapped_ns.saturating_add(chunk.overlapped_ns);
+        self.moe_ns = self.moe_ns.saturating_add(chunk.moe_ns);
+        self.elapsed_ns = self.elapsed_ns.saturating_add(chunk.elapsed_ns);
+        self.handoff_ns = self.handoff_ns.saturating_add(chunk.handoff_ns);
+        self.hop_wait_ns = self.hop_wait_ns.saturating_add(chunk.hop_wait_ns);
+    }
+
     fn from_step(report: &inferno_host::engine::loaded::StepReport) -> Counters {
         Counters {
             tokens: 1,
@@ -626,6 +663,19 @@ impl ThreadModel<'_> {
         self.model
             .forward_ids(ids)
             .unwrap_or_else(|error| panic!("rank {rank}: forward refused: {error}"))
+    }
+
+    /// One rank's `forward_ids` with its refusal returned rather than panicked:
+    /// the streaming scenario keeps the lent model alive across every chunk, so
+    /// it cannot consume it to report a failure. A method on the wrapper rather
+    /// than a field access on purpose - a closure that touches `lent.model`
+    /// captures the `&mut LoadedModel` alone, which is not `Send`, and the
+    /// thread spawn refuses to compile.
+    fn try_forward(&mut self, ids: &[u32]) -> Result<ForwardReport, String> {
+        let rank = self.rank;
+        self.model
+            .forward_ids(ids)
+            .map_err(|error| format!("rank {rank}: forward refused: {error}"))
     }
 
     /// One rank's share of a **four-rank decode burst**: open the rank's
@@ -747,11 +797,15 @@ impl CheckpointScenario {
         let per_unit_ms = match self.scenario {
             Scenario::Forward => 25.0_f64.max(1.2 * f64::from(self.past_tokens).max(1.0) / 20.0),
             Scenario::Decode => 250.0,
+            // A streamed prompt is `prompt_tokens` prefilled tokens, the same
+            // unit the forward scenario prices at 25 ms/token.
+            Scenario::Stream => 25.0,
             _ => 250.0,
         };
         let units = match self.scenario {
             Scenario::Forward => f64::from(self.ids.len() as u32),
             Scenario::Decode => f64::from(self.steps.max(1)),
+            Scenario::Stream => f64::from(self.prompt_tokens.max(1)),
             _ => f64::from(self.steps.max(1)),
         };
         let expected = 2_000.0_f64.max(per_unit_ms * units);
@@ -1005,6 +1059,227 @@ impl CheckpointScenario {
             SampleFacts {
                 tokens: u64::try_from(context).unwrap_or(u64::MAX),
                 engine_bytes: None,
+            },
+        );
+        Ok(elapsed)
+    }
+
+    /// **The streaming prefill**: the ids cycled to `--prompt-tokens`, walked
+    /// one plan chunk (`chunk_tokens_max`) at a time **back to back**, with one
+    /// thread per rank kept alive for the whole prompt.
+    ///
+    /// **What it is measured against.** `sample_curve` and `sample_four_ranks`
+    /// call `forward_four_ranks` once per chunk, and that function spawns four
+    /// rank threads, joins all four, and only then returns - so rank 0 cannot
+    /// start chunk `k + 1`'s first slice until rank 3 has finished chunk `k`'s
+    /// head and its argmax has been downloaded. Every chunk therefore refills a
+    /// four-stage conveyor from empty, and the wall at chunk 16,384 is
+    /// `Sigma/8 + 7/8 * max + ~29 ms` with the `7/8 * max` term exactly that
+    /// fill. No single-chunk scenario can see this: the barrier between chunks
+    /// is the whole difference between the 3,690 ms one chunk costs and the
+    /// ~2,760 ms the slowest rank's own slices cost.
+    ///
+    /// **What this scenario does instead.** Each rank's thread is spawned once,
+    /// released with the others on a barrier, and walks every chunk's
+    /// `forward_ids` call in order. The ranks never meet at a chunk boundary:
+    /// the only cross-rank edges are the hop ring's own gates, and the ring's
+    /// slot (`slice % depth`), its `slice`/`issued` counters, the gates'
+    /// publish/copied counts and this rank's `State.length` are all monotone for
+    /// the life of the process, so slices continue across chunk bounds exactly
+    /// as they do within a chunk. Each rank processes slices in absolute order,
+    /// so its KV cache, GDN recurrence, mRoPE rows and PLE n-gram history keep
+    /// their causal order; nothing in the ring is reset at a chunk boundary.
+    ///
+    /// **What it prints.** One `stream chunk=` line per chunk, whose `ms` is the
+    /// wall between consecutive `max over ranks` completion times (chunk 1's is
+    /// from the start gate to the slowest rank's chunk-1 completion, so it
+    /// carries the first chunk's fill). `stream steady:` is the mean of the
+    /// post-first chunks - the wall a long prompt pays per chunk once the
+    /// conveyor is full - and the harness's own t/s is the whole prompt's
+    /// average, which still includes the one-time fill. With
+    /// `INFERNO_FETCH_AUDIT` set, every chunk's per-rank reports are printed, so
+    /// a chunk's rank lines and the chunk's own line are the same forward.
+    ///
+    /// **What it does not do.** It is the existing `forward_ids` call on
+    /// persistent threads, not a new batched core ABI: the tail rank still
+    /// downloads its argmax once per chunk (`runForwardIds`), which is a per-rank
+    /// sync on rank 3 only and sits under its slack at this split, and the last
+    /// slice of a chunk still sets the hop prefetch bound `next_tokens` to zero
+    /// (the one thing in `exec.forward` that knows a chunk boundary), which
+    /// exposes one copy on a receiving rank per boundary. Neither changes the
+    /// steady wall while rank 0 is the bottleneck; a deferred readback and a
+    /// cross-chunk `next_tokens` are what a production streaming ABI owes.
+    fn sample_stream(&mut self, meter: &dyn SampleMeter) -> Result<Duration, String> {
+        assert!(self.prompt_tokens > 0, "the stream needs --prompt-tokens");
+        if self.models.is_empty() {
+            return Err("prepare was not called".to_owned());
+        }
+        let prompt = Self::cycled_prefix(self.prompt_tokens, &self.ids)?;
+        for model in self.models.iter_mut() {
+            model
+                .reset()
+                .map_err(|error| format!("the reset failed: {error}"))?;
+        }
+        let chunk = usize::try_from(
+            self.models[0]
+                .prefill_limits()
+                .map_err(|error| format!("the prefill limits are unavailable: {error}"))?
+                .chunk_tokens_max,
+        )
+        .map_err(|_| "the plan's chunk does not fit a usize".to_owned())?;
+        if chunk == 0 {
+            return Err("the plan's chunk is zero".to_owned());
+        }
+        let parts: Vec<&[u32]> = prompt.chunks(chunk).collect();
+        assert!(!parts.is_empty(), "the stream needs at least one chunk");
+        let chunks = parts.len();
+        let parties = self.models.len();
+        // The ranks are released together, and the timer starts immediately
+        // before the release, so chunk 1's wall carries the spawn the same way
+        // `forward_four_ranks`'s wall does.
+        let gate = Arc::new(std::sync::Barrier::new(parties));
+        let start = meter.begin();
+        let started = Instant::now();
+        let joined: Result<Vec<(u32, Vec<ForwardReport>, Vec<u64>)>, String> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .models
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(rank, model)| {
+                        let mut lent = ThreadModel { model, rank };
+                        let gate = Arc::clone(&gate);
+                        let parts = &parts;
+                        scope.spawn(
+                            move || -> Result<(u32, Vec<ForwardReport>, Vec<u64>), String> {
+                                gate.wait();
+                                let mut reports = Vec::with_capacity(parts.len());
+                                let mut done = Vec::with_capacity(parts.len());
+                                for (index, part) in parts.iter().enumerate() {
+                                    let report = lent.try_forward(part).map_err(|error| {
+                                        format!("{error} (chunk {})", index + 1)
+                                    })?;
+                                    done.push(started.elapsed().as_nanos() as u64);
+                                    reports.push(report);
+                                }
+                                Ok((rank as u32, reports, done))
+                            },
+                        )
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(parties);
+                for handle in handles {
+                    match handle.join() {
+                        Ok(result) => out.push(result?),
+                        Err(_) => return Err("a rank thread panicked".to_owned()),
+                    }
+                }
+                Ok(out)
+            });
+        let elapsed = started.elapsed();
+        let ranks = joined?;
+        // Every rank's every chunk is checked before anything is printed, so a
+        // non-finite chunk is a failed run and not a table with a row missing.
+        for (rank, reports, done) in &ranks {
+            assert_eq!(reports.len(), chunks, "rank {rank}: report count");
+            assert_eq!(done.len(), chunks, "rank {rank}: completion count");
+            for (index, (report, part)) in reports.iter().zip(parts.iter()).enumerate() {
+                if report.all_finite != 1 {
+                    return Err(format!(
+                        "rank {rank}: chunk {} was not finite (layer mask {:#x})",
+                        index + 1,
+                        report.layer_finite
+                    ));
+                }
+                if report.tokens != part.len() as u32 {
+                    return Err(format!(
+                        "rank {rank}: chunk {} reported {} tokens for {} ids",
+                        index + 1,
+                        report.tokens,
+                        part.len()
+                    ));
+                }
+            }
+        }
+        // The per-chunk wall: consecutive peaks of the ranks' completion times.
+        // A chunk is finished when its last stage is, and subtracting the peaks
+        // cancels the constant skew the stages hold in steady state.
+        let peaks: Vec<u64> = (0..chunks)
+            .map(|index| {
+                ranks
+                    .iter()
+                    .map(|(_, _, done)| done[index])
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        let millis = |nanos: u64| nanos as f64 / 1e6;
+        let mut context: usize = 0;
+        let mut steady_ns: u64 = 0;
+        for (index, peak) in peaks.iter().enumerate() {
+            let previous = if index == 0 { 0 } else { peaks[index - 1] };
+            let wall = peak.saturating_sub(previous);
+            context += parts[index].len();
+            println!(
+                "stream chunk={} context={context} tokens={} ms={:.3} t_s={:.0}",
+                index + 1,
+                parts[index].len(),
+                millis(wall),
+                parts[index].len() as f64 * 1e3 / millis(wall),
+            );
+            if index > 0 {
+                steady_ns = steady_ns.saturating_add(wall);
+            }
+            if Self::fetch_audit_asked() {
+                eprintln!(
+                    "perfbench: stream chunk={} context={context} ranks:",
+                    index + 1
+                );
+                let reports: Vec<(u32, ForwardReport)> = ranks
+                    .iter()
+                    .map(|(rank, reports, _)| (*rank, reports[index]))
+                    .collect();
+                Self::print_rank_reports(&reports);
+            }
+        }
+        if chunks > 1 {
+            let steady = millis(steady_ns / (chunks - 1) as u64);
+            println!(
+                "stream steady: chunks={} ms_per_chunk={steady:.3} t_s={:.0}",
+                chunks - 1,
+                chunk as f64 * 1e3 / steady,
+            );
+        }
+        // The ledger's counters are the slowest rank's, summed over the prompt:
+        // the same rank the single-chunk scenarios report, taken as the one with
+        // the largest summed forward elapsed - the stage the pipeline is paced
+        // by. `notes` divides every field by the sum's token count.
+        let slowest = ranks
+            .iter()
+            .map(|(rank, reports, _)| {
+                let summed: u64 = reports.iter().map(|report| report.elapsed_ns).sum();
+                (*rank, summed, reports)
+            })
+            .max_by_key(|(_, summed, _)| *summed)
+            .ok_or_else(|| "no rank ran".to_owned())?;
+        let mut counters = Counters::default();
+        for report in slowest.2 {
+            counters.add_forward(report);
+        }
+        assert_eq!(
+            counters.tokens as usize, context,
+            "the stream's own token count"
+        );
+        let engine_bytes = self
+            .slab_bytes
+            .map(|bytes| u64::from(counters.cold_fetches).saturating_mul(bytes));
+        self.counters.push(counters);
+        meter.end(
+            start,
+            elapsed,
+            SampleFacts {
+                tokens: u64::try_from(context).unwrap_or(u64::MAX),
+                engine_bytes,
             },
         );
         Ok(elapsed)
@@ -1340,6 +1615,7 @@ impl SampleSource for CheckpointScenario {
             assert!(
                 self.scenario == Scenario::Forward
                     || self.scenario == Scenario::Curve
+                    || self.scenario == Scenario::Stream
                     || self.scenario == Scenario::Decode,
                 "--dense-mode tp4/layer-split times a forward or a decode burst; the other \
                  scenarios are one rank's"
@@ -1424,6 +1700,9 @@ impl SampleSource for CheckpointScenario {
         if self.scenario == Scenario::Curve {
             return self.sample_curve(meter);
         }
+        if self.scenario == Scenario::Stream {
+            return self.sample_stream(meter);
+        }
         if self.models.len() > 1 {
             return if self.scenario == Scenario::Decode {
                 self.sample_four_ranks_decode(meter)
@@ -1488,6 +1767,11 @@ impl SampleSource for CheckpointScenario {
                 // per-chunk table; a curve that reached here would be a curve
                 // with no chunks.
                 return Err("the curve scenario does not drive this path".to_owned());
+            }
+            Scenario::Stream => {
+                // The stream returns above, on its own path, and prints its own
+                // per-chunk table.
+                return Err("the stream scenario does not drive this path".to_owned());
             }
             Scenario::Copy => {
                 // The copy scenario returned above; reaching here would mean it
