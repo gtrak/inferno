@@ -4194,16 +4194,8 @@ pub const Model = struct {
         } else {
             assert(self.probe == null);
         }
-        try self.moeBlock(index, tokens);
-        // The MoE block's output is whole on every rank (router, shared expert
-        // and routed experts are all computed in full), so this injection is
-        // not column-sliced. The block before it follows its bound `out_proj`
-        // view: a quarter of the hidden rows under TP, whose other columns
-        // arrive with the peer gather the loaded path does not wire, or the
-        // whole stream in replica mode.
-        //
-        // This is the layer's last launch, so the finiteness reduction the walk
-        // used to run after it rides along when `record_finite` asks.
+        // The layer's last write is its MoE residual injection, which is also
+        // where the walk's finiteness reduction rides when `record_finite` asks.
         const finite: ?glue.FinitenessRecord = if (record_finite) blk: {
             assert(self.check_layers);
             assert(self.finite_mask.bytes >= @sizeOf(u64));
@@ -4212,7 +4204,27 @@ pub const Model = struct {
                 .layer = index,
             };
         } else null;
-        try self.inject(index, .mlp, tokens, finite);
+        // `moeInjectionRidesInCombine` is the one predicate on both sides: the
+        // combine this walk launches writes the residual injection when it
+        // holds, and the injection launch below is skipped.
+        const moe_injection = self.moeInjection(finite);
+        assert((moe_injection == null) == !self.moeInjectionRidesInCombine());
+        try self.moeBlock(index, tokens, moe_injection);
+        // The MoE block's output is whole on every rank (router, shared expert
+        // and routed experts are all computed in full), so this injection is
+        // not column-sliced. The block before it follows its bound `out_proj`
+        // view: a quarter of the hidden rows under TP, whose other columns
+        // arrive with the peer gather the loaded path does not wire, or the
+        // whole stream in replica mode.
+        if (moe_injection == null) {
+            assert(finite == null or self.check_layers);
+            try self.inject(index, .mlp, tokens, finite);
+        } else {
+            const record = moe_injection.?;
+            assert((record.finite != null) == (finite != null));
+            assert(record.finite == null or
+                record.finite.?.layer == finite.?.layer);
+        }
         if (gap) {
             const waited = self.host_gap.route_ns - route_before;
             const elapsed = self.host_gap.now() - layer_start;
@@ -4765,6 +4777,46 @@ pub const Model = struct {
         first_row: u32,
         rows: u32,
     };
+
+    /// Whether the MoE block's combine writes the layer's residual injection
+    /// itself (`model_moe_combine`'s tail) instead of the walk launching
+    /// `model_inject` after it.
+    ///
+    /// One predicate for the two places that must agree: `moeBlock`, which
+    /// hands `moeInjection` to the combine, and `forwardLayer`, which then
+    /// launches no `.mlp` injection. It holds for the loaded model's walk: the
+    /// combine writes the whole hidden row into `stream_out` and the residual is
+    /// the whole stream on every rank (the MoE block is whole by construction -
+    /// router, shared expert and routed experts all run in full). The fixture's
+    /// combine is the same kernel with no injection asked for, and a phase
+    /// harness runs `runLoadedMoe` and `runLoadedInject` as two separate steps,
+    /// which is why `runLoadedMoe` passes no record.
+    fn moeInjectionRidesInCombine(self: *const Model) bool {
+        return switch (self.weights) {
+            .loaded => true,
+            .fixture => false,
+        };
+    }
+
+    /// The residual injection record the MoE block's combine writes, or null
+    /// when the walk owes `model_inject`.
+    fn moeInjection(
+        self: *Model,
+        finite: ?glue.FinitenessRecord,
+    ) ?glue.InjectionRecord {
+        if (!self.moeInjectionRidesInCombine()) {
+            return null;
+        } else {
+            assert(self.moeInjectionRidesInCombine());
+        }
+        assert(self.state.injection.bytes >= @as(u64, self.config.hc_count) * 4);
+        return .{
+            .weights = self.state.injection.pointer,
+            .hyper = self.state.hyper.pointer,
+            .streams = self.config.hc_count,
+            .finite = finite,
+        };
+    }
 
     /// The final mixer before `lm_head`: no injection weights. It is the
     /// model's, not a layer's, so it has its own three bound views rather than
@@ -6075,6 +6127,7 @@ pub const Model = struct {
         tokens: u32,
         top_k: u32,
         out: *const cuda_context.DeviceBuffer,
+        injection: ?glue.InjectionRecord,
     ) !void {
         assert(tokens > 0);
         self.cost_family.setPhase(.routed_experts);
@@ -6105,6 +6158,7 @@ pub const Model = struct {
             tokens,
             self.config.hidden_size,
             top_k,
+            injection,
         );
     }
 
@@ -6114,7 +6168,7 @@ pub const Model = struct {
 
         try self.loadedRouter(layer, tokens);
         try self.loadedSharedExpert(layer, tokens);
-        try self.combineLoaded(layer, tokens, 0, &self.state.moe_shared_gated);
+        try self.combineLoaded(layer, tokens, 0, &self.state.moe_shared_gated, null);
     }
 
     /// The **whole** routed MoE block over a loaded layer: router logits and
@@ -6139,7 +6193,7 @@ pub const Model = struct {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
         const layer = loaded.layer(index) orelse return error.LayerNotBound;
-        try self.moeBlockRouted(layer, tokens, provider);
+        try self.moeBlockRouted(layer, tokens, provider, null);
     }
 
     /// The routed MoE block's one implementation: router, shared expert,
@@ -6159,6 +6213,7 @@ pub const Model = struct {
         layer: LoadedLayer,
         tokens: u32,
         provider: ExpertProvider,
+        injection: ?glue.InjectionRecord,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
@@ -6302,7 +6357,7 @@ pub const Model = struct {
         } else {
             assert(shard == null);
         }
-        try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
+        try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out, injection);
         if (gap) {
             self.host_gap.lap(&self.host_gap.combine_ns);
             self.host_gap.moe_ns += self.host_gap.last_ns - self.host_gap.mark_ns;
@@ -10411,7 +10466,12 @@ pub const Model = struct {
     }
 
     /// The routed MoE block over `stream_in`, writing `stream_out`.
-    fn moeBlock(self: *Model, index: u32, tokens: u32) !void {
+    fn moeBlock(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        injection: ?glue.InjectionRecord,
+    ) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
         self.cost_family.setPhase(.router);
@@ -10424,7 +10484,7 @@ pub const Model = struct {
                     return error.LayerNotBound;
                 const provider = self.expert_provider orelse
                     return error.ExpertTierNotWired;
-                try self.moeBlockRouted(layer, tokens, provider);
+                try self.moeBlockRouted(layer, tokens, provider, injection);
                 const lap = timer.lap();
                 self.timings.moe_ns += lap;
                 if (self.cost.enabled) self.cost.moe_ns[index] += lap;
@@ -10503,6 +10563,7 @@ pub const Model = struct {
             tokens,
             self.config.hidden_size,
             self.config.num_experts_per_tok,
+            null,
         );
         const lap = timer.lap();
         self.timings.moe_ns += lap;

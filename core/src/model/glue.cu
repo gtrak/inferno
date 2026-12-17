@@ -588,6 +588,15 @@ model_gdn_decode_prologue(const __nv_bfloat16 *__restrict__ conv_in,
 // L2, the reduction is the same left-to-right warp-then-block one, and so every
 // stripe computes the same bits - which is why the split changes no output
 // word.
+//
+// **The layer's residual injection rides in this launch** when `injection` is
+// not null: the column this thread already holds is the column `model_inject`
+// would have read back out of `out`, so the hyper-connection update
+// (`hyper += out * weight`, one term a stream) is its tail and the walk launches
+// no second kernel for the MoE block. `mask`/`layer` are `model_inject`'s
+// finiteness tail, with the same per-value test; every stripe block covers a
+// disjoint set of columns, so the reduction sees each residual value once.
+//
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_moe_combine(const float *__restrict__ expert_out,
                   const uint32_t *__restrict__ indices,
@@ -595,8 +604,12 @@ model_moe_combine(const float *__restrict__ expert_out,
                   const float *__restrict__ shared_out,
                   const float *__restrict__ gate_logit,
                   const float *__restrict__ x, float *__restrict__ out,
-                  int tokens, int hidden, int top_k) {
+                  int tokens, int hidden, int top_k,
+                  const float *__restrict__ injection,
+                  float *__restrict__ residual, int streams,
+                  unsigned long long *__restrict__ mask, int layer) {
     __shared__ float partial[glue_threads / glue_warp];
+    __shared__ int bad_blocks[glue_threads / glue_warp];
     __shared__ float gate;
     const int token = static_cast<int>(blockIdx.x);
     const int stripe = static_cast<int>(blockIdx.y);
@@ -627,6 +640,7 @@ model_moe_combine(const float *__restrict__ expert_out,
 
     const int column_stride = glue_threads * static_cast<int>(gridDim.y);
     float *destination = out + static_cast<long long>(token) * hidden;
+    int bad = 0;
     for (int column = tid + stripe * glue_threads; column < hidden;
          column += column_stride) {
         float total = 0.0f;
@@ -638,10 +652,29 @@ model_moe_combine(const float *__restrict__ expert_out,
             total += expert_out[(static_cast<long long>(expert) * tokens +
                                  token) * hidden + column] * weight;
         }
-        destination[column] =
+        const float value =
             total + gate * shared_out[static_cast<long long>(token) * hidden +
                                       column];
+        destination[column] = value;
+        if (injection == nullptr) {
+            continue;
+        }
+        // The hyper-connection residual update of this column: the expression
+        // `model_inject` writes, in the thread that owns the column.
+        const long long base = static_cast<long long>(token) * streams * hidden +
+                               column;
+        for (int stream = 0; stream < streams; ++stream) {
+            const long long index = base + static_cast<long long>(stream) * hidden;
+            const float weight =
+                injection[static_cast<long long>(token) * streams + stream];
+            residual[index] += value * weight;
+            bad |= !isfinite(residual[index]);
+        }
     }
+    if (injection == nullptr or mask == nullptr) {
+        return;
+    }
+    glue_clear_finite_bit(bad, bad_blocks, mask, layer);
 }
 
 // --- the four-rank dense collectives (TP4 dense) -----------------------------

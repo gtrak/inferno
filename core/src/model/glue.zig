@@ -685,8 +685,39 @@ pub fn moeCombineStripes(tokens: u32, hidden: u32) u32 {
 /// block.
 const combine_block_target: u32 = 32;
 
+/// The hyper-connection residual update a block's own product can write itself.
+///
+/// A block's output row is produced one thread a column (the MoE combine, the
+/// attention gate) or one lane a column (the hyper mix's norm), and
+/// `model_inject`'s whole body is `hyper[s][column] += out[column] * weight[s]`
+/// - per column, per stream, with no reduction across columns. Handing the
+/// record to the launch that already holds the column deletes that launch; the
+/// expression, the stream order and the finiteness test are `model_inject`'s
+/// own, so the residual it leaves is bit-identical.
+///
+/// `finite` is the layer's finiteness reduction, for a record that is the
+/// layer's last write (`model_inject`'s `mask`/`layer`).
+pub const InjectionRecord = struct {
+    /// The per-stream weights a hyper mix's `down` phase wrote
+    /// (`state.injection`).
+    weights: cuda_driver.DevicePtr,
+    /// The residual streams the update lands in (`state.hyper`).
+    hyper: cuda_driver.DevicePtr,
+    streams: u32,
+    finite: ?FinitenessRecord = null,
+
+    pub fn check(self: InjectionRecord) void {
+        assert(self.weights != 0);
+        assert(self.hyper != 0);
+        assert(self.streams > 0);
+        if (self.finite) |record| record.check();
+    }
+};
+
 /// Launches `model_moe_combine`: `tokens` blocks on `x`, and the column
-/// stripes `moeCombineStripes` picks on `y`.
+/// stripes `moeCombineStripes` picks on `y`. `inject` makes the launch write
+/// the layer's residual injection as its tail (`glue.cu`'s
+/// `model_moe_combine`), and null leaves the residual to `model_inject`.
 pub fn launchMoeCombine(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -700,6 +731,7 @@ pub fn launchMoeCombine(
     tokens: u32,
     hidden: u32,
     top_k: u32,
+    inject: ?InjectionRecord,
 ) KernelError!void {
     assert(tokens > 0);
     assert(hidden > 0);
@@ -718,6 +750,7 @@ pub fn launchMoeCombine(
         hidden,
         top_k,
         moeCombineStripes(tokens, hidden),
+        inject,
     );
 }
 
@@ -738,6 +771,7 @@ fn launchMoeCombineStriped(
     hidden: u32,
     top_k: u32,
     stripes: u32,
+    inject: ?InjectionRecord,
 ) KernelError!void {
     assert(expert_out != 0);
     assert(indices != 0);
@@ -764,11 +798,31 @@ fn launchMoeCombineStriped(
     var token_count: i32 = @intCast(tokens);
     var width: i32 = @intCast(hidden);
     var top: i32 = @intCast(top_k);
+    var injection: cuda_driver.DevicePtr = 0;
+    var residual: cuda_driver.DevicePtr = 0;
+    var stream_count: i32 = 0;
+    var mask: cuda_driver.DevicePtr = 0;
+    var layer: i32 = 0;
+    if (inject) |record| {
+        record.check();
+        injection = record.weights;
+        residual = record.hyper;
+        stream_count = @intCast(record.streams);
+        if (record.finite) |finite| {
+            mask = finite.mask;
+            layer = @intCast(finite.layer);
+        } else {
+            assert(mask == 0);
+        }
+    } else {
+        assert(stream_count == 0);
+    }
     const arguments = [_]?*anyopaque{
-        @ptrCast(&experts),     @ptrCast(&slots),       @ptrCast(&weights),
-        @ptrCast(&shared),      @ptrCast(&logit),       @ptrCast(&input),
-        @ptrCast(&destination), @ptrCast(&token_count), @ptrCast(&width),
-        @ptrCast(&top),
+        @ptrCast(&experts),      @ptrCast(&slots),       @ptrCast(&weights),
+        @ptrCast(&shared),       @ptrCast(&logit),       @ptrCast(&input),
+        @ptrCast(&destination),  @ptrCast(&token_count), @ptrCast(&width),
+        @ptrCast(&top),          @ptrCast(&injection),   @ptrCast(&residual),
+        @ptrCast(&stream_count), @ptrCast(&mask),        @ptrCast(&layer),
     };
     try kernels.moe_combine.launch(
         .{ tokens, stripes, 1 },
@@ -1866,6 +1920,7 @@ test "the MoE combine matches the reference expression" {
         tokens,
         hidden,
         top_k,
+        null,
     );
     var combined: [tokens * hidden]f32 = undefined;
     try downloadF32(&gpu, &out_device, &combined);
@@ -1910,6 +1965,7 @@ test "the MoE combine matches the reference expression" {
         tokens,
         hidden,
         0,
+        null,
     );
     try downloadF32(&gpu, &out_device, &combined);
     for (0..tokens) |t| {
@@ -1997,6 +2053,7 @@ test "the striped MoE combine is word-identical to the one-block form" {
         hidden,
         top_k,
         1,
+        null,
     );
     try launchMoeCombineStriped(
         &gpu.kernels,
@@ -2012,6 +2069,7 @@ test "the striped MoE combine is word-identical to the one-block form" {
         hidden,
         top_k,
         moeCombineStripes(tokens, hidden),
+        null,
     );
     const single = try allocator.alloc(f32, tokens * hidden);
     defer allocator.free(single);
@@ -2032,6 +2090,175 @@ test "the striped MoE combine is word-identical to the one-block form" {
     ));
     for (single, striped) |before, after| {
         try std.testing.expectEqual(before, after);
+    }
+}
+
+test "the combine's injection tail is the model_inject launch in the same kernel" {
+    assert(glue_threads == 256);
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9005 };
+
+    // Two tokens of 512 columns over two column stripes, four residual streams:
+    // the shape that exercises the stripe loop, the token loop and the stream
+    // loop of the fold at once.
+    const tokens: u32 = 2;
+    const hidden: u32 = 512;
+    const experts: u32 = 6;
+    const top_k: u32 = 3;
+    const streams: u32 = 4;
+    const scope: u64 = 0b1111;
+    const layer: u32 = 3;
+    try std.testing.expectEqual(@as(u32, 2), moeCombineStripes(tokens, hidden));
+
+    var expert_out: [experts * tokens * hidden]f32 = undefined;
+    var shared: [tokens * hidden]f32 = undefined;
+    var x: [tokens * hidden]f32 = undefined;
+    var gate_logit: [hidden]f32 = undefined;
+    var weights: [tokens * top_k]f32 = undefined;
+    var injection_values: [tokens * streams]f32 = undefined;
+    for (&expert_out) |*value| value.* = generator.signed();
+    for (&shared, &x) |*shared_value, *input| {
+        shared_value.* = generator.signed();
+        input.* = generator.signed();
+    }
+    for (&gate_logit) |*value| value.* = generator.signed();
+    for (&weights) |*value| value.* = generator.signed() * 0.2;
+    for (&injection_values) |*value| value.* = generator.signed();
+    var indices: [tokens * top_k]u32 = undefined;
+    for (&indices, 0..) |*value, index| value.* = @intCast((index * 5) % experts);
+
+    const expert_device = try uploadF32(&gpu, &expert_out);
+    const x_device = try uploadF32(&gpu, &x);
+    const logit_device = try uploadF32(&gpu, &gate_logit);
+    const index_device = try gpu.upload(std.mem.sliceAsBytes(&indices));
+    const weight_device = try uploadF32(&gpu, &weights);
+    const injection_device = try uploadF32(&gpu, &injection_values);
+
+    // Case 0 is finite everywhere; case 1's third shared value is a NaN, so the
+    // block output and every residual the injection lands in are non-finite.
+    for (0..2) |case| {
+        var shared_values = shared;
+        if (case == 1) shared_values[3] = std.math.nan(f32);
+        const shared_device = try uploadF32(&gpu, &shared_values);
+        var hyper_before: [tokens * streams * hidden]f32 = undefined;
+        for (&hyper_before) |*value| value.* = generator.signed();
+
+        // The two launches: the combine, then `model_inject` over its output.
+        const scan_out = try gpu.allocate(tokens * hidden * 4);
+        const scan_hyper = try uploadF32(&gpu, &hyper_before);
+        try launchMoeCombine(
+            &gpu.kernels,
+            gpu.stream.handle,
+            expert_device.pointer,
+            index_device.pointer,
+            weight_device.pointer,
+            shared_device.pointer,
+            logit_device.pointer,
+            x_device.pointer,
+            scan_out.pointer,
+            tokens,
+            hidden,
+            top_k,
+            null,
+        );
+        try launchInject(
+            &gpu.kernels,
+            gpu.stream.handle,
+            scan_out.pointer,
+            injection_device.pointer,
+            scan_hyper.pointer,
+            tokens,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+        var scan_mask_before: u64 = scope;
+        const scan_mask = try gpu.upload(std.mem.asBytes(&scan_mask_before));
+        try launchRecordFinite(
+            &gpu.kernels,
+            gpu.stream.handle,
+            scan_hyper.pointer,
+            tokens * streams * hidden,
+            scan_mask.pointer,
+            layer,
+        );
+
+        // The one launch: the combine with the injection and the reduction as
+        // its tail.
+        const fused_out = try gpu.allocate(tokens * hidden * 4);
+        const fused_hyper = try uploadF32(&gpu, &hyper_before);
+        var fused_mask_before: u64 = scope;
+        const fused_mask = try gpu.upload(std.mem.asBytes(&fused_mask_before));
+        try launchMoeCombine(
+            &gpu.kernels,
+            gpu.stream.handle,
+            expert_device.pointer,
+            index_device.pointer,
+            weight_device.pointer,
+            shared_device.pointer,
+            logit_device.pointer,
+            x_device.pointer,
+            fused_out.pointer,
+            tokens,
+            hidden,
+            top_k,
+            .{
+                .weights = injection_device.pointer,
+                .hyper = fused_hyper.pointer,
+                .streams = streams,
+                .finite = .{ .mask = fused_mask.pointer, .layer = layer },
+            },
+        );
+
+        const scan_row = try std.testing.allocator.alloc(f32, tokens * hidden);
+        defer std.testing.allocator.free(scan_row);
+        const fused_row = try std.testing.allocator.alloc(f32, tokens * hidden);
+        defer std.testing.allocator.free(fused_row);
+        try downloadF32(&gpu, &scan_out, scan_row);
+        try downloadF32(&gpu, &fused_out, fused_row);
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(scan_row),
+            std.mem.sliceAsBytes(fused_row),
+        );
+        const scan_values = try std.testing.allocator.alloc(f32, hyper_before.len);
+        defer std.testing.allocator.free(scan_values);
+        const fused_values = try std.testing.allocator.alloc(f32, hyper_before.len);
+        defer std.testing.allocator.free(fused_values);
+        try downloadF32(&gpu, &scan_hyper, scan_values);
+        try downloadF32(&gpu, &fused_hyper, fused_values);
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(scan_values),
+            std.mem.sliceAsBytes(fused_values),
+        );
+        var expected_mask: u64 = 0;
+        var got_mask: u64 = 0;
+        try gpu.download(&scan_mask, std.mem.asBytes(&expected_mask));
+        try gpu.download(&fused_mask, std.mem.asBytes(&got_mask));
+        try std.testing.expectEqual(expected_mask, got_mask);
+        // The cases must not be vacuous: the clean one leaves the residual
+        // finite and the poisoned one clears the layer's bit.
+        if (case == 0) {
+            try std.testing.expectEqual(scope, got_mask);
+            for (fused_values) |value| {
+                try std.testing.expect(std.math.isFinite(value));
+            }
+        } else {
+            try std.testing.expectEqual(
+                scope & ~(@as(u64, 1) << layer),
+                got_mask,
+            );
+        }
+        // And the injection must have moved the residual, not been skipped.
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(&hyper_before),
+            std.mem.sliceAsBytes(scan_values),
+        ));
     }
 }
 
