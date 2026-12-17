@@ -79,6 +79,13 @@ tree: 21.3 ms/token at the tail rank, 0.0 cold fetches/token, 0.00 ms/token
 exposed** — and all four prompts agree (A 21.30, B 21.23, C 21.28, D 21.23).
 The spec's 22.79 ms/token is a different tree; this lane's control is the 21.3.
 
+**The shipped decode path is unchanged with the instrument compiled in and off**
+(`INFERNO_DECODE_IDS=1` on the same arm): the 64-step argmax is
+`279,2614,10895,11,321,3019,25522,1518,4237,866,1970,25,248046,198,248045,846,248046,198,248045,...`
+— the sequence `k1-routed-expert-gemv-2026-12-17.md` §4 and
+`k2-dense-q8-gemv-2026-12-17.md` §4 recorded, including the 3-token repetition loop
+from position 15.
+
 **Determinism.** Across the 7 passes 3,038 of 3,072 routes are bit-identical; the
 only position that differs is the **last step of the burst** (`pos=79`), the
 recorded 65th-id alternation that nobody consumes (`k2-dense-q8-gemv-2026-12-17.md`
