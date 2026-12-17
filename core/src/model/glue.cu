@@ -458,6 +458,20 @@ model_gdn_decode_prologue(const __nv_bfloat16 *__restrict__ conv_in,
 // `expert_out` is `[experts][tokens][hidden]`; the routed sum is taken in the
 // router's slot order. The shared expert is gated by
 // `sigmoid(dot(x, gate_logit))`, as `ref/moe.zig` describes.
+//
+// **`blockIdx.y` is a column stripe, not a second token.** One block per token
+// is what a prefill chunk wants - 512 tokens already fill the card - and it is
+// what a decode token must not have: one block of 256 threads for 2,560 columns
+// measured 11.0 us a launch and 13 GB/s of the 102 KB it reads (audit, rank 0,
+// one 1-token forward), because a single block on one SM has neither the warps
+// nor the issue slots to hide ten scattered expert-row reads. The grid's
+// columns are therefore `tokens x stripes`, and a block walks every
+// `glue_threads * gridDim.y`-th column.
+//
+// The gate dot is the whole row's on every stripe block: it is 20 KB that hits
+// L2, the reduction is the same left-to-right warp-then-block one, and so every
+// stripe computes the same bits - which is why the split changes no output
+// word.
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_moe_combine(const float *__restrict__ expert_out,
                   const uint32_t *__restrict__ indices,
@@ -469,6 +483,7 @@ model_moe_combine(const float *__restrict__ expert_out,
     __shared__ float partial[glue_threads / glue_warp];
     __shared__ float gate;
     const int token = static_cast<int>(blockIdx.x);
+    const int stripe = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
     if (token >= tokens) {
         return;
@@ -494,8 +509,10 @@ model_moe_combine(const float *__restrict__ expert_out,
     }
     __syncthreads();
 
+    const int column_stride = glue_threads * static_cast<int>(gridDim.y);
     float *destination = out + static_cast<long long>(token) * hidden;
-    for (int column = tid; column < hidden; column += glue_threads) {
+    for (int column = tid + stripe * glue_threads; column < hidden;
+         column += column_stride) {
         float total = 0.0f;
         for (int slot = 0; slot < top_k; ++slot) {
             const int expert = static_cast<int>(

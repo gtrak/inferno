@@ -79,6 +79,32 @@ comptime {
     assert(@alignOf(F32Group) == 8);
 }
 
+/// One group of the **fused gate/up** decode GEMV (`GemvF32GroupPair` in
+/// `kernels/gemv.cu`): both matrices of one expert against one activation row,
+/// writing the exact path's `silu(gate) * up` straight into the destination
+/// row. It carries the same operands `F32Group` does, twice, and no arithmetic
+/// of its own - which is what makes the fused launch bit-identical to the two
+/// grouped launches plus `moe_silu_mul`.
+pub const F32GroupPair = extern struct {
+    w_packed_gate: u64,
+    w_scales_gate: u64,
+    w_packed_up: u64,
+    w_scales_up: u64,
+    x: u64,
+    y: u64,
+    gate_scale_2: f32,
+    up_scale_2: f32,
+};
+
+/// Bytes one `F32GroupPair` record occupies; `kernels/gemv.cu` static-asserts
+/// the same number against its own struct.
+pub const f32_group_pair_bytes: u64 = 56;
+
+comptime {
+    assert(@sizeOf(F32GroupPair) == f32_group_pair_bytes);
+    assert(@alignOf(F32GroupPair) == 8);
+}
+
 /// Activation rows one pass of the token-tiled forms accumulates at once
 /// (`gemv_tile_tokens` in `kernels/gemv.cu`). Those kernels put the weight rows
 /// on the grid and the token in the inner loop, so each decoded weight is used
@@ -332,6 +358,7 @@ pub const Kernels = struct {
     nvfp4_f32_split_rows: kernel.Function,
     nvfp4_f32_split_rows_tiled: kernel.Function,
     nvfp4_f32_split_grouped: kernel.Function,
+    nvfp4_f32_split_grouped_gate_up: kernel.Function,
     fp8_blockwise: kernel.Function,
     fp8_rows: kernel.Function,
     fp8_rows_f32: kernel.Function,
@@ -402,6 +429,7 @@ pub const Kernels = struct {
             .nvfp4_f32_split_rows = try module.function("gemv_nvfp4_f32_split_rows"),
             .nvfp4_f32_split_rows_tiled = try module.function("gemv_nvfp4_f32_split_rows_tiled"),
             .nvfp4_f32_split_grouped = try module.function("gemv_nvfp4_f32_split_grouped"),
+            .nvfp4_f32_split_grouped_gate_up = try module.function("gemv_nvfp4_f32_split_grouped_gate_up"),
             .fp8_blockwise = try module.function("gemv_fp8_blockwise_bf16"),
             .fp8_rows = try module.function("gemv_fp8_rows"),
             .fp8_rows_f32 = try module.function("gemv_fp8_rows_f32"),
@@ -852,6 +880,59 @@ pub fn launchGemvNvfp4F32SplitGrouped(
     assert(parameters.len == 3);
 
     try kernels.nvfp4_f32_split_grouped.launch(
+        .{ gridRows(n, rows_per_block), group_count, 1 },
+        .{ block_threads, 1, 1 },
+        nvfp4StageBytes(k),
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_nvfp4_f32_split_grouped_gate_up`: **one launch for
+/// `group_count` experts' gate and up projections and the `silu(gate) * up`
+/// that follows them**, which the routed decode otherwise runs as a grouped
+/// gate launch, a grouped up launch and a `moe_silu_mul`.
+///
+/// The record is a `F32GroupPair` per expert, so what the caller owns is the
+/// same list of addresses twice over; `groups` must stay valid for the whole
+/// launch. The grid, the block and the dynamic shared-memory stage are
+/// `launchGemvNvfp4F32SplitGrouped`'s, over the same `n` (one matrix's output
+/// rows) and `k`.
+///
+/// The arithmetic is `gemv_nvfp4_f32_split_grouped`'s twice plus the epilogue
+/// `moe_silu_mul` spells, so every destination word is that kernel's and
+/// `moe_silu_mul`'s word for the same operands - the test `the fused gate/up
+/// nvfp4 gemv is bit-identical to the two launches plus moe_silu_mul` compares
+/// them over three shapes.
+pub fn launchGemvNvfp4F32SplitGroupedGateUp(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    groups: *const cuda_context.DeviceBuffer,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) kernel.KernelError!void {
+    assert(n > 0);
+    assert(k > 0);
+    assert(group_count > 0);
+    assert(@intFromPtr(stream.handle) != 0);
+
+    assert(n % rows_per_block == 0);
+    assert(k % 32 == 0);
+    assert(groups.pointer % @alignOf(F32GroupPair) == 0);
+    assert(groups.bytes >= @as(u64, group_count) * f32_group_pair_bytes);
+
+    var groups_arg = groups.pointer;
+    var n_arg: c_int = @intCast(n);
+    var k_arg: c_int = @intCast(k);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&groups_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+    };
+    assert(parameters.len == 3);
+
+    try kernels.nvfp4_f32_split_grouped_gate_up.launch(
         .{ gridRows(n, rows_per_block), group_count, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageBytes(k),

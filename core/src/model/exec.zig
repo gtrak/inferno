@@ -6573,6 +6573,18 @@ pub const Model = struct {
         return records[0..count];
     }
 
+    /// `count` `F32GroupPair` records over one pinned table region - the fused
+    /// gate/up table, with the same alignment claim `groupRecords` makes: the
+    /// region starts on a multiple of the 56-byte record.
+    fn groupPairRecords(base: [*]u8, count: usize, pair_bytes: u64) []gemv.F32GroupPair {
+        assert(count > 0);
+        assert(pair_bytes == gemv.f32_group_pair_bytes);
+        assert(@intFromPtr(base) % @sizeOf(u64) == 0);
+
+        const records: [*]gemv.F32GroupPair = @ptrCast(@alignCast(base));
+        return records[0..count];
+    }
+
     /// One layer's routed pairs, transposed to expert-major order: the plan the
     /// slab form's row-batched launches are addressed by.
     ///
@@ -8441,9 +8453,15 @@ pub const Model = struct {
         // halves are the token and the combine row of each of `top_k` pairs.
         const pairs: u64 = top_k;
         const group_bytes: u64 = gemv.f32_group_bytes;
-        // One region per projection, `capacity` records wide, in that order.
+        const pair_bytes: u64 = gemv.f32_group_pair_bytes;
+        // Two regions: the fused gate/up pair records, then the down records.
+        // Both are `capacity` records wide, and the pair record is larger than
+        // the single-matrix one, so the pair region plus the down region is
+        // `capacity * 96` against the `capacity * 120` the three single-matrix
+        // regions this replaces occupied.
         const width: u64 = @as(u64, provider.capacity) * group_bytes;
-        assert(self.state.moe_gemv_groups.bytes >= 3 * width);
+        const pair_width: u64 = @as(u64, provider.capacity) * pair_bytes;
+        assert(self.state.moe_gemv_groups.bytes >= pair_width + width);
         assert(self.gemv_groups_open);
         assert(self.gemv_groups_pinned.bytes >=
             @as(u64, gemv_group_ring) * 3 * width);
@@ -8463,17 +8481,12 @@ pub const Model = struct {
 
         const slot_base = self.gemv_groups_pinned.pointer +
             @as(usize, slot_index) * @as(usize, 3 * width);
-        const gate_groups = groupRecords(slot_base, batch.len, group_bytes);
-        const up_groups = groupRecords(slot_base + width, batch.len, group_bytes);
-        const down_groups = groupRecords(slot_base + 2 * width, batch.len, group_bytes);
+        const gate_up_groups = groupPairRecords(slot_base, batch.len, pair_bytes);
+        const down_groups = groupRecords(slot_base + pair_width, batch.len, group_bytes);
 
         // The scratch bounds this form owns. They are views for the assert in
         // `state.view`, and their pointers are what the records are offset
         // from, so the address arithmetic and the bound cannot disagree.
-        const gate_up = self.state.moe_gate_up.view(
-            0,
-            @as(u64, 2 * batch.len) * intermediate * f32_bytes,
-        );
         const act = self.state.moe_act.view(
             0,
             @as(u64, batch.len) * intermediate * f32_bytes,
@@ -8505,23 +8518,16 @@ pub const Model = struct {
                 @as(u64, destination_row) * hidden * f32_bytes,
                 @as(u64, hidden) * f32_bytes,
             );
-            gate_groups[index] = .{
-                .w_packed = slab.gate.packed_weights.pointer,
-                .w_scales = slab.gate.scales.pointer,
+            gate_up_groups[index] = .{
+                .w_packed_gate = slab.gate.packed_weights.pointer,
+                .w_scales_gate = slab.gate.scales.pointer,
+                .w_packed_up = slab.up.packed_weights.pointer,
+                .w_scales_up = slab.up.scales.pointer,
                 .x = source.raw.pointer,
-                .y = gate_up.raw.pointer +
-                    @as(u64, 2 * index) * intermediate * f32_bytes,
-                .scale_2 = slab.gate.scale_2,
-                .pad = 0,
-            };
-            up_groups[index] = .{
-                .w_packed = slab.up.packed_weights.pointer,
-                .w_scales = slab.up.scales.pointer,
-                .x = source.raw.pointer,
-                .y = gate_up.raw.pointer +
-                    @as(u64, 2 * index + 1) * intermediate * f32_bytes,
-                .scale_2 = slab.up.scale_2,
-                .pad = 0,
+                .y = act.raw.pointer +
+                    @as(u64, index) * intermediate * f32_bytes,
+                .gate_scale_2 = slab.gate.scale_2,
+                .up_scale_2 = slab.up.scale_2,
             };
             down_groups[index] = .{
                 .w_packed = slab.down.packed_weights.pointer,
@@ -8534,56 +8540,42 @@ pub const Model = struct {
             };
         }
 
-        // One copy per projection on the compute stream, in the order the
-        // launches read them: the stream orders the three tables against their
-        // launches, the ring orders the pinned source against the copies.
+        // One copy per region on the compute stream, in the order the launches
+        // read them: the stream orders the tables against their launches, the
+        // ring orders the pinned source against the copies.
         const table_bytes: u64 = @as(u64, batch.len) * group_bytes;
-        for (0..3) |projection| {
-            const offset = @as(u64, projection) * width;
-            const staged = cuda_context.PinnedHostBuffer{
-                .pointer = slot_base + offset,
-                .bytes = table_bytes,
-            };
-            const device = state_module.view(
-                &self.state.moe_gemv_groups,
-                offset,
-                table_bytes,
-            );
-            try stream.copy_h_to_d(&device, &staged, table_bytes);
-        }
-        const gate_device = state_module.view(&self.state.moe_gemv_groups, 0, table_bytes);
-        const up_device = state_module.view(&self.state.moe_gemv_groups, width, table_bytes);
+        const pair_table_bytes: u64 = @as(u64, batch.len) * pair_bytes;
+        const pair_staged = cuda_context.PinnedHostBuffer{
+            .pointer = slot_base,
+            .bytes = pair_table_bytes,
+        };
+        const pair_view = state_module.view(
+            &self.state.moe_gemv_groups,
+            0,
+            pair_table_bytes,
+        );
+        try stream.copy_h_to_d(&pair_view, &pair_staged, pair_table_bytes);
+        const down_staged = cuda_context.PinnedHostBuffer{
+            .pointer = slot_base + pair_width,
+            .bytes = table_bytes,
+        };
         const down_device = state_module.view(
             &self.state.moe_gemv_groups,
-            2 * width,
+            pair_width,
             table_bytes,
         );
-        try gemv.launchGemvNvfp4F32SplitGrouped(
+        try stream.copy_h_to_d(&down_device, &down_staged, table_bytes);
+        // Gate, up and `moe_silu_mul` in one launch: `gemv_nvfp4_f32_split_grouped_gate_up`
+        // computes both matrices per block off one activation stage and writes
+        // `act` itself, so the `[gate | up]` scratch is not read or written by
+        // this path at all.
+        try gemv.launchGemvNvfp4F32SplitGroupedGateUp(
             &self.gemv_kernels,
             stream,
-            &gate_device,
+            &pair_view,
             intermediate,
             hidden,
             @intCast(batch.len),
-        );
-        try gemv.launchGemvNvfp4F32SplitGrouped(
-            &self.gemv_kernels,
-            stream,
-            &up_device,
-            intermediate,
-            hidden,
-            @intCast(batch.len),
-        );
-        // The gate/up interleave is the one `moe_silu_mul` already reads, so the
-        // activation is one launch over the batch's rows and needs no new
-        // kernel.
-        try moe.launchSiluMul(
-            &self.moe_kernels,
-            stream,
-            &gate_up.raw,
-            @intCast(batch.len),
-            intermediate,
-            &act.raw,
         );
         try gemv.launchGemvNvfp4F32SplitGrouped(
             &self.gemv_kernels,

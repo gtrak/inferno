@@ -7643,6 +7643,228 @@ fn expectScatter(
     );
 }
 
+/// Byte-for-byte comparison of `gemv_nvfp4_f32_split_grouped_gate_up` against
+/// the three launches the routed decode issued for the same operands: a grouped
+/// gate launch, a grouped up launch into the `[gate | up]` rows `moe_silu_mul`
+/// reads, and that kernel.
+///
+/// Every group carries a **different** gate matrix, up matrix, activation row
+/// and per-tensor scale, so a record that read the up bytes as the gate bytes,
+/// or one group's row from another's, would still produce plausible numbers and
+/// is caught by the bytes. The epilogue is compared, not recomputed: `silu` is
+/// the CUDA libdevice `expf`, so the only oracle for it is the kernel that
+/// already spelled it.
+fn checkFusedGateUpAgree(
+    harness: *Harness,
+    gemv_kernels: *const gemv.Kernels,
+    n: u32,
+    k: u32,
+    group_count: u32,
+) !void {
+    assert(n > 0);
+    assert(n % 32 == 0);
+    assert(k % 32 == 0);
+    assert(group_count > 0);
+
+    const allocator = std.testing.allocator;
+    const stream = &harness.stream;
+    const groups: usize = group_count;
+    const packed_per = @as(usize, n) * (k / 2);
+    const scale_per = @as(usize, n) * (k / nvfp4_block);
+    // `[group][gate, up]` in one allocation each: two matrices per group.
+    const packed_bytes = try allocator.alloc(u8, 2 * groups * packed_per);
+    defer allocator.free(packed_bytes);
+    const scale_bytes = try allocator.alloc(u8, 2 * groups * scale_per);
+    defer allocator.free(scale_bytes);
+    const rows = try allocator.alloc(f32, groups * k);
+    defer allocator.free(rows);
+    const matrix = try allocator.alloc(f32, @as(usize, n) * k);
+    defer allocator.free(matrix);
+
+    var gen = Generator.init(0x00f0_5ed1 + n + group_count);
+    for (rows) |*value| value.* = gen.signed() * 0.02;
+    const scale_2_of = struct {
+        fn get(index: usize) f32 {
+            return weight_scale2 * (1.0 + 0.25 * @as(f32, @floatFromInt(index)));
+        }
+    }.get;
+    for (0..2 * groups) |slot| {
+        const scale_2 = scale_2_of(slot);
+        for (0..n) |row| {
+            for (matrix[row * k ..][0..k]) |*value| value.* = gen.signed() * 0.02;
+            host_quant.quantizeWeightRow(
+                matrix[row * k ..][0..k],
+                scale_2,
+                packed_bytes[slot * packed_per + row * (k / 2) ..][0 .. k / 2],
+                scale_bytes[slot * scale_per + row * (k / nvfp4_block) ..][0 .. k / nvfp4_block],
+            );
+        }
+    }
+
+    const weights_device = try allocate(packed_bytes.len);
+    defer weights_device.free();
+    try uploadAt(stream, &weights_device, 0, packed_bytes);
+    const scales_device = try allocate(scale_bytes.len);
+    defer scales_device.free();
+    try uploadAt(stream, &scales_device, 0, scale_bytes);
+    const x_device = try allocate(rows.len * 4);
+    defer x_device.free();
+    try uploadF32(stream, &x_device, rows);
+
+    // The reference's operands: the `[gate | up]` pair rows `moe_silu_mul`
+    // reads, and the activation its output lands in.
+    const gate_up = try allocate(@as(u64, groups) * 2 * n * 4);
+    defer gate_up.free();
+    const reference = try allocate(@as(u64, groups) * n * 4);
+    defer reference.free();
+    const fused = try allocate(@as(u64, groups) * n * 4);
+    defer fused.free();
+
+    const gate_records = try allocator.alloc(gemv.F32Group, groups);
+    defer allocator.free(gate_records);
+    const up_records = try allocator.alloc(gemv.F32Group, groups);
+    defer allocator.free(up_records);
+    const pair_records = try allocator.alloc(gemv.F32GroupPair, groups);
+    defer allocator.free(pair_records);
+    for (0..groups) |group| {
+        const gate_slot = 2 * group;
+        const up_slot = 2 * group + 1;
+        const source = x_device.pointer + @as(u64, group) * k * 4;
+        gate_records[group] = .{
+            .w_packed = weights_device.pointer + gate_slot * packed_per,
+            .w_scales = scales_device.pointer + gate_slot * scale_per,
+            .x = source,
+            .y = gate_up.pointer + @as(u64, 2 * group) * n * 4,
+            .scale_2 = scale_2_of(gate_slot),
+            .pad = 0,
+        };
+        up_records[group] = .{
+            .w_packed = weights_device.pointer + up_slot * packed_per,
+            .w_scales = scales_device.pointer + up_slot * scale_per,
+            .x = source,
+            .y = gate_up.pointer + @as(u64, 2 * group + 1) * n * 4,
+            .scale_2 = scale_2_of(up_slot),
+            .pad = 0,
+        };
+        pair_records[group] = .{
+            .w_packed_gate = weights_device.pointer + gate_slot * packed_per,
+            .w_scales_gate = scales_device.pointer + gate_slot * scale_per,
+            .w_packed_up = weights_device.pointer + up_slot * packed_per,
+            .w_scales_up = scales_device.pointer + up_slot * scale_per,
+            .x = source,
+            .y = fused.pointer + @as(u64, group) * n * 4,
+            .gate_scale_2 = scale_2_of(gate_slot),
+            .up_scale_2 = scale_2_of(up_slot),
+        };
+    }
+
+    const gate_table = try allocate(groups * gemv.f32_group_bytes);
+    defer gate_table.free();
+    try uploadAt(stream, &gate_table, 0, std.mem.sliceAsBytes(gate_records));
+    const up_table = try allocate(groups * gemv.f32_group_bytes);
+    defer up_table.free();
+    try uploadAt(stream, &up_table, 0, std.mem.sliceAsBytes(up_records));
+    const pair_table = try allocate(groups * gemv.f32_group_pair_bytes);
+    defer pair_table.free();
+    try uploadAt(stream, &pair_table, 0, std.mem.sliceAsBytes(pair_records));
+    try std.testing.expectEqual(
+        @as(u64, group_count) * gemv.f32_group_pair_bytes,
+        pair_records.len * @sizeOf(gemv.F32GroupPair),
+    );
+
+    // The reference: gate, up, `moe_silu_mul` - the routed decode's three
+    // launches for this pair of projections.
+    try gemv.launchGemvNvfp4F32SplitGrouped(
+        gemv_kernels,
+        stream,
+        &gate_table,
+        n,
+        k,
+        group_count,
+    );
+    try gemv.launchGemvNvfp4F32SplitGrouped(
+        gemv_kernels,
+        stream,
+        &up_table,
+        n,
+        k,
+        group_count,
+    );
+    try launchSiluMul(
+        &harness.kernels,
+        stream,
+        &gate_up,
+        group_count,
+        n,
+        &reference,
+    );
+    // The fused launch: both matrices and the epilogue in one.
+    try gemv.launchGemvNvfp4F32SplitGroupedGateUp(
+        gemv_kernels,
+        stream,
+        &pair_table,
+        n,
+        k,
+        group_count,
+    );
+    try stream.synchronize();
+
+    const reference_host = try allocator.alloc(f32, groups * n);
+    defer allocator.free(reference_host);
+    const fused_host = try allocator.alloc(f32, groups * n);
+    defer allocator.free(fused_host);
+    try downloadSlice(stream, reference_host, &reference);
+    try downloadSlice(stream, fused_host, &fused);
+
+    var magnitude: f32 = 0.0;
+    for (fused_host) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0.0);
+    if (group_count > 1) {
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            std.mem.sliceAsBytes(fused_host[0..n]),
+            std.mem.sliceAsBytes(fused_host[n..][0..n]),
+        ));
+    }
+    for (0..groups) |group| {
+        const want = std.mem.sliceAsBytes(reference_host[group * n ..][0..n]);
+        const got = std.mem.sliceAsBytes(fused_host[group * n ..][0..n]);
+        if (!std.mem.eql(u8, want, got)) {
+            std.debug.print(
+                "  FAIL fused gate/up {d}x{d}: group {d} of {d} differs\n",
+                .{ n, k, group, group_count },
+            );
+            return error.FusedGateUpMismatch;
+        }
+    }
+    std.debug.print(
+        "  fused gate/up {d}x{d}: {d} groups byte-identical to gate + up + " ++
+            "silu_mul\n",
+        .{ n, k, group_count },
+    );
+}
+
+test "the fused gate/up nvfp4 gemv is bit-identical to the two launches plus moe_silu_mul" {
+    var harness = try Harness.open();
+    defer harness.close();
+    const gemv_kernels = try gemv.Kernels.load();
+    defer gemv_kernels.unload();
+
+    try std.testing.expectEqualStrings(
+        "gemv_nvfp4_f32_split_grouped_gate_up",
+        std.mem.span(gemv_kernels.nvfp4_f32_split_grouped_gate_up.name),
+    );
+    try std.testing.expect(gemv_kernels.nvfp4_f32_split_grouped_gate_up.handle !=
+        gemv_kernels.nvfp4_f32_split_grouped.handle);
+
+    // A routed expert's gate/up shape with the ten experts a decode token
+    // selects, the degenerate single group, and two groups straddling a block
+    // boundary of the 56-byte record.
+    try checkFusedGateUpAgree(&harness, &gemv_kernels, expert_intermediate, hidden_size, 10);
+    try checkFusedGateUpAgree(&harness, &gemv_kernels, expert_intermediate, hidden_size, 1);
+    try checkFusedGateUpAgree(&harness, &gemv_kernels, expert_intermediate, hidden_size, 3);
+}
+
 test "the grouped down stage writes every gathered row" {
     const allocator = std.testing.allocator;
     var harness = try Harness.open();
