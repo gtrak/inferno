@@ -66,3 +66,10 @@ Basalt: 102–192 t/s raw, ~250–500 with `--spec 8 --suffix-draft 8`.
 Dead / do not reopen: `__stcs`/`__stwt` hints, GDN stage-D fusion, `blocked_col` default,
 fold-free GDN. Quality: T=66 gate 0.05482 (0.00086 inside 0.05568); arithmetic changes owe T=512
 (4-chunk probe) first, then T=66 for a default.
+
+## Operator decisions
+
+- 2026-12-17: **fp16 KV stays** — int8 KV (`--kv int8`-style) is not on the table for decode;
+  long-context decode work must keep the fp16 KV cache.
+- 2026-12-17: MTP wiring waits until the pre-MTP decode step is pushed as far as it pays
+  ("push harder before mtp").
