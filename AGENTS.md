@@ -18,9 +18,10 @@ Read this before dispatching or executing work.
    measurements that void each other and edits that revert each other.
 4. **Write the brief before dispatching.** A lane given a mechanism and no measurable deliverable
    will explore. Name the number, the shape, and the gate.
-   **Worker model (operator, 2026-12-16):** every worker dispatch runs on
-   `opencode-go/deepseek-v4.1-flash` (provider `opencode-go`, thinking xhigh) — pass
-   `model: "opencode-go/deepseek-v4.1-flash:xhigh"`; the old `synthetic/hf:...` model is retired.
+   **Worker model (operator, 2026-12-17):** every worker dispatch runs on
+   `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214` with thinking xhigh — pass
+   `model: "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:xhigh"` (the
+   `opencode-go/deepseek-v4.1-flash` model of 2026-12-16 is retired).
 
 ## Committing
 
