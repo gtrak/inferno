@@ -177,3 +177,22 @@ split 13/13/10/12), digest `0fbd2d6b82aea526`, KLD T=66 0.05482 (0.00086 inside)
   → 20.4 ms/token = 62 %" split; the route audit (`8eb0b97`, 11:25) showed that wait is device
   time (sync 389 µs < device span 562 µs/layer) and the host is hidden. The α̂, U(2), C_draft
   numbers stand; the §6 split is superseded.
+
+## 13:45 — K2 merged (`9a4fab3`): dense Q8 GEMV family is at the ceiling — 7.99 ms/token = 31.9 %, 86.4 % of the 474.3 GB/s read ceiling; target withdrawn
+
+- Family term (isolated, 1 token, 48 layers, cold copies): **7.99 ms/token = 31.9 % of the 25.04
+  ms step**, 3,273.5 MB / 240 launches at **409.7 GB/s = 86.4 %** of the card's true read-only
+  ceiling **474.3 GB/s** (new `tools/bench/hbm_read_ceiling.cu`; the 427 in THEORY.md is a copy
+  rate read+write). Per shape: in_proj_qkv 450 GB/s (95 %), qsplit q_proj 447 (94 %), in_proj_z
+  436 (92 %), out_proj 388 (82 %), o_proj 378 (80 %), shared down 326 (69 %), pair shared-g/u
+  291 (61 %), pair k/v 260 (55 %).
+- **1.25× withdrawn** (512 GB/s > ceiling); the ceiling bounds any bit-identical change at
+  −0.72 to −1.09 ms/token. The audit's 3.18 ms on rank 0 reconciles to 2.34 ms device + 0.85 ms
+  exposed host gap on the two launches that follow the per-layer route readback.
+- Four swings measured per shape (staged activation, decode split grid, unroll 2×/4×): best
+  summed −0.35 ms/token; two landed and were **reverted after a paired wall A/B showed no gain**
+  (the gain sits inside the exposed host gap).
+- Gate note: the **65th** decode id is the unconsumed final step's id and alternates within one
+  binary's own bursts (`198`/`248046`) — compare the first 64 ids only.
+- Stop dispatching bit-identical work on this family; re-test the two banked arms only if the
+  host gap is removed (D1 path — route readback is device-time, so not now).
