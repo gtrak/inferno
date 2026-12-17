@@ -404,7 +404,34 @@ pub fn launchGdnDecay(
     );
 }
 
-/// Launches `model_moe_combine`.
+/// Column stripes `launchMoeCombine`'s grid asks for on the `y` axis.
+///
+/// The kernel's `blockIdx.x` is the token and `blockIdx.y` the column stripe, so
+/// one block per token is the prefill shape and a decode token - one block of
+/// 256 threads for 2,560 columns - measured 11.0 us a launch and 13 GB/s of the
+/// 102 KB it reads (audit, rank 0, one 1-token forward). `combine_block_target`
+/// is the whole grid's block count the stripes aim at; the ceiling is one
+/// column per thread, past which a stripe would own nothing.
+pub fn moeCombineStripes(tokens: u32, hidden: u32) u32 {
+    assert(tokens > 0);
+    assert(hidden > 0);
+
+    const columns_max = (hidden + glue_threads - 1) / glue_threads;
+    if (columns_max <= 1) {
+        return 1;
+    }
+    const wanted = combine_block_target / tokens;
+    return @max(1, @min(columns_max, wanted));
+}
+
+/// Blocks `moeCombineStripes` aims the whole combine grid at. One wave of a
+/// 36-SM card, so a decode token's ten column stripes fit in a single pass and a
+/// chunk of `combine_block_target` tokens or more takes one stripe and no extra
+/// block.
+const combine_block_target: u32 = 32;
+
+/// Launches `model_moe_combine`: `tokens` blocks on `x`, and the column
+/// stripes `moeCombineStripes` picks on `y`.
 pub fn launchMoeCombine(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -419,6 +446,44 @@ pub fn launchMoeCombine(
     hidden: u32,
     top_k: u32,
 ) KernelError!void {
+    assert(tokens > 0);
+    assert(hidden > 0);
+
+    try launchMoeCombineStriped(
+        kernels,
+        stream,
+        expert_out,
+        indices,
+        router_weights,
+        shared_out,
+        gate_logit,
+        x,
+        out,
+        tokens,
+        hidden,
+        top_k,
+        moeCombineStripes(tokens, hidden),
+    );
+}
+
+/// `model_moe_combine` with an explicit column-stripe count: the engine's
+/// `launchMoeCombine` above picks it, and the test that the split changes no
+/// word drives both grids through here.
+fn launchMoeCombineStriped(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    expert_out: cuda_driver.DevicePtr,
+    indices: cuda_driver.DevicePtr,
+    router_weights: cuda_driver.DevicePtr,
+    shared_out: cuda_driver.DevicePtr,
+    gate_logit: cuda_driver.DevicePtr,
+    x: cuda_driver.DevicePtr,
+    out: cuda_driver.DevicePtr,
+    tokens: u32,
+    hidden: u32,
+    top_k: u32,
+    stripes: u32,
+) KernelError!void {
     assert(expert_out != 0);
     assert(indices != 0);
     assert(router_weights != 0);
@@ -432,6 +497,7 @@ pub fn launchMoeCombine(
     // answer and the expert arguments are never dereferenced. The routed lane
     // passes its own top-k through the same body.
     assert(top_k <= 512);
+    assert(stripes > 0);
 
     var experts = expert_out;
     var slots = indices;
@@ -450,7 +516,7 @@ pub fn launchMoeCombine(
         @ptrCast(&top),
     };
     try kernels.moe_combine.launch(
-        .{ tokens, 1, 1 },
+        .{ tokens, stripes, 1 },
         .{ glue_threads, 1, 1 },
         0,
         stream,
@@ -1171,6 +1237,113 @@ test "the MoE combine matches the reference expression" {
                 1e-6,
             );
         }
+    }
+}
+
+test "the striped MoE combine is word-identical to the one-block form" {
+    assert(glue_threads == 256);
+    // A decode step: one token, the real 2,560 columns, ten routed experts out
+    // of the 512 the tier holds. The stripes are what turns that from one block
+    // into ten.
+    const tokens: u32 = 1;
+    const hidden: u32 = 2560;
+    const experts: u32 = 12;
+    const top_k: u32 = 10;
+    try std.testing.expectEqual(@as(u32, 10), moeCombineStripes(tokens, hidden));
+    // A chunk that already fills the grid takes one stripe a token, and a row
+    // narrower than one block cannot be striped at all.
+    try std.testing.expectEqual(@as(u32, 1), moeCombineStripes(32, hidden));
+    try std.testing.expectEqual(@as(u32, 2), moeCombineStripes(16, hidden));
+    try std.testing.expectEqual(@as(u32, 1), moeCombineStripes(4, 64));
+    try std.testing.expectEqual(@as(u32, 5), moeCombineStripes(1, 1280));
+
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9004 };
+    const allocator = std.testing.allocator;
+    const expert_out = try allocator.alloc(f32, experts * tokens * hidden);
+    defer allocator.free(expert_out);
+    const shared = try allocator.alloc(f32, tokens * hidden);
+    defer allocator.free(shared);
+    const x = try allocator.alloc(f32, tokens * hidden);
+    defer allocator.free(x);
+    const gate_logit = try allocator.alloc(f32, hidden);
+    defer allocator.free(gate_logit);
+    const indices = try allocator.alloc(u32, tokens * top_k);
+    defer allocator.free(indices);
+    const weights = try allocator.alloc(f32, tokens * top_k);
+    defer allocator.free(weights);
+    for (expert_out, 0..) |*value, index| {
+        value.* = generator.signed() * (1.0 + @as(f32, @floatFromInt(index % 7)));
+    }
+    for (shared, x) |*shared_value, *input| {
+        shared_value.* = generator.signed();
+        input.* = generator.signed();
+    }
+    for (gate_logit) |*value| value.* = generator.signed();
+    for (indices, 0..) |*value, index| value.* = @intCast((index * 7) % experts);
+    for (weights) |*value| value.* = generator.signed() * 0.2;
+
+    const expert_device = try uploadF32(&gpu, expert_out);
+    const shared_device = try uploadF32(&gpu, shared);
+    const x_device = try uploadF32(&gpu, x);
+    const logit_device = try uploadF32(&gpu, gate_logit);
+    const index_device = try gpu.upload(std.mem.sliceAsBytes(indices));
+    const weight_device = try uploadF32(&gpu, weights);
+    const single_device = try gpu.allocate(tokens * hidden * 4);
+    const striped_device = try gpu.allocate(tokens * hidden * 4);
+
+    // The one-block grid the launch issued before the stripes, and the striped
+    // grid it issues now, on the same operands.
+    try launchMoeCombineStriped(
+        &gpu.kernels,
+        gpu.stream.handle,
+        expert_device.pointer,
+        index_device.pointer,
+        weight_device.pointer,
+        shared_device.pointer,
+        logit_device.pointer,
+        x_device.pointer,
+        single_device.pointer,
+        tokens,
+        hidden,
+        top_k,
+        1,
+    );
+    try launchMoeCombineStriped(
+        &gpu.kernels,
+        gpu.stream.handle,
+        expert_device.pointer,
+        index_device.pointer,
+        weight_device.pointer,
+        shared_device.pointer,
+        logit_device.pointer,
+        x_device.pointer,
+        striped_device.pointer,
+        tokens,
+        hidden,
+        top_k,
+        moeCombineStripes(tokens, hidden),
+    );
+    const single = try allocator.alloc(f32, tokens * hidden);
+    defer allocator.free(single);
+    const striped = try allocator.alloc(f32, tokens * hidden);
+    defer allocator.free(striped);
+    try downloadF32(&gpu, &single_device, single);
+    try downloadF32(&gpu, &striped_device, striped);
+
+    // Non-vacuity: the block wrote a routed sum and the gated shared term, not
+    // one of them and not zeros.
+    var magnitude: f32 = 0.0;
+    for (striped) |value| magnitude = @max(magnitude, @abs(value));
+    try std.testing.expect(magnitude > 0.0);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(striped),
+        std.mem.sliceAsBytes(shared),
+    ));
+    for (single, striped) |before, after| {
+        try std.testing.expectEqual(before, after);
     }
 }
 

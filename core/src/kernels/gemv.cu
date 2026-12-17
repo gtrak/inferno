@@ -752,6 +752,139 @@ gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
         stage, nvfp4_stage_stride, group.y, n, k);
 }
 
+// One group of the **fused gate/up** decode GEMV: both the gate and the up
+// matrix of one expert against one activation row, writing the exact path's
+// activation `silu(gate) * up` straight into the destination row.
+//
+// The record carries the same five operands per matrix that `GemvF32Group` does
+// and no arithmetic of its own - only addresses and the two per-tensor scales -
+// and the `act` row it writes is the row `moe_silu_mul` would have read out of
+// a `[gate | up]` pair, so the fused launch cannot compute anything the pair of
+// launches plus that kernel did not.
+struct GemvF32GroupPair {
+    const uint8_t *w_packed_gate;
+    const uint8_t *w_scales_gate;
+    const uint8_t *w_packed_up;
+    const uint8_t *w_scales_up;
+    const float *x;
+    float *y;
+    float gate_scale_2;
+    float up_scale_2;
+};
+
+static_assert(sizeof(GemvF32GroupPair) == 56,
+              "the fused gate/up GEMV's record is 56 bytes");
+
+// `moe_silu_mul`'s `silu` - the reference's `x / (1 + exp(-x))`, in `moe.cu` -
+// spelled again here because a cubin is one translation unit, so this kernel
+// cannot call the other file's copy. The same expression on the same operand
+// compiles to the same instructions; the test `the fused gate/up nvfp4 gemv is
+// bit-identical to the two launches plus moe_silu_mul` compares the fused
+// launch's words against the two grouped launches followed by that kernel.
+__device__ __forceinline__ float silu_gate_up(float value) {
+    return value / (1.f + expf(-value));
+}
+
+// Both matrices per block: one activation stage, two weight streams, and the
+// `silu(gate) * up` epilogue in the row's own lane.
+//
+// Every product is `gemv_nvfp4_f32_rows_block`'s: the same eight lanes per row,
+// the same ascending unit order, the same two `fmaf` per unit against the two
+// per-16 scales, the same `reduce_row_group` butterfly. What the fusion removes
+// is the second launch, the second activation stage, and the half of the
+// shared-memory activation reads the two matrices duplicated - a unit's 32
+// staged floats are read once and used by both accumulators. The intermediate
+// `[gate | up]` rows never reach global memory: the two totals meet in the
+// register of the row group's lane 0 and leave as the one `act` word.
+template <int kWarps>
+__device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up(
+    const DecodeTables &tables,
+    const uint8_t *__restrict__ gate_packed,
+    const uint8_t *__restrict__ gate_scales, float gate_scale_2,
+    const uint8_t *__restrict__ up_packed,
+    const uint8_t *__restrict__ up_scales, float up_scale_2,
+    const float *__restrict__ x, int unit_stride, float *__restrict__ y,
+    int n, int k) {
+    const RowSlot slot = row_slot(kWarps * gemv_rows_per_warp);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const size_t packed_row = static_cast<size_t>(slot.row) *
+                              static_cast<size_t>(k / 2);
+    const size_t scale_row = static_cast<size_t>(slot.row) *
+                             static_cast<size_t>(k / nvfp4_scale_elems);
+    const uint8_t *gate_row = gate_packed + packed_row;
+    const uint8_t *gate_scale_row = gate_scales + scale_row;
+    const uint8_t *up_row = up_packed + packed_row;
+    const uint8_t *up_scale_row = up_scales + scale_row;
+    const int units = k / 32;
+    float gate_acc = 0.0f;
+    float up_acc = 0.0f;
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 gate_block = *reinterpret_cast<const uint4 *>(gate_row + unit * 16);
+        const uint4 up_block = *reinterpret_cast<const uint4 *>(up_row + unit * 16);
+        const uint16_t gate_pair =
+            *reinterpret_cast<const uint16_t *>(gate_scale_row + unit * 2);
+        const uint16_t up_pair =
+            *reinterpret_cast<const uint16_t *>(up_scale_row + unit * 2);
+        const float gate_lo = tables.e4m3[gate_pair & 0xffu] * gate_scale_2;
+        const float gate_hi = tables.e4m3[gate_pair >> 8] * gate_scale_2;
+        const float up_lo = tables.e4m3[up_pair & 0xffu] * up_scale_2;
+        const float up_hi = tables.e4m3[up_pair >> 8] * up_scale_2;
+        const float *column = x + unit * unit_stride;
+        const float gate_low_sum = dot_e2m1_8_values(gate_block.x, column, tables.e2m1) +
+                                   dot_e2m1_8_values(gate_block.y, column + 8, tables.e2m1);
+        const float gate_high_sum = dot_e2m1_8_values(gate_block.z, column + 16, tables.e2m1) +
+                                    dot_e2m1_8_values(gate_block.w, column + 24, tables.e2m1);
+        const float up_low_sum = dot_e2m1_8_values(up_block.x, column, tables.e2m1) +
+                                 dot_e2m1_8_values(up_block.y, column + 8, tables.e2m1);
+        const float up_high_sum = dot_e2m1_8_values(up_block.z, column + 16, tables.e2m1) +
+                                  dot_e2m1_8_values(up_block.w, column + 24, tables.e2m1);
+        gate_acc = fmaf(gate_low_sum, gate_lo, gate_acc);
+        gate_acc = fmaf(gate_high_sum, gate_hi, gate_acc);
+        up_acc = fmaf(up_low_sum, up_lo, up_acc);
+        up_acc = fmaf(up_high_sum, up_hi, up_acc);
+    }
+
+    const float gate_total = reduce_row_group(gate_acc, slot.group_mask);
+    const float up_total = reduce_row_group(up_acc, slot.group_mask);
+    if (slot.chunk_lane == 0) {
+        y[slot.row] = silu_gate_up(gate_total) * up_total;
+    }
+}
+
+// The **fused gate/up** grouped decode GEMV: the routed expert's gate and up
+// projections and the `moe_silu_mul` that follows them in one launch.
+//
+// The launch shape is `gemv_nvfp4_f32_split_grouped`'s - `.x = rows / 32`,
+// `.y = group count`, 256 threads, the same `(k / 32) * 36`-float activation
+// stage - over a table of `GemvF32GroupPair` records. One token's routed decode
+// per layer is therefore two launches (this one and the down projection) where
+// it was four (gate, up, silu-mul, down), and the family's 56 launches per
+// token on rank 0 fall to 28.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32_split_grouped_gate_up(
+    const GemvF32GroupPair *__restrict__ groups, int n, int k) {
+    __shared__ DecodeTables tables;
+    extern __shared__ float stage[];
+    fill_decode_tables(&tables);
+
+    const GemvF32GroupPair group = groups[static_cast<int>(blockIdx.y)];
+    const int thread_count = static_cast<int>(blockDim.x);
+    for (int index = static_cast<int>(threadIdx.x); index < k;
+         index += thread_count) {
+        stage[(index / nvfp4_unit_elems) * nvfp4_stage_stride +
+              (index % nvfp4_unit_elems)] = group.x[index];
+    }
+    __syncthreads();
+
+    gemv_nvfp4_f32_rows_block_gate_up<gemv_warps_per_block>(
+        tables, group.w_packed_gate, group.w_scales_gate, group.gate_scale_2,
+        group.w_packed_up, group.w_scales_up, group.up_scale_2,
+        stage, nvfp4_stage_stride, group.y, n, k);
+}
+
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and
 // requantised dense layout): `y[n] = sum_k x[k] * w[n, k] * scale_inv[...]`.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
