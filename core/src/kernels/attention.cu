@@ -2534,6 +2534,223 @@ __device__ __forceinline__ void attn_prefill_entry(
         head == 0 ? violations : nullptr);
 }
 
+/// The head dim the single-row decode kernel is compiled for.
+///
+/// `head_dim == 256` is the production geometry: four warp passes of 64 dims,
+/// sixteen dims a lane. It is a template parameter rather than a launch
+/// argument because the runtime form is what made the decode row slow: the
+/// per-pass `pass < passes` and `dim + 1 < head_dim` guards stop nvcc from
+/// hoisting the loads of a slot above the previous slot's softmax, and the
+/// bench prices that at 1,449.8 us against 809.1 us at rows == 1, count 2,049
+/// (`tools/bench/attention_decode_row.cu`).
+constexpr int decode_row_head_dim = 256;
+constexpr int decode_row_passes = decode_row_head_dim / dims_per_warp_pass;
+static_assert(decode_row_passes * dims_per_warp_pass == decode_row_head_dim,
+              "the decode row's passes must cover its head dim");
+
+/// The single query row's streaming softmax, specialised for one head dim: the
+/// arithmetic of `attend_head_streaming` in the same slot order with the same
+/// `warp_sum` tree and the same online max/rescale sequence, so its output is
+/// byte-identical to the shipped kernel (asserted in `attention.zig`).
+///
+/// Two things differ, and neither reorders a value:
+///
+/// * the pass count and the dims per lane are compile-time, so the four K and
+///   four V loads of a slot are one block of independent loads instead of four
+///   guarded steps;
+/// * a slot's V loads and the **next** slot's index, K loads and dot product
+///   are issued before the current slot's softmax update. Neither depends on
+///   `running_max`, so the in-order warp has 800-cycle memory latency to hide
+///   behind the `expf` and the accumulator FMAs it would otherwise stall on.
+///
+/// The one warp per head is still the limit: at 809 us a launch for 2,049 keys
+/// the chain is a memory round trip a key, and only splitting the key list
+/// across warps (`attn_decode`, 49.4 us) shortens it - at the cost of a
+/// different reduction, which is why that one is not the shipped decode path.
+template <bool kFp16>
+__device__ __forceinline__ void attend_head_decode_row(
+    const __nv_bfloat16* query,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
+    const int* gather_index,
+    __nv_bfloat16* out,
+    int count,
+    int position,
+    int horizon,
+    int kv_head,
+    int kv_heads,
+    int lane,
+    float scale,
+    int* violations) {
+    float2 query_registers[decode_row_passes];
+    float2 accumulator[decode_row_passes];
+#pragma unroll
+    for (int pass = 0; pass < decode_row_passes; ++pass) {
+        query_registers[pass] = make_float2(0.0f, 0.0f);
+        accumulator[pass] = make_float2(0.0f, 0.0f);
+        query_registers[pass] = load_bf16_pair(query, lane_dim(pass, lane));
+    }
+
+    const int row_stride = kv_heads * decode_row_head_dim;
+    const int head_offset = kv_head * decode_row_head_dim;
+    float running_max = negative_infinity;
+    float running_sum = 0.0f;
+
+    // A slot's index, K row and dot product: everything that does not read the
+    // online softmax state. A slot the query may not see scores -inf, which the
+    // update below skips exactly as the shipped `continue`s do.
+    auto score_slot = [&](int slot) -> float {
+        const int key_index = gather_index[slot];
+        if (key_index < 0 || key_index > position) {
+            if (key_index > position && key_index > horizon && violations != nullptr &&
+                lane == 0) {
+                atomicAdd(violations, 1);
+            }
+            return negative_infinity;
+        }
+        const long long row =
+            static_cast<long long>(slot) * row_stride + head_offset;
+        float partial = 0.0f;
+#pragma unroll
+        for (int pass = 0; pass < decode_row_passes; ++pass) {
+            const int dim = lane_dim(pass, lane);
+            const float2 key = load_kv_pair<kFp16>(gathered_k + row, dim);
+            partial += query_registers[pass].x * key.x +
+                query_registers[pass].y * key.y;
+        }
+        return warp_sum(partial) * scale;
+    };
+
+    // One scored slot folded in: the shipped V read, the rescale, the weight and
+    // the accumulation, in that order.
+    auto fold_slot = [&](int slot, float score) -> void {
+        if (score == negative_infinity) {
+            return;
+        }
+        const long long row =
+            static_cast<long long>(slot) * row_stride + head_offset;
+        float2 value[decode_row_passes];
+#pragma unroll
+        for (int pass = 0; pass < decode_row_passes; ++pass) {
+            value[pass] = load_kv_pair<kFp16>(
+                gathered_v + row, lane_dim(pass, lane));
+        }
+        if (score > running_max) {
+            const float correction = expf(running_max - score);
+            running_sum *= correction;
+#pragma unroll
+            for (int pass = 0; pass < decode_row_passes; ++pass) {
+                accumulator[pass].x *= correction;
+                accumulator[pass].y *= correction;
+            }
+            running_max = score;
+        }
+        const float weight = expf(score - running_max);
+        running_sum += weight;
+#pragma unroll
+        for (int pass = 0; pass < decode_row_passes; ++pass) {
+            accumulator[pass].x += weight * value[pass].x;
+            accumulator[pass].y += weight * value[pass].y;
+        }
+    };
+
+    float score = count > 0 ? score_slot(0) : negative_infinity;
+    for (int slot = 0; slot < count; ++slot) {
+        const float next_score =
+            slot + 1 < count ? score_slot(slot + 1) : negative_infinity;
+        fold_slot(slot, score);
+        score = next_score;
+    }
+
+    const float inverse = running_sum > 0.0f ? 1.0f / running_sum : 0.0f;
+#pragma unroll
+    for (int pass = 0; pass < decode_row_passes; ++pass) {
+        store_bf16_pair(
+            out,
+            lane_dim(pass, lane),
+            make_float2(
+                accumulator[pass].x * inverse,
+                accumulator[pass].y * inverse));
+    }
+}
+
+/// Grid: (ceil(heads / prefill_warps), 1); block: `prefill_warps` warps. One
+/// warp per query head, one query row over its own gathered key list.
+template <bool kFp16>
+__device__ __forceinline__ void attn_prefill_row_entry(
+    const __nv_bfloat16* queries,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    const int head = blockIdx.x * prefill_warps + warp;
+    if (head >= heads || warp >= prefill_warps) {
+        return;
+    }
+    const int group = heads / kv_heads;
+    const int horizon = positions[0];
+    const long long query_offset =
+        static_cast<long long>(head) * decode_row_head_dim;
+    attend_head_decode_row<kFp16>(
+        queries + query_offset,
+        gathered_k,
+        gathered_v,
+        gather_index,
+        out + query_offset,
+        count,
+        positions[0],
+        horizon,
+        head / group,
+        kv_heads,
+        lane,
+        scale,
+        head == 0 ? violations : nullptr);
+}
+
+/// The single-row decode launch (see `attend_head_decode_row`).
+extern "C" __global__ void attn_prefill_row(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    attn_prefill_row_entry<false>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, heads,
+        kv_heads, count, scale, violations);
+}
+
+/// The same launch with the gathered K/V in the fp16 KV cache's dtype.
+extern "C" __global__ void attn_prefill_row_f16(
+    const __nv_bfloat16* queries,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int count,
+    float scale,
+    int* violations) {
+    attn_prefill_row_entry<true>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, heads,
+        kv_heads, count, scale, violations);
+}
+
 extern "C" __global__ void attn_prefill(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* gathered_k,

@@ -136,6 +136,16 @@ const prefill_mma_head_dim_max: u32 = 256;
 /// no output at all (found by `model.tiny_check`, whose head dim is 32).
 const prefill_mma_head_dim_min: u32 = 64;
 
+/// Head dim the single-row decode kernel is compiled for: the checkpoint's 256.
+///
+/// `attend_head_decode_row` is the warp-scalar streaming softmax with the pass
+/// count and dims per lane compile-time, which is what lets nvcc issue a slot's
+/// loads above the previous slot's softmax: the bench reads 809.1 us against
+/// 1,881.8 us for the runtime-typed kernel at `rows == 1`, count 2,049, with
+/// byte-identical output (`tools/bench/attention_decode_row.cu`). A geometry
+/// that is not this one keeps the general kernel.
+pub const decode_row_head_dim: u32 = 256;
+
 /// Fewest query rows the tensor-core path needs to pay for its 16-row m-tile.
 /// A single-row launch is a decode-shaped step and stays on the warp-scalar
 /// kernel, which does not pad fifteen rows of tensor-core work and keeps the
@@ -490,6 +500,8 @@ pub const Kernels = struct {
     indexer_expand: kernel.Function,
     attn_prefill: kernel.Function,
     attn_prefill_f16: kernel.Function,
+    attn_prefill_row: kernel.Function,
+    attn_prefill_row_f16: kernel.Function,
     attn_prefill_mma: kernel.Function,
     attn_prefill_mma_f16: kernel.Function,
     attn_prefill_mma_lists: kernel.Function,
@@ -532,6 +544,10 @@ pub const Kernels = struct {
             .indexer_expand = try module.function("indexer_expand"),
             .attn_prefill = try module.function("attn_prefill"),
             .attn_prefill_f16 = try module.function("attn_prefill_f16"),
+            .attn_prefill_row = try module.function("attn_prefill_row"),
+            .attn_prefill_row_f16 = try module.function(
+                "attn_prefill_row_f16",
+            ),
             .attn_prefill_mma = try module.function("attn_prefill_mma"),
             .attn_prefill_mma_f16 = try module.function("attn_prefill_mma_f16"),
             .attn_prefill_mma_lists = try module.function("attn_prefill_mma_lists"),
@@ -1471,6 +1487,30 @@ pub const Attention = struct {
     fn prefillScalar(self: *const Attention, args: PrefillArgs) !void {
         assert(!prefillUsesMma(args.shapes, args.rows));
         assert(prefill_warps > 0);
+        assert(args.rows > 0);
+        // The decode step's single query row over its QSA selection is the
+        // context-scaling term: 1.89 ms a launch at `past` 4,000 against 30 us
+        // at `past` 16, three launches a rank. `prefillScalarRow` is that same
+        // arithmetic with the head dim a compile-time constant, and it takes
+        // the launch whenever the geometry is one it was compiled for and there
+        // is no per-row selection mask to apply.
+        if (args.rows == 1 and
+            args.shapes.head_dim == decode_row_head_dim and
+            args.selection_mask == null)
+        {
+            try self.prefillScalarRow(args);
+            return;
+        }
+        try self.prefillScalarGeneral(args);
+    }
+
+    /// `prefillScalar`'s general kernel: the runtime-typed launch every
+    /// geometry without a single-row specialisation runs, and the control side
+    /// of the `attn_prefill_row` byte-identity test.
+    fn prefillScalarGeneral(self: *const Attention, args: PrefillArgs) !void {
+        assert(args.rows > 0);
+        assert(args.count > 0);
+        assert(prefill_warps > 0);
 
         const shapes = args.shapes;
         var queries = args.queries;
@@ -1512,6 +1552,59 @@ pub const Attention = struct {
             self.kernels.attn_prefill;
         try attn_prefill_kernel.launch(
             .{ columns, args.rows, 1 },
+            .{ prefill_warps * 32, 1, 1 },
+            0,
+            self.stream.handle,
+            arguments[0..],
+        );
+    }
+
+    /// The single query row over its own gathered key list, with the head dim a
+    /// compile-time constant (`attend_head_decode_row` in the device file).
+    ///
+    /// The launch is the general kernel's: one warp per query head, four warps
+    /// a block, `(ceil(heads / 4), 1)` blocks. Only the arithmetic's type is
+    /// narrower, and its output is byte-identical to `attn_prefill`'s at the
+    /// same arguments - asserted by the `rows == 1` cross-check in this file's
+    /// tests, because "the same arithmetic, faster" is a claim about bytes and
+    /// not about intent.
+    fn prefillScalarRow(self: *const Attention, args: PrefillArgs) !void {
+        assert(args.rows == 1);
+        assert(args.selection_mask == null);
+        assert(args.shapes.head_dim == decode_row_head_dim);
+
+        const shapes = args.shapes;
+        var queries = args.queries;
+        var gathered_k = args.gathered_k;
+        var gathered_v = args.gathered_v;
+        var gather_index = args.gather_index;
+        var positions = args.positions;
+        var out = args.out;
+        var heads: u32 = shapes.heads;
+        var kv_heads: u32 = shapes.kv_heads;
+        var count: u32 = args.count;
+        var scale: f32 = attentionScale(shapes);
+        var violations: cuda_driver.DevicePtr = args.violations orelse 0;
+        const arguments = [_]?*anyopaque{
+            @ptrCast(&queries),
+            @ptrCast(&gathered_k),
+            @ptrCast(&gathered_v),
+            @ptrCast(&gather_index),
+            @ptrCast(&positions),
+            @ptrCast(&out),
+            @ptrCast(&heads),
+            @ptrCast(&kv_heads),
+            @ptrCast(&count),
+            @ptrCast(&scale),
+            @ptrCast(&violations),
+        };
+        const columns = (shapes.heads + prefill_warps - 1) / prefill_warps;
+        const decode_row_kernel = if (self.kv_fp16)
+            self.kernels.attn_prefill_row_f16
+        else
+            self.kernels.attn_prefill_row;
+        try decode_row_kernel.launch(
+            .{ columns, 1, 1 },
             .{ prefill_warps * 32, 1, 1 },
             0,
             self.stream.handle,
@@ -5611,6 +5704,94 @@ test "the indexer holds its per-token budget at the context limit" {
     defer harness.deinit();
 
     try checkIndexerCost(&harness, full_context_tokens, 0x51ce_0a00);
+}
+
+test "the decode row kernel is byte-identical to the warp-scalar prefill" {
+    var harness = try Harness.open(std.testing.allocator);
+    defer harness.deinit();
+    const allocator = harness.allocator;
+
+    // The geometry the single-row kernel was compiled for: the checkpoint's
+    // head dim, one query row, and the 2,049-key selection a 4,000-token
+    // history produces (512 blocks x 4 + the incomplete tail). 2,049 keys is
+    // where the launch costs 1.89 ms, so this is the shape the bytes are
+    // compared at - and a second list with masked and out-of-horizon slots,
+    // because the two kernels skip those through different code.
+    const shapes = Shapes.real;
+    const count: u32 = 2049;
+    const position: u32 = 4000;
+    const case = try makeAttentionCase(
+        allocator,
+        shapes,
+        count,
+        1,
+        position,
+        0x51ce_0c00,
+    );
+    defer freeAttentionCase(case, allocator);
+    const bytes = case.queries.len * 2;
+    const queries = try harness.uploadBf16(case.queries);
+    const gathered_k = try harness.uploadBf16(case.gathered_k);
+    const gathered_v = try harness.uploadBf16(case.gathered_v);
+    const positions = try harness.uploadI32(&[_]i32{@intCast(position)});
+
+    const masked = try allocator.alloc(i32, count);
+    defer allocator.free(masked);
+    @memcpy(masked, case.gather_index);
+    masked[3] = -1;
+    masked[900] = -1;
+    masked[7] = @intCast(position + 3);
+    masked[1500] = @intCast(position + 9);
+    const lists = [_][]i32{ case.gather_index, masked };
+    const expected_violations = [_]i32{ 0, 2 };
+
+    const row_bytes = try allocator.alloc(u8, bytes);
+    defer allocator.free(row_bytes);
+    const general_bytes = try allocator.alloc(u8, bytes);
+    defer allocator.free(general_bytes);
+    for (lists, expected_violations, 0..) |indices, expected, which| {
+        const gather_index = try harness.uploadI32(indices);
+        const row_out = try harness.allocate(@as(u64, bytes));
+        const general_out = try harness.allocate(@as(u64, bytes));
+        const row_violations = try harness.uploadI32(&[_]i32{0});
+        const general_violations = try harness.uploadI32(&[_]i32{0});
+        const row_args = PrefillArgs{
+            .queries = queries,
+            .gathered_k = gathered_k,
+            .gathered_v = gathered_v,
+            .gather_index = gather_index,
+            .positions = positions,
+            .out = row_out,
+            .violations = row_violations,
+            .rows = 1,
+            .count = count,
+            .shapes = shapes,
+        };
+        try harness.attention.prefill(row_args);
+        var general_args = row_args;
+        general_args.out = general_out;
+        general_args.violations = general_violations;
+        // The dispatch sends `rows == 1` at this head dim to the single-row
+        // kernel, so the control side is the general launch named explicitly.
+        try harness.attention.prefillScalarGeneral(general_args);
+        try harness.download(row_out, row_bytes);
+        try harness.download(general_out, general_bytes);
+        var differing: usize = 0;
+        for (row_bytes, general_bytes) |a, b| {
+            if (a != b) differing += 1;
+        }
+        std.debug.print(
+            "decode row vs warp-scalar prefill, list {d}: {d} of {d} bytes differ\n",
+            .{ which, differing, bytes },
+        );
+        try std.testing.expectEqual(@as(usize, 0), differing);
+        var row_count = [_]i32{0};
+        var general_count = [_]i32{0};
+        try harness.downloadI32(row_violations, row_count[0..]);
+        try harness.downloadI32(general_violations, general_count[0..]);
+        try std.testing.expectEqual(general_count[0], row_count[0]);
+        try std.testing.expectEqual(expected, row_count[0]);
+    }
 }
 
 test "attn_decode is flat across the context sweep (I-026 item 3)" {
