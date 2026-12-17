@@ -745,10 +745,21 @@ impl ThreadModel<'_> {
             counters.add_step(&report);
             if tail {
                 pending = report.next_token;
-                for outbox in &wiring.outboxes {
-                    outbox
-                        .send(pending)
-                        .map_err(|_| format!("rank {rank}: a peer rank hung up"))?;
+                // **Only a step with a consumer gets a broadcast.** The id a
+                // final step produces is appended by nobody: every rank walks
+                // exactly `steps` ids, and the last one each rank needs is the
+                // one the tail broadcast after step `steps - 2`. Sending the
+                // final id as well made the burst race its own teardown - the
+                // peers have dropped their receivers by then, and the tail
+                // failed the run with "a peer rank hung up" - which only stayed
+                // hidden while every rank's close spent its 85 ms zeroing the
+                // forward region through the host staging window.
+                if step + 1 < wiring.steps {
+                    for outbox in &wiring.outboxes {
+                        outbox
+                            .send(pending)
+                            .map_err(|_| format!("rank {rank}: a peer rank hung up"))?;
+                    }
                 }
             }
         }

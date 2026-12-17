@@ -954,7 +954,7 @@ pub const State = struct {
             // region several times over; `fillVoid` voids the address it fills
             // and `markEmpty` voids each claim's own base, because the epoch
             // registry is keyed by base address and one region is many bases.
-            try epochs.fillVoid(region, self.stream(), &self.staging);
+            try epochs.fillVoid(region, self.stream());
         } else {
             assert(self.forward_region == null);
         }
@@ -965,7 +965,7 @@ pub const State = struct {
                 // The mRoPE tables, the position grid and — with no carve — the
                 // whole forward are outside the region and are filled one by
                 // one, which is also their epoch's own void.
-                try epochs.fillVoid(buffer, self.stream(), &self.staging);
+                try epochs.fillVoid(buffer, self.stream());
             }
         }
         try self.fillCombineSlots();
@@ -1045,8 +1045,8 @@ pub const State = struct {
         }
         const layer = &self.layers[index];
         if (layer.gdn) |cache| {
-            try epochs.fillVoid(cache.conv, self.stream(), &self.staging);
-            try epochs.fillVoid(cache.recurrent, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.conv, self.stream());
+            try epochs.fillVoid(cache.recurrent, self.stream());
         } else {
             assert(layer.gdn == null);
         }
@@ -1054,10 +1054,10 @@ pub const State = struct {
             // The KV rows and the indexer's keys are as much this layer's state
             // as the conv ring is a GDN layer's: a prefill that starts again at
             // position 0 must not read the previous sequence's rows.
-            try epochs.fillVoid(cache.key, self.stream(), &self.staging);
-            try epochs.fillVoid(cache.value, self.stream(), &self.staging);
-            try epochs.fillVoid(cache.index_keys, self.stream(), &self.staging);
-            try epochs.fillVoid(cache.index_pooled, self.stream(), &self.staging);
+            try epochs.fillVoid(cache.key, self.stream());
+            try epochs.fillVoid(cache.value, self.stream());
+            try epochs.fillVoid(cache.index_keys, self.stream());
+            try epochs.fillVoid(cache.index_pooled, self.stream());
         } else {
             assert(layer.attention == null);
         }
@@ -1801,6 +1801,16 @@ pub const State = struct {
         assert(tokens > 0);
         assert(before.len == copy_site_count);
 
+        // **One write, not one per field.** `std.debug.print` writes every
+        // literal and every formatted argument as its own unbuffered stderr
+        // write under the process-wide stderr lock: this table was sixty-odd
+        // syscalls, and measured at 51 us a line the tail rank's per-step copy
+        // table cost ~0.5 ms of a decode step's critical path. The text below is
+        // byte-identical to what those calls wrote; only the number of writes
+        // changed. The window is sized for the widest table (fifteen sites) and
+        // a line that outgrows it is written the way it always was.
+        var window: [copy_table_window]u8 = undefined;
+        var buffered = std.io.fixedBufferStream(&window);
         var total: u64 = 0;
         var total_waits: u64 = 0;
         var total_wait_ns: u64 = 0;
@@ -1822,22 +1832,17 @@ pub const State = struct {
                 // copy cost the host its *turn*, not its bytes: what it waited
                 // for was the device reaching that launch, and no change to the
                 // transfer can shorten it.
-                std.debug.print(
-                    "    copy site {s}: {d} copies, {d} KiB, " ++
-                        "{d} per 1000 tokens, {d} barriers, {d} us a copy " ++
-                        "({d} copy + {d} wait), {d} us blocked per 1000 tokens\n",
-                    .{
-                        @tagName(site),
-                        copies,
-                        bytes / 1024,
-                        copies * 1000 / tokens,
-                        waits,
-                        (copy_ns + wait_ns) / 1000 / copies,
-                        copy_ns / 1000 / copies,
-                        wait_ns / 1000 / copies,
-                        (copy_ns + wait_ns) / 1000 * 1000 / tokens,
-                    },
-                );
+                emitBufferedLine(&buffered, site_line, .{
+                    @tagName(site),
+                    copies,
+                    bytes / 1024,
+                    copies * 1000 / tokens,
+                    waits,
+                    (copy_ns + wait_ns) / 1000 / copies,
+                    copy_ns / 1000 / copies,
+                    wait_ns / 1000 / copies,
+                    (copy_ns + wait_ns) / 1000 * 1000 / tokens,
+                });
                 total += copies;
                 total_waits += waits;
                 total_wait_ns += wait_ns;
@@ -1846,18 +1851,15 @@ pub const State = struct {
                 assert(copies == 0);
             }
         }
-        std.debug.print(
-            "    copy sites total {d} copies, {d} barriers, host blocked {d} us " ++
-                "({d} us in the copies, {d} us waiting) for {d} tokens\n",
-            .{
-                total,
-                total_waits,
-                (total_copy_ns + total_wait_ns) / 1000,
-                total_copy_ns / 1000,
-                total_wait_ns / 1000,
-                tokens,
-            },
-        );
+        emitBufferedLine(&buffered, total_line, .{
+            total,
+            total_waits,
+            (total_copy_ns + total_wait_ns) / 1000,
+            total_copy_ns / 1000,
+            total_wait_ns / 1000,
+            tokens,
+        });
+        flushBuffered(&buffered);
     }
 
     /// The queue every host copy is issued on.
@@ -1867,6 +1869,74 @@ pub const State = struct {
         return self.stream_handle;
     }
 };
+
+/// The window one forward's copy-site table is formatted into: fifteen sites
+/// of ~150 bytes each plus the total line is under 2.6 KiB.
+const copy_table_window: usize = 4096;
+
+/// The copy-site row's format, named so the buffered and the unbuffered paths
+/// below cannot drift into printing different text.
+const site_line =
+    "    copy site {s}: {d} copies, {d} KiB, " ++
+    "{d} per 1000 tokens, {d} barriers, {d} us a copy " ++
+    "({d} copy + {d} wait), {d} us blocked per 1000 tokens\n";
+
+/// The table's closing line, in the same one spelling.
+const total_line =
+    "    copy sites total {d} copies, {d} barriers, host blocked {d} us " ++
+    "({d} us in the copies, {d} us waiting) for {d} tokens\n";
+
+/// Formats one line into `stream`, flushing what is already there when the
+/// window cannot hold it, and writing the line straight out when even an empty
+/// window cannot: a diagnostic must never be lost or truncated silently.
+pub fn emitBufferedLine(
+    buffered: *std.io.FixedBufferStream([]u8),
+    comptime fmt: []const u8,
+    args: anytype,
+) void {
+    assert(buffered.pos <= buffered.buffer.len);
+
+    const start = buffered.pos;
+    buffered.writer().print(fmt, args) catch {
+        // The failed print left a partial line in the window: rewind to where
+        // the line began before flushing, so a truncated line is never emitted.
+        buffered.pos = start;
+        flushBuffered(buffered);
+        buffered.writer().print(fmt, args) catch {
+            std.debug.print(fmt, args);
+        };
+    };
+    assert(buffered.pos <= buffered.buffer.len);
+}
+
+/// Writes the buffered text as **one** unbuffered stderr write and rewinds.
+pub fn flushBuffered(buffered: *std.io.FixedBufferStream([]u8)) void {
+    assert(buffered.pos <= buffered.buffer.len);
+
+    if (buffered.pos > 0) {
+        std.debug.print("{s}", .{buffered.getWritten()});
+        buffered.reset();
+    }
+    assert(buffered.pos == 0);
+}
+
+/// One diagnostic line as a single stderr write: `printLineOnce`'s buffer is
+/// sized for the widest per-forward line (the arena and route-readback lines).
+const one_line_window: usize = 1024;
+
+/// `std.debug.print` writes each literal and each argument as its own
+/// unbuffered stderr write under the process-wide stderr lock, so one line of
+/// ten fields is twenty-odd syscalls. Formatting into a stack window and
+/// writing it once is the same text for one write.
+pub fn printLineOnce(comptime fmt: []const u8, args: anytype) void {
+    var window: [one_line_window]u8 = undefined;
+    const text = std.fmt.bufPrint(&window, fmt, args) catch {
+        // A line wider than the window goes out the way it always did.
+        std.debug.print(fmt, args);
+        return;
+    };
+    std.debug.print("{s}", .{text});
+}
 
 /// A device buffer view: `bytes` starting `offset` bytes into `buffer`.
 pub fn view(

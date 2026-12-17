@@ -7407,7 +7407,11 @@ pub const Model = struct {
                 const selections = hot + cold;
                 const moved: u64 = provider.cold_fetched - fetches_before;
                 const bytes: u64 = tier.fetch_bytes - fetch_bytes_before;
-                std.debug.print(
+                // One write per line: `std.debug.print` would write each
+                // literal and each field separately, which is `state_module`'s
+                // `printLineOnce` note and ~20 syscalls for this one line on
+                // every decode step's critical path.
+                state_module.printLineOnce(
                     "tier rank={d}: hit={d:.1} % ({d} of {d} selections) " ++
                         "pcie={d} slabs moved, {d:.2} GB this forward; " ++
                         "resident {d} hot + {d} pool of {d} tier slabs, " ++
@@ -7515,7 +7519,7 @@ pub const Model = struct {
             const route_wait_ns = route_site.wait_ns - route_prior.wait_ns;
             const route_ns = self.exec_model.timings.route_ns - route_before;
             const rank_layers = self.exec_model.state.scope.count();
-            std.debug.print(
+            state_module.printLineOnce(
                 "host thread: route readback {d} us per forward over {d} copies " ++
                     "({d} us each, {d} us/layer over this rank's {d} layers x {d} " ++
                     "slices: {d} copy + {d} wait), moe lap {d} us, {d} host copy " ++
