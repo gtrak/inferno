@@ -164,13 +164,26 @@ __device__ __forceinline__ uint32_t gdn_pack(__nv_bfloat16 low,
 // `hi` is the rounded pair and `lo` the pair of residuals, so `hi + lo`
 // reproduces the f32 to 2^-18 per element. This is `ew_hyper_mma_bf16`'s split
 // (`hm_stage_a` in `elementwise.cu`), applied to one pair at a time.
+//
+// Each pair is one `cvt.rn.bf16x2.f32` (`F2FP.BF16.F32.PACK_AB`) per word; the
+// residual's operands come off the packed word by a shift and a mask. The scalar
+// form (`__float2bfloat16_rn` twice plus `gdn_pack`) compiled to four scalar
+// `F2F.BF16.F32`, two `IMAD.U32` shifts, two `FADD` and two `PRMT` = ten
+// instructions a pair; this is six, with the same round-to-nearest-even per
+// element, so the operand words are bit-identical (`tools/bench` `--control`).
+// The scan is instruction-issue bound and the split is ~30 % of its instruction
+// stream, so the four saved instructions are the cut.
 __device__ __forceinline__ void gdn_split_pair(float x0, float x1,
                                                uint32_t *hi, uint32_t *lo) {
-    const __nv_bfloat16 h0 = __float2bfloat16_rn(x0);
-    const __nv_bfloat16 h1 = __float2bfloat16_rn(x1);
-    *hi = gdn_pack(h0, h1);
-    *lo = gdn_pack(__float2bfloat16_rn(x0 - __bfloat162float(h0)),
-                   __float2bfloat16_rn(x1 - __bfloat162float(h1)));
+    uint32_t high_word;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(high_word) : "f"(x1), "f"(x0));
+    const float h0 = __uint_as_float(high_word << 16);
+    const float h1 = __uint_as_float(high_word & 0xffff0000u);
+    uint32_t low_word;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;"
+        : "=r"(low_word) : "f"(x1 - h1), "f"(x0 - h0));
+    *hi = high_word;
+    *lo = low_word;
 }
 
 // `x * sigmoid(x)`, spelled as the reference does.

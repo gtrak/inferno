@@ -584,6 +584,11 @@ void launch_mma_blocked() {
         g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
         kKeyHeads, kValueHeads, kHead, kHead);
 }
+void launch_mma_blocked_col() {
+    gdn_prefill_mma_blocked_col<<<kBlocks, kThreads, kSharedBytes>>>(
+        g_query, g_key, g_value, g_beta, g_decay, g_state, g_out, g_tokens,
+        kKeyHeads, kValueHeads, kHead, kHead);
+}
 
 // Largest absolute difference and its size relative to the reference's own
 // largest magnitude, for the two buffers a change to this kernel can move.
@@ -920,6 +925,9 @@ int main(int argc, char **argv) {
     CHECK(cudaFuncSetAttribute(gdn_prefill_mma_blocked,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(kSharedBytes)));
+    CHECK(cudaFuncSetAttribute(gdn_prefill_mma_blocked_col,
+                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(kSharedBytes)));
     int mma_state_blocks = 0;
     int mma_blocks = 0;
     CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mma_state_blocks,
@@ -955,6 +963,8 @@ int main(int argc, char **argv) {
                           state_words_ref, out_words, state_words);
         report_difference("gdn_prefill_mma_blocked", launch_mma_blocked, state, out_ref_f,
                           state_words_ref, out_words, state_words);
+        report_difference("gdn_prefill_mma_blocked_col", launch_mma_blocked_col, state, out_ref_f,
+                          state_words_ref, out_words, state_words);
     }
 
     CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
@@ -981,5 +991,13 @@ int main(int argc, char **argv) {
                 100.0 * (blocked_ms - mma_ms) / mma_ms,
                 100.0 * (blocked_ms - shipped_ms) / shipped_ms,
                 blocked_ms * 1000.0 / kTokens);
+
+    CHECK(cudaMemcpy(g_state, state.data(), state.size() * sizeof(float),
+                     cudaMemcpyHostToDevice));
+    const double blocked_col_ms = time_launches(launch_mma_blocked_col, iterations);
+    print_rate("gdn_prefill (blocked_col)", blocked_col_ms);
+    std::printf("  vs blocked %+.1f %% (%0.3f -> %0.3f ms), vs shipped %+.1f %%\n",
+                100.0 * (blocked_col_ms - blocked_ms) / blocked_ms, blocked_ms, blocked_col_ms,
+                100.0 * (blocked_col_ms - shipped_ms) / shipped_ms);
     return 0;
 }
