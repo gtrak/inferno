@@ -266,6 +266,21 @@ __device__ __forceinline__ void copy_async_commit() {
     asm volatile("cp.async.commit_group;\n" ::);
 }
 
+/// The predicated 16-byte copy: `live` false moves nothing and writes nothing.
+/// `cp.async.cg` takes a source aligned to 16 B, which is why the staged
+/// projection is only dispatched for a contraction a whole number of octets
+/// long: every weight row then starts 16-byte aligned.
+__device__ __forceinline__ void copy_async_16_pred(
+    void* destination,
+    const void* source,
+    bool live) {
+    const unsigned int address = shared_address(destination);
+    const int bytes = live ? 16 : 0;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(address),
+        "l"(source), "r"(bytes));
+}
+
 /// Waits until at most `Pending` groups of async copies are outstanding.
 template <int Pending>
 __device__ __forceinline__ void copy_async_wait() {
@@ -663,6 +678,165 @@ extern "C" __global__ void indexer_project(
         }
     }
     out[static_cast<long long>(row) * out_features + column] = total;
+}
+
+/// The **cooperative staged form** of the decode projection: one block owns
+/// `index_staged_columns` output columns, and its threads stream those
+/// columns' weight rows and the activation chunk into shared with `cp.async`
+/// while one thread per column accumulates the previous chunk.
+///
+/// **Why.** At `rows == 1` the kernel above is `grid (1, 5)` of 128 threads -
+/// 20 warps on a 36-SM card, one thread per column - so its weight reads are 20
+/// independent dependent-load streams and nothing else is resident to hide a
+/// DRAM trip. The layer's own ~118 MB of other reads evicts the 3.3 MB weight
+/// every step, and the 1-token kernel audit (rank 0) measures that shape at
+/// **64.2 us a launch = 51 GB/s**, the worst achieved rate in the decode step
+/// (`.agents/tasks/k4-decode-residual-2026-12-17.md` §2), against a 6.9 us byte
+/// floor at the 474.3 GB/s read ceiling.
+///
+/// `tools/bench/indexer_project_shape.cu` reproduces the cold regime (12 weight
+/// copies rotated, one per indexed layer) at 63.9 us for the shipped shape and
+/// measures this form at **10.83 us = 302.9 GB/s = 5.90x**. Two stages beat
+/// three and four, a 256-element chunk beat 128/512/1024, and eight columns a
+/// block beat 4/16/20/32 - the copy wants a chunk that costs about as long as
+/// the accumulate chain it overlaps, and 80 blocks over 36 SMs wants the block
+/// small enough to fill the last wave.
+///
+/// **Bit-identical by construction.** Every column's sum is the kernel above's
+/// own `index_dot_octet`: the same bf16 words, `total += a.x * b.x + a.y * b.y`
+/// over ascending pairs, plus the same scalar tail. Only which thread issues
+/// which load changes. `the decode indexer project is bit-identical to the
+/// tiled prefill form` runs this form against `indexer_project_tiled` through
+/// the engine's own dispatch.
+constexpr int index_staged_columns = 8;
+constexpr int index_staged_threads = 128;
+constexpr int index_staged_chunk = 256;
+constexpr int index_staged_stages = 2;
+/// Eight extra bf16 a row keeps the 16-byte alignment of the shared row
+/// (`256 + 8` bf16 = 528 B) and breaks the bank conflict the eight accumulate
+/// threads would otherwise take reading `tile[stage][tid][j]` at one `j`.
+constexpr int index_staged_pad = 8;
+constexpr int index_staged_row = index_staged_chunk + index_staged_pad;
+constexpr int index_staged_octets =
+    index_staged_columns * (index_staged_chunk / index_octet_elems);
+constexpr int index_staged_octets_per_thread =
+    index_staged_octets / index_staged_threads;
+
+static_assert(index_staged_octets % index_staged_threads == 0,
+              "whole 16 B copies per thread per stage");
+static_assert((index_staged_row * 2) % 16 == 0,
+              "16-byte aligned shared rows");
+static_assert(index_staged_columns <= warp_size,
+              "the accumulate threads are one warp");
+
+/// Issues one chunk's copies into `stage`: the block's `index_staged_columns`
+/// weight rows (predicated on the column existing and the octet being inside
+/// the contraction) and the activation chunk once, which every column of the
+/// block then reads from shared instead of re-reading it from L2.
+__device__ __forceinline__ void index_project_issue_stage(
+    __nv_bfloat16 tile[index_staged_stages][index_staged_columns][index_staged_row],
+    __nv_bfloat16 activation[index_staged_stages][index_staged_row],
+    const __nv_bfloat16* hidden,
+    const __nv_bfloat16* weight,
+    int chunk,
+    int stage,
+    int first_column,
+    int out_features,
+    int in_features,
+    int tid) {
+    const int first = chunk * index_staged_chunk;
+    for (int index = 0; index < index_staged_octets_per_thread; ++index) {
+        const int linear = tid * index_staged_octets_per_thread + index;
+        const int column_in_block = linear / (index_staged_chunk / index_octet_elems);
+        const int octet = linear % (index_staged_chunk / index_octet_elems);
+        const int column = first_column + column_in_block;
+        const int base = first + octet * index_octet_elems;
+        copy_async_16_pred(
+            &tile[stage][column_in_block][octet * index_octet_elems],
+            weight + static_cast<long long>(column) * in_features + base,
+            column < out_features && base < in_features);
+    }
+    for (int octet = tid; octet < index_staged_chunk / index_octet_elems;
+         octet += index_staged_threads) {
+        const int base = first + octet * index_octet_elems;
+        copy_async_16_pred(
+            &activation[stage][octet * index_octet_elems],
+            hidden + base,
+            base < in_features);
+    }
+    copy_async_commit();
+}
+
+extern "C" __global__ void __launch_bounds__(index_staged_threads)
+indexer_project_staged(
+    const __nv_bfloat16* hidden,
+    const __nv_bfloat16* weight,
+    float* out,
+    int rows,
+    int in_features,
+    int out_features) {
+    __shared__ __nv_bfloat16 tile[index_staged_stages][index_staged_columns]
+                                              [index_staged_row];
+    __shared__ __nv_bfloat16 activation[index_staged_stages][index_staged_row];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int first_column = static_cast<int>(blockIdx.x) * index_staged_columns;
+    // The dispatcher serves only `rows == 1` and a contraction that is a whole
+    // number of octets: the row index is 0 and every weight row is 16-byte
+    // aligned for `cp.async.cg`. Both are the caller's contract; `rows` is
+    // accepted so the argument list is the kernel above's.
+    assert(rows == 1);
+    assert(in_features % index_octet_elems == 0);
+    const int chunks = (in_features + index_staged_chunk - 1) / index_staged_chunk;
+
+    float total = 0.0f;
+    for (int stage = 0; stage < index_staged_stages - 1 && stage < chunks;
+         ++stage) {
+        index_project_issue_stage(tile, activation, hidden, weight, stage, stage,
+                                  first_column, out_features, in_features, tid);
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int ahead = chunk + index_staged_stages - 1;
+        if (ahead < chunks) {
+            index_project_issue_stage(tile, activation, hidden, weight, ahead,
+                                      ahead % index_staged_stages, first_column,
+                                      out_features, in_features, tid);
+            copy_async_wait<index_staged_stages - 1>();
+        } else {
+            copy_async_wait<0>();
+        }
+        __syncthreads();
+        const int stage = chunk % index_staged_stages;
+        if (tid < index_staged_columns && first_column + tid < out_features) {
+            const __nv_bfloat16* source = tile[stage][tid];
+            const __nv_bfloat16* values = activation[stage];
+            const int remaining = in_features - chunk * index_staged_chunk;
+            const int last = remaining < index_staged_chunk
+                                 ? remaining
+                                 : index_staged_chunk;
+            int base = 0;
+            // Unrolled so the shared loads of the next octets are issued while
+            // the chain above them runs: eight accumulate threads are the whole
+            // of this warp's hide.
+            #pragma unroll 8
+            for (; base + index_octet_elems <= last;
+                 base += index_octet_elems) {
+                const uint4 packed_weight =
+                    *reinterpret_cast<const uint4*>(source + base);
+                const uint4 packed_hidden =
+                    *reinterpret_cast<const uint4*>(values + base);
+                total = index_dot_octet(packed_hidden, packed_weight, total);
+            }
+            for (; base < last; ++base) {
+                total += __bfloat162float(values[base]) *
+                    __bfloat162float(source[base]);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid < index_staged_columns && first_column + tid < out_features) {
+        out[first_column + tid] = total;
+    }
 }
 
 /// Token rows one `indexer_project` thread owns.
