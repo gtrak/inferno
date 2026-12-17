@@ -366,3 +366,22 @@ our ledgers). Its verdict and the corrections it found:
   unchanged (22.727 vs 22.816). Both arms reported.
 - Priced remainder: split-K `attn_decode` 49.4 µs (38×) is an arithmetic change (10/6,144
   bf16 outputs differ ≤3.8e-6) → KLD arm owed against the 0.00086 margin.
+
+## 17:15 — W3-C merged (`00756c4`): shared `moe_silu_mul` is 2.8 µs (0.60 %), not 21 µs — the SKIP=40 audit was a cold forward; the kernel-audit instrument now names host/fetch-paced forwards
+
+- On this tree with `--warmup 1`, rank 0's tier `prepare` is nonzero for forwards 1..64, so
+  `INFERNO_KERNEL_AUDIT_SKIP=40` lands in a **cold** forward (wall 21.64 ms, `prepare 642 µs`,
+  `layer_us 885`): `moe_silu_mul` reads 14 × 20.1 µs = 0.281 ms there (per-layer 3.1 / 4.2 /
+  27.6 / 27.2 µs inside one forward — the bracket includes device idle). **Steady (SKIP=300):
+  forward wall 7.21 ms, sampled 6.41 ms = 88.8 %, `moe_silu_mul` 14 × 2.8 µs = 0.039 ms =
+  0.60 %**; host gap steady `first_us 6-7`, `layer_us 157` vs a 447 µs layer.
+- **Corrected steady family table (rank 0, SKIP=300, 406 launches, sampled 6.41 ms of 7.21):**
+  gemv_q8_rows 1.8553 (28.96 %), routed gate_up+silu 0.6521 (10.18), hyper up 0.5917 (9.24),
+  hyper down 0.5101 (7.96), routed down 0.3743 (5.84), q8_pair 0.2730 (4.26), qsplit 0.2616
+  (4.08), q8_rows_f32x 0.2569 (4.01), router staged 0.1842 (2.87), gdn_decode_reg_state 0.1755
+  (2.74), ple_project 0.1474 (2.30), hyper_norm 0.1243 (1.94), router_topk 0.1083 (1.69),
+  combine striped 0.0793 (1.24), silu 0.0387 (0.60), **other 155 launches / 24 families 0.7743
+  (12.1 %)** — largest gemv_bf16_rows 0.107, model_inject 0.091, attn_prefill 0.091,
+  moe_convert_f32_rows 0.067, cast 0.064.
+- Swing priced: shared gate/up+silu fusion ≤ 0.24 ms/token — below rule 44's ~0.28 ms bar →
+  not landed. The kernel-audit instrument now labels a host/fetch-paced forward (guard added).
