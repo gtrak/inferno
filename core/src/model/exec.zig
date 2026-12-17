@@ -150,6 +150,177 @@ pub const LayerCost = struct {
 /// Rows a per-layer cost table has: one per model layer.
 pub const layer_cost_rows: usize = placement.layer_count;
 
+/// `INFERNO_HOST_GAP`: the host's **post-readback** work on a single-token
+/// step, phase by phase, in nanoseconds of host wall time.
+///
+/// The per-layer route readback drains the compute stream, so the device is
+/// idle when it returns and stays idle until the host has issued the layer's
+/// next launch. That interval - `first_ns` - is device time nobody can
+/// overlap: it is the one host term a decode step can be paced by, and the
+/// per-launch instrument (`INFERNO_KERNEL_AUDIT_HOST`) cannot see it, because
+/// the driver's own launch call is 2 us of it. The phases are the intervals
+/// that make it up: the hop pump, `planRoutedPairs`, the tier's `prepare`, the
+/// shared expert, the routed group tables and launches, then the gather and
+/// the combine. `sel_ns` is the second window a step drains the stream in - the
+/// selection-list readback of an indexed layer, once per indexed layer - and is
+/// the host work from that sync's return to the end of the attention block.
+///
+/// Attribution only: nothing is gated on it, and a run without the variable
+/// pays one `enabled` test per lap site and one `getenv` per forward.
+pub const HostGap = struct {
+    enabled: bool = false,
+    /// Monotonic clock, started when the forward armed the instrument: every
+    /// stamp is this timer's own reading, so a wall-clock adjustment cannot
+    /// make a lap negative.
+    timer: ?std.time.Timer = null,
+    /// Single-token layers measured.
+    layers: u64 = 0,
+    /// Readback return -> the first launch the host issues returning: the
+    /// window the device has nothing queued in.
+    first_ns: u64 = 0,
+    /// Of which: the incoming-hop pump.
+    pump_ns: u64 = 0,
+    /// Of which: `planRoutedPairs` (counting sort of the route).
+    plan_ns: u64 = 0,
+    /// Of which: the tier's `prepare` for the layer's one batch.
+    prepare_ns: u64 = 0,
+    /// Of which: the shared expert (three launches at one token).
+    shared_ns: u64 = 0,
+    /// The rest of the MoE block after the shared expert: the routed group
+    /// tables, their three copies and four launches, then the read markers, the
+    /// gather and the combine.
+    table_ns: u64 = 0,
+    copies_ns: u64 = 0,
+    routed_ns: u64 = 0,
+    note_ns: u64 = 0,
+    gather_ns: u64 = 0,
+    combine_ns: u64 = 0,
+    /// Readback return -> the MoE block returning.
+    moe_ns: u64 = 0,
+    /// The whole layer's host wall with its readback wait subtracted.
+    layer_ns: u64 = 0,
+    /// The readback wait itself, for the comparison that says whether the host
+    /// is ahead of the device or behind it.
+    route_ns: u64 = 0,
+    /// Indexed layers whose selection list was read back, and the host work
+    /// **after** that sync: the second window a decode step drains the stream in
+    /// (one per indexed layer), measured to the end of its attention block.
+    sel_layers: u64 = 0,
+    sel_ns: u64 = 0,
+    /// The window in flight's opening stamp, and the lap's last one.
+    mark_ns: u64 = 0,
+    last_ns: u64 = 0,
+    /// Whether `first_ns` has yet to be taken for the layer in flight.
+    armed: bool = false,
+
+    fn now(self: *HostGap) u64 {
+        assert(self.enabled == (self.timer != null));
+        if (self.timer) |*timer| return timer.read();
+        return 0;
+    }
+
+    /// Arms the instrument for one forward. A forward that could not start the
+    /// clock stays disarmed rather than reporting zeros: a table that silently
+    /// did not run reads exactly like a table of zeros.
+    fn begin(self: *HostGap, enabled: bool) void {
+        assert(self.first_ns <= self.moe_ns);
+        self.timer = if (enabled) std.time.Timer.start() catch null else null;
+        self.enabled = self.timer != null;
+        self.layers = 0;
+        self.first_ns = 0;
+        self.pump_ns = 0;
+        self.plan_ns = 0;
+        self.prepare_ns = 0;
+        self.shared_ns = 0;
+        self.table_ns = 0;
+        self.copies_ns = 0;
+        self.routed_ns = 0;
+        self.note_ns = 0;
+        self.gather_ns = 0;
+        self.combine_ns = 0;
+        self.moe_ns = 0;
+        self.layer_ns = 0;
+        self.route_ns = 0;
+        self.sel_layers = 0;
+        self.sel_ns = 0;
+        self.mark_ns = 0;
+        self.last_ns = 0;
+        self.armed = false;
+        assert(self.layers == 0);
+        assert(!self.armed);
+    }
+
+    /// Records the readback's return: the instant the phase table starts from.
+    fn mark(self: *HostGap) void {
+        assert(self.enabled);
+        assert(self.timer != null);
+        self.mark_ns = self.now();
+        self.last_ns = self.mark_ns;
+        self.armed = true;
+    }
+
+    /// Charges the host time since the last mark to `target` and moves the
+    /// mark forward. `target` is a field pointer so the caller names the phase
+    /// once, at the seam, and no phase needs its own function.
+    fn lap(self: *HostGap, target: *u64) void {
+        assert(self.enabled);
+        assert(self.timer != null);
+        const at = self.now();
+        assert(at >= self.last_ns);
+        target.* += at - self.last_ns;
+        self.last_ns = at;
+    }
+
+    /// The instant a selection-list readback returned: the second window the
+    /// stream is drained in, counted here so its post-sync host work is the
+    /// same number the route readback's is.
+    fn markSelection(self: *HostGap) void {
+        assert(self.enabled);
+        assert(self.timer != null);
+        self.mark_ns = self.now();
+        self.sel_layers += 1;
+    }
+
+    /// Closes the selection window at the end of its attention block.
+    fn lapSelection(self: *HostGap) void {
+        assert(self.enabled);
+        assert(self.sel_layers > 0);
+        const at = self.now();
+        assert(at >= self.mark_ns);
+        self.sel_ns += at - self.mark_ns;
+        self.last_ns = at;
+    }
+
+    /// The first launch the host issues after a readback: the instant the
+    /// device stops being idle, which is what `first_ns` measures. The first
+    /// launch of the pair form is the one that takes it; every later pair is a
+    /// no-op because `armed` is already false. Measured from the readback's own
+    /// mark, not from the previous lap: the phases between them are what the
+    /// window is made of.
+    fn firstLaunch(self: *HostGap) void {
+        assert(self.enabled);
+        assert(self.timer != null);
+        if (!self.armed) return;
+        self.armed = false;
+        const at = self.now();
+        assert(at >= self.mark_ns);
+        self.first_ns += at - self.mark_ns;
+        self.last_ns = at;
+        self.layers += 1;
+    }
+};
+
+/// `INFERNO_HOST_GAP`: whether the operator asked for the post-readback phase
+/// table. Unset is off; a malformed value is a refusal, never a silent
+/// default, because a table that quietly did not run reads like a table of
+/// zeros.
+pub fn hostGapRequested() error{HostGapInvalid}!bool {
+    const text = std.posix.getenv("INFERNO_HOST_GAP") orelse return false;
+    if (text.len == 0) return error.HostGapInvalid;
+    if (std.mem.eql(u8, text, "0") or std.mem.eql(u8, text, "off")) return false;
+    return true;
+}
+
 /// Layers that keep the two-term hyper read by default (2026-12-16): 0..5 of 48.
 /// T=66 KLD 0.05495 against the bar 0.05568 (all-one-term 0.05613, 0.00045 out;
 /// 0..11 was 0.05461, so the six layers 6..11 cost 0.00034 of that margin).
@@ -2006,6 +2177,9 @@ pub const Model = struct {
     timings: Timings,
     /// This forward's cost per layer (`INFERNO_LAYER_COST`); see `LayerCost`.
     cost: LayerCost = .{},
+    /// The host's post-readback work on a single-token step
+    /// (`INFERNO_HOST_GAP`); see `HostGap`.
+    host_gap: HostGap = .{},
     /// The same forward's device time split into the peer engine's families
     /// (`INFERNO_LAYER_COST`); see `kernel_family.Table`. One per model, because
     /// a layer split's four ranks are four models in one process, and the
@@ -3017,6 +3191,7 @@ pub const Model = struct {
         kernel_audit.beginStep(tokens);
         var timer = try std.time.Timer.start();
         self.cost.begin(try layerCostRequested());
+        self.host_gap.begin(try hostGapRequested());
         // The family table's own switch (`INFERNO_LAYER_FAMILY`, off by
         // default): bracketing every launch with an event pair is device work
         // the wall can see, so the per-layer table's arm stays the control and
@@ -3882,6 +4057,9 @@ pub const Model = struct {
         } else {
             assert(self.state.hasLayer(index));
         }
+        const gap = self.host_gap.enabled and tokens == 1;
+        const layer_start = if (gap) self.host_gap.now() else 0;
+        const route_before = if (gap) self.host_gap.route_ns else 0;
         const layer_plan = self.plan.layer(index);
         if (layer_plan.has_ple) {
             try self.runPle(ids, tokens, null);
@@ -3946,6 +4124,14 @@ pub const Model = struct {
         // arrive with the peer gather the loaded path does not wire, or the
         // whole stream in replica mode.
         try self.inject(index, .mlp, tokens);
+        if (gap) {
+            const waited = self.host_gap.route_ns - route_before;
+            const elapsed = self.host_gap.now() - layer_start;
+            assert(elapsed >= waited);
+            self.host_gap.layer_ns += elapsed - waited;
+        } else {
+            assert(!gap);
+        }
         assert(layer_plan.kind == self.plan.layer(index).kind);
     }
 
@@ -5778,13 +5964,20 @@ pub const Model = struct {
             std.mem.sliceAsBytes(self.moe_selected[0..count]),
             .route_ids,
         );
+        // The post-readback phase table (`INFERNO_HOST_GAP`) starts here: the
+        // stream is drained, so every host nanosecond until the next launch
+        // reaches the device is device idle time.
+        const gap = tokens == 1 and self.host_gap.enabled;
+        if (gap) self.host_gap.mark();
         // The readback just blocked the host while the device ran this layer;
         // if the next slice is published by now its hop copy can move beside
         // the rest of the layer, so ask the pump before queueing the products.
         try self.pumpIncomingHop();
+        if (gap) self.host_gap.lap(&self.host_gap.pump_ns);
         if (route_timer) |*timer| {
             const lap = timer.read();
             self.timings.route_ns += lap;
+            if (gap) self.host_gap.route_ns += lap;
             if (self.cost.enabled) self.cost.route_ns[layer.index] += lap;
         }
         if (self.route_audit.enabled and tokens == 1) {
@@ -5836,6 +6029,7 @@ pub const Model = struct {
             .slab => try self.moeRoutedSlab(layer, tokens, provider, top_k, shard),
             .staged => try self.moeRoutedStaged(layer, tokens, provider, top_k),
         }
+        if (gap) self.host_gap.lap(&self.host_gap.routed_ns);
         if (expert_parallel) {
             const cluster = self.cluster.?;
             try cluster.gather_experts(
@@ -5844,10 +6038,18 @@ pub const Model = struct {
                 tokens,
                 hidden,
             );
+            if (gap) self.host_gap.lap(&self.host_gap.gather_ns);
         } else {
             assert(shard == null);
         }
         try self.combineLoaded(layer, tokens, top_k, &self.state.stream_out);
+        if (gap) {
+            self.host_gap.lap(&self.host_gap.combine_ns);
+            self.host_gap.moe_ns += self.host_gap.last_ns - self.host_gap.mark_ns;
+            self.host_gap.armed = false;
+        } else {
+            assert(!gap);
+        }
         assert(self.state.stream_out.bytes >=
             @as(u64, tokens) * hidden * 4);
         assert(self.state.moe_expert_out.raw.bytes >=
@@ -6124,6 +6326,51 @@ pub const Model = struct {
 
     /// Prints the route statistics of the walk that just finished. The lag and
     /// window rows exist only for a single-token step; a prefill prints none.
+    /// Prints one forward's post-readback host table (`INFERNO_HOST_GAP`): the
+    /// interval from the readback's return to the first launch the host issues,
+    /// split by the phase that filled it, beside the MoE block's whole
+    /// post-readback host time and the layer's own.
+    ///
+    /// One line, one write (`printLineOnce`): a decode step is one forward and a
+    /// burst is hundreds, so the table is read per layer and the line is the
+    /// mean over the rank's single-token layers of this forward.
+    pub fn printHostGap(self: *const Model, tokens: u32) void {
+        assert(tokens > 0);
+        assert(self.plan.layer_count > 0);
+
+        const gap = &self.host_gap;
+        if (!gap.enabled or tokens != 1 or gap.layers == 0) return;
+        const layers = gap.layers;
+        assert(gap.first_ns <= gap.moe_ns);
+        state_module.printLineOnce(
+            "host gap rank={d} layers={d} first_us={d} (pump {d}, plan {d}, " ++
+                "prepare {d}, shared {d}) after_us={d} (table {d}, copies {d}, " ++
+                "routed {d}, note {d}, gather {d}, combine {d}) moe_us={d} " ++
+                "layer_us={d} route_us={d} sel_us={d} sel_layers={d}\n",
+            .{
+                self.rank,
+                layers,
+                gap.first_ns / 1000 / layers,
+                gap.pump_ns / 1000 / layers,
+                gap.plan_ns / 1000 / layers,
+                gap.prepare_ns / 1000 / layers,
+                gap.shared_ns / 1000 / layers,
+                (gap.moe_ns - gap.first_ns) / 1000 / layers,
+                gap.table_ns / 1000 / layers,
+                gap.copies_ns / 1000 / layers,
+                gap.routed_ns / 1000 / layers,
+                gap.note_ns / 1000 / layers,
+                gap.gather_ns / 1000 / layers,
+                gap.combine_ns / 1000 / layers,
+                gap.moe_ns / 1000 / layers,
+                gap.layer_ns / 1000 / layers,
+                gap.route_ns / 1000 / layers,
+                if (gap.sel_layers == 0) 0 else gap.sel_ns / 1000 / gap.sel_layers,
+                gap.sel_layers,
+            },
+        );
+    }
+
     pub fn printRouteStats(self: *const Model, tokens: u32) void {
         assert(tokens > 0);
         assert(self.plan.layer_count > 0);
@@ -6372,8 +6619,10 @@ pub const Model = struct {
         assert(layer.index < self.plan.layer_count);
         assert(top_k > 0);
         self.cost_family.setPhase(.routed_experts);
+        const gap = tokens == 1 and self.host_gap.enabled;
 
         const plan = try self.planRoutedPairs(tokens, top_k, shard);
+        if (gap) self.host_gap.lap(&self.host_gap.plan_ns);
         // An expert-parallel rank can own **none** of a layer's selected
         // experts; its plan is then empty, its shard still has to be gathered
         // (it contributes no row), and the shared expert - replicated whole on
@@ -6479,8 +6728,10 @@ pub const Model = struct {
             } else {
                 try provider.prepare(provider.user, layer.index, batch);
             }
+            if (gap) self.host_gap.lap(&self.host_gap.prepare_ns);
             if (first == 0) {
                 try self.loadedSharedExpert(layer, tokens);
+                if (gap) self.host_gap.lap(&self.host_gap.shared_ns);
                 // Back to the routed half: the shared expert is one launch chain
                 // inside the first batch's loop, not this batch's family.
                 self.cost_family.setPhase(.routed_experts);
@@ -6546,6 +6797,7 @@ pub const Model = struct {
                 }
             }
             try provider.noteReads(provider.user, layer.index, batch);
+            if (gap) self.host_gap.lap(&self.host_gap.note_ns);
             first = end;
             // Refill the ring with the rest of this layer's route: the window
             // the next batches read from is issued here, while this batch's
@@ -8537,6 +8789,7 @@ pub const Model = struct {
         // One copy per projection on the compute stream, in the order the
         // launches read them: the stream orders the three tables against their
         // launches, the ring orders the pinned source against the copies.
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.table_ns);
         const table_bytes: u64 = @as(u64, batch.len) * group_bytes;
         for (0..3) |projection| {
             const offset = @as(u64, projection) * width;
@@ -8552,6 +8805,7 @@ pub const Model = struct {
             try stream.copy_h_to_d(&device, &staged, table_bytes);
         }
         const gate_device = state_module.view(&self.state.moe_gemv_groups, 0, table_bytes);
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.copies_ns);
         const up_device = state_module.view(&self.state.moe_gemv_groups, width, table_bytes);
         const down_device = state_module.view(
             &self.state.moe_gemv_groups,
@@ -8596,6 +8850,7 @@ pub const Model = struct {
         if (self.gemv_group_events[slot_index]) |event| {
             try event.record(stream);
         }
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.routed_ns);
     }
 
     /// One packed NVFP4 projection of an expert's slab over `rows` activation
@@ -9089,6 +9344,7 @@ pub const Model = struct {
                             x,
                             .{ .n = left.rows, .k = left.cols },
                         );
+                        if (self.host_gap.enabled) self.host_gap.firstLaunch();
                         return;
                     },
                     .bf16, .fp8 => {},
@@ -10974,6 +11230,11 @@ pub const Model = struct {
         );
         if (self.union_lists_first < tokens) {
             try self.downloadUnionLists(self.union_lists_first, tokens);
+            // The second window a decode step drains the stream in
+            // (`INFERNO_HOST_GAP`): the selection readback returns with the
+            // queue empty, so the host work to the end of the attention block is
+            // `sel_us`.
+            if (self.host_gap.enabled) self.host_gap.markSelection();
         } else {
             assert(self.union_lists_first == tokens);
         }
@@ -11008,6 +11269,7 @@ pub const Model = struct {
             try self.attendRow(first, past, cache);
             first += 1;
         }
+        if (self.host_gap.enabled) self.host_gap.lapSelection();
         try self.attentionReturnToCompute();
         const union_slots: u32 = attention.unionSlotsOf(
             self.attentionShapes(),

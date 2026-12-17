@@ -7565,6 +7565,9 @@ pub const Model = struct {
         // Route-prediction statistics are off unless `INFERNO_ROUTE_STATS`
         // named them; printing is a no-op otherwise.
         self.exec_model.printRouteStats(tokens);
+        // The host's post-readback work on a single-token step
+        // (`INFERNO_HOST_GAP`): a no-op unless the variable asked for it.
+        self.exec_model.printHostGap(tokens);
         // The per-layer cost table (`INFERNO_LAYER_COST`): the rows, then the
         // footer that closes the forward's wall against them.
         if (self.exec_model.cost.enabled) {
