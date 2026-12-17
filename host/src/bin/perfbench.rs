@@ -645,6 +645,12 @@ impl Counters {
     }
 }
 
+/// One rank's streamed prompt: the rank, every chunk's report in order, and the
+/// completion instant of each chunk in nanoseconds since the stream's start gate.
+/// Named because the spawn closure returns it and a tuple type spelled inline is
+/// three `Vec`s deep.
+type RankStream = (u32, Vec<ForwardReport>, Vec<u64>);
+
 /// One rank's model lent to one thread. `LoadedModel` owns a raw handle and is
 /// not `Send` by itself; each thread gets a **unique** borrow of one rank's
 /// model, and the core re-establishes that rank's CUDA context on every call.
@@ -1140,42 +1146,39 @@ impl CheckpointScenario {
         let gate = Arc::new(std::sync::Barrier::new(parties));
         let start = meter.begin();
         let started = Instant::now();
-        let joined: Result<Vec<(u32, Vec<ForwardReport>, Vec<u64>)>, String> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = self
-                    .models
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(rank, model)| {
-                        let mut lent = ThreadModel { model, rank };
-                        let gate = Arc::clone(&gate);
-                        let parts = &parts;
-                        scope.spawn(
-                            move || -> Result<(u32, Vec<ForwardReport>, Vec<u64>), String> {
-                                gate.wait();
-                                let mut reports = Vec::with_capacity(parts.len());
-                                let mut done = Vec::with_capacity(parts.len());
-                                for (index, part) in parts.iter().enumerate() {
-                                    let report = lent.try_forward(part).map_err(|error| {
-                                        format!("{error} (chunk {})", index + 1)
-                                    })?;
-                                    done.push(started.elapsed().as_nanos() as u64);
-                                    reports.push(report);
-                                }
-                                Ok((rank as u32, reports, done))
-                            },
-                        )
+        let joined: Result<Vec<RankStream>, String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .models
+                .iter_mut()
+                .enumerate()
+                .map(|(rank, model)| {
+                    let mut lent = ThreadModel { model, rank };
+                    let gate = Arc::clone(&gate);
+                    let parts = &parts;
+                    scope.spawn(move || -> Result<RankStream, String> {
+                        gate.wait();
+                        let mut reports = Vec::with_capacity(parts.len());
+                        let mut done = Vec::with_capacity(parts.len());
+                        for (index, part) in parts.iter().enumerate() {
+                            let report = lent
+                                .try_forward(part)
+                                .map_err(|error| format!("{error} (chunk {})", index + 1))?;
+                            done.push(started.elapsed().as_nanos() as u64);
+                            reports.push(report);
+                        }
+                        Ok((rank as u32, reports, done))
                     })
-                    .collect();
-                let mut out = Vec::with_capacity(parties);
-                for handle in handles {
-                    match handle.join() {
-                        Ok(result) => out.push(result?),
-                        Err(_) => return Err("a rank thread panicked".to_owned()),
-                    }
+                })
+                .collect();
+            let mut out = Vec::with_capacity(parties);
+            for handle in handles {
+                match handle.join() {
+                    Ok(result) => out.push(result?),
+                    Err(_) => return Err("a rank thread panicked".to_owned()),
                 }
-                Ok(out)
-            });
+            }
+            Ok(out)
+        });
         let elapsed = started.elapsed();
         let ranks = joined?;
         // Every rank's every chunk is checked before anything is printed, so a

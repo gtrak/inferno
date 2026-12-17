@@ -148,7 +148,6 @@ fn forward_on_ranks(models: &mut [LoadedModel], ids: &[u32]) -> Vec<ForwardRepor
                     model,
                     rank: rank as u32,
                 };
-                let ids = ids;
                 scope.spawn(move || lent.forward(ids))
             })
             .collect();
@@ -204,7 +203,6 @@ fn forward_streaming(
                     model,
                     rank: rank as u32,
                 };
-                let parts = parts;
                 scope.spawn(move || {
                     let mut reports: Vec<ForwardReport> = Vec::with_capacity(parts.len());
                     let mut windows: Vec<Vec<f32>> = Vec::new();
@@ -332,7 +330,7 @@ fn a_streamed_prompt_is_the_per_chunk_prompt_byte_for_byte() {
     // The final slice of a full chunk is what the head window is read from:
     // `head_band` indexes the last walk's rows, so the window's first row is
     // `last_width - BAND`.
-    let last_width = if chunk % walk == 0 {
+    let last_width = if chunk.is_multiple_of(walk) {
         walk
     } else {
         chunk % walk
