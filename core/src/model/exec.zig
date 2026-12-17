@@ -6329,6 +6329,9 @@ pub const Model = struct {
             assert(schedule.len > 0);
             assert(tokens > 1);
             assert(path == .dequant_hmma or path == .fp4_mma);
+            if (self.cost_family.recording and moeScheduleTraceEnabled()) {
+                traceMoeSchedule(self.rank, layer.index, tokens, provider.capacity, plan, schedule);
+            }
         } else {
             // The row-batched GEMV serves both shapes: one token per expert is
             // the decode step, and a chunk reaches it either because every
@@ -7305,6 +7308,52 @@ pub const Model = struct {
             .grouped_schedule,
         );
         return self.grouped_batches[0..batches];
+    }
+
+    /// Prints one layer-slice's grouped schedule (`INFERNO_MOE_SCHEDULE`): the
+    /// launch geometry the pair and down kernels actually receive. One schedule
+    /// entry is one pair launch with grid `(intermediate / 32, entry.tiles)`, so
+    /// the per-launch block count and the per-expert row counts a bench must
+    /// reproduce are read off this line instead of assumed uniform. Off unless
+    /// the environment asks, and only on the `INFERNO_LAYER_FAMILY` recorded
+    /// forward, so an instrumented arm prints one line a layer-slice.
+    fn traceMoeSchedule(
+        rank: u32,
+        layer: u32,
+        tokens: u32,
+        capacity: u32,
+        plan: RoutePlan,
+        schedule: []const GroupedBatch,
+    ) void {
+        assert(tokens > 1);
+        assert(capacity > 0);
+        assert(plan.experts.len > 0 and schedule.len > 0);
+        var tiles: u32 = 0;
+        var pairs: u32 = 0;
+        for (schedule) |entry| {
+            assert(entry.tiles > 0 and entry.tiles <= entry.rows / moe.mma_rows);
+            tiles += entry.tiles;
+            pairs += entry.pair_count;
+        }
+        std.debug.print(
+            "moe schedule rank={d} layer={d} tokens={d} experts={d} capacity={d} entries={d} tiles={d} pairs={d}",
+            .{ rank, layer, tokens, plan.experts.len, capacity, schedule.len, tiles, pairs },
+        );
+        std.debug.print(" tiles=[", .{});
+        for (schedule) |entry| std.debug.print("{d},", .{entry.tiles});
+        std.debug.print("] rows=[", .{});
+        for (schedule) |entry| std.debug.print("{d},", .{entry.rows});
+        std.debug.print("] pairs=[", .{});
+        for (schedule) |entry| std.debug.print("{d},", .{entry.pair_count});
+        std.debug.print("] counts=[", .{});
+        for (plan.experts) |expert| std.debug.print("{d},", .{plan.count[expert]});
+        std.debug.print("]\n", .{});
+    }
+
+    /// Whether `INFERNO_MOE_SCHEDULE` asks for the grouped schedule trace.
+    fn moeScheduleTraceEnabled() bool {
+        const text = std.posix.getenv("INFERNO_MOE_SCHEDULE") orelse return false;
+        return text.len > 0 and !std.mem.eql(u8, text, "0");
     }
 
     /// Appends one `GroupedBatch` to the schedule's host list.
