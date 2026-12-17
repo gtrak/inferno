@@ -37,9 +37,12 @@ One operator, an agent loop like pi / Claude-Code / Codex CLI:
 
 ## 2. Process / deployment shape
 
-- **One `inferno-server` process** owning the model: 4 rank worker threads (or 4 child
-  processes; threads + the hop's shared memory gates is what perfbench does) sharing one
-  HTTP/API front end.
+- **One process does everything (operator):** a single `inferno-server` binary — an async
+  **tokio** HTTP/SSE front end (axum) and the 4 rank workers in the same process. The rank
+  workers are dedicated OS threads (what perfbench does, with the hop's shared-memory
+  gates); requests cross tokio→workers over channels, tokens come back over tokio
+  broadcast/stream channels. No separate supervisor process, no FFI boundary in the request
+  path beyond the host crate's existing `LoadedModel` calls.
 - Config: TOML + `INFERNO_*` env + CLI (the existing `host/src/config.rs` registry);
   `deny_unknown_fields`; `--print-config` shows effective config.
 - Listen: localhost TCP (default `127.0.0.1:8080`), optional bearer auth.
@@ -82,6 +85,25 @@ Responses API? Are `response_format` grammars needed, or is tool-call formatting
 - Thinking: separate `reasoning_content` stream; budget/disable per request.
 - Guided decoding (JSON-schema for tool arguments) — v1: out of scope unless operator asks.
 
+## 4b. Vision — CPU-computed (operator)
+
+- Input: OpenAI content parts `{"type":"image_url","image_url":{"url":"data:image/...;base64,..."}}`
+  (also accept a local path under an allowed root). DECODE + resize/normalise + patchify on
+  the **CPU**, then run the checkpoint's vision tower (`model.visual.*`, 333 tensors, deferred
+  today) on the **CPU** too — SIMD threads, no GPU memory spent, no extra VRAM plan.
+- Output: image embeddings projected into the model's hidden size and spliced in where the
+  template's image placeholder tokens sit; token count per image known up front (needed for
+  the context budget).
+- Latency is a TTFT term (seconds per image, amortised: one encode per new image; a
+  conversation turn that reuses an earlier image gets it from the prefix cache).
+- Caching: the cache key includes the image content hash (or the post-encode token rows) —
+  two requests with the same bytes hit; different bytes never share cached prefix.
+- Bounds: max images per request, max pixels (downscale), per-request CPU budget (a worker
+  pool shared with nothing else — the GPU ranks are separate threads).
+- Open: which image formats / max resolution; whether CPU vision encoder is a Rust or Zig
+  implementation; do images appear in multi-turn history as re-encoded embeddings or as
+  placeholder ids whose embeddings are cached?
+
 ## 5. Scheduling, slots, batching
 
 - **Slots**: N concurrent sequences resident. Each slot = one sequence's KV + recurrent state
@@ -121,7 +143,15 @@ Requirements:
 5. **Cost model** — a 50 k-token prefix hit turns a ~10 s prefill into ~0; a cached 200 k
    conversation costs only the new suffix.
 
-Open questions: block size (e.g. 1,024 or 2,048 tokens), cache capacity, session count,
+**KV cache sizing is a function of concurrency and per-session context (operator):**
+- per-rank KV+state for one 262,144-token slot is 1.61 GB + 1.42 GB; a smaller per-slot
+  context budget frees proportions of that for more slots (N slots × C context must fit);
+- the cache design (how many session snapshots, block size, eviction) follows from the N×C
+  budget chosen in §9b — decide after the concurrency study reports;
+- candidate modes to price: (a) elastic KV per slot growing from a small base up to the cap,
+  (b) fixed per-session context budget (e.g. 4 × 64 k), (c) one full-context slot + queue.
+
+Open questions (to re-ask after §9b): block size (e.g. 1,024 or 2,048 tokens), cache capacity, session count,
 what to do when a session's prompt is not a prefix of the cached one (drop to longest common
 prefix or full prefill), and whether parked sessions are in RAM or disk.
 
@@ -159,6 +189,35 @@ prefix or full prefill), and whether parked sessions are in RAM or disk.
 - A benchmark harness that replays an agentic session trace (tool-heavy, 50–200 k context)
   so we measure the real use-case, not just `perfbench`.
 
+## 9b. Concurrency viability: MoE residency and streaming under N sessions (operator asked)
+
+We do not yet know whether N concurrent sessions is viable — the question is how the MoE
+tier's residency (pool 3.9–4.8 k slabs/rank of 5.1–7.2 k tier slabs) and its PCIe streaming
+degrade when N sessions' routes are live at once, and what that does to per-token time.
+This is a measurement study first, a design input second.
+
+What to measure (a `perfbench`/harness arm, N = 1, 2, 4 sessions with distinct prompts):
+
+1. **Per-step expert union** — the distinct (layer, expert) set a decode step touches with
+   N interleaved sessions vs 1; predicted by the measured route equipment (within a session
+   adjacent rows share ~3 of 10 experts, U(2) = 17; across sessions the overlap is unknown).
+2. **Residency / miss traffic** — cold fetches/token, PCIe GB/step, pool miss rate per rank
+   for N = 1, 2, 4 (decode-shaped, past = 16 and past = 4 k per session). The tier's own
+   lines already report this per forward.
+3. **Exposed streaming time** — `fetch span` / `exposed ms` per step as N grows; whether the
+   fetches overlap compute or become the critical path.
+4. **Per-token latency** — ms/token with N sessions round-robin (and, if N rows are batched
+   into one verify-like forward, the batch form) vs the single-session 22.79.
+5. **Prefill beside decode** — one session's 16 k chunked prefill while another decodes:
+   does the prefill's broad expert selection evict the decoder's hot set (misses, exposed)?
+6. **Per-session KV budget** — the 262,144-token plan is 1.61 GB KV + 1.42 GB state per
+   rank, one full-context slot today; what N × C (slots × context) fits (elastic KV? smaller
+   fixed per-slot context?).
+
+Decision inputs: max N that keeps steady-state decode within X % of single-session; KV
+budget table (N slots × per-session context); whether the tier pool must be partitioned per
+session or shared LRU.
+
 ## 10. Reliability, determinism, testing
 
 - Greedy determinism: temperature=0 → byte-identical tokens across runs and across the cache
@@ -191,6 +250,6 @@ prefix or full prefill), and whether parked sessions are in RAM or disk.
    policy (decode priority vs prefill priority), TTFT target?
 7. **Context policy on overflow**: hard 400 or truncate-and-continue?
 8. **Auth/network**: localhost only or LAN bind + token?
-9. **Who loads/owns the process model**: one process 4 rank threads (like perfbench) or
-   four processes with a supervisor? (Restart granularity, shared state.)
+9. *(answered)* one process, async tokio front end + 4 rank worker threads (operator).
+   Open: how many tokio worker threads / CPU cores for the vision CPU pool?
 10. **Priorities**: is prefix-hit TTFT + decode tok/s the top two metrics to gate on?
