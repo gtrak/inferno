@@ -526,8 +526,15 @@ gemv_nvfp4_bf16_batch(const uint8_t *__restrict__ w_packed,
 // `stage_nvfp4_activation`): the padding changes only the address a unit's
 // `column` points at, never a value, a lane or an fmaf order, so the two
 // spellings write the same words.
+//
+// `block` is the row block this pass covers. It is `blockIdx.x` for every
+// single-pass launch (`gemv_nvfp4_f32_rows_block` below passes it), and the
+// grid-stride grouped kernel loops it over several row blocks off one
+// activation stage; `row_slot_at` decides only which block a row lands in, so
+// a row's eight lanes, its unit order and its butterfly are the same either
+// way.
 template <int kWarps>
-__device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
+__device__ __forceinline__ void gemv_nvfp4_f32_rows_block_at(
     const DecodeTables &tables,
     const uint8_t *__restrict__ w_packed,
     const uint8_t *__restrict__ w_scales,
@@ -535,8 +542,8 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
     const float *__restrict__ x,
     int unit_stride,
     float *__restrict__ y,
-    int n, int k) {
-    const RowSlot slot = row_slot(kWarps * gemv_rows_per_warp);
+    int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
     if (slot.row >= n) {
         return;
     }
@@ -566,6 +573,21 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
     if (slot.chunk_lane == 0) {
         y[slot.row] = total;
     }
+}
+
+template <int kWarps>
+__device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
+    const DecodeTables &tables,
+    const uint8_t *__restrict__ w_packed,
+    const uint8_t *__restrict__ w_scales,
+    float w_scale_2,
+    const float *__restrict__ x,
+    int unit_stride,
+    float *__restrict__ y,
+    int n, int k) {
+    gemv_nvfp4_f32_rows_block_at<kWarps>(
+        tables, w_packed, w_scales, w_scale_2, x, unit_stride, y, n, k,
+        static_cast<int>(blockIdx.x));
 }
 
 template <int kWarps>
@@ -698,15 +720,16 @@ static_assert(sizeof(GemvF32Group) == 40, "the grouped GEMV's record is 40 bytes
 // GB/s), so the concurrency the extra blocks pay for is real traffic and not
 // one launch's rows spread thinner (which is what stages 41/43 measured).
 //
-// The body is `gemv_nvfp4_f32_rows_block<gemv_warps_per_block>`, the same
-// template the single-row split kernel runs, and `blockIdx.x` still selects the
-// output rows while the block's own row arithmetic is `row_slot`'s - so every
-// output word is bit-identical to the per-expert launch it replaces (`the
-// grouped f32 nvfp4 gemv is bit-identical to one launch per expert`).
+// The body is `gemv_nvfp4_f32_rows_block_at<gemv_warps_per_block>`, the same
+// template the single-row split kernel runs, and the row block the stride loop
+// names still selects the output rows while the block's own row arithmetic is
+// `row_slot_at`'s - so every output word is bit-identical to the per-expert
+// launch it replaces (`the grouped f32 nvfp4 gemv is bit-identical to one
+// launch per expert`).
 //
-// The grid is `.x = rows / rows_per_block`, `.y = group count`, so `blockIdx.y`
-// is always a live group: there is no bounds check to write and none is
-// claimed.
+// The grid is `.y = group count`; `.x` is the caller's (`gemv.zig`
+// `groupedRowBlockPasses`), and `blockIdx.x` is always a live group: there is
+// no bounds check to write and none is claimed.
 //
 // **The activation is staged in shared memory as well**, which is the second
 // half of this kernel and the larger one. Read straight from global memory, a
@@ -730,6 +753,30 @@ static_assert(sizeof(GemvF32Group) == 40, "the grouped GEMV's record is 40 bytes
 // (77.633 -> 77.500 ms/token, -0.17 %): the step's kernels are 42.27 ms of a
 // 77.5 ms step, so the 12.7 ms the family gave back was off the critical path,
 // which the 33.4 ms expert fetch and the host's per-layer route readback pace.
+//
+// **A block covers several row blocks off that one stage**, `blockIdx.x`
+// striding over them (`tools/bench/gemv_nvfp4_routed_down.cu`). The stage, the
+// table fill and the barrier are serial before a block's first weight load, and
+// on the down shape - 32 rows x 640 columns is 11.5 KB of weights per block, an
+// eighth of what a gate/up block streams - there are 800 blocks for 9.22 MB.
+// The prologue alone measures 2.2 us of the kernel's 4.5 us over the 400.6 GB/s
+// weight-stream control (`stage-trivial`), and the whole grid runs as 3.7 waves
+// of the card's 216 resident blocks. Looping the row blocks off one prologue at
+// the resident block count (`.x = 20, .y = 10` for the decode down: four passes,
+// 200 blocks, one wave) measures **322.5 -> 349.1 GB/s**, the same as a
+// hand-written contiguous four-row-block block (349.5), against that 400.6
+// ceiling. The grid that keeps the passes *even* is what pays: `.x = 27` and
+// `.x = 32` leave some blocks with three passes and some with two and read
+// 300.6 / 306.4 GB/s. The caller sizes `.x`; the kernel only strides.
+//
+// Measured and refused on this shape, all bit-identical (the same probe):
+// sharing one staged read between two or four output rows per lane group
+// (322.5 -> 323.2 / 322.5) - the compiler already vectorises a unit's 32 staged
+// floats into eight `LDS.128`, so there are four shared reads an iteration to
+// save, not 32; issuing the next unit's weight load before the current unit's
+// body (349.1 -> 351.2, inside the run-to-run spread); and every unit reading
+// `stage + 0` or a constant decode table (321.8 / 329.1 against the control's
+// 325.8) - the address pattern of the shared reads is not a term.
 
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
@@ -747,9 +794,15 @@ gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
     }
     __syncthreads();
 
-    gemv_nvfp4_f32_rows_block<gemv_warps_per_block>(
-        tables, group.w_packed, group.w_scales, group.scale_2,
-        stage, nvfp4_stage_stride, group.y, n, k);
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+         block += stride) {
+        gemv_nvfp4_f32_rows_block_at<gemv_warps_per_block>(
+            tables, group.w_packed, group.w_scales, group.scale_2, stage,
+            nvfp4_stage_stride, group.y, n, k, block);
+    }
 }
 
 // One group of the **fused gate/up** decode GEMV: both the gate and the up
