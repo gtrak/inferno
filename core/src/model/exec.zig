@@ -10275,18 +10275,14 @@ pub const Model = struct {
             self.state.attn_query_bf16.pointer,
             tokens * width,
         );
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
+        try self.castKvRows(
             self.state.gdn_normed_f32.pointer,
-            self.state.attn_key_bf16.pointer,
+            self.state.attn_key_rows.pointer,
             tokens * kv_dim,
         );
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
+        try self.castKvRows(
             self.state.attn_value.pointer,
-            self.state.attn_value_bf16.pointer,
+            self.state.attn_value_rows.pointer,
             tokens * kv_dim,
         );
         try self.ropeAndCache(tokens, past, cache);
@@ -10712,18 +10708,14 @@ pub const Model = struct {
             self.state.attn_query_bf16.pointer,
             tokens * width,
         );
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
+        try self.castKvRows(
             self.state.gdn_normed_f32.pointer,
-            self.state.attn_key_bf16.pointer,
+            self.state.attn_key_rows.pointer,
             tokens * kv_dim,
         );
-        try glue.launchCastF32Bf16(
-            &self.glue_kernels,
-            self.ple.stream.handle,
+        try self.castKvRows(
             self.state.attn_value.pointer,
-            self.state.attn_value_bf16.pointer,
+            self.state.attn_value_rows.pointer,
             tokens * kv_dim,
         );
         try self.ropeAndCache(tokens, past, cache);
@@ -10781,6 +10773,42 @@ pub const Model = struct {
         try self.ple.stream.wait_event(&event);
     }
 
+    /// Casts the step's key and value rows into the KV cache's dtype.
+    ///
+    /// One call for both arms because both are the same two bytes an element:
+    /// bf16's seven mantissa bits and fp32 range shipped, fp16's ten and
+    /// +-65,504 under `INFERNO_KV_FP16`. The query is not cast here - it stays
+    /// bf16 (`attn_query_bf16`) under either arm - and neither is the indexer's
+    /// own key cache.
+    fn castKvRows(
+        self: *Model,
+        source: cuda_driver.DevicePtr,
+        destination: cuda_driver.DevicePtr,
+        count: u32,
+    ) !void {
+        assert(source != 0);
+        assert(destination != 0);
+        assert(count > 0);
+
+        if (self.attention.kv_fp16) {
+            try glue.launchCastF32Fp16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                source,
+                destination,
+                count,
+            );
+        } else {
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                source,
+                destination,
+                count,
+            );
+        }
+    }
+
     /// Applies mRoPE to the normed q/k and appends k/v to the layer's cache.
     fn ropeAndCache(
         self: *Model,
@@ -10809,7 +10837,8 @@ pub const Model = struct {
             .rotary_dim = self.config.rotary_dim(),
         });
         try self.attention.applyRope(.{
-            .values = self.state.attn_key_bf16.pointer,
+            .values = self.state.attn_key_rows.pointer,
+            .kv_fp16 = self.attention.kv_fp16,
             .cos = self.state.rope_cos,
             .sin = self.state.rope_sin,
             .positions = self.state.positions.pointer,
@@ -10820,10 +10849,11 @@ pub const Model = struct {
         });
         try self.attentionReturnToCompute();
         // The keys are roped in place, so the cache append is a straight copy
-        // of this step's rows into the arena's `past` offset.
+        // of this step's rows into the arena's `past` offset. The staging rows
+        // already hold the cache's dtype, whichever arm that is.
         const bytes: u64 = @as(u64, tokens) * kv_dim * 2;
-        const key_source = state_module.view(&self.state.attn_key_bf16, 0, bytes);
-        const value_source = state_module.view(&self.state.attn_value_bf16, 0, bytes);
+        const key_source = state_module.view(&self.state.attn_key_rows, 0, bytes);
+        const value_source = state_module.view(&self.state.attn_value_rows, 0, bytes);
         const key_target = state_module.view(
             &cache.key,
             @as(u64, past) * kv_dim * 2,
@@ -11660,6 +11690,11 @@ pub const Model = struct {
     /// buffers the row's prefill reads. The two launches share the attention
     /// queue with that prefill and with the next row's gather, which is what
     /// orders the overwrite after the last read.
+    ///
+    /// The gather copies rows of 16-bit elements and never converts one, so it
+    /// is the same launch under either KV arm (`INFERNO_KV_FP16`); what the
+    /// gather holds is whatever the cache holds, and the kernel that reads it is
+    /// the one that has to know the dtype.
     fn gatherRow(
         self: *Model,
         cache: *const state_module.AttentionCache,

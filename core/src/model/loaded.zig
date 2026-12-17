@@ -281,6 +281,10 @@ pub const BindError = error{
     CopyMismatch,
     MissingTensor,
     WrongDtype,
+    /// The real-weight diagnostic widens the roped KV rows as bf16, so it cannot
+    /// read a cache the fp16 KV arm wrote (`INFERNO_KV_FP16`). Refused by name
+    /// rather than compared through the wrong interpretation.
+    KvFp16CaptureUnsupported,
     WrongShape,
     OutOfRange,
     Kernel,
@@ -1246,6 +1250,9 @@ const AttentionHost = struct {
             return BindError.MissingTensor;
         } else {
             assert(state.hasLayer(layer));
+        }
+        if (model.exec_model.attention.kv_fp16) {
+            return BindError.KvFp16CaptureUnsupported;
         }
         const cache = if (state.layers[layer].attention) |entry|
             entry

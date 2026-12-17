@@ -198,6 +198,42 @@ __device__ __forceinline__ float2 load_bf16_pair(
         *reinterpret_cast<const __nv_bfloat162*>(base + dim));
 }
 
+// ---------------------------------------------------------------------------
+// The KV cache's element type.
+//
+// bf16 shipped; **fp16 under `INFERNO_KV_FP16`** (`.agents/tasks/` KV dtype
+// arm). Both are 2 B an element, so the cache, the gathers and every buffer
+// size are unchanged - the arm moves the rounding, from 7 mantissa bits and an
+// fp32 range to 10 bits and +-65,504. The query stays bf16 and the output stays
+// bf16: every kernel below that reads the cache or a gather of it is compiled
+// at both, and the two arms differ nowhere else.
+// ---------------------------------------------------------------------------
+
+template <bool kFp16>
+struct KvElement {
+    using type = __nv_bfloat16;
+};
+template <>
+struct KvElement<true> {
+    using type = __half;
+};
+template <bool kFp16>
+using kv_element = typename KvElement<kFp16>::type;
+
+/// Two adjacent KV elements as floats.
+template <bool kFp16>
+__device__ __forceinline__ float2 load_kv_pair(
+    const kv_element<kFp16>* base,
+    int dim) {
+    if constexpr (kFp16) {
+        return __half22float2(
+            *reinterpret_cast<const __half2*>(base + dim));
+    } else {
+        return __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162*>(base + dim));
+    }
+}
+
 /// Reads up to eight adjacent bf16 values as floats into `dims`, one 16-byte
 /// load when `vector_ok` and the eight dims fit, the rest zero-filled.
 ///
@@ -238,6 +274,50 @@ __device__ __forceinline__ void load_bf16_octet(
         for (int index = 0; index < decode_dims_per_lane; ++index) {
             const int at = dim + index;
             dims[index] = at < width ? __bfloat162float(base[at]) : 0.0f;
+        }
+    }
+}
+
+/// Reads up to eight adjacent KV elements as floats into `dims`, one 16-byte
+/// load when `vector_ok` and the eight dims fit, the rest zero-filled: the
+/// decode kernel's octet load, at the cache's dtype.
+template <bool kFp16>
+__device__ __forceinline__ void load_kv_octet(
+    const kv_element<kFp16>* base,
+    int dim,
+    int width,
+    bool vector_ok,
+    float* dims) {
+    if (vector_ok && dim + decode_dims_per_lane <= width) {
+        const uint4 packed = *reinterpret_cast<const uint4*>(base + dim);
+        const unsigned int words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            if constexpr (kFp16) {
+                const float2 pair = __half22float2(
+                    *reinterpret_cast<const __half2*>(&words[word]));
+                dims[2 * word] = pair.x;
+                dims[2 * word + 1] = pair.y;
+            } else {
+                const float2 pair = __bfloat1622float2(
+                    *reinterpret_cast<const __nv_bfloat162*>(&words[word]));
+                dims[2 * word] = pair.x;
+                dims[2 * word + 1] = pair.y;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int index = 0; index < decode_dims_per_lane; ++index) {
+            const int at = dim + index;
+            if (at < width) {
+                if constexpr (kFp16) {
+                    dims[index] = __half2float(base[at]);
+                } else {
+                    dims[index] = __bfloat162float(base[at]);
+                }
+            } else {
+                dims[index] = 0.0f;
+            }
         }
     }
 }
@@ -329,6 +409,45 @@ __device__ __forceinline__ void mma_f16(
           "+f"(accumulator[2]), "+f"(accumulator[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
           "r"(b[0]), "r"(b[1]));
+}
+
+/// One packed bf16 pair as a packed fp16 pair, round to nearest.
+///
+/// bf16's seven mantissa bits are a subset of fp16's ten, so this is exact for
+/// every normal value inside fp16's +-65,504 range: what it changes is the
+/// exponent it can hold, not the significand.
+__device__ __forceinline__ unsigned int bf16_pair_as_half_pair(
+    unsigned int packed) {
+    const __nv_bfloat162 pair =
+        *reinterpret_cast<const __nv_bfloat162*>(&packed);
+    const __half2 converted =
+        __floats2half2_rn(__low2float(pair), __high2float(pair));
+    return *reinterpret_cast<const unsigned int*>(&converted);
+}
+
+/// `Q K^T` on the tensor pipe: `a` is a bf16 fragment and `b` is the staged key
+/// fragment in the cache's dtype.
+///
+/// Under the fp16 arm the B operand is fp16, so the instruction is the fp16
+/// form and the bf16 A fragment is converted first - `bf16_pair_as_half_pair`
+/// is exact for a normal in-range value, so the Q operand is the number the
+/// bf16 arm uses and the arm's difference is the keys' rounding alone.
+template <bool kFp16>
+__device__ __forceinline__ void mma_score(
+    float* accumulator,
+    const unsigned int* a,
+    const unsigned int* b) {
+    if constexpr (kFp16) {
+        const unsigned int converted[4] = {
+            bf16_pair_as_half_pair(a[0]),
+            bf16_pair_as_half_pair(a[1]),
+            bf16_pair_as_half_pair(a[2]),
+            bf16_pair_as_half_pair(a[3]),
+        };
+        mma_f16(accumulator, converted, b);
+    } else {
+        mma_bf16(accumulator, a, b);
+    }
 }
 
 /// The dims one lane owns in warp pass `pass`.
@@ -519,11 +638,14 @@ extern "C" __global__ void rope_table_build(
     }
 }
 
-/// Rotates the first `rotary_dim` dims of every head in place.
+/// Rotates the first `rotary_dim` dims of every head in place, at the KV
+/// cache's dtype: the rotation runs in fp32 and the result is rounded once into
+/// the buffer, which is the cache's own rounding under either arm.
 ///
 /// One thread per rotated pair: `rows * heads * rotary_dim / 2` threads.
-extern "C" __global__ void rope_apply_rotary(
-    __nv_bfloat16* values,
+template <bool kFp16>
+__device__ __forceinline__ void rope_apply_rotary_body(
+    kv_element<kFp16>* values,
     const float* cos_table,
     const float* sin_table,
     const int* positions,
@@ -546,14 +668,55 @@ extern "C" __global__ void rope_apply_rotary(
     const int position = positions[row];
     const float* cos = cos_table + static_cast<long long>(position) * rotary_dim;
     const float* sin = sin_table + static_cast<long long>(position) * rotary_dim;
-    __nv_bfloat16* head_values =
+    kv_element<kFp16>* head_values =
         values + (static_cast<long long>(row) * heads + head) * head_dim;
-    const float low = __bfloat162float(head_values[slot]);
-    const float high = __bfloat162float(head_values[slot + half]);
-    head_values[slot] = __float2bfloat16(
-        rotate_low(low, high, cos[slot], sin[slot]));
-    head_values[slot + half] = __float2bfloat16(
-        rotate_high(low, high, cos[slot + half], sin[slot + half]));
+    float low = 0.0f;
+    float high = 0.0f;
+    if constexpr (kFp16) {
+        low = __half2float(head_values[slot]);
+        high = __half2float(head_values[slot + half]);
+    } else {
+        low = __bfloat162float(head_values[slot]);
+        high = __bfloat162float(head_values[slot + half]);
+    }
+    const float rotated_low = rotate_low(low, high, cos[slot], sin[slot]);
+    const float rotated_high =
+        rotate_high(low, high, cos[slot + half], sin[slot + half]);
+    if constexpr (kFp16) {
+        head_values[slot] = __float2half_rn(rotated_low);
+        head_values[slot + half] = __float2half_rn(rotated_high);
+    } else {
+        head_values[slot] = __float2bfloat16(rotated_low);
+        head_values[slot + half] = __float2bfloat16(rotated_high);
+    }
+}
+
+extern "C" __global__ void rope_apply_rotary(
+    __nv_bfloat16* values,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int heads,
+    int head_dim,
+    int rotary_dim) {
+    rope_apply_rotary_body<false>(
+        values, cos_table, sin_table, positions, rows, heads, head_dim,
+        rotary_dim);
+}
+
+extern "C" __global__ void rope_apply_rotary_f16(
+    __half* values,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int heads,
+    int head_dim,
+    int rotary_dim) {
+    rope_apply_rotary_body<true>(
+        values, cos_table, sin_table, positions, rows, heads, head_dim,
+        rotary_dim);
 }
 
 /// `out = hidden @ weight^T`, bf16 operands with fp32 accumulation.
@@ -2021,10 +2184,14 @@ extern "C" __global__ void indexer_expand(
 /// are the causal one against the query's own position, a row past `horizon`
 /// (the chunk's last query) counted as a violation, and the optional per-row
 /// selection bitmap, which is what keeps a shared union gather exactly QSA.
+///
+/// The query is bf16 and the output is bf16 under both KV arms; only the two
+/// gathered operands are read at the cache's dtype.
+template <bool kFp16>
 __device__ __forceinline__ void attend_head_streaming(
     const __nv_bfloat16* query,
-    const __nv_bfloat16* gathered_k,
-    const __nv_bfloat16* gathered_v,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
     const int* gather_index,
     __nv_bfloat16* out,
     int count,
@@ -2082,7 +2249,7 @@ __device__ __forceinline__ void attend_head_streaming(
             if (pass < passes) {
                 const int dim = lane_dim(pass, lane);
                 if (dim + 1 < head_dim) {
-                    const float2 key = load_bf16_pair(gathered_k + row, dim);
+                    const float2 key = load_kv_pair<kFp16>(gathered_k + row, dim);
                     partial += query_registers[pass].x * key.x +
                         query_registers[pass].y * key.y;
                 }
@@ -2106,7 +2273,7 @@ __device__ __forceinline__ void attend_head_streaming(
             if (pass < passes) {
                 const int dim = lane_dim(pass, lane);
                 if (dim + 1 < head_dim) {
-                    const float2 value = load_bf16_pair(gathered_v + row, dim);
+                    const float2 value = load_kv_pair<kFp16>(gathered_v + row, dim);
                     accumulator[pass].x += weight * value.x;
                     accumulator[pass].y += weight * value.y;
                 }
@@ -2136,10 +2303,11 @@ __device__ __forceinline__ void attend_head_streaming(
 /// Grid: (ceil(heads / prefill_warps), rows); block: one warp per q head.
 /// The working set is shared by the whole block, which is what the design's
 /// union gather produces; each query is masked causally from its own position.
-extern "C" __global__ void attn_prefill(
+template <bool kFp16>
+__device__ __forceinline__ void attn_prefill_entry(
     const __nv_bfloat16* queries,
-    const __nv_bfloat16* gathered_k,
-    const __nv_bfloat16* gathered_v,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
     const int* gather_index,
     const int* positions,
     __nv_bfloat16* out,
@@ -2172,7 +2340,7 @@ extern "C" __global__ void attn_prefill(
         : nullptr;
     // Only the first head of a row tallies a violation: the counter then counts
     // gathered rows, not head instances of them.
-    attend_head_streaming(
+    attend_head_streaming<kFp16>(
         queries + query_offset,
         gathered_k,
         gathered_v,
@@ -2190,6 +2358,51 @@ extern "C" __global__ void attn_prefill(
         row_mask,
         mask_words,
         head == 0 ? violations : nullptr);
+}
+
+extern "C" __global__ void attn_prefill(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    int passes,
+    float scale,
+    const unsigned int* selection_mask,
+    int* violations) {
+    attn_prefill_entry<false>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, rows,
+        heads, kv_heads, head_dim, count, passes, scale, selection_mask,
+        violations);
+}
+
+/// The same launch with the gathered K/V in the fp16 KV cache's dtype.
+extern "C" __global__ void attn_prefill_f16(
+    const __nv_bfloat16* queries,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    int passes,
+    float scale,
+    const unsigned int* selection_mask,
+    int* violations) {
+    attn_prefill_entry<true>(
+        queries, gathered_k, gathered_v, gather_index, positions, out, rows,
+        heads, kv_heads, head_dim, count, passes, scale, selection_mask,
+        violations);
 }
 
 /// Tensor-core prefill attention: one CTA per (head, 16 query rows).
@@ -2232,6 +2445,9 @@ extern "C" __global__ void attn_prefill(
 /// The shared gather's slot of one compacted key position, or `position` itself
 /// when the launch iterates the gather's own order. A negative entry is a key
 /// list's padding: it names no key.
+/// The shared gather's slot of one compacted key position, or `position` itself
+/// when the launch iterates the gather's own order. A negative entry is a key
+/// list's padding: it names no key.
 template <bool kLists>
 __device__ __forceinline__ int listed_slot(
     const int* tile_slots,
@@ -2249,9 +2465,10 @@ __device__ __forceinline__ int listed_slot(
 /// step loop is what keeps the list out of the ring's address chain. Left inside,
 /// the list's load sits between the ring's issue and its `cp.async` sixteen times
 /// a tile and measured 57 % of the kernel.
+template <bool kFp16>
 __device__ __forceinline__ void stage_k_slice(
-    __half* plane,
-    const __nv_bfloat16* gathered_k,
+    kv_element<kFp16>* plane,
+    const kv_element<kFp16>* gathered_k,
     long long key_stride,
     int head_offset,
     int slot,
@@ -2263,13 +2480,18 @@ __device__ __forceinline__ void stage_k_slice(
     // keeps every lane busy - an 8 B `cp.async.ca` per lane, four lanes a key -
     // and the narrow copy is 7 % slower (0.896 against 0.815 ms a launch at the
     // engine's shape), so the idle half-warp is the cheaper trade.
+    //
+    // The copy moves bytes and nothing else, so it is the same instruction under
+    // either KV arm; the destination is read back by `ldmatrix`, also as bytes,
+    // and it is the `mma` that has to know the dtype.
     const int local_key = lane / 2;
     if (local_key >= mma_keys_per_warp) {
         return;
     }
     const int dim = step * mma_k + (lane % 2) * 8;
-    const __nv_bfloat16* source = gathered_k + slot * key_stride + head_offset + dim;
-    __half* target = plane + local_key * (mma_k + 8) + (lane % 2) * 8;
+    const kv_element<kFp16>* source =
+        gathered_k + slot * key_stride + head_offset + dim;
+    kv_element<kFp16>* target = plane + local_key * (mma_k + 8) + (lane % 2) * 8;
     copy_async_16(target, source);
 }
 
@@ -2285,11 +2507,14 @@ __device__ __forceinline__ void stage_k_slice(
 /// where a key tile is staged. `kernels.attention`'s prefill ceiling (5.0
 /// us/token at 256 rows) is measured on the shared shape, so the two are kept
 /// apart rather than measured as one.
-template <bool kLists>
+///
+/// `kFp16` is the KV cache's dtype: the gathered K/V operands are read at it,
+/// the query and the output stay bf16 either way.
+template <bool kLists, bool kFp16>
 __device__ __forceinline__ void attn_prefill_body(
     const __nv_bfloat16* queries,
-    const __nv_bfloat16* gathered_k,
-    const __nv_bfloat16* gathered_v,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
     const int* gather_index,
     const int* positions,
     const unsigned int* selection_mask,
@@ -2324,7 +2549,7 @@ __device__ __forceinline__ void attn_prefill_body(
     //
     // 4 warps x 2 buffers x 16 keys x (mma_k + 8) halfs x 2 B = 6,144 B, taking
     // the CTA from 40,768 to 46,912 B: still two CTAs per 100 KB SM.
-    __shared__ __half k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
+    __shared__ kv_element<kFp16> k_ring[mma_warps][2][mma_keys_per_warp][mma_k + 8];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ unsigned int tile_mask[mma_rows][2];
     __shared__ float row_position[mma_rows];
@@ -2462,28 +2687,34 @@ __device__ __forceinline__ void attn_prefill_body(
             if (slot < 0) {
                 slot = 0;
             }
-            const __nv_bfloat16* source = gathered_v +
+            const kv_element<kFp16>* source = gathered_v +
                 static_cast<long long>(slot) * key_stride + head_offset + dim;
             // fp16 for the PV tensor core; a bf16 value is exact in fp16 for
             // every normal magnitude, so this is a width change, not a
-            // rounding of the operand.
+            // rounding of the operand. Under the fp16 KV arm the operand is
+            // already fp16 and the copy is the same 16 bytes.
             __half* target = &v_tile[key_index][dim];
-            const __nv_bfloat162 low =
-                *reinterpret_cast<const __nv_bfloat162*>(source);
-            const __nv_bfloat162 high =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 2);
-            const __nv_bfloat162 low2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 4);
-            const __nv_bfloat162 high2 =
-                *reinterpret_cast<const __nv_bfloat162*>(source + 6);
-            *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
-                __low2float(low), __high2float(low));
-            *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
-                __low2float(high), __high2float(high));
-            *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
-                __low2float(low2), __high2float(low2));
-            *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
-                __low2float(high2), __high2float(high2));
+            if constexpr (kFp16) {
+                *reinterpret_cast<uint4*>(target) =
+                    *reinterpret_cast<const uint4*>(source);
+            } else {
+                const __nv_bfloat162 low =
+                    *reinterpret_cast<const __nv_bfloat162*>(source);
+                const __nv_bfloat162 high =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 2);
+                const __nv_bfloat162 low2 =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 4);
+                const __nv_bfloat162 high2 =
+                    *reinterpret_cast<const __nv_bfloat162*>(source + 6);
+                *reinterpret_cast<__half2*>(target) = __floats2half2_rn(
+                    __low2float(low), __high2float(low));
+                *reinterpret_cast<__half2*>(target + 2) = __floats2half2_rn(
+                    __low2float(high), __high2float(high));
+                *reinterpret_cast<__half2*>(target + 4) = __floats2half2_rn(
+                    __low2float(low2), __high2float(low2));
+                *reinterpret_cast<__half2*>(target + 6) = __floats2half2_rn(
+                    __low2float(high2), __high2float(high2));
+            }
         }
 
         // QK^T: warp `w` owns keys [w*mpw, w*mpw+mpw), `mma_key_tiles_per_warp`
@@ -2521,7 +2752,7 @@ __device__ __forceinline__ void attn_prefill_body(
             stage_slot = 0;
         }
         // The ring's prologue: this warp's 16 keys of k-step 0.
-        stage_k_slice(
+        stage_k_slice<kFp16>(
             &k_ring[warp][0][0][0], gathered_k, key_stride, head_offset,
             stage_slot, 0, lane);
         copy_async_commit();
@@ -2531,7 +2762,7 @@ __device__ __forceinline__ void attn_prefill_body(
             // buffer before it is written again.
             __syncwarp();
             if (step + 1 < k_steps) {
-                stage_k_slice(
+                stage_k_slice<kFp16>(
                     &k_ring[warp][buffer ^ 1][0][0], gathered_k, key_stride,
                     head_offset, stage_slot, step + 1, lane);
             }
@@ -2561,13 +2792,13 @@ __device__ __forceinline__ void attn_prefill_body(
                 // slice, so the step's dim window is already folded into the
                 // buffer the ring selected - the same indexing as the global
                 // read it replaces, minus the step term.
-                const __half* ring_row =
+                const kv_element<kFp16>* ring_row =
                     &k_ring[warp][buffer][n_tile * 8 + lane / 4][0];
                 unsigned int b[2];
                 b[0] = *reinterpret_cast<const unsigned int*>(ring_row + offset);
                 b[1] = *reinterpret_cast<const unsigned int*>(
                     ring_row + offset + 8);
-                mma_bf16(scores[n_tile], a, b);
+                mma_score<kFp16>(scores[n_tile], a, b);
             }
         }
 #pragma unroll
@@ -2717,6 +2948,28 @@ __device__ __forceinline__ void attn_prefill_body(
 
 /// The launch inside the nesting window: one gather every block reads, in the
 /// gather's own order, with the causal mask doing the selection.
+template <bool kFp16>
+__device__ __forceinline__ void attn_prefill_mma_entry(
+    const __nv_bfloat16* queries,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations) {
+    attn_prefill_body<false, kFp16>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations, 0, nullptr);
+}
+
 extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* gathered_k,
@@ -2732,14 +2985,59 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma(
     int count,
     float scale,
     int* violations) {
-    attn_prefill_body<false>(
+    attn_prefill_mma_entry<false>(
         queries, gathered_k, gathered_v, gather_index, positions,
         selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
-        violations, 0, nullptr);
+        violations);
+}
+
+extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_f16(
+    const __nv_bfloat16* queries,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations) {
+    attn_prefill_mma_entry<true>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations);
 }
 
 /// The launch past the nesting window: a per-row bitmap over one gather, and one
 /// key list per m-tile.
+template <bool kFp16>
+__device__ __forceinline__ void attn_prefill_mma_lists_entry(
+    const __nv_bfloat16* queries,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations,
+    int tile_stride,
+    const int* tile_slots) {
+    attn_prefill_body<true, kFp16>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations, tile_stride, tile_slots);
+}
+
 extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists(
     const __nv_bfloat16* queries,
     const __nv_bfloat16* gathered_k,
@@ -2757,7 +3055,31 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists
     int* violations,
     int tile_stride,
     const int* tile_slots) {
-    attn_prefill_body<true>(
+    attn_prefill_mma_lists_entry<false>(
+        queries, gathered_k, gathered_v, gather_index, positions,
+        selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
+        violations, tile_stride, tile_slots);
+}
+
+extern "C" __global__ void __launch_bounds__(mma_threads)
+attn_prefill_mma_lists_f16(
+    const __nv_bfloat16* queries,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    const int* positions,
+    const unsigned int* selection_mask,
+    __nv_bfloat16* out,
+    int rows,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int count,
+    float scale,
+    int* violations,
+    int tile_stride,
+    const int* tile_slots) {
+    attn_prefill_mma_lists_entry<true>(
         queries, gathered_k, gathered_v, gather_index, positions,
         selection_mask, out, rows, heads, kv_heads, head_dim, count, scale,
         violations, tile_stride, tile_slots);
@@ -2766,22 +3088,6 @@ extern "C" __global__ void __launch_bounds__(mma_threads) attn_prefill_mma_lists
 // ---------------------------------------------------------------------------
 // Per-row prefill attention: the m extent is the heads a KV head feeds.
 // ---------------------------------------------------------------------------
-
-/// One packed bf16 pair of an MMA B fragment as a packed fp16 pair.
-///
-/// `attn_prefill_rows` stages V from the cache as bf16 with `cp.async` - the
-/// layout the cache already has - and converts where the PV MMA consumes it.
-/// The conversion is the same round-to-nearest `__floats2half2_rn` the block's
-/// staging used, applied to the same eight values of every key, so the tile the
-/// MMA sees is bit for bit the tile a converted store would have left.
-__device__ __forceinline__ unsigned int bf16_pair_as_half_pair(
-    unsigned int packed) {
-    const __nv_bfloat162 pair =
-        *reinterpret_cast<const __nv_bfloat162*>(&packed);
-    const __half2 converted =
-        __floats2half2_rn(__low2float(pair), __high2float(pair));
-    return *reinterpret_cast<const unsigned int*>(&converted);
-}
 
 /// One CTA per (query row, kv head), so every row of the MMA's m extent is a
 /// **head of the same query** and the key set is one selection rather than the
@@ -2813,10 +3119,15 @@ __device__ __forceinline__ unsigned int bf16_pair_as_half_pair(
 /// `indexer_expand` wrote the list with. Below the block budget that length is
 /// the whole prefix, so this same shape is also the nesting window `attendBatch`
 /// served and the union tail `attendUnion` served.
-extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
+///
+/// `kFp16` is the KV cache's dtype: `keys` and `values` are read at it and the
+/// score MMA becomes the fp16 form, while the query stays bf16 (its fragment is
+/// converted where the MMA consumes it) and the output stays bf16.
+template <bool kFp16>
+__device__ __forceinline__ void attn_prefill_rows_body(
     const __nv_bfloat16* queries,
-    const __nv_bfloat16* keys,
-    const __nv_bfloat16* values,
+    const kv_element<kFp16>* keys,
+    const kv_element<kFp16>* values,
     const int* selected,
     __nv_bfloat16* out,
     int heads,
@@ -2833,7 +3144,10 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
     // `uint4`: the row stride, 72 halves, and the eight-key column are both
     // multiples of 16 B, so the base is the only alignment the store needs.
     __shared__ __align__(16) __half tile_p[mma_rows][mma_p_row_elements];
-    __shared__ __align__(16) __nv_bfloat16
+    // Holds the query rows during the score phase (`ldmatrix` reads bytes, so
+    // the bf16 bits sit here before `mma_score` converts them) and the values
+    // during the PV phase, at the cache's dtype.
+    __shared__ __align__(16) kv_element<kFp16>
         v_tile[mma_keys_per_tile][mma_v_row_elements];
     // **Three deep.** The two-deep ring left every k-step waiting on the copy
     // issued one step (about fifteen instructions) earlier: a third buffer and
@@ -2843,7 +3157,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
     // `regs x threads x 2 <= 65,536`). A `direct` arm that deleted the ring
     // altogether and read the B fragment straight from the cache measured
     // 82.159 ms, so the ring is not the term; the wait inside it is.
-    __shared__ __half k_ring[mma_warps][3][mma_keys_per_warp][mma_k + 8];
+    __shared__ kv_element<kFp16> k_ring[mma_warps][3][mma_keys_per_warp][mma_k + 8];
     __shared__ int tile_key[mma_keys_per_tile];
     __shared__ float running_sum[mma_rows];
     __shared__ float row_correction[mma_rows];
@@ -2943,12 +3257,12 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
         // The ring's prologue: this warp's 16 keys of k-steps 0 and 1, in the
         // two buffers the loop below consumes first. The empty group a 1-step
         // head_dim leaves behind is legal and keeps the group count uniform.
-        stage_k_slice(
+        stage_k_slice<kFp16>(
             &k_ring[warp][0][0][0], keys, kv_dim, head_offset, staged_slot, 0,
             lane);
         copy_async_commit();
         if (k_steps > 1) {
-            stage_k_slice(
+            stage_k_slice<kFp16>(
                 &k_ring[warp][1][0][0], keys, kv_dim, head_offset, staged_slot,
                 1, lane);
         }
@@ -2957,7 +3271,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
             const int buffer = step % 3;
             __syncwarp();
             if (step + 2 < k_steps) {
-                stage_k_slice(
+                stage_k_slice<kFp16>(
                     &k_ring[warp][(step + 2) % 3][0][0], keys, kv_dim,
                     head_offset, staged_slot, step + 2, lane);
             }
@@ -2971,13 +3285,13 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 a, &v_tile[lane & 15][step * mma_k + (lane >= 16 ? 8 : 0)]);
 #pragma unroll
             for (int n_tile = 0; n_tile < mma_key_tiles_per_warp; ++n_tile) {
-                const __half* ring_row =
+                const kv_element<kFp16>* ring_row =
                     &k_ring[warp][buffer][n_tile * 8 + lane / 4][0];
                 unsigned int b[2];
                 b[0] = *reinterpret_cast<const unsigned int*>(ring_row + offset);
                 b[1] = *reinterpret_cast<const unsigned int*>(
                     ring_row + offset + 8);
-                mma_bf16(scores[n_tile], a, b);
+                mma_score<kFp16>(scores[n_tile], a, b);
             }
         }
         // Every warp is done reading Q out of the value tile before it is
@@ -3000,7 +3314,7 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                 const int dim = (index % chunks) * 8;
                 const int key = tile_key[key_index];
                 const int slot = key < 0 ? 0 : key;
-                const __nv_bfloat16* source = values +
+                const kv_element<kFp16>* source = values +
                     static_cast<long long>(slot) * kv_dim + head_offset + dim;
                 copy_async_16(&v_tile[key_index][dim], source);
             }
@@ -3112,8 +3426,10 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
                     const int v_dim = dim_base + tile_index * 8;
                     unsigned int b[2];
                     ldmatrix_x2_trans(b, &v_tile[v_key][v_dim]);
-                    b[0] = bf16_pair_as_half_pair(b[0]);
-                    b[1] = bf16_pair_as_half_pair(b[1]);
+                    if constexpr (!kFp16) {
+                        b[0] = bf16_pair_as_half_pair(b[0]);
+                        b[1] = bf16_pair_as_half_pair(b[1]);
+                    }
                     mma_f16(accumulator[tile_index], a, b);
                 }
             }
@@ -3157,6 +3473,46 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
+    const __nv_bfloat16* queries,
+    const __nv_bfloat16* keys,
+    const __nv_bfloat16* values,
+    const int* selected,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int group,
+    int head_dim,
+    int ratio,
+    int block_topk,
+    int slots,
+    int past,
+    float scale) {
+    attn_prefill_rows_body<false>(
+        queries, keys, values, selected, out, heads, kv_heads, group, head_dim,
+        ratio, block_topk, slots, past, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows_f16(
+    const __nv_bfloat16* queries,
+    const __half* keys,
+    const __half* values,
+    const int* selected,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int group,
+    int head_dim,
+    int ratio,
+    int block_topk,
+    int slots,
+    int past,
+    float scale) {
+    attn_prefill_rows_body<true>(
+        queries, keys, values, selected, out, heads, kv_heads, group, head_dim,
+        ratio, block_topk, slots, past, scale);
+}
+
 /// Dense single-token decode: one query head per block, `decode_warps` wide.
 ///
 /// Three phases over the dense working set: the query/key dot of every selected
@@ -3173,10 +3529,14 @@ extern "C" __global__ void __launch_bounds__(mma_threads, 2) attn_prefill_rows(
 /// of dims (256) whatever the head dim is, and stays inside the 48 KB static
 /// budget. Summation order is fixed (warp ascending), so the result is
 /// reproducible run to run.
-extern "C" __global__ void attn_decode(
+///
+/// `kFp16` is the KV cache's dtype for the two gathered operands; the query and
+/// the output are bf16 either way.
+template <bool kFp16>
+__device__ __forceinline__ void attn_decode_body(
     const __nv_bfloat16* query,
-    const __nv_bfloat16* gathered_k,
-    const __nv_bfloat16* gathered_v,
+    const kv_element<kFp16>* gathered_k,
+    const kv_element<kFp16>* gathered_v,
     const int* gather_index,
     int count,
     int position,
@@ -3236,7 +3596,7 @@ extern "C" __global__ void attn_decode(
     int dropped = 0;
     int slot = warp;
     const int* index_pointer = gather_index + warp;
-    const __nv_bfloat16* key_row =
+    const kv_element<kFp16>* key_row =
         gathered_k + static_cast<long long>(warp) * row_stride + head_offset;
     for (; slot < count; slot += warps) {
         const int key_index = *index_pointer;
@@ -3250,7 +3610,7 @@ extern "C" __global__ void attn_decode(
         for (int pass = 0; pass < decode_passes_max; ++pass) {
             if (pass < passes) {
                 float key_dims[decode_dims_per_lane];
-                load_bf16_octet(
+                load_kv_octet<kFp16>(
                     key_row,
                     pass * decode_dims_per_pass + lane_dim_base,
                     head_dim,
@@ -3306,7 +3666,7 @@ extern "C" __global__ void attn_decode(
         }
     }
     if (count > 0 && total > 0.0f) {
-        const __nv_bfloat16* value_row =
+        const kv_element<kFp16>* value_row =
             gathered_v + static_cast<long long>(warp) * row_stride + head_offset;
         for (int other = warp; other < count; other += warps) {
             const float weight = probabilities[other] / total;
@@ -3318,7 +3678,7 @@ extern "C" __global__ void attn_decode(
             for (int pass = 0; pass < decode_passes_max; ++pass) {
                 if (pass < passes) {
                     float dims[decode_dims_per_lane];
-                    load_bf16_octet(
+                    load_kv_octet<kFp16>(
                         value_row,
                         pass * decode_dims_per_pass + lane_dim_base,
                         head_dim,
@@ -3361,4 +3721,42 @@ extern "C" __global__ void attn_decode(
         }
         __syncthreads();
     }
+}
+
+extern "C" __global__ void attn_decode(
+    const __nv_bfloat16* query,
+    const __nv_bfloat16* gathered_k,
+    const __nv_bfloat16* gathered_v,
+    const int* gather_index,
+    int count,
+    int position,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int passes,
+    float scale,
+    int* violations) {
+    attn_decode_body<false>(
+        query, gathered_k, gathered_v, gather_index, count, position, out,
+        heads, kv_heads, head_dim, passes, scale, violations);
+}
+
+extern "C" __global__ void attn_decode_f16(
+    const __nv_bfloat16* query,
+    const __half* gathered_k,
+    const __half* gathered_v,
+    const int* gather_index,
+    int count,
+    int position,
+    __nv_bfloat16* out,
+    int heads,
+    int kv_heads,
+    int head_dim,
+    int passes,
+    float scale,
+    int* violations) {
+    attn_decode_body<true>(
+        query, gathered_k, gathered_v, gather_index, count, position, out,
+        heads, kv_heads, head_dim, passes, scale, violations);
 }

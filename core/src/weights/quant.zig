@@ -180,6 +180,131 @@ pub fn f32_to_bf16(value: f32) u16 {
     return half;
 }
 
+/// Reinterprets an FP16 bit pattern as f32; every FP16 value is an f32 value.
+pub fn fp16_to_f32(value: u16) f32 {
+    assert(@sizeOf(u16) == 2);
+    assert(@sizeOf(f32) == 4);
+
+    const sign: u32 = @as(u32, value & 0x8000) << 16;
+    const exponent: u32 = (value >> 10) & 0x1f;
+    const mantissa: u32 = value & 0x03ff;
+    // A subnormal has exponent 0 and no implicit bit: m * 2^-24.
+    if (exponent == 0) {
+        const magnitude: f32 = @as(f32, @floatFromInt(mantissa)) * (1.0 / 16_777_216.0);
+        return @bitCast(sign | @as(u32, @bitCast(magnitude)));
+    }
+    if (exponent == 0x1f) {
+        const bits: u32 = sign | 0x7f80_0000 | (mantissa << 13);
+        return @bitCast(bits);
+    }
+    const bits: u32 = sign | ((exponent + 112) << 23) | (mantissa << 13);
+    return @bitCast(bits);
+}
+
+/// Rounds an f32 to the nearest FP16 value, ties to even, as `__float2half_rn`
+/// does - the rounding `model_cast_f32_fp16` applies and the one the fp16 KV arm
+/// (`INFERNO_KV_FP16`) stores into the cache.
+///
+/// A magnitude past 65,504 rounds to the largest finite value or to an infinity
+/// (65,520 and above), which is the range bf16 does not have; a magnitude under
+/// 2^-14 becomes a subnormal and one under 2^-25 rounds to zero.
+pub fn f32_to_fp16(value: f32) u16 {
+    assert(@sizeOf(f32) == 4);
+    assert(@sizeOf(u16) == 2);
+
+    const bits: u32 = @bitCast(value);
+    const sign: u16 = @truncate((bits >> 16) & 0x8000);
+    const magnitude: u32 = bits & 0x7fff_ffff;
+    if (magnitude > 0x7f80_0000) {
+        // NaN stays NaN.
+        return sign | 0x7e00;
+    } else if (magnitude >= 0x7f80_0000) {
+        assert(magnitude == 0x7f80_0000);
+        return sign | 0x7c00;
+    } else {
+        assert(magnitude < 0x7f80_0000);
+    }
+    const exponent: u32 = (bits >> 23) & 0xff;
+    const mantissa: u32 = bits & 0x007f_ffff;
+    // fp16's bias is 15 against f32's 127: a normal fp16 exponent of 1 is
+    // `exponent` 113, and 31 or more overflows it.
+    const half_exponent: i32 = @as(i32, @intCast(exponent)) - 112;
+    const significand: u32 = 0x0080_0000 | mantissa;
+    if (half_exponent >= 1) {
+        if (half_exponent >= 31) {
+            // The rounding below can only round into an infinity.
+            return sign | 0x7c00;
+        } else {
+            assert(half_exponent < 31);
+        }
+        // Ten mantissa bits kept, thirteen dropped, ties to even.
+        const rounded = significand + 0x0fff + ((significand >> 13) & 1);
+        var units = rounded >> 13;
+        var exponent_out: u32 = @intCast(half_exponent);
+        if (units == 0x800) {
+            units = 0x400;
+            exponent_out += 1;
+        }
+        if (exponent_out >= 31) {
+            return sign | 0x7c00;
+        } else {
+            assert(exponent_out < 31);
+        }
+        return sign | (@as(u16, @intCast(exponent_out)) << 10) |
+            @as(u16, @truncate(units & 0x03ff));
+    }
+    // Subnormal or zero: the value in units of 2^-24, rounded to nearest even.
+    const shift: u32 = @intCast(126 - @as(i32, @intCast(exponent)));
+    if (shift > 24) {
+        return sign;
+    } else {
+        assert(shift <= 24);
+    }
+    const halfway: u32 = @as(u32, 1) << @intCast(shift - 1);
+    const remainder: u32 = significand & ((@as(u32, 1) << @intCast(shift)) - 1);
+    var units: u32 = significand >> @intCast(shift);
+    if (remainder > halfway or (remainder == halfway and (units & 1) == 1)) {
+        units += 1;
+    }
+    assert(units <= 0x400);
+    // A subnormal that rounds up past its range lands on the smallest normal.
+    return sign | @as(u16, @truncate(units));
+}
+
+test "the FP16 round trip matches the hardware's rounding, including its range" {
+    // The magnitudes the fp16 KV arm reads and writes: ordinary values, both
+    // ends of the normal range, subnormals, and the overflow bf16 does not have.
+    const cases = [_]f32{
+        0.0,      1.0,      -1.0,    0.5,      0.333_333, 1.0e-4,
+        6.1e-5,   6.0e-5,   5.96e-8, -5.96e-8, 2048.0,    -32_768.0,
+        65_504.0, 65_520.0, 1.0e6,   3.4e38,
+    };
+    for (cases) |value| {
+        const bits = f32_to_fp16(value);
+        const back = fp16_to_f32(bits);
+        const exponent = (bits >> 10) & 0x1f;
+        if (@abs(value) >= 65_520.0) {
+            const sign: u16 = if (value < 0.0) 0x8000 else 0;
+            try std.testing.expectEqual(@as(u16, 0x7c00) | sign, bits);
+        } else if (exponent != 0) {
+            // A normal: the round trip is within the relative error of the ten
+            // mantissa bits fp16 keeps, at most 2^-11.
+            try std.testing.expectApproxEqRel(value, back, 4.9e-4);
+        } else {
+            try std.testing.expectApproxEqAbs(value, back, 6.0e-8);
+        }
+    }
+    // Sign preservation, and the two ties that make round-to-nearest-even
+    // visible: 1 + 1/2048 is exactly halfway between two fp16 values.
+    try std.testing.expectEqual(@as(u16, 0x8000), f32_to_fp16(-0.0));
+    try std.testing.expectEqual(@as(u16, 0x3c00), f32_to_fp16(1.0));
+    try std.testing.expectEqual(@as(u16, 0x3c00), f32_to_fp16(1.0 + 1.0 / 2048.0));
+    try std.testing.expectEqual(@as(u16, 0x3c02), f32_to_fp16(1.0 + 3.0 / 2048.0));
+    // A bf16 value inside fp16's range is exactly representable in fp16.
+    const rounded_bf16 = bf16_to_f32(f32_to_bf16(0.75));
+    try std.testing.expectEqual(rounded_bf16, fp16_to_f32(f32_to_fp16(rounded_bf16)));
+}
+
 /// Dequantises one row of a packed NVFP4 matrix.
 ///
 /// `packed` holds `out.len / 2` bytes, `scales` holds one E4M3 scale per 16
