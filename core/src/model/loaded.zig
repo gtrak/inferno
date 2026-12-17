@@ -8121,28 +8121,21 @@ pub const Model = struct {
         };
         var header: [3]u32 = .{ tokens, ids[ids.len - 1], next_token };
         try appendDumpBytes(&file, std.mem.sliceAsBytes(header[0..]));
-        // The residual is contiguous across rows, so it is streamed in fixed
-        // chunks rather than allocated: the instrument must not move a page-scale
-        // allocation on the step it measures.
-        var staging: [dump_staging_f32]f32 = undefined;
-        var done: usize = 0;
-        while (done < values) {
-            const take = @min(staging.len, values - done);
-            const view = self.exec_model.state.stream_in.view(
-                done * @sizeOf(f32),
-                take * @sizeOf(f32),
-            );
-            self.exec_model.state.downloadF32(
-                &view.raw,
-                staging[0..take],
-            ) catch |err| {
-                std.debug.print("loaded: mtp dump copy: {s}\n", .{@errorName(err)});
-                return BindError.Driver;
-            };
-            try appendDumpBytes(&file, std.mem.sliceAsBytes(staging[0..take]));
-            done += take;
-        }
-        assert(done == values);
+        // The residual is one contiguous range, so it goes out in one copy; the
+        // buffer is the checkpoint's own width (10,240 f32 a token) and this is
+        // a measurement instrument, not a step of the forward.
+        const values_host = std.heap.page_allocator.alloc(f32, values) catch
+            return BindError.OutOfMemory;
+        defer std.heap.page_allocator.free(values_host);
+        const source: cuda_context.DeviceBuffer = .{
+            .pointer = self.exec_model.state.stream_in.raw.pointer,
+            .bytes = values * @sizeOf(f32),
+        };
+        self.exec_model.state.downloadF32(&source, values_host) catch |err| {
+            std.debug.print("loaded: mtp dump copy: {s}\n", .{@errorName(err)});
+            return BindError.Driver;
+        };
+        try appendDumpBytes(&file, std.mem.sliceAsBytes(values_host));
     }
 
     /// The tier's resolution proof for one (layer, expert): fetch the slab
