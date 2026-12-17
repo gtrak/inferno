@@ -155,6 +155,18 @@ const index_threads: u32 = 128;
 /// single dependent chain lacked.
 const index_row_tile: u32 = 16;
 
+/// Elements one 16-byte bf16 octet of a contraction walks (`attention.cu`'s
+/// `index_octet_elems`): the width both the unrolled `indexer_project` path
+/// and the staged decode block load at once, and the alignment they need.
+const index_octet_elems: u32 = 8;
+
+/// Output columns and threads of one `indexer_project_staged` block
+/// (`attention.cu`'s `index_staged_columns` / `index_staged_threads`): the
+/// decode projection's cold-weight form, 80 blocks of 128 threads at the
+/// model's 640 columns.
+const index_staged_columns: u32 = 8;
+const index_staged_threads: u32 = 128;
+
 /// Blocks one CTA scores in the per-block score stage; it mirrors
 /// `scores_per_cta` in `attention.cu`.
 const scores_per_cta: u32 = 16;
@@ -425,6 +437,7 @@ pub const Kernels = struct {
     rope_apply_rotary: kernel.Function,
     indexer_project: kernel.Function,
     indexer_project_tiled: kernel.Function,
+    indexer_project_staged: kernel.Function,
     indexer_norm_rope_q: kernel.Function,
     indexer_append_key: kernel.Function,
     indexer_pool_blocks: kernel.Function,
@@ -454,6 +467,9 @@ pub const Kernels = struct {
             .rope_apply_rotary = try module.function("rope_apply_rotary"),
             .indexer_project = try module.function("indexer_project"),
             .indexer_project_tiled = try module.function("indexer_project_tiled"),
+            .indexer_project_staged = try module.function(
+                "indexer_project_staged",
+            ),
             .indexer_norm_rope_q = try module.function("indexer_norm_rope_q"),
             .indexer_append_key = try module.function("indexer_append_key"),
             .indexer_pool_blocks = try module.function("indexer_pool_blocks"),
@@ -889,6 +905,23 @@ pub const Attention = struct {
         // unrolled, predicated slot loop would cost `index_row_tile` times the
         // instructions for one row. Both arms are bit-identical.
         const tiled = args.rows >= index_row_tile;
+        // The one-row launch is the decode step, and it is the shape whose
+        // weights are cold every step: the staged block is what hides the DRAM
+        // trip there (`attention.cu`'s `indexer_project_staged`, 5.90x on
+        // `tools/bench/indexer_project_shape.cu`). It needs every weight row
+        // 16-byte aligned for `cp.async.cg`, which is the same condition the
+        // unrolled octet path of `indexer_project` already chooses on.
+        if (args.rows == 1 and args.in_features % index_octet_elems == 0) {
+            const blocks = (width + index_staged_columns - 1) / index_staged_columns;
+            try self.kernels.indexer_project_staged.launch(
+                .{ blocks, 1, 1 },
+                .{ index_staged_threads, 1, 1 },
+                0,
+                self.stream.handle,
+                arguments[0..],
+            );
+            return;
+        }
         try (if (tiled) &self.kernels.indexer_project_tiled else &self.kernels.indexer_project).launch(
             .{ if (tiled) row_tiles else args.rows, columns, 1 },
             .{ index_threads, 1, 1 },
