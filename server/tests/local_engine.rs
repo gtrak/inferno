@@ -452,7 +452,7 @@ fn the_262144_token_plan_loads_and_generates_the_recorded_chain() {
     {
         let mut session =
             Session::open(&directory, LONG_CONTEXT_TOKENS).expect("the 262,144 plan opens");
-        let mut devices: Vec<DeviceSession> = (0..session.rank_count())
+        let devices: Vec<DeviceSession> = (0..session.rank_count())
             .map(DeviceSession::open)
             .collect::<Result<_, _>>()
             .expect("the four cards open");
