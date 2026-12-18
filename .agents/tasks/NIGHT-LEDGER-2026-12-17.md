@@ -988,3 +988,38 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Merged into main, rebuilt; re-gated on merged tree: digest ×2, `mtp_verify` k=3 pass (53.3 s),
   decode arm 1,283.419 ms = 20.053 ms/token (p10 1,279.2 / p90 1,284.5; ~0.6 % above the
   19.935 recorded before the SRV-3/W8 merges — within drift, MTP-2 measuring beside).
+
+## 12:50 (12-18) — MTP-2 merged (`7bf81bf`, `e1cfdcd`+`1822c05`+`3e3b16b`+`b9cd5b3`): the draft pass + loop + measurement — **MTP works end-to-end (ids identical) and pays only where α̂ is high**
+
+- Draft pass (`e1cfdcd`): `exec.Model.draftStep(token)` — the module's one forward through
+  the model's own kernels (gemma_rms(embed[a_t])→fc_embedding, gemma_rms(h_t)→fc_hidden×4,
+  hyper = multi + tile(x_embed), the module's indexed layer over `state.draft`, module mixer,
+  bf16 sample row in `stream_bf16` row 0) + `seedDraft`; `loaded.Model.draftStep` adds the
+  four-rank band rendezvous (`forwardHeadBandSplit(1,1,false)`) — one draft step is a collective
+  command, only the reduced id crosses to the host. Three shared-code fixes found by the gate:
+  value bf16 staging row folded only into a Q8 k/v pair; the draft step uploads its own
+  `state.positions`; `norm_group_max = norm_columns_max` (10,240-stream group norm).
+- Gate `host/tests/mtp_draft.rs`: teacher-forced vs the python oracle on the engine's own
+  (h_t, a_t) chain: A sure positions 12/12 matched, 22/24 ids equal (flips at margins 0.15/1.21),
+  α̂ engine 16/24 vs oracle 17/24; B 14/16 ids, α̂ 7/16 vs 6/16. Draft step 1.46 ms median
+  (module 0.82 + band 0.64).
+- Loop (`engine::mtp::run_mtp_round`, `draft_prefill`): option (b) — seed at (hyper row stood,
+  rows[stood], position-1), step 0 predicts the pending bonus + module hidden, steps 1..k give
+  the k drafts, `run_round([pending, drafts..])` unchanged; draft KV needs no snapshot (chain
+  restarts at the last accepted position).
+- Measurement (`host/tests/mtp_measure.rs`): **identity MTP-on (k=1/2/3) greedy ids == MTP-off
+  id-for-id on both prompts**; k=0 digest `0fbd2d6b82aea526` ×2.
+  **Paired re-run (k=0, k=2, k=0, k=2; warm 32 + burst 64, rank 3)**:
+  | prompt | k=0 tok/s | k=2 tok/s | 1-row step | 3-row verify | ids/round | refills |
+  |---|---:|---:|---:|---:|---:|---:|
+  | B (normal text, α̂ 0.77/0.50) | 21.79, 23.94 | 19.25, 21.27 | 41.8, 37.5 ms | 84.9, 77.5 ms | 2.17 | 18/30 |
+  | A (degenerate cycle, α̂ 1.0/1.0) | 21.08, 34.84 | **44.89, 47.48** | 44.0, 27.1 ms | 63.0, 61.6 ms | 2.95 | 0/21 |
+  → **A's high-α burst is 1.3–2.1× faster at k=2; B (normal text) is ~11 % slower**. The
+  separator: a (k+1)-row verify costs ~1.9× a 1-row step (extra rows route extra experts the
+  pool fetches) and a rejected round re-appends the accepted rows (20–29 ms). C_draft 1.47 ms.
+- Merged into main after SRV-3/W8-ROW2 (two additive conflicts in `abi/manifest.zig` and
+  `host/src/engine/loaded.rs` resolved by keeping both sides); rebuilt; re-gated on merged tree:
+  digest ×2, `mtp_verify` k=3 pass (59.7 s), `mtp_draft` pass (42.2 s).
+- What would make MTP pay on normal text: cheaper rejects (avoid the re-append: snapshot/restore
+  the rows instead of re-running `verify(kept)`), a cheaper (k+1)-row verify (the marginal row is
+  5.45 ms in the gate), and adaptive k (k=1 when α̂ is low; k=2–3 when high).
