@@ -1094,3 +1094,35 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Merged into main (conflict in `moe.cu` between W9-ROWBOUND's 5-row batch loop and W9-ROW's
   (column,row) threads — resolved by hand: batch loop + lane_column/lane_row threads); build
   clean; re-gated: digest `0fbd2d6b82aea526` ×2, `mtp_verify` k=3 pass (55.2 s), `test-moe` green.
+
+## 17:30 (12-18) — MTP-3 merged (`518e2b7`, `86f5d8c`+`93464fd`+`3fa21ca`+`1512a4c`+`136229f`): reject-free rollback (refill 20–29 ms → **0.105 ms**), adaptive k, step-0 band skip
+
+- **Reject-free rollback (`86f5d8c`)**: `snapshot.RowPoints` reserved at sequence open before the
+  expert tier sizes its pool (one device region of `mtp_rows_max` rows: per owned GDN layer conv
+  ring + recurrent state + PLE conv ring; the n-gram stream is host state per row); the GDN
+  decode rows and PLE prologue rows write their per-row state shadows; `restoreRow` copies row m
+  back + rewinds id_stream/State.length/slot.position. `run_round`'s pre-round snapshot and the
+  `verify(kept)` re-append are gone — a rejection is one `restore_row`.
+  Gate: `mtp_verify` k=3 digest gate — **refill 0.105 ms** (was 20–29 ms), 17 control positions /
+  9 rounds; identity k=3 == k=0 id-for-id on B (24 rejected rounds); digest ×2.
+- **Adaptive k (`93464fd`)**: `speculate::AdaptiveDepth` (per-index beta(0.5,0.5) posterior over
+  the rounds that compared the index; argmin over k of round_ns(k)/(1+Σα_i), `RoundCost::MEASURED`
+  19.9/5.45/1.47 ms); `INFERNO_MTP_ADAPTIVE=1` arm (default off).
+- **Step 3 (`3fa21ca`)**: the round's first draft step skips the head band (pending id known) —
+  the k drafts cannot be batched (chain feedback: draft i's id is step i+1's token; the 0.65 ms
+  is the per-call band head).
+- **Paired measurement (rank 3, 64-id burst, warm 32, bracketed)**:
+  - Prompt A (α̂ 1.000/1.000/0.000): k=0 32.03 / 18.17 / 34.13–34.75 tok/s (control noisy);
+    k=2 50.0–50.6; **adaptive 50.55–50.59** (picks k=2, 21/21 rounds, 2.95 ids/round, 0
+    rejections) → **1.47×** the bracketed control, the measured optimum.
+  - Prompt B (normal text; conditional α̂ 0.633/0.474/0.667): k=0 14.2–24.6; k=1 22.3/23.7;
+    k=2 **23.65/25.12/27.15**; k=3 22.3/21.2/22.6; adaptive (picks k=3) 24.30/25.45/23.32.
+    Against same-window control k=2 is 1.14–1.66×; adaptive-at-k=3 0.93–1.71×. Refill median
+    0.10 ms over 13–24 rejected rounds.
+  - Caveats: the k=0 control is the noisiest arm (rule 16 not met across windows — do not quote
+    absolute rates); adaptive is one draft too deep on B (RoundCost constant per-row 5.45 ms vs
+    measured Δ_row 10–17 ms → re-fit per-row cost from a bracketed window); `snapshot.Snapshot`
+    still reserved (36 MB unused now).
+- Merged into main (one conflict in host/tests/mtp_measure.rs resolved to MTP-3's conditional
+  per-index loop), build clean; re-gated: digest ×2, `mtp_verify` k=3 pass (refill 0.104 ms,
+  56.5 s).
