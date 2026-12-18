@@ -99,6 +99,14 @@ pub enum Mode {
         /// Nucleus threshold in `(0, 1]`; `1.0` keeps everything.
         top_p: f32,
     },
+    /// Temperature, then every token whose probability is at least `min_p`
+    /// times the top token's.
+    MinP {
+        /// Positive divisor of the max-subtracted logits.
+        temperature: f32,
+        /// Relative floor in `(0, 1]`; `0.0` keeps everything.
+        min_p: f32,
+    },
 }
 
 impl Mode {
@@ -110,6 +118,7 @@ impl Mode {
             Mode::Temperature { temperature } => temperature,
             Mode::TopK { temperature, .. } => temperature,
             Mode::TopP { temperature, .. } => temperature,
+            Mode::MinP { temperature, .. } => temperature,
         }
     }
 
@@ -130,6 +139,10 @@ impl Mode {
                 Err(Refusal::TopPOutOfRange(top_p))
             }
             Mode::TopP { .. } => Ok(()),
+            Mode::MinP { min_p, .. } if !min_p.is_finite() || min_p < 0.0 || min_p > 1.0 => {
+                Err(Refusal::MinPOutOfRange(min_p))
+            }
+            Mode::MinP { .. } => Ok(()),
         }
     }
 
@@ -142,6 +155,7 @@ impl Mode {
             Mode::Greedy | Mode::Temperature { .. } => probabilities.len(),
             Mode::TopK { top_k, .. } => (top_k as usize).min(probabilities.len()),
             Mode::TopP { top_p, .. } => top_p_prefix(probabilities, top_p),
+            Mode::MinP { min_p, .. } => min_p_prefix(probabilities, min_p),
         }
     }
 }
@@ -165,6 +179,9 @@ pub enum Refusal {
     /// `top_p` outside `(0, 1]`; `1.0` means "keep everything" and is accepted.
     #[error("top_p {0} is outside (0, 1]")]
     TopPOutOfRange(f32),
+    /// `min_p` outside `[0, 1]`; `0.0` keeps everything and is accepted.
+    #[error("min_p {0} is outside [0, 1]")]
+    MinPOutOfRange(f32),
     /// The row is wider than `u32::MAX` entries, which no token id can address.
     #[error("the logits row has more than u32::MAX entries")]
     VocabularyTooLarge,
@@ -311,6 +328,27 @@ fn top_p_prefix(probabilities: &[f32], top_p: f32) -> usize {
     probabilities.len()
 }
 
+/// The longest prefix of `probabilities` whose every entry is at least
+/// `min_p` times the top token's probability, at least one token.
+///
+/// The row is ranked descending, so the kept set is a prefix and the first
+/// entry below the floor ends it. A `min_p` of `0.0` keeps everything, and
+/// `1.0` keeps only tokens tied with the top one.
+fn min_p_prefix(probabilities: &[f32], min_p: f32) -> usize {
+    let Some(&top) = probabilities.first() else {
+        return 0;
+    };
+    let floor = top * min_p;
+    let mut keep = 0;
+    for &probability in probabilities {
+        if probability < floor {
+            break;
+        }
+        keep += 1;
+    }
+    keep.max(1)
+}
+
 /// The highest logit, ties to the lowest token id.
 ///
 /// Written as a comparison pass over the raw values, never through the
@@ -439,6 +477,10 @@ mod tests {
             Mode::TopP {
                 temperature: 0.0,
                 top_p: 0.5,
+            },
+            Mode::MinP {
+                temperature: 0.0,
+                min_p: 0.5,
             },
         ];
         for (name, logits, expected) in &rows {
@@ -653,6 +695,77 @@ mod tests {
         );
     }
 
+    /// `min_p` keeps only tokens within `min_p` of the top probability.
+    ///
+    /// The row is `[0.90, 0.09, 0.01]`: at `min_p = 0.5` the floor is 0.45, so
+    /// only the 0.90 token survives; at `min_p = 0.05` the floor is 0.045 and
+    /// the 0.09 token is kept too (~9 % of draws); at `min_p = 0.0` nothing is
+    /// truncated. A token exactly on the floor is kept (the comparison is
+    /// "at least").
+    #[test]
+    fn min_p_keeps_the_tokens_above_its_relative_floor() {
+        const DRAWS: usize = 10_000;
+        let logits = row_with(&[0.90, 0.09, 0.01]);
+
+        let narrow = draws(
+            Mode::MinP {
+                temperature: 1.0,
+                min_p: 0.5,
+            },
+            &logits,
+            DRAWS,
+        );
+        assert_eq!(
+            narrow.iter().filter(|&&token| token != 0).count(),
+            0,
+            "min_p = 0.5 emitted a token below its floor"
+        );
+        assert_eq!(narrow.len(), DRAWS);
+
+        let wide = draws(
+            Mode::MinP {
+                temperature: 1.0,
+                min_p: 0.05,
+            },
+            &logits,
+            DRAWS,
+        );
+        let second = wide.iter().filter(|&&token| token == 1).count();
+        assert!(
+            second > 0,
+            "min_p = 0.05 must keep the 0.09 token (~9 % of {DRAWS} draws), saw {second}"
+        );
+        assert_eq!(
+            wide.iter().filter(|&&token| token == 2).count(),
+            0,
+            "min_p = 0.05 emitted the 0.01 token below its floor"
+        );
+
+        // `min_p = 0.0` is no truncation at all: the frequencies are the row's.
+        let all = frequencies(
+            &draws(
+                Mode::MinP {
+                    temperature: 1.0,
+                    min_p: 0.0,
+                },
+                &logits,
+                DRAWS,
+            ),
+            3,
+        );
+        for (token, want) in [0.90f32, 0.09, 0.01].iter().enumerate() {
+            assert!(
+                (all[token] - want).abs() <= 0.012,
+                "min_p = 0.0: token {token} drew {}, expected {want}",
+                all[token]
+            );
+        }
+
+        // A token exactly on the floor is kept: the comparison is `>=`.
+        assert_eq!(min_p_prefix(&[0.5, 0.25, 0.1], 0.5), 2);
+        assert_eq!(min_p_prefix(&[0.5, 0.25, 0.1], 1.0), 1);
+    }
+
     /// `top_k` truncates too, and renormalises what it kept.
     #[test]
     fn top_k_keeps_the_highest_logits() {
@@ -735,6 +848,20 @@ mod tests {
             Sampler::new(Mode::TopP { temperature: 1.0, top_p: f32::NAN }, SEED),
             Err(Refusal::TopPOutOfRange(carried)) if carried.is_nan()
         ));
+        for min_p in [-0.1, 1.000_001, f32::INFINITY] {
+            assert_eq!(
+                Sampler::new(
+                    Mode::MinP {
+                        temperature: 1.0,
+                        min_p
+                    },
+                    SEED
+                )
+                .unwrap_err(),
+                Refusal::MinPOutOfRange(min_p),
+                "min_p {min_p}"
+            );
+        }
         let mut sampler =
             Sampler::new(Mode::Temperature { temperature: 1.0 }, SEED).expect("valid");
         assert_eq!(sampler.sample(&[]).unwrap_err(), Refusal::EmptyLogits);
@@ -755,6 +882,14 @@ mod tests {
             Mode::TopP {
                 temperature: 1e-3,
                 top_p: 0.5,
+            },
+            Mode::MinP {
+                temperature: 1.0,
+                min_p: 0.0,
+            },
+            Mode::MinP {
+                temperature: 1e-3,
+                min_p: 1.0,
             },
         ] {
             assert!(Sampler::new(mode, 0).is_ok(), "{mode:?} must be accepted");

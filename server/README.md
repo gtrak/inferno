@@ -42,10 +42,22 @@ cargo run -p inferno-server --release -- --engine mock \
   --model-id qwen3.8-flash-next-nvfp4 --listen 127.0.0.1:8080
 ```
 
-The real engine is `--engine zig` (the default). It needs the engine C ABI, which
-lands in issue I-15; until then the core library only exports the device probe, so
-`--engine zig` refuses to start with a clear message and `--engine mock` is the
-supported mode.
+The real engine is `--engine local` (the default): `engine::LocalEngine` loads
+the checkpoint over four in-process rank worker threads (the layer split
+14/12/10/12) through the host crate's loaded-model API and serves one resident
+sequence at a time from a FIFO queue. It copies ~52 GB into the four cards, so
+it refuses to start unless `INFERNO_SHARD_LOAD=1` is exported, and `/healthz`
+answers 503 until the load and the four rank workers are up.
+
+```bash
+INFERNO_SHARD_LOAD=1 cargo run -p inferno-server --release -- \
+  --engine local --model-path ~/models/qwen38-flash-next-nvfp4 \
+  --max-context 4096 --listen 127.0.0.1:8080
+```
+
+`--engine zig` is the C ABI of issue I-15; the core library does not export that
+ABI yet, so it refuses to start with a clear message. `--engine mock` is the
+CI/benchmark mode.
 
 ### Smoke commands
 
@@ -58,10 +70,12 @@ inferno-server --print-config   # effective configuration, secrets redacted
 ## curl examples
 
 ```bash
-# liveness / readiness / model list
+# liveness / readiness / model list / stats
 curl -s localhost:8080/health
 curl -s localhost:8080/readyz
+curl -s localhost:8080/healthz          # 503 until the engine is loaded and ready
 curl -s localhost:8080/v1/models
+curl -s localhost:8080/v1/stats         # counters, TTFT and TPOT as JSON
 
 # buffered chat completion
 curl -s localhost:8080/v1/chat/completions \
@@ -133,7 +147,7 @@ model_id = "qwen3.8-flash-next-nvfp4"
 max_concurrent_requests = 8      # excess requests get 429 immediately
 max_context = 32768
 kv_bytes = 4294967296
-engine = "zig"                   # or "mock"
+engine = "local"                 # or "mock" (CI), "zig" (C ABI, I-15)
 request_timeout_ms = 120000
 drain_timeout_ms = 10000
 
@@ -157,8 +171,10 @@ enabled = true
   `drain_timeout_ms` for in-flight requests, cancel whatever is left (a stream
   that would otherwise hold the process open), then `inferno_core_shutdown`. No
   forced kills.
-- **Readiness** (`/readyz`) follows the engine handle, not the tokenizer: the
-  process can be alive and serving `/health` while `/readyz` is 503.
+- **Readiness** (`/readyz` and `/healthz`) follows the engine handle, not the
+  tokenizer: the process can be alive and serving `/health` while both are 503,
+  and the body names the engine's own reason (`the checkpoint is loading`, or
+  the load failure).
 - **Tool calls**: the model's `<tool_call><function=…><parameter=…>` output is
   parsed from the buffered answer into OpenAI `tool_calls` (with
   `finish_reason: "tool_calls"`). Streaming carries the raw text as content
@@ -190,12 +206,17 @@ cargo test --workspace                # both, as the gate runs them
 bash tools/gate.sh                    # the project gate
 ```
 
-- `tests/integration.rs` (14 tests) starts the server in-process on a random port and drives
+- `tests/integration.rs` (16 tests) starts the server in-process on a random port and drives
   it over a raw socket: buffered and streamed answers must contain exactly the
   mock's scripted text, `max_tokens` must be honoured exactly, a stop string must
   truncate without leaking, the 429 must appear when the permit is taken, a
   dropped stream must cancel in the engine, `/metrics` must carry the contracted
   names and a real histogram, and `/health`/`/readyz` must follow the engine.
+- `tests/local_engine.rs` is the real-checkpoint engine test (guarded by
+  `INFERNO_SHARD_LOAD=1` and `INFERNO_MODEL_DIR`, run alone under
+  `tools/gpu-lock.sh`): the recorded greedy chain, the flags, a stop string, a
+  cancel that frees the slot, and a sampled run that replays for one seed and
+  differs for another.
 - `tests/chat_goldens.rs` pins the chat template against Python `jinja2` (byte
   identical, all cases) and the prompt token ids against the real model
   tokenizer (needs `INFERNO_MODEL_DIR`, default `~/models/qwen38-flash-next-nvfp4`;

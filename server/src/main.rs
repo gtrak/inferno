@@ -44,7 +44,7 @@ struct Cli {
     /// VRAM budget for KV cache and recurrent state.
     #[arg(long, value_name = "BYTES")]
     kv_bytes: Option<u64>,
-    /// Engine to drive: zig or mock.
+    /// Engine to drive: local (the real checkpoint, four rank workers), zig or mock.
     #[arg(long, value_enum)]
     engine: Option<inferno_server::config::EngineKind>,
     /// Log filter directive, e.g. info or inferno_server=debug.

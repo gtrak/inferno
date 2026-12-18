@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use crate::admission::Admission;
 use crate::api;
 use crate::config::{Config, EngineKind};
-use crate::engine::{Engine, MockConfig, MockEngine, ZigEngine};
+use crate::engine::{Engine, LocalConfig, LocalEngine, MockConfig, MockEngine, ZigEngine};
 use crate::metrics::Metrics;
 use crate::template::ChatTemplate;
 use crate::tokenizer::Tokenizer;
@@ -99,6 +99,11 @@ impl AppState {
             config.model_path.join("chat_template.jinja"),
         )?);
         let engine: Arc<dyn Engine> = match config.engine {
+            EngineKind::Local => LocalEngine::start(LocalConfig {
+                model_path: config.model_path.clone(),
+                context_tokens: config.max_context,
+                tokenizer: Arc::clone(&tokenizer),
+            })?,
             EngineKind::Mock => Arc::new(mock_engine(&tokenizer)),
             EngineKind::Zig => Arc::new(ZigEngine::initialise(&core_config_json(&config))?),
         };

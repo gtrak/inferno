@@ -10,12 +10,14 @@ pub mod ffi;
 pub mod generate;
 pub mod handles;
 pub mod loaded;
+pub mod local;
 mod mock;
 pub mod mtp;
 pub mod probe;
 pub mod speculate;
 mod zig;
 
+pub use local::{LocalConfig, LocalEngine};
 pub use mock::{MockConfig, MockEngine};
 pub use zig::ZigEngine;
 
@@ -87,6 +89,13 @@ pub struct GenerateRequest {
     pub seed: u64,
     /// Token ids that end the generation.
     pub stop_token_ids: Vec<u32>,
+    /// Strings that end the generation when they appear in the decoded text.
+    ///
+    /// The engine matches them on the incremental detokenized output so it can
+    /// stop (and free the slot) at the token that completes one; the transport
+    /// matches the same strings again on the text it streams, because that is
+    /// what the client sees.
+    pub stop_strings: Vec<String>,
     /// True when the client asked for `text/event-stream`.
     pub stream: bool,
     /// Scheduler priority; `0` is the default.
@@ -107,6 +116,7 @@ impl GenerateRequest {
             "min_p": self.min_p,
             "seed": self.seed,
             "stop_token_ids": self.stop_token_ids,
+            "stop_strings": self.stop_strings,
             "stream": self.stream,
             "priority": self.priority,
         });
@@ -126,6 +136,7 @@ impl std::fmt::Debug for GenerateRequest {
             .field("min_p", &self.min_p)
             .field("seed", &self.seed)
             .field("stop_token_ids", &self.stop_token_ids)
+            .field("stop_strings", &self.stop_strings.len())
             .field("stream", &self.stream)
             .field("priority", &self.priority)
             .finish_non_exhaustive()
@@ -166,6 +177,12 @@ pub trait Engine: Send + Sync {
     /// True when the engine can serve requests (`/readyz`).
     fn ready(&self) -> bool {
         true
+    }
+
+    /// Why the engine is not ready, for `/healthz`'s body; `None` when it is
+    /// ready or has no reason to name.
+    fn not_ready_reason(&self) -> Option<String> {
+        None
     }
 
     /// Releases the engine. Called once, after the server drained.
