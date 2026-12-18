@@ -5396,7 +5396,22 @@ pub const Model = struct {
                     shape,
                     band,
                 );
-            } else if (band >= gemv.tile_tokens) {
+            } else if (band >= gemv.tile_tokens or
+                (band > 2 and self.decodeForm(band)))
+            {
+                // A prefill window takes the token-tiled form from one whole
+                // tile; a `k + 1`-row verify of three or more rows (`band`
+                // 3..5, the decode form) takes it too. The row-batched form
+                // reads this rank's 159 MB head band once per row and measured
+                // 0.43 / 0.82 / 1.62 ms at one, two and four rows; the tile
+                // reads it once and pays 16 slots of arithmetic whatever the
+                // row count, 1.06 / 1.10 ms at two and four rows - **the
+                // break-even is three rows**, which is what `band > 2` is.
+                // The unused slots read the last row and write nothing
+                // (`fill_token_offsets`), so a written row is the row-batched
+                // kernel's word. `band > 2` also keeps the one-row decode step
+                // - and `INFERNO_MTP_K=0`'s `decodeForm(1) == true` - on the
+                // launch it shipped.
                 try gemv.launchGemvQ8RowsTiledF32(
                     &self.gemv_kernels,
                     &self.ple.stream,
