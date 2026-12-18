@@ -223,7 +223,15 @@ pub struct MtpSeed {
 }
 
 impl MtpSeed {
-    /// The seed at a prompt's end: the prefill's last row.
+    /// The seed at a prompt's end **when the prompt prefilled in one forward**:
+    /// the last chunk's last row is the prompt's last row.
+    ///
+    /// `state.hyper` holds the rows of the last forward **walk** only, so a
+    /// prompt prefilled in more than one chunk leaves row `prompt.len() - 1`
+    /// behind: a chunked prefill's seed row is the *last chunk's* last row,
+    /// which the Rust ABI does not report. A caller whose prompt may have been
+    /// chunked must supply the row itself ([`MtpSeed`] is a plain struct for
+    /// that reason) or pin a chunk that holds the prompt.
     pub fn after_prefill(prompt: &[u32]) -> Self {
         let last = u32::try_from(prompt.len().checked_sub(1).expect("a prompt has tokens"))
             .expect("a prompt position");
@@ -232,6 +240,21 @@ impl MtpSeed {
             last_token: prompt[prompt.len() - 1],
             last_position: last,
         }
+    }
+
+    /// The seed after a prompt of `prompt` tokens that prefilled in `chunks`
+    /// forwards: the single-forward seed, refused by name for a chunked
+    /// prefill rather than seeding a row that does not exist.
+    pub fn after_prefill_chunks(prompt: &[u32], chunks: u32) -> Result<Self, String> {
+        if chunks != 1 {
+            return Err(format!(
+                "a {}-token prompt prefilled in {chunks} chunks: state.hyper holds the last \
+                 chunk's rows, so the MTP seed row is not the prompt's last row and the Rust ABI \
+                 does not report it (pin INFERNO_CHUNK_TOKENS >= the prompt to run MTP over it)",
+                prompt.len()
+            ));
+        }
+        Ok(Self::after_prefill(prompt))
     }
 }
 
@@ -638,10 +661,12 @@ mod tests {
     }
 
     /// `MtpSeed::after_prefill` names the prefill's last row, the seed the
-    /// measurement harness hands the first round.
+    /// measurement harness hands the first round; a chunked prefill is refused
+    /// by name rather than seeded at a row the last forward did not write.
     #[test]
     fn the_seed_after_a_prefill_is_its_last_row() {
-        let seed = MtpSeed::after_prefill(&[10, 11, 12, 13]);
+        let prompt = [10u32, 11, 12, 13];
+        let seed = MtpSeed::after_prefill(&prompt);
         assert_eq!(
             seed,
             MtpSeed {
@@ -650,6 +675,9 @@ mod tests {
                 last_position: 3
             }
         );
+        assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Ok(seed));
+        let refused = MtpSeed::after_prefill_chunks(&prompt, 2).expect_err("two chunks");
+        assert!(refused.contains("chunks"), "the refusal names the reason: {refused}");
     }
 
     /// The environment reading: unset is the default (drafting off), a set

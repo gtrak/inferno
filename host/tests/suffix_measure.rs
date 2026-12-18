@@ -256,7 +256,16 @@ impl RankThread<'_> {
         run.stream.push(pending);
         let mut portfolio = DrafterPortfolio::new(config);
         portfolio.push_all(prompt);
-        let mut seed = MtpSeed::after_prefill(prompt);
+        // The MTP seed is only valid after a one-forward prefill (the last
+        // forward's walk is all `state.hyper` holds): refuse the arm by name
+        // rather than seeding a row that does not exist.
+        let open = sequence.open_report();
+        let mut seed = if config.mtp_k > 0 {
+            MtpSeed::after_prefill_chunks(prompt, open.chunks)
+                .map_err(|reason| format!("rank {rank}: {reason}"))?
+        } else {
+            MtpSeed::after_prefill(prompt)
+        };
         let target_total = warm + burst;
         let mut emitted = 0usize;
         let mut started: Option<Instant> = None;
