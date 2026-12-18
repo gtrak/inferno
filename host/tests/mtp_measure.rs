@@ -66,6 +66,14 @@ fn draft_depth() -> u32 {
         .unwrap_or(0)
 }
 
+/// `INFERNO_MTP_WARM`: ids walked before the measured burst (default 32).
+fn warm_tokens() -> usize {
+    std::env::var("INFERNO_MTP_WARM")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(32)
+}
+
 fn burst_tokens() -> usize {
     std::env::var("INFERNO_MTP_BURST")
         .ok()
@@ -105,8 +113,11 @@ fn wilson(hits: usize, count: usize) -> (f64, f64) {
 /// What one rank measured.
 struct Run {
     rank: u32,
-    /// The ids the decode emitted, in order.
+    /// The ids the measured burst emitted, in order.
     ids: Vec<u32>,
+    /// Every id the sequence emitted, warm-up included: the identity gate's
+    /// stream, compared across the k arms.
+    stream: Vec<u32>,
     /// Wall of the decode phase alone (after any prefill), in nanoseconds.
     decode_ns: u64,
     /// The draft prefill: wall and draft steps.
@@ -147,10 +158,17 @@ fn recv_id(inbox: &Receiver<u32>, rank: u32) -> Result<u32, String> {
 }
 
 impl RankThread<'_> {
-    fn run(mut self, prompt: &[u32], k: u32, burst: usize) -> (Run, Option<String>) {
+    fn run(
+        mut self,
+        prompt: &[u32],
+        k: u32,
+        burst: usize,
+        warm: usize,
+    ) -> (Run, Option<String>) {
         let mut run = Run {
             rank: self.rank,
             ids: Vec::new(),
+            stream: Vec::new(),
             decode_ns: 0,
             draft_prefill_ns: 0,
             draft_prefill_steps: 0,
@@ -163,7 +181,7 @@ impl RankThread<'_> {
             drafts_per_round: Vec::new(),
             verified_per_round: Vec::new(),
         };
-        let failure = self.arms(&mut run, prompt, k, burst).err();
+        let failure = self.arms(&mut run, prompt, k, burst, warm).err();
         (run, failure)
     }
 
@@ -173,6 +191,7 @@ impl RankThread<'_> {
         prompt: &[u32],
         k: u32,
         burst: usize,
+        warm: usize,
     ) -> Result<(), String> {
         let rank = self.rank;
         let tail = self.tail;
@@ -193,7 +212,7 @@ impl RankThread<'_> {
             .sequence(prompt)
             .map_err(|error| format!("rank {rank}: the prefill failed: {error}"))?;
         let mut pending = share(sequence.open_report().next_token)?;
-        run.ids.push(pending);
+        run.stream.push(pending);
         if k > 0 {
             let started = Instant::now();
             let draft_ids = draft_prefill(&mut sequence, prompt)
@@ -206,25 +225,37 @@ impl RankThread<'_> {
                 .filter(|(draft, next)| *draft == *next)
                 .count() as u32;
         }
-        let started = Instant::now();
+        // The warm-up walks the same loop and throws its ids and walls away: a
+        // short burst is dominated by the expert pool's cold fetches, and a
+        // 1-row step costs ~2x a warm one until the pool holds the route.
+        let mut emitted: usize = 0;
+        let mut started: Option<Instant> = None;
+        let target_total = warm + burst;
         if k == 0 {
-            while run.ids.len() < burst {
+            while emitted < target_total {
                 let report = sequence
                     .step(pending)
                     .map_err(|error| format!("rank {rank}: a step failed: {error}"))?;
                 if report.all_finite != 1 {
                     return Err(format!("rank {rank}: a step was not finite"));
                 }
-                run.verify_ns.push(report.elapsed_ns);
                 pending = share(report.next_token)?;
-                run.ids.push(pending);
+                run.stream.push(pending);
+                emitted += 1;
+                if emitted > warm {
+                    if started.is_none() {
+                        started = Some(Instant::now());
+                    }
+                    run.verify_ns.push(report.elapsed_ns);
+                    run.ids.push(pending);
+                }
             }
         } else {
             let prompt_len = u32::try_from(prompt.len()).expect("a prompt length");
             let mut last_row = prompt_len - 1;
             let mut last_token = prompt[prompt.len() - 1];
             let mut last_position = prompt_len - 1;
-            while run.ids.len() < burst {
+            while emitted < target_total {
                 let round: MtpRound = run_mtp_round(
                     &mut sequence,
                     pending,
@@ -234,28 +265,34 @@ impl RankThread<'_> {
                     k as usize,
                 )
                 .map_err(|error| format!("rank {rank}: a round failed: {error}"))?;
-                run.draft_ns.extend_from_slice(&round.draft_ns);
-                run.band_ns.extend_from_slice(&round.band_ns);
-                run.verify_ns.push(round.verify.verify_ns);
-                if round.verify.refill_ns > 0 {
-                    run.refill_ns.push(round.verify.refill_ns);
-                }
-                run.emitted_per_round.push(round.emitted.len());
-                run.drafts_per_round.push(round.drafts.clone());
-                run.verified_per_round.push(round.verify.verified.clone());
-                let stood = round.verify.drafted;
                 let position = sequence.position();
-                last_position = position - stood - 1;
+                last_position = position - 1;
                 last_row = round.last_row;
                 last_token = round.last_token;
-                run.ids.extend_from_slice(&round.emitted);
                 pending = *round.emitted.last().expect("a round emits an id");
-                // The verify's own rows are the targets of the next round's
-                // drafts; for α̂ per draft index the driver compares each
-                // draft against the verify row it claimed.
+                run.stream.extend_from_slice(&round.emitted);
+                let measured = emitted >= warm;
+                emitted += round.emitted.len();
+                if measured {
+                    if started.is_none() {
+                        started = Some(Instant::now());
+                    }
+                    run.draft_ns.extend_from_slice(&round.draft_ns);
+                    run.band_ns.extend_from_slice(&round.band_ns);
+                    run.verify_ns.push(round.verify.verify_ns);
+                    if round.verify.refill_ns > 0 {
+                        run.refill_ns.push(round.verify.refill_ns);
+                    }
+                    run.emitted_per_round.push(round.emitted.len());
+                    run.drafts_per_round.push(round.drafts.clone());
+                    run.verified_per_round.push(round.verify.verified.clone());
+                    run.ids.extend_from_slice(&round.emitted);
+                }
             }
         }
-        run.decode_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        run.decode_ns = started
+            .map(|at| u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
         if !tail {
             assert_eq!(pending, pending, "the peers track the tail's stream");
         }
@@ -275,6 +312,7 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
     };
     let k = draft_depth();
     let burst = burst_tokens();
+    let warm = warm_tokens();
     let name = std::env::var("INFERNO_MTP_PROMPT").unwrap_or_else(|_| "16".to_owned());
     let prompt = prompt(&name);
 
@@ -333,7 +371,7 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                         inbox,
                     };
                     let prompt = prompt.clone();
-                    scope.spawn(move || lent.run(&prompt, k, burst))
+                    scope.spawn(move || lent.run(&prompt, k, burst, warm))
                 })
                 .collect();
             handles
@@ -351,7 +389,7 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
     }
     if let Some((first, _)) = results.first() {
         for (run, _) in &results[1..] {
-            if run.ids != first.ids {
+            if run.stream != first.stream {
                 failures.push(format!(
                     "rank {} emitted a different stream than rank 0",
                     run.rank
@@ -362,7 +400,7 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
     if let Some(ids_path) = std::env::var("INFERNO_MTP_IDS").ok().filter(|p| !p.is_empty()) {
         if let Some((run, _)) = results.first() {
             let text: String = run
-                .ids
+                .stream
                 .iter()
                 .map(|id| format!("{id}\n"))
                 .collect::<Vec<_>>()
@@ -393,7 +431,16 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
             for emitted in &run.emitted_per_round {
                 counts[*emitted.min(&(k as usize + 1))] += 1;
             }
-            eprintln!("rank {}: accepted ids per round {counts:?}", run.rank);
+            let rounds = run.emitted_per_round.len();
+            eprintln!(
+                "rank {}: {rounds} rounds, mean {:.2} ids a round; accepted ids per round {counts:?}; \
+                 refill median {:.2} ms over {} rejected round(s); round wall median {:.2} ms",
+                run.rank,
+                (run.ids.len() - 1) as f64 / rounds as f64,
+                median_ns(&run.refill_ns) / 1e6,
+                run.refill_ns.len(),
+                (run.decode_ns as f64 / rounds as f64) / 1e6,
+            );
             let mut hits = vec![0usize; k as usize];
             let mut opps = vec![0usize; k as usize];
             for (drafts, verified) in run.drafts_per_round.iter().zip(run.verified_per_round.iter()) {
@@ -403,6 +450,18 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                         hits[index] += 1;
                     }
                 }
+            }
+            for (round, (drafts, verified)) in run
+                .drafts_per_round
+                .iter()
+                .zip(run.verified_per_round.iter())
+                .take(3)
+                .enumerate()
+            {
+                eprintln!(
+                    "rank {}: round {round} drafts {drafts:?} verified {verified:?}",
+                    run.rank
+                );
             }
             for index in 0..k as usize {
                 let (lo, hi) = wilson(hits[index], opps[index]);
