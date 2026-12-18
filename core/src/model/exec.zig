@@ -2012,9 +2012,13 @@ fn reduceHeadBandPairs(pairs: []const HeadBandPair) HeadBandPair {
 
 /// The bands' pairs, process-wide: the four rank threads live in one process,
 /// so `Stage.head`'s rendezvous publishes them the way it does the cluster
-/// itself. Indexed by rank and written once per forward by that rank alone.
-var head_band_pairs: [placement.rank_count]HeadBandPair =
-    [_]HeadBandPair{.{ .value = 0.0, .index = 0 }} ** placement.rank_count;
+/// itself. Indexed by rank and row, and written once per forward by that rank
+/// alone: row 0 is the window's last row on a generation forward, and a
+/// verify (`head_row_argmax`) writes every window row.
+var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
+    [_][mtp_k_max + 1]HeadBandPair{[_]HeadBandPair{
+        .{ .value = 0.0, .index = 0 },
+    } ** (mtp_k_max + 1)} ** placement.rank_count;
 
 /// A layer split's stage boundary: the one place a rank talks to its
 /// neighbours.
@@ -2314,6 +2318,20 @@ pub const Model = struct {
     /// split's stages are called symmetrically, so every rank sets it to the
     /// same value and the gather's rendezvous is met by all four.
     head_gather_request: bool = false,
+    /// Whether this forward asks for the banded head's argmax of **every** row
+    /// of the window (`head_rows`), not only the last: a speculative verify's
+    /// `k + 1` rows each have an id the accept rule needs. Set per forward by
+    /// `loaded.zig`'s verify, the way `head_gather_request` is, and every stage
+    /// sets it to the same value because the stages are called symmetrically.
+    head_row_argmax: bool = false,
+    /// The banded head's `head_row_count` reduced argmax pairs of the last
+    /// forward, row 0 the window's first: a verify reads all of them, a
+    /// generation forward reads the last through `head_pair`.
+    head_rows: [mtp_k_max + 1]HeadBandPair =
+        [_]HeadBandPair{.{ .value = 0.0, .index = 0 }} ** (mtp_k_max + 1),
+    /// How many entries of `head_rows` this forward wrote; zero before the
+    /// first banded forward.
+    head_row_count: u32 = 0,
     /// The most rows one forward runs in the **decode form** (`INFERNO_MTP_K`
     /// read once at open, through `mtpRowsMax`): `k + 1`, or 1 when
     /// speculation is off. `decodeForm` is the only reader, so the default 1
@@ -5494,48 +5512,71 @@ pub const Model = struct {
             assert(!gather);
         }
 
-        // This band's argmax of the window's last row, read back as a pair
-        // whose index is the global vocabulary row: the reduce's tie rule is
-        // the vocabulary's, never the band's.
+        // This band's argmax of a window row, read back as a pair whose index
+        // is the global vocabulary row: the reduce's tie rule is the
+        // vocabulary's, never the band's.
+        //
+        // One row — the window's last — is the generation case. A verify
+        // (`head_row_argmax`) wants **every** window row: the accept rule
+        // compares the `k` drafts against the argmax of the rows they claimed,
+        // and the whole reduce is the same one, done `window` times with one
+        // barrier between the four bands and the reduce.
         const row_bytes: u64 = @as(u64, vocab) * @sizeOf(f32);
-        const values = state_module.view(
-            &self.state.logits,
-            @as(u64, window - 1) * row_bytes + @as(u64, head.first) * @sizeOf(f32),
-            @as(u64, head.rows) * @sizeOf(f32),
-        );
-        try elementwise.launchArgmax(
-            &self.elementwise_kernels,
-            self.ple.stream.handle,
-            values.pointer,
-            self.state.argmax_index.pointer,
-            self.state.argmax_value.pointer,
-            head.rows,
-            self.state.argmax_partials.pointer,
-        );
-        var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
-        var local: u32 = 0;
-        try self.state.downloadRawAt(
-            &self.state.argmax_index,
-            std.mem.asBytes(&local),
-            .argmax_index,
-        );
-        try self.state.downloadRawAt(
-            &self.state.argmax_value,
-            std.mem.asBytes(&pair.value),
-            .argmax_value,
-        );
-        assert(local < head.rows);
-        pair.index = head.first + local;
-        head_band_pairs[stage.rank] = pair;
+        const argmax_first: u32 = if (self.head_row_argmax) 0 else window - 1;
+        const argmax_rows: u32 = if (self.head_row_argmax) window else 1;
+        assert(argmax_rows >= 1 and argmax_rows <= mtp_k_max + 1);
+        var row: u32 = 0;
+        while (row < argmax_rows) : (row += 1) {
+            const values = state_module.view(
+                &self.state.logits,
+                @as(u64, argmax_first + row) * row_bytes +
+                    @as(u64, head.first) * @sizeOf(f32),
+                @as(u64, head.rows) * @sizeOf(f32),
+            );
+            try elementwise.launchArgmax(
+                &self.elementwise_kernels,
+                self.ple.stream.handle,
+                values.pointer,
+                self.state.argmax_index.pointer,
+                self.state.argmax_value.pointer,
+                head.rows,
+                self.state.argmax_partials.pointer,
+            );
+            var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
+            var local: u32 = 0;
+            try self.state.downloadRawAt(
+                &self.state.argmax_index,
+                std.mem.asBytes(&local),
+                .argmax_index,
+            );
+            try self.state.downloadRawAt(
+                &self.state.argmax_value,
+                std.mem.asBytes(&pair.value),
+                .argmax_value,
+            );
+            assert(local < head.rows);
+            pair.index = head.first + local;
+            head_band_row_pairs[stage.rank][row] = pair;
+        }
         // Every band's pair is on the host before any rank reads one. The
         // next forward cannot reach its own barrier here before the tail has
         // reduced this one, so one array of pairs is enough: an interior stage
         // that runs ahead into the next chunk's layers is held at this barrier
         // until the tail has finished its reduce and walked on.
         try head.barrier.wait();
-        self.head_pair = reduceHeadBandPairs(
-            head_band_pairs[0..placement.rank_count],
-        );
+        self.head_row_count = argmax_rows;
+        var reduced: u32 = 0;
+        while (reduced < argmax_rows) : (reduced += 1) {
+            var column: [placement.rank_count]HeadBandPair = undefined;
+            for (0..placement.rank_count) |rank| {
+                column[rank] = head_band_row_pairs[rank][reduced];
+            }
+            self.head_rows[reduced] = reduceHeadBandPairs(column[0..]);
+            assert(self.head_rows[reduced].index < vocab);
+        }
+        // The generation case's own field, which `runForwardIds` reads: the
+        // window's last row, whichever row count was asked for.
+        self.head_pair = self.head_rows[argmax_rows - 1];
         assert(self.head_pair.?.index < vocab);
     }
 
@@ -5622,21 +5663,46 @@ pub const Model = struct {
         }
         try self.rerunHeadBand(tokens - window, window);
         if (loaded.headIsWhole() or gather) {
+            // One row - the window's last - is the generation case; a verify
+            // (`head_row_argmax`) reads every window row's argmax, so a whole
+            // head launches the argmax once a row too. The pairs are this
+            // rank's own and need no reduce: the whole vocabulary row is here.
             const vocab_bytes: u64 = @as(u64, self.config.vocab_size) * 4;
-            const last = state_module.view(
-                &self.state.logits,
-                @as(u64, window - 1) * vocab_bytes,
-                vocab_bytes,
-            );
-            try elementwise.launchArgmax(
-                &self.elementwise_kernels,
-                self.ple.stream.handle,
-                last.pointer,
-                self.state.argmax_index.pointer,
-                self.state.argmax_value.pointer,
-                self.config.vocab_size,
-                self.state.argmax_partials.pointer,
-            );
+            const argmax_first: u32 = if (self.head_row_argmax) 0 else window - 1;
+            const argmax_rows: u32 = if (self.head_row_argmax) window else 1;
+            assert(argmax_rows >= 1 and argmax_rows <= mtp_k_max + 1);
+            var row: u32 = 0;
+            while (row < argmax_rows) : (row += 1) {
+                const values = state_module.view(
+                    &self.state.logits,
+                    @as(u64, argmax_first + row) * vocab_bytes,
+                    vocab_bytes,
+                );
+                try elementwise.launchArgmax(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    values.pointer,
+                    self.state.argmax_index.pointer,
+                    self.state.argmax_value.pointer,
+                    self.config.vocab_size,
+                    self.state.argmax_partials.pointer,
+                );
+                var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
+                try self.state.downloadRawAt(
+                    &self.state.argmax_index,
+                    std.mem.asBytes(&pair.index),
+                    .argmax_index,
+                );
+                try self.state.downloadRawAt(
+                    &self.state.argmax_value,
+                    std.mem.asBytes(&pair.value),
+                    .argmax_value,
+                );
+                assert(pair.index < self.config.vocab_size);
+                self.head_rows[row] = pair;
+            }
+            self.head_row_count = argmax_rows;
+            self.head_pair = self.head_rows[argmax_rows - 1];
         } else {
             assert(!loaded.headIsWhole());
         }

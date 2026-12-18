@@ -107,6 +107,8 @@ const ref_rope = @import("../ref/rope.zig");
 const state_module = @import("state.zig");
 const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
+const generate = @import("generate.zig");
+const snapshot = @import("snapshot.zig");
 const route_profile = @import("../mem/route_profile.zig");
 const shard = @import("../weights/shard.zig");
 
@@ -312,6 +314,10 @@ pub const BindError = error{
     SequenceState,
     /// Every sequence slot is taken.
     OutOfSequences,
+    /// A restore was asked for with no capture taken, or the capture belonged to
+    /// another sequence or another layout. A named refusal, never a partial
+    /// copy: a half-restored recurrence is a plausible wrong answer.
+    SnapshotUnusable,
     /// `connect` was asked for a model that is already joined to peers.
     AlreadyConnected,
     /// The driver cannot connect this rank to a peer over P2P, so the head
@@ -584,6 +590,40 @@ pub const SequenceStepReport = extern struct {
     /// quoted in, so the fetch attribution travels with it.
     cold_fetches: u32,
     padding2: u32 = 0,
+    cold_fetch_ns: u64,
+    cold_fetch_bytes: u64,
+    assemble_ns: u64,
+    moe_ns: u64,
+    fetch_span_ns: u64,
+    fetch_exposed_ns: u64,
+    fetch_overlapped_ns: u64,
+};
+
+/// What one **verify** forward did: `rows` ids (`k + 1` of them, 2..5) were
+/// appended at `position` .. `position + rows`, and `next_token` is the
+/// device's argmax of each of those rows — the ids the accept rule in
+/// `host/src/engine/speculate.rs` compares the drafts against. The rows' ids are
+/// written into the caller's own array, so this record carries the first of
+/// them as a cross-check (`rows >= 1`) and nothing that is not a scalar.
+pub const SequenceVerifyReport = extern struct {
+    elapsed_ns: u64,
+    layer_finite: u64,
+    /// The absolute position the first row was appended at.
+    position: u32,
+    /// `position + rows`: the next token's row.
+    next_position: u32,
+    /// Rows this forward verified; the caller's id array holds this many.
+    rows: u32,
+    /// 1 when every layer stayed finite.
+    all_finite: u32,
+    /// The argmax of the **first** row, the one the caller's array already
+    /// holds: a copy, never the only place it lives.
+    next_token: u32,
+    /// That argmax's logit value.
+    next_value: f32,
+    /// What the forward cost the tier, as a step's report carries it.
+    cold_fetches: u32,
+    padding: u32 = 0,
     cold_fetch_ns: u64,
     cold_fetch_bytes: u64,
     assemble_ns: u64,
@@ -2002,6 +2042,12 @@ pub const Model = struct {
     /// forward, reset or second sequence would write another run's rows; each
     /// of those refuses by name while this is set.
     sequence_open: bool = false,
+    /// The open sequence's restore point (`inferno_model_sequence_snapshot_loaded`):
+    /// the recurrent buffers and the logical position, through
+    /// `model/snapshot.zig`'s copy/restore and not a second path. One per model,
+    /// because a model holds one open sequence (`sequence_open`); freed when
+    /// that sequence is released and when the model closes.
+    seq_snapshot: ?snapshot.Snapshot = null,
     /// The f32 widening of the four GDN parameter vectors of each staged
     /// layer, done once at bind: the conv kernel, the decay and the gated norm
     /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
@@ -3368,6 +3414,14 @@ pub const Model = struct {
         // A sequence's cell must not resolve to a model whose arena is gone.
         // Its handles answer `model_closed` from here on.
         orphanSequences(self);
+        // A restore point borrows the live buffers and owns its shadows: freed
+        // here, before `exec_model.deinit` hands those buffers back.
+        if (self.seq_snapshot) |*point| {
+            point.deinit();
+            self.seq_snapshot = null;
+        } else {
+            assert(self.seq_snapshot == null);
+        }
         if (self.tier_ready) {
             self.tier_ready = false;
             if (self.forward_provider) |*provider| {
@@ -7337,10 +7391,18 @@ pub const Model = struct {
         defer self.exec_model.check_layers = false;
         self.exec_model.head_gather_request = gather_logits;
         defer self.exec_model.head_gather_request = false;
+        // A forward of two rows or more inside the decode form's row bound is a
+        // **verify** and asks the head for every row's argmax; one row is the
+        // generation case and asks for the last row's alone (its own field).
+        self.exec_model.head_row_argmax = ids.len > 1 and
+            ids.len <= self.exec_model.mtp_rows_max;
+        defer self.exec_model.head_row_argmax = false;
         // A banded head publishes this forward's winner itself; a stale one
         // from the previous forward must never answer for this one.
         self.exec_model.head_pair = null;
         defer self.exec_model.head_pair = null;
+        self.exec_model.head_row_count = 0;
+        defer self.exec_model.head_row_count = 0;
         self.exec_model.layer_finite = 0;
         // Per-forward counters: the provider's are cumulative over its
         // lifetime, and a report is one forward (a chunked prefill sums the
@@ -8028,6 +8090,9 @@ pub const Model = struct {
         const slot_index = claimSequenceSlot(self) orelse
             return BindError.OutOfSequences;
         const slot = &sequence_slots[slot_index];
+        // A restore point belongs to the sequence that captured it; a fresh open
+        // starts with none (`close` and `invalidate` both release it).
+        assert(self.seq_snapshot == null);
         self.sequence_open = true;
         errdefer {
             self.sequence_open = false;
@@ -8170,6 +8235,183 @@ pub const Model = struct {
         };
     }
 
+    /// Verifies `ids` (`k + 1` of them, 2..5) in **one** forward and writes the
+    /// device's argmax of each row into `out_tokens`.
+    ///
+    /// This is the verify half of a speculative round and nothing else: it
+    /// appends the rows at `slot.position`, runs the one forward (the decode
+    /// form, because `INFERNO_MTP_K` raised the row bound), and reports the
+    /// target's own greedy id for each row. The accept rule lives in Rust
+    /// (`host/src/engine/speculate.rs`); a rejection is undone by the
+    /// snapshot/restore pair below, and the accepted rows are re-appended.
+    ///
+    /// **Every rank learns every id.** The banded head reduces the four bands'
+    /// pairs per row inside the forward, so all four ranks hold the same
+    /// `head_rows` and none of them has to be told the answer.
+    pub fn verifySequence(
+        self: *Model,
+        slot: *SequenceSlot,
+        ids: []const u32,
+        out_tokens: []u32,
+    ) !SequenceVerifyReport {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (ids.len < 2) {
+            return BindError.OutOfRange;
+        } else {
+            assert(ids.len >= 2);
+        }
+        // The row bound is the decode form's: above it the forward would take
+        // the prefill form and the ids would no longer be the single-token
+        // steps' ids, which is the whole point of verifying them.
+        if (ids.len > self.exec_model.mtp_rows_max) {
+            return BindError.OutOfRange;
+        } else {
+            assert(ids.len <= self.exec_model.mtp_rows_max);
+        }
+        if (out_tokens.len != ids.len) {
+            return BindError.OutOfRange;
+        } else {
+            assert(out_tokens.len == ids.len);
+        }
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        const position = slot.position;
+        var forward: ForwardReport = undefined;
+        self.runForwardIds(ids, &forward, false) catch |err| {
+            self.invalidateSequence(slot);
+            return err;
+        };
+        const rows: u32 = @intCast(ids.len);
+        if (self.exec_model.head_row_count != rows) {
+            // A head that reduced no per-row pairs - a whole head on one rank,
+            // or a stage that owns none - cannot answer a verify. Refused by
+            // name after the forward, never answered from a stale pair.
+            self.invalidateSequence(slot);
+            return BindError.WrongShape;
+        } else {
+            assert(self.exec_model.head_row_count == rows);
+        }
+        for (out_tokens, 0..) |*token, row| {
+            const pair = self.exec_model.head_rows[row];
+            if (pair.index >= self.vocab) return BindError.OutOfRange;
+            token.* = pair.index;
+        }
+        slot.position = position + rows;
+        assert(slot.position == position + rows);
+        return .{
+            .elapsed_ns = forward.elapsed_ns,
+            .layer_finite = forward.layer_finite,
+            .position = position,
+            .next_position = slot.position,
+            .rows = rows,
+            .all_finite = forward.all_finite,
+            .next_token = out_tokens[0],
+            .next_value = self.exec_model.head_rows[0].value,
+            .cold_fetches = forward.cold_fetches,
+            .cold_fetch_ns = forward.cold_fetch_ns,
+            .cold_fetch_bytes = forward.cold_fetch_bytes,
+            .assemble_ns = forward.assemble_ns,
+            .moe_ns = forward.moe_ns,
+            .fetch_span_ns = forward.fetch_span_ns,
+            .fetch_exposed_ns = forward.fetch_exposed_ns,
+            .fetch_overlapped_ns = forward.fetch_overlapped_ns,
+        };
+    }
+
+    /// The transient `generate.Sequence` view `model/snapshot.zig` needs: the
+    /// loaded path's position lives in the slot, and the snapshot reads and
+    /// writes it through this view, so there is one copy/restore path and not a
+    /// second one for this deployment.
+    fn snapshotView(self: *Model, slot: *const SequenceSlot) generate.Sequence {
+        assert(slot.model == self);
+        assert(self.exec_model.state.length == slot.position);
+
+        return .{
+            .model = &self.exec_model,
+            .cached = slot.position,
+            // The snapshot refuses a capture with nothing generated; the
+            // loaded path's position is its whole bookkeeping, so a sequence
+            // that has appended its prompt has produced something.
+            .generated = @max(slot.position, 1),
+            .pending = 0,
+            .epoch = @max(slot.generation, 1),
+        };
+    }
+
+    /// Captures the open sequence's restore point: the Gated DeltaNet
+    /// recurrence, the PLE conv ring and the n-gram stream, and the logical
+    /// position. The KV and indexer rows are **not** copied — they are
+    /// addressed by absolute position, so a restore rewinds the length and the
+    /// ordinary append overwrites what a diverged run wrote.
+    pub fn captureSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+        assert(self.exec_model.state.length == slot.position);
+
+        var view = self.snapshotView(slot);
+        if (self.seq_snapshot) |*point| {
+            point.capture(&view) catch |err| return snapshotError(err);
+        } else {
+            var point = snapshot.Snapshot.init(
+                std.heap.page_allocator,
+                &view,
+            ) catch |err| return snapshotError(err);
+            point.capture(&view) catch |err| {
+                point.deinit();
+                return snapshotError(err);
+            };
+            self.seq_snapshot = point;
+        }
+        assert(self.seq_snapshot != null);
+    }
+
+    /// Rewinds the open sequence to its last captured restore point.
+    pub fn restoreSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        var view = self.snapshotView(slot);
+        if (self.seq_snapshot) |*point| {
+            point.restore(&view) catch |err| return snapshotError(err);
+        } else {
+            return BindError.SnapshotUnusable;
+        }
+        // `restore` rewound the model's own length; the slot is the loaded
+        // path's copy of it and must move with it, or the next step's
+        // `state.length == slot.position` check refuses a live sequence.
+        slot.position = view.cached;
+        assert(self.exec_model.state.length == slot.position);
+    }
+
+    /// The rollback gate's instrument: a 64-bit digest of the recurrent state
+    /// and the logical position (`snapshot.digest`), copied to the host. Not a
+    /// hot path.
+    pub fn sequenceDigest(self: *Model, slot: *SequenceSlot) !u64 {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        const view = self.snapshotView(slot);
+        return snapshot.digest(std.heap.page_allocator, &view) catch |err|
+            return snapshotError(err);
+    }
+
+    /// Frees the restore point's shadows, when one was captured.
+    fn releaseSequenceSnapshot(self: *Model) void {
+        assert(self.sequence_open or self.seq_snapshot != null);
+        if (self.seq_snapshot) |*point| {
+            point.deinit();
+            self.seq_snapshot = null;
+        } else {
+            assert(self.seq_snapshot == null);
+        }
+    }
+
     /// Drops a sequence whose bookkeeping cannot be trusted: its cell stops
     /// resolving and the model's state is free for a fresh open (which voids
     /// it). The KV is not zeroed here; `openSequence` resets before reading.
@@ -8179,6 +8421,7 @@ pub const Model = struct {
 
         sequence_pool_mutex.lock();
         defer sequence_pool_mutex.unlock();
+        self.releaseSequenceSnapshot();
         self.sequence_open = false;
         slot.model = null;
         slot.cell = no_sequence_cell;
@@ -13148,6 +13391,101 @@ pub export fn inferno_model_sequence_step_loaded(
     return code_ok;
 }
 
+/// Verifies `count` ids (`k + 1` of them, 2..5) in **one** forward of the open
+/// sequence and writes the device's argmax of each row into `out_tokens`.
+///
+/// The verify half of a speculative round, and nothing else: the ids are
+/// appended at the sequence's position, the one forward runs (the decode form,
+/// because `INFERNO_MTP_K` raised the row bound), and every rank learns every
+/// row's id from the banded head's own per-row reduce. The accept rule lives in
+/// Rust (`host/src/engine/speculate.rs`); a rejection is undone by the
+/// snapshot/restore pair below.
+pub export fn inferno_model_sequence_verify_loaded(
+    sequence: ?*Sequence,
+    ids: ?[*]const u32,
+    count: u32,
+    out_tokens: ?[*]u32,
+    report: ?*SequenceVerifyReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const target = out_tokens orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    if (count == 0) {
+        return code_invalid_argument;
+    } else {
+        assert(count > 0);
+    }
+    summary.* = self.verifySequence(
+        slot,
+        source[0..@intCast(count)],
+        target[0..@intCast(count)],
+    ) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_verify_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Captures a restore point for the open sequence: its recurrent state and its
+/// logical position, through `model/snapshot.zig` (I-058 scope item 5).
+pub export fn inferno_model_sequence_snapshot_loaded(sequence: ?*Sequence) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    self.captureSequenceSnapshot(slot) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_snapshot_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Rewinds the open sequence to its last captured restore point. The KV and
+/// indexer rows a diverged verify wrote past the restored position stay in the
+/// arena and are unread until the ordinary append overwrites them.
+pub export fn inferno_model_sequence_restore_loaded(sequence: ?*Sequence) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    self.restoreSequenceSnapshot(slot) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_restore_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Writes a 64-bit digest of the open sequence's recurrent state and logical
+/// position into `out`. The rollback gate's instrument, not a hot path: it
+/// copies the recurrent state to the host.
+pub export fn inferno_model_sequence_digest_loaded(
+    sequence: ?*Sequence,
+    out: ?*u64,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    target.* = self.sequenceDigest(slot) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_digest_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
 /// Closes a sequence and returns the model to its start-of-sequence state. The
 /// handle stops resolving; a second close is `code_stale_sequence`.
 pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
@@ -13160,6 +13498,7 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
     // sequence whose caches were half voided. The slot fields move under the
     // pool lock, the same one `claimSequenceSlot` claims under, so a peer rank's
     // concurrent open cannot see this slot half released.
+    self.releaseSequenceSnapshot();
     sequence_pool_mutex.lock();
     slot.cell = no_sequence_cell;
     slot.position = 0;
@@ -13877,6 +14216,17 @@ fn setCurrentFor(self: *Model) !void {
 }
 
 /// The ABI's answer for one refusal: a code, never a panic.
+/// A `model/snapshot.zig` failure becomes this module's own refusal: a restore
+/// with nothing captured, or a capture taken from another layout or sequence,
+/// is refused by name and never a partial copy.
+fn snapshotError(err: anyerror) BindError {
+    assert(err != error.NoError);
+    assert(@sizeOf(BindError) <= @sizeOf(usize));
+
+    std.debug.print("loaded: sequence snapshot: {s}\n", .{@errorName(err)});
+    return BindError.SnapshotUnusable;
+}
+
 fn codeFor(err: anyerror) i32 {
     assert(err != error.NoError);
     assert(@sizeOf(i32) == 4);
@@ -13907,6 +14257,7 @@ fn codeFor(err: anyerror) i32 {
         BindError.ModelClosed => code_model_closed,
         BindError.EmptyPrompt => code_empty_prompt,
         BindError.SequenceState => code_sequence_state,
+        BindError.SnapshotUnusable => code_refused,
         else => code_device,
     };
 }

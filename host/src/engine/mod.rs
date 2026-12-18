@@ -11,6 +11,7 @@ pub mod generate;
 pub mod handles;
 pub mod loaded;
 mod mock;
+pub mod mtp;
 pub mod probe;
 pub mod speculate;
 mod zig;

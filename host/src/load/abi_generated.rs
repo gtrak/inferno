@@ -460,6 +460,28 @@ abi_record!(crate::engine::loaded::StepReport, 104, 8, {
     fetch_overlapped_ns: u64 = 96,
 });
 
+// loaded.SequenceVerifyReport: 104 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::engine::loaded::VerifyReport, 104, 8, {
+    elapsed_ns: u64 = 0,
+    layer_finite: u64 = 8,
+    position: u32 = 16,
+    next_position: u32 = 20,
+    rows: u32 = 24,
+    all_finite: u32 = 28,
+    next_token: u32 = 32,
+    next_value: f32 = 36,
+    cold_fetches: u32 = 40,
+    padding: u32 = 44,
+    cold_fetch_ns: u64 = 48,
+    cold_fetch_bytes: u64 = 56,
+    assemble_ns: u64 = 64,
+    moe_ns: u64 = 72,
+    fetch_span_ns: u64 = 80,
+    fetch_exposed_ns: u64 = 88,
+    fetch_overlapped_ns: u64 = 96,
+});
+
 // loaded.Sequence is not mirrored in Rust: the caller-visible handle; Rust holds it as an opaque pointer and never looks inside.
 
 // typed_buffer.Bf16 is not mirrored in Rust: an element tag for `Buffer(T)`, not a record: it never crosses the C ABI.

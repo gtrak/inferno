@@ -123,7 +123,57 @@ pub struct StepReport {
     pub fetch_overlapped_ns: u64,
 }
 
+/// What one **verify** forward did: `rows` ids (`k + 1` of them, 2..5) were
+/// appended at `position`, and the target's own greedy id for each of those
+/// rows is the `out_tokens` array the call fills. The mirror of
+/// `SequenceVerifyReport` in `core/src/model/loaded.zig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VerifyReport {
+    /// Wall time of the `k + 1`-row forward.
+    pub elapsed_ns: u64,
+    /// Bit `i` set when layer `i`'s residual was entirely finite.
+    pub layer_finite: u64,
+    /// The absolute position the first row was appended at.
+    pub position: u32,
+    /// `position + rows`: the next token's row.
+    pub next_position: u32,
+    /// Rows verified; the caller's id array holds this many.
+    pub rows: u32,
+    /// 1 when every layer stayed finite.
+    pub all_finite: u32,
+    /// The argmax of the first row, which the id array also holds.
+    pub next_token: u32,
+    /// That argmax's logit value.
+    pub next_value: f32,
+    /// Slabs the tier fetched for this forward and the host assembly inside
+    /// their wall time, as a step's report carries them.
+    pub cold_fetches: u32,
+    /// Explicit padding after `cold_fetches`.
+    pub padding: u32,
+    pub cold_fetch_ns: u64,
+    pub cold_fetch_bytes: u64,
+    pub assemble_ns: u64,
+    pub moe_ns: u64,
+    pub fetch_span_ns: u64,
+    pub fetch_exposed_ns: u64,
+    pub fetch_overlapped_ns: u64,
+}
+
 unsafe extern "C" {
+    fn inferno_model_sequence_verify_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        ids: *const u32,
+        count: u32,
+        out_tokens: *mut u32,
+        report: *mut VerifyReport,
+    ) -> i32;
+    fn inferno_model_sequence_snapshot_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
+    fn inferno_model_sequence_restore_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
+    fn inferno_model_sequence_digest_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        out: *mut u64,
+    ) -> i32;
     fn inferno_model_sequence_open_loaded(
         model: *mut inferno_loaded_model,
         ids: *const u32,
@@ -184,6 +234,7 @@ impl LoadedModel {
             open: report,
             position: report.position,
             prompt_logits,
+            snapshot_position: None,
             model: PhantomData,
         })
     }
@@ -208,6 +259,9 @@ pub struct Sequence<'m> {
     position: u32,
     /// The prompt's last logits row: the first sampling row.
     prompt_logits: Vec<f32>,
+    /// The position a `snapshot` captured, so `restore` and `position()` agree
+    /// with the core without a second call.
+    snapshot_position: Option<u32>,
     model: PhantomData<&'m mut LoadedModel>,
 }
 
@@ -262,6 +316,60 @@ impl Sequence<'_> {
         })?;
         self.position = report.next_position;
         Ok(report)
+    }
+
+    /// Verifies `ids` (`k + 1` of them, 2..5) in **one** forward and returns
+    /// the target's own greedy id for each row.
+    ///
+    /// The verify half of a speculative round. The accept rule that turns the
+    /// ids and the drafts into the round's output is
+    /// [`crate::engine::speculate::Round::accept`]; a rejection is undone with
+    /// [`Self::restore`] and the accepted rows re-appended.
+    pub fn verify(&mut self, ids: &[u32]) -> Result<(Vec<u32>, VerifyReport), LoadError> {
+        let mut rows = vec![0u32; ids.len()];
+        let mut report = VerifyReport::default();
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: the handle is live (`&mut self`), `ids` holds `count` ids and
+        // `rows` holds `count` writable words; the core refuses a count outside
+        // the decode form's row bound by code.
+        check(unsafe {
+            inferno_model_sequence_verify_loaded(
+                self.raw,
+                ids.as_ptr(),
+                count,
+                rows.as_mut_ptr(),
+                &mut report,
+            )
+        })?;
+        self.position = report.next_position;
+        Ok((rows, report))
+    }
+
+    /// Captures a restore point for this sequence: its recurrent state and its
+    /// logical position (`core/src/model/snapshot.zig`).
+    pub fn snapshot(&mut self) -> Result<(), LoadError> {
+        check(unsafe { inferno_model_sequence_snapshot_loaded(self.raw) })?;
+        self.snapshot_position = Some(self.position);
+        Ok(())
+    }
+
+    /// Rewinds to the last captured restore point. The KV and indexer rows a
+    /// diverged verify wrote past it stay in the arena and are unread until the
+    /// ordinary append overwrites them.
+    pub fn restore(&mut self) -> Result<(), LoadError> {
+        check(unsafe { inferno_model_sequence_restore_loaded(self.raw) })?;
+        if let Some(position) = self.snapshot_position {
+            self.position = position;
+        }
+        Ok(())
+    }
+
+    /// The rollback gate's instrument: a 64-bit digest of the recurrent state
+    /// and the logical position. Not a hot path: it copies to the host.
+    pub fn state_digest(&mut self) -> Result<u64, LoadError> {
+        let mut digest = 0u64;
+        check(unsafe { inferno_model_sequence_digest_loaded(self.raw, &mut digest) })?;
+        Ok(digest)
     }
 
     /// Closes the sequence and returns the model to its start-of-sequence

@@ -207,6 +207,12 @@ pub const records = [_]Record{
         .rust_path = "crate::engine::loaded::StepReport",
     },
     .{
+        .zig_type = loaded.SequenceVerifyReport,
+        .zig_module = "loaded",
+        .zig_name = "SequenceVerifyReport",
+        .rust_path = "crate::engine::loaded::VerifyReport",
+    },
+    .{
         .zig_type = loaded.Sequence,
         .zig_module = "loaded",
         .zig_name = "Sequence",
@@ -262,13 +268,18 @@ pub const FunctionHome = struct {
 
 /// Where the exports the load artifact does not own are declared.
 ///
-/// The three sequence calls are declared in `host/src/engine/loaded.rs`, beside
-/// the records they fill; the pin has to be in that module to see the private
-/// `extern "C"` item, so they get an artifact of their own.
+/// The sequence calls — open, step, verify, snapshot, restore, digest and
+/// close — are declared in `host/src/engine/loaded.rs`, beside the records they
+/// fill; the pin has to be in that module to see the private `extern "C"` item,
+/// so they get an artifact of their own.
 pub const function_homes = [_]FunctionHome{
     .{ .name = "inferno_model_sequence_open_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_step_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_close_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_verify_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_snapshot_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_restore_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_digest_loaded", .rust_module = "crate::engine::loaded" },
 };
 
 /// A parameter whose Rust spelling is not derivable from the Zig type.
