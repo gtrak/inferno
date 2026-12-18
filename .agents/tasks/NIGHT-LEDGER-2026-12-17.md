@@ -607,3 +607,24 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   identical, grouped-vs-per-expert word-identity test green, lane-gate fast.
 - Refused along the way: rows2/rows4, `__shfl` tables, a 256-entry byte-pair table
   (bank-conflicted), `__ldcs`, pipelining, every other grid point than 16/20.
+
+## 02:30 (12-18) — W6-MTP1 milestone 1 reported (slot-20, 3 commits `708e466`/`02d9bf1`/`739ec64`, **not merged yet**): verify decode-form + rollback built; identity gate RED at row 1 (resumed)
+
+- Built: `INFERNO_MTP_K` (default 0) + `Model.decodeForm(tokens)` predicate; `recurrent_form` and
+  the three `denseF32Row` sites extended to `tokens <= k_max + 1`; `attend` uses `attendRow` per
+  row; `routedPrefillPath` → `.gemv` rows-form; banded/whole heads return every window row's
+  argmax (one barrier, per-row band reduce); `inferno_model_sequence_verify_loaded` +
+  `_snapshot_`/`_restore_`/`_digest_loaded`; `engine::mtp::run_round` = snapshot → verify →
+  `speculate::Round::accept` → on rejection restore + re-append rows that stood.
+- Three defects fixed: `snapshot.zig` walked 48 layers on a layer split (14/12/10/12) and assumed
+  every rank has a PLE block; restore shadows hit OOM because the expert tier fills the card at
+  open (speculative deployment now reserves ~15 slabs/rank when MTP_K set — accepted as arm
+  default, documented); ABI regenerated.
+- **Identity gate fails at row 1**: 4-row verify of `[279, 2614, 10895, 11]` argmaxes
+  `[2614, 4884, 13, 204113]` vs unassisted `[2614, 10895, 11, 321]`; k=1 fails the same way →
+  some rows-form kernel still differs from the 1-row form (candidates in the note: q8 dense rows
+  forms, q8 q_proj split, indexer rows path, routed `.gemv` rows, GDN/attention/hyper rows).
+- k=0 byte-identical: digest `0fbd2d6b82aea526` ×2, 64 ids identical, lane-gate fast; `mtp_verify`
+  test (4-rank layer split, control vs teacher-forced rounds vs wrong-draft rounds) is the gate.
+- Lane resumed (same context) to close the identity gate at k=1 first; Δ_row not yet a warm
+  number. Do not bind the draft module until green.
