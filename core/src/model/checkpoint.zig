@@ -386,6 +386,23 @@ pub fn restore(
     };
 }
 
+/// The position `handle`'s shadow set was captured at, without restoring it.
+///
+/// The guard a caller needs **before** a restore: the rows below the rewind
+/// point must be valid, and asking afterwards would already have moved the
+/// model's length (`loaded.zig`'s `restoreSequenceCheckpoint`).
+pub fn positionOf(handle: *const Checkpoint) !u32 {
+    assert(live_max > 0);
+    assert(cells_max > 0);
+
+    const slot = resolve(handle) orelse return error.StaleCheckpoint;
+    const reserve = slot.reserve orelse return error.StaleCheckpoint;
+    const point = reserve.pointAt(slot.index) orelse return error.NoCheckpointReserved;
+    if (!point.captured) return error.NoSnapshot;
+    assert(point.captured);
+    return point.cached;
+}
+
 /// Releases a checkpoint: its shadow set returns to the model's reserve and its
 /// handle stops resolving. Idempotent — a stale handle releases nothing.
 pub fn release(handle: *const Checkpoint) void {

@@ -8852,18 +8852,23 @@ pub const Model = struct {
         assert(self.sequence_open);
         assert(self.exec_model.state.length == slot.position);
 
+        // The guard comes **before** the copy: a restore of a checkpoint past
+        // the rows this sequence may read would already have rewound the
+        // model's length, and refusing afterwards would leave the sequence
+        // half moved. Ask where the checkpoint is, then move.
+        const position = checkpoint.positionOf(handle) catch |err| {
+            return checkpointError(err);
+        };
+        if (position > slot.kv_rows_valid) {
+            return BindError.KvRowsNotValid;
+        } else {
+            assert(position <= slot.kv_rows_valid);
+        }
         var view = self.checkpointView(slot);
         const report = checkpoint.restore(handle, &view) catch |err| {
             return checkpointError(err);
         };
-        if (report.position > slot.kv_rows_valid) {
-            // The restore has already copied the recurrent bytes; the length it
-            // rewound to is past what this sequence may read. Rewind nothing
-            // further and refuse by name: the caller imports the blocks first.
-            return BindError.KvRowsNotValid;
-        } else {
-            assert(report.position <= slot.kv_rows_valid);
-        }
+        assert(report.position == position);
         slot.position = report.position;
         // Rows at or past the rewind point are unknown from here: they may be a
         // diverged run's. Only an append or a fresh import makes them readable.
@@ -13974,6 +13979,7 @@ fn claimSequenceSlot(self: *Model) ?u32 {
     slot.model = self;
     slot.cell = no_sequence_cell;
     slot.position = 0;
+    slot.kv_rows_valid = 0;
     assert(slot.model == self);
     return index;
 }
@@ -13988,6 +13994,7 @@ fn releaseSequenceSlot(slot_index: u32) void {
     slot.model = null;
     slot.cell = no_sequence_cell;
     slot.position = 0;
+    slot.kv_rows_valid = 0;
 }
 
 /// Issues the next cell for `slot_index`, bumping both generations so every
@@ -14367,6 +14374,7 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
     sequence_pool_mutex.lock();
     slot.cell = no_sequence_cell;
     slot.position = 0;
+    slot.kv_rows_valid = 0;
     slot.model = null;
     self.sequence_open = false;
     sequence_pool_mutex.unlock();
