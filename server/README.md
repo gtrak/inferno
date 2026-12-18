@@ -8,7 +8,7 @@ model ownership.
 
 ```
 server/src/        transport only, depends on inferno-host
-  api/             axum handlers: chat, completions, models, health, metrics
+  api/             axum handlers: chat, completions, cancel, models, health, metrics
   server.rs        AppState, bind, serve, drain, engine shutdown
   main.rs          the `inferno-server` binary, --probe / --version / --print-config
   lib.rs           re-exports the inferno-host modules this crate integrates
@@ -47,7 +47,10 @@ the checkpoint over four in-process rank worker threads (the layer split
 14/12/10/12) through the host crate's loaded-model API and serves one resident
 sequence at a time from a FIFO queue. It copies ~52 GB into the four cards, so
 it refuses to start unless `INFERNO_SHARD_LOAD=1` is exported, and `/healthz`
-answers 503 until the load and the four rank workers are up.
+answers 503 until the load, the four rank workers and the startup warm-up are
+done. The warm-up is one short prefill plus a few decode steps (`[warmup]`
+below): the expert pools start empty, so without it the first request pays
+~7 s of cold fetches while with it that cost is paid at boot, behind the 503.
 
 ```bash
 INFERNO_SHARD_LOAD=1 cargo run -p inferno-server --release -- \
@@ -121,12 +124,23 @@ curl -s localhost:8080/v1/completions \
   -H 'content-type: application/json' \
   -d '{"model": "qwen3.8-flash-next-nvfp4", "prompt": "Once upon a time", "max_tokens": 16}'
 
+# cancel one in-flight generation by the id its response head carries
+curl -s -X POST localhost:8080/v1/requests/7/cancel
+
 # metrics
 curl -s localhost:8080/metrics
 ```
 
 The streaming body is `text/event-stream`, one `data: {json}` per delta, a final
 chunk carrying `finish_reason`, an optional usage chunk, then `data: [DONE]`.
+
+Every generation response carries `x-inferno-request-id` in its head — before
+the first token, on the streaming paths too — and the completion's own `id`
+(`chatcmpl-N`, `cmpl-N`) is the same number. `POST /v1/requests/{id}/cancel`
+cancels that request: `200 {"request_id": N, "status": "cancelled"}` when it was
+in flight, `404` when it was not. The cancelled request's stream ends by itself
+with an in-band error document whose code is `cancelled` (the permit and the
+slot are freed; `/v1/stats` counts it under `cancelled`, not `error`).
 
 ## Configuration
 
@@ -145,11 +159,16 @@ listen = "0.0.0.0:8080"
 model_path = "/home/gary/models/qwen38-flash-next-nvfp4"
 model_id = "qwen3.8-flash-next-nvfp4"
 max_concurrent_requests = 8      # excess requests get 429 immediately
-max_context = 32768
-kv_bytes = 4294967296
+max_context = 32768             # the plan sizes the KV and recurrent state for it
 engine = "local"                 # or "mock" (CI), "zig" (C ABI, I-15)
 request_timeout_ms = 120000
 drain_timeout_ms = 10000
+
+[warmup]                         # the pass before /healthz turns 200
+enabled = true                   # false skips it (INFERNO_WARMUP__ENABLED=false)
+decode_steps = 4                 # decode steps after the prefill
+# the prompt: default is prompt A (the published trace's first sixteen ids)
+prompt_tokens = [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472]
 
 [log]
 level = "info"                   # any tracing filter directive
@@ -167,14 +186,19 @@ enabled = true
   stop text is never emitted — not even when it spans several tokens.
 - **Client disconnect** (the SSE body being dropped) cancels the request in the
   engine and frees the permit; the engine's own cancel counter shows it.
+- **Explicit cancel** is `POST /v1/requests/{id}/cancel` (see above); a
+  non-numeric id is a `400`, an id that is not in flight a `404`.
+- **Sampling** composes `temperature`, `top_k`, `top_p` and `min_p` in that
+  order (three prefix cuts on the same ranked row, kept set = the shortest);
+  `temperature = 0` is greedy and ignores the rest.
 - **Graceful shutdown** on `SIGINT`/`SIGTERM`: stop accepting, wait up to
   `drain_timeout_ms` for in-flight requests, cancel whatever is left (a stream
   that would otherwise hold the process open), then `inferno_core_shutdown`. No
   forced kills.
 - **Readiness** (`/readyz` and `/healthz`) follows the engine handle, not the
   tokenizer: the process can be alive and serving `/health` while both are 503,
-  and the body names the engine's own reason (`the checkpoint is loading`, or
-  the load failure).
+  and the body names the engine's own reason (`the checkpoint is loading`, a
+  load or warm-up failure, or a lost rank worker).
 - **Tool calls**: the model's `<tool_call><function=…><parameter=…>` output is
   parsed from the buffered answer into OpenAI `tool_calls` (with
   `finish_reason: "tool_calls"`). Streaming carries the raw text as content
@@ -186,7 +210,7 @@ Prometheus text (0.0.4) at `/metrics`, names per the issue contract:
 
 | metric | type | meaning |
 |---|---|---|
-| `inferno_requests_total{status}` | counter | `ok`, `client_gone`, `timeout`, `error`, `rejected` |
+| `inferno_requests_total{status}` | counter | `ok`, `client_gone`, `cancelled`, `timeout`, `error`, `rejected` |
 | `inferno_tokens_generated_total` | counter | tokens emitted by the engine |
 | `inferno_ttft_seconds` | histogram | submit → first token |
 | `inferno_inter_token_seconds` | histogram | token-to-token latency |
@@ -206,17 +230,20 @@ cargo test --workspace                # both, as the gate runs them
 bash tools/gate.sh                    # the project gate
 ```
 
-- `tests/integration.rs` (16 tests) starts the server in-process on a random port and drives
+- `tests/integration.rs` (18 tests) starts the server in-process on a random port and drives
   it over a raw socket: buffered and streamed answers must contain exactly the
   mock's scripted text, `max_tokens` must be honoured exactly, a stop string must
   truncate without leaking, the 429 must appear when the permit is taken, a
-  dropped stream must cancel in the engine, `/metrics` must carry the contracted
-  names and a real histogram, and `/health`/`/readyz` must follow the engine.
+  dropped stream must cancel in the engine, an explicit `POST
+  /v1/requests/{id}/cancel` must end the stream and free the permit (and an
+  unknown id must be a 404), `/metrics` must carry the contracted names and a
+  real histogram, and `/health`/`/readyz` must follow the engine.
 - `tests/local_engine.rs` is the real-checkpoint engine test (guarded by
   `INFERNO_SHARD_LOAD=1` and `INFERNO_MODEL_DIR`, run alone under
-  `tools/gpu-lock.sh`): the recorded greedy chain, the flags, a stop string, a
-  cancel that frees the slot, and a sampled run that replays for one seed and
-  differs for another.
+  `tools/gpu-lock.sh`): the recorded greedy chain with the warm-up on, the
+  flags, a stop string, a cancel that frees the slot, and a sampled run that
+  replays for one seed and differs for another. Its `#[ignore]`d companion runs
+  the same chain at the 262,144-token plan and prints that plan's memory.
 - `tests/chat_goldens.rs` pins the chat template against Python `jinja2` (byte
   identical, all cases) and the prompt token ids against the real model
   tokenizer (needs `INFERNO_MODEL_DIR`, default `~/models/qwen38-flash-next-nvfp4`;
