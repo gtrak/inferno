@@ -36,6 +36,10 @@ use tokio::sync::mpsc::{Receiver, channel};
 /// Context the plan is made for: the same 4,096 the real decode tests use.
 const CONTEXT_TOKENS: u32 = 4_096;
 
+/// The context the server advertises, and the plan the long-context test makes:
+/// the checkpoint's own 262,144 tokens.
+const LONG_CONTEXT_TOKENS: u32 = 262_144;
+
 /// Prompt A: the published trace's first sixteen ids.
 const PROMPT_A: [u32; 16] = [
     248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
@@ -398,4 +402,141 @@ fn the_local_engine_serves_the_recorded_greedy_chain_frees_its_slot_and_samples_
         engine.not_ready_reason().as_deref(),
         Some("the engine is shut down")
     );
+}
+
+/// Bytes as GiB, for the plan's memory lines.
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+/// **The 262,144-token plan**: the context the server advertises, on the real
+/// checkpoint, with a short generation.
+///
+/// `#[ignore]`d on purpose. It needs the four cards to itself and a second
+/// load, and `cargo test` runs this file's tests in parallel, so it must not run
+/// beside the 4,096-token test above. Run it alone, under the box lock:
+///
+/// ```text
+/// tools/gpu-lock.sh env INFERNO_SHARD_LOAD=1 \
+///     INFERNO_MODEL_DIR=$HOME/models/qwen38-flash-next-nvfp4 \
+///     cargo test --release -p inferno-server --test local_engine \
+///     -- --ignored --exact \
+///     the_262144_token_plan_loads_and_generates_the_recorded_chain --nocapture
+/// ```
+///
+/// **What it records.** One plan pass over the four cards prints each rank's KV,
+/// recurrent state, arena, resident bytes and hot/cold slab split at 262,144 —
+/// the memory the advertised context costs — before the engine loads. Then the
+/// engine reaches ready at that plan and greedy prompt A must give the recorded
+/// chain: the plan sizes state and KV, it changes no arithmetic, so the ids are
+/// the same ones 4,096 gives.
+#[test]
+#[ignore = "needs the four cards to itself: run with --ignored --exact <name>"]
+fn the_262144_token_plan_loads_and_generates_the_recorded_chain() {
+    use inferno_host::load::{DenseMode, DeviceSession, Session};
+
+    if !shard_load_enabled() {
+        eprintln!("SKIP: set INFERNO_SHARD_LOAD=1 to copy the ~52 GB the four ranks read");
+        return;
+    }
+    let _subscriber = tracing_subscriber::fmt()
+        .with_env_filter("inferno_host=info")
+        .with_writer(std::io::stderr)
+        .try_init();
+    let Some(directory) = checkpoint() else {
+        return;
+    };
+
+    // The plan's own numbers, from one plan pass over the same four cards the
+    // engine is about to load on. Nothing is copied: `plan` only sizes.
+    {
+        let mut session =
+            Session::open(&directory, LONG_CONTEXT_TOKENS).expect("the 262,144 plan opens");
+        let mut devices: Vec<DeviceSession> = (0..session.rank_count())
+            .map(DeviceSession::open)
+            .collect::<Result<_, _>>()
+            .expect("the four cards open");
+        let measured: Vec<u64> = devices
+            .iter()
+            .map(DeviceSession::free_vram)
+            .collect::<Result<_, _>>()
+            .expect("free VRAM is measurable");
+        session
+            .plan(&measured, DenseMode::LayerSplit)
+            .expect("the 262,144-token plan fits the four cards");
+        for rank in 0..session.rank_count() {
+            let record = session.rank_plan(rank).expect("a rank writes its plan");
+            eprintln!(
+                "plan at {LONG_CONTEXT_TOKENS}: rank {rank}: kv {:.3} GiB, state {:.3} GiB, \
+                 arena {:.3} GiB, resident {:.3} GiB, fixed {:.3} GiB, hot {} slabs, cold {} of \
+                 {} slabs, free at plan {:.3} GiB, headroom {:.3} GiB",
+                gib(record.kv_bytes),
+                gib(record.state_bytes),
+                gib(record.arena_bytes),
+                gib(record.resident_bytes),
+                gib(record.fixed_bytes),
+                record.hot_slabs,
+                record.cold_slabs,
+                record.slab_count,
+                gib(measured[rank as usize]),
+                gib(record.headroom_bytes),
+            );
+        }
+    }
+
+    let tokenizer = Arc::new(
+        Tokenizer::from_model_directory(&directory).expect("the checkpoint's tokenizer loads"),
+    );
+    let stop_ids: Vec<u32> = tokenizer.eos_token_id().into_iter().collect();
+    let engine = LocalEngine::start(LocalConfig {
+        model_path: directory.clone(),
+        context_tokens: LONG_CONTEXT_TOKENS,
+        tokenizer: Arc::clone(&tokenizer),
+        warmup: Some(Warmup {
+            prompt_tokens: PROMPT_A.to_vec(),
+            decode_steps: 4,
+        }),
+    })
+    .expect("the local engine starts at the 262,144-token plan");
+    assert!(
+        !engine.ready(),
+        "the engine must not report ready before it has loaded"
+    );
+    let started = Instant::now();
+    while !engine.ready() {
+        assert!(
+            started.elapsed() < Duration::from_secs(1200),
+            "the 262,144-token plan did not load within 1200 s: {:?}",
+            engine.not_ready_reason()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!(
+        "local engine ready at the {LONG_CONTEXT_TOKENS}-token plan after {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    let stats: serde_json::Value =
+        serde_json::from_str(&engine.metrics_json()).expect("the metrics document is JSON");
+    eprintln!(
+        "warm-up at {LONG_CONTEXT_TOKENS}: {} ms",
+        stats["inferno_gpu_local_warmup_ms"]
+    );
+
+    let tokens = run(
+        &engine,
+        1,
+        RequestSpec::greedy(&PROMPT_A, EXPECTED.len() as u32, stop_ids),
+        Duration::from_secs(1200),
+    );
+    assert_eq!(
+        ids_of(&tokens),
+        EXPECTED,
+        "the 262,144-token plan changed the greedy chain"
+    );
+    eprintln!(
+        "greedy chain at {LONG_CONTEXT_TOKENS}: {:?}",
+        ids_of(&tokens)
+    );
+
+    engine.shutdown();
 }
