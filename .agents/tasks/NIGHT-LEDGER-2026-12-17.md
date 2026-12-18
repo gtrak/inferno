@@ -1168,3 +1168,20 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   arm measured on this box at any depth. Prompt B (prose): suffix doesn't fire; auto reduces to
   MTP k=2 (20.9–24.3 vs 11.5–23.6 bracket).
 - Merged into main, build clean, host lib 199 passed.
+
+## 19:55 (12-18) — MTP-4 merged (`a564277`, `3cf7689`+`d475cfc`+`5d7795a`): dead Snapshot reservation dropped; adaptive depth re-fit
+
+- `3cf7689`: removed the whole-sequence `snapshot.Snapshot` reservation (36 MB/rank) and the
+  unused `inferno_model_sequence_snapshot/restore_loaded` ABI pair; `Snapshot` itself stays (the
+  prefix cache's block checkpoints use it); `reserveVerifyRowPoints` is the per-row region only.
+- `d475cfc`: adaptive depth re-fit — three model errors fixed: expectation is the chain product
+  (not the sum of conditional acceptances); cost fitted on the verify path (fixed 41.7 ms, first
+  added row 13.2 ms, row_decay 0.73, sampling 1.46, advance 0.87; the unassisted k=0 step is
+  excluded from the fit); the per-row cost **falls** with row index in 2–4 rows (A walls
+  43.50/57.63/61.85 → deltas 14.13 → 4.22) because the expert-slab union saturates (231 distinct
+  at 2 rows, 388 at 4). Bracketed window: A k=1 37.39, **k=2 51.50**, k=3 45.50; B k=1 24.54,
+  **k=2 25.81**, k=3 21.77. Adaptive picks k=2 on A → 49.92 tok/s (optimum ✓); on B it settles
+  at k=1 (21.41, contended window) where the measured optimum is k=2 by 5–14 % — residual is
+  arithmetic (k=1/k=2 within 1–2 %/token; threshold needs α₀ > 0.634, B's is 0.63–0.77).
+- Gates: mtp_verify k=3 (refill 0.110 ms), digest ×2, mtp_measure identity k=3 == k=0, host lib
+  202 passed. Merged, build clean.
