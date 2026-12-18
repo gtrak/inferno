@@ -240,6 +240,174 @@ pub const Snapshot = struct {
     }
 };
 
+/// Per-row restore points of one **verify** forward: the recurrent state after
+/// each of its rows, so a rejected round restores row `m` in place instead of
+/// re-appending the rows that stood (`verify(kept)`: 20 ms for one row, 29-39 ms
+/// for three — the whole cost the reject-free rollback removes).
+///
+/// **Why per row, not per round.** A `k + 1`-row verify runs the Gated DeltaNet
+/// recurrence through its rows in order, so the state after row `m` exists only
+/// inside that pass (`gdn_decode_reg_state_rows` holds it in registers; the
+/// prologue holds the conv ring in a window). Both kernels therefore write the
+/// state they hold at each row boundary into this region when it is asked for;
+/// nothing is recomputed on a restore.
+///
+/// **What a row holds.** One contiguous slot per owned GatedDeltaNet layer — its
+/// conv ring and its recurrent state in `Snapshot`'s own order — and, on the
+/// rank that owns the PLE block, its conv ring. The n-gram stream is host state
+/// and is kept per row beside the device bytes. The KV and indexer rows are not
+/// copied: they are addressed by absolute position, so a restore only rewinds
+/// `State.length` and the ordinary append path overwrites what a rejected draft
+/// wrote (`Snapshot`'s contract, unchanged).
+///
+/// **Where it lives.** One allocation of `rows * row_bytes`, taken at sequence
+/// open before the expert tier sizes its pool (`reserveSequenceSnapshot`'s
+/// reason, W6-MTP1 §4.3): 36 MB a row on rank 0 at the production shape, so
+/// 144 MB at `k = 3` (four rows). It is a raw allocation, not a guarded one:
+/// `captured` and `start` bound every read to a row the verify wrote, and the
+/// wrong-draft verify gate compares the restored digest against the unassisted
+/// sequence's at the same position.
+pub const RowPoints = struct {
+    /// Rows one capture can hold: `mtp_k_max + 1`.
+    pub const rows_max: u32 = placement.mtp_k_max + 1;
+
+    /// `rows_max` rows of `row_bytes` each: the region every row's state is
+    /// written into, `row * row_bytes` apart.
+    region: cuda_context.DeviceBuffer,
+    rows: u32 = 0,
+    row_bytes: u64 = 0,
+    /// One slot per owned GatedDeltaNet layer, in walk order: the layer's plan
+    /// index and its conv / recurrent offsets inside a row.
+    slots: [placement.layer_count]Slot = undefined,
+    slot_count: u32 = 0,
+    /// The PLE conv ring's bytes inside a row, on the rank that owns the block
+    /// (it is placed at offset 0).
+    ple_conv_bytes: u64 = 0,
+    /// The n-gram stream after each row (host state), when the block is owned.
+    streams: [rows_max]ple.IdStream = undefined,
+    /// Rows the last verify captured, and the position its first row was
+    /// appended at: row `m` is the state at `start + m + 1`.
+    captured: u32 = 0,
+    start: u32 = 0,
+
+    pub const Slot = struct {
+        index: u32,
+        conv: u64,
+        conv_bytes: u64,
+        recurrent: u64,
+        recurrent_bytes: u64,
+    };
+
+    /// Allocates the region for `rows` rows of `sequence`'s own state.
+    pub fn init(
+        allocator: std.mem.Allocator,
+        sequence: *const generate.Sequence,
+        rows: u32,
+    ) !RowPoints {
+        assert(allocator.vtable != undefined);
+        assert(rows >= 1 and rows <= rows_max);
+        assert(sequence.model.plan.layer_count > 0);
+
+        var points: RowPoints = .{
+            .region = .{ .pointer = 0, .bytes = 0 },
+            .rows = rows,
+        };
+        var offset: u64 = 0;
+        if (sequence.model.ple_open) {
+            const bytes = sequence.model.ple_block.buffers.conv_state.bytes;
+            assert(bytes > 0);
+            points.ple_conv_bytes = bytes;
+            offset += slotBytes(bytes);
+        } else {
+            assert(!sequence.model.ple_open);
+        }
+        var owned: [placement.layer_count]u32 = undefined;
+        for (ownedLayers(sequence, &owned)) |index| {
+            if (sequence.model.state.layers[index].gdn) |cache| {
+                assert(points.slot_count < points.slots.len);
+                assert(cache.conv.bytes > 0 and cache.recurrent.bytes > 0);
+                var slot: Slot = .{
+                    .index = index,
+                    .conv = offset,
+                    .conv_bytes = cache.conv.bytes,
+                    .recurrent = 0,
+                    .recurrent_bytes = cache.recurrent.bytes,
+                };
+                offset += slotBytes(slot.conv_bytes);
+                slot.recurrent = offset;
+                offset += slotBytes(slot.recurrent_bytes);
+                points.slots[points.slot_count] = slot;
+                points.slot_count += 1;
+            } else {
+                assert(sequence.model.state.layers[index].attention != null);
+            }
+        }
+        if (points.slot_count == 0) return error.SnapshotLayoutMismatch;
+        points.row_bytes = offset;
+        assert(points.row_bytes > 0);
+        points.region = try cuda_context.DeviceBuffer.allocate(
+            state_module.allocationBytes(points.row_bytes * rows),
+        );
+        points.captured = 0;
+        return points;
+    }
+
+    pub fn deinit(self: *RowPoints) void {
+        assert(self.row_bytes > 0);
+        assert(self.region.bytes >= self.row_bytes);
+        self.region.free();
+        self.region = .{ .pointer = 0, .bytes = 0 };
+        self.row_bytes = 0;
+        self.slot_count = 0;
+        self.captured = 0;
+    }
+
+    /// One slot's byte length, rounded to 256 so every shadow starts aligned.
+    fn slotBytes(bytes: u64) u64 {
+        assert(bytes > 0);
+        return (bytes + 255) / 256 * 256;
+    }
+
+    /// The slot a plan layer's state lives in, or null when this rank owns no
+    /// such GatedDeltaNet layer.
+    pub fn slotOf(self: *const RowPoints, layer: u32) ?Slot {
+        for (self.slots[0..self.slot_count]) |slot| {
+            if (slot.index == layer) return slot;
+        } else {
+            assert(self.slot_count <= self.slots.len);
+        }
+        return null;
+    }
+
+    /// The state buffer of `row` at `offset`, `bytes` long.
+    pub fn view(
+        self: *const RowPoints,
+        row: u32,
+        offset: u64,
+        bytes: u64,
+    ) cuda_context.DeviceBuffer {
+        assert(row < rows_max);
+        assert(offset + bytes <= self.row_bytes);
+        assert((row + 1) * self.row_bytes <= self.region.bytes);
+        return .{
+            .pointer = self.region.pointer + row * self.row_bytes + offset,
+            .bytes = bytes,
+        };
+    }
+
+    /// The PLE conv ring's shadow for `row`, when this rank owns the block.
+    pub fn pleConvOf(self: *const RowPoints, row: u32) ?cuda_context.DeviceBuffer {
+        assert(row < rows_max);
+        if (self.ple_conv_bytes == 0) return null;
+        return self.view(row, 0, self.ple_conv_bytes);
+    }
+
+    /// Bytes one row holds.
+    pub fn bytesPerRow(self: *const RowPoints) u64 {
+        return self.row_bytes;
+    }
+};
+
 /// A 64-bit digest of a sequence's recurrent state and logical position.
 ///
 /// This is the checksum a rollback test compares through the ABI: if a restore

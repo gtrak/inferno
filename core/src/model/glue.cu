@@ -643,7 +643,9 @@ model_gdn_decode_prologue_rows(const __nv_bfloat16 *__restrict__ conv_in,
                                int k_head,
                                int v_head,
                                float q_scale,
-                               float eps) {
+                               float eps,
+                               float *__restrict__ row_conv_states,
+                               long long row_conv_stride) {
     __shared__ float partial[prepare_threads_per_row / glue_warp];
     __shared__ float row_norm;
     const int tid = static_cast<int>(threadIdx.x);
@@ -747,6 +749,18 @@ model_gdn_decode_prologue_rows(const __nv_bfloat16 *__restrict__ conv_in,
             #pragma unroll
             for (int j = 0; j < glue_conv_history; ++j) {
                 window[j] = window[j + 1];
+            }
+            // The verify's per-row restore point for the conv ring: the ring
+            // after this row, in the row's own shadow slot (`row_conv_states`
+            // null on every other forward).
+            if (row_conv_states != nullptr) {
+                float *destination_row =
+                    row_conv_states + (long long)token * row_conv_stride +
+                    (long long)channel * glue_conv_history;
+                #pragma unroll
+                for (int j = 0; j < glue_conv_history; ++j) {
+                    destination_row[j] = window[j];
+                }
             }
             item = __bfloat162float(rounded);
         }

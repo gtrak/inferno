@@ -247,6 +247,11 @@ unsafe extern "C" {
         out_token: *mut u32,
         report: *mut DraftReport,
     ) -> i32;
+    fn inferno_model_sequence_draft_advance_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        token: u32,
+        report: *mut DraftReport,
+    ) -> i32;
     fn inferno_model_sequence_verify_loaded(
         sequence: *mut inferno_loaded_sequence,
         ids: *const u32,
@@ -256,6 +261,10 @@ unsafe extern "C" {
     ) -> i32;
     fn inferno_model_sequence_snapshot_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
     fn inferno_model_sequence_restore_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
+    fn inferno_model_sequence_restore_row_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        row: u32,
+    ) -> i32;
     fn inferno_model_sequence_digest_loaded(
         sequence: *mut inferno_loaded_sequence,
         out: *mut u64,
@@ -366,6 +375,7 @@ impl LoadedModel {
             position: report.position,
             prompt_logits,
             snapshot_position: None,
+            verify_start: report.position,
             model: PhantomData,
         })
     }
@@ -424,6 +434,9 @@ pub struct Sequence<'m> {
     /// The position a `snapshot` captured, so `restore` and `position()` agree
     /// with the core without a second call.
     snapshot_position: Option<u32>,
+    /// The position the last `verify` started at: `restore_row(row)` leaves the
+    /// sequence at `verify_start + row + 1`.
+    verify_start: u32,
     model: PhantomData<&'m mut LoadedModel>,
 }
 
@@ -492,6 +505,7 @@ impl Sequence<'_> {
         let mut rows = vec![0u32; ids.len()];
         let mut report = VerifyReport::default();
         let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        let start = self.position;
         // SAFETY: the handle is live (`&mut self`), `ids` holds `count` ids and
         // `rows` holds `count` writable words; the core refuses a count outside
         // the decode form's row bound by code.
@@ -505,6 +519,7 @@ impl Sequence<'_> {
             )
         })?;
         self.position = report.next_position;
+        self.verify_start = start;
         Ok((rows, report))
     }
 
@@ -533,6 +548,22 @@ impl Sequence<'_> {
         Ok((id, report))
     }
 
+    /// One draft step's **module pass alone**: the chain's hidden advances and
+    /// the sample row is written, but the banded head's rendezvous is skipped
+    /// and no id comes back (`report.next_token == 0`, `report.band_ns == 0`).
+    ///
+    /// A round's first step is this call. Its id would predict the `pending`
+    /// token the round already holds, so the band would buy nothing — and the
+    /// chain cannot batch it with a later step's, because draft `i + 1` takes
+    /// draft `i`'s id as its token.
+    pub fn draft_advance(&mut self, token: u32) -> Result<DraftReport, LoadError> {
+        let mut report = DraftReport::default();
+        // SAFETY: the handle is live (`&mut self`) and the core writes the
+        // report through the pointer it is handed.
+        check(unsafe { inferno_model_sequence_draft_advance_loaded(self.raw, token, &mut report) })?;
+        Ok(report)
+    }
+
     /// Captures a restore point for this sequence: its recurrent state and its
     /// logical position (`core/src/model/snapshot.zig`).
     pub fn snapshot(&mut self) -> Result<(), LoadError> {
@@ -549,6 +580,19 @@ impl Sequence<'_> {
         if let Some(position) = self.snapshot_position {
             self.position = position;
         }
+        Ok(())
+    }
+
+    /// Restores the sequence to the state after row `row` of the last verify
+    /// (the reject-free rollback): the per-row points the verify captured
+    /// replace the recurrence, the conv rings and the n-gram stream, and the
+    /// position becomes the verify's start plus `row + 1`. No forward runs —
+    /// ~0.2 ms of device copies against the 20-39 ms a re-append costs.
+    pub fn restore_row(&mut self, row: u32) -> Result<(), LoadError> {
+        check(unsafe { inferno_model_sequence_restore_row_loaded(self.raw, row) })?;
+        // The core's position is the verify's start + row + 1; the sequence's
+        // own copy moves with it (`verify` recorded where the rows started).
+        self.position = self.verify_start + row + 1;
         Ok(())
     }
 

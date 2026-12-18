@@ -11,15 +11,17 @@
 //! lets the same code serve a teacher-forced measurement and the MTP head. The
 //! draft module binds to [`run_round`]'s `drafts` argument and to nothing else.
 //!
-//! **Why a rejection restores and re-appends.** The Gated DeltaNet state is a
-//! recurrence updated in place: after a `k + 1`-row verify the state is the
+//! **Why a rejection restores the row's own state.** The Gated DeltaNet state is
+//! a recurrence updated in place: after a `k + 1`-row verify the state is the
 //! state at `position + k + 1`, and it cannot be inverted to the state at
-//! `position + drafted + 1` the rejected rows were carried through. So a
-//! rejection rewinds to the restore point `model/snapshot.zig` captured before
-//! the round and re-appends the rows that stood — the unassisted forward of
-//! those rows, which is why the state after it is the no-speculation state at
-//! that position bit for bit (I-058 acceptance 2). A round where every draft
-//! stood pays nothing: its state is already the unassisted state.
+//! `position + drafted + 1` the rejected rows were carried through. The verify
+//! therefore writes the state after **each** of its rows into the per-row points
+//! (`model/snapshot.zig`'s `RowPoints`, captured inside the Gated DeltaNet
+//! kernels as they walk the rows), and a rejection restores row `drafted` in
+//! place — a copy, no forward, so the state is the no-speculation state at that
+//! position bit for bit (I-058 acceptance 2) and a rejected round costs ~0.2 ms
+//! instead of the 20-39 ms of re-appending the rows that stood. A round where
+//! every draft stood pays nothing: its state is already the unassisted state.
 
 use std::time::Instant;
 
@@ -96,8 +98,9 @@ pub fn run_round(
     let mut rows = Vec::with_capacity(drafts.len() + 1);
     rows.push(pending);
     rows.extend_from_slice(drafts);
-    // The restore point is captured before the rows the verify appends.
-    sequence.snapshot()?;
+    // No pre-round snapshot: the verify captures the state after each of its
+    // rows (`inferno_model_sequence_restore_row_loaded`), which is the state a
+    // rejection rewinds to.
     let (verified, report) = sequence.verify(&rows)?;
     let mut out = vec![0u32; drafts.len() + 1];
     let accepted = Round {
@@ -118,23 +121,13 @@ pub fn run_round(
         all_finite: report.all_finite == 1,
     };
     if stood < drafts.len() {
-        sequence.restore()?;
-        let kept = &rows[..stood + 1];
         let started = Instant::now();
-        // One path for every standing length: `verify` takes one row too, and
-        // at one row its ids are what a single-token step produces. It is also
-        // the only call whose ids every rank has — a `step` report carries the
-        // argmax on the tail rank alone — so the two forwards can be compared
-        // here on all four.
-        let (replayed, _) = sequence.verify(kept)?;
-        for (index, id) in replayed.iter().enumerate() {
-            if *id != outcome.emitted[index] {
-                return Err(RoundError::ReplayDisagreement {
-                    replayed: *id,
-                    verified: outcome.emitted[index],
-                });
-            }
-        }
+        // **The reject-free rollback.** The verify wrote the state after each
+        // of its rows into the per-row points; restoring row `stood` puts the
+        // recurrence, the conv rings and the n-gram stream back to where the
+        // standing rows left them, and rewinds the logical position — no
+        // forward, ~0.2 ms of device copies against 20-39 ms of re-append.
+        sequence.restore_row(u32::try_from(stood).expect("a drafted count"))?;
         outcome.refill_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     }
     assert_eq!(outcome.emitted.len(), stood + 1);
@@ -163,9 +156,6 @@ pub struct MtpRound {
     pub emitted: Vec<u32>,
     /// The `k` drafts the module proposed, in order.
     pub drafts: Vec<u32>,
-    /// The id the module's first chained step predicted for `pending`: the
-    /// token the round already holds. Counted, never emitted.
-    pub predicted_pending: u32,
     /// The verify half's own record (row ids, walls, rollback).
     pub verify: RoundOutcome,
     /// Wall of each draft step's module pass (tail rank's; zero on a peer) and
@@ -200,18 +190,23 @@ pub fn run_mtp_round(
     let mut draft_ns = Vec::with_capacity(k + 1);
     let mut band_ns = Vec::with_capacity(k + 1);
     let mut drafts = Vec::with_capacity(k);
-    let mut predicted_pending = 0u32;
     let mut token = last_token;
     for index in 0..=k {
-        let (id, report): (u32, DraftReport) = sequence.draft_step(token)?;
-        draft_ns.push(report.draft_ns);
-        band_ns.push(report.band_ns);
         if index == 0 {
             // `MTP(h_m, a_m)` predicts the token after the last accepted one:
-            // the `pending` this round already holds.
-            predicted_pending = id;
+            // the `pending` this round already holds, so its id is not sampled
+            // — the module pass alone advances the chain (`draft_advance`), one
+            // head band a round not paid.
+            let report: DraftReport = sequence.draft_advance(token)?;
+            draft_ns.push(report.draft_ns);
+            band_ns.push(report.band_ns);
             token = pending;
         } else {
+            // Every later step's token is the id the previous step sampled, so
+            // the chain is feedback-bound and each of these is a whole step.
+            let (id, report): (u32, DraftReport) = sequence.draft_step(token)?;
+            draft_ns.push(report.draft_ns);
+            band_ns.push(report.band_ns);
             drafts.push(id);
             token = id;
         }
@@ -224,7 +219,6 @@ pub fn run_mtp_round(
     Ok(MtpRound {
         emitted: verify.emitted.clone(),
         drafts,
-        predicted_pending,
         last_row: u32::try_from(stood).expect("a hidden row"),
         last_token: rows[stood],
         verify,

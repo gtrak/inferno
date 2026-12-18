@@ -703,7 +703,8 @@ pub const SequenceDraftReport = extern struct {
     band_ns: u64,
     /// The reduced greedy id of the draft's sample row: the same value on every
     /// rank (the reduce runs on all four), which is why this is the only field
-    /// the host reads out of the step.
+    /// the host reads out of the step. Zero on a module-only step
+    /// (`inferno_model_sequence_draft_advance_loaded`), which ran no band.
     next_token: u32,
     /// The draft KV row this step wrote, `draft_cursor` before the step.
     position: u32,
@@ -2266,6 +2267,11 @@ pub const Model = struct {
     /// because a model holds one open sequence (`sequence_open`); freed when
     /// that sequence is released and when the model closes.
     seq_snapshot: ?snapshot.Snapshot = null,
+    /// The verify's per-row restore points (`snapshot.RowPoints`), allocated at
+    /// sequence open when the model carries the decode form's row bound
+    /// (`mtp_rows_max > 1`). A rejected round restores row `m` from these
+    /// instead of re-appending the rows that stood.
+    row_points: ?snapshot.RowPoints = null,
     /// The block-checkpoint shadows this deployment reserved for the prefix
     /// cache (`INFERNO_CHECKPOINTS` -> `placement.checkpoints`), allocated at
     /// sequence open and **before** the prompt's forward opens the expert tier.
@@ -3659,6 +3665,12 @@ pub const Model = struct {
             self.seq_snapshot = null;
         } else {
             assert(self.seq_snapshot == null);
+        }
+        if (self.row_points) |*points| {
+            points.deinit();
+            self.row_points = null;
+        } else {
+            assert(self.row_points == null);
         }
         if (self.tier_ready) {
             self.tier_ready = false;
@@ -8620,11 +8632,29 @@ pub const Model = struct {
         }
         const position = slot.position;
         var forward: ForwardReport = undefined;
+        const rows_expected: u32 = @intCast(ids.len);
+        // **The per-row points**: the verify's forward writes the state it holds
+        // at each of its rows into the reserved region, so a rejected round can
+        // restore row `m` without a forward.
+        if (self.row_points) |*points| {
+            assert(rows_expected <= points.rows);
+            points.captured = 0;
+            self.exec_model.row_capture = points;
+        } else {
+            assert(rows_expected == 1);
+        }
+        defer self.exec_model.row_capture = null;
         self.runForwardIds(ids, &forward, false) catch |err| {
             self.invalidateSequence(slot);
             return err;
         };
         const rows: u32 = @intCast(ids.len);
+        if (self.row_points) |*points| {
+            points.start = position;
+            points.captured = rows;
+        } else {
+            assert(rows == 1);
+        }
         if (self.exec_model.head_row_count != rows) {
             // A head that reduced no per-row pairs - a whole head on one rank,
             // or a stage that owns none - cannot answer a verify. Refused by
@@ -8699,10 +8729,18 @@ pub const Model = struct {
     }
 
     /// One MTP draft step over the open sequence: `tokens == 1`, the module's
-    /// arithmetic on the tail, and the four-rank band rendezvous over the
-    /// draft's sample row. The reduced id is returned **the same on every
-    /// rank** — the band's reduce runs on all four — and is also written to
-    /// `out_token`.
+    /// arithmetic on the tail, and — when the caller wants the id — the
+    /// four-rank band rendezvous over the draft's sample row. The reduced id is
+    /// returned **the same on every rank** — the band's reduce runs on all four
+    /// — and is also written to `out_token`.
+    ///
+    /// `out_token == null` is the module pass alone: the sample row is written
+    /// into `state.stream_bf16` row 0 and the band is skipped, so the next step
+    /// of the chain may consume the hidden without paying the head's 0.65 ms.
+    /// The chain needs an id only where the token is not already known: draft
+    /// `i + 1` takes draft `i`'s id through `fc_embedding`, so the round's
+    /// **first** step (whose input is the accepted token `a_m` and whose id is
+    /// the `pending` the round already holds) is the one call that can skip it.
     ///
     /// The shell of a speculative round: `host/src/engine/mtp.rs` chains
     /// `k + 1` of these from the seeded row and hands the last `k` ids to
@@ -8711,7 +8749,7 @@ pub const Model = struct {
         self: *Model,
         slot: *SequenceSlot,
         token: u32,
-        out_token: *u32,
+        out_token: ?*u32,
     ) !SequenceDraftReport {
         assert(slot.model == self);
         assert(self.sequence_open);
@@ -8756,6 +8794,12 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.draft_cursor == 0);
         }
+        const target = out_token orelse {
+            // Module pass only: no band, and no id to report.
+            assert(report.band_ns == 0 and report.next_token == 0);
+            report.elapsed_ns = report.draft_ns;
+            return report;
+        };
         const loaded = self.exec_model.loadedSource() orelse
             return BindError.MissingTensor;
         // The sample row is the tail's `stream_bf16` row 0; the band is the
@@ -8774,7 +8818,7 @@ pub const Model = struct {
         }
         const pair = self.exec_model.head_rows[0];
         if (pair.index >= self.vocab) return BindError.OutOfRange;
-        out_token.* = pair.index;
+        target.* = pair.index;
         report.next_token = pair.index;
         report.elapsed_ns = report.draft_ns + report.band_ns;
         return report;
@@ -8823,6 +8867,100 @@ pub const Model = struct {
         ) catch |err| return snapshotError(err);
         self.seq_snapshot = point;
         assert(self.seq_snapshot != null);
+        // The verify's per-row points take the same room and for the same
+        // reason: the tier sizes its pool to the free VRAM at the prompt's
+        // forward, so a shadow allocated after it finds the card full.
+        // `mtp_rows_max` rows of `row_bytes` (36 MB a row on rank 0 at the
+        // production shape, 144 MB at k = 3).
+        const rows: u32 = self.exec_model.mtp_rows_max;
+        assert(rows > 1 and rows <= snapshot.RowPoints.rows_max);
+        const points = snapshot.RowPoints.init(
+            std.heap.page_allocator,
+            &view,
+            rows,
+        ) catch |err| return snapshotError(err);
+        self.row_points = points;
+        assert(self.row_points != null);
+    }
+
+    /// Restores the open sequence to the state **after row `row` of the last
+    /// verify**, in place: the per-row points the verify wrote replace the
+    /// Gated DeltaNet recurrence, the conv rings and the n-gram stream, and the
+    /// logical position becomes `row_points.start + row + 1`. No forward runs —
+    /// this is the reject-free rollback (`host/src/engine/mtp.rs`'s
+    /// `run_round`), 0.2 ms of copies against the 20-39 ms a re-append costs.
+    pub fn restoreRow(self: *Model, slot: *SequenceSlot, row: u32) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        const points = if (self.row_points) |*value|
+            value
+        else
+            return BindError.SnapshotUnusable;
+        if (row >= points.captured) return BindError.OutOfRange;
+        try setCurrent(self.session);
+        const position = points.start + row + 1;
+        if (position > slot.position) return BindError.OutOfRange;
+        const stream = &self.exec_model.ple.stream;
+        // Every layer's conv ring and recurrence, then the PLE ring and the
+        // n-gram stream: the state after the row the verify stopped at.
+        var owned: [placement.layer_count]u32 = undefined;
+        var index: usize = 0;
+        for (self.ownedLayersForRestore(&owned)) |layer| {
+            if (self.exec_model.state.layers[layer].gdn) |*cache| {
+                const shadow = points.view(
+                    row,
+                    points.slots[index].conv,
+                    points.slots[index].conv_bytes,
+                );
+                try stream.copy_d_to_d(&cache.conv, &shadow, cache.conv.bytes);
+                const rec = points.view(
+                    row,
+                    points.slots[index].recurrent,
+                    points.slots[index].recurrent_bytes,
+                );
+                try stream.copy_d_to_d(&cache.recurrent, &rec, cache.recurrent.bytes);
+                index += 1;
+            } else {
+                assert(self.exec_model.state.layers[layer].attention != null);
+            }
+        }
+        if (self.exec_model.ple_open) {
+            const ring = points.pleConvOf(row) orelse
+                return BindError.SnapshotUnusable;
+            try stream.copy_d_to_d(
+                &self.exec_model.ple_block.buffers.conv_state,
+                &ring,
+                self.exec_model.ple_block.buffers.conv_state.bytes,
+            );
+            self.exec_model.id_stream = points.streams[row];
+        } else {
+            assert(!self.exec_model.ple_open);
+        }
+        try stream.synchronize();
+        self.exec_model.state.length = position;
+        // The pooled-block count is never advanced in this tree and a reset
+        // asserts it is zero, so a restore leaves it zero (`Snapshot` carries
+        // it because its capture predates that fact).
+        assert(self.exec_model.state.pooled_blocks == 0);
+        slot.position = position;
+        // The KV and indexer rows past `position` stay in the arena and are
+        // unread until an append overwrites them (the snapshot's contract).
+        assert(self.exec_model.state.length == slot.position);
+        assert(self.exec_model.state.length == position);
+    }
+
+    /// The decoder layers this model's state owns, in walk order.
+    fn ownedLayersForRestore(
+        self: *Model,
+        buf: *[placement.layer_count]u32,
+    ) []u32 {
+        assert(self.exec_model.state.layer_count > 0);
+        const scope = self.exec_model.state.scope;
+        scope.check(self.exec_model.config.num_hidden_layers);
+        const list = scope.layers(buf);
+        assert(list.len == self.exec_model.state.layer_count);
+        return list;
     }
 
     /// Captures the open sequence's restore point: the Gated DeltaNet
@@ -8882,7 +9020,8 @@ pub const Model = struct {
             return snapshotError(err);
     }
 
-    /// Frees the restore point's shadows, when one was captured.
+    /// Frees the restore point's shadows, when one was captured, and the
+    /// verify's per-row points with them: both belong to the open sequence.
     fn releaseSequenceSnapshot(self: *Model) void {
         assert(self.sequence_open or self.seq_snapshot != null);
         if (self.seq_snapshot) |*point| {
@@ -8890,6 +9029,12 @@ pub const Model = struct {
             self.seq_snapshot = null;
         } else {
             assert(self.seq_snapshot == null);
+        }
+        if (self.row_points) |*points| {
+            points.deinit();
+            self.row_points = null;
+        } else {
+            assert(self.row_points == null);
         }
     }
 
@@ -14539,6 +14684,29 @@ pub export fn inferno_model_sequence_draft_loaded(
     return code_ok;
 }
 
+/// One MTP draft step's **module pass alone**: the chain's hidden advances and
+/// the sample row is written, but the four-rank band rendezvous is skipped and
+/// no id comes back. A round's first step is this call — its id would predict
+/// the `pending` token the round already holds, so the band would buy nothing.
+pub export fn inferno_model_sequence_draft_advance_loaded(
+    sequence: ?*Sequence,
+    token: u32,
+    report: ?*SequenceDraftReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    summary.* = self.draftStep(slot, token, null) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_draft_advance_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
 /// Captures a restore point for the open sequence: its recurrent state and its
 /// logical position, through `model/snapshot.zig` (I-058 scope item 5).
 pub export fn inferno_model_sequence_snapshot_loaded(sequence: ?*Sequence) i32 {
@@ -14565,6 +14733,27 @@ pub export fn inferno_model_sequence_restore_loaded(sequence: ?*Sequence) i32 {
     self.restoreSequenceSnapshot(slot) catch |err| {
         std.debug.print(
             "inferno_model_sequence_restore_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Restores the open sequence to the state after row `row` of the last verify:
+/// the reject-free rollback. The per-row points the verify wrote replace the
+/// Gated DeltaNet recurrence, the conv rings and the n-gram stream, and the
+/// logical position becomes the verify's start plus `row + 1`. No forward runs.
+pub export fn inferno_model_sequence_restore_row_loaded(
+    sequence: ?*Sequence,
+    row: u32,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    self.restoreRow(slot, row) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_restore_row_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);

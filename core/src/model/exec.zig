@@ -40,6 +40,7 @@ const plan_module = @import("plan.zig");
 const ple = @import("../kernels/ple.zig");
 const selection_union = @import("selection_union.zig");
 const state_module = @import("state.zig");
+const snapshot_module = @import("snapshot.zig");
 // Buffers whose element dtype is part of their type (I-079).
 const typed = @import("../hw/api.zig").typed_buffer;
 
@@ -2533,6 +2534,11 @@ pub const Model = struct {
     /// speculation is off. `decodeForm` is the only reader, so the default 1
     /// is the gate that shipped.
     mtp_rows_max: u32 = 1,
+    /// The verify's per-row restore points, when a `k + 1`-row forward is
+    /// capturing them (`loaded.verifySequence` sets it for one forward and
+    /// clears it after). Null on every other forward: a decode step, a prefill
+    /// and the fixture path write no row points.
+    row_capture: ?*snapshot_module.RowPoints = null,
     /// The draft module's own scratch, on the rank that holds the module
     /// (`loaded.draft != null`); null everywhere else and with the switch off.
     draft_scratch: ?DraftScratch = null,
@@ -4816,6 +4822,52 @@ pub const Model = struct {
 
         const heads: usize = self.config.ngram_heads();
         assert(self.ngram_ids.len >= tokens * heads);
+        // **The verify's per-row restore points.** The n-gram stream is host
+        // state and the conv ring is the block's, and both advance one token at
+        // a time: a `k + 1`-row forward that is capturing them runs the block a
+        // row at a time and keeps the stream and the ring after each row, so a
+        // rejected round restores row `m` without a re-append. One PLE layer a
+        // rank, so this is `k` extra block calls on the verify and nothing on a
+        // decode step.
+        if (self.row_capture) |points| {
+            if (tokens > 1) {
+                assert(snapshots == null);
+                const hyper_row: u64 = @as(u64, self.config.hyper_size()) * @sizeOf(f32);
+                const conv_bytes = self.ple_block.buffers.conv_state.bytes;
+                assert(conv_bytes > 0);
+                var row: u32 = 0;
+                while (row < tokens) : (row += 1) {
+                    const at: usize = @intCast(row);
+                    self.id_stream.appendAll(
+                        &self.head_table,
+                        ids[at .. at + 1],
+                        self.ngram_ids[at * heads ..][0..heads],
+                    );
+                    points.streams[at] = self.id_stream;
+                    const offset: cuda_driver.DevicePtr = @as(u64, row) * hyper_row;
+                    try self.ple_block.runCaptured(
+                        self.ngram_ids[at * heads ..][0..heads],
+                        1,
+                        self.state.hyper.pointer + offset,
+                        self.state.hyper.pointer + offset,
+                        null,
+                    );
+                    const shadow = points.pleConvOf(row) orelse
+                        return error.SnapshotLayoutMismatch;
+                    try cuda_context.Stream.copy_d_to_d(
+                        &self.ple.stream,
+                        &shadow,
+                        &self.ple_block.buffers.conv_state,
+                        conv_bytes,
+                    );
+                }
+                assert(row == tokens);
+                assert(self.id_stream.count >= tokens);
+                return;
+            } else {
+                assert(tokens == 1);
+            }
+        }
         self.id_stream.appendAll(
             &self.head_table,
             ids,
@@ -14444,6 +14496,33 @@ pub const Model = struct {
         // are what the gates kernel reads, so the two widens, the conv, the
         // prepare and the decay are one launch instead of five
         // (`glue.cu`'s `model_gdn_decode_prologue`).
+        // **The verify's per-row restore points.** When a `k + 1`-row forward
+        // is capturing them, both kernels write the state they hold at each row
+        // boundary into this layer's slot: the recurrence
+        // (`gdn_decode_reg_state_rows`) and the prologue's conv ring
+        // (`model_gdn_decode_prologue_rows`). A round that rejects a draft
+        // restores row `m` in place from them (`snapshot.RowPoints`) instead of
+        // re-appending the rows that stood.
+        var row_states = gdn.RowStateShadow{};
+        var row_conv = glue.RowShadow{};
+        if (self.row_capture) |points| {
+            if (tokens > 1 and recurrent_form) {
+                const slot = points.slotOf(layer.index) orelse
+                    return error.LayerNotCached;
+                row_states = .{
+                    .base = points.region.pointer + slot.recurrent,
+                    .stride_bytes = points.bytesPerRow(),
+                };
+                row_conv = .{
+                    .base = points.region.pointer + slot.conv,
+                    .stride_bytes = points.bytesPerRow(),
+                };
+            } else {
+                assert(tokens == 1 or !recurrent_form);
+            }
+        } else {
+            assert(row_states.base == 0 and row_conv.base == 0);
+        }
         const prologue_fused = recurrent_form and combined != null and tokens == 1;
         if (prologue_fused) {
             assert(tokens == 1);
@@ -14515,6 +14594,7 @@ pub const Model = struct {
                 v_head,
                 q_scale,
                 config.rms_norm_eps,
+                row_conv,
             );
         } else {
             if (combined) |_| {
@@ -14597,6 +14677,7 @@ pub const Model = struct {
                 shape,
                 config.rms_norm_eps,
                 @intFromEnum(config.output_gate_type),
+                row_states,
             );
         } else {
             try gdn.launchPrefill(
@@ -15180,6 +15261,7 @@ pub const Model = struct {
                 shape,
                 config.rms_norm_eps,
                 @intFromEnum(config.output_gate_type),
+                .{},
             );
         } else {
             try gdn.launchPrefill(
