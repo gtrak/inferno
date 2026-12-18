@@ -321,6 +321,34 @@ pub fn hostGapRequested() error{HostGapInvalid}!bool {
     return true;
 }
 
+/// The most drafted ids one speculative round may carry, `k` (`INFERNO_MTP_K`),
+/// and with it the most rows a forward may have and still run the **decode
+/// form**: `k + 1` rows. 4 is the depth ceiling the design doc §5.2 prices;
+/// 0 (the shipped default) is speculation off, and reads as one row, which is
+/// the gate every decode-form path had before this switch existed.
+pub const mtp_k_max: u32 = 4;
+
+/// `INFERNO_MTP_K`: the number of drafts a round carries. Unset or `0` is off.
+/// A malformed or out-of-range value is a refusal, never a silent default: a
+/// verify path that quietly ran the prefill form reads like the decode form
+/// until the ids disagree.
+pub fn mtpKRequested() error{MtpKInvalid}!u32 {
+    const text = std.posix.getenv("INFERNO_MTP_K") orelse return 0;
+    if (text.len == 0) return error.MtpKInvalid;
+    const parsed = std.fmt.parseInt(u32, text, 10) catch
+        return error.MtpKInvalid;
+    if (parsed > mtp_k_max) return error.MtpKInvalid;
+    return parsed;
+}
+
+/// The row bound of the decode form for `k` drafts: `k + 1`, or 1 when
+/// speculation is off.
+pub fn mtpRowsMax(k: u32) u32 {
+    assert(k <= mtp_k_max);
+    assert(mtp_k_max > 0);
+    return if (k == 0) 1 else k + 1;
+}
+
 /// Layers that keep the two-term hyper read by default (2026-12-16): 0..5 of 48.
 /// T=66 KLD 0.05495 against the bar 0.05568 (all-one-term 0.05613, 0.00045 out;
 /// 0..11 was 0.05461, so the six layers 6..11 cost 0.00034 of that margin).
@@ -1984,9 +2012,13 @@ fn reduceHeadBandPairs(pairs: []const HeadBandPair) HeadBandPair {
 
 /// The bands' pairs, process-wide: the four rank threads live in one process,
 /// so `Stage.head`'s rendezvous publishes them the way it does the cluster
-/// itself. Indexed by rank and written once per forward by that rank alone.
-var head_band_pairs: [placement.rank_count]HeadBandPair =
-    [_]HeadBandPair{.{ .value = 0.0, .index = 0 }} ** placement.rank_count;
+/// itself. Indexed by rank and row, and written once per forward by that rank
+/// alone: row 0 is the window's last row on a generation forward, and a
+/// verify (`head_row_argmax`) writes every window row.
+var head_band_row_pairs: [placement.rank_count][mtp_k_max + 1]HeadBandPair =
+    [_][mtp_k_max + 1]HeadBandPair{[_]HeadBandPair{
+        .{ .value = 0.0, .index = 0 },
+    } ** (mtp_k_max + 1)} ** placement.rank_count;
 
 /// A layer split's stage boundary: the one place a rank talks to its
 /// neighbours.
@@ -2286,6 +2318,25 @@ pub const Model = struct {
     /// split's stages are called symmetrically, so every rank sets it to the
     /// same value and the gather's rendezvous is met by all four.
     head_gather_request: bool = false,
+    /// Whether this forward asks for the banded head's argmax of **every** row
+    /// of the window (`head_rows`), not only the last: a speculative verify's
+    /// `k + 1` rows each have an id the accept rule needs. Set per forward by
+    /// `loaded.zig`'s verify, the way `head_gather_request` is, and every stage
+    /// sets it to the same value because the stages are called symmetrically.
+    head_row_argmax: bool = false,
+    /// The banded head's `head_row_count` reduced argmax pairs of the last
+    /// forward, row 0 the window's first: a verify reads all of them, a
+    /// generation forward reads the last through `head_pair`.
+    head_rows: [mtp_k_max + 1]HeadBandPair =
+        [_]HeadBandPair{.{ .value = 0.0, .index = 0 }} ** (mtp_k_max + 1),
+    /// How many entries of `head_rows` this forward wrote; zero before the
+    /// first banded forward.
+    head_row_count: u32 = 0,
+    /// The most rows one forward runs in the **decode form** (`INFERNO_MTP_K`
+    /// read once at open, through `mtpRowsMax`): `k + 1`, or 1 when
+    /// speculation is off. `decodeForm` is the only reader, so the default 1
+    /// is the gate that shipped.
+    mtp_rows_max: u32 = 1,
     /// Non-null when the loaded forward has a tier to read the routed experts
     /// through; `forwardLayers` refuses a loaded layer without one rather than
     /// computing a MoE block whose routed half is silently absent.
@@ -2358,6 +2409,18 @@ pub const Model = struct {
     /// The tiny fixture's f32 weights. A loaded model has none: reaching f32
     /// weight code from it is a bug in the forward, and it says so instead of
     /// reading a tag that was never set.
+    /// Whether a forward of `tokens` rows runs the **decode form**: the
+    /// one-row kernels, the recurrent Gated DeltaNet rule and the per-row
+    /// attention. Every decode-form gate in the forward is this one predicate,
+    /// so `INFERNO_MTP_K=0` (`mtp_rows_max` 1) is exactly the gate that
+    /// shipped, and a `k + 1`-row verify is the same arithmetic as the `k`
+    /// single-token steps it stands in for (I-058 scope item 4).
+    fn decodeForm(self: *const Model, tokens: u32) bool {
+        assert(tokens > 0);
+        assert(self.mtp_rows_max >= 1 and self.mtp_rows_max <= mtp_k_max + 1);
+        return tokens <= self.mtp_rows_max;
+    }
+
     fn fixture(self: *Model) *const load.Weights {
         assert(self.config.num_hidden_layers > 0);
 
@@ -2512,6 +2575,7 @@ pub const Model = struct {
             .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
+            .mtp_rows_max = mtpRowsMax(try mtpKRequested()),
             .timings = .{},
         };
         // No blanket `release` here: on a partial model it would free fields
@@ -2695,6 +2759,7 @@ pub const Model = struct {
             .grouped_batches = &[_]GroupedBatch{},
             .cluster = null,
             .finite_mask = .{ .pointer = 0, .bytes = 0 },
+            .mtp_rows_max = mtpRowsMax(try mtpKRequested()),
             .timings = .{},
         };
         errdefer self.release();
@@ -3569,7 +3634,11 @@ pub const Model = struct {
         } else {
             assert(!self.check_layers);
         }
-        const recurrent_form = tokens == 1 and past > 0;
+        // A `k + 1`-row verify runs the recurrent rule a token at a time: the
+        // gate is the decode form's row bound, not `tokens == 1`, so a
+        // speculative verify and the single-token steps it stands in for take
+        // the same arithmetic (I-058 scope item 4).
+        const recurrent_form = past > 0 and self.decodeForm(tokens);
         var owned: [placement.layer_count]u32 = undefined;
         for (self.state.scope.layers(&owned)) |index| {
             // The hop's next slice may have been published while the previous
@@ -4528,13 +4597,16 @@ pub const Model = struct {
     /// The decode split of the mix (`ew_hyper_up_bf16`) produces the mixed mean
     /// in one warp's lane 0, so it can write the bf16 word beside the f32 one
     /// for nothing; a prefill's forms write `mixed` only and keep the cast.
+    /// "Decode split" is the decode **form**: `decodeForm(tokens)` rows, each a
+    /// launch of the one-token split, so a verify's rows carry their bf16 word
+    /// too and the cast below stays skipped.
     /// One predicate for the two places that must agree: `hyperMix`, which asks
     /// for the bf16 copy, and the block that would otherwise launch the cast.
     fn mixedBf16Ready(self: *const Model, tokens: u32) bool {
         assert(tokens > 0);
         // The fixture's mix is the f32 form and writes `mixed` alone.
         if (self.weights == .fixture) return false;
-        return tokens == 1 and self.hc_scratch.pointer != 0;
+        return self.decodeForm(tokens) and self.hc_scratch.pointer != 0;
     }
 
     /// The fixture's f32 weights through the f32 kernel.
@@ -4715,12 +4787,14 @@ pub const Model = struct {
             // One token is one block in the fused kernel, and that block
             // streams 13 MB of mix weights through a single SM. The split
             // runs the same per-output arithmetic across the output rows; it
-            // is bit-identical and this is the decode shape only.
+            // is bit-identical and this is the decode form's own - a verify's
+            // 2..5 rows run it a row at a time, which is why the fused form's
+            // 2.30 ms a launch (81 % of a two-row verify, measured) is gone.
             const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
             const lowrank: u64 = self.config.hc_lowrank;
             assert(self.hc_scratch.bytes >=
                 (hyper + lowrank) * @sizeOf(f32));
-            try elementwise.launchHyperMixDecode(
+            try elementwise.launchHyperMixDecodeRows(
                 &self.elementwise_kernels,
                 self.ple.stream.handle,
                 tensors,
@@ -5526,48 +5600,71 @@ pub const Model = struct {
             assert(!gather);
         }
 
-        // This band's argmax of the window's last row, read back as a pair
-        // whose index is the global vocabulary row: the reduce's tie rule is
-        // the vocabulary's, never the band's.
+        // This band's argmax of a window row, read back as a pair whose index
+        // is the global vocabulary row: the reduce's tie rule is the
+        // vocabulary's, never the band's.
+        //
+        // One row — the window's last — is the generation case. A verify
+        // (`head_row_argmax`) wants **every** window row: the accept rule
+        // compares the `k` drafts against the argmax of the rows they claimed,
+        // and the whole reduce is the same one, done `window` times with one
+        // barrier between the four bands and the reduce.
         const row_bytes: u64 = @as(u64, vocab) * @sizeOf(f32);
-        const values = state_module.view(
-            &self.state.logits,
-            @as(u64, window - 1) * row_bytes + @as(u64, head.first) * @sizeOf(f32),
-            @as(u64, head.rows) * @sizeOf(f32),
-        );
-        try elementwise.launchArgmax(
-            &self.elementwise_kernels,
-            self.ple.stream.handle,
-            values.pointer,
-            self.state.argmax_index.pointer,
-            self.state.argmax_value.pointer,
-            head.rows,
-            self.state.argmax_partials.pointer,
-        );
-        var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
-        var local: u32 = 0;
-        try self.state.downloadRawAt(
-            &self.state.argmax_index,
-            std.mem.asBytes(&local),
-            .argmax_index,
-        );
-        try self.state.downloadRawAt(
-            &self.state.argmax_value,
-            std.mem.asBytes(&pair.value),
-            .argmax_value,
-        );
-        assert(local < head.rows);
-        pair.index = head.first + local;
-        head_band_pairs[stage.rank] = pair;
+        const argmax_first: u32 = if (self.head_row_argmax) 0 else window - 1;
+        const argmax_rows: u32 = if (self.head_row_argmax) window else 1;
+        assert(argmax_rows >= 1 and argmax_rows <= mtp_k_max + 1);
+        var row: u32 = 0;
+        while (row < argmax_rows) : (row += 1) {
+            const values = state_module.view(
+                &self.state.logits,
+                @as(u64, argmax_first + row) * row_bytes +
+                    @as(u64, head.first) * @sizeOf(f32),
+                @as(u64, head.rows) * @sizeOf(f32),
+            );
+            try elementwise.launchArgmax(
+                &self.elementwise_kernels,
+                self.ple.stream.handle,
+                values.pointer,
+                self.state.argmax_index.pointer,
+                self.state.argmax_value.pointer,
+                head.rows,
+                self.state.argmax_partials.pointer,
+            );
+            var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
+            var local: u32 = 0;
+            try self.state.downloadRawAt(
+                &self.state.argmax_index,
+                std.mem.asBytes(&local),
+                .argmax_index,
+            );
+            try self.state.downloadRawAt(
+                &self.state.argmax_value,
+                std.mem.asBytes(&pair.value),
+                .argmax_value,
+            );
+            assert(local < head.rows);
+            pair.index = head.first + local;
+            head_band_row_pairs[stage.rank][row] = pair;
+        }
         // Every band's pair is on the host before any rank reads one. The
         // next forward cannot reach its own barrier here before the tail has
         // reduced this one, so one array of pairs is enough: an interior stage
         // that runs ahead into the next chunk's layers is held at this barrier
         // until the tail has finished its reduce and walked on.
         try head.barrier.wait();
-        self.head_pair = reduceHeadBandPairs(
-            head_band_pairs[0..placement.rank_count],
-        );
+        self.head_row_count = argmax_rows;
+        var reduced: u32 = 0;
+        while (reduced < argmax_rows) : (reduced += 1) {
+            var column: [placement.rank_count]HeadBandPair = undefined;
+            for (0..placement.rank_count) |rank| {
+                column[rank] = head_band_row_pairs[rank][reduced];
+            }
+            self.head_rows[reduced] = reduceHeadBandPairs(column[0..]);
+            assert(self.head_rows[reduced].index < vocab);
+        }
+        // The generation case's own field, which `runForwardIds` reads: the
+        // window's last row, whichever row count was asked for.
+        self.head_pair = self.head_rows[argmax_rows - 1];
         assert(self.head_pair.?.index < vocab);
     }
 
@@ -5654,21 +5751,46 @@ pub const Model = struct {
         }
         try self.rerunHeadBand(tokens - window, window);
         if (loaded.headIsWhole() or gather) {
+            // One row - the window's last - is the generation case; a verify
+            // (`head_row_argmax`) reads every window row's argmax, so a whole
+            // head launches the argmax once a row too. The pairs are this
+            // rank's own and need no reduce: the whole vocabulary row is here.
             const vocab_bytes: u64 = @as(u64, self.config.vocab_size) * 4;
-            const last = state_module.view(
-                &self.state.logits,
-                @as(u64, window - 1) * vocab_bytes,
-                vocab_bytes,
-            );
-            try elementwise.launchArgmax(
-                &self.elementwise_kernels,
-                self.ple.stream.handle,
-                last.pointer,
-                self.state.argmax_index.pointer,
-                self.state.argmax_value.pointer,
-                self.config.vocab_size,
-                self.state.argmax_partials.pointer,
-            );
+            const argmax_first: u32 = if (self.head_row_argmax) 0 else window - 1;
+            const argmax_rows: u32 = if (self.head_row_argmax) window else 1;
+            assert(argmax_rows >= 1 and argmax_rows <= mtp_k_max + 1);
+            var row: u32 = 0;
+            while (row < argmax_rows) : (row += 1) {
+                const values = state_module.view(
+                    &self.state.logits,
+                    @as(u64, argmax_first + row) * vocab_bytes,
+                    vocab_bytes,
+                );
+                try elementwise.launchArgmax(
+                    &self.elementwise_kernels,
+                    self.ple.stream.handle,
+                    values.pointer,
+                    self.state.argmax_index.pointer,
+                    self.state.argmax_value.pointer,
+                    self.config.vocab_size,
+                    self.state.argmax_partials.pointer,
+                );
+                var pair: HeadBandPair = .{ .value = 0.0, .index = 0 };
+                try self.state.downloadRawAt(
+                    &self.state.argmax_index,
+                    std.mem.asBytes(&pair.index),
+                    .argmax_index,
+                );
+                try self.state.downloadRawAt(
+                    &self.state.argmax_value,
+                    std.mem.asBytes(&pair.value),
+                    .argmax_value,
+                );
+                assert(pair.index < self.config.vocab_size);
+                self.head_rows[row] = pair;
+            }
+            self.head_row_count = argmax_rows;
+            self.head_pair = self.head_rows[argmax_rows - 1];
         } else {
             assert(!loaded.headIsWhole());
         }
@@ -6332,23 +6454,29 @@ pub const Model = struct {
         return !std.mem.eql(u8, value, "0") and value.len > 0;
     }
 
-    /// Whether a **prefilling** router (`tokens > 1`) whose bound matrix is
-    /// `router` multiplies a bf16-rounded activation - the branch `loadedRouter`
-    /// takes, asked here so the oracle can ask it too.
+    /// Whether a **prefilling** router whose bound matrix is `router`
+    /// multiplies a bf16-rounded activation - the branch `loadedRouter` takes,
+    /// asked here so the oracle can ask it too.
     ///
-    /// Decode is never on this path: `loadedRouter` keeps the one-row kernel
-    /// (`moe_dense_f32_gemm_row`) at one token, where a 64-row tile is 64x the
-    /// arithmetic the step needs. A router that is not bound bf16 (or not bound
-    /// at all) also answers false, because the tile reads the checkpoint's own
-    /// bf16 rows.
-    pub fn routerRunsBf16(router: Weight, tokens: u32) bool {
+    /// The decode form is never on this path: `loadedRouter` keeps the one-row
+    /// kernel (`moe_dense_f32_gemm_row`) while `tokens` is inside the decode
+    /// form's row bound (`decode_rows_max`, which is `INFERNO_MTP_K + 1`), where
+    /// a 64-row tile is 64x the arithmetic the step needs. A router that is not
+    /// bound bf16 (or not bound at all) also answers false, because the tile
+    /// reads the checkpoint's own bf16 rows.
+    pub fn routerRunsBf16(
+        router: Weight,
+        tokens: u32,
+        decode_rows_max: u32,
+    ) bool {
         assert(tokens > 0);
         assert(router.rows() > 0);
+        assert(decode_rows_max >= 1 and decode_rows_max <= mtp_k_max + 1);
 
-        if (tokens == 1) {
+        if (tokens <= decode_rows_max) {
             return false;
         } else {
-            assert(tokens > 1);
+            assert(tokens > decode_rows_max);
         }
         if (!routerHmmaEnabled()) {
             return false;
@@ -6422,14 +6550,17 @@ pub const Model = struct {
         } else {
             assert(router.cols() == hidden);
         }
-        if (tokens == 1) {
-            try self.denseF32Row(
+        if (self.decodeForm(tokens)) {
+            try self.denseF32RowRows(
                 &self.state.stream_in.raw,
                 router,
                 &self.state.moe_logits,
+                tokens,
                 1.0,
+                self.config.num_experts,
+                0,
             );
-        } else if (routerRunsBf16(router, tokens)) {
+        } else if (routerRunsBf16(router, tokens, self.mtp_rows_max)) {
             // The bf16 tile's operand is the checkpoint's own weight rows, and
             // the activation is the residual stream rounded once - the cast the
             // linear-attention and indexed blocks already take at their own
@@ -6519,27 +6650,38 @@ pub const Model = struct {
                 &self.state.moe_shared_act,
             );
             const hidden_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
+            if (self.decodeForm(rows)) {
+                // The tile's own destination rows: `denseF32RowRows` addresses
+                // row `r` of what it is handed, so the chunk offset is a view.
+                const rows_out = state_module.view(
+                    &self.state.moe_shared_out,
+                    @as(u64, start) * hidden_bytes,
+                    @as(u64, rows) * hidden_bytes,
+                );
+                try self.denseF32RowRows(
+                    &self.state.moe_shared_act,
+                    down,
+                    &rows_out,
+                    rows,
+                    1.0,
+                    hidden,
+                    0,
+                );
+                start += rows;
+                continue;
+            }
             const destination = state_module.view(
                 &self.state.moe_shared_out,
                 @as(u64, start) * hidden_bytes,
                 @as(u64, rows) * hidden_bytes,
             );
-            if (rows == 1) {
-                try self.denseF32Row(
-                    &self.state.moe_shared_act,
-                    down,
-                    &destination,
-                    1.0,
-                );
-            } else {
-                try self.denseF32(
-                    &self.state.moe_shared_act,
-                    down,
-                    &destination,
-                    rows,
-                    1.0,
-                );
-            }
+            try self.denseF32(
+                &self.state.moe_shared_act,
+                down,
+                &destination,
+                rows,
+                1.0,
+            );
             start += rows;
         }
         assert(start == tokens);
@@ -7421,7 +7563,7 @@ pub const Model = struct {
         // the refused W4A4 block-scaled MMA when a flag asks for the A/B arm.
         // Selected here and **asserted** below, so a forward cannot run a family
         // its shape does not name.
-        const path = try routedPrefillPath(tokens);
+        const path = try self.routedPrefillPath(tokens);
         // The two block-scheduled MMA paths carry a per-layer tile map; the int8
         // GEMM is driven one expert at a time by the batch loop below, so it
         // needs no schedule and no grouped row space.
@@ -7446,7 +7588,7 @@ pub const Model = struct {
             // the flag it asserts is the one that would have *taken* the branch
             // away, not the one that selects it.
             assert(schedule.len == 0);
-            assert(tokens == 1 or !dequantPrefillEnabled());
+            assert(self.decodeForm(tokens) or !dequantPrefillEnabled());
             assert(tokens > 0);
         }
         // One `Q8_1` plane per layer serves every expert: the GEMM gathers its
@@ -7804,15 +7946,26 @@ pub const Model = struct {
 
     /// Which arithmetic the routed experts run at this shape.
     ///
-    /// **A single token is decode and never takes a prefill GEMM**: its
-    /// row-batched GEMV is the right kernel for `M = 1` and is untouched here.
+    /// **The decode form never takes a prefill GEMM**: its row-batched GEMV
+    /// (`gemv_nvfp4_f32_split_rows`, one row of the batch per selected expert's
+    /// token) is the right kernel at one token and at the `k + 1` rows of a
+    /// verify, where the prefill MMA would quantise four activation rows to fp4
+    /// and read every weight tile through the tensor pipe for them. The two
+    /// forms are the same `gemv_nvfp4_f32_block` arithmetic per row - the
+    /// grouped decode launch is documented bit-identical to the single-row
+    /// launch, and the batched rows form to the launches it replaces - so the
+    /// verify's products are the single-token products.
     /// A chunk takes the **dequantise-into-shared HMMA** (`groupedBatchProducts`
     /// -> `launchGroupedDequantHmma`), and the refused W4A4 block-scaled MMA is
     /// reachable only through `INFERNO_GROUPED_PREFILL=1`, which is I-119's A/B
     /// arm rather than a deployment mode.
-    fn routedPrefillPath(tokens: u32) error{ExpertMmaUnavailable}!RoutedPrefillPath {
+    fn routedPrefillPath(
+        self: *const Model,
+        tokens: u32,
+    ) error{ExpertMmaUnavailable}!RoutedPrefillPath {
         assert(tokens > 0);
-        if (tokens == 1) {
+        assert(self.mtp_rows_max >= 1);
+        if (tokens == 1 or self.decodeForm(tokens)) {
             return .gemv;
         } else {
             assert(tokens > 1);
@@ -9801,31 +9954,38 @@ pub const Model = struct {
             @as(u64, first) * row_bytes,
             @as(u64, tokens) * row_bytes,
         );
-        if (tokens == 1) {
-            const row = state_module.view(
-                &activation,
-                0,
-                row_bytes,
-            );
-            const gate_row = state_module.view(
-                &self.state.moe_shared_gate_up,
-                0,
-                @as(u64, rows) * 4,
-            );
-            const up_row = state_module.view(
-                &self.state.moe_shared_gate_up,
-                @as(u64, rows) * 4,
-                @as(u64, rows) * 4,
-            );
-            const gate_up_narrow = try self.denseF32RowPair(
-                &row,
-                gate,
-                &gate_row,
-                up,
-                &up_row,
-                null,
-            );
-            assert(!gate_up_narrow);
+        if (self.decodeForm(tokens)) {
+            // One pair launch a row: the decode step's own form, which is the
+            // same bits per row however many rows are asked for.
+            assert(tokens * slot_bytes <= self.state.moe_shared_gate_up.bytes);
+            var row: u32 = 0;
+            while (row < tokens) : (row += 1) {
+                const at = @as(u64, row);
+                const input = state_module.view(
+                    &activation,
+                    at * row_bytes,
+                    row_bytes,
+                );
+                const gate_row = state_module.view(
+                    &self.state.moe_shared_gate_up,
+                    at * slot_bytes,
+                    @as(u64, rows) * 4,
+                );
+                const up_row = state_module.view(
+                    &self.state.moe_shared_gate_up,
+                    at * slot_bytes + @as(u64, rows) * 4,
+                    @as(u64, rows) * 4,
+                );
+                const gate_up_narrow = try self.denseF32RowPair(
+                    &input,
+                    gate,
+                    &gate_row,
+                    up,
+                    &up_row,
+                    null,
+                );
+                assert(!gate_up_narrow);
+            }
             return;
         }
         const stride: u32 = 2 * rows;
@@ -10055,6 +10215,49 @@ pub const Model = struct {
                 0,
             ),
         }
+    }
+
+    /// `denseF32Row` over `tokens` rows: one one-row launch a row, each product
+    /// row placed `row_stride` elements apart at column `first`.
+    ///
+    /// `moe_dense_f32_gemm_row` gives each output column one thread and sums the
+    /// contraction in order, so a row's product is the same bits however many
+    /// rows are asked for. That is what lets a `k + 1`-row verify take the
+    /// one-row kernel instead of the 64-row tile (`denseF32`), which costs
+    /// +264 us a layer - +12.7 ms a verify - for rows it computes and discards
+    /// (design doc §6; I-065 audit). `row_stride` and `first` are the caller's
+    /// layout: the router's logits are contiguous, the shared expert's
+    /// `[token][gate | up]` pair is not.
+    fn denseF32RowRows(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        weight: Weight,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        scale: f32,
+        row_stride: u32,
+        first: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(row_stride >= first + weight.rows());
+        assert(x.bytes >= @as(u64, tokens) * weight.cols() * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+
+        const in_row: u64 = @as(u64, weight.cols()) * 4;
+        const out_row: u64 = @as(u64, row_stride) * 4;
+        const columns: u64 = @as(u64, weight.rows()) * 4;
+        var row: u32 = 0;
+        while (row < tokens) : (row += 1) {
+            const at = @as(u64, row);
+            const source = state_module.view(x, at * in_row, in_row);
+            const target = state_module.view(
+                out,
+                at * out_row + @as(u64, first) * 4,
+                columns,
+            );
+            try self.denseF32Row(&source, weight, &target, scale);
+        }
+        assert(row == tokens);
     }
 
     /// Two one-row products that nothing orders against each other, in **one**
@@ -12110,7 +12313,14 @@ pub const Model = struct {
         // that stream waits for the executor's queue here without the host
         // waiting for either.
         try self.attentionFeedFromCompute();
-        if (tokens > 1 and attention.prefillRowsUsesMma(shapes)) {
+        // A `k + 1`-row verify (2..5 rows) is the decode form: `attendByBatch`
+        // runs a row at a time, which is `attendRow`'s single-row launch, and
+        // the MMA tile (`attn_prefill_rows`) is the prefill form and not this
+        // arithmetic. Which rows the indexer selected for a row is the row's
+        // own selection either way; only the form differs.
+        if (tokens > 1 and !self.decodeForm(tokens) and
+            attention.prefillRowsUsesMma(shapes))
+        {
             const slots: u32 = shapes.slots();
             assert(self.state.index_selected.bytes >=
                 @as(u64, tokens) * slots * 4);
@@ -12170,6 +12380,13 @@ pub const Model = struct {
         }
         var first: u32 = 0;
         while (first < tokens) {
+            // The decode form over more than one row: one row per launch, the
+            // arithmetic a single-token step runs.
+            if (self.decodeForm(tokens)) {
+                try self.attendRow(first, past, cache);
+                first += 1;
+                continue;
+            }
             const batch: u32 = @min(
                 tokens - first,
                 attention.prefill_mma_rows,
@@ -13081,7 +13298,7 @@ pub const Model = struct {
         // are what the gates kernel reads, so the two widens, the conv, the
         // prepare and the decay are one launch instead of five
         // (`glue.cu`'s `model_gdn_decode_prologue`).
-        const prologue_fused = recurrent_form and combined != null;
+        const prologue_fused = recurrent_form and combined != null and tokens == 1;
         if (prologue_fused) {
             assert(tokens == 1);
             assert(combined != null);
@@ -13170,7 +13387,14 @@ pub const Model = struct {
             .v_head = v_head,
         };
         if (recurrent_form) {
-            try gdn.launchDecode(
+            // One launch a row: `gdn_decode` keeps the head's state in place
+            // and is a single-token kernel (`shape.tokens == 1`), so a
+            // `k + 1`-row verify applies it `k + 1` times with the row views a
+            // single-token step would have passed. That is what makes the
+            // recurrence after the verify the recurrence after the `k + 1`
+            // single-token steps, bit for bit - the identity the rollback and
+            // the greedy-id gate rest on.
+            try gdn.launchDecodeRows(
                 &self.gdn_kernels,
                 self.ple.stream.handle,
                 .{
@@ -13727,7 +13951,7 @@ pub const Model = struct {
             .v_head = v_head,
         };
         if (recurrent_form) {
-            try gdn.launchDecode(
+            try gdn.launchDecodeRows(
                 &self.gdn_kernels,
                 self.ple.stream.handle,
                 .{

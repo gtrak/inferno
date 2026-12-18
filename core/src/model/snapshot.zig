@@ -27,6 +27,7 @@ const cuda_context = @import("../hw/api.zig").cuda_context;
 const epochs = @import("../hw/epochs.zig");
 const generate = @import("generate.zig");
 const guards = @import("../hw/buffer.zig");
+const placement = @import("../mem/placement.zig");
 const ple = @import("../kernels/ple.zig");
 const state_module = @import("state.zig");
 
@@ -80,13 +81,21 @@ pub const Snapshot = struct {
             }
         }
         const stream = &sequence.model.ple.stream;
-        try appendEntry(
-            entries,
-            &filled,
-            sequence.model.ple_block.buffers.conv_state,
-            stream,
-        );
-        for (0..sequence.model.plan.layer_count) |index| {
+        // The PLE conv ring exists only on the rank that owns the PLE layer: a
+        // layer split's other stages open no block (`exec.Model.ple_open`), so
+        // there is no ring to shadow and no n-gram history to carry.
+        if (sequence.model.ple_open) {
+            try appendEntry(
+                entries,
+                &filled,
+                sequence.model.ple_block.buffers.conv_state,
+                stream,
+            );
+        } else {
+            assert(!sequence.model.ple_open);
+        }
+        var owned: [placement.layer_count]u32 = undefined;
+        for (ownedLayers(sequence, &owned)) |index| {
             if (sequence.model.state.layers[index].gdn) |*cache| {
                 try appendEntry(entries, &filled, cache.conv, stream);
                 try appendEntry(entries, &filled, cache.recurrent, stream);
@@ -114,7 +123,6 @@ pub const Snapshot = struct {
     /// Frees the shadows; the live buffers belong to the model.
     pub fn deinit(self: *Snapshot) void {
         assert(self.allocator.vtable != undefined);
-        assert(self.entries.len > 0);
 
         const entries = self.entries;
         self.entries = entries[0..0];
@@ -126,7 +134,6 @@ pub const Snapshot = struct {
 
     /// Copies the sequence's recurrent state into the shadows.
     pub fn capture(self: *Snapshot, sequence: *generate.Sequence) !void {
-        assert(self.entries.len > 0);
         assert(sequence.model.plan.layer_count > 0);
         assert(sequence.cached == sequence.model.state.length);
         assert(sequence.epoch > 0);
@@ -142,7 +149,11 @@ pub const Snapshot = struct {
         for (self.entries) |entry| {
             epochs.markWritten(entry.shadow.device().pointer);
         }
-        self.id_stream = sequence.model.id_stream;
+        if (sequence.model.ple_open) {
+            self.id_stream = sequence.model.id_stream;
+        } else {
+            assert(!sequence.model.ple_open);
+        }
         self.length = sequence.model.state.length;
         self.pooled_blocks = sequence.model.state.pooled_blocks;
         self.generated = sequence.generated;
@@ -161,7 +172,6 @@ pub const Snapshot = struct {
     /// them. That is the position-as-meaning contract this restore relies on.
     pub fn restore(self: *Snapshot, sequence: *generate.Sequence) !void {
         assert(self.captured);
-        assert(self.entries.len > 0);
         if (sequence.epoch != self.epoch) {
             return error.SnapshotSequenceMismatch;
         }
@@ -175,7 +185,11 @@ pub const Snapshot = struct {
             try stream.copy_d_to_d(&entry.live, &shadow, entry.live.bytes);
         }
         try stream.synchronize();
-        sequence.model.id_stream = self.id_stream;
+        if (sequence.model.ple_open) {
+            sequence.model.id_stream = self.id_stream;
+        } else {
+            assert(!sequence.model.ple_open);
+        }
         sequence.model.state.length = self.length;
         sequence.model.state.pooled_blocks = self.pooled_blocks;
         sequence.generated = self.generated;
@@ -190,20 +204,24 @@ pub const Snapshot = struct {
         self: *const Snapshot,
         sequence: *const generate.Sequence,
     ) !void {
-        assert(self.entries.len > 0);
         assert(sequence.model.plan.layer_count > 0);
 
         if (self.entries.len != entryCount(sequence)) {
             return error.SnapshotLayoutMismatch;
         }
         var index: usize = 0;
-        if (self.entries[index].live.pointer !=
-            sequence.model.ple_block.buffers.conv_state.pointer)
-        {
-            return error.SnapshotLayoutMismatch;
+        if (sequence.model.ple_open) {
+            if (self.entries[index].live.pointer !=
+                sequence.model.ple_block.buffers.conv_state.pointer)
+            {
+                return error.SnapshotLayoutMismatch;
+            }
+            index += 1;
+        } else {
+            assert(!sequence.model.ple_open);
         }
-        index += 1;
-        for (0..sequence.model.plan.layer_count) |layer| {
+        var owned: [placement.layer_count]u32 = undefined;
+        for (ownedLayers(sequence, &owned)) |layer| {
             if (sequence.model.state.layers[layer].gdn) |*cache| {
                 if (self.entries[index].live.pointer != cache.conv.pointer) {
                     return error.SnapshotLayoutMismatch;
@@ -247,7 +265,11 @@ pub fn digest(
     defer allocator.free(scratch);
 
     var hasher = std.hash.Fnv1a_64.init();
-    hasher.update(std.mem.asBytes(&sequence.model.id_stream));
+    if (sequence.model.ple_open) {
+        hasher.update(std.mem.asBytes(&sequence.model.id_stream));
+    } else {
+        assert(!sequence.model.ple_open);
+    }
     hasher.update(std.mem.asBytes(&sequence.model.state.length));
     hasher.update(std.mem.asBytes(&sequence.model.state.pooled_blocks));
     for (buffers) |*buffer| {
@@ -270,9 +292,14 @@ fn liveBuffers(
 
     const buffers = try allocator.alloc(cuda_context.DeviceBuffer, entryCount(sequence));
     var filled: usize = 0;
-    buffers[filled] = sequence.model.ple_block.buffers.conv_state;
-    filled += 1;
-    for (0..sequence.model.plan.layer_count) |layer| {
+    if (sequence.model.ple_open) {
+        buffers[filled] = sequence.model.ple_block.buffers.conv_state;
+        filled += 1;
+    } else {
+        assert(!sequence.model.ple_open);
+    }
+    var owned: [placement.layer_count]u32 = undefined;
+    for (ownedLayers(sequence, &owned)) |layer| {
         if (sequence.model.state.layers[layer].gdn) |cache| {
             buffers[filled] = cache.conv;
             filled += 1;
@@ -289,16 +316,38 @@ fn liveBuffers(
 /// Buffers one snapshot shadows: the PLE conv ring plus each GDN pair.
 fn entryCount(sequence: *const generate.Sequence) usize {
     assert(sequence.model.plan.layer_count > 0);
-    assert(sequence.model.state.layer_count == sequence.model.plan.layer_count);
+    assert(sequence.model.state.layer_count > 0);
 
-    var count: usize = 1;
-    for (0..sequence.model.plan.layer_count) |index| {
+    var owned: [placement.layer_count]u32 = undefined;
+    var count: usize = if (sequence.model.ple_open) 1 else 0;
+    for (ownedLayers(sequence, &owned)) |index| {
         if (sequence.model.state.layers[index].gdn != null) {
             count += 2;
         }
     }
-    assert(count > 1);
+    assert(count <= 1 + 2 * placement.layer_count);
     return count;
+}
+
+/// The decoder layers this sequence's model holds state for, in walk order.
+///
+/// The state's **scope** is every layer on the tiny fixture and this rank's own
+/// range in a layer split, so a snapshot shadows the layers the model holds and
+/// no others: a four-rank split's ranks each shadow their own, and the entry
+/// list is the same on every rank that has the same layer kinds. The plan's
+/// `layer_count` is the model's (48) and is not the set this state owns.
+fn ownedLayers(
+    sequence: *const generate.Sequence,
+    buf: *[placement.layer_count]u32,
+) []u32 {
+    assert(sequence.model.state.layer_count > 0);
+    assert(sequence.model.plan.layer_count > 0);
+
+    const scope = sequence.model.state.scope;
+    scope.check(sequence.model.config.num_hidden_layers);
+    const list = scope.layers(buf);
+    assert(list.len == sequence.model.state.layer_count);
+    return list;
 }
 
 /// Allocates one shadow for `live` and records the pair.

@@ -1909,7 +1909,8 @@ pub fn hyperScratchBytes(hidden: u32, streams: u32, lowrank: u32) u64 {
     return @as(u64, streams * hidden + lowrank) * @sizeOf(f32);
 }
 
-/// Launches the three-phase decode split of `ew_hyper_mix_bf16` over one token.
+/// Launches the three-phase decode split of `ew_hyper_mix_bf16` over one token
+/// (`launchHyperMixDecodeRows` is the same launches, one per row of a verify).
 ///
 /// The fused kernel is one block per token; at decode that one block streams
 /// two 6.55 MB mix matrices through one SM. The split runs the same phase
@@ -2038,6 +2039,61 @@ pub fn launchHyperMixDecode(
             parameters[0..],
         );
     }
+}
+
+/// Launches the three-phase decode split once per token row of `shape`.
+///
+/// The split is a one-token form: its grids are the decode token's and its
+/// scratch is one token's. A speculative verify - `k + 1` rows of 2..5 inside
+/// the decode form - is the decode step's arithmetic row by row, so each row
+/// is the same three launches at the row views the fused kernel's own indexing
+/// names: `input` is `streams * hidden` f32 a token, `injection` `streams`
+/// f32, `mixed` `hidden` f32, and `mixed_bf16` `hidden` bf16.
+///
+/// The fused form is one block per token and streams the two 6.55 MB mix
+/// matrices through a single SM per token. Measured with
+/// `INFERNO_KERNEL_AUDIT=1` on a two-row verify: 96 launches of
+/// `ew_hyper_mix_bf16` took **223.5 ms of the forward's 276.9 ms device time**
+/// (2.30 ms a launch) - 81 % of the verify, against 26.5 ms for all 2,409
+/// routed-expert launches of the same forward.
+pub fn launchHyperMixDecodeRows(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: HyperTensors,
+    shape: HyperShape,
+    epsilon: f32,
+    scratch: HyperScratch,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    scratch.check();
+
+    const hyper = shape.hyper();
+    const input_row: u64 = @as(u64, hyper) * @sizeOf(f32);
+    const injection_row: u64 = @as(u64, shape.streams) * @sizeOf(f32);
+    const mixed_row: u64 = @as(u64, shape.hidden) * @sizeOf(f32);
+    const mixed_bf16_row: u64 = @as(u64, shape.hidden) * @sizeOf(u16);
+    var row: u32 = 0;
+    while (row < shape.tokens) : (row += 1) {
+        const at = @as(u64, row);
+        var single = shape;
+        single.tokens = 1;
+        var viewed = tensors;
+        viewed.input = tensors.input + at * input_row;
+        viewed.mixed = tensors.mixed + at * mixed_row;
+        if (tensors.injection != 0) {
+            viewed.injection = tensors.injection + at * injection_row;
+        } else {
+            assert(viewed.injection == 0);
+        }
+        if (tensors.mixed_bf16 != 0) {
+            viewed.mixed_bf16 = tensors.mixed_bf16 + at * mixed_bf16_row;
+        } else {
+            assert(viewed.mixed_bf16 == 0);
+        }
+        try launchHyperMixDecode(kernels, stream, viewed, single, epsilon, scratch);
+    }
+    assert(row == shape.tokens);
 }
 
 /// Blocks one elementwise launch uses: one per 256 elements, at least one.

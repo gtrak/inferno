@@ -815,6 +815,65 @@ pub fn launchDecode(
     );
 }
 
+/// Launches `gdn_decode` once per token row of `shape`, at the row views a
+/// single-token step passes.
+///
+/// `gdn_decode` is a one-token kernel whose state argument is the head's
+/// recurrent cache, which it reads and writes in place: applying it row by row
+/// is the recurrence of `shape.tokens` single-token steps, bit for bit. That is
+/// what lets a speculative verify - `k + 1` rows, 2..5 of them - run the
+/// recurrent rule instead of the chunked UT-scan the prefill form takes
+/// (I-058 scope item 4). Row widths are the layouts `model_gdn_prepare` and
+/// `projectBf16Rows` write: `query`/`key` are `num_k_heads * k_head` wide a
+/// token, `value` and the bf16 `gate`/`out` rows are `num_v_heads * v_head`
+/// elements (`value` in f32, `gate`/`out` in bf16),
+/// and the two gates are `num_v_heads`.
+pub fn launchDecodeRows(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: DecodeTensors,
+    shape: DeltaShape,
+    epsilon: f32,
+    activation: i32,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(shape.tokens > 0);
+    assert(shape.num_v_heads > 0);
+
+    const key_row: u64 = @as(u64, shape.num_k_heads) * shape.k_head * @sizeOf(f32);
+    const value_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(f32);
+    // `gate` and `out` are the kernel's only bf16 rows: the same width as
+    // `value`, in two-byte elements.
+    const bf16_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(u16);
+    const gate_row: u64 = @as(u64, shape.num_v_heads) * @sizeOf(f32);
+    var row: u32 = 0;
+    while (row < shape.tokens) : (row += 1) {
+        const at = @as(u64, row);
+        var single = shape;
+        single.tokens = 1;
+        try launchDecode(
+            kernels,
+            stream,
+            .{
+                .query = tensors.query + at * key_row,
+                .key = tensors.key + at * key_row,
+                .value = tensors.value + at * value_row,
+                .beta = tensors.beta + at * gate_row,
+                .decay = tensors.decay + at * gate_row,
+                .state = tensors.state,
+                .gate = tensors.gate + at * bf16_row,
+                .norm_weight = tensors.norm_weight,
+                .out = tensors.out + at * bf16_row,
+            },
+            single,
+            epsilon,
+            activation,
+        );
+    }
+    assert(row == shape.tokens);
+}
+
 /// Block width of the entry `decodeEntry` picks for `shape`.
 fn decodeEntryThreads(shape: DeltaShape) u32 {
     shape.check();
