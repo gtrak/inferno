@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use inferno_server::api::generate::{GenerationPlan, SamplingParams, generate};
-use inferno_server::config::{Config, EngineKind, LogConfig, LogFormat, MetricsConfig};
+use inferno_server::config::{
+    Config, EngineKind, LogConfig, LogFormat, MetricsConfig, WarmupConfig,
+};
 use inferno_server::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_FINAL, TOKEN_FLAG_FIRST,
 };
@@ -131,7 +133,6 @@ fn fixture_config() -> Config {
         model_id: "inferno-fixture".to_owned(),
         max_concurrent_requests: 1,
         max_context: 4096,
-        kv_bytes: 1 << 30,
         engine: EngineKind::Mock,
         log: LogConfig {
             level: "warn".to_owned(),
@@ -140,12 +141,14 @@ fn fixture_config() -> Config {
         metrics: MetricsConfig { enabled: true },
         request_timeout_ms: 30_000,
         drain_timeout_ms: 2_000,
+        warmup: WarmupConfig::default(),
     }
 }
 
 /// The shortest plan that generates: one token, no sampling.
 fn fixture_plan() -> GenerationPlan {
     GenerationPlan {
+        request_id: 1,
         prompt_tokens: vec![1, 2, 3],
         max_tokens: 1,
         sampling: SamplingParams {

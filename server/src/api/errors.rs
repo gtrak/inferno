@@ -51,6 +51,19 @@ impl ApiError {
         }
     }
 
+    /// 409: another party cancelled the request (`POST /v1/requests/{id}/cancel`).
+    ///
+    /// Not an engine failure: the engine did what it was told. A stream reports
+    /// it in band, where the status line is already on the wire.
+    pub fn cancelled() -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error_type: "cancelled",
+            code: Some("cancelled"),
+            message: "the request was cancelled".to_owned(),
+        }
+    }
+
     /// 500: the failure is ours.
     pub fn internal(message: impl Into<String>) -> Self {
         Self {

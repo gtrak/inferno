@@ -50,6 +50,13 @@
 //! diverged forward therefore yields the token the greedy path would, instead
 //! of a `NaN` draw.
 //!
+//! **The knobs compose.** `temperature`, `top_k`, `top_p` and `min_p` are four
+//! independent thresholds on one ranked probability vector, not four exclusive
+//! modes: a request that sets both `top_p = 0.9` and `min_p = 0.1` gets both
+//! cuts, in the order the OpenAI-ish samplers apply them (temperature, then
+//! `top_k`, then `top_p`, then `min_p`). See [`Mode`] for why the composed kept
+//! set is the shortest of the three prefixes.
+//!
 //! **Refusals are named, not defaulted.** `temperature < 0`, `top_p ∉ (0, 1]`,
 //! `top_k = 0` and an empty row are [`Refusal`]s: a request that asks for
 //! `top_k = 0` has a caller bug, and "then no truncation" would hide it in a
@@ -69,94 +76,163 @@
 
 use std::cmp::Ordering;
 
-/// The four sampling modes, as a type rather than a set of flags.
+/// The four sampling knobs, composed rather than exclusive.
 ///
-/// `temperature = 0` collapses every mode to [`Mode::Greedy`] (see
+/// **The order is temperature, `top_k`, `top_p`, `min_p`** — the order the
+/// OpenAI-ish samplers apply them (the same one `vLLM`'s mask pair and
+/// `llama.cpp`'s candidate list are built in). Temperature scales the logits
+/// before any probability exists; the three truncations are then thresholds on
+/// that one ranked probability vector, and each of them keeps a *prefix* of it:
+///
+/// * `top_k` keeps the `k` highest ranks;
+/// * `top_p` keeps the shortest prefix whose cumulative probability reaches
+///   `top_p`;
+/// * `min_p` keeps every rank at least `min_p` times the top token's
+///   probability.
+///
+/// Three prefix cuts on one vector compose to the shortest of the three, and no
+/// stage renormalises before the next one reads it (each threshold is on the
+/// row's own probabilities), so a request that sets `top_k = 40`, `top_p = 0.9`
+/// and `min_p = 0.1` gets `min(40, p_prefix, m_prefix)` ranks — what a chain of
+/// those three filters would keep as well. The mass is renormalised once, over
+/// the final kept set, by [`Sampler::sample`].
+///
+/// Every knob is an `Option`: `None` is "not asked for". That keeps the refusal
+/// of a meaningless value possible — `top_k = 0` and `top_p = 0.0` truncate
+/// everything and are [`Refusal`]s, so a caller has to mean *no* cut rather
+/// than pass the value that would cut it all.
+///
+/// `temperature = 0` is greedy whatever else is set (see [`Mode::composed`] and
 /// [`Sampler::sample`]), so the greedy case has one spelling and one behaviour
 /// however it is reached.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Mode {
-    /// The highest logit, ties to the lowest token id. No RNG, no arithmetic on
-    /// the values: the quality gate's path.
-    Greedy,
-    /// Temperature only: every token with non-zero probability can be drawn.
-    Temperature {
-        /// Positive divisor of the max-subtracted logits.
-        temperature: f32,
-    },
-    /// Temperature, then the `top_k` highest logits.
-    TopK {
-        /// Positive divisor of the max-subtracted logits.
-        temperature: f32,
-        /// How many of the highest logits survive; refused when 0.
-        top_k: u32,
-    },
-    /// Temperature, then the shortest descending prefix whose probability
-    /// reaches `top_p`.
-    TopP {
-        /// Positive divisor of the max-subtracted logits.
-        temperature: f32,
-        /// Nucleus threshold in `(0, 1]`; `1.0` keeps everything.
-        top_p: f32,
-    },
-    /// Temperature, then every token whose probability is at least `min_p`
-    /// times the top token's.
-    MinP {
-        /// Positive divisor of the max-subtracted logits.
-        temperature: f32,
-        /// Relative floor in `(0, 1]`; `0.0` keeps everything.
-        min_p: f32,
-    },
+pub struct Mode {
+    temperature: f32,
+    /// `None` leaves the row untruncated; `Some(0)` is refused.
+    top_k: Option<u32>,
+    /// `None` leaves the row untruncated; `Some(top_p)` must be in `(0, 1]`.
+    top_p: Option<f32>,
+    /// `None` leaves the row untruncated; `Some(min_p)` must be in `[0, 1]`.
+    min_p: Option<f32>,
 }
 
 impl Mode {
-    /// The divisor this mode applies to the max-subtracted logits; `0.0` is the
-    /// greedy case.
-    fn temperature(self) -> f32 {
-        match self {
-            Mode::Greedy => 0.0,
-            Mode::Temperature { temperature } => temperature,
-            Mode::TopK { temperature, .. } => temperature,
-            Mode::TopP { temperature, .. } => temperature,
-            Mode::MinP { temperature, .. } => temperature,
+    /// The highest logit, ties to the lowest token id. No RNG, no arithmetic on
+    /// the values: the quality gate's path.
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: None,
+            top_p: None,
+            min_p: None,
         }
+    }
+
+    /// Temperature only: every token with non-zero probability can be drawn.
+    pub fn temperature(temperature: f32) -> Self {
+        Self {
+            temperature,
+            ..Self::greedy()
+        }
+    }
+
+    /// Temperature, then the `top_k` highest logits.
+    pub fn top_k(temperature: f32, top_k: u32) -> Self {
+        Self {
+            top_k: Some(top_k),
+            ..Self::temperature(temperature)
+        }
+    }
+
+    /// Temperature, then the shortest descending prefix reaching `top_p`.
+    pub fn top_p(temperature: f32, top_p: f32) -> Self {
+        Self {
+            top_p: Some(top_p),
+            ..Self::temperature(temperature)
+        }
+    }
+
+    /// Temperature, then every token at least `min_p` times the top one.
+    pub fn min_p(temperature: f32, min_p: f32) -> Self {
+        Self {
+            min_p: Some(min_p),
+            ..Self::temperature(temperature)
+        }
+    }
+
+    /// All four knobs as a request sets them, composed.
+    ///
+    /// `temperature = 0` is greedy and the other three are not consulted: the
+    /// argmax answers a greedy request whatever truncation it asked for. Above
+    /// zero each value that means "not asked for" — `top_k = 0`, `top_p = 1.0`
+    /// (the whole row), `min_p = 0.0` — is left off and the rest compose in the
+    /// order this type documents. A value that is set and meaningless
+    /// (`top_p = 0.0`, `min_p = 1.5`) is *not* dropped here: [`Sampler::new`]
+    /// refuses it by name.
+    pub fn composed(temperature: f32, top_k: u32, top_p: f32, min_p: f32) -> Self {
+        if temperature == 0.0 {
+            return Self::greedy();
+        }
+        Self {
+            temperature,
+            top_k: (top_k > 0).then_some(top_k),
+            top_p: (top_p != 1.0).then_some(top_p),
+            min_p: (min_p > 0.0).then_some(min_p),
+        }
+    }
+
+    /// True for the greedy case (`temperature = 0`): the device argmax answers
+    /// it and no logits row needs to cross to the host for a draw.
+    pub fn is_greedy(self) -> bool {
+        self.temperature == 0.0
     }
 
     /// Refuses a parameter that has no meaning. Called once, by
     /// [`Sampler::new`], so no [`Sampler`] can hold an invalid mode.
     fn validate(self) -> Result<(), Refusal> {
-        let temperature = self.temperature();
-        if !(0.0..=f32::MAX).contains(&temperature) {
-            return Err(Refusal::InvalidTemperature(temperature));
+        if !(0.0..=f32::MAX).contains(&self.temperature) {
+            return Err(Refusal::InvalidTemperature(self.temperature));
         }
-        match self {
-            Mode::Greedy | Mode::Temperature { .. } => Ok(()),
-            Mode::TopK { top_k: 0, .. } => Err(Refusal::ZeroTopK),
-            Mode::TopK { .. } => Ok(()),
-            // `(0, 1]`, with 0 excluded on purpose: a nucleus of zero mass is a
-            // caller bug, not a greedy request (`temperature = 0` says that).
-            Mode::TopP { top_p, .. } if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 => {
-                Err(Refusal::TopPOutOfRange(top_p))
-            }
-            Mode::TopP { .. } => Ok(()),
-            Mode::MinP { min_p, .. } if !min_p.is_finite() || min_p < 0.0 || min_p > 1.0 => {
-                Err(Refusal::MinPOutOfRange(min_p))
-            }
-            Mode::MinP { .. } => Ok(()),
+        if let Some(top_k) = self.top_k
+            && top_k == 0
+        {
+            return Err(Refusal::ZeroTopK);
         }
+        // `(0, 1]`, with 0 excluded on purpose: a nucleus of zero mass is a
+        // caller bug, not a greedy request (`temperature = 0` says that).
+        if let Some(top_p) = self.top_p
+            && (!top_p.is_finite() || top_p <= 0.0 || top_p > 1.0)
+        {
+            return Err(Refusal::TopPOutOfRange(top_p));
+        }
+        if let Some(min_p) = self.min_p
+            && (!min_p.is_finite() || min_p < 0.0 || min_p > 1.0)
+        {
+            return Err(Refusal::MinPOutOfRange(min_p));
+        }
+        Ok(())
     }
 
-    /// How many of the ranked tokens survive truncation.
+    /// How many of the ranked tokens survive the composed truncations: the
+    /// shortest prefix any of the three asks for.
     ///
-    /// Every arm is at least one, and greedy is answered before the draw, so
-    /// the caller never sees an empty kept set.
+    /// Each stage reads the prefix the previous one left. That cannot undo a
+    /// cut already made (every cut only shortens the tail) and leaves the top
+    /// token — the reference `min_p` is relative to — in place. The result is
+    /// at least one, and greedy is answered before the draw, so the caller
+    /// never sees an empty kept set.
     fn keep(self, probabilities: &[f32]) -> usize {
-        match self {
-            Mode::Greedy | Mode::Temperature { .. } => probabilities.len(),
-            Mode::TopK { top_k, .. } => (top_k as usize).min(probabilities.len()),
-            Mode::TopP { top_p, .. } => top_p_prefix(probabilities, top_p),
-            Mode::MinP { min_p, .. } => min_p_prefix(probabilities, min_p),
+        let mut keep = probabilities.len();
+        if let Some(top_k) = self.top_k {
+            keep = keep.min(top_k as usize);
         }
+        if let Some(top_p) = self.top_p {
+            keep = keep.min(top_p_prefix(&probabilities[..keep], top_p));
+        }
+        if let Some(min_p) = self.min_p {
+            keep = keep.min(min_p_prefix(&probabilities[..keep], min_p));
+        }
+        keep.max(1)
     }
 }
 
@@ -208,7 +284,7 @@ impl Sampler {
         })
     }
 
-    /// The mode this sampler applies.
+    /// The composed mode this sampler applies.
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -227,7 +303,7 @@ impl Sampler {
         if u32::try_from(logits.len()).is_err() {
             return Err(Refusal::VocabularyTooLarge);
         }
-        let temperature = self.mode.temperature();
+        let temperature = self.mode.temperature;
         if temperature == 0.0 {
             // Greedy: the raw comparison, no RNG, no arithmetic, so the answer
             // is bit-identical to any argmax over the same IEEE 754 values.
@@ -468,20 +544,11 @@ mod tests {
         ];
 
         let modes = [
-            Mode::Greedy,
-            Mode::Temperature { temperature: 0.0 },
-            Mode::TopK {
-                temperature: 0.0,
-                top_k: 3,
-            },
-            Mode::TopP {
-                temperature: 0.0,
-                top_p: 0.5,
-            },
-            Mode::MinP {
-                temperature: 0.0,
-                min_p: 0.5,
-            },
+            Mode::greedy(),
+            Mode::temperature(0.0),
+            Mode::top_k(0.0, 3),
+            Mode::top_p(0.0, 0.5),
+            Mode::min_p(0.0, 0.5),
         ];
         for (name, logits, expected) in &rows {
             for mode in modes {
@@ -533,7 +600,7 @@ mod tests {
                 let value = hostile[((state >> 60) as usize) % hostile.len()];
                 logits.push(value);
             }
-            let mut sampler = Sampler::new(Mode::Greedy, SEED).expect("the mode is valid");
+            let mut sampler = Sampler::new(Mode::greedy(), SEED).expect("the mode is valid");
             assert_eq!(
                 sampler.sample(&logits),
                 Ok(reference_argmax(&logits)),
@@ -550,10 +617,7 @@ mod tests {
         // A graded 32-token row, so the top-8 carries a spread of probabilities
         // rather than one dominant token.
         let logits: Vec<f32> = (0..32).map(|token| 4.0 - token as f32 * 0.2).collect();
-        let mode = Mode::TopK {
-            temperature: 0.9,
-            top_k: 8,
-        };
+        let mode = Mode::top_k(0.9, 8);
 
         let first = draws(mode, &logits, DRAWS);
         let replay = draws(mode, &logits, DRAWS);
@@ -605,7 +669,7 @@ mod tests {
         let logits = row_with(&expected);
 
         let observed = frequencies(
-            &draws(Mode::Temperature { temperature: 1.0 }, &logits, DRAWS),
+            &draws(Mode::temperature(1.0), &logits, DRAWS),
             expected.len(),
         );
         for (token, (got, want)) in observed.iter().zip(&expected).enumerate() {
@@ -619,7 +683,7 @@ mod tests {
         // log space the runner-up's weight underflows to exactly zero at
         // temperature 1e-3, so this is not a probabilistic claim.
         let collapsed = frequencies(
-            &draws(Mode::Temperature { temperature: 1e-3 }, &logits, DRAWS),
+            &draws(Mode::temperature(1e-3), &logits, DRAWS),
             expected.len(),
         );
         assert_eq!(collapsed[0], 1.0, "temperature -> 0 must be the argmax");
@@ -632,13 +696,7 @@ mod tests {
         // A large temperature flattens: at 1000 the row is uniform to within
         // 0.3 %, so every frequency lands near 1/4 inside the same band.
         let flat = frequencies(
-            &draws(
-                Mode::Temperature {
-                    temperature: 1000.0,
-                },
-                &logits,
-                DRAWS,
-            ),
+            &draws(Mode::temperature(1000.0), &logits, DRAWS),
             expected.len(),
         );
         for (token, got) in flat.iter().enumerate() {
@@ -661,14 +719,7 @@ mod tests {
         const DRAWS: usize = 10_000;
         let logits = row_with(&[0.90, 0.09, 0.01]);
 
-        let narrow = draws(
-            Mode::TopP {
-                temperature: 1.0,
-                top_p: 0.5,
-            },
-            &logits,
-            DRAWS,
-        );
+        let narrow = draws(Mode::top_p(1.0, 0.5), &logits, DRAWS);
         assert_eq!(
             narrow.iter().filter(|&&token| token == 1).count(),
             0,
@@ -680,14 +731,7 @@ mod tests {
             "top_p = 0.5 must keep the 0.90 token and only it"
         );
 
-        let wide = draws(
-            Mode::TopP {
-                temperature: 1.0,
-                top_p: 0.99,
-            },
-            &logits,
-            DRAWS,
-        );
+        let wide = draws(Mode::top_p(1.0, 0.99), &logits, DRAWS);
         let second = wide.iter().filter(|&&token| token == 1).count();
         assert!(
             second > 0,
@@ -707,14 +751,7 @@ mod tests {
         const DRAWS: usize = 10_000;
         let logits = row_with(&[0.90, 0.09, 0.01]);
 
-        let narrow = draws(
-            Mode::MinP {
-                temperature: 1.0,
-                min_p: 0.5,
-            },
-            &logits,
-            DRAWS,
-        );
+        let narrow = draws(Mode::min_p(1.0, 0.5), &logits, DRAWS);
         assert_eq!(
             narrow.iter().filter(|&&token| token != 0).count(),
             0,
@@ -722,14 +759,7 @@ mod tests {
         );
         assert_eq!(narrow.len(), DRAWS);
 
-        let wide = draws(
-            Mode::MinP {
-                temperature: 1.0,
-                min_p: 0.05,
-            },
-            &logits,
-            DRAWS,
-        );
+        let wide = draws(Mode::min_p(1.0, 0.05), &logits, DRAWS);
         let second = wide.iter().filter(|&&token| token == 1).count();
         assert!(
             second > 0,
@@ -742,17 +772,7 @@ mod tests {
         );
 
         // `min_p = 0.0` is no truncation at all: the frequencies are the row's.
-        let all = frequencies(
-            &draws(
-                Mode::MinP {
-                    temperature: 1.0,
-                    min_p: 0.0,
-                },
-                &logits,
-                DRAWS,
-            ),
-            3,
-        );
+        let all = frequencies(&draws(Mode::min_p(1.0, 0.0), &logits, DRAWS), 3);
         for (token, want) in [0.90f32, 0.09, 0.01].iter().enumerate() {
             assert!(
                 (all[token] - want).abs() <= 0.012,
@@ -771,14 +791,7 @@ mod tests {
     fn top_k_keeps_the_highest_logits() {
         const DRAWS: usize = 10_000;
         let logits = row_with(&[0.5, 0.25, 0.125, 0.125]);
-        let kept = draws(
-            Mode::TopK {
-                temperature: 1.0,
-                top_k: 2,
-            },
-            &logits,
-            DRAWS,
-        );
+        let kept = draws(Mode::top_k(1.0, 2), &logits, DRAWS);
         let observed = frequencies(&kept, 4);
         assert_eq!(observed[2], 0.0, "top_k = 2 emitted a third token");
         assert_eq!(observed[3], 0.0, "top_k = 2 emitted a fourth token");
@@ -795,14 +808,7 @@ mod tests {
         );
 
         // A `top_k` past the row is the whole row, not a refusal.
-        let whole = draws(
-            Mode::TopK {
-                temperature: 1.0,
-                top_k: 999,
-            },
-            &logits,
-            64,
-        );
+        let whole = draws(Mode::top_k(1.0, 999), &logits, 64);
         assert_eq!(whole.len(), 64);
     }
 
@@ -811,89 +817,197 @@ mod tests {
     #[test]
     fn each_invalid_parameter_is_refused_by_name() {
         assert_eq!(
-            Sampler::new(Mode::Temperature { temperature: -0.5 }, SEED).unwrap_err(),
+            Sampler::new(Mode::temperature(-0.5), SEED).unwrap_err(),
             Refusal::InvalidTemperature(-0.5)
         );
         // `NaN` is carried out, so it is matched rather than compared.
         assert!(matches!(
-            Sampler::new(Mode::TopK { temperature: f32::NAN, top_k: 4 }, SEED),
+            Sampler::new(Mode::top_k(f32::NAN, 4), SEED),
             Err(Refusal::InvalidTemperature(carried)) if carried.is_nan()
         ));
         assert_eq!(
-            Sampler::new(
-                Mode::TopK {
-                    temperature: 1.0,
-                    top_k: 0
-                },
-                SEED
-            )
-            .unwrap_err(),
+            Sampler::new(Mode::top_k(1.0, 0), SEED).unwrap_err(),
             Refusal::ZeroTopK
         );
         for top_p in [0.0, -0.0, -0.1, 1.000_001] {
             assert_eq!(
-                Sampler::new(
-                    Mode::TopP {
-                        temperature: 1.0,
-                        top_p
-                    },
-                    SEED
-                )
-                .unwrap_err(),
+                Sampler::new(Mode::top_p(1.0, top_p), SEED).unwrap_err(),
                 Refusal::TopPOutOfRange(top_p),
                 "top_p {top_p}"
             );
         }
         assert!(matches!(
-            Sampler::new(Mode::TopP { temperature: 1.0, top_p: f32::NAN }, SEED),
+            Sampler::new(Mode::top_p(1.0, f32::NAN), SEED),
             Err(Refusal::TopPOutOfRange(carried)) if carried.is_nan()
         ));
         for min_p in [-0.1, 1.000_001, f32::INFINITY] {
             assert_eq!(
-                Sampler::new(
-                    Mode::MinP {
-                        temperature: 1.0,
-                        min_p
-                    },
-                    SEED
-                )
-                .unwrap_err(),
+                Sampler::new(Mode::min_p(1.0, min_p), SEED).unwrap_err(),
                 Refusal::MinPOutOfRange(min_p),
                 "min_p {min_p}"
             );
         }
-        let mut sampler =
-            Sampler::new(Mode::Temperature { temperature: 1.0 }, SEED).expect("valid");
+        let mut sampler = Sampler::new(Mode::temperature(1.0), SEED).expect("valid");
         assert_eq!(sampler.sample(&[]).unwrap_err(), Refusal::EmptyLogits);
 
         // The accepted boundaries: temperature 0 is greedy, top_p 1.0 keeps
         // everything, top_k 1 keeps the argmax.
         for mode in [
-            Mode::Greedy,
-            Mode::Temperature { temperature: 0.0 },
-            Mode::TopK {
-                temperature: 0.0,
-                top_k: 1,
-            },
-            Mode::TopP {
-                temperature: 1.0,
-                top_p: 1.0,
-            },
-            Mode::TopP {
-                temperature: 1e-3,
-                top_p: 0.5,
-            },
-            Mode::MinP {
-                temperature: 1.0,
-                min_p: 0.0,
-            },
-            Mode::MinP {
-                temperature: 1e-3,
-                min_p: 1.0,
-            },
+            Mode::greedy(),
+            Mode::temperature(0.0),
+            Mode::top_k(0.0, 1),
+            Mode::top_p(1.0, 1.0),
+            Mode::top_p(1e-3, 0.5),
+            Mode::min_p(1.0, 0.0),
+            Mode::min_p(1e-3, 1.0),
         ] {
             assert!(Sampler::new(mode, 0).is_ok(), "{mode:?} must be accepted");
         }
+    }
+
+    /// `Mode::composed` is the one place a request's four knobs become a mode:
+    /// a value that means "not asked for" is dropped, `temperature = 0` is
+    /// greedy whatever else is set, and a value that is set and meaningless is
+    /// still refused by name rather than silently dropped.
+    #[test]
+    fn composed_maps_a_requests_knobs_and_collapses_to_greedy() {
+        // Greedy outranks every other knob.
+        let greedy = Mode::composed(0.0, 4, 0.9, 0.1);
+        assert_eq!(greedy, Mode::greedy());
+        assert!(greedy.is_greedy());
+        assert!(!Mode::composed(0.8, 0, 1.0, 0.0).is_greedy());
+
+        // Each "not asked for" value leaves its knob off, so a request that
+        // sets one knob is exactly that one-knob mode.
+        assert_eq!(Mode::composed(0.8, 0, 1.0, 0.0), Mode::temperature(0.8));
+        assert_eq!(Mode::composed(0.8, 4, 1.0, 0.0), Mode::top_k(0.8, 4));
+        assert_eq!(Mode::composed(0.8, 0, 0.9, 0.0), Mode::top_p(0.8, 0.9));
+        assert_eq!(Mode::composed(0.8, 0, 1.0, 0.1), Mode::min_p(0.8, 0.1));
+
+        // All three set is none of the three alone.
+        let all = Mode::composed(0.8, 4, 0.9, 0.1);
+        assert_ne!(all, Mode::top_k(0.8, 4));
+        assert_ne!(all, Mode::top_p(0.8, 0.9));
+        assert_ne!(all, Mode::min_p(0.8, 0.1));
+
+        // A set value that cannot mean anything is refused, not dropped: a
+        // `top_p` of 0.0 truncates the whole row.
+        assert_eq!(
+            Sampler::new(Mode::composed(0.8, 0, 0.0, 0.0), SEED).unwrap_err(),
+            Refusal::TopPOutOfRange(0.0)
+        );
+        assert_eq!(
+            Sampler::new(Mode::composed(0.8, 0, 1.0, 1.5), SEED).unwrap_err(),
+            Refusal::MinPOutOfRange(1.5)
+        );
+    }
+
+    /// **The composition itself**: `top_k`, `top_p` and `min_p` are three prefix
+    /// cuts on one ranked row, so a request that sets two or three of them keeps
+    /// the shortest prefix any of them asks for — not the first knob's cut, which
+    /// is what an exclusive mode gave.
+    ///
+    /// The row's probabilities are chosen here (`[0.40, 0.25, 0.15, 0.10, 0.06,
+    /// 0.04]`), so every prefix is arithmetic a reader can check:
+    ///
+    /// | cut | asks for | reason |
+    /// |---|---:|---|
+    /// | `top_k = 4` | 4 ranks | the four highest |
+    /// | `top_p = 0.9` | 4 ranks | cumulative 0.40, 0.65, 0.80, **0.90** |
+    /// | `min_p = 0.3` | 3 ranks | floor 0.3 x 0.40 = 0.12; 0.10 is below it |
+    ///
+    /// So `composed(1.0, 4, 0.9, 0.3)` keeps three ranks, `composed(1.0, 2, 0.9,
+    /// 0.3)` keeps two (`top_k` wins), `composed(1.0, 6, 0.9, 0.0)` keeps four
+    /// (`top_p` wins) and `composed(1.0, 5, 0.99, 0.0)` keeps five (`top_k` wins,
+    /// because 0.99 is only reached by the sixth rank's 1.00).
+    #[test]
+    fn the_truncations_compose_as_the_shortest_prefix() {
+        const DRAWS: usize = 20_000;
+        const BAND: f32 = 0.015;
+        let chosen = [0.40f32, 0.25, 0.15, 0.10, 0.06, 0.04];
+        let logits = row_with(&chosen);
+
+        // All three knobs: the min_p cut (3 ranks) is the shortest.
+        let composed = frequencies(
+            &draws(Mode::composed(1.0, 4, 0.9, 0.3), &logits, DRAWS),
+            chosen.len(),
+        );
+        assert_eq!(
+            composed[3..],
+            [0.0, 0.0, 0.0],
+            "composed(1.0, 4, 0.9, 0.3) drew a rank past its shortest cut: {composed:?}"
+        );
+        // The kept three renormalise to their own proportions: 0.40/0.80 = 0.5.
+        for (token, want) in [0.50f32, 0.3125, 0.1875].iter().enumerate() {
+            assert!(
+                (composed[token] - want).abs() <= BAND,
+                "token {token} drew {}, expected {want} over the kept three",
+                composed[token]
+            );
+        }
+
+        // `top_k` is the shortest cut when it is smaller than the others.
+        let capped = frequencies(
+            &draws(Mode::composed(1.0, 2, 0.9, 0.3), &logits, DRAWS),
+            chosen.len(),
+        );
+        assert_eq!(
+            capped[2..],
+            [0.0, 0.0, 0.0, 0.0],
+            "top_k = 2 did not compose with top_p and min_p: {capped:?}"
+        );
+        assert!(
+            (capped[0] - 0.40 / 0.65).abs() <= BAND,
+            "the kept two must renormalise to 8/13 and 5/13: {capped:?}"
+        );
+
+        // `top_p` is the shortest cut when it is the tightest of the three:
+        // `top_k = 6` alone is the whole row, and the nucleus cuts it at four.
+        let nucleus = frequencies(
+            &draws(Mode::composed(1.0, 6, 0.9, 0.0), &logits, DRAWS),
+            chosen.len(),
+        );
+        assert_eq!(
+            nucleus[4..],
+            [0.0, 0.0],
+            "top_p = 0.9 asks for four ranks of the six: {nucleus:?}"
+        );
+        assert!(
+            nucleus[3] > 0.0,
+            "the fourth rank is inside the 0.9 nucleus, so it must be drawable: {nucleus:?}"
+        );
+
+        // `top_k = 5` under `top_p = 0.99` keeps five: the nucleus would take all
+        // six, so the `top_k` cut is the one that binds.
+        let five = frequencies(
+            &draws(Mode::composed(1.0, 5, 0.99, 0.0), &logits, DRAWS),
+            chosen.len(),
+        );
+        assert_eq!(five[5], 0.0, "top_k = 5 must still cut the sixth: {five:?}");
+        assert!(
+            five[4] > 0.0,
+            "the fifth rank is inside top_k = 5: {five:?}"
+        );
+
+        // And a request that sets `top_p` and `min_p` — the pair the exclusive
+        // modes used to drop — gets both cuts: `top_p = 0.9` asks for four ranks
+        // and `min_p = 0.3` for three, so three survive.
+        let pair_mode = Mode::composed(1.0, 0, 0.9, 0.3);
+        let pair = frequencies(&draws(pair_mode, &logits, DRAWS), chosen.len());
+        assert!(
+            pair[3..].iter().all(|&frequency| frequency == 0.0),
+            "top_p = 0.9 (four ranks) and min_p = 0.3 (three) must both bind: {pair:?}"
+        );
+        assert!(
+            pair[2] > 0.0,
+            "min_p = 0.3 keeps the third rank, so it must be drawable: {pair:?}"
+        );
+        // A composed mode replays like any other: the seed is the whole state.
+        assert_eq!(
+            draws(pair_mode, &logits, 64),
+            draws(pair_mode, &logits, 64),
+            "the composed mode must replay"
+        );
     }
 
     /// The RNG is uniform enough for the bands above: in `[0, 1)`, mean 0.5, and
@@ -940,7 +1054,7 @@ mod tests {
             .map(|token| ((token * 2_654_435_761) % 10_007) as f32 / 1_000.0)
             .collect();
 
-        let mut sampler = Sampler::new(Mode::Greedy, SEED).expect("valid");
+        let mut sampler = Sampler::new(Mode::greedy(), SEED).expect("valid");
         let start = std::time::Instant::now();
         for _ in 0..8 {
             assert!(sampler.sample(&logits).is_ok());
@@ -951,14 +1065,7 @@ mod tests {
             "a greedy draw over {WIDTH} tokens took {greedy:?}: the greedy path is sorting"
         );
 
-        let mut sampler = Sampler::new(
-            Mode::TopP {
-                temperature: 0.8,
-                top_p: 0.95,
-            },
-            SEED,
-        )
-        .expect("valid");
+        let mut sampler = Sampler::new(Mode::top_p(0.8, 0.95), SEED).expect("valid");
         let start = std::time::Instant::now();
         for _ in 0..8 {
             assert!(sampler.sample(&logits).is_ok());

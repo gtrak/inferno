@@ -86,7 +86,7 @@ impl std::fmt::Display for StopReason {
 /// `stop_strings` are matched on the decoded text, never on token ids.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateConfig {
-    /// How a token is drawn from each row; `Mode::Greedy` is `temperature = 0`.
+    /// How a token is drawn from each row; `Mode::greedy()` is `temperature = 0`.
     pub mode: Mode,
     /// The sampler stream's seed. Greedy consumes no randomness.
     pub seed: u64,
@@ -474,7 +474,7 @@ mod tests {
 
     fn greedy(max_tokens: u32) -> GenerateConfig {
         GenerateConfig {
-            mode: Mode::Greedy,
+            mode: Mode::greedy(),
             seed: 0,
             max_tokens,
             stop_strings: Vec::new(),
@@ -568,10 +568,7 @@ mod tests {
     #[test]
     fn the_same_seed_replays_and_another_seed_diverges() {
         let tokenizer = fixture();
-        let mode = Mode::TopK {
-            temperature: 1.0,
-            top_k: 4,
-        };
+        let mode = Mode::top_k(1.0, 4);
         let config = |seed| GenerateConfig {
             mode,
             seed,
@@ -776,10 +773,7 @@ mod tests {
         let tokenizer = fixture();
         let source = CountedRows::new(1, 64);
         let mut config = greedy(4);
-        config.mode = Mode::TopK {
-            temperature: 1.0,
-            top_k: 0,
-        };
+        config.mode = Mode::top_k(1.0, 0);
         assert!(matches!(
             config.validate(),
             Err(GenerateError::Sampling(Refusal::ZeroTopK))

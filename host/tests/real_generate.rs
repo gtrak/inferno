@@ -67,7 +67,7 @@ fn checkpoint() -> Option<PathBuf> {
 /// The greedy policy the acceptance criteria are stated for.
 fn greedy(max_tokens: u32, eos_token_id: Option<u32>) -> GenerateConfig {
     GenerateConfig {
-        mode: Mode::Greedy,
+        mode: Mode::greedy(),
         seed: 0,
         max_tokens,
         stop_strings: Vec::new(),
@@ -251,7 +251,7 @@ fn the_real_checkpoint_generates_replayable_text() {
     // peaked 0.8 two different seeds can still draw the same 12-token sequence
     // by chance, and this test must fail only when replay is actually broken.
     let sampled = |seed| GenerateConfig {
-        mode: Mode::Temperature { temperature: 4.0 },
+        mode: Mode::temperature(4.0),
         seed,
         max_tokens: 12,
         stop_strings: Vec::new(),

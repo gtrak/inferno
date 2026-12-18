@@ -185,21 +185,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Chooses the sampler mode from the three numeric flags.
 ///
-/// `temperature = 0` is greedy in every mode, so it is checked first and the
-/// other two flags are not consulted. Above zero, `top_k > 0` takes precedence
-/// over `top_p`; the chosen values go to the sampler, which names an invalid
-/// value rather than defaulting it.
+/// The flags compose the way a request's knobs do ([`Mode::composed`]):
+/// `temperature = 0` is greedy whatever else is set, and above zero `top_k`
+/// and `top_p` are both applied, in that order. `min_p` has no flag here, so
+/// it is not asked for; the sampler names an invalid value rather than
+/// defaulting it.
 fn mode_from_flags(temperature: f32, top_p: f32, top_k: u32) -> Mode {
-    if temperature == 0.0 {
-        return Mode::Greedy;
-    }
-    if top_k > 0 {
-        return Mode::TopK { temperature, top_k };
-    }
-    if top_p != 1.0 {
-        return Mode::TopP { temperature, top_p };
-    }
-    Mode::Temperature { temperature }
+    Mode::composed(temperature, top_k, top_p, 0.0)
 }
 
 /// Renders the prompt through the model's chat template unless `--raw` asked

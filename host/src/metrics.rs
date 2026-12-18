@@ -19,10 +19,27 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The status labels `inferno_requests_total` is born with.
+///
+/// Touched once at registration so every series exists before the first request
+/// finishes, and listed in one place so `/v1/stats` and `/metrics` cannot drift:
+/// `ok` finished, `client_gone` lost its reader, `cancelled` was cancelled from
+/// outside (`/v1/requests/{id}/cancel` or the drain), `timeout` outlived
+/// `request_timeout_ms`, `error` was an engine failure, `rejected` hit the
+/// admission limit.
+const REQUEST_STATUSES: [&str; 6] = [
+    "ok",
+    "client_gone",
+    "cancelled",
+    "timeout",
+    "error",
+    "rejected",
+];
+
 /// Status label of `inferno_requests_total`.
 #[derive(Debug, Clone, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct RequestStatus {
-    /// `ok`, `client_gone`, `timeout`, `error` or `rejected`.
+    /// One of [`REQUEST_STATUSES`].
     pub status: String,
 }
 
@@ -55,9 +72,7 @@ impl Metrics {
         let mut registry = Registry::default();
 
         let requests: Family<RequestStatus, Counter> = Family::default();
-        // Touch every status once, so the family is exported before the first
-        // request finishes and `rate()` queries have a series to start from.
-        for status in ["ok", "client_gone", "timeout", "error", "rejected"] {
+        for status in REQUEST_STATUSES {
             let _series = requests.get_or_create(&RequestStatus {
                 status: status.to_owned(),
             });
@@ -192,7 +207,7 @@ impl Metrics {
     /// structured copy for a caller that wants `ttft` and `tpot` as numbers
     /// rather than as a bucket series to reduce.
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let requests = ["ok", "client_gone", "timeout", "error", "rejected"]
+        let requests = REQUEST_STATUSES
             .into_iter()
             .map(|status| {
                 let count = self

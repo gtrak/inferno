@@ -116,10 +116,10 @@ pub struct Config {
     pub model_id: String,
     /// Admission limit; excess requests get 429.
     pub max_concurrent_requests: u32,
-    /// Context window the model is served with.
+    /// Context window the model is served with. The plan sizes the KV and the
+    /// recurrent state for it, so this is the only memory figure a deployment
+    /// sets: a separate byte budget would be a second number for the same thing.
     pub max_context: u32,
-    /// Bytes of VRAM the KV cache and recurrent state may use.
-    pub kv_bytes: u64,
     /// Which engine to drive.
     pub engine: EngineKind,
     /// Log level and format.
@@ -130,6 +130,42 @@ pub struct Config {
     pub request_timeout_ms: u64,
     /// How long a shutdown waits for in-flight requests before cancelling them.
     pub drain_timeout_ms: u64,
+    /// The pass that warms the pools before the engine reports ready.
+    pub warmup: WarmupConfig,
+}
+
+/// The pass that warms the pools before the engine reports ready.
+///
+/// The first request over a cold expert pool paid a 7.0 s TTFT against 0.69 s
+/// for the same request warm, so the cost belongs at boot — where `/healthz` is
+/// 503 — and not on the operator's first turn. One short prefill and a few
+/// decode steps is what the local engine runs; it is a warm-up, not a request,
+/// so no request counter moves for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmupConfig {
+    /// Run the warm-up before the engine reports ready.
+    pub enabled: bool,
+    /// Token ids of the warm-up prompt.
+    pub prompt_tokens: Vec<u32>,
+    /// Decode steps after the warm-up prefill (`0` warms the prefill alone).
+    pub decode_steps: u32,
+}
+
+/// The default warm-up prompt: prompt A, the published trace's first sixteen
+/// ids, which is the same prompt the real-checkpoint tests decode.
+const WARMUP_PROMPT_A: [u32; 16] = [
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 5044, 1683, 15060, 1472,
+];
+
+impl Default for WarmupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prompt_tokens: WARMUP_PROMPT_A.to_vec(),
+            decode_steps: 4,
+        }
+    }
 }
 
 /// The model directory the engine is built for, unless the config says otherwise.
@@ -431,12 +467,12 @@ impl Default for Config {
             model_id: "qwen3.8-flash-next-nvfp4".to_owned(),
             max_concurrent_requests: 8,
             max_context: 32768,
-            kv_bytes: 4 * 1024 * 1024 * 1024,
             engine: EngineKind::Local,
             log: LogConfig::default(),
             metrics: MetricsConfig::default(),
             request_timeout_ms: 120_000,
             drain_timeout_ms: 10_000,
+            warmup: WarmupConfig::default(),
         }
     }
 }
@@ -459,9 +495,6 @@ pub struct Overrides {
     /// `--max-context`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context: Option<u32>,
-    /// `--kv-bytes`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kv_bytes: Option<u64>,
     /// `--engine`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineKind>,
@@ -491,7 +524,6 @@ impl Overrides {
             model_id: self.model_id,
             max_concurrent_requests: self.max_concurrent_requests,
             max_context: self.max_context,
-            kv_bytes: self.kv_bytes,
             engine: self.engine,
             log: if self.log_level.is_some() || self.log_format.is_some() {
                 Some(PartialLogConfig {
@@ -521,8 +553,6 @@ struct OverridesLayer {
     max_concurrent_requests: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kv_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine: Option<EngineKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,15 +629,27 @@ impl Config {
                 "max_context must leave room for a prompt and a token".to_owned(),
             ));
         }
-        if self.kv_bytes == 0 {
-            return Err(ConfigError::Invalid(
-                "kv_bytes must be at least 1".to_owned(),
-            ));
-        }
         if self.request_timeout_ms < 1 {
             return Err(ConfigError::Invalid(
                 "request_timeout_ms must be at least 1".to_owned(),
             ));
+        }
+        if self.warmup.enabled {
+            if self.warmup.prompt_tokens.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "warmup.prompt_tokens must hold at least one token while warmup.enabled is \
+                     true (set warmup.enabled = false to skip the warm-up)"
+                        .to_owned(),
+                ));
+            }
+            // One sequence: the prompt's rows, then one row per decode step.
+            let rows = self.warmup.prompt_tokens.len() as u64 + u64::from(self.warmup.decode_steps);
+            if rows > u64::from(self.max_context) {
+                return Err(ConfigError::Invalid(format!(
+                    "warmup uses {rows} rows of the {} token context",
+                    self.max_context
+                )));
+            }
         }
         if self.model_id.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -636,16 +678,23 @@ impl Config {
 }
 
 /// Masks every value whose key looks like a credential.
+///
+/// A key ending in `tokens` is a count or a list of token ids, never a
+/// credential (`max_tokens`, `prompt_tokens`): redacting those would hide a
+/// real configuration value behind `<redacted>` in `--print-config` and make an
+/// operator look for a secret that is not there. Every actual credential name in
+/// the tree (`api_token`, `auth_token`, `hub_secret`, …) is singular.
 fn redact(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
             for (key, item) in object.iter_mut() {
                 let lowered = key.to_ascii_lowercase();
-                if lowered.contains("token")
+                let looks_like_a_credential = (lowered.contains("token")
+                    && !lowered.ends_with("tokens"))
                     || lowered.contains("secret")
                     || lowered.contains("password")
-                    || lowered.contains("credential")
-                {
+                    || lowered.contains("credential");
+                if looks_like_a_credential {
                     *item = serde_json::Value::String("<redacted>".to_owned());
                 } else {
                     redact(item);
@@ -676,7 +725,6 @@ impl OverridesLayer {
             || self.model_id.is_some()
             || self.max_concurrent_requests.is_some()
             || self.max_context.is_some()
-            || self.kv_bytes.is_some()
             || self.engine.is_some()
             || self.log.is_some()
             || self.metrics.is_some()
@@ -881,7 +929,6 @@ mod tests {
             vec![
                 "drain_timeout_ms",
                 "engine",
-                "kv_bytes",
                 "listen",
                 "log.format",
                 "log.level",
@@ -891,6 +938,9 @@ mod tests {
                 "model_id",
                 "model_path",
                 "request_timeout_ms",
+                "warmup.decode_steps",
+                "warmup.enabled",
+                "warmup.prompt_tokens",
             ],
             declared_keys(),
         );
@@ -1014,16 +1064,71 @@ mod tests {
         assert!(error.to_string().contains("max_concurrent_requests"));
     }
 
+    /// `[warmup]` is a normal section, and a warm-up that cannot run is refused
+    /// rather than silently skipped: the engine would otherwise fail at boot
+    /// with a less specific message.
+    #[test]
+    fn the_warmup_section_is_configurable_and_one_that_cannot_fit_is_refused() {
+        let path = write_temp(
+            "warmup.toml",
+            "[warmup]\nenabled = false\ndecode_steps = 2\n",
+        );
+        let (config, sources) = Config::load(Some(&path), Overrides::default()).expect("loads");
+        assert!(sources.file.is_some());
+        assert!(!config.warmup.enabled);
+        assert_eq!(config.warmup.decode_steps, 2);
+        assert_eq!(
+            config.warmup.prompt_tokens.len(),
+            16,
+            "the default prompt survives a section that does not name one"
+        );
+
+        // Enabled with an empty prompt is an error, not a silent skip.
+        let path = write_temp(
+            "warmup-empty.toml",
+            "[warmup]\nenabled = true\nprompt_tokens = []\n",
+        );
+        let error = Config::load(Some(&path), Overrides::default())
+            .expect_err("an enabled warm-up with no prompt cannot run");
+        assert!(
+            error.to_string().contains("warmup.prompt_tokens"),
+            "the refusal must name the key: {error}"
+        );
+
+        // A warm-up longer than the context cannot fit one sequence.
+        let path = write_temp("warmup-long.toml", "max_context = 8\n");
+        let error = Config::load(Some(&path), Overrides::default())
+            .expect_err("17 rows do not fit an 8-token context");
+        assert!(error.to_string().contains("warmup uses"), "{error}");
+
+        // With the warm-up off, the same context is servable.
+        let path = write_temp(
+            "warmup-off.toml",
+            "max_context = 8\n[warmup]\nenabled = false\n",
+        );
+        Config::load(Some(&path), Overrides::default())
+            .expect("a short context serves with the warm-up off");
+    }
+
     #[test]
     fn secrets_do_not_survive_redaction() {
         let mut value = serde_json::json!({
             "model_id": "qwen",
             "api_token": "s3cret",
             "nested": {"hub_secret": "s3cret"},
+            // A token *count* and a list of token ids are configuration values,
+            // not secrets: `--print-config` must print them.
+            "max_tokens": 64,
+            "warmup": {"prompt_tokens": [248045, 8678]},
         });
         redact(&mut value);
         assert_eq!(value["model_id"], "qwen");
         assert_eq!(value["api_token"], "<redacted>");
         assert_eq!(value["nested"]["hub_secret"], "<redacted>");
+        assert_eq!(value["max_tokens"], 64);
+        assert_eq!(
+            value["warmup"]["prompt_tokens"],
+            serde_json::json!([248045, 8678])
+        );
     }
 }

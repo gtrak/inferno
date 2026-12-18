@@ -33,9 +33,20 @@ pub struct SamplingParams {
     pub seed: u64,
 }
 
+/// The response header carrying the id [`crate::api::cancel`] names.
+///
+/// A client that wants to cancel a stream has to be able to say *which* request
+/// it is cancelling: the id is in the response head, which arrives before the
+/// first token, so it is in hand for the whole stream.
+pub const REQUEST_ID_HEADER: &str = "x-inferno-request-id";
+
 /// Everything the generator needs about one request.
 #[derive(Debug, Clone)]
 pub struct GenerationPlan {
+    /// The server's id for this request: what `/v1/requests/{id}/cancel` names,
+    /// what the response carries in [`REQUEST_ID_HEADER`], and the id the engine
+    /// is told about.
+    pub request_id: u64,
     /// Tokenized prompt.
     pub prompt_tokens: Vec<u32>,
     /// Upper bound on emitted tokens.
@@ -148,7 +159,7 @@ fn generation_stream(
         // stream, which frees the permit and cancels the request.
         let _permit = permit;
 
-        let req_id = state.next_request_id();
+        let req_id = plan.request_id;
         span.record("req_id", req_id);
         let (sink, mut receiver) = mpsc::channel(TOKEN_CHANNEL_DEPTH);
         let request = GenerateRequest {
@@ -180,7 +191,7 @@ fn generation_stream(
             Err(ApiError::from_engine(error))?;
         }
 
-        state.register_request(req_id);
+        let cancelled = state.register_request(req_id);
         let mut cancellation = Cancellation::new(Arc::clone(&state), req_id);
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(state.config.request_timeout_ms);
@@ -195,13 +206,13 @@ fn generation_stream(
                 break FinishReason::Length;
             }
 
-            let token = next_token(&state, &mut receiver, deadline)
+            let token = next_token(&state, &mut receiver, deadline, &cancelled)
                 .await
                 .inspect_err(|error| {
-                    let status = if error.code == Some("timeout") {
-                        "timeout"
-                    } else {
-                        "error"
+                    let status = match error.code {
+                        Some("timeout") => "timeout",
+                        Some("cancelled") => "cancelled",
+                        _ => "error",
                     };
                     cancellation.abandon(status);
                 })?;
@@ -285,10 +296,17 @@ fn generation_stream(
 }
 
 /// Waits for the next token, bounded by `deadline`.
+///
+/// A sink that closes without a final token means one of two things, and they
+/// are not the same event: `cancelled` says this request was cancelled from
+/// outside (the cancel route, the drain, or a client that walked away), in which
+/// case the engine was told to stop and ended the stream — not an engine
+/// failure; otherwise the engine died under the request, which is one.
 async fn next_token(
     state: &Arc<AppState>,
     receiver: &mut mpsc::Receiver<EngineToken>,
     deadline: tokio::time::Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<EngineToken, ApiError> {
     let received = tokio::time::timeout_at(deadline, receiver.recv()).await;
     let token = match received {
@@ -304,6 +322,9 @@ async fn next_token(
             });
         }
         Ok(None) => {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ApiError::cancelled());
+            }
             state.metrics.engine_error();
             return Err(ApiError::internal(
                 "the engine closed the token stream without a final token",
@@ -325,6 +346,18 @@ async fn next_token(
 /// Converts a duration to fractional milliseconds.
 fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
+}
+
+/// Puts [`REQUEST_ID_HEADER`] on a generation response, so the client can name
+/// the request in a cancel.
+pub(crate) fn with_request_id(
+    mut response: axum::response::Response,
+    request_id: u64,
+) -> axum::response::Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&request_id.to_string()) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
 }
 
 /// The newly decoded text of `ids`, never ending in a partial UTF-8 character.

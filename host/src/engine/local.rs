@@ -28,6 +28,14 @@
 //! and the tail's row — the only one of the four the driver reads — is
 //! sampled with [`crate::sampling::Sampler`].
 //!
+//! **Warm-up.** Before the engine reports ready it runs one short sequence
+//! ([`warm_up`]): a prefill of the configured warm-up prompt and a few decode
+//! steps, then the sequence is closed. The pools start empty, so whatever
+//! sequence comes first pays for the expert fetches its example touches; doing
+//! that at boot, while `/healthz` is still 503, is the difference between a
+//! 7.0 s first-turn TTFT and a 0.7 s one (SRV-1's smoke). `None` in
+//! [`LocalConfig::warmup`] turns it off.
+//!
 //! **Who owns which lifetime.** `LoadedModel` is `!Send` on purpose: the core's
 //! CUDA context is one thread's at a time. So each rank's model is created on
 //! the engine thread, handed to its own worker as a [`RankModel`] pointer that
@@ -38,11 +46,26 @@
 //! **Failure.** Every command the driver sends gets exactly one reply, even
 //! when the rank refused it, so an early failure cannot desynchronise the
 //! four channels. A rank that answers `Failed` fails that one request (the
-//! sequence is closed and the next request opens a new one). A rank that stops
-//! answering — a dead worker or a timeout — is a **lost cluster**: the request
-//! fails, the engine turns permanently not-ready (`/healthz` 503 with the
-//! reason), and `shutdown` leaks the cluster rather than dropping models a
-//! live thread may still be driving.
+//! sequence is closed and the next request opens a new one).
+//!
+//! A rank that stops answering is a **lost cluster**. Its worker is detected
+//! two ways, both inside [`await_reply`]: a worker that has died (or never got
+//! the command) drops its reply channel, so the receive answers `Disconnected`
+//! at once; a worker that is alive but wedged in a driver call answers nothing
+//! and the receive times out after [`OP_TIMEOUT`] (300 s — the core's own stage
+//! rendezvous already refuses a silent peer at 30 s, so a dead peer normally
+//! surfaces as a rank error long before this). Both are the same state: the
+//! model is in an unknown state and no later request can be served.
+//!
+//! What the lost-cluster path does, in one place ([`poison`]): the running
+//! request gets an error token, **every request still queued gets one too**
+//! (so a client never waits out its own `request_timeout_ms` for a slot that
+//! will never open), the slot is freed, the engine turns permanently not-ready
+//! (`/healthz` 503 with the reason), every later `submit` is refused with
+//! `NotInitialised`, and the cluster is leaked rather than dropped — a worker
+//! that is gone or wedged may still be inside a driver call on the models it
+//! owns. Nothing in that path waits longer than [`OP_TIMEOUT`]: the engine
+//! thread exits after draining the queue, and `shutdown` joins it immediately.
 //!
 //! **Seams left for the next lanes.** The driver's decode loop calls exactly
 //! one collective step ([`step_on_ranks`]) and its open path calls exactly one
@@ -67,7 +90,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::engine::loaded::{OpenReport, Sequence, StepReport};
 use crate::engine::{
@@ -117,6 +140,29 @@ pub struct LocalConfig {
     /// The checkpoint's tokenizer: its EOS id ends a run, and its incremental
     /// decode is what the stop strings are matched on.
     pub tokenizer: Arc<Tokenizer>,
+    /// The warm-up to run after the load and before [`Engine::ready`]. `None`
+    /// skips it (configuration `[warmup] enabled = false`).
+    pub warmup: Option<Warmup>,
+}
+
+/// The startup warm-up: one short prefill and a few decode steps, run after
+/// the load and before the engine reports ready.
+///
+/// The reason it exists is the expert pool. A rank's pool starts empty, so the
+/// first sequence's example is the one that fetches its hot experts from the
+/// checkpoint: SRV-1's smoke measured a **7.0 s** first-request TTFT against
+/// **0.69 s** for the same request warm. That cost belongs at boot, where
+/// `/healthz` is 503, not on the operator's first turn.
+///
+/// The pass is one sequence: the prompt's prefill and `decode_steps` decode
+/// steps, each fed the argmax the previous row produced, then the sequence is
+/// closed. It emits no token, moves no request counter and is not visible to
+/// the queue: it is a warm-up, not a request.
+pub struct Warmup {
+    /// Token ids of the warm-up prompt.
+    pub prompt_tokens: Vec<u32>,
+    /// Decode steps after the warm-up prefill (`0` warms the prefill alone).
+    pub decode_steps: u32,
 }
 
 /// The engine as the control plane sees it.
@@ -147,6 +193,21 @@ impl LocalEngine {
             return Err(EngineError::Failed(
                 "max_context must be at least one token".to_owned(),
             ));
+        }
+        if let Some(warmup) = config.warmup.as_ref() {
+            if warmup.prompt_tokens.is_empty() {
+                return Err(EngineError::Failed(
+                    "the warm-up prompt must hold at least one token".to_owned(),
+                ));
+            }
+            // The pass is one sequence: the prompt's rows and one row per step.
+            let rows = warmup.prompt_tokens.len() as u64 + u64::from(warmup.decode_steps);
+            if rows > u64::from(config.context_tokens) {
+                return Err(EngineError::Failed(format!(
+                    "the warm-up needs {rows} rows of the {} token context",
+                    config.context_tokens
+                )));
+            }
         }
         let inner = Arc::new(Inner::new(config));
         let template = Arc::clone(&inner);
@@ -236,6 +297,7 @@ impl Engine for LocalEngine {
                 stats.prefill_tokens.load(Ordering::Relaxed),
             "inferno_gpu_local_decode_steps":
                 stats.decode_steps.load(Ordering::Relaxed),
+            "inferno_gpu_local_warmup_ms": stats.warmup_ms.load(Ordering::Relaxed),
             "inferno_gpu_local_queue_depth": queue_depth,
             "inferno_gpu_local_slot_busy": slot_busy,
             "inferno_gpu_local_ready": u64::from(self.ready()),
@@ -318,6 +380,9 @@ struct Stats {
     requests_cancelled: AtomicU64,
     prefill_tokens: AtomicU64,
     decode_steps: AtomicU64,
+    /// Wall time of the startup warm-up, in whole milliseconds (`0` when the
+    /// configuration turned it off).
+    warmup_ms: AtomicU64,
 }
 
 impl Stats {
@@ -328,6 +393,7 @@ impl Stats {
             requests_cancelled: AtomicU64::new(0),
             prefill_tokens: AtomicU64::new(0),
             decode_steps: AtomicU64::new(0),
+            warmup_ms: AtomicU64::new(0),
         }
     }
 }
@@ -425,13 +491,30 @@ fn engine_thread(inner: Arc<Inner>) {
             return;
         }
     };
+    // The warm-up runs before `Ready`, so `/healthz` (and `/readyz`) answer 503
+    // with `not_ready_reason` while the pools are cold. A warm-up that cannot
+    // run means the engine cannot serve: the failure is kept as the reason.
+    match warm_up(&cluster, inner.config.warmup.as_ref()) {
+        Ok(millis) => {
+            inner.stats.warmup_ms.store(millis, Ordering::Relaxed);
+        }
+        Err(failure) => {
+            tracing::error!(
+                message = %failure.message,
+                lost = failure.lost,
+                "the local engine's warm-up failed"
+            );
+            halt_failed(&inner, cluster, failure);
+            return;
+        }
+    }
     inner.set_phase(Phase::Ready);
     tracing::info!(
         context_tokens = inner.config.context_tokens,
         ranks = cluster.parties(),
+        warmup_ms = inner.stats.warmup_ms.load(Ordering::Relaxed),
         "the local engine is ready"
     );
-
     let mut poisoned = false;
     while let Some((req_id, request, cancel)) = inner.next_request() {
         // A client that went away while the request was queued costs no device
@@ -477,18 +560,20 @@ fn engine_thread(inner: Arc<Inner>) {
                     .fetch_add(1, Ordering::Relaxed);
                 if failure.lost {
                     // A rank is gone or wedged: the model state is unknown and
-                    // no later request can be served. `/healthz` turns red.
+                    // no later request can be served. Every queued request is
+                    // failed too, and `/healthz` turns red.
                     poisoned = true;
-                    inner.set_phase(Phase::Failed(failure.message));
+                    poison(&inner, failure.message);
                 }
             }
             Err(_) => {
                 // A panic in this thread leaves the four ranks mid-protocol: the
                 // cluster is lost, and the engine is not ready again.
                 poisoned = true;
-                inner.set_phase(Phase::Failed(
+                poison(
+                    &inner,
                     "the engine thread panicked while serving a request".to_owned(),
-                ));
+                );
             }
         }
         inner.finish_request();
@@ -511,6 +596,82 @@ fn engine_thread(inner: Arc<Inner>) {
         drop(cluster);
         inner.set_phase(Phase::Stopped);
     }
+}
+
+/// Runs the configured warm-up pass and answers its wall time in milliseconds.
+///
+/// `None` is the warm-up turned off (`0`), not a failure. Every path that
+/// opened a sequence closes it, so a warm-up that fails half way still leaves
+/// the four ranks with no sequence open — the same rule [`serve_request`]
+/// follows.
+fn warm_up(cluster: &RankCluster, warmup: Option<&Warmup>) -> Result<u64, ServeFailure> {
+    let Some(warmup) = warmup else {
+        return Ok(0);
+    };
+    let started = Instant::now();
+    let prompt: Arc<[u32]> = Arc::from(warmup.prompt_tokens.clone());
+    let outcome = warm_up_sequence(cluster, prompt, warmup.decode_steps);
+    match (outcome, close_on_ranks(cluster)) {
+        (Ok(()), Ok(())) => {}
+        (Ok(()), Err(lost)) => return Err(lost),
+        (Err(failure), Ok(())) => return Err(failure),
+        (Err(mut failure), Err(lost)) => {
+            failure.message = format!("{}; then {}", failure.message, lost.message);
+            failure.lost |= lost.lost;
+            return Err(failure);
+        }
+    }
+    let elapsed = started.elapsed();
+    let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        ms = elapsed.as_secs_f64() * 1000.0,
+        prompt_tokens = warmup.prompt_tokens.len(),
+        decode_steps = warmup.decode_steps,
+        "the local engine warm-up finished"
+    );
+    Ok(millis)
+}
+
+/// The warm-up's device work: the prompt's prefill and `steps` decode steps,
+/// each fed the argmax of the row the previous one produced.
+fn warm_up_sequence(
+    cluster: &RankCluster,
+    prompt: Arc<[u32]>,
+    steps: u32,
+) -> Result<(), ServeFailure> {
+    let mut token = open_on_ranks(cluster, prompt, false)?.next_token;
+    for _ in 0..steps {
+        token = step_on_ranks(cluster, token, false)?.next_token;
+    }
+    Ok(())
+}
+
+/// Fails the engine's state ([`poison`]) and holds the engine thread until
+/// `shutdown`.
+///
+/// Used when the engine cannot start serving at all (the warm-up failed): the
+/// phase keeps the failure and is only overwritten by `Stopped` once a shutdown
+/// asks for it, so `/healthz` answers with the reason rather than with "the
+/// engine is shut down". A `lost` cluster is leaked rather than dropped — a
+/// worker that is gone may still be inside a driver call on the models it owns,
+/// and joining a wedged one would hold the shutdown open — while a cluster that
+/// merely refused the warm-up is dropped normally.
+fn halt_failed(inner: &Inner, cluster: RankCluster, failure: ServeFailure) {
+    poison(inner, failure.message);
+    if failure.lost {
+        tracing::error!("the local engine cluster is lost; leaking it instead of dropping it");
+        std::mem::forget(cluster);
+    } else {
+        drop(cluster);
+    }
+    let mut state = inner.lock_state();
+    while !state.stop {
+        state = match inner.wake.wait(state) {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    state.phase = Phase::Stopped;
 }
 
 /// Opens the checkpoint over the four ranks and starts their worker threads.
@@ -994,7 +1155,7 @@ fn run_open_sequence(
     prompt: Arc<[u32]>,
 ) -> Result<ServeOutcome, ServeFailure> {
     let mode = mode_of(request);
-    let gather = mode != Mode::Greedy;
+    let gather = !mode.is_greedy();
     let opened = match open_on_ranks(cluster, prompt, gather) {
         Ok(opened) => opened,
         Err(failure) => {
@@ -1071,7 +1232,7 @@ fn next_token(
     device_argmax: u32,
     row: Option<&[f32]>,
 ) -> Result<u32, Refusal> {
-    if mode == Mode::Greedy {
+    if mode.is_greedy() {
         return Ok(device_argmax);
     }
     let row = row.ok_or(Refusal::EmptyLogits)?;
@@ -1080,36 +1241,17 @@ fn next_token(
 
 /// The sampling mode a request asks for.
 ///
-/// `temperature = 0` is greedy whatever else is set. Above zero the modes are
-/// exclusive in [`Mode`], so one precedence: `top_k`, then `top_p`, then
-/// `min_p`, then temperature alone — the order `inferno-generate` uses for
-/// `top_k`/`top_p`, with `min_p` behind them because a request that sets both
-/// `top_p` and `min_p` has asked for two truncations the sampler cannot compose.
+/// One rule, owned by [`Mode::composed`]: `temperature = 0` is greedy whatever
+/// else is set, and above zero `top_k`, `top_p` and `min_p` compose in that
+/// order rather than one of them winning. A request that sets no truncation at
+/// all is temperature alone.
 fn mode_of(request: &GenerateRequest) -> Mode {
-    if request.temperature == 0.0 {
-        return Mode::Greedy;
-    }
-    if request.top_k > 0 {
-        return Mode::TopK {
-            temperature: request.temperature,
-            top_k: request.top_k,
-        };
-    }
-    if request.top_p != 1.0 {
-        return Mode::TopP {
-            temperature: request.temperature,
-            top_p: request.top_p,
-        };
-    }
-    if request.min_p > 0.0 {
-        return Mode::MinP {
-            temperature: request.temperature,
-            min_p: request.min_p,
-        };
-    }
-    Mode::Temperature {
-        temperature: request.temperature,
-    }
+    Mode::composed(
+        request.temperature,
+        request.top_k,
+        request.top_p,
+        request.min_p,
+    )
 }
 
 /// Why a produced token ended (or did not end) a run.
@@ -1202,7 +1344,19 @@ fn emit_error(sink: &TokenSink, message: &str) -> Result<(), ()> {
 
 /// One reply from one rank, or why the cluster is lost.
 fn receive_reply(cluster: &RankCluster, rank: usize) -> Result<RankReply, ServeFailure> {
-    match cluster.replies[rank].recv_timeout(OP_TIMEOUT) {
+    await_reply(&cluster.replies[rank], rank)
+}
+
+/// Waits for `rank`'s answer on its own reply channel.
+///
+/// **This is the seam a dead rank worker is seen at.** A worker that has died
+/// drops its reply sender, so the receive answers [`RecvTimeoutError::Disconnected`]
+/// at once — no timeout is waited out. A worker that is alive but wedged in a
+/// driver call answers nothing and costs [`OP_TIMEOUT`]. Both are
+/// [`ServeFailure::lost`]: the caller fails the running request, [`poison`]
+/// fails everything queued behind it and turns the engine not-ready.
+fn await_reply(replies: &Receiver<RankReply>, rank: usize) -> Result<RankReply, ServeFailure> {
+    match replies.recv_timeout(OP_TIMEOUT) {
         Ok(reply) => Ok(reply),
         Err(RecvTimeoutError::Timeout) => Err(ServeFailure::lost(format!(
             "rank {rank} did not answer within {} s",
@@ -1211,6 +1365,31 @@ fn receive_reply(cluster: &RankCluster, rank: usize) -> Result<RankReply, ServeF
         Err(RecvTimeoutError::Disconnected) => {
             Err(ServeFailure::lost(format!("rank {rank}'s worker stopped")))
         }
+    }
+}
+
+/// Fails everything still waiting for the slot and turns the engine permanently
+/// not-ready, naming `message` as the reason.
+///
+/// Called when the cluster is lost — a rank worker stopped answering, or the
+/// engine thread panicked mid-protocol. The model state is unknown, so no later
+/// request can be served: a request left in the queue would otherwise wait for
+/// a slot that will never open, and the transport would only find out at its
+/// own `request_timeout_ms`. Both halves of the contract live here so there is
+/// one place to read: every queued request's sink gets an error token, the slot
+/// is freed, the phase is `Failed` (`/healthz` 503 with `message`), and a later
+/// [`Engine::submit`] is refused with `NotInitialised`.
+fn poison(inner: &Inner, message: String) {
+    let waiting: Vec<Queued> = {
+        let mut state = inner.lock_state();
+        state.running = None;
+        state.phase = Phase::Failed(message.clone());
+        state.queue.drain(..).collect()
+    };
+    inner.wake.notify_all();
+    // Outside the lock: each `emit_error` writes into that request's sink.
+    for queued in &waiting {
+        let _ = emit_error(&queued.request.sink, &message);
     }
 }
 
@@ -1390,41 +1569,44 @@ mod tests {
         }
     }
 
+    /// A request's four knobs reach the sampler composed: greedy outranks them
+    /// all, and above zero the truncations are carried together rather than one
+    /// of them winning (the defect SRV-4 closed). The composition itself — which
+    /// prefix each threshold asks for — is `sampling.rs`'s test.
     #[test]
-    fn greedy_is_whatever_else_is_set_and_the_modes_are_exclusive() {
+    fn a_requests_knobs_compose_and_greedy_outranks_them() {
         let mut request = base_request();
         request.temperature = 0.0;
         request.top_k = 4;
         request.top_p = 0.9;
         request.min_p = 0.1;
-        assert_eq!(mode_of(&request), Mode::Greedy);
+        assert_eq!(mode_of(&request), Mode::greedy());
+        assert!(mode_of(&request).is_greedy());
 
+        // Above zero all three survive together.
         request.temperature = 0.8;
-        assert_eq!(
-            mode_of(&request),
-            Mode::TopK {
-                temperature: 0.8,
-                top_k: 4
-            }
+        let all = mode_of(&request);
+        assert!(!all.is_greedy());
+        assert_eq!(all, Mode::composed(0.8, 4, 0.9, 0.1));
+        assert_ne!(
+            all,
+            Mode::top_k(0.8, 4),
+            "top_k must not hide top_p or min_p"
         );
+        assert_ne!(all, Mode::top_p(0.8, 0.9));
+        assert_ne!(all, Mode::min_p(0.8, 0.1));
+
+        // Each knob on its own is its own mode, and none is temperature alone.
         request.top_k = 0;
-        assert_eq!(
-            mode_of(&request),
-            Mode::TopP {
-                temperature: 0.8,
-                top_p: 0.9
-            }
-        );
-        request.top_p = 1.0;
-        assert_eq!(
-            mode_of(&request),
-            Mode::MinP {
-                temperature: 0.8,
-                min_p: 0.1
-            }
-        );
         request.min_p = 0.0;
-        assert_eq!(mode_of(&request), Mode::Temperature { temperature: 0.8 });
+        assert_eq!(mode_of(&request), Mode::top_p(0.8, 0.9));
+        request.top_p = 1.0;
+        request.min_p = 0.1;
+        assert_eq!(mode_of(&request), Mode::min_p(0.8, 0.1));
+        request.min_p = 0.0;
+        assert_eq!(mode_of(&request), Mode::temperature(0.8));
+        request.top_k = 4;
+        assert_eq!(mode_of(&request), Mode::top_k(0.8, 4));
     }
 
     #[test]
@@ -1495,6 +1677,129 @@ mod tests {
         assert_eq!(policy.absorb(65, 64, 64), TokenEnd::ContextLimit);
     }
 
+    /// A request whose sink this test keeps the reader of, so a test can read
+    /// what the engine wrote into it.
+    fn request_with_sink() -> (GenerateRequest, tokio::sync::mpsc::Receiver<EngineToken>) {
+        let (sink, receiver) = tokio::sync::mpsc::channel(4);
+        let mut request = base_request();
+        request.sink = sink;
+        (request, receiver)
+    }
+
+    /// An engine handle over `inner`, for the tests that drive the queue and the
+    /// readiness state without a checkpoint.
+    fn handle(inner: &Arc<Inner>) -> LocalEngine {
+        LocalEngine {
+            inner: Arc::clone(inner),
+            version: format!("inferno-local {}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    /// **A dead rank worker is seen at once.** The worker owns the reply
+    /// sender, so its death (or a panic, which unwinds and drops the sender)
+    /// closes the channel; the receive answers `Disconnected` immediately rather
+    /// than waiting out [`OP_TIMEOUT`], and the failure is a lost cluster named
+    /// by rank.
+    #[test]
+    fn a_stopped_rank_worker_is_a_lost_cluster_at_once() {
+        let (sender, receiver) = channel::<RankReply>();
+        drop(sender);
+        let started = Instant::now();
+        let failure = await_reply(&receiver, 2).expect_err("a dead worker cannot answer");
+        assert!(
+            failure.lost,
+            "a dead worker is a lost cluster: {}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("rank 2") && failure.message.contains("stopped"),
+            "the failure must name the rank and the cause: {}",
+            failure.message
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a closed channel must answer at once, not wait out {OP_TIMEOUT:?}"
+        );
+    }
+
+    /// **The lost-cluster path, in one place.** A rank worker dying must fail
+    /// the request holding the slot, fail every request queued behind it (a
+    /// client must not wait out its own timeout for a slot that will never
+    /// open), free the slot, turn `/healthz` red with the reason, and refuse
+    /// every later submit.
+    #[test]
+    fn a_lost_cluster_fails_the_queue_frees_the_slot_and_turns_not_ready() {
+        let inner = Arc::new(Inner::new(LocalConfig {
+            model_path: PathBuf::from("/nonexistent"),
+            context_tokens: 64,
+            tokenizer: fixture(),
+            warmup: None,
+        }));
+        inner.set_phase(Phase::Ready);
+        let engine = handle(&inner);
+
+        // One request takes the slot and two wait behind it.
+        let (running, mut running_receiver) = request_with_sink();
+        let (queued_a, mut queued_a_receiver) = request_with_sink();
+        let (queued_b, mut queued_b_receiver) = request_with_sink();
+        engine.submit(1, running).expect("the engine is ready");
+        engine.submit(2, queued_a).expect("the engine is ready");
+        engine.submit(3, queued_b).expect("the engine is ready");
+        let (taking, held, _cancel) = inner.next_request().expect("a request is queued");
+        assert_eq!(taking, 1, "the queue is FIFO");
+
+        // Rank 1's worker stops answering mid-request: its reply channel closes.
+        // (The engine thread's own call path fails the request that held the
+        // slot before poisoning — dropping `held` here is that half.)
+        drop(held);
+        let (rank_sender, rank_receiver) = channel::<RankReply>();
+        drop(rank_sender);
+        let lost = await_reply(&rank_receiver, 1).expect_err("the dead rank answers nothing");
+        let reason = lost.message.clone();
+        assert!(lost.lost, "{reason}");
+        poison(&inner, lost.message);
+
+        // The queued requests are each told, at once, with an error token that
+        // is also final.
+        for (req_id, receiver) in [(2, &mut queued_a_receiver), (3, &mut queued_b_receiver)] {
+            let token = receiver
+                .try_recv()
+                .unwrap_or_else(|error| panic!("request {req_id} got no error token: {error}"));
+            assert!(token.is_error(), "request {req_id}: {token:?}");
+            assert!(token.is_final(), "request {req_id}: {token:?}");
+            assert!(
+                receiver.try_recv().is_err(),
+                "request {req_id} must get one error token and then see the sink closed"
+            );
+        }
+        // The request that held the slot was failed by its own call path; its
+        // sink is closed with the failure too.
+        assert!(
+            running_receiver.try_recv().is_err(),
+            "the running request's sink must be gone with the failure"
+        );
+
+        // `/healthz` is red with the failure as its reason, the slot and the
+        // queue are empty, and no later request is accepted.
+        assert!(!engine.ready());
+        assert_eq!(engine.not_ready_reason().as_deref(), Some(reason.as_str()));
+        assert!(
+            reason.contains("rank") && reason.contains("stopped"),
+            "{reason}"
+        );
+        let metrics: serde_json::Value =
+            serde_json::from_str(&engine.metrics_json()).expect("metrics are JSON");
+        assert_eq!(metrics["inferno_gpu_local_slot_busy"], 0);
+        assert_eq!(metrics["inferno_gpu_local_queue_depth"], 0);
+        assert_eq!(metrics["inferno_gpu_local_ready"], 0);
+        let (late, _late_receiver) = request_with_sink();
+        assert_eq!(
+            engine.submit(4, late),
+            Err(EngineError::NotInitialised),
+            "a lost cluster accepts no request"
+        );
+    }
+
     #[test]
     fn the_version_names_the_local_engine() {
         // `submit` on an unstarted handle is never reachable: `start` is the
@@ -1504,6 +1809,7 @@ mod tests {
             model_path: PathBuf::from("/nonexistent"),
             context_tokens: 64,
             tokenizer: fixture(),
+            warmup: None,
         }));
         let engine = LocalEngine {
             inner,

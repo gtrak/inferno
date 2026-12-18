@@ -147,6 +147,24 @@ NAMED_SKIP = {
     costs ~4 min: run it by hand with INFERNO_SHARD_LOAD=1 \
     INFERNO_MICRO_BATCH_ARM=1 INFERNO_CHUNK_TOKENS=16384 after any change to the \
     walk split, the arena sizing or a router/batch-boundary kernel",
+    "mtp_verify": "I-058: the speculative verify gate on four ranks in the layer "
+    "split - three arms of the same procedure (control, teacher-forced, one wrong "
+    "draft) comparing ids and the recurrent-state digest at every position, one "
+    "52 GB load plus up to `INFERNO_MTP_VERIFY_STEPS` (default 48) steps and a "
+    "~30 MB/rank digest per position. It needs `INFERNO_MTP_K=k` (1..=4) and its "
+    "own run per k, so it is run by hand before any change to the verify path, "
+    "the sequence snapshot/restore or `engine::speculate`'s accept rule: "
+    "`INFERNO_SHARD_LOAD=1 INFERNO_MTP_K=3 INFERNO_MODEL_DIR=... cargo test "
+    "--release --test mtp_verify -- --nocapture`",
+    "real_stream_chunks": "the cross-chunk prefill stream against the per-chunk "
+    "path (layer split, no per-chunk host barrier): both phases load the "
+    "`layer_split` plan and walk one prompt of `INFERNO_STREAM_CHUNKS` (default "
+    "3) full 16,384-token chunks, comparing every chunk's finiteness mask, "
+    "argmax and head window as bits. Minutes per run and it needs "
+    "`INFERNO_LAYER_SPLIT=1`, so it is run by hand before any change to the walk "
+    "split, the hop ring or a chunk boundary: `INFERNO_SHARD_LOAD=1 "
+    "INFERNO_LAYER_SPLIT=1 INFERNO_MODEL_DIR=... cargo test --release --test "
+    "real_stream_chunks -- --nocapture`",
     "real_ep": "I-105/I-106: four ranks times four arms (replica/EP x BF16/E4M3), "
     "four arenas and four 132 GB mappings in one process; 237 s measured on "
     "2026-12-04. It is the only test that joins an **E4M3** head cluster, so it "
