@@ -9817,7 +9817,15 @@ pub const Model = struct {
                 @as(u64, rows) * 4,
                 @as(u64, rows) * 4,
             );
-            try self.denseF32RowPair(&row, gate, &gate_row, up, &up_row);
+            const gate_up_narrow = try self.denseF32RowPair(
+                &row,
+                gate,
+                &gate_row,
+                up,
+                &up_row,
+                null,
+            );
+            assert(!gate_up_narrow);
             return;
         }
         const stride: u32 = 2 * rows;
@@ -10059,6 +10067,10 @@ pub const Model = struct {
     /// else about the products moves: both read `x` and write a contiguous
     /// `weight.rows()`-long row, and each destination is the caller's view (the
     /// shared expert's `[gate | up]` halves are two such views of one buffer).
+    /// Returns whether `second_bf16` was written: the int8 pair kernel carries
+    /// the bf16 copy of its second product as a tail, and every other arm
+    /// refuses a non-null destination rather than leaving its caller to skip a
+    /// cast that never ran.
     fn denseF32RowPair(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
@@ -10066,7 +10078,8 @@ pub const Model = struct {
         first_out: *const cuda_context.DeviceBuffer,
         second: Weight,
         second_out: *const cuda_context.DeviceBuffer,
-    ) !void {
+        second_bf16: ?*const cuda_context.DeviceBuffer,
+    ) !bool {
         assert(first.cols() == second.cols());
         assert(first.rows() > 0 and second.rows() > 0);
         assert(x.bytes >= @as(u64, first.cols()) * 4);
@@ -10079,6 +10092,7 @@ pub const Model = struct {
             switch (first) {
                 .fp8 => |left| switch (second) {
                     .fp8 => |right| {
+                        assert(second_bf16 == null);
                         assert(left.rows == right.rows);
                         assert(left.cols == right.cols);
                         try gemv.launchGemvFp8PairF32x(
@@ -10093,7 +10107,7 @@ pub const Model = struct {
                             x,
                             .{ .n = left.rows, .k = left.cols },
                         );
-                        return;
+                        return false;
                     },
                     .bf16, .q8 => {},
                 },
@@ -10110,19 +10124,22 @@ pub const Model = struct {
                             &right.codes,
                             &right.scales,
                             second_out,
+                            second_bf16,
                             x,
                             .{ .n = left.rows, .k = left.cols },
                         );
                         if (self.host_gap.enabled) self.host_gap.firstLaunch();
-                        return;
+                        return second_bf16 != null;
                     },
                     .bf16, .fp8 => {},
                 },
                 .bf16 => {},
             }
         }
+        assert(second_bf16 == null);
         try self.denseF32Row(x, first, first_out, 1.0);
         try self.denseF32Row(x, second, second_out, 1.0);
+        return false;
     }
 
     /// One converted weight's f32-activation product: `gemv_fp8_rows_f32x`, the
@@ -11285,56 +11302,77 @@ pub const Model = struct {
         else
             return error.LayerNotCached;
 
+        var value_cast_folded = false;
         try self.projectQHeads(q_weight, tokens);
         // `k` and `v` are one launch on the decode step: same activation row,
         // same destination width, nothing ordering one against the other before
         // the norms read them (`launchGemvFp8PairF32x`, `launchGemvQ8PairF32x`).
         // The multi-token and BF16 cases keep the two calls.
+        // The value's bf16 staging row is the same value rounded, so an arm that
+        // carries the copy writes it in the pair launch and the cast below is
+        // skipped. The fp16 KV cache rounds through another kernel with another
+        // mantissa width, so that arm keeps its cast.
         if (tokens == 1 and k_weight.rows() == v_weight.rows()) {
             assert(k_weight.rows() == kv_dim);
-            try self.denseF32RowPair(
+            value_cast_folded = try self.denseF32RowPair(
                 &self.state.stream_in.raw,
                 k_weight,
                 &self.state.attn_key,
                 v_weight,
                 &self.state.attn_value,
+                if (self.attention.kv_fp16)
+                    null
+                else
+                    &self.state.attn_value_rows,
             );
         } else {
             try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
             try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
         }
-        try elementwise.launchRmsnorm(
-            &self.elementwise_kernels,
-            self.ple.stream.handle,
-            .{
-                .x = self.state.attn_query.pointer,
-                .weight = params.q_norm.?.pointer,
-                .out = self.state.attn_out_f32.pointer,
-                // The bf16 the rotation below reads: the norm already holds the
-                // f32 word in a register, and its `__float2bfloat16_rn` is the
-                // word `model_cast_f32_bf16` wrote from `attn_out_f32`.
-                .out_bf16 = self.state.attn_query_bf16.pointer,
-            },
-            .{ .rows = tokens, .columns = width, .group = head_dim },
-            config.rms_norm_eps,
-        );
-        // The key norm's cast is bf16 unless the fp16 KV arm is on, which stores
-        // the cache in ten mantissa bits through `model_cast_f32_fp16` - a
-        // different rounding, so that arm keeps its own launch.
+        // The query norm's bf16 destination is the word the rotation below reads:
+        // the norm already holds the f32 word in a register, and its
+        // `__float2bfloat16_rn` is the word `model_cast_f32_bf16` wrote from
+        // `attn_out_f32`. The key norm's cast is bf16 unless the fp16 KV arm is
+        // on, which stores the cache in ten mantissa bits through
+        // `model_cast_f32_fp16` - a different rounding, so that arm keeps its own
+        // launch.
         const key_cast_folded = !self.attention.kv_fp16;
-        try elementwise.launchRmsnorm(
+        const query_norm = elementwise.NormTensors{
+            .x = self.state.attn_query.pointer,
+            .weight = params.q_norm.?.pointer,
+            .out = self.state.attn_out_f32.pointer,
+            .out_bf16 = self.state.attn_query_bf16.pointer,
+        };
+        const key_norm = elementwise.NormTensors{
+            .x = self.state.attn_key.pointer,
+            .weight = params.k_norm.?.pointer,
+            .out = self.state.gdn_normed_f32.pointer,
+            .out_bf16 = if (key_cast_folded)
+                self.state.attn_key_rows.pointer
+            else
+                0,
+        };
+        const query_shape = elementwise.NormShape{
+            .rows = tokens,
+            .columns = width,
+            .group = head_dim,
+        };
+        const key_shape = elementwise.NormShape{
+            .rows = tokens,
+            .columns = kv_dim,
+            .group = head_dim,
+        };
+        // **One launch for both norms.** They read two projections of the same
+        // activation row and nothing orders one against the other, and the pair
+        // kernel runs each block's own norm, so the words are the words two
+        // launches wrote.
+        try elementwise.launchRmsnormPair(
             &self.elementwise_kernels,
             self.ple.stream.handle,
-            .{
-                .x = self.state.attn_key.pointer,
-                .weight = params.k_norm.?.pointer,
-                .out = self.state.gdn_normed_f32.pointer,
-                .out_bf16 = if (key_cast_folded)
-                    self.state.attn_key_rows.pointer
-                else
-                    0,
-            },
-            .{ .rows = tokens, .columns = kv_dim, .group = head_dim },
+            query_norm,
+            query_shape,
+            key_norm,
+            key_shape,
             config.rms_norm_eps,
         );
         if (!key_cast_folded) {
@@ -11346,11 +11384,15 @@ pub const Model = struct {
         } else {
             assert(!self.attention.kv_fp16);
         }
-        try self.castKvRows(
-            self.state.attn_value.pointer,
-            self.state.attn_value_rows.pointer,
-            tokens * kv_dim,
-        );
+        if (!value_cast_folded) {
+            try self.castKvRows(
+                self.state.attn_value.pointer,
+                self.state.attn_value_rows.pointer,
+                tokens * kv_dim,
+            );
+        } else {
+            assert(tokens == 1 and !self.attention.kv_fp16);
+        }
         try self.ropeAndCache(tokens, past, cache);
         // The indexer's projection is not in the converted set (its class is
         // `index_qk_proj`, and `dense_fp8`'s whitelist has no such tensor), so

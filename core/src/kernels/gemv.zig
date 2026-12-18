@@ -2360,6 +2360,7 @@ pub fn launchGemvQ8PairF32x(
     second_weight: *const cuda_context.DeviceBuffer,
     second_scale: *const cuda_context.DeviceBuffer,
     second_out: *const cuda_context.DeviceBuffer,
+    second_bf16: ?*const cuda_context.DeviceBuffer,
     x: *const cuda_context.DeviceBuffer,
     shape: Shape,
 ) kernel.KernelError!void {
@@ -2369,6 +2370,16 @@ pub fn launchGemvQ8PairF32x(
     assert(second_out.pointer % vector_alignment == 0);
     assert(first_out.bytes >= @as(u64, shape.n) * f32_bytes);
     assert(second_out.bytes >= @as(u64, shape.n) * f32_bytes);
+    // The bf16 copy of the second half is `model_cast_f32_bf16`'s word for the
+    // length the second product covers, and nothing else: a short buffer is a
+    // state carve that disagrees with this shape, not a partial write.
+    if (second_bf16) |narrow| {
+        assert(narrow.pointer % vector_alignment == 0);
+        assert(narrow.pointer != 0);
+        assert(narrow.bytes >= @as(u64, shape.n) * 2);
+    } else {
+        assert(second_bf16 == null);
+    }
 
     var first_weight_arg = first_weight.pointer;
     var first_scale_arg = first_scale.pointer;
@@ -2376,6 +2387,10 @@ pub fn launchGemvQ8PairF32x(
     var second_weight_arg = second_weight.pointer;
     var second_scale_arg = second_scale.pointer;
     var second_out_arg = second_out.pointer;
+    var second_bf16_arg: cuda_driver.DevicePtr = if (second_bf16) |narrow|
+        narrow.pointer
+    else
+        0;
     var x_arg = x.pointer;
     var n_arg: c_int = @intCast(shape.n);
     var k_arg: c_int = @intCast(shape.k);
@@ -2386,11 +2401,12 @@ pub fn launchGemvQ8PairF32x(
         @ptrCast(&second_weight_arg),
         @ptrCast(&second_scale_arg),
         @ptrCast(&second_out_arg),
+        @ptrCast(&second_bf16_arg),
         @ptrCast(&x_arg),
         @ptrCast(&n_arg),
         @ptrCast(&k_arg),
     };
-    assert(parameters.len == 9);
+    assert(parameters.len == 10);
 
     try kernels.q8_pair_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 2, 1 },
@@ -9710,6 +9726,10 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
         allocBytes(@as(u64, shape.n) * f32_bytes),
     );
     defer paired_second.free();
+    const paired_second_bf16 = try cuda_context.DeviceBuffer.allocate(
+        allocBytes(@as(u64, shape.n) * 2),
+    );
+    defer paired_second_bf16.free();
     try launchGemvQ8PairF32x(
         &harness.kernels,
         &harness.stream,
@@ -9719,6 +9739,9 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
         &second_weights,
         &second_scales,
         &paired_second,
+        // The second half's bf16 copy, which `model_cast_f32_bf16` would round
+        // out of the f32 row: the same value this launch already holds.
+        &paired_second_bf16,
         &x,
         shape,
     );
@@ -9740,6 +9763,14 @@ fn checkPairQ8F32x(harness: *Harness, shape: Shape) !void {
     try std.testing.expect(magnitude > 0);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_first), std.mem.sliceAsBytes(measured_first));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_second), std.mem.sliceAsBytes(measured_second));
+
+    // The bf16 copy is the cast of the f32 word beside it, element for element.
+    const measured_bf16 = try allocator.alloc(u16, shape.n);
+    defer allocator.free(measured_bf16);
+    try download(&harness.stream, &paired_second_bf16, std.mem.sliceAsBytes(measured_bf16));
+    for (measured_second, measured_bf16) |value, bits| {
+        try std.testing.expectEqual(quant.f32_to_bf16(value), bits);
+    }
 }
 
 test "the paired int8 f32x gemv is bit-identical to two single-matrix launches" {

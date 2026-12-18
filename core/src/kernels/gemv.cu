@@ -2839,6 +2839,11 @@ gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
 // grid, so a row's word is that launch's word for the row: the arithmetic is
 // `gemv_q8_row_acc_f32x`'s unchanged
 // (`the paired int8 f32x gemv is bit-identical to two single-matrix launches`).
+// The second half's bf16 copy, when the caller names one: the attention step's
+// value projection is staged bf16 for the cache append, and the word
+// `model_cast_f32_bf16` rounds out of `y_second` is `__float2bfloat16_rn` of the
+// value the thread already holds, so the cast is this launch's tail instead of a
+// kernel after it. Null writes nothing.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
                   const float *__restrict__ s_first,
@@ -2846,6 +2851,7 @@ gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
                   const int8_t *__restrict__ w_second,
                   const float *__restrict__ s_second,
                   float *__restrict__ y_second,
+                  __nv_bfloat16 *__restrict__ y_second_bf16,
                   const float *__restrict__ x,
                   int n, int k) {
     const bool second = blockIdx.y != 0;
@@ -2858,6 +2864,9 @@ gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
     }
     if (row.slot.chunk_lane == 0) {
         y[row.slot.row] = row.total;
+        if (second && y_second_bf16 != nullptr) {
+            y_second_bf16[row.slot.row] = __float2bfloat16_rn(row.total);
+        }
     }
 }
 

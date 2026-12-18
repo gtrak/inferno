@@ -250,18 +250,20 @@ __device__ __forceinline__ void ew_block_argmax(float value, int index,
 // their own, and the bf16 word of an f32 value it already holds in a register is
 // the word the cast kernel writes (`__float2bfloat16_rn`, round to nearest
 // even). Null writes nothing.
-extern "C" __global__ void __launch_bounds__(ew_threads)
-ew_rmsnorm_grouped(const float *__restrict__ x,
-                   const float *__restrict__ weight,
-                   float *__restrict__ out,
-                   __nv_bfloat16 *__restrict__ out_bf16, int rows, int columns,
-                   int group, float eps) {
-    extern __shared__ float shared[];
+// One block's work of `ew_rmsnorm_grouped`: the `group`-wide norm of block
+// `block` of the `[rows][columns]` row set. `ew_rmsnorm_grouped` is the launch
+// that runs only this; `ew_rmsnorm_grouped_pair` runs it for two tensors from
+// one grid, so a word is the word of the two-launch form by construction.
+__device__ __forceinline__ void ew_rmsnorm_grouped_block(
+    const float *__restrict__ x,
+    const float *__restrict__ weight,
+    float *__restrict__ out,
+    __nv_bfloat16 *__restrict__ out_bf16, int rows, int columns, int group,
+    float eps, int block, float *shared) {
     assert(group > 0);
     assert(columns % group == 0);
 
     const int groups = columns / group;
-    const int block = static_cast<int>(blockIdx.x);
     const int row = block / groups;
     const int within = block - row * groups;
     assert(row < rows);
@@ -285,6 +287,50 @@ ew_rmsnorm_grouped(const float *__restrict__ x,
             out_bf16[index] = __float2bfloat16_rn(value);
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_rmsnorm_grouped(const float *__restrict__ x,
+                   const float *__restrict__ weight,
+                   float *__restrict__ out,
+                   __nv_bfloat16 *__restrict__ out_bf16, int rows, int columns,
+                   int group, float eps) {
+    extern __shared__ float shared[];
+    ew_rmsnorm_grouped_block(x, weight, out, out_bf16, rows, columns, group,
+                             eps, static_cast<int>(blockIdx.x), shared);
+}
+
+// Two tensors' grouped norms in one launch: the indexed attention's query norm
+// and its key norm, which the decode step issued as two launches of a 24-block
+// and a 2-block grid. `first_blocks` blocks are the first tensor's, the rest the
+// second's, and each block is `ew_rmsnorm_grouped_block`'s own body.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_rmsnorm_grouped_pair(const float *__restrict__ first_x,
+                        const float *__restrict__ first_weight,
+                        float *__restrict__ first_out,
+                        __nv_bfloat16 *__restrict__ first_out_bf16,
+                        int first_rows, int first_columns, int first_group,
+                        const float *__restrict__ second_x,
+                        const float *__restrict__ second_weight,
+                        float *__restrict__ second_out,
+                        __nv_bfloat16 *__restrict__ second_out_bf16,
+                        int second_rows, int second_columns, int second_group,
+                        float eps) {
+    extern __shared__ float shared[];
+    assert(first_group > 0 and second_group > 0);
+    assert(first_columns % first_group == 0);
+    assert(second_columns % second_group == 0);
+    const int first_blocks = first_rows * (first_columns / first_group);
+    const int block = static_cast<int>(blockIdx.x);
+    if (block < first_blocks) {
+        ew_rmsnorm_grouped_block(first_x, first_weight, first_out,
+                                 first_out_bf16, first_rows, first_columns,
+                                 first_group, eps, block, shared);
+        return;
+    }
+    ew_rmsnorm_grouped_block(second_x, second_weight, second_out,
+                             second_out_bf16, second_rows, second_columns,
+                             second_group, eps, block - first_blocks, shared);
 }
 
 // The same norm with bf16 operands and a bf16 result.
