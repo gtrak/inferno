@@ -537,3 +537,9 @@ our ledgers). Its verdict and the corrections it found:
 - Lane note `.agents/tasks/kld-cert-decode-2026-12-17.md` §4 has the per-optimization attribution
   table (each change → its bit-identity evidence + KLD Δ = 0; W4-A → +0.00079) and §4b the T=1
   launch-family table. Lane timed out after committing (8ebb63b); work complete and clean.
+
+- **Clean combined decode arm on merged main `cf777bc`** (W4-A + W5-HEAD + W4-B, `--scenario decode
+  --dense-mode layer-split --context 4096 --steps 64 --samples 6 --warmup 1`, load 0.32→1.07):
+  **median 1,339.530 ms = 20.930 ms/token = 47.78 t/s** (p10 1,339.134 / p90 1,340.165) —
+  matches the prediction (W5 21.012 − W4-B 0.045). Campaign: 32.503 → 20.930 (−35.6 %),
+  30.77 → 47.78 t/s (+55.3 %).
