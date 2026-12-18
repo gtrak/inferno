@@ -1185,3 +1185,25 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   arithmetic (k=1/k=2 within 1–2 %/token; threshold needs α₀ > 0.634, B's is 0.63–0.77).
 - Gates: mtp_verify k=3 (refill 0.110 ms), digest ×2, mtp_measure identity k=3 == k=0, host lib
   202 passed. Merged, build clean.
+
+## 20:00 (12-18) — W10-BASE merged (`deb5183`, `d87102e`): the base step priced — 6.76 GB/token, 80.5 % of the read ceiling; W11 dispatched (HC8, Q8 scales)
+
+- Clean decode 20.098 ms/token (control reproduces 19.94–19.99 to +0.5 %); audit 1,027 launches,
+  19.627 ms recorded in a 22.444 ms audited forward; 0 cold fetches, 0 PCIe slabs.
+- Byte budget: **6,584 MB/token serial + 179 MB head = 6.76 GB/window → 13.88 ms at 474.3 GB/s**;
+  net of the audit's event bracket (2.35 ms) the kernels are **17.27 ms = 382 GB/s = 80.5 % of
+  ceiling**. Step = 13.88 (bytes at ceiling) + 3.40 (ramp/drain) + 2.82 (inter-launch gaps).
+  Every family > 100 MB is at 85–99 % of the ceiling.
+- vs basalt: their 4.4 GB/token is a back-solve of a 22.68 ms window at 448 GB/s (their stage-0
+  families measured 2.6 GB/window ≈ 1.1 GB/token at 170 GB/s aggregate = 38 %); on the served
+  Q8_0-dense + hc8 pack our budget at T=1 is 6.17 GB vs our 6.76 (1.10×). The one like-for-like
+  format excess: **hyper bf16 1,258 MB vs their hc8 712 MB (1.77×)**.
+- Ranked levers: (1) hyper bf16 → hc8 −590 MB, **−1.55 ms/token** (KLD arm; basalt prices it
+  lossless −0.0002 [−0.0014,+0.0011]); (2) dense Q8_0 scales f32 → fp16 −193 MB, −0.45 ms;
+  (3) dense fold-free per layer −383 MB, −0.84 ms (needs a per-layer budget); (4) utilization
+  ~3.4 ms gross but every family sits at its bench/launch floor (only `gemv_bf16_rows` grid 3
+  blocks ~0.15–0.2 ms and router ~0.07 ms are real) — none above the 0.38 ms bar; (5) no weight
+  read twice. Together (1)+(2)+(3) close 2.84 ms of the 3.96 ms base gap.
+- **W11 dispatched**: W11-HC8 (slot-19, `1bcd63d0`) hyper bf16 → int8 (hc8, fp16 scale per 32),
+  default off, T=1 4-chunk probe → 100-chunk T=1 pair → T=66 if flipped; W11-Q8S (slot-18,
+  `0b82dded`) dense Q8_0 scales f32 → fp16 (or bf16), same gate discipline. SRV-6 still running.
