@@ -31,6 +31,20 @@
 // Every arm is compared against the shipped arm word for word before it is
 // timed (`OUTPUT WORDS DIFFER` aborts the run).
 //
+// **The candidate arms predate W7-Q8's prefetch.** `shipped` carries the
+// 2-ahead weight+scale `prefetch.global.L2`; the staged/split/unroll arms
+// beside it do not, so the bench over-prices every one of them by the
+// prefetch's worth (staged reads 48.5 us on o_proj against shipped's 43.1 -
+// that is the prefetch, not staging: with the prefetch in both it is 43.3
+// against 43.1). Give an arm the prefetch before pricing it
+// (`.agents/tasks/w8-q8b-f32x-staging-2026-12-17.md` §4).
+//
+// **`--flush` is the in-situ condition** and `--bracket` is the audit's own
+// instrument: the two are not interchangeable. A per-launch event pair puts the
+// host's launch latency inside the interval and quantises to ~2 us, which is
+// coarser than every difference this family has; `--flush` times by double
+// difference instead (see the arm loop).
+//
 // The shapes are the model's own (config: hidden 2,560; GDN conv_dim 10,240 and
 // value_dim 6,144; attention width 24 x 256 = 6,144; shared expert 640; kv_dim
 // 2 x 256 = 512) and each one launches **once per token**:
@@ -61,8 +75,10 @@
 //        -D__CUDA_ARCH_SPECIFIC__=1 -O3 -o gemv_q8_decode_shapes \
 //        gemv_q8_decode_shapes.cu
 //   tools/gpu-lock.sh ./gemv_q8_decode_shapes 30
-//   tools/gpu-lock.sh ./gemv_q8_decode_shapes 30 --flush   (the in-situ condition:
-//         a per-launch event pair and a 256 MB L2 flush ahead of each launch)
+//   tools/gpu-lock.sh ./gemv_q8_decode_shapes 40 --flush   (the in-situ condition:
+//         a 256 MB read flush and a double-difference interval per arm)
+//   tools/gpu-lock.sh ./gemv_q8_decode_shapes 30 --bracket  (the audit's own
+//         per-launch event pair, ~2 us quantisation)
 
 #include <algorithm>
 #include <cstdio>
@@ -708,15 +724,16 @@ int main(int argc, char **argv) {
             // audit's per-launch numbers carry beyond the kernel's own time.
             bracket = true;
         } else if (std::strcmp(argv[i], "--flush") == 0) {
-            // A 256 MB memset queued before every timed launch, so the weights
-            // and the L2 contents the previous launch left behind are gone: the
-            // condition the decode step runs in, where 9.9 GB is streamed
-            // between reads of the same matrix. Without it the bench
-            // over-credits cache-policy arms by 10-13 % (`__ldcs` measured
-            // -9.6..-12.9 % un-flushed and flat in place: W7-Q8's note). Only
-            // meaningful with a per-launch interval, so it implies `--bracket`.
+            // The in-situ condition: a 256 MB **read** queued before every timed
+            // launch, so the weights and the L2 contents the previous launch
+            // left behind are gone - what the decode step runs in, where 9.9 GB
+            // is streamed between reads of the same matrix. Without it the
+            // bench over-credits cache-policy arms by 10-13 % (`__ldcs`
+            // measured -9.6..-12.9 % un-flushed and flat in place: W7-Q8's
+            // note). Timing is the double difference (see the arm loop), so
+            // neither the flush nor an event pair is inside the interval;
+            // `--bracket --flush` keeps the audit's per-launch bracket instead.
             flush = true;
-            bracket = true;
         } else if (argv[i][0] != '-') {
             iterations = std::atoi(argv[i]);
         }
@@ -836,6 +853,22 @@ int main(int argc, char **argv) {
             }
         }
 
+        // The flush-only baseline the `--flush` double difference subtracts:
+        // the same `iterations` flushes with no launch behind them.
+        double flush_baseline_us = 0.0;
+        if (flush && !bracket) {
+            cudaEventRecord(start);
+            for (int i = 0; i < iterations; ++i) {
+                bench_flush_l2<<<1728, 256>>>(flush_src, flush_bytes / 16,
+                                              flush_out);
+            }
+            cudaEventRecord(stop);
+            cudaEventSynchronize(stop);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, start, stop);
+            flush_baseline_us = ms * 1000.0 / iterations;
+        }
+
         for (Arm arm : {Arm::Shipped, Arm::Staged, Arm::Split, Arm::StagedSplit,
                         Arm::Unroll2, Arm::Unroll4}) {
             if (!arm_applies(c, arm)) continue;
@@ -843,7 +876,7 @@ int main(int argc, char **argv) {
             // reading a different copy: the per-launch steady-state device time
             // with the event-record overhead paid once, and every read cold.
             double us = 0.0;
-            if (!bracket) {
+            if (!bracket && !flush) {
                 cudaEventRecord(start);
                 for (int i = 0; i < iterations; ++i) {
                     launch_arm(c, b, i % copies, arm);
@@ -853,6 +886,32 @@ int main(int argc, char **argv) {
                 float total_ms = 0.0f;
                 cudaEventElapsedTime(&total_ms, start, stop);
                 us = total_ms * 1000.0 / iterations;
+            } else if (flush && !bracket) {
+                // **The in-situ condition, measured so that neither the flush
+                // nor the event pair is inside the interval.** The bracket's
+                // own pair quantises to ~2 us - the host's launch latency sits
+                // between the two records - which cannot resolve a 1 us
+                // difference on a 14 us kernel: every arm reads the same
+                // number. Instead, one event pair around `iterations`
+                // back-to-back [flush, launch] pairs, minus one around
+                // `iterations` flushes alone. The flush is identical traffic in
+                // both - a 256 MB read, so the lines it leaves in the 32 MiB L2
+                // are clean and the launch pays no writeback a memset would
+                // leave - and 40 launches put the resolution at ~0.05 us.
+                auto timed_us = [&]() {
+                    cudaEventRecord(start);
+                    for (int i = 0; i < iterations; ++i) {
+                        bench_flush_l2<<<1728, 256>>>(flush_src, flush_bytes / 16,
+                                                      flush_out);
+                        launch_arm(c, b, i % copies, arm);
+                    }
+                    cudaEventRecord(stop);
+                    cudaEventSynchronize(stop);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, start, stop);
+                    return ms * 1000.0 / iterations;
+                };
+                us = timed_us() - flush_baseline_us;
             } else {
                 double sum_us = 0.0;
                 for (int i = 0; i < iterations; ++i) {
