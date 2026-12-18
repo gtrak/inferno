@@ -12057,9 +12057,7 @@ pub const Model = struct {
         }
 
         // ---- 1. the module's input ----
-        std.debug.print("draft step: before embed\n", .{});
         try self.loadEmbeddingBf16(loaded, &[_]u32{token});
-        std.debug.print("draft step: after embed\n", .{});
         try moe.launchConvertF32(
             &self.moe_kernels,
             &self.ple.stream,
@@ -12067,7 +12065,6 @@ pub const Model = struct {
             hidden,
             &self.state.stream_in.raw,
         );
-        std.debug.print("draft step: before rms_embed\n", .{});
         try elementwise.launchRmsnorm(
             &self.elementwise_kernels,
             self.ple.stream.handle,
@@ -12079,14 +12076,12 @@ pub const Model = struct {
             .{ .rows = 1, .columns = hidden, .group = hidden },
             eps,
         );
-        std.debug.print("draft step: before fc_embedding\n", .{});
         try self.denseF32Row(
             &scratch.embed_norm,
             .{ .bf16 = draft.fc_embedding },
             &scratch.x_embed,
             1.0,
         );
-        std.debug.print("draft step: before rms_hidden\n", .{});
         try elementwise.launchRmsnorm(
             &self.elementwise_kernels,
             self.ple.stream.handle,
@@ -12098,7 +12093,6 @@ pub const Model = struct {
             .{ .rows = 1, .columns = hyper, .group = hyper },
             eps,
         );
-        std.debug.print("draft step: before fc_hidden\n", .{});
         try self.denseF32RowRows(
             &scratch.hidden_norm,
             .{ .bf16 = draft.fc_hidden },
@@ -12108,7 +12102,6 @@ pub const Model = struct {
             hidden,
             0,
         );
-        std.debug.print("draft step: after fc_hidden\n", .{});
         // `hyper = multi + tile(x_embed)` on every stream: the multi stream is
         // copied into `state.hyper` row 0 and the embed added with the residual
         // update's own kernel and unit weights (`1.0f` products are exact).
@@ -12118,7 +12111,6 @@ pub const Model = struct {
             &scratch.multi,
             @as(u64, hyper) * @sizeOf(f32),
         );
-        std.debug.print("draft step: before inject_add\n", .{});
         try glue.launchInject(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -12134,9 +12126,12 @@ pub const Model = struct {
         );
 
         // ---- 2. the module's one indexed layer, as the main model runs one ----
+        // The rotation reads its position from `state.positions` (the cos/sin
+        // grid is built once for the whole arena), and the target's last upload
+        // is the *target's* position: the draft's row is its own.
+        try self.uploadPositions(1, position);
         const want_bf16 = self.mixedBf16Ready(1);
         const attn = try layerHyperViews(draft.layer, .attn);
-        std.debug.print("draft step: before hyper_attn\n", .{});
         try self.launchHyperMixBf16(
             attn.weights,
             attn.inject,
@@ -12146,7 +12141,6 @@ pub const Model = struct {
             false,
         );
         try self.attentionBlockLoaded(draft.layer, 1, position, want_bf16, null);
-        std.debug.print("draft step: after attention\n", .{});
         try glue.launchInject(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -12160,7 +12154,6 @@ pub const Model = struct {
             streams,
             null,
         );
-        std.debug.print("draft step: before inject_attn\n", .{});
         const mlp = try layerHyperViews(draft.layer, .mlp);
         try self.launchHyperMixBf16(
             mlp.weights,
@@ -12170,9 +12163,7 @@ pub const Model = struct {
             want_bf16,
             false,
         );
-        std.debug.print("draft step: before draft_moe\n", .{});
         try self.draftMoe(draft, scratch);
-        std.debug.print("draft step: after draft_moe\n", .{});
         try glue.launchInject(
             &self.glue_kernels,
             self.ple.stream.handle,
@@ -12195,7 +12186,6 @@ pub const Model = struct {
         );
 
         // ---- 3. the module's mixer and the sample row the head reads ----
-        std.debug.print("draft step: before mixer\n", .{});
         try self.launchHyperMixBf16(
             draft.mixer.block(),
             null,
@@ -12214,7 +12204,6 @@ pub const Model = struct {
             hidden,
         );
         self.draft_cursor = position + 1;
-        std.debug.print("draft step: after cast_sample\n", .{});
         assert(self.draft_cursor == position + 1);
     }
 
@@ -12236,9 +12225,7 @@ pub const Model = struct {
                 @as(u64, top_k) * hidden * @sizeOf(f32));
 
         try self.loadedRouterRowTopk(draft.layer);
-        std.debug.print("draft step: after moe_router\n", .{});
         try self.loadedSharedExpert(draft.layer, 1);
-        std.debug.print("draft step: after moe_shared\n", .{});
         try self.state.downloadRawAt(
             &self.state.moe_indices,
             std.mem.sliceAsBytes(self.moe_selected[0..top_k]),
@@ -12253,7 +12240,6 @@ pub const Model = struct {
             scratch.x_bf16.pointer,
             hidden,
         );
-        std.debug.print("draft step: before moe_loop\n", .{});
         const selected = self.moe_selected[0..top_k];
         const rows = self.state.combine_layout.rows(
             self.config.num_experts,
@@ -12266,7 +12252,7 @@ pub const Model = struct {
             @as(u64, intermediate) * @sizeOf(f32),
             @as(u64, intermediate) * @sizeOf(f32),
         );
-        for (selected, 0..) |expert_id, slot| {
+        for (selected) |expert_id| {
             if (expert_id >= draft.experts.len) return error.IdOutOfRange;
             const expert = &draft.experts[expert_id];
             expert.gate_proj.check();
@@ -12333,11 +12319,14 @@ pub const Model = struct {
                 hidden,
                 intermediate,
             );
+            // One token in this forward, so the token index is 0 whatever the
+            // router slot is: `productIndex` is `row * tokens + token`, and the
+            // row it names is the slot (or the expert id) in this layout.
             const at = self.state.combine_layout.productIndex(
                 0,
                 selected,
                 expert_id,
-                @intCast(slot),
+                0,
                 1,
                 hidden,
             );
@@ -12374,7 +12363,6 @@ pub const Model = struct {
             top_k,
             null,
         );
-        std.debug.print("draft step: after moe_combine\n", .{});
     }
 
     fn attentionBlockLoaded(
@@ -12449,7 +12437,6 @@ pub const Model = struct {
 
         var value_cast_folded = false;
         try self.projectQHeads(q_weight, tokens);
-        if (layer.index == draft_layer_index) std.debug.print("draft attn: after project_q\n", .{});
         // `k` and `v` are one launch on the decode step: same activation row,
         // same destination width, nothing ordering one against the other before
         // the norms read them (`launchGemvFp8PairF32x`, `launchGemvQ8PairF32x`).
@@ -12458,20 +12445,15 @@ pub const Model = struct {
         // carries the copy writes it in the pair launch and the cast below is
         // skipped. The fp16 KV cache rounds through another kernel with another
         // mantissa width, so that arm keeps its cast.
-        if (layer.index == draft_layer_index) std.debug.print(
-            "draft attn: k rows={d} cols={d} v rows={d} cols={d} kv_dim={d} attn_key={d} attn_value={d} rows_bf16={d} fp16={any}\n",
-            .{
-                k_weight.rows(),
-                k_weight.cols(),
-                v_weight.rows(),
-                v_weight.cols(),
-                kv_dim,
-                self.state.attn_key.bytes,
-                self.state.attn_value.bytes,
-                self.state.attn_value_rows.bytes,
-                self.attention.kv_fp16,
-            },
-        );
+        // **Only a Q8 pair folds the value's bf16 staging row.** That is the
+        // one pair kernel with a bf16 destination (`launchGemvQ8PairF32x`'s
+        // tail); an E4M3 pair refuses one and a BF16 pair - the draft module's
+        // k/v - takes the two `denseF32Row` calls and the cast below. The ask
+        // has to say which, or `denseF32RowPair` is handed a destination the
+        // form it takes does not write.
+        const pair_folds_value_cast = !self.attention.kv_fp16 and
+            std.meta.activeTag(k_weight) == .q8 and
+            std.meta.activeTag(v_weight) == .q8;
         if (tokens == 1 and k_weight.rows() == v_weight.rows()) {
             assert(k_weight.rows() == kv_dim);
             value_cast_folded = try self.denseF32RowPair(
@@ -12480,12 +12462,11 @@ pub const Model = struct {
                 &self.state.attn_key,
                 v_weight,
                 &self.state.attn_value,
-                if (self.attention.kv_fp16)
-                    null
+                if (pair_folds_value_cast)
+                    &self.state.attn_value_rows
                 else
-                    &self.state.attn_value_rows,
+                    null,
             );
-            if (layer.index == draft_layer_index) std.debug.print("draft attn: after kv pair\n", .{});
         } else {
             try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
             try self.projectRows(v_weight, tokens, &self.state.attn_value, kv_dim, 0);
@@ -12536,7 +12517,6 @@ pub const Model = struct {
             key_shape,
             config.rms_norm_eps,
         );
-        if (layer.index == draft_layer_index) std.debug.print("draft attn: after norm pair\n", .{});
         if (!key_cast_folded) {
             try self.castKvRows(
                 self.state.gdn_normed_f32.pointer,
@@ -12556,7 +12536,6 @@ pub const Model = struct {
             assert(tokens == 1 and !self.attention.kv_fp16);
         }
         try self.ropeAndCache(tokens, past, cache);
-        if (layer.index == draft_layer_index) std.debug.print("draft attn: after rope_cache\n", .{});
         // The indexer's projection is not in the converted set (its class is
         // `index_qk_proj`, and `dense_fp8`'s whitelist has no such tensor), so
         // an E4M3 tag here would mean the whitelist and the forward disagree:
@@ -12577,7 +12556,6 @@ pub const Model = struct {
         );
         self.cost_family.setPhase(.qsa_attention);
         try self.attend(tokens, past, cache);
-        if (layer.index == draft_layer_index) std.debug.print("draft attn: after attend\n", .{});
         self.cost_family.setPhase(.qsa_projections);
         try self.attentionOutputLoaded(tokens, out_weight, inject_record);
         const lap = timer.lap();
