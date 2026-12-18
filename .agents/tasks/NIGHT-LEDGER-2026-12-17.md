@@ -1250,3 +1250,15 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   KV/other precision, and the mirror-rounding hypothesis (hc8's T=66 cost may be the prefill
   bf16 mirror rounding — a free buy-back). Probe cheap (T=66 16-chunk), gate the winner at
   T=66 100-chunk; arms default off.
+
+## 23:20 (12-18) — operator: TP4 may be investigated now, shelved until we win on layer split; W12-TP4-INVEST dispatched (slot-16, `f47b4df5`)
+
+- Investigation only (no implementation, no exec.zig/state re-plan, defaults untouched): price
+  TP4 dense + EP4 experts for decode against the layer split — measured batched all-reduce anchor
+  5.2–6.0 µs/layer (0.25–0.29 ms/token; naive 0.8 ms), MoE dispatch/combine message sizes and
+  latency, bytes/card/token (6.76/4 = 1.7 GB → ~3.6 ms + comms → ~4–6 ms/token vs 19.94),
+  MTP marginal row under TP (4.92 → ~1.2 + comms), prefill all-reduce at 16k rows (~84 MB/layer
+  per collective) and its trade vs 6,000 t/s, placement/state (head split, GDN state, KV budget
+  7,620 B/token/rank), and the build phases (exec TP path, reduce-scatter I-030, EP dispatch/
+  combine I-097/I-105, `DenseMode.tensor_parallel` never exercised today).
+- Deliverable: `.agents/tasks/W12-TP4-INVEST-2026-12-18.md`.
