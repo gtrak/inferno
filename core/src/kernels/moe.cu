@@ -2530,11 +2530,24 @@ moe_dense_f32_gemm_row_staged(const float *__restrict__ a,
 //
 // Every column's chain is the one-row kernel's own: the same
 // `dense_row_accumulate` over the same bf16 words and the same f32 activation
-// in the same ascending `k`, one row at a time, and the same `acc * scale`
-// store. So a product is bit-identical to the one-row launch's for that row
-// (`moe.zig`'s `the row-batched one-row GEMM is bit-identical to one launch a
-// row`). `staged_rows_max` is the decode form's row bound (`INFERNO_MTP_K + 1`).
+// in the same ascending `k` for one row, and the same `acc * scale` store. So a
+// product is bit-identical to the one-row launch's for that row (`moe.zig`'s
+// `the row-batched one-row GEMM is bit-identical to one launch a row`).
+// `staged_rows_max` is the decode form's row bound (`INFERNO_MTP_K + 1`).
+//
+// **One thread a (column, row), not one thread a column.** The staged tile's
+// accumulate phase is a 2,560-long dependent FFMA chain: with a thread a column
+// walking `rows` chains the launch is chain-bound and the wall grows with the
+// rows it was meant to amortise (rank 0's fourteen layers: 0.223 ms at two
+// rows against 0.366 at four), while the block's other 120 threads wait for it.
+// The block has `staged_columns * staged_rows_max` = 40 threads that can each
+// walk one chain instead, which costs nothing: the chains are independent, they
+// read the same staged tile and activation rows, and each one is the identical
+// chain in the identical order.
 constexpr int staged_rows_max = 5;
+
+static_assert(staged_columns * staged_rows_max <= staged_threads,
+              "a (column, row) thread each: one thread pulls one chain");
 
 __device__ __forceinline__ void dense_row_issue_stage_rows(
     __nv_bfloat16 tile[staged_stages][staged_columns][staged_row],
@@ -2575,11 +2588,15 @@ moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
     const int tid = static_cast<int>(threadIdx.x);
     const int first_column = static_cast<int>(blockIdx.x) * staged_columns;
     const int chunks = (k_cols + staged_chunk - 1) / staged_chunk;
-    float acc[staged_rows_max];
-    #pragma unroll
-    for (int row = 0; row < staged_rows_max; ++row) {
-        acc[row] = 0.0f;
-    }
+    // This thread's (column, row) pair: `staged_columns` columns a block, one
+    // thread each, then the next block of `staged_columns` threads the next
+    // row. `active` is the whole of the guard both the accumulate and the
+    // store use, so a thread past `rows` or past `n_cols` writes nothing.
+    const int lane_column = tid % staged_columns;
+    const int lane_row = tid / staged_columns;
+    const int column = first_column + lane_column;
+    const bool active = lane_row < rows && column < n_cols;
+    float acc = 0.0f;
 
     if (chunks > 0) {
         dense_row_issue_stage_rows(tile, activation, a, b, rows, 0, 0,
@@ -2596,37 +2613,28 @@ moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
             cp_async_wait<0>();
         }
         __syncthreads();
-        if (tid < staged_columns && first_column + tid < n_cols) {
-            const __nv_bfloat16 *source = tile[stage][tid];
+        if (active) {
+            const __nv_bfloat16 *source = tile[stage][lane_column];
+            const float *values = activation[stage][lane_row];
             const int remaining = k_cols - chunk * staged_chunk;
             const int last = remaining < staged_chunk ? remaining : staged_chunk;
-            #pragma unroll
-            for (int row = 0; row < staged_rows_max; ++row) {
-                if (row < rows) {
-                    const float *values = activation[stage][row];
-                    float value = acc[row];
-                    int j = 0;
-                    #pragma unroll 8
-                    for (; j + 8 <= last; j += 8) {
-                        const uint4 packed =
-                            *reinterpret_cast<const uint4 *>(source + j);
-                        value = dense_row_accumulate(value, packed, values + j);
-                    }
-                    for (; j < last; ++j) {
-                        value += values[j] * bf16_to_f32(source[j]);
-                    }
-                    acc[row] = value;
-                }
+            float value = acc;
+            int j = 0;
+            #pragma unroll 8
+            for (; j + 8 <= last; j += 8) {
+                const uint4 packed = *reinterpret_cast<const uint4 *>(source + j);
+                value = dense_row_accumulate(value, packed, values + j);
             }
+            for (; j < last; ++j) {
+                value += values[j] * bf16_to_f32(source[j]);
+            }
+            acc = value;
         }
         __syncthreads();
     }
 
-    const int column = first_column + tid;
-    if (tid < staged_columns && column < n_cols) {
-        for (int row = 0; row < rows; ++row) {
-            c[static_cast<int64_t>(row) * n_cols + column] = acc[row] * scale;
-        }
+    if (active) {
+        c[static_cast<int64_t>(lane_row) * n_cols + column] = acc * scale;
     }
 }
 

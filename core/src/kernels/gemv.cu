@@ -1037,17 +1037,26 @@ gemv_nvfp4_f32_split_grouped_gate_up(
 //
 // `gemv_group_rows_tile` activation rows are held in shared memory at once, one
 // `(k / 32) * 36`-float stage each; a group with more rows than the tile loops
-// over its rows a tile at a time. The tile is 2 because an expert at the verify
-// shapes serves one or two rows in the large majority (U(2) = 17 of 20 pairs),
-// and 2 x 11.5 KB keeps two blocks resident on the card's 100 KB of shared
-// memory (rule 37's `smem x 2 <= 102,400 B`).
+// over its rows a tile at a time. **A loop is a second read of the whole weight
+// slab**, so the tile is the widest one a group can need: an expert serving
+// three or four of a four-row verify's pairs read its 1.84 MB of gate/up (and
+// its 0.92 MB of down) twice at tile 2. The dispatch is by the group's own row
+// count, so a group of one or two rows stages and accumulates exactly the rows
+// it has - a wider tile never spends its arithmetic on a group that cannot fill
+// it, which is what the tile-2 bound was protecting.
+//
+// **The bound is still rule 37's**: the gate/up stage is `k = hidden = 2560`,
+// so one row is 80 * 36 floats = 11,520 B and four is 46,080 B; `smem x 2` is
+// 92,160 B against the card's 100 KB (`102,400 B`), and the kernel's registers
+// stay under the 128 that two 256-thread blocks a multiprocessor need. The down
+// projection's stage is a quarter of that (`k = moe_intermediate = 640`).
 //
 // The arithmetic does not move: `gemv_nvfp4_f32_rows_block_gate_up_rows_at` runs
 // `gemv_nvfp4_f32_rows_block_gate_up`'s unit loop, scale pair, four e2m1 dots
 // and two `fmaf`s per row in the same ascending order, so every word is the
 // per-row launch's word (`the row-batched grouped nvfp4 gemv is bit-identical
 // to one launch per expert and row`).
-static constexpr int gemv_group_rows_tile = 2;
+static constexpr int gemv_group_rows_tile = 4;
 
 // One group of the row-batched **fused gate/up** grouped decode GEMV: one
 // expert's gate and up matrices, the row list of the pairs routed to it, and
@@ -1221,6 +1230,8 @@ gemv_nvfp4_f32_split_grouped_gate_up_rows(
     const GemvF32GroupPairRows group = groups[static_cast<int>(blockIdx.y)];
     if (group.m <= 1) {
         gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(group, x, y, stage, n, k);
+    } else if (group.m <= 2) {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<2>(group, x, y, stage, n, k);
     } else {
         gemv_nvfp4_f32_grouped_gate_up_rows_body<gemv_group_rows_tile>(
             group, x, y, stage, n, k);
@@ -1333,6 +1344,8 @@ gemv_nvfp4_f32_split_grouped_rows(
     const GemvF32GroupRows group = groups[static_cast<int>(blockIdx.y)];
     if (group.m <= 1) {
         gemv_nvfp4_f32_grouped_rows_body<1>(group, x, y, stage, n, k);
+    } else if (group.m <= 2) {
+        gemv_nvfp4_f32_grouped_rows_body<2>(group, x, y, stage, n, k);
     } else {
         gemv_nvfp4_f32_grouped_rows_body<gemv_group_rows_tile>(
             group, x, y, stage, n, k);
