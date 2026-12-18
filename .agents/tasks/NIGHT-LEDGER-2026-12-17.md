@@ -971,3 +971,20 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   dependency chain) and arithmetic (0.091 ms); one unexplained observation: `audit-stage2` ran
   +11 % on the two staged families (possible shared-memory carveout interaction) — a risk for
   anyone re-landing per-block dynamic shared memory in this family.
+
+## 12:45 (12-18) — W8-ROW2 merged (`fd01f80`, `ec7939d`+`a80c0bd`+`7d74a9a`+`2bd2a7c`+`8e30cd2`+`ee4daf9`): verify walls 2..5 rows **27.10/33.06/38.09/43.45 ms**; marginal row 8.41 → **5.45 ms**
+
+- Built the four named items + the approved extension: GDN prologue + reg-state rows (`ec7939d`);
+  shared-expert pair/rows launches, router rows GEMV, head band-shared kernel (`a80c0bd`); GDN
+  projections band-share (`7d74a9a`); qsplit band-share (`2bd2a7c`); hyper five-row tile
+  (`8e30cd2`).
+- Result: verify walls 2..5 rows 28.89/36.91/43.16/54.12 → **27.10/33.06/38.09/43.45 ms**;
+  marginal verify row **8.41 → 5.45 ms**; rank-0 device for a 4-row verify 14.11 → 11.32 ms;
+  launches 627 → 424; k=0 decode 19.84–19.87 ms/token (main 19.935). The ≤ ~4 ms target is not
+  met: the routed experts' 0.93 GB extra slabs at one card's 427 GB/s is **2.2 ms/row** of the
+  remaining 5.45, hyper occupancy + the recurrent state's sequential compute add ~1.3.
+- Bit-identity vs the per-row form for every kernel (0 differing words/bits); `mtp_verify` k=3
+  bands+digests on pass after each commit; k=0 digest `0fbd2d6b82aea526` ×2, 64-step ids.
+- Merged into main, rebuilt; re-gated on merged tree: digest ×2, `mtp_verify` k=3 pass (53.3 s),
+  decode arm 1,283.419 ms = 20.053 ms/token (p10 1,279.2 / p90 1,284.5; ~0.6 % above the
+  19.935 recorded before the SRV-3/W8 merges — within drift, MTP-2 measuring beside).
