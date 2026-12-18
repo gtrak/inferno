@@ -329,17 +329,9 @@ pub fn hostGapRequested() error{HostGapInvalid}!bool {
 pub const mtp_k_max: u32 = 4;
 
 /// `INFERNO_MTP_K`: the number of drafts a round carries. Unset or `0` is off.
-/// A malformed or out-of-range value is a refusal, never a silent default: a
-/// verify path that quietly ran the prefill form reads like the decode form
-/// until the ids disagree.
-pub fn mtpKRequested() error{MtpKInvalid}!u32 {
-    const text = std.posix.getenv("INFERNO_MTP_K") orelse return 0;
-    if (text.len == 0) return error.MtpKInvalid;
-    const parsed = std.fmt.parseInt(u32, text, 10) catch
-        return error.MtpKInvalid;
-    if (parsed > mtp_k_max) return error.MtpKInvalid;
-    return parsed;
-}
+/// One spelling of the switch, in `mem/placement.zig`, because the plan places
+/// the draft module and its state on the same reading of it (`placement.mtpEnabled`).
+pub const mtpKRequested = placement.mtpKRequested;
 
 /// The row bound of the decode form for `k` drafts: `k + 1`, or 1 when
 /// speculation is off.
@@ -2599,6 +2591,11 @@ pub const Model = struct {
             scope,
             hop_depth,
             .{ .buffer = state_region },
+            // The draft module's state is the last stage's, and only when a
+            // depth was asked for: the plan reserved it under the same rule
+            // (`placement.rankHoldsDraft` at `INFERNO_MTP_K`'s reading).
+            (try placement.mtpEnabled()) and
+                stageIsLast(scope, config.num_hidden_layers),
         );
         errdefer self.state.deinit();
         self.glue_kernels = try glue.Kernels.load();

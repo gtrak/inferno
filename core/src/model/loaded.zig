@@ -3489,6 +3489,7 @@ pub const Model = struct {
             &self.plan.loaded.manifest,
             self.rank,
             shards.mode,
+            shards.mtp,
             binder.sink(),
         );
         if (binder.next != extents.len) {
@@ -14506,83 +14507,103 @@ test "the state grid holds at every context, not at two endpoints" {
         const layout: state_module.CombineLayout =
             placement.CombineLayout.forMode(mode);
         var last_bound: u32 = 0;
-        for (grid_contexts) |tokens| {
-            // **The chunk comes from the placement, at a stated free-VRAM
-            // figure**, because it is derived from the card's own free bytes at
-            // load and a device-free sizing test must not depend on what this
-            // machine happens to have free. One card's worth here, with the
-            // shipped FP8 fixed set and the policy's hot preference, is the
-            // same arithmetic the load runs.
-            const record = placement.placeMeasured(.{
-                .vram_bytes = 16_660_430_848,
-                .fixed_bytes = placement.fixedWeightBytesPerRank(),
-                .slab_bytes = placement.expertSlabBytes(),
-                .slab_count = placement.experts_per_rank,
-                .context_tokens = tokens,
-                .layout = layout,
-                .preferred_hot_slab_count = placement.hot_slab_preferred,
-            }) catch |err| {
-                std.debug.print(
-                    "state grid: {s} context {d}: {s}\n",
-                    .{ mode.label(), tokens, @errorName(err) },
-                );
-                return err;
-            };
-            const bound = record.chunk_tokens;
-            std.debug.print("GRID {s} ctx {d} chunk {d} reserved {d}\n", .{ mode.label(), tokens, bound, placement.kvBytesPerRank(tokens) + record.state_bytes });
-            try std.testing.expect(bound >= 1);
-            try std.testing.expect(bound <= placement.chunk_tokens_max());
-            last_bound = bound;
-            const reserved = placement.kvBytesPerRank(tokens) +
-                record.state_bytes;
-            // A reservation is a whole number of pages or the arena cannot be
-            // asked for it (`DeviceBuffer.allocate`'s own assertion).
-            if (reserved % placement.page_bytes != 0) {
-                std.debug.print(
-                    "state grid: {s} context {d} reserves {d} B, {d} B past a " ++
-                        "whole page: the terms are not each rounded\n",
-                    .{
-                        mode.label(),
-                        tokens,
-                        reserved,
-                        reserved % placement.page_bytes,
-                    },
-                );
-                return error.NotWholePages;
-            } else {
-                assert(reserved % placement.page_bytes == 0);
+        // Both readings of `INFERNO_MTP_K`: off is the plan that shipped, and on
+        // adds the draft module's KV beside the target's KV and its indexer
+        // inside the state term (I-058 scope item 2). The carve equality is
+        // asserted for both, at both contexts.
+        for ([_]bool{ false, true }) |mtp| {
+            for (grid_contexts) |tokens| {
+                // **The chunk comes from the placement, at a stated free-VRAM
+                // figure**, because it is derived from the card's own free bytes at
+                // load and a device-free sizing test must not depend on what this
+                // machine happens to have free. One card's worth here, with the
+                // shipped FP8 fixed set and the policy's hot preference, is the
+                // same arithmetic the load runs.
+                const record = placement.placeMeasured(.{
+                    .vram_bytes = 16_660_430_848,
+                    .fixed_bytes = placement.fixedWeightBytesPerRank(),
+                    .slab_bytes = placement.expertSlabBytes(),
+                    .slab_count = placement.experts_per_rank,
+                    .context_tokens = tokens,
+                    .layout = layout,
+                    .preferred_hot_slab_count = placement.hot_slab_preferred,
+                    .mtp = mtp,
+                }) catch |err| {
+                    std.debug.print(
+                        "state grid: {s} context {d}: {s}\n",
+                        .{ mode.label(), tokens, @errorName(err) },
+                    );
+                    return err;
+                };
+                const bound = record.chunk_tokens;
+                const reserved = placement.kvBytesPerRankFor(
+                    tokens,
+                    placement.whole_range,
+                    mtp,
+                ) + record.state_bytes;
+                try std.testing.expect(bound >= 1);
+                try std.testing.expect(bound <= placement.chunk_tokens_max());
+                last_bound = bound;
+                if (mtp) {
+                    try std.testing.expectEqual(
+                        placement.mtpStateBytes(tokens),
+                        record.mtp_state_bytes,
+                    );
+                } else {
+                    try std.testing.expectEqual(@as(u64, 0), record.mtp_state_bytes);
+                }
+                // A reservation is a whole number of pages or the arena cannot be
+                // asked for it (`DeviceBuffer.allocate`'s own assertion).
+                if (reserved % placement.page_bytes != 0) {
+                    std.debug.print(
+                        "state grid: {s} context {d} reserves {d} B, {d} B past a " ++
+                            "whole page: the terms are not each rounded\n",
+                        .{
+                            mode.label(),
+                            tokens,
+                            reserved,
+                            reserved % placement.page_bytes,
+                        },
+                    );
+                    return error.NotWholePages;
+                } else {
+                    assert(reserved % placement.page_bytes == 0);
+                }
+                const region = try cuda_context.DeviceBuffer.allocate(reserved);
+                defer cuda_context.DeviceBuffer.free(&region);
+                var built = state_module.State.initScoped(
+                    allocator,
+                    &queue,
+                    config,
+                    plan,
+                    tokens,
+                    record.micro_batch_tokens,
+                    bound,
+                    layout,
+                    .{ .set = placement.layerSetOf(placement.whole_range) },
+                    // One slot: this grid is the deployment's own reservation, and
+                    // the hop ring is a layer split's (its own test covers it).
+                    record.hop_depth,
+                    .{ .buffer = region },
+                    mtp,
+                ) catch |err| {
+                    std.debug.print(
+                        "state grid: {s} context {d} does not fit its own {d} B " ++
+                            "reservation: {s}\n",
+                        .{ mode.label(), tokens, reserved, @errorName(err) },
+                    );
+                    return err;
+                };
+                const carved = built.carve.?;
+                // Not an over-reservation either: the carve spends the reservation
+                // it was given, to the byte, or the plan is holding VRAM nothing
+                // uses.
+                try std.testing.expectEqual(reserved, carved.cursor);
+                try std.testing.expectEqual(tokens, built.arena_length);
+                // The draft's cache is carved exactly when the plan paid for it.
+                try std.testing.expectEqual(mtp, built.draft != null);
+                built.deinit();
             }
-            const region = try cuda_context.DeviceBuffer.allocate(reserved);
-            defer cuda_context.DeviceBuffer.free(&region);
-            var built = state_module.State.initScoped(
-                allocator,
-                &queue,
-                config,
-                plan,
-                tokens,
-                record.micro_batch_tokens,
-                bound,
-                layout,
-                .{ .set = placement.layerSetOf(placement.whole_range) },
-                // One slot: this grid is the deployment's own reservation, and
-                // the hop ring is a layer split's (its own test covers it).
-                record.hop_depth,
-                .{ .buffer = region },
-            ) catch |err| {
-                std.debug.print(
-                    "state grid: {s} context {d} does not fit its own {d} B " ++
-                        "reservation: {s}\n",
-                    .{ mode.label(), tokens, reserved, @errorName(err) },
-                );
-                return err;
-            };
-            const carved = built.carve.?;
-            // Not an over-reservation either: the carve spends the reservation
-            // it was given, to the byte, or the plan is holding VRAM nothing
-            // uses.
-            try std.testing.expectEqual(reserved, carved.cursor);
-            try std.testing.expectEqual(tokens, built.arena_length);
-            built.deinit();
         }
         std.debug.print(
             "state grid: {s}, {d} contexts, {d}..{d} tokens, {d} tokens of " ++

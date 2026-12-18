@@ -620,6 +620,12 @@ pub const State = struct {
     /// Per-layer caches, one entry per hidden layer.
     layers: [fixtures.layers_max]LayerCache = undefined,
     layer_count: u32 = 0,
+    /// The speculative-decoding (MTP) module's own cache, on the rank that
+    /// holds the module (`placement.rankHoldsDraft`): one indexed-attention
+    /// layer's K/V and indexer tables, because the draft layer is a clone of a
+    /// main indexed layer and keeps its own `[0, p)` positions. Null when
+    /// `INFERNO_MTP_K` is off, or on a rank that does not hold the module.
+    draft: ?AttentionCache = null,
     /// Tokens written to the caches so far.
     length: u32 = 0,
     /// Complete pooled indexer blocks so far.
@@ -651,6 +657,7 @@ pub const State = struct {
             scope,
             1,
             null,
+            false,
         );
     }
 
@@ -677,6 +684,7 @@ pub const State = struct {
         scope: Scope,
         hop_depth: u32,
         carve: ?Carve,
+        mtp: bool,
     ) !State {
         assert(config.num_hidden_layers > 0);
         assert(plan.layer_count == config.num_hidden_layers);
@@ -716,14 +724,20 @@ pub const State = struct {
             // on the region itself, because a reservation that lies about its
             // size has now failed three times as an allocation error at the far
             // end (state, workspace, kernel modules).
+            // `mtp` here is the caller's statement that this rank holds the
+            // draft module's state; the reservation it is checked against was
+            // sized by the same flag (`weights/shard.zig`'s `planRank`), so the
+            // draft's KV and indexer are terms of this equality and not a
+            // constant folded into one.
             assert(reserved.buffer.bytes ==
-                placement.kvBytesPerRankFor(context_tokens, range) +
+                placement.kvBytesPerRankFor(context_tokens, range, mtp) +
                     placement.stateBytesPerRankFor(
                         context_tokens,
                         combine_layout,
                         token_bound,
                         range,
                         hop_depth,
+                        mtp,
                     ));
             // One spelling of the per-layer sizes: the config's shapes and the
             // plan's constants must be the same arithmetic for both kinds.
@@ -753,6 +767,7 @@ pub const State = struct {
         };
         var state = State{
             .allocator = allocator,
+            .draft = null,
             .stream_handle = queue,
             .config = config,
             .plan = plan,
@@ -851,6 +866,11 @@ pub const State = struct {
         try state.allocateHopRing();
         try state.allocateRope();
         try state.allocateLayers();
+        if (mtp) {
+            try state.allocateDraft();
+        } else {
+            assert(state.draft == null);
+        }
         // A fresh state is a start-of-sequence state, which includes the
         // combine's slot pattern: `reset` restores the same thing after it
         // zeroes the buffers.
@@ -921,7 +941,11 @@ pub const State = struct {
                     carved.cursor,
                 },
             );
-            assert(carved.cursor == layers +
+            const draft_bytes: u64 = if (mtp)
+                placement.mtpStateBytes(context_tokens)
+            else
+                0;
+            assert(carved.cursor == layers + draft_bytes +
                 placement.ropeStateBytes(context_tokens) +
                 state.forward.total +
                 placement.hopRingBytes(combine_layout, token_bound, hop_depth));
@@ -1417,6 +1441,27 @@ pub const State = struct {
         assert(self.scope.count() > 0);
 
         return self.scope.contains(index);
+    }
+
+    /// Allocates the draft module's own cache: K and V (two allocations) and
+    /// the indexer's key and pooled-key tables, sized exactly as one indexed
+    /// attention layer's (`placement.mtpKvBytes` + `placement.mtpIndexerBytes`).
+    fn allocateDraft(self: *State) !void {
+        assert(self.draft == null);
+        assert(self.arena_length > 0);
+        const arena: u64 = self.arena_length;
+        self.draft = .{
+            .key = try self.push("mtp.key", attentionKeyBytes(self.config, arena)),
+            .value = try self.push("mtp.value", attentionKeyBytes(self.config, arena)),
+            .index_keys = try self.push(
+                "mtp.index_keys",
+                indexerKeyBytes(self.config, arena),
+            ),
+            .index_pooled = try self.push(
+                "mtp.index_pooled",
+                indexerPooledBytes(self.config, arena),
+            ),
+        };
     }
 
     /// Allocates the cache set of layer `index`.
