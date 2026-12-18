@@ -1021,6 +1021,324 @@ gemv_nvfp4_f32_split_grouped_gate_up(
     }
 }
 
+// ---------------------------------------------------------------------------
+// The **row-batched grouped** decode GEMV: the `k + 1`-row verify form of the
+// two grouped kernels above.
+//
+// The routed decode path uses the grouped kernels above at one token because a
+// per-(layer, expert, projection) launch is a 20-40 block grid that cannot fill
+// the card; at `k + 1` rows it used `gemv_nvfp4_f32_split_rows` once per expert
+// per projection, which put 16.5 experts x 3 launches x 48 layers back on the
+// host (2,409 launches in a two-row forward) and measured 8.04 ms of device
+// time against the one-row step's 1.06 ms. These two kernels are the same two
+// grids with an **m-row** group: each group is still one expert's matrix, and
+// its rows are the pairs routed to it, so the weight stream is read once per
+// expert instead of once per row and the whole layer is two launches.
+//
+// `gemv_group_rows_tile` activation rows are held in shared memory at once, one
+// `(k / 32) * 36`-float stage each; a group with more rows than the tile loops
+// over its rows a tile at a time. The tile is 2 because an expert at the verify
+// shapes serves one or two rows in the large majority (U(2) = 17 of 20 pairs),
+// and 2 x 11.5 KB keeps two blocks resident on the card's 100 KB of shared
+// memory (rule 37's `smem x 2 <= 102,400 B`).
+//
+// The arithmetic does not move: `gemv_nvfp4_f32_rows_block_gate_up_rows_at` runs
+// `gemv_nvfp4_f32_rows_block_gate_up`'s unit loop, scale pair, four e2m1 dots
+// and two `fmaf`s per row in the same ascending order, so every word is the
+// per-row launch's word (`the row-batched grouped nvfp4 gemv is bit-identical
+// to one launch per expert and row`).
+static constexpr int gemv_group_rows_tile = 2;
+
+// One group of the row-batched **fused gate/up** grouped decode GEMV: one
+// expert's gate and up matrices, the row list of the pairs routed to it, and
+// the first `act` row it writes.
+//
+// `x_rows` is the group's span of the layer's route-pair table (token rows in
+// `stream_in`, in token order); row `b`'s gate/up product, its `silu(gate) * up`
+// and its destination `act` row are all that pair's. The record is 56 bytes and
+// `gemv.zig`'s `F32GroupPairRows` static-asserts the same layout.
+struct GemvF32GroupPairRows {
+    const uint8_t *w_packed_gate;
+    const uint8_t *w_scales_gate;
+    const uint8_t *w_packed_up;
+    const uint8_t *w_scales_up;
+    const int *x_rows;
+    float gate_scale_2;
+    float up_scale_2;
+    int act_first;
+    int m;
+};
+
+static_assert(sizeof(GemvF32GroupPairRows) == 56,
+              "the row-batched grouped fused GEMV's record is 56 bytes");
+
+// One group of the row-batched grouped decode GEMV: one expert's projection,
+// the `m` destination rows of its pairs, and the first `act` row it reads.
+//
+// The activation rows are **contiguous** (`x_first + b`): the gate/up launch
+// wrote this group's `act` rows back to back, so the down launch names the
+// block, not a list. The destinations are the layer's `moe_expert_out` rows and
+// are a scatter, so they come from the route-pair table's second half.
+struct GemvF32GroupRows {
+    const uint8_t *w_packed;
+    const uint8_t *w_scales;
+    const int *y_rows;
+    float scale_2;
+    int x_first;
+    int m;
+    int pad;
+};
+
+static_assert(sizeof(GemvF32GroupRows) == 40,
+              "the row-batched grouped GEMV's record is 40 bytes");
+
+// One row block of the row-batched **fused gate/up** grouped GEMV: `kRows`
+// activation rows of one expert share the weight stream.
+//
+// `stage` is `kRows` stages of `row_stride` floats; `row_base` is the group row
+// the first stage holds and `m` the group's row count, so a slot past the last
+// valid row is staged with the last valid row and simply not written.
+template <int kWarps, int kRows>
+__device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up_rows_at(
+    const uint8_t *__restrict__ gate_packed,
+    const uint8_t *__restrict__ gate_scales, float gate_scale_2,
+    const uint8_t *__restrict__ up_packed,
+    const uint8_t *__restrict__ up_scales, float up_scale_2,
+    const float *__restrict__ stage, int row_stride, int row_base,
+    int act_first, int m,
+    float *__restrict__ y, int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const size_t packed_row = static_cast<size_t>(slot.row) *
+                              static_cast<size_t>(k / 2);
+    const size_t scale_row = static_cast<size_t>(slot.row) *
+                             static_cast<size_t>(k / nvfp4_scale_elems);
+    const uint8_t *gate_row = gate_packed + packed_row;
+    const uint8_t *gate_scale_row = gate_scales + scale_row;
+    const uint8_t *up_row = up_packed + packed_row;
+    const uint8_t *up_scale_row = up_scales + scale_row;
+    const int units = k / 32;
+    float gate_acc[kRows];
+    float up_acc[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        gate_acc[b] = 0.0f;
+        up_acc[b] = 0.0f;
+    }
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 gate_block = *reinterpret_cast<const uint4 *>(gate_row + unit * 16);
+        const uint4 up_block = *reinterpret_cast<const uint4 *>(up_row + unit * 16);
+        const uint16_t gate_pair =
+            *reinterpret_cast<const uint16_t *>(gate_scale_row + unit * 2);
+        const uint16_t up_pair =
+            *reinterpret_cast<const uint16_t *>(up_scale_row + unit * 2);
+        const float gate_lo = e4m3_value(gate_pair & 0xffu) * gate_scale_2;
+        const float gate_hi = e4m3_value(gate_pair >> 8) * gate_scale_2;
+        const float up_lo = e4m3_value(up_pair & 0xffu) * up_scale_2;
+        const float up_hi = e4m3_value(up_pair >> 8) * up_scale_2;
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const float *column = stage +
+                                  static_cast<size_t>(b) *
+                                      static_cast<size_t>(row_stride) +
+                                  unit * nvfp4_stage_stride;
+            const float gate_low_sum = dot_e2m1_8_hw(gate_block.x, column) +
+                                       dot_e2m1_8_hw(gate_block.y, column + 8);
+            const float gate_high_sum = dot_e2m1_8_hw(gate_block.z, column + 16) +
+                                        dot_e2m1_8_hw(gate_block.w, column + 24);
+            const float up_low_sum = dot_e2m1_8_hw(up_block.x, column) +
+                                     dot_e2m1_8_hw(up_block.y, column + 8);
+            const float up_high_sum = dot_e2m1_8_hw(up_block.z, column + 16) +
+                                      dot_e2m1_8_hw(up_block.w, column + 24);
+            gate_acc[b] = fmaf(gate_low_sum, gate_lo, gate_acc[b]);
+            gate_acc[b] = fmaf(gate_high_sum, gate_hi, gate_acc[b]);
+            up_acc[b] = fmaf(up_low_sum, up_lo, up_acc[b]);
+            up_acc[b] = fmaf(up_high_sum, up_hi, up_acc[b]);
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const float gate_total = reduce_row_group(gate_acc[b], slot.group_mask);
+        const float up_total = reduce_row_group(up_acc[b], slot.group_mask);
+        if (slot.chunk_lane == 0 && row_base + b < m) {
+            y[static_cast<size_t>(act_first + row_base + b) *
+                  static_cast<size_t>(n) +
+              slot.row] = silu_gate_up(gate_total) * up_total;
+        }
+    }
+}
+
+// Stages `kRows` of a group's activation rows and runs every row block of the
+// group's matrix over them. A group past the tile loops a tile at a time.
+template <int kRows>
+__device__ __forceinline__ void gemv_nvfp4_f32_grouped_gate_up_rows_body(
+    const GemvF32GroupPairRows &group,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    float *stage,
+    int n, int k) {
+    const int units = k / 32;
+    const int row_stride = units * nvfp4_stage_stride;
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int base = 0; base < group.m; base += kRows) {
+        const int remaining = group.m - base;
+        const int rows_here = (remaining < kRows) ? remaining : kRows;
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const int seq = base + ((b < rows_here) ? b : (rows_here - 1));
+            const int source = group.x_rows[seq];
+            stage_nvfp4_activation(
+                x + static_cast<size_t>(source) * static_cast<size_t>(k),
+                stage + static_cast<size_t>(b) * static_cast<size_t>(row_stride),
+                k);
+        }
+        __syncthreads();
+        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+             block += stride) {
+            gemv_nvfp4_f32_rows_block_gate_up_rows_at<gemv_warps_per_block, kRows>(
+                group.w_packed_gate, group.w_scales_gate, group.gate_scale_2,
+                group.w_packed_up, group.w_scales_up, group.up_scale_2,
+                stage, row_stride, base, group.act_first, group.m, y, n, k,
+                block);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32_split_grouped_gate_up_rows(
+    const GemvF32GroupPairRows *__restrict__ groups,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
+    extern __shared__ __align__(16) float stage[];
+    const GemvF32GroupPairRows group = groups[static_cast<int>(blockIdx.y)];
+    if (group.m <= 1) {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<1>(group, x, y, stage, n, k);
+    } else {
+        gemv_nvfp4_f32_grouped_gate_up_rows_body<gemv_group_rows_tile>(
+            group, x, y, stage, n, k);
+    }
+}
+
+// One row block of the row-batched grouped decode GEMV: `kRows` activation rows
+// of one expert share the weight stream, and each lands in its own destination
+// row from `y_rows`.
+template <int kWarps, int kRows>
+__device__ __forceinline__ void gemv_nvfp4_f32_rows_block_rows_at(
+    const uint8_t *__restrict__ w_packed,
+    const uint8_t *__restrict__ w_scales,
+    float w_scale_2,
+    const float *__restrict__ stage, int row_stride, int row_base, int m,
+    const int *__restrict__ y_rows,
+    float *__restrict__ y, int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
+    if (slot.row >= n) {
+        return;
+    }
+
+    const uint8_t *w_row = w_packed + static_cast<size_t>(slot.row) *
+                                        static_cast<size_t>(k / 2);
+    const uint8_t *s_row = w_scales + static_cast<size_t>(slot.row) *
+                                        static_cast<size_t>(k / nvfp4_scale_elems);
+    const int units = k / 32;
+    float acc[kRows];
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        acc[b] = 0.0f;
+    }
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        const uint16_t scale_pair =
+            *reinterpret_cast<const uint16_t *>(s_row + unit * 2);
+        const float scale_lo = e4m3_value(scale_pair & 0xffu) * w_scale_2;
+        const float scale_hi = e4m3_value(scale_pair >> 8) * w_scale_2;
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const float *column = stage +
+                                  static_cast<size_t>(b) *
+                                      static_cast<size_t>(row_stride) +
+                                  unit * nvfp4_stage_stride;
+            const float lo = dot_e2m1_8_hw(packed.x, column) +
+                             dot_e2m1_8_hw(packed.y, column + 8);
+            const float hi = dot_e2m1_8_hw(packed.z, column + 16) +
+                             dot_e2m1_8_hw(packed.w, column + 24);
+            acc[b] = fmaf(lo, scale_lo, acc[b]);
+            acc[b] = fmaf(hi, scale_hi, acc[b]);
+        }
+    }
+
+#pragma unroll
+    for (int b = 0; b < kRows; ++b) {
+        const float total = reduce_row_group(acc[b], slot.group_mask);
+        if (slot.chunk_lane == 0 && row_base + b < m) {
+            y[static_cast<size_t>(y_rows[row_base + b]) *
+                  static_cast<size_t>(n) +
+              slot.row] = total;
+        }
+    }
+}
+
+// Stages `kRows` of a group's contiguous `act` rows and runs every row block of
+// the group's matrix over them.
+template <int kRows>
+__device__ __forceinline__ void gemv_nvfp4_f32_grouped_rows_body(
+    const GemvF32GroupRows &group,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    float *stage,
+    int n, int k) {
+    const int units = k / 32;
+    const int row_stride = units * nvfp4_stage_stride;
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int base = 0; base < group.m; base += kRows) {
+        const int remaining = group.m - base;
+        const int rows_here = (remaining < kRows) ? remaining : kRows;
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const int seq = base + ((b < rows_here) ? b : (rows_here - 1));
+            stage_nvfp4_activation(
+                x + static_cast<size_t>(group.x_first + seq) *
+                        static_cast<size_t>(k),
+                stage + static_cast<size_t>(b) * static_cast<size_t>(row_stride),
+                k);
+        }
+        __syncthreads();
+        for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+             block += stride) {
+            gemv_nvfp4_f32_rows_block_rows_at<gemv_warps_per_block, kRows>(
+                group.w_packed, group.w_scales, group.scale_2,
+                stage, row_stride, base, group.m, group.y_rows, y, n, k,
+                block);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_nvfp4_f32_split_grouped_rows(
+    const GemvF32GroupRows *__restrict__ groups,
+    const float *__restrict__ x,
+    float *__restrict__ y,
+    int n, int k) {
+    extern __shared__ __align__(16) float stage[];
+    const GemvF32GroupRows group = groups[static_cast<int>(blockIdx.y)];
+    if (group.m <= 1) {
+        gemv_nvfp4_f32_grouped_rows_body<1>(group, x, y, stage, n, k);
+    } else {
+        gemv_nvfp4_f32_grouped_rows_body<gemv_group_rows_tile>(
+            group, x, y, stage, n, k);
+    }
+}
+
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and
 // requantised dense layout): `y[n] = sum_k x[k] * w[n, k] * scale_inv[...]`.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)

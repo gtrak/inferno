@@ -7711,6 +7711,18 @@ pub const Model = struct {
                         plan,
                         top_k,
                     );
+                } else if (self.decodeForm(tokens)) {
+                    // A `k + 1`-row verify: the same grouped grid, each expert
+                    // over every row routed to it, the weight read once per
+                    // expert.
+                    try self.routedExpertSlabGroupedRows(
+                        provider,
+                        layer.index,
+                        batch,
+                        plan,
+                        tokens,
+                        top_k,
+                    );
                 } else for (batch) |expert| {
                     try self.routedExpertSlabRows(provider, layer.index, expert, plan, tokens);
                 }
@@ -7753,6 +7765,38 @@ pub const Model = struct {
         assert(@intFromPtr(base) % @sizeOf(u64) == 0);
 
         const records: [*]gemv.F32GroupPair = @ptrCast(@alignCast(base));
+        return records[0..count];
+    }
+
+    /// `count` `F32GroupPairRows` records over one pinned table region - the
+    /// row-batched fused gate/up table, with the same alignment claim
+    /// `groupRecords` makes: the region starts on a multiple of the 64-byte
+    /// record.
+    fn groupPairRowsRecords(
+        base: [*]u8,
+        count: usize,
+        pair_bytes: u64,
+    ) []gemv.F32GroupPairRows {
+        assert(count > 0);
+        assert(pair_bytes == gemv.f32_group_pair_rows_bytes);
+        assert(@intFromPtr(base) % @sizeOf(u64) == 0);
+
+        const records: [*]gemv.F32GroupPairRows = @ptrCast(@alignCast(base));
+        return records[0..count];
+    }
+
+    /// `count` `F32GroupRows` records over one pinned table region - the
+    /// row-batched down table, 40 bytes a record like `groupRecords`.
+    fn groupRowsRecords(
+        base: [*]u8,
+        count: usize,
+        group_bytes: u64,
+    ) []gemv.F32GroupRows {
+        assert(count > 0);
+        assert(group_bytes == gemv.f32_group_rows_bytes);
+        assert(@intFromPtr(base) % @sizeOf(u64) == 0);
+
+        const records: [*]gemv.F32GroupRows = @ptrCast(@alignCast(base));
         return records[0..count];
     }
 
@@ -9765,6 +9809,180 @@ pub const Model = struct {
             &self.gemv_kernels,
             stream,
             &down_device,
+            hidden,
+            intermediate,
+            @intCast(batch.len),
+        );
+        if (self.gemv_group_events[slot_index]) |event| {
+            try event.record(stream);
+        }
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.routed_ns);
+    }
+
+    /// One layer's **decode-form rows** over the packed slabs: every distinct
+    /// expert of `batch`, each over all the rows routed to it, in **two
+    /// launches** - the fused gate/up/`silu * mul` and the down projection.
+    ///
+    /// This is `routedExpertSlabGrouped`'s grid at `k + 1` rows (the verify
+    /// form, I-058 scope item 4): a group is one expert and carries the span of
+    /// the layer's route pairs that selected it, so its weight stream is read
+    /// once for every row that selected it. The per-expert form it replaces
+    /// (`routedExpertSlabRows`) issued 49.5 launches a layer at two rows (16.5
+    /// distinct experts x 3 projections) and measured 8.04 ms of device time on
+    /// rank 0 against the one-row step's 1.06 ms.
+    ///
+    /// Per row the arithmetic is `routedExpertSlabRows`': the `act` rows are one
+    /// per (expert, row) pair from `act_first`, the gather is the route-pair
+    /// table's source half and the scatter its destination half, so the products
+    /// are the per-row launches' words (`the row-batched grouped nvfp4 gemv is
+    /// bit-identical to one launch per expert and row`) and the default
+    /// one-token path is untouched (`decodeForm` is false for a chunk).
+    fn routedExpertSlabGroupedRows(
+        self: *Model,
+        provider: ExpertProvider,
+        layer: u32,
+        batch: []const u32,
+        plan: RoutePlan,
+        tokens: u32,
+        top_k: u32,
+    ) !void {
+        assert(provider.purpose == .slab);
+        assert(layer < self.plan.layer_count);
+        assert(batch.len > 0 and batch.len <= provider.capacity);
+        assert(tokens > 1);
+        assert(self.decodeForm(tokens));
+        assert(top_k > 0);
+
+        const stream = &self.ple.stream;
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const pairs: u64 = @as(u64, tokens) * top_k;
+        const group_bytes: u64 = gemv.f32_group_rows_bytes;
+        const pair_bytes: u64 = gemv.f32_group_pair_rows_bytes;
+        // Two regions in the slot: the fused gate/up pair records, then the
+        // down records. `capacity x (56 + 40)` fits the `3 x capacity x 40` the
+        // one-row form's three regions reserve, which is what the arena sizes
+        // `moe_gemv_groups` to (`3 * top_k * 40`; `capacity <= top_k`).
+        const width: u64 = @as(u64, provider.capacity) * gemv.f32_group_bytes;
+        const pair_width: u64 = @as(u64, provider.capacity) * pair_bytes;
+        const rows_width: u64 = @as(u64, provider.capacity) * group_bytes;
+        assert(pair_width + rows_width <= 3 * width);
+        assert(self.state.moe_gemv_groups.bytes >= 3 * width);
+        assert(self.gemv_groups_open);
+        assert(self.gemv_groups_pinned.bytes >=
+            @as(u64, gemv_group_ring) * 3 * width);
+
+        // The slot's copy must have been read before the slot is rewritten, as
+        // the one-row grouped form's ring does: steady state is `gemv_group_ring`
+        // layers of GPU work behind the host.
+        const slot_index = self.gemv_group_slot;
+        assert(slot_index < gemv_group_ring);
+        self.gemv_group_slot = (slot_index + 1) % gemv_group_ring;
+        if (self.gemv_group_events[slot_index]) |event| {
+            if (!try event.completed()) {
+                try stream.synchronize();
+            }
+        }
+
+        const slot_base = self.gemv_groups_pinned.pointer +
+            @as(usize, slot_index) * @as(usize, 3 * width);
+        const gate_up_groups =
+            groupPairRowsRecords(slot_base, batch.len, pair_bytes);
+        const down_groups =
+            groupRowsRecords(slot_base + pair_width, batch.len, group_bytes);
+
+        // The `act` rows this batch writes are one per (expert, row) pair, back
+        // to back from row 0 of `moe_act`, whose depth is `moe_rows >= tokens *
+        // top_k`.
+        const act_rows: u64 = self.state.moe_act.elements() / intermediate;
+        assert(act_rows >= pairs);
+        var act_row: u32 = 0;
+        for (batch, 0..) |expert, index| {
+            assert(expert < self.config.num_experts);
+            const first: u32 = plan.first[expert];
+            const rows: u32 = plan.count[expert];
+            assert(rows > 0 and rows <= tokens);
+            assert(@as(u64, first) + rows <= pairs);
+            assert(@as(u64, act_row) + rows <= act_rows);
+            const slab = try provider.slab(provider.user, layer, expert);
+            slab.gate.check();
+            slab.up.check();
+            slab.down.check();
+            if (slab.gate.rows != intermediate or slab.gate.cols != hidden or
+                slab.up.rows != intermediate or slab.up.cols != hidden or
+                slab.down.rows != hidden or slab.down.cols != intermediate)
+            {
+                return error.LayerNotBound;
+            } else {
+                assert(slab.down.rows == hidden);
+            }
+            gate_up_groups[index] = .{
+                .w_packed_gate = slab.gate.packed_weights.pointer,
+                .w_scales_gate = slab.gate.scales.pointer,
+                .w_packed_up = slab.up.packed_weights.pointer,
+                .w_scales_up = slab.up.scales.pointer,
+                .x_rows = self.state.moe_route.pointer +
+                    @as(u64, first) * @sizeOf(u32),
+                .gate_scale_2 = slab.gate.scale_2,
+                .up_scale_2 = slab.up.scale_2,
+                .act_first = @intCast(act_row),
+                .m = @intCast(rows),
+            };
+            down_groups[index] = .{
+                .w_packed = slab.down.packed_weights.pointer,
+                .w_scales = slab.down.scales.pointer,
+                .y_rows = self.state.moe_route.pointer +
+                    (pairs + first) * @sizeOf(u32),
+                .scale_2 = slab.down.scale_2,
+                .x_first = @intCast(act_row),
+                .m = @intCast(rows),
+                .pad = 0,
+            };
+            act_row += rows;
+        }
+
+        // One copy per region on the compute stream, in the order the launches
+        // read them, exactly as the one-row grouped form orders its two.
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.table_ns);
+        const pair_table_bytes: u64 = @as(u64, batch.len) * pair_bytes;
+        const rows_table_bytes: u64 = @as(u64, batch.len) * group_bytes;
+        const pair_staged = cuda_context.PinnedHostBuffer{
+            .pointer = slot_base,
+            .bytes = pair_table_bytes,
+        };
+        const pair_view = state_module.view(
+            &self.state.moe_gemv_groups,
+            0,
+            pair_table_bytes,
+        );
+        try stream.copy_h_to_d(&pair_view, &pair_staged, pair_table_bytes);
+        const rows_staged = cuda_context.PinnedHostBuffer{
+            .pointer = slot_base + pair_width,
+            .bytes = rows_table_bytes,
+        };
+        const rows_view = state_module.view(
+            &self.state.moe_gemv_groups,
+            pair_width,
+            rows_table_bytes,
+        );
+        try stream.copy_h_to_d(&rows_view, &rows_staged, rows_table_bytes);
+        if (self.host_gap.enabled) self.host_gap.lap(&self.host_gap.copies_ns);
+        try gemv.launchGemvNvfp4F32SplitGroupedGateUpRows(
+            &self.gemv_kernels,
+            stream,
+            &pair_view,
+            &self.state.stream_in.raw,
+            &self.state.moe_act.raw,
+            intermediate,
+            hidden,
+            @intCast(batch.len),
+        );
+        try gemv.launchGemvNvfp4F32SplitGroupedRows(
+            &self.gemv_kernels,
+            stream,
+            &rows_view,
+            &self.state.moe_act.raw,
+            &self.state.moe_expert_out.raw,
             hidden,
             intermediate,
             @intCast(batch.len),
