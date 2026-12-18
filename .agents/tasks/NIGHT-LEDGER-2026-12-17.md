@@ -1207,3 +1207,24 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - **W11 dispatched**: W11-HC8 (slot-19, `1bcd63d0`) hyper bf16 → int8 (hc8, fp16 scale per 32),
   default off, T=1 4-chunk probe → 100-chunk T=1 pair → T=66 if flipped; W11-Q8S (slot-18,
   `0b82dded`) dense Q8_0 scales f32 → fp16 (or bf16), same gate discipline. SRV-6 still running.
+
+## 20:20 (12-18) — SRV-6 reported (slot-16, `0e1f810`..`d0a0428`, merge to main in progress by the lane): MTP in the server — HTTP identity green; 1.24× A / 1.59× B / 1.18× structured
+
+- `host/src/engine/drafter.rs`: `SpeculationConfig` + `DrafterChoice` (the `[speculation]` surface:
+  enabled, k, adaptive, drafter mtp|suffix|auto, suffix_depth, suffix_min_match), `RoundDevice`
+  trait (`impl for Sequence`), `run_drafted_round` generic with a `max_drafts` clamp, per-request
+  `AdaptiveDepth` in the portfolio. `mtp.rs`: `run_round` accepts an empty drafts slice.
+  `local.rs`: rank commands `Round`/`MtpRound`/`DraftPrefill`, `ClusterRounds`, `start_drafted`/
+  `speculation_refusal` (greedy-only; one-forward prefill), outbox decode loop emitting one
+  `EngineToken` per token, `SpecCounters` + `inferno_gpu_local_spec_*` metrics, `INFERNO_MTP_K`
+  written from config before the plan opens. `config.rs`: `[speculation]` on `Config`, validated.
+  New tests `server/tests/mtp_server_identity.rs`, `mtp_server_throughput.rs`.
+- Validation (each alone under gpu-lock): **HTTP identity 144.7 s** — ids identical on A/B/
+  structured, per-token deltas 19/19, 24/24, 32/32; raw prompt A = recorded chain; off arm
+  `spec_rounds == 0`, on arm 70 rounds / 91 accepted. **Throughput 439.2 s**: decode **1.24× A,
+  1.59× B, 1.18× structured** on `mtp k=2 adaptive` (control bracketed within 0.6 %).
+  `real_determinism` 16384 `ROW-DIGEST 0fbd2d6b82aea526` ×3; 65 decode ids identical over 7
+  bursts; warm 19.94–20.14 ms/token.
+- Merge into main hit conflicts in `drafter.rs`/`mtp.rs`/`speculate.rs` (branch forked before
+  W9-SUFFIX2's `mtp_draft_k`/`Option<MtpSeed>` and MTP-4's `AdaptiveDepth` re-fit) — the lane
+  (`e5eb7ae0`) is resolving the merge now (combine both sides, then re-run the gates).
