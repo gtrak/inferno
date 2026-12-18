@@ -2518,6 +2518,118 @@ moe_dense_f32_gemm_row_staged(const float *__restrict__ a,
     }
 }
 
+// The **row-batched** form of `moe_dense_f32_gemm_row_staged`: `rows`
+// activation rows against the one BF16 weight in a single launch.
+//
+// The weight is the whole of this launch's traffic: 2.62 MB at the router's
+// 512 columns against the 10 KB of an activation row. `rows` launches of the
+// one-row kernel therefore read it `rows` times (`moe_dense_f32_gemm_row_staged`
+// is 28 launches at two rows and 56 at four, rank 0's fourteen layers), while
+// one m-row launch stages each chunk of it once and accumulates every row's
+// column from it.
+//
+// Every column's chain is the one-row kernel's own: the same
+// `dense_row_accumulate` over the same bf16 words and the same f32 activation
+// in the same ascending `k`, one row at a time, and the same `acc * scale`
+// store. So a product is bit-identical to the one-row launch's for that row
+// (`moe.zig`'s `the row-batched one-row GEMM is bit-identical to one launch a
+// row`). `staged_rows_max` is the decode form's row bound (`INFERNO_MTP_K + 1`).
+constexpr int staged_rows_max = 5;
+
+__device__ __forceinline__ void dense_row_issue_stage_rows(
+    __nv_bfloat16 tile[staged_stages][staged_columns][staged_row],
+    float activation[staged_stages][staged_rows_max][staged_chunk + 4],
+    const float *__restrict__ a, const __nv_bfloat16 *__restrict__ b, int rows,
+    int chunk, int stage, int first_column, int n_cols, int k_cols, int tid) {
+    const int first_k = chunk * staged_chunk;
+    for (int index = 0; index < staged_octets_per_thread; ++index) {
+        const int linear = index * staged_threads + tid;
+        const int column_in_block = linear / (staged_chunk / 8);
+        const int octet = linear % (staged_chunk / 8);
+        const int column = first_column + column_in_block;
+        const int k = first_k + octet * 8;
+        cp_async16_pred(&tile[stage][column_in_block][octet * 8],
+                        b + static_cast<int64_t>(column) * k_cols + k,
+                        column < n_cols && k < k_cols);
+    }
+    for (int index = tid; index < staged_chunk * rows; index += staged_threads) {
+        const int row = index / staged_chunk;
+        const int within = index % staged_chunk;
+        const int k = first_k + within;
+        if (k < k_cols) {
+            cp_async4(&activation[stage][row][within],
+                      a + static_cast<int64_t>(row) * k_cols + k);
+        }
+    }
+    cp_async_commit();
+}
+
+extern "C" __global__ void __launch_bounds__(staged_threads)
+moe_dense_f32_gemm_row_rows(const float *__restrict__ a,
+                            const __nv_bfloat16 *__restrict__ b, float scale,
+                            float *__restrict__ c, int n_cols, int k_cols,
+                            int rows) {
+    __shared__ __nv_bfloat16 tile[staged_stages][staged_columns][staged_row];
+    __shared__ float activation[staged_stages][staged_rows_max][staged_chunk + 4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int first_column = static_cast<int>(blockIdx.x) * staged_columns;
+    const int chunks = (k_cols + staged_chunk - 1) / staged_chunk;
+    float acc[staged_rows_max];
+    #pragma unroll
+    for (int row = 0; row < staged_rows_max; ++row) {
+        acc[row] = 0.0f;
+    }
+
+    if (chunks > 0) {
+        dense_row_issue_stage_rows(tile, activation, a, b, rows, 0, 0,
+                                   first_column, n_cols, k_cols, tid);
+    }
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int stage = chunk % staged_stages;
+        if (chunk + 1 < chunks) {
+            dense_row_issue_stage_rows(tile, activation, a, b, rows, chunk + 1,
+                                       (chunk + 1) % staged_stages,
+                                       first_column, n_cols, k_cols, tid);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+        if (tid < staged_columns && first_column + tid < n_cols) {
+            const __nv_bfloat16 *source = tile[stage][tid];
+            const int remaining = k_cols - chunk * staged_chunk;
+            const int last = remaining < staged_chunk ? remaining : staged_chunk;
+            #pragma unroll
+            for (int row = 0; row < staged_rows_max; ++row) {
+                if (row < rows) {
+                    const float *values = activation[stage][row];
+                    float value = acc[row];
+                    int j = 0;
+                    #pragma unroll 8
+                    for (; j + 8 <= last; j += 8) {
+                        const uint4 packed =
+                            *reinterpret_cast<const uint4 *>(source + j);
+                        value = dense_row_accumulate(value, packed, values + j);
+                    }
+                    for (; j < last; ++j) {
+                        value += values[j] * bf16_to_f32(source[j]);
+                    }
+                    acc[row] = value;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int column = first_column + tid;
+    if (tid < staged_columns && column < n_cols) {
+        for (int row = 0; row < rows; ++row) {
+            c[static_cast<int64_t>(row) * n_cols + column] = acc[row] * scale;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 9b. The decode router pair in one launch: logits and top-k.
 //

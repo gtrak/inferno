@@ -3137,6 +3137,97 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
                              y_row_stride, y_first);
 }
 
+// The head's **band shared across the verify's rows**: one weight row set on
+// the grid, an accumulator a row, and only the rows a `k + 1`-row verify
+// actually has.
+//
+// The two head forms either side of this one each pay for the wrong thing at
+// 2..5 rows. `gemv_q8_rows_f32` puts the row on `blockIdx.y`, so each row
+// reads this rank's 155 MB band again: 0.43 ms at one row, 0.82 at two, 1.62 at
+// four. `gemv_q8_rows_tiled_f32` reads the band once but accumulates a
+// `gemv_tile_tokens` (16) slot tile whatever the row count, so its 1.05 ms
+// floor is arithmetic - 16 slots for four rows is four times the work.
+//
+// This form is the tiled one with the tile sized to the rows the caller has:
+// `gemv_shared_tokens_max` (the decode form's row bound) accumulators a lane,
+// a guard on each so a slot past `m` costs a branch and not a multiply. The
+// arithmetic is `gemv_q8_rows_f32`'s unit for unit and in the same order
+// (`dot_decoded_e4m3_4`'s four `fmaf` chains from zero, summed in the same
+// four-group order `dot_q8_16_bf16` sums them), so a written row is the
+// row-batched kernel's word - which is what
+// `gemv.zig`'s `the shared-band head gemv is bit-identical to one launch a row`
+// compares at 1, 2, 4 and 5 rows.
+//
+// Layouts are `gemv_q8_rows_tiled_f32`'s: `x` is `m` contiguous `k`-wide rows,
+// `y` is `[m][y_row_stride]` written at column `y_first`.
+constexpr int gemv_shared_tokens_max = 5;
+
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
+                        const float *__restrict__ w_scale,
+                        const __nv_bfloat16 *__restrict__ x,
+                        float *__restrict__ y,
+                        int n, int k, int m,
+                        int y_row_stride, int y_first) {
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
+                                     gemv_rows_per_block);
+    if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
+        return;
+    }
+
+    const int8_t *w_row =
+        w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
+    const float *s_row = w_scale + static_cast<size_t>(slot.row) *
+                                       static_cast<size_t>(k / q8_block_elems);
+    const int units = k / 16;
+    float acc[gemv_shared_tokens_max];
+#pragma unroll
+    for (int t = 0; t < gemv_shared_tokens_max; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
+        float weight[16];
+        decode_q8_16(packed, weight);
+        const float block_scale = s_row[unit / q8_units_per_block];
+#pragma unroll
+        for (int t = 0; t < gemv_shared_tokens_max; ++t) {
+            if (t < m) {
+                const __nv_bfloat16 *column =
+                    x + static_cast<size_t>(t) * static_cast<size_t>(k) +
+                    unit * 16;
+                const uint4 xa = *reinterpret_cast<const uint4 *>(column);
+                const uint4 xb =
+                    *reinterpret_cast<const uint4 *>(column + 8);
+                const float partial =
+                    dot_decoded_e4m3_4(weight, xa.x, xa.y) +
+                    dot_decoded_e4m3_4(weight + 4, xa.z, xa.w) +
+                    dot_decoded_e4m3_4(weight + 8, xb.x, xb.y) +
+                    dot_decoded_e4m3_4(weight + 12, xb.z, xb.w);
+                acc[t] = fmaf(partial, block_scale, acc[t]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < gemv_shared_tokens_max; ++t) {
+        if (t < m) {
+            const float total = reduce_row_group(acc[t], slot.group_mask);
+            if (slot.chunk_lane == 0) {
+                // `store_bf16_row`'s f32 spelling: the head's logits are the
+                // bf16 word widened, which is what the row-batched head launch
+                // and the widen it replaces wrote (`gemv_q8_block`'s tail).
+                store_bf16_row(
+                    y + static_cast<size_t>(t) *
+                            static_cast<size_t>(y_row_stride) +
+                        static_cast<size_t>(y_first),
+                    slot.row, total);
+            }
+        }
+    }
+}
+
 // One q8 row against one **f32** activation row: the f32-activation family's
 // accumulator, which is the shared expert's and every attention projection's.
 // `RowAccF32x` is that family's row state, so this returns the same type the
@@ -3344,6 +3435,48 @@ gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
         if (second && y_second_bf16 != nullptr) {
             y_second_bf16[row.slot.row] = __float2bfloat16_rn(row.total);
         }
+    }
+}
+
+// The **row-batched** form of `gemv_q8_pair_f32x`: two equal-shape Q8
+// projections over `m` f32 activation rows in one launch - the `k + 1`-row
+// verify form of the shared expert's `gate`/`up` pair.
+//
+// `blockIdx.y` is still the half and `blockIdx.z` is the row, so each half's
+// grid is the single-row pair's own and a word is that launch's word for the
+// same (row, half) (`the row-batched paired int8 gemv is bit-identical to one
+// launch a row`, gemv.zig). A destination is `y_first` / `y_second` (already
+// offset into the caller's row, as the shared expert's `[gate | up]` halves
+// are) at `batch * row_stride`.
+//
+// Why it exists: at a `k + 1`-row verify `denseF32RowPair` has the one-launch
+// arm for one token only, so the shared expert issued one pair launch a row -
+// 56 of them for rank 0's fourteen layers at four rows.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_pair_f32x_rows(const int8_t *__restrict__ w_first,
+                       const float *__restrict__ s_first,
+                       float *__restrict__ y_first,
+                       const int8_t *__restrict__ w_second,
+                       const float *__restrict__ s_second,
+                       float *__restrict__ y_second,
+                       const float *__restrict__ x,
+                       int n, int k, int m, int row_stride) {
+    const bool second = blockIdx.y != 0;
+    const int batch = static_cast<int>(blockIdx.z);
+    if (batch >= m) {
+        return;
+    }
+    const int8_t *w = second ? w_second : w_first;
+    const float *w_scale = second ? s_second : s_first;
+    float *y = second ? y_second : y_first;
+    const RowAccF32x row = gemv_q8_row_acc_f32x(
+        w, w_scale, x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane == 0) {
+        y[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
+          row.slot.row] = row.total;
     }
 }
 
