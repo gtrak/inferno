@@ -994,7 +994,7 @@ fn run_open_sequence(
     prompt: Arc<[u32]>,
 ) -> Result<ServeOutcome, ServeFailure> {
     let mode = mode_of(request);
-    let gather = mode != Mode::Greedy;
+    let gather = !mode.is_greedy();
     let opened = match open_on_ranks(cluster, prompt, gather) {
         Ok(opened) => opened,
         Err(failure) => {
@@ -1071,7 +1071,7 @@ fn next_token(
     device_argmax: u32,
     row: Option<&[f32]>,
 ) -> Result<u32, Refusal> {
-    if mode == Mode::Greedy {
+    if mode.is_greedy() {
         return Ok(device_argmax);
     }
     let row = row.ok_or(Refusal::EmptyLogits)?;
@@ -1080,36 +1080,17 @@ fn next_token(
 
 /// The sampling mode a request asks for.
 ///
-/// `temperature = 0` is greedy whatever else is set. Above zero the modes are
-/// exclusive in [`Mode`], so one precedence: `top_k`, then `top_p`, then
-/// `min_p`, then temperature alone — the order `inferno-generate` uses for
-/// `top_k`/`top_p`, with `min_p` behind them because a request that sets both
-/// `top_p` and `min_p` has asked for two truncations the sampler cannot compose.
+/// One rule, owned by [`Mode::composed`]: `temperature = 0` is greedy whatever
+/// else is set, and above zero `top_k`, `top_p` and `min_p` compose in that
+/// order rather than one of them winning. A request that sets no truncation at
+/// all is temperature alone.
 fn mode_of(request: &GenerateRequest) -> Mode {
-    if request.temperature == 0.0 {
-        return Mode::Greedy;
-    }
-    if request.top_k > 0 {
-        return Mode::TopK {
-            temperature: request.temperature,
-            top_k: request.top_k,
-        };
-    }
-    if request.top_p != 1.0 {
-        return Mode::TopP {
-            temperature: request.temperature,
-            top_p: request.top_p,
-        };
-    }
-    if request.min_p > 0.0 {
-        return Mode::MinP {
-            temperature: request.temperature,
-            min_p: request.min_p,
-        };
-    }
-    Mode::Temperature {
-        temperature: request.temperature,
-    }
+    Mode::composed(
+        request.temperature,
+        request.top_k,
+        request.top_p,
+        request.min_p,
+    )
 }
 
 /// Why a produced token ended (or did not end) a run.
@@ -1390,41 +1371,44 @@ mod tests {
         }
     }
 
+    /// A request's four knobs reach the sampler composed: greedy outranks them
+    /// all, and above zero the truncations are carried together rather than one
+    /// of them winning (the defect SRV-4 closed). The composition itself — which
+    /// prefix each threshold asks for — is `sampling.rs`'s test.
     #[test]
-    fn greedy_is_whatever_else_is_set_and_the_modes_are_exclusive() {
+    fn a_requests_knobs_compose_and_greedy_outranks_them() {
         let mut request = base_request();
         request.temperature = 0.0;
         request.top_k = 4;
         request.top_p = 0.9;
         request.min_p = 0.1;
-        assert_eq!(mode_of(&request), Mode::Greedy);
+        assert_eq!(mode_of(&request), Mode::greedy());
+        assert!(mode_of(&request).is_greedy());
 
+        // Above zero all three survive together.
         request.temperature = 0.8;
-        assert_eq!(
-            mode_of(&request),
-            Mode::TopK {
-                temperature: 0.8,
-                top_k: 4
-            }
+        let all = mode_of(&request);
+        assert!(!all.is_greedy());
+        assert_eq!(all, Mode::composed(0.8, 4, 0.9, 0.1));
+        assert_ne!(
+            all,
+            Mode::top_k(0.8, 4),
+            "top_k must not hide top_p or min_p"
         );
+        assert_ne!(all, Mode::top_p(0.8, 0.9));
+        assert_ne!(all, Mode::min_p(0.8, 0.1));
+
+        // Each knob on its own is its own mode, and none is temperature alone.
         request.top_k = 0;
-        assert_eq!(
-            mode_of(&request),
-            Mode::TopP {
-                temperature: 0.8,
-                top_p: 0.9
-            }
-        );
-        request.top_p = 1.0;
-        assert_eq!(
-            mode_of(&request),
-            Mode::MinP {
-                temperature: 0.8,
-                min_p: 0.1
-            }
-        );
         request.min_p = 0.0;
-        assert_eq!(mode_of(&request), Mode::Temperature { temperature: 0.8 });
+        assert_eq!(mode_of(&request), Mode::top_p(0.8, 0.9));
+        request.top_p = 1.0;
+        request.min_p = 0.1;
+        assert_eq!(mode_of(&request), Mode::min_p(0.8, 0.1));
+        request.min_p = 0.0;
+        assert_eq!(mode_of(&request), Mode::temperature(0.8));
+        request.top_k = 4;
+        assert_eq!(mode_of(&request), Mode::top_k(0.8, 4));
     }
 
     #[test]
