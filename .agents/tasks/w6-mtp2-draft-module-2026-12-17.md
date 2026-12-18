@@ -166,7 +166,46 @@ The plan reads it for `mtpEnabled()`; with 0/unset:
 
 ---
 
-## 5. Open risks
+## 5. Step 3a — the binder (done)
+
+`loaded.zig`'s `bindExtent` now routes `.mtp` visits to `Binder.bindDraft` instead of into
+`bindLayer`'s early return, and the views land in `Model.draft_bindings`, assembled once into
+`exec.Loaded.draft: ?LoadedDraft`:
+
+* `draftVisit(manifest.Mtp, TensorRef)` resolves each visit against the manifest's typed slots —
+  the four `fc`/pre-norm matrices, the module mixer's three (`fillFinalMixer`'s second instance,
+  no `block_inject_weight`), the one layer's 22 tensors (two hyper blocks, the nine
+  attention/indexer tensors, router, shared expert + gate) and the 512 experts by position. The
+  three dtypes are the checkpoint's: BF16 for everything but the experts, E4M3 codes + one BF16
+  inverse scale per 128 x 128 block (`exec.DraftFp8Matrix`).
+* The one layer's shapes are **identical to a main indexed-attention layer** (checked against
+  `model.language_model.layers.3`: q_proj `[12288,2560]`, k/v `[512,2560]`, o_proj `[2560,6144]`,
+  q_norm `[256]`, k_norm `[256]`, index_qk_proj `[640,2560]`, index layernorms `[128]`, both hyper
+  blocks, router `[512,2560]`, shared `[640,2560]/[2560,640]`), so `attentionBlockLoaded` reads the
+  plan's indexed-attention parameters unchanged. The record is a `LoadedLayer` with
+  `index = exec.draft_layer_index` (`placement.layer_count`, the sentinel) — the plan's 48/12/36
+  counts are untouched.
+* `Model.draft_bindings.complete()` requires all 22 layer views, all seven dense/mixer views and
+  all six bits of every expert (codes bit 1/2/4, scale bit 8/16/32); a partial module is a
+  `BindError.MissingTensor`, not a zero view. `exec.Model.initLoaded` asserts the module is present
+  **iff** `mtpEnabled() and stageIsLast(scope, layers)`, and `LoadedDraft.check(config)` pins every
+  shape against the config.
+* The draft's widened params (q_norm tiled 24x, k_norm 2x, index norms, shared gate logit) go into
+  `draft_bindings.params`, freed in `release`; `widenParam`/`widenTiled` now delegate to
+  `widenParamInto`/`widenTiledInto` so both parameter sets share one path.
+
+**Gate**: `INFERNO_MTP_K=1` `mtp_verify` on the real four-rank checkpoint opens and binds rank 3's
+module whole (22/22 layer views, 512/512 experts) and the k=1 round gate stays green (24 rounds,
+ids and state digests equal to the control); at k=0 nothing is visited (`draftLoaded` returns null,
+the assert holds) and the digest gate is unchanged.
+
+**Not done yet**: the draft pass (`exec.Model` entry point), the band rendezvous, the loop wiring
+and the measurement (items 3b, 4, 6). The draft pass's chain semantics, to be settled when it is
+written: `MTP(h_t, a_t) -> a_{t+1}` with `h_t` the target's pre-mixer multi-stream
+(`state.hyper`), and a chained step's `h_t` = the module's own pre-mixer multi-stream (`hyper`,
+the same role), not the tiled `sample`.
+
+## 6. Open risks
 
 1. **Rank 3 loses 811 pool slabs at `INFERNO_MTP_K > 0`** for the whole draft module. That is the
    price of the tail-only placement; if the draft pass turns out to be head-dominated in this

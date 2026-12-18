@@ -1207,6 +1207,109 @@ pub const LoadedMixer = struct {
     }
 };
 
+/// Side of the draft (MTP) routed experts' block-quantisation square, in
+/// weights: `manifest.mtp_fp8_block`'s 128. The main path's experts are NVFP4
+/// with a 16-wide block; this module is E4M3 with one BF16 inverse scale per
+/// `128 x 128` block.
+pub const draft_fp8_block: u32 = 128;
+
+/// The draft layer's **sentinel index**. It is not a decoder layer of the
+/// plan: `placement.layer_count` stays 48, `LoadedDraft.layer.index` is this
+/// value, and the blocks the draft pass reuses (`attentionBlockLoaded` and
+/// friends) accept it where they would otherwise assert an index below
+/// `layer_count`. Nothing sizes an array by it.
+pub const draft_layer_index: u32 = placement.layer_count;
+
+/// One E4M3-blockwise matrix of the draft module: `rows * cols` codes and one
+/// BF16 inverse scale per `128 x 128` block, row-major over the blocks
+/// (`manifest.Fp8BlockProjection`, the layout `gemv.launchGemvFp8Blockwise`
+/// reads).
+pub const DraftFp8Matrix = struct {
+    codes: cuda_context.DeviceBuffer,
+    scale_inv: cuda_context.DeviceBuffer,
+    rows: u32,
+    cols: u32,
+
+    pub fn check(self: DraftFp8Matrix) void {
+        assert(self.rows > 0 and self.cols > 0);
+        assert(self.rows % draft_fp8_block == 0);
+        assert(self.cols % draft_fp8_block == 0);
+        assert(self.codes.bytes == @as(u64, self.rows) * self.cols);
+        assert(self.scale_inv.bytes ==
+            @as(u64, self.rows / draft_fp8_block) *
+                (self.cols / draft_fp8_block) * bf16_bytes);
+    }
+};
+
+/// Which projection of one draft expert a visit names.
+pub const DraftProjection = enum(u8) { gate_proj, up_proj, down_proj };
+
+/// One routed expert of the draft module: three E4M3-blockwise projections.
+pub const DraftExpert = struct {
+    gate_proj: DraftFp8Matrix,
+    up_proj: DraftFp8Matrix,
+    down_proj: DraftFp8Matrix,
+
+    pub fn check(self: DraftExpert) void {
+        self.gate_proj.check();
+        self.up_proj.check();
+        self.down_proj.check();
+    }
+};
+
+/// The speculative-decoding (MTP) module's bound views: two `fc` projections
+/// and two pre-norms, its own final mixer, one indexed-attention layer's views
+/// (both hyper-connection blocks, the nine attention/indexer tensors, the
+/// router and the shared expert, `LoadedLayer`'s own record) and the 512
+/// FP8-blockwise routed experts.
+///
+/// **A module, not a layer 49.** `placement.layer_count`,
+/// `full_attention_layers` and `gdn_layers` stay 48/12/36; nothing in the
+/// plan's identity counts this record, and no decoder walk reads it.
+pub const LoadedDraft = struct {
+    /// bf16 `[hidden, hidden]`: `mtp.fc_embedding`.
+    fc_embedding: Bf16Matrix,
+    /// bf16 `[hidden, hidden]`: `mtp.fc_hidden`, applied to each of the
+    /// `hc_count` streams.
+    fc_hidden: Bf16Matrix,
+    /// bf16 `[1, hidden]`: `mtp.pre_fc_norm_embedding`.
+    pre_norm_embedding: Bf16Matrix,
+    /// bf16 `[1, hyper]`: `mtp.pre_fc_norm_hidden`, one group.
+    pre_norm_hidden: Bf16Matrix,
+    /// `mtp.hyper_connection_mixer`: the module's own final mixer, no
+    /// `block_inject_weight` (`fillFinalMixer`'s second instance).
+    mixer: LoadedMixer,
+    /// The draft layer's views, `index == draft_layer_index`.
+    layer: LoadedLayer,
+    /// All `num_experts` routed experts, in the checkpoint's order.
+    experts: []const DraftExpert,
+    /// The config shapes the views must hold, for `check`.
+    hidden: u32,
+    hyper: u32,
+    experts_count: u32,
+
+    pub fn check(self: LoadedDraft, config: fixtures.RefConfig) void {
+        assert(self.hidden == config.hidden_size);
+        assert(self.hyper == config.hc_count * config.hidden_size);
+        assert(self.experts.len == self.experts_count);
+        assert(self.experts.len == config.num_experts);
+        self.fc_embedding.check();
+        self.fc_hidden.check();
+        assert(self.fc_embedding.rows == self.hidden);
+        assert(self.fc_embedding.cols == self.hidden);
+        assert(self.fc_hidden.rows == self.hidden);
+        assert(self.fc_hidden.cols == self.hidden);
+        assert(self.pre_norm_embedding.data.bytes ==
+            @as(u64, self.hidden) * bf16_bytes);
+        assert(self.pre_norm_hidden.data.bytes ==
+            @as(u64, self.hyper) * bf16_bytes);
+        self.mixer.check();
+        assert(self.layer.index == draft_layer_index);
+        self.layer.check();
+        for (self.experts) |expert| expert.check();
+    }
+};
+
 /// The real checkpoint's weights as the forward reads them: views into the
 /// loaded arena, bound by `model/loaded.zig` from the same walk the loader
 /// copied to. No byte offset is computed here.
@@ -1228,6 +1331,10 @@ pub const Loaded = struct {
     /// The final mixer before `lm_head`; the last stage's alone, so null on a
     /// layer split's interior stages, which hold a head band and no mixer.
     mixer: ?LoadedMixer,
+    /// The draft (MTP) module, on the rank that holds it at `INFERNO_MTP_K > 0`
+    /// (`placement.rankHoldsDraft`): the last stage of a layer split. Null with
+    /// the switch off and on every rank that has no module.
+    draft: ?LoadedDraft = null,
     hidden: u32,
     vocab: u32,
 
@@ -2598,6 +2705,17 @@ pub const Model = struct {
                 stageIsLast(scope, config.num_hidden_layers),
         );
         errdefer self.state.deinit();
+        // The module is bound whole on exactly the rank the plan gave it to,
+        // and on no other: a draft pass over a partial module is the failure
+        // this bind exists to catch.
+        if (loaded.draft) |draft| {
+            assert((try placement.mtpEnabled()) and
+                stageIsLast(scope, config.num_hidden_layers));
+            draft.check(config);
+        } else {
+            assert(!((try placement.mtpEnabled()) and
+                stageIsLast(scope, config.num_hidden_layers)));
+        }
         self.glue_kernels = try glue.Kernels.load();
         errdefer self.glue_kernels.deinit();
         self.elementwise_kernels = try elementwise.Kernels.load();

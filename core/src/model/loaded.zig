@@ -1950,6 +1950,137 @@ const FinalMixerViews = struct {
     }
 };
 
+/// How many tensors the draft module's one layer carries outside the expert
+/// stack: two hyper-connection blocks (4 each), the nine attention/indexer
+/// tensors, the router, the shared expert's three projections and its gate.
+const draft_layer_tensor_max: u32 = 8 + 9 + 1 + 3 + 1;
+
+/// The draft (MTP) module's views as the walk binds them. Filled by
+/// `Binder.bindDraft`; assembled into `exec.LoadedDraft` once every slot is
+/// present, so a module with a missing tensor fails the bind instead of
+/// leaving the draft pass a zero view. The experts are stored in the
+/// checkpoint's own order (`manifest.Mtp.layer.experts`).
+const DraftBindings = struct {
+    fc_embedding: ?exec.Bf16Matrix = null,
+    fc_hidden: ?exec.Bf16Matrix = null,
+    pre_norm_embedding: ?exec.Bf16Matrix = null,
+    pre_norm_hidden: ?exec.Bf16Matrix = null,
+    mixer: FinalMixerViews = .{},
+    tensors: [draft_layer_tensor_max]LayerTensor = undefined,
+    tensor_count: u32 = 0,
+    params: exec.LoadedParams = .{},
+    experts: [placement.experts_total]exec.DraftExpert = undefined,
+    /// The draft layer's forward views, `tensors` converted once the arena is
+    /// bound (`forwardWeight`).
+    forward: [draft_layer_tensor_max]exec.LoadedTensor = undefined,
+    /// Expert projections with both halves (codes and inverse scale) bound.
+    experts_ready: [placement.experts_total]u8 = [_]u8{0} **
+        placement.experts_total,
+
+    fn complete(self: *const DraftBindings, experts: u32) bool {
+        assert(experts > 0 and experts <= placement.experts_total);
+
+        if (self.fc_embedding == null or self.fc_hidden == null) return false;
+        if (self.pre_norm_embedding == null or self.pre_norm_hidden == null) {
+            return false;
+        }
+        if (!self.mixer.complete()) return false;
+        if (self.tensor_count != draft_layer_tensor_max) return false;
+        // Three projections an expert, each with two visits — the E4M3 codes
+        // (bits 1, 2, 4) and the BF16 inverse scale (bits 8, 16, 32): all six
+        // bits set is a whole expert.
+        for (self.experts_ready[0..experts]) |mask| {
+            if (mask != 63) return false;
+        }
+        return true;
+    }
+};
+
+/// Which tensor of the draft module one walk visit is, resolved against the
+/// manifest's typed slots (`manifest.Mtp`), or null when the visit names none
+/// of them.
+const DraftVisit = union(enum) {
+    fc_embedding,
+    fc_hidden,
+    pre_norm_embedding,
+    pre_norm_hidden,
+    mixer_norm,
+    mixer_down,
+    mixer_up,
+    layer: exec.LoadedKind,
+    expert_weight: struct { index: u32, which: exec.DraftProjection },
+    expert_scale: struct { index: u32, which: exec.DraftProjection },
+};
+
+fn draftVisit(module: *const manifest.Mtp, ref: manifest.TensorRef) ?DraftVisit {
+    assert(!ref.isEmpty());
+    assert(module.layer.experts.len > 0);
+
+    if (sameTensor(module.fc_embedding, ref)) return .fc_embedding;
+    if (sameTensor(module.fc_hidden, ref)) return .fc_hidden;
+    if (sameTensor(module.pre_norm_embedding, ref)) return .pre_norm_embedding;
+    if (sameTensor(module.pre_norm_hidden, ref)) return .pre_norm_hidden;
+    if (sameTensor(module.mixer.norm, ref)) return .mixer_norm;
+    if (sameTensor(module.mixer.mix_down, ref)) return .mixer_down;
+    if (sameTensor(module.mixer.mix_up, ref)) return .mixer_up;
+    const layer = &module.layer;
+    const named = [_]struct {
+        ref: manifest.TensorRef,
+        kind: exec.LoadedKind,
+    }{
+        .{ .ref = layer.self_attn.q_proj, .kind = .attn_q_proj },
+        .{ .ref = layer.self_attn.k_proj, .kind = .attn_k_proj },
+        .{ .ref = layer.self_attn.v_proj, .kind = .attn_v_proj },
+        .{ .ref = layer.self_attn.o_proj, .kind = .out_proj },
+        .{ .ref = layer.self_attn.q_norm, .kind = .attn_q_norm },
+        .{ .ref = layer.self_attn.k_norm, .kind = .attn_k_norm },
+        .{ .ref = layer.self_attn.indexer_qk_proj, .kind = .index_qk_proj },
+        .{ .ref = layer.self_attn.indexer_q_norm, .kind = .index_q_norm },
+        .{ .ref = layer.self_attn.indexer_k_norm, .kind = .index_k_norm },
+        .{ .ref = layer.attn_hyper_connection.block_inject, .kind = .attn_hc_inject },
+        .{ .ref = layer.attn_hyper_connection.norm, .kind = .attn_hc_norm },
+        .{ .ref = layer.attn_hyper_connection.mix_down, .kind = .attn_hc_mix_down },
+        .{ .ref = layer.attn_hyper_connection.mix_up, .kind = .attn_hc_mix_up },
+        .{ .ref = layer.mlp_hyper_connection.block_inject, .kind = .mlp_hc_inject },
+        .{ .ref = layer.mlp_hyper_connection.norm, .kind = .mlp_hc_norm },
+        .{ .ref = layer.mlp_hyper_connection.mix_down, .kind = .mlp_hc_mix_down },
+        .{ .ref = layer.mlp_hyper_connection.mix_up, .kind = .mlp_hc_mix_up },
+        .{ .ref = layer.router_gate, .kind = .router },
+        .{ .ref = layer.shared_expert.gate_proj, .kind = .shared_gate },
+        .{ .ref = layer.shared_expert.up_proj, .kind = .shared_up },
+        .{ .ref = layer.shared_expert.down_proj, .kind = .shared_down },
+        .{ .ref = layer.shared_expert_gate, .kind = .shared_gate_logit },
+    };
+    for (named) |entry| {
+        if (sameTensor(entry.ref, ref)) return .{ .layer = entry.kind };
+    }
+    for (layer.experts, 0..) |*expert, index| {
+        const projections = [_]struct {
+            projection: manifest.Fp8BlockProjection,
+            which: exec.DraftProjection,
+        }{
+            .{ .projection = expert.gate_proj, .which = .gate_proj },
+            .{ .projection = expert.up_proj, .which = .up_proj },
+            .{ .projection = expert.down_proj, .which = .down_proj },
+        };
+        for (projections) |entry| {
+            if (sameTensor(entry.projection.weight, ref)) {
+                return .{ .expert_weight = .{
+                    .index = @intCast(index),
+                    .which = entry.which,
+                } };
+            }
+            if (sameTensor(entry.projection.scale_inv, ref)) {
+                return .{ .expert_scale = .{
+                    .index = @intCast(index),
+                    .which = entry.which,
+                } };
+            }
+        }
+    }
+    return null;
+}
+
 /// The loaded forward's rank set, as the collectives need it: every peer's
 /// model, so a gather can read each peer's band of this layer's activation,
 /// and the barrier that orders the write against the read.
@@ -2126,6 +2257,10 @@ pub const Model = struct {
     /// has no row in `layer_tensors`; the fields are named by the manifest's
     /// slots and the forward reads them as `exec.LoadedMixer`.
     mixer_views: FinalMixerViews = .{},
+    /// The draft (MTP) module's bound views. It is a module, not a decoder
+    /// layer: no row of `layer_tensors` (the 48-layer walk never reads it) and
+    /// `exec.Loaded.draft` is what the draft pass takes.
+    draft_bindings: DraftBindings = .{},
     /// Non-null once `connect` has joined this rank to its peers: the loaded
     /// forward computes only this rank's vocabulary band of `lm_head` and
     /// gathers every rank's band into `state.logits` before the argmax. Null
@@ -3312,12 +3447,14 @@ pub const Model = struct {
             .mix_down = self.mixer_views.mix_down.?,
             .mix_up = self.mixer_views.mix_up.?,
         } else null;
+        const draft: ?exec.LoadedDraft = try draftLoaded(self);
         const loaded = exec.Loaded{
             .embed = self.embed,
             .head = self.head,
             .head_first = self.head_first,
             .layers = layers[0..layer_count],
             .mixer = mixer,
+            .draft = draft,
             .hidden = self.hidden,
             .vocab = self.vocab,
         };
@@ -3762,6 +3899,18 @@ pub const Model = struct {
         tensor: LayerTensor,
     ) !void {
         assert(slot < placement.layer_count);
+        return self.widenParamInto(&self.layer_params[slot], kind, tensor);
+    }
+
+    /// `widenParam` into any parameter set: a decoder layer's (`layer_params`,
+    /// by staged slot) or the draft module's (`draft_bindings.params`, which has
+    /// no slot).
+    fn widenParamInto(
+        self: *Model,
+        params: *exec.LoadedParams,
+        kind: exec.LoadedKind,
+        tensor: LayerTensor,
+    ) !void {
         assert(kind != .other);
         assert(tensor.view.bytes % bf16_bytes == 0);
 
@@ -3787,7 +3936,6 @@ pub const Model = struct {
         self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
             return BindError.Driver;
         self.session.stream.synchronize() catch return BindError.Driver;
-        const params = &self.layer_params[slot];
         switch (kind) {
             .conv => params.conv = wide,
             .norm => params.norm = wide,
@@ -3812,6 +3960,17 @@ pub const Model = struct {
         groups: u32,
     ) !void {
         assert(slot < placement.layer_count);
+        return self.widenTiledInto(&self.layer_params[slot], kind, tensor, groups);
+    }
+
+    /// `widenTiled` into any parameter set; see `widenParamInto`.
+    fn widenTiledInto(
+        self: *Model,
+        params: *exec.LoadedParams,
+        kind: exec.LoadedKind,
+        tensor: LayerTensor,
+        groups: u32,
+    ) !void {
         assert(kind != .other);
         assert(groups > 0);
 
@@ -3842,7 +4001,6 @@ pub const Model = struct {
         self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
             return BindError.Driver;
         self.session.stream.synchronize() catch return BindError.Driver;
-        const params = &self.layer_params[slot];
         switch (kind) {
             .attn_q_norm => params.q_norm = wide,
             .attn_k_norm => params.k_norm = wide,
@@ -11390,6 +11548,7 @@ pub const Model = struct {
         assert(@sizeOf(Model) > 0);
         assert(self.vocab > 0);
 
+        self.draft_bindings.params.deinit();
         for (&self.layer_params) |*params| {
             params.deinit();
         }
@@ -11517,6 +11676,8 @@ const Binder = struct {
             try self.bindHead(item, extent);
         } else if (item.role == .hyper_connection_mixer) {
             try self.bindMixer(item, extent);
+        } else if (item.role == .mtp) {
+            try self.bindDraft(item, extent);
         } else {
             try self.bindLayer(item, extent);
         }
@@ -11737,6 +11898,169 @@ const Binder = struct {
         }
     }
 
+    /// One tensor of the draft (MTP) module, bound into `draft_bindings`.
+    ///
+    /// The module's views are typed by the manifest's own slots
+    /// (`manifest.Mtp`), so this resolves each visit against them once — the
+    /// 512 experts by their position in `manifest.Mtp.layer.experts`, the one
+    /// layer's tensors by `draftVisit`. The three dtypes are the checkpoint's:
+    /// BF16 for everything but the experts, which are E4M3 codes plus one BF16
+    /// inverse scale per `128 x 128` block.
+    fn bindDraft(self: *Binder, item: shard.Item, extent: shard.Extent) !void {
+        assert(item.role == .mtp);
+        assert(item.layer == null);
+        assert(item.rows > 0);
+
+        const model = self.model;
+        const module = model.plan.loaded.manifest.mtp orelse {
+            std.debug.print(
+                "loaded: an mtp tensor but the config declares no module\n",
+                .{},
+            );
+            return BindError.MissingTensor;
+        };
+        const visited = draftVisit(&module, item.ref) orelse {
+            std.debug.print(
+                "loaded: mtp tensor at {d} names no slot of the module\n",
+                .{item.ref.file_offset},
+            );
+            return BindError.MissingTensor;
+        };
+        const config = &model.plan.loaded.manifest.text.config;
+        const bindings = &model.draft_bindings;
+        switch (visited) {
+            .fc_embedding => bindings.fc_embedding = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .fc_hidden => bindings.fc_hidden = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .pre_norm_embedding => bindings.pre_norm_embedding =
+                try bf16ViewOf(
+                    model.arena,
+                    extent,
+                    item.rows,
+                    try matrixCols(item.ref),
+                ),
+            .pre_norm_hidden => bindings.pre_norm_hidden = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .mixer_norm => bindings.mixer.norm = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .mixer_down => bindings.mixer.mix_down = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .mixer_up => bindings.mixer.mix_up = try bf16ViewOf(
+                model.arena,
+                extent,
+                item.rows,
+                try matrixCols(item.ref),
+            ),
+            .layer => |kind| {
+                if (bindings.tensor_count >= draft_layer_tensor_max) {
+                    return BindError.WrongShape;
+                } else {
+                    assert(bindings.tensor_count < draft_layer_tensor_max);
+                }
+                const cols = try matrixCols(item.ref);
+                const bytes = if (extent.mode == .raw)
+                    item.rows * shard.rowBytes(item.ref)
+                else
+                    extent.slot_bytes;
+                const view = viewOf(model.arena, extent.slot, bytes);
+                const tensor: LayerTensor = .{
+                    .ref = item.ref,
+                    .role = item.role,
+                    .kind = kind,
+                    .layer = exec.draft_layer_index,
+                    .first_row = item.first_row,
+                    .rows = @intCast(item.rows),
+                    .cols = cols,
+                    .mode = extent.mode,
+                    .view = view,
+                };
+                bindings.tensors[bindings.tensor_count] = tensor;
+                bindings.tensor_count += 1;
+                switch (kind) {
+                    .attn_q_norm => try model.widenTiledInto(
+                        &bindings.params,
+                        kind,
+                        tensor,
+                        config.num_attention_heads,
+                    ),
+                    .attn_k_norm => try model.widenTiledInto(
+                        &bindings.params,
+                        kind,
+                        tensor,
+                        config.num_key_value_heads,
+                    ),
+                    .index_q_norm, .index_k_norm, .shared_gate_logit => try model.widenParamInto(
+                        &bindings.params,
+                        kind,
+                        tensor,
+                    ),
+                    else => assert(kind != .other),
+                }
+            },
+            .expert_weight => |which| {
+                if (which.index >= bindings.experts.len or
+                    item.ref.dtype != .f8_e4m3)
+                {
+                    return BindError.WrongDtype;
+                } else {
+                    assert(item.ref.dtype == .f8_e4m3);
+                }
+                const rows: u32 = @intCast(item.rows);
+                const cols: u32 = try matrixCols(item.ref);
+                const bytes = extent.rows * shard.rowBytes(item.ref);
+                const matrix = placeDraftProjection(
+                    &bindings.experts[which.index],
+                    which.which,
+                );
+                matrix.codes = viewOf(model.arena, extent.slot, bytes);
+                matrix.rows = rows;
+                matrix.cols = cols;
+                const weight_bit = [3]u8{ 1, 2, 4 };
+                bindings.experts_ready[which.index] |=
+                    weight_bit[@intFromEnum(which.which)];
+            },
+            .expert_scale => |which| {
+                if (which.index >= bindings.experts.len or
+                    item.ref.dtype != .bf16)
+                {
+                    return BindError.WrongDtype;
+                } else {
+                    assert(item.ref.dtype == .bf16);
+                }
+                const bytes = extent.rows * shard.rowBytes(item.ref);
+                const matrix = placeDraftProjection(
+                    &bindings.experts[which.index],
+                    which.which,
+                );
+                matrix.scale_inv = viewOf(model.arena, extent.slot, bytes);
+                const scale_bit = [3]u8{ 8, 16, 32 };
+                bindings.experts_ready[which.index] |=
+                    scale_bit[@intFromEnum(which.which)];
+            },
+        }
+    }
+
     /// One weight view of a staged decoder layer. Every tensor with a decoder
     /// role and a staged layer index is bound, so the view list is the walk's
     /// own enumeration rather than a hand-kept table: the roles are the two
@@ -11839,6 +12163,84 @@ const Binder = struct {
         assert(model.layer_tensors[model.layer_count - 1].view.bytes == bytes);
     }
 };
+
+/// The draft expert projection one visit fills: `gate_proj`, `up_proj` or
+/// `down_proj` of `expert`. The returned pointer is the record's own field, so
+/// the caller writes `codes` or `scale_inv` into it in place.
+fn placeDraftProjection(
+    expert: *exec.DraftExpert,
+    which: exec.DraftProjection,
+) *exec.DraftFp8Matrix {
+    return switch (which) {
+        .gate_proj => &expert.gate_proj,
+        .up_proj => &expert.up_proj,
+        .down_proj => &expert.down_proj,
+    };
+}
+
+/// The draft module as the forward reads it, or null when this rank bound none
+/// (the switch is off, or this rank holds no module).
+fn draftLoaded(model: *Model) !?exec.LoadedDraft {
+    const bindings = &model.draft_bindings;
+    const config = &model.plan.loaded.manifest.text.config;
+    if (bindings.tensor_count == 0 and bindings.experts_ready[0] == 0 and
+        bindings.fc_embedding == null)
+    {
+        // Nothing was visited: the plan did not walk the module on this rank.
+        return null;
+    } else {
+        assert(bindings.tensor_count > 0);
+    }
+    if (!bindings.complete(config.num_experts)) {
+        var experts_ready: u32 = 0;
+        for (bindings.experts_ready[0..config.num_experts]) |mask| {
+            if (mask == 63) experts_ready += 1;
+        }
+        std.debug.print(
+            "loaded: the draft module is incomplete: {d} layer views of {d}, " ++
+                "{d} of {d} experts whole\n",
+            .{
+                bindings.tensor_count,
+                draft_layer_tensor_max,
+                experts_ready,
+                config.num_experts,
+            },
+        );
+        return BindError.MissingTensor;
+    } else {
+        assert(bindings.complete(config.num_experts));
+    }
+    const mixer: exec.LoadedMixer = .{
+        .norm = bindings.mixer.norm.?,
+        .mix_down = bindings.mixer.mix_down.?,
+        .mix_up = bindings.mixer.mix_up.?,
+    };
+    for (bindings.tensors[0..bindings.tensor_count], 0..) |tensor, index| {
+        bindings.forward[index] = .{
+            .role = @intFromEnum(tensor.role),
+            .kind = tensor.kind,
+            .first_row = @intCast(tensor.first_row),
+            .matrix = try model.forwardWeight(tensor),
+        };
+    }
+    const draft = exec.LoadedDraft{
+        .fc_embedding = bindings.fc_embedding.?,
+        .fc_hidden = bindings.fc_hidden.?,
+        .pre_norm_embedding = bindings.pre_norm_embedding.?,
+        .pre_norm_hidden = bindings.pre_norm_hidden.?,
+        .mixer = mixer,
+        .layer = .{
+            .index = exec.draft_layer_index,
+            .tensors = bindings.forward[0..bindings.tensor_count],
+            .params = bindings.params,
+        },
+        .experts = bindings.experts[0..config.num_experts],
+        .hidden = config.hidden_size,
+        .hyper = config.hc_count * config.hidden_size,
+        .experts_count = config.num_experts,
+    };
+    return draft;
+}
 
 /// One attention layer's weights widened, with the arena they were cut from.
 const WidenedAttention = struct {
