@@ -198,6 +198,7 @@ fn a_50k_prompt_served_from_a_hit_is_at_least_three_times_faster_than_cold() {
             host_bytes: block_bytes * 24,
             device_bytes: 0,
         },
+        speculation: inferno_server::engine::drafter::SpeculationConfig::default(),
     })
     .expect("the local engine starts");
     let started = Instant::now();

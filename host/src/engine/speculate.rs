@@ -261,7 +261,10 @@ impl AdaptiveDepth {
     /// The expected ids a `drafts`-draft round emits: `1 + sum_{i<drafts} alpha_i`.
     pub fn expected_tokens(&self, drafts: u32) -> f64 {
         assert!(drafts >= 1 && drafts <= self.k_max);
-        (0..drafts as usize).map(|index| self.alpha(index)).sum::<f64>() + 1.0
+        (0..drafts as usize)
+            .map(|index| self.alpha(index))
+            .sum::<f64>()
+            + 1.0
     }
 
     /// The round depth that minimises expected wall per emitted token.
@@ -605,7 +608,7 @@ mod tests {
             let p = f64::from(step) / 10.0;
             let tracker = tracker_with(&[p, p, p, p]);
             let chosen = tracker.depth(&RoundCost::MEASURED);
-            assert!(chosen >= 1 && chosen <= 4);
+            assert!((1..=4).contains(&chosen));
             assert!(
                 ms_per_token(&tracker, chosen) <= ms_per_token(&tracker, 1) + 1e-12,
                 "alpha {p}: depth {chosen} is worse than one draft"

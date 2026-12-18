@@ -560,7 +560,9 @@ impl Sequence<'_> {
         let mut report = DraftReport::default();
         // SAFETY: the handle is live (`&mut self`) and the core writes the
         // report through the pointer it is handed.
-        check(unsafe { inferno_model_sequence_draft_advance_loaded(self.raw, token, &mut report) })?;
+        check(unsafe {
+            inferno_model_sequence_draft_advance_loaded(self.raw, token, &mut report)
+        })?;
         Ok(report)
     }
 

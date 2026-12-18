@@ -106,6 +106,7 @@ use crate::cache::block::ModelIdentity;
 use crate::cache::{
     BlockPayload, CacheBudget, CacheConfig, CacheShape, HitPlan, PrefixCache, RowBytes,
 };
+use crate::engine::drafter::SpeculationConfig;
 use crate::engine::loaded::{BlockBytes, Checkpoint, OpenReport, Sequence, StepReport};
 use crate::engine::{
     Engine, EngineError, EngineToken, GenerateRequest, TOKEN_FLAG_ERROR, TOKEN_FLAG_FINAL,
@@ -124,6 +125,11 @@ use crate::tokenizer::Tokenizer;
 /// cards because somebody ran it, so the load is refused until the operator
 /// sets this to `1`.
 const SHARD_LOAD_VARIABLE: &str = "INFERNO_SHARD_LOAD";
+
+/// The core's decode-form row bound and draft-module switch: read by the plan
+/// and by `exec.Model` (`core/src/mem/placement.zig`, `core/src/model/exec.zig`).
+/// The engine writes its configuration's depth here before it opens the plan.
+const CORE_ROW_BOUND_VARIABLE: &str = "INFERNO_MTP_K";
 
 /// How many ranks the layer split plans for: the four cards, one model each.
 const RANKS: usize = 4;
@@ -161,6 +167,9 @@ pub struct LocalConfig {
     /// the default — is the cache switched off, and the prompt path is then
     /// byte for byte the one before it.
     pub cache: CacheConfig,
+    /// The drafted decode loop (`[speculation]`). Speculation off — the default
+    /// — leaves the core's row bound at 0 and the decode loop as it was.
+    pub speculation: SpeculationConfig,
 }
 
 /// The startup warm-up: one short prefill and a few decode steps, run after
@@ -212,6 +221,10 @@ impl LocalEngine {
                 "max_context must be at least one token".to_owned(),
             ));
         }
+        config
+            .speculation
+            .validate()
+            .map_err(|error| EngineError::Failed(format!("speculation: {error}")))?;
         if let Some(warmup) = config.warmup.as_ref() {
             if warmup.prompt_tokens.is_empty() {
                 return Err(EngineError::Failed(
@@ -802,6 +815,28 @@ fn halt_failed(inner: &Inner, cluster: RankCluster, failure: ServeFailure) {
 
 /// Opens the checkpoint over the four ranks and starts their worker threads.
 fn open_cluster(config: &LocalConfig) -> Result<RankCluster, String> {
+    // **The core's decode-form row bound is read from the environment**, by the
+    // plan (`core/src/mem/placement.zig` `mtpKRequested`, which places the draft
+    // module and sizes its KV and indexer) and by `exec.Model.initLoaded` (which
+    // binds it and sets `mtp_rows_max`), and there is no ABI for it. So the
+    // configuration is the authority: the engine writes the depth its own
+    // `[speculation]` section asks for before opening the plan, and `0` (the
+    // default) is the shipped unassisted plan and forward, byte for byte.
+    //
+    // SAFETY: this runs on the engine thread before the four rank workers exist
+    // and before the plan is opened, so nothing in this process is reading the
+    // variable concurrently; the value is written once and never changes for
+    // this engine's life.
+    let row_bound = config.speculation.row_bound();
+    unsafe { std::env::set_var(CORE_ROW_BOUND_VARIABLE, row_bound.to_string()) };
+    tracing::info!(
+        row_bound,
+        enabled = config.speculation.enabled,
+        drafter = ?config.speculation.drafter,
+        k = config.speculation.k,
+        adaptive = config.speculation.adaptive,
+        "the speculative decode loop's row bound"
+    );
     let mut plan = Session::open(&config.model_path, config.context_tokens)
         .map_err(|error| format!("the checkpoint plan is refused: {error}"))?;
     if plan.rank_count() as usize != RANKS {
@@ -2765,6 +2800,7 @@ mod tests {
             tokenizer: fixture(),
             warmup: None,
             cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
         }));
         inner.set_phase(Phase::Ready);
         let engine = handle(&inner);
@@ -2842,6 +2878,7 @@ mod tests {
             tokenizer: fixture(),
             warmup: None,
             cache: CacheConfig::default(),
+            speculation: SpeculationConfig::default(),
         }));
         let engine = LocalEngine {
             inner,
