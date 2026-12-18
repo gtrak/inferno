@@ -4582,13 +4582,16 @@ pub const Model = struct {
     /// The decode split of the mix (`ew_hyper_up_bf16`) produces the mixed mean
     /// in one warp's lane 0, so it can write the bf16 word beside the f32 one
     /// for nothing; a prefill's forms write `mixed` only and keep the cast.
+    /// "Decode split" is the decode **form**: `decodeForm(tokens)` rows, each a
+    /// launch of the one-token split, so a verify's rows carry their bf16 word
+    /// too and the cast below stays skipped.
     /// One predicate for the two places that must agree: `hyperMix`, which asks
     /// for the bf16 copy, and the block that would otherwise launch the cast.
     fn mixedBf16Ready(self: *const Model, tokens: u32) bool {
         assert(tokens > 0);
         // The fixture's mix is the f32 form and writes `mixed` alone.
         if (self.weights == .fixture) return false;
-        return tokens == 1 and self.hc_scratch.pointer != 0;
+        return self.decodeForm(tokens) and self.hc_scratch.pointer != 0;
     }
 
     /// The fixture's f32 weights through the f32 kernel.
@@ -4769,12 +4772,14 @@ pub const Model = struct {
             // One token is one block in the fused kernel, and that block
             // streams 13 MB of mix weights through a single SM. The split
             // runs the same per-output arithmetic across the output rows; it
-            // is bit-identical and this is the decode shape only.
+            // is bit-identical and this is the decode form's own - a verify's
+            // 2..5 rows run it a row at a time, which is why the fused form's
+            // 2.30 ms a launch (81 % of a two-row verify, measured) is gone.
             const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
             const lowrank: u64 = self.config.hc_lowrank;
             assert(self.hc_scratch.bytes >=
                 (hyper + lowrank) * @sizeOf(f32));
-            try elementwise.launchHyperMixDecode(
+            try elementwise.launchHyperMixDecodeRows(
                 &self.elementwise_kernels,
                 self.ple.stream.handle,
                 tensors,
