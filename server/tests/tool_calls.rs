@@ -50,7 +50,6 @@ fn fixture_config() -> Config {
         model_id: "inferno-fixture".to_owned(),
         max_concurrent_requests: 4,
         max_context: 4096,
-        kv_bytes: 1 << 30,
         engine: EngineKind::Mock,
         log: LogConfig {
             level: "warn".to_owned(),

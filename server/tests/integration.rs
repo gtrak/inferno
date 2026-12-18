@@ -36,7 +36,6 @@ fn fixture_config(max_concurrent_requests: u32) -> Config {
         model_id: "inferno-fixture".to_owned(),
         max_concurrent_requests,
         max_context: 4096,
-        kv_bytes: 1 << 30,
         engine: EngineKind::Mock,
         log: LogConfig {
             level: "warn".to_owned(),

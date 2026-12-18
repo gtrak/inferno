@@ -217,7 +217,6 @@ fn core_config_json(config: &Config) -> String {
     document.insert("model_path", config.model_path.display().to_string());
     document.insert("model_id", config.model_id.clone());
     document.insert("max_context", config.max_context.to_string());
-    document.insert("kv_bytes", config.kv_bytes.to_string());
     document.insert(
         "max_concurrent_requests",
         config.max_concurrent_requests.to_string(),

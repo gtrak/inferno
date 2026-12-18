@@ -41,9 +41,6 @@ struct Cli {
     /// Context window in tokens.
     #[arg(long, value_name = "N")]
     max_context: Option<u32>,
-    /// VRAM budget for KV cache and recurrent state.
-    #[arg(long, value_name = "BYTES")]
-    kv_bytes: Option<u64>,
     /// Engine to drive: local (the real checkpoint, four rank workers), zig or mock.
     #[arg(long, value_enum)]
     engine: Option<inferno_server::config::EngineKind>,
@@ -112,7 +109,6 @@ fn run(cli: Cli) -> ExitCode {
         model_id: cli.model_id,
         max_concurrent_requests: cli.max_concurrent_requests,
         max_context: cli.max_context,
-        kv_bytes: cli.kv_bytes,
         engine: cli.engine,
         log_level: cli.log_level,
         log_format: cli.log_format,

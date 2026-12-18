@@ -116,10 +116,10 @@ pub struct Config {
     pub model_id: String,
     /// Admission limit; excess requests get 429.
     pub max_concurrent_requests: u32,
-    /// Context window the model is served with.
+    /// Context window the model is served with. The plan sizes the KV and the
+    /// recurrent state for it, so this is the only memory figure a deployment
+    /// sets: a separate byte budget would be a second number for the same thing.
     pub max_context: u32,
-    /// Bytes of VRAM the KV cache and recurrent state may use.
-    pub kv_bytes: u64,
     /// Which engine to drive.
     pub engine: EngineKind,
     /// Log level and format.
@@ -431,7 +431,6 @@ impl Default for Config {
             model_id: "qwen3.8-flash-next-nvfp4".to_owned(),
             max_concurrent_requests: 8,
             max_context: 32768,
-            kv_bytes: 4 * 1024 * 1024 * 1024,
             engine: EngineKind::Local,
             log: LogConfig::default(),
             metrics: MetricsConfig::default(),
@@ -459,9 +458,6 @@ pub struct Overrides {
     /// `--max-context`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_context: Option<u32>,
-    /// `--kv-bytes`
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kv_bytes: Option<u64>,
     /// `--engine`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineKind>,
@@ -491,7 +487,6 @@ impl Overrides {
             model_id: self.model_id,
             max_concurrent_requests: self.max_concurrent_requests,
             max_context: self.max_context,
-            kv_bytes: self.kv_bytes,
             engine: self.engine,
             log: if self.log_level.is_some() || self.log_format.is_some() {
                 Some(PartialLogConfig {
@@ -521,8 +516,6 @@ struct OverridesLayer {
     max_concurrent_requests: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_context: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    kv_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     engine: Option<EngineKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,11 +592,6 @@ impl Config {
                 "max_context must leave room for a prompt and a token".to_owned(),
             ));
         }
-        if self.kv_bytes == 0 {
-            return Err(ConfigError::Invalid(
-                "kv_bytes must be at least 1".to_owned(),
-            ));
-        }
         if self.request_timeout_ms < 1 {
             return Err(ConfigError::Invalid(
                 "request_timeout_ms must be at least 1".to_owned(),
@@ -676,7 +664,6 @@ impl OverridesLayer {
             || self.model_id.is_some()
             || self.max_concurrent_requests.is_some()
             || self.max_context.is_some()
-            || self.kv_bytes.is_some()
             || self.engine.is_some()
             || self.log.is_some()
             || self.metrics.is_some()
@@ -881,7 +868,6 @@ mod tests {
             vec![
                 "drain_timeout_ms",
                 "engine",
-                "kv_bytes",
                 "listen",
                 "log.format",
                 "log.level",
