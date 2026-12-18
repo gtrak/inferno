@@ -48,10 +48,10 @@ const embed_tokens_name = "model.language_model.embed_tokens.weight";
 const lm_head_name = "lm_head.weight";
 const final_mixer_prefix = "model.language_model.hyper_connection_mixer.";
 
-/// Sub-trees that are recognised, counted, and not used yet. `mtp.` is typed
-/// into `Manifest.mtp` and stays deferred: the draft module is a separate
-/// module with its own layer index, its own KV and no GDN state, and the plan
-/// has no slot for it.
+/// Sub-trees that are recognised, counted, and not used yet. Only the vision
+/// tower is left: `mtp.` is its own role (see `Role.mtp`) since MTP-2 bound the
+/// draft module, so a tensor deferred here is one no deployment of this engine
+/// loads.
 const deferred_prefixes = [_][]const u8{"model.visual."};
 
 /// Prefix of the speculative-decoding module's tensors.
@@ -88,6 +88,13 @@ pub const Role = enum {
     ngram_index,
     ngram_scale,
     ngram_table,
+    /// The speculative-decoding module: its two `fc` projections, two
+    /// pre-norms, its own final mixer, and one indexed-attention layer (both
+    /// hyper-connection blocks, nine attention + indexer tensors, the router,
+    /// the shared expert and all 512 FP8-blockwise experts). Typed into
+    /// `Manifest.mtp`, **not** a layer of `Manifest.layers`: it has its own KV,
+    /// its own indexer and no GDN state, and `layer_count` stays 48.
+    mtp,
     deferred,
 };
 
@@ -115,6 +122,7 @@ pub const all_roles = [_]Role{
     .ngram_index,
     .ngram_scale,
     .ngram_table,
+    .mtp,
     .deferred,
 };
 
@@ -540,6 +548,7 @@ pub fn build(
                 const unlayered = classified.role == .embed_tokens or
                     classified.role == .lm_head or
                     classified.role == .hyper_connection_mixer or
+                    classified.role == .mtp or
                     classified.role == .deferred;
                 assert(unlayered);
             }
@@ -860,12 +869,12 @@ fn classify(
     } else if (std.mem.startsWith(u8, name, layers_prefix)) {
         return try classifyLayer(manifest, tensor);
     } else if (std.mem.startsWith(u8, name, mtp_prefix)) {
+        // Typed into `Manifest.mtp` and its own role: the plan walks it on the
+        // rank that runs the draft pass, so it is no longer deferred bytes.
         try classifyMtp(manifest, tensor);
-        // Typed into `Manifest.mtp`, still counted as deferred: the plan does
-        // not walk this module.
-        return .{ .role = .deferred };
+        return .{ .role = .mtp };
     } else if (isDeferred(name)) {
-        // Recognised, counted, unused: `mtp` and the vision tower.
+        // Recognised, counted, unused: the vision tower.
         return .{ .role = .deferred };
     } else {
         std.debug.print("manifest: unrecognised tensor {s}\n", .{name});
@@ -888,8 +897,8 @@ fn isDeferred(name: []const u8) bool {
     return false;
 }
 
-/// Types one `mtp.*` tensor into `Manifest.mtp`. The module is not walked, so
-/// nothing is returned: the role stays `.deferred`.
+/// Types one `mtp.*` tensor into `Manifest.mtp`. The role is `.mtp`; the walk
+/// that places it is `weights/shard.zig`'s `walkMtp`.
 fn classifyMtp(manifest: *Manifest, tensor: *const safetensors.Tensor) !void {
     assert(tensor.name.len > mtp_prefix.len);
     assert(std.mem.startsWith(u8, tensor.name, mtp_prefix));
@@ -904,12 +913,12 @@ fn classifyMtp(manifest: *Manifest, tensor: *const safetensors.Tensor) !void {
     const hidden = model.config.hidden_size;
     const name = tensor.name;
     if (std.mem.eql(u8, name, "mtp.fc_embedding.weight")) {
-        try place(&module.fc_embedding, tensor, .deferred, .bf16, .{
+        try place(&module.fc_embedding, tensor, .mtp, .bf16, .{
             hidden,
             hidden,
         });
     } else if (std.mem.eql(u8, name, "mtp.fc_hidden.weight")) {
-        try place(&module.fc_hidden, tensor, .deferred, .bf16, .{
+        try place(&module.fc_hidden, tensor, .mtp, .bf16, .{
             hidden,
             hidden,
         });
@@ -917,7 +926,7 @@ fn classifyMtp(manifest: *Manifest, tensor: *const safetensors.Tensor) !void {
         try place(
             &module.pre_norm_embedding,
             tensor,
-            .deferred,
+            .mtp,
             .bf16,
             .{hidden},
         );
@@ -925,7 +934,7 @@ fn classifyMtp(manifest: *Manifest, tensor: *const safetensors.Tensor) !void {
         try place(
             &module.pre_norm_hidden,
             tensor,
-            .deferred,
+            .mtp,
             .bf16,
             .{model.hc_hidden_size},
         );
@@ -979,7 +988,7 @@ fn classifyMtpLayer(
             tensor,
             tail[attn_hc_prefix.len..],
             model,
-            .deferred,
+            .mtp,
         );
     } else if (std.mem.startsWith(u8, tail, mlp_hc_prefix)) {
         _ = try fillHyperConnection(
@@ -987,7 +996,7 @@ fn classifyMtpLayer(
             tensor,
             tail[mlp_hc_prefix.len..],
             model,
-            .deferred,
+            .mtp,
         );
     } else if (std.mem.startsWith(u8, tail, experts_prefix)) {
         try fillMtpExpert(layer, tensor, tail[experts_prefix.len..], model);
@@ -999,7 +1008,7 @@ fn classifyMtpLayer(
             model,
         );
     } else if (std.mem.eql(u8, tail, router_gate_tail)) {
-        try place(&layer.router_gate, tensor, .deferred, .bf16, .{
+        try place(&layer.router_gate, tensor, .mtp, .bf16, .{
             model.config.num_experts,
             model.config.hidden_size,
         });
@@ -1007,7 +1016,7 @@ fn classifyMtpLayer(
         try place(
             &layer.shared_expert_gate,
             tensor,
-            .deferred,
+            .mtp,
             .bf16,
             .{ 1, model.config.hidden_size },
         );
@@ -1079,12 +1088,12 @@ fn placeMtpExpertField(
         try place(
             &projection.weight,
             tensor,
-            .deferred,
+            .mtp,
             .f8_e4m3,
             .{ rows, contracted },
         );
     } else if (std.mem.eql(u8, field, "weight_scale_inv")) {
-        try place(&projection.scale_inv, tensor, .deferred, .bf16, .{
+        try place(&projection.scale_inv, tensor, .mtp, .bf16, .{
             rows / mtp_fp8_block,
             contracted / mtp_fp8_block,
         });
@@ -1501,7 +1510,7 @@ fn fillHyperConnection(
         return error.unknown_tensor;
     }
     assert(role == .attn_hyper_connection or role == .mlp_hyper_connection or
-        role == .deferred);
+        role == .mtp);
     return role;
 }
 
@@ -1984,14 +1993,18 @@ fn validateCompleteness(
         try checkLayerSlots(layer, model);
         expected += layer_expected;
     }
-    if (tensor_total != expected + manifest.deferred_tensors) {
+    // The draft (MTP) module is its own role now: counted beside the text
+    // layers, never inside them (`layer_counts` and `expected` are the 48
+    // layers alone), and the deferred count is the vision tower's.
+    const mtp_tensors = manifest.total(.mtp).count;
+    if (tensor_total != expected + mtp_tensors + manifest.deferred_tensors) {
         std.debug.print(
-            "manifest: {d} tensors, expected {d} text + {d} deferred\n",
-            .{ tensor_total, expected, manifest.deferred_tensors },
+            "manifest: {d} tensors, expected {d} text + {d} mtp + {d} deferred\n",
+            .{ tensor_total, expected, mtp_tensors, manifest.deferred_tensors },
         );
         return error.incomplete_model;
     } else {
-        assert(tensor_total == expected + manifest.deferred_tensors);
+        assert(tensor_total == expected + mtp_tensors + manifest.deferred_tensors);
     }
 
     try reconcileBytes(loaded, tensor_total);
