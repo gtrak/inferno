@@ -1150,3 +1150,21 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   rank the levers (utilization gap, dtype changes — router f32, hyper bf16, dense Q8/FP8/per-layer
   FP4, PLE — with a KLD risk each; structural re-reads); land the first KLD-neutral arm and run a
   T=1 probe for any arithmetic arm (rule 20; margin 0.00086).
+
+## 19:50 (12-18) — W9-SUFFIX2 merged (`e3f0811`, `a5cf0c2`+`4762242`+`b644cdd`+`d660a6c`): k=8 measured on the merged tree; the drafter is done, the 9-row verify's working set is the blocker
+
+- `MAX_DRAFTS` aliases `MTP_K_MAX` (8, nine rows); `INFERNO_MTP_DRAFT` is the MTP fallback depth
+  (default `INFERNO_MTP_K`); the MTP seed is `Option<MtpSeed>` so `auto` runs with no chunk pin.
+- Structured prompt S (1,617 tokens): **suffix k=8: 5.09 ids/round, 94.4 % accept (α̂ per index
+  0.778/1.000/0.889/1.000/0.889/1.000/1.000/1.000), 31.59/33.99 tok/s (1.07–1.16× plain
+  29.4)**; **k=4: 35.39 tok/s (1.20×), 3.82 ids/round, 95.0 % accept**; auto 33.72 (1.15×);
+  plain 29.4. k=8 does not beat k=4: its 9-row verify costs 194–215 ms in that regime (5-row
+  119 ms) — a 9-row window routes up to ~90 distinct experts a layer and repeated verifies churn
+  the pool (the gate's first 9-row verify is 70.8 ms → 4.95 ms/row 2→4, 6.80 ms/row 4→9;
+  repeated 108–148 ms). If the 9-row verify cost the gate's 70.8 ms, k=8 would be 81 tok/s
+  (2.75× plain) and k=4 96 tok/s (3.3×) — a pool/verify-row residency question, not a drafter
+  question.
+- Prompt A (periodic): **k=8 74.9–86.4 tok/s (2.2–4.7×), 8.86 ids/round, 0 refills** — the best
+  arm measured on this box at any depth. Prompt B (prose): suffix doesn't fire; auto reduces to
+  MTP k=2 (20.9–24.3 vs 11.5–23.6 bracket).
+- Merged into main, build clean, host lib 199 passed.
