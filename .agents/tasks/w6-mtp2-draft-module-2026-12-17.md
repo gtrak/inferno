@@ -199,6 +199,22 @@ module whole (22/22 layer views, 512/512 experts) and the k=1 round gate stays g
 ids and state digests equal to the control); at k=0 nothing is visited (`draftLoaded` returns null,
 the assert holds) and the digest gate is unchanged.
 
+**Seams for the draft pass (found, not yet wired)**: `elementwise.launchRmsnorm`
+(`NormTensors{x, weight, out, out_bf16}`, `1 + w`) is the gemma rms for both
+pre-norms (`pre_fc_norm_hidden`: one group over 10,240; `pre_fc_norm_embedding`: one
+group over 2,560); `gemv.launchGemvBf16RowsF32` (bf16 weight, bf16 x rows, f32 y) is
+the `fc_hidden` (4 rows of 2,560, shared weight) and `fc_embedding` (1 row) product;
+`elementwise.launchHyperMixDecodeRows` with explicit `HyperTensors.input/mixed/injection`
+pointers is the per-row mix for the draft's own 10,240/2,560/4 buffers (no refactor of
+`launchHyperMixBf16` needed — its decode-form path already takes them from `tensors`);
+`gemv.launchGemvFp8Blockwise(weight, scale_inv, x bf16, y bf16, n, k)` is the
+`DraftFp8Matrix` expert projection. The draft pass still needs (a) a draft-side scratch
+(hyper 10,240 f32, mixed 2,560 f32, injection 4 f32, sample row 2,560 bf16) beside
+`state.hyper`, (b) `attentionBlockLoaded` over `state.draft` at the draft position with
+explicit buffers instead of the target's `state.stream_in/hyper`, (c) the 10-of-512
+router + combine for the FP8 experts, (d) the sample row written to `state.stream_bf16`
+row 0 for the four-rank `forwardHeadBandSplit(tokens=1, window=1, gather=false)`.
+
 **Not done yet**: the draft pass (`exec.Model` entry point), the band rendezvous, the loop wiring
 and the measurement (items 3b, 4, 6). The draft pass's chain semantics, to be settled when it is
 written: `MTP(h_t, a_t) -> a_{t+1}` with `h_t` the target's pre-mixer multi-stream
