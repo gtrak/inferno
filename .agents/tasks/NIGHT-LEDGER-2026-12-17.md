@@ -513,3 +513,27 @@ our ledgers). Its verdict and the corrections it found:
   `openSequence(logits)` must be called on all four ranks with the same request). Residual head
   exchange ~0.1 ms (two host barriers, D2H pairs, host reduce) could go device-side; the head term
   is now 0.34 ms/token (was 1.37).
+
+## 00:30 (12-18) — KLD-CERT merged (`afa5b66`, `8ebb63b`): decode-path KLD attribution at `--kld-t 1`; W4-A arm measured +0.00079 at 100 chunks → stays off
+
+- **Decode-path certification**: `qualitygate --chunks 4 --kld-t 1` on `0a22768` (pre-campaign) vs
+  `1c2f4dc` (main) → **byte-identical `rows.tsv`** (1,020 rows, same verdict, KLD mean 0.07690
+  both) → the whole 2026-12-17 decode set (104 commits, 24 core files) has **KLD Δ = 0 on the
+  decode path**; the per-kernel bit-identity tests are its per-change evidence.
+- **Which instrument reaches the decode path**: `attend` sends `tokens > 1` to `attn_prefill_rows`
+  and `tokens == 1` to the decode row; so T=66 / T=512 are prefill-path conditions, blind to
+  decode-only kernels; `--kld-t 1` is the only quality instrument that runs them (reach control:
+  the W4-A arm moves 775 top-1 ids and 0.00079 KLD mean at T=1; the same arm read identical at
+  T=512 because no decode kernel ran there).
+- **W4-A (`INFERNO_ATTN_DECODE_SPLIT=on`) at 100 chunks of T=1**: control **0.05410** → arm
+  **0.05489**, **Δ = +0.00079** (SE 0.000378, z +2.10; 95 % CI [+0.00005, +0.00153]; chunk-cluster
+  SE agrees; per-row median +1.4e-6; 775 of 25,500 rows change top-1; trimmed 5 % means +0.00012).
+  The 4-chunk +0.0019 probe overstated it 2.4× — it happened to hold a +1.36 row; SE at 4 chunks
+  was 0.00295. By the agreed rule (CI excludes 0, |Δ| > 0.0005) **the arm is not noise: default
+  stays off** (it spends half the 0.00158 T=1 margin; still inside the bar at 0.05489).
+- **Correction**: `--kld-t 1` is not a harsher regime — 100-chunk T=1 control 0.05410 vs T=66 gate
+  0.05482 and T=512 0.05493 (inside 0.0007). The 0.07690 was four chunks (chunk 1 alone reads
+  0.11923), not the condition.
+- Lane note `.agents/tasks/kld-cert-decode-2026-12-17.md` §4 has the per-optimization attribution
+  table (each change → its bit-identity evidence + KLD Δ = 0; W4-A → +0.00079) and §4b the T=1
+  launch-family table. Lane timed out after committing (8ebb63b); work complete and clean.
