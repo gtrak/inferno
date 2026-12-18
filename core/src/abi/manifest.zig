@@ -214,6 +214,12 @@ pub const records = [_]Record{
         .rust_path = "crate::engine::loaded::VerifyReport",
     },
     .{
+        .zig_type = loaded.SequenceDraftReport,
+        .zig_module = "loaded",
+        .zig_name = "SequenceDraftReport",
+        .rust_path = "crate::engine::loaded::DraftReport",
+    },
+    .{
         .zig_type = loaded.Sequence,
         .zig_module = "loaded",
         .zig_name = "Sequence",
@@ -312,6 +318,8 @@ pub const function_homes = [_]FunctionHome{
     .{ .name = "inferno_model_sequence_kv_import_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_block_bytes_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_checkpoints_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_draft_seed_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_draft_loaded", .rust_module = "crate::engine::loaded" },
 };
 
 /// A parameter whose Rust spelling is not derivable from the Zig type.

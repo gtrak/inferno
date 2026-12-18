@@ -238,3 +238,122 @@ the same role), not the tiled `sample`.
    once, the whole elementwise family) because **slot-15 and slot-19 were measuring on the same
    box**; those runs are not evidence and the gates above were re-run under `tools/gpu-lock.sh`.
    The lane stopped running device tests while the other lanes held the cards.
+
+## 7. Step 3b + 4 + 6 — the draft pass, the loop and the measurement (2026-12-18)
+
+### The pass (`exec.Model.draftStep`, `seedDraft`; `loaded.Model.draftStep` adds the band)
+
+One teacher-forced draft step, `tokens == 1`, through the model's own kernels:
+`gemma_rms(embed[a_t], pre_fc_norm_embedding)` → `fc_embedding` → `x_embed`;
+`gemma_rms(h_t, pre_fc_norm_hidden)` → `fc_hidden` over the 4 streams →
+`hyper = multi + tile(x_embed)`; the module's one indexed layer exactly as a
+main indexed layer runs (`hyperMix` attn → `attentionBlockLoaded` over
+`state.draft` at the draft position → `inject` → `hyperMix` mlp → router
+(`moe_router_row_topk`) + shared expert + 10 of 512 E4M3-blockwise experts
+(`gemv_fp8_blockwise_bf16`, gate/up → `moe_silu_mul` → down) + one combine →
+`inject`); the module's own mixer → the bf16 sample row in `state.stream_bf16`
+row 0. `loaded.Model.draftStep` then runs the four-rank rendezvous
+(`forwardHeadBandSplit(1, 1, false)`) — one draft step is a collective command,
+only the reduced id crosses to the host.
+
+Three shared-code fixes the pass forced (all found by the gate, none silent):
+
+1. **`denseF32RowPair` folds the value's bf16 staging row only for a Q8 pair.**
+   `attentionBlockLoaded` asked for the fold whenever `!kv_fp16`; the E4M3 pair
+   refuses one and the BF16 pair (the draft's k/v) takes the fallback two
+   `denseF32Row` calls, so the ask is now `pair_folds_value_cast` (both weights
+   `.q8` and `!kv_fp16`). The decoder path is unchanged (its k/v are Q8).
+2. **`state.positions` is per forward.** The rotation reads its position from
+   `state.positions` (the cos/sin grid is built once for the whole arena); the
+   draft step uploads its own (`uploadPositions(1, position)`). Without it the
+   gate matched only because the target's last forward happened to be at the
+   same position; in a chain of `k + 1` draft steps it would be wrong.
+3. **`norm_group_max = norm_columns_max` (16,384).** The module's
+   `pre_fc_norm_hidden` is **one group over the 10,240-wide multi-stream**; the
+   kernel's loop strides `group` by its threads and its reduction is over the
+   threads, so no group length is special (the cap was 8,192 = one 2,560-dim
+   vector).
+
+### The loop (`engine::mtp::run_mtp_round`, `draft_prefill`) — option (b)
+
+After each round the sequence holds `p + stood + 1`, the last accepted position
+is `sequence.position() - 1`, and its hidden is `state.hyper` row `stood` with
+token `rows[stood]` (`rows = [pending, drafts..]`): `seedDraft(stood,
+position - 1)` puts the pair back in the module's `h` and the draft KV cursor at
+that row. The chain is `k + 1` steps: step 0 is `MTP(h_m, a_m)` → the pending
+token the round already holds (the bonus) and the module hidden; steps 1..k
+chain that hidden with `pending, c_1, .., c_{k-1}` → the `k` drafts; then
+`run_round([pending, drafts..])` unchanged. **The draft KV needs no
+snapshot/restore**: every round restarts its chain at the last accepted
+position and overwrites rows from there, and every row below it was written by
+a chain whose tokens stood. `draft_prefill` fills the module's KV over the
+prompt (`MTP(h_i, prompt[i])` for every prompt row, 16 steps, 0.02 s).
+
+### The measurement (`host/tests/mtp_measure.rs`)
+
+`INFERNO_MTP_K` = 0/1/2/3, `INFERNO_MTP_PROMPT` = A(16)/B, `INFERNO_MTP_WARM`
+(default 32) unassisted-equivalent ids thrown away before the measured
+`INFERNO_MTP_BURST` (64). Prompt A, warm 32 + burst 64, rank 3:
+
+| arm | ids | wall | tok/s | 1-row step / verify | refills (median) | α̂ per draft index |
+|---|---|---|---|---|---|---|
+| k=0 | 64 | 2.44 s | 25.81 | 34.86 ms | — | — |
+| k=1 | 65 | 2.40 s | 26.63 | 2 rows 56.21 ms | 9 (20.24 ms) | 0.757 [0.599, 0.866] |
+| k=2 | 63 | 1.33 s | 46.61 | 3 rows 62.96 ms | 0 (—) | 1.000, 1.000 |
+| k=3 | 63 | 2.29 s | 27.06 | 4 rows 68.55 ms | 21 (39.00 ms) | 1.000, 1.000, 0.000 |
+
+Prompt B, same shape:
+
+| arm | ids | wall | tok/s | 1-row step / verify | refills (median) | α̂ per draft index |
+|---|---|---|---|---|---|---|
+| k=0 | 64 | 5.63 s | 11.20 | 73.48 ms | — | — |
+| k=1 | 63 | 5.67 s | 10.93 | 2 rows 128.19 ms | 13 (20.17 ms) | 0.658 [0.499, 0.788] |
+| k=2 | 65 | 4.55 s | 14.06 | 3 rows 121.95 ms | 18 (29.31 ms) | 0.767, 0.500 |
+| k=3 | 64 | 5.17 s | 12.18 | 4 rows 142.19 ms | 24 (29.08 ms) | 0.633, 0.533, 0.567 |
+
+Draft step: **C_draft = 1.47 ms** median (module 0.85 ms on the tail + band
+0.63 ms on every rank). Warm Δ_row inside a burst: A (62.96 − 34.86)/2 = 14.1 ms
+a marginal row on a 3-row verify, B (121.95 − 73.48)/2 = 24.2 ms.
+
+**Identity gate**: MTP-on greedy ids equal MTP-off id for id — prompt A and
+prompt B, k = 1/2/3, first 90 ids of each 97..99-id stream (`cmp` clean).
+
+**What the numbers say.** MTP pays only where α̂ is high: prompt A's burst sits
+in a degenerate 3-cycle (`198, 248045, 248046`) where drafts 0 and 1 are always
+right (k=2, +81 %), while on prompt B (normal text, α̂ 0.5-0.77) k=2 is +25 %
+and k=3 +9 %, k=1 −2 %. Two costs hold it back: (i) a rejected round re-appends
+the accepted rows (`verify(kept)`, 20 ms for 1 row, 29-39 ms for 3), and (ii)
+the 1-row/2-row/3-row/4-row verify scales with rows in the cold-pool regime
+(34.9 / 56.2 / 63.0 / 68.6 ms on A). The box's own run-to-run spread is large
+(prompt A k=0 34.9 ms a step against prompt B k=0 73.5 ms), so the arms are
+only comparable inside one sweep.
+
+**α̂ caveat**: per-index α̂ is the marginal rate `drafts[i] == verified[i]` over
+all rounds, not conditioned on the earlier drafts standing; where the target is
+confident after a wrong token the two can coincide. On prompt A the third draft
+is never right in the warm burst — the module itself (fp32 oracle included)
+ranks `74455` above the actual next id `248046` there, so it is the module's
+own miss and not a chaining defect.
+
+**Not done**: a paired/interleaved arm ordering to cancel the box drift, and
+the `k` sweep on a third prompt. The `C_step` → `C_draft` accounting is measured
+but the break-even α̂ formula is not fitted into a report yet.
+
+### Paired re-run (the box drifts; the first sweep's absolute walls are not stable)
+
+Interleaved `k=0, k=2, k=0, k=2`, warm 32 + burst 64, rank 3:
+
+| prompt | k=0 (tok/s) | k=2 (tok/s) | 1-row step | 3-row verify | ids/round | refills (of rounds) |
+|---|---|---|---|---|---|---|
+| B | 21.79, 23.94 | 19.25, 21.27 | 41.8, 37.5 ms | 84.9, 77.5 ms | 2.17 | 18 / 30 |
+| A | 21.08, 34.84 | 44.89, 47.48 | 44.0, 27.1 ms | 63.0, 61.6 ms | 2.95 | 0 / 21 |
+
+So on this box, in this layout: **prompt A's warm burst (the degenerate
+`198, 248045, 248046` cycle, α̂ = 1.000 on drafts 0 and 1) is 1.3-2.1x faster
+with k=2** (63 ms a round for 3 ids = 21 ms/id against 27-44 ms/id unassisted),
+and **prompt B (normal text, α̂ 0.77 / 0.50) is ~11 % slower with k=2** (19.3 /
+21.3 against 21.8 / 23.9 tok/s). The separator is the round's cost structure: a
+`k + 1`-row verify costs ~1.9x a 1-row step (the extra rows route extra experts,
+which the pool fetches), and a rejected round re-appends the accepted rows
+(20-29 ms). Break-even needs α̂ high enough that the round emits ≥ ~2 ids and
+rejections are rare.

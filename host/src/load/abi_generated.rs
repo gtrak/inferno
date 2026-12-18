@@ -482,6 +482,17 @@ abi_record!(crate::engine::loaded::VerifyReport, 104, 8, {
     fetch_overlapped_ns: u64 = 96,
 });
 
+// loaded.SequenceDraftReport: 40 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::engine::loaded::DraftReport, 40, 8, {
+    elapsed_ns: u64 = 0,
+    draft_ns: u64 = 8,
+    band_ns: u64 = 16,
+    next_token: u32 = 24,
+    position: u32 = 28,
+    next_position: u32 = 32,
+});
+
 // loaded.Sequence is not mirrored in Rust: the caller-visible handle; Rust holds it as an opaque pointer and never looks inside.
 
 // loaded.BlockBytes: 32 bytes, align 8.

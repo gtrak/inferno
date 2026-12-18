@@ -1173,6 +1173,34 @@ pub const LoadedLayer = struct {
 /// It is the model's, not a layer's — `manifest.final_mixer` — and it carries
 /// three views where a decoder layer's block carries four, because
 /// `use_combine` is false and there are no injection weights.
+/// The four hyper-connection views one `HcBlock` reads: the three the block
+/// mixes with and the `[hc_count, hyper]` injection weight. Both the decoder
+/// layers' blocks and the draft module's two are `LoadedLayer`s, so this is the
+/// one lookup for either.
+pub fn layerHyperViews(layer: LoadedLayer, which: HcBlock) !struct {
+    weights: HcBf16,
+    inject: Bf16Matrix,
+} {
+    which.check();
+    const kinds = which.kinds();
+    const norm = layer.findKind(kinds[0]) orelse return error.LayerNotBound;
+    const mix_down = layer.findKind(kinds[1]) orelse return error.LayerNotBound;
+    const mix_up = layer.findKind(kinds[2]) orelse return error.LayerNotBound;
+    const inject_weight = layer.findKind(kinds[3]) orelse
+        return error.LayerNotBound;
+    // The four hyper-connection tensors are not in the conversion's whitelist,
+    // so their views are BF16 bytes; a converted slot here would mean the
+    // whitelist and the walk disagree, and is refused rather than read as words.
+    return .{
+        .weights = .{
+            .norm = try bf16MatrixOf(norm),
+            .mix_down = try bf16MatrixOf(mix_down),
+            .mix_up = try bf16MatrixOf(mix_up),
+        },
+        .inject = try bf16MatrixOf(inject_weight),
+    };
+}
+
 pub const LoadedMixer = struct {
     /// bf16 `[1, hyper]`: the per-stream norm weight, read as `1 + weight`.
     norm: Bf16Matrix,
@@ -1257,6 +1285,61 @@ pub const DraftExpert = struct {
     }
 };
 
+/// One MTP draft step's scratch: the module's own buffers, all of them the
+/// tail rank's (only the rank that holds the module allocates them). None is
+/// shared with the target's per-token scratch on purpose — the draft pass runs
+/// between target forwards and its `h` has to survive them — except that the
+/// draft's `hyper`/`mixed`/`injection`/`stream_out`/`stream_bf16` working rows
+/// are the target's own buffers at row 0, which is what lets the blocks the
+/// two share (`attentionBlockLoaded`, the hyper mix, the inject, the head band)
+/// run the draft unchanged.
+pub const DraftScratch = struct {
+    /// f32 `[hc_count * hidden]`: the module's multi-stream hidden between
+    /// chained steps. `seedDraft` puts the target's own row here; every step
+    /// leaves its pre-mixer streams here for the next one.
+    h: cuda_context.DeviceBuffer,
+    /// f32 `[hidden]`: `gemma_rms(embed[a_t], pre_fc_norm_embedding)`.
+    embed_norm: cuda_context.DeviceBuffer,
+    /// f32 `[hidden]`: `fc_embedding @ embed_norm`.
+    x_embed: cuda_context.DeviceBuffer,
+    /// f32 `[hc_count * hidden]`: `gemma_rms(h_t, pre_fc_norm_hidden)`.
+    hidden_norm: cuda_context.DeviceBuffer,
+    /// f32 `[hc_count, hidden]`: `fc_hidden` over each stream.
+    multi: cuda_context.DeviceBuffer,
+    /// f32 `[hc_count]`: `1.0` on every stream, the injection weights of the
+    /// unit-weight combine `hyper = multi + tile(x_embed)` (`model_inject`'s
+    /// own expression with exact unit products).
+    ones: cuda_context.DeviceBuffer,
+    /// bf16 `[hidden]`: the MoE activation row the E4M3-blockwise experts read.
+    x_bf16: cuda_context.DeviceBuffer,
+    /// bf16 `[intermediate]` × 2, f32 `[2 * intermediate]` (the `[gate | up]`
+    /// pair `moe_silu_mul` reads) and `[intermediate]`, and the bf16
+    /// activation the down projection reads.
+    gate: cuda_context.DeviceBuffer,
+    up: cuda_context.DeviceBuffer,
+    gate_up_f32: cuda_context.DeviceBuffer,
+    act_f32: cuda_context.DeviceBuffer,
+    act_bf16: cuda_context.DeviceBuffer,
+    /// bf16 `[hidden]`: one expert's down projection before its widen.
+    down: cuda_context.DeviceBuffer,
+
+    pub fn deinit(self: *DraftScratch) void {
+        self.h.free();
+        self.embed_norm.free();
+        self.x_embed.free();
+        self.hidden_norm.free();
+        self.multi.free();
+        self.ones.free();
+        self.x_bf16.free();
+        self.gate.free();
+        self.up.free();
+        self.gate_up_f32.free();
+        self.act_f32.free();
+        self.act_bf16.free();
+        self.down.free();
+    }
+};
+
 /// The speculative-decoding (MTP) module's bound views: two `fc` projections
 /// and two pre-norms, its own final mixer, one indexed-attention layer's views
 /// (both hyper-connection blocks, the nine attention/indexer tensors, the
@@ -1276,6 +1359,11 @@ pub const LoadedDraft = struct {
     pre_norm_embedding: Bf16Matrix,
     /// bf16 `[1, hyper]`: `mtp.pre_fc_norm_hidden`, one group.
     pre_norm_hidden: Bf16Matrix,
+    /// The same two weights widened to f32: `ew_rmsnorm_grouped` reads its
+    /// weight as f32 words, and these two are the module's only norm weights
+    /// that are not part of a `LoadedParams`.
+    pre_norm_embedding_f32: cuda_context.DeviceBuffer,
+    pre_norm_hidden_f32: cuda_context.DeviceBuffer,
     /// `mtp.hyper_connection_mixer`: the module's own final mixer, no
     /// `block_inject_weight` (`fillFinalMixer`'s second instance).
     mixer: LoadedMixer,
@@ -1303,6 +1391,10 @@ pub const LoadedDraft = struct {
             @as(u64, self.hidden) * bf16_bytes);
         assert(self.pre_norm_hidden.data.bytes ==
             @as(u64, self.hyper) * bf16_bytes);
+        assert(self.pre_norm_embedding_f32.bytes >=
+            @as(u64, self.hidden) * @sizeOf(f32));
+        assert(self.pre_norm_hidden_f32.bytes >=
+            @as(u64, self.hyper) * @sizeOf(f32));
         self.mixer.check();
         assert(self.layer.index == draft_layer_index);
         self.layer.check();
@@ -2436,6 +2528,15 @@ pub const Model = struct {
     /// speculation is off. `decodeForm` is the only reader, so the default 1
     /// is the gate that shipped.
     mtp_rows_max: u32 = 1,
+    /// The draft module's own scratch, on the rank that holds the module
+    /// (`loaded.draft != null`); null everywhere else and with the switch off.
+    draft_scratch: ?DraftScratch = null,
+    /// The draft KV cache's next row: `state.draft`'s position cursor, set from
+    /// the sequence's position by `seedDraft` and advanced by `draftStep`.
+    draft_cursor: u32 = 0,
+    /// Rows the **last** forward walk wrote into `state.hyper`: the last
+    /// slice's token count, which is what `seedDraft` bounds a hidden row by.
+    last_rows: u32 = 0,
     /// Non-null when the loaded forward has a tier to read the routed experts
     /// through; `forwardLayers` refuses a loaded layer without one rather than
     /// computing a MoE block whose routed half is silently absent.
@@ -2734,6 +2835,11 @@ pub const Model = struct {
         try self.allocateFinitenessMask();
         try self.allocateHyperScratch();
         try self.allocateRouterCounter();
+        if (self.loadedSource()) |source| {
+            if (source.draft != null) try self.allocateDraftScratch();
+        } else {
+            assert(self.loadedSource() == null);
+        }
         // No PLE block yet: `model/loaded.zig` opens the real layer's through
         // `openPleLoaded` once it has bound the views, and `runPle` refuses
         // until then. A loaded model frees and resets only what it opened
@@ -3067,6 +3173,10 @@ pub const Model = struct {
             self.hc_scratch.free();
             self.hc_scratch = .{ .pointer = 0, .bytes = 0 };
         }
+        if (self.draft_scratch) |*scratch| {
+            scratch.deinit();
+            self.draft_scratch = null;
+        }
         if (self.router_arrived.pointer != 0) {
             self.router_arrived.free();
             self.router_arrived = .{ .pointer = 0, .bytes = 0 };
@@ -3138,6 +3248,78 @@ pub const Model = struct {
             glue.allocationBytes(bytes),
         );
         assert(self.hc_scratch.bytes >= bytes);
+    }
+
+    /// The draft (MTP) module's scratch, on the rank that holds the module.
+    /// One page-aligned allocation a buffer, the same
+    /// `DeviceBuffer.allocate` every model-owned scratch uses; nothing here is
+    /// part of the state carve (the module's KV/indexer is, `state.draft`).
+    fn allocateDraftScratch(self: *Model) !void {
+        assert(self.draft_scratch == null);
+        const hidden: u64 = self.config.hidden_size;
+        const hyper: u64 = @as(u64, self.config.hc_count) * hidden;
+        const intermediate: u64 = self.config.moe_intermediate_size;
+        const streams: u64 = self.config.hc_count;
+        var scratch: DraftScratch = .{
+            .h = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hyper * @sizeOf(f32)),
+            ),
+            .embed_norm = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hidden * @sizeOf(f32)),
+            ),
+            .x_embed = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hidden * @sizeOf(f32)),
+            ),
+            .hidden_norm = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hyper * @sizeOf(f32)),
+            ),
+            .multi = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hyper * @sizeOf(f32)),
+            ),
+            .ones = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(streams * @sizeOf(f32)),
+            ),
+            .x_bf16 = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hidden * bf16_bytes),
+            ),
+            .gate = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(intermediate * bf16_bytes),
+            ),
+            .up = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(intermediate * bf16_bytes),
+            ),
+            .gate_up_f32 = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(2 * intermediate * @sizeOf(f32)),
+            ),
+            .act_f32 = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(intermediate * @sizeOf(f32)),
+            ),
+            .act_bf16 = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(intermediate * bf16_bytes),
+            ),
+            .down = try cuda_context.DeviceBuffer.allocate(
+                glue.allocationBytes(hidden * bf16_bytes),
+            ),
+        };
+        errdefer scratch.deinit();
+        const ones = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+        assert(streams <= ones.len);
+        try self.state.uploadRawAt(
+            &scratch.ones,
+            std.mem.sliceAsBytes(ones[0..@intCast(streams)]),
+            .other,
+        );
+        self.draft_scratch = scratch;
+        assert(self.draft_scratch != null);
+    }
+
+    /// Whether `index` names a decoder layer of the plan or the draft module's
+    /// sentinel (`draft_layer_index`). The blocks the draft pass reuses assert
+    /// with this and nothing else; the two places that index an array by layer
+    /// index guard the sentinel themselves.
+    fn layerIndexOk(self: *const Model, index: u32) bool {
+        assert(self.plan.layer_count > 0);
+        return index < self.plan.layer_count or index == draft_layer_index;
     }
 
     /// Allocates and clears the decode router's fused-launch arrival counter.
@@ -3667,6 +3849,8 @@ pub const Model = struct {
         }
         self.state.length = past + tokens;
         assert(self.state.length == past + tokens);
+        // The rows the slice left in `state.hyper`: what a draft seed may name.
+        self.last_rows = tokens;
         // One slice of the pipeline consumed. Every stage counts the same slices
         // in the same order, so this counter is what makes `slice % depth` name
         // one residual buffer on both sides of every edge.
@@ -4787,29 +4971,12 @@ pub const Model = struct {
         want_bf16: bool,
     ) !void {
         assert(tokens > 0);
-        assert(layer.index < self.plan.layer_count);
-        which.check();
+        assert(self.layerIndexOk(layer.index));
 
-        const kinds = which.kinds();
-        const norm = layer.findKind(kinds[0]) orelse
-            return error.LayerNotBound;
-        const mix_down = layer.findKind(kinds[1]) orelse
-            return error.LayerNotBound;
-        const mix_up = layer.findKind(kinds[2]) orelse
-            return error.LayerNotBound;
-        const inject_weight = layer.findKind(kinds[3]) orelse
-            return error.LayerNotBound;
-        // The four hyper-connection tensors are not in the conversion's
-        // whitelist, so their views are BF16 bytes; a converted slot here would
-        // mean the whitelist and the walk disagree, and is refused rather than
-        // read as words.
+        const views = try layerHyperViews(layer, which);
         try self.launchHyperMixBf16(
-            .{
-                .norm = try bf16MatrixOf(norm),
-                .mix_down = try bf16MatrixOf(mix_down),
-                .mix_up = try bf16MatrixOf(mix_up),
-            },
-            try bf16MatrixOf(inject_weight),
+            views.weights,
+            views.inject,
             tokens,
             mixed,
             want_bf16,
@@ -5680,7 +5847,7 @@ pub const Model = struct {
     /// maximum, which is the maximum over the whole row. The tie rule is what
     /// makes that true: `HeadBandPair.index` is the **global** vocabulary index,
     /// so an exact tie across a band boundary goes to the lower vocabulary id.
-    fn forwardHeadBandSplit(
+    pub fn forwardHeadBandSplit(
         self: *Model,
         loaded: Loaded,
         tokens: u32,
@@ -6645,9 +6812,9 @@ pub const Model = struct {
     /// (`.fp8`, `.q8`) keeps the two-launch path, whose GEMV is that format's
     /// own kernel.
     fn routerIsPlainBf16(self: *const Model, layer: LoadedLayer) bool {
-        assert(layer.index < self.plan.layer_count);
+        assert(self.layerIndexOk(layer.index));
         const router = layer.findKind(.router) orelse {
-            assert(layer.index < self.plan.layer_count);
+            assert(self.layerIndexOk(layer.index));
             return false;
         };
         assert(router.rows() > 0 and router.cols() > 0);
@@ -6661,7 +6828,7 @@ pub const Model = struct {
     /// two kernels' own, so `moe_logits`, `moe_indices` and `moe_weights` are
     /// their bits exactly.
     fn loadedRouterRowTopk(self: *Model, layer: LoadedLayer) !void {
-        assert(layer.index < self.plan.layer_count);
+        assert(self.layerIndexOk(layer.index));
         self.cost_family.setPhase(.router);
 
         const hidden: u32 = self.config.hidden_size;
@@ -6754,7 +6921,7 @@ pub const Model = struct {
     /// `model_moe_combine` launch.
     fn loadedSharedExpert(self: *Model, layer: LoadedLayer, tokens: u32) !void {
         assert(tokens > 0);
-        assert(layer.index < self.plan.layer_count);
+        assert(self.layerIndexOk(layer.index));
         self.cost_family.setPhase(.shared_expert);
 
         const hidden: u32 = self.config.hidden_size;
@@ -6853,7 +7020,7 @@ pub const Model = struct {
     ) !void {
         assert(tokens > 0);
         self.cost_family.setPhase(.routed_experts);
-        assert(layer.index < self.plan.layer_count);
+        assert(self.layerIndexOk(layer.index));
 
         const logit = layer.params.shared_gate orelse
             return error.LayerNotBound;
@@ -11963,6 +12130,401 @@ pub const Model = struct {
     /// a copy), `k_proj`/`v_proj` whole, `q_norm`/`k_norm` on the widened
     /// parameters, mRoPE and the KV append, the indexer, the gathered softmax
     /// and this rank's `o_proj` rows.
+    /// The draft (MTP) module's own pre-final-mixer multi-stream for the next
+    /// chained step: `state.hyper` row `hidden_row`, copied into
+    /// `draft_scratch.h`, and the draft KV row `draft_position` the next
+    /// `draftStep` writes. A rank without the module does nothing.
+    ///
+    /// The pair the module reads is `(h_t, a_t)` at one position `t`, so
+    /// `draft_position` is that position: the decode loop seeds
+    /// `(row, position - 1)` after every round (the last accepted position),
+    /// and the draft prefill seeds `(i, i)` for every prompt position.
+    pub fn seedDraft(
+        self: *Model,
+        hidden_row: u32,
+        draft_position: u32,
+    ) !void {
+        const scratch = if (self.draft_scratch) |*value| value else return;
+        if (draft_position >= self.state.arena_length) {
+            return error.DraftPositionOutOfRange;
+        } else {
+            assert(draft_position < self.state.arena_length);
+        }
+        if (hidden_row >= self.last_rows) return error.OutOfRange;
+        const hyper: u64 = self.config.hyper_size();
+        const row_bytes: u64 = hyper * @sizeOf(f32);
+        assert(self.state.hyper.bytes >= @as(u64, hidden_row + 1) * row_bytes);
+        const source = state_module.view(
+            &self.state.hyper,
+            @as(u64, hidden_row) * row_bytes,
+            row_bytes,
+        );
+        try cuda_context.Stream.copy_d_to_d(
+            &self.ple.stream,
+            &scratch.h,
+            &source,
+            row_bytes,
+        );
+        self.draft_cursor = draft_position;
+    }
+
+    /// One MTP draft step, `tokens == 1`: `(h_t, a_t)` → the module's hidden
+    /// and its sample row.
+    ///
+    /// `h_t` is `draft_scratch.h` — the target's pre-final-mixer multi-stream
+    /// that `seedDraft` put there, or the previous chained step's own pre-mixer
+    /// streams. `token` is the token at `h_t`'s position: the checkpoint pairs
+    /// them (`MTP(h_t, a_t) -> a_{t+1}`), so step 1's is the last accepted
+    /// token and every later step's is the draft the step before it proposed.
+    ///
+    /// The arithmetic is the module's, straight from the checkpoint
+    /// (`tools/mtp/mtp_acceptance.py` is its f32 oracle):
+    ///
+    ///   e     = gemma_rms(embed[a_t], pre_fc_norm_embedding)  -> fc_embedding
+    ///   h_n   = gemma_rms(h_t, pre_fc_norm_hidden)            -> fc_hidden x 4
+    ///   hyper = multi + tile(x_embed)                          [4, hidden]
+    ///   ... one indexed-attention layer, with the module's own `state.draft`
+    ///       KV/indexer at `draft_cursor` ...
+    ///   ... the module's own mixer: the sample row [hidden] for `lm_head` ...
+    ///
+    /// On return `state.stream_bf16` row 0 holds the bf16 sample row — the tail
+    /// rank's `lm_head` band input, which the caller hands to the band
+    /// rendezvous — and `draft_scratch.h` holds the module's own pre-mixer
+    /// multi-stream, the next step's `h_t`.
+    pub fn draftStep(self: *Model, token: u32) !void {
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return error.NotLoaded,
+        };
+        const draft = loaded.draft orelse return error.DraftNotBound;
+        const scratch = if (self.draft_scratch) |*value|
+            value
+        else
+            return error.DraftNotBound;
+        if (self.state.draft == null) return error.DraftNotCached;
+        assert(draft.layer.index == draft_layer_index);
+
+        const config = &self.config;
+        const hidden: u32 = config.hidden_size;
+        const hyper: u32 = config.hc_count * hidden;
+        const streams: u32 = config.hc_count;
+        const eps: f32 = config.rms_norm_eps;
+        const position: u32 = self.draft_cursor;
+        if (position >= self.state.arena_length) {
+            return error.DraftPositionOutOfRange;
+        } else {
+            assert(position < self.state.arena_length);
+        }
+
+        // ---- 1. the module's input ----
+        try self.loadEmbeddingBf16(loaded, &[_]u32{token});
+        try moe.launchConvertF32(
+            &self.moe_kernels,
+            &self.ple.stream,
+            &self.state.stream_bf16.raw,
+            hidden,
+            &self.state.stream_in.raw,
+        );
+        try elementwise.launchRmsnorm(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
+            .{
+                .x = self.state.stream_in.raw.pointer,
+                .weight = draft.pre_norm_embedding_f32.pointer,
+                .out = scratch.embed_norm.pointer,
+            },
+            .{ .rows = 1, .columns = hidden, .group = hidden },
+            eps,
+        );
+        try self.denseF32Row(
+            &scratch.embed_norm,
+            .{ .bf16 = draft.fc_embedding },
+            &scratch.x_embed,
+            1.0,
+        );
+        try elementwise.launchRmsnorm(
+            &self.elementwise_kernels,
+            self.ple.stream.handle,
+            .{
+                .x = scratch.h.pointer,
+                .weight = draft.pre_norm_hidden_f32.pointer,
+                .out = scratch.hidden_norm.pointer,
+            },
+            .{ .rows = 1, .columns = hyper, .group = hyper },
+            eps,
+        );
+        try self.denseF32RowRows(
+            &scratch.hidden_norm,
+            .{ .bf16 = draft.fc_hidden },
+            &scratch.multi,
+            streams,
+            1.0,
+            hidden,
+            0,
+        );
+        // `hyper = multi + tile(x_embed)` on every stream: the multi stream is
+        // copied into `state.hyper` row 0 and the embed added with the residual
+        // update's own kernel and unit weights (`1.0f` products are exact).
+        try cuda_context.Stream.copy_d_to_d(
+            &self.ple.stream,
+            &self.state.hyper,
+            &scratch.multi,
+            @as(u64, hyper) * @sizeOf(f32),
+        );
+        try glue.launchInject(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            scratch.x_embed.pointer,
+            scratch.ones.pointer,
+            self.state.hyper.pointer,
+            1,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+
+        // ---- 2. the module's one indexed layer, as the main model runs one ----
+        // The rotation reads its position from `state.positions` (the cos/sin
+        // grid is built once for the whole arena), and the target's last upload
+        // is the *target's* position: the draft's row is its own.
+        try self.uploadPositions(1, position);
+        const want_bf16 = self.mixedBf16Ready(1);
+        const attn = try layerHyperViews(draft.layer, .attn);
+        try self.launchHyperMixBf16(
+            attn.weights,
+            attn.inject,
+            1,
+            &self.state.stream_in.raw,
+            want_bf16,
+            false,
+        );
+        try self.attentionBlockLoaded(draft.layer, 1, position, want_bf16, null);
+        try glue.launchInject(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.stream_out.pointer,
+            self.state.injection.pointer,
+            self.state.hyper.pointer,
+            1,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+        const mlp = try layerHyperViews(draft.layer, .mlp);
+        try self.launchHyperMixBf16(
+            mlp.weights,
+            mlp.inject,
+            1,
+            &self.state.stream_in.raw,
+            want_bf16,
+            false,
+        );
+        try self.draftMoe(draft, scratch);
+        try glue.launchInject(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.stream_out.pointer,
+            self.state.injection.pointer,
+            self.state.hyper.pointer,
+            1,
+            hidden,
+            0,
+            hidden,
+            streams,
+            null,
+        );
+        // The module's own pre-mixer multi-stream: the next chained step's `h_t`.
+        try cuda_context.Stream.copy_d_to_d(
+            &self.ple.stream,
+            &scratch.h,
+            &self.state.hyper,
+            @as(u64, hyper) * @sizeOf(f32),
+        );
+
+        // ---- 3. the module's mixer and the sample row the head reads ----
+        try self.launchHyperMixBf16(
+            draft.mixer.block(),
+            null,
+            1,
+            &self.state.mixed,
+            false,
+            false,
+        );
+        assert(self.state.mixed.bytes >= @as(u64, hidden) * @sizeOf(f32));
+        assert(self.state.stream_bf16.raw.bytes >= @as(u64, hidden) * bf16_bytes);
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.mixed.pointer,
+            self.state.stream_bf16.raw.pointer,
+            hidden,
+        );
+        self.draft_cursor = position + 1;
+        assert(self.draft_cursor == position + 1);
+    }
+
+    /// The module's MoE block at `tokens == 1`: the router's logits and top-k in
+    /// one launch, the shared expert, the ten selected E4M3-blockwise experts
+    /// (`gemv_fp8_blockwise_bf16`: bf16 activation in, bf16 product out) and one
+    /// combine into `state.stream_out`, all in the target's own MoE scratch.
+    fn draftMoe(self: *Model, draft: LoadedDraft, scratch: *DraftScratch) !void {
+        const hidden: u32 = self.config.hidden_size;
+        const intermediate: u32 = self.config.moe_intermediate_size;
+        const top_k: u32 = self.config.num_experts_per_tok;
+        assert(draft.experts.len == self.config.num_experts);
+        assert(self.moe_selected.len >= top_k);
+        const logit = draft.layer.params.shared_gate orelse
+            return error.LayerNotBound;
+        assert(self.state.moe_expert_out.raw.bytes >=
+            @as(u64, self.config.num_experts) * hidden * @sizeOf(f32) or
+            self.state.moe_expert_out.raw.bytes >=
+                @as(u64, top_k) * hidden * @sizeOf(f32));
+
+        try self.loadedRouterRowTopk(draft.layer);
+        try self.loadedSharedExpert(draft.layer, 1);
+        try self.state.downloadRawAt(
+            &self.state.moe_indices,
+            std.mem.sliceAsBytes(self.moe_selected[0..top_k]),
+            .route_ids,
+        );
+        // The experts' activation row: one cast of the mixed row, read by all
+        // ten (the FP8 kernel's operand is bf16).
+        try glue.launchCastF32Bf16(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.stream_in.raw.pointer,
+            scratch.x_bf16.pointer,
+            hidden,
+        );
+        const selected = self.moe_selected[0..top_k];
+        const rows = self.state.combine_layout.rows(
+            self.config.num_experts,
+            top_k,
+        );
+        assert(rows >= top_k);
+        const slot_bytes: u64 = @as(u64, hidden) * @sizeOf(f32);
+        const pair_up = state_module.view(
+            &scratch.gate_up_f32,
+            @as(u64, intermediate) * @sizeOf(f32),
+            @as(u64, intermediate) * @sizeOf(f32),
+        );
+        for (selected) |expert_id| {
+            if (expert_id >= draft.experts.len) return error.IdOutOfRange;
+            const expert = &draft.experts[expert_id];
+            expert.gate_proj.check();
+            expert.up_proj.check();
+            expert.down_proj.check();
+            try gemv.launchGemvFp8Blockwise(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &expert.gate_proj.codes,
+                &expert.gate_proj.scale_inv,
+                &scratch.x_bf16,
+                &scratch.gate,
+                intermediate,
+                hidden,
+            );
+            try gemv.launchGemvFp8Blockwise(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &expert.up_proj.codes,
+                &expert.up_proj.scale_inv,
+                &scratch.x_bf16,
+                &scratch.up,
+                intermediate,
+                hidden,
+            );
+            // `silu(gate) * up` in f32 (`moe_silu_mul`'s `[gate | up]` pair),
+            // then the bf16 activation the down projection reads.
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &scratch.gate,
+                intermediate,
+                &scratch.gate_up_f32,
+            );
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &scratch.up,
+                intermediate,
+                &pair_up,
+            );
+            try moe.launchSiluMul(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &scratch.gate_up_f32,
+                1,
+                intermediate,
+                &scratch.act_f32,
+            );
+            try glue.launchCastF32Bf16(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                scratch.act_f32.pointer,
+                scratch.act_bf16.pointer,
+                intermediate,
+            );
+            try gemv.launchGemvFp8Blockwise(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &expert.down_proj.codes,
+                &expert.down_proj.scale_inv,
+                &scratch.act_bf16,
+                &scratch.down,
+                hidden,
+                intermediate,
+            );
+            // One token in this forward, so the token index is 0 whatever the
+            // router slot is: `productIndex` is `row * tokens + token`, and the
+            // row it names is the slot (or the expert id) in this layout.
+            const at = self.state.combine_layout.productIndex(
+                0,
+                selected,
+                expert_id,
+                0,
+                1,
+                hidden,
+            );
+            const destination = state_module.view(
+                &self.state.moe_expert_out.raw,
+                at * @sizeOf(f32),
+                slot_bytes,
+            );
+            try moe.launchConvertF32(
+                &self.moe_kernels,
+                &self.ple.stream,
+                &scratch.down,
+                hidden,
+                &destination,
+            );
+        }
+        const index = switch (self.state.combine_layout) {
+            .slot => self.state.moe_slots.pointer,
+            .expert => self.state.moe_indices.pointer,
+        };
+        assert(index != 0);
+        try glue.launchMoeCombine(
+            &self.glue_kernels,
+            self.ple.stream.handle,
+            self.state.moe_expert_out.raw.pointer,
+            index,
+            self.state.moe_weights.pointer,
+            self.state.moe_shared_out.pointer,
+            logit.pointer,
+            self.state.stream_in.raw.pointer,
+            self.state.stream_out.pointer,
+            1,
+            hidden,
+            top_k,
+            null,
+        );
+    }
+
     fn attentionBlockLoaded(
         self: *Model,
         layer: LoadedLayer,
@@ -11973,7 +12535,7 @@ pub const Model = struct {
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
-        assert(layer.index < self.plan.layer_count);
+        assert(self.layerIndexOk(layer.index));
         self.cost_family.setPhase(.qsa_projections);
 
         var timer = try std.time.Timer.start();
@@ -11982,7 +12544,13 @@ pub const Model = struct {
         const head_dim: u32 = config.head_dim;
         const width: u32 = heads * head_dim;
         const kv_dim: u32 = config.num_key_value_heads * head_dim;
-        if (self.plan.layer(layer.index).kind != .indexed_attention) {
+        // The draft module's one layer is a clone of a main indexed-attention
+        // layer (`exec.LoadedDraft`), not an entry of the plan: its own cache is
+        // `state.draft` and the per-layer cost table has no row for it.
+        const draft_layer = layer.index == draft_layer_index;
+        if (draft_layer) {
+            assert(self.state.draft != null);
+        } else if (self.plan.layer(layer.index).kind != .indexed_attention) {
             return error.LayerKind;
         } else {
             assert(self.plan.layer(layer.index).kind == .indexed_attention);
@@ -12017,7 +12585,12 @@ pub const Model = struct {
             config.hidden_size);
         // The scope is the loaded model's: a layer it reserved no cache for is
         // a named refusal, not a dereference of an absent optional.
-        const cache = if (self.state.hasLayer(layer.index))
+        const cache = if (draft_layer) blk: {
+            break :blk if (self.state.draft) |*draft_cache|
+                draft_cache
+            else
+                return error.LayerNotCached;
+        } else if (self.state.hasLayer(layer.index))
             &self.state.layers[layer.index].attention.?
         else
             return error.LayerNotCached;
@@ -12032,6 +12605,15 @@ pub const Model = struct {
         // carries the copy writes it in the pair launch and the cast below is
         // skipped. The fp16 KV cache rounds through another kernel with another
         // mantissa width, so that arm keeps its cast.
+        // **Only a Q8 pair folds the value's bf16 staging row.** That is the
+        // one pair kernel with a bf16 destination (`launchGemvQ8PairF32x`'s
+        // tail); an E4M3 pair refuses one and a BF16 pair - the draft module's
+        // k/v - takes the two `denseF32Row` calls and the cast below. The ask
+        // has to say which, or `denseF32RowPair` is handed a destination the
+        // form it takes does not write.
+        const pair_folds_value_cast = !self.attention.kv_fp16 and
+            std.meta.activeTag(k_weight) == .q8 and
+            std.meta.activeTag(v_weight) == .q8;
         if (tokens == 1 and k_weight.rows() == v_weight.rows()) {
             assert(k_weight.rows() == kv_dim);
             value_cast_folded = try self.denseF32RowPair(
@@ -12040,10 +12622,10 @@ pub const Model = struct {
                 &self.state.attn_key,
                 v_weight,
                 &self.state.attn_value,
-                if (self.attention.kv_fp16)
-                    null
+                if (pair_folds_value_cast)
+                    &self.state.attn_value_rows
                 else
-                    &self.state.attn_value_rows,
+                    null,
             );
         } else {
             try self.projectRows(k_weight, tokens, &self.state.attn_key, kv_dim, 0);
@@ -12138,7 +12720,9 @@ pub const Model = struct {
         try self.attentionOutputLoaded(tokens, out_weight, inject_record);
         const lap = timer.lap();
         self.timings.attention_ns += lap;
-        if (self.cost.enabled) self.cost.attention_ns[layer.index] += lap;
+        if (self.cost.enabled and !draft_layer) {
+            self.cost.attention_ns[layer.index] += lap;
+        }
     }
 
     /// The interleaved `q_proj` of the checkpoint, split per head into the

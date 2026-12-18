@@ -687,6 +687,30 @@ pub const SequenceVerifyReport = extern struct {
     fetch_overlapped_ns: u64,
 };
 
+/// What one **draft** step did, as the C ABI reports it. One draft step is a
+/// collective command: the tail rank runs the module's arithmetic, then every
+/// rank runs the banded head's rendezvous (`forwardHeadBandSplit`, `tokens = 1`,
+/// `window = 1`), and only the reduced id crosses to the host. `draft_ns` is
+/// the tail's module pass and `band_ns` the rendezvous (zero on the ranks that
+/// ran no module, so `draft_ns + band_ns` is a rank's whole wall).
+pub const SequenceDraftReport = extern struct {
+    /// Wall time of this rank's whole draft step: module (tail only) + band.
+    elapsed_ns: u64,
+    /// The tail's module pass; zero on a rank that holds no module.
+    draft_ns: u64,
+    /// The band rendezvous: the tail's sample row pulled to every rank, four
+    /// band argmaxes and the reduce.
+    band_ns: u64,
+    /// The reduced greedy id of the draft's sample row: the same value on every
+    /// rank (the reduce runs on all four), which is why this is the only field
+    /// the host reads out of the step.
+    next_token: u32,
+    /// The draft KV row this step wrote, `draft_cursor` before the step.
+    position: u32,
+    /// `position + 1`: the next draft step's row.
+    next_position: u32,
+};
+
 /// One bf16 device matrix in `nn.Linear` layout: `[rows, cols]`, row-major, a
 /// view into the session's arena. `data.bytes` is `rows * cols * 2` exactly,
 /// because a view longer than its matrix would let a kernel read the next
@@ -2016,6 +2040,10 @@ const DraftBindings = struct {
     fc_hidden: ?exec.Bf16Matrix = null,
     pre_norm_embedding: ?exec.Bf16Matrix = null,
     pre_norm_hidden: ?exec.Bf16Matrix = null,
+    /// The same two pre-norms widened to f32 (`widenVector`), freed in
+    /// `release`.
+    pre_norm_embedding_f32: ?cuda_context.DeviceBuffer = null,
+    pre_norm_hidden_f32: ?cuda_context.DeviceBuffer = null,
     mixer: FinalMixerViews = .{},
     tensors: [draft_layer_tensor_max]LayerTensor = undefined,
     tensor_count: u32 = 0,
@@ -2033,6 +2061,11 @@ const DraftBindings = struct {
 
         if (self.fc_embedding == null or self.fc_hidden == null) return false;
         if (self.pre_norm_embedding == null or self.pre_norm_hidden == null) {
+            return false;
+        }
+        if (self.pre_norm_embedding_f32 == null or
+            self.pre_norm_hidden_f32 == null)
+        {
             return false;
         }
         if (!self.mixer.complete()) return false;
@@ -3977,6 +4010,28 @@ pub const Model = struct {
         tensor: LayerTensor,
     ) !void {
         assert(kind != .other);
+
+        const wide = try self.widenVector(tensor);
+        switch (kind) {
+            .conv => params.conv = wide,
+            .norm => params.norm = wide,
+            .a_log => params.a_log = wide,
+            .dt_bias => params.dt_bias = wide,
+            .shared_gate_logit => params.shared_gate = wide,
+            .index_q_norm => params.index_q_norm = wide,
+            .index_k_norm => params.index_k_norm = wide,
+            else => {
+                wide.free();
+                return BindError.WrongShape;
+            },
+        }
+    }
+
+    /// Widens one bf16 vector to f32 in its own device buffer. The decoder
+    /// blocks' parameter vectors land in a `LoadedParams`
+    /// (`widenParamInto`); the draft module's two pre-norm weights have no
+    /// slot and take the buffer directly.
+    fn widenVector(self: *Model, tensor: LayerTensor) !cuda_context.DeviceBuffer {
         assert(tensor.view.bytes % bf16_bytes == 0);
 
         const bytes = tensor.view.bytes;
@@ -4001,16 +4056,7 @@ pub const Model = struct {
         self.session.stream.copy_h_to_d(&wide, &pinned, f32_bytes) catch
             return BindError.Driver;
         self.session.stream.synchronize() catch return BindError.Driver;
-        switch (kind) {
-            .conv => params.conv = wide,
-            .norm => params.norm = wide,
-            .a_log => params.a_log = wide,
-            .dt_bias => params.dt_bias = wide,
-            .shared_gate_logit => params.shared_gate = wide,
-            .index_q_norm => params.index_q_norm = wide,
-            .index_k_norm => params.index_k_norm = wide,
-            else => return BindError.WrongShape,
-        }
+        return wide;
     }
 
     /// Widens a `[values]`-long bf16 vector and repeats it `groups` times: the
@@ -8616,6 +8662,124 @@ pub const Model = struct {
         };
     }
 
+    /// Points the draft module at the open sequence's last accepted row:
+    /// copies `state.hyper` row `hidden_row` (0 of the last one-token step, or
+    /// the accepted row of a verify) into the module's `h`, and puts the draft
+    /// KV cursor one row before the sequence's position. A rank without the
+    /// module has nothing to seed and returns.
+    ///
+    /// The seed is **not** a collective: only the rank that holds the module
+    /// acts, and the next `draftStep`'s band rendezvous is where the four ranks
+    /// meet. In a layer split that is the tail rank alone holding the row it
+    /// needs, which is why `hidden_row` names a row of **this rank's**
+    /// `state.hyper` and is only meaningful there.
+    pub fn seedDraft(
+        self: *Model,
+        slot: *SequenceSlot,
+        hidden_row: u32,
+        draft_position: u32,
+    ) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        try setCurrent(self.session);
+        self.exec_model.seedDraft(hidden_row, draft_position) catch |err| {
+            self.invalidateSequence(slot);
+            return switch (err) {
+                error.DraftPositionOutOfRange, error.OutOfRange => BindError.OutOfRange,
+                else => err,
+            };
+        };
+    }
+
+    /// One MTP draft step over the open sequence: `tokens == 1`, the module's
+    /// arithmetic on the tail, and the four-rank band rendezvous over the
+    /// draft's sample row. The reduced id is returned **the same on every
+    /// rank** — the band's reduce runs on all four — and is also written to
+    /// `out_token`.
+    ///
+    /// The shell of a speculative round: `host/src/engine/mtp.rs` chains
+    /// `k + 1` of these from the seeded row and hands the last `k` ids to
+    /// `run_round` as the drafts.
+    pub fn draftStep(
+        self: *Model,
+        slot: *SequenceSlot,
+        token: u32,
+        out_token: *u32,
+    ) !SequenceDraftReport {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        if (token >= self.vocab) return BindError.OutOfRange;
+        try setCurrent(self.session);
+        var timer = try std.time.Timer.start();
+        var report: SequenceDraftReport = .{
+            .elapsed_ns = 0,
+            .draft_ns = 0,
+            .band_ns = 0,
+            .next_token = 0,
+            .position = 0,
+            .next_position = 0,
+        };
+        // The module lives on the tail alone (`placement.rankHoldsDraft`); the
+        // other three ranks hold no draft state and go straight to the band.
+        if (self.exec_model.draft_scratch != null) {
+            report.position = self.exec_model.draft_cursor;
+            report.next_position = report.position + 1;
+            self.exec_model.draftStep(token) catch |err| {
+                self.invalidateSequence(slot);
+                return switch (err) {
+                    error.DraftNotBound, error.DraftNotCached => BindError.MissingTensor,
+                    error.DraftPositionOutOfRange, error.IdOutOfRange => BindError.OutOfRange,
+                    else => err,
+                };
+            };
+            report.draft_ns = timer.lap();
+            if (report.next_position != self.exec_model.draft_cursor) {
+                self.invalidateSequence(slot);
+                return BindError.SequenceState;
+            } else {
+                assert(report.next_position == self.exec_model.draft_cursor);
+            }
+        } else {
+            assert(self.exec_model.draft_cursor == 0);
+        }
+        const loaded = self.exec_model.loadedSource() orelse
+            return BindError.MissingTensor;
+        // The sample row is the tail's `stream_bf16` row 0; the band is the
+        // generation case the decode step runs, `window = 1` and no logits
+        // gather — only the reduced id crosses to the host.
+        self.exec_model.forwardHeadBandSplit(loaded, 1, 1, false) catch |err| {
+            self.invalidateSequence(slot);
+            return err;
+        };
+        report.band_ns = timer.lap();
+        if (self.exec_model.head_row_count != 1) {
+            self.invalidateSequence(slot);
+            return BindError.WrongShape;
+        } else {
+            assert(self.exec_model.head_row_count == 1);
+        }
+        const pair = self.exec_model.head_rows[0];
+        if (pair.index >= self.vocab) return BindError.OutOfRange;
+        out_token.* = pair.index;
+        report.next_token = pair.index;
+        report.elapsed_ns = report.draft_ns + report.band_ns;
+        return report;
+    }
+
     /// The transient `generate.Sequence` view `model/snapshot.zig` needs: the
     /// loaded path's position lives in the slot, and the snapshot reads and
     /// writes it through this view, so there is one copy/restore path and not a
@@ -11956,6 +12120,10 @@ pub const Model = struct {
         assert(self.vocab > 0);
 
         self.draft_bindings.params.deinit();
+        if (self.draft_bindings.pre_norm_embedding_f32) |*buffer| buffer.free();
+        if (self.draft_bindings.pre_norm_hidden_f32) |*buffer| buffer.free();
+        self.draft_bindings.pre_norm_embedding_f32 = null;
+        self.draft_bindings.pre_norm_hidden_f32 = null;
         for (&self.layer_params) |*params| {
             params.deinit();
         }
@@ -12348,19 +12516,28 @@ const Binder = struct {
                 item.rows,
                 try matrixCols(item.ref),
             ),
-            .pre_norm_embedding => bindings.pre_norm_embedding =
-                try bf16ViewOf(
+            .pre_norm_embedding => {
+                bindings.pre_norm_embedding = try bf16ViewOf(
                     model.arena,
                     extent,
                     item.rows,
                     try matrixCols(item.ref),
-                ),
-            .pre_norm_hidden => bindings.pre_norm_hidden = try bf16ViewOf(
-                model.arena,
-                extent,
-                item.rows,
-                try matrixCols(item.ref),
-            ),
+                );
+                bindings.pre_norm_embedding_f32 = try model.widenVector(
+                    try draftTensor(model, item, extent, .other),
+                );
+            },
+            .pre_norm_hidden => {
+                bindings.pre_norm_hidden = try bf16ViewOf(
+                    model.arena,
+                    extent,
+                    item.rows,
+                    try matrixCols(item.ref),
+                );
+                bindings.pre_norm_hidden_f32 = try model.widenVector(
+                    try draftTensor(model, item, extent, .other),
+                );
+            },
             .mixer_norm => bindings.mixer.norm = try bf16ViewOf(
                 model.arena,
                 extent,
@@ -12385,23 +12562,7 @@ const Binder = struct {
                 } else {
                     assert(bindings.tensor_count < draft_layer_tensor_max);
                 }
-                const cols = try matrixCols(item.ref);
-                const bytes = if (extent.mode == .raw)
-                    item.rows * shard.rowBytes(item.ref)
-                else
-                    extent.slot_bytes;
-                const view = viewOf(model.arena, extent.slot, bytes);
-                const tensor: LayerTensor = .{
-                    .ref = item.ref,
-                    .role = item.role,
-                    .kind = kind,
-                    .layer = exec.draft_layer_index,
-                    .first_row = item.first_row,
-                    .rows = @intCast(item.rows),
-                    .cols = cols,
-                    .mode = extent.mode,
-                    .view = view,
-                };
+                const tensor = try draftTensor(model, item, extent, kind);
                 bindings.tensors[bindings.tensor_count] = tensor;
                 bindings.tensor_count += 1;
                 switch (kind) {
@@ -12571,6 +12732,33 @@ const Binder = struct {
     }
 };
 
+/// One draft-module visit as a `LayerTensor` against the module's sentinel
+/// layer index: the record `mappingRows`, `forwardWeight` and the probe read.
+fn draftTensor(
+    model: *Model,
+    item: shard.Item,
+    extent: shard.Extent,
+    kind: exec.LoadedKind,
+) !LayerTensor {
+    assert(item.rows > 0);
+    const cols = try matrixCols(item.ref);
+    const bytes = if (extent.mode == .raw)
+        item.rows * shard.rowBytes(item.ref)
+    else
+        extent.slot_bytes;
+    return .{
+        .ref = item.ref,
+        .role = item.role,
+        .kind = kind,
+        .layer = exec.draft_layer_index,
+        .first_row = item.first_row,
+        .rows = @intCast(item.rows),
+        .cols = cols,
+        .mode = extent.mode,
+        .view = viewOf(model.arena, extent.slot, bytes),
+    };
+}
+
 /// The draft expert projection one visit fills: `gate_proj`, `up_proj` or
 /// `down_proj` of `expert`. The returned pointer is the record's own field, so
 /// the caller writes `codes` or `scale_inv` into it in place.
@@ -12635,6 +12823,8 @@ fn draftLoaded(model: *Model) !?exec.LoadedDraft {
         .fc_hidden = bindings.fc_hidden.?,
         .pre_norm_embedding = bindings.pre_norm_embedding.?,
         .pre_norm_hidden = bindings.pre_norm_hidden.?,
+        .pre_norm_embedding_f32 = bindings.pre_norm_embedding_f32.?,
+        .pre_norm_hidden_f32 = bindings.pre_norm_hidden_f32.?,
         .mixer = mixer,
         .layer = .{
             .index = exec.draft_layer_index,
@@ -14297,6 +14487,51 @@ pub export fn inferno_model_sequence_verify_loaded(
     ) catch |err| {
         std.debug.print(
             "inferno_model_sequence_verify_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Seeds the draft module from `state.hyper` row `hidden_row` of the open
+/// sequence's last forward and puts the draft KV cursor at `draft_position`.
+/// Only the rank that holds the module acts; the call is safe on every rank.
+pub export fn inferno_model_sequence_draft_seed_loaded(
+    sequence: ?*Sequence,
+    hidden_row: u32,
+    draft_position: u32,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    self.seedDraft(slot, hidden_row, draft_position) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_draft_seed_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// One MTP draft step: the module's arithmetic on the tail and the four-rank
+/// band rendezvous over its sample row. Every rank calls it with the same
+/// `token`; every rank receives the same reduced id.
+pub export fn inferno_model_sequence_draft_loaded(
+    sequence: ?*Sequence,
+    token: u32,
+    out_token: ?*u32,
+    report: ?*SequenceDraftReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const target = out_token orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    summary.* = self.draftStep(slot, token, target) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_draft_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);
