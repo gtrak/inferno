@@ -184,6 +184,9 @@ pub const ShardError = error{
     /// `INFERNO_MTP_K` is not a depth this build has: a malformed or
     /// out-of-range value is a refusal, never a silent default.
     MtpKInvalid,
+    /// `INFERNO_CHECKPOINTS` is not a checkpoint count this build has: a
+    /// malformed or out-of-range value is a refusal, never a silent default.
+    CheckpointsInvalid,
 };
 
 /// Where a rank keeps one tensor.
@@ -2076,6 +2079,23 @@ pub fn plan(
     const chunk_request = try chunkRequest();
     const micro_batch_request = try microBatchRequest();
     const hop_depth = try hopDepthRequest();
+    // **The block-checkpoint budget is read once for the run, like the hop
+    // depth.** `INFERNO_CHECKPOINTS=N` is N shadow sets a rank, charged as room
+    // beside the arena so the expert pool is sized *after* the return points
+    // the prefix cache will spend, instead of being handed the card and then
+    // starving them (W6-MTP1 §4.3). Unset is 0 and the plan before it.
+    const checkpoints = placement.checkpointsRequested() catch
+        return ShardError.CheckpointsInvalid;
+    if (checkpoints > 0) {
+        std.debug.print(
+            "shard plan: INFERNO_CHECKPOINTS={d} reserves {d} block-checkpoint " ++
+                "shadow set(s) a rank beside the arena, before the expert pool " ++
+                "is sized\n",
+            .{ checkpoints, checkpoints },
+        );
+    } else {
+        assert(checkpoints == 0);
+    }
     // **The VRAM reserve is read once for the run and stated at load.** It is
     // bytes of every card the plan is never told about, so the placement, the
     // state carve and the pool are all sized against `free - reserve`; a plan
@@ -2261,6 +2281,7 @@ pub fn plan(
             chunk_request,
             micro_batch_request,
             hop_depth,
+            checkpoints,
         );
         // The depth's own price, per rank, in the unit the pool is spent in.
         if (hop_depth > 1) {
@@ -2624,6 +2645,7 @@ fn planRank(
     chunk_request: u32,
     micro_batch_request: u32,
     hop_depth: u32,
+    checkpoints: u32,
 ) !RankShard {
     assert(rank < rank_count);
     assert(vram_bytes > 0);
@@ -2708,6 +2730,9 @@ fn planRank(
         // The draft module's state is this rank's exactly when the walk emitted
         // the module here (`placement.rankHoldsDraft`).
         .mtp = mtp,
+        // The block-checkpoint shadows the prefix cache will hold: room beside
+        // the arena, so the tier's pool cannot eat what a return point needs.
+        .checkpoints = checkpoints,
     });
     // The residency map the loader fills and the tier admits, built from the
     // count the placement decided on: one number, one set.
