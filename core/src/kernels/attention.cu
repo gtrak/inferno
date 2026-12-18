@@ -657,9 +657,12 @@ extern "C" __global__ void rope_table_build(
 /// cache's dtype: the rotation runs in fp32 and the result is rounded once into
 /// the buffer, which is the cache's own rounding under either arm.
 ///
-/// One thread per rotated pair: `rows * heads * rotary_dim / 2` threads.
+/// One thread per rotated pair: `rows * heads * rotary_dim / 2` threads. `index`
+/// is the pair's flat index in `values`'s own `[rows][heads][half]` space, so a
+/// launch that rotates two buffers (the decode step's query and key) calls this
+/// once for each without changing a word.
 template <bool kFp16>
-__device__ __forceinline__ void rope_apply_rotary_body(
+__device__ __forceinline__ void rope_apply_rotary_pair_at(
     kv_element<kFp16>* values,
     const float* cos_table,
     const float* sin_table,
@@ -667,15 +670,9 @@ __device__ __forceinline__ void rope_apply_rotary_body(
     int rows,
     int heads,
     int head_dim,
-    int rotary_dim) {
+    int rotary_dim,
+    long long index) {
     const int half = rotary_dim / 2;
-    const long long total =
-        static_cast<long long>(rows) * heads * static_cast<long long>(half);
-    const long long index =
-        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (index >= total) {
-        return;
-    }
     const int slot = static_cast<int>(index % half);
     const long long above = index / half;
     const int head = static_cast<int>(above % heads);
@@ -715,9 +712,17 @@ extern "C" __global__ void rope_apply_rotary(
     int heads,
     int head_dim,
     int rotary_dim) {
-    rope_apply_rotary_body<false>(
+    const int half = rotary_dim / 2;
+    const long long total =
+        static_cast<long long>(rows) * heads * static_cast<long long>(half);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    rope_apply_rotary_pair_at<false>(
         values, cos_table, sin_table, positions, rows, heads, head_dim,
-        rotary_dim);
+        rotary_dim, index);
 }
 
 extern "C" __global__ void rope_apply_rotary_f16(
@@ -729,9 +734,56 @@ extern "C" __global__ void rope_apply_rotary_f16(
     int heads,
     int head_dim,
     int rotary_dim) {
-    rope_apply_rotary_body<true>(
+    const int half = rotary_dim / 2;
+    const long long total =
+        static_cast<long long>(rows) * heads * static_cast<long long>(half);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    rope_apply_rotary_pair_at<true>(
         values, cos_table, sin_table, positions, rows, heads, head_dim,
-        rotary_dim);
+        rotary_dim, index);
+}
+
+// Both bf16 rotations of a decode step in one launch: the query's `heads` and
+// the key's, over the same positions and tables. The launch is
+// `rope_apply_rotary`'s per-element body, called with each buffer's own flat
+// index, so a word here is the word two launches wrote. Only the bf16 arm: the
+// fp16 KV cache rounds the key to ten mantissa bits through
+// `rope_apply_rotary_f16`, which keeps its own launch.
+extern "C" __global__ void rope_apply_rotary_pair(
+    __nv_bfloat16* first_values,
+    int first_heads,
+    __nv_bfloat16* second_values,
+    int second_heads,
+    const float* cos_table,
+    const float* sin_table,
+    const int* positions,
+    int rows,
+    int head_dim,
+    int rotary_dim) {
+    const int half = rotary_dim / 2;
+    const long long per_head =
+        static_cast<long long>(rows) * static_cast<long long>(half);
+    const long long first_total = per_head * static_cast<long long>(first_heads);
+    const long long total =
+        first_total + per_head * static_cast<long long>(second_heads);
+    const long long index =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= total) {
+        return;
+    }
+    if (index < first_total) {
+        rope_apply_rotary_pair_at<false>(
+            first_values, cos_table, sin_table, positions, rows, first_heads,
+            head_dim, rotary_dim, index);
+        return;
+    }
+    rope_apply_rotary_pair_at<false>(
+        second_values, cos_table, sin_table, positions, rows, second_heads,
+        head_dim, rotary_dim, index - first_total);
 }
 
 /// `out = hidden @ weight^T`, bf16 operands with fp32 accumulation.

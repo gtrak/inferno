@@ -81,8 +81,23 @@ model_cast_f32_fp16(const float *__restrict__ source,
     }
 }
 
-// Gather rows of a bf16 matrix by an int32 row index; a negative index is a
-// padding slot the attention kernel masks, so its row is written as zero.
+// One element of a bf16 row gather: the int32 row index names the source row
+// and a negative index is a padding slot the attention kernel masks, so its
+// row is written as zero.
+__device__ __forceinline__ void glue_gather_at(
+    const __nv_bfloat16 *__restrict__ source,
+    const int *__restrict__ row_index, int width,
+    __nv_bfloat16 *__restrict__ destination, long long index) {
+    const int row = static_cast<int>(index / width);
+    const int column = static_cast<int>(index % width);
+    const int source_row = row_index[row];
+    destination[index] =
+        source_row < 0
+            ? __float2bfloat16(0.0f)
+            : source[static_cast<long long>(source_row) * width + column];
+}
+
+// Gather rows of a bf16 matrix by an int32 row index.
 extern "C" __global__ void __launch_bounds__(glue_threads)
 model_gather_bf16(const __nv_bfloat16 *__restrict__ source,
                   const int *__restrict__ row_index, int count, int width,
@@ -91,13 +106,26 @@ model_gather_bf16(const __nv_bfloat16 *__restrict__ source,
     for (long long index = static_cast<long long>(blockIdx.x) * glue_threads +
                                 static_cast<long long>(threadIdx.x);
          index < total; index += static_cast<long long>(gridDim.x) * glue_threads) {
-        const int row = static_cast<int>(index / width);
-        const int column = static_cast<int>(index % width);
-        const int source_row = row_index[row];
-        destination[index] =
-            source_row < 0
-                ? __float2bfloat16(0.0f)
-                : source[static_cast<long long>(source_row) * width + column];
+        glue_gather_at(source, row_index, width, destination, index);
+    }
+}
+
+// The same gather over two matrices that share one row index - the attention
+// step's keys and values - in one launch. Each element is `glue_gather_at`'s,
+// called for the two sources, so a word here is the word two launches wrote.
+extern "C" __global__ void __launch_bounds__(glue_threads)
+model_gather_key_value_bf16(const __nv_bfloat16 *__restrict__ key_source,
+                            const __nv_bfloat16 *__restrict__ value_source,
+                            const int *__restrict__ row_index, int count,
+                            int width,
+                            __nv_bfloat16 *__restrict__ key_destination,
+                            __nv_bfloat16 *__restrict__ value_destination) {
+    const long long total = static_cast<long long>(count) * width;
+    for (long long index = static_cast<long long>(blockIdx.x) * glue_threads +
+                                static_cast<long long>(threadIdx.x);
+         index < total; index += static_cast<long long>(gridDim.x) * glue_threads) {
+        glue_gather_at(key_source, row_index, width, key_destination, index);
+        glue_gather_at(value_source, row_index, width, value_destination, index);
     }
 }
 

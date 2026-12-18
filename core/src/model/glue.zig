@@ -56,6 +56,7 @@ pub const Kernels = struct {
     cast_f32_bf16: kernel.Function,
     cast_f32_fp16: kernel.Function,
     gather_bf16: kernel.Function,
+    gather_key_value_bf16: kernel.Function,
     inject: kernel.Function,
     inject_bf16: kernel.Function,
     record_finite: kernel.Function,
@@ -81,6 +82,9 @@ pub const Kernels = struct {
             .cast_f32_bf16 = try module.function("model_cast_f32_bf16"),
             .cast_f32_fp16 = try module.function("model_cast_f32_fp16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
+            .gather_key_value_bf16 = try module.function(
+                "model_gather_key_value_bf16"
+            ),
             .inject = try module.function("model_inject"),
             .inject_bf16 = try module.function("model_inject_bf16"),
             .record_finite = try module.function("model_record_finite"),
@@ -214,6 +218,50 @@ pub fn launchGatherBf16(
         @ptrCast(&to),
     };
     try kernels.gather_bf16.launch(
+        .{ flatGrid(@as(u64, count) * width), 1, 1 },
+        .{ glue_threads, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_gather_key_value_bf16`: the attention row's key and value
+/// gathers, which share one selection list, in one launch.
+pub fn launchGatherKeyValueBf16(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    key_source: cuda_driver.DevicePtr,
+    value_source: cuda_driver.DevicePtr,
+    index: cuda_driver.DevicePtr,
+    count: u32,
+    width: u32,
+    key_destination: cuda_driver.DevicePtr,
+    value_destination: cuda_driver.DevicePtr,
+) KernelError!void {
+    assert(key_source != 0 and value_source != 0);
+    assert(index != 0);
+    assert(key_destination != 0 and value_destination != 0);
+    assert(count > 0);
+    assert(width > 0);
+
+    var key_from = key_source;
+    var value_from = value_source;
+    var rows = index;
+    var row_count: i32 = @intCast(count);
+    var row_width: i32 = @intCast(width);
+    var key_to = key_destination;
+    var value_to = value_destination;
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&key_from),
+        @ptrCast(&value_from),
+        @ptrCast(&rows),
+        @ptrCast(&row_count),
+        @ptrCast(&row_width),
+        @ptrCast(&key_to),
+        @ptrCast(&value_to),
+    };
+    try kernels.gather_key_value_bf16.launch(
         .{ flatGrid(@as(u64, count) * width), 1, 1 },
         .{ glue_threads, 1, 1 },
         0,
@@ -2278,6 +2326,104 @@ fn finiteMaskAfter(values: []const f32, scope: u64, layer: u32) u64 {
         }
     }
     return mask;
+}
+
+test "the key and value gathers are one launch word for word" {
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9008 };
+
+    // 40 rows of a 512-wide bf16 cache gathered by 9 selection slots, one of
+    // them a negative padding index, so the zero row is compared too.
+    const cache_rows: u32 = 40;
+    const width: u32 = 512;
+    const count: u32 = 9;
+    var key_cache: [cache_rows * width]f32 = undefined;
+    var value_cache: [cache_rows * width]f32 = undefined;
+    var key_words: [cache_rows * width]u16 = undefined;
+    var value_words: [cache_rows * width]u16 = undefined;
+    for (&key_cache, &value_cache, &key_words, &value_words) |*key, *value, *key_bits, *value_bits| {
+        key.* = generator.signed();
+        value.* = generator.signed();
+        key_bits.* = quant.f32_to_bf16(key.*);
+        value_bits.* = quant.f32_to_bf16(value.*);
+    }
+    var selection: [count]i32 = undefined;
+    for (&selection, 0..) |*row, index| {
+        row.* = if (index == 4) -1 else @intCast((index * 5 + 3) % cache_rows);
+    }
+
+    const key_source = try uploadBf16(&gpu, &key_words);
+    const value_source = try uploadBf16(&gpu, &value_words);
+    const index_device = try gpu.upload(std.mem.sliceAsBytes(&selection));
+
+    // The two launches.
+    const scan_key = try gpu.allocate(count * width * 2);
+    const scan_value = try gpu.allocate(count * width * 2);
+    try launchGatherBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        key_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        scan_key.pointer,
+    );
+    try launchGatherBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        value_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        scan_value.pointer,
+    );
+
+    // The one launch.
+    const pair_key = try gpu.allocate(count * width * 2);
+    const pair_value = try gpu.allocate(count * width * 2);
+    try launchGatherKeyValueBf16(
+        &gpu.kernels,
+        gpu.stream.handle,
+        key_source.pointer,
+        value_source.pointer,
+        index_device.pointer,
+        count,
+        width,
+        pair_key.pointer,
+        pair_value.pointer,
+    );
+    try gpu.stream.synchronize();
+
+    const scan_key_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(scan_key_words);
+    const scan_value_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(scan_value_words);
+    const pair_key_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(pair_key_words);
+    const pair_value_words = try std.testing.allocator.alloc(u16, count * width);
+    defer std.testing.allocator.free(pair_value_words);
+    try downloadBf16(&gpu, &scan_key, scan_key_words);
+    try downloadBf16(&gpu, &scan_value, scan_value_words);
+    try downloadBf16(&gpu, &pair_key, pair_key_words);
+    try downloadBf16(&gpu, &pair_value, pair_value_words);
+
+    // Non-vacuity: a gathered row is the cache's row and the padded slot is zero.
+    try std.testing.expectEqualSlices(
+        u16,
+        key_words[@as(usize, @intCast(selection[0])) * width ..][0..width],
+        pair_key_words[0..width],
+    );
+    for (pair_key_words[4 * width ..][0..width]) |word| {
+        try std.testing.expectEqual(@as(u16, 0), word);
+    }
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        std.mem.sliceAsBytes(pair_key_words),
+        std.mem.sliceAsBytes(pair_value_words),
+    ));
+    try std.testing.expectEqualSlices(u16, scan_key_words, pair_key_words);
+    try std.testing.expectEqualSlices(u16, scan_value_words, pair_value_words);
 }
 
 test "the decode out_proj gemv carries model_inject in the same launch" {

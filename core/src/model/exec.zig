@@ -11902,27 +11902,57 @@ pub const Model = struct {
         // fence: without it the rotation reads the casts' output while they
         // are still running. The fence is an event edge, not a host wait.
         try self.attentionFeedFromCompute();
-        try self.attention.applyRope(.{
-            .values = self.state.attn_query_bf16.pointer,
-            .cos = self.state.rope_cos,
-            .sin = self.state.rope_sin,
-            .positions = self.state.positions.pointer,
-            .rows = tokens,
-            .heads = self.config.num_attention_heads,
-            .head_dim = head_dim,
-            .rotary_dim = self.config.rotary_dim(),
-        });
-        try self.attention.applyRope(.{
-            .values = self.state.attn_key_rows.pointer,
-            .kv_fp16 = self.attention.kv_fp16,
-            .cos = self.state.rope_cos,
-            .sin = self.state.rope_sin,
-            .positions = self.state.positions.pointer,
-            .rows = tokens,
-            .heads = self.config.num_key_value_heads,
-            .head_dim = head_dim,
-            .rotary_dim = self.config.rotary_dim(),
-        });
+        // The bf16 arm rotates the query and the key in **one launch**: both
+        // are bf16 rows over the same positions and tables, and each element's
+        // rotation is the same expression. The fp16 KV cache rounds the key to
+        // ten mantissa bits through another kernel, so that arm keeps two.
+        if (self.attention.kv_fp16) {
+            assert(self.attention.kv_fp16);
+            try self.attention.applyRope(.{
+                .values = self.state.attn_query_bf16.pointer,
+                .cos = self.state.rope_cos,
+                .sin = self.state.rope_sin,
+                .positions = self.state.positions.pointer,
+                .rows = tokens,
+                .heads = self.config.num_attention_heads,
+                .head_dim = head_dim,
+                .rotary_dim = self.config.rotary_dim(),
+            });
+            try self.attention.applyRope(.{
+                .values = self.state.attn_key_rows.pointer,
+                .kv_fp16 = true,
+                .cos = self.state.rope_cos,
+                .sin = self.state.rope_sin,
+                .positions = self.state.positions.pointer,
+                .rows = tokens,
+                .heads = self.config.num_key_value_heads,
+                .head_dim = head_dim,
+                .rotary_dim = self.config.rotary_dim(),
+            });
+        } else {
+            try self.attention.applyRopePair(
+                .{
+                    .values = self.state.attn_query_bf16.pointer,
+                    .cos = self.state.rope_cos,
+                    .sin = self.state.rope_sin,
+                    .positions = self.state.positions.pointer,
+                    .rows = tokens,
+                    .heads = self.config.num_attention_heads,
+                    .head_dim = head_dim,
+                    .rotary_dim = self.config.rotary_dim(),
+                },
+                .{
+                    .values = self.state.attn_key_rows.pointer,
+                    .cos = self.state.rope_cos,
+                    .sin = self.state.rope_sin,
+                    .positions = self.state.positions.pointer,
+                    .rows = tokens,
+                    .heads = self.config.num_key_value_heads,
+                    .head_dim = head_dim,
+                    .rotary_dim = self.config.rotary_dim(),
+                },
+            );
+        }
         try self.attentionReturnToCompute();
         // The keys are roped in place, so the cache append is a straight copy
         // of this step's rows into the arena's `past` offset. The staging rows
@@ -12796,22 +12826,17 @@ pub const Model = struct {
         assert(kv_dim > 0);
         assert(index.bytes >= @as(u64, count) * 4);
 
-        try glue.launchGatherBf16(
+        // One launch for the row's keys and values: they share the selection
+        // list, so the two gathers are one grid over the same index.
+        try glue.launchGatherKeyValueBf16(
             &self.glue_kernels,
             self.attention.stream.handle,
             cache.key.pointer,
-            index.pointer,
-            count,
-            kv_dim,
-            self.state.gathered_key.pointer,
-        );
-        try glue.launchGatherBf16(
-            &self.glue_kernels,
-            self.attention.stream.handle,
             cache.value.pointer,
             index.pointer,
             count,
             kv_dim,
+            self.state.gathered_key.pointer,
             self.state.gathered_value.pointer,
         );
         assert(self.state.gathered_key.bytes >= @as(u64, count) * kv_dim * 2);
