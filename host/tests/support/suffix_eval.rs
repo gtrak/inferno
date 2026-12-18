@@ -64,7 +64,10 @@ impl EvalReport {
 /// taken to be the recorded ids.
 pub fn evaluate_suffix(stream: &RecordedStream, drafts: usize, min_match: usize) -> EvalReport {
     let emitted = stream.emitted();
-    assert!(!emitted.is_empty(), "a recorded stream emitted at least one id");
+    assert!(
+        !emitted.is_empty(),
+        "a recorded stream emitted at least one id"
+    );
     let mut drafter = SuffixDrafter::new(SuffixConfig {
         drafts,
         min_match,

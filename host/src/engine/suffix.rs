@@ -88,7 +88,10 @@ pub struct SuffixDrafter {
 impl SuffixDrafter {
     /// A drafter over an empty history.
     pub fn new(config: SuffixConfig) -> Self {
-        assert!(config.min_match >= 1, "a suffix match is at least one token");
+        assert!(
+            config.min_match >= 1,
+            "a suffix match is at least one token"
+        );
         assert!(
             config.max_match >= config.min_match,
             "the match cap cannot be below the shortest match"
@@ -443,7 +446,11 @@ mod tests {
         drafter.push_all(&[9, 10]);
         let key = gram_key(&[9, 10]);
         let bogus = u32::try_from(drafter.history().len() - 4).expect("a position");
-        drafter.index.get_mut(&key).expect("the gram is indexed").push_front(bogus);
+        drafter
+            .index
+            .get_mut(&key)
+            .expect("the gram is indexed")
+            .push_front(bogus);
         assert_eq!(
             drafter.propose(),
             None,

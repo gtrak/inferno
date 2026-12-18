@@ -35,7 +35,7 @@
 #[allow(dead_code)]
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ fn checkpoint() -> Option<PathBuf> {
 
 /// `INFERNO_SUFFIX_PROMPT`: `S` (structured tool-calling, the default), `A`,
 /// `B`, or `16` (`mtp_measure`'s sixteen-id prompt).
-fn prompt(directory: &PathBuf, name: &str) -> Vec<u32> {
+fn prompt(directory: &Path, name: &str) -> Vec<u32> {
     match name.to_ascii_uppercase().as_str() {
         "S" => structured::tokens(directory).expect("the structured prompt tokenizes"),
         "A" | "16" => TRACE_IDS[..16].to_vec(),
@@ -337,7 +337,10 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
         .map_err(|error| format!("cannot open the checkpoint plan: {error}"))
         .expect("the plan");
     let rank_count = plan.rank_count();
-    assert_eq!(4, rank_count, "the measurement runs the four-rank layer split");
+    assert_eq!(
+        4, rank_count,
+        "the measurement runs the four-rank layer split"
+    );
     let mut devices: Vec<DeviceSession> = (0..rank_count)
         .map(DeviceSession::open)
         .collect::<Result<_, _>>()
@@ -488,7 +491,11 @@ fn the_suffix_driver_measures_a_burst_with_and_without_the_drafter() {
         // lengths.
         let mut hits = vec![0usize; max_drafts];
         let mut opportunities = vec![0usize; max_drafts];
-        for (drafts, verified) in run.drafts_per_round.iter().zip(run.verified_per_round.iter()) {
+        for (drafts, verified) in run
+            .drafts_per_round
+            .iter()
+            .zip(run.verified_per_round.iter())
+        {
             for (index, draft) in drafts.iter().enumerate() {
                 if index >= max_drafts {
                     continue;

@@ -109,6 +109,13 @@ fn a_recorded_stream_is_evaluated_at_every_suffix_depth() {
         stream.prompt_len,
         stream.emitted().len()
     );
+    if let Some(directory) = checkpoint() {
+        let tokenizer = inferno_host::tokenizer::Tokenizer::from_model_directory(&directory)
+            .expect("the tokenizer");
+        let text = tokenizer.decode(stream.emitted());
+        let head: String = text.chars().take(1200).collect();
+        println!("emitted text: {head:?}");
+    }
     let mut table = String::new();
     for drafts in 1..=8usize {
         let report = evaluate_suffix(&stream, drafts, 3);

@@ -120,7 +120,11 @@ impl DrafterConfig {
                 MIN_MATCH_CEILING,
                 DrafterConfigError::SuffixMinMatch,
             )?,
-            mtp_k: read_depth(MTP_DEPTH_VARIABLE, default.mtp_k, DrafterConfigError::MtpDepth)?,
+            mtp_k: read_depth(
+                MTP_DEPTH_VARIABLE,
+                default.mtp_k,
+                DrafterConfigError::MtpDepth,
+            )?,
         })
     }
 
@@ -180,7 +184,9 @@ fn read_text(name: &str) -> Result<Option<String>, DrafterConfigError> {
     match std::env::var(name) {
         Ok(text) => Ok(Some(text)),
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(DrafterConfigError::Unreadable(name.to_owned())),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(DrafterConfigError::Unreadable(name.to_owned()))
+        }
     }
 }
 
@@ -501,10 +507,9 @@ mod tests {
     fn the_suffix_assisted_stream_is_the_unassisted_stream_id_for_id() {
         const WANTED: usize = 96;
         let prompt: Vec<u32> = (0..16).map(|i| 200 + i).collect();
-        let targets: [(&str, fn(&[u32]) -> u32); 2] = [
-            ("repetitive", repetitive_target),
-            ("hash", target),
-        ];
+        /// A named greedy target for the property test.
+        type NamedTarget = (&'static str, fn(&[u32]) -> u32);
+        let targets: [NamedTarget; 2] = [("repetitive", repetitive_target), ("hash", target)];
         for (name, greedy) in targets {
             // `plain[0]` is the prefill's argmax — the first `pending` — so the
             // assisted stream's ids are `plain[1..]`.
@@ -677,7 +682,10 @@ mod tests {
         );
         assert_eq!(MtpSeed::after_prefill_chunks(&prompt, 1), Ok(seed));
         let refused = MtpSeed::after_prefill_chunks(&prompt, 2).expect_err("two chunks");
-        assert!(refused.contains("chunks"), "the refusal names the reason: {refused}");
+        assert!(
+            refused.contains("chunks"),
+            "the refusal names the reason: {refused}"
+        );
     }
 
     /// The environment reading: unset is the default (drafting off), a set
@@ -686,7 +694,8 @@ mod tests {
     fn the_environment_default_is_drafting_off() {
         // The test process has no `INFERNO_SUFFIX_DRAFT`/`INFERNO_MTP_K` set by
         // the harness; read them and accept the default shape when unset.
-        if std::env::var(SUFFIX_DEPTH_VARIABLE).is_err() && std::env::var(MTP_DEPTH_VARIABLE).is_err()
+        if std::env::var(SUFFIX_DEPTH_VARIABLE).is_err()
+            && std::env::var(MTP_DEPTH_VARIABLE).is_err()
         {
             let config = DrafterConfig::from_env().expect("the defaults parse");
             assert_eq!(config, DrafterConfig::default());
