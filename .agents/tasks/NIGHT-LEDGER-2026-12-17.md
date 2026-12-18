@@ -866,3 +866,40 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   against the oracle's prompt-A draft ids (`1439, 2614, 11, 11, 321, 381, 680, 1518`), the loop,
   and the MTP on/off measurement driver (tok/s, accepted-length, α̂ per index, C_draft, warm
   Δ_row, MTP-on greedy ids == MTP-off).
+
+## 06:45 (12-18) — W7-ROW merged (`48e2da2`, `11d21d0`+`8899bc0`+`e4c99e1`+`6379dff`): the marginal verify row cut **device 10.9 → 2.5–2.8 ms, wall 12.7 → ~8.0 ms**
+
+- In-situ layer-cost audit of the 2-row verify (rank 0, 14 layers): the 12.7 ms marginal row was
+  routed **8.04 ms** (2,409 `gemv_nvfp4_f32_split_rows` launches, 3 per (expert, projection),
+  16.5 distinct experts × 14 layers — the grouped one-token grid was gated to `tokens == 1`),
+  q_proj **+1.64 ms** (48 per-head `gemv_q8_rows_f32x` launches a layer) and hyper split
+  **+0.68 ms** (three one-token phases per row).
+- Fixes (all `decodeForm(tokens)` with tokens > 1 only): `11d21d0` grouped row-batched NVFP4 GEMV
+  (`..._gate_up_rows`/`..._grouped_rows`, one launch a projection a batch, 2-row shared tile,
+  records fit existing `moe_gemv_groups` bytes); `8899bc0` `gemv_q8_qsplit_f32x_rows` (one launch
+  per q_proj over every row) + `ew_hyper_{norm,down,up}_bf16_rows` (one launch per phase over
+  every row, 2/4-row tile, `hc_scratch` sized `mtp_rows_max`); `e4c99e1` head band takes the
+  token-tiled q8 form at 3+ rows (break-even measured: tile 1.05 ms floor vs 0.4 ms/row).
+- Result (rank 0 device ms, 1-row step → 2-row verify before → after → 4-row after): routed
+  1.07/8.04/1.87/3.48, qsa_proj 0.50/2.14/0.67/1.07, hyper_read 1.23/1.92/1.52/1.99, inputs
+  0.43/0.83/0.82/1.10, gdn 2.19/2.60/2.61/3.54 → **total 6.39/17.25/9.18/13.67 ms**; launches
+  **304/1561/468/627**; **marginal row device 10.9 → 2.5–2.8 ms** (design 2.4), **wall
+  12.7 → ~8.0 ms**. Gate walls 2/3/4/5 rows **50.2/64.1/76.9/89.2 → 28.89/36.91/43.16/54.12 ms**;
+  wrong-draft round ratio 0.49–0.59×.
+- Why the wall is ~8 ms and not 2.4: the layer split serialises the four ranks, so the wall
+  carries the sum of their device deltas (2.8+2.6+2.4+2.6 = 10.4 ms at 1→2 rows); the 2.4 ms
+  design priced 0.93 GB of extra expert slabs at 1.55 TB/s (the aggregate four-card rate); one
+  forward draws one card's 427 GB/s → those bytes are ≥ 2.2 ms by themselves. Routed now at
+  350 GB/s (82 % of roofline).
+- Gates: `mtp_verify` k=3 identity+rollback with guard bands on → pass; digest
+  `0fbd2d6b82aea526` ×2, top-1 279; 64-step decode ids at k=0 = recorded chain; `real_head_bands`
+  pass; `test-gemm-gemv`/`test-attn-ew`/`test-gpu-support`/lane-gate fast green; new bit-identity
+  tests (grouped rows vs per-expert launches, rows forms vs per-row). Merged into main and
+  re-gated: digest ×2, `mtp_verify` k=3 passed (58.2 s), clean decode arm **1,275.817 ms =
+  19.935 ms/token = 50.16 t/s** (p10 1,275.017 / p90 1,276.522).
+- Remaining ~4 ms of wall: dense re-reads — GDN per-row decode launches (~1.3–1.6 ms),
+  shared-expert per-row pair/rows launches (~0.8 ms), router per-row dense GEMV (~0.6 ms), a
+  rows-shared head kernel (~0.3 ms/row). Floor: 0.93 GB extra expert slabs at 427 GB/s (2.2 ms).
+- MTP payoff at this Δ_row: k=3 round ≈ verify 4 rows (20.6 + 3×8.0 ≈ 44.6 ms) + drafts (~4 ms)
+  ≈ 48.6 ms / 3.49 tokens ≈ **13.9 ms/token (~72 t/s)** on prompt A if α holds — the draft pass
+  lane (`697b365e`) is measuring it.
