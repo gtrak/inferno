@@ -12194,10 +12194,30 @@ pub const Model = struct {
                     );
                     return;
                 }
-                // A `k + 1`-row verify is the decode form: the same one-launch
-                // grid, `blockIdx.y` the row. Per-head launches at two rows
-                // measured 153 launches and 2.10 ms of rank 0's device time in
-                // the whole two-row forward, against 0.49 ms for the step.
+                // A `k + 1`-row verify is the decode form. The row-batched
+                // launch put the row on `blockIdx.y` - one launch a matrix, but
+                // each row read the 31.5 MB `q_proj` again: 0.38 ms at two rows
+                // and 0.64 at four on rank 0's three indexed layers. The
+                // shared-band form reads it once and keeps an accumulator a
+                // row, and a word is the row-batched launch's.
+                if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                    self.decodeForm(tokens))
+                {
+                    try gemv.launchGemvQ8QSplitF32xShared(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        &self.state.stream_in.raw,
+                        query,
+                        gate,
+                        .{ .n = matrix.rows, .k = matrix.cols },
+                        head_dim,
+                        tokens,
+                        width,
+                    );
+                    return;
+                }
                 if (self.decodeForm(tokens)) {
                     try gemv.launchGemvQ8QSplitF32xRows(
                         &self.gemv_kernels,

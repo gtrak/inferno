@@ -444,6 +444,9 @@ pub const Kernels = struct {
     /// `gemv_q8_rows_shared`: the same form into BF16 activation rows - the
     /// GDN projections at a `k + 1`-row verify.
     q8_rows_shared: kernel.Function,
+    /// `gemv_q8_qsplit_f32x_shared`: `q_proj` over the verify's rows with the
+    /// band shared and the parity rule of `gemv_q8_qsplit_f32x`.
+    q8_qsplit_f32x_shared: kernel.Function,
     q8_rows_f32x: kernel.Function,
     q8_qsplit_f32x: kernel.Function,
     /// The row-batched form of `q8_qsplit_f32x`: the interleaved `q_proj` over
@@ -525,6 +528,7 @@ pub const Kernels = struct {
             .q8_rows_tiled_f32 = try module.function("gemv_q8_rows_tiled_f32"),
             .q8_rows_shared_f32 = try module.function("gemv_q8_rows_shared_f32"),
             .q8_rows_shared = try module.function("gemv_q8_rows_shared"),
+            .q8_qsplit_f32x_shared = try module.function("gemv_q8_qsplit_f32x_shared"),
             .q8_rows_f32x = try module.function("gemv_q8_rows_f32x"),
             .q8_qsplit_f32x = try module.function("gemv_q8_qsplit_f32x"),
             .q8_qsplit_f32x_rows = try module.function("gemv_q8_qsplit_f32x_rows"),
@@ -2577,6 +2581,68 @@ pub fn launchGemvQ8RowsShared(
     assert(parameters.len == 9);
 
     try kernels.q8_rows_shared.launch(
+        .{ 1, gridRows(shape.n, rows_per_block), 1 },
+        .{ block_threads, 1, 1 },
+        0,
+        stream.handle,
+        parameters[0..],
+    );
+}
+
+/// Launches `gemv_q8_qsplit_f32x_shared`: the interleaved `q_proj` over `rows`
+/// f32 activation rows with the weight read once - the `k + 1`-row verify form
+/// of `launchGemvQ8QSplitF32x`.
+///
+/// One row lands where `launchGemvQ8QSplitF32x` puts it - batch row `b`'s head
+/// block at `b * row_stride + head * head_dim` in `query` or `gate`.
+pub fn launchGemvQ8QSplitF32xShared(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    weight: *const cuda_context.DeviceBuffer,
+    block_scale: *const cuda_context.DeviceBuffer,
+    x: *const cuda_context.DeviceBuffer,
+    query: *const cuda_context.DeviceBuffer,
+    gate: *const cuda_context.DeviceBuffer,
+    shape: Shape,
+    head_dim: u32,
+    rows: u32,
+    row_stride: u32,
+) kernel.KernelError!void {
+    assert(rows > 0 and rows <= shared_tokens_max);
+    checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
+    assert(head_dim > 0);
+    assert(shape.n % (2 * head_dim) == 0);
+    assert(row_stride >= shape.n / 2);
+    assert(query.pointer % vector_alignment == 0);
+    assert(gate.pointer % vector_alignment == 0);
+    assert(query.bytes >= @as(u64, rows) * row_stride * f32_bytes);
+    assert(gate.bytes >= @as(u64, rows) * row_stride * f32_bytes);
+
+    var weight_arg = weight.pointer;
+    var scale_arg = block_scale.pointer;
+    var x_arg = x.pointer;
+    var query_arg = query.pointer;
+    var gate_arg = gate.pointer;
+    var n_arg: c_int = @intCast(shape.n);
+    var k_arg: c_int = @intCast(shape.k);
+    var head_arg: c_int = @intCast(head_dim);
+    var rows_arg: c_int = @intCast(rows);
+    var stride_arg: c_int = @intCast(row_stride);
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&weight_arg),
+        @ptrCast(&scale_arg),
+        @ptrCast(&x_arg),
+        @ptrCast(&query_arg),
+        @ptrCast(&gate_arg),
+        @ptrCast(&n_arg),
+        @ptrCast(&k_arg),
+        @ptrCast(&head_arg),
+        @ptrCast(&rows_arg),
+        @ptrCast(&stride_arg),
+    };
+    assert(parameters.len == 10);
+
+    try kernels.q8_qsplit_f32x_shared.launch(
         .{ 1, gridRows(shape.n, rows_per_block), 1 },
         .{ block_threads, 1, 1 },
         0,
@@ -10510,6 +10576,129 @@ test "the shared-band bf16 rows gemv is bit-identical to one launch per row" {
     // A width that does not fill the last grid block, so the padding path is
     // compared as well.
     try checkQ8RowsSharedBf16Agrees(&harness, .{ .n = 200, .k = 128 }, 3);
+}
+
+/// Byte-for-byte comparison of `gemv_q8_qsplit_f32x_shared` against the
+/// row-batched `launchGemvQ8QSplitF32xRows` it replaces at a decode-form row
+/// count - which is itself the per-head, per-half launches' word
+/// (`the interleaved-block int8 gemv is bit-identical to one launch per head
+/// and half`).
+fn checkQ8QSplitF32xSharedAgrees(
+    harness: *Harness,
+    heads: u32,
+    head_dim: u32,
+    k: u32,
+    rows: u32,
+) !void {
+    assert(heads > 0 and head_dim > 0 and k > 0);
+    assert(rows > 1 and rows <= shared_tokens_max);
+
+    const allocator = std.testing.allocator;
+    const width: u32 = heads * head_dim;
+    const shape = Shape{ .n = 2 * width, .k = k };
+    var weights_random = std.Random.DefaultPrng.init(0x0092_3b00 + shape.n + k + rows);
+    var activation_random = std.Random.DefaultPrng.init(0x0092_3b01 + shape.n + k);
+    var prepared = try prepareQ8(
+        allocator,
+        shape,
+        rows,
+        weights_random.random(),
+        activation_random.random(),
+    );
+    defer prepared.deinit();
+
+    const weights = try upload(&harness.stream, prepared.blob);
+    defer weights.free();
+    const scales = viewAfter(weights, prepared.codes_bytes);
+    const x = try upload(&harness.stream, std.mem.sliceAsBytes(prepared.activation));
+    defer x.free();
+    const total: u64 = @as(u64, rows) * width * f32_bytes;
+    const row_batched_query = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer row_batched_query.free();
+    const row_batched_gate = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer row_batched_gate.free();
+    const shared_query = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer shared_query.free();
+    const shared_gate = try cuda_context.DeviceBuffer.allocate(allocBytes(total));
+    defer shared_gate.free();
+
+    try launchGemvQ8QSplitF32xRows(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &row_batched_query,
+        &row_batched_gate,
+        shape,
+        head_dim,
+        rows,
+        width,
+    );
+    try launchGemvQ8QSplitF32xShared(
+        &harness.kernels,
+        &harness.stream,
+        &weights,
+        &scales,
+        &x,
+        &shared_query,
+        &shared_gate,
+        shape,
+        head_dim,
+        rows,
+        width,
+    );
+    try harness.stream.synchronize();
+
+    const expected = try allocator.alloc(f32, @intCast(@as(u64, rows) * width));
+    defer allocator.free(expected);
+    const measured = try allocator.alloc(f32, expected.len);
+    defer allocator.free(measured);
+    const sides = [_][2]*const cuda_context.DeviceBuffer{
+        .{ &row_batched_query, &shared_query },
+        .{ &row_batched_gate, &shared_gate },
+    };
+    for (sides, 0..) |side, side_index| {
+        try download(&harness.stream, side[0], std.mem.sliceAsBytes(expected));
+        try download(&harness.stream, side[1], std.mem.sliceAsBytes(measured));
+        var differing: usize = 0;
+        for (expected, measured) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+                differing += 1;
+            }
+        }
+        std.debug.print(
+            "    q8 qsplit shared {s} heads={d} head_dim={d} k={d} rows={d}: " ++
+                "{d} of {d} words differ\n",
+            .{
+                if (side_index == 0) "query" else "gate",
+                heads,
+                head_dim,
+                k,
+                rows,
+                differing,
+                expected.len,
+            },
+        );
+        try std.testing.expectEqual(@as(usize, 0), differing);
+    }
+}
+
+test "the shared-band qsplit gemv is bit-identical to the row-batched launch" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "gemv_q8_qsplit_f32x_shared",
+        std.mem.span(harness.kernels.q8_qsplit_f32x_shared.name),
+    );
+    // The model's own `q_proj`: 24 heads of 256 rows over a 2,560-wide
+    // residual, at the verify's row counts; and a small shape whose blocks do
+    // not fill the last one.
+    try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 2);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 4);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 24, 256, 2560, 5);
+    try checkQ8QSplitF32xSharedAgrees(&harness, 3, 24, 640, 3);
 }
 
 test "the shared-band head gemv is bit-identical to one launch a row" {

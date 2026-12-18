@@ -3167,31 +3167,49 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
 // `__nv_bfloat16` for a projection's activation row.
 constexpr int gemv_shared_tokens_max = 5;
 
-template <typename Out>
-__device__ __forceinline__ void gemv_q8_rows_shared_block(
+// One unit of 16 codes against 16 activation values, in `dot_q8_16_bf16`'s
+// four-group order for BF16 rows and `dot_e4m3_16_f32x`'s for f32 ones.
+template <typename X>
+__device__ __forceinline__ float q8_shared_unit(const float *weight,
+                                                const X *column);
+template <>
+__device__ __forceinline__ float q8_shared_unit<__nv_bfloat16>(
+    const float *weight, const __nv_bfloat16 *column) {
+    const uint4 xa = *reinterpret_cast<const uint4 *>(column);
+    const uint4 xb = *reinterpret_cast<const uint4 *>(column + 8);
+    return dot_decoded_e4m3_4(weight, xa.x, xa.y) +
+           dot_decoded_e4m3_4(weight + 4, xa.z, xa.w) +
+           dot_decoded_e4m3_4(weight + 8, xb.x, xb.y) +
+           dot_decoded_e4m3_4(weight + 12, xb.z, xb.w);
+}
+template <>
+__device__ __forceinline__ float q8_shared_unit<float>(const float *weight,
+                                                       const float *column) {
+    return dot_decoded_e4m3_4_f32x(weight, column) +
+           dot_decoded_e4m3_4_f32x(weight + 4, column + 4) +
+           dot_decoded_e4m3_4_f32x(weight + 8, column + 8) +
+           dot_decoded_e4m3_4_f32x(weight + 12, column + 12);
+}
+
+// The lane's accumulation: one weight row streamed once, `gemv_shared_tokens_max`
+// accumulators, a slot past `m` a branch and not a multiply.
+template <typename X>
+__device__ __forceinline__ void gemv_q8_shared_accum(
     const int8_t *__restrict__ w,
     const float *__restrict__ w_scale,
-    const __nv_bfloat16 *__restrict__ x,
-    Out *__restrict__ y,
-    int n, int k, int m,
-    int y_row_stride, int y_first) {
-    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
-                                     gemv_rows_per_block);
-    if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
-        return;
-    }
-
+    const X *__restrict__ x,
+    int k, int m,
+    const RowSlot &slot,
+    float acc[gemv_shared_tokens_max]) {
     const int8_t *w_row =
         w + static_cast<size_t>(slot.row) * static_cast<size_t>(k);
     const float *s_row = w_scale + static_cast<size_t>(slot.row) *
                                        static_cast<size_t>(k / q8_block_elems);
     const int units = k / 16;
-    float acc[gemv_shared_tokens_max];
 #pragma unroll
     for (int t = 0; t < gemv_shared_tokens_max; ++t) {
         acc[t] = 0.0f;
     }
-
     for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         float weight[16];
@@ -3200,28 +3218,52 @@ __device__ __forceinline__ void gemv_q8_rows_shared_block(
 #pragma unroll
         for (int t = 0; t < gemv_shared_tokens_max; ++t) {
             if (t < m) {
-                const __nv_bfloat16 *column =
-                    x + static_cast<size_t>(t) * static_cast<size_t>(k) +
-                    unit * 16;
-                const uint4 xa = *reinterpret_cast<const uint4 *>(column);
-                const uint4 xb =
-                    *reinterpret_cast<const uint4 *>(column + 8);
-                const float partial =
-                    dot_decoded_e4m3_4(weight, xa.x, xa.y) +
-                    dot_decoded_e4m3_4(weight + 4, xa.z, xa.w) +
-                    dot_decoded_e4m3_4(weight + 8, xb.x, xb.y) +
-                    dot_decoded_e4m3_4(weight + 12, xb.z, xb.w);
-                acc[t] = fmaf(partial, block_scale, acc[t]);
+                const X *column = x + static_cast<size_t>(t) *
+                                          static_cast<size_t>(k) +
+                                  unit * 16;
+                acc[t] = fmaf(q8_shared_unit<X>(weight, column), block_scale,
+                              acc[t]);
             }
         }
     }
+}
 
+// The row-batched shared-band form's output word. `rounded` is the
+// BF16-activation family's rule (`gemv_q8_block`'s tail: the bf16 word, widened
+// into an f32 destination); the f32-activation family writes the accumulator
+// itself (`gemv_q8_rows_f32x`: `y[destination + row] = row.total`), which is
+// the one rounding the two families differ by.
+template <typename Out, bool rounded>
+__device__ __forceinline__ void gemv_q8_shared_store(Out *__restrict__ y,
+                                                     int row, float total) {
+    if constexpr (rounded) {
+        store_bf16_row(y, row, total);
+    } else {
+        y[row] = static_cast<Out>(total);
+    }
+}
+
+template <typename Out, typename X, bool rounded>
+__device__ __forceinline__ void gemv_q8_rows_shared_block(
+    const int8_t *__restrict__ w,
+    const float *__restrict__ w_scale,
+    const X *__restrict__ x,
+    Out *__restrict__ y,
+    int n, int k, int m,
+    int y_row_stride, int y_first) {
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
+                                     gemv_rows_per_block);
+    if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
+        return;
+    }
+    float acc[gemv_shared_tokens_max];
+    gemv_q8_shared_accum(w, w_scale, x, k, m, slot, acc);
 #pragma unroll
     for (int t = 0; t < gemv_shared_tokens_max; ++t) {
         if (t < m) {
             const float total = reduce_row_group(acc[t], slot.group_mask);
             if (slot.chunk_lane == 0) {
-                store_bf16_row(
+                gemv_q8_shared_store<Out, rounded>(
                     y + static_cast<size_t>(t) *
                             static_cast<size_t>(y_row_stride) +
                         static_cast<size_t>(y_first),
@@ -3241,7 +3283,8 @@ gemv_q8_rows_shared_f32(const int8_t *__restrict__ w,
                         float *__restrict__ y,
                         int n, int k, int m,
                         int y_row_stride, int y_first) {
-    gemv_q8_rows_shared_block(w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+    gemv_q8_rows_shared_block<float, __nv_bfloat16, true>(
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
 }
 
 // The same form into BF16 activation rows: the GDN projections' `in_proj_qkv`,
@@ -3254,7 +3297,47 @@ gemv_q8_rows_shared(const int8_t *__restrict__ w,
                     __nv_bfloat16 *__restrict__ y,
                     int n, int k, int m,
                     int y_row_stride, int y_first) {
-    gemv_q8_rows_shared_block(w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+    gemv_q8_rows_shared_block<__nv_bfloat16, __nv_bfloat16, true>(
+        w, w_scale, x, y, n, k, m, y_row_stride, y_first);
+}
+
+// The interleaved `q_proj` with its band shared across the verify's rows: the
+// same accumulation as the shared-band forms above, and `gemv_q8_qsplit_f32x`'s
+// parity rule and two destinations (`blockIdx`-independent: this form puts the
+// weight rows on `blockIdx.y` and every row in an accumulator).
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_shared(const int8_t *__restrict__ w,
+                           const float *__restrict__ w_scale,
+                           const float *__restrict__ x,
+                           float *__restrict__ y_query,
+                           float *__restrict__ y_gate,
+                           int n, int k, int head_dim, int m,
+                           int row_stride) {
+    const RowSlot slot = row_slot_at(static_cast<int>(blockIdx.y),
+                                     gemv_rows_per_block);
+    if (slot.row >= n || m <= 0 || m > gemv_shared_tokens_max) {
+        return;
+    }
+    float acc[gemv_shared_tokens_max];
+    gemv_q8_shared_accum(w, w_scale, x, k, m, slot, acc);
+#pragma unroll
+    for (int t = 0; t < gemv_shared_tokens_max; ++t) {
+        if (t < m) {
+            const float total = reduce_row_group(acc[t], slot.group_mask);
+            if (slot.chunk_lane != 0) {
+                continue;
+            }
+            // `n` is exactly `2 * heads * head_dim`, so the row index and the
+            // row within it are exact divisions and no row lands in a padding
+            // block (`gemv_q8_qsplit_f32x`'s own rule).
+            const int block = slot.row / head_dim;
+            const int within = slot.row % head_dim;
+            float *target = ((block & 1) == 0) ? y_query : y_gate;
+            target[static_cast<size_t>(t) * static_cast<size_t>(row_stride) +
+                   static_cast<size_t>((block >> 1) * head_dim + within)] =
+                total;
+        }
+    }
 }
 
 // One q8 row against one **f32** activation row: the f32-activation family's
