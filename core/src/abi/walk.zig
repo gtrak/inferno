@@ -37,6 +37,7 @@ const assert = std.debug.assert;
 const load_api = @import("../weights/load_api.zig");
 const load_session = @import("../hw/load_session.zig");
 const loaded = @import("../model/loaded.zig");
+const checkpoint = @import("../model/checkpoint.zig");
 
 /// Named ABI types that are not records: opaque handles, whose Rust spelling is
 /// a pointer to a Rust type of its own name.
@@ -52,6 +53,7 @@ const opaques = [_]Opaque{
     .{ .zig_type = load_session.Session, .rust_path = "crate::load::ffi::inferno_load_device" },
     .{ .zig_type = loaded.Model, .rust_path = "crate::load::ffi::inferno_loaded_model" },
     .{ .zig_type = loaded.Sequence, .rust_path = "crate::engine::loaded::inferno_loaded_sequence" },
+    .{ .zig_type = checkpoint.Checkpoint, .rust_path = "crate::engine::loaded::inferno_loaded_checkpoint" },
 };
 
 /// One field of a record, as the walk found it.
@@ -311,6 +313,7 @@ pub fn renderZig() []const u8 {
         \\const fp8_verify = @import("../weights/fp8_verify.zig");
         \\const load_session = @import("../hw/load_session.zig");
         \\const handles = @import("../model/handles.zig");
+        \\const checkpoint = @import("../model/checkpoint.zig");
         \\const loaded = @import("../model/loaded.zig");
         \\const placement = @import("../mem/placement.zig");
         \\const typed_buffer = @import("../hw/typed_buffer.zig");

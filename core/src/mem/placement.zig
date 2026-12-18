@@ -657,6 +657,65 @@ pub fn gdnLayerStateBytes() u64 {
     return allocationBytes(conv) + allocationBytes(recurrent);
 }
 
+/// The most block checkpoints one rank may hold at once (`INFERNO_CHECKPOINTS`).
+///
+/// One checkpoint is a sequence's Gated DeltaNet recurrence, its PLE conv ring
+/// and its n-gram stream: **36/29/23/29 MB per rank** on the shipped split,
+/// i.e. 8x a 2,048-token KV block (13.9 MiB). That price is what makes the
+/// prefix cache's checkpoints a *ladder* rather than a per-block structure
+/// (`SPEC-production-server` §6), and it is why there is a ceiling at all:
+/// eight of them are 236 MB on rank 0, 85 slabs of the expert pool.
+pub const checkpoints_max: u32 = 8;
+
+/// `INFERNO_CHECKPOINTS`: how many block-checkpoint shadow sets the plan holds
+/// per rank. Unset or `0` is no checkpoint - every deployment before the
+/// prefix cache, byte for byte.
+///
+/// One name for one decision, read by the plan (below, so the expert tier sizes
+/// its pool *after* the shadows instead of eating the room they need) and by
+/// `model/loaded.zig`, which reserves the sets at sequence open, before the
+/// prompt's forward opens the tier: a fresh allocation after that finds the
+/// card full (W6-MTP1 §4.3).
+pub fn checkpointsRequested() error{CheckpointsInvalid}!u32 {
+    const text = std.posix.getenv("INFERNO_CHECKPOINTS") orelse return 0;
+    if (text.len == 0) return error.CheckpointsInvalid;
+    const parsed = std.fmt.parseInt(u32, text, 10) catch
+        return error.CheckpointsInvalid;
+    if (parsed > checkpoints_max) return error.CheckpointsInvalid;
+    return parsed;
+}
+
+/// Bytes the PLE block's causal-conv history ring occupies: one sequence's PLE
+/// conv state, the third buffer a block checkpoint shadows.
+///
+/// Charged on **every** rank, as the PLE block's own bytes are
+/// (`pleBlockBytes`): the placement does not know which range owns the PLE
+/// layer, and a term that is 0.37 MB beside a 36 MB one is not worth a second
+/// copy of the layer schedule here.
+pub fn pleConvStateBytes() u64 {
+    const block = @import("../kernels/ple.zig");
+    const bytes = allocationBytes(block.convStateBytes(block.real_shapes));
+    assert(bytes > 0);
+    return bytes;
+}
+
+/// Bytes one block checkpoint's shadows occupy on a rank that owns `range`:
+/// every GatedDeltaNet layer's conv ring and recurrent state - the two buffers
+/// `model/snapshot.zig` copies - plus the PLE conv ring.
+///
+/// It does not move with the context: a checkpoint is per sequence, not per
+/// token, so 4,096 and 262,144 answer the same number, as
+/// `gdnLayerStateBytes` itself does.
+pub fn checkpointBytesPerRank(range: LayerRange) u64 {
+    assert(range.count > 0);
+    assert(range.count <= layer_count);
+
+    const linear = range.countOf(.linear_attention);
+    const bytes = @as(u64, linear) * gdnLayerStateBytes() + pleConvStateBytes();
+    assert(bytes > 0);
+    return bytes;
+}
+
 /// The most drafted ids one speculative round may carry (`INFERNO_MTP_K`).
 /// 4 is the depth ceiling `mtp-feasibility.md` §5.2 prices; 0 is speculation
 /// off, and reads as one row.
@@ -1992,6 +2051,9 @@ pub const RankQuery = struct {
     reserve_bytes: u64 = 0,
     /// Whether this rank holds the draft (MTP) module's state.
     mtp: bool = false,
+    /// Block-checkpoint shadow sets this plan holds per rank
+    /// (`INFERNO_CHECKPOINTS`). 0 is no checkpoint; see `MeasuredSet.checkpoints`.
+    checkpoints: u32 = 0,
 };
 
 /// What one rank ends up holding.
@@ -2044,6 +2106,17 @@ pub const RankPlacement = struct {
     /// (`mtpKvBytes`) and its indexer (`mtpIndexerBytes`), both already inside
     /// `kv_bytes` and `state_bytes`. Zero when `INFERNO_MTP_K` is off.
     mtp_state_bytes: u64 = 0,
+    /// Bytes of block-checkpoint shadows this rank reserved: `checkpoints x
+    /// checkpointBytesPerRank`. Paid out of the room beside the arena (like
+    /// `workspace_bytes` and `modules_bytes`), **not** out of the state carve:
+    /// the shadows are `model/snapshot.zig`'s own guarded allocations, so they
+    /// are not part of `state_bytes` and the carve equality stays exact. Zero
+    /// when `INFERNO_CHECKPOINTS` is unset.
+    checkpoint_state_bytes: u64 = 0,
+    /// Block-checkpoint shadow sets the plan reserved, i.e. the most
+    /// `inferno_model_sequence_checkpoint_create_loaded` can issue from this
+    /// rank before one is released.
+    checkpoints: u32 = 0,
     /// The combine layout the state term was sized for, so the report can price
     /// the arena it states without being told a second time.
     layout: CombineLayout,
@@ -2593,6 +2666,13 @@ pub const MeasuredSet = struct {
     /// KV and indexer (`mtpKvBytes`/`mtpIndexerBytes`). False is every plan
     /// made with `INFERNO_MTP_K` unset, byte for byte.
     mtp: bool = false,
+    /// Block-checkpoint shadow sets this plan holds per rank
+    /// (`checkpointsRequested`, `INFERNO_CHECKPOINTS`). 0 is no checkpoint and
+    /// the plan before it, byte for byte; `N` takes
+    /// `N x checkpointBytesPerRank(range)` off the room the expert pool and the
+    /// hot set are sized from, which is what makes the tier plan *against* the
+    /// return points instead of contesting them.
+    checkpoints: u32 = 0,
 };
 
 /// Every layer: the range `placeMeasured` assumes unless a layer split says
@@ -2669,10 +2749,20 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     else
         query.preferred_hot_slab_count;
     const preferred = @min(quota, query.slab_count);
+    // **The checkpoint shadows are room beside the arena, like the workspace
+    // and the kernels.** They are `model/snapshot.zig`'s guarded allocations,
+    // not carve, so they are not in `state_bytes`; but they are spent the
+    // moment a sequence opens, which is *before* the first forward opens the
+    // expert tier, so the tier's pool has to be sized with them already paid.
+    // A checkpoint budget left out of this term is a pool that eats the card
+    // and a reserve that dies `driver_out_of_memory` (W6-MTP1 §4.3).
+    const checkpoint_bytes = @as(u64, query.checkpoints) *
+        checkpointBytesPerRank(query.range);
     const immovable = query.fixed_bytes + kv_bytes +
         layerStateBytesFor(query.context_tokens, query.range, query.mtp) +
         ropeStateBytes(query.context_tokens) +
         query.workspace_bytes + query.modules_bytes +
+        checkpoint_bytes +
         @as(u64, preferred) * stride;
     const fitting = if (query.chunk_tokens > 0)
         query.chunk_tokens
@@ -2721,11 +2811,11 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
         query.hop_depth,
         query.mtp,
     );
-    // Workspace and modules are both VRAM the rank must leave free: the hot
-    // set is chosen with them already paid, so the arena can carry the whole
-    // KV + state reservation beside them.
+    // Workspace, modules and the checkpoint shadows are all VRAM the rank must
+    // leave free: the hot set is chosen with them already paid, so the arena
+    // can carry the whole KV + state reservation beside them.
     const resident_bytes = query.fixed_bytes + kv_bytes + state_bytes +
-        workspace + query.modules_bytes;
+        workspace + query.modules_bytes + checkpoint_bytes;
     if (capacity <= resident_bytes) {
         // An exact hot count that does not fit even at one token is that
         // request's own refusal; anything else is a card too small for the
@@ -2814,7 +2904,8 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
     // reservation and still load its kernels. **The reserve is above this
     // bound, not part of it**: the card always has `reserve_bytes` the plan
     // never touched, which is what the driver and the runtime spend.
-    assert(device_bytes + workspace + query.modules_bytes <= capacity);
+    assert(device_bytes + workspace + query.modules_bytes +
+        checkpoint_bytes <= capacity);
     return .{
         .vram_bytes = query.vram_bytes,
         .reserve_bytes = query.reserve_bytes,
@@ -2834,6 +2925,8 @@ pub fn placeMeasured(query: MeasuredSet) PlacementError!RankPlacement {
             mtpStateBytes(query.context_tokens)
         else
             0,
+        .checkpoint_state_bytes = checkpoint_bytes,
+        .checkpoints = query.checkpoints,
         .layout = query.layout,
         .hop_depth = query.hop_depth,
     };
@@ -2863,6 +2956,7 @@ pub fn place(query: RankQuery) PlacementError!RankPlacement {
         .chunk_tokens = query.chunk_tokens,
         .micro_batch_tokens = query.micro_batch_tokens,
         .hop_depth = query.hop_depth,
+        .checkpoints = query.checkpoints,
     });
 }
 
@@ -5159,4 +5253,80 @@ test "the draft module's state is its own term beside the target's, at both cont
     try std.testing.expect(rankHoldsDraft(.tensor_parallel, 1));
     // And it is a state term only when a depth was asked for.
     try std.testing.expectEqual(@as(u64, 0), mtpStateBytes(4_096) - 9_699_328);
+}
+
+test "a block checkpoint is room beside the arena, at both contexts" {
+    // The prefix cache's checkpoints are `model/snapshot.zig`'s guarded
+    // allocations - shadows of the GDN recurrence and the PLE conv ring - so
+    // they are not carve and must not enter `state_bytes`. They are still spent
+    // the moment a sequence opens, *before* the first forward opens the expert
+    // tier, so the tier has to be sized with them already paid: `checkpoint_state_bytes`
+    // is the term, and this is its arithmetic and the two properties that make
+    // it worth trusting.
+    //
+    //   4,096 / 262,144   rank 0 (11 linear)   11 x 3,268,608 + 368,640 = 36,323,328
+    //                     whole model (36)    36 x 3,268,608 + 368,640 = 118,038,528
+    try std.testing.expectEqual(@as(u64, 3_268_608), gdnLayerStateBytes());
+    try std.testing.expectEqual(@as(u64, 368_640), pleConvStateBytes());
+    try std.testing.expectEqual(@as(u64, 36_323_328), checkpointBytesPerRank(layersOf(0)));
+    try std.testing.expectEqual(@as(u64, 118_038_528), checkpointBytesPerRank(whole_range));
+    // Per rank it is the 36/29/23/29 MB the plan quotes: 8x a 2,048-token KV
+    // block (13,881,600 B at 7,104 B a token... per four ranks 55.5 MiB).
+    const checkpoints_per_rank = [_]u64{
+        36_323_328, 29_786_112, 23_248_896, 29_786_112,
+    };
+    for (0..rank_count) |rank| {
+        try std.testing.expectEqual(
+            checkpoints_per_rank[rank],
+            checkpointBytesPerRank(layersOf(@intCast(rank))),
+        );
+    }
+
+    const card: u64 = 16_660_430_848;
+    const checkpoints: u32 = 4;
+    const stride = slabStrideBytes(expertSlabBytes());
+    for ([_]u32{ 4_096, 262_144 }) |context| {
+        const plain = try placeMeasured(.{
+            .vram_bytes = card,
+            .fixed_bytes = fixedWeightBytesPerRank(),
+            .slab_bytes = expertSlabBytes(),
+            .slab_count = experts_per_rank,
+            .context_tokens = context,
+            .preferred_hot_slab_count = hot_slab_preferred,
+            .range = layersOf(0),
+        });
+        const planned = try placeMeasured(.{
+            .vram_bytes = card,
+            .fixed_bytes = fixedWeightBytesPerRank(),
+            .slab_bytes = expertSlabBytes(),
+            .slab_count = experts_per_rank,
+            .context_tokens = context,
+            .preferred_hot_slab_count = hot_slab_preferred,
+            .range = layersOf(0),
+            .checkpoints = checkpoints,
+        });
+        const expected = @as(u64, checkpoints) *
+            checkpointBytesPerRank(layersOf(0));
+        try std.testing.expectEqual(expected, planned.checkpoint_state_bytes);
+        try std.testing.expectEqual(checkpoints, planned.checkpoints);
+        try std.testing.expectEqual(@as(u64, 0), plain.checkpoint_state_bytes);
+        // **Not carve**: the state and KV reservations the arena carries are
+        // the same bytes with and without a checkpoint budget.
+        try std.testing.expectEqual(plain.state_bytes, planned.state_bytes);
+        try std.testing.expectEqual(plain.kv_bytes, planned.kv_bytes);
+        // **Room left beside the arena**: the hot set, the arena, the
+        // workspace, the kernels and the checkpoint shadows all fit under
+        // the plannable card.
+        try std.testing.expect(
+            planned.device_bytes + planned.workspace_bytes +
+                planned.modules_bytes + planned.checkpoint_state_bytes <=
+                planned.capacityBytes(),
+        );
+        // And it is the hot set that pays: a checkpoint budget takes pool
+        // slabs rather than silently overrunning the card.
+        try std.testing.expect(planned.hot_slab_count <= plain.hot_slab_count);
+        const given_up = @as(u64, plain.hot_slab_count - planned.hot_slab_count) *
+            stride;
+        try std.testing.expect(given_up <= expected + stride);
+    }
 }

@@ -20,6 +20,7 @@ const load_api = @import("../weights/load_api.zig");
 const fp8_verify = @import("../weights/fp8_verify.zig");
 const load_session = @import("../hw/load_session.zig");
 const handles = @import("../model/handles.zig");
+const checkpoint = @import("../model/checkpoint.zig");
 const loaded = @import("../model/loaded.zig");
 const placement = @import("../mem/placement.zig");
 const typed_buffer = @import("../hw/typed_buffer.zig");
@@ -786,6 +787,40 @@ pub fn verify() void {
     assert(@offsetOf(loaded.Sequence, "generation") == 4);
     assert(fieldIs(loaded.Sequence, "generation", "u32"));
 
+    // loaded.BlockBytes: 32 bytes, align 8.
+    assert(@sizeOf(loaded.BlockBytes) == 32);
+    assert(@alignOf(loaded.BlockBytes) == 8);
+    assert(@offsetOf(loaded.BlockBytes, "block_tokens") == 0);
+    assert(fieldIs(loaded.BlockBytes, "block_tokens", "u32"));
+    assert(@offsetOf(loaded.BlockBytes, "rows_ratio") == 4);
+    assert(fieldIs(loaded.BlockBytes, "rows_ratio", "u32"));
+    assert(@offsetOf(loaded.BlockBytes, "bytes_per_token") == 8);
+    assert(fieldIs(loaded.BlockBytes, "bytes_per_token", "u64"));
+    assert(@offsetOf(loaded.BlockBytes, "block_bytes") == 16);
+    assert(fieldIs(loaded.BlockBytes, "block_bytes", "u64"));
+    assert(@offsetOf(loaded.BlockBytes, "indexed_layers") == 24);
+    assert(fieldIs(loaded.BlockBytes, "indexed_layers", "u32"));
+    assert(@offsetOf(loaded.BlockBytes, "padding") == 28);
+    assert(fieldIs(loaded.BlockBytes, "padding", "u32"));
+
+    // checkpoint.Report: 16 bytes, align 8.
+    assert(@sizeOf(checkpoint.Report) == 16);
+    assert(@alignOf(checkpoint.Report) == 8);
+    assert(@offsetOf(checkpoint.Report, "position") == 0);
+    assert(fieldIs(checkpoint.Report, "position", "u32"));
+    assert(@offsetOf(checkpoint.Report, "padding") == 4);
+    assert(fieldIs(checkpoint.Report, "padding", "u32"));
+    assert(@offsetOf(checkpoint.Report, "bytes") == 8);
+    assert(fieldIs(checkpoint.Report, "bytes", "u64"));
+
+    // checkpoint.Checkpoint: 8 bytes, align 4.
+    assert(@sizeOf(checkpoint.Checkpoint) == 8);
+    assert(@alignOf(checkpoint.Checkpoint) == 4);
+    assert(@offsetOf(checkpoint.Checkpoint, "slot") == 0);
+    assert(fieldIs(checkpoint.Checkpoint, "slot", "u32"));
+    assert(@offsetOf(checkpoint.Checkpoint, "generation") == 4);
+    assert(fieldIs(checkpoint.Checkpoint, "generation", "u32"));
+
     // typed_buffer.Bf16: 2 bytes, align 2.
     assert(@sizeOf(typed_buffer.Bf16) == 2);
     assert(@alignOf(typed_buffer.Bf16) == 2);
@@ -1047,6 +1082,81 @@ pub fn verify() void {
     assert(arity(loaded.inferno_model_sequence_close_loaded) == 1);
     assert(returns(loaded.inferno_model_sequence_close_loaded, i32));
     assert(paramIs(loaded.inferno_model_sequence_close_loaded, 0, "?*model.loaded.Sequence"));
+
+    // loaded.inferno_model_sequence_append_loaded: 6 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_append_loaded));
+    assert(arity(loaded.inferno_model_sequence_append_loaded) == 6);
+    assert(returns(loaded.inferno_model_sequence_append_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 1, "?[*]const u32"));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 2, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 3, "?[*]f32"));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 4, "u64"));
+    assert(paramIs(loaded.inferno_model_sequence_append_loaded, 5, "?*model.loaded.SequenceOpenReport"));
+
+    // loaded.inferno_model_sequence_checkpoint_create_loaded: 2 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_checkpoint_create_loaded));
+    assert(arity(loaded.inferno_model_sequence_checkpoint_create_loaded) == 2);
+    assert(returns(loaded.inferno_model_sequence_checkpoint_create_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_create_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_create_loaded, 1, "?*?*model.checkpoint.Checkpoint"));
+
+    // loaded.inferno_model_sequence_checkpoint_capture_loaded: 3 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_checkpoint_capture_loaded));
+    assert(arity(loaded.inferno_model_sequence_checkpoint_capture_loaded) == 3);
+    assert(returns(loaded.inferno_model_sequence_checkpoint_capture_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_capture_loaded, 0, "?*model.checkpoint.Checkpoint"));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_capture_loaded, 1, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_capture_loaded, 2, "?*model.checkpoint.Report"));
+
+    // loaded.inferno_model_sequence_checkpoint_restore_loaded: 3 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_checkpoint_restore_loaded));
+    assert(arity(loaded.inferno_model_sequence_checkpoint_restore_loaded) == 3);
+    assert(returns(loaded.inferno_model_sequence_checkpoint_restore_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_restore_loaded, 0, "?*model.checkpoint.Checkpoint"));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_restore_loaded, 1, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_restore_loaded, 2, "?*model.checkpoint.Report"));
+
+    // loaded.inferno_model_sequence_checkpoint_release_loaded: 1 parameter, i32.
+    assert(isC(loaded.inferno_model_sequence_checkpoint_release_loaded));
+    assert(arity(loaded.inferno_model_sequence_checkpoint_release_loaded) == 1);
+    assert(returns(loaded.inferno_model_sequence_checkpoint_release_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_checkpoint_release_loaded, 0, "?*model.checkpoint.Checkpoint"));
+
+    // loaded.inferno_model_sequence_kv_export_loaded: 5 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_kv_export_loaded));
+    assert(arity(loaded.inferno_model_sequence_kv_export_loaded) == 5);
+    assert(returns(loaded.inferno_model_sequence_kv_export_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_kv_export_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_export_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_export_loaded, 2, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_export_loaded, 3, "?[*]u8"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_export_loaded, 4, "u64"));
+
+    // loaded.inferno_model_sequence_kv_import_loaded: 5 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_kv_import_loaded));
+    assert(arity(loaded.inferno_model_sequence_kv_import_loaded) == 5);
+    assert(returns(loaded.inferno_model_sequence_kv_import_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_kv_import_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_import_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_import_loaded, 2, "u32"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_import_loaded, 3, "?[*]const u8"));
+    assert(paramIs(loaded.inferno_model_sequence_kv_import_loaded, 4, "u64"));
+
+    // loaded.inferno_model_block_bytes_loaded: 3 parameters, i32.
+    assert(isC(loaded.inferno_model_block_bytes_loaded));
+    assert(arity(loaded.inferno_model_block_bytes_loaded) == 3);
+    assert(returns(loaded.inferno_model_block_bytes_loaded, i32));
+    assert(paramIs(loaded.inferno_model_block_bytes_loaded, 0, "?*model.loaded.Model"));
+    assert(paramIs(loaded.inferno_model_block_bytes_loaded, 1, "u32"));
+    assert(paramIs(loaded.inferno_model_block_bytes_loaded, 2, "?*model.loaded.BlockBytes"));
+
+    // loaded.inferno_model_checkpoints_loaded: 2 parameters, i32.
+    assert(isC(loaded.inferno_model_checkpoints_loaded));
+    assert(arity(loaded.inferno_model_checkpoints_loaded) == 2);
+    assert(returns(loaded.inferno_model_checkpoints_loaded, i32));
+    assert(paramIs(loaded.inferno_model_checkpoints_loaded, 0, "?*model.loaded.Model"));
+    assert(paramIs(loaded.inferno_model_checkpoints_loaded, 1, "?*u32"));
 
     // loaded.inferno_model_logits_loaded: 6 parameters, i32.
     assert(isC(loaded.inferno_model_logits_loaded));

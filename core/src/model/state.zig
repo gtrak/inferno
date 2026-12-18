@@ -101,6 +101,10 @@ pub const CopySite = enum(u8) {
     argmax_index,
     /// The head's device argmax value, one 4-byte readback per forward.
     argmax_value,
+    /// `kv_export`: parked KV rows, one copy per table range and indexed layer.
+    kv_export,
+    /// `kv_import`: the same rows back, one copy per table range and layer.
+    kv_import,
     /// Copies no named site issued.
     other,
 };

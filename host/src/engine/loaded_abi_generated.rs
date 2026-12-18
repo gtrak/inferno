@@ -41,3 +41,39 @@ const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequenc
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence) -> i32 = crate::engine::loaded::inferno_model_sequence_close_loaded;
 
+// loaded.inferno_model_sequence_append_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, *const u32, u32, *mut f32, u64, *mut crate::engine::loaded::OpenReport) -> i32 = crate::engine::loaded::inferno_model_sequence_append_loaded;
+
+// loaded.inferno_model_sequence_checkpoint_create_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, *mut *mut crate::engine::loaded::inferno_loaded_checkpoint) -> i32 = crate::engine::loaded::inferno_model_sequence_checkpoint_create_loaded;
+
+// loaded.inferno_model_sequence_checkpoint_capture_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_checkpoint, *mut crate::engine::loaded::inferno_loaded_sequence, *mut crate::engine::loaded::CheckpointReport) -> i32 = crate::engine::loaded::inferno_model_sequence_checkpoint_capture_loaded;
+
+// loaded.inferno_model_sequence_checkpoint_restore_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_checkpoint, *mut crate::engine::loaded::inferno_loaded_sequence, *mut crate::engine::loaded::CheckpointReport) -> i32 = crate::engine::loaded::inferno_model_sequence_checkpoint_restore_loaded;
+
+// loaded.inferno_model_sequence_checkpoint_release_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_checkpoint) -> i32 = crate::engine::loaded::inferno_model_sequence_checkpoint_release_loaded;
+
+// loaded.inferno_model_sequence_kv_export_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, u32, u32, *mut u8, u64) -> i32 = crate::engine::loaded::inferno_model_sequence_kv_export_loaded;
+
+// loaded.inferno_model_sequence_kv_import_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, u32, u32, *const u8, u64) -> i32 = crate::engine::loaded::inferno_model_sequence_kv_import_loaded;
+
+// loaded.inferno_model_block_bytes_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, u32, *mut crate::engine::loaded::BlockBytes) -> i32 = crate::engine::loaded::inferno_model_block_bytes_loaded;
+
+// loaded.inferno_model_checkpoints_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::load::ffi::inferno_loaded_model, *mut u32) -> i32 = crate::engine::loaded::inferno_model_checkpoints_loaded;
+

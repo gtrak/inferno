@@ -23,6 +23,7 @@ const fp8_verify = @import("../weights/fp8_verify.zig");
 const load_api = @import("../weights/load_api.zig");
 const load_session = @import("../hw/load_session.zig");
 const handles = @import("../model/handles.zig");
+const checkpoint = @import("../model/checkpoint.zig");
 const loaded = @import("../model/loaded.zig");
 const typed_buffer = @import("../hw/typed_buffer.zig");
 const placement = @import("../mem/placement.zig");
@@ -219,6 +220,26 @@ pub const records = [_]Record{
         .unmirrored = "the caller-visible handle; Rust holds it as an opaque " ++
             "pointer and never looks inside",
     },
+    .{
+        .zig_type = loaded.BlockBytes,
+        .zig_module = "loaded",
+        .zig_name = "BlockBytes",
+        .rust_path = "crate::engine::loaded::BlockBytes",
+    },
+    // ---- model/checkpoint.zig ----------------------------------------------------
+    .{
+        .zig_type = checkpoint.Report,
+        .zig_module = "checkpoint",
+        .zig_name = "Report",
+        .rust_path = "crate::engine::loaded::CheckpointReport",
+    },
+    .{
+        .zig_type = checkpoint.Checkpoint,
+        .zig_module = "checkpoint",
+        .zig_name = "Checkpoint",
+        .unmirrored = "the caller-visible block-checkpoint handle; Rust holds " ++
+            "it as an opaque pointer and never looks inside",
+    },
     // ---- hw/typed_buffer.zig -----------------------------------------------------
     .{
         .zig_type = typed_buffer.Bf16,
@@ -280,6 +301,17 @@ pub const function_homes = [_]FunctionHome{
     .{ .name = "inferno_model_sequence_snapshot_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_restore_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_digest_loaded", .rust_module = "crate::engine::loaded" },
+    // SRV-3: the prefix cache's device half - the tail re-prefill, the block
+    // checkpoints and the parked-KV block pair.
+    .{ .name = "inferno_model_sequence_append_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_checkpoint_create_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_checkpoint_capture_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_checkpoint_restore_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_checkpoint_release_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_kv_export_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_sequence_kv_import_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_block_bytes_loaded", .rust_module = "crate::engine::loaded" },
+    .{ .name = "inferno_model_checkpoints_loaded", .rust_module = "crate::engine::loaded" },
 };
 
 /// A parameter whose Rust spelling is not derivable from the Zig type.
@@ -335,6 +367,9 @@ pub const constants = [_]Constant{
     .{ .zig_module = "loaded", .zig_name = "code_model_closed", .rust_path = "crate::load::ffi::CODE_MODEL_CLOSED" },
     .{ .zig_module = "loaded", .zig_name = "code_empty_prompt", .rust_path = "crate::load::ffi::CODE_EMPTY_PROMPT" },
     .{ .zig_module = "loaded", .zig_name = "code_sequence_state", .rust_path = "crate::load::ffi::CODE_SEQUENCE_STATE" },
+    .{ .zig_module = "loaded", .zig_name = "code_checkpoint_unavailable", .rust_path = "crate::load::ffi::CODE_CHECKPOINT_UNAVAILABLE" },
+    .{ .zig_module = "loaded", .zig_name = "code_stale_checkpoint", .rust_path = "crate::load::ffi::CODE_STALE_CHECKPOINT" },
+    .{ .zig_module = "loaded", .zig_name = "code_kv_rows_not_valid", .rust_path = "crate::load::ffi::CODE_KV_ROWS_NOT_VALID" },
     .{ .zig_module = "load_session", .zig_name = "code_capacity", .rust_path = "crate::load::ffi::CODE_CAPACITY" },
     .{ .zig_module = "load_session", .zig_name = "chunk_bytes", .rust_path = "crate::load::ffi::CHUNK_BYTES", .wide = true },
     .{ .zig_module = "load_session", .zig_name = "witness_prime", .rust_path = "crate::load::WITNESS_PRIME", .wide = true },

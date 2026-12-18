@@ -49,6 +49,15 @@ const CODE_SEQUENCE_STATE: i32 = 14;
 /// the driver was never asked. Distinct from [`CODE_REFUSED`] on purpose: a
 /// guard's refusal and an allocator failure are different findings.
 const CODE_CAPACITY: i32 = 15;
+/// A block checkpoint cannot answer: the plan reserved none (`INFERNO_CHECKPOINTS`
+/// unset), every reserved shadow set is issued, or nothing was captured into the
+/// set the handle owns (`core/src/model/loaded.zig`).
+const CODE_CHECKPOINT_UNAVAILABLE: i32 = 16;
+/// The block-checkpoint handle names no live issuance: closed, forged or reused.
+const CODE_STALE_CHECKPOINT: i32 = 17;
+/// A parked-KV row range the sequence may not read: an import that leaves a gap,
+/// or a checkpoint restore past the rows the sequence has written or imported.
+const CODE_KV_ROWS_NOT_VALID: i32 = 18;
 
 /// An open load session. The type is opaque on purpose: Rust never looks
 /// inside, it only passes it back.
@@ -987,6 +996,14 @@ pub enum LoadError {
     EmptyPrompt,
     /// The sequence's position and the caches disagree: the KV is not its.
     SequenceState,
+    /// A block checkpoint cannot answer: none was reserved by the plan, every
+    /// reserved set is issued, or nothing was captured into the one it owns.
+    CheckpointUnavailable,
+    /// The block-checkpoint handle is not a live issuance.
+    StaleCheckpoint,
+    /// The KV rows the call names are not rows this sequence may read: an import
+    /// that leaves a gap, or a checkpoint restore past the valid rows.
+    KvRowsNotValid,
     /// The core answered with a code this build does not know.
     UnknownCode(i32),
 }
@@ -1035,6 +1052,20 @@ impl fmt::Display for LoadError {
             LoadError::SequenceState => {
                 write!(formatter, "the sequence's position and the caches disagree")
             }
+            LoadError::CheckpointUnavailable => write!(
+                formatter,
+                "no block checkpoint is available (did the plan reserve one?)"
+            ),
+            LoadError::StaleCheckpoint => write!(
+                formatter,
+                "the checkpoint handle is not a live issuance (released or reused)"
+            ),
+            LoadError::KvRowsNotValid => {
+                write!(
+                    formatter,
+                    "the KV rows are not this sequence's (import them before restoring)"
+                )
+            }
             LoadError::UnknownCode(code) => write!(formatter, "the core answered {code}"),
         }
     }
@@ -1060,6 +1091,9 @@ pub(crate) fn check(code: i32) -> Result<(), LoadError> {
         CODE_MODEL_CLOSED => Err(LoadError::ModelClosed),
         CODE_EMPTY_PROMPT => Err(LoadError::EmptyPrompt),
         CODE_SEQUENCE_STATE => Err(LoadError::SequenceState),
+        CODE_CHECKPOINT_UNAVAILABLE => Err(LoadError::CheckpointUnavailable),
+        CODE_STALE_CHECKPOINT => Err(LoadError::StaleCheckpoint),
+        CODE_KV_ROWS_NOT_VALID => Err(LoadError::KvRowsNotValid),
         other => Err(LoadError::UnknownCode(other)),
     }
 }
