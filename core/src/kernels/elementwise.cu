@@ -156,6 +156,101 @@ __device__ __forceinline__ void ew_chain_stage(const uint4 *raw, int lane,
     }
 }
 
+// --- the `hc8` hyper-mix weight format ----------------------------------
+//
+// One signed byte a weight and one **fp16** scale per `hyper_hc8_block`
+// contracted elements (`weights/hyper_hc8.zig`, basalt's served pack): the
+// weight is `float(code) * __half2float(scale)`, which is the expression the
+// `bf16` kernels spell `__bfloat162float(w)`. The two decode bodies below
+// therefore run the same accumulation order over the same offsets with one
+// different operand read, and `ew_hyper_hc8_dequant_bf16` widens the same
+// expression back to bf16 for the prefill kernels, which keep their own
+// bodies.
+static constexpr int hyper_hc8_block = 32;
+
+// The 32 codes lane `lane` stages at step `base`, as two 16-byte reads: the
+// step is 1,024 elements = 1,024 bytes, so the warp's halves are 512 bytes
+// each and every lane's 16 bytes are one half of a 32-element scale block.
+__device__ __forceinline__ void ew_chain_load_hc8(
+    const int8_t *__restrict__ b, int base, int lane, uint4 *raw) {
+    assert(b != nullptr);
+    assert(base >= 0);
+    assert(ew_chain_vectors == 4);
+    raw[0] = *reinterpret_cast<const uint4 *>(b + base + 16 * lane);
+    raw[1] = *reinterpret_cast<const uint4 *>(b + base +
+                                              ew_chain_tile / 2 + 16 * lane);
+}
+
+// Widens one staged step into shared memory as the dequantised floats the
+// accumulation loop reads: `code * scale` for each of the lane's 32 elements,
+// at the element's own offset in the tile, which is the layout
+// `ew_chain_stage` writes for bf16.
+__device__ __forceinline__ void ew_chain_stage_hc8(
+    const uint4 *raw, const __half *__restrict__ scales, int base, int lane,
+    float *tile) {
+    assert(raw != nullptr);
+    assert(scales != nullptr);
+    assert(tile != nullptr);
+    for (int v = 0; v < 2; ++v) {
+        const int at = (ew_chain_tile / 2) * v + 16 * lane;
+        // 1,024 is a whole number of blocks and 16 lane-bytes is half of one,
+        // so the block index is the element offset divided by the block.
+        const int block = (base + at) / hyper_hc8_block;
+        const float scale = __half2float(scales[block]);
+        const int8_t *codes = reinterpret_cast<const int8_t *>(&raw[v]);
+        for (int j = 0; j < 16; ++j) {
+            tile[at + j] = static_cast<float>(codes[j]) * scale;
+        }
+    }
+}
+
+// `ew_chain_dot_bf16` over the hc8 layout: the same tile order, the same
+// accumulation order and the same tail, over dequantised codes.
+__device__ __forceinline__ float ew_chain_dot_hc8(
+    const float *__restrict__ a, const int8_t *__restrict__ b,
+    const __half *__restrict__ scales, float *tile, int count) {
+    assert(a != nullptr);
+    assert(b != nullptr);
+    assert(scales != nullptr);
+    assert(count > 0);
+
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    float sum = 0.0f;
+    int base = 0;
+    uint4 raw[2];
+    uint4 ahead[2];
+    const bool staged = base + ew_chain_tile <= count;
+    if (staged) {
+        ew_chain_load_hc8(b, base, lane, raw);
+    }
+    while (base + ew_chain_tile <= count) {
+        const int next = base + ew_chain_tile;
+        const bool more = next + ew_chain_tile <= count;
+        if (more) {
+            ew_chain_load_hc8(b, next, lane, ahead);
+        }
+        ew_chain_stage_hc8(raw, scales, base, lane, tile);
+        __syncwarp();
+        for (int j = 0; j < ew_chain_tile / ew_warp; ++j) {
+            const int offset = lane + ew_warp * j;
+            sum += a[base + offset] * tile[offset];
+        }
+        __syncwarp();
+        if (more) {
+            for (int v = 0; v < 2; ++v) {
+                raw[v] = ahead[v];
+            }
+        }
+        base = next;
+    }
+    for (int index = base + lane; index < count; index += ew_warp) {
+        const float weight = static_cast<float>(b[index]) *
+                             __half2float(scales[index / hyper_hc8_block]);
+        sum += a[index] * weight;
+    }
+    return sum;
+}
+
 // Sum held by the 32 lanes of one warp.
 __device__ __forceinline__ float ew_warp_sum(float value) {
     for (int offset = ew_warp / 2; offset > 0; offset /= 2) {
@@ -3845,6 +3940,172 @@ ew_hyper_up_bf16(const float *__restrict__ lowrank_values,
     }
 }
 
+// The same three decode phases over the **hc8** layout: `mix_down` and `mix_up`
+// are int8 codes with one fp16 scale per 32 contracted elements, the format the
+// load converts the two hyper mix matrices into when `INFERNO_HYPER_HC8` is on.
+//
+// Every expression is the bf16 kernels' own - the same offsets, the same
+// per-output dot order, the same `ew_warp_sum` and the same `sigmoid * normed`
+// combine - with one operand read changed: the weight is
+// `float(code) * __half2float(scale)` instead of `__bfloat162float(word)`, and
+// the weight stream is half the bytes. The operands therefore differ from the
+// bf16 path's by the quantisation grid (`weights/hyper_hc8.zig` bounds it by
+// `scale / 2`), which is why these are a KLD arm and not a byte-identity arm.
+//
+// The injection weight is **not** converted - it is 20 KB a block and the norm
+// and injection read is not the family - so the tail rows of `down` still read
+// bf16 words.
+extern "C" __global__ void __launch_bounds__(ew_warp)
+ew_hyper_down_hc8(const float *__restrict__ normed,
+                  const int8_t *__restrict__ mix_down,
+                  const __half *__restrict__ mix_down_scales,
+                  const __nv_bfloat16 *__restrict__ inject_weight,
+                  float *__restrict__ lowrank_values,
+                  float *__restrict__ injection, int hyper, int lowrank,
+                  int streams) {
+    extern __shared__ float shared[];
+    // One warp's staging tile, which is all `hyperDownSharedBytes` asks for.
+    static_assert(ew_chain_tile_floats == ew_chain_tile, "one warp tile");
+    assert(hyper > 0);
+    assert(lowrank > 0);
+    assert(streams > 0);
+    assert(hyper % hyper_hc8_block == 0);
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const float divisor = static_cast<float>(streams);
+    const int row = static_cast<int>(blockIdx.x);
+    assert(row < lowrank + streams);
+    if (row < lowrank) {
+        assert(mix_down_scales != nullptr);
+        const int blocks = hyper / hyper_hc8_block;
+        float sum = ew_chain_dot_hc8(
+            normed, mix_down + static_cast<long>(row) * hyper,
+            mix_down_scales + static_cast<long>(row) * blocks, shared, hyper);
+        sum = ew_warp_sum(sum);
+        if (lane == 0) {
+            lowrank_values[row] = ew_activate(sum / divisor, activation_silu);
+        }
+        return;
+    }
+    assert(inject_weight != nullptr);
+    assert(injection != nullptr);
+    const int stream = row - lowrank;
+    float sum = ew_chain_dot_bf16(
+        normed, inject_weight + static_cast<long>(stream) * hyper, shared,
+        hyper);
+    sum = ew_warp_sum(sum);
+    if (lane == 0) {
+        injection[stream] = 2.0f * ew_sigmoid(sum / divisor);
+    }
+}
+
+// `ew_hyper_up_column` over the hc8 layout: one warp per column of `mixed`,
+// every stream's dot in that warp. The row's fp16 scale is uniform across the
+// warp at each step because a step is one 32-element block (`base` is a
+// multiple of the warp width), so it is one load a stream a step.
+template <int Streams>
+__device__ __forceinline__ void ew_hyper_up_column_hc8(
+    const float *__restrict__ lowrank_values,
+    const int8_t *__restrict__ mix_up,
+    const __half *__restrict__ mix_up_scales,
+    const float *__restrict__ normed, float *__restrict__ mixed, int lowrank,
+    int hidden, __nv_bfloat16 *__restrict__ mixed_bf16) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(lowrank % hyper_hc8_block == 0);
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int warps = static_cast<int>(blockDim.x) / ew_warp;
+    const int column = static_cast<int>(blockIdx.x) * warps + warp;
+    if (column >= hidden) {
+        return;
+    }
+    const float divisor = static_cast<float>(Streams);
+    const int blocks = lowrank / hyper_hc8_block;
+    const int8_t *code_rows[Streams];
+    const __half *scale_rows[Streams];
+    float sums[Streams];
+#pragma unroll
+    for (int s = 0; s < Streams; ++s) {
+        code_rows[s] = mix_up + static_cast<long>(s) * hidden * lowrank +
+                       static_cast<long>(column) * lowrank;
+        scale_rows[s] = mix_up_scales +
+                        (static_cast<long>(s) * hidden + column) * blocks;
+        sums[s] = 0.0f;
+    }
+    int base = 0;
+    for (; base + ew_warp <= lowrank; base += ew_warp) {
+        const int index = base + lane;
+        const float value = lowrank_values[index];
+        const int block = base / hyper_hc8_block;
+        float weight[Streams];
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) {
+            weight[s] = static_cast<float>(code_rows[s][index]) *
+                        __half2float(scale_rows[s][block]);
+        }
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) {
+            sums[s] += value * weight[s];
+        }
+    }
+    for (int index = base + lane; index < lowrank; index += ew_warp) {
+        const float value = lowrank_values[index];
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) {
+            const float weight = static_cast<float>(code_rows[s][index]) *
+                                 __half2float(
+                                     scale_rows[s][index / hyper_hc8_block]);
+            sums[s] += value * weight;
+        }
+    }
+    float totals[Streams];
+#pragma unroll
+    for (int s = 0; s < Streams; ++s) {
+        totals[s] = ew_warp_sum(sums[s]);
+    }
+    if (lane == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Streams; ++s) {
+            total += ew_sigmoid(totals[s]) *
+                     normed[static_cast<long>(s) * hidden + column];
+        }
+        const float value = total / divisor;
+        mixed[column] = value;
+        if (mixed_bf16 != nullptr) {
+            mixed_bf16[column] = __float2bfloat16_rn(value);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_up_hc8(const float *__restrict__ lowrank_values,
+                const int8_t *__restrict__ mix_up,
+                const __half *__restrict__ mix_up_scales,
+                const float *__restrict__ normed, float *__restrict__ mixed,
+                __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank,
+                int hidden, int streams) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(streams > 0);
+    assert(ew_warps % streams == 0);
+    if (streams == 1) {
+        ew_hyper_up_column_hc8<1>(lowrank_values, mix_up, mix_up_scales, normed,
+                                  mixed, lowrank, hidden, mixed_bf16);
+    } else if (streams == 2) {
+        ew_hyper_up_column_hc8<2>(lowrank_values, mix_up, mix_up_scales, normed,
+                                  mixed, lowrank, hidden, mixed_bf16);
+    } else if (streams == 4) {
+        ew_hyper_up_column_hc8<4>(lowrank_values, mix_up, mix_up_scales, normed,
+                                  mixed, lowrank, hidden, mixed_bf16);
+    } else {
+        assert(streams == ew_warps);
+        ew_hyper_up_column_hc8<ew_warps>(lowrank_values, mix_up,
+                                         mix_up_scales, normed, mixed, lowrank,
+                                         hidden, mixed_bf16);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The **row-batched** decode split of the hyper-connection mix: the three
 // phases above over `rows` token rows of the decode form (a speculative
@@ -4207,6 +4468,361 @@ ew_hyper_up_bf16_rows(const float *__restrict__ lowrank_values,
         ew_hyper_up_bf16_rows_dispatch<ew_warps>(lowrank_values, mix_up, normed,
                                                  mixed, mixed_bf16, lowrank,
                                                  hidden, rows);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The row-batched decode split over the **hc8** layout: `ew_hyper_down_hc8_rows`
+// and `ew_hyper_up_hc8_rows`, the `k + 1`-row verify's form of the two phases
+// above. Same tiles, same per-row arithmetic, same word for a row as the
+// one-token kernel's (`the row-batched hyper mix is bit-identical to the
+// one-token split, row for row`) — over int8 codes and fp16 scales.
+template <int kRows>
+__device__ __forceinline__ void ew_chain_dot_hc8_rows(
+    const float *__restrict__ a, int row_stride, int row_base, int rows,
+    const int8_t *__restrict__ b, const __half *__restrict__ scales,
+    float *tile, int count, float *sums) {
+    assert(a != nullptr);
+    assert(b != nullptr);
+    assert(scales != nullptr);
+    assert(count > 0);
+    assert(rows > 0);
+
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+#pragma unroll
+    for (int t = 0; t < kRows; ++t) {
+        sums[t] = 0.0f;
+    }
+    int base = 0;
+    uint4 raw[2];
+    uint4 ahead[2];
+    const bool staged = base + ew_chain_tile <= count;
+    if (staged) {
+        ew_chain_load_hc8(b, base, lane, raw);
+    }
+    while (base + ew_chain_tile <= count) {
+        const int next = base + ew_chain_tile;
+        const bool more = next + ew_chain_tile <= count;
+        if (more) {
+            ew_chain_load_hc8(b, next, lane, ahead);
+        }
+        ew_chain_stage_hc8(raw, scales, base, lane, tile);
+        __syncwarp();
+        for (int j = 0; j < ew_chain_tile / ew_warp; ++j) {
+            const int offset = lane + ew_warp * j;
+            const float weight = tile[offset];
+#pragma unroll
+            for (int t = 0; t < kRows; ++t) {
+                const int seq = row_base + t;
+                const int clamped = (seq < rows) ? seq : (rows - 1);
+                sums[t] += a[static_cast<long>(clamped) *
+                                 static_cast<long>(row_stride) +
+                             base + offset] *
+                           weight;
+            }
+        }
+        __syncwarp();
+        if (more) {
+            for (int v = 0; v < 2; ++v) {
+                raw[v] = ahead[v];
+            }
+        }
+        base = next;
+    }
+    for (int index = base + lane; index < count; index += ew_warp) {
+        const float weight = static_cast<float>(b[index]) *
+                             __half2float(scales[index / hyper_hc8_block]);
+#pragma unroll
+        for (int t = 0; t < kRows; ++t) {
+            const int seq = row_base + t;
+            const int clamped = (seq < rows) ? seq : (rows - 1);
+            sums[t] += a[static_cast<long>(clamped) *
+                             static_cast<long>(row_stride) +
+                         index] *
+                       weight;
+        }
+    }
+}
+
+template <int kRows>
+__device__ __forceinline__ void ew_hyper_down_rows_body_hc8(
+    const float *__restrict__ normed, const int8_t *__restrict__ mix_down,
+    const __half *__restrict__ mix_down_scales,
+    const __nv_bfloat16 *__restrict__ inject_weight,
+    float *__restrict__ lowrank_values, float *__restrict__ injection,
+    int hyper, int lowrank, int streams, int rows, float *shared) {
+    assert(hyper > 0);
+    assert(hyper % hyper_hc8_block == 0);
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const float divisor = static_cast<float>(streams);
+    const int which = static_cast<int>(blockIdx.x);
+    assert(which < lowrank + streams);
+    const bool is_down = which < lowrank;
+    if (!is_down) {
+        assert(inject_weight != nullptr);
+        assert(injection != nullptr);
+    }
+    const int blocks = hyper / hyper_hc8_block;
+    for (int base = 0; base < rows; base += kRows) {
+        float sums[kRows];
+        if (is_down) {
+            assert(mix_down_scales != nullptr);
+            ew_chain_dot_hc8_rows<kRows>(
+                normed, hyper, base, rows,
+                mix_down + static_cast<long>(which) * hyper,
+                mix_down_scales + static_cast<long>(which) * blocks, shared,
+                hyper, sums);
+        } else {
+            const __nv_bfloat16 *weight_row =
+                inject_weight + static_cast<long>(which - lowrank) * hyper;
+            ew_chain_dot_bf16_rows<kRows>(normed, hyper, base, rows,
+                                          weight_row, shared, hyper, sums);
+        }
+#pragma unroll
+        for (int b = 0; b < kRows; ++b) {
+            const int seq = base + b;
+            const float total = ew_warp_sum(sums[b]);
+            if (lane == 0 && seq < rows) {
+                if (is_down) {
+                    lowrank_values[static_cast<long>(seq) * lowrank + which] =
+                        ew_activate(total / divisor, activation_silu);
+                } else {
+                    injection[static_cast<long>(seq) * streams +
+                              (which - lowrank)] =
+                        2.0f * ew_sigmoid(total / divisor);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_warp)
+ew_hyper_down_hc8_rows(const float *__restrict__ normed,
+                       const int8_t *__restrict__ mix_down,
+                       const __half *__restrict__ mix_down_scales,
+                       const __nv_bfloat16 *__restrict__ inject_weight,
+                       float *__restrict__ lowrank_values,
+                       float *__restrict__ injection, int hyper, int lowrank,
+                       int streams, int rows) {
+    extern __shared__ float shared[];
+    assert(hyper > 0);
+    assert(lowrank > 0);
+    assert(streams > 0);
+    assert(rows > 0);
+    if (rows <= ew_hyper_rows_tile) {
+        ew_hyper_down_rows_body_hc8<ew_hyper_rows_tile>(
+            normed, mix_down, mix_down_scales, inject_weight, lowrank_values,
+            injection, hyper, lowrank, streams, rows, shared);
+    } else if (rows <= 2 * ew_hyper_rows_tile) {
+        ew_hyper_down_rows_body_hc8<2 * ew_hyper_rows_tile>(
+            normed, mix_down, mix_down_scales, inject_weight, lowrank_values,
+            injection, hyper, lowrank, streams, rows, shared);
+    } else if (rows <= ew_hyper_rows_tile_max) {
+        ew_hyper_down_rows_body_hc8<ew_hyper_rows_tile_max>(
+            normed, mix_down, mix_down_scales, inject_weight, lowrank_values,
+            injection, hyper, lowrank, streams, rows, shared);
+    } else {
+        ew_hyper_down_rows_body_hc8<2 * ew_hyper_rows_tile>(
+            normed, mix_down, mix_down_scales, inject_weight, lowrank_values,
+            injection, hyper, lowrank, streams, rows, shared);
+    }
+}
+
+template <int Streams, int kRows>
+__device__ __forceinline__ void ew_hyper_up_column_rows_hc8(
+    const float *__restrict__ lowrank_values,
+    const int8_t *__restrict__ mix_up,
+    const __half *__restrict__ mix_up_scales,
+    const float *__restrict__ normed, float *__restrict__ mixed,
+    __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank, int hidden,
+    int rows) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(rows > 0);
+    assert(lowrank % hyper_hc8_block == 0);
+    const int lane = static_cast<int>(threadIdx.x) % ew_warp;
+    const int warp = static_cast<int>(threadIdx.x) / ew_warp;
+    const int warps = static_cast<int>(blockDim.x) / ew_warp;
+    const int column = static_cast<int>(blockIdx.x) * warps + warp;
+    if (column >= hidden) {
+        return;
+    }
+    const float divisor = static_cast<float>(Streams);
+    const long hyper_stride = static_cast<long>(Streams) * hidden;
+    const int blocks = lowrank / hyper_hc8_block;
+    const int8_t *code_rows[Streams];
+    const __half *scale_rows[Streams];
+#pragma unroll
+    for (int s = 0; s < Streams; ++s) {
+        code_rows[s] = mix_up + static_cast<long>(s) * hidden * lowrank +
+                       static_cast<long>(column) * lowrank;
+        scale_rows[s] = mix_up_scales +
+                        (static_cast<long>(s) * hidden + column) * blocks;
+    }
+    for (int row_base = 0; row_base < rows; row_base += kRows) {
+        float sums[kRows][Streams];
+#pragma unroll
+        for (int t = 0; t < kRows; ++t) {
+#pragma unroll
+            for (int s = 0; s < Streams; ++s) {
+                sums[t][s] = 0.0f;
+            }
+        }
+        int base = 0;
+        for (; base + ew_warp <= lowrank; base += ew_warp) {
+            const int index = base + lane;
+            const int block = base / hyper_hc8_block;
+            float weight[Streams];
+#pragma unroll
+            for (int s = 0; s < Streams; ++s) {
+                weight[s] = static_cast<float>(code_rows[s][index]) *
+                            __half2float(scale_rows[s][block]);
+            }
+#pragma unroll
+            for (int t = 0; t < kRows; ++t) {
+                const int seq = row_base + t;
+                const int clamped = (seq < rows) ? seq : (rows - 1);
+                const float value =
+                    lowrank_values[static_cast<long>(clamped) * lowrank +
+                                   index];
+#pragma unroll
+                for (int s = 0; s < Streams; ++s) {
+                    sums[t][s] += value * weight[s];
+                }
+            }
+        }
+        for (int index = base + lane; index < lowrank; index += ew_warp) {
+#pragma unroll
+            for (int t = 0; t < kRows; ++t) {
+                const int seq = row_base + t;
+                const int clamped = (seq < rows) ? seq : (rows - 1);
+                const float value =
+                    lowrank_values[static_cast<long>(clamped) * lowrank +
+                                   index];
+#pragma unroll
+                for (int s = 0; s < Streams; ++s) {
+                    const float weight = static_cast<float>(
+                                             code_rows[s][index]) *
+                                         __half2float(scale_rows[s]
+                                                                [index /
+                                                                 hyper_hc8_block]);
+                    sums[t][s] += value * weight;
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kRows; ++t) {
+            const int seq = row_base + t;
+            float totals[Streams];
+#pragma unroll
+            for (int s = 0; s < Streams; ++s) {
+                totals[s] = ew_warp_sum(sums[t][s]);
+            }
+            if (lane == 0 && seq < rows) {
+                float total = 0.0f;
+#pragma unroll
+                for (int s = 0; s < Streams; ++s) {
+                    total += ew_sigmoid(totals[s]) *
+                             normed[static_cast<long>(seq) * hyper_stride +
+                                    static_cast<long>(s) * hidden + column];
+                }
+                const float value = total / divisor;
+                mixed[static_cast<long>(seq) * hidden + column] = value;
+                if (mixed_bf16 != nullptr) {
+                    mixed_bf16[static_cast<long>(seq) * hidden + column] =
+                        __float2bfloat16_rn(value);
+                }
+            }
+        }
+    }
+}
+
+template <int Streams>
+__device__ __forceinline__ void ew_hyper_up_hc8_rows_dispatch(
+    const float *__restrict__ lowrank_values,
+    const int8_t *__restrict__ mix_up,
+    const __half *__restrict__ mix_up_scales,
+    const float *__restrict__ normed, float *__restrict__ mixed,
+    __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank, int hidden,
+    int rows) {
+    if (rows <= ew_hyper_rows_tile) {
+        ew_hyper_up_column_rows_hc8<Streams, ew_hyper_rows_tile>(
+            lowrank_values, mix_up, mix_up_scales, normed, mixed, mixed_bf16,
+            lowrank, hidden, rows);
+    } else if (rows <= 2 * ew_hyper_rows_tile) {
+        ew_hyper_up_column_rows_hc8<Streams, 2 * ew_hyper_rows_tile>(
+            lowrank_values, mix_up, mix_up_scales, normed, mixed, mixed_bf16,
+            lowrank, hidden, rows);
+    } else if (rows <= ew_hyper_rows_tile_max) {
+        ew_hyper_up_column_rows_hc8<Streams, ew_hyper_rows_tile_max>(
+            lowrank_values, mix_up, mix_up_scales, normed, mixed, mixed_bf16,
+            lowrank, hidden, rows);
+    } else {
+        ew_hyper_up_column_rows_hc8<Streams, 2 * ew_hyper_rows_tile>(
+            lowrank_values, mix_up, mix_up_scales, normed, mixed, mixed_bf16,
+            lowrank, hidden, rows);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_up_hc8_rows(const float *__restrict__ lowrank_values,
+                     const int8_t *__restrict__ mix_up,
+                     const __half *__restrict__ mix_up_scales,
+                     const float *__restrict__ normed,
+                     float *__restrict__ mixed,
+                     __nv_bfloat16 *__restrict__ mixed_bf16, int lowrank,
+                     int hidden, int streams, int rows) {
+    assert(lowrank > 0);
+    assert(hidden > 0);
+    assert(streams > 0);
+    assert(rows > 0);
+    assert(ew_warps % streams == 0);
+    if (streams == 1) {
+        ew_hyper_up_hc8_rows_dispatch<1>(lowrank_values, mix_up,
+                                         mix_up_scales, normed, mixed,
+                                         mixed_bf16, lowrank, hidden, rows);
+    } else if (streams == 2) {
+        ew_hyper_up_hc8_rows_dispatch<2>(lowrank_values, mix_up,
+                                         mix_up_scales, normed, mixed,
+                                         mixed_bf16, lowrank, hidden, rows);
+    } else if (streams == 4) {
+        ew_hyper_up_hc8_rows_dispatch<4>(lowrank_values, mix_up,
+                                         mix_up_scales, normed, mixed,
+                                         mixed_bf16, lowrank, hidden, rows);
+    } else {
+        assert(streams == ew_warps);
+        ew_hyper_up_hc8_rows_dispatch<ew_warps>(lowrank_values, mix_up,
+                                                mix_up_scales, normed, mixed,
+                                                mixed_bf16, lowrank, hidden,
+                                                rows);
+    }
+}
+
+// `out = float(code) * __half2float(scale)` over one hc8 weight matrix, written
+// as BF16: the prefill forms read bf16 weights where they lie and keep their own
+// kernels, so the exec widens a converted mix matrix into a per-rank mirror
+// once before a prefill launch and the prefill arithmetic is the shipped one
+// over the hc8 values (rounded once more to bf16, which is the format's only
+// double rounding).
+//
+// `count` is one matrix's element count, and `scales` is one fp16 scale per
+// `hyper_hc8_block` elements, row-major - the same block order the decode
+// kernels read.
+extern "C" __global__ void __launch_bounds__(ew_threads)
+ew_hyper_hc8_dequant_bf16(const int8_t *__restrict__ codes,
+                          const __half *__restrict__ scales,
+                          __nv_bfloat16 *__restrict__ out, int count) {
+    assert(codes != nullptr);
+    assert(scales != nullptr);
+    assert(out != nullptr);
+    assert(count > 0);
+    for (int index = static_cast<int>(blockIdx.x) * ew_threads +
+                     static_cast<int>(threadIdx.x);
+         index < count; index += static_cast<int>(gridDim.x) * ew_threads) {
+        const float weight =
+            static_cast<float>(codes[index]) *
+            __half2float(scales[index / hyper_hc8_block]);
+        out[index] = __float2bfloat16_rn(weight);
     }
 }
 

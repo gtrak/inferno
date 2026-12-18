@@ -194,12 +194,23 @@ pub const Member = struct {
 
     /// BF16 bytes the mapping already holds.
     pub fn sourceBytes(self: Member) u64 {
-        assert(self.rows > 0);
-        assert(self.cols > 0);
-
+        self.check();
         const bytes = @as(u64, self.rows) * @as(u64, self.cols) * 2;
         assert(bytes == self.ref.byte_len);
+        assert(bytes == self.ref.byte_len);
         return bytes;
+    }
+
+    /// The member's own claim: a BF16 matrix whose contraction is a whole
+    /// number of 32-blocks, and whose source bytes are exactly its shape.
+    pub fn check(self: Member) void {
+        assert(self.ref.dtype == .bf16);
+        assert(self.ref.dims.rank == 2);
+        assert(self.rows > 0 and self.cols > 0);
+        assert(self.cols % block_elements == 0);
+        assert(self.ref.dims.values[0] == self.rows);
+        assert(self.ref.dims.values[1] == self.cols);
+        assert(self.ref.byte_len == @as(u64, self.rows) * self.cols * 2);
     }
 };
 
