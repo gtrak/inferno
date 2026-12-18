@@ -155,7 +155,7 @@ void launch(const Case &c, Buffers &b, int copy) {
         gemv_q8_pair_f32x<<<dim3((c.n + kRowsPerBlock - 1) / kRowsPerBlock, 2, 1),
                             kThreads>>>(
             b.codes[copy], b.scales[copy], static_cast<float *>(b.y),
-            b.codes2[copy], b.scales2[copy], static_cast<float *>(b.y2),
+            b.codes2[copy], b.scales2[copy], static_cast<float *>(b.y2), nullptr,
             static_cast<const float *>(b.x), c.n, c.k);
     } else {
         gemv_q8_qsplit_f32x<<<dim3((c.n + kRowsPerBlock - 1) / kRowsPerBlock, 1, 1),
