@@ -94,10 +94,12 @@ pub fn evaluate_suffix(stream: &RecordedStream, drafts: usize, min_match: usize)
         let pending = emitted[cursor];
         drafter.push(pending);
         let mut round_drafts: Vec<u32> = Vec::new();
+        let mut matched = 0usize;
         if let Some(found) = drafter.propose() {
             report.matched_rounds += 1;
             report.matched_lengths.push(found.matched);
             round_drafts = found.drafts;
+            matched = found.matched;
         }
         // Never draft past the end of the recorded stream: there is no
         // verified row to compare a draft beyond it against.
@@ -119,6 +121,14 @@ pub fn evaluate_suffix(stream: &RecordedStream, drafts: usize, min_match: usize)
             if verified[index] == *draft {
                 report.index_hits[index] += 1;
             }
+        }
+        if std::env::var("INFERNO_SUFFIX_TRACE").is_ok_and(|value| value == "1") {
+            eprintln!(
+                "drafts {drafts} round {} cursor {cursor} pending {pending}: matched {matched}, \
+                 {} draft(s) {round_drafts:?} stood {stood} takes {take}",
+                report.rounds,
+                round_drafts.len()
+            );
         }
         report.proposed += round_drafts.len();
         report.accepted += stood;

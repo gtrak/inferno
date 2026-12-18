@@ -151,10 +151,13 @@ impl SuffixDrafter {
         let key = gram_key(&self.tokens[suffix_start..]);
         let ends = self.index.get(&key)?;
         let trailing = &self.tokens[suffix_start..];
-        let mut best: Option<(usize, usize)> = None;
-        // Most recent occurrence first: an equal-length match keeps the one
-        // nearer the end of the history, whose continuation is the fresher
-        // context.
+        // The rank is the drafts a candidate can supply first, then how long
+        // its match is: a longer match that ends near the history's end drafts
+        // fewer tokens than a shorter one with a full continuation, and the
+        // round's value is the ids it verifies. Ties keep the most recent
+        // occurrence (the loop runs most-recent-first and replaces only on a
+        // strictly better rank), whose continuation is the fresher context.
+        let mut best: Option<(usize, usize, usize)> = None;
         for &position in ends.iter().rev() {
             let end = usize::try_from(position).expect("a history position");
             // The continuation must be a token the history already holds. This
@@ -167,6 +170,11 @@ impl SuffixDrafter {
             if !self.tokens[end + 1 - min_match..=end].eq(trailing) {
                 continue;
             }
+            let available = count - (end + 1);
+            let take = self.config.drafts.min(available);
+            if take == 0 {
+                continue;
+            }
             let mut matched = min_match;
             while matched < self.config.max_match
                 && end >= matched
@@ -175,17 +183,15 @@ impl SuffixDrafter {
             {
                 matched += 1;
             }
-            if best.is_none_or(|(longest, _)| matched > longest) {
-                best = Some((matched, end));
+            if best.is_none_or(|(best_take, best_matched, _)| {
+                (take, matched) > (best_take, best_matched)
+            }) {
+                best = Some((take, matched, end));
             }
         }
-        let (matched, end) = best?;
-        let available = count - (end + 1);
-        let take = self.config.drafts.min(available);
-        if take == 0 {
-            return None;
-        }
+        let (take, matched, end) = best?;
         assert!(matched >= min_match && matched <= self.config.max_match);
+        assert!(take >= 1 && take <= self.config.drafts);
         Some(SuffixMatch {
             matched,
             occurrence_end: end,
@@ -373,6 +379,27 @@ mod tests {
             }
             assert_eq!(stepped.propose(), prefix.propose(), "at prefix {stop}");
         }
+    }
+
+    /// A shorter match with a full continuation beats a longer one that ends
+    /// too close to the history's end to supply the drafts.
+    #[test]
+    fn more_continuation_beats_a_longer_match_that_runs_out() {
+        // The trailing gram `10 11 12` occurs at index 3..=5 (seven tokens of
+        // continuation) and at index 8..=10 (three tokens of continuation, and
+        // its match extends one token further backwards). The round verifies
+        // the ids it gets: four drafts from the earlier occurrence beat three
+        // from the longer match.
+        let mut drafter = enabled(4, 3);
+        drafter.push_all(&[7, 8, 9, 10, 11, 12, 13, 12, 10, 11, 12, 10, 11, 12]);
+        let found = drafter.propose().expect("both occurrences are matches");
+        assert_eq!(
+            found.drafts,
+            vec![13, 12, 10, 11],
+            "the occurrence with four tokens of continuation wins"
+        );
+        assert_eq!(found.matched, 3);
+        assert_eq!(found.occurrence_end, 5);
     }
 
     /// A JSON-shaped transcript: the boilerplate of the previous record is
