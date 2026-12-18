@@ -304,8 +304,6 @@ pub const function_homes = [_]FunctionHome{
     .{ .name = "inferno_model_sequence_step_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_close_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_verify_loaded", .rust_module = "crate::engine::loaded" },
-    .{ .name = "inferno_model_sequence_snapshot_loaded", .rust_module = "crate::engine::loaded" },
-    .{ .name = "inferno_model_sequence_restore_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_digest_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_restore_row_loaded", .rust_module = "crate::engine::loaded" },
     .{ .name = "inferno_model_sequence_draft_advance_loaded", .rust_module = "crate::engine::loaded" },

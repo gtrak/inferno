@@ -2261,16 +2261,12 @@ pub const Model = struct {
     /// forward, reset or second sequence would write another run's rows; each
     /// of those refuses by name while this is set.
     sequence_open: bool = false,
-    /// The open sequence's restore point (`inferno_model_sequence_snapshot_loaded`):
-    /// the recurrent buffers and the logical position, through
-    /// `model/snapshot.zig`'s copy/restore and not a second path. One per model,
-    /// because a model holds one open sequence (`sequence_open`); freed when
-    /// that sequence is released and when the model closes.
-    seq_snapshot: ?snapshot.Snapshot = null,
     /// The verify's per-row restore points (`snapshot.RowPoints`), allocated at
     /// sequence open when the model carries the decode form's row bound
     /// (`mtp_rows_max > 1`). A rejected round restores row `m` from these
-    /// instead of re-appending the rows that stood.
+    /// instead of re-appending the rows that stood. One per model, because a
+    /// model holds one open sequence (`sequence_open`); freed when that
+    /// sequence is released and when the model closes.
     row_points: ?snapshot.RowPoints = null,
     /// The block-checkpoint shadows this deployment reserved for the prefix
     /// cache (`INFERNO_CHECKPOINTS` -> `placement.checkpoints`), allocated at
@@ -3658,14 +3654,9 @@ pub const Model = struct {
         // before `exec_model.deinit` hands those buffers back.
         checkpoint.orphan(&self.exec_model);
         self.checkpoints.close();
-        // A restore point borrows the live buffers and owns its shadows: freed
-        // here, before `exec_model.deinit` hands those buffers back.
-        if (self.seq_snapshot) |*point| {
-            point.deinit();
-            self.seq_snapshot = null;
-        } else {
-            assert(self.seq_snapshot == null);
-        }
+        // The verify's per-row points borrow the live buffers and own their
+        // region: freed here, before `exec_model.deinit` hands those buffers
+        // back.
         if (self.row_points) |*points| {
             points.deinit();
             self.row_points = null;
@@ -8378,20 +8369,21 @@ pub const Model = struct {
         const slot_index = claimSequenceSlot(self) orelse
             return BindError.OutOfSequences;
         const slot = &sequence_slots[slot_index];
-        // A restore point belongs to the sequence that captured it; a fresh open
-        // starts with none (`close` and `invalidate` both release it).
-        assert(self.seq_snapshot == null);
+        // The verify's per-row points belong to the sequence that reserved them;
+        // a fresh open starts with none (`close` and `invalidate` both release
+        // them).
+        assert(self.row_points == null);
         self.sequence_open = true;
         errdefer {
             self.sequence_open = false;
             releaseSequenceSlot(slot_index);
         }
         try self.resetState();
-        // A speculative deployment's restore point is state this deployment
-        // holds: reserved before the prompt's forward opens the expert tier,
-        // which sizes its pool to every byte left beside the arena.
+        // A speculative deployment's per-row verify points are state this
+        // deployment holds: reserved before the prompt's forward opens the
+        // expert tier, which sizes its pool to every byte left beside the arena.
         if (self.exec_model.mtp_rows_max > 1) {
-            try self.reserveSequenceSnapshot(slot);
+            try self.reserveVerifyRowPoints(slot);
         } else {
             assert(self.exec_model.mtp_rows_max == 1);
         }
@@ -8844,34 +8836,29 @@ pub const Model = struct {
         };
     }
 
-    /// Allocates the open sequence's restore-point shadows, once, **before** the
-    /// first forward opens the expert tier.
+    /// Allocates the open sequence's per-row verify points, once, **before**
+    /// the prompt's forward opens the expert tier.
     ///
     /// The tier sizes its pool to the free VRAM beside the arena (`cuMemGetInfo`
-    /// at open), so a restore point whose shadows are allocated at capture time
-    /// finds the card full - the measured failure is `driver_out_of_memory` on
-    /// the first `capture` and `driver allocation failed` on the driver's own
-    /// stack. A speculative deployment takes the room up front, and the pool
-    /// then asks for the slabs that are actually left: the price is ~14 slabs
-    /// a rank at 4,096 (2,768,896 B each against a ~40 MB shadow set), paid
-    /// only when `INFERNO_MTP_K` is set.
-    fn reserveSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
+    /// at open), so a region allocated after that finds the card full — the
+    /// measured failure for the sequence-level restore point was
+    /// `driver_out_of_memory` at capture and `driver allocation failed` on the
+    /// driver's own stack. A speculative deployment takes the room up front,
+    /// and the pool then asks for the slabs that are actually left:
+    /// `mtp_rows_max` rows of `row_bytes` (36 MB a row on rank 0 at the
+    /// production shape, 144 MB at k = 3), paid only when `INFERNO_MTP_K` is set.
+    ///
+    /// **Only the per-row points.** The round used to reserve a whole-sequence
+    /// `snapshot.Snapshot` here as well (36 MB more) for a pre-round capture and
+    /// a rewind on a rejection; MTP-3's reject-free rollback replaced both with
+    /// `RowPoints` and `restoreRow`, so that reservation was freed with nothing
+    /// reading it (MTP-4).
+    fn reserveVerifyRowPoints(self: *Model, slot: *SequenceSlot) !void {
         assert(slot.model == self);
         assert(self.sequence_open);
-        assert(self.seq_snapshot == null);
+        assert(self.row_points == null);
 
         var view = self.snapshotView(slot);
-        const point = snapshot.Snapshot.init(
-            std.heap.page_allocator,
-            &view,
-        ) catch |err| return snapshotError(err);
-        self.seq_snapshot = point;
-        assert(self.seq_snapshot != null);
-        // The verify's per-row points take the same room and for the same
-        // reason: the tier sizes its pool to the free VRAM at the prompt's
-        // forward, so a shadow allocated after it finds the card full.
-        // `mtp_rows_max` rows of `row_bytes` (36 MB a row on rank 0 at the
-        // production shape, 144 MB at k = 3).
         const rows: u32 = self.exec_model.mtp_rows_max;
         assert(rows > 1 and rows <= snapshot.RowPoints.rows_max);
         const points = snapshot.RowPoints.init(
@@ -8963,51 +8950,6 @@ pub const Model = struct {
         return list;
     }
 
-    /// Captures the open sequence's restore point: the Gated DeltaNet
-    /// recurrence, the PLE conv ring and the n-gram stream, and the logical
-    /// position. The KV and indexer rows are **not** copied — they are
-    /// addressed by absolute position, so a restore rewinds the length and the
-    /// ordinary append overwrites what a diverged run wrote.
-    pub fn captureSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
-        assert(slot.model == self);
-        assert(self.sequence_open);
-        assert(self.exec_model.state.length == slot.position);
-
-        var view = self.snapshotView(slot);
-        if (self.seq_snapshot) |*point| {
-            point.capture(&view) catch |err| return snapshotError(err);
-        } else {
-            var point = snapshot.Snapshot.init(
-                std.heap.page_allocator,
-                &view,
-            ) catch |err| return snapshotError(err);
-            point.capture(&view) catch |err| {
-                point.deinit();
-                return snapshotError(err);
-            };
-            self.seq_snapshot = point;
-        }
-        assert(self.seq_snapshot != null);
-    }
-
-    /// Rewinds the open sequence to its last captured restore point.
-    pub fn restoreSequenceSnapshot(self: *Model, slot: *SequenceSlot) !void {
-        assert(slot.model == self);
-        assert(self.sequence_open);
-
-        var view = self.snapshotView(slot);
-        if (self.seq_snapshot) |*point| {
-            point.restore(&view) catch |err| return snapshotError(err);
-        } else {
-            return BindError.SnapshotUnusable;
-        }
-        // `restore` rewound the model's own length; the slot is the loaded
-        // path's copy of it and must move with it, or the next step's
-        // `state.length == slot.position` check refuses a live sequence.
-        slot.position = view.cached;
-        assert(self.exec_model.state.length == slot.position);
-    }
-
     /// The rollback gate's instrument: a 64-bit digest of the recurrent state
     /// and the logical position (`snapshot.digest`), copied to the host. Not a
     /// hot path.
@@ -9020,16 +8962,9 @@ pub const Model = struct {
             return snapshotError(err);
     }
 
-    /// Frees the restore point's shadows, when one was captured, and the
-    /// verify's per-row points with them: both belong to the open sequence.
-    fn releaseSequenceSnapshot(self: *Model) void {
-        assert(self.sequence_open or self.seq_snapshot != null);
-        if (self.seq_snapshot) |*point| {
-            point.deinit();
-            self.seq_snapshot = null;
-        } else {
-            assert(self.seq_snapshot == null);
-        }
+    /// Frees the verify's per-row points: they belong to the open sequence.
+    fn releaseVerifyRowPoints(self: *Model) void {
+        assert(self.sequence_open or self.row_points != null);
         if (self.row_points) |*points| {
             points.deinit();
             self.row_points = null;
@@ -9047,7 +8982,7 @@ pub const Model = struct {
 
         sequence_pool_mutex.lock();
         defer sequence_pool_mutex.unlock();
-        self.releaseSequenceSnapshot();
+        self.releaseVerifyRowPoints();
         self.sequence_open = false;
         slot.model = null;
         slot.cell = no_sequence_cell;
@@ -14707,39 +14642,6 @@ pub export fn inferno_model_sequence_draft_advance_loaded(
     return code_ok;
 }
 
-/// Captures a restore point for the open sequence: its recurrent state and its
-/// logical position, through `model/snapshot.zig` (I-058 scope item 5).
-pub export fn inferno_model_sequence_snapshot_loaded(sequence: ?*Sequence) i32 {
-    const handle = sequence orelse return code_invalid_argument;
-    const slot = liveSequence(handle) catch |err| return codeFor(err);
-    const self = slot.model orelse return code_model_closed;
-    self.captureSequenceSnapshot(slot) catch |err| {
-        std.debug.print(
-            "inferno_model_sequence_snapshot_loaded: {s}\n",
-            .{@errorName(err)},
-        );
-        return codeFor(err);
-    };
-    return code_ok;
-}
-
-/// Rewinds the open sequence to its last captured restore point. The KV and
-/// indexer rows a diverged verify wrote past the restored position stay in the
-/// arena and are unread until the ordinary append overwrites them.
-pub export fn inferno_model_sequence_restore_loaded(sequence: ?*Sequence) i32 {
-    const handle = sequence orelse return code_invalid_argument;
-    const slot = liveSequence(handle) catch |err| return codeFor(err);
-    const self = slot.model orelse return code_model_closed;
-    self.restoreSequenceSnapshot(slot) catch |err| {
-        std.debug.print(
-            "inferno_model_sequence_restore_loaded: {s}\n",
-            .{@errorName(err)},
-        );
-        return codeFor(err);
-    };
-    return code_ok;
-}
-
 /// Restores the open sequence to the state after row `row` of the last verify:
 /// the reject-free rollback. The per-row points the verify wrote replace the
 /// Gated DeltaNet recurrence, the conv rings and the n-gram stream, and the
@@ -14794,7 +14696,7 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
     // sequence whose caches were half voided. The slot fields move under the
     // pool lock, the same one `claimSequenceSlot` claims under, so a peer rank's
     // concurrent open cannot see this slot half released.
-    self.releaseSequenceSnapshot();
+    self.releaseVerifyRowPoints();
     sequence_pool_mutex.lock();
     slot.cell = no_sequence_cell;
     slot.position = 0;
