@@ -61,6 +61,8 @@
 //        -D__CUDA_ARCH_SPECIFIC__=1 -O3 -o gemv_q8_decode_shapes \
 //        gemv_q8_decode_shapes.cu
 //   tools/gpu-lock.sh ./gemv_q8_decode_shapes 30
+//   tools/gpu-lock.sh ./gemv_q8_decode_shapes 30 --flush   (the in-situ condition:
+//         a per-launch event pair and a 256 MB L2 flush ahead of each launch)
 
 #include <algorithm>
 #include <cstdio>
@@ -675,18 +677,62 @@ void launch_arm(const Case &c, Buffers &b, int copy, Arm arm) {
 
 }  // namespace
 
+// The L2 flush `--flush` runs ahead of every timed launch: a read of 256 MB, so
+// the lines it leaves in the 32 MiB L2 are **clean** and the timed launch does
+// not pay for the writeback a memset would leave behind. The condition is the
+// decode step's own (9.9 GB streamed between reads of one matrix), and it is
+// what makes the bench reproduce the in-situ per-launch time: without it a
+// cache-policy arm reads 10-13 % fast and flat in place (W7-Q8's note).
+__global__ void bench_flush_l2(const uint4 *__restrict__ src, size_t units,
+                               uint32_t *__restrict__ out) {
+    uint32_t acc = 0;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < units; i += stride) {
+        const uint4 value = src[i];
+        acc ^= value.x ^ value.y ^ value.z ^ value.w;
+    }
+    if (acc == 0xdeadbeefu) {
+        out[0] = acc;
+    }
+}
+
 int main(int argc, char **argv) {
     int iterations = 30;
     bool bracket = false;
+    bool flush = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bracket") == 0) {
             // The engine audit's instrument: an event pair recorded around each
             // launch, created and destroyed per launch. Reproduces whatever the
             // audit's per-launch numbers carry beyond the kernel's own time.
             bracket = true;
+        } else if (std::strcmp(argv[i], "--flush") == 0) {
+            // A 256 MB memset queued before every timed launch, so the weights
+            // and the L2 contents the previous launch left behind are gone: the
+            // condition the decode step runs in, where 9.9 GB is streamed
+            // between reads of the same matrix. Without it the bench
+            // over-credits cache-policy arms by 10-13 % (`__ldcs` measured
+            // -9.6..-12.9 % un-flushed and flat in place: W7-Q8's note). Only
+            // meaningful with a per-launch interval, so it implies `--bracket`.
+            flush = true;
+            bracket = true;
         } else if (argv[i][0] != '-') {
             iterations = std::atoi(argv[i]);
         }
+    }
+
+    uint4 *flush_src = nullptr;
+    uint32_t *flush_out = nullptr;
+    const size_t flush_bytes = 256u * 1024u * 1024u;
+    if (flush) {
+        if (cudaMalloc(&flush_src, flush_bytes) != cudaSuccess ||
+            cudaMalloc(&flush_out, sizeof(uint32_t)) != cudaSuccess) {
+            std::printf("flush buffer allocation failed\n");
+            return 1;
+        }
+        cudaMemset(flush_src, 3, flush_bytes);
+        cudaDeviceSynchronize();
     }
 
     uint32_t seed = 0x1234567u;
@@ -813,6 +859,13 @@ int main(int argc, char **argv) {
                     cudaEvent_t a{}, z{};
                     cudaEventCreate(&a);
                     cudaEventCreate(&z);
+                    if (flush) {
+                        // Queued on the same stream ahead of the event, so it
+                        // completes before the launch and is outside the
+                        // measured interval.
+                        bench_flush_l2<<<1728, 256>>>(flush_src, flush_bytes / 16,
+                                                      flush_out);
+                    }
                     cudaEventRecord(a);
                     launch_arm(c, b, i % copies, arm);
                     cudaEventRecord(z);
@@ -856,6 +909,10 @@ int main(int argc, char **argv) {
         cudaFree(b.x);
         cudaFree(b.y);
         cudaFree(b.y2);
+    }
+    if (flush_src != nullptr) {
+        cudaFree(flush_src);
+        cudaFree(flush_out);
     }
     return 0;
 }

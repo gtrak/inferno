@@ -2811,6 +2811,19 @@ gemv_nvfp4_f32_split_rows_tiled(const uint8_t *__restrict__ w_packed,
 static constexpr int q8_block_elems = 32;
 static constexpr int q8_units_per_block = q8_block_elems / 16;
 
+// Float stride of one 16-element unit in the shared activation stage the
+// decode f32-activation forms read their row from.
+//
+// 20 rather than 16 is a bank decision, `nvfp4_stage_stride`'s 16-element
+// sibling: the eight lanes of a row read units `gemv_lanes_per_row` apart, so
+// at stride 20 the eight addresses a warp instruction reads start on banks
+// `20 * l mod 32` = 0,20,8,28,16,4,24,12 - eight distinct banks, each access
+// spanning four of them, so one `LDS.128` covers all 32 banks once and
+// conflicts with nothing. At stride 16 those eight lanes land on two banks
+// (0 and 16). 20 floats is 80 bytes, 16-byte aligned inside the stage, so the
+// compiler emits `LDS.128` for a unit.
+static constexpr int q8_stage_stride = 20;
+
 // One signed byte of a packed code word, sign-extended, as the f32 the product
 // takes. Exact for every code (`|code| <= 127`), so this is the number
 // `dense_int8.decodeValue` forms and not an approximation of it.
@@ -3137,14 +3150,53 @@ gemv_q8_rows_tiled_f32(const int8_t *__restrict__ w,
                              y_row_stride, y_first);
 }
 
+// Copies one f32 activation row into the padded shared stage: `k / 16` units of
+// 16 floats at `q8_stage_stride` floats each.
+//
+// The row is then read once per block, from shared memory, instead of once per
+// lane per unit from global memory. Read straight from global memory a unit
+// costs sixteen 4-byte loads - the compiler cannot prove the 16-byte alignment
+// a `const float *` would need to vectorise - and the eight lanes of a row hold
+// units 64 bytes apart, so each of those warp instructions touches four
+// 128-byte lines (K1 measured 5.6 SM-cycles an instruction against the weight
+// load's 1). Staged, the same unit is four `LDS.128`. Measured on this family's
+// decode shapes with the card's L2 flushed and the activation row left hot, as
+// it is in the step where the previous kernel writes it (one launch, the same
+// instrument as `tools/bench/gemv_q8_decode_shapes.cu`): shared expert gate/up
+// 11.2 -> 10.2 us, attention k/v 8.6 -> 8.4, shared expert down 6.3 -> 5.8,
+// o_proj 41.9 -> 42.3, q_proj 80.4 -> 79.5.
+//
+// `float4` on both sides: four consecutive floats lie inside one unit at a
+// 4-float offset, so the shared store is 16-byte aligned inside the 20-float
+// stride and a 2,560-element row is 640 loads over the block's 256 threads
+// instead of 2,560 scalar ones. The caller's `x` must be 16-byte aligned (every
+// device buffer is, and this model's row offsets are multiples of 64 bytes).
+__device__ __forceinline__ void stage_q8_activation(
+    const float *__restrict__ x, float *stage, int k) {
+    const int quads = k / 4;
+    for (int quad = static_cast<int>(threadIdx.x); quad < quads;
+         quad += static_cast<int>(blockDim.x)) {
+        const float4 values = *reinterpret_cast<const float4 *>(x + quad * 4);
+        const int index = quad * 4;
+        *reinterpret_cast<float4 *>(stage + (index / 16) * q8_stage_stride +
+                                    (index % 16)) = values;
+    }
+}
+
 // One q8 row against one **f32** activation row: the f32-activation family's
 // accumulator, which is the shared expert's and every attention projection's.
 // `RowAccF32x` is that family's row state, so this returns the same type the
 // w8a16 kernels do and the entry points below cannot drift from it.
+//
+// `stage` is that one row in shared memory, `stage_q8_activation`'s layout, and
+// not a global row: every entry point below stages first. The lanes, the
+// k-strided unit order, `dot_q8_16_f32x`'s four-term chains and the
+// `fmaf(partial, scale, acc)` chain are the ones the global-row form had, so a
+// word here is that form's word for the same operands.
 __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
     const int8_t *__restrict__ w,
     const float *__restrict__ w_scale,
-    const float *__restrict__ x,
+    const float *__restrict__ stage,
     int n, int k) {
     const RowSlot slot = row_slot(gemv_rows_per_block);
     if (slot.row >= n) {
@@ -3171,7 +3223,8 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
             asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
         }
         const uint4 codes = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
-        const float partial = dot_q8_16_f32x(codes, x + unit * 16);
+        const float partial = dot_q8_16_f32x(
+            codes, stage + static_cast<size_t>(unit) * q8_stage_stride);
         acc = fmaf(partial, s_row[unit / q8_units_per_block], acc);
     }
 
@@ -3184,6 +3237,9 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
 // The residual-injection tail is `gemv_q8_rows`'s: a one-token `out_proj` whose
 // destination row is already f32 passes the injection and the kernel adds it
 // after the store, so no `model_inject` follows the launch.
+//
+// `blockIdx.y` is which row of the batch this block computes, so every block
+// stages its own activation row in dynamic shared memory (`q8StageBytes(k)`).
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_q8_rows_f32x(const int8_t *__restrict__ w,
                   const float *__restrict__ w_scale,
@@ -3197,15 +3253,17 @@ gemv_q8_rows_f32x(const int8_t *__restrict__ w,
                   float *__restrict__ residual,
                   float *__restrict__ block_f32,
                   int streams, int hidden) {
+    extern __shared__ __align__(16) float stage[];
     const int batch = static_cast<int>(blockIdx.y);
     if (batch >= m) {
         return;
     }
 
     const int source = (x_rows != nullptr) ? x_rows[batch] : batch;
-    const RowAccF32x row = gemv_q8_row_acc_f32x(
-        w, w_scale,
-        x + static_cast<size_t>(source) * static_cast<size_t>(k), n, k);
+    stage_q8_activation(
+        x + static_cast<size_t>(source) * static_cast<size_t>(k), stage, k);
+    __syncthreads();
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, stage, n, k);
     if (!row.live) {
         return;
     }
@@ -3247,7 +3305,10 @@ gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
                     float *__restrict__ y_query,
                     float *__restrict__ y_gate,
                     int n, int k, int head_dim) {
-    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
+    extern __shared__ __align__(16) float stage[];
+    stage_q8_activation(x, stage, k);
+    __syncthreads();
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, stage, n, k);
     if (!row.live) {
         return;
     }
@@ -3284,13 +3345,15 @@ gemv_q8_qsplit_f32x_rows(const int8_t *__restrict__ w,
                          float *__restrict__ y_query,
                          float *__restrict__ y_gate,
                          int n, int k, int head_dim, int m, int row_stride) {
+    extern __shared__ __align__(16) float stage[];
     const int batch = static_cast<int>(blockIdx.y);
     if (batch >= m) {
         return;
     }
-    const RowAccF32x row = gemv_q8_row_acc_f32x(
-        w, w_scale,
-        x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    stage_q8_activation(
+        x + static_cast<size_t>(batch) * static_cast<size_t>(k), stage, k);
+    __syncthreads();
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, stage, n, k);
     if (!row.live) {
         return;
     }
@@ -3331,11 +3394,16 @@ gemv_q8_pair_f32x(const int8_t *__restrict__ w_first,
                   __nv_bfloat16 *__restrict__ y_second_bf16,
                   const float *__restrict__ x,
                   int n, int k) {
+    extern __shared__ __align__(16) float stage[];
     const bool second = blockIdx.y != 0;
     const int8_t *w = second ? w_second : w_first;
     const float *w_scale = second ? s_second : s_first;
     float *y = second ? y_second : y_first;
-    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, x, n, k);
+    // Both halves read the one activation row, so both stage it: `blockIdx.y`
+    // is which matrix, not which row.
+    stage_q8_activation(x, stage, k);
+    __syncthreads();
+    const RowAccF32x row = gemv_q8_row_acc_f32x(w, w_scale, stage, n, k);
     if (!row.live) {
         return;
     }

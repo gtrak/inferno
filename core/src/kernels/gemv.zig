@@ -235,6 +235,13 @@ const nvfp4_block_elems: u32 = 16;
 const nvfp4UnitElems: u32 = 32;
 const nvfp4StageStride: u32 = 36;
 
+/// Elements one lane of the f32-activation **q8** GEMV streams per iteration,
+/// and the float stride the decode forms stage them at in shared memory
+/// (`q8_stage_stride` in `kernels/gemv.cu`): 16 plus 4 of padding, which is what
+/// keeps the eight lanes of a row on eight different banks.
+const q8UnitElems: u32 = 16;
+const q8StageStride: u32 = 20;
+
 /// Side of the FP8 blockwise inverse-scale tile.
 const fp8_scale_tile: u32 = 128;
 
@@ -1063,6 +1070,26 @@ pub fn launchGemvNvfp4F32SplitGroupedGateUp(
         stream.handle,
         parameters[0..],
     );
+}
+
+/// Dynamic shared bytes the decode f32-activation q8 entry points stage one
+/// activation row in: `k / 16` units of 16 floats at `q8StageStride` floats
+/// each.
+///
+/// Those entry points (`gemv_q8_rows_f32x`, `gemv_q8_qsplit_f32x`,
+/// `gemv_q8_qsplit_f32x_rows`, `gemv_q8_pair_f32x`) read `k` only, so this and
+/// the kernel's own index arithmetic cannot disagree; a launch that
+/// under-declares it is an out-of-bounds write, which is why every one of them
+/// passes it rather than the caller. The bf16-activation forms of the same
+/// body stage nothing and pass 0.
+pub fn q8StageBytes(k: u32) u32 {
+    assert(k > 0);
+    assert(k % q8UnitElems == 0);
+    const floats: u32 = (k / q8UnitElems) * q8StageStride;
+    const bytes: u64 = @as(u64, floats) * f32_bytes;
+    assert(bytes > 0);
+    assert(bytes <= std.math.maxInt(u32));
+    return @intCast(bytes);
 }
 
 /// Dynamic shared bytes `gemv_nvfp4_f32_split_grouped` stages one group's
@@ -2324,11 +2351,20 @@ fn launchQ8Injected(
     shape: Shape,
     rows: u32,
     out: Q8Out,
+    shared_bytes: u32,
     inject: ?RowInjection,
 ) kernel.KernelError!void {
     assert(shape.n > 0);
     assert(shape.k > 0);
     assert(rows > 0);
+    // Only the f32-activation form stages its activation row, so the bf16 one
+    // declares no dynamic shared memory and the f32 one declares exactly
+    // `q8StageBytes` - never a prefix of it.
+    if (out == .f32) {
+        assert(shared_bytes == q8StageBytes(shape.k));
+    } else {
+        assert(shared_bytes == 0);
+    }
 
     if (x_rows) |table| assert(table.bytes >= @as(u64, rows) * 4);
     checkQ8OutExtent(y, y_rows, y_row_stride, y_first, shape, rows, out);
@@ -2384,7 +2420,7 @@ fn launchQ8Injected(
     try function.launch(
         .{ gridRows(shape.n, rows_per_block), rows, 1 },
         .{ block_threads, 1, 1 },
-        0,
+        shared_bytes,
         stream.handle,
         parameters[0..],
     );
@@ -2413,7 +2449,7 @@ pub fn launchGemvQ8Rows(
     inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_bf16);
-    try launchQ8Injected(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, inject);
+    try launchQ8Injected(&kernels.q8_rows, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, 0, shape, rows, .bf16, 0, inject);
 }
 
 /// Launches `gemv_q8_rows_f32`: the same product with the head's f32 output.
@@ -2491,7 +2527,7 @@ pub fn launchGemvQ8RowsF32x(
     inject: ?RowInjection,
 ) kernel.KernelError!void {
     checkQ8RowsBuffers(weight, block_scale, x, shape, rows, q8_activation_f32);
-    try launchQ8Injected(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, inject);
+    try launchQ8Injected(&kernels.q8_rows_f32x, stream, weight, block_scale, x, x_rows, y, y_rows, y_row_stride, y_first, shape, rows, .f32, q8StageBytes(shape.k), inject);
 }
 
 /// Launches `gemv_q8_qsplit_f32x`: **one launch for every row block of an
@@ -2551,7 +2587,7 @@ pub fn launchGemvQ8QSplitF32x(
     try kernels.q8_qsplit_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 1, 1 },
         .{ block_threads, 1, 1 },
-        0,
+        q8StageBytes(shape.k),
         stream.handle,
         parameters[0..],
     );
@@ -2616,7 +2652,7 @@ pub fn launchGemvQ8QSplitF32xRows(
     try kernels.q8_qsplit_f32x_rows.launch(
         .{ gridRows(shape.n, rows_per_block), rows, 1 },
         .{ block_threads, 1, 1 },
-        0,
+        q8StageBytes(shape.k),
         stream.handle,
         parameters[0..],
     );
@@ -2691,7 +2727,7 @@ pub fn launchGemvQ8PairF32x(
     try kernels.q8_pair_f32x.launch(
         .{ gridRows(shape.n, rows_per_block), 2, 1 },
         .{ block_threads, 1, 1 },
-        0,
+        q8StageBytes(shape.k),
         stream.handle,
         parameters[0..],
     );
