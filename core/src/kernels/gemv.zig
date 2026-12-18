@@ -5418,6 +5418,196 @@ test "the int8 block-scaled gemv matches the fp32 oracle at the dense shapes" {
     }
 }
 
+/// FNV-1a over an output row's words (u16 for a BF16 destination, u32 for an
+/// f32 one), so a bit-identity pin is one number rather than a fixture file.
+fn q8WordDigest(words: anytype) u64 {
+    assert(words.len > 0);
+
+    var hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (words) |word| {
+        hash = (hash ^ @as(u64, word)) *% 0x0100_0000_01b3;
+    }
+    return hash;
+}
+
+test "the q8 bf16-activation rows kernel is word-identical at the GDN decode shapes" {
+    var harness = try Harness.open();
+    defer harness.close();
+    defer dense_int8.setFoldfreeForTest(null);
+    dense_int8.setFoldfreeForTest(false);
+
+    const allocator = std.testing.allocator;
+    // The three GDN projections a decode step launches through
+    // `gemv_q8_block`: `in_proj_qkv` 10,240x2,560, `in_proj_z` 6,144x2,560 and
+    // `out_proj` 2,560x6,144. The body's weight load is evict-first (`__ldcs`,
+    // `LDG.E.EF.128`), which moves no arithmetic - this pins the product's own
+    // words at the shapes the step reads, one token each, so a later edit to
+    // the loop or to the cache policy's operands cannot move them silently.
+    const shapes = [_]Shape{
+        .{ .n = 10240, .k = 2560 },
+        .{ .n = 6144, .k = 2560 },
+        .{ .n = 2560, .k = 6144 },
+    };
+    const expected_digests = [_]u64{
+        0x4619_ee56_f988_92bf,
+        0x8827_833e_7b13_9509,
+        0x3481_d5fd_dc1b_3161,
+    };
+    const digests = [_]u64{
+        0x00d2_0101,
+        0x00d2_0102,
+        0x00d2_0103,
+    };
+
+    var measured_digests = [_]u64{0} ** shapes.len;
+    for (shapes, digests, 0..) |shape, seed, shape_index| {
+        var weights_random = std.Random.DefaultPrng.init(seed);
+        var activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        var prepared = try prepareQ8(
+            allocator,
+            shape,
+            1,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer prepared.deinit();
+
+        const weights = try upload(&harness.stream, prepared.blob);
+        defer weights.free();
+        const scales = viewAfter(weights, prepared.codes_bytes);
+        const activation_words = try allocator.alloc(u16, shape.k);
+        defer allocator.free(activation_words);
+        for (activation_words, prepared.activation) |*word, value| {
+            word.* = quant.f32_to_bf16(value);
+        }
+        const x = try upload(
+            &harness.stream,
+            std.mem.sliceAsBytes(activation_words),
+        );
+        defer x.free();
+        const y = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, shape.n) * bf16_bytes),
+        );
+        defer y.free();
+
+        try launchGemvQ8Rows(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &y,
+            null,
+            shape.n,
+            shape,
+            1,
+            null,
+        );
+        try harness.stream.synchronize();
+        const measured = try allocator.alloc(u16, shape.n);
+        defer allocator.free(measured);
+        try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+        const digest = q8WordDigest(measured);
+        std.debug.print(
+            "    q8 rows {d}x{d} m=1: word digest {x:0>16}\n",
+            .{ shape.n, shape.k, digest },
+        );
+        measured_digests[shape_index] = digest;
+        // A digest over the whole row of words is only a pin if the row is
+        // not constant: a kernel that wrote zeros would digest identically
+        // for every shape.
+        var distinct: usize = 0;
+        for (measured[1..]) |word| {
+            if (word != measured[0]) distinct += 1;
+        }
+        try std.testing.expect(distinct * 4 > measured.len);
+    }
+    for (shapes, expected_digests, measured_digests) |shape, expected, measured| {
+        std.debug.print(
+            "  q8 rows {d}x{d}: digest {x:0>16}\n",
+            .{ shape.n, shape.k, measured },
+        );
+        try std.testing.expectEqual(expected, measured);
+    }
+
+    // The f32-activation sibling (`gemv_q8_row_acc_f32x`) carries the same
+    // prefetch, and it owns three more decode families: the shared expert's
+    // `down` (2,560x640), attention's `o_proj` and the GDN `out_proj`
+    // (2,560x6,144), and the interleaved `q_proj` (12,288x2,560). Pinned the
+    // same way, on its own f32 activation row.
+    const f32x_shapes = [_]Shape{
+        .{ .n = 2560, .k = 640 },
+        .{ .n = 2560, .k = 6144 },
+    };
+    const expected_f32x = [_]u64{
+        0xfdcf_0e8b_f304_94a1,
+        0x9764_fb1b_d031_6458,
+    };
+    const seeds_f32x = [_]u64{ 0x00d2_0201, 0x00d2_0202 };
+    var measured_f32x = [_]u64{0} ** f32x_shapes.len;
+    for (f32x_shapes, seeds_f32x, 0..) |shape, seed, shape_index| {
+        var weights_random = std.Random.DefaultPrng.init(seed);
+        var activation_random = std.Random.DefaultPrng.init(seed ^ 0xffff);
+        var prepared = try prepareQ8(
+            allocator,
+            shape,
+            1,
+            weights_random.random(),
+            activation_random.random(),
+        );
+        defer prepared.deinit();
+
+        const weights = try upload(&harness.stream, prepared.blob);
+        defer weights.free();
+        const scales = viewAfter(weights, prepared.codes_bytes);
+        const x = try upload(
+            &harness.stream,
+            std.mem.sliceAsBytes(prepared.activation),
+        );
+        defer x.free();
+        const y = try cuda_context.DeviceBuffer.allocate(
+            allocBytes(@as(u64, shape.n) * f32_bytes),
+        );
+        defer y.free();
+
+        try launchGemvQ8RowsF32x(
+            &harness.kernels,
+            &harness.stream,
+            &weights,
+            &scales,
+            &x,
+            null,
+            &y,
+            null,
+            shape.n,
+            0,
+            shape,
+            1,
+            null,
+        );
+        try harness.stream.synchronize();
+        const measured = try allocator.alloc(u32, shape.n);
+        defer allocator.free(measured);
+        try download(&harness.stream, &y, std.mem.sliceAsBytes(measured));
+
+        const digest = q8WordDigest(measured);
+        std.debug.print(
+            "    q8 rows_f32x {d}x{d} m=1: word digest {x:0>16}\n",
+            .{ shape.n, shape.k, digest },
+        );
+        measured_f32x[shape_index] = digest;
+    }
+    for (f32x_shapes, expected_f32x, measured_f32x) |shape, expected, measured| {
+        std.debug.print(
+            "  q8 rows_f32x {d}x{d}: digest {x:0>16}\n",
+            .{ shape.n, shape.k, measured },
+        );
+        try std.testing.expectEqual(expected, measured);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The int8 tensor-core tile (I-147)
 // ---------------------------------------------------------------------------

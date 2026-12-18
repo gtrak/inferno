@@ -2606,6 +2606,28 @@ __device__ __forceinline__ void gemv_q8_block(
     const int units = k / 16;  // one uint4 == 16 int8 weights
     float acc = 0.0f;
     for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        // **The next iteration's weight line and block-scale line, into L2 two
+        // iterations ahead.** A decode GEMV's warp keeps one unit in flight (the
+        // loop is not unrolled), so the stream is latency-bound wherever the
+        // shape is short of warps: the 8-lane row fixes the warp count at
+        // `n / 4`, which leaves `out_proj` (2,560 rows = 80 blocks) at 17.8
+        // warps a SM against the head shape's 48. Unrolling the loop and
+        // register double-buffering both measured flat in place - ptxas
+        // schedules the second load mid-body - while a `prefetch.global.L2`
+        // hint is issued where it stands. Measured at the three GDN decode
+        // shapes with this card's L2 flushed between launches (the in-situ
+        // condition): `in_proj_qkv` 69.6 -> 68.8 us, `in_proj_z` 44.1 -> 43.2,
+        // `out_proj` 49.6 -> 44.2 (-10.9 %), the head shape 393.2 -> 391.7.
+        //
+        // A hint only: the values, their order and every load below are the
+        // shipped ones, so every output word is unchanged.
+        const int ahead = unit + 2 * gemv_lanes_per_row;
+        if (ahead < units) {
+            const void *weight_line = w_row + ahead * 16;
+            const void *scale_line = s_row + ahead / q8_units_per_block;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(weight_line));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
+        }
         const uint4 codes = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         const uint4 xa = *reinterpret_cast<const uint4 *>(x + unit * 16);
         const uint4 xb = *reinterpret_cast<const uint4 *>(x + unit * 16 + 8);
@@ -2818,6 +2840,18 @@ __device__ __forceinline__ RowAccF32x gemv_q8_row_acc_f32x(
     const int units = k / 16;
     float acc = 0.0f;
     for (int unit = slot.chunk_lane; unit < units; unit += gemv_lanes_per_row) {
+        // `gemv_q8_block`'s L2 prefetch: the next iteration's weight line and
+        // block-scale line, two iterations ahead. This family's shapes are the
+        // shortest of the decode GEMVs - `gemv_q8_pair_f32x` runs 20x2 and
+        // 16x2 blocks, `gemv_q8_rows_f32x` 80 - so the stream is latency-bound
+        // on the watt of warps the eight-lane row leaves it.
+        const int ahead = unit + 2 * gemv_lanes_per_row;
+        if (ahead < units) {
+            const void *weight_line = w_row + ahead * 16;
+            const void *scale_line = s_row + ahead / q8_units_per_block;
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(weight_line));
+            asm volatile("prefetch.global.L2 [%0];\n" ::"l"(scale_line));
+        }
         const uint4 codes = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         const float partial = dot_q8_16_f32x(codes, x + unit * 16);
         acc = fmaf(partial, s_row[unit / q8_units_per_block], acc);
