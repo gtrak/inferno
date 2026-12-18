@@ -628,3 +628,42 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   test (4-rank layer split, control vs teacher-forced rounds vs wrong-draft rounds) is the gate.
 - Lane resumed (same context) to close the identity gate at k=1 first; Δ_row not yet a warm
   number. Do not bind the draft module until green.
+
+## 03:10 (12-18) — W6-TAIL3 merged (`fab89d6`+`405a1dc` → merge; main `d9c…`): six launch folds, −108 launches/token (1,143 → 1,035), −0.132 ms/token paired; combined arm **20.716 ms/token = 48.27 t/s**
+
+- Folds (all bit-identical, each with a word-for-word kernel test):
+  1. `gemv_q8_rows` / `gemv_q8_rows_f32x` carry the `.attn` injection (`RowInjection`,
+     `Model.attnInjectionRidesInOutProj`) — `model_inject_bf16` 36 + `model_inject` 12 gone (−48)
+  2. `rope_apply_rotary_pair` — −12
+  3. `model_gather_key_value_bf16` (one selection list) — −12
+  4. `ew_rmsnorm_grouped_pair` (query + key norm) — −12
+  5. `gemv_q8_pair_f32x` writes the value's bf16 copy — −12 (`model_cast_f32_bf16` 13 → 1)
+  6. `indexer_norm_rope_q_append_key` (stages two + three) — −12
+- Validation: audit SKIP=300 1,143 → 1,035 launches (per-commit family diffs −48/−24/−24/−12);
+  paired wall control 1,348.8 ms vs new 1,340.3 ms median-of-medians (21.075 → 20.94 ms/token on
+  the day's drifted box) = **−0.132 ms/token**; digest `0fbd2d6b82aea526` ×2 with 0/248,320 logits
+  differing at every commit; 64-step decode ids identical in 28/28 samples; lane-gate fast passed;
+  `test-gpu-support`/`test-gemm-gemv`/`test-attn-ew` green.
+- Merged into main after W6-EXP (clean merge), rebuilt, and re-gated on the combined tree:
+  **digest `0fbd2d6b82aea526` ×2** (`real_determinism`, 185.6 s) and the clean combined decode
+  arm **median 1,325.831 ms = 20.716 ms/token = 48.27 t/s** (p10 1,323.140 / p90 1,335.297, load
+  2.44→2.22). Campaign: 32.503 → 20.716 ms/token (−36.3 %), 30.77 → 48.27 t/s (+56.9 %).
+- Remaining tail boxed in: `model_gdn_decode_prologue` (36) would race on the conv history ring;
+  `ew_hyper_norm_bf16` (97) cannot move into its consumer without changing the reduction tree; the
+  whole remaining foldable set is ≤0.1 ms/token. Lane's recommendation: do not re-open the launch
+  tail; next spend on a term with real share (`gemv_q8_rows` 6.05 ms or hyper up/down 3.85 ms).
+
+## 03:10 (12-18) — W6-MTP1 (resumed): row-1 divergence root-caused and fixed (`2a47ef6`), decision answered
+
+- Root cause: `gdn.launchDecodeRows` stepped `gate`/`out` (the two bf16 rows) by `value_row` (the
+  f32 stride, ×4) instead of the bf16 row bytes — verify row 1 read a wrong gate and wrote out
+  past the buffer. With the fix, the per-row phase bisect (embed → gdn_conv_in/gate/gate_a/gate_b/
+  conv_out/query/value/beta/decay/core → mixattn → blockout → hyperattn → mixmlp → hyper) shows
+  the 2-row verify matching two unassisted 1-row steps at **every** traced phase on all four
+  ranks, and the recurrent state after the 2-row forward equals the state two unassisted steps
+  leave.
+- Lane asked a decision on the 1-row re-append path (`run_round` after a rejection): answered **(c)**
+  — let `verifySequence` accept 1..=5 rows and use one re-append path `verify(kept)` for any
+  standing length (head_row_argmax at window 1 is the same reduction as the step, so
+  `verify([x])` ≡ `step(x)`); keeps the replay assertion live on every rank and widens the
+  documented verify bound to 1..=k_max+1.
