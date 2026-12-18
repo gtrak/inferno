@@ -698,3 +698,20 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - Open: the ~15 pool slabs/rank reserve when `INFERNO_MTP_K != 0` (accepted as arm default,
   documented); warm Δ_row in a long burst; the marginal row (12.7 ms vs 2.4 projection) is the
   next term. Next lane: bind the draft module and call `engine::mtp::run_round` per round.
+
+## 04:15 (12-18) — wave W7 dispatched (main `69bc7b1`): MTP-2 (draft module + end-to-end rounds), W7-ROW (marginal verify row), W7-Q8 (q8 dense family gap)
+
+- **MTP-2** (slot-20, resumed W6-MTP1 lane `5f52b5d6`): bind the MTP draft module (3,101 tensors
+  across 3 files; 258 slabs/rank TP4+EP4 vs 974 replicated), draft state as its own plan term
+  (KV+indexer at 4,096 / 262,144, carve assert), the draft pass (`tokens == 1`) through
+  `exec.Model`'s kernels, wire `engine::mtp::run_round` into a real decode loop → end-to-end
+  MTP on/off tok/s on prompts A/B, acceptance, C_draft, warm Δ_row.
+- **W7-ROW** (slot-15, `50381661`): audit a 2- and 4-row verify in situ (the 2,409
+  `gemv_nvfp4_f32_split_rows` launches in a 2-row forward), build the rows forms (grouped NVFP4
+  GEMV across rows sharing each expert's weight read; hyper split over all rows; batched q8 rows),
+  target Δ_row ≤ 3–4 ms/marginal row (today 12.7, projection 2.4). Byte-identical per row;
+  `mtp_verify` + digest gates.
+- **W7-Q8** (slot-19, `265d3790`): the `gemv_q8_rows` family — 6.07 ms (29 %) + qsplit/pair/
+  rows_f32x/head = 9.46 ms (45 %) at ~86 % of the 474.3 GB/s ceiling while the head shape hits
+  96.9 %; per-shape breakdown in situ, wave quantization, staging, L2 hints; target ≥ 0.3–0.5
+  ms/token, bit-identical.
