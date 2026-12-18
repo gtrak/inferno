@@ -667,3 +667,34 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   standing length (head_row_argmax at window 1 is the same reduction as the step, so
   `verify([x])` ≡ `step(x)`); keeps the replay assertion live on every rank and widens the
   documented verify bound to 1..=k_max+1.
+
+## 04:05 (12-18) — W6-MTP1 merged (`41bbc88`, commits `708e466`→`f37b643`): the verify path is decode-form and the identity+rollback gate is GREEN
+
+- Row-1 divergence root cause (`2a47ef6`): `gdn.launchDecodeRows` stepped the two bf16 rows
+  (`gate`, `out`) by the f32 row stride (`value_row`, ×4) instead of the bf16 row bytes — row 0
+  matched a step, every later row read a wrong gate and wrote past the buffer. Found by a
+  per-row phase digest bisect; after the fix the 2-row verify matches two unassisted 1-row steps
+  at every traced phase on all four ranks and leaves the same recurrent state.
+- `verifySequence` takes `1..=mtp_rows_max` rows; `run_round` re-appends through `verify` for any
+  standing length (decision (c)); one path, ids uniform on all ranks.
+- The verify's wall was `ew_hyper_mix_bf16` (fused hyper mix, one block per token): 223.5 ms of a
+  two-row verify's 276.9 ms device time — `mixedBf16Ready` was `tokens == 1` while the decode
+  split is the decode *form*. `elementwise.launchHyperMixDecodeRows` runs the split per row:
+  268.4 → **50.2 ms**.
+- Gates (committed tree): k=1 23 rounds / 17 control positions, k=3 13 rounds / 25 positions —
+  ids and `state_digest` equal at every position; k=0 byte identity (`ROW-DIGEST 0fbd2d6b82aea526`
+  ×2, 64 ids identical); `tools/lane-gate.sh` fast.
+- Δ_row (digests off, cold-pool arms, rank 0): 2..5 rows = 50.2 / 64.1 / 76.9 / 89.2 ms,
+  ~12.7 ms per marginal row (vs the 2.4 ms projection); content = the row-batched GEMV launches
+  (2,409 `gemv_nvfp4_f32_split_rows` in a 2-row forward) + per-row launches. Warm Δ_row not yet
+  measured inside a long burst.
+- Merge into main after W6-TAIL3: one conflict in `sharedGateUp` (the `denseF32RowPair`
+  `second_bf16` arg + bool return from W6-TAIL3 vs the MTP1 per-row loop) resolved by hand —
+  the per-row `decodeForm` loop with the new `null` arg / `assert(!narrow)`.
+- Re-gated on the merged tree (`41bbc88`): digest `0fbd2d6b82aea526` ×2; `mtp_verify` with
+  `INFERNO_MTP_K=3` **passed** (50.3 s); clean combined decode arm **median 1,318.850 ms =
+  20.607 ms/token = 48.53 t/s** (p10 1,316.973 / p90 1,321.092, load 0.70→2.44).
+  Campaign: 32.503 → 20.607 ms/token (−36.6 %), 30.77 → 48.53 t/s (+57.7 %).
+- Open: the ~15 pool slabs/rank reserve when `INFERNO_MTP_K != 0` (accepted as arm default,
+  documented); warm Δ_row in a long burst; the marginal row (12.7 ms vs 2.4 projection) is the
+  next term. Next lane: bind the draft module and call `engine::mtp::run_round` per round.
