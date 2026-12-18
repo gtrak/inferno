@@ -678,16 +678,23 @@ impl Config {
 }
 
 /// Masks every value whose key looks like a credential.
+///
+/// A key ending in `tokens` is a count or a list of token ids, never a
+/// credential (`max_tokens`, `prompt_tokens`): redacting those would hide a
+/// real configuration value behind `<redacted>` in `--print-config` and make an
+/// operator look for a secret that is not there. Every actual credential name in
+/// the tree (`api_token`, `auth_token`, `hub_secret`, …) is singular.
 fn redact(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
             for (key, item) in object.iter_mut() {
                 let lowered = key.to_ascii_lowercase();
-                if lowered.contains("token")
+                let looks_like_a_credential = (lowered.contains("token")
+                    && !lowered.ends_with("tokens"))
                     || lowered.contains("secret")
                     || lowered.contains("password")
-                    || lowered.contains("credential")
-                {
+                    || lowered.contains("credential");
+                if looks_like_a_credential {
                     *item = serde_json::Value::String("<redacted>".to_owned());
                 } else {
                     redact(item);
@@ -1109,10 +1116,19 @@ mod tests {
             "model_id": "qwen",
             "api_token": "s3cret",
             "nested": {"hub_secret": "s3cret"},
+            // A token *count* and a list of token ids are configuration values,
+            // not secrets: `--print-config` must print them.
+            "max_tokens": 64,
+            "warmup": {"prompt_tokens": [248045, 8678]},
         });
         redact(&mut value);
         assert_eq!(value["model_id"], "qwen");
         assert_eq!(value["api_token"], "<redacted>");
         assert_eq!(value["nested"]["hub_secret"], "<redacted>");
+        assert_eq!(value["max_tokens"], 64);
+        assert_eq!(
+            value["warmup"]["prompt_tokens"],
+            serde_json::json!([248045, 8678])
+        );
     }
 }
