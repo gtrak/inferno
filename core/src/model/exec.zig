@@ -4270,24 +4270,39 @@ pub const Model = struct {
         } else {
             assert(self.probe == null);
         }
+        // `attnInjectionRidesInOutProj` is the one predicate on both sides: the
+        // block's `out_proj` GEMV writes the residual injection when it holds,
+        // and the injection launch below is skipped.
+        const attn_injection = self.attnInjectionRidesInOutProj(
+            index,
+            tokens,
+            recurrent_form,
+        );
         switch (layer_plan.kind) {
             .linear_attention => try self.gdnBlock(
                 index,
                 tokens,
                 recurrent_form,
                 self.mixedBf16Ready(tokens),
+                attn_injection,
             ),
             .indexed_attention => try self.attentionBlock(
                 index,
                 tokens,
                 past,
                 self.mixedBf16Ready(tokens),
+                attn_injection,
             ),
         }
         // The `.attn` injection, which also leaves the block's output in f32
         // `stream_out` when the block wrote bf16 (`model_inject_bf16`), so the
         // capture below reads it here rather than before the launch.
-        try self.inject(index, .attn, tokens, null);
+        if (attn_injection == null) {
+            try self.inject(index, .attn, tokens, null);
+        } else {
+            assert(attn_injection.?.hidden == self.config.hidden_size);
+            assert(self.weights == .loaded);
+        }
         if (self.probe) |probe| {
             try self.capture(
                 &self.state.stream_out,
@@ -4920,6 +4935,74 @@ pub const Model = struct {
         return switch (self.weights) {
             .loaded => true,
             .fixture => false,
+        };
+    }
+
+    /// The `.attn` residual injection the block's `out_proj` GEMV writes, or
+    /// null when the walk owes `model_inject` after the block.
+    ///
+    /// One predicate for the two places that must agree: the block's out
+    /// projection, which hands this record to the row-batched int8 GEMV's
+    /// tail, and `forwardLayer`, which then launches no `.attn` injection. The
+    /// tail lives in the thread that already holds the row's product word, so
+    /// it costs no launch and no second read of the block's output.
+    ///
+    /// It holds for the loaded model's **decode step** only, where the shape is
+    /// the one the tail addresses: one token through a whole-`hidden` row at
+    /// offset 0, an int8 weight, and the row-batched kernel (tokens below a
+    /// tile, no tensor-core or fold-free tile selected). Anything else - a
+    /// prefill, a split `out_proj`, a BF16 or E4M3 weight, a phase harness that
+    /// runs the block and `runLoadedInject` as two steps - keeps the launch.
+    fn attnInjectionRidesInOutProj(
+        self: *Model,
+        index: u32,
+        tokens: u32,
+        recurrent_form: bool,
+    ) ?gemv.RowInjection {
+        assert(index < self.plan.layer_count);
+        const loaded = switch (self.weights) {
+            .loaded => |source| source,
+            .fixture => return null,
+        };
+        if (!recurrent_form) return null;
+        if (tokens != 1) return null;
+        // One token is below both selection thresholds the int8 family has, so
+        // the row-batched kernel is the one the projection picks: a token tile
+        // (`tile_tokens`) and either tensor-core tile (`q8_mma_tokens`) are
+        // multi-token forms and their own switches cannot reach this shape.
+        assert(tokens < gemv.tile_tokens);
+        assert(tokens < gemv.q8_mma_tokens);
+        assert(!dense_int8.foldfreeEnabled());
+        const hidden = self.config.hidden_size;
+        const layer = loaded.layer(index) orelse return null;
+        const out = layer.findTensor(.out_proj) orelse return null;
+        if (out.first_row != 0 or out.matrix.rows() != hidden) return null;
+        switch (out.matrix) {
+            .q8 => {},
+            .bf16, .fp8 => return null,
+        }
+        if (self.cluster) |cluster| {
+            if (cluster.dense_rows < hidden) return null;
+        } else {
+            assert(self.cluster == null);
+        }
+        const kind = self.plan.layer(index).kind;
+        if (kind != .linear_attention and kind != .indexed_attention) {
+            return null;
+        }
+        assert(self.state.injection.bytes >= @as(u64, self.config.hc_count) * 4);
+        return .{
+            .weights = self.state.injection.pointer,
+            .residual = self.state.hyper.pointer,
+            // A Gated DeltaNet writes its `out_proj` into the bf16 staging row
+            // and needs the f32 widen the injection used to write beside it;
+            // the indexed attention's `o_proj` destination is the f32 row.
+            .block_f32 = if (kind == .linear_attention)
+                self.state.stream_out.pointer
+            else
+                0,
+            .streams = self.config.hc_count,
+            .hidden = hidden,
         };
     }
 
@@ -5728,7 +5811,9 @@ pub const Model = struct {
         try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
 
         var timer = try std.time.Timer.start();
-        try self.gdnBlock(index, tokens, false, false);
+        // The phase harness runs the block and `runLoadedInject` as two steps,
+        // so the block's `out_proj` carries no injection tail here.
+        try self.gdnBlock(index, tokens, false, false, null);
         stats.tokens = tokens;
         stats.rows = out_weight.matrix.rows();
         stats.first_row = out_weight.first_row;
@@ -5793,7 +5878,9 @@ pub const Model = struct {
         );
         try self.state.uploadF32(&self.state.stream_in.raw, self.embed_host[0..values]);
         try self.uploadPositions(tokens, 0);
-        try self.attentionBlock(index, tokens, 0, false);
+        // The phase harness runs the block and `runLoadedInject` as two steps,
+        // so the block's `out_proj` carries no injection tail here.
+        try self.attentionBlock(index, tokens, 0, false, null);
         if (guards.enabled()) {
             try self.state.verifyGuards();
         } else {
@@ -10126,6 +10213,7 @@ pub const Model = struct {
             tokens,
             row_stride,
             first,
+            null,
         );
     }
 
@@ -10458,6 +10546,7 @@ pub const Model = struct {
         tokens: u32,
         row_stride: u32,
         first: u32,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(tokens > 0);
         assert(row_stride >= first + shape.n);
@@ -10467,6 +10556,7 @@ pub const Model = struct {
             shape.k % gemv.q8_mma_stage_k == 0 and
             self.q8PlaneFits(shape, tokens))
         {
+            assert(inject_record == null);
             try self.launchQ8F32xStaged(
                 x,
                 codes,
@@ -10496,6 +10586,7 @@ pub const Model = struct {
             shape.n % gemv.q8_mma_rows == 0 and
             shape.k % gemv.q8_mma_stage_k == 0)
         {
+            assert(inject_record == null);
             try gemv.launchGemvQ8RowsMmaF32x(
                 &self.gemv_kernels,
                 &self.ple.stream,
@@ -10513,6 +10604,7 @@ pub const Model = struct {
             return;
         }
         if (tokens >= gemv.tile_tokens) {
+            assert(inject_record == null);
             try gemv.launchGemvQ8RowsTiledF32x(
                 &self.gemv_kernels,
                 &self.ple.stream,
@@ -10542,6 +10634,7 @@ pub const Model = struct {
                 first,
                 shape,
                 tokens,
+                inject_record,
             );
         }
     }
@@ -11103,10 +11196,13 @@ pub const Model = struct {
         tokens: u32,
         past: u32,
         stream_bf16_current: bool,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         self.cost_family.setPhase(.qsa_projections);
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
+        // The fixture's blocks are f32 matmuls and never carry the tail.
+        if (self.weights == .fixture) assert(inject_record == null);
 
         switch (self.weights) {
             .fixture => try self.attentionBlockFixture(index, tokens, past),
@@ -11118,6 +11214,7 @@ pub const Model = struct {
                     tokens,
                     past,
                     stream_bf16_current,
+                    inject_record,
                 );
             },
         }
@@ -11135,6 +11232,7 @@ pub const Model = struct {
         tokens: u32,
         past: u32,
         stream_bf16_current: bool,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
@@ -11275,7 +11373,7 @@ pub const Model = struct {
         self.cost_family.setPhase(.qsa_attention);
         try self.attend(tokens, past, cache);
         self.cost_family.setPhase(.qsa_projections);
-        try self.attentionOutputLoaded(tokens, out_weight);
+        try self.attentionOutputLoaded(tokens, out_weight, inject_record);
         const lap = timer.lap();
         self.timings.attention_ns += lap;
         if (self.cost.enabled) self.cost.attention_ns[layer.index] += lap;
@@ -11435,6 +11533,7 @@ pub const Model = struct {
                 query,
                 width,
                 first,
+                null,
             );
             try self.projectBlock(
                 &self.state.stream_in.raw,
@@ -11443,6 +11542,7 @@ pub const Model = struct {
                 gate,
                 width,
                 first,
+                null,
             );
         }
     }
@@ -11503,6 +11603,7 @@ pub const Model = struct {
             destination,
             row_width,
             first_row,
+            null,
         );
     }
 
@@ -11524,6 +11625,7 @@ pub const Model = struct {
         destination: *const cuda_context.DeviceBuffer,
         row_width: u32,
         first_row: u32,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(x.pointer != 0);
         assert(block.rows > 0);
@@ -11532,6 +11634,9 @@ pub const Model = struct {
         assert(row_width >= first_row + block.rows);
         assert(destination.bytes >= @as(u64, tokens) * row_width * 4);
         assert(x.bytes >= @as(u64, tokens) * block.cols * 4);
+        // Only the int8 row-batched kernel carries the residual-injection tail;
+        // every other family answers null or refuses rather than dropping it.
+        if (block.kind != .q8) assert(inject_record == null);
 
         switch (block.kind) {
             .bf16 => try self.ple.projectRows(.{
@@ -11570,6 +11675,7 @@ pub const Model = struct {
                     tokens,
                     row_width,
                     first_row,
+                    inject_record,
                 );
             },
         }
@@ -11581,9 +11687,16 @@ pub const Model = struct {
         self: *Model,
         tokens: u32,
         out: LoadedTensor,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(tokens > 0);
         assert(out.kind == .out_proj);
+        // The tail addresses the whole `hidden` row this projection writes,
+        // which is the layout a record is built for (`attnInjectionRidesInOutProj`).
+        if (inject_record) |record| {
+            assert(out.first_row == 0);
+            assert(out.matrix.rows() == record.hidden);
+        }
 
         const config = &self.config;
         const width: u32 = config.num_attention_heads * config.head_dim;
@@ -11611,7 +11724,8 @@ pub const Model = struct {
         );
         assert(self.state.attn_gated.bytes >= @as(u64, elements) * 4);
         // One launch for this rank's `o_proj` rows over every token, into the
-        // residual row's `first_row` offset.
+        // residual row's `first_row` offset; a decode step's whole-stream
+        // launch carries the `.attn` residual injection as its tail.
         try self.projectBlock(
             &self.state.attn_gated,
             out.matrix.block(0, rows),
@@ -11619,6 +11733,7 @@ pub const Model = struct {
             &self.state.stream_out,
             hidden,
             out.first_row,
+            inject_record,
         );
     }
 
@@ -12764,10 +12879,13 @@ pub const Model = struct {
         tokens: u32,
         recurrent_form: bool,
         stream_bf16_current: bool,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(index < self.plan.layer_count);
         assert(tokens > 0);
         self.cost_family.setPhase(.gdn);
+        // The fixture's blocks are f32 matmuls and never carry the tail.
+        if (self.weights == .fixture) assert(inject_record == null);
 
         switch (self.weights) {
             .fixture => try self.gdnBlockFixture(index, tokens, recurrent_form),
@@ -12779,6 +12897,7 @@ pub const Model = struct {
                     tokens,
                     recurrent_form,
                     stream_bf16_current,
+                    inject_record,
                 );
             },
         }
@@ -12802,10 +12921,15 @@ pub const Model = struct {
         tokens: u32,
         recurrent_form: bool,
         stream_bf16_current: bool,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(tokens > 0);
         assert(tokens <= self.state.tokens_max);
         assert(layer.index < self.plan.layer_count);
+        // The injection tail writes the whole `hidden` row into the residual,
+        // which is what `mixerBlockOutputIsBf16` means for the destination this
+        // block's `out_proj` writes.
+        if (inject_record != null) assert(self.mixerBlockOutputIsBf16(layer.index));
 
         var timer = try std.time.Timer.start();
         const config = &self.config;
@@ -13051,6 +13175,7 @@ pub const Model = struct {
             &self.state.gdn_stage_bf16,
             hidden,
             tokens,
+            inject_record,
         );
         const block_is_bf16 = self.mixerBlockOutputIsBf16(layer.index);
         if (!block_is_bf16) {
@@ -13125,6 +13250,7 @@ pub const Model = struct {
             destination,
             row_width,
             tokens,
+            null,
         );
     }
 
@@ -13143,12 +13269,15 @@ pub const Model = struct {
         destination: *const cuda_context.DeviceBuffer,
         row_width: u32,
         tokens: u32,
+        inject_record: ?gemv.RowInjection,
     ) !void {
         assert(tokens > 0);
         assert(row_width >= weight.rows());
         assert(x.bytes >= @as(u64, tokens) * weight.cols() * bf16_bytes);
         assert(destination.bytes >= @as(u64, tokens) * row_width * bf16_bytes);
         weight.check();
+        // Only the int8 row-batched kernel carries the residual-injection tail.
+        if (weight != .q8) assert(inject_record == null);
 
         switch (weight) {
             .bf16 => |matrix| try launchBf16Rows(
@@ -13236,6 +13365,7 @@ pub const Model = struct {
                     shape.k % gemv.q8_mma_stage_k == 0 and
                     self.q8PlaneFits(shape, tokens))
                 {
+                    assert(inject_record == null);
                     try self.launchQ8Bf16Staged(
                         x,
                         &matrix.codes,
@@ -13260,6 +13390,7 @@ pub const Model = struct {
                     shape.k % gemv.q8_mma_stage_k == 0)
                 {
                     assert(tokens >= gemv.q8_mma_tokens);
+                    assert(inject_record == null);
                     try gemv.launchGemvQ8RowsMma(
                         &self.gemv_kernels,
                         &self.ple.stream,
@@ -13275,6 +13406,7 @@ pub const Model = struct {
                     );
                 } else if (tokens >= gemv.tile_tokens) {
                     assert(tokens >= gemv.tile_tokens);
+                    assert(inject_record == null);
                     try gemv.launchGemvQ8RowsTiled(
                         &self.gemv_kernels,
                         &self.ple.stream,
@@ -13302,6 +13434,7 @@ pub const Model = struct {
                         row_width,
                         shape,
                         tokens,
+                        inject_record,
                     );
                 }
             },
