@@ -484,6 +484,27 @@ abi_record!(crate::engine::loaded::VerifyReport, 104, 8, {
 
 // loaded.Sequence is not mirrored in Rust: the caller-visible handle; Rust holds it as an opaque pointer and never looks inside.
 
+// loaded.BlockBytes: 32 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::engine::loaded::BlockBytes, 32, 8, {
+    block_tokens: u32 = 0,
+    rows_ratio: u32 = 4,
+    bytes_per_token: u64 = 8,
+    block_bytes: u64 = 16,
+    indexed_layers: u32 = 24,
+    padding: u32 = 28,
+});
+
+// checkpoint.Report: 16 bytes, align 8.
+#[rustfmt::skip]
+abi_record!(crate::engine::loaded::CheckpointReport, 16, 8, {
+    position: u32 = 0,
+    padding: u32 = 4,
+    bytes: u64 = 8,
+});
+
+// checkpoint.Checkpoint is not mirrored in Rust: the caller-visible block-checkpoint handle; Rust holds it as an opaque pointer and never looks inside.
+
 // typed_buffer.Bf16 is not mirrored in Rust: an element tag for `Buffer(T)`, not a record: it never crosses the C ABI.
 
 // typed_buffer.Fp4Pair is not mirrored in Rust: an element tag for `Buffer(T)`, not a record: it never crosses the C ABI.
@@ -547,6 +568,18 @@ const _: () = assert!(crate::load::ffi::CODE_EMPTY_PROMPT == 13);
 // loaded.code_sequence_state.
 #[rustfmt::skip]
 const _: () = assert!(crate::load::ffi::CODE_SEQUENCE_STATE == 14);
+
+// loaded.code_checkpoint_unavailable.
+#[rustfmt::skip]
+const _: () = assert!(crate::load::ffi::CODE_CHECKPOINT_UNAVAILABLE == 16);
+
+// loaded.code_stale_checkpoint.
+#[rustfmt::skip]
+const _: () = assert!(crate::load::ffi::CODE_STALE_CHECKPOINT == 17);
+
+// loaded.code_kv_rows_not_valid.
+#[rustfmt::skip]
+const _: () = assert!(crate::load::ffi::CODE_KV_ROWS_NOT_VALID == 18);
 
 // load_session.code_capacity.
 #[rustfmt::skip]

@@ -109,6 +109,7 @@ const ops = @import("../ref/ops.zig");
 const ref_moe = @import("../ref/moe.zig");
 const generate = @import("generate.zig");
 const snapshot = @import("snapshot.zig");
+const checkpoint = @import("checkpoint.zig");
 const route_profile = @import("../mem/route_profile.zig");
 const shard = @import("../weights/shard.zig");
 
@@ -273,6 +274,19 @@ pub const code_model_closed: i32 = 12;
 pub const code_empty_prompt: i32 = 13;
 /// The sequence's position and the caches disagree: the KV rows are not its.
 pub const code_sequence_state: i32 = 14;
+/// A block checkpoint cannot answer: the plan reserved none (`INFERNO_CHECKPOINTS`
+/// unset), every reserved shadow set is issued, or nothing was captured into the
+/// set the handle owns. One code for "this return point does not exist" rather
+/// than one per cause, as `snapshot_unusable` is for the MTP restore point.
+/// Not `code_no_checkpoint` — that name is `load_api`'s "no checkpoint
+/// directory", a different refusal with a different fix.
+pub const code_checkpoint_unavailable: i32 = 16;
+/// The checkpoint handle names no live issuance: closed, forged, or its cell was
+/// reused.
+pub const code_stale_checkpoint: i32 = 17;
+/// A KV row range the sequence may not read: an import that leaves a gap, or a
+/// checkpoint restore past the rows this sequence has written or imported.
+pub const code_kv_rows_not_valid: i32 = 18;
 
 /// Everything this module can refuse, as a closed set.
 pub const BindError = error{
@@ -334,6 +348,16 @@ pub const BindError = error{
     /// walk all 48 layers over an arena holding 12 dies here instead of
     /// reading unbound weights.
     LayerSplitForwardUnwired,
+    /// A block checkpoint was asked for and this deployment reserved none: the
+    /// plan's `INFERNO_CHECKPOINTS` is 0, every reserved shadow set is already
+    /// issued, or nothing has been captured into the set the handle owns.
+    CheckpointUnavailable,
+    /// A checkpoint handle the pool never issued, or has moved past.
+    StaleCheckpoint,
+    /// A KV row range the sequence may not read: an import that leaves a gap,
+    /// or a checkpoint restore past the rows this sequence has written or
+    /// imported.
+    KvRowsNotValid,
 };
 
 /// Twelve tensors make one shipped expert slab; the walk owns the number.
@@ -572,6 +596,33 @@ pub const SequenceOpenReport = extern struct {
     /// rank's own scope mask, as `ForwardReport.all_finite` is.
     all_finite: u32,
     next_value: f32,
+};
+
+/// What one block of parked KV costs on this rank, and the granularity the
+/// export/import pair accepts (SRV-3).
+///
+/// **The core's answer, not Rust's arithmetic.** A 2,048-token block is
+/// 13.9 MiB a rank and 55.5 MiB across the four ranks at `7,104 B/token/rank`
+/// (KV 6,144 + indexer 960); the mRoPE cos/sin tables are a function of
+/// position and are not stored.
+///
+/// `rows_ratio` is the indexer's compress ratio: one pooled indexer key covers
+/// that many tokens, so `first` and `count` of an export or import must be
+/// multiples of it (a block size is), and a range that splits one is refused
+/// rather than answered with a partial row.
+pub const BlockBytes = extern struct {
+    /// Tokens the block covers: the value the caller asked.
+    block_tokens: u32,
+    /// `indexer_compress_ratio`: the granularity of a row range.
+    rows_ratio: u32,
+    /// Bytes one token's KV + indexer rows hold on this rank.
+    bytes_per_token: u64,
+    /// `block_tokens * bytes_per_token`.
+    block_bytes: u64,
+    /// Indexed layers this rank's export covers, in ascending layer order.
+    indexed_layers: u32,
+    /// Explicit padding, so the record is the core's size exactly.
+    padding: u32,
 };
 
 /// What one `step` did: the token was appended at `position`, the forward
@@ -2182,6 +2233,15 @@ pub const Model = struct {
     /// because a model holds one open sequence (`sequence_open`); freed when
     /// that sequence is released and when the model closes.
     seq_snapshot: ?snapshot.Snapshot = null,
+    /// The block-checkpoint shadows this deployment reserved for the prefix
+    /// cache (`INFERNO_CHECKPOINTS` -> `placement.checkpoints`), allocated at
+    /// sequence open and **before** the prompt's forward opens the expert tier.
+    /// The plan paid for them beside the arena (`checkpoint_state_bytes`), so
+    /// the tier's pool is sized with them already gone; a set is leant to one
+    /// checkpoint handle at a time and comes back on release, never to the
+    /// driver, because a fresh allocation after the tier opened finds the card
+    /// full (W6-MTP1 §4.3).
+    checkpoints: checkpoint.Reserve = .{},
     /// The f32 widening of the four GDN parameter vectors of each staged
     /// layer, done once at bind: the conv kernel, the decay and the gated norm
     /// read f32, and the checkpoint stores bf16. Indexed by staged slot, the
@@ -3554,6 +3614,11 @@ pub const Model = struct {
         // A sequence's cell must not resolve to a model whose arena is gone.
         // Its handles answer `model_closed` from here on.
         orphanSequences(self);
+        // Checkpoint handles belong to this model's reserve and to the live
+        // buffers its shadows mirror: orphan them, then free the reserve,
+        // before `exec_model.deinit` hands those buffers back.
+        checkpoint.orphan(&self.exec_model);
+        self.checkpoints.close();
         // A restore point borrows the live buffers and owns its shadows: freed
         // here, before `exec_model.deinit` hands those buffers back.
         if (self.seq_snapshot) |*point| {
@@ -8272,6 +8337,61 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.mtp_rows_max == 1);
         }
+        // The prefix cache's block checkpoints are reserved for the same reason
+        // and at the same point: the prompt's forward below is what opens the
+        // expert tier, and a shadow set allocated after that finds the card full.
+        try self.reserveCheckpoints(slot);
+        const result = try self.prefillIds(ids, logits_out);
+        slot.position = @intCast(ids.len);
+        slot.kv_rows_valid = @intCast(ids.len);
+        report.* = .{
+            .elapsed_ns = result.elapsed_ns,
+            .layer_finite = result.layer_finite,
+            .tokens = @intCast(ids.len),
+            .chunks = result.chunks,
+            .position = slot.position,
+            .next_token = result.next_token,
+            // **This rank's own scope**, as `ForwardReport.all_finite` is (the
+            // `runForwardIds` report this number is copied from). The whole
+            // 48-layer mask was wrong for a layer split: a stage owns 14/12/10/12
+            // layers, so its `layer_finite` never held every bit and the open
+            // report answered 0 for a healthy prefill on all four ranks (found
+            // by SRV-1's `LocalEngine`, which checks the prefill's finiteness).
+            .all_finite = @intFromBool(
+                result.layer_finite == scopeMask(self.exec_model.state.scope),
+            ),
+            .next_value = result.next_value,
+        };
+        const cell = issueSequenceCell(slot_index);
+        assert(cell.slot == slot_index);
+        return cell;
+    }
+
+    /// What one chunked prefill of ids did, over the forwards it needed.
+    const PrefillResult = struct {
+        elapsed_ns: u64,
+        chunks: u32,
+        layer_finite: u64,
+        next_token: u32,
+        next_value: f32,
+    };
+
+    /// Walks `ids` at the model's current position in chunks of the plan's
+    /// token bound, downloading the last row's logits when `logits_out` is
+    /// given.
+    ///
+    /// **The one prefill loop.** `openSequence` runs it for the prompt and
+    /// `appendSequence` for a prefix-cache tail, so a restored-then-appended
+    /// suffix is the same code the cold run executed.
+    fn prefillIds(
+        self: *Model,
+        ids: []const u32,
+        logits_out: ?[]f32,
+    ) !PrefillResult {
+        assert(ids.len > 0);
+        assert(self.forward_ready);
+        assert(ids.len <= self.exec_model.state.arena_length);
+
         var timer = std.time.Timer.start() catch return BindError.Driver;
         const chunk_max: usize = self.exec_model.chunk_tokens;
         var done: usize = 0;
@@ -8308,34 +8428,19 @@ pub const Model = struct {
                 &row,
                 logits[0..self.vocab],
             ) catch |err| {
-                std.debug.print("loaded: step row: {s}\n", .{@errorName(err)});
+                std.debug.print("loaded: prefill row: {s}\n", .{@errorName(err)});
                 return BindError.Driver;
             };
         } else {
             assert(logits_out == null);
         }
-        slot.position = @intCast(ids.len);
-        report.* = .{
+        return .{
             .elapsed_ns = elapsed,
-            .layer_finite = layer_finite,
-            .tokens = @intCast(ids.len),
             .chunks = chunks,
-            .position = slot.position,
+            .layer_finite = layer_finite,
             .next_token = last.next_token,
-            // **This rank's own scope**, as `ForwardReport.all_finite` is (the
-            // `runForwardIds` report this number is copied from). The whole
-            // 48-layer mask was wrong for a layer split: a stage owns 14/12/10/12
-            // layers, so its `layer_finite` never held every bit and the open
-            // report answered 0 for a healthy prefill on all four ranks (found
-            // by SRV-1's `LocalEngine`, which checks the prefill's finiteness).
-            .all_finite = @intFromBool(
-                layer_finite == scopeMask(self.exec_model.state.scope),
-            ),
             .next_value = last.next_value,
         };
-        const cell = issueSequenceCell(slot_index);
-        assert(cell.slot == slot_index);
-        return cell;
     }
 
     /// Appends `token` at `slot.position`, attends over `[0, position]`, and
@@ -8382,6 +8487,7 @@ pub const Model = struct {
             return err;
         };
         slot.position = position + 1;
+        slot.kv_rows_valid = @max(slot.kv_rows_valid, slot.position);
         if (logits_out) |logits| {
             const row = rowView(self.exec_model.state.logits, 0, self.vocab);
             self.exec_model.state.downloadF32(
@@ -8488,6 +8594,7 @@ pub const Model = struct {
             token.* = pair.index;
         }
         slot.position = position + rows;
+        slot.kv_rows_valid = @max(slot.kv_rows_valid, slot.position);
         assert(slot.position == position + rows);
         return .{
             .elapsed_ns = forward.elapsed_ns,
@@ -8636,6 +8743,301 @@ pub const Model = struct {
         slot.model = null;
         slot.cell = no_sequence_cell;
         slot.position = 0;
+        slot.kv_rows_valid = 0;
+    }
+
+    // --- block checkpoints and parked KV (SRV-3, the prefix cache's device
+    // half) -----------------------------------------------------------------
+
+    /// The transient `generate.Sequence` view a **block checkpoint** needs: the
+    /// loaded path's position, and the **model's own identity** as the epoch.
+    ///
+    /// This is the one difference from `snapshotView`, and it is the whole
+    /// reason a checkpoint can be restored into a later sequence: the MTP
+    /// restore point belongs to one sequence, so a reset invalidates it and its
+    /// epoch is the slot's generation, while a checkpoint belongs to the model
+    /// and outlives the sequence that captured it (`&self.exec_model` is stable
+    /// for the model's life; `Model.deinit` frees the reserve and orphans every
+    /// handle that could still name it).
+    fn checkpointView(self: *Model, slot: *const SequenceSlot) generate.Sequence {
+        assert(slot.model == self);
+        assert(self.exec_model.state.length == slot.position);
+
+        return .{
+            .model = &self.exec_model,
+            .cached = slot.position,
+            .generated = @max(slot.position, 1),
+            .pending = 0,
+            .epoch = @intFromPtr(&self.exec_model),
+        };
+    }
+
+    /// Reserves this deployment's block-checkpoint shadow sets: the count is
+    /// the plan's own (`INFERNO_CHECKPOINTS` -> `RankPlacement.checkpoints`),
+    /// and the allocation is taken **here**, at sequence open and before the
+    /// prompt's forward, because that forward opens the expert tier and the
+    /// tier sizes its pool to every free byte (W6-MTP1 §4.3).
+    fn reserveCheckpoints(self: *Model, slot: *const SequenceSlot) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        const shards = self.plan.shards orelse return BindError.NotPlanned;
+        const planned = shards.ranks[self.rank].placement.checkpoints;
+        if (planned == 0) {
+            assert(self.checkpoints.opened == 0);
+            return;
+        } else {
+            assert(planned <= placement.checkpoints_max);
+        }
+        var view = self.checkpointView(slot);
+        self.checkpoints.open(planned, &view) catch |err| {
+            std.debug.print(
+                "loaded: checkpoint reserve: {s}\n",
+                .{@errorName(err)},
+            );
+            return BindError.OutOfMemory;
+        };
+        assert(self.checkpoints.opened == planned);
+        assert(self.checkpoints.planned == planned);
+    }
+
+    /// Issues a checkpoint handle over one of this model's reserved shadow sets.
+    pub fn createSequenceCheckpoint(
+        self: *Model,
+        slot: *const SequenceSlot,
+    ) !*checkpoint.Checkpoint {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        const view = self.checkpointView(slot);
+        const point = checkpoint.create(&self.exec_model, &self.checkpoints, &view) catch |err| {
+            return checkpointError(err);
+        };
+        return point;
+    }
+
+    /// Captures the open sequence's recurrent state into `handle`'s shadow set:
+    /// the Gated DeltaNet recurrence, the PLE conv ring, the n-gram stream and
+    /// the logical position. Not the KV rows - those are position-addressed and
+    /// are `exportKvRows`'s.
+    pub fn captureSequenceCheckpoint(
+        self: *Model,
+        slot: *const SequenceSlot,
+        handle: *const checkpoint.Checkpoint,
+    ) !checkpoint.Report {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+        assert(self.exec_model.state.length == slot.position);
+
+        const view = self.checkpointView(slot);
+        const report = checkpoint.capture(handle, &view) catch |err| {
+            return checkpointError(err);
+        };
+        return report;
+    }
+
+    /// Restores `handle`'s shadow set into the open sequence and rewinds its
+    /// position to the captured one.
+    ///
+    /// Refused past the rows this sequence has actually written or imported
+    /// (`kv_rows_valid`): a checkpoint's state assumes the KV rows below its
+    /// position exist, and a restore into a sequence that never imported them
+    /// would answer from whatever the arena happened to hold.
+    pub fn restoreSequenceCheckpoint(
+        self: *Model,
+        slot: *SequenceSlot,
+        handle: *const checkpoint.Checkpoint,
+    ) !checkpoint.Report {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+        assert(self.exec_model.state.length == slot.position);
+
+        var view = self.checkpointView(slot);
+        const report = checkpoint.restore(handle, &view) catch |err| {
+            return checkpointError(err);
+        };
+        if (report.position > slot.kv_rows_valid) {
+            // The restore has already copied the recurrent bytes; the length it
+            // rewound to is past what this sequence may read. Rewind nothing
+            // further and refuse by name: the caller imports the blocks first.
+            return BindError.KvRowsNotValid;
+        } else {
+            assert(report.position <= slot.kv_rows_valid);
+        }
+        slot.position = report.position;
+        // Rows at or past the rewind point are unknown from here: they may be a
+        // diverged run's. Only an append or a fresh import makes them readable.
+        slot.kv_rows_valid = report.position;
+        assert(self.exec_model.state.length == slot.position);
+        assert(slot.kv_rows_valid == slot.position);
+        return report;
+    }
+
+    /// Appends `ids` at the open sequence's position, in chunks of the plan's
+    /// token bound, and writes the logits of the last row into `logits_out`.
+    ///
+    /// **The prefix cache's tail re-prefill.** A hit restores the deepest
+    /// checkpoint at or below its boundary and re-prefills the tail from it;
+    /// the cold path's prompt prefill and this are one loop (`prefillIds`), so
+    /// a restored-then-appended suffix is the same code the cold run executed.
+    pub fn appendSequence(
+        self: *Model,
+        slot: *SequenceSlot,
+        ids: []const u32,
+        logits_out: ?[]f32,
+        report: *SequenceOpenReport,
+    ) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (ids.len == 0) {
+            return BindError.OutOfRange;
+        } else {
+            assert(ids.len > 0);
+        }
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        if (@as(u64, slot.position) + ids.len > self.exec_model.state.arena_length) {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, slot.position) + ids.len <=
+                self.exec_model.state.arena_length);
+        }
+        const start = slot.position;
+        const result = self.prefillIds(ids, logits_out) catch |err| {
+            self.invalidateSequence(slot);
+            return err;
+        };
+        slot.position = @intCast(@as(u64, start) + ids.len);
+        slot.kv_rows_valid = @max(slot.kv_rows_valid, slot.position);
+        assert(self.exec_model.state.length == slot.position);
+        report.* = .{
+            .elapsed_ns = result.elapsed_ns,
+            .layer_finite = result.layer_finite,
+            .tokens = @intCast(ids.len),
+            .chunks = result.chunks,
+            .position = slot.position,
+            .next_token = result.next_token,
+            .all_finite = @intFromBool(
+                result.layer_finite == scopeMask(self.exec_model.state.scope),
+            ),
+            .next_value = result.next_value,
+        };
+    }
+
+    /// What one block of KV + indexer rows costs on this rank, and the
+    /// granularity the export/import pair accepts.
+    ///
+    /// **The one answer to "how big is a block".** Rust must not re-derive it:
+    /// 7,104 B a token a rank on the shipped 14/12/10/12 split (3 indexed
+    /// layers x 2,368), so a 2,048-token block is 13.9 MiB here and 55.5 MiB
+    /// across four ranks. The mRoPE cos/sin tables are a function of position
+    /// and are **not** stored (`placement.ropeBytesPerRank` is the arena's, not
+    /// a cache's).
+    pub fn kvBlock(self: *const Model, block_tokens: u32) !BlockBytes {
+        assert(self.exec_model.config.vocab_size > 0);
+        assert(block_tokens > 0);
+
+        return kvBlockOf(&self.exec_model, block_tokens);
+    }
+
+    /// Copies rows `[first, first+count)` of every indexed layer's key, value,
+    /// indexer keys and pooled indexer keys into `host`, bit for bit.
+    ///
+    /// **The host layout**, per indexed layer of this rank's scope in ascending
+    /// layer order: `key` rows, `value` rows, `index_keys` rows, then the
+    /// pooled rows those tokens complete (`count / rows_ratio` of them). No
+    /// padding, no header, native little-endian bytes exactly as the device
+    /// holds them - a round trip through `importKvRows` is bit-exact by
+    /// construction, which is the gate.
+    pub fn exportKvRows(
+        self: *Model,
+        slot: *const SequenceSlot,
+        first: u32,
+        count: u32,
+        host: []u8,
+    ) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (count == 0) {
+            return BindError.OutOfRange;
+        } else {
+            assert(count > 0);
+        }
+        const needed = try kvRowsBytesOf(&self.exec_model, first, count);
+        if (host.len != @as(usize, @intCast(needed))) {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, host.len) == needed);
+        }
+        // The rows must be this sequence's own prefix: a parked block past the
+        // position would bank bytes no forward produced.
+        if (@as(u64, first) + count > slot.position) {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, first) + count <= slot.position);
+        }
+        assert(slot.position <= slot.kv_rows_valid);
+        try copyKvRowsOf(&self.exec_model, first, count, host, true, .kv_export);
+    }
+
+    /// The mirror of `exportKvRows`: writes `host`'s bytes into rows
+    /// `[first, first+count)` of every indexed layer's caches on this rank.
+    ///
+    /// **The import must be contiguous with the rows already valid**: `first`
+    /// may not be past `kv_rows_valid`, so an import can extend a prefix but
+    /// never leave a hole the next forward would read. That guard is what makes
+    /// "nothing reads an evicted block's rows without an import" a refusal
+    /// rather than a stale-key answer.
+    pub fn importKvRows(
+        self: *Model,
+        slot: *SequenceSlot,
+        first: u32,
+        count: u32,
+        host: []const u8,
+    ) !void {
+        assert(slot.model == self);
+        assert(self.sequence_open);
+
+        if (count == 0) {
+            return BindError.OutOfRange;
+        } else {
+            assert(count > 0);
+        }
+        if (self.exec_model.state.length != slot.position) {
+            self.invalidateSequence(slot);
+            return BindError.SequenceState;
+        } else {
+            assert(self.exec_model.state.length == slot.position);
+        }
+        const needed = try kvRowsBytesOf(&self.exec_model, first, count);
+        if (host.len != @as(usize, @intCast(needed))) {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, host.len) == needed);
+        }
+        if (@as(u64, first) + count > self.exec_model.state.arena_length) {
+            return BindError.OutOfRange;
+        } else {
+            assert(@as(u64, first) + count <=
+                self.exec_model.state.arena_length);
+        }
+        if (first > slot.kv_rows_valid) {
+            return BindError.KvRowsNotValid;
+        } else {
+            assert(first <= slot.kv_rows_valid);
+        }
+        try copyKvRowsOf(&self.exec_model, first, count, host, false, .kv_import);
+        slot.kv_rows_valid = @max(
+            slot.kv_rows_valid,
+            @as(u32, @intCast(@as(u64, first) + count)),
+        );
+        assert(slot.kv_rows_valid <= self.exec_model.state.arena_length);
     }
 
     /// Appends one record to the file `INFERNO_MTP_DUMP` names:
@@ -13463,6 +13865,14 @@ const SequenceSlot = struct {
     cell: u32 = no_sequence_cell,
     /// The next token's absolute position: rows `[0, position)` are written.
     position: u32 = 0,
+    /// Rows `[0, kv_rows_valid)` this sequence may let a forward read: its own
+    /// forwards' rows plus whatever `kv_import` restored. **The import guard**:
+    /// an import that skips a gap and a checkpoint restore past the valid rows
+    /// are both refused by name, so "nothing reads an evicted block's rows
+    /// without an import" is a refusal rather than a stale-key answer. Its
+    /// honest limit: a row written by a diverged run is indistinguishable from
+    /// an imported one here — the prefix, not the row, is the caller's contract.
+    kv_rows_valid: u32 = 0,
 };
 
 /// The caller-visible handle: one cell of a static pool. Only these two numbers
@@ -13967,6 +14377,288 @@ pub export fn inferno_model_sequence_close_loaded(sequence: ?*Sequence) i32 {
         );
         return codeFor(err);
     };
+    return code_ok;
+}
+
+/// Appends `count` ids at the open sequence's position — the prefix cache's
+/// **tail re-prefill** — in chunks of the plan's token bound, and fills
+/// `report` exactly as `inferno_model_sequence_open_loaded` does: `tokens` is
+/// the count appended, `chunks` the forwards it took, `position` the
+/// sequence's first free row after it, `next_token` the argmax of its last row.
+///
+/// A hit restores the deepest checkpoint at or below its boundary and
+/// re-prefills the tail from it; the cold path's prompt prefill and this are
+/// one loop (`Model.prefillIds`), so a restored-then-appended suffix is the
+/// code the cold run executed.
+///
+/// `out_logits` is the last row's logits (`vocab` floats, a short buffer
+/// refused rather than truncated); a null buffer leaves them on the device and
+/// the report still carries the argmax.
+pub export fn inferno_model_sequence_append_loaded(
+    sequence: ?*Sequence,
+    ids: ?[*]const u32,
+    count: u32,
+    out_logits: ?[*]f32,
+    capacity: u64,
+    report: ?*SequenceOpenReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const source = ids orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    if (count == 0) {
+        return code_out_of_range;
+    } else {
+        assert(count > 0);
+    }
+    const vocab_bytes = @as(u64, self.vocab) * @sizeOf(f32);
+    if (out_logits) |logits| {
+        if (capacity < vocab_bytes) {
+            return code_out_of_range;
+        } else {
+            assert(capacity >= vocab_bytes);
+        }
+        const values: []f32 = logits[0..@intCast(self.vocab)];
+        self.appendSequence(
+            slot,
+            source[0..@intCast(count)],
+            values,
+            summary,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_append_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    } else {
+        self.appendSequence(
+            slot,
+            source[0..@intCast(count)],
+            null,
+            summary,
+        ) catch |err| {
+            std.debug.print(
+                "inferno_model_sequence_append_loaded: {s}\n",
+                .{@errorName(err)},
+            );
+            return codeFor(err);
+        };
+    }
+    return code_ok;
+}
+
+/// Issues a block checkpoint over the open sequence: takes one of the shadow
+/// sets the plan reserved (`INFERNO_CHECKPOINTS`) and returns the handle that
+/// owns it until `inferno_model_sequence_checkpoint_release_loaded`.
+///
+/// Allocates no device memory — the reserve was taken at sequence open, before
+/// the prompt's forward opened the expert tier — so this call cannot fail for
+/// room. It fails when the deployment reserved none and when every reserved set
+/// is already issued, both with `code_checkpoint_unavailable`.
+pub export fn inferno_model_sequence_checkpoint_create_loaded(
+    sequence: ?*Sequence,
+    out: ?*?*checkpoint.Checkpoint,
+) i32 {
+    const target = out orelse return code_invalid_argument;
+    target.* = null;
+    const handle = sequence orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    const point = self.createSequenceCheckpoint(slot) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_checkpoint_create_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    target.* = point;
+    return code_ok;
+}
+
+/// Captures the sequence's recurrent state into the checkpoint's shadow set:
+/// the Gated DeltaNet recurrence of every linear layer this rank owns, the PLE
+/// conv ring, the n-gram stream and the logical position — **not** the KV rows,
+/// which are position-addressed and are `kv_export`'s. `report` carries the
+/// captured position and the bytes the shadows occupy on this rank.
+pub export fn inferno_model_sequence_checkpoint_capture_loaded(
+    checkpoint_handle: ?*checkpoint.Checkpoint,
+    sequence: ?*Sequence,
+    report: ?*checkpoint.Report,
+) i32 {
+    const point = checkpoint_handle orelse return code_invalid_argument;
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    summary.* = self.captureSequenceCheckpoint(slot, point) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_checkpoint_capture_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Restores the checkpoint into the open sequence and rewinds its position to
+/// the captured one. `report` carries that position and the shadow bytes.
+///
+/// The rows below the rewind point must be this sequence's own or imported:
+/// the restore is refused with `code_kv_rows_not_valid` when the checkpoint is
+/// past the rows the sequence has written or imported, so **import first, then
+/// restore**. The rows a diverged run wrote past the point stay in the arena
+/// and are unread until the ordinary append overwrites them.
+pub export fn inferno_model_sequence_checkpoint_restore_loaded(
+    checkpoint_handle: ?*checkpoint.Checkpoint,
+    sequence: ?*Sequence,
+    report: ?*checkpoint.Report,
+) i32 {
+    const point = checkpoint_handle orelse return code_invalid_argument;
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    summary.* = self.restoreSequenceCheckpoint(slot, point) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_checkpoint_restore_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// Releases a checkpoint: its shadow set returns to the model's reserve for the
+/// next capture and the handle stops resolving. Idempotent — a stale handle
+/// releases nothing, as `close` on a stale sequence does.
+pub export fn inferno_model_sequence_checkpoint_release_loaded(
+    checkpoint_handle: ?*checkpoint.Checkpoint,
+) i32 {
+    const point = checkpoint_handle orelse return code_invalid_argument;
+    checkpoint.release(point);
+    return code_ok;
+}
+
+/// Copies rows `[first, first+count)` of every indexed layer's `key`, `value`,
+/// `index_keys` and `index_pooled` on this rank into `host`: the parked KV
+/// block, bit for bit.
+///
+/// `capacity` must be **exactly** the bytes one range of that size holds —
+/// `BlockBytes.block_bytes` for a whole block, and refused rather than
+/// truncated. `rows_ratio` is the granularity: `first` and `count` are
+/// multiples of it, and the rows must be the sequence's own prefix
+/// (`first + count <= position`), so a block past the position is refused
+/// rather than banked from bytes no forward produced.
+pub export fn inferno_model_sequence_kv_export_loaded(
+    sequence: ?*Sequence,
+    first: u32,
+    count: u32,
+    host: ?[*]u8,
+    capacity: u64,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const target = host orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    if (capacity > std.math.maxInt(usize)) {
+        return code_out_of_range;
+    } else {
+        assert(capacity <= std.math.maxInt(usize));
+    }
+    const buffer = target[0..@intCast(capacity)];
+    self.exportKvRows(slot, first, count, buffer) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_kv_export_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// The mirror: writes `host`'s bytes into rows `[first, first+count)` of every
+/// indexed layer's caches on this rank.
+///
+/// **The import must be contiguous with the rows already valid**: `first` may
+/// not be past the sequence's valid rows, so an import extends a prefix and
+/// never leaves a hole the next forward would read. A range that splits a
+/// pooled indexer block, or a capacity that is not exactly the bytes the range
+/// holds, is `code_out_of_range`.
+pub export fn inferno_model_sequence_kv_import_loaded(
+    sequence: ?*Sequence,
+    first: u32,
+    count: u32,
+    host: ?[*]const u8,
+    capacity: u64,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const source = host orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    if (capacity > std.math.maxInt(usize)) {
+        return code_out_of_range;
+    } else {
+        assert(capacity <= std.math.maxInt(usize));
+    }
+    const buffer = source[0..@intCast(capacity)];
+    self.importKvRows(slot, first, count, buffer) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_kv_import_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// What one block of KV + indexer rows costs on this rank, and the granularity
+/// an export or import of it accepts. **Rust must not re-derive a size**: the
+/// answer is 7,104 B a token a rank (KV 6,144 + indexer 960) on the shipped
+/// 14/12/10/12 split, so a 2,048-token block is 13.9 MiB here.
+pub export fn inferno_model_block_bytes_loaded(
+    model: ?*Model,
+    block_tokens: u32,
+    out: ?*BlockBytes,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    if (block_tokens == 0) {
+        return code_out_of_range;
+    } else {
+        assert(block_tokens > 0);
+    }
+    target.* = self.kvBlock(block_tokens) catch |err| {
+        std.debug.print(
+            "inferno_model_block_bytes_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// How many block-checkpoint shadow sets this deployment reserved: the plan's
+/// own count (`INFERNO_CHECKPOINTS`), i.e. the most handles this model can
+/// issue at once and the length the prefix cache's checkpoint ladder may be.
+///
+/// Zero is a deployment that reserved none: every `checkpoint_create` answers
+/// `code_checkpoint_unavailable`, which is the refusal a caller reads instead of
+/// a `driver_out_of_memory` half way up a session.
+pub export fn inferno_model_checkpoints_loaded(
+    model: ?*Model,
+    out: ?*u32,
+) i32 {
+    const self = model orelse return code_invalid_argument;
+    const target = out orelse return code_invalid_argument;
+    const shards = self.plan.shards orelse return code_refused;
+    if (self.rank >= shard.rank_count) {
+        return code_out_of_range;
+    } else {
+        assert(self.rank < shard.rank_count);
+    }
+    target.* = shards.ranks[self.rank].placement.checkpoints;
     return code_ok;
 }
 
@@ -14682,6 +15374,208 @@ fn snapshotError(err: anyerror) BindError {
     return BindError.SnapshotUnusable;
 }
 
+/// A `model/checkpoint.zig` failure becomes this module's own refusal.
+///
+/// Two answers only, because that is what a caller can act on: the handle is
+/// dead (`StaleCheckpoint` — reopen or drop it), or this return point cannot
+/// answer (`CheckpointUnavailable` — the plan reserved none, or nothing was
+/// captured into the set it owns).
+fn checkpointError(err: anyerror) BindError {
+    assert(err != error.NoError);
+    assert(@sizeOf(BindError) <= @sizeOf(usize));
+
+    return switch (err) {
+        error.StaleCheckpoint => BindError.StaleCheckpoint,
+        error.NoCheckpointReserved,
+        error.OutOfCheckpoints,
+        error.NoSnapshot,
+        error.CheckpointModelMismatch,
+        => {
+            std.debug.print(
+                "loaded: block checkpoint: {s}\n",
+                .{@errorName(err)},
+            );
+            return BindError.CheckpointUnavailable;
+        },
+        error.SequenceState => BindError.SequenceState,
+        else => {
+            std.debug.print(
+                "loaded: block checkpoint: {s}\n",
+                .{@errorName(err)},
+            );
+            return BindError.CheckpointUnavailable;
+        },
+    };
+}
+
+/// Bytes one row of an indexed layer's key or value cache holds:
+/// `num_key_value_heads x head_dim`, two bytes an element (bf16 shipped, fp16
+/// under `INFERNO_KV_FP16` — the width is the same either way).
+///
+/// The row width the carve spends (`state.attentionKeyBytes`) is this times the
+/// arena; the parked block's layout reads rows at this stride, so the export
+/// and the carve cannot disagree about where row `p` lives.
+fn kvRowBytes(config: ref_fixtures.RefConfig) u64 {
+    assert(config.num_key_value_heads > 0);
+    assert(config.head_dim > 0);
+    assert(bf16_bytes == 2);
+
+    return @as(u64, config.num_key_value_heads) * config.head_dim * bf16_bytes;
+}
+
+/// Bytes one row of an indexed layer's indexer keys holds - and one **pooled**
+/// indexer key, which has the same width and one row per `indexer_compress_ratio`
+/// tokens. Both are bf16 under either KV arm, as `AttentionCache` documents.
+fn indexRowBytes(config: ref_fixtures.RefConfig) u64 {
+    assert(config.indexer_head_dim > 0);
+    assert(bf16_bytes == 2);
+
+    return @as(u64, config.indexer_head_dim) * bf16_bytes;
+}
+
+/// The indexed layers a state holds caches for, in ascending layer order: the
+/// layers `copyKvRowsOf` covers, and the count `kvBlockOf` reports.
+fn indexedLayersOf(model: *const exec.Model, buf: *[placement.layer_count]u32) []u32 {
+    assert(model.state.layer_count > 0);
+    assert(model.plan.layer_count > 0);
+
+    const scope = model.state.scope;
+    scope.check(model.config.num_hidden_layers);
+    const owned = scope.layers(buf);
+    assert(owned.len == model.state.layer_count);
+    var kept: usize = 0;
+    for (owned, 0..) |layer, index| {
+        assert(index < @as(usize, placement.layer_count));
+        if (model.state.layers[layer].attention != null) {
+            assert(kept <= index);
+            buf[kept] = layer;
+            kept += 1;
+        } else {
+            assert(model.state.layers[layer].gdn != null);
+        }
+    }
+    assert(kept <= owned.len);
+    return buf[0..kept];
+}
+
+/// What one block of KV + indexer rows costs for one state, and the granularity
+/// an export or import accepts. `Model.kvBlock` is this, over the model's own
+/// forward.
+fn kvBlockOf(model: *const exec.Model, block_tokens: u32) !BlockBytes {
+    assert(model.config.vocab_size > 0);
+    assert(block_tokens > 0);
+
+    var buf: [placement.layer_count]u32 = undefined;
+    const layers = indexedLayersOf(model, &buf);
+    const config = model.config;
+    const ratio = config.indexer_compress_ratio;
+    assert(ratio > 0);
+    const kv_row = kvRowBytes(config);
+    const index_row = indexRowBytes(config);
+    if (index_row % ratio != 0) {
+        return BindError.WrongShape;
+    } else {
+        assert(index_row % ratio == 0);
+    }
+    const per_layer = 2 * kv_row + index_row + index_row / ratio;
+    const per_token = @as(u64, layers.len) * per_layer;
+    return .{
+        .block_tokens = block_tokens,
+        .rows_ratio = ratio,
+        .bytes_per_token = per_token,
+        .block_bytes = per_token * block_tokens,
+        .indexed_layers = @intCast(layers.len),
+        .padding = 0,
+    };
+}
+
+/// The bytes `count` rows of an export or import move for one state, and the
+/// range granularity those rows must respect.
+fn kvRowsBytesOf(model: *const exec.Model, first: u32, count: u32) !u64 {
+    assert(count > 0);
+
+    var buf: [placement.layer_count]u32 = undefined;
+    const layers = indexedLayersOf(model, &buf);
+    const config = model.config;
+    const ratio = config.indexer_compress_ratio;
+    if (first % ratio != 0 or count % ratio != 0) {
+        // A pooled indexer row covers `ratio` tokens, so a range that splits
+        // one would need a read-modify-write of a block the cache does not
+        // own. Refused by name rather than answered with a partial row.
+        return BindError.OutOfRange;
+    } else {
+        assert(first % ratio == 0 and count % ratio == 0);
+    }
+    const kv_bytes = @as(u64, count) * kvRowBytes(config);
+    const index_bytes = @as(u64, count) * indexRowBytes(config);
+    const pooled_bytes = @as(u64, count / ratio) * indexRowBytes(config);
+    const total = @as(u64, layers.len) * (2 * kv_bytes + index_bytes + pooled_bytes);
+    assert(total > 0);
+    return total;
+}
+
+/// One direction of the block copy: a range per table, per indexed layer.
+fn copyKvRowsOf(
+    model: *exec.Model,
+    first: u32,
+    count: u32,
+    host: anytype,
+    comptime to_host: bool,
+    comptime site: state_module.CopySite,
+) !void {
+    assert(count > 0);
+    assert(@intFromEnum(site) < state_module.copy_site_count);
+
+    var buf: [placement.layer_count]u32 = undefined;
+    const layers = indexedLayersOf(model, &buf);
+    const config = model.config;
+    const ratio = config.indexer_compress_ratio;
+    const kv_row = kvRowBytes(config);
+    const index_row = indexRowBytes(config);
+    var cursor: u64 = 0;
+    for (layers) |layer| {
+        const cache = &model.state.layers[layer].attention.?;
+        cursor = try copyKvRangeOf(model, &cache.key, first, count, kv_row, host, cursor, to_host, site);
+        cursor = try copyKvRangeOf(model, &cache.value, first, count, kv_row, host, cursor, to_host, site);
+        cursor = try copyKvRangeOf(model, &cache.index_keys, first, count, index_row, host, cursor, to_host, site);
+        cursor = try copyKvRangeOf(model, &cache.index_pooled, first / ratio, count / ratio, index_row, host, cursor, to_host, site);
+    }
+    assert(cursor == @as(u64, host.len));
+}
+
+/// One table's row range, in the direction `to_host` names.
+fn copyKvRangeOf(
+    model: *exec.Model,
+    buffer: *const cuda_context.DeviceBuffer,
+    first: u32,
+    count: u32,
+    row_bytes: u64,
+    host: anytype,
+    cursor: u64,
+    comptime to_host: bool,
+    comptime site: state_module.CopySite,
+) !u64 {
+    assert(count > 0);
+    assert(row_bytes > 0);
+
+    const bytes = @as(u64, count) * row_bytes;
+    const start = @as(u64, first) * row_bytes;
+    const slice = host[@intCast(cursor)..][0..@intCast(bytes)];
+    const range = state_module.view(buffer, start, bytes);
+    if (to_host) {
+        model.state.downloadRawAt(&range, slice, site) catch |err| {
+            std.debug.print("loaded: kv export: {s}\n", .{@errorName(err)});
+            return BindError.Driver;
+        };
+    } else {
+        model.state.uploadRawAt(&range, slice, site) catch |err| {
+            std.debug.print("loaded: kv import: {s}\n", .{@errorName(err)});
+            return BindError.Driver;
+        };
+    }
+    return cursor + bytes;
+}
+
 fn codeFor(err: anyerror) i32 {
     assert(err != error.NoError);
     assert(@sizeOf(i32) == 4);
@@ -14713,6 +15607,9 @@ fn codeFor(err: anyerror) i32 {
         BindError.EmptyPrompt => code_empty_prompt,
         BindError.SequenceState => code_sequence_state,
         BindError.SnapshotUnusable => code_refused,
+        BindError.CheckpointUnavailable => code_checkpoint_unavailable,
+        BindError.StaleCheckpoint => code_stale_checkpoint,
+        BindError.KvRowsNotValid => code_kv_rows_not_valid,
         else => code_device,
     };
 }
@@ -15117,6 +16014,81 @@ fn fakeExtent(
     };
     assert(extent.role == role);
     return extent;
+}
+
+test "a parked KV block round-trips bit for bit through the export and the import" {
+    // SRV-3's gate for the parked-KV half: what `kv_export` writes to host RAM
+    // and `kv_import` reads back is the same bytes, over the tables a real
+    // prefix's rows live in (key, value, indexer keys, pooled indexer keys) for
+    // every indexed layer of this rank's scope - and the compare can fail.
+    const allocator = std.testing.allocator;
+    var model: exec.Model = undefined;
+    try model.init(allocator);
+    defer model.deinit();
+
+    // The tiny fixture's own prompt: one forward writes the rows every table is
+    // read through.
+    const prompt = [_]i64{ 13, 4, 199, 42, 7, 88, 211, 30, 96, 155, 61, 240 };
+    try model.reset();
+    try model.forward(prompt[0..]);
+    const rows: u32 = @intCast(prompt.len);
+    assert(model.state.length == rows);
+
+    // The block answer is the config's own row widths: the indexed layers this
+    // state holds (one here), a key and a value row each, an indexer key row
+    // and an indexer key row per `rows_ratio` tokens.
+    const ratio: u64 = model.config.indexer_compress_ratio;
+    const kv_row = kvRowBytes(model.config);
+    const index_row = indexRowBytes(model.config);
+    const block = try kvBlockOf(&model, rows);
+    try std.testing.expectEqual(@as(u32, @intCast(ratio)), block.rows_ratio);
+    try std.testing.expectEqual(@as(u32, 1), block.indexed_layers);
+    try std.testing.expectEqual(
+        2 * kv_row + index_row + index_row / ratio,
+        block.bytes_per_token,
+    );
+    try std.testing.expectEqual(block.bytes_per_token * rows, block.block_bytes);
+    try std.testing.expectEqual(
+        block.block_bytes,
+        try kvRowsBytesOf(&model, 0, rows),
+    );
+
+    // Rows `[0, rows)` are the whole prompt: `first` and `count` on the pooled
+    // indexer's granularity, which a 2,048-token block always satisfies.
+    const bytes = try kvRowsBytesOf(&model, 0, rows);
+    const parked = try allocator.alloc(u8, @intCast(bytes));
+    defer allocator.free(parked);
+    try copyKvRowsOf(&model, 0, rows, parked, true, .kv_export);
+
+    // A second export of the untouched rows is the same bytes (the export is a
+    // read, and a read that moved the cache would be a finding).
+    const again = try allocator.alloc(u8, @intCast(bytes));
+    defer allocator.free(again);
+    try copyKvRowsOf(&model, 0, rows, again, true, .kv_export);
+    try std.testing.expectEqualSlices(u8, parked, again);
+
+    // Scramble every row, then read it back: the control that says the compare
+    // can fail, and the state an evicted block's rows are in.
+    const scramble = try allocator.alloc(u8, @intCast(bytes));
+    defer allocator.free(scramble);
+    @memset(scramble, 0x5a);
+    try copyKvRowsOf(&model, 0, rows, scramble, false, .kv_import);
+    try copyKvRowsOf(&model, 0, rows, again, true, .kv_export);
+    try std.testing.expect(!std.mem.eql(u8, parked, again));
+
+    // The import puts the parked block back, bit for bit.
+    try copyKvRowsOf(&model, 0, rows, parked, false, .kv_import);
+    try copyKvRowsOf(&model, 0, rows, again, true, .kv_export);
+    try std.testing.expectEqualSlices(u8, parked, again);
+
+    // A range that splits a pooled indexer block is refused, never rounded.
+    try std.testing.expectError(BindError.OutOfRange, kvRowsBytesOf(&model, 1, 2));
+    try std.testing.expectError(BindError.OutOfRange, kvRowsBytesOf(&model, 0, 1));
+    std.debug.print(
+        "parked KV: {d} rows round-tripped bit-identically, {d} B a token over " ++
+            "{d} indexed layer(s), {d} B a row range of {d} tokens\n",
+        .{ rows, block.bytes_per_token, block.indexed_layers, bytes, rows },
+    );
 }
 
 test "a forged, closed or orphaned sequence handle is a refusal, never a panic" {

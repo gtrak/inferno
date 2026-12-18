@@ -289,7 +289,7 @@ pub fn build(b: *std.Build) !void {
         // means. The union of `cpu` and `gpu-support` is exactly the old `support` filter
         // set, family for family, so no test moved out of the suite: it moved to a shard
         // that can actually run it.
-        .{ .name = "gpu-support", .device = "3", .filters = &.{ "kernels.ple.", "kernels.gdn.", "model.tiny_check.", "model.exec.", "model.generate.", "model.load.", "model.glue.", "model.loaded.", "model.handles.", "model.runtime_check.", "model.state.", "model.snapshot.", "hw.", "weights.shard.", "weights.load_api.", "mem.module_reserve." } },
+        .{ .name = "gpu-support", .device = "3", .filters = &.{ "kernels.ple.", "kernels.gdn.", "model.tiny_check.", "model.exec.", "model.generate.", "model.load.", "model.glue.", "model.loaded.", "model.handles.", "model.runtime_check.", "model.state.", "model.snapshot.", "model.checkpoint.", "hw.", "weights.shard.", "weights.load_api.", "mem.module_reserve." } },
     };
 
     var single_device_runs: [shards.len]*std.Build.Step.Run = undefined;

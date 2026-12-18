@@ -59,6 +59,14 @@ pub struct inferno_loaded_sequence {
     _private: [u8; 0],
 }
 
+/// A block checkpoint's handle, owned by the core. Opaque, as the sequence
+/// handle is: Rust holds the pointer and passes it back.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct inferno_loaded_checkpoint {
+    _private: [u8; 0],
+}
+
 /// What opening a sequence did. The mirror of `SequenceOpenReport` in
 /// `core/src/model/loaded.zig`.
 ///
@@ -162,6 +170,48 @@ pub struct VerifyReport {
     pub fetch_overlapped_ns: u64,
 }
 
+/// What one block of parked KV costs on this rank, and the granularity the
+/// export/import pair accepts. The mirror of `BlockBytes` in
+/// `core/src/model/loaded.zig`.
+///
+/// **The core's answer, never Rust's arithmetic**: a 2,048-token block is
+/// 13.9 MiB a rank and 55.5 MiB across the four ranks at 7,104 B a token a rank
+/// (KV 6,144 + indexer 960). The mRoPE cos/sin tables are a function of position
+/// and are not stored.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockBytes {
+    /// Tokens the block covers: the value the caller asked.
+    pub block_tokens: u32,
+    /// `indexer_compress_ratio`: `first` and `count` of an export or import are
+    /// multiples of it, because a pooled indexer row covers that many tokens.
+    pub rows_ratio: u32,
+    /// Bytes one token's KV + indexer rows hold on this rank.
+    pub bytes_per_token: u64,
+    /// `block_tokens * bytes_per_token`.
+    pub block_bytes: u64,
+    /// Indexed layers this rank's export covers, in ascending layer order.
+    pub indexed_layers: u32,
+    /// Explicit padding, so the record is the core's size exactly.
+    pub padding: u32,
+}
+
+/// What a block checkpoint's capture or restore did. The mirror of
+/// `checkpoint.Report` in `core/src/model/checkpoint.zig`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointReport {
+    /// The checkpoint's logical position: the KV rows its state assumes. On a
+    /// capture it is where the checkpoint was taken, on a restore it is where
+    /// the sequence now stands.
+    pub position: u32,
+    /// Explicit padding, so the record is the core's size exactly.
+    pub padding: u32,
+    /// Bytes one checkpoint's shadows occupy on this rank: the GDN recurrence
+    /// and the PLE conv ring at this model's layer scope.
+    pub bytes: u64,
+}
+
 unsafe extern "C" {
     fn inferno_model_sequence_verify_loaded(
         sequence: *mut inferno_loaded_sequence,
@@ -193,6 +243,51 @@ unsafe extern "C" {
         report: *mut StepReport,
     ) -> i32;
     fn inferno_model_sequence_close_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
+    fn inferno_model_sequence_append_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        ids: *const u32,
+        count: u32,
+        out_logits: *mut f32,
+        capacity: u64,
+        report: *mut OpenReport,
+    ) -> i32;
+    fn inferno_model_sequence_checkpoint_create_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        out: *mut *mut inferno_loaded_checkpoint,
+    ) -> i32;
+    fn inferno_model_sequence_checkpoint_capture_loaded(
+        checkpoint: *mut inferno_loaded_checkpoint,
+        sequence: *mut inferno_loaded_sequence,
+        report: *mut CheckpointReport,
+    ) -> i32;
+    fn inferno_model_sequence_checkpoint_restore_loaded(
+        checkpoint: *mut inferno_loaded_checkpoint,
+        sequence: *mut inferno_loaded_sequence,
+        report: *mut CheckpointReport,
+    ) -> i32;
+    fn inferno_model_sequence_checkpoint_release_loaded(
+        checkpoint: *mut inferno_loaded_checkpoint,
+    ) -> i32;
+    fn inferno_model_sequence_kv_export_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        first: u32,
+        count: u32,
+        host: *mut u8,
+        capacity: u64,
+    ) -> i32;
+    fn inferno_model_sequence_kv_import_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        first: u32,
+        count: u32,
+        host: *const u8,
+        capacity: u64,
+    ) -> i32;
+    fn inferno_model_block_bytes_loaded(
+        model: *mut inferno_loaded_model,
+        block_tokens: u32,
+        out: *mut BlockBytes,
+    ) -> i32;
+    fn inferno_model_checkpoints_loaded(model: *mut inferno_loaded_model, out: *mut u32) -> i32;
 }
 
 impl LoadedModel {
@@ -239,6 +334,37 @@ impl LoadedModel {
             snapshot_position: None,
             model: PhantomData,
         })
+    }
+
+    /// What one block of KV + indexer rows costs on this rank, and the
+    /// granularity an export or import of it accepts.
+    ///
+    /// **The core's answer.** Rust must not re-derive a size: the shipped
+    /// 14/12/10/12 split answers 7,104 B a token a rank (KV 6,144 + indexer
+    /// 960), so a 2,048-token block is 13.9 MiB here and 55.5 MiB across four
+    /// ranks. The mRoPE cos/sin tables are a function of position and are not
+    /// stored.
+    pub fn block_bytes(&self, block_tokens: u32) -> Result<BlockBytes, LoadError> {
+        let mut bytes = BlockBytes::default();
+        // SAFETY: the model handle is live (`&self`), and `bytes` is a valid
+        // out-parameter of the core's own record size (pinned by
+        // `load/abi_generated.rs`).
+        check(unsafe { inferno_model_block_bytes_loaded(self.raw(), block_tokens, &mut bytes) })?;
+        Ok(bytes)
+    }
+
+    /// How many block-checkpoint shadow sets this deployment reserved
+    /// (`INFERNO_CHECKPOINTS` through the plan): the most
+    /// [`Sequence::checkpoint`] handles this model can issue at once, and the
+    /// length the prefix cache's checkpoint ladder may be. Zero is a deployment
+    /// that reserved none, where every `checkpoint` call answers
+    /// [`LoadError::CheckpointUnavailable`].
+    pub fn checkpoints(&self) -> Result<u32, LoadError> {
+        let mut count = 0u32;
+        // SAFETY: as `block_bytes`: the handle is live and `count` is a valid
+        // out-parameter.
+        check(unsafe { inferno_model_checkpoints_loaded(self.raw(), &mut count) })?;
+        Ok(count)
     }
 }
 
@@ -375,6 +501,147 @@ impl Sequence<'_> {
         Ok(digest)
     }
 
+    /// Appends `ids` at `position`, in chunks of the plan's token bound, and
+    /// returns the report of the last row (its argmax and metadata).
+    ///
+    /// **The prefix cache's tail re-prefill.** A hit restores the deepest
+    /// checkpoint at or below its boundary and re-prefills the tail from it;
+    /// the cold path's prompt prefill and this are one loop in the core, so a
+    /// restored-then-appended suffix is the code the cold run executed.
+    pub fn append(&mut self, ids: &[u32]) -> Result<OpenReport, LoadError> {
+        self.append_rows(ids, std::ptr::null_mut(), 0)
+    }
+
+    /// The same, copying the logits of the last appended row into `out`
+    /// (`vocab` floats; a short buffer is refused by the core, never truncated).
+    pub fn append_logits(&mut self, ids: &[u32], out: &mut [f32]) -> Result<OpenReport, LoadError> {
+        let capacity = u64::try_from(size_of_val(out)).map_err(|_| LoadError::OutOfRange)?;
+        self.append_rows(ids, out.as_mut_ptr(), capacity)
+    }
+
+    /// One append, with the two shapes the ABI has: a null logits buffer or a
+    /// sized one.
+    fn append_rows(
+        &mut self,
+        ids: &[u32],
+        out_logits: *mut f32,
+        capacity: u64,
+    ) -> Result<OpenReport, LoadError> {
+        let mut report = OpenReport::default();
+        let count = u32::try_from(ids.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: the handle is live (`&mut self`), `ids` holds `count` ids, and
+        // when `out_logits` is non-null `capacity` is the byte length of the
+        // buffer the caller passed to `append_logits`.
+        check(unsafe {
+            inferno_model_sequence_append_loaded(
+                self.raw,
+                ids.as_ptr(),
+                count,
+                out_logits,
+                capacity,
+                &mut report,
+            )
+        })?;
+        self.position = report.position;
+        Ok(report)
+    }
+
+    /// Issues a block checkpoint for this sequence: takes one of the shadow sets
+    /// the plan reserved (`INFERNO_CHECKPOINTS`) and returns the handle that owns
+    /// it until it is released or dropped.
+    ///
+    /// Allocates no device memory — the reserve was taken at sequence open,
+    /// before the prompt's forward opened the expert tier — so it cannot fail
+    /// for room. It fails with [`LoadError::CheckpointUnavailable`] when the
+    /// deployment reserved none or every reserved set is already issued.
+    pub fn checkpoint(&mut self) -> Result<Checkpoint, LoadError> {
+        let mut raw: *mut inferno_loaded_checkpoint = std::ptr::null_mut();
+        // SAFETY: the handle is live (`&mut self`) and `raw` is a valid
+        // out-parameter the core writes only on success.
+        check(unsafe { inferno_model_sequence_checkpoint_create_loaded(self.raw, &mut raw) })?;
+        if raw.is_null() {
+            return Err(LoadError::Refused);
+        }
+        Ok(Checkpoint { raw })
+    }
+
+    /// Captures this sequence's recurrent state into `checkpoint`: the Gated
+    /// DeltaNet recurrence of every linear layer this rank owns, the PLE conv
+    /// ring, the n-gram stream and the logical position. **Not** the KV rows —
+    /// those are position-addressed and are [`Self::kv_export`]'s.
+    pub fn capture_checkpoint(
+        &mut self,
+        checkpoint: &Checkpoint,
+    ) -> Result<CheckpointReport, LoadError> {
+        let mut report = CheckpointReport::default();
+        // SAFETY: both handles are live (`&mut self`, `&Checkpoint`), and the
+        // core refuses a checkpoint issued by another model by code.
+        check(unsafe {
+            inferno_model_sequence_checkpoint_capture_loaded(checkpoint.raw, self.raw, &mut report)
+        })?;
+        Ok(report)
+    }
+
+    /// Restores `checkpoint` into this sequence and rewinds its position to the
+    /// captured one (`report.position`).
+    ///
+    /// **Import first, then restore.** The rows below the rewind point must be
+    /// this sequence's own or imported; a restore past the rows the sequence has
+    /// written or imported is refused with [`LoadError::KvRowsNotValid`]. The
+    /// rows a diverged run wrote past the point stay in the arena and are unread
+    /// until the ordinary append overwrites them.
+    pub fn restore_checkpoint(
+        &mut self,
+        checkpoint: &Checkpoint,
+    ) -> Result<CheckpointReport, LoadError> {
+        let mut report = CheckpointReport::default();
+        // SAFETY: as `capture_checkpoint`: both handles are live and the core refuses a
+        // model mismatch by code.
+        check(unsafe {
+            inferno_model_sequence_checkpoint_restore_loaded(checkpoint.raw, self.raw, &mut report)
+        })?;
+        self.position = report.position;
+        Ok(report)
+    }
+
+    /// Copies rows `[first, first+count)` of every indexed layer's `key`,
+    /// `value`, `index_keys` and `index_pooled` on this rank into `host`: the
+    /// parked KV block, bit for bit.
+    ///
+    /// `host.len()` must be **exactly** [`BlockBytes::block_bytes`] for a whole
+    /// block (the core refuses a short or long buffer rather than truncating),
+    /// and `first`/`count` must be multiples of [`BlockBytes::rows_ratio`]. The
+    /// rows must be this sequence's own prefix (`first + count <= position`).
+    pub fn kv_export(&mut self, first: u32, count: u32, host: &mut [u8]) -> Result<(), LoadError> {
+        let capacity = u64::try_from(host.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: the handle is live (`&mut self`) and `host` is `capacity`
+        // writable bytes the core fills exactly once.
+        check(unsafe {
+            inferno_model_sequence_kv_export_loaded(
+                self.raw,
+                first,
+                count,
+                host.as_mut_ptr(),
+                capacity,
+            )
+        })
+    }
+
+    /// The mirror of [`Self::kv_export`]: writes `host`'s bytes into rows
+    /// `[first, first+count)` of every indexed layer's caches on this rank.
+    ///
+    /// **The import must be contiguous with the rows already valid**: `first`
+    /// may not be past them, so an import extends a prefix and never leaves a
+    /// hole the next forward would read ([`LoadError::KvRowsNotValid`]).
+    pub fn kv_import(&mut self, first: u32, count: u32, host: &[u8]) -> Result<(), LoadError> {
+        let capacity = u64::try_from(host.len()).map_err(|_| LoadError::OutOfRange)?;
+        // SAFETY: the handle is live (`&mut self`) and `host` is `capacity`
+        // readable bytes the core copies into its own device rows.
+        check(unsafe {
+            inferno_model_sequence_kv_import_loaded(self.raw, first, count, host.as_ptr(), capacity)
+        })
+    }
+
     /// Closes the sequence and returns the model to its start-of-sequence
     /// state. Consumes `self`, so it cannot be stepped afterwards.
     pub fn close(mut self) {
@@ -399,6 +666,60 @@ impl Sequence<'_> {
 impl Drop for Sequence<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// A block checkpoint: a handle to one shadow set reserved on the model that
+/// issued it (`core/src/model/checkpoint.zig`).
+///
+/// **What it captures**: the Gated DeltaNet recurrence of every linear layer
+/// this rank owns, the PLE conv ring, the n-gram stream and the logical
+/// position — never the KV rows, which are position-addressed and are
+/// [`Sequence::kv_export`]'s. A restore rewinds the sequence to that position;
+/// the caller then re-prefills the tail with [`Sequence::append`].
+///
+/// **It outlives the sequence that captured it** — that is what a prefix cache
+/// needs — and it does so without borrowing the model, so the next
+/// [`LoadedModel::sequence`] call is allowed while a cache still holds the
+/// previous turn's checkpoint. What a lifetime would have bought is the core's
+/// handle table: a checkpoint whose model has closed answers a code, a handle
+/// restored into another model's sequence is refused, and dropping a stale
+/// handle frees nothing. `!Send`/`!Sync` by the raw pointer, as [`Sequence`] is.
+///
+/// **The shadows come from the model's reserve** (`INFERNO_CHECKPOINTS`, paid
+/// for in the plan as room beside the arena), not from a fresh allocation: the
+/// expert tier took every free byte at open, so a late allocation is the
+/// `driver_out_of_memory` W6-MTP1 §4.3 paid for. `release`/`Drop` returns the
+/// set to the reserve for the next capture; the model's close frees it.
+pub struct Checkpoint {
+    raw: *mut inferno_loaded_checkpoint,
+}
+
+impl Checkpoint {
+    /// Releases the checkpoint: its shadow set returns to the model's reserve
+    /// and the handle stops resolving. Consumes `self`, so a released
+    /// checkpoint is not in scope to restore from.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    /// Calls the core's release once; `Drop` and `release` both land here.
+    fn release_inner(&mut self) {
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        if raw.is_null() {
+            // Already released: nothing to do.
+        } else {
+            // SAFETY: `raw` came from `inferno_model_sequence_checkpoint_create_loaded`
+            // and is released exactly once. A handle whose model has closed is
+            // orphaned in the core and its release frees nothing.
+            unsafe { inferno_model_sequence_checkpoint_release_loaded(raw) };
+        }
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        self.release_inner();
     }
 }
 
