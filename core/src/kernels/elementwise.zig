@@ -64,6 +64,9 @@ const name_hyper_mma_single_fused_pf_bf16 =
 const name_hyper_norm_bf16 = "ew_hyper_norm_bf16";
 const name_hyper_down_bf16 = "ew_hyper_down_bf16";
 const name_hyper_up_bf16 = "ew_hyper_up_bf16";
+const name_hyper_norm_bf16_rows = "ew_hyper_norm_bf16_rows";
+const name_hyper_down_bf16_rows = "ew_hyper_down_bf16_rows";
+const name_hyper_up_bf16_rows = "ew_hyper_up_bf16_rows";
 const name_silu_mul = "ew_silu_mul";
 const name_sigmoid_gate = "ew_sigmoid_gate";
 const name_softmax = "ew_softmax_rows";
@@ -383,6 +386,11 @@ pub const Kernels = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
+    /// The row-batched forms of those three: the decode form's `k + 1` rows in
+    /// one launch each, the weight stream shared across a tile of rows.
+    hyper_norm_bf16_rows: kernel.Function,
+    hyper_down_bf16_rows: kernel.Function,
+    hyper_up_bf16_rows: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -423,6 +431,9 @@ pub const Kernels = struct {
             .hyper_norm_bf16 = entry.hyper_norm_bf16,
             .hyper_down_bf16 = entry.hyper_down_bf16,
             .hyper_up_bf16 = entry.hyper_up_bf16,
+            .hyper_norm_bf16_rows = entry.hyper_norm_bf16_rows,
+            .hyper_down_bf16_rows = entry.hyper_down_bf16_rows,
+            .hyper_up_bf16_rows = entry.hyper_up_bf16_rows,
             .silu_mul = entry.silu_mul,
             .sigmoid_gate = entry.sigmoid_gate,
             .softmax = entry.softmax,
@@ -489,6 +500,9 @@ const EntryPoints = struct {
     hyper_norm_bf16: kernel.Function,
     hyper_down_bf16: kernel.Function,
     hyper_up_bf16: kernel.Function,
+    hyper_norm_bf16_rows: kernel.Function,
+    hyper_down_bf16_rows: kernel.Function,
+    hyper_up_bf16_rows: kernel.Function,
     silu_mul: kernel.Function,
     sigmoid_gate: kernel.Function,
     softmax: kernel.Function,
@@ -531,6 +545,9 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .hyper_norm_bf16 = try module.function(name_hyper_norm_bf16),
         .hyper_down_bf16 = try module.function(name_hyper_down_bf16),
         .hyper_up_bf16 = try module.function(name_hyper_up_bf16),
+        .hyper_norm_bf16_rows = try module.function(name_hyper_norm_bf16_rows),
+        .hyper_down_bf16_rows = try module.function(name_hyper_down_bf16_rows),
+        .hyper_up_bf16_rows = try module.function(name_hyper_up_bf16_rows),
         .silu_mul = try module.function(name_silu_mul),
         .sigmoid_gate = try module.function(name_sigmoid_gate),
         .softmax = try module.function(name_softmax),
@@ -1909,6 +1926,20 @@ pub fn hyperScratchBytes(hidden: u32, streams: u32, lowrank: u32) u64 {
     return @as(u64, streams * hidden + lowrank) * @sizeOf(f32);
 }
 
+/// Bytes `HyperScratch` needs for `rows` token rows of the decode form: the
+/// row-batched split keeps one `[hyper]` normalised stream and one `[lowrank]`
+/// mix vector per row, so the scratch is `rows` of `hyperScratchBytes`.
+pub fn hyperScratchRowsBytes(
+    hidden: u32,
+    streams: u32,
+    lowrank: u32,
+    rows: u32,
+) u64 {
+    assert(rows > 0);
+
+    return @as(u64, rows) * hyperScratchBytes(hidden, streams, lowrank);
+}
+
 /// Launches the three-phase decode split of `ew_hyper_mix_bf16` over one token
 /// (`launchHyperMixDecodeRows` is the same launches, one per row of a verify).
 ///
@@ -2041,21 +2072,26 @@ pub fn launchHyperMixDecode(
     }
 }
 
-/// Launches the three-phase decode split once per token row of `shape`.
+/// Launches the three-phase decode split over every token row of `shape`:
+/// **one launch a phase**, the row-batched form (`ew_hyper_norm_bf16_rows`,
+/// `ew_hyper_down_bf16_rows`, `ew_hyper_up_bf16_rows`).
 ///
-/// The split is a one-token form: its grids are the decode token's and its
-/// scratch is one token's. A speculative verify - `k + 1` rows of 2..5 inside
-/// the decode form - is the decode step's arithmetic row by row, so each row
-/// is the same three launches at the row views the fused kernel's own indexing
-/// names: `input` is `streams * hidden` f32 a token, `injection` `streams`
-/// f32, `mixed` `hidden` f32, and `mixed_bf16` `hidden` bf16.
+/// A speculative verify - `k + 1` rows of 2..5 inside the decode form - used to
+/// run the one-token split once per row: at two rows that read each 6.55 MB mix
+/// matrix twice and issued 168 launches of the three phases in a fourteen-layer
+/// stage (measured with `INFERNO_LAYER_COST`/`INFERNO_LAYER_FAMILY`: 1.92 ms of
+/// rank 0's device time against the one-row step's 1.24 ms). The row-batched
+/// kernels read each mix matrix once per tile of rows and keep one `[hyper]`
+/// normalised stream and one `[lowrank]` mix vector a row in the caller's
+/// scratch, whose size `hyperScratchRowsBytes` names.
 ///
-/// The fused form is one block per token and streams the two 6.55 MB mix
-/// matrices through a single SM per token. Measured with
-/// `INFERNO_KERNEL_AUDIT=1` on a two-row verify: 96 launches of
-/// `ew_hyper_mix_bf16` took **223.5 ms of the forward's 276.9 ms device time**
-/// (2.30 ms a launch) - 81 % of the verify, against 26.5 ms for all 2,409
-/// routed-expert launches of the same forward.
+/// Every word is the one-token split's word for that row: the phases run the
+/// same expressions in the same order, and `blockIdx.y` (the norm) or the
+/// register tile (down, up) only says which row of the batch a product belongs
+/// to.
+///
+/// One row keeps the one-token launch, which is the form the decode step's
+/// wall was measured on.
 pub fn launchHyperMixDecodeRows(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -2067,33 +2103,108 @@ pub fn launchHyperMixDecodeRows(
     tensors.check();
     shape.check();
     scratch.check();
+    assert(tensors.weights == .bf16);
+    assert(epsilon > 0.0);
 
-    const hyper = shape.hyper();
-    const input_row: u64 = @as(u64, hyper) * @sizeOf(f32);
-    const injection_row: u64 = @as(u64, shape.streams) * @sizeOf(f32);
-    const mixed_row: u64 = @as(u64, shape.hidden) * @sizeOf(f32);
-    const mixed_bf16_row: u64 = @as(u64, shape.hidden) * @sizeOf(u16);
-    var row: u32 = 0;
-    while (row < shape.tokens) : (row += 1) {
-        const at = @as(u64, row);
-        var single = shape;
-        single.tokens = 1;
-        var viewed = tensors;
-        viewed.input = tensors.input + at * input_row;
-        viewed.mixed = tensors.mixed + at * mixed_row;
-        if (tensors.injection != 0) {
-            viewed.injection = tensors.injection + at * injection_row;
-        } else {
-            assert(viewed.injection == 0);
-        }
-        if (tensors.mixed_bf16 != 0) {
-            viewed.mixed_bf16 = tensors.mixed_bf16 + at * mixed_bf16_row;
-        } else {
-            assert(viewed.mixed_bf16 == 0);
-        }
-        try launchHyperMixDecode(kernels, stream, viewed, single, epsilon, scratch);
+    if (shape.tokens == 1) {
+        return launchHyperMixDecode(kernels, stream, tensors, shape, epsilon, scratch);
     }
-    assert(row == shape.tokens);
+    const hyper = shape.hyper();
+    const rows: i32 = @intCast(shape.tokens);
+    const inject_rows: u32 = if (tensors.inject_weight != 0) shape.streams else 0;
+    const down_blocks = shape.lowrank + inject_rows;
+    const up_blocks = std.math.divCeil(u32, shape.hidden, hyper_up_warps) catch
+        unreachable;
+    assert(hyper > 0);
+    assert(down_blocks > 0);
+    assert(up_blocks > 0);
+
+    {
+        var input = tensors.input;
+        var norm_weight = tensors.norm_weight;
+        var normed = scratch.normed;
+        var hidden: i32 = @intCast(shape.hidden);
+        var streams: i32 = @intCast(shape.streams);
+        var tokens: i32 = rows;
+        var variance_epsilon = epsilon;
+        var parameters = [_]?*anyopaque{
+            @ptrCast(&input),
+            @ptrCast(&norm_weight),
+            @ptrCast(&normed),
+            @ptrCast(&hidden),
+            @ptrCast(&streams),
+            @ptrCast(&tokens),
+            @ptrCast(&variance_epsilon),
+        };
+        assert(parameters.len == 7);
+        try kernels.hyper_norm_bf16_rows.launch(
+            .{ shape.streams, shape.tokens, 1 },
+            .{ norm_threads, 1, 1 },
+            normSharedBytes(),
+            stream,
+            parameters[0..],
+        );
+    }
+    {
+        var normed = scratch.normed;
+        var mix_down = tensors.mix_down;
+        var inject_weight = tensors.inject_weight;
+        var lowrank_values = scratch.lowrank;
+        var injection = tensors.injection;
+        var hyper_arg: i32 = @intCast(hyper);
+        var lowrank_arg: i32 = @intCast(shape.lowrank);
+        var streams: i32 = @intCast(shape.streams);
+        var tokens: i32 = rows;
+        var parameters = [_]?*anyopaque{
+            @ptrCast(&normed),
+            @ptrCast(&mix_down),
+            @ptrCast(&inject_weight),
+            @ptrCast(&lowrank_values),
+            @ptrCast(&injection),
+            @ptrCast(&hyper_arg),
+            @ptrCast(&lowrank_arg),
+            @ptrCast(&streams),
+            @ptrCast(&tokens),
+        };
+        assert(parameters.len == 9);
+        try kernels.hyper_down_bf16_rows.launch(
+            .{ down_blocks, 1, 1 },
+            .{ hyper_warp, 1, 1 },
+            hyperDownSharedBytes(),
+            stream,
+            parameters[0..],
+        );
+    }
+    {
+        var lowrank_values = scratch.lowrank;
+        var mix_up = tensors.mix_up;
+        var normed = scratch.normed;
+        var mixed = tensors.mixed;
+        var mixed_bf16 = tensors.mixed_bf16;
+        var lowrank_arg: i32 = @intCast(shape.lowrank);
+        var hidden: i32 = @intCast(shape.hidden);
+        var streams: i32 = @intCast(shape.streams);
+        var tokens: i32 = rows;
+        var parameters = [_]?*anyopaque{
+            @ptrCast(&lowrank_values),
+            @ptrCast(&mix_up),
+            @ptrCast(&normed),
+            @ptrCast(&mixed),
+            @ptrCast(&mixed_bf16),
+            @ptrCast(&lowrank_arg),
+            @ptrCast(&hidden),
+            @ptrCast(&streams),
+            @ptrCast(&tokens),
+        };
+        assert(parameters.len == 9);
+        try kernels.hyper_up_bf16_rows.launch(
+            .{ up_blocks, 1, 1 },
+            .{ hyper_up_warps * hyper_warp, 1, 1 },
+            0,
+            stream,
+            parameters[0..],
+        );
+    }
 }
 
 /// Blocks one elementwise launch uses: one per 256 elements, at least one.
@@ -5236,6 +5347,219 @@ fn unfilteredParams(temperature: f32, seed: u32, draw: u32, vocab: u32) SamplePa
         .seed = seed,
         .draw = draw,
     };
+}
+
+test "the row-batched hyper mix is bit-identical to the one-token split, row for row" {
+    var harness = try Harness.init();
+    defer harness.deinit();
+    const allocator = std.testing.allocator;
+
+    // The verify's own row counts: 2 (k = 1), 3 (the tile plus one) and 5
+    // (k = 4, past the four-row tile), at the production shape.
+    for ([_]u32{ 2, 3, 5 }) |rows| {
+        const shape = HyperShape{
+            .tokens = rows,
+            .hidden = 2560,
+            .streams = 4,
+            .lowrank = 320,
+        };
+        var config = try fixtures.load_config(allocator);
+        config.hidden_size = shape.hidden;
+        config.hc_count = shape.streams;
+        config.hc_lowrank = shape.lowrank;
+        var weights = try Bf16Weights.init(allocator, shape, 0x4e_1 + rows);
+        defer weights.deinit(allocator);
+        const input = try allocator.alloc(f32, rows * shape.hyper());
+        defer allocator.free(input);
+        fillRandom(input, 0x4e_20 + rows, 1.0);
+        const reference_mixed = try allocator.alloc(f32, rows * shape.hidden);
+        defer allocator.free(reference_mixed);
+        const reference_injection =
+            try allocator.alloc(f32, rows * shape.streams);
+        defer allocator.free(reference_injection);
+        const reference_bf16 = try allocator.alloc(u16, rows * shape.hidden);
+        defer allocator.free(reference_bf16);
+        const batched_mixed = try allocator.alloc(f32, rows * shape.hidden);
+        defer allocator.free(batched_mixed);
+        const batched_injection =
+            try allocator.alloc(f32, rows * shape.streams);
+        defer allocator.free(batched_injection);
+        const batched_bf16 = try allocator.alloc(u16, rows * shape.hidden);
+        defer allocator.free(batched_bf16);
+
+        const hyper = shape.hyper();
+        const input_row: u64 = @as(u64, hyper) * @sizeOf(f32);
+        const injection_row: u64 = @as(u64, shape.streams) * @sizeOf(f32);
+        const mixed_row: u64 = @as(u64, shape.hidden) * @sizeOf(f32);
+        const mixed_bf16_row: u64 = @as(u64, shape.hidden) * @sizeOf(u16);
+        const tensors = HyperTensors{
+            .input = try harness.upload(f32, input),
+            .norm_weight = try harness.upload(u16, weights.bits[0]),
+            .mix_down = try harness.upload(u16, weights.bits[1]),
+            .mix_up = try harness.upload(u16, weights.bits[2]),
+            .inject_weight = try harness.upload(u16, weights.bits[3]),
+            .mixed = try harness.reserve(f32, rows * shape.hidden),
+            .injection = try harness.reserve(f32, rows * shape.streams),
+            .weights = .bf16,
+            .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
+        };
+
+        // The reference: the one-token split once per row, at the row views
+        // `launchHyperMixDecodeRows` used to make.
+        const single_scratch = try harness.allocate(hyperScratchBytes(
+            shape.hidden,
+            shape.streams,
+            shape.lowrank,
+        ));
+        const reference_normed = try allocator.alloc(f32, rows * hyper);
+        defer allocator.free(reference_normed);
+        const reference_lowrank = try allocator.alloc(f32, rows * shape.lowrank);
+        defer allocator.free(reference_lowrank);
+        for (0..rows) |row| {
+            const at: u64 = @intCast(row);
+            var single_shape = shape;
+            single_shape.tokens = 1;
+            var viewed = tensors;
+            viewed.input = tensors.input + at * input_row;
+            viewed.mixed = tensors.mixed + at * mixed_row;
+            viewed.injection = tensors.injection + at * injection_row;
+            viewed.mixed_bf16 = tensors.mixed_bf16 + at * mixed_bf16_row;
+            try launchHyperMixDecode(
+                &harness.kernels,
+                harness.stream.handle,
+                viewed,
+                single_shape,
+                config.rms_norm_eps,
+                .{
+                    .normed = single_scratch,
+                    .lowrank = single_scratch + hyper * @sizeOf(f32),
+                },
+            );
+            const rows_staged = try allocator.alloc(f32, hyper + shape.lowrank);
+            defer allocator.free(rows_staged);
+            try harness.download(f32, single_scratch, rows_staged);
+            @memcpy(reference_normed[row * hyper ..][0..hyper], rows_staged[0..hyper]);
+            @memcpy(
+                reference_lowrank[row * shape.lowrank ..][0..shape.lowrank],
+                rows_staged[hyper..][0..shape.lowrank],
+            );
+        }
+        try harness.download(f32, tensors.mixed, reference_mixed);
+        try harness.download(f32, tensors.injection, reference_injection);
+        try harness.download(u16, tensors.mixed_bf16, reference_bf16);
+
+        // The row-batched split: three launches for every row.
+        const batched = HyperTensors{
+            .input = tensors.input,
+            .norm_weight = tensors.norm_weight,
+            .mix_down = tensors.mix_down,
+            .mix_up = tensors.mix_up,
+            .inject_weight = tensors.inject_weight,
+            .mixed = try harness.reserve(f32, rows * shape.hidden),
+            .injection = try harness.reserve(f32, rows * shape.streams),
+            .weights = .bf16,
+            .mixed_bf16 = try harness.reserve(u16, rows * shape.hidden),
+        };
+        const rows_scratch = try harness.allocate(hyperScratchRowsBytes(
+            shape.hidden,
+            shape.streams,
+            shape.lowrank,
+            rows,
+        ));
+        try launchHyperMixDecodeRows(
+            &harness.kernels,
+            harness.stream.handle,
+            batched,
+            shape,
+            config.rms_norm_eps,
+            .{
+                .normed = rows_scratch,
+                .lowrank = rows_scratch +
+                    @as(u64, rows) * hyper * @sizeOf(f32),
+            },
+        );
+        {
+            const staged = try allocator.alloc(f32, rows * (hyper + shape.lowrank));
+            defer allocator.free(staged);
+            try harness.download(f32, rows_scratch, staged);
+            const normed_observed = staged[0 .. rows * hyper];
+            const lowrank_observed = staged[rows * hyper ..];
+            for (0..rows) |row| {
+                const want = reference_normed[row * hyper ..][0..hyper];
+                const got = normed_observed[row * hyper ..][0..hyper];
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) {
+                    var at: usize = 0;
+                    while (at < hyper and
+                        @as(u32, @bitCast(want[at])) == @as(u32, @bitCast(got[at]))) : (at += 1)
+                    {}
+                    std.debug.print(
+                        "  FAIL rows={d} normed row {d} col {d}: want {e:.9} got {e:.9}\n",
+                        .{ rows, row, at, want[at], got[at] },
+                    );
+                    return error.HyperRowsMismatch;
+                }
+                const want_l = reference_lowrank[row * shape.lowrank ..][0..shape.lowrank];
+                const got_l = lowrank_observed[row * shape.lowrank ..][0..shape.lowrank];
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(want_l), std.mem.sliceAsBytes(got_l))) {
+                    var at: usize = 0;
+                    while (at < shape.lowrank and
+                        @as(u32, @bitCast(want_l[at])) == @as(u32, @bitCast(got_l[at]))) : (at += 1)
+                    {}
+                    std.debug.print(
+                        "  FAIL rows={d} lowrank row {d} col {d}: want {e:.9} got {e:.9}\n",
+                        .{ rows, row, at, want_l[at], got_l[at] },
+                    );
+                    return error.HyperRowsMismatch;
+                }
+            }
+        }
+        try harness.download(f32, batched.mixed, batched_mixed);
+        try harness.download(f32, batched.injection, batched_injection);
+        try harness.download(u16, batched.mixed_bf16, batched_bf16);
+
+        const checks = [_]struct {
+            name: []const u8,
+            width: u32,
+            want: []const f32,
+            got: []const f32,
+        }{
+            .{ .name = "mixed", .width = shape.hidden, .want = reference_mixed, .got = batched_mixed },
+            .{ .name = "injection", .width = shape.streams, .want = reference_injection, .got = batched_injection },
+        };
+        for (checks) |check| {
+            var bad: usize = 0;
+            var differing: usize = 0;
+            while (bad < check.want.len) : (bad += 1) {
+                if (@as(u32, @bitCast(check.want[bad])) !=
+                    @as(u32, @bitCast(check.got[bad])))
+                {
+                    differing += 1;
+                    if (differing == 1) {
+                        std.debug.print(
+                            "  FAIL rows={d} {s}: first at row {d} col {d} want {e:.9} got {e:.9}\n",
+                            .{ rows, check.name, bad / check.width, bad % check.width, check.want[bad], check.got[bad] },
+                        );
+                    }
+                }
+            }
+            if (differing > 0) {
+                std.debug.print(
+                    "  FAIL rows={d} {s}: {d} of {d} words differ\n",
+                    .{ rows, check.name, differing, check.want.len },
+                );
+                return error.HyperRowsMismatch;
+            }
+        }
+        try std.testing.expectEqualSlices(
+            u8,
+            std.mem.sliceAsBytes(reference_bf16),
+            std.mem.sliceAsBytes(batched_bf16),
+        );
+        std.debug.print(
+            "  hyper mix rows={d}: bit-identical to {d} one-token splits\n",
+            .{ rows, rows },
+        );
+    }
 }
 
 test "the sampler replays a seed and samples the distribution it was given" {

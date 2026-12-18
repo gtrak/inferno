@@ -3228,6 +3228,48 @@ gemv_q8_qsplit_f32x(const int8_t *__restrict__ w,
     target[(block >> 1) * head_dim + within] = row.total;
 }
 
+// The **row-batched** form of `gemv_q8_qsplit_f32x`: `m` f32 activation rows
+// over the interleaved `q_proj`, each row's blocks into its own `[m][width]`
+// destination rows. The block's arithmetic is `gemv_q8_row_acc_f32x`'s
+// unchanged - the same row slot, unit order, block scale and butterfly - so a
+// word is the single-row launch's word for the same row
+// (`the interleaved-block int8 gemv is bit-identical to one launch per head
+// and half`), and `blockIdx.y` is only which row of the batch it belongs to.
+//
+// Why it exists: at a `k + 1`-row verify `projectQHeads` has no grouped arm
+// for more than one row, so it issued one `gemv_q8_rows_f32x` per (head, half)
+// - 48 launches of an 8-block grid a layer at two rows, 153 launches and
+// 2.10 ms of rank 0's device time in the whole two-row verify. One launch
+// covers the matrix over every row, and the destination row is
+// `batch * row_stride + head * head_dim + within` where `row_stride` is the
+// `[m][width]` accumulator's own width.
+extern "C" __global__ void __launch_bounds__(gemv_block_threads)
+gemv_q8_qsplit_f32x_rows(const int8_t *__restrict__ w,
+                         const float *__restrict__ w_scale,
+                         const float *__restrict__ x,
+                         float *__restrict__ y_query,
+                         float *__restrict__ y_gate,
+                         int n, int k, int head_dim, int m, int row_stride) {
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= m) {
+        return;
+    }
+    const RowAccF32x row = gemv_q8_row_acc_f32x(
+        w, w_scale,
+        x + static_cast<size_t>(batch) * static_cast<size_t>(k), n, k);
+    if (!row.live) {
+        return;
+    }
+    if (row.slot.chunk_lane != 0) {
+        return;
+    }
+    const int block = row.slot.row / head_dim;
+    const int within = row.slot.row % head_dim;
+    float *target = ((block & 1) == 0) ? y_query : y_gate;
+    target[static_cast<size_t>(batch) * static_cast<size_t>(row_stride) +
+           static_cast<size_t>((block >> 1) * head_dim + within)] = row.total;
+}
+
 // The **pair** form of the int8 f32-activation family: two different Q8 weight
 // matrices over one activation row in one launch - `gemv_fp8_pair_f32x`'s grid,
 // half selector and store over a Q8 weight's int8 codes and per-block scales.

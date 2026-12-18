@@ -2999,20 +2999,25 @@ pub const Model = struct {
         assert(self.finite_mask.bytes >= @sizeOf(u64));
     }
 
-    /// Allocates the one-token scratch of the split hyper-connection launch.
+    /// Allocates the scratch of the split hyper-connection launch: one row per
+    /// forward the decode form can run (`mtp_rows_max`: 1 with speculation off,
+    /// `k + 1` with it on).
     ///
-    /// The loaded decode path calls the split when a launch covers one token;
+    /// The loaded decode path calls the split over the decode form's rows;
     /// prefill keeps the fused one-block-per-token kernel, whose blocks already
-    /// spread across the SMs. The buffer is the production `hc_*` shape and is
-    /// rounded to the driver's allocation granularity.
+    /// spread across the SMs. The buffer is the production `hc_*` shape times
+    /// the decode form's row bound and is rounded to the driver's allocation
+    /// granularity: a `k = 4` verify's rows are 5 x 46 KB of scratch, paid
+    /// only when `INFERNO_MTP_K` is set.
     fn allocateHyperScratch(self: *Model) !void {
         assert(self.hc_scratch.pointer == 0);
         assert(self.hc_scratch.bytes == 0);
 
-        const bytes = elementwise.hyperScratchBytes(
+        const bytes = elementwise.hyperScratchRowsBytes(
             self.config.hidden_size,
             self.config.hc_count,
             self.config.hc_lowrank,
+            self.mtp_rows_max,
         );
         self.hc_scratch = try cuda_context.DeviceBuffer.allocate(
             glue.allocationBytes(bytes),
@@ -4792,8 +4797,9 @@ pub const Model = struct {
             // 2.30 ms a launch (81 % of a two-row verify, measured) is gone.
             const hyper = @as(u64, self.config.hc_count) * self.config.hidden_size;
             const lowrank: u64 = self.config.hc_lowrank;
+            const rows: u64 = tokens;
             assert(self.hc_scratch.bytes >=
-                (hyper + lowrank) * @sizeOf(f32));
+                rows * (hyper + lowrank) * @sizeOf(f32));
             try elementwise.launchHyperMixDecodeRows(
                 &self.elementwise_kernels,
                 self.ple.stream.handle,
@@ -4802,7 +4808,10 @@ pub const Model = struct {
                 self.config.rms_norm_eps,
                 .{
                     .normed = self.hc_scratch.pointer,
-                    .lowrank = self.hc_scratch.pointer + hyper * @sizeOf(f32),
+                    // One `[lowrank]` mix vector per row, past the rows of
+                    // `[hyper]` normalised streams.
+                    .lowrank = self.hc_scratch.pointer +
+                        rows * hyper * @sizeOf(f32),
                 },
             );
         } else {
@@ -11892,6 +11901,26 @@ pub const Model = struct {
                         gate,
                         .{ .n = matrix.rows, .k = matrix.cols },
                         head_dim,
+                    );
+                    return;
+                }
+                // A `k + 1`-row verify is the decode form: the same one-launch
+                // grid, `blockIdx.y` the row. Per-head launches at two rows
+                // measured 153 launches and 2.10 ms of rank 0's device time in
+                // the whole two-row forward, against 0.49 ms for the step.
+                if (self.decodeForm(tokens)) {
+                    try gemv.launchGemvQ8QSplitF32xRows(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        &self.state.stream_in.raw,
+                        query,
+                        gate,
+                        .{ .n = matrix.rows, .k = matrix.cols },
+                        head_dim,
+                        tokens,
+                        width,
                     );
                     return;
                 }
