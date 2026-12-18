@@ -932,3 +932,25 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   - **SRV-4** (slot-18, `c37b63ad`): server polish — startup warm-up (first-request cold pool
     7.0 s TTFT), `/v1/cancel`, sampling composition (`top_p`/`min_p`), 262,144-plan real test,
     crashed-rank-worker path, `tools/gate.sh` FULL.
+
+## 11:05 (12-18) — 4-hour timeouts on the W8 wave: SRV-3 + SRV-4 merged, WIP banked, lanes resumed
+
+- **SRV-3 merged (`8c49110`)**: P1 prefix-cache core half (Zig): `core/src/model/checkpoint.zig`
+  (block checkpoints = the snapshot.zig copy/restore path + handle + reserve; 36/29/23/29 MB a
+  rank, 117 MB across four ranks = 8× a 2,048-token KV block; reserve folded into placement.zig),
+  KV export/import, core block-bytes answer (7,104 B/token/rank), ABI regen + Rust wrappers.
+  Gates per its note: test-cpu / test-gpu-support / full `zig build test` (guard bands on) /
+  multi-ranks / abi_conformance (10) / lane-gate fast passed. Default path unchanged.
+- **SRV-4 merged (`847ec41`)**: sampling composition (`top_k`/`top_p`/`min_p`), `kv_bytes` key
+  dropped, startup warm-up before ready (`[warmup]`), lost-cluster fail-all-queued path,
+  `POST /v1/requests/{id}/cancel` + `x-inferno-request-id` + `cancelled` outcome, 262,144-plan
+  real test (ignored, ok 61.5 s), README, `--print-config` `*_tokens` fix, note. Gates: fmt /
+  clippy / build / host lib 155 / server suites / real-checkpoint local_engine (54.7 s) / HTTP
+  smoke.
+- Merged into main, rebuilt clean; `cargo test -p inferno-server` green (18 integration + etc.);
+  digest `0fbd2d6b82aea526` ×2 on the merged tree (189 s).
+- **W8-ROW2 and W8-Q8B timed out at 4 h** with uncommitted work: banked as WIP commits
+  (`1af3d88` slot-15: gemv/moe/exec ~1,026 lines after its `ec7939d` GDN rows commit;
+  `b29145f` slot-19: gemv.cu/gemv.zig staging ~177 lines) and both lanes resumed
+  (`0bd77e6a`, `9f0bdb0e`). **MTP-2** was banked (`693248d`) and resumed earlier (`2766e42f`).
+  All three are running on a quiet box (load ~2).
