@@ -142,9 +142,6 @@ pub struct MtpRound {
     pub emitted: Vec<u32>,
     /// The `k` drafts the module proposed, in order.
     pub drafts: Vec<u32>,
-    /// The id the module's first chained step predicted for `pending`: the
-    /// token the round already holds. Counted, never emitted.
-    pub predicted_pending: u32,
     /// The verify half's own record (row ids, walls, rollback).
     pub verify: RoundOutcome,
     /// Wall of each draft step's module pass (tail rank's; zero on a peer) and
@@ -176,18 +173,23 @@ pub fn run_mtp_round(
     let mut draft_ns = Vec::with_capacity(k + 1);
     let mut band_ns = Vec::with_capacity(k + 1);
     let mut drafts = Vec::with_capacity(k);
-    let mut predicted_pending = 0u32;
     let mut token = last_token;
     for index in 0..=k {
-        let (id, report): (u32, DraftReport) = sequence.draft_step(token)?;
-        draft_ns.push(report.draft_ns);
-        band_ns.push(report.band_ns);
         if index == 0 {
             // `MTP(h_m, a_m)` predicts the token after the last accepted one:
-            // the `pending` this round already holds.
-            predicted_pending = id;
+            // the `pending` this round already holds, so its id is not sampled
+            // — the module pass alone advances the chain (`draft_advance`), one
+            // head band a round not paid.
+            let report: DraftReport = sequence.draft_advance(token)?;
+            draft_ns.push(report.draft_ns);
+            band_ns.push(report.band_ns);
             token = pending;
         } else {
+            // Every later step's token is the id the previous step sampled, so
+            // the chain is feedback-bound and each of these is a whole step.
+            let (id, report): (u32, DraftReport) = sequence.draft_step(token)?;
+            draft_ns.push(report.draft_ns);
+            band_ns.push(report.band_ns);
             drafts.push(id);
             token = id;
         }
@@ -200,7 +202,6 @@ pub fn run_mtp_round(
     Ok(MtpRound {
         emitted: verify.emitted.clone(),
         drafts,
-        predicted_pending,
         last_row: u32::try_from(stood).expect("a hidden row"),
         last_token: rows[stood],
         verify,

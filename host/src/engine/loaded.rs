@@ -247,6 +247,11 @@ unsafe extern "C" {
         out_token: *mut u32,
         report: *mut DraftReport,
     ) -> i32;
+    fn inferno_model_sequence_draft_advance_loaded(
+        sequence: *mut inferno_loaded_sequence,
+        token: u32,
+        report: *mut DraftReport,
+    ) -> i32;
     fn inferno_model_sequence_verify_loaded(
         sequence: *mut inferno_loaded_sequence,
         ids: *const u32,
@@ -545,6 +550,22 @@ impl Sequence<'_> {
             inferno_model_sequence_draft_loaded(self.raw, token, &mut id, &mut report)
         })?;
         Ok((id, report))
+    }
+
+    /// One draft step's **module pass alone**: the chain's hidden advances and
+    /// the sample row is written, but the banded head's rendezvous is skipped
+    /// and no id comes back (`report.next_token == 0`, `report.band_ns == 0`).
+    ///
+    /// A round's first step is this call. Its id would predict the `pending`
+    /// token the round already holds, so the band would buy nothing — and the
+    /// chain cannot batch it with a later step's, because draft `i + 1` takes
+    /// draft `i`'s id as its token.
+    pub fn draft_advance(&mut self, token: u32) -> Result<DraftReport, LoadError> {
+        let mut report = DraftReport::default();
+        // SAFETY: the handle is live (`&mut self`) and the core writes the
+        // report through the pointer it is handed.
+        check(unsafe { inferno_model_sequence_draft_advance_loaded(self.raw, token, &mut report) })?;
+        Ok(report)
     }
 
     /// Captures a restore point for this sequence: its recurrent state and its

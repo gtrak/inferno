@@ -703,7 +703,8 @@ pub const SequenceDraftReport = extern struct {
     band_ns: u64,
     /// The reduced greedy id of the draft's sample row: the same value on every
     /// rank (the reduce runs on all four), which is why this is the only field
-    /// the host reads out of the step.
+    /// the host reads out of the step. Zero on a module-only step
+    /// (`inferno_model_sequence_draft_advance_loaded`), which ran no band.
     next_token: u32,
     /// The draft KV row this step wrote, `draft_cursor` before the step.
     position: u32,
@@ -8728,10 +8729,18 @@ pub const Model = struct {
     }
 
     /// One MTP draft step over the open sequence: `tokens == 1`, the module's
-    /// arithmetic on the tail, and the four-rank band rendezvous over the
-    /// draft's sample row. The reduced id is returned **the same on every
-    /// rank** — the band's reduce runs on all four — and is also written to
-    /// `out_token`.
+    /// arithmetic on the tail, and — when the caller wants the id — the
+    /// four-rank band rendezvous over the draft's sample row. The reduced id is
+    /// returned **the same on every rank** — the band's reduce runs on all four
+    /// — and is also written to `out_token`.
+    ///
+    /// `out_token == null` is the module pass alone: the sample row is written
+    /// into `state.stream_bf16` row 0 and the band is skipped, so the next step
+    /// of the chain may consume the hidden without paying the head's 0.65 ms.
+    /// The chain needs an id only where the token is not already known: draft
+    /// `i + 1` takes draft `i`'s id through `fc_embedding`, so the round's
+    /// **first** step (whose input is the accepted token `a_m` and whose id is
+    /// the `pending` the round already holds) is the one call that can skip it.
     ///
     /// The shell of a speculative round: `host/src/engine/mtp.rs` chains
     /// `k + 1` of these from the seeded row and hands the last `k` ids to
@@ -8740,7 +8749,7 @@ pub const Model = struct {
         self: *Model,
         slot: *SequenceSlot,
         token: u32,
-        out_token: *u32,
+        out_token: ?*u32,
     ) !SequenceDraftReport {
         assert(slot.model == self);
         assert(self.sequence_open);
@@ -8785,6 +8794,12 @@ pub const Model = struct {
         } else {
             assert(self.exec_model.draft_cursor == 0);
         }
+        const target = out_token orelse {
+            // Module pass only: no band, and no id to report.
+            assert(report.band_ns == 0 and report.next_token == 0);
+            report.elapsed_ns = report.draft_ns;
+            return report;
+        };
         const loaded = self.exec_model.loadedSource() orelse
             return BindError.MissingTensor;
         // The sample row is the tail's `stream_bf16` row 0; the band is the
@@ -8803,7 +8818,7 @@ pub const Model = struct {
         }
         const pair = self.exec_model.head_rows[0];
         if (pair.index >= self.vocab) return BindError.OutOfRange;
-        out_token.* = pair.index;
+        target.* = pair.index;
         report.next_token = pair.index;
         report.elapsed_ns = report.draft_ns + report.band_ns;
         return report;
@@ -14662,6 +14677,29 @@ pub export fn inferno_model_sequence_draft_loaded(
     summary.* = self.draftStep(slot, token, target) catch |err| {
         std.debug.print(
             "inferno_model_sequence_draft_loaded: {s}\n",
+            .{@errorName(err)},
+        );
+        return codeFor(err);
+    };
+    return code_ok;
+}
+
+/// One MTP draft step's **module pass alone**: the chain's hidden advances and
+/// the sample row is written, but the four-rank band rendezvous is skipped and
+/// no id comes back. A round's first step is this call — its id would predict
+/// the `pending` token the round already holds, so the band would buy nothing.
+pub export fn inferno_model_sequence_draft_advance_loaded(
+    sequence: ?*Sequence,
+    token: u32,
+    report: ?*SequenceDraftReport,
+) i32 {
+    const handle = sequence orelse return code_invalid_argument;
+    const summary = report orelse return code_invalid_argument;
+    const slot = liveSequence(handle) catch |err| return codeFor(err);
+    const self = slot.model orelse return code_model_closed;
+    summary.* = self.draftStep(slot, token, null) catch |err| {
+        std.debug.print(
+            "inferno_model_sequence_draft_advance_loaded: {s}\n",
             .{@errorName(err)},
         );
         return codeFor(err);
