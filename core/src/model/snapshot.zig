@@ -1,12 +1,20 @@
 //! A restorable copy of one sequence's recurrent state.
 //!
-//! The Gated DeltaNet state is the expensive half of rollback: 36 linear
+//! The Gated DeltaNet state is the expensive half of a rollback: 36 linear
 //! layers x 48 value heads x 128 x 128 f32 is about 113 MB per sequence in
-//! production. Speculation will take this snapshot before a draft round and
-//! restore it after a rejection, so the copy must stay on the device (a host
-//! round trip would be four milliseconds of PCIe per direction) and it must
-//! belong to the sequence, not to `State`: `State.reset` starts a *new*
-//! sequence and must not free or invalidate a snapshot the caller still owns.
+//! production. This is the **whole-sequence** copy that the prefix cache's
+//! block checkpoints (`model/checkpoint.zig`) hold, and it must stay on the
+//! device (a host round trip would be four milliseconds of PCIe per direction)
+//! and it must belong to the sequence, not to `State`: `State.reset` starts a
+//! *new* sequence and must not free or invalidate a snapshot the caller still
+//! owns.
+//!
+//! **Speculation does not use it.** A draft round's rollback is `RowPoints`
+//! below: the verify forward writes the state after each of its rows and a
+//! rejection copies one row back, where a whole-sequence snapshot would have
+//! been a 36 MB capture per round and a 20-39 ms re-append per rejection
+//! (MTP-3). The loaded path reserved one of these per open sequence until
+//! MTP-4 removed the reservation, with nothing reading it.
 //!
 //! The KV and indexer caches are deliberately **not** copied. They are
 //! addressed by absolute position: a restore only has to rewind the logical

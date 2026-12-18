@@ -259,8 +259,6 @@ unsafe extern "C" {
         out_tokens: *mut u32,
         report: *mut VerifyReport,
     ) -> i32;
-    fn inferno_model_sequence_snapshot_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
-    fn inferno_model_sequence_restore_loaded(sequence: *mut inferno_loaded_sequence) -> i32;
     fn inferno_model_sequence_restore_row_loaded(
         sequence: *mut inferno_loaded_sequence,
         row: u32,
@@ -374,7 +372,6 @@ impl LoadedModel {
             open: report,
             position: report.position,
             prompt_logits,
-            snapshot_position: None,
             verify_start: report.position,
             model: PhantomData,
         })
@@ -431,9 +428,6 @@ pub struct Sequence<'m> {
     position: u32,
     /// The prompt's last logits row: the first sampling row.
     prompt_logits: Vec<f32>,
-    /// The position a `snapshot` captured, so `restore` and `position()` agree
-    /// with the core without a second call.
-    snapshot_position: Option<u32>,
     /// The position the last `verify` started at: `restore_row(row)` leaves the
     /// sequence at `verify_start + row + 1`.
     verify_start: u32,
@@ -562,25 +556,6 @@ impl Sequence<'_> {
         // report through the pointer it is handed.
         check(unsafe { inferno_model_sequence_draft_advance_loaded(self.raw, token, &mut report) })?;
         Ok(report)
-    }
-
-    /// Captures a restore point for this sequence: its recurrent state and its
-    /// logical position (`core/src/model/snapshot.zig`).
-    pub fn snapshot(&mut self) -> Result<(), LoadError> {
-        check(unsafe { inferno_model_sequence_snapshot_loaded(self.raw) })?;
-        self.snapshot_position = Some(self.position);
-        Ok(())
-    }
-
-    /// Rewinds to the last captured restore point. The KV and indexer rows a
-    /// diverged verify wrote past it stay in the arena and are unread until the
-    /// ordinary append overwrites them.
-    pub fn restore(&mut self) -> Result<(), LoadError> {
-        check(unsafe { inferno_model_sequence_restore_loaded(self.raw) })?;
-        if let Some(position) = self.snapshot_position {
-            self.position = position;
-        }
-        Ok(())
     }
 
     /// Restores the sequence to the state after row `row` of the last verify

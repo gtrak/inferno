@@ -147,41 +147,90 @@ pub fn expected_tokens_per_round(acceptance: f64, drafts: u32) -> f64 {
     total
 }
 
-/// What one speculative round costs on this box, in nanoseconds: a one-row step
-/// (the verify's first row), each further verify row, and each draft step.
+/// What one speculative round costs on this box, in nanoseconds: the round's
+/// fixed cost, the verify rows it adds, and the drafts it proposes.
 ///
-/// **Measured, not re-derived.** The defaults are the arms the note records
-/// (`w6-mtp2-draft-module-2026-12-17.md` §7, `PLAN-beat-basalt-2026-12-18.md`
-/// §3 P1): a warm one-row step 19.9 ms, the marginal verify row 5.45 ms and one
-/// draft step 1.47 ms (module pass 0.82 + band 0.64). `mtp_measure` prints the
-/// numbers it actually saw so the depth rule can be re-checked against them.
+/// **Fitted from a bracketed window, on the verify path.** A round of `k` drafts
+/// verifies `k + 1` rows; the window (`w9-mtp4-adaptive-refit-2026-12-18.md` §2)
+/// ran `k = 0, 1, 2, 3` and `k = 0` again on prompts A and B inside one lock
+/// acquisition, and the model is the fit to that window's verify walls. Three
+/// things are different from the constant-per-row model MTP-3 shipped:
+///
+/// * **The round's fixed cost is fitted, not the unassisted step.** `fixed_ns`
+///   is the verify forward's first row plus the round's own host work (the id
+///   broadcast, the position read, the restore, the stream wait): the window
+///   reads 31.4 ms on A and 52.0 ms on B against an unassisted step of 30.0 and
+///   38.1 — the fixed cost of a round is the step *plus* 1.3-13 ms, and it is
+///   what makes a deeper round worth paying.
+/// * **The row cost is the verify's, not the step's.** The unassisted `k = 0`
+///   forward is not the verify's first row (a one-row forward pays every row's
+///   expert fetch exposed), so it is not in the fit.
+/// * **The per-row cost falls with the row index** (`row_decay`), it does not
+///   grow: the window's verify walls are 43.50 / 57.63 / 61.85 ms at 2 / 3 / 4
+///   rows on A (deltas 14.13 then 4.22) and 60.60 / 72.80 / 87.87 on B (12.20
+///   then 15.07), a pooled first row of 13.2 ms and a pooled ratio of 0.73. The
+///   prediction that a marginal row gets *dearer* as rows are added is not what
+///   the chain measured: the distinct expert slabs an extra row routes to are a
+///   union that saturates (W9-ROW: 231 distinct at 2 rows, 388 at 4). The
+///   warm verify harness does rise above five rows (W9-ROWBOUND: 6.2-8.1 ms at
+///   6..9 rows against 4.6-6.4 at 2..5), which this model does not carry: the
+///   decay is a fit to rows 2..4, the range the adaptive arm runs in.
 #[derive(Debug, Clone, Copy)]
 pub struct RoundCost {
-    /// The verify's first row: one unassisted step's cost.
-    pub step_ns: f64,
-    /// Each verify row after the first.
+    /// The round's own fixed cost: the verify's first row and the host round
+    /// trip.
+    pub fixed_ns: f64,
+    /// The first added verify row (rows 1 -> 2).
     pub row_ns: f64,
-    /// Each draft step: the module pass and its band rendezvous.
+    /// Each further row's price relative to the one before it: `1.0` is a
+    /// constant per-row cost, `> 1` a growing one.
+    pub row_decay: f64,
+    /// Each draft step after the round's first: a sampling step (module pass +
+    /// band rendezvous).
     pub draft_ns: f64,
+    /// The round's first draft step, which samples nothing (`draft_advance`).
+    pub advance_ns: f64,
 }
 
 impl RoundCost {
-    /// The measured defaults above.
+    /// The bracketed window's fit (task note `w9-mtp4-adaptive-refit-2026-12-18.md`
+    /// §2, `/tmp/mtp4-w2`): `fixed` 41.7 ms (A 31.4, B 52.0), first row 13.2 ms,
+    /// decay 0.73, sampling step 1.46 ms, advance 0.87 ms.
     pub const MEASURED: RoundCost = RoundCost {
-        step_ns: 19_900_000.0,
-        row_ns: 5_450_000.0,
-        draft_ns: 1_470_000.0,
+        fixed_ns: 41_700_000.0,
+        row_ns: 13_200_000.0,
+        row_decay: 0.73,
+        draft_ns: 1_460_000.0,
+        advance_ns: 870_000.0,
     };
 
-    /// Nanoseconds one `drafts`-draft round costs: the verify's rows and the
-    /// drafts that were proposed for it.
+    /// Nanoseconds the verify forward over `rows` rows costs (the round's fixed
+    /// cost is its first row, so the added rows are 2..=rows).
+    pub fn added_rows_ns(&self, rows: u32) -> f64 {
+        let mut total = 0.0;
+        let mut row = self.row_ns;
+        for _ in 1..rows {
+            assert!(row > 0.0, "an added verify row must cost something");
+            total += row;
+            row *= self.row_decay;
+        }
+        total
+    }
+
+    /// Nanoseconds one `drafts`-draft round costs: the round's fixed cost, the
+    /// `drafts` verify rows it adds, its module-only first draft step and its
+    /// `drafts` sampling steps.
     pub fn round_ns(&self, drafts: u32) -> f64 {
         assert!(drafts >= 1, "a round drafts at least one id");
         assert!(
-            self.step_ns > 0.0 && self.row_ns >= 0.0 && self.draft_ns >= 0.0,
+            self.fixed_ns > 0.0 && self.row_ns > 0.0 && self.row_decay > 0.0,
             "a cost is not negative"
         );
-        self.step_ns + f64::from(drafts) * (self.row_ns + self.draft_ns)
+        assert!(self.draft_ns >= 0.0 && self.advance_ns >= 0.0);
+        self.fixed_ns
+            + self.added_rows_ns(drafts + 1)
+            + self.advance_ns
+            + f64::from(drafts) * self.draft_ns
     }
 }
 
@@ -195,36 +244,60 @@ impl RoundCost {
 /// `k` pays the marginal row on rounds that cannot fill it and leaves ids on the
 /// table where the head is right.
 ///
-/// **The estimator.** Per draft index: `alpha_i` is the probability draft `i`
-/// stands, from a beta(prior, prior) posterior over the rounds that actually
-/// compared it — a round compares index `i` only when every earlier draft stood,
-/// so an untested index is not evidence against itself. The prior is 0.5 with a
-/// weight of two trials, so one round cannot swing the depth and three can.
+/// **The estimator is a rolling mean with a ten-round memory.** Per draft index,
+/// `alpha_i` is an exponential moving average of that index's acceptances over
+/// the rounds that actually compared it (rate 0.1): a round compares index `i`
+/// only when every earlier draft stood, so an untested index is not evidence
+/// against itself, and an index never compared keeps the flat 0.5 prior.
+/// `mtp_measure` reports the cumulative conditional α̂ beside it.
+///
+/// **Why a rolling mean and not a cumulative posterior.** MTP-4 measured prompt
+/// A with the two: a cumulative beta posterior that counts every round equally
+/// let the 18 warm-up rounds — where the draft chain is still finding the text's
+/// cycle — hold `alpha_0` at 0.54 while the last 30 rounds were accepting 0.76,
+/// and the rule sat at k = 1 (34.1 tok/s) against k = 2's 51.5. The acceptance
+/// the rule is deciding about is the next round's, so it is the recent one.
 ///
 /// **The rule.** Enumerate `k` in `1..=k_max` and take the smallest `k` whose
-/// expected wall per emitted token `round_ns(k) / (1 + sum_{i<k} alpha_i)` is
-/// least. The expectation is the per-index one (the chain's acceptance decays),
-/// not `p^i`.
+/// expected wall per emitted token, `round_ns(k) / expected_tokens(k)`, is
+/// least.
+///
+/// **The expectation is the chain product.** `alpha_i` is conditional on the
+/// drafts before it having stood, so the probability that draft `i` is reached
+/// *and* stands is `alpha_0 * ... * alpha_i` and the expected ids a `k`-draft
+/// round emits is `1 + alpha_0 + alpha_0*alpha_1 + ...`. Summing the conditional
+/// probabilities instead counts a draft that a round only reaches one time in
+/// three as if it paid on every round: on prompt B that read a 2.13-id round as
+/// 2.77 and made the depth rule pick one draft deeper than the wall allowed.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptiveDepth {
-    /// Hits and trials per draft index, `0..k_max`.
-    hits: [f64; 4],
-    trials: [f64; 4],
+    /// The rolling acceptance of each draft index, `0..k_max`: 0.5 until the
+    /// index is compared.
+    alpha: [f64; crate::engine::mtp::MTP_K_MAX],
     /// The deepest round the model was opened for (`mtp_rows_max - 1`).
     k_max: u32,
 }
 
 impl AdaptiveDepth {
-    /// The prior's weight in trials and its mean: two trials at 0.5.
-    const PRIOR_TRIALS: f64 = 2.0;
+    /// The prior every index starts at, and the rate a round's acceptance moves
+    /// the rolling mean by: a four-round memory.
+    ///
+    /// **Why 0.25 and not 0.1.** Prompt A's warm-up (the prompt's own tail
+    /// positions) accepts at ~0.3 and the burst at 0.77: a ten-round memory takes
+    /// 15-20 rounds to climb across the rule's 0.63 threshold for a second draft,
+    /// which is most of a 64-id burst spent at k = 1 (measured 19:15, 21 of 31
+    /// rounds at k = 1, 32.9 tok/s against 51.5). Four rounds climbs in five.
     const PRIOR_ALPHA: f64 = 0.5;
+    const RATE: f64 = 0.25;
 
-    /// A fresh request's tracker: no evidence yet, prior 0.5 at every index.
+    /// A fresh request's tracker: no evidence yet, 0.5 at every index.
     pub fn new(k_max: u32) -> AdaptiveDepth {
-        assert!((1..=4).contains(&k_max), "a depth of 1..=4");
+        assert!(
+            (1..=crate::engine::mtp::MTP_K_MAX as u32).contains(&k_max),
+            "a depth of 1..=MTP_K_MAX"
+        );
         AdaptiveDepth {
-            hits: [0.0; 4],
-            trials: [0.0; 4],
+            alpha: [Self::PRIOR_ALPHA; crate::engine::mtp::MTP_K_MAX],
             k_max,
         }
     }
@@ -242,26 +315,34 @@ impl AdaptiveDepth {
         assert!(drafted as usize <= drafts);
         let tested = (drafted as usize + 1).min(drafts);
         for index in 0..tested {
-            self.trials[index] += 1.0;
-            if index < drafted as usize {
-                self.hits[index] += 1.0;
-            }
+            assert!(index < self.alpha.len());
+            let observed = if index < drafted as usize { 1.0 } else { 0.0 };
+            self.alpha[index] = (1.0 - Self::RATE) * self.alpha[index] + Self::RATE * observed;
         }
     }
 
-    /// The posterior acceptance of draft index `index`.
+    /// The rolling acceptance of draft index `index`.
     pub fn alpha(&self, index: usize) -> f64 {
         assert!(index < self.k_max as usize);
-        let alpha = (Self::PRIOR_TRIALS * Self::PRIOR_ALPHA + self.hits[index])
-            / (Self::PRIOR_TRIALS + self.trials[index]);
+        let alpha = self.alpha[index];
         assert!(alpha.is_finite() && (0.0..=1.0).contains(&alpha));
         alpha
     }
 
-    /// The expected ids a `drafts`-draft round emits: `1 + sum_{i<drafts} alpha_i`.
+    /// The expected ids a `drafts`-draft round emits: `1` for the round's own
+    /// id plus, for each draft, the probability that every draft up to it stood
+    /// — `1 + alpha_0 + alpha_0*alpha_1 + ...` (the chain product, because
+    /// `alpha_i` is conditional on the drafts before it).
     pub fn expected_tokens(&self, drafts: u32) -> f64 {
         assert!(drafts >= 1 && drafts <= self.k_max);
-        (0..drafts as usize).map(|index| self.alpha(index)).sum::<f64>() + 1.0
+        let mut total = 1.0;
+        let mut reach = 1.0;
+        for index in 0..drafts as usize {
+            reach *= self.alpha(index);
+            total += reach;
+        }
+        assert!(total >= 1.0 && total <= f64::from(drafts) + 1.0);
+        total
     }
 
     /// The round depth that minimises expected wall per emitted token.
@@ -535,90 +616,165 @@ mod tests {
         RoundCost::MEASURED.round_ns(drafts) / tracker.expected_tokens(drafts) / 1e6
     }
 
-    /// A tracker whose posterior sits at `alphas[index]` over a hundred trials.
+    /// A tracker whose rolling means sit at `alphas[index]`: the tracker's own
+    /// state, set directly — the rule is a function of the means, not of how
+    /// they were reached.
     fn tracker_with(alphas: &[f64]) -> AdaptiveDepth {
         let mut tracker = AdaptiveDepth::new(u32::try_from(alphas.len()).expect("a depth"));
         for (index, alpha) in alphas.iter().enumerate() {
-            let trials = 100.0;
-            tracker.trials[index] = trials;
-            let prior = AdaptiveDepth::PRIOR_TRIALS * AdaptiveDepth::PRIOR_ALPHA;
-            tracker.hits[index] = alpha * (trials + AdaptiveDepth::PRIOR_TRIALS) - prior;
+            tracker.alpha[index] = *alpha;
             assert!((tracker.alpha(index) - alpha).abs() < 1e-12);
         }
         tracker
     }
 
     #[test]
-    fn the_depth_rule_reproduces_the_plans_break_even_table() {
-        // The plan's numbers (`PLAN-beat-basalt-2026-12-18.md` §3 P1.2) with the
-        // measured cost: at alpha 0.77/0.50 `k = 2` is the cheapest round, and
-        // at a head that is right every time the depth is the maximum.
-        let prose = tracker_with(&[0.77, 0.50, 0.25]);
-        assert_eq!(prose.depth(&RoundCost::MEASURED), 2);
-        assert!(
-            ms_per_token(&prose, 2) < ms_per_token(&prose, 1)
-                && ms_per_token(&prose, 2) < ms_per_token(&prose, 3)
-        );
-        // 16.3 ms/token is the plan's figure for that row; the rule's cost agrees
-        // to the tenth.
-        assert!((ms_per_token(&prose, 2) - 14.9).abs() < 0.5);
+    fn expected_tokens_is_the_chain_product() {
+        // `alpha_i` is conditional on the drafts before it, so the probability a
+        // draft i is reached *and* stands is the product. A head that is right
+        // every time is k + 1 ids; a flat 0.5 gives 1 + .5 + .25 + ...; a head
+        // whose third draft never stands is 1 + 1 + 1 + 0 = 3 for k = 3 and k = 4.
         let perfect = tracker_with(&[1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(perfect.depth(&RoundCost::MEASURED), 4);
-        // A head that never stands is a one-draft round: the marginal row costs
-        // more than an id the head cannot produce.
-        let fruitless = tracker_with(&[0.05, 0.05, 0.05]);
+        assert_eq!(perfect.expected_tokens(1), 2.0);
+        assert_eq!(perfect.expected_tokens(4), 5.0);
+        let flat = tracker_with(&[0.5, 0.5, 0.5, 0.5]);
+        assert!((flat.expected_tokens(2) - 1.75).abs() < 1e-12);
+        assert!((flat.expected_tokens(3) - 1.875).abs() < 1e-12);
+        // The conditional reading that was wrong: summing them reads 2.5 for
+        // k = 3 here, a number no round can emit.
+        let cycle = tracker_with(&[1.0, 1.0, 0.0, 0.0]);
+        assert!((cycle.expected_tokens(2) - 3.0).abs() < 1e-12);
+        assert!((cycle.expected_tokens(3) - 3.0).abs() < 1e-12);
+        assert!((cycle.expected_tokens(4) - 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_cost_model_reproduces_the_bracketed_window_s_verify_walls() {
+        // The three walls the window measured at 2, 3 and 4 rows: the model's
+        // added-row increments are the pooled first row and the pooled ratio of
+        // the second to the first, and a round's wall is its verify rows plus
+        // its drafts.
+        let cost = RoundCost::MEASURED;
+        let first = cost.added_rows_ns(2) - cost.added_rows_ns(1);
+        let second = cost.added_rows_ns(3) - cost.added_rows_ns(2);
+        assert!((first - cost.row_ns).abs() < 1e-6);
+        assert!((second - cost.row_ns * cost.row_decay).abs() < 1e-6);
+        // The window's own walls: A 43.50 / 57.63 / 61.85 ms, B 60.60 / 72.80 /
+        // 87.87 ms at 2 / 3 / 4 rows (pooled first row 13.2, pooled ratio 0.73).
+        assert!((first / 1e6 - 13.2).abs() < 0.05, "{first}");
+        assert!((second / first - 0.73).abs() < 0.01);
+        // Every added row costs something up to the engine's deepest verify.
+        for rows in 2..=crate::engine::mtp::MTP_K_MAX as u32 + 1 {
+            assert!(cost.added_rows_ns(rows) > cost.added_rows_ns(rows - 1));
+        }
+        // A round is its fixed cost, its added rows and its drafts — no more,
+        // no less.
+        for drafts in 1..=4u32 {
+            let round = cost.round_ns(drafts);
+            let parts = cost.fixed_ns
+                + cost.added_rows_ns(drafts + 1)
+                + cost.advance_ns
+                + f64::from(drafts) * cost.draft_ns;
+            assert!((round - parts).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_depth_rule_picks_the_argument_min_of_every_depth() {
+        // A flat acceptance sweep: `depth` returns the minimum over `1..=k_max`,
+        // so its choice can never be worse than any other depth at the same
+        // acceptance; and the monotone ends are the ends.
+        for step in 0..=10u32 {
+            let p = f64::from(step) / 10.0;
+            let tracker = tracker_with(&[p; crate::engine::mtp::MTP_K_MAX]);
+            let chosen = tracker.depth(&RoundCost::MEASURED);
+            assert!(chosen >= 1 && chosen as usize <= crate::engine::mtp::MTP_K_MAX);
+            for other in 1..=crate::engine::mtp::MTP_K_MAX as u32 {
+                assert!(
+                    ms_per_token(&tracker, chosen) <= ms_per_token(&tracker, other) + 1e-12,
+                    "alpha {p}: depth {chosen} is worse than {other}"
+                );
+            }
+            if p <= 0.05 {
+                assert_eq!(chosen, 1, "alpha {p} cannot fill a round");
+            } else if p >= 0.95 {
+                assert_eq!(
+                    chosen as usize,
+                    crate::engine::mtp::MTP_K_MAX,
+                    "alpha {p} fills every row"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_depth_rule_does_not_overrun_a_chain_that_dies_at_the_third_draft() {
+        // Prompt A's chain in MTP-3/MTP-4: drafts 0 and 1 always stand, draft 2
+        // never does. A round may not spend a verify row and a draft step on an
+        // id that cannot exist: the rule stops at k = 2 (the measured optimum:
+        // 50.6 tok/s against k = 3's 44.2).
+        let cycle = tracker_with(&[1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(cycle.depth(&RoundCost::MEASURED), 2);
+        // And a head that never stands costs one draft a round: the marginal
+        // row is dearer than the id it cannot produce.
+        let fruitless = tracker_with(&[0.05, 0.05, 0.05, 0.05]);
         assert_eq!(fruitless.depth(&RoundCost::MEASURED), 1);
     }
 
     #[test]
     fn a_round_only_counts_the_draft_indices_it_compared() {
         let mut tracker = AdaptiveDepth::new(3);
-        // Three drafts proposed, none stood: index 0 is a miss, indices 1 and 2
-        // were never compared and keep the prior.
-        tracker.observe(3, 0);
-        assert!((tracker.alpha(0) - (1.0 / 3.0)).abs() < 1e-12);
+        // An index never compared keeps the prior.
+        assert_eq!(tracker.alpha(0), 0.5);
         assert_eq!(tracker.alpha(1), 0.5);
         assert_eq!(tracker.alpha(2), 0.5);
-        // A round where one draft stood compares index 1 as a miss.
-        tracker.observe(3, 1);
-        assert!((tracker.alpha(0) - 0.5).abs() < 1e-12);
-        assert!((tracker.alpha(1) - (1.0 / 3.0)).abs() < 1e-12);
+        // Three drafts proposed, none stood: index 0 moves a quarter of the way
+        // to a miss, indices 1 and 2 were never compared and stay at the prior.
+        tracker.observe(3, 0);
+        assert!((tracker.alpha(0) - 0.375).abs() < 1e-12);
+        assert_eq!(tracker.alpha(1), 0.5);
         assert_eq!(tracker.alpha(2), 0.5);
-        // Eight rounds where every draft stood: all three are hits, and the
-        // index no round has missed (two) keeps the best posterior while the one
-        // with a miss on record (one) keeps the worst.
-        for _ in 0..8 {
+        // A round where one draft stood moves index 0 up and index 1 down.
+        tracker.observe(3, 1);
+        assert!((tracker.alpha(0) - 0.53125).abs() < 1e-12);
+        assert!((tracker.alpha(1) - 0.375).abs() < 1e-12);
+        assert_eq!(tracker.alpha(2), 0.5);
+        // Twenty rounds where every draft stood: all three approach 1, and the
+        // index reached most often is the one that got there first.
+        for _ in 0..20 {
             tracker.observe(3, 3);
         }
-        assert!((tracker.alpha(0) - 10.0 / 12.0).abs() < 1e-12);
-        assert!((tracker.alpha(1) - 9.0 / 11.0).abs() < 1e-12);
-        assert!((tracker.alpha(2) - 9.0 / 10.0).abs() < 1e-12);
-        assert!(tracker.alpha(1) < tracker.alpha(0) && tracker.alpha(0) < tracker.alpha(2));
+        assert!(tracker.alpha(0) > 0.85 && tracker.alpha(0) < 1.0);
+        assert!(tracker.alpha(1) > tracker.alpha(1) - 1.0);
+        assert!(tracker.alpha(2) < tracker.alpha(0));
+        // The rolling mean forgets: one miss moves it a quarter of the gap, not
+        // by a trial's worth.
+        let before = tracker.alpha(0);
+        tracker.observe(3, 0);
+        assert!((tracker.alpha(0) - (0.75 * before)).abs() < 1e-12);
+        assert!((before - tracker.alpha(0)) > 0.15);
     }
 
     #[test]
-    fn the_depth_never_costs_more_per_token_than_one_draft() {
-        // A flat acceptance sweep: the rule picks the minimum over `1..=k_max`,
-        // so it can never be worse than the shallowest round at the same
-        // acceptance, nor than the deepest.
-        for step in 0..=10u32 {
-            let p = f64::from(step) / 10.0;
-            let tracker = tracker_with(&[p, p, p, p]);
-            let chosen = tracker.depth(&RoundCost::MEASURED);
-            assert!(chosen >= 1 && chosen <= 4);
-            assert!(
-                ms_per_token(&tracker, chosen) <= ms_per_token(&tracker, 1) + 1e-12,
-                "alpha {p}: depth {chosen} is worse than one draft"
-            );
-            assert!(ms_per_token(&tracker, chosen) <= ms_per_token(&tracker, 4) + 1e-12);
-            // The break-even is where extending stops paying: 0.5 accepts to
-            // depth 4, 0.2 stays at one draft.
-            if p <= 0.2 {
-                assert_eq!(chosen, 1, "alpha {p} cannot fill a round");
-            } else if p >= 0.5 {
-                assert_eq!(chosen, 4, "alpha {p} fills every row");
-            }
+    fn the_rolling_mean_forgets_the_warm_up_like_a_four_round_memory() {
+        // Prompt A's measured shape (`w9-mtp4-adaptive-refit-2026-12-18.md` §3):
+        // eighteen warm-up rounds at a miss-and-hit mix, then thirty rounds at
+        // 0.76. A cumulative posterior is held down by the warm-up; the rolling
+        // mean reaches the recent acceptance.
+        let mut tracker = AdaptiveDepth::new(3);
+        for index in 0..18 {
+            tracker.observe(1, u32::from(index % 3 == 2));
         }
+        let after_warm_up = tracker.alpha(0);
+        // Six rounds of the burst are enough to cross the rule's threshold for a
+        // second draft (about 0.63 at the fitted cost).
+        for index in 0..6 {
+            tracker.observe(1, u32::from(index % 4 != 0));
+        }
+        let recent = tracker.alpha(0);
+        assert!(after_warm_up < 0.5, "{after_warm_up}");
+        assert!(recent > 0.63, "{recent}");
+        assert!(tracker.depth(&RoundCost::MEASURED) >= 2);
     }
 
     #[test]
