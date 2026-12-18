@@ -82,9 +82,7 @@ pub const Kernels = struct {
             .cast_f32_bf16 = try module.function("model_cast_f32_bf16"),
             .cast_f32_fp16 = try module.function("model_cast_f32_fp16"),
             .gather_bf16 = try module.function("model_gather_bf16"),
-            .gather_key_value_bf16 = try module.function(
-                "model_gather_key_value_bf16"
-            ),
+            .gather_key_value_bf16 = try module.function("model_gather_key_value_bf16"),
             .inject = try module.function("model_inject"),
             .inject_bf16 = try module.function("model_inject_bf16"),
             .record_finite = try module.function("model_record_finite"),

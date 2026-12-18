@@ -1168,14 +1168,14 @@ pub fn launchRmsnormPair(
     var second_group: i32 = @intCast(second_shape.group);
     var variance_epsilon = epsilon;
     var parameters = [_]?*anyopaque{
-        @ptrCast(&first_x),       @ptrCast(&first_weight),
-        @ptrCast(&first_out),     @ptrCast(&first_out_bf16),
-        @ptrCast(&first_rows),    @ptrCast(&first_columns),
-        @ptrCast(&first_group),   @ptrCast(&second_x),
-        @ptrCast(&second_weight), @ptrCast(&second_out),
-        @ptrCast(&second_out_bf16),
-        @ptrCast(&second_rows),   @ptrCast(&second_columns),
-        @ptrCast(&second_group),  @ptrCast(&variance_epsilon),
+        @ptrCast(&first_x),          @ptrCast(&first_weight),
+        @ptrCast(&first_out),        @ptrCast(&first_out_bf16),
+        @ptrCast(&first_rows),       @ptrCast(&first_columns),
+        @ptrCast(&first_group),      @ptrCast(&second_x),
+        @ptrCast(&second_weight),    @ptrCast(&second_out),
+        @ptrCast(&second_out_bf16),  @ptrCast(&second_rows),
+        @ptrCast(&second_columns),   @ptrCast(&second_group),
+        @ptrCast(&variance_epsilon),
     };
     assert(parameters.len == 15);
 

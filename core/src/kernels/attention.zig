@@ -561,9 +561,7 @@ pub const Kernels = struct {
             .rope_table_build = try module.function("rope_table_build"),
             .rope_apply_rotary = try module.function("rope_apply_rotary"),
             .rope_apply_rotary_f16 = try module.function("rope_apply_rotary_f16"),
-            .rope_apply_rotary_pair = try module.function(
-                "rope_apply_rotary_pair"
-            ),
+            .rope_apply_rotary_pair = try module.function("rope_apply_rotary_pair"),
             .indexer_project = try module.function("indexer_project"),
             .indexer_project_tiled = try module.function("indexer_project_tiled"),
             .indexer_project_staged = try module.function(
@@ -571,9 +569,7 @@ pub const Kernels = struct {
             ),
             .indexer_norm_rope_q = try module.function("indexer_norm_rope_q"),
             .indexer_append_key = try module.function("indexer_append_key"),
-            .indexer_norm_rope_q_append_key = try module.function(
-                "indexer_norm_rope_q_append_key"
-            ),
+            .indexer_norm_rope_q_append_key = try module.function("indexer_norm_rope_q_append_key"),
             .indexer_pool_blocks = try module.function("indexer_pool_blocks"),
             .indexer_block_scores = try module.function(
                 "indexer_block_scores",
@@ -975,10 +971,11 @@ pub const Attention = struct {
             std.math.divCeil(u64, total, rope_apply_threads) catch unreachable,
         );
         const arguments = [_]?*anyopaque{
-            @ptrCast(&first_values), @ptrCast(&first_heads),
+            @ptrCast(&first_values),  @ptrCast(&first_heads),
             @ptrCast(&second_values), @ptrCast(&second_heads),
-            @ptrCast(&cos), @ptrCast(&sin), @ptrCast(&positions),
-            @ptrCast(&rows), @ptrCast(&head_dim), @ptrCast(&rotary_dim),
+            @ptrCast(&cos),           @ptrCast(&sin),
+            @ptrCast(&positions),     @ptrCast(&rows),
+            @ptrCast(&head_dim),      @ptrCast(&rotary_dim),
         };
         try self.kernels.rope_apply_rotary_pair.launch(
             .{ blocks, 1, 1 },
@@ -1196,13 +1193,13 @@ pub const Attention = struct {
         var arena_length: u32 = args.arena_length;
         var eps: f32 = shapes.eps;
         const arguments = [_]?*anyopaque{
-            @ptrCast(&projected),      @ptrCast(&q_layernorm),
-            @ptrCast(&queries),        @ptrCast(&index_keys),
-            @ptrCast(&cos),            @ptrCast(&sin),
-            @ptrCast(&positions),      @ptrCast(&rows),
-            @ptrCast(&index_heads),    @ptrCast(&index_kv_heads),
-            @ptrCast(&index_dim),      @ptrCast(&rotary_dim),
-            @ptrCast(&arena_length),   @ptrCast(&eps),
+            @ptrCast(&projected),    @ptrCast(&q_layernorm),
+            @ptrCast(&queries),      @ptrCast(&index_keys),
+            @ptrCast(&cos),          @ptrCast(&sin),
+            @ptrCast(&positions),    @ptrCast(&rows),
+            @ptrCast(&index_heads),  @ptrCast(&index_kv_heads),
+            @ptrCast(&index_dim),    @ptrCast(&rotary_dim),
+            @ptrCast(&arena_length), @ptrCast(&eps),
         };
         assert(arguments.len == 14);
         try self.kernels.indexer_norm_rope_q_append_key.launch(
