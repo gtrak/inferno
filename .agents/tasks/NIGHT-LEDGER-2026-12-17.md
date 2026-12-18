@@ -903,3 +903,32 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
 - MTP payoff at this Δ_row: k=3 round ≈ verify 4 rows (20.6 + 3×8.0 ≈ 44.6 ms) + drafts (~4 ms)
   ≈ 48.6 ms / 3.49 tokens ≈ **13.9 ms/token (~72 t/s)** on prompt A if α holds — the draft pass
   lane (`697b365e`) is measuring it.
+
+## 06:50 (12-18) — MTP-2 step 3a merged (`9a18239`, `1ad2776`+`462f312`): draft module views bound; lane resumed for the draft pass. Wave W8 dispatched (SRV-3, W8-ROW2, W8-Q8B, SRV-4)
+
+- **MTP-2 step 3a**: `loaded.zig` `Binder.bindDraft` + `draftVisit` — the four fc/pre-norm
+  matrices, the module's own final mixer (second FinalMixerViews), the one layer's 22 tensors as
+  a `LoadedLayer` at `exec.draft_layer_index`, the 512 experts as `DraftFp8Matrix` (E4M3 codes +
+  BF16 inverse scale per 128×128 block); `widenParam`/`widenTiled` split into `*Into` variants
+  shared with the decoder's; `complete()` requires all 22 layer views, 7 dense/mixer views and
+  all 6 bits per expert (partial = `BindError.MissingTensor`); verified shape-identical to main
+  indexed layer 3. k=0 digest ×2 + real_decode pass; k=1 `mtp_verify` (24 rounds) green with
+  rank 3 binding 22/22 views + 512/512 experts. Lane resumed (`2d44d8e3`) for step 3b (the draft
+  pass entry point + four-rank band rendezvous, gated teacher-forced against the oracle's
+  prompt-A ids `1439, 2614, 11, 11, 321, 381, 680, 1518`), then the loop (option (b)) and the
+  A/B measurement.
+- **Wave W8 dispatched** (main `9a18239`):
+  - **SRV-3** (slot-16, `307b8fe4`): P1 prefix-cache core half — block checkpoints
+    (`sequence_checkpoint_*`: GDN recurrence + PLE conv ring + IdStream + length, 117 MB across
+    ranks, ladder at turn ends + every 8,192 tokens), KV export/import (`sequence_kv_export/
+    import`), core block-bytes answer (7,104 B/token/rank), ABI regen + Rust wrappers; reserve
+    discipline folded into `placement.zig` (checkpoint reserves at sequence open, before the
+    tier opens).
+  - **W8-ROW2** (slot-15, `71efc0b8`): the remaining ~4 ms of verify-row wall — GDN per-row
+    launches (~1.3–1.6 ms), shared-expert per-row launches (~0.8 ms), router per-row dense GEMV
+    (~0.6 ms), rows-shared head (~0.3 ms/row); target marginal wall ≤ ~4 ms/row.
+  - **W8-Q8B** (slot-19, `a5c46884`): stage the f32 activation row in shared memory for
+    `gemv_q8_pair_f32x`/`gemv_q8_rows_f32x` (252/313 GB/s; priced ~0.4–0.5 ms).
+  - **SRV-4** (slot-18, `c37b63ad`): server polish — startup warm-up (first-request cold pool
+    7.0 s TTFT), `/v1/cancel`, sampling composition (`top_p`/`min_p`), 262,144-plan real test,
+    crashed-rank-worker path, `tools/gate.sh` FULL.
