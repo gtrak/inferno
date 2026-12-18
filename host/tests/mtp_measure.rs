@@ -1,6 +1,8 @@
 //! The MTP measurement driver: speculative decoding with the draft module,
-//! MTP off (`INFERNO_MTP_K=0`) against `k = 1/2/3`, on the two A/B prompts and
-//! the sixteen-id prompt.
+//! MTP off (`INFERNO_MTP_K=0`) against `k = 1/2/3` or the adaptive depth
+//! (`INFERNO_MTP_ADAPTIVE=1`: each round's `k` picked from the request's
+//! rolling acceptance, `engine::speculate::AdaptiveDepth`, with `INFERNO_MTP_K`
+//! as the deepest round), on the two A/B prompts and the sixteen-id prompt.
 //!
 //! **What it reports, per rank and per run.** tok/s over the decode burst, the
 //! accepted-length distribution (`1..=k + 1` ids a round), α̂ per draft index
@@ -24,6 +26,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use inferno_host::engine::mtp::{MtpRound, draft_prefill, run_mtp_round};
+use inferno_host::engine::speculate::{AdaptiveDepth, RoundCost};
 use inferno_host::load::pipeline::{LoadOptions, checkpoint_directory, load_with};
 use inferno_host::load::{DenseMode, DeviceSession, LoadedModel, Session};
 
@@ -64,6 +67,14 @@ fn draft_depth() -> u32 {
         .and_then(|text| text.trim().parse::<u32>().ok())
         .filter(|k| *k <= 4)
         .unwrap_or(0)
+}
+
+/// `INFERNO_MTP_ADAPTIVE=1`: pick each round's `k` from the request's rolling
+/// acceptance (`engine::speculate::AdaptiveDepth`) instead of holding
+/// `INFERNO_MTP_K` fixed; `INFERNO_MTP_K` is then the deepest round the model
+/// was opened for (`mtp_rows_max - 1`).
+fn adaptive_enabled() -> bool {
+    std::env::var("INFERNO_MTP_ADAPTIVE").is_ok_and(|value| value == "1")
 }
 
 /// `INFERNO_MTP_WARM`: ids walked before the measured burst (default 32).
@@ -133,6 +144,9 @@ struct Run {
     refill_ns: Vec<u64>,
     /// Rounds: how many ids each emitted, and the drafts the module proposed.
     emitted_per_round: Vec<usize>,
+    /// The draft depth each round actually ran at: `k` for a fixed arm, the
+    /// tracker's pick for an adaptive one.
+    k_per_round: Vec<u32>,
     drafts_per_round: Vec<Vec<u32>>,
     verified_per_round: Vec<Vec<u32>>,
 }
@@ -178,10 +192,13 @@ impl RankThread<'_> {
             verify_ns: Vec::new(),
             refill_ns: Vec::new(),
             emitted_per_round: Vec::new(),
+            k_per_round: Vec::new(),
             drafts_per_round: Vec::new(),
             verified_per_round: Vec::new(),
         };
-        let failure = self.arms(&mut run, prompt, k, burst, warm).err();
+        let failure = self
+            .arms(&mut run, prompt, k, burst, warm, adaptive_enabled())
+            .err();
         (run, failure)
     }
 
@@ -192,6 +209,7 @@ impl RankThread<'_> {
         k: u32,
         burst: usize,
         warm: usize,
+        adaptive: bool,
     ) -> Result<(), String> {
         let rank = self.rank;
         let tail = self.tail;
@@ -255,16 +273,28 @@ impl RankThread<'_> {
             let mut last_row = prompt_len - 1;
             let mut last_token = prompt[prompt.len() - 1];
             let mut last_position = prompt_len - 1;
+            // The adaptive arm starts from the prior (alpha 0.5 at every draft
+            // index) and picks a depth a round from the request's own
+            // acceptance; the fixed arm holds `INFERNO_MTP_K`.
+            let mut tracker = AdaptiveDepth::new(k);
             while emitted < target_total {
+                let depth = if adaptive {
+                    tracker.depth(&RoundCost::MEASURED)
+                } else {
+                    k
+                };
                 let round: MtpRound = run_mtp_round(
                     &mut sequence,
                     pending,
                     last_row,
                     last_token,
                     last_position,
-                    k as usize,
+                    depth as usize,
                 )
                 .map_err(|error| format!("rank {rank}: a round failed: {error}"))?;
+                if adaptive {
+                    tracker.observe(round.drafts.len(), round.verify.drafted);
+                }
                 let position = sequence.position();
                 last_position = position - 1;
                 last_row = round.last_row;
@@ -284,6 +314,7 @@ impl RankThread<'_> {
                         run.refill_ns.push(round.verify.refill_ns);
                     }
                     run.emitted_per_round.push(round.emitted.len());
+                    run.k_per_round.push(depth);
                     run.drafts_per_round.push(round.drafts.clone());
                     run.verified_per_round.push(round.verify.verified.clone());
                     run.ids.extend_from_slice(&round.emitted);
@@ -413,16 +444,28 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
         let tps = decoded / (run.decode_ns as f64 / 1e9);
         let mean_draft = median_ns(&run.draft_ns) / 1e6;
         let mean_band = median_ns(&run.band_ns) / 1e6;
+        let arm = if adaptive_enabled() {
+            format!("adaptive(max {k})")
+        } else {
+            format!("k={k}")
+        };
+        let mean_rows = if run.k_per_round.is_empty() {
+            f64::from(k) + 1.0
+        } else {
+            run.k_per_round.iter().map(|depth| f64::from(*depth)).sum::<f64>()
+                / run.k_per_round.len() as f64
+                + 1.0
+        };
         eprintln!(
-            "rank {} k={k} prompt={name}: {} ids in {:.2} s = {:.2} tok/s; draft step module \
-             {:.2} + band {:.2} ms; verify {} rows {:.2} ms; refills {}",
+            "rank {} {arm} prompt={name}: {} ids in {:.2} s = {:.2} tok/s; draft step module \
+             {:.2} + band {:.2} ms; verify {:.1} rows mean, {:.2} ms; refills {}",
             run.rank,
             run.ids.len(),
             run.decode_ns as f64 / 1e9,
             tps,
             mean_draft,
             mean_band,
-            k + 1,
+            mean_rows,
             median_ns(&run.verify_ns) / 1e6,
             run.refill_ns.len(),
         );
@@ -441,6 +484,17 @@ fn the_mtp_driver_measures_a_burst_with_and_without_the_draft() {
                 run.refill_ns.len(),
                 (run.decode_ns as f64 / rounds as f64) / 1e6,
             );
+            if !run.k_per_round.is_empty() {
+                let mut by_depth = vec![0usize; k as usize + 1];
+                for depth in &run.k_per_round {
+                    by_depth[(*depth as usize).min(k as usize)] += 1;
+                }
+                eprintln!(
+                    "rank {}: draft depth per round {by_depth:?} over {} round(s) (depth 1..={k})",
+                    run.rank,
+                    run.k_per_round.len(),
+                );
+            }
             let mut hits = vec![0usize; k as usize];
             let mut opps = vec![0usize; k as usize];
             for (drafts, verified) in run.drafts_per_round.iter().zip(run.verified_per_round.iter()) {
