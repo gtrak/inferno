@@ -33,6 +33,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp16.h>
 
 // Threads per block: one warp per four output rows, eight warps.
 static constexpr int gemv_block_threads = 256;
@@ -134,6 +135,68 @@ __device__ __forceinline__ float dot_e2m1_8_values(
         sum = fmaf(e2m1[(packed >> (4 * j)) & 0x0fu], x[j], sum);
     }
     return sum;
+}
+
+// Two E2M1 codes of one byte through the hardware block-scaled-FP4 converter
+// (`cvt.rn.f16x2.e2m1x2`, `F2FP.F16.E2M1.UNPACK_B` in the SASS of sm_120a):
+// the low nibble is the low half of the pair. K1 recorded this instruction as
+// unavailable (`ptxas: not supported on .target 'sm_120'`) - it needs the `a`
+// suffix, which is the architecture every kernel here is built for.
+//
+// Every E2M1 grid value is exact in f16 (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their
+// negatives), so widening the pair reproduces the 16-entry decode table's f32
+// bits exactly: `the grouped f32 nvfp4 gemv is bit-identical to one launch per
+// expert` compares the bytes.
+__device__ __forceinline__ void decode_e2m1x2(uint32_t byte_in, float *lo,
+                                              float *hi) {
+    const unsigned short packed = static_cast<unsigned short>(byte_in & 0xffu);
+    unsigned int halves;
+    asm("{ .reg .b8 low, rest;           \n"
+        "  mov.b16 {low, rest}, %1;      \n"
+        "  cvt.rn.f16x2.e2m1x2 %0, low; }\n"
+        : "=r"(halves)
+        : "h"(packed));
+    const __half2 pair = *reinterpret_cast<const __half2 *>(&halves);
+    const float2 values = __half22float2(pair);
+    *lo = values.x;
+    *hi = values.y;
+}
+
+// The same eight products as `dot_e2m1_8_values` from the hardware decode:
+// the same eight `fmaf` calls from zero, in the same order, on the same values.
+//
+// What it removes is the decode table's shared-memory lookup - 32 of the 44
+// L1TEX requests a warp issued per 16-byte weight load. The f32 NVFP4 GEMV was
+// bound by that request pipe (`l1tex__lsuin_requests` at 71.4 % of peak against
+// DRAM's 71.0 %, with the staged activation read the other term); with the
+// table gone the kernel runs at its own weight-stream control.
+__device__ __forceinline__ float dot_e2m1_8_hw(uint32_t packed,
+                                               const float *x) {
+    float sum = 0.0f;
+    float lo;
+    float hi;
+    decode_e2m1x2(packed, &lo, &hi);
+    sum = fmaf(lo, x[0], sum);
+    sum = fmaf(hi, x[1], sum);
+    decode_e2m1x2(packed >> 8, &lo, &hi);
+    sum = fmaf(lo, x[2], sum);
+    sum = fmaf(hi, x[3], sum);
+    decode_e2m1x2(packed >> 16, &lo, &hi);
+    sum = fmaf(lo, x[4], sum);
+    sum = fmaf(hi, x[5], sum);
+    decode_e2m1x2(packed >> 24, &lo, &hi);
+    sum = fmaf(lo, x[6], sum);
+    sum = fmaf(hi, x[7], sum);
+    return sum;
+}
+
+// One E4M3 block scale as f32 in the `e4m3` table's own construction
+// (`__nv_cvt_fp8_to_halfraw` then `__half2float`), so bit for bit the value the
+// table held, without the shared load.
+__device__ __forceinline__ float e4m3_value(uint32_t code) {
+    const __half decoded = __nv_cvt_fp8_to_halfraw(
+        static_cast<__nv_fp8_storage_t>(code), __NV_E4M3);
+    return __half2float(decoded);
 }
 
 // The same product with BF16 activations packed two to a word.
@@ -535,7 +598,6 @@ gemv_nvfp4_bf16_batch(const uint8_t *__restrict__ w_packed,
 // way.
 template <int kWarps>
 __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_at(
-    const DecodeTables &tables,
     const uint8_t *__restrict__ w_packed,
     const uint8_t *__restrict__ w_scales,
     float w_scale_2,
@@ -558,13 +620,13 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_at(
         const uint4 packed = *reinterpret_cast<const uint4 *>(w_row + unit * 16);
         const uint16_t scale_pair =
             *reinterpret_cast<const uint16_t *>(s_row + unit * 2);
-        const float scale_lo = tables.e4m3[scale_pair & 0xffu] * w_scale_2;
-        const float scale_hi = tables.e4m3[scale_pair >> 8] * w_scale_2;
+        const float scale_lo = e4m3_value(scale_pair & 0xffu) * w_scale_2;
+        const float scale_hi = e4m3_value(scale_pair >> 8) * w_scale_2;
         const float *column = x + unit * unit_stride;
-        const float lo = dot_e2m1_8_values(packed.x, column, tables.e2m1) +
-                         dot_e2m1_8_values(packed.y, column + 8, tables.e2m1);
-        const float hi = dot_e2m1_8_values(packed.z, column + 16, tables.e2m1) +
-                         dot_e2m1_8_values(packed.w, column + 24, tables.e2m1);
+        const float lo = dot_e2m1_8_hw(packed.x, column) +
+                         dot_e2m1_8_hw(packed.y, column + 8);
+        const float hi = dot_e2m1_8_hw(packed.z, column + 16) +
+                         dot_e2m1_8_hw(packed.w, column + 24);
         acc = fmaf(lo, scale_lo, acc);
         acc = fmaf(hi, scale_hi, acc);
     }
@@ -577,7 +639,6 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_at(
 
 template <int kWarps>
 __device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
-    const DecodeTables &tables,
     const uint8_t *__restrict__ w_packed,
     const uint8_t *__restrict__ w_scales,
     float w_scale_2,
@@ -586,7 +647,7 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block(
     float *__restrict__ y,
     int n, int k) {
     gemv_nvfp4_f32_rows_block_at<kWarps>(
-        tables, w_packed, w_scales, w_scale_2, x, unit_stride, y, n, k,
+        w_packed, w_scales, w_scale_2, x, unit_stride, y, n, k,
         static_cast<int>(blockIdx.x));
 }
 
@@ -598,12 +659,8 @@ __device__ __forceinline__ void gemv_nvfp4_f32_block(
     const float *__restrict__ x,
     float *__restrict__ y,
     int n, int k) {
-    __shared__ DecodeTables tables;
-    fill_decode_tables(&tables);
-    __syncthreads();
-
-    gemv_nvfp4_f32_rows_block<kWarps>(tables, w_packed, w_scales, w_scale_2,
-                                      x, 32, y, n, k);
+    gemv_nvfp4_f32_rows_block<kWarps>(w_packed, w_scales, w_scale_2, x, 32, y,
+                                      n, k);
 }
 
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
@@ -778,20 +835,37 @@ static_assert(sizeof(GemvF32Group) == 40, "the grouped GEMV's record is 40 bytes
 // `stage + 0` or a constant decode table (321.8 / 329.1 against the control's
 // 325.8) - the address pattern of the shared reads is not a term.
 
+// Copies one group's activation row into the padded shared stage: `k / 32`
+// units of 32 floats at `nvfp4_stage_stride` floats each. The caller's `x` must
+// be 16-byte aligned (every device buffer is, and the row offsets this model's
+// 2,560- and 640-wide rows carry are multiples of 16 bytes).
+//
+// `float4` on both sides: four consecutive activation floats lie inside one
+// unit at a 4-float offset, so the shared store is 16-byte aligned inside the
+// 36-float stride and a 2,560-element row is 640 loads over the block's 256
+// threads instead of 2,560 scalar ones. Measured on the fused gate/up kernel at
+// the decode shape: 46.5 -> 45.3 us (396 -> 406 GB/s), against the 44.5 us
+// stage-trivial ceiling (`tools/bench/gemv_nvfp4_routed_stream.cu`).
+__device__ __forceinline__ void stage_nvfp4_activation(
+    const float *__restrict__ x, float *stage, int k) {
+    const int quads = k / 4;
+    for (int quad = static_cast<int>(threadIdx.x); quad < quads;
+         quad += static_cast<int>(blockDim.x)) {
+        const float4 values = *reinterpret_cast<const float4 *>(x + quad * 4);
+        const int index = quad * 4;
+        *reinterpret_cast<float4 *>(
+            stage + (index / nvfp4_unit_elems) * nvfp4_stage_stride +
+            (index % nvfp4_unit_elems)) = values;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
                              int n, int k) {
-    __shared__ DecodeTables tables;
-    extern __shared__ float stage[];
-    fill_decode_tables(&tables);
+    extern __shared__ __align__(16) float stage[];
 
     const GemvF32Group group = groups[static_cast<int>(blockIdx.y)];
-    const int thread_count = static_cast<int>(blockDim.x);
-    for (int index = static_cast<int>(threadIdx.x); index < k;
-         index += thread_count) {
-        stage[(index / nvfp4_unit_elems) * nvfp4_stage_stride +
-              (index % nvfp4_unit_elems)] = group.x[index];
-    }
+    stage_nvfp4_activation(group.x, stage, k);
     __syncthreads();
 
     const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
@@ -800,7 +874,7 @@ gemv_nvfp4_f32_split_grouped(const GemvF32Group *__restrict__ groups,
     for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
          block += stride) {
         gemv_nvfp4_f32_rows_block_at<gemv_warps_per_block>(
-            tables, group.w_packed, group.w_scales, group.scale_2, stage,
+            group.w_packed, group.w_scales, group.scale_2, stage,
             nvfp4_stage_stride, group.y, n, k, block);
     }
 }
@@ -849,16 +923,18 @@ __device__ __forceinline__ float silu_gate_up(float value) {
 // staged floats are read once and used by both accumulators. The intermediate
 // `[gate | up]` rows never reach global memory: the two totals meet in the
 // register of the row group's lane 0 and leave as the one `act` word.
+// `block` is the row block this pass covers - `blockIdx.x` for a one-pass
+// launch, and the grid-stride loop's index when the launcher sizes `.x` to the
+// card's resident blocks. It changes only which block a row lands in.
 template <int kWarps>
 __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up(
-    const DecodeTables &tables,
     const uint8_t *__restrict__ gate_packed,
     const uint8_t *__restrict__ gate_scales, float gate_scale_2,
     const uint8_t *__restrict__ up_packed,
     const uint8_t *__restrict__ up_scales, float up_scale_2,
     const float *__restrict__ x, int unit_stride, float *__restrict__ y,
-    int n, int k) {
-    const RowSlot slot = row_slot(kWarps * gemv_rows_per_warp);
+    int n, int k, int block) {
+    const RowSlot slot = row_slot_at(block, kWarps * gemv_rows_per_warp);
     if (slot.row >= n) {
         return;
     }
@@ -881,19 +957,19 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up(
             *reinterpret_cast<const uint16_t *>(gate_scale_row + unit * 2);
         const uint16_t up_pair =
             *reinterpret_cast<const uint16_t *>(up_scale_row + unit * 2);
-        const float gate_lo = tables.e4m3[gate_pair & 0xffu] * gate_scale_2;
-        const float gate_hi = tables.e4m3[gate_pair >> 8] * gate_scale_2;
-        const float up_lo = tables.e4m3[up_pair & 0xffu] * up_scale_2;
-        const float up_hi = tables.e4m3[up_pair >> 8] * up_scale_2;
+        const float gate_lo = e4m3_value(gate_pair & 0xffu) * gate_scale_2;
+        const float gate_hi = e4m3_value(gate_pair >> 8) * gate_scale_2;
+        const float up_lo = e4m3_value(up_pair & 0xffu) * up_scale_2;
+        const float up_hi = e4m3_value(up_pair >> 8) * up_scale_2;
         const float *column = x + unit * unit_stride;
-        const float gate_low_sum = dot_e2m1_8_values(gate_block.x, column, tables.e2m1) +
-                                   dot_e2m1_8_values(gate_block.y, column + 8, tables.e2m1);
-        const float gate_high_sum = dot_e2m1_8_values(gate_block.z, column + 16, tables.e2m1) +
-                                    dot_e2m1_8_values(gate_block.w, column + 24, tables.e2m1);
-        const float up_low_sum = dot_e2m1_8_values(up_block.x, column, tables.e2m1) +
-                                 dot_e2m1_8_values(up_block.y, column + 8, tables.e2m1);
-        const float up_high_sum = dot_e2m1_8_values(up_block.z, column + 16, tables.e2m1) +
-                                  dot_e2m1_8_values(up_block.w, column + 24, tables.e2m1);
+        const float gate_low_sum = dot_e2m1_8_hw(gate_block.x, column) +
+                                   dot_e2m1_8_hw(gate_block.y, column + 8);
+        const float gate_high_sum = dot_e2m1_8_hw(gate_block.z, column + 16) +
+                                    dot_e2m1_8_hw(gate_block.w, column + 24);
+        const float up_low_sum = dot_e2m1_8_hw(up_block.x, column) +
+                                 dot_e2m1_8_hw(up_block.y, column + 8);
+        const float up_high_sum = dot_e2m1_8_hw(up_block.z, column + 16) +
+                                  dot_e2m1_8_hw(up_block.w, column + 24);
         gate_acc = fmaf(gate_low_sum, gate_lo, gate_acc);
         gate_acc = fmaf(gate_high_sum, gate_hi, gate_acc);
         up_acc = fmaf(up_low_sum, up_lo, up_acc);
@@ -910,32 +986,39 @@ __device__ __forceinline__ void gemv_nvfp4_f32_rows_block_gate_up(
 // The **fused gate/up** grouped decode GEMV: the routed expert's gate and up
 // projections and the `moe_silu_mul` that follows them in one launch.
 //
-// The launch shape is `gemv_nvfp4_f32_split_grouped`'s - `.x = rows / 32`,
-// `.y = group count`, 256 threads, the same `(k / 32) * 36`-float activation
-// stage - over a table of `GemvF32GroupPair` records. One token's routed decode
-// per layer is therefore two launches (this one and the down projection) where
-// it was four (gate, up, silu-mul, down), and the family's 56 launches per
-// token on rank 0 fall to 28.
+// The launch shape is `gemv_nvfp4_f32_split_grouped`'s - `.y = group count`,
+// 256 threads, the same `(k / 32) * 36`-float activation stage, `.x` sized to
+// the card's resident blocks with the block striding over its row blocks - over
+// a table of `GemvF32GroupPair` records. One token's routed decode per layer is
+// therefore two launches (this one and the down projection) where it was four
+// (gate, up, silu-mul, down), and the family's 56 launches per token on rank 0
+// fall to 28.
+//
+// The stride loop is what a 64-register block needs: this kernel holds two
+// accumulators and two weight streams, so it is resident 4 blocks a SM where
+// the single-matrix grouped kernel is resident 6. Its 200-block one-pass grid
+// was 1.39 waves of 144 slots and the 56-block tail cost 2.9 % (47.07 vs
+// 48.48 us on the gate/up shape, `tools/bench/gemv_nvfp4_routed_stream.cu`);
+// two passes a block lands the grid on 100 blocks, one wave.
 extern "C" __global__ void __launch_bounds__(gemv_block_threads)
 gemv_nvfp4_f32_split_grouped_gate_up(
     const GemvF32GroupPair *__restrict__ groups, int n, int k) {
-    __shared__ DecodeTables tables;
-    extern __shared__ float stage[];
-    fill_decode_tables(&tables);
+    extern __shared__ __align__(16) float stage[];
 
     const GemvF32GroupPair group = groups[static_cast<int>(blockIdx.y)];
-    const int thread_count = static_cast<int>(blockDim.x);
-    for (int index = static_cast<int>(threadIdx.x); index < k;
-         index += thread_count) {
-        stage[(index / nvfp4_unit_elems) * nvfp4_stage_stride +
-              (index % nvfp4_unit_elems)] = group.x[index];
-    }
+    stage_nvfp4_activation(group.x, stage, k);
     __syncthreads();
 
-    gemv_nvfp4_f32_rows_block_gate_up<gemv_warps_per_block>(
-        tables, group.w_packed_gate, group.w_scales_gate, group.gate_scale_2,
-        group.w_packed_up, group.w_scales_up, group.up_scale_2,
-        stage, nvfp4_stage_stride, group.y, n, k);
+    const int rows_per_launch_block = gemv_warps_per_block * gemv_rows_per_warp;
+    const int row_blocks = (n + rows_per_launch_block - 1) / rows_per_launch_block;
+    const int stride = static_cast<int>(gridDim.x);
+    for (int block = static_cast<int>(blockIdx.x); block < row_blocks;
+         block += stride) {
+        gemv_nvfp4_f32_rows_block_gate_up<gemv_warps_per_block>(
+            group.w_packed_gate, group.w_scales_gate, group.gate_scale_2,
+            group.w_packed_up, group.w_scales_up, group.up_scale_2,
+            stage, nvfp4_stage_stride, group.y, n, k, block);
+    }
 }
 
 // FP8 E4M3 weights with one BF16 inverse scale per 128x128 tile (the MTP and

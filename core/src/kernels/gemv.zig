@@ -502,24 +502,34 @@ fn gridRows(n: u32, rows: u32) u32 {
 /// weights streamed rather than by a prologue.
 const grouped_target_blocks: u32 = 6 * 36;
 
-/// Row-block passes a block of `gemv_nvfp4_f32_split_grouped` runs: the smallest
+/// The same for `gemv_nvfp4_f32_split_grouped_gate_up`, which holds two weight
+/// streams and two accumulators: 72 registers a thread, so a multiprocessor
+/// holds 3 of its 256-thread blocks - 108 slots, and a 200-block one-pass grid
+/// was 1.85 waves whose 92-block tail cost 8 % (48.5 -> 45.0 us on the gate/up
+/// shape, `tools/bench/gemv_nvfp4_routed_stream.cu`). Two passes a block lands
+/// that launch on 100 blocks, one wave.
+const grouped_fused_target_blocks: u32 = 3 * 36;
+
+/// Row-block passes a block of a grouped decode kernel runs: the smallest
 /// divisor of `row_blocks` whose grid `(row_blocks / passes) * group_count`
-/// still fits the card's resident blocks, or `row_blocks` when no divisor does.
+/// still fits the *kernel's own* resident blocks (`target_blocks`), or
+/// `row_blocks` when no divisor does.
 ///
 /// A divisor, because the kernel's passes are a grid stride: `row_blocks` not
 /// divisible by the pass count leaves some blocks with one more pass than
 /// others and the grid waits for the longest - measured on the decode down
 /// (80 row blocks, 10 groups) at 300.6 GB/s for a 2.5-pass grid against 349.1
 /// for the four-pass one.
-fn groupedRowBlockPasses(row_blocks: u32, group_count: u32) u32 {
+fn groupedRowBlockPasses(row_blocks: u32, group_count: u32, target_blocks: u32) u32 {
     assert(row_blocks > 0);
     assert(group_count > 0);
+    assert(target_blocks > 0);
 
     var passes: u32 = 1;
     while (passes < row_blocks) : (passes += 1) {
         if (row_blocks % passes != 0) continue;
         const blocks: u64 = @as(u64, row_blocks / passes) * group_count;
-        if (blocks <= grouped_target_blocks) return passes;
+        if (blocks <= target_blocks) return passes;
     }
     assert(passes == row_blocks);
     return passes;
@@ -916,7 +926,7 @@ pub fn launchGemvNvfp4F32SplitGrouped(
     assert(parameters.len == 3);
 
     const row_blocks = gridRows(n, rows_per_block);
-    const passes = groupedRowBlockPasses(row_blocks, group_count);
+    const passes = groupedRowBlockPasses(row_blocks, group_count, grouped_target_blocks);
     try kernels.nvfp4_f32_split_grouped.launch(
         .{ gridRows(row_blocks, passes), group_count, 1 },
         .{ block_threads, 1, 1 },
@@ -933,9 +943,12 @@ pub fn launchGemvNvfp4F32SplitGrouped(
 ///
 /// The record is a `F32GroupPair` per expert, so what the caller owns is the
 /// same list of addresses twice over; `groups` must stay valid for the whole
-/// launch. The grid, the block and the dynamic shared-memory stage are
+/// launch. The block and the dynamic shared-memory stage are
 /// `launchGemvNvfp4F32SplitGrouped`'s, over the same `n` (one matrix's output
-/// rows) and `k`.
+/// rows) and `k`; the grid is sized by `groupedRowBlockPasses` against *this*
+/// kernel's resident blocks (`grouped_fused_target_blocks`), which is 3 blocks
+/// a multiprocessor for its 72 registers, so the decode gate/up launch runs
+/// two passes a block on 100 blocks - one wave.
 ///
 /// The arithmetic is `gemv_nvfp4_f32_split_grouped`'s twice plus the epilogue
 /// `moe_silu_mul` spells, so every destination word is that kernel's and
@@ -955,7 +968,7 @@ pub fn launchGemvNvfp4F32SplitGroupedGateUp(
     assert(group_count > 0);
     assert(@intFromPtr(stream.handle) != 0);
 
-    assert(n % rows_per_block == 0);
+    assert(n % lanes_per_row == 0);
     assert(k % 32 == 0);
     assert(groups.pointer % @alignOf(F32GroupPair) == 0);
     assert(groups.bytes >= @as(u64, group_count) * f32_group_pair_bytes);
@@ -970,8 +983,11 @@ pub fn launchGemvNvfp4F32SplitGroupedGateUp(
     };
     assert(parameters.len == 3);
 
+    const row_blocks = gridRows(n, rows_per_block);
+    const passes =
+        groupedRowBlockPasses(row_blocks, group_count, grouped_fused_target_blocks);
     try kernels.nvfp4_f32_split_grouped_gate_up.launch(
-        .{ gridRows(n, rows_per_block), group_count, 1 },
+        .{ gridRows(row_blocks, passes), group_count, 1 },
         .{ block_threads, 1, 1 },
         nvfp4StageBytes(k),
         stream.handle,
@@ -9930,21 +9946,45 @@ test "the grouped decode gemv grid lands on the resident blocks in even passes" 
     // The decode down: 2,560 rows is 80 row blocks and ten groups is 800 tasks,
     // so four passes a block - 20 blocks a group, 200 in all, one wave.
     try std.testing.expectEqual(@as(u32, 80), gridRows(2560, rows_per_block));
-    try std.testing.expectEqual(@as(u32, 4), groupedRowBlockPasses(80, 10));
+    try std.testing.expectEqual(
+        @as(u32, 4),
+        groupedRowBlockPasses(80, 10, grouped_target_blocks),
+    );
     try std.testing.expectEqual(@as(u32, 20), gridRows(80, 4));
-    try std.testing.expectEqual(@as(u32, 0), 80 % groupedRowBlockPasses(80, 10));
-    // 640 rows is 20 row blocks and ten groups is 200 tasks, inside the budget:
-    // one pass, the grid the launch always had.
-    try std.testing.expectEqual(@as(u32, 1), groupedRowBlockPasses(20, 10));
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        80 % groupedRowBlockPasses(80, 10, grouped_target_blocks),
+    );
+    // 640 rows is 20 row blocks and ten groups is 200 tasks, inside the
+    // single-matrix kernel's 216 slots: one pass, the grid it always had.
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        groupedRowBlockPasses(20, 10, grouped_target_blocks),
+    );
     try std.testing.expectEqual(@as(u32, 80), gridRows(80, 1));
+    // The same launch on the fused gate/up kernel, which holds 3 blocks a
+    // multiprocessor (72 registers): 200 blocks do not fit its 108 slots, so
+    // it runs two passes a block on 100 blocks - one wave.
+    try std.testing.expectEqual(
+        @as(u32, 2),
+        groupedRowBlockPasses(20, 10, grouped_fused_target_blocks),
+    );
+    try std.testing.expectEqual(@as(u32, 10), gridRows(20, 2));
+    try std.testing.expectEqual(
+        @as(u32, 1),
+        groupedRowBlockPasses(20, 1, grouped_fused_target_blocks),
+    );
     // Seven groups: two passes is 280 blocks (over the card) and three is not a
     // divisor of 80, so the passes stay even at four.
-    try std.testing.expectEqual(@as(u32, 4), groupedRowBlockPasses(80, 7));
+    try std.testing.expectEqual(
+        @as(u32, 4),
+        groupedRowBlockPasses(80, 7, grouped_target_blocks),
+    );
     // More groups than the card has blocks: the loop falls back to one row block
     // a block and the grid's `.x` is the whole row-block count.
     try std.testing.expectEqual(
         @as(u32, 80),
-        groupedRowBlockPasses(80, grouped_target_blocks + 1),
+        groupedRowBlockPasses(80, grouped_target_blocks + 1, grouped_target_blocks),
     );
 }
 
