@@ -846,6 +846,28 @@ pub fn launchDecode(
 /// k = 0 path takes - and a narrower head (the fixture shapes, where the
 /// register form does not apply) keep the per-row loop below, so the one-token
 /// decode launches the kernel it always did.
+/// Where a multi-row decode writes the recurrence after each of its rows: the
+/// verify's per-row restore points (`model/snapshot.zig`'s `RowPoints`).
+///
+/// Row `r`'s state starts `base + r * stride_bytes`; `base == 0` is no capture
+/// and is the ordinary path. The store is folded into the update's own register
+/// loop in `gdn_decode_reg_state_rows`, so a capture costs one store a register
+/// per row.
+pub const RowStateShadow = struct {
+    base: cuda_driver.DevicePtr = 0,
+    /// Bytes between one row's state and the next.
+    stride_bytes: u64 = 0,
+
+    pub fn check(self: RowStateShadow) void {
+        assert((self.base == 0) == (self.stride_bytes == 0));
+    }
+
+    fn active(self: RowStateShadow) bool {
+        self.check();
+        return self.base != 0;
+    }
+};
+
 pub fn launchDecodeRows(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -853,13 +875,23 @@ pub fn launchDecodeRows(
     shape: DeltaShape,
     epsilon: f32,
     activation: i32,
+    shadow: RowStateShadow,
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
+    shadow.check();
     assert(shape.tokens > 0);
     assert(shape.num_v_heads > 0);
     if (decodeRegServes(shape) and shape.tokens > 1) {
-        try launchDecodeRegRows(kernels, stream, tensors, shape, epsilon, activation);
+        try launchDecodeRegRows(
+            kernels,
+            stream,
+            tensors,
+            shape,
+            epsilon,
+            activation,
+            shadow,
+        );
         return;
     }
     assert(!decodeRegServes(shape) or shape.tokens == 1);
@@ -870,6 +902,7 @@ pub fn launchDecodeRows(
     // `value`, in two-byte elements.
     const bf16_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(u16);
     const gate_row: u64 = @as(u64, shape.num_v_heads) * @sizeOf(f32);
+    const state_bytes: u64 = value_row * shape.num_k_heads * shape.k_head / shape.num_v_heads;
     var row: u32 = 0;
     while (row < shape.tokens) : (row += 1) {
         const at = @as(u64, row);
@@ -893,8 +926,38 @@ pub fn launchDecodeRows(
             epsilon,
             activation,
         );
+        // This path launches a row at a time, so the row's state is in the
+        // live buffer when its launch is queued: the shadow is one copy on a
+        // stream `launchDecode` did not run on, so the copy waits for a fence.
+        if (shadow.active()) {
+            try copyRowState(stream, tensors.state, shadow, row, state_bytes);
+        } else {
+            assert(!shadow.active());
+        }
     }
     assert(row == shape.tokens);
+}
+
+/// Copies the live state into `shadow`'s row `row`: the per-row path's capture,
+/// where the state is in the buffer rather than in a register.
+fn copyRowState(
+    stream: kernel.StreamHandle,
+    state: cuda_driver.DevicePtr,
+    shadow: RowStateShadow,
+    row: u32,
+    state_bytes: u64,
+) kernel.KernelError!void {
+    assert(shadow.active());
+    assert(state_bytes > 0);
+
+    const live: cuda_context.DeviceBuffer = .{ .pointer = state, .bytes = state_bytes };
+    const shadow_row: cuda_context.DeviceBuffer = .{
+        .pointer = shadow.base + @as(u64, row) * shadow.stride_bytes,
+        .bytes = state_bytes,
+    };
+    const ordered = cuda_context.Stream{ .handle = stream };
+    ordered.copy_d_to_d(&shadow_row, &live, state_bytes) catch
+        return error.launch_failed;
 }
 
 /// Launches `gdn_decode_reg_state_rows`: the recurrent rule over `shape.tokens`
@@ -906,9 +969,11 @@ fn launchDecodeRegRows(
     shape: DeltaShape,
     epsilon: f32,
     activation: i32,
+    shadow: RowStateShadow,
 ) kernel.KernelError!void {
     tensors.check();
     shape.check();
+    shadow.check();
     assert(decodeRegServes(shape));
     assert(shape.tokens > 1);
     assert(epsilon > 0.0);
@@ -928,6 +993,14 @@ fn launchDecodeRegRows(
     var row_count: i32 = @intCast(shape.tokens);
     var variance_epsilon = epsilon;
     var gate_activation = activation;
+    var row_states = shadow.base;
+    var row_stride: i64 = 0;
+    if (shadow.active()) {
+        assert(shadow.stride_bytes % @sizeOf(f32) == 0);
+        row_stride = @intCast(shadow.stride_bytes / @sizeOf(f32));
+    } else {
+        assert(row_states == 0);
+    }
     var parameters = [_]?*anyopaque{
         @ptrCast(&query),
         @ptrCast(&key),
@@ -944,8 +1017,10 @@ fn launchDecodeRegRows(
         @ptrCast(&row_count),
         @ptrCast(&variance_epsilon),
         @ptrCast(&gate_activation),
+        @ptrCast(&row_states),
+        @ptrCast(&row_stride),
     };
-    assert(parameters.len == 15);
+    assert(parameters.len == 17);
 
     try kernels.decode_reg_state_rows.launch(
         .{ shape.num_v_heads, 1, 1 },

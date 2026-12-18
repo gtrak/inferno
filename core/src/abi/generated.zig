@@ -1103,6 +1103,13 @@ pub fn verify() void {
     assert(returns(loaded.inferno_model_sequence_restore_loaded, i32));
     assert(paramIs(loaded.inferno_model_sequence_restore_loaded, 0, "?*model.loaded.Sequence"));
 
+    // loaded.inferno_model_sequence_restore_row_loaded: 2 parameters, i32.
+    assert(isC(loaded.inferno_model_sequence_restore_row_loaded));
+    assert(arity(loaded.inferno_model_sequence_restore_row_loaded) == 2);
+    assert(returns(loaded.inferno_model_sequence_restore_row_loaded, i32));
+    assert(paramIs(loaded.inferno_model_sequence_restore_row_loaded, 0, "?*model.loaded.Sequence"));
+    assert(paramIs(loaded.inferno_model_sequence_restore_row_loaded, 1, "u32"));
+
     // loaded.inferno_model_sequence_digest_loaded: 2 parameters, i32.
     assert(isC(loaded.inferno_model_sequence_digest_loaded));
     assert(arity(loaded.inferno_model_sequence_digest_loaded) == 2);

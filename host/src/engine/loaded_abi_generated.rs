@@ -41,6 +41,10 @@ const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequenc
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence) -> i32 = crate::engine::loaded::inferno_model_sequence_restore_loaded;
 
+// loaded.inferno_model_sequence_restore_row_loaded.
+#[rustfmt::skip]
+const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, u32) -> i32 = crate::engine::loaded::inferno_model_sequence_restore_row_loaded;
+
 // loaded.inferno_model_sequence_digest_loaded.
 #[rustfmt::skip]
 const _: unsafe extern "C" fn(*mut crate::engine::loaded::inferno_loaded_sequence, *mut u64) -> i32 = crate::engine::loaded::inferno_model_sequence_digest_loaded;

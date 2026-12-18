@@ -727,6 +727,7 @@ pub fn launchGdnDecodePrologueRows(
     v_head: u32,
     q_scale: f32,
     eps: f32,
+    row_conv_shadow: RowShadow,
 ) KernelError!void {
     assert(tensors.conv_in != 0);
     assert(tensors.query != 0);
@@ -763,16 +764,33 @@ pub fn launchGdnDecodePrologueRows(
     var value_dim: i32 = @intCast(v_head);
     var scale: f32 = q_scale;
     var epsilon: f32 = eps;
+    // The verify's per-row conv-ring restore point: `row_conv_shadow.base` is
+    // row 0's ring and `stride_bytes` the distance to the next (`0` = no
+    // capture).
+    row_conv_shadow.check();
+    var row_conv_states = row_conv_shadow.base;
+    var row_conv_stride: i64 = 0;
+    if (row_conv_shadow.active()) {
+        assert(row_conv_shadow.stride_bytes % @sizeOf(f32) == 0);
+        row_conv_stride = @intCast(row_conv_shadow.stride_bytes / @sizeOf(f32));
+    } else {
+        assert(row_conv_states == 0);
+    }
     const arguments = [_]?*anyopaque{
-        @ptrCast(&conv_in),   @ptrCast(&conv_weight), @ptrCast(&conv_state),
-        @ptrCast(&conv_out),  @ptrCast(&query),       @ptrCast(&key),
-        @ptrCast(&value),     @ptrCast(&gate_a),      @ptrCast(&gate_b),
-        @ptrCast(&a_log),     @ptrCast(&dt_bias),     @ptrCast(&beta),
-        @ptrCast(&decay),     @ptrCast(&row_count),   @ptrCast(&gate_row_stride),
-        @ptrCast(&key_heads), @ptrCast(&value_heads), @ptrCast(&key_dim),
-        @ptrCast(&value_dim), @ptrCast(&scale),       @ptrCast(&epsilon),
+        @ptrCast(&conv_in),         @ptrCast(&conv_weight),
+        @ptrCast(&conv_state),      @ptrCast(&conv_out),
+        @ptrCast(&query),           @ptrCast(&key),
+        @ptrCast(&value),           @ptrCast(&gate_a),
+        @ptrCast(&gate_b),          @ptrCast(&a_log),
+        @ptrCast(&dt_bias),         @ptrCast(&beta),
+        @ptrCast(&decay),           @ptrCast(&row_count),
+        @ptrCast(&gate_row_stride), @ptrCast(&key_heads),
+        @ptrCast(&value_heads),     @ptrCast(&key_dim),
+        @ptrCast(&value_dim),       @ptrCast(&scale),
+        @ptrCast(&epsilon),         @ptrCast(&row_conv_states),
+        @ptrCast(&row_conv_stride),
     };
-    assert(arguments.len == 21);
+    assert(arguments.len == 23);
     // One row a block for the conv and the prepare stage, and one more block
     // for the beta/decay gates - the one-token launch's own grid.
     const rows = 2 * k_heads + v_heads;
@@ -837,6 +855,26 @@ pub const InjectionRecord = struct {
         assert(self.hyper != 0);
         assert(self.streams > 0);
         if (self.finite) |record| record.check();
+    }
+};
+
+/// Where a multi-row launch writes a state buffer after each of its rows: the
+/// verify's per-row restore points (`model/snapshot.zig`'s `RowPoints`).
+///
+/// `base` is row 0's slot and `stride_bytes` the distance to the next; `base ==
+/// 0` is no capture. The shape `gdn.RowStateShadow` has for the recurrence, and
+/// here for the prologue's conv ring.
+pub const RowShadow = struct {
+    base: cuda_driver.DevicePtr = 0,
+    stride_bytes: u64 = 0,
+
+    pub fn check(self: RowShadow) void {
+        assert((self.base == 0) == (self.stride_bytes == 0));
+    }
+
+    pub fn active(self: RowShadow) bool {
+        self.check();
+        return self.base != 0;
     }
 };
 

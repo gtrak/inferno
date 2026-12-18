@@ -730,7 +730,9 @@ gdn_decode_reg_state_rows(
     int v_head,
     int tokens,
     float epsilon,
-    int activation) {
+    int activation,
+    float *__restrict__ row_states,
+    long long row_stride) {
     extern __shared__ float shared[];
     float *query_shared = shared;                       // [k_head]
     float *key_shared = query_shared + k_head;          // [k_head]
@@ -791,6 +793,15 @@ gdn_decode_reg_state_rows(
             for (int dim = 0; dim < head_dim_max; ++dim) {
                 if (dim < k_head) {
                     state_reg[dim] += key_shared[dim] * delta;
+                    // The verify's per-row restore point: the state after this
+                    // row, in the row's own shadow slot (`row_states` null on
+                    // every other forward). Folded into the update's own loop,
+                    // so a capture costs one store per register.
+                    if (row_states != nullptr) {
+                        row_states[(long long)token * row_stride + state_base +
+                                   (long long)dim * v_head + column] =
+                            state_reg[dim];
+                    }
                 }
             }
             core_shared[column] = decayed_output + delta * key_query;
