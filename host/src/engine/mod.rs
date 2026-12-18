@@ -6,6 +6,7 @@
 //! graceful shutdown need; they have no effect on the C ABI.
 
 pub mod decode;
+pub mod drafter;
 pub mod ffi;
 pub mod generate;
 pub mod handles;
@@ -15,6 +16,7 @@ mod mock;
 pub mod mtp;
 pub mod probe;
 pub mod speculate;
+pub mod suffix;
 mod zig;
 
 pub use local::{LocalConfig, LocalEngine, Warmup};

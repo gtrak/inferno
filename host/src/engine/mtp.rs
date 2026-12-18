@@ -46,6 +46,8 @@ pub struct RoundOutcome {
     pub refill_ns: u64,
     /// Rows the verify appended that the round did not keep: `drafts - drafted`.
     pub rejected: usize,
+    /// True when every layer stayed finite through the verify forward.
+    pub all_finite: bool,
 }
 
 /// Why a round could not run.
@@ -103,6 +105,7 @@ pub fn run_round(
         verify_ns: report.elapsed_ns,
         refill_ns: 0,
         rejected: drafts.len() - stood,
+        all_finite: report.all_finite == 1,
     };
     if stood < drafts.len() {
         sequence.restore()?;
