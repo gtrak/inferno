@@ -1074,3 +1074,23 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   suites green; merged + `cargo test -p inferno-server` green.
 - Still running: **MTP-3** (slot-20, sweep2 on the step-0 `sample=false` edit) and **W9-ROW**
   (slot-19, `42eba9d` committed, queued on the lock).
+
+## 17:10 (12-18) — W9-ROW merged (`c6fb159`, `a909c09`+`8a7d4ba`): marginal verify row 5.45 → **4.92 ms** (−9.7 %); the floor is priced
+
+- Re-audit: the routed family is NOT PCIe fetch (tier reports pcie=0 slabs for the verify, all
+  hot) — it is GDDR7 read of the extra rows' distinct experts (388 vs 231 a rank, 1,073 vs 639
+  MB). Two bit-identical kernel changes: `gemv_group_rows_tile` 2 → 4 with dispatch by the
+  group's own row count (a tile loop is a second read of the whole weight slab; 21 % of a 4-row
+  verify's experts serve 3–4 rows; smem 46,080 B ×2 = 92,160 ≤ 102,400; 87 → 128 regs, still
+  2 blocks/SM); the router's row-batched GEMM one thread a (column, row) (81 regs + 24 B spill
+  → 74, no spill).
+- Result: wall marginal **5.446 → 4.916 ms/row** (arms 26.685 / 31.640 / 35.322 / 41.433 ms at
+  2/3/4/5 rows); device marginal 5.32 → 4.99; 4-row arm −2.00 ms. The ≤3.5 target is not met and
+  the audit prices why: extra slabs 261.5/row across four cards = 723 MB = **1.69 ms/row** at
+  427 GB/s pure DRAM read (family at 75–79 % of roofline), the rest is per-row f32-activation
+  traffic of the dense families (hyper 0.81, qsa projections 0.71, GDN 0.46). Bit-identical floor
+  ≈ 4.6–4.8 ms/row; below needs a KLD arm or a drafter whose rows do not multiply the distinct
+  experts.
+- Merged into main (conflict in `moe.cu` between W9-ROWBOUND's 5-row batch loop and W9-ROW's
+  (column,row) threads — resolved by hand: batch loop + lane_column/lane_row threads); build
+  clean; re-gated: digest `0fbd2d6b82aea526` ×2, `mtp_verify` k=3 pass (55.2 s), `test-moe` green.
