@@ -111,7 +111,16 @@ const BASELINE_HOT_SLABS: u32 = 480;
 const CHECKPOINT_PAYLOAD: u64 = 132_639_846_394;
 const CHECKPOINT_FILES: usize = 11;
 const CHECKPOINT_MAPPING: u64 = 52_471_644_442;
-const CHECKPOINT_DEFERRED: u64 = 3_595_888_608;
+/// Bytes the manifest defers from a load: the vision tower alone, 333 tensors.
+///
+/// The MTP draft module (3,101 tensors, 2,698,026,496 B) was in this total
+/// until MTP-2 step 1 (`ecce1a2`) made it a role of its own — walked whole on the
+/// last stage when `INFERNO_MTP_K > 0` and refused at any other rank count — so
+/// the manifest's own reconciliation is 299,545 tensors = 296,111 text + 3,101
+/// mtp + 333 deferred. This constant was left at the pre-MTP-2 sum
+/// (897,862,112 + 2,698,026,496 = 3,595,888,608) and went red the moment main
+/// carried that commit: `totals.deferred_bytes` is the vision tower again.
+const CHECKPOINT_DEFERRED: u64 = 897_862_112;
 const SLAB_BYTES: u64 = 2_764_824;
 const SLAB_COUNT: u32 = 6_144;
 
