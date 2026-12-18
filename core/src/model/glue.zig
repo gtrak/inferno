@@ -66,6 +66,8 @@ pub const Kernels = struct {
     gdn_decay: kernel.Function,
     /// The decode prologue: conv, prepare and the gates in one launch.
     gdn_decode_prologue: kernel.Function,
+    /// The same three stages over `tokens` rows, the `k + 1`-row verify form.
+    gdn_decode_prologue_rows: kernel.Function,
     moe_combine: kernel.Function,
     collective_sum: kernel.Function,
     collective_gather_bands: kernel.Function,
@@ -91,6 +93,7 @@ pub const Kernels = struct {
             .gdn_prepare = try module.function("model_gdn_prepare"),
             .gdn_decay = try module.function("model_gdn_decay"),
             .gdn_decode_prologue = try module.function("model_gdn_decode_prologue"),
+            .gdn_decode_prologue_rows = try module.function("model_gdn_decode_prologue_rows"),
             .moe_combine = try module.function("model_moe_combine"),
             .collective_sum = try module.function("model_collective_sum"),
             .collective_gather_bands = try module.function(
@@ -697,6 +700,83 @@ pub fn launchGdnDecodePrologue(
     // for the beta/decay gates.
     const rows = 2 * k_heads + v_heads;
     try kernels.gdn_decode_prologue.launch(
+        .{ rows + 1, 1, 1 },
+        .{ gdn_prepare_threads_per_row, 1, 1 },
+        0,
+        stream,
+        arguments[0..],
+    );
+}
+
+/// Launches `model_gdn_decode_prologue_rows`: the same three stages over
+/// `tokens` rows in one launch - the `k + 1`-row verify form of
+/// `launchGdnDecodePrologue`, whose grid and row classes it keeps.
+///
+/// The one-token launch above is the decode step's and stays it: the rows form
+/// is taken only at rows > 1, where the five separate launches it replaces
+/// (two widens, the conv, the prepare and the decay) would otherwise run.
+pub fn launchGdnDecodePrologueRows(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: GdnDecodePrologue,
+    tokens: u32,
+    gate_stride: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_head: u32,
+    v_head: u32,
+    q_scale: f32,
+    eps: f32,
+) KernelError!void {
+    assert(tensors.conv_in != 0);
+    assert(tensors.query != 0);
+    assert(tensors.beta != 0);
+    assert(tokens > 1);
+    assert(gate_stride >= 2 * v_heads);
+    assert(k_heads > 0);
+    assert(v_heads > 0);
+    assert(k_heads <= v_heads);
+    assert(k_head > 0);
+    assert(v_head > 0);
+    assert(k_head <= gdn_prepare_threads_per_row);
+    assert(v_head <= gdn_prepare_threads_per_row);
+    assert(eps > 0.0);
+
+    var conv_in = tensors.conv_in;
+    var conv_weight = tensors.conv_weight;
+    var conv_state = tensors.conv_state;
+    var conv_out = tensors.conv_out;
+    var query = tensors.query;
+    var key = tensors.key;
+    var value = tensors.value;
+    var gate_a = tensors.gate_a;
+    var gate_b = tensors.gate_b;
+    var a_log = tensors.a_log;
+    var dt_bias = tensors.dt_bias;
+    var beta = tensors.beta;
+    var decay = tensors.decay;
+    var row_count: i32 = @intCast(tokens);
+    var gate_row_stride: i32 = @intCast(gate_stride);
+    var key_heads: i32 = @intCast(k_heads);
+    var value_heads: i32 = @intCast(v_heads);
+    var key_dim: i32 = @intCast(k_head);
+    var value_dim: i32 = @intCast(v_head);
+    var scale: f32 = q_scale;
+    var epsilon: f32 = eps;
+    const arguments = [_]?*anyopaque{
+        @ptrCast(&conv_in),   @ptrCast(&conv_weight), @ptrCast(&conv_state),
+        @ptrCast(&conv_out),  @ptrCast(&query),       @ptrCast(&key),
+        @ptrCast(&value),     @ptrCast(&gate_a),      @ptrCast(&gate_b),
+        @ptrCast(&a_log),     @ptrCast(&dt_bias),     @ptrCast(&beta),
+        @ptrCast(&decay),     @ptrCast(&row_count),   @ptrCast(&gate_row_stride),
+        @ptrCast(&key_heads), @ptrCast(&value_heads), @ptrCast(&key_dim),
+        @ptrCast(&value_dim), @ptrCast(&scale),       @ptrCast(&epsilon),
+    };
+    assert(arguments.len == 21);
+    // One row a block for the conv and the prepare stage, and one more block
+    // for the beta/decay gates - the one-token launch's own grid.
+    const rows = 2 * k_heads + v_heads;
+    try kernels.gdn_decode_prologue_rows.launch(
         .{ rows + 1, 1, 1 },
         .{ gdn_prepare_threads_per_row, 1, 1 },
         0,
@@ -1915,6 +1995,175 @@ test "the decode prologue agrees with the three separate launches byte for byte"
         std.debug.print(
             "  decode prologue {s:<12} {d} of {d} bytes differ\n",
             .{ row.name, differing, row.bytes },
+        );
+        try std.testing.expectEqual(@as(usize, 0), differing);
+    }
+}
+
+test "the row-batched decode prologue is bit-identical to one launch a row" {
+    const gdn = @import("../kernels/gdn.zig");
+    var gpu = try TestGpu.open();
+    defer gpu.close();
+    var generator = Generator{ .state = 0x51ce_9017 };
+
+    // The checkpoint's geometry at the row counts a `k + 1`-row verify runs.
+    const k_heads: u32 = 16;
+    const v_heads: u32 = 48;
+    const k_head: u32 = 128;
+    const v_head: u32 = 128;
+    const heads: u32 = v_heads;
+    const key_dim = k_heads * k_head;
+    const value_dim = v_heads * v_head;
+    const conv_dim = 2 * key_dim + value_dim;
+    const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(k_head)));
+    const eps: f32 = 1e-6;
+    const tokens: u32 = 4;
+
+    const conv_in = try std.testing.allocator.alloc(u16, tokens * conv_dim);
+    defer std.testing.allocator.free(conv_in);
+    for (conv_in) |*bits| {
+        bits.* = generator.bf16();
+    }
+    const conv_weight = try std.testing.allocator.alloc(f32, conv_dim * 4);
+    defer std.testing.allocator.free(conv_weight);
+    for (conv_weight) |*value| {
+        value.* = generator.signed() * 1.5;
+    }
+    const conv_state = try std.testing.allocator.alloc(f32, conv_dim * 3);
+    defer std.testing.allocator.free(conv_state);
+    for (conv_state) |*value| {
+        value.* = generator.signed() * 2.0;
+    }
+    // The gate projections land in the first `2 * heads` columns of a
+    // `hidden`-wide accumulator row, which is the stride both forms read.
+    const gate_stride: u32 = 2560;
+    const gate_bits = try std.testing.allocator.alloc(u16, tokens * gate_stride);
+    defer std.testing.allocator.free(gate_bits);
+    for (gate_bits) |*bits| {
+        bits.* = generator.bf16();
+    }
+    const a_log = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(a_log);
+    const dt_bias = try std.testing.allocator.alloc(f32, heads);
+    defer std.testing.allocator.free(dt_bias);
+    for (a_log, dt_bias) |*log, *bias| {
+        log.* = generator.signed() * 2.0;
+        bias.* = generator.signed() * 0.5;
+    }
+
+    const conv_in_device = try uploadBf16(&gpu, conv_in);
+    const conv_weight_device = try uploadF32(&gpu, conv_weight);
+    const conv_state_per_row = try uploadF32(&gpu, conv_state);
+    const conv_state_rows = try uploadF32(&gpu, conv_state);
+    const gate_device = try uploadBf16(&gpu, gate_bits);
+    const a_log_device = try uploadF32(&gpu, a_log);
+    const dt_bias_device = try uploadF32(&gpu, dt_bias);
+
+    // One `model_gdn_decode_prologue` launch a row, at the row views a
+    // single-token step passes.
+    const conv_out_per_row = try gpu.allocate(@as(u64, tokens) * conv_dim * 2);
+    const query_per_row = try gpu.allocate(@as(u64, tokens) * key_dim * 4);
+    const key_per_row = try gpu.allocate(@as(u64, tokens) * key_dim * 4);
+    const value_per_row = try gpu.allocate(@as(u64, tokens) * value_dim * 4);
+    const beta_per_row = try gpu.allocate(@as(u64, tokens) * heads * 4);
+    const decay_per_row = try gpu.allocate(@as(u64, tokens) * heads * 4);
+    var row: u32 = 0;
+    while (row < tokens) : (row += 1) {
+        const at = @as(u64, row);
+        try launchGdnDecodePrologue(
+            &gpu.kernels,
+            gpu.stream.handle,
+            .{
+                .conv_in = conv_in_device.pointer + at * conv_dim * 2,
+                .conv_weight = conv_weight_device.pointer,
+                .conv_state = conv_state_per_row.pointer,
+                .conv_out = conv_out_per_row.pointer + at * conv_dim * 2,
+                .query = query_per_row.pointer + at * key_dim * 4,
+                .key = key_per_row.pointer + at * key_dim * 4,
+                .value = value_per_row.pointer + at * value_dim * 4,
+                .gate_a = gate_device.pointer + at * gate_stride * 2,
+                .gate_b = gate_device.pointer + (at * gate_stride + heads) * 2,
+                .a_log = a_log_device.pointer,
+                .dt_bias = dt_bias_device.pointer,
+                .beta = beta_per_row.pointer + at * heads * 4,
+                .decay = decay_per_row.pointer + at * heads * 4,
+            },
+            k_heads,
+            heads,
+            k_head,
+            v_head,
+            q_scale,
+            eps,
+        );
+    }
+    assert(row == tokens);
+
+    // The same rows in one launch.
+    const conv_out_rows = try gpu.allocate(@as(u64, tokens) * conv_dim * 2);
+    const query_rows = try gpu.allocate(@as(u64, tokens) * key_dim * 4);
+    const key_rows = try gpu.allocate(@as(u64, tokens) * key_dim * 4);
+    const value_rows = try gpu.allocate(@as(u64, tokens) * value_dim * 4);
+    const beta_rows = try gpu.allocate(@as(u64, tokens) * heads * 4);
+    const decay_rows = try gpu.allocate(@as(u64, tokens) * heads * 4);
+    try launchGdnDecodePrologueRows(
+        &gpu.kernels,
+        gpu.stream.handle,
+        .{
+            .conv_in = conv_in_device.pointer,
+            .conv_weight = conv_weight_device.pointer,
+            .conv_state = conv_state_rows.pointer,
+            .conv_out = conv_out_rows.pointer,
+            .query = query_rows.pointer,
+            .key = key_rows.pointer,
+            .value = value_rows.pointer,
+            .gate_a = gate_device.pointer,
+            .gate_b = gate_device.pointer + heads * 2,
+            .a_log = a_log_device.pointer,
+            .dt_bias = dt_bias_device.pointer,
+            .beta = beta_rows.pointer,
+            .decay = decay_rows.pointer,
+        },
+        tokens,
+        gate_stride,
+        k_heads,
+        heads,
+        k_head,
+        v_head,
+        q_scale,
+        eps,
+    );
+
+    const kinds = [_]struct {
+        per_row: *const cuda_context.DeviceBuffer,
+        rows: *const cuda_context.DeviceBuffer,
+        bytes: usize,
+        name: []const u8,
+    }{
+        .{ .per_row = &conv_state_per_row, .rows = &conv_state_rows, .bytes = conv_state.len * 4, .name = "conv history" },
+        .{ .per_row = &conv_out_per_row, .rows = &conv_out_rows, .bytes = tokens * conv_dim * 2, .name = "conv output" },
+        .{ .per_row = &query_per_row, .rows = &query_rows, .bytes = tokens * key_dim * 4, .name = "query" },
+        .{ .per_row = &key_per_row, .rows = &key_rows, .bytes = tokens * key_dim * 4, .name = "key" },
+        .{ .per_row = &value_per_row, .rows = &value_rows, .bytes = tokens * value_dim * 4, .name = "value" },
+        .{ .per_row = &beta_per_row, .rows = &beta_rows, .bytes = tokens * heads * 4, .name = "beta" },
+        .{ .per_row = &decay_per_row, .rows = &decay_rows, .bytes = tokens * heads * 4, .name = "decay" },
+    };
+    const per_row_bytes = try std.testing.allocator.alloc(u8, conv_state.len * 4);
+    defer std.testing.allocator.free(per_row_bytes);
+    const rows_bytes = try std.testing.allocator.alloc(u8, conv_state.len * 4);
+    defer std.testing.allocator.free(rows_bytes);
+    _ = gdn;
+    for (kinds) |entry| {
+        try gpu.download(entry.per_row, per_row_bytes[0..entry.bytes]);
+        try gpu.download(entry.rows, rows_bytes[0..entry.bytes]);
+        var differing: usize = 0;
+        for (per_row_bytes[0..entry.bytes], rows_bytes[0..entry.bytes]) |left, right| {
+            if (left != right) {
+                differing += 1;
+            }
+        }
+        std.debug.print(
+            "  decode prologue rows {s:<12} {d} of {d} bytes differ\n",
+            .{ entry.name, differing, entry.bytes },
         );
         try std.testing.expectEqual(@as(usize, 0), differing);
     }

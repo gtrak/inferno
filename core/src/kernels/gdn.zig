@@ -135,6 +135,7 @@ const name_prefill_mma_blocked = "gdn_prefill_mma_blocked";
 const name_prefill_mma_blocked_col = "gdn_prefill_mma_blocked_col";
 const name_decode = "gdn_decode";
 const name_decode_reg_state = "gdn_decode_reg_state";
+const name_decode_reg_state_rows = "gdn_decode_reg_state_rows";
 const name_gate_norm = "gdn_gate_norm";
 
 /// Selects which `gdn_prefill` the engine binds. `gdn.cu`'s second and third
@@ -288,6 +289,9 @@ pub const Kernels = struct {
     /// head's state in the column thread's registers, which is what makes all 48
     /// heads one wave. Serves `decodeRegServes` and nothing else.
     decode_reg_state: kernel.Function,
+    /// `gdn_decode_reg_state_rows`: that kernel over `tokens` rows in one launch,
+    /// the `k + 1`-row verify form. Serves `decodeRegServes` and rows > 1.
+    decode_reg_state_rows: kernel.Function,
     gate_norm: kernel.Function,
 
     /// Loads the cubin `core/build.zig` embedded for `gdn.cu`.
@@ -313,6 +317,7 @@ pub const Kernels = struct {
             .prefill_arm = try prefillArm(),
             .decode = entry.decode,
             .decode_reg_state = entry.decode_reg_state,
+            .decode_reg_state_rows = entry.decode_reg_state_rows,
             .gate_norm = entry.gate_norm,
         };
         try kernels.prefill.setDynamicSharedBytes(maxPrefillSharedBytes());
@@ -322,6 +327,7 @@ pub const Kernels = struct {
         try kernels.prefill_mma_blocked_col.setDynamicSharedBytes(maxPrefillSharedBytes());
         try kernels.decode.setDynamicSharedBytes(maxDecodeSharedBytes());
         try kernels.decode_reg_state.setDynamicSharedBytes(maxDecodeRegSharedBytes());
+        try kernels.decode_reg_state_rows.setDynamicSharedBytes(maxDecodeRegSharedBytes());
         assert(kernels.module.handle != null);
         return kernels;
     }
@@ -346,6 +352,7 @@ const EntryPoints = struct {
     prefill_mma_blocked_col: kernel.Function,
     decode: kernel.Function,
     decode_reg_state: kernel.Function,
+    decode_reg_state_rows: kernel.Function,
     gate_norm: kernel.Function,
 };
 
@@ -439,6 +446,7 @@ fn loadEntryPoints(module: kernel.Module) !EntryPoints {
         .prefill_mma_blocked_col = try module.function(name_prefill_mma_blocked_col),
         .decode = try module.function(name_decode),
         .decode_reg_state = try module.function(name_decode_reg_state),
+        .decode_reg_state_rows = try module.function(name_decode_reg_state_rows),
         .gate_norm = try module.function(name_gate_norm),
     };
 }
@@ -815,8 +823,9 @@ pub fn launchDecode(
     );
 }
 
-/// Launches `gdn_decode` once per token row of `shape`, at the row views a
-/// single-token step passes.
+/// Launches the recurrent decode rule over the `shape.tokens` token rows of
+/// `shape`: **one** `gdn_decode_reg_state_rows` launch at the production head
+/// width, one launch a row otherwise.
 ///
 /// `gdn_decode` is a one-token kernel whose state argument is the head's
 /// recurrent cache, which it reads and writes in place: applying it row by row
@@ -828,6 +837,15 @@ pub fn launchDecode(
 /// token, `value` and the bf16 `gate`/`out` rows are `num_v_heads * v_head`
 /// elements (`value` in f32, `gate`/`out` in bf16),
 /// and the two gates are `num_v_heads`.
+///
+/// **The rows are a loop inside the head's block, not blocks of one grid**, for
+/// two reasons: the recurrence is sequential in the row, and the head's state
+/// is already in the column thread's registers (`gdn_decode_reg_state`'s own
+/// argument). So the row-batched kernel is `gdn_decode_reg_state_rows` where
+/// `decodeRegServes` and `tokens > 1`; a single token - the decode step the
+/// k = 0 path takes - and a narrower head (the fixture shapes, where the
+/// register form does not apply) keep the per-row loop below, so the one-token
+/// decode launches the kernel it always did.
 pub fn launchDecodeRows(
     kernels: *const Kernels,
     stream: kernel.StreamHandle,
@@ -840,6 +858,11 @@ pub fn launchDecodeRows(
     shape.check();
     assert(shape.tokens > 0);
     assert(shape.num_v_heads > 0);
+    if (decodeRegServes(shape) and shape.tokens > 1) {
+        try launchDecodeRegRows(kernels, stream, tensors, shape, epsilon, activation);
+        return;
+    }
+    assert(!decodeRegServes(shape) or shape.tokens == 1);
 
     const key_row: u64 = @as(u64, shape.num_k_heads) * shape.k_head * @sizeOf(f32);
     const value_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(f32);
@@ -872,6 +895,65 @@ pub fn launchDecodeRows(
         );
     }
     assert(row == shape.tokens);
+}
+
+/// Launches `gdn_decode_reg_state_rows`: the recurrent rule over `shape.tokens`
+/// rows in one launch, one block a value head.
+fn launchDecodeRegRows(
+    kernels: *const Kernels,
+    stream: kernel.StreamHandle,
+    tensors: DecodeTensors,
+    shape: DeltaShape,
+    epsilon: f32,
+    activation: i32,
+) kernel.KernelError!void {
+    tensors.check();
+    shape.check();
+    assert(decodeRegServes(shape));
+    assert(shape.tokens > 1);
+    assert(epsilon > 0.0);
+
+    var query = tensors.query;
+    var key = tensors.key;
+    var value = tensors.value;
+    var beta = tensors.beta;
+    var decay = tensors.decay;
+    var state = tensors.state;
+    var gate = tensors.gate;
+    var norm_weight = tensors.norm_weight;
+    var out = tensors.out;
+    var k_heads: i32 = @intCast(shape.num_k_heads);
+    var k_head: i32 = @intCast(shape.k_head);
+    var v_head: i32 = @intCast(shape.v_head);
+    var row_count: i32 = @intCast(shape.tokens);
+    var variance_epsilon = epsilon;
+    var gate_activation = activation;
+    var parameters = [_]?*anyopaque{
+        @ptrCast(&query),
+        @ptrCast(&key),
+        @ptrCast(&value),
+        @ptrCast(&beta),
+        @ptrCast(&decay),
+        @ptrCast(&state),
+        @ptrCast(&gate),
+        @ptrCast(&norm_weight),
+        @ptrCast(&out),
+        @ptrCast(&k_heads),
+        @ptrCast(&k_head),
+        @ptrCast(&v_head),
+        @ptrCast(&row_count),
+        @ptrCast(&variance_epsilon),
+        @ptrCast(&gate_activation),
+    };
+    assert(parameters.len == 15);
+
+    try kernels.decode_reg_state_rows.launch(
+        .{ shape.num_v_heads, 1, 1 },
+        .{ decode_reg_threads, 1, 1 },
+        decodeRegSharedBytes(shape),
+        stream,
+        parameters[0..],
+    );
 }
 
 /// Block width of the entry `decodeEntry` picks for `shape`.
@@ -3402,4 +3484,188 @@ test "gdn_decode and gdn_decode_reg_state agree byte for byte" {
     );
     try std.testing.expectEqual(@as(usize, 0), differing);
     try std.testing.expectEqual(@as(usize, 0), differing_state);
+}
+
+/// Runs `shape.tokens` token rows of the recurrent decode rule, either as one
+/// `gdn_decode_reg_state_rows` launch (`rows_launch`) or as one
+/// `gdn_decode_reg_state` launch a row at the row views a single-token step
+/// passes. Returns the output rows and the final state.
+fn decodeRowsTestRun(
+    harness: *Harness,
+    allocator: std.mem.Allocator,
+    shape: DeltaShape,
+    inputs: DecodeTestInputs,
+    rows_launch: bool,
+) !DecodeTestResult {
+    shape.check();
+    assert(decodeRegServes(shape));
+    assert(shape.tokens > 1);
+    assert(inputs.state.len == @as(usize, shape.num_v_heads) * shape.k_head * shape.v_head);
+    assert(inputs.norm_weight.len == shape.v_head);
+
+    const value_elements: usize = @as(usize, shape.tokens) * shape.num_v_heads * shape.v_head;
+    assert(inputs.value.len == value_elements);
+    assert(inputs.gate.len == value_elements);
+    const key_elements: usize = @as(usize, shape.tokens) * shape.num_k_heads * shape.k_head;
+    assert(inputs.query.len == key_elements and inputs.key.len == key_elements);
+    const gate_elements: usize = @as(usize, shape.tokens) * shape.num_v_heads;
+    assert(inputs.beta.len == gate_elements and inputs.decay.len == gate_elements);
+
+    const query = try harness.upload(f32, inputs.query);
+    const key = try harness.upload(f32, inputs.key);
+    const value = try harness.upload(f32, inputs.value);
+    const beta = try harness.upload(f32, inputs.beta);
+    const decay = try harness.upload(f32, inputs.decay);
+    const state = try harness.upload(f32, inputs.state);
+    const gate = try harness.upload(u16, inputs.gate);
+    const norm_weight = try harness.upload(f32, inputs.norm_weight);
+    const device_out = try harness.zeros(u16, @intCast(value_elements));
+
+    const out = device_out;
+    const epsilon: f32 = 1e-6;
+    const activation: i32 = @intFromEnum(ref_ops.Activation.sigmoid);
+    if (rows_launch) {
+        try launchDecodeRows(
+            &harness.kernels,
+            harness.stream.handle,
+            .{
+                .query = query,
+                .key = key,
+                .value = value,
+                .beta = beta,
+                .decay = decay,
+                .state = state,
+                .gate = gate,
+                .norm_weight = norm_weight,
+                .out = out,
+            },
+            shape,
+            epsilon,
+            activation,
+        );
+    } else {
+        // The per-row form: the row views a `k + 1`-row verify issued before
+        // the rows kernel existed, one `gdn_decode_reg_state` launch a row.
+        const key_row: u64 = @as(u64, shape.num_k_heads) * shape.k_head * @sizeOf(f32);
+        const value_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(f32);
+        const bf16_row: u64 = @as(u64, shape.num_v_heads) * shape.v_head * @sizeOf(u16);
+        const gate_row: u64 = @as(u64, shape.num_v_heads) * @sizeOf(f32);
+        var row: u32 = 0;
+        while (row < shape.tokens) : (row += 1) {
+            const at = @as(u64, row);
+            var single = shape;
+            single.tokens = 1;
+            try launchDecode(
+                &harness.kernels,
+                harness.stream.handle,
+                .{
+                    .query = query + at * key_row,
+                    .key = key + at * key_row,
+                    .value = value + at * value_row,
+                    .beta = beta + at * gate_row,
+                    .decay = decay + at * gate_row,
+                    .state = state,
+                    .gate = gate + at * bf16_row,
+                    .norm_weight = norm_weight,
+                    .out = out + at * bf16_row,
+                },
+                single,
+                epsilon,
+                activation,
+            );
+        }
+        assert(row == shape.tokens);
+    }
+
+    const out_bits = try allocator.alloc(u16, value_elements);
+    errdefer allocator.free(out_bits);
+    const state_out = try allocator.alloc(f32, inputs.state.len);
+    errdefer allocator.free(state_out);
+    try harness.download(u16, device_out, out_bits);
+    try harness.download(f32, state, state_out);
+    try harness.reset();
+    return .{ .out = out_bits, .state = state_out };
+}
+
+test "the row-batched decode is bit-identical to one launch a row" {
+    const allocator = std.testing.allocator;
+    var harness = try Harness.init();
+    defer harness.deinit();
+
+    // The production geometry the engine launches both forms at, at the row
+    // counts a `k + 1`-row verify runs (k = 1..4).
+    const base = DeltaShape{
+        .tokens = 2,
+        .num_k_heads = 16,
+        .num_v_heads = 48,
+        .k_head = head_dim_max,
+        .v_head = head_dim_max,
+    };
+    base.check();
+    try std.testing.expect(decodeRegServes(base));
+
+    const state_elements: usize = @as(usize, base.num_v_heads) * base.k_head * base.v_head;
+    const state = try decodeTestRamp(allocator, state_elements, 53, 0.00390625);
+    defer allocator.free(state);
+    const weight = try decodeTestRamp(allocator, base.v_head, 61, 0.004);
+    defer allocator.free(weight);
+    const key_per_token: usize = @as(usize, base.num_k_heads) * base.k_head;
+    const value_per_token: usize = @as(usize, base.num_v_heads) * base.v_head;
+
+    for ([_]u32{ 2, 3, 5 }) |tokens| {
+        var shape = base;
+        shape.tokens = tokens;
+        const query = try decodeTestRamp(allocator, key_per_token * tokens, 11, 0.0078125);
+        defer allocator.free(query);
+        const key = try decodeTestRamp(allocator, key_per_token * tokens, 23, 0.0078125);
+        defer allocator.free(key);
+        const value = try decodeTestRamp(allocator, value_per_token * tokens, 31, 0.0078125);
+        defer allocator.free(value);
+        const beta = try decodeTestRamp(allocator, base.num_v_heads * tokens, 7, 0.02);
+        defer allocator.free(beta);
+        const decay = try decodeTestRamp(allocator, base.num_v_heads * tokens, 41, 0.02);
+        defer allocator.free(decay);
+        const gate_values = try decodeTestRamp(allocator, value_per_token * tokens, 67, 0.03125);
+        defer allocator.free(gate_values);
+        const gate = try allocator.alloc(u16, value_per_token * tokens);
+        defer allocator.free(gate);
+        for (gate, gate_values) |*element, item| {
+            element.* = bf16Bits(item);
+        }
+
+        const inputs = DecodeTestInputs{
+            .query = query,
+            .key = key,
+            .value = value,
+            .beta = beta,
+            .decay = decay,
+            .state = state,
+            .gate = gate,
+            .norm_weight = weight,
+        };
+        var per_row = try decodeRowsTestRun(&harness, allocator, shape, inputs, false);
+        defer per_row.deinit(allocator);
+        var rows = try decodeRowsTestRun(&harness, allocator, shape, inputs, true);
+        defer rows.deinit(allocator);
+
+        var differing: usize = 0;
+        for (per_row.out, rows.out) |left, right| {
+            if (left != right) {
+                differing += 1;
+            }
+        }
+        var differing_state: usize = 0;
+        for (per_row.state, rows.state) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+                differing_state += 1;
+            }
+        }
+        std.debug.print(
+            "  gdn_decode_reg_state_rows  tokens={d}  {d} of {d} output bits and " ++
+                "{d} of {d} state bits differ\n",
+            .{ tokens, differing, rows.out.len, differing_state, rows.state.len },
+        );
+        try std.testing.expectEqual(@as(usize, 0), differing);
+        try std.testing.expectEqual(@as(usize, 0), differing_state);
+    }
 }

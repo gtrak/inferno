@@ -5511,22 +5511,37 @@ pub const Model = struct {
                     shape,
                     band,
                 );
-            } else if (band >= gemv.tile_tokens or
-                (band > 2 and self.decodeForm(band)))
-            {
+            } else if (band > 1 and self.decodeForm(band)) {
+                // **A `k + 1`-row verify's band, shared across its rows.** The
+                // row-batched form reads this rank's 159 MB head band once per
+                // row (0.43 / 0.82 / 1.62 ms at one, two and four rows) and the
+                // token-tiled form reads it once but pays a fixed 16 slots of
+                // arithmetic whatever the row count (1.06 / 1.10 ms at two and
+                // four) - so at the decode form's 2..5 rows both pay for rows
+                // nobody asked for. `gemv_q8_rows_shared_f32` is the tiled form
+                // with an accumulator a row: the band is read once and the
+                // arithmetic is the rows the caller has. One row - the decode
+                // step, and `INFERNO_MTP_K=0`'s `decodeForm(1) == true` - keeps
+                // the launch it shipped below.
+                assert(band <= gemv.shared_tokens_max);
+                try gemv.launchGemvQ8RowsSharedF32(
+                    &self.gemv_kernels,
+                    &self.ple.stream,
+                    &matrix.codes,
+                    &matrix.scales,
+                    &activations,
+                    &target,
+                    y_stride,
+                    y_first,
+                    .{ .n = rows, .k = cols },
+                    band,
+                );
+            } else if (band >= gemv.tile_tokens) {
                 // A prefill window takes the token-tiled form from one whole
-                // tile; a `k + 1`-row verify of three or more rows (`band`
-                // 3..5, the decode form) takes it too. The row-batched form
-                // reads this rank's 159 MB head band once per row and measured
-                // 0.43 / 0.82 / 1.62 ms at one, two and four rows; the tile
-                // reads it once and pays 16 slots of arithmetic whatever the
-                // row count, 1.06 / 1.10 ms at two and four rows - **the
-                // break-even is three rows**, which is what `band > 2` is.
-                // The unused slots read the last row and write nothing
-                // (`fill_token_offsets`), so a written row is the row-batched
-                // kernel's word. `band > 2` also keeps the one-row decode step
-                // - and `INFERNO_MTP_K=0`'s `decodeForm(1) == true` - on the
-                // launch it shipped.
+                // tile: the weight fetch is amortised over `gemv.tile_tokens`
+                // rows and a written row is the row-batched kernel's word (the
+                // unused slots read the last row and write nothing,
+                // `fill_token_offsets`).
                 try gemv.launchGemvQ8RowsTiledF32(
                     &self.gemv_kernels,
                     &self.ple.stream,
@@ -10312,9 +10327,26 @@ pub const Model = struct {
             @as(u64, tokens) * row_bytes,
         );
         if (self.decodeForm(tokens)) {
+            // **One pair launch over every row** at a `k + 1`-row verify: the
+            // decode form's pair launch with the rows on the grid
+            // (`gemv_q8_pair_f32x_rows`), whose words are the one-row launch's
+            // row for row. The decode step - one token - keeps the one-row
+            // launch it shipped.
+            assert(tokens * slot_bytes <= self.state.moe_shared_gate_up.bytes);
+            if (tokens > 1) {
+                try self.denseF32RowPairRows(
+                    &activation,
+                    gate,
+                    up,
+                    &self.state.moe_shared_gate_up,
+                    tokens,
+                    2 * rows,
+                );
+                return;
+            }
+            assert(tokens == 1);
             // One pair launch a row: the decode step's own form, which is the
             // same bits per row however many rows are asked for.
-            assert(tokens * slot_bytes <= self.state.moe_shared_gate_up.bytes);
             var row: u32 = 0;
             while (row < tokens) : (row += 1) {
                 const at = @as(u64, row);
@@ -10574,8 +10606,8 @@ pub const Model = struct {
         }
     }
 
-    /// `denseF32Row` over `tokens` rows: one one-row launch a row, each product
-    /// row placed `row_stride` elements apart at column `first`.
+    /// `denseF32Row` over `tokens` rows, **one launch for the whole batch**.
+    /// Each product row is placed `row_stride` elements apart at column `first`.
     ///
     /// `moe_dense_f32_gemm_row` gives each output column one thread and sums the
     /// contraction in order, so a row's product is the same bits however many
@@ -10585,6 +10617,13 @@ pub const Model = struct {
     /// (design doc §6; I-065 audit). `row_stride` and `first` are the caller's
     /// layout: the router's logits are contiguous, the shared expert's
     /// `[token][gate | up]` pair is not.
+    ///
+    /// **Every family's row-batched kernel already is the batch**: the converted
+    /// blocks compute their own row (`blockIdx.y`), and
+    /// `moe_dense_f32_gemm_row_rows` stages the BF16 weight once for `tokens`
+    /// accumulators, so one launch writes the words one launch a row would.
+    /// It replaces the per-row loop this used to be (`moe_dense_f32_gemm_row_staged`
+    /// was 28 launches at two rows and 56 at four, rank 0's fourteen layers).
     fn denseF32RowRows(
         self: *Model,
         x: *const cuda_context.DeviceBuffer,
@@ -10599,22 +10638,51 @@ pub const Model = struct {
         assert(row_stride >= first + weight.rows());
         assert(x.bytes >= @as(u64, tokens) * weight.cols() * 4);
         assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+        weight.check();
 
-        const in_row: u64 = @as(u64, weight.cols()) * 4;
-        const out_row: u64 = @as(u64, row_stride) * 4;
-        const columns: u64 = @as(u64, weight.rows()) * 4;
-        var row: u32 = 0;
-        while (row < tokens) : (row += 1) {
-            const at = @as(u64, row);
-            const source = state_module.view(x, at * in_row, in_row);
-            const target = state_module.view(
+        switch (weight) {
+            .q8 => |matrix| return self.denseQ8F32x(
+                x,
+                matrix,
                 out,
-                at * out_row + @as(u64, first) * 4,
-                columns,
-            );
-            try self.denseF32Row(&source, weight, &target, scale);
+                tokens,
+                scale,
+                row_stride,
+                first,
+            ),
+            .fp8 => |matrix| return self.denseFp8F32x(
+                x,
+                matrix,
+                out,
+                tokens,
+                scale,
+                row_stride,
+                first,
+            ),
+            .bf16 => |matrix| {
+                assert(first == 0);
+                assert(row_stride == matrix.rows);
+                assert(tokens <= moe.dense_row_rows_max);
+                // The BF16 family's row-batched form writes `[rows][n_cols]`:
+                // the router's contiguous logits are the caller that has it.
+                const target = state_module.view(
+                    out,
+                    0,
+                    @as(u64, tokens) * matrix.rows * 4,
+                );
+                return moe.launchDenseF32RowRows(
+                    &self.moe_kernels,
+                    &self.ple.stream,
+                    x,
+                    &matrix.data,
+                    &target,
+                    scale,
+                    tokens,
+                    matrix.rows,
+                    matrix.cols,
+                );
+            },
         }
-        assert(row == tokens);
     }
 
     /// Two one-row products that nothing orders against each other, in **one**
@@ -10700,6 +10768,98 @@ pub const Model = struct {
         try self.denseF32Row(x, first, first_out, 1.0);
         try self.denseF32Row(x, second, second_out, 1.0);
         return false;
+    }
+
+    /// `denseF32RowPair` over `tokens` rows in one launch: the two products'
+    /// rows interleaved `[token][first | second]` in a `row_stride`-wide
+    /// accumulator - the shared expert's `gate`/`up` pair at a `k + 1`-row
+    /// verify, where one launch a row was 56 launches for rank 0's fourteen
+    /// layers at four rows.
+    ///
+    /// Only the int8 pair has a rows kernel (`gemv_q8_pair_f32x_rows`): every
+    /// word is the single-row pair's word for the same (row, half), and
+    /// anything else keeps the per-row calls, in the same order. No rows caller
+    /// carries the second half's bf16 copy, which is the one-token attention
+    /// arm's tail.
+    fn denseF32RowPairRows(
+        self: *Model,
+        x: *const cuda_context.DeviceBuffer,
+        first: Weight,
+        second: Weight,
+        out: *const cuda_context.DeviceBuffer,
+        tokens: u32,
+        row_stride: u32,
+    ) !void {
+        assert(tokens > 0);
+        assert(first.cols() == second.cols());
+        assert(first.rows() > 0 and second.rows() > 0);
+        assert(row_stride >= first.rows() + second.rows());
+        assert(x.bytes >= @as(u64, tokens) * first.cols() * 4);
+        assert(out.bytes >= @as(u64, tokens) * row_stride * 4);
+        first.check();
+        second.check();
+
+        if (first.rows() == second.rows() and
+            std.meta.activeTag(first) == .q8 and
+            std.meta.activeTag(second) == .q8)
+        {
+            const left = first.q8;
+            const right = second.q8;
+            assert(left.rows == right.rows and left.cols == right.cols);
+            // The second half's view starts one `left.rows` into the buffer and
+            // reaches the last row's own tail: `(tokens - 1) * row_stride +
+            // left.rows` elements of it are written.
+            const start: u64 = @as(u64, left.rows) * 4;
+            const second_out = state_module.view(
+                out,
+                start,
+                @as(u64, tokens) * row_stride * 4 - start,
+            );
+            try gemv.launchGemvQ8PairF32xRows(
+                &self.gemv_kernels,
+                &self.ple.stream,
+                &left.codes,
+                &left.scales,
+                out,
+                &right.codes,
+                &right.scales,
+                &second_out,
+                x,
+                .{ .n = left.rows, .k = left.cols },
+                tokens,
+                row_stride,
+            );
+            return;
+        }
+        assert(std.meta.activeTag(first) != .q8 or
+            std.meta.activeTag(second) != .q8 or
+            first.rows() != second.rows());
+
+        const in_row: u64 = @as(u64, first.cols()) * 4;
+        const out_row: u64 = @as(u64, row_stride) * 4;
+        const first_bytes: u64 = @as(u64, first.rows()) * 4;
+        const second_bytes: u64 = @as(u64, second.rows()) * 4;
+        var row: u32 = 0;
+        while (row < tokens) : (row += 1) {
+            const at = @as(u64, row);
+            const source = state_module.view(x, at * in_row, in_row);
+            const first_row = state_module.view(out, at * out_row, first_bytes);
+            const second_row = state_module.view(
+                out,
+                at * out_row + @as(u64, first.rows()) * 4,
+                second_bytes,
+            );
+            const narrow = try self.denseF32RowPair(
+                &source,
+                first,
+                &first_row,
+                second,
+                &second_row,
+                null,
+            );
+            assert(!narrow);
+        }
+        assert(row == tokens);
     }
 
     /// One converted weight's f32-activation product: `gemv_fp8_rows_f32x`, the
@@ -12034,10 +12194,30 @@ pub const Model = struct {
                     );
                     return;
                 }
-                // A `k + 1`-row verify is the decode form: the same one-launch
-                // grid, `blockIdx.y` the row. Per-head launches at two rows
-                // measured 153 launches and 2.10 ms of rank 0's device time in
-                // the whole two-row forward, against 0.49 ms for the step.
+                // A `k + 1`-row verify is the decode form. The row-batched
+                // launch put the row on `blockIdx.y` - one launch a matrix, but
+                // each row read the 31.5 MB `q_proj` again: 0.38 ms at two rows
+                // and 0.64 at four on rank 0's three indexed layers. The
+                // shared-band form reads it once and keeps an accumulator a
+                // row, and a word is the row-batched launch's.
+                if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                    self.decodeForm(tokens))
+                {
+                    try gemv.launchGemvQ8QSplitF32xShared(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        &self.state.stream_in.raw,
+                        query,
+                        gate,
+                        .{ .n = matrix.rows, .k = matrix.cols },
+                        head_dim,
+                        tokens,
+                        width,
+                    );
+                    return;
+                }
                 if (self.decodeForm(tokens)) {
                     try gemv.launchGemvQ8QSplitF32xRows(
                         &self.gemv_kernels,
@@ -13707,6 +13887,46 @@ pub const Model = struct {
                 q_scale,
                 config.rms_norm_eps,
             );
+        } else if (recurrent_form and combined != null) {
+            // **The same prologue over every row of a verify.** The one-token
+            // form above is the decode step's; at `k + 1` rows the block took
+            // the five launches the fused form replaced - two widens of the
+            // gate projections, the conv, the prepare and the decay - 55
+            // launches for rank 0's eleven GDN layers a forward. The rows form
+            // keeps the fused launch's grid and arithmetic, looping the rows
+            // inside each block because the conv's history ring is sequential
+            // in the token. `hidden` is the gate rows' stride: the two gate
+            // projections' accumulator row is `hidden` wide, as
+            // `projectBf16Rows` wrote it.
+            assert(tokens > 1);
+            assert(recurrent_form);
+            try glue.launchGdnDecodePrologueRows(
+                &self.glue_kernels,
+                self.ple.stream.handle,
+                .{
+                    .conv_in = self.state.gdn_conv_in.pointer,
+                    .conv_weight = conv_weight.pointer,
+                    .conv_state = cache.conv.pointer,
+                    .conv_out = self.state.gdn_conv_out.pointer,
+                    .query = self.state.gdn_query.pointer,
+                    .key = self.state.gdn_key.pointer,
+                    .value = self.state.gdn_value.pointer,
+                    .gate_a = self.state.gdn_stage_bf16.pointer,
+                    .gate_b = self.state.gdn_stage_bf16.pointer + heads * bf16_bytes,
+                    .a_log = a_log.pointer,
+                    .dt_bias = dt_bias.pointer,
+                    .beta = self.state.gdn_beta.pointer,
+                    .decay = self.state.gdn_decay.pointer,
+                },
+                tokens,
+                hidden,
+                k_heads,
+                heads,
+                k_head,
+                v_head,
+                q_scale,
+                config.rms_norm_eps,
+            );
         } else {
             if (combined) |_| {
                 // The widen the fused form does not need: the three separate
@@ -14069,6 +14289,32 @@ pub const Model = struct {
                         destination,
                         null,
                         row_width,
+                        shape,
+                        tokens,
+                    );
+                } else if (tokens > 1 and tokens <= gemv.shared_tokens_max and
+                    self.decodeForm(tokens) and inject_record == null)
+                {
+                    // **A `k + 1`-row verify's projections, the weight read
+                    // once.** The row-batched kernel puts the row on
+                    // `blockIdx.y`, so every row reads the whole weight again:
+                    // the GDN block's three q8 projections (`in_proj_qkv`,
+                    // `in_proj_z`, `out_proj`) are 154 MB a layer on rank 0 and
+                    // measured 3.23 ms at four rows against 1.55 at one.
+                    // `gemv_q8_rows_shared` stages the weight row once for the
+                    // rows the verify has (`gemv_shared_tokens_max`), and a
+                    // written row is the row-batched kernel's word. One row -
+                    // the decode step - and every prefill window keep the
+                    // launches they shipped.
+                    try gemv.launchGemvQ8RowsShared(
+                        &self.gemv_kernels,
+                        &self.ple.stream,
+                        &matrix.codes,
+                        &matrix.scales,
+                        x,
+                        destination,
+                        row_width,
+                        0,
                         shape,
                         tokens,
                     );

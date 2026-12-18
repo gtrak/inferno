@@ -1199,6 +1199,9 @@ pub const Kernels = struct {
     dense_f32: kernel.Function,
     dense_f32_row: kernel.Function,
     dense_f32_row_staged: kernel.Function,
+    /// `moe_dense_f32_gemm_row_staged` over `rows` activation rows in one
+    /// launch, the `k + 1`-row verify form.
+    dense_f32_row_rows: kernel.Function,
     dense_f32_rows: kernel.Function,
     gather_f32: kernel.Function,
     convert_f32: kernel.Function,
@@ -1235,6 +1238,9 @@ pub const Kernels = struct {
             .dense_f32_row = try module.function("moe_dense_f32_gemm_row"),
             .dense_f32_row_staged = try module.function(
                 "moe_dense_f32_gemm_row_staged",
+            ),
+            .dense_f32_row_rows = try module.function(
+                "moe_dense_f32_gemm_row_rows",
             ),
             .dense_f32_rows = try module.function("moe_dense_f32_gemm_rows"),
             .gather_f32 = try module.function("moe_gather_f32"),
@@ -2894,6 +2900,71 @@ pub fn launchDenseF32Row(
         1,
     };
     try kernels.dense_f32_row_staged.launch(
+        grid,
+        .{ dense_row_staged_threads, 1, 1 },
+        0,
+        stream.handle,
+        &arguments,
+    );
+}
+
+/// The most activation rows `moe_dense_f32_gemm_row_rows` accumulates at once:
+/// the decode form's row bound, `INFERNO_MTP_K + 1` (`moe.cu`'s
+/// `staged_rows_max`, mirrored here so a caller's row count is a checked
+/// assertion rather than a shared-memory overrun).
+pub const dense_row_rows_max: u32 = 5;
+
+/// Launches the one-row exact GEMM over `rows` activation rows in one launch
+/// (`moe_dense_f32_gemm_row_rows`): the `k + 1`-row verify form of
+/// `launchDenseF32Row`.
+///
+/// The weight is staged once and `rows` accumulators walk the same chain the
+/// one-row kernel's single accumulator walks, so a product is bit-identical to
+/// the one-row launch's for that row. `c` is `[rows][n_cols]`.
+pub fn launchDenseF32RowRows(
+    kernels: *const Kernels,
+    stream: *const cuda_context.Stream,
+    a: *const cuda_context.DeviceBuffer,
+    b: *const cuda_context.DeviceBuffer,
+    c: *const cuda_context.DeviceBuffer,
+    epilogue_scale: f32,
+    rows: u32,
+    n_cols: u32,
+    k_cols: u32,
+) KernelError!void {
+    assert(rows > 0);
+    assert(rows <= dense_row_rows_max);
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+    assert(k_cols % 8 == 0);
+    assert(a.bytes >= @as(u64, rows) * k_cols * 4);
+    assert(b.bytes >= @as(u64, n_cols) * k_cols * 2);
+    assert(c.bytes >= @as(u64, rows) * n_cols * 4);
+
+    var a_pointer = a.pointer;
+    var b_pointer = b.pointer;
+    var c_pointer = c.pointer;
+    var scale = epilogue_scale;
+    var row_count: i32 = @intCast(rows);
+    var columns: i32 = @intCast(n_cols);
+    var contraction: i32 = @intCast(k_cols);
+    var arguments = [_]?*anyopaque{
+        &a_pointer,
+        &b_pointer,
+        &scale,
+        &c_pointer,
+        &columns,
+        &contraction,
+        &row_count,
+    };
+    assert(arguments.len == 7);
+
+    const grid = [3]u32{
+        (n_cols + dense_row_staged_columns - 1) / dense_row_staged_columns,
+        1,
+        1,
+    };
+    try kernels.dense_f32_row_rows.launch(
         grid,
         .{ dense_row_staged_threads, 1, 1 },
         0,
@@ -7068,6 +7139,121 @@ fn checkDenseF32RowAgrees(
         "  dense_f32_row {d} columns {d} deep: byte-identical to the fused tile\n",
         .{ n_cols, k_cols },
     );
+}
+
+/// Byte-for-byte comparison of `moe_dense_f32_gemm_row_rows` against one
+/// `launchDenseF32Row` a row: the whole `[rows][n_cols]` product, bit for bit.
+fn checkDenseF32RowRowsAgrees(
+    harness: *Harness,
+    rows: u32,
+    n_cols: u32,
+    k_cols: u32,
+) !void {
+    assert(rows > 1 and rows <= dense_row_rows_max);
+    assert(n_cols > 0);
+    assert(k_cols % mma_rows == 0);
+
+    const allocator = std.testing.allocator;
+    const x = try allocator.alloc(f32, @as(usize, rows) * k_cols);
+    defer allocator.free(x);
+    const weight = try allocator.alloc(f32, @as(usize, n_cols) * k_cols);
+    defer allocator.free(weight);
+    var gen = Generator.init(shared_seed + rows + n_cols);
+    fillMatrix(&gen, x, k_cols, 1.0);
+    fillMatrix(&gen, weight, k_cols, 0.02);
+    roundToBf16(weight);
+    const bits_of = try allocator.alloc(u16, weight.len);
+    defer allocator.free(bits_of);
+    for (weight, bits_of) |value, *bits| {
+        bits.* = quant.f32_to_bf16(value);
+    }
+
+    const product_bytes: u64 = @as(u64, rows) * n_cols * 4;
+    const device_x = try allocate(@as(u64, rows) * k_cols * 4);
+    defer device_x.free();
+    const device_b = try allocate(@as(u64, n_cols) * k_cols * 2);
+    defer device_b.free();
+    const eager_bytes = try allocate(product_bytes);
+    defer eager_bytes.free();
+    const rows_bytes = try allocate(product_bytes);
+    defer rows_bytes.free();
+    try uploadF32(&harness.stream, &device_x, x);
+    try uploadAt(&harness.stream, &device_b, 0, std.mem.sliceAsBytes(bits_of));
+
+    // One launch a row, at the row views `denseF32RowRows` built for a single
+    // row.
+    for (0..rows) |row| {
+        const at: u64 = @as(u64, row);
+        const source = view(&device_x, at * k_cols * 4, @as(u64, k_cols) * 4);
+        const target = view(
+            &eager_bytes,
+            at * n_cols * 4,
+            @as(u64, n_cols) * 4,
+        );
+        try launchDenseF32Row(
+            &harness.kernels,
+            &harness.stream,
+            &source,
+            &device_b,
+            &target,
+            1.0,
+            n_cols,
+            k_cols,
+        );
+    }
+    try launchDenseF32RowRows(
+        &harness.kernels,
+        &harness.stream,
+        &device_x,
+        &device_b,
+        &rows_bytes,
+        1.0,
+        rows,
+        n_cols,
+        k_cols,
+    );
+    try harness.stream.synchronize();
+
+    const eager = try allocator.alloc(f32, @intCast(@as(u64, rows) * n_cols));
+    defer allocator.free(eager);
+    const batched = try allocator.alloc(f32, eager.len);
+    defer allocator.free(batched);
+    try downloadSlice(&harness.stream, eager, &eager_bytes);
+    try downloadSlice(&harness.stream, batched, &rows_bytes);
+    if (!std.mem.eql(u8, std.mem.sliceAsBytes(eager), std.mem.sliceAsBytes(batched))) {
+        var mismatches: usize = 0;
+        for (eager, batched) |left, right| {
+            if (@as(u32, @bitCast(left)) != @as(u32, @bitCast(right))) {
+                mismatches += 1;
+            }
+        }
+        std.debug.print(
+            "  FAIL dense_f32_row_rows {d} columns {d} deep rows={d}: {d} of {d} differ\n",
+            .{ n_cols, k_cols, rows, mismatches, eager.len },
+        );
+        return error.DenseF32RowRowsMismatch;
+    }
+    std.debug.print(
+        "  dense_f32_row_rows {d} columns {d} deep rows={d}: byte-identical to one launch a row\n",
+        .{ n_cols, k_cols, rows },
+    );
+}
+
+test "the row-batched one-row GEMM is bit-identical to one launch a row" {
+    var harness = try Harness.open();
+    defer harness.close();
+
+    try std.testing.expectEqualStrings(
+        "moe_dense_f32_gemm_row_rows",
+        std.mem.span(harness.kernels.dense_f32_row_rows.name),
+    );
+    // The router's shape at the verify's row counts, the shared expert's down,
+    // and a width that is not a whole warp of staged columns.
+    try checkDenseF32RowRowsAgrees(&harness, 2, 512, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 4, 512, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 5, 512, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 3, 160, hidden_size);
+    try checkDenseF32RowRowsAgrees(&harness, 2, hidden_size, 640);
 }
 
 test "the one-row exact GEMM is bit-identical to the fused tile" {
