@@ -743,3 +743,28 @@ Wave W6 dispatched (main `d4d5aaa`, slots 15 / 19 / 20):
   core is the unsafe/device layer (kernels, device memory, forward primitives); everything above
   it — server, scheduling, caching, MTP policy, sampling, API — is safe Rust business logic.
   New capabilities default to Rust; reach into Zig only for device work.
+
+## 04:55 (12-18) — SRV-2 merged (`c727652`, `d310f72`): production plan + SPEC v0.2
+
+- `.agents/tasks/PLAN-production-server-2026-12-18.md` (738 lines) — phases **P0** (SRV-1, in
+  flight) → **P1** prefix cache → **P3** MTP → **P2** slots → **P4** vision → **P5** soak;
+  each with scope, files, dependencies, exact gates, sizing, risks. Split stated binding at §1
+  (Zig = engine / Rust = business logic) with a per-concern ownership table and the **four**
+  places new Zig ABI is unavoidable (block-checkpoint handles; KV export/import; per-slot
+  state/slot argument; embedding-row overrides for vision) — logprobs, sampling, cache,
+  scheduler, MTP round policy and metrics need none.
+- SPEC v0.2: §12 open questions resolved with recommended defaults (`default (override: X)`),
+  operator originals kept visible. Five decisions flagged for the operator:
+  D1 slots×context (v1 1 slot + queue → 4×32k at ΣC 131k; 4×64k = 270-slab deficit);
+  D2 API surface (chat+completions, logprobs yes, per-accepted-token streaming, grammar out of
+  v1, Responses deferred); D3 cache identity (strict: fixed 2,048-token tail chunk so cached ==
+  cold byte-for-byte; +171 ms cold prefill); D4 parked KV in host RAM only, 2–4 GiB polite
+  default, disk spill out of v1; D5 MTP on at N ≤ 2, refuse MTP + 4-slot/262k.
+- Measured facts surfaced by the lane: host sampler is **18 ms per sampled draw** at 248,320
+  rows (greedy 0.13 ms) → +87 %/token for temperature > 0 until a Rust exact fix (bucket+sort
+  kept prefix) in P0; a GDN checkpoint is 117 MB across ranks = 8× a 2,048-token KV block
+  (55.5 MiB); the resident prefix cache comes out of the same aggregate context budget
+  (7,104 B/token); manifest's deferred vision tower is 897,862,112 B (plan.md §3's 0.68 GB is
+  low — to amend); MTP at today's 12.7 ms marginal row is **22.8 ms/token vs 20.6 unassisted**
+  (worse), at W7-ROW's 3–4 ms → 11.5–12.6 ms/token (79–87 tok/s).
+- Summary: `.agents/tasks/srv2-plan-summary.md`.
